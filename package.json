@@ -1,0 +1,13 @@
+{
+  "name": "miaobbmusic-desktop",
+  "version": "0.1.0",
+  "description": "Bilibili 本地 KTV 播放器",
+  "author": "miaoBBMusic",
+  "desktopName": "miaoBBMusic.desktop",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#native-sidecar": "./src/native-sidecar.mjs"
+  },
+  "main": "src/main.mjs"
+}

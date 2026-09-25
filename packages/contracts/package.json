@@ -1,0 +1,12 @@
+{
+  "name": "@miaobb/contracts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./generated/hybrid": "./src/generated/hybrid.ts"
+  },
+  "devDependencies": {
+    "ts-proto": "2.12.3"
+  }
+}

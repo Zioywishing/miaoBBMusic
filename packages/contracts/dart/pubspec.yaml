@@ -1,0 +1,10 @@
+name: miaobb_contracts
+description: Generated Hybrid DTO package for miaoBBMusic hosts.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.12.0
+
+dependencies:
+  protobuf: ^6.0.0

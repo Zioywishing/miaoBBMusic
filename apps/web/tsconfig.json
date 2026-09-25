@@ -1,0 +1,23 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "useDefineForClassFields": true,
+    "module": "ESNext",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "skipLibCheck": true,
+    "moduleResolution": "Bundler",
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "esModuleInterop": true,
+    "jsx": "preserve",
+    "strict": true,
+    "noEmit": true,
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["src/*"],
+      "@contracts/*": ["../../packages/contracts/src/*"],
+      "@test/*": ["test-support/*"]
+    }
+  },
+  "include": ["src/**/*.ts", "src/**/*.vue", "test-support/**/*.ts", "../../packages/contracts/src/**/*.ts", "vite.config.ts", "vitest.config.ts"]
+}

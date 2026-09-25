@@ -1,0 +1,614 @@
+use async_trait::async_trait;
+use miaobb_native_core::domain::catalog::{SearchPage, VideoDetail};
+use miaobb_native_core::infrastructure::bilibili::{
+    BilibiliClient, BilibiliError, LoginPollState, QrLogin,
+};
+use miaobb_native_core::infrastructure::http::webpki_client_builder;
+use miaobb_native_core::infrastructure::media_gateway::{
+    permits_bilibili_cookie, permits_secure_media_url,
+};
+use std::path::Path;
+use std::sync::Arc;
+use thiserror::Error;
+use tokio::io::AsyncWriteExt;
+
+pub type DownloadObserver = Arc<dyn Fn(u64, Option<u64>) -> bool + Send + Sync>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceUser {
+    pub id: String,
+    pub name: String,
+    pub avatar_url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoginState {
+    Waiting,
+    Scanned,
+    Expired,
+    Authenticated(SourceUser),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlayableStream {
+    pub url: String,
+    pub content_type: String,
+    pub cookie_header: Option<String>,
+    pub bytes: Option<Vec<u8>>,
+    pub quality: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlaybackSources {
+    pub video: PlayableStream,
+    /// None means a progressive source containing both tracks.
+    pub audio: Option<PlayableStream>,
+}
+
+#[derive(Debug, Error)]
+pub enum SourceError {
+    #[error("source file I/O failed: {0}")]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Bilibili(#[from] BilibiliError),
+    #[error("the account session is not authenticated")]
+    NotAuthenticated,
+    #[error("the requested video part was not found")]
+    PartNotFound,
+    #[error("source media download failed: {0}")]
+    Download(#[from] reqwest::Error),
+    #[error("source media download was cancelled")]
+    Cancelled,
+    #[error("source media URL is not a valid HTTPS URL: {0}")]
+    InsecureMediaUrl(String),
+    #[error("the source has no compatible AVC video and AAC audio tracks")]
+    UnsupportedCodec,
+}
+
+#[async_trait]
+pub trait SourceAdapter: Send + Sync {
+    async fn start_login(&self) -> Result<QrLogin, SourceError>;
+    async fn poll_login(&self, key: &str) -> Result<LoginState, SourceError>;
+    async fn current_user(&self) -> Result<Option<SourceUser>, SourceError>;
+    async fn search(&self, query: &str, page: u32) -> Result<SearchPage, SourceError>;
+    async fn detail(&self, video_id: &str) -> Result<VideoDetail, SourceError>;
+    async fn playable(
+        &self,
+        video_id: &str,
+        part_id: &str,
+        quality: u32,
+    ) -> Result<PlayableStream, SourceError>;
+    async fn playback_sources(
+        &self,
+        video_id: &str,
+        part_id: &str,
+        quality: u32,
+    ) -> Result<PlaybackSources, SourceError> {
+        Ok(PlaybackSources {
+            video: self.playable(video_id, part_id, quality).await?,
+            audio: None,
+        })
+    }
+    async fn download_audio(
+        &self,
+        video_id: &str,
+        part_id: &str,
+        observer: Option<DownloadObserver>,
+    ) -> Result<Vec<u8>, SourceError>;
+    async fn download_audio_to(
+        &self,
+        video_id: &str,
+        part_id: &str,
+        path: &Path,
+        observer: Option<DownloadObserver>,
+    ) -> Result<u64, SourceError> {
+        // Fixture adapters may use their existing in-memory data; production overrides this.
+        let bytes = self.download_audio(video_id, part_id, observer).await?;
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .await?;
+        file.write_all(&bytes).await?;
+        file.sync_all().await?;
+        Ok(bytes.len() as u64)
+    }
+    fn session(&self) -> Option<String>;
+    fn logout(&self);
+}
+
+pub struct BilibiliSource {
+    client: BilibiliClient,
+    download_client: reqwest::Client,
+}
+
+fn media_download_request(
+    client: &reqwest::Client,
+    url: &str,
+    session: Option<&str>,
+) -> Result<reqwest::RequestBuilder, SourceError> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|_| SourceError::InsecureMediaUrl("invalid URL".into()))?;
+    if !permits_secure_media_url(&parsed) {
+        return Err(SourceError::InsecureMediaUrl(
+            parsed.host_str().unwrap_or("missing host").into(),
+        ));
+    }
+    let mut request = client
+        .get(url)
+        .header("Referer", "https://www.bilibili.com/");
+    if let Some(session) = session
+        && permits_bilibili_cookie(&parsed)
+    {
+        request = request.header(reqwest::header::COOKIE, session);
+    }
+    Ok(request)
+}
+
+impl BilibiliSource {
+    pub fn new(session: Option<&str>) -> Result<Self, SourceError> {
+        Ok(Self {
+            client: BilibiliClient::with_session(session)?,
+            download_client: webpki_client_builder()
+                .user_agent("Mozilla/5.0 miaoBBMusic/0.1")
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .read_timeout(std::time::Duration::from_secs(30))
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if attempt.previous().len() < 10 && permits_secure_media_url(attempt.url()) {
+                        attempt.follow()
+                    } else {
+                        attempt.stop()
+                    }
+                }))
+                .build()?,
+        })
+    }
+
+    async fn stream(
+        &self,
+        video_id: &str,
+        part_id: &str,
+        quality: u32,
+    ) -> Result<PlayableStream, SourceError> {
+        let cid = part_id
+            .parse::<u64>()
+            .map_err(|_| SourceError::PartNotFound)?;
+        let signer = self.client.get_wbi_signer().await?;
+        let stream = self
+            .client
+            .get_progressive_stream(video_id, cid, quality, &signer)
+            .await?;
+        let cookie_header = reqwest::Url::parse(&stream.url)
+            .ok()
+            .filter(permits_bilibili_cookie)
+            .and_then(|_| self.session());
+        Ok(PlayableStream {
+            url: stream.url,
+            content_type: "video/mp4".into(),
+            cookie_header,
+            bytes: None,
+            quality: stream.quality,
+        })
+    }
+}
+
+#[async_trait]
+impl SourceAdapter for BilibiliSource {
+    async fn start_login(&self) -> Result<QrLogin, SourceError> {
+        Ok(self.client.start_qr_login().await?)
+    }
+
+    async fn poll_login(&self, key: &str) -> Result<LoginState, SourceError> {
+        match self.client.poll_qr_login(key).await? {
+            LoginPollState::Waiting => Ok(LoginState::Waiting),
+            LoginPollState::Scanned => Ok(LoginState::Scanned),
+            LoginPollState::Expired => Ok(LoginState::Expired),
+            LoginPollState::Authenticated { .. } => {
+                let user = self
+                    .current_user()
+                    .await?
+                    .ok_or(SourceError::NotAuthenticated)?;
+                Ok(LoginState::Authenticated(user))
+            }
+        }
+    }
+
+    async fn current_user(&self) -> Result<Option<SourceUser>, SourceError> {
+        Ok(self.client.current_user().await?.map(|user| SourceUser {
+            id: user.id,
+            name: user.name,
+            avatar_url: user.avatar_url,
+        }))
+    }
+
+    async fn search(&self, query: &str, page: u32) -> Result<SearchPage, SourceError> {
+        let signer = self.client.get_wbi_signer().await?;
+        Ok(self.client.search_videos(query, page, &signer).await?)
+    }
+
+    async fn detail(&self, video_id: &str) -> Result<VideoDetail, SourceError> {
+        let signer = self.client.get_wbi_signer().await?;
+        Ok(self.client.get_video_detail(video_id, &signer).await?)
+    }
+
+    async fn playable(
+        &self,
+        video_id: &str,
+        part_id: &str,
+        quality: u32,
+    ) -> Result<PlayableStream, SourceError> {
+        self.stream(video_id, part_id, quality).await
+    }
+
+    async fn playback_sources(
+        &self,
+        video_id: &str,
+        part_id: &str,
+        quality: u32,
+    ) -> Result<PlaybackSources, SourceError> {
+        let cid = part_id
+            .parse::<u64>()
+            .map_err(|_| SourceError::PartNotFound)?;
+        let signer = self.client.get_wbi_signer().await?;
+        let streams = self
+            .client
+            .get_play_streams(video_id, cid, quality, &signer)
+            .await?;
+        let (video, audio) = select_playback_tracks(streams, quality)?;
+        let wrap = |stream: miaobb_native_core::domain::catalog::MediaStream,
+                    content_type: &str| {
+            let cookie_header = reqwest::Url::parse(&stream.url)
+                .ok()
+                .filter(permits_bilibili_cookie)
+                .and_then(|_| self.session());
+            PlayableStream {
+                url: stream.url,
+                content_type: content_type.into(),
+                cookie_header,
+                bytes: None,
+                quality: stream.quality,
+            }
+        };
+        Ok(PlaybackSources {
+            video: wrap(video, "video/mp4"),
+            audio: Some(wrap(audio, "audio/mp4")),
+        })
+    }
+
+    async fn download_audio(
+        &self,
+        video_id: &str,
+        part_id: &str,
+        observer: Option<DownloadObserver>,
+    ) -> Result<Vec<u8>, SourceError> {
+        let cid = part_id
+            .parse::<u64>()
+            .map_err(|_| SourceError::PartNotFound)?;
+        let signer = self.client.get_wbi_signer().await?;
+        let streams = self
+            .client
+            .get_play_streams(video_id, cid, 80, &signer)
+            .await?;
+        let stream = streams
+            .audio
+            .into_iter()
+            .max_by_key(|stream| stream.quality)
+            .ok_or(SourceError::PartNotFound)?;
+        let session = self.session();
+        let mut response =
+            media_download_request(&self.download_client, &stream.url, session.as_deref())?
+                .send()
+                .await?
+                .error_for_status()?;
+        let total = response.content_length();
+        let mut bytes = Vec::with_capacity(total.unwrap_or_default() as usize);
+        while let Some(chunk) = response.chunk().await? {
+            bytes.extend_from_slice(&chunk);
+            if observer
+                .as_ref()
+                .is_some_and(|callback| !callback(bytes.len() as u64, total))
+            {
+                return Err(SourceError::Cancelled);
+            }
+        }
+        Ok(bytes)
+    }
+
+    async fn download_audio_to(
+        &self,
+        video_id: &str,
+        part_id: &str,
+        path: &Path,
+        observer: Option<DownloadObserver>,
+    ) -> Result<u64, SourceError> {
+        let cid = part_id
+            .parse::<u64>()
+            .map_err(|_| SourceError::PartNotFound)?;
+        let signer = self.client.get_wbi_signer().await?;
+        let streams = self
+            .client
+            .get_play_streams(video_id, cid, 80, &signer)
+            .await?;
+        let stream = streams
+            .audio
+            .into_iter()
+            .filter(|stream| stream.codecs == "mp4a.40.2")
+            .max_by_key(|stream| stream.quality)
+            .ok_or(SourceError::UnsupportedCodec)?;
+        let session = self.session();
+        let response =
+            media_download_request(&self.download_client, &stream.url, session.as_deref())?
+                .send()
+                .await?
+                .error_for_status()?;
+        download_response_to(response, path, observer).await
+    }
+
+    fn session(&self) -> Option<String> {
+        self.client.session()
+    }
+
+    fn logout(&self) {
+        self.client.clear_session();
+    }
+}
+
+async fn download_response_to(
+    mut response: reqwest::Response,
+    path: &Path,
+    observer: Option<DownloadObserver>,
+) -> Result<u64, SourceError> {
+    let total = response.content_length();
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await?;
+    let result = async {
+        let mut downloaded = 0_u64;
+        let mut cancellation_check = tokio::time::interval(std::time::Duration::from_millis(200));
+        loop {
+            let next = response.chunk();
+            tokio::pin!(next);
+            let chunk = loop {
+                tokio::select! {
+                    value = &mut next => break value?,
+                    _ = cancellation_check.tick() => {
+                        if observer.as_ref().is_some_and(|callback| !callback(downloaded, total)) { return Err(SourceError::Cancelled); }
+                    }
+                }
+            };
+            let Some(chunk) = chunk else { break; };
+            if observer
+                .as_ref()
+                .is_some_and(|callback| !callback(downloaded, total))
+            {
+                return Err(SourceError::Cancelled);
+            }
+            file.write_all(&chunk).await?;
+            downloaded += chunk.len() as u64;
+        }
+        if total.is_some_and(|expected| expected != downloaded) {
+            return Err(SourceError::Io(std::io::Error::other(
+                "incomplete source download",
+            )));
+        }
+        if downloaded == 0 {
+            return Err(SourceError::Io(std::io::Error::other("empty source audio")));
+        }
+        if observer
+            .as_ref()
+            .is_some_and(|callback| !callback(downloaded, total))
+        {
+            return Err(SourceError::Cancelled);
+        }
+        file.sync_all().await?;
+        Ok(downloaded)
+    }
+    .await;
+    drop(file);
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+    result
+}
+
+fn select_playback_tracks(
+    streams: miaobb_native_core::domain::catalog::PlayStreams,
+    quality: u32,
+) -> Result<
+    (
+        miaobb_native_core::domain::catalog::MediaStream,
+        miaobb_native_core::domain::catalog::MediaStream,
+    ),
+    SourceError,
+> {
+    let mut video: Vec<_> = streams
+        .video
+        .into_iter()
+        .filter(|s| s.codecs.starts_with("avc1."))
+        .collect();
+    video.sort_by_key(|s| s.quality);
+    let selected = video
+        .iter()
+        .rposition(|s| s.quality <= quality)
+        .unwrap_or(0);
+    if video.is_empty() {
+        return Err(SourceError::UnsupportedCodec);
+    }
+    let video = video.remove(selected);
+    let audio = streams
+        .audio
+        .into_iter()
+        .filter(|s| s.codecs == "mp4a.40.2")
+        .max_by_key(|s| s.quality)
+        .ok_or(SourceError::UnsupportedCodec)?;
+    Ok((video, audio))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::media_download_request;
+
+    #[test]
+    fn dash_selection_preserves_codec_and_does_not_choose_av1_by_quality() {
+        use miaobb_native_core::domain::catalog::{MediaStream, PlayStreams};
+        let stream = |quality, codecs: &str| MediaStream {
+            quality,
+            codecs: codecs.into(),
+            url: "https://example.com/track".into(),
+            backup_urls: vec![],
+        };
+        let (video, audio) = super::select_playback_tracks(
+            PlayStreams {
+                video: vec![
+                    stream(80, "av01.0.08M.08"),
+                    stream(64, "avc1.64001f"),
+                    stream(32, "avc1.64001e"),
+                ],
+                audio: vec![stream(30280, "mp4a.40.2"), stream(30290, "mp4a.40.20")],
+            },
+            80,
+        )
+        .unwrap();
+        assert_eq!(video.quality, 64);
+        assert_eq!(audio.quality, 30280);
+        assert!(
+            super::select_playback_tracks(
+                PlayStreams {
+                    video: vec![stream(80, "hev1.1.6.L120")],
+                    audio: vec![stream(30280, "mp4a.40.2")]
+                },
+                80
+            )
+            .is_err()
+        );
+    }
+
+    use reqwest::header::{COOKIE, REFERER};
+
+    #[test]
+    fn audio_download_only_reuses_session_for_the_original_cookie_domain() {
+        let untrusted = media_download_request(
+            &reqwest::Client::new(),
+            "https://example.com/audio.m4s",
+            Some("SESSDATA=secret; bili_jct=csrf"),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        assert_eq!(untrusted.headers()[REFERER], "https://www.bilibili.com/");
+        assert!(!untrusted.headers().contains_key(COOKIE));
+
+        assert!(
+            media_download_request(
+                &reqwest::Client::new(),
+                "http://api.bilibili.com/audio.m4s",
+                Some("SESSDATA=secret"),
+            )
+            .is_err()
+        );
+
+        let bilibili = media_download_request(
+            &reqwest::Client::new(),
+            "https://api.bilibili.com/audio.m4s",
+            Some("SESSDATA=secret; bili_jct=csrf"),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        assert_eq!(bilibili.headers()[REFERER], "https://www.bilibili.com/");
+        assert_eq!(bilibili.headers()[COOKIE], "SESSDATA=secret; bili_jct=csrf");
+    }
+    #[tokio::test]
+    async fn streamed_download_commits_complete_bytes_and_removes_failed_or_cancelled_input() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn response(truncated: bool) -> reqwest::Response {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request).await;
+                let length = 128 * 1024;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                for _ in 0..if truncated { 2 } else { 128 } {
+                    if stream.write_all(&[31_u8; 1024]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            reqwest::get(format!("http://{address}")).await.unwrap()
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let complete = directory.path().join("complete");
+        assert_eq!(
+            super::download_response_to(response(false).await, &complete, None)
+                .await
+                .unwrap(),
+            128 * 1024
+        );
+        assert_eq!(std::fs::read(&complete).unwrap(), vec![31_u8; 128 * 1024]);
+        let truncated = directory.path().join("truncated");
+        assert!(
+            super::download_response_to(response(true).await, &truncated, None)
+                .await
+                .is_err()
+        );
+        assert!(!truncated.exists());
+        let cancelled = directory.path().join("cancelled");
+        assert!(matches!(
+            super::download_response_to(
+                response(false).await,
+                &cancelled,
+                Some(std::sync::Arc::new(|_, _| false))
+            )
+            .await,
+            Err(super::SourceError::Cancelled)
+        ));
+        assert!(!cancelled.exists());
+    }
+    #[tokio::test]
+    async fn source_cancellation_does_not_wait_for_a_stalled_network_read() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 4096];
+            let _ = stream.read(&mut request).await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n")
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+        let response = reqwest::get(format!("http://{address}")).await.unwrap();
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        let trigger = cancelled.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            trigger.store(true, Ordering::Release);
+        });
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("stalled");
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            super::download_response_to(
+                response,
+                &path,
+                Some(std::sync::Arc::new(move |_, _| {
+                    !cancelled.load(Ordering::Acquire)
+                })),
+            ),
+        )
+        .await;
+        server.abort();
+        assert!(matches!(result, Ok(Err(super::SourceError::Cancelled))));
+        assert!(!path.exists());
+    }
+}

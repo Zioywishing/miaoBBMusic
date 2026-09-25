@@ -1,0 +1,203 @@
+syntax = "proto3";
+
+package miaobb.v1;
+
+enum HostPlatform {
+  HOST_PLATFORM_UNSPECIFIED = 0;
+  HOST_PLATFORM_BROWSER = 1;
+  HOST_PLATFORM_DESKTOP = 2;
+  HOST_PLATFORM_MOBILE = 3;
+}
+
+enum AuthStatus {
+  AUTH_STATUS_UNSPECIFIED = 0;
+  AUTH_STATUS_ANONYMOUS = 1;
+  AUTH_STATUS_WAITING = 2;
+  AUTH_STATUS_AUTHENTICATED = 3;
+  AUTH_STATUS_EXPIRED = 4;
+}
+
+enum JobStatus {
+  JOB_STATUS_UNSPECIFIED = 0;
+  JOB_STATUS_QUEUED = 1;
+  JOB_STATUS_RUNNING = 2;
+  JOB_STATUS_COMPLETED = 3;
+  JOB_STATUS_CANCELLED = 4;
+  JOB_STATUS_FAILED = 5;
+}
+
+enum AudioMode {
+  AUDIO_MODE_UNSPECIFIED = 0;
+  AUDIO_MODE_ORIGINAL = 1;
+  AUDIO_MODE_INSTRUMENTAL = 2;
+  AUDIO_MODE_VOCAL = 3;
+}
+
+message UserDto { string id = 1; string name = 2; string avatar_resource_id = 3; }
+message AuthSnapshotDto { string status = 1; optional UserDto user = 2; }
+
+message VideoSummaryDto {
+  string id = 1;
+  string bvid = 2;
+  string title = 3;
+  string creator = 4;
+  uint64 duration_ms = 5;
+  uint64 play_count = 6;
+  string cover_resource_id = 7;
+  string tone = 8;
+}
+
+message VideoPartDto { string id = 1; string title = 2; uint64 duration_ms = 3; }
+message VideoDetailDto {
+  string id = 1;
+  string bvid = 2;
+  string title = 3;
+  string creator = 4;
+  uint64 duration_ms = 5;
+  uint64 play_count = 6;
+  string cover_resource_id = 7;
+  string tone = 8;
+  string description = 9;
+  repeated VideoPartDto parts = 10;
+}
+message SearchPageDto { repeated VideoSummaryDto items = 1; string next_cursor = 2; uint64 total = 3; }
+
+message FavoriteNodeDto {
+  string id = 1;
+  string name = 2;
+  repeated FavoriteNodeDto children = 3;
+  repeated string video_ids = 4;
+}
+
+message FavoriteVideoDto {
+  string id = 1;
+  string bvid = 2;
+  string title = 3;
+  string creator = 4;
+  uint64 duration_ms = 5;
+  string cover_resource_id = 6;
+}
+
+message ModelDto {
+  string id = 1;
+  string name = 2;
+  string version = 3;
+  uint64 size_bytes = 4;
+  string status = 5;
+  uint32 progress_permille = 6;
+  bool active = 7;
+}
+
+message SettingsDto {
+  bool wifi_only = 1;
+  bool resume_playback = 2;
+  bool auto_profile = 3;
+  bool follow_system = 4;
+}
+
+message SettingsPatchDto {
+  optional bool wifi_only = 1;
+  optional bool resume_playback = 2;
+  optional bool auto_profile = 3;
+  optional bool follow_system = 4;
+}
+
+message TaskDto {
+  string id = 1;
+  string kind = 2;
+  string status = 3;
+  uint32 progress_permille = 4;
+  string phase = 5;
+  bool playable = 6;
+  optional string error_code = 7;
+}
+
+message StorageUsageDto {
+  uint64 media_cache_bytes = 1;
+  uint64 separation_bytes = 2;
+  uint64 model_bytes = 3;
+  uint64 total_bytes = 4;
+}
+
+message InferenceRuntimeDto {
+  string device_kind = 1;
+  string provider = 2;
+  bool accelerated = 3;
+  optional string fallback_reason = 4;
+}
+
+message PlayerSessionDto {
+  string id = 1;
+  string video_id = 2;
+  string part_id = 3;
+  string title = 4;
+  string creator = 5;
+  uint64 duration_ms = 6;
+  uint64 position_ms = 7;
+  bool playing = 8;
+  uint32 quality = 9;
+  string audio_mode = 10;
+  string media_url = 11;
+  string video_url = 12;
+  string audio_url = 13;
+}
+
+message BootstrapSnapshotDto {
+  string platform = 1;
+  AuthSnapshotDto auth = 2;
+  FavoriteNodeDto favorites = 3;
+  repeated ModelDto models = 4;
+  SettingsDto settings = 5;
+  repeated TaskDto tasks = 6;
+  optional PlayerSessionDto player = 7;
+  string revision = 8;
+  StorageUsageDto storage = 9;
+  repeated FavoriteVideoDto favorite_videos = 10;
+  InferenceRuntimeDto inference_runtime = 11;
+}
+
+message HybridErrorDto {
+  string code = 1;
+  string category = 2;
+  bool retryable = 3;
+  optional string user_action = 4;
+  string trace_id = 5;
+}
+
+message HybridEventDto { string event_id = 1; string sequence = 2; string topic = 3; string payload_json = 4; }
+message EmptyRequest {}
+message RevisionResponse { string revision = 1; }
+message BooleanResponse { bool value = 1; }
+message TaskStartedResponse { string task_id = 1; }
+message HandshakeRequest { string web_build_version = 1; uint32 protocol_min_version = 2; uint32 protocol_max_version = 3; }
+message HandshakeResponse { uint32 selected_protocol_version = 1; string platform = 2; repeated string capabilities = 3; }
+message QrLoginResponse { string qr_resource_id = 1; uint64 expires_at_ms = 2; }
+message SearchVideosRequest { string query = 1; string cursor = 2; }
+message VideoByIdRequest { string video_id = 1; }
+message CreateFolderRequest { string name = 1; string parent_id = 2; }
+message NodeIdRequest { string node_id = 1; }
+message FolderVideoRequest { string folder_id = 1; string video_id = 2; }
+message RenameNodeRequest { string node_id = 1; string name = 2; }
+message CreatePlayerRequest { string video_id = 1; string part_id = 2; }
+message UpdatePlaybackRequest { uint64 position_ms = 1; bool playing = 2; }
+message ChangeQualityRequest { uint32 quality = 1; }
+message SetAudioModeRequest { string audio_mode = 1; }
+message ModelIdRequest { string model_id = 1; }
+message TaskIdRequest { string task_id = 1; }
+message ClearCacheResponse { uint64 cleared_bytes = 1; }
+
+// V0 uses a string method name with JSON-encoded typed bodies. Electron and
+// Flutter therefore share one schema while retaining language-native codegen.
+message HybridRequestEnvelope {
+  string request_id = 1;
+  string method = 2;
+  string payload_json = 3;
+  uint32 protocol_version = 4;
+}
+
+message HybridResponseEnvelope {
+  string request_id = 1;
+  optional string result_json = 2;
+  optional HybridErrorDto error = 3;
+  uint32 protocol_version = 4;
+}

@@ -1,0 +1,72 @@
+{
+  "name": "miaobbmusic-desktop",
+  "version": "0.1.0",
+  "description": "Bilibili 本地 KTV 播放器",
+  "author": "miaoBBMusic",
+  "desktopName": "miaoBBMusic.desktop",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#native-sidecar": "./src/native-sidecar.mjs"
+  },
+  "main": "src/main.mjs",
+  "scripts": {
+    "build:native": "cargo build --manifest-path ../../Cargo.toml -p miaobb-native-host",
+    "dev": "npm run build:native && electron .",
+    "test:cdp": "node cdp/run-desktop-cases.mjs",
+    "test:cdp:live": "node cdp/run-live-source-smoke.mjs",
+    "test:cdp:edge": "node cdp/run-packaged-edge-cases.mjs",
+    "prepare:release": "npm run build:media && npm --prefix ../web run build && cargo build --manifest-path ../../Cargo.toml -p miaobb-native-host --release",
+    "release:linux": "npm run prepare:release && electron-builder --linux AppImage",
+    "verify:release": "bash tool/verify-release-appimage.sh",
+    "build:media": "python3 ../../tool/build-media-toolchain.py linux"
+  },
+  "devDependencies": {
+    "electron": "44.2.0",
+    "electron-builder": "26.15.3",
+    "playwright": "1.62.1"
+  },
+  "build": {
+    "appId": "com.miaobb.music.desktop",
+    "productName": "miaoBBMusic",
+    "icon": "build/icon.png",
+    "asar": true,
+    "files": [
+      "src/main.mjs",
+      "src/preload.cjs",
+      "src/native-sidecar.mjs",
+      "src/platform-conditions.mjs"
+    ],
+    "extraResources": [
+      {
+        "from": "../web/dist",
+        "to": "web"
+      },
+      {
+        "from": "../../target/release/miaobb-native-host",
+        "to": "native/miaobb-native-host"
+      },
+      {
+        "from": "../../target/release/libwebgpu_dawn.so",
+        "to": "native/libwebgpu_dawn.so"
+      },
+      {
+        "from": "../../target/media-toolchain/linux/bin",
+        "to": "native/media"
+      }
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "appImage": {
+      "executableArgs": []
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ],
+      "category": "AudioVideo",
+      "syncDesktopName": true
+    }
+  }
+}

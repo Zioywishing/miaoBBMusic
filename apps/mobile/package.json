@@ -1,0 +1,16 @@
+{
+  "name": "miaobbmusic-mobile-cdp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "imports": {
+    "#cdp-client": "./cdp/cdp-client.mjs"
+  },
+  "scripts": {
+    "test:cdp": "node cdp/run-mobile-cases.mjs",
+    "test:cdp:live": "node cdp/run-live-source-smoke.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.62.1"
+  }
+}

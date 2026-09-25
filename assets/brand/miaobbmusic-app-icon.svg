@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="background" x1="64" y1="36" x2="448" y2="476" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#1698FF"/>
+      <stop offset="0.58" stop-color="#2760E9"/>
+      <stop offset="1" stop-color="#753DE8"/>
+    </linearGradient>
+    <linearGradient id="letter" x1="134" y1="147" x2="384" y2="359" gradientUnits="userSpaceOnUse">
+      <stop stop-color="white"/>
+      <stop offset="1" stop-color="#EAF5FF"/>
+    </linearGradient>
+    <filter id="shadow" x="78" y="96" width="368" height="338" filterUnits="userSpaceOnUse">
+      <feDropShadow dx="0" dy="20" stdDeviation="18" flood-color="#071B5C" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+  <rect width="512" height="512" rx="118" fill="url(#background)"/>
+  <circle cx="431" cy="89" r="67" fill="#FFD400"/>
+  <circle cx="82" cy="437" r="118" fill="#FF2D6F"/>
+  <path d="M420 205C441 205 458 222 458 243V341C458 362 441 379 420 379H378V247L329 327C314 351 279 351 264 327L215 247V379H173C152 379 135 362 135 341V205C135 177 158 154 186 154H209C226 154 242 163 251 177L296 249L341 177C350 163 366 154 383 154H397C410 154 420 164 420 177V205Z" fill="url(#letter)" filter="url(#shadow)"/>
+  <path d="M93 101L109 136L144 152L109 168L93 203L77 168L42 152L77 136L93 101Z" fill="white" fill-opacity="0.92"/>
+  <circle cx="411" cy="411" r="18" fill="white" fill-opacity="0.9"/>
+</svg>
