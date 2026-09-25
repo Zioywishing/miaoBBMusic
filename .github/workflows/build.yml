@@ -40,6 +40,9 @@ jobs:
       - name: Install Web dependencies
         run: npm ci --prefix apps/web
 
+      - name: Install system media tools
+        run: sudo apt-get update && sudo apt-get install --yes ffmpeg
+
       - name: Build pinned media test toolchain
         run: python3 tool/build-media-toolchain.py linux --jobs 2
 
