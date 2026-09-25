@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { extname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -6,6 +6,7 @@ const projectRoot = fileURLToPath(new URL('..', import.meta.url))
 const sourceRoot = join(projectRoot, 'src')
 
 function filesUnder(directory) {
+  if (!existsSync(directory)) return []
   return readdirSync(directory).flatMap((name) => {
     const path = join(directory, name)
     return statSync(path).isDirectory() ? filesUnder(path) : [path]
