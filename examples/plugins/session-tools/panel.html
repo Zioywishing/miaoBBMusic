@@ -1,0 +1,6 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><style>body{font:14px system-ui;padding:1rem}button{padding:.6rem;margin:.3rem}pre{white-space:pre-wrap;overflow-wrap:anywhere}</style>
+<h2>通用会话工具</h2><button id="environment">应用环境</button><button id="credentials">原始账号信息</button><button id="snapshot">播放状态</button><button id="pause">暂停</button><button id="play">播放</button><pre id="result" role="status"></pre>
+<script type="module">
+__SDK__
+for(const [id,method]of [['environment','system.getEnvironment'],['credentials','accounts.getCredentials'],['snapshot','nativePlayer.snapshot'],['pause','nativePlayer.pause'],['play','nativePlayer.play']]) document.getElementById(id).onclick=async()=>{try{document.getElementById('result').textContent=JSON.stringify(await request(method),null,2)}catch(error){document.getElementById('result').textContent=error.message}};
+</script></html>

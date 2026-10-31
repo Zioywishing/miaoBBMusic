@@ -24,11 +24,10 @@ for required_path in \
   "resources/web/index.html" \
   "resources/web/build-provenance.json" \
   "resources/native/miaobb-native-host" \
-  "resources/native/media/ffmpeg" \
-  "resources/native/media/ffprobe" \
-  "resources/native/media/media-toolchain-notices/build.json" \
-  "resources/native/media/media-toolchain-notices/COPYING.LGPLv2.1" \
-  "resources/native/libwebgpu_dawn.so"; do
+  "resources/native/miaobb-media-worker" \
+  "resources/native/miaobb-desktop-bridge.node" \
+  "resources/native/media-toolchain-notices/build.json" \
+  "resources/native/media-toolchain-notices/COPYING.LGPLv2.1"; do
   if [[ ! -f "${APP_ROOT}/${required_path}" ]]; then
     echo "release AppImage is missing ${required_path}" >&2
     exit 1
@@ -48,14 +47,11 @@ if (manifest.product !== "miaoBBMusic" || manifest.version !== "0.1.0" ||
 node "${REPOSITORY_ROOT}/tool/generate-release-provenance.mjs" \
   --verify "${APP_ROOT}/resources/web/build-provenance.json"
 
-if ! readelf -d "${APP_ROOT}/resources/native/miaobb-native-host" | \
-  rg -q 'RUNPATH.*\$ORIGIN'; then
-  echo "Native host does not resolve bundled GPU libraries from its own directory" >&2
+# Inference runtimes belong to separately installed plugins.
+if find "${APP_ROOT}/resources/native" -maxdepth 1 -type f | rg -q 'lib(onnxruntime|webgpu_dawn|MNN|miaobb_separation)'; then
+  echo "release AppImage contains a plugin inference runtime" >&2
   exit 1
 fi
-
-python3 "${REPOSITORY_ROOT}/tool/playback-v1/verify-media-toolchain.py" \
-  "${APP_ROOT}/resources/native/media" "${APP_ROOT}/resources/native/media/media-toolchain-notices"
 
 TEST_MARKERS='MockNativeTransport|NativeMockHost|BV1MOCK|BV1FIXTURE|fixture-user|fixture-model|test-fixtures'
 if rg -a -i "${TEST_MARKERS}" \

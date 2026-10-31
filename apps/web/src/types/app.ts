@@ -1,6 +1,5 @@
 export type HostPlatform = 'browser' | 'desktop' | 'mobile'
 export type AuthStatus = 'anonymous' | 'waiting' | 'authenticated' | 'expired'
-export type AudioMode = 'original' | 'instrumental' | 'vocal'
 export type JobStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed'
 
 export interface AppUser {
@@ -58,44 +57,13 @@ export interface FavoriteVideoModel {
   coverId: string
 }
 
-export interface ModelItem {
-  modelId: string
-  label: string
-  version: string
-  sizeBytes: number
-  status: 'available' | 'installing' | 'verifying' | 'installed' | 'failed'
-  progress: number
-  active: boolean
-}
-
-export interface InferenceRuntime {
-  deviceKind: 'gpu' | 'cpu'
-  provider: string
-  accelerated: boolean
-  fallbackReason?: string
-}
-
 export interface AppSettings {
-  wifiOnly: boolean
   resumePlayback: boolean
-  autoProfile: boolean
   followSystem: boolean
-}
-
-export interface AppTask {
-  taskId: string
-  kind: 'model' | 'separation' | 'cache'
-  status: JobStatus
-  progress: number
-  phase: 'queued' | 'downloading' | 'verifying' | 'decoding' | 'separating' | 'buffering' | 'ready' | 'failed' | 'cancelled'
-  playable: boolean
-  errorCode?: string
 }
 
 export interface StorageUsage {
   mediaCacheBytes: number
-  separationBytes: number
-  modelBytes: number
   totalBytes: number
 }
 
@@ -109,10 +77,6 @@ export interface PlayerSession {
   positionMs: number
   playing: boolean
   quality: number
-  audioMode: AudioMode
-  mediaUrl: string
-  videoUrl: string
-  audioUrl: string
 }
 
 export interface AppSnapshot {
@@ -121,13 +85,10 @@ export interface AppSnapshot {
   user: AppUser | null
   favoriteTree: FavoriteTreeNode
   favoriteVideos: FavoriteVideoModel[]
-  models: ModelItem[]
   settings: AppSettings
-  tasks: AppTask[]
   player: PlayerSession | null
   revision: string
   storage: StorageUsage
-  inferenceRuntime: InferenceRuntime
 }
 
 export interface AppEvent {
@@ -139,8 +100,8 @@ export class AppError extends Error {
   readonly code: string
   readonly canRetry: boolean
 
-  constructor(code: string, canRetry: boolean) {
-    super(code)
+  constructor(code: string, canRetry: boolean, message?: string) {
+    super(message ?? code)
     this.name = 'AppError'
     this.code = code
     this.canRetry = canRetry

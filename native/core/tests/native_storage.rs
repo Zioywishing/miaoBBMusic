@@ -13,10 +13,9 @@ fn persists_user_favorites_and_settings_in_native_sqlite() {
     let folder_id = tree.create_folder(&root_id, "KTV").unwrap();
     tree.add_video(&folder_id, "BV1TEST").unwrap();
     let settings = AppSettings {
-        wifi_only: false,
         resume_playback: true,
-        auto_profile: false,
         follow_system: true,
+        ..AppSettings::default()
     };
 
     store.save_settings(&settings).unwrap();

@@ -71,39 +71,10 @@ class NativeMockHost {
         },
       ],
     },
-    'models': <Map<String, Object?>>[
-      <String, Object?>{
-        'id': 'uvr-karaoke-fast',
-        'name': 'UVR Karaoke Fast',
-        'version': '94440723',
-        'sizeBytes': 29704436,
-        'status': 'available',
-        'progressPermille': 0,
-      },
-      <String, Object?>{
-        'id': 'uvr-karaoke-v2',
-        'name': 'UVR Karaoke 2',
-        'version': '94440723',
-        'sizeBytes': 52786726,
-        'status': 'available',
-        'progressPermille': 0,
-      },
-      <String, Object?>{
-        'id': 'uvr-inst-hq3',
-        'name': 'UVR Instrumental HQ 3',
-        'version': '94440723',
-        'sizeBytes': 66759214,
-        'status': 'available',
-        'progressPermille': 0,
-      },
-    ],
     'settings': <String, Object?>{
-      'wifiOnly': true,
       'resumePlayback': true,
-      'autoProfile': true,
       'followSystem': true,
     },
-    'tasks': <Map<String, Object?>>[],
     'player': null,
     'revision': '1',
   };
@@ -122,8 +93,8 @@ class NativeMockHost {
             'search',
             'favorites',
             'player',
-            'separation',
-            'models',
+            'native-media-pipeline',
+            'plugins',
             'settings',
           ],
         };
@@ -212,64 +183,6 @@ class NativeMockHost {
         return <String, Object?>{
           'revision': _changed('favorite.treeChanged', _snapshot['favorites']),
         };
-      case 'player.createSession':
-        final Map<String, Object?> video = _video(
-          payload['videoId']! as String,
-        );
-        final Map<String, Object?> player = <String, Object?>{
-          'id': 'player-${video['id']}',
-          'videoId': video['id'],
-          'partId': payload['partId'],
-          'title': video['title'],
-          'creator': video['creator'],
-          'durationMs': video['durationMs'],
-          'positionMs': 0,
-          'playing': true,
-          'quality': 80,
-          'audioMode': 'original',
-          'mediaUrl': '',
-        };
-        _snapshot['player'] = player;
-        _changed('player.sessionChanged', player);
-        return player;
-      case 'player.updatePlaybackState':
-        final Map<String, Object?> player =
-            _snapshot['player']! as Map<String, Object?>;
-        player.addAll(payload);
-        _changed('player.sessionChanged', player);
-        return player;
-      case 'player.changeQuality':
-        final Map<String, Object?> player =
-            _snapshot['player']! as Map<String, Object?>;
-        player['quality'] = payload['quality'];
-        return player;
-      case 'player.setAudioMode':
-        final Map<String, Object?> player =
-            _snapshot['player']! as Map<String, Object?>;
-        player['audioMode'] = payload['audioMode'];
-        return player;
-      case 'model.install':
-        final List<Map<String, Object?>> models =
-            _snapshot['models']! as List<Map<String, Object?>>;
-        for (final Map<String, Object?> model in models) {
-          final bool selected = model['id'] == payload['modelId'];
-          model['status'] = selected ? 'installed' : 'available';
-          model['progressPermille'] = selected ? 1000 : 0;
-        }
-        final Map<String, Object?> model = models.firstWhere(
-          (Map<String, Object?> model) => model['id'] == payload['modelId'],
-        );
-        _changed('model.progressChanged', model);
-        return <String, Object?>{'taskId': 'flutter-model-task'};
-      case 'model.remove':
-        (_snapshot['models']! as List<Map<String, Object?>>).firstWhere(
-          (Map<String, Object?> model) => model['id'] == payload['modelId'],
-        )['status'] = 'available';
-        return <String, Object?>{'removed': true};
-      case 'separation.start':
-        return <String, Object?>{'taskId': 'flutter-separation-task'};
-      case 'separation.cancel':
-        return <String, Object?>{'cancelled': true};
       case 'settings.update':
         final Map<String, Object?> settings =
             _snapshot['settings']! as Map<String, Object?>;

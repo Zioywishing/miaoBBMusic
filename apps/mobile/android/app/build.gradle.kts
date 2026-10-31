@@ -9,12 +9,6 @@ val releaseStorePassword = providers.environmentVariable("MIAOBB_ANDROID_STORE_P
 val releaseKeyAlias = providers.environmentVariable("MIAOBB_ANDROID_KEY_ALIAS").orNull
 val releaseKeyPassword = providers.environmentVariable("MIAOBB_ANDROID_KEY_PASSWORD").orNull
 val testFixturesRequested = providers.environmentVariable("MIAOBB_MOBILE_TEST_FIXTURES").orNull == "1"
-val mediaProbeRequested = providers.environmentVariable("MIAOBB_MEDIA_PROBE").orNull == "1"
-
-if (mediaProbeRequested && gradle.startParameter.taskNames.any { it.contains("release", ignoreCase = true) }) {
-    error("Media probe is test-only and cannot be used by an Android release build")
-}
-
 if (testFixturesRequested && gradle.startParameter.taskNames.any { it.contains("release", ignoreCase = true) }) {
     error("MIAOBB_MOBILE_TEST_FIXTURES is test-only and cannot be used by an Android release build")
 }
@@ -31,17 +25,12 @@ android {
 
     defaultConfig {
         applicationId = "com.miaobb.music.miaobbmusic_mobile"
-        if (mediaProbeRequested) applicationIdSuffix = ".mediaprobe"
         minSdk = 26
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         ndk {
-            abiFilters += if (testFixturesRequested) {
-                listOf("x86_64")
-            } else {
-                listOf("arm64-v8a")
-            }
+            abiFilters += listOf("arm64-v8a")
         }
     }
 
@@ -64,12 +53,12 @@ android {
         }
     }
 
+    sourceSets.getByName("main").jniLibs.setSrcDirs(listOf(layout.buildDirectory.dir("generated/native-libs")))
+
     packaging {
         jniLibs {
-            // Media CLI executables must live in the OS-managed nativeLibraryDir.
+            // Native media/control libraries are packaged for the application ABI.
             useLegacyPackaging = true
-            // Preserve the exact toolchain bytes audited in build.json.
-            keepDebugSymbols += setOf("**/libmiaobb_ffmpeg.so", "**/libmiaobb_ffprobe.so")
             excludes += setOf("lib/armeabi-v7a/**", "lib/x86/**")
             if (!testFixturesRequested) {
                 excludes += "lib/x86_64/**"
@@ -91,7 +80,12 @@ flutter {
 val repositoryRoot = rootProject.projectDir.resolve("../../..").canonicalFile
 val buildRustNative by tasks.registering(Exec::class) {
     workingDir(repositoryRoot)
-    val rustProfile = if (gradle.startParameter.taskNames.any { it.contains("release", ignoreCase = true) }) "release" else "debug"
+    // Flutter profile is for device performance measurements; its production
+    // Rust side must also be optimized. Fixture profile keeps its debug library.
+    val optimized = gradle.startParameter.taskNames.any {
+        it.contains("release", ignoreCase = true) || it.contains("profile", ignoreCase = true)
+    }
+    val rustProfile = if (optimized && !testFixturesRequested) "release" else "debug"
     val fixtureMode = if (testFixturesRequested) "test-fixtures" else "production"
     commandLine(
         "bash",
@@ -102,5 +96,5 @@ val buildRustNative by tasks.registering(Exec::class) {
 }
 
 tasks.named("preBuild") {
-    if (!mediaProbeRequested) dependsOn(buildRustNative)
+    dependsOn(buildRustNative)
 }

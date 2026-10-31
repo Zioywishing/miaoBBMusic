@@ -15,7 +15,7 @@ describe('NativeServices', () => {
 
     expect(snapshot.user?.displayName).toBe('喵春')
     expect(snapshot.favoriteTree.nodes[0].label).toBe('KTV 必点')
-    expect(snapshot.settings.wifiOnly).toBe(true)
+    expect(snapshot.settings.resumePlayback).toBe(true)
   })
 
   it('maps search and detail data without leaking DTO field names', async () => {
@@ -49,13 +49,10 @@ describe('NativeServices', () => {
     await services.favorites.removeVideo({ nodeId: folder.nodeId, videoId: player.videoId })
     await services.favorites.renameNode({ nodeId: folder.nodeId, label: '重命名' })
     await services.favorites.deleteNode(folder.nodeId)
-    const modelTask = await services.models.install('uvr-karaoke-v2')
-    await services.models.remove('uvr-karaoke-v2')
-    await expect(services.settings.update({ autoProfile: false })).resolves.toMatchObject({ autoProfile: false })
-    await expect(services.cache.clear()).resolves.toMatchObject({ clearedBytes: 386_000_000 })
+    await expect(services.settings.update({ followSystem: false })).resolves.toMatchObject({ followSystem: false })
+    await expect(services.cache.clear()).resolves.toMatchObject({ clearedBytes: 210_000_000 })
     stop()
 
-    expect(modelTask.taskId).toBeTruthy()
     expect(events.map((event) => event.topic)).toEqual(expect.arrayContaining(['auth.changed', 'favorites.changed', 'settings.changed']))
     expect(events.map((event) => event.sequence)).toEqual(events.map((_, index) => String(index + 1)))
   })

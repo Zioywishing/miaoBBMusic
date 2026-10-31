@@ -21,11 +21,14 @@
     "--enable-protocol=file,pipe,fd,http,tcp",
     "--enable-demuxer=mov,wav,mp3,aac,pcm_s16le",
     "--enable-muxer=mp4,wav,null,pcm_s16le",
-    "--enable-decoder=pcm_s16le,pcm_f32le,aac,mp3,h264,flac",
+    "--enable-decoder=pcm_s16le,pcm_f32le,aac,mp3,h264,hevc,vp9,av1,flac",
     "--enable-encoder=aac,pcm_s16le,flac",
-    "--enable-parser=aac,mpegaudio,h264,flac",
-    "--enable-bsf=aac_adtstoasc,h264_mp4toannexb,extract_extradata",
-    "--enable-filter=aresample,anull,aformat,atrim,asetpts,null",
+    "--enable-parser=aac,mpegaudio,h264,hevc,vp9,av1,flac",
+    "--enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,extract_extradata",
+    "--enable-filter=aresample,anull,aformat,atrim,asetpts,null,atempo,abuffer,abuffersink",
+    "--enable-jni",
+    "--enable-mediacodec",
+    "--enable-decoder=h264_mediacodec,hevc_mediacodec,av1_mediacodec",
     "--target-os=android",
     "--arch=aarch64",
     "--enable-cross-compile",
@@ -39,7 +42,7 @@
     "--extra-ldflags=-pie -Wl,-z,max-page-size=16384"
   ],
   "binaries": {
-    "libmiaobb_ffmpeg.so": "a71f8399ede1b49d1271e452a8979ade05f86e3be2ff8b45906099ce7b7d1b62",
-    "libmiaobb_ffprobe.so": "e93ca06ff8c024f2fd8d819af52869195c95d1e89ec17c51c842a1f1dadf59d5"
+    "libmiaobb_ffmpeg.so": "76cc56510875ffdbc1e63f50a324865e969235bde53afab0475bddfdb14605b3",
+    "libmiaobb_ffprobe.so": "9296de25bbf4fbd889f0ff6ba16137ce09d6c9555b372a78016dd17db77f43a9"
   }
 }

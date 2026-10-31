@@ -8,10 +8,6 @@ export interface PlayerSessionView {
   positionMs: number
   playing: boolean
   quality: number
-  audioMode: 'original' | 'instrumental' | 'vocal'
-  mediaUrl: string
-  videoUrl: string
-  audioUrl: string
   positionLabel: string
   durationLabel: string
   qualityLabel: string

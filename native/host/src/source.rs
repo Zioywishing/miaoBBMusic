@@ -43,6 +43,7 @@ pub struct PlaybackSources {
     pub video: PlayableStream,
     /// None means a progressive source containing both tracks.
     pub audio: Option<PlayableStream>,
+    pub selection: miaobb_contracts::generated::MediaQualitySelection,
 }
 
 #[derive(Debug, Error)]
@@ -61,7 +62,7 @@ pub enum SourceError {
     Cancelled,
     #[error("source media URL is not a valid HTTPS URL: {0}")]
     InsecureMediaUrl(String),
-    #[error("the source has no compatible AVC video and AAC audio tracks")]
+    #[error("the source has no compatible H.264/HEVC video and AAC audio tracks")]
     UnsupportedCodec,
 }
 
@@ -83,9 +84,17 @@ pub trait SourceAdapter: Send + Sync {
         video_id: &str,
         part_id: &str,
         quality: u32,
+        audio_quality: Option<u32>,
     ) -> Result<PlaybackSources, SourceError> {
+        let video = self.playable(video_id, part_id, quality).await?;
+        let _ = audio_quality;
         Ok(PlaybackSources {
-            video: self.playable(video_id, part_id, quality).await?,
+            selection: miaobb_contracts::generated::MediaQualitySelection {
+                video_quality: video.quality,
+                video_qualities: vec![video.quality],
+                ..Default::default()
+            },
+            video,
             audio: None,
         })
     }
@@ -245,6 +254,7 @@ impl SourceAdapter for BilibiliSource {
         video_id: &str,
         part_id: &str,
         quality: u32,
+        audio_quality: Option<u32>,
     ) -> Result<PlaybackSources, SourceError> {
         let cid = part_id
             .parse::<u64>()
@@ -254,7 +264,28 @@ impl SourceAdapter for BilibiliSource {
             .client
             .get_play_streams(video_id, cid, quality, &signer)
             .await?;
-        let (video, audio) = select_playback_tracks(streams, quality)?;
+        let mut selection = miaobb_contracts::generated::MediaQualitySelection {
+            video_qualities: streams
+                .video
+                .iter()
+                .filter(|s| supported_video_codec(&s.codecs))
+                .map(|s| s.quality)
+                .collect(),
+            audio_qualities: streams
+                .audio
+                .iter()
+                .filter(|s| s.codecs == "mp4a.40.2")
+                .map(|s| s.quality)
+                .collect(),
+            ..Default::default()
+        };
+        selection.video_qualities.sort_unstable();
+        selection.video_qualities.dedup();
+        selection.audio_qualities.sort_unstable();
+        selection.audio_qualities.dedup();
+        let (video, audio) = select_playback_tracks(streams, quality, audio_quality)?;
+        selection.video_quality = video.quality;
+        selection.audio_quality = audio.quality;
         let wrap = |stream: miaobb_native_core::domain::catalog::MediaStream,
                     content_type: &str| {
             let cookie_header = reqwest::Url::parse(&stream.url)
@@ -272,6 +303,7 @@ impl SourceAdapter for BilibiliSource {
         Ok(PlaybackSources {
             video: wrap(video, "video/mp4"),
             audio: Some(wrap(audio, "audio/mp4")),
+            selection,
         })
     }
 
@@ -336,12 +368,14 @@ impl SourceAdapter for BilibiliSource {
             .max_by_key(|stream| stream.quality)
             .ok_or(SourceError::UnsupportedCodec)?;
         let session = self.session();
-        let response =
-            media_download_request(&self.download_client, &stream.url, session.as_deref())?
-                .send()
-                .await?
-                .error_for_status()?;
-        download_response_to(response, path, observer).await
+        let urls: Vec<_> = std::iter::once(stream.url)
+            .chain(stream.backup_urls)
+            .take(3)
+            .collect();
+        download_audio_urls(&urls, path, observer, |url| {
+            media_download_request(&self.download_client, url, session.as_deref())
+        })
+        .await
     }
 
     fn session(&self) -> Option<String> {
@@ -351,6 +385,33 @@ impl SourceAdapter for BilibiliSource {
     fn logout(&self) {
         self.client.clear_session();
     }
+}
+
+// A failed CDN must not discard an otherwise valid media request. Each
+// attempt uses a fresh file; cancellation never advances to a backup download.
+async fn download_audio_urls(
+    urls: &[String],
+    path: &Path,
+    observer: Option<DownloadObserver>,
+    request: impl Fn(&str) -> Result<reqwest::RequestBuilder, SourceError>,
+) -> Result<u64, SourceError> {
+    let mut last = SourceError::PartNotFound;
+    for url in urls {
+        if observer.as_ref().is_some_and(|callback| !callback(0, None)) {
+            return Err(SourceError::Cancelled);
+        }
+        let attempt = async {
+            let response = request(url)?.send().await?.error_for_status()?;
+            download_response_to(response, path, observer.clone()).await
+        }
+        .await;
+        match attempt {
+            Ok(bytes) => return Ok(bytes),
+            Err(SourceError::Cancelled) => return Err(SourceError::Cancelled),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
 }
 
 async fn download_response_to(
@@ -413,9 +474,11 @@ async fn download_response_to(
     result
 }
 
+fn supported_video_codec(codec:&str)->bool {codec.starts_with("avc1.") || codec.starts_with("hev1.") || codec.starts_with("hvc1.")}
 fn select_playback_tracks(
     streams: miaobb_native_core::domain::catalog::PlayStreams,
     quality: u32,
+    audio_quality: Option<u32>,
 ) -> Result<
     (
         miaobb_native_core::domain::catalog::MediaStream,
@@ -426,9 +489,9 @@ fn select_playback_tracks(
     let mut video: Vec<_> = streams
         .video
         .into_iter()
-        .filter(|s| s.codecs.starts_with("avc1."))
+        .filter(|s| supported_video_codec(&s.codecs))
         .collect();
-    video.sort_by_key(|s| s.quality);
+    video.sort_by_key(|s| (s.quality,u8::from(s.codecs.starts_with("avc1."))));
     let selected = video
         .iter()
         .rposition(|s| s.quality <= quality)
@@ -437,12 +500,21 @@ fn select_playback_tracks(
         return Err(SourceError::UnsupportedCodec);
     }
     let video = video.remove(selected);
-    let audio = streams
+    let mut audio: Vec<_> = streams
         .audio
         .into_iter()
         .filter(|s| s.codecs == "mp4a.40.2")
-        .max_by_key(|s| s.quality)
-        .ok_or(SourceError::UnsupportedCodec)?;
+        .collect();
+    audio.sort_by_key(|s| s.quality);
+    if audio.is_empty() {
+        return Err(SourceError::UnsupportedCodec);
+    }
+    let requested = audio_quality.filter(|q| *q != 0).unwrap_or(u32::MAX);
+    let selected = audio
+        .iter()
+        .rposition(|s| s.quality <= requested)
+        .unwrap_or(0);
+    let audio = audio.remove(selected);
     Ok((video, audio))
 }
 
@@ -469,20 +541,53 @@ mod tests {
                 audio: vec![stream(30280, "mp4a.40.2"), stream(30290, "mp4a.40.20")],
             },
             80,
+            None,
         )
         .unwrap();
         assert_eq!(video.quality, 64);
         assert_eq!(audio.quality, 30280);
-        assert!(
-            super::select_playback_tracks(
+        let (hevc, _)=super::select_playback_tracks(PlayStreams {
+            video:vec![stream(80,"hev1.1.6.L120")],audio:vec![stream(30280,"mp4a.40.2")],
+        },80,None).unwrap();
+        assert_eq!(hevc.codecs,"hev1.1.6.L120");
+        let (preferred, _)=super::select_playback_tracks(PlayStreams {
+            video:vec![stream(80,"hev1.1.6.L120"),stream(80,"avc1.640028")],audio:vec![stream(30280,"mp4a.40.2")],
+        },80,None).unwrap();
+        assert_eq!(preferred.codecs,"avc1.640028");
+    }
+
+    #[test]
+    fn audio_quality_selection_uses_only_available_aac_tracks() {
+        use miaobb_native_core::domain::catalog::{MediaStream, PlayStreams};
+        let stream = |quality, codecs: &str| MediaStream {
+            quality,
+            codecs: codecs.into(),
+            url: "https://example.com/track".into(),
+            backup_urls: vec![],
+        };
+        for (requested, expected) in [
+            (None, 30280),
+            (Some(30216), 30216),
+            (Some(30232), 30232),
+            (Some(30250), 30232),
+            (Some(1), 30216),
+        ] {
+            let (_, audio) = super::select_playback_tracks(
                 PlayStreams {
-                    video: vec![stream(80, "hev1.1.6.L120")],
-                    audio: vec![stream(30280, "mp4a.40.2")]
+                    video: vec![stream(80, "avc1.64001f")],
+                    audio: vec![
+                        stream(30280, "mp4a.40.2"),
+                        stream(30232, "mp4a.40.2"),
+                        stream(30216, "mp4a.40.2"),
+                        stream(30290, "mp4a.40.20"),
+                    ],
                 },
-                80
+                80,
+                requested,
             )
-            .is_err()
-        );
+            .unwrap();
+            assert_eq!(audio.quality, expected);
+        }
     }
 
     use reqwest::header::{COOKIE, REFERER};
@@ -520,6 +625,53 @@ mod tests {
         assert_eq!(bilibili.headers()[REFERER], "https://www.bilibili.com/");
         assert_eq!(bilibili.headers()[COOKIE], "SESSDATA=secret; bili_jct=csrf");
     }
+    #[tokio::test]
+    async fn source_download_uses_backup_and_never_retries_cancellation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn endpoint(status: &str, body: &str) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            tokio::spawn(async move {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let _ = stream.read(&mut [0; 4096]).await;
+                    let _ = stream.write_all(response.as_bytes()).await;
+                }
+            });
+            format!("http://{address}")
+        }
+        let urls = vec![
+            endpoint("503 Unavailable", "failed").await,
+            endpoint("200 OK", "verified audio").await,
+        ];
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("source.audio");
+        assert_eq!(
+            super::download_audio_urls(&urls, &path, None, |url| Ok(
+                reqwest::Client::new().get(url)
+            ))
+            .await
+            .unwrap(),
+            14
+        );
+        assert_eq!(std::fs::read(path).unwrap(), b"verified audio");
+        let cancelled = root.path().join("cancelled.audio");
+        assert!(matches!(
+            super::download_audio_urls(
+                &urls,
+                &cancelled,
+                Some(std::sync::Arc::new(|_, _| false)),
+                |url| Ok(reqwest::Client::new().get(url))
+            )
+            .await,
+            Err(super::SourceError::Cancelled)
+        ));
+        assert!(!cancelled.exists());
+    }
+
     #[tokio::test]
     async fn streamed_download_commits_complete_bytes_and_removes_failed_or_cancelled_input() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

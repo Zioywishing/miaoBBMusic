@@ -28,17 +28,11 @@ void main() {
       );
       expect(folder['nodeId'], isNotEmpty);
 
-      final Map<String, Object?> player = await host.request(
-        'player.createSession',
-        <String, Object?>{'videoId': 'video-1', 'partId': 'video-1-part-1'},
-      );
-      expect(player['playing'], isTrue);
-
       final Map<String, Object?> settings = await host.request(
         'settings.update',
-        <String, Object?>{'wifiOnly': false},
+        <String, Object?>{'resumePlayback': false},
       );
-      expect(settings['wifiOnly'], isFalse);
+      expect(settings['resumePlayback'], isFalse);
     },
   );
 

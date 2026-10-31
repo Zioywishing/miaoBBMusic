@@ -1,0 +1,14 @@
+{
+  "manifestVersion": 1,
+  "id": "org.miaobb.examples.gain",
+  "version": "0.1.0",
+  "name": "音量增益",
+  "description": "独立原生插件示例，对上游 PCM 施加增益。",
+  "sdk": ">=1.0.0, <2.0.0",
+  "targets": [
+    { "platform": "linux-x64", "nativeEntry": "native/linux-x64/libplugin.so" },
+    { "platform": "android-arm64", "nativeEntry": "native/android-arm64/libplugin.so" }
+  ],
+  "nodes": [{ "id": "gain", "name": "增益", "interface": "streaming-audio", "abi": 1 }],
+  "files": {}
+}

@@ -10,5 +10,5 @@ MIAOBB_MOBILE_TEST_FIXTURES=1 flutter build apk \
   --profile \
   --dart-define=MIAOBB_ENABLE_CDP=true \
   --target test_support/main_fixture.dart \
-  --target-platform android-x64 \
+  --target-platform android-arm64 \
   "$@"

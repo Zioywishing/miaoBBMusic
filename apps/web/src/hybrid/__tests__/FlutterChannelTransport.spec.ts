@@ -13,7 +13,7 @@ describe('FlutterChannelTransport', () => {
     delete window.__miaoNativeResolve
   })
 
-  it('reposts a lost mutating request with the same request id', async () => {
+  it('sends a mutating request once while waiting for completion', async () => {
     vi.useFakeTimers()
     const posted: string[] = []
     window.MiaoNative = { postMessage: (message) => { posted.push(message) } }
@@ -22,8 +22,7 @@ describe('FlutterChannelTransport', () => {
     const pending = transport.request('favorite.createFolder', { parentId: 'root', name: '练唱' })
     await vi.advanceTimersByTimeAsync(2_500)
 
-    expect(posted).toHaveLength(2)
-    expect(JSON.parse(posted[1]!).requestId).toBe(JSON.parse(posted[0]!).requestId)
+    expect(posted).toHaveLength(1)
     window.__miaoNativeResolve?.(JSON.parse(posted[0]!).requestId, { resultJson: '{}' })
     await expect(pending).resolves.toEqual({})
   })
@@ -123,24 +122,6 @@ describe('FlutterChannelTransport', () => {
     const request = JSON.parse(posted) as { requestId: string }
     window.__miaoNativeResolve?.(request.requestId, {})
     await expect(pending).resolves.toBeUndefined()
-  })
-  it('uses v2 for media requests without replay and rejects a mismatched response version', async () => {
-    vi.useFakeTimers()
-    const posted: string[] = []
-    window.MiaoNative = { postMessage: message => { posted.push(message) } }
-    const transport = new FlutterChannelTransport()
-    const pending = transport.requestPlayback('media.get', { resourceId: 'resource' })
-    const rejected = expect(pending).rejects.toThrow('PROTOCOL_MISMATCH')
-    await vi.advanceTimersByTimeAsync(3_000)
-    expect(posted).toHaveLength(1)
-    const request = JSON.parse(posted[0]!)
-    expect(request.protocolVersion).toBe(2)
-    window.__miaoNativeResolve?.(request.requestId, { protocolVersion: 1, resultJson: '{}' })
-    await rejected
-    const release = transport.requestPlayback('media.release', { resourceId: 'resource' })
-    const second = JSON.parse(posted[1]!)
-    window.__miaoNativeResolve?.(second.requestId, { protocolVersion: 2, resultJson: '{"released":true}' })
-    await expect(release).resolves.toEqual({ released: true })
   })
 
 })

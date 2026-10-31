@@ -1,73 +1,60 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted } from 'vue'
+import { computed, onBeforeUnmount, watchEffect } from 'vue'
 import { RouterView, useRoute } from 'vue-router'
 import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
 import AppShell from '@/components/app-shell/AppShell.vue'
+import PageTransition from '@/components/app-shell/PageTransition.vue'
 import { useServices } from '@/services/context'
 import { useAppStore } from '@/stores/app'
-import { useAuthStore } from '@/stores/auth'
-
+import { usePlayerStore } from '@/stores/player'
+import { useSettingsStore } from '@/stores/settings'
+import { useMobileNavigation } from '@/app/navigation/useMobileNavigation'
 const route = useRoute()
-const appStore = useAppStore()
-const authStore = useAuthStore()
+const app = useAppStore()
+const player = usePlayerStore()
+const settings = useSettingsStore()
 const bootstrap = useAppBootstrap(useServices())
-const standalone = computed(() => route.meta.standalone === true)
-const bootstrapStarted = bootstrap.start().catch(() => undefined)
-
-onMounted(async () => {
-  await bootstrapStarted
-})
-
+const immersive = computed(() => route.meta.player === true)
+useMobileNavigation()
+watchEffect(() => { document.documentElement.dataset.appearance = settings.settings.followSystem ? 'system' : 'light' })
+void bootstrap.start().catch(() => undefined)
 onBeforeUnmount(bootstrap.stop)
 </script>
-
 <template>
-  <div v-if="bootstrap.error.value" class="launch-error" role="alert"><span>M</span><h1>应用启动失败</h1><p>请检查网络后重试；若问题持续，请重新启动应用。</p><button @click="bootstrap.refresh">重试</button></div>
-  <div v-else-if="!appStore.ready" class="launch-screen" aria-label="正在启动"><span>M</span></div>
-  <RouterView v-else-if="standalone" />
-  <AppShell v-else :user-name="authStore.user?.displayName ?? '未登录'" :logged-in="authStore.status === 'authenticated'">
-    <RouterView />
-  </AppShell>
+  <div v-if="!app.ready && bootstrap.error.value" class="launch-state" role="alert"><h1>暂时无法启动</h1><p>请重试，或重新打开应用。</p><button @click="bootstrap.refresh">重试</button></div>
+  <div v-else-if="!app.ready" class="launch-state" role="status">miaoBBMusic</div>
+  <AppShell v-else :has-player="!!player.session" :immersive="immersive"><RouterView v-slot="{ Component, route: pageRoute }"><PageTransition><KeepAlive :include="['SearchPage', 'FavoritesPage', 'VideoDetailPage', 'SettingsPage']" :max="10"><component :is="Component" :key="pageRoute.path" /></KeepAlive></PageTransition></RouterView></AppShell>
 </template>
-
 <style>
-:root {
-  font-family: "PingFang SC", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
-  color: #101828;
-  background: #f5f8fc;
-  font-synthesis: none;
-  --blue: #168fff;
-  --blue-dark: #0878ec;
-  --blue-soft: #eaf5ff;
-  --pink: #ff2d6f;
-  --pink-soft: #fff0f5;
-  --yellow: #ffd400;
-  --ink: #101828;
-  --muted: #667085;
-  --faint: #98a2b3;
-  --line: #e3eaf3;
-  --surface: #fff;
-  --radius: 18px;
-  --shadow: 0 14px 40px rgb(39 77 135 / 9%);
-}
+:root { font-family: "Inter", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif; font-synthesis: none; line-height: 1.5; color: var(--ink); background: var(--surface); color-scheme: light; --ink: #191919; --muted: #858585; --line: #e8e8e8; --surface: #fff; --soft: #f6f6f6; --focus: #797979; --motion-duration: .15s; --motion-easing: ease; }
 * { box-sizing: border-box; }
-html, body, #app { min-width: 320px; min-height: 100%; }
-body { margin: 0; min-height: 100vh; background: #f5f8fc; }
+body { margin: 0; }
+html:has(.native-player-surface), html:has(.native-player-surface) body, html:has(.native-player-surface) #app { background: transparent; }
+html, body, #app { min-width: 320px; height: 100%; overflow: hidden; }
 button, input, select { font: inherit; }
-button, a { -webkit-tap-highlight-color: transparent; }
-button { cursor: pointer; }
-button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible { outline: 3px solid rgb(22 143 255 / 28%); outline-offset: 2px; }
-button:disabled { cursor: default; opacity: .6; }
-h1, h2, h3, p { margin-top: 0; }
-.launch-screen { min-height: 100vh; display: grid; place-items: center; background: linear-gradient(145deg, #147ffc, #3159e9 58%, #7a3ee7); }
-.launch-screen span { width: 72px; height: 72px; display: grid; place-items: center; color: #fff; background: var(--blue); border-radius: 24px; box-shadow: 9px 9px 0 var(--yellow); font-size: 34px; font-weight: 900; transform: rotate(-5deg); }
-.launch-error { min-height: 100vh; display: grid; place-items: center; align-content: center; gap: 12px; padding: 24px; text-align: center; }.launch-error > span { width: 64px; height: 64px; display: grid; place-items: center; color: #fff; background: var(--pink); border-radius: 20px; font-size: 30px; font-weight: 900; }.launch-error h1 { margin: 10px 0 0; }.launch-error p { color: var(--muted); }.launch-error button { min-height: 44px; padding: 0 20px; color: #fff; background: var(--blue); border: 0; border-radius: 12px; font-weight: 800; }
-
-@media (max-width: 750px) {
-  :root { font-size: 1vw; --radius: 2.4rem; --shadow: 0 1.8667rem 5.3333rem rgb(39 77 135 / 9%); }
-  html, body, #app { min-width: 42.6667rem; }
-  button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible { outline-width: .4rem; outline-offset: .2667rem; }
-  .launch-screen span { width: 12.8rem; height: 12.8rem; border-radius: 4.2667rem; box-shadow: 1.6rem 1.6rem 0 var(--yellow); font-size: 6.1333rem; transform: rotate(-5deg); }
-  .launch-error { gap: 2.1333rem; padding: 5.3333rem; }.launch-error > span { width: 12.8rem; height: 12.8rem; border-radius: 4.2667rem; font-size: 6.1333rem; }.launch-error h1 { margin: 2.1333rem 0 0; font-size: 5.3333rem; }.launch-error p { font-size: 3.2rem; }.launch-error button { min-height: 10.6667rem; padding: 0 4.2667rem; border-radius: 2.4rem; font-size: 3.4667rem; }
-}
+button, a, input, select, summary { -webkit-tap-highlight-color: transparent; }
+button { display: inline-flex; justify-content: center; align-items: center; gap: .45rem; min-height: 2.5rem; padding: .4rem .9rem; border: 1px solid var(--line); border-radius: .25rem; background: var(--surface); color: var(--ink); cursor: pointer; }
+button:hover { background: var(--soft); }button:disabled { opacity: .45; cursor: default; }
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 4px; }
+a { color: inherit; text-underline-offset: .25em; }svg { width: 1.1rem; height: 1.1rem; flex-shrink: 0; stroke-width: 1.5; }
+input, select { min-width: 0; color: inherit; accent-color: var(--ink); }select { max-width: 100%; background: var(--surface); border: 0; padding: .5rem; }
+input[type=text] { padding: .65rem .75rem; border: 1px solid var(--line); border-radius: .25rem; background: var(--surface); }
+h1, h2, h3, p { margin: 0; }h1 { font-size: 1.3rem; line-height: 1.5; font-weight: 600; }h2 { font-size: 1rem; font-weight: 550; }
+.primary { background: var(--ink); color: var(--surface); border-color: var(--ink); }.primary:hover { opacity: .85; background: var(--ink); }
+.icon-button { width: 2.5rem; padding: .5rem; border: 0; background: transparent; }.text-button { padding: .5rem 0; background: transparent; border: 0; color: var(--muted); }
+.empty-state { display: grid; justify-items: center; align-content: center; gap: 1rem; min-height: 45vh; color: var(--muted); font-size: .85rem; text-align: center; }
+.message { margin-top: 1rem; color: var(--muted); font-size: .8rem; }.error { color: #b44137; }
+.launch-state { display: grid; justify-items: center; align-content: center; gap: 1rem; min-height: 100dvh; font-size: .85rem; }.launch-state p { color: var(--muted); }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+.fade-enter-active, .fade-leave-active { transition: opacity var(--motion-duration) var(--motion-easing); }
+.fade-enter-from, .fade-leave-to { opacity: 0; }
+.panel-enter-active, .panel-leave-active { transition: transform var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing); }
+.panel-enter-from, .panel-leave-to { transform: translateX(100%); opacity: 0; }
+.dialog-motion-enter-active, .dialog-motion-leave-active { transition: opacity var(--motion-duration) var(--motion-easing), transform var(--motion-duration) var(--motion-easing); }
+.dialog-motion-enter-active::backdrop, .dialog-motion-leave-active::backdrop { transition: opacity var(--motion-duration) var(--motion-easing); }
+.dialog-motion-enter-from, .dialog-motion-leave-to { opacity: 0; transform: translateY(.4rem); }
+.dialog-motion-enter-from::backdrop, .dialog-motion-leave-to::backdrop { opacity: 0; }
+.dialog-motion-leave-active { pointer-events: none; }
+@media (prefers-color-scheme: dark) { :root[data-appearance=system] { color-scheme: dark; --ink: #ededed; --muted: #929292; --line: #303030; --surface: #161616; --soft: #222; --focus: #aaa; } }
+@media (prefers-reduced-motion: reduce) { :root { --motion-duration: 0s; } *, *::before, *::after { scroll-behavior: auto !important; } }
 </style>

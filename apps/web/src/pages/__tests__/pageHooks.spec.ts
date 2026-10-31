@@ -5,7 +5,6 @@ import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
 import { MockNativeTransport } from '@test/MockNativeTransport'
 import { useFavoritesPage } from '@/pages/favorites/hooks/useFavoritesPage'
 import { useLoginPage } from '@/pages/login/hooks/useLoginPage'
-import { useModelsPage } from '@/pages/models/hooks/useModelsPage'
 import { useSearchPage } from '@/pages/search/hooks/useSearchPage'
 import { useSettingsPage } from '@/pages/settings/hooks/useSettingsPage'
 import { useVideoDetailPage } from '@/pages/video-detail/hooks/useVideoDetailPage'
@@ -13,10 +12,8 @@ import { NativeServices } from '@/services/NativeServices'
 import { useFavoriteStore } from '@/stores/favorites'
 import { useAuthStore } from '@/stores/auth'
 import { useCatalogStore } from '@/stores/catalog'
-import { useModelStore } from '@/stores/models'
 import { usePlayerStore } from '@/stores/player'
 import { useStorageStore } from '@/stores/storage'
-import { useTaskStore } from '@/stores/tasks'
 
 async function setup() {
   const services = new NativeServices(new MockNativeTransport({ jobTickMs: 1 }))
@@ -204,6 +201,23 @@ describe('page hooks', () => {
     page.actions.stop()
   })
 
+  it('does not restart polling when QR generation finishes after leaving login', async () => {
+    vi.useFakeTimers()
+    const services = await setup()
+    let resolve!: (value: Awaited<ReturnType<typeof services.auth.startQrLogin>>) => void
+    vi.spyOn(services.auth, 'startQrLogin').mockImplementation(() => new Promise(done => { resolve = done }))
+    const poll = vi.spyOn(services.auth, 'pollQrLogin')
+    const page = useLoginPage(services, vi.fn())
+    const request = page.actions.start()
+    page.actions.stop()
+    resolve({ qrResourceId: 'late-qr', expiresAtMs: 10000 })
+    await request
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(page.vm.value.qrImageUrl).toBe('')
+    expect(poll).not.toHaveBeenCalled()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
   it('creates nested favorites and attaches videos', async () => {
     const services = await setup()
     const page = useFavoritesPage(services)
@@ -273,59 +287,6 @@ describe('page hooks', () => {
 
   // Single-video playback, intent races and task independence are exercised by
   // segmentedPlayerPage.spec.ts and ResourcePlaybackController.spec.ts.
-  it('installs models and updates settings', async () => {
-    const services = await setup()
-    const modelsPage = useModelsPage(services)
-    const settingsPage = useSettingsPage(services)
-
-    expect(modelsPage.vm.value.models).toHaveLength(3)
-    expect(modelsPage.vm.value.inferenceDeviceLabel).toBe('GPU · WebGPU (Vulkan)')
-    useModelStore().replaceRuntime({ deviceKind: 'cpu', provider: 'CPU', accelerated: false })
-    expect(modelsPage.vm.value.inferenceDeviceLabel).toBe('CPU · CPU')
-    await modelsPage.actions.install('uvr-karaoke-v2')
-    expect(modelsPage.vm.value.models.find((model) => model.modelId === 'uvr-karaoke-v2')?.status).toBe('installed')
-    expect(modelsPage.vm.value.storageLabel).toBe('53 MB')
-
-    const cleared = await settingsPage.actions.clearCache()
-    expect(cleared).toBeGreaterThan(0)
-    expect(settingsPage.vm.value.mediaStorage.sizeLabel).toBe('0 KB')
-    await modelsPage.actions.remove('uvr-karaoke-v2')
-  })
-
-  it('surfaces failed and cancelled native model tasks', async () => {
-    const services = await setup()
-    const baseline = await services.app.getBootstrapSnapshot()
-    services.models.install = vi.fn().mockResolvedValue({ taskId: 'model-terminal' })
-    services.app.getBootstrapSnapshot = vi.fn()
-      .mockResolvedValueOnce({ ...baseline, tasks: [{ taskId: 'model-terminal', kind: 'model', status: 'failed', progress: 1, phase: 'failed', playable: false }] })
-      .mockResolvedValueOnce({ ...baseline, tasks: [{ taskId: 'model-terminal', kind: 'model', status: 'cancelled', progress: 1, phase: 'cancelled', playable: false }] })
-    const page = useModelsPage(services)
-    await expect(page.actions.install('uvr-karaoke-fast')).resolves.toBeUndefined()
-    expect(page.vm.value.errorMessage).toContain('下载失败')
-    await expect(page.actions.install('uvr-karaoke-fast')).resolves.toMatchObject({ taskId: 'model-terminal' })
-    services.models.remove = vi.fn().mockRejectedValue(new Error('locked'))
-    await expect(page.actions.remove('uvr-karaoke-fast')).resolves.toBeUndefined()
-    expect(page.vm.value.errorMessage).toContain('删除失败')
-    expect(useModelStore().models).toHaveLength(3)
-  })
-
-  it('exposes native model verification and integrity failure states', async () => {
-    const services = await setup()
-    const models = useModelStore()
-    const baseline = models.models[0]!
-    models.replace([
-      { ...baseline, modelId: 'checking', label: 'Checking', status: 'verifying', progress: 95 },
-      { ...baseline, modelId: 'corrupt', label: 'Corrupt', status: 'failed', progress: 0 },
-      { ...baseline, modelId: 'uvr-main', label: 'Custom', status: 'installed', progress: 100 },
-    ])
-    const page = useModelsPage(services)
-    expect(page.vm.value.models).toEqual(expect.arrayContaining([
-      expect.objectContaining({ modelId: 'checking', status: 'verifying', progressLabel: '95%' }),
-      expect.objectContaining({ modelId: 'corrupt', status: 'failed' }),
-      expect.objectContaining({ modelId: 'uvr-main', sourceLabel: '本机配置模型 · Native 校验' }),
-    ]))
-  })
-
   it('updates the settings user view and logs out through navigation', async () => {
     const services = await setup()
     const visited: string[] = []
@@ -347,9 +308,10 @@ describe('page hooks', () => {
     const services = await setup()
     const storage = useStorageStore()
     const page = useSettingsPage(services)
-    storage.replace({ mediaCacheBytes: 0, separationBytes: 0, modelBytes: 0, totalBytes: 0 })
+    await page.actions.load()
+    storage.replace({ mediaCacheBytes: 0, totalBytes: 0 })
     expect(page.vm.value).toMatchObject({ totalStorageLabel: '0 KB', mediaStorage: { widthStyle: '0%' } })
-    storage.replace({ mediaCacheBytes: 2_000_000_000, separationBytes: 0, modelBytes: 1_000_000_000, totalBytes: 3_000_000_000 })
+    storage.replace({ mediaCacheBytes: 2_000_000_000, totalBytes: 3_000_000_000 })
     expect(page.vm.value).toMatchObject({ totalStorageLabel: '3.00 GB', mediaStorage: { sizeLabel: '2.00 GB' } })
   })
 

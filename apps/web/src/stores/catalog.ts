@@ -20,9 +20,7 @@ export const useCatalogStore = defineStore('catalog', {
       this.errorCode = null
       this.canRetry = false
       if (!append) {
-        this.videos = []
         this.nextCursor = ''
-        this.total = 0
       }
     },
     complete(videos: VideoCardModel[], nextCursor: string, total: number, append: boolean) {

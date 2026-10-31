@@ -1,27 +1,16 @@
-# miaoBBMusic Web UI
+# 共享 Web 界面
 
-Vue + Vite 实现的跨端 SPA，由 Electron 与 Flutter Native 宿主加载。
+Vue + Vite 界面由 Electron／Flutter 宿主加载。根目录 `npm run dev` 启动完整桌面应用；本目录开发命令只启动界面服务，业务需要 Native 桥接。
 
-## 已覆盖
+搜索、收藏、详情、登录、设置与插件管理采用共用页面结构。播放器展示原生会话快照并发送控制命令，插件列表进入各自独立面板。处理图支持多实例、串联和显式端口连接。分离模型、任务和业务 UI 随独立插件发布。
 
-- Bilibili 登录、搜索与自动分页、视频详情、播放器、本地多级收藏、模型管理、设置。
-- 桌面侧边栏、移动底部导航和常驻 Mini Player。
-- 原声/伴奏切换、真实模型下载和分片人声分离进度。
-- 页面组件只渲染与转发交互；逻辑位于 hooks，共享状态位于 Pinia stores。
-- 生产环境的全部业务 I/O 都经统一 Hybrid DTO 调用 Native；前端不直连公网、不持久化用户数据或音乐缓存。
-- Mock transport 只存在于 `test-support`，不会编入生产构建。
+桌面最终原始视频通过共享纹理进入 compositor sink；Android 使用原生 SurfaceView，WebView 仅覆盖控制界面。Vue 不解码、不重新编码原始帧，也不维护第二套播放时钟。
 
-移动布局以 `750px = 100rem` 为固定换算基准，所有元素（含字体）使用 `rem`；桌面布局使用 `px`。架构和 UI 规则由构建脚本强制检查。
-
-## 本地运行
+页面局部状态由组件管理，共享状态使用 Pinia，应用请求通过 `NativeServices` 和 transport。插件面板通过公开 MessagePort SDK 请求宿主，不导入应用私有 Vue／Pinia 模块。Mock transport 仅用于测试。
 
 ```bash
-npm install
-npm run dev
-```
-
-生产构建：
-
-```bash
+npm test
 npm run build
 ```
+
+构建包含依赖边界、UI 规则、TypeScript 和生产打包。当前集中构建／回归状态以 [实施状态](../../docs/plugin-pipeline/execution-status.md) 为准。

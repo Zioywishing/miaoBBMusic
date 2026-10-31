@@ -1,0 +1,1 @@
+{"manifestVersion":1,"id":"org.miaobb.examples.session-tools","version":"1.0.0","name":"通用会话工具","author":"miaoBBMusic","description":"纯 JS 面板，读取公开应用接口和控制原生会话，不含平台原生库。","sdk":"^1.0.0","targets":[{"platform":"universal"}],"nodes":[],"ui":"panel.html","capabilities":["app-info","credentials","native-player","events"],"files":{}}

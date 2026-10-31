@@ -10,7 +10,7 @@ describe('MockNativeTransport', () => {
 
     expect(snapshot.auth.status).toBe('authenticated')
     expect(snapshot.favorites.children.length).toBeGreaterThan(0)
-    expect(snapshot.models.length).toBeGreaterThan(0)
+    expect(snapshot.favoriteVideos.length).toBeGreaterThan(0)
   })
 
   it('searches, paginates and exposes deterministic empty and error cases', async () => {
@@ -38,22 +38,6 @@ describe('MockNativeTransport', () => {
     expect(child?.videoIds).toContain('video-1')
   })
 
-  it('advances and cancels model and separation jobs through events', async () => {
-    const transport = new MockNativeTransport({ jobTickMs: 1 })
-    const events: string[] = []
-    const unsubscribe = transport.subscribe((event) => events.push(event.topic))
-
-    const modelJob = await transport.request('model.install', { modelId: 'uvr-karaoke-v2' })
-    const separationJob = await transport.request('separation.start', { videoId: 'video-1' })
-    await transport.request('separation.cancel', { taskId: separationJob.taskId })
-    await new Promise((resolve) => window.setTimeout(resolve, 30))
-    unsubscribe()
-
-    expect(modelJob.taskId).toBeTruthy()
-    expect(events).toContain('model.progressChanged')
-    expect(events).toContain('separation.progressChanged')
-  })
-
   it('covers handshake, authentication, settings and cache contracts', async () => {
     const transport = new MockNativeTransport({ platform: 'mobile' })
     const topics: string[] = []
@@ -63,8 +47,8 @@ describe('MockNativeTransport', () => {
     await expect(transport.request('auth.startQrLogin', {})).resolves.toMatchObject({ qrResourceId: expect.stringContaining('data:image/svg+xml') })
     await expect(transport.request('auth.pollQrLogin', {})).resolves.toMatchObject({ status: 'authenticated' })
     await expect(transport.request('auth.logout', {})).resolves.toEqual({ status: 'anonymous', user: null })
-    await expect(transport.request('settings.update', { wifiOnly: false })).resolves.toMatchObject({ wifiOnly: false })
-    await expect(transport.request('cache.clear', {})).resolves.toEqual({ clearedBytes: 386_000_000 })
+    await expect(transport.request('settings.update', { resumePlayback: false })).resolves.toMatchObject({ resumePlayback: false })
+    await expect(transport.request('cache.clear', {})).resolves.toEqual({ clearedBytes: 210_000_000 })
 
     expect(topics).toEqual(expect.arrayContaining(['auth.stateChanged', 'settings.changed', 'cache.statsChanged']))
   })
@@ -84,38 +68,6 @@ describe('MockNativeTransport', () => {
     await expect(transport.request('favorite.addVideo', { folderId: 'missing', videoId: 'x' })).rejects.toMatchObject({ code: 'FOLDER_NOT_FOUND' })
     await expect(transport.request('favorite.renameNode', { nodeId: 'missing', name: 'x' })).rejects.toMatchObject({ code: 'FOLDER_NOT_FOUND' })
     await expect(transport.request('favorite.deleteNode', { nodeId: 'missing' })).rejects.toMatchObject({ code: 'FOLDER_NOT_FOUND' })
-  })
-
-  it('covers video, player, model and task failure contracts', async () => {
-    const transport = new MockNativeTransport()
-
-    await expect(transport.request('search.videos', { query: '  ', cursor: '' })).rejects.toMatchObject({ code: 'QUERY_REQUIRED' })
-    await expect(transport.request('video.getDetail', { videoId: 'missing' })).rejects.toMatchObject({ code: 'VIDEO_NOT_FOUND' })
-    await expect(transport.request('player.updatePlaybackState', { positionMs: 0, playing: true })).rejects.toMatchObject({ code: 'PLAYER_NOT_READY' })
-    const player = await transport.request('player.createSession', { videoId: 'video-1', partId: '' })
-    await expect(transport.request('player.updatePlaybackState', { positionMs: 123, playing: false })).resolves.toMatchObject({ positionMs: 123, playing: false })
-    await expect(transport.request('player.changeQuality', { quality: 64 })).resolves.toMatchObject({ quality: 64 })
-    await expect(transport.request('player.setAudioMode', { audioMode: 'vocal' })).resolves.toMatchObject({ audioMode: 'vocal' })
-    expect(player.partId).toBe('video-1-part-1')
-
-    await expect(transport.request('model.install', { modelId: 'missing' })).rejects.toMatchObject({ code: 'MODEL_NOT_FOUND' })
-    await expect(transport.request('model.remove', { modelId: 'missing' })).rejects.toMatchObject({ code: 'MODEL_NOT_FOUND' })
-    await expect(transport.request('separation.cancel', { taskId: 'missing' })).rejects.toMatchObject({ code: 'TASK_NOT_FOUND' })
-  })
-
-  it('completes a separation job and removes an installed model', async () => {
-    vi.useFakeTimers()
-    const transport = new MockNativeTransport({ jobTickMs: 1 })
-    const separation = await transport.request('separation.start', { videoId: 'video-1' })
-    await vi.advanceTimersByTimeAsync(5)
-    const model = await transport.request('model.install', { modelId: 'uvr-karaoke-v2' })
-    await vi.advanceTimersByTimeAsync(5)
-    await expect(transport.request('model.remove', { modelId: 'uvr-karaoke-v2' })).resolves.toEqual({ removed: true })
-    const snapshot = await transport.request('app.getBootstrapSnapshot', {})
-
-    expect(snapshot.tasks.find((item) => item.id === separation.taskId)?.status).toBe('completed')
-    expect(snapshot.tasks.find((item) => item.id === model.taskId)?.status).toBe('completed')
-    expect(snapshot.models[0].status).toBe('available')
   })
 
   it('rejects an unknown method at the protocol boundary', async () => {

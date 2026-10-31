@@ -3,21 +3,15 @@ import type { NativeServices } from '@/services/NativeServices'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { useFavoriteStore } from '@/stores/favorites'
-import { useModelStore } from '@/stores/models'
 import { usePlayerStore } from '@/stores/player'
 import { useSettingsStore } from '@/stores/settings'
-import { useTaskStore } from '@/stores/tasks'
-import { useStorageStore } from '@/stores/storage'
 
 export function useAppBootstrap(services: NativeServices) {
   const appStore = useAppStore()
   const authStore = useAuthStore()
   const favoriteStore = useFavoriteStore()
-  const modelStore = useModelStore()
   const playerStore = usePlayerStore()
   const settingsStore = useSettingsStore()
-  const taskStore = useTaskStore()
-  const storageStore = useStorageStore()
   const error = ref<string | null>(null)
   let hydrated = false
   let unsubscribe: (() => void) | null = null
@@ -26,16 +20,12 @@ export function useAppBootstrap(services: NativeServices) {
   async function hydrate() {
     if (refreshing) return refreshing
     refreshing = (async () => {
-      const snapshot = await services.app.getBootstrapSnapshot()
+      const snapshot = await services.app.getCoreSnapshot()
       authStore.replace(snapshot.authStatus, snapshot.user)
       favoriteStore.replace(snapshot.favoriteTree, snapshot.revision, snapshot.favoriteVideos)
-      modelStore.replace(snapshot.models)
-      modelStore.replaceRuntime(snapshot.inferenceRuntime)
       settingsStore.replace(snapshot.settings)
       if (!hydrated && !playerStore.session) playerStore.replace(snapshot.player)
       hydrated = true
-      taskStore.replace(snapshot.tasks)
-      storageStore.replace(snapshot.storage)
       appStore.replace(snapshot.platform, snapshot.revision)
     })()
     try {
@@ -50,7 +40,9 @@ export function useAppBootstrap(services: NativeServices) {
   }
 
   async function start() {
-    if (!unsubscribe) unsubscribe = services.events.subscribe(() => hydrate())
+    if (!unsubscribe) unsubscribe = services.events.subscribe(event => {
+      if (/^(auth|favorites?|settings)\./.test(event.topic)) return hydrate()
+    })
     await hydrate()
   }
 

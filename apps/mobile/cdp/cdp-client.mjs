@@ -116,11 +116,11 @@ export async function connectPage(endpoint, timeout) {
         else request.resolve(response?.resultJson ? JSON.parse(response.resultJson) : undefined)
       })
       let sequence = 0
-      window.__miaoCdpNativeRequest = (method, payload = {}) => new Promise((resolve, reject) => {
+      window.__miaoCdpNativeRequest = (method, payload = {}, protocolVersion = 1) => new Promise((resolve, reject) => {
         if (!window.MiaoNative || window.__miaoNativeReady !== true) return reject(new Error('Flutter Native channel is not ready'))
         const requestId = 'mobile-cdp-' + Date.now() + '-' + (++sequence)
         requests.set(requestId, { resolve, reject })
-        window.MiaoNative.postMessage(JSON.stringify({ protocolVersion: 1, requestId, method, payloadJson: JSON.stringify(payload) }))
+        window.MiaoNative.postMessage(JSON.stringify({ protocolVersion, requestId, method, payloadJson: JSON.stringify(payload) }))
       })
       return true
     })()`)
@@ -139,6 +139,9 @@ export async function connectPage(endpoint, timeout) {
     waitFor,
     nativeRequest(method, payload = {}) {
       return evaluate(`window.__miaoCdpNativeRequest(${JSON.stringify(method)}, ${JSON.stringify(payload)})`)
+    },
+    playbackRequest(method, payload = {}) {
+      return evaluate(`window.__miaoCdpNativeRequest(${JSON.stringify(method)}, ${JSON.stringify(payload)}, 2)`)
     },
     async navigateHash(route) {
       await evaluate(`location.hash = ${JSON.stringify(`#${route}`)}`)

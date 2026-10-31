@@ -12,33 +12,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config = HostConfig {
         platform: std::env::var("MIAOBB_PLATFORM").unwrap_or_else(|_| "desktop".into()),
         data_dir,
-        uvr_executable: None,
-        uvr_model: None,
-        media_executable: std::env::var_os("MIAOBB_MEDIA_EXECUTABLE").map(PathBuf::from),
         source_mode: std::env::var("MIAOBB_SOURCE_MODE").ok(),
     };
     let host = NativeHost::new(config).await?;
     #[cfg(unix)]
     if std::env::var("MIAOBB_PLATFORM_CONDITIONS_FD").as_deref() == Ok("3") {
         use std::os::fd::FromRawFd;
-        use tokio::io::AsyncReadExt;
-        // Descriptor 3 is passed exclusively by the parent shell, separately from RPC stdin.
-        let file = unsafe { std::fs::File::from_raw_fd(3) };
-        let platform_host = host.clone();
+        // Descriptor 3 carries observations from the platform shell, not UI RPC.
+        let file=unsafe {std::fs::File::from_raw_fd(3)};let platform_host=host.clone();
         tokio::spawn(async move {
-            let mut input = tokio::fs::File::from_std(file);
-            let mut flags = [0_u8; 1];
-            while input.read_exact(&mut flags).await.is_ok() {
-                if flags[0] > 7 {
-                    break;
-                }
-                platform_host.set_separation_conditions(
-                    flags[0] & 1 != 0,
-                    flags[0] & 2 != 0,
-                    flags[0] & 4 != 0,
-                );
-            }
-            platform_host.set_separation_conditions(false, false, false);
+            let mut lines=BufReader::new(tokio::fs::File::from_std(file)).lines();
+            while let Ok(Some(line))=lines.next_line().await {if let Ok(value)=serde_json::from_str(&line) {platform_host.update_platform_state(value);}}
+            platform_host.update_platform_state(serde_json::json!({"available":false}));
         });
     }
     let mut lines = BufReader::new(tokio::io::stdin()).lines();

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -11,17 +11,10 @@ struct RuntimeHost {
     config: HostConfig,
 }
 
-impl Drop for RuntimeHost {
-    fn drop(&mut self) {
-        self.host.stop_separation_runner();
-    }
-}
-
 #[derive(Default)]
 struct HostRegistry {
     handles: HashMap<u64, Arc<RuntimeHost>>,
     pools: HashMap<std::path::PathBuf, Weak<RuntimeHost>>,
-    scheduler_handles: HashSet<u64>,
 }
 static HOSTS: OnceLock<Mutex<HostRegistry>> = OnceLock::new();
 // Serialize construction, never request dispatch. A second Flutter/service
@@ -168,17 +161,6 @@ pub extern "C" fn miaobb_host_destroy(handle: u64) {
     let removed = {
         let mut registry = hosts().lock().expect("FFI host registry poisoned");
         let removed = registry.handles.remove(&handle);
-        if registry.scheduler_handles.remove(&handle)
-            && let Some(runtime) = &removed
-            && !registry.scheduler_handles.iter().any(|id| {
-                registry
-                    .handles
-                    .get(id)
-                    .is_some_and(|other| Arc::ptr_eq(other, runtime))
-            })
-        {
-            runtime.host.stop_separation_runner();
-        }
         requests()
             .lock()
             .expect("FFI request registry poisoned")
@@ -220,10 +202,16 @@ pub extern "C" fn miaobb_host_retain(handle: u64) -> u64 {
 ///
 /// # Safety
 /// `request_json` must be a valid NUL-terminated UTF-8 string during the call.
-pub unsafe extern "C" fn miaobb_host_request_start(
-    handle: u64,
-    request_json: *const c_char,
-) -> u64 {
+pub unsafe extern "C" fn miaobb_host_request_start(handle:u64,request_json:*const c_char)->u64 {unsafe {start_request(handle,request_json,None)}}
+
+/// Event-driven Dart API. The VM function pointer remains valid until all
+/// requests for this handle have been cancelled/destroyed. PostCObject copies
+/// the primitive object graph; no response allocation crosses its return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn miaobb_host_request_start_port(handle:u64,request_json:*const c_char,port:i64,post:*const std::ffi::c_void)->u64 {
+    if port==0 || post.is_null() {return 0;}unsafe {start_request(handle,request_json,Some((port,post as usize)))}
+}
+unsafe fn start_request(handle:u64,request_json:*const c_char,notification:Option<(i64,usize)>)->u64 {
     if request_json.is_null() {
         return 0;
     }
@@ -257,10 +245,14 @@ pub unsafe extern "C" fn miaobb_host_request_start(
             Ok(value) => value,
             Err(_) => {
                 let input: serde_json::Value = serde_json::from_str(&request).unwrap_or_default();
-                serde_json::json!({"requestId":input["requestId"],"protocolVersion":input["protocolVersion"],"error":{"code":"NATIVE_REQUEST_TIMEOUT","message":"Native request timed out","retryable":false},"resultJson":null}).to_string()
+                serde_json::json!({"requestId":input["requestId"],"protocolVersion":input["protocolVersion"],"error":{"code":"NATIVE_REQUEST_TIMEOUT","category":"internal","traceId":format!("native-timeout-{id}"),"message":"Native request timed out","retryable":false},"resultJson":null}).to_string()
             }
         };
-        *completed.lock().expect("FFI response poisoned") = Some(envelope);
+        if let Some((port,post))=notification {
+            // Serialize final notification with cancellation/handle teardown.
+            let mut pending=requests().lock().expect("FFI request registry poisoned");
+            if pending.get(&id).is_some_and(|request|request.owner==handle) {post_to_dart(port,post,id,&envelope);pending.remove(&id);}
+        }else{*completed.lock().expect("FFI response poisoned") = Some(envelope);}
     });
     pending.insert(
         id,
@@ -305,78 +297,36 @@ pub extern "C" fn miaobb_host_request_cancel(handle: u64, id: u64) {
     }
 }
 
+
+#[cfg(target_os="android")]
 #[unsafe(no_mangle)]
-/// Native platform lifetime permit, deliberately absent from the Web RPC dispatcher.
-pub extern "C" fn miaobb_host_scheduler_set(handle: u64, enabled: u8) -> u8 {
-    let mut registry = hosts().lock().expect("FFI host registry poisoned");
-    let Some(runtime) = registry.handles.get(&handle).cloned() else {
-        return 0;
-    };
-    if runtime.config.platform != "mobile" || enabled > 1 {
-        return 0;
-    }
-    if enabled == 1 {
-        let _entered = runtime.runtime.enter();
-        if !runtime.host.start_separation_runner() {
-            return 0;
-        }
-        registry.scheduler_handles.insert(handle);
-    } else {
-        registry.scheduler_handles.remove(&handle);
-        if !registry.scheduler_handles.iter().any(|id| {
-            registry
-                .handles
-                .get(id)
-                .is_some_and(|other| Arc::ptr_eq(other, &runtime))
-        }) {
-            runtime.host.stop_separation_runner();
-        }
-    }
-    1
+pub extern "system" fn Java_com_miaobb_music_miaobbmusic_1mobile_AppHostService_nativeAcquire(mut env:jni::JNIEnv,_class:jni::objects::JClass,config:jni::objects::JString)->jni::sys::jlong {
+    let Ok(config)=env.get_string(&config) else {return 0;};let Ok(config)=CString::new(config.to_bytes()) else {return 0;};unsafe {miaobb_host_create(config.as_ptr()) as i64}
+}
+#[cfg(target_os="android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_miaobb_music_miaobbmusic_1mobile_AppHostService_nativeRelease(_env:jni::JNIEnv,_class:jni::objects::JClass,handle:jni::sys::jlong) {miaobb_host_destroy(handle as u64);}
+#[cfg(target_os="android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_miaobb_music_miaobbmusic_1mobile_AppHostService_nativeConditions(mut env:jni::JNIEnv,_class:jni::objects::JClass,handle:jni::sys::jlong,state:jni::objects::JString) {
+    let Ok(text)=env.get_string(&state) else {return;};let Ok(value)=serde_json::from_slice::<serde_json::Value>(text.to_bytes()) else {return;};
+    if let Some(host)=hosts().lock().unwrap().handles.get(&(handle as u64)).cloned() {host.host.update_platform_state(value);}
+}
+#[cfg(target_os="android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_miaobb_music_miaobbmusic_1mobile_AppHostService_nativeActive(_env:jni::JNIEnv,_class:jni::objects::JClass,handle:jni::sys::jlong)->jni::sys::jboolean {
+    let owner=hosts().lock().unwrap().handles.get(&(handle as u64)).cloned();
+    owner.is_some_and(|owner|owner.runtime.block_on(owner.host.runtime_active())) as u8
 }
 
-#[unsafe(no_mangle)]
-/// Returns 0 idle, 1 pending/running, or 2 invalid owner.
-pub extern "C" fn miaobb_host_scheduler_busy(handle: u64) -> u8 {
-    let registry = hosts().lock().expect("FFI host registry poisoned");
-    registry
-        .handles
-        .get(&handle)
-        .map_or(2, |runtime| u8::from(runtime.host.separation_runner_busy()))
-}
-
-#[cfg(target_os = "android")]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_miaobb_music_miaobbmusic_1mobile_NativeSeparationSession_nativeStart(
-    _env: *mut std::ffi::c_void,
-    _service: *mut std::ffi::c_void,
-    handle: i64,
-) -> u8 {
-    miaobb_host_scheduler_set(handle as u64, 1)
-}
-
-#[cfg(target_os = "android")]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_miaobb_music_miaobbmusic_1mobile_NativeSeparationSession_nativeRelease(
-    _env: *mut std::ffi::c_void,
-    _service: *mut std::ffi::c_void,
-    handle: i64,
-) {
-    miaobb_host_destroy(handle as u64);
-}
-
-#[cfg(target_os = "android")]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_miaobb_music_miaobbmusic_1mobile_NativeSeparationSession_nativeConditions(
-    _env: *mut std::ffi::c_void,
-    _service: *mut std::ffi::c_void,
-    handle: i64,
-    flags: i32,
-) {
-    let registry = hosts().lock().expect("FFI host registry poisoned");
-    if let Some(runtime) = registry.handles.get(&(handle as u64)) {
-        runtime
-            .host
-            .set_separation_conditions(flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
-    }
+// Dart SDK dart_native_api.h: versioned Dart_CObject union, 64-bit supported
+// platforms. We use only Int64, String and Array. VM copies strings on posting.
+#[repr(C)]#[derive(Clone,Copy)]struct DartArray {length:isize,values:*mut *mut DartObject}
+#[repr(C)]union DartValue {integer:i64,text:*const c_char,array:DartArray,_alignment:[u64;5]}
+#[repr(C)]struct DartObject {kind:i32,value:DartValue}
+fn post_to_dart(port:i64,address:usize,id:u64,response:&str) {
+    let Ok(text)=CString::new(response) else {return;};
+    let mut request=DartObject {kind:3,value:DartValue {integer:id as i64}};let mut response=DartObject {kind:5,value:DartValue {text:text.as_ptr()}};
+    let mut values=[&mut request as *mut DartObject,&mut response as *mut DartObject];let mut message=DartObject {kind:6,value:DartValue {array:DartArray {length:2,values:values.as_mut_ptr()}}};
+    let post:unsafe extern "C" fn(i64,*mut DartObject)->bool=unsafe {std::mem::transmute(address)};let _=unsafe {post(port,&mut message)};
 }

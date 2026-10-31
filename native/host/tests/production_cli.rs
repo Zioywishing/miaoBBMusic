@@ -38,12 +38,7 @@ fn production_cli_ignores_custom_uvr_environment_overrides() {
             .expect("bootstrap result JSON"),
     )
     .expect("bootstrap snapshot");
-    let models = snapshot["models"].as_array().expect("model catalog");
-    assert_eq!(models.len(), 3);
-    assert!(
-        models
-            .iter()
-            .all(|model| model["name"] != "UVR Custom Model")
-    );
-    assert!(models.iter().all(|model| model["sizeBytes"] != 1));
+    assert!(snapshot.get("models").is_none());
+    assert!(snapshot.get("tasks").is_none());
+    assert_eq!(snapshot["storage"]["totalBytes"],snapshot["storage"]["mediaCacheBytes"]);
 }

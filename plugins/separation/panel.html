@@ -1,0 +1,124 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>body{margin:0;padding:1rem;color:#202b3d;font:14px system-ui;background:#f5f8fc}button,select,input{font:inherit}button,select{padding:.6rem;border-radius:.5rem;border:1px solid #ccd6e3;background:white}label{display:flex;gap:1rem;align-items:center;margin:1rem 0}input[type=range]{flex:1}p{color:#59697c;line-height:1.6}progress{width:100%}button{margin:.3rem}.status{white-space:pre-wrap}</style>
+<h2>人声分离</h2><p>模型、分离结果和参数保存在此插件的数据空间。首次处理需要准备音频窗口，播放器会统一缓冲。</p>
+<label>模型<select id="models"></select></label><button id="download">下载模型与许可证</button><button id="cancel" hidden>取消下载</button><button id="import">导入旧应用模型</button>
+<progress id="progress" value="0" max="1" hidden></progress>
+<label>伴奏<input id="instrumental" type="range" min="0" max="1" step=".01" value="1"><output id="instrumental-value">100%</output></label>
+<label>人声<input id="vocal" type="range" min="0" max="1" step=".01" value="0"><output id="vocal-value">0%</output></label>
+<label><input id="cache" type="checkbox" checked>复用此插件生成的窗口缓存</label>
+<button id="apply">应用到播放器</button><button id="remove">从播放器移除</button><button id="clear">清除此插件缓存</button>
+<h3>后台分离任务</h3><button id="batch">分离当前视频</button><button id="refresh-jobs">刷新任务</button><section id="jobs" aria-label="后台任务列表"></section>
+<h3>自动规则</h3><label><input type="checkbox" id="auto-enabled">启用自动处理</label><label><input type="checkbox" id="auto-charging">仅充电时</label><label><input type="checkbox" id="auto-wifi">仅不限流量网络</label><label><input type="checkbox" id="auto-idle">仅设备空闲时</label><label>每日处理预算（秒，0 为不限）<input type="number" id="auto-budget" min="0" max="86400" value="0"></label><button id="auto-add">添加当前视频规则</button><button id="auto-save">保存规则</button><section id="auto-rules"></section>
+<h3>旧版本数据</h3><button id="migrate">导入旧任务、产物和自动规则</button><button id="legacy">查看已导入任务</button><section id="legacy-jobs"></section>
+<p class="status" id="status" role="status"></p>
+<script type="module">
+__SDK__
+const catalog=__MODELS__;
+const pluginId='org.miaobb.separation';
+const element=id=>document.getElementById(id);
+const status=text=>element('status').textContent=text;
+let task;
+for(const model of catalog) element('models').add(new Option(model.name,model.filename));
+for(const name of ['instrumental','vocal']) element(name).oninput=()=>element(`${name}-value`).value=`${Math.round(element(name).value*100)}%`;
+async function settings() {
+  const value={model:element('models').value};
+  await request('plugin.storage.write',{path:'config.json',text:JSON.stringify(value)});
+}
+async function download(url,path,size,sha256) {
+  const value=await request('plugin.download.start',{url,path,area:'models',size,sha256});task=value.taskId;
+  element('cancel').hidden=false;element('progress').hidden=false;
+  for(;;) {
+    const result=await request('plugin.download.get',{taskId:task});
+    element('progress').value=result.total?result.downloaded/result.total:0;status(`下载 ${Math.round(result.downloaded/1024/1024)} MB`);
+    if(result.status!=='running') {
+      await request('plugin.download.forget',{taskId:task});task=undefined;
+      if(result.status!=='completed') throw new Error(result.error??'下载未完成');return;
+    }
+    await new Promise(resolve=>setTimeout(resolve,500));
+  }
+}
+async function guard(operation) {
+  try { await operation(); } catch(error) {status(error.message);} finally {element('cancel').hidden=true;element('progress').hidden=true;}
+}
+element('download').onclick=()=>guard(async()=>{
+  const model=catalog.find(m=>m.filename===element('models').value);
+  await download(model.license_url,model.license_filename,model.license_size_bytes,model.license_sha256);
+  await download(model.url,model.filename,model.size_bytes,model.sha256);await settings();status('模型与许可证已下载。');
+});
+element('cancel').onclick=()=>{if(task) void request('plugin.download.cancel',{taskId:task});};
+element('import').onclick=()=>guard(async()=>{
+  const environment=await request('system.getEnvironment');const model=catalog.find(m=>m.filename===element('models').value);
+  for(const path of [model.filename,model.license_filename]) await request('plugin.storage.import',{source:`${environment.dataDirectory}/models/${path}`,area:'models',path});
+  await settings();status('旧模型与许可证已移入插件，无额外大文件副本。');
+});
+element('apply').onclick=()=>guard(async()=>{
+  await settings();const graph=await request('nativePlayer.getGraph');
+  const parameters={0:Number(element('instrumental').value),1:Number(element('vocal').value),2:element('cache').checked?1:0};
+  let found=false;const nodes=graph.nodes.map(node=>{if(node.pluginId!==pluginId || node.nodeId!=='mix')return node;found=true;return {...node,parameters};});
+  if(!found) {
+    if(graph.edges) throw new Error('当前使用自定义连接，请在处理图中添加此插件的 mix 节点。');
+    nodes.push({pluginId,nodeId:'mix',instanceId:crypto.randomUUID(),parameters});
+  }
+  await request(graph.edges?'nativePlayer.setGraph':'nativePlayer.setNodes',{nodes,edges:graph.edges,expectedRevision:graph.graphRevision});status('已应用。处理结果就绪后播放器继续播放。');
+});
+element('remove').onclick=()=>guard(async()=>{
+  const graph=await request('nativePlayer.getGraph');
+  if(graph.edges) throw new Error('当前使用自定义连接，请先调整处理图中的相关连接。');
+  await request('nativePlayer.setNodes',{nodes:graph.nodes.filter(node=>node.pluginId!==pluginId),expectedRevision:graph.graphRevision});status('已移除播放器节点。');
+});
+element('clear').onclick=()=>guard(async()=>{await request('plugin.storage.remove',{area:'cache',path:''});status('此插件缓存已清除。');});
+const records=new Map();let jobTimer;
+function label(state) {return ({queued:'等待中',running:'处理中',cancelling:'正在暂停',paused:'已暂停',cancelled:'已暂停',completed:'已完成',failed:'失败'})[state]??state;}
+async function savedJobs() {
+  try {
+    const listing=await request('plugin.storage.list',{path:'jobs'});
+    for(const item of listing.items.filter(item=>item.directory)) {
+      let record;
+      try {record=JSON.parse((await request('plugin.storage.read',{path:`jobs/${item.name}/state.json`})).text);}catch {
+        try {record=JSON.parse((await request('plugin.storage.read',{path:`jobs/${item.name}/failure.json`})).text);}catch {record={state:'paused'};}
+      }
+      try {record={...record,...JSON.parse((await request('plugin.storage.read',{path:`jobs/${item.name}/failure.json`})).text)};}catch {}
+      records.set(item.name,{...record,jobId:item.name});
+    }
+  }catch {}
+}
+function renderJobs() {
+  const container=element('jobs');container.replaceChildren();
+  for(const job of records.values()) {
+    const row=document.createElement('article'),text=document.createElement('p');
+    const position=job.progress?.positionMs??(job.outputFrames??0)/48;
+    text.textContent=`${job.jobId.slice(0,8)} · ${label(job.state)} · ${Math.floor(position/1000)} 秒${job.error?` · ${job.error}`:''}`;row.append(text);
+    const button=document.createElement('button');const active=['queued','running','cancelling'].includes(job.state);
+    button.textContent=active?'暂停':'继续';button.disabled=job.state==='completed'||job.state==='cancelling';
+    button.onclick=()=>guard(async()=>{if(active)await request('plugin.tasks.cancel',{jobId:job.jobId});else await request('plugin.tasks.start',{kind:job.kind??'batch',jobId:job.jobId,parameters:{}});await runningJobs();});row.append(button);
+    if(job.state==='completed' && (!job.kind || job.kind==='batch')) {
+      for(const file of ['instrumental.wav','vocal.wav']) {const exportButton=document.createElement('button');exportButton.textContent=file==='vocal.wav'?'导出人声':'导出伴奏';exportButton.onclick=()=>guard(()=>request('plugin.exportFile',{path:`jobs/${job.jobId}/${file}`,suggestedName:`${job.jobId}-${file}`}));row.append(exportButton);}
+    }
+    if(!active && job.error?.includes('CHECKPOINT_SOURCE_CHANGED_OR_UNVERIFIED')) {const restart=document.createElement('button');restart.textContent='新建任务从头处理';restart.onclick=()=>guard(async()=>{await request('plugin.tasks.start',{kind:'batch',jobId:crypto.randomUUID(),parameters:job.request});await runningJobs();});row.append(restart);}
+    if(!active) {const remove=document.createElement('button');remove.textContent='删除此任务数据';remove.onclick=()=>guard(async()=>{await request('plugin.tasks.forget',{jobId:job.jobId});await request('plugin.storage.remove',{path:`jobs/${job.jobId}`});records.delete(job.jobId);renderJobs();});row.append(remove);}
+    container.append(row);
+  }
+}
+async function runningJobs() {
+  clearTimeout(jobTimer);const result=await request('plugin.tasks.list');let active=false,terminal=false;
+  for(const job of result.items) {const previous=records.get(job.jobId);records.set(job.jobId,{...previous,...job});if(['queued','running','cancelling'].includes(job.state))active=true;else if(previous?.state!==job.state)terminal=true;}
+  if(terminal) {await savedJobs();for(const job of result.items.filter(job=>!['queued','running','cancelling'].includes(job.state))) {if(records.has(job.jobId)) {const record=records.get(job.jobId);records.set(job.jobId,{...job,...record,error:record.error??job.error});}await request('plugin.tasks.forget',{jobId:job.jobId});}}
+  renderJobs();if(active)jobTimer=setTimeout(()=>void runningJobs().catch(error=>status(error.message)),500);
+}
+element('batch').onclick=()=>guard(async()=>{await settings();const graph=await request('nativePlayer.getGraph');if(!graph.source)throw new Error('请先在播放器打开视频。');await request('plugin.tasks.start',{kind:'batch',jobId:crypto.randomUUID(),parameters:{...graph.source,model:element('models').value,cache:element('cache').checked}});await runningJobs();});
+element('refresh-jobs').onclick=()=>guard(async()=>{await savedJobs();await runningJobs();});
+window.addEventListener('pagehide',()=>clearTimeout(jobTimer));
+await savedJobs();await runningJobs();
+try { const config=JSON.parse((await request('plugin.storage.read',{path:'config.json'})).text);element('models').value=config.model; }catch{}
+
+let automatic={schema:1,policy:{enabled:false,chargingOnly:false,wifiOnly:false,idleOnly:false,dailyBudgetSeconds:0},rules:[]};
+async function loadAutomatic() {try {automatic=JSON.parse((await request('plugin.storage.read',{path:'automatic.json'})).text);}catch {}for(const [id,key]of [['auto-enabled','enabled'],['auto-charging','chargingOnly'],['auto-wifi','wifiOnly'],['auto-idle','idleOnly']])element(id).checked=automatic.policy?.[key]===true;element('auto-budget').value=automatic.policy?.dailyBudgetSeconds??0;renderRules();}
+function renderRules() {const list=element('auto-rules');list.replaceChildren();for(const rule of automatic.rules) {const row=document.createElement('label'),enabled=document.createElement('input');enabled.type='checkbox';enabled.checked=rule.enabled;enabled.onchange=()=>{rule.enabled=enabled.checked;rule.revision=(rule.revision??1)+1;};const label=document.createTextNode(`${rule.request?.videoId??rule.id}${rule.migrationReason?' · '+rule.migrationReason:''}`);row.append(enabled,label);list.append(row);}}
+element('auto-add').onclick=()=>guard(async()=>{const graph=await request('nativePlayer.getGraph');if(!graph.source)throw new Error('请先打开一个视频。');automatic.rules.push({id:crypto.randomUUID(),revision:1,enabled:true,request:{...graph.source,model:element('models').value}});renderRules();});
+element('auto-save').onclick=()=>guard(async()=>{automatic.policy={...automatic.policy,enabled:element('auto-enabled').checked,chargingOnly:element('auto-charging').checked,wifiOnly:element('auto-wifi').checked,idleOnly:element('auto-idle').checked,dailyBudgetSeconds:Number(element('auto-budget').value),parallel:1};await request('plugin.storage.write',{path:'automatic.json',text:JSON.stringify(automatic)});await request('plugin.tasks.start',{kind:'schedule',jobId:'activation-schedule',parameters:{}});status('自动规则已保存。');});
+element('migrate').onclick=()=>guard(async()=>{await request('plugin.tasks.start',{kind:'migrate',jobId:'legacy-migration',parameters:{}});await runningJobs();status('开始导入。旧检查点保留原格式；新任务使用新流水线。');});
+element('legacy').onclick=()=>guard(async()=>{await loadAutomatic();const index=JSON.parse((await request('plugin.storage.read',{path:'legacy-index.json'})).text);const models=JSON.parse((await request('plugin.storage.read',{path:'legacy-models.json'})).text);const list=element('legacy-jobs');list.replaceChildren();for(const job of index.inference??[]) {const row=document.createElement('article'),label=document.createElement('p');label.textContent=`${job.identity_json.video_id} · ${labelLegacy(job.state)} · 检查点 ${job.checkpoint}`;row.append(label);const resume=document.createElement('button');resume.textContent='按新版本重新处理';resume.onclick=()=>guard(async()=>{await request('plugin.tasks.start',{kind:'batch',jobId:`legacy-${job.id}`,parameters:{videoId:job.identity_json.video_id,partId:job.identity_json.part_id,quality:80,model:models[job.identity_json.model_hash]??element('models').value}});await runningJobs();});row.append(resume);list.append(row);}status('旧产物已归属插件并完整保留；重新处理会新建任务。');});
+function labelLegacy(state) {return ({completed:'旧产物已完成',running:'旧任务已中断',queued:'旧任务待处理',paused:'旧任务已暂停'})[state]??state;}
+await loadAutomatic();
+</script></html>
+

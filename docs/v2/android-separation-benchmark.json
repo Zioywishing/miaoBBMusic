@@ -1,0 +1,1240 @@
+{
+  "date": "2026-10-30",
+  "device": {
+    "model": "M2105K81AC",
+    "soc": "SM8250",
+    "android": "13",
+    "abi": "arm64-v8a",
+    "webview": "147.0.7727.111"
+  },
+  "pairing": "PASS",
+  "installation": {
+    "status": "PASS",
+    "consent": "Tapped the observed miaoBBMusic installation confirmation as explicitly requested by user.",
+    "playerMixAndToggleTests": "PASS"
+  },
+  "baseline": [
+    {
+      "audioSeconds": 18.026666666666667,
+      "chunks": [
+        [
+          10.181394735,
+          1019904,
+          true
+        ],
+        [
+          18.172750201,
+          1019904,
+          true
+        ],
+        [
+          26.157461604,
+          1019904,
+          true
+        ],
+        [
+          34.13504431,
+          120192,
+          true
+        ]
+      ],
+      "decodeSeconds": 0.030240000000000045,
+      "elapsedSeconds": 34.136523112,
+      "file": "sodagreen-aac64-48k.m4a",
+      "firstChunkSeconds": 10.181394735,
+      "model": "UVR_MDXNET_KARA.onnx",
+      "modelPrepareSeconds": 2.099001093,
+      "nonSilent": true,
+      "runtime": {
+        "accelerated": false,
+        "fallbackReason": "The model cannot run using the current set of target devices, [Name: [qti-default], Type [4]],  ,[Name: [qti-dsp], Type [4]],  ,[Name: [qti-gpu], Type [3]],  ,[Name: [qti-hta], Type [4]],  ,",
+        "provider": "tract CPU"
+      },
+      "speed": 0.5280756510416188,
+      "steadySpeed": 0.511159771990216
+    },
+    {
+      "audioSeconds": 18.041904761904764,
+      "chunks": [
+        [
+          8.01300583,
+          1019904,
+          true
+        ],
+        [
+          15.996291296,
+          1019904,
+          true
+        ],
+        [
+          24.102449574,
+          1019904,
+          true
+        ],
+        [
+          32.145928633,
+          122880,
+          true
+        ]
+      ],
+      "decodeSeconds": 0.024325,
+      "elapsedSeconds": 32.147428529,
+      "file": "jay-aac192-44k.m4a",
+      "firstChunkSeconds": 8.01300583,
+      "model": "UVR_MDXNET_KARA.onnx",
+      "modelPrepareSeconds": 6.094e-06,
+      "nonSilent": true,
+      "runtime": {
+        "accelerated": false,
+        "fallbackReason": "The model cannot run using the current set of target devices, [Name: [qti-default], Type [4]],  ,[Name: [qti-dsp], Type [4]],  ,[Name: [qti-gpu], Type [3]],  ,[Name: [qti-hta], Type [4]],  ,",
+        "provider": "tract CPU"
+      },
+      "speed": 0.5612238859362972,
+      "steadySpeed": 0.507993756773381
+    }
+  ],
+  "optimizedFourThreads": [
+    {
+      "audioSeconds": 18.026666666666667,
+      "chunks": [
+        [
+          2.66423828,
+          1019904,
+          true
+        ],
+        [
+          5.072549738,
+          1019904,
+          true
+        ],
+        [
+          7.348064737,
+          1019904,
+          true
+        ],
+        [
+          9.595363642,
+          120192,
+          true
+        ]
+      ],
+      "decodeSeconds": 0.033012969,
+      "elapsedSeconds": 9.596733955,
+      "file": "sodagreen-aac64-48k.m4a",
+      "firstChunkSeconds": 2.66423828,
+      "model": "UVR_MDXNET_KARA.onnx",
+      "modelPrepareSeconds": 0.300746302,
+      "nonSilent": true,
+      "runtime": {
+        "accelerated": false,
+        "fallbackReason": "The model cannot run using the current set of target devices, [Name: [qti-default], Type [4]],  ,[Name: [qti-dsp], Type [4]],  ,[Name: [qti-gpu], Type [3]],  ,[Name: [qti-hta], Type [4]],  ,",
+        "provider": "ONNX Runtime CPU"
+      },
+      "speed": 1.878416839645178,
+      "steadySpeed": 1.7663044498305693
+    },
+    {
+      "audioSeconds": 18.041904761904764,
+      "chunks": [
+        [
+          2.339955051,
+          1019904,
+          true
+        ],
+        [
+          4.7039444249999995,
+          1019904,
+          true
+        ],
+        [
+          7.096206612,
+          1019904,
+          true
+        ],
+        [
+          9.52294583,
+          122880,
+          true
+        ]
+      ],
+      "decodeSeconds": 0.030093229,
+      "elapsedSeconds": 9.524458486,
+      "file": "jay-aac192-44k.m4a",
+      "firstChunkSeconds": 2.339955051,
+      "model": "UVR_MDXNET_KARA.onnx",
+      "modelPrepareSeconds": 3.906e-06,
+      "nonSilent": true,
+      "runtime": {
+        "accelerated": false,
+        "fallbackReason": "The model cannot run using the current set of target devices, [Name: [qti-default], Type [4]],  ,[Name: [qti-dsp], Type [4]],  ,[Name: [qti-gpu], Type [3]],  ,[Name: [qti-hta], Type [4]],  ,",
+        "provider": "ONNX Runtime CPU"
+      },
+      "speed": 1.8942709224282468,
+      "steadySpeed": 1.7064695097360993
+    }
+  ],
+  "sustainedAndFormats": [
+    {
+      "audioSeconds": 90.02376417233563,
+      "chunks": [
+        [
+          2.76106854,
+          1019904,
+          true
+        ],
+        [
+          5.115122654,
+          1019904,
+          true
+        ],
+        [
+          7.3893111430000005,
+          1019904,
+          true
+        ],
+        [
+          9.703348173,
+          1019904,
+          true
+        ],
+        [
+          12.115638172,
+          1019904,
+          true
+        ],
+        [
+          14.521006296,
+          1019904,
+          true
+        ],
+        [
+          17.020235879,
+          1019904,
+          true
+        ],
+        [
+          19.545834419,
+          1019904,
+          true
+        ],
+        [
+          22.046163793,
+          1019904,
+          true
+        ],
+        [
+          24.646142334,
+          1019904,
+          true
+        ],
+        [
+          27.157242958,
+          1019904,
+          true
+        ],
+        [
+          29.685328791,
+          1019904,
+          true
+        ],
+        [
+          32.367030352,
+          1019904,
+          true
+        ],
+        [
+          35.096971913,
+          1019904,
+          true
+        ],
+        [
+          37.864269256,
+          1019904,
+          true
+        ],
+        [
+          40.749307484,
+          581632,
+          true
+        ]
+      ],
+      "decodeSeconds": 0.11893338599999997,
+      "elapsedSeconds": 40.754585088,
+      "file": "sodagreen-90s.m4a",
+      "firstChunkSeconds": 2.76106854,
+      "model": "UVR_MDXNET_KARA.onnx",
+      "modelPrepareSeconds": 0.327998593,
+      "nonSilent": true,
+      "runtime": {
+        "accelerated": false,
+        "fallbackReason": "The model cannot run using the current set of target devices, [Name: [qti-default], Type [4]],  ,[Name: [qti-dsp], Type [4]],  ,[Name: [qti-gpu], Type [3]],  ,[Name: [qti-hta], Type [4]],  ,",
+        "provider": "ONNX Runtime CPU"
+      },
+      "speed": 2.2089235843758526,
+      "steadySpeed": 2.2172729223004017
+    },
+    {
+      "audioSeconds": 17.99997732426304,
+      "chunks": [
+        [
+          2.971388488,
+          1019904,
+          true
+        ],
+        [
+          5.931398747,
+          1019904,
+          true
+        ],
+        [
+          8.557028382,
+          1019904,
+          true
+        ],
+        [
+          11.061480568,
+          115484,
+          true
+        ]
+      ],
+      "decodeSeconds": 0.016353907,
+      "elapsedSeconds": 11.062953173,
+      "file": "jay-mp3-96-mono.mp3",
+      "firstChunkSeconds": 2.971388488,
+      "model": "UVR_MDXNET_KARA.onnx",
+      "modelPrepareSeconds": 4.114e-06,
+      "nonSilent": true,
+      "runtime": {
+        "accelerated": false,
+        "fallbackReason": "The model cannot run using the current set of target devices, [Name: [qti-default], Type [4]],  ,[Name: [qti-dsp], Type [4]],  ,[Name: [qti-gpu], Type [3]],  ,[Name: [qti-hta], Type [4]],  ,",
+        "provider": "ONNX Runtime CPU"
+      },
+      "speed": 1.6270499425228868,
+      "steadySpeed": 1.5099933192686386
+    },
+    {
+      "audioSeconds": 18.000000000000004,
+      "chunks": [
+        [
+          2.935896926,
+          1019904,
+          true
+        ],
+        [
+          5.994023852,
+          1019904,
+          true
+        ],
+        [
+          9.090157496,
+          1019904,
+          true
+        ],
+        [
+          11.83595312,
+          115488,
+          true
+        ]
+      ],
+      "decodeSeconds": 0.031928125,
+      "elapsedSeconds": 11.837306089,
+      "file": "sodagreen-flac24-48k.flac",
+      "firstChunkSeconds": 2.935896926,
+      "model": "UVR_MDXNET_KARA.onnx",
+      "modelPrepareSeconds": 5.26e-06,
+      "nonSilent": true,
+      "runtime": {
+        "accelerated": false,
+        "fallbackReason": "The model cannot run using the current set of target devices, [Name: [qti-default], Type [4]],  ,[Name: [qti-dsp], Type [4]],  ,[Name: [qti-gpu], Type [3]],  ,[Name: [qti-hta], Type [4]],  ,",
+        "provider": "ONNX Runtime CPU"
+      },
+      "speed": 1.5206162504091012,
+      "steadySpeed": 1.3726176461254993
+    }
+  ],
+  "highQualityModel": [
+    {
+      "audioSeconds": 18.041904761904764,
+      "chunks": [
+        [
+          7.750367601,
+          1019904,
+          true
+        ],
+        [
+          16.655544525,
+          1019904,
+          true
+        ],
+        [
+          24.489835355,
+          1019904,
+          true
+        ],
+        [
+          32.240002852,
+          122880,
+          true
+        ]
+      ],
+      "decodeSeconds": 0.028058281000000018,
+      "elapsedSeconds": 32.249721654,
+      "file": "jay-aac192-44k.m4a",
+      "firstChunkSeconds": 7.750367601,
+      "model": "UVR-MDX-NET-Inst_HQ_3.onnx",
+      "modelPrepareSeconds": 0.479031771,
+      "nonSilent": true,
+      "runtime": {
+        "accelerated": false,
+        "fallbackReason": "The model cannot run using the current set of target devices, [Name: [qti-default], Type [4]],  ,[Name: [qti-dsp], Type [4]],  ,[Name: [qti-gpu], Type [3]],  ,[Name: [qti-hta], Type [4]],  ,",
+        "provider": "ONNX Runtime CPU"
+      },
+      "speed": 0.5594437358397166,
+      "steadySpeed": 0.5004269103544178
+    }
+  ],
+  "nativeWorker": {
+    "directory": "/data/local/tmp/miaobb-separation-20261029/worker-90s/artifacts/d6877afe0ea5f8356526339cbbf4b8b585a8391e2a1c86bb751027976d1c35d9/generation-1",
+    "elapsedMs": 41090,
+    "task": {
+      "artifact_key": "d6877afe0ea5f8356526339cbbf4b8b585a8391e2a1c86bb751027976d1c35d9",
+      "checkpoint": 44,
+      "error": null,
+      "generation": 1,
+      "identity": {
+        "content_hash": "ee4b81dc03a23172500d5767625e3ed2d8055bda73ec4535130b7a2f254d60f2",
+        "model_hash": "e3167c87333a48548413e972a286bf40bf5694001d2853861eb1435953f02d63",
+        "part_id": "audio",
+        "processing_version": "mdx-centered-istft-v2-44100-stereo-flac16-v3",
+        "provider": "local",
+        "video_id": "cli-input"
+      },
+      "priority": 10,
+      "revision": 21,
+      "state": "completed",
+      "stop_requested": null,
+      "task_id": "dbe37b27-e1cb-4f84-8c4a-62b2651bcec0"
+    },
+    "audioSeconds": 90.02376417233563,
+    "speed": 2.1908922894216505
+  },
+  "apkSha256": "11d09bd5cd67b5cdf5223996a041dd54bc18e9c5c8df511ec35096119ed81648",
+  "livePlayback": {
+    "platform": "Android WebView / production Native",
+    "cases": [
+      {
+        "id": "BV1aF41177Zk",
+        "title": "无与伦比的美丽",
+        "artist": "苏打绿",
+        "kind": "合唱现场",
+        "status": "PASS",
+        "toggles": 20,
+        "coverage": [
+          {
+            "ms": 14050,
+            "seconds": 0,
+            "state": "running"
+          },
+          {
+            "ms": 14616,
+            "seconds": 0,
+            "state": "running"
+          },
+          {
+            "ms": 15169,
+            "seconds": 0,
+            "state": "running"
+          },
+          {
+            "ms": 15755,
+            "seconds": 0,
+            "state": "running"
+          },
+          {
+            "ms": 16307,
+            "seconds": 0,
+            "state": "running"
+          },
+          {
+            "ms": 16991,
+            "seconds": 0,
+            "state": "running"
+          },
+          {
+            "ms": 17556,
+            "seconds": 0,
+            "state": "running"
+          },
+          {
+            "ms": 18202,
+            "seconds": 4.179591836734694,
+            "state": "running"
+          },
+          {
+            "ms": 18819,
+            "seconds": 4.179591836734694,
+            "state": "running"
+          },
+          {
+            "ms": 19427,
+            "seconds": 4.179591836734694,
+            "state": "running"
+          },
+          {
+            "ms": 19991,
+            "seconds": 4.179591836734694,
+            "state": "running"
+          },
+          {
+            "ms": 20558,
+            "seconds": 4.179591836734694,
+            "state": "running"
+          },
+          {
+            "ms": 21182,
+            "seconds": 10.448979591836734,
+            "state": "running"
+          },
+          {
+            "ms": 21791,
+            "seconds": 10.448979591836734,
+            "state": "running"
+          },
+          {
+            "ms": 22354,
+            "seconds": 10.448979591836734,
+            "state": "running"
+          },
+          {
+            "ms": 23041,
+            "seconds": 10.448979591836734,
+            "state": "running"
+          },
+          {
+            "ms": 23628,
+            "seconds": 10.448979591836734,
+            "state": "running"
+          },
+          {
+            "ms": 24209,
+            "seconds": 16.718367346938777,
+            "state": "running"
+          },
+          {
+            "ms": 24862,
+            "seconds": 16.718367346938777,
+            "state": "running"
+          },
+          {
+            "ms": 25468,
+            "seconds": 16.718367346938777,
+            "state": "running"
+          },
+          {
+            "ms": 26103,
+            "seconds": 16.718367346938777,
+            "state": "running"
+          },
+          {
+            "ms": 26708,
+            "seconds": 18.808163265306124,
+            "state": "running"
+          },
+          {
+            "ms": 27313,
+            "seconds": 22.987755102040815,
+            "state": "running"
+          },
+          {
+            "ms": 27878,
+            "seconds": 22.987755102040815,
+            "state": "running"
+          },
+          {
+            "ms": 28428,
+            "seconds": 22.987755102040815,
+            "state": "running"
+          },
+          {
+            "ms": 29058,
+            "seconds": 22.987755102040815,
+            "state": "running"
+          },
+          {
+            "ms": 29609,
+            "seconds": 22.987755102040815,
+            "state": "running"
+          },
+          {
+            "ms": 30188,
+            "seconds": 27.16734693877551,
+            "state": "running"
+          },
+          {
+            "ms": 30807,
+            "seconds": 27.16734693877551,
+            "state": "running"
+          },
+          {
+            "ms": 31408,
+            "seconds": 27.16734693877551,
+            "state": "running"
+          },
+          {
+            "ms": 31975,
+            "seconds": 27.16734693877551,
+            "state": "running"
+          },
+          {
+            "ms": 32550,
+            "seconds": 27.16734693877551,
+            "state": "running"
+          },
+          {
+            "ms": 33195,
+            "seconds": 33.436734693877554,
+            "state": "running"
+          },
+          {
+            "ms": 33767,
+            "seconds": 33.436734693877554,
+            "state": "running"
+          },
+          {
+            "ms": 34394,
+            "seconds": 33.436734693877554,
+            "state": "running"
+          },
+          {
+            "ms": 34958,
+            "seconds": 33.436734693877554,
+            "state": "running"
+          },
+          {
+            "ms": 35607,
+            "seconds": 33.436734693877554,
+            "state": "running"
+          },
+          {
+            "ms": 36228,
+            "seconds": 39.70612244897959,
+            "state": "running"
+          },
+          {
+            "ms": 36778,
+            "seconds": 39.70612244897959,
+            "state": "running"
+          },
+          {
+            "ms": 50469,
+            "seconds": 62.69387755102041,
+            "state": "running"
+          },
+          {
+            "ms": 51507,
+            "seconds": 62.69387755102041,
+            "state": "running"
+          },
+          {
+            "ms": 52606,
+            "seconds": 64.78367346938775,
+            "state": "running"
+          },
+          {
+            "ms": 53699,
+            "seconds": 68.96326530612245,
+            "state": "running"
+          },
+          {
+            "ms": 54757,
+            "seconds": 68.96326530612245,
+            "state": "running"
+          },
+          {
+            "ms": 55808,
+            "seconds": 68.96326530612245,
+            "state": "running"
+          },
+          {
+            "ms": 56939,
+            "seconds": 73.14285714285714,
+            "state": "running"
+          },
+          {
+            "ms": 57985,
+            "seconds": 73.14285714285714,
+            "state": "running"
+          },
+          {
+            "ms": 59029,
+            "seconds": 79.41224489795918,
+            "state": "running"
+          },
+          {
+            "ms": 60082,
+            "seconds": 79.41224489795918,
+            "state": "running"
+          },
+          {
+            "ms": 61127,
+            "seconds": 79.41224489795918,
+            "state": "running"
+          },
+          {
+            "ms": 62251,
+            "seconds": 85.68163265306123,
+            "state": "running"
+          },
+          {
+            "ms": 63357,
+            "seconds": 85.68163265306123,
+            "state": "running"
+          },
+          {
+            "ms": 64434,
+            "seconds": 85.68163265306123,
+            "state": "running"
+          },
+          {
+            "ms": 65517,
+            "seconds": 91.95102040816326,
+            "state": "running"
+          },
+          {
+            "ms": 66567,
+            "seconds": 91.95102040816326,
+            "state": "running"
+          },
+          {
+            "ms": 67669,
+            "seconds": 91.95102040816326,
+            "state": "running"
+          },
+          {
+            "ms": 68788,
+            "seconds": 96.13061224489796,
+            "state": "running"
+          },
+          {
+            "ms": 69925,
+            "seconds": 96.13061224489796,
+            "state": "running"
+          },
+          {
+            "ms": 70968,
+            "seconds": 96.13061224489796,
+            "state": "running"
+          },
+          {
+            "ms": 72071,
+            "seconds": 96.13061224489796,
+            "state": "running"
+          },
+          {
+            "ms": 73147,
+            "seconds": 102.4,
+            "state": "running"
+          },
+          {
+            "ms": 74219,
+            "seconds": 102.4,
+            "state": "running"
+          },
+          {
+            "ms": 75342,
+            "seconds": 102.4,
+            "state": "running"
+          },
+          {
+            "ms": 76468,
+            "seconds": 108.66938775510204,
+            "state": "running"
+          },
+          {
+            "ms": 77598,
+            "seconds": 108.66938775510204,
+            "state": "running"
+          },
+          {
+            "ms": 78637,
+            "seconds": 108.66938775510204,
+            "state": "running"
+          },
+          {
+            "ms": 79759,
+            "seconds": 114.93877551020408,
+            "state": "running"
+          },
+          {
+            "ms": 80869,
+            "seconds": 114.93877551020408,
+            "state": "running"
+          },
+          {
+            "ms": 81925,
+            "seconds": 114.93877551020408,
+            "state": "running"
+          },
+          {
+            "ms": 82980,
+            "seconds": 121.20816326530613,
+            "state": "running"
+          },
+          {
+            "ms": 84056,
+            "seconds": 121.20816326530613,
+            "state": "running"
+          },
+          {
+            "ms": 85157,
+            "seconds": 121.20816326530613,
+            "state": "running"
+          },
+          {
+            "ms": 86318,
+            "seconds": 125.38775510204081,
+            "state": "running"
+          },
+          {
+            "ms": 87359,
+            "seconds": 125.38775510204081,
+            "state": "running"
+          },
+          {
+            "ms": 88400,
+            "seconds": 125.38775510204081,
+            "state": "running"
+          },
+          {
+            "ms": 89443,
+            "seconds": 125.38775510204081,
+            "state": "running"
+          },
+          {
+            "ms": 90619,
+            "seconds": 131.65714285714284,
+            "state": "running"
+          },
+          {
+            "ms": 91657,
+            "seconds": 131.65714285714284,
+            "state": "running"
+          },
+          {
+            "ms": 92709,
+            "seconds": 131.65714285714284,
+            "state": "running"
+          },
+          {
+            "ms": 93788,
+            "seconds": 137.9265306122449,
+            "state": "running"
+          },
+          {
+            "ms": 94894,
+            "seconds": 137.9265306122449,
+            "state": "running"
+          }
+        ],
+        "firstOutputMs": 18202,
+        "firstMixMs": 36789,
+        "runtime": {
+          "accelerated": false,
+          "deviceKind": "cpu",
+          "fallbackReason": "The model cannot run using the current set of target devices, [Name: [qti-default], Type [4]],  ,[Name: [qti-dsp], Type [4]],  ,[Name: [qti-gpu], Type [3]],  ,[Name: [qti-hta], Type [4]],  ,",
+          "provider": "ONNX Runtime CPU"
+        },
+        "video": {
+          "srcCount": 1,
+          "pauses": [],
+          "emptied": [],
+          "waitings": [],
+          "advancedSeconds": 91.77231300000001
+        },
+        "mixedSamples": 494,
+        "maximumMixedDriftMs": 40.01599999999428,
+        "observedProducerSpeed": 1.7439490269586166,
+        "observedRatios": [
+          0.25,
+          0.5,
+          0.75,
+          1
+        ]
+      },
+      {
+        "id": "BV1Ph41147d7",
+        "title": "晴天",
+        "artist": "周杰伦",
+        "kind": "MV",
+        "status": "PASS",
+        "toggles": 20,
+        "coverage": [
+          {
+            "ms": 2327,
+            "seconds": 0,
+            "state": "running"
+          },
+          {
+            "ms": 2892,
+            "seconds": 0,
+            "state": "running"
+          },
+          {
+            "ms": 3550,
+            "seconds": 0,
+            "state": "running"
+          },
+          {
+            "ms": 4137,
+            "seconds": 0,
+            "state": "running"
+          },
+          {
+            "ms": 4701,
+            "seconds": 0,
+            "state": "running"
+          },
+          {
+            "ms": 5357,
+            "seconds": 0,
+            "state": "running"
+          },
+          {
+            "ms": 5929,
+            "seconds": 0,
+            "state": "running"
+          },
+          {
+            "ms": 6502,
+            "seconds": 4.179591836734694,
+            "state": "running"
+          },
+          {
+            "ms": 7096,
+            "seconds": 4.179591836734694,
+            "state": "running"
+          },
+          {
+            "ms": 7646,
+            "seconds": 4.179591836734694,
+            "state": "running"
+          },
+          {
+            "ms": 8219,
+            "seconds": 4.179591836734694,
+            "state": "running"
+          },
+          {
+            "ms": 8778,
+            "seconds": 4.179591836734694,
+            "state": "running"
+          },
+          {
+            "ms": 9357,
+            "seconds": 4.179591836734694,
+            "state": "running"
+          },
+          {
+            "ms": 9978,
+            "seconds": 10.448979591836734,
+            "state": "running"
+          },
+          {
+            "ms": 10560,
+            "seconds": 10.448979591836734,
+            "state": "running"
+          },
+          {
+            "ms": 11119,
+            "seconds": 10.448979591836734,
+            "state": "running"
+          },
+          {
+            "ms": 11696,
+            "seconds": 10.448979591836734,
+            "state": "running"
+          },
+          {
+            "ms": 12326,
+            "seconds": 10.448979591836734,
+            "state": "running"
+          },
+          {
+            "ms": 12911,
+            "seconds": 16.718367346938777,
+            "state": "running"
+          },
+          {
+            "ms": 13548,
+            "seconds": 16.718367346938777,
+            "state": "running"
+          },
+          {
+            "ms": 27736,
+            "seconds": 39.70612244897959,
+            "state": "running"
+          },
+          {
+            "ms": 28818,
+            "seconds": 39.70612244897959,
+            "state": "running"
+          },
+          {
+            "ms": 29876,
+            "seconds": 39.70612244897959,
+            "state": "running"
+          },
+          {
+            "ms": 30938,
+            "seconds": 45.97551020408163,
+            "state": "running"
+          },
+          {
+            "ms": 31989,
+            "seconds": 45.97551020408163,
+            "state": "running"
+          },
+          {
+            "ms": 33106,
+            "seconds": 45.97551020408163,
+            "state": "running"
+          },
+          {
+            "ms": 34248,
+            "seconds": 50.155102040816324,
+            "state": "running"
+          },
+          {
+            "ms": 35375,
+            "seconds": 50.155102040816324,
+            "state": "running"
+          },
+          {
+            "ms": 36436,
+            "seconds": 50.155102040816324,
+            "state": "running"
+          },
+          {
+            "ms": 37488,
+            "seconds": 56.42448979591837,
+            "state": "running"
+          },
+          {
+            "ms": 38668,
+            "seconds": 56.42448979591837,
+            "state": "running"
+          },
+          {
+            "ms": 39718,
+            "seconds": 56.42448979591837,
+            "state": "running"
+          },
+          {
+            "ms": 40787,
+            "seconds": 62.69387755102041,
+            "state": "running"
+          },
+          {
+            "ms": 41837,
+            "seconds": 62.69387755102041,
+            "state": "running"
+          },
+          {
+            "ms": 42949,
+            "seconds": 62.69387755102041,
+            "state": "running"
+          },
+          {
+            "ms": 44068,
+            "seconds": 68.96326530612245,
+            "state": "running"
+          },
+          {
+            "ms": 45126,
+            "seconds": 68.96326530612245,
+            "state": "running"
+          },
+          {
+            "ms": 46178,
+            "seconds": 68.96326530612245,
+            "state": "running"
+          },
+          {
+            "ms": 47240,
+            "seconds": 68.96326530612245,
+            "state": "running"
+          },
+          {
+            "ms": 48290,
+            "seconds": 73.14285714285714,
+            "state": "running"
+          },
+          {
+            "ms": 49398,
+            "seconds": 73.14285714285714,
+            "state": "running"
+          },
+          {
+            "ms": 50525,
+            "seconds": 73.14285714285714,
+            "state": "running"
+          },
+          {
+            "ms": 51568,
+            "seconds": 79.41224489795918,
+            "state": "running"
+          },
+          {
+            "ms": 52617,
+            "seconds": 79.41224489795918,
+            "state": "running"
+          },
+          {
+            "ms": 53696,
+            "seconds": 79.41224489795918,
+            "state": "running"
+          },
+          {
+            "ms": 54820,
+            "seconds": 85.68163265306123,
+            "state": "running"
+          },
+          {
+            "ms": 55946,
+            "seconds": 85.68163265306123,
+            "state": "running"
+          },
+          {
+            "ms": 57069,
+            "seconds": 85.68163265306123,
+            "state": "running"
+          },
+          {
+            "ms": 58201,
+            "seconds": 91.95102040816326,
+            "state": "running"
+          },
+          {
+            "ms": 59247,
+            "seconds": 91.95102040816326,
+            "state": "running"
+          },
+          {
+            "ms": 60356,
+            "seconds": 91.95102040816326,
+            "state": "running"
+          },
+          {
+            "ms": 61458,
+            "seconds": 96.13061224489796,
+            "state": "running"
+          },
+          {
+            "ms": 62602,
+            "seconds": 96.13061224489796,
+            "state": "running"
+          },
+          {
+            "ms": 63648,
+            "seconds": 96.13061224489796,
+            "state": "running"
+          },
+          {
+            "ms": 64746,
+            "seconds": 96.13061224489796,
+            "state": "running"
+          },
+          {
+            "ms": 65877,
+            "seconds": 102.4,
+            "state": "running"
+          },
+          {
+            "ms": 67005,
+            "seconds": 102.4,
+            "state": "running"
+          },
+          {
+            "ms": 68140,
+            "seconds": 104.48979591836735,
+            "state": "running"
+          },
+          {
+            "ms": 69256,
+            "seconds": 108.66938775510204,
+            "state": "running"
+          },
+          {
+            "ms": 70323,
+            "seconds": 108.66938775510204,
+            "state": "running"
+          },
+          {
+            "ms": 71372,
+            "seconds": 108.66938775510204,
+            "state": "running"
+          },
+          {
+            "ms": 72440,
+            "seconds": 114.93877551020408,
+            "state": "running"
+          }
+        ],
+        "firstOutputMs": 6502,
+        "firstMixMs": 13563,
+        "runtime": {
+          "accelerated": false,
+          "deviceKind": "cpu",
+          "fallbackReason": "The model cannot run using the current set of target devices, [Name: [qti-default], Type [4]],  ,[Name: [qti-dsp], Type [4]],  ,[Name: [qti-gpu], Type [3]],  ,[Name: [qti-hta], Type [4]],  ,",
+          "provider": "ONNX Runtime CPU"
+        },
+        "video": {
+          "srcCount": 1,
+          "pauses": [],
+          "emptied": [],
+          "waitings": [],
+          "advancedSeconds": 73.46368299999999
+        },
+        "mixedSamples": 499,
+        "maximumMixedDriftMs": 39.00499999999951,
+        "observedProducerSpeed": 1.6797473941197698,
+        "observedRatios": [
+          0.25,
+          0.5,
+          0.75,
+          1
+        ]
+      }
+    ],
+    "errors": [],
+    "status": "PASS",
+    "handshake": {
+      "capabilities": [
+        "auth",
+        "search",
+        "favorites",
+        "models",
+        "settings",
+        "scoped-snapshots-v2"
+      ],
+      "platform": "mobile",
+      "selectedProtocolVersion": 1
+    }
+  },
+  "liveAudioFormats": [
+    {
+      "videoId": "BV1aF41177Zk",
+      "codec": "aac",
+      "rate": "44100",
+      "channels": 2,
+      "containerBitrate": "129600"
+    },
+    {
+      "videoId": "BV1Ph41147d7",
+      "codec": "aac",
+      "rate": "44100",
+      "channels": 2,
+      "containerBitrate": "132587"
+    }
+  ]
+}

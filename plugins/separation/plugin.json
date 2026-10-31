@@ -1,0 +1,104 @@
+{
+  "manifestVersion": 1,
+  "id": "org.miaobb.separation",
+  "version": "1.0.0",
+  "name": "人声分离",
+  "description": "独立的 MDX 人声与伴奏处理插件，模型和缓存由插件管理。",
+  "sdk": "^1.0.0",
+  "targets": [],
+  "nodes": [
+    {
+      "id": "mix",
+      "name": "人声与伴奏混合",
+      "interface": "audio-node",
+      "abi": 1,
+      "latencyUs": 6000000,
+      "historyUs": 65000,
+      "ports": {
+        "inputs": [
+          {
+            "id": "audio",
+            "kind": "audio"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "mix",
+            "kind": "audio"
+          }
+        ]
+      }
+    },
+    {
+      "id": "separate",
+      "name": "人声与伴奏双输出",
+      "interface": "audio-node",
+      "abi": 1,
+      "latencyUs": 6000000,
+      "historyUs": 65000,
+      "ports": {
+        "inputs": [
+          {
+            "id": "audio",
+            "kind": "audio"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "instrumental",
+            "kind": "audio"
+          },
+          {
+            "id": "vocal",
+            "kind": "audio"
+          }
+        ]
+      }
+    }
+  ],
+  "ui": "panel.html",
+  "files": {},
+  "tasks": [
+    {
+      "id": "batch",
+      "name": "后台分离",
+      "abi": 1
+    },
+    {
+      "id": "migrate",
+      "name": "导入旧任务和产物",
+      "abi": 1
+    },
+    {
+      "id": "schedule",
+      "name": "自动规则调度",
+      "abi": 1
+    }
+  ],
+  "author": "miaoBBMusic",
+  "capabilities": [
+    "storage",
+    "media-source",
+    "background-tasks",
+    "events",
+    "app-info",
+    "native-player",
+    "download",
+    "gpu"
+  ],
+  "data": {
+    "version": 1,
+    "minReadable": 1,
+    "maxReadable": 1
+  },
+  "backgroundTasks": [
+    {
+      "kind": "schedule",
+      "triggers": [
+        "startup",
+        "system.conditions",
+        "accounts"
+      ]
+    }
+  ]
+}

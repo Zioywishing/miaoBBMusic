@@ -1,18 +1,36 @@
 import { computed, ref } from 'vue'
 import type { NativeServices } from '@/services/NativeServices'
+import { useSettingsStore } from '@/stores/settings'
 import { useAuthStore } from '@/stores/auth'
 import { useStorageStore } from '@/stores/storage'
 
 export function useSettingsPage(services: NativeServices, navigate: (path: string) => void = () => undefined) {
+  const settingsStore = useSettingsStore()
+  const busy = ref(false)
   const authStore = useAuthStore()
   const storageStore = useStorageStore()
   const message = ref('')
+  const loaded = ref(false)
   const actions = {
+    async load() {
+      try { storageStore.replace(await services.storage.usage()); loaded.value = true }
+      catch { message.value = '无法读取存储信息，请重试。' }
+    },
+    async setAppearance(followSystem: boolean) {
+      try { settingsStore.replace(await services.settings.update({ followSystem })) }
+      catch { message.value = '外观设置保存失败，请重试。' }
+    },
     async clearCache() {
+      if (busy.value) return 0
+      busy.value = true
+      try {
       const result = await services.cache.clear()
-      storageStore.replace((await services.app.getBootstrapSnapshot()).storage)
+      storageStore.replace(await services.storage.usage())
+      loaded.value = true
       message.value = `已清理 ${Math.round(result.clearedBytes / 1_000_000)} MB 缓存`
       return result.clearedBytes
+      } catch { message.value = '缓存清理失败，请重试。'; return 0 }
+      finally { busy.value = false }
     },
     async logout() {
       await services.auth.logout()
@@ -24,22 +42,20 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
   }
   return { vm: computed(() => {
     const usage = storageStore.usage
-    const mediaBytes = usage.mediaCacheBytes + usage.separationBytes
+    const mediaBytes = usage.mediaCacheBytes
     return {
       userName: authStore.user?.displayName ?? '未登录',
       loggedIn: authStore.status === 'authenticated',
       message: message.value,
       mediaStorage: {
-        label: '音乐与伴奏缓存',
+        label: '播放缓存',
         sizeLabel: formatSize(mediaBytes),
         widthStyle: ratio(mediaBytes, usage.totalBytes),
       },
-      modelStorage: {
-        label: '模型文件',
-        sizeLabel: formatSize(usage.modelBytes),
-        widthStyle: ratio(usage.modelBytes, usage.totalBytes),
-      },
-      totalStorageLabel: formatSize(usage.totalBytes),
+      totalStorageLabel: loaded.value ? formatSize(usage.totalBytes) : '未读取',
+      loaded: loaded.value,
+      followSystem: settingsStore.settings.followSystem,
+      busy: busy.value,
     }
   }), actions }
 }

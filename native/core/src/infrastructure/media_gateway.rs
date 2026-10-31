@@ -1,8 +1,6 @@
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::path::{Path as FilePath, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock};
+use std::sync::{Arc, RwLock};
 
 use axum::Router;
 use axum::body::{Body, HttpBody};
@@ -35,6 +33,7 @@ pub enum MediaGatewayError {
 
 #[derive(Clone)]
 struct MediaEntry {
+    identity:Arc<RwLock<serde_json::Value>>,
     source: MediaSource,
     content_type: HeaderValue,
 }
@@ -46,47 +45,8 @@ enum MediaSource {
     Remote {
         url: String,
         cookie_header: Option<HeaderValue>,
+        headers:Option<HeaderMap>,
     },
-    Live(Arc<LiveMedia>),
-}
-
-struct LiveMedia {
-    chunks: StdMutex<Vec<Vec<u8>>>,
-    completed: AtomicBool,
-    expected_pcm_bytes: AtomicU64,
-    notify: tokio::sync::Notify,
-}
-
-#[derive(Clone)]
-pub struct LiveMediaWriter {
-    media: Arc<LiveMedia>,
-}
-
-impl LiveMediaWriter {
-    pub fn set_expected_pcm_bytes(&self, expected_pcm_bytes: u64) {
-        let expected_pcm_bytes = expected_pcm_bytes.min(u64::from(u32::MAX) - 36);
-        self.media
-            .expected_pcm_bytes
-            .store(expected_pcm_bytes, Ordering::Release);
-        self.media.notify.notify_waiters();
-    }
-
-    pub fn push_pcm(&self, bytes: Vec<u8>) {
-        if bytes.is_empty() || self.media.completed.load(Ordering::Acquire) {
-            return;
-        }
-        self.media
-            .chunks
-            .lock()
-            .expect("live media lock poisoned")
-            .push(bytes);
-        self.media.notify.notify_waiters();
-    }
-
-    pub fn finish(&self) {
-        self.media.completed.store(true, Ordering::Release);
-        self.media.notify.notify_waiters();
-    }
 }
 
 pub struct NativeMediaGateway {
@@ -140,6 +100,8 @@ impl NativeMediaGateway {
             .is_some()
     }
 
+    pub fn resource_identity(&self,url:&str)->Option<serde_json::Value> {let token=url.strip_prefix(&format!("{}/media/",self.origin))?;let entry=self.entries.read().unwrap().get(token).cloned()?;let identity=entry.identity.read().unwrap().clone();Some(identity)}
+
     /// Only native-issued live registrations may be consumed by the media CLI.
     pub fn contains_registration(&self, url: &str) -> bool {
         let prefix = format!("{}/media/", self.origin);
@@ -188,7 +150,7 @@ impl NativeMediaGateway {
             .insert(
                 token.clone(),
                 MediaEntry {
-                    source: MediaSource::File(path.canonicalize()?),
+                    identity:Arc::new(RwLock::new(serde_json::Value::Null)),source: MediaSource::File(path.canonicalize()?),
                     content_type,
                 },
             );
@@ -221,23 +183,18 @@ impl NativeMediaGateway {
         self.register_source(
             MediaSource::Remote {
                 url: url.to_owned(),
-                cookie_header,
+                cookie_header,headers:None,
             },
             content_type,
         )
     }
 
-    pub fn register_live_wav(&self) -> Result<(String, LiveMediaWriter), MediaGatewayError> {
-        let media = Arc::new(LiveMedia {
-            chunks: StdMutex::new(Vec::new()),
-            completed: AtomicBool::new(false),
-            expected_pcm_bytes: AtomicU64::new(0),
-            notify: tokio::sync::Notify::new(),
-        });
-        let url = self.register_source(MediaSource::Live(media.clone()), "audio/wav")?;
-        Ok((url, LiveMediaWriter { media }))
+    /// Headers explicitly supplied by an installed trusted plugin. Unlike app
+    /// account injection this does not infer or restrict the credential origin.
+    pub fn register_remote_headers(&self,url:&str,content_type:&str,headers:HeaderMap)->Result<String,MediaGatewayError> {
+        let parsed=reqwest::Url::parse(url).map_err(|_|MediaGatewayError::InvalidMediaPath)?;if !["http","https"].contains(&parsed.scheme()) {return Err(MediaGatewayError::InvalidMediaPath);}
+        self.register_source(MediaSource::Remote {url:url.into(),cookie_header:None,headers:Some(headers)},content_type)
     }
-
     fn register_source(
         &self,
         source: MediaSource,
@@ -252,7 +209,7 @@ impl NativeMediaGateway {
             .insert(
                 token.clone(),
                 MediaEntry {
-                    source,
+                    identity:Arc::new(RwLock::new(serde_json::Value::Null)),source,
                     content_type,
                 },
             );
@@ -305,16 +262,17 @@ async fn serve_media(
     let Some(entry) = entry else {
         return response(StatusCode::NOT_FOUND, Body::empty(), &[], None);
     };
-    if let MediaSource::Remote { url, cookie_header } = &entry.source {
-        let Ok(upstream) = gateway
-            .remote_request(url, cookie_header.as_ref(), request_headers.get(RANGE))
-            .send()
+    if let MediaSource::Remote { url, cookie_header,headers } = &entry.source {
+        let request=if let Some(headers)=headers {let mut headers=headers.clone();if let Some(range)=request_headers.get(RANGE) {headers.insert(RANGE,range.clone());}gateway.remote_client.get(url).headers(headers)}else{gateway.remote_request(url,cookie_header.as_ref(),request_headers.get(RANGE))};
+        let Ok(upstream) = request.send()
             .await
         else {
             return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
         };
         let status = upstream.status();
         let headers = upstream.headers().clone();
+        let etag=headers.get(reqwest::header::ETAG).and_then(|value|value.to_str().ok()).filter(|etag|!etag.starts_with("W/"));
+        *entry.identity.write().unwrap()=serde_json::json!({"etag":etag,"verified":etag.is_some(),"kind":if etag.is_some() {"strong-etag"}else{"unverified"}});
         let mut builder = Response::builder()
             .status(status)
             .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
@@ -322,6 +280,7 @@ async fn serve_media(
             .header(ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
             .header(ACCEPT_RANGES, "bytes")
             .header(CONTENT_TYPE, entry.content_type);
+        for name in [reqwest::header::ETAG,reqwest::header::LAST_MODIFIED] {if let Some(value)=headers.get(&name) {builder=builder.header(name,value);}}
         if let Some(value) = headers.get(CONTENT_LENGTH) {
             builder = builder.header(CONTENT_LENGTH, value);
         }
@@ -331,59 +290,6 @@ async fn serve_media(
         return builder
             .body(Body::from_stream(upstream.bytes_stream()))
             .expect("valid proxy response");
-    }
-    if let MediaSource::Live(media) = &entry.source {
-        let media = media.clone();
-        let Some(expected_pcm_bytes) = wait_for_expected_pcm_bytes(&media).await else {
-            return response(StatusCode::GONE, Body::empty(), &[], None);
-        };
-        let expected_pcm_bytes = expected_pcm_bytes as u32;
-        let total = expected_pcm_bytes as usize + 44;
-        let requested_range = request_headers
-            .get(RANGE)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| parse_range(value, total));
-        let (start, end) = requested_range.unwrap_or((0, total - 1));
-        let header = wav_stream_header(expected_pcm_bytes);
-        let stream = async_stream::stream! {
-            let mut position = start;
-            while position <= end {
-                if position < header.len() {
-                    let slice_end = (end + 1).min(header.len());
-                    yield Ok::<_, Infallible>(header[position..slice_end].to_vec());
-                    position = slice_end;
-                    continue;
-                }
-                let notified = media.notify.notified();
-                if let Some(chunk) = live_pcm_slice(&media, position - header.len(), end + 1 - position) {
-                    position += chunk.len();
-                    yield Ok(chunk);
-                    continue;
-                }
-                if media.completed.load(Ordering::Acquire) {
-                    break;
-                }
-                notified.await;
-            }
-        };
-        let mut builder = Response::builder()
-            .status(if requested_range.is_some() {
-                StatusCode::PARTIAL_CONTENT
-            } else {
-                StatusCode::OK
-            })
-            .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header(ACCESS_CONTROL_ALLOW_HEADERS, "Range")
-            .header(ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
-            .header(ACCEPT_RANGES, "bytes")
-            .header(CONTENT_TYPE, entry.content_type)
-            .header(CONTENT_LENGTH, end + 1 - start);
-        if requested_range.is_some() {
-            builder = builder.header(CONTENT_RANGE, format!("bytes {start}-{end}/{total}"));
-        }
-        return builder
-            .body(Body::from_stream(stream))
-            .expect("valid live media response");
     }
     let mut file = match &entry.source {
         MediaSource::File(path) => match tokio::fs::File::open(path).await {
@@ -457,52 +363,6 @@ async fn serve_media(
     )
 }
 
-async fn wait_for_expected_pcm_bytes(media: &LiveMedia) -> Option<u64> {
-    loop {
-        let notified = media.notify.notified();
-        let expected = media.expected_pcm_bytes.load(Ordering::Acquire);
-        if expected > 0 {
-            return Some(expected);
-        }
-        if media.completed.load(Ordering::Acquire) {
-            return None;
-        }
-        notified.await;
-    }
-}
-
-fn live_pcm_slice(media: &LiveMedia, offset: usize, maximum: usize) -> Option<Vec<u8>> {
-    let chunks = media.chunks.lock().expect("live media lock poisoned");
-    let mut chunk_start = 0;
-    for chunk in chunks.iter() {
-        let chunk_end = chunk_start + chunk.len();
-        if offset < chunk_end {
-            let local_start = offset.saturating_sub(chunk_start);
-            let local_end = (local_start + maximum).min(chunk.len());
-            return Some(chunk[local_start..local_end].to_vec());
-        }
-        chunk_start = chunk_end;
-    }
-    None
-}
-
-fn wav_stream_header(expected_pcm_bytes: u32) -> Vec<u8> {
-    let mut header = Vec::with_capacity(44);
-    header.extend_from_slice(b"RIFF");
-    header.extend_from_slice(&(expected_pcm_bytes + 36).to_le_bytes());
-    header.extend_from_slice(b"WAVEfmt ");
-    header.extend_from_slice(&16_u32.to_le_bytes());
-    header.extend_from_slice(&1_u16.to_le_bytes());
-    header.extend_from_slice(&2_u16.to_le_bytes());
-    header.extend_from_slice(&44_100_u32.to_le_bytes());
-    header.extend_from_slice(&(44_100_u32 * 4).to_le_bytes());
-    header.extend_from_slice(&4_u16.to_le_bytes());
-    header.extend_from_slice(&16_u16.to_le_bytes());
-    header.extend_from_slice(b"data");
-    header.extend_from_slice(&expected_pcm_bytes.to_le_bytes());
-    header
-}
-
 fn response(
     status: StatusCode,
     body: Body,
@@ -551,21 +411,6 @@ fn parse_byte_range(value: &str, total: u64) -> Option<(u64, u64)> {
         end.parse::<u64>().ok()?.min(total - 1)
     };
     (start <= end).then_some((start, end))
-}
-
-fn parse_range(value: &str, total: usize) -> Option<(usize, usize)> {
-    let range = value.strip_prefix("bytes=")?;
-    let (start, end) = range.split_once('-')?;
-    let start: usize = start.parse().ok()?;
-    if start >= total {
-        return None;
-    }
-    let end = if end.is_empty() {
-        total - 1
-    } else {
-        end.parse().ok()?
-    };
-    Some((start, end.min(total - 1))).filter(|(start, end)| start <= end)
 }
 
 #[cfg(test)]

@@ -54,6 +54,7 @@ export function useVideoDetailPage(services: NativeServices, videoId: MaybeRefOr
     actions: {
       load,
       play,
+      deactivate: () => { playIntent++; favoriteDialogOpen.value = false },
       back: () => navigate('/search'),
       openFavorite: () => { favoriteDialogOpen.value = true },
       closeFavorite: () => { favoriteDialogOpen.value = false },

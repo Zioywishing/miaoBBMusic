@@ -1,4 +1,4 @@
-import { computed, ref, type ComponentPublicInstance } from 'vue'
+import { computed, getCurrentInstance, onActivated, onDeactivated, onBeforeUnmount, ref, type ComponentPublicInstance } from 'vue'
 import type { NativeServices } from '@/services/NativeServices'
 import { AppError } from '@/types/app'
 import { useCatalogStore } from '@/stores/catalog'
@@ -8,6 +8,10 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
   const query = ref(store.keyword)
   let observer: IntersectionObserver | null = null
   let visibilityCheck = 0
+  let trigger: Element | null = null
+  let active = true
+
+  function disconnect() { observer?.disconnect(); observer = null; window.clearTimeout(visibilityCheck) }
 
   async function run(append: boolean) {
     if (store.status === 'loading') return
@@ -34,23 +38,28 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
     },
     retry: () => run(false),
     setLoadMoreTrigger(element: Element | ComponentPublicInstance | null) {
-      observer?.disconnect()
-      observer = null
-      window.clearTimeout(visibilityCheck)
-      if (!(element instanceof Element)) return
+      disconnect()
+      trigger = element instanceof Element ? element : null
+      if (!trigger || !active) return
       observer = new IntersectionObserver((entries) => {
-        if (entries.some((entry) => entry.isIntersecting) && store.nextCursor && store.status === 'ready') {
+        if (active && entries.some((entry) => entry.isIntersecting) && store.nextCursor && store.status === 'ready') {
           void run(true)
         }
       }, { rootMargin: '360px 0px' })
-      observer.observe(element)
+      observer.observe(trigger)
       visibilityCheck = window.setTimeout(() => {
-        const bounds = element.getBoundingClientRect()
-        if (bounds.top <= window.innerHeight + 360 && bounds.bottom >= -360 && store.nextCursor && store.status === 'ready') {
+        const bounds = trigger?.getBoundingClientRect()
+        if (active && bounds && bounds.top <= window.innerHeight + 360 && bounds.bottom >= -360 && store.nextCursor && store.status === 'ready') {
           void run(true)
         }
       })
     },
+  }
+
+  if (getCurrentInstance()) {
+    onActivated(() => { active = true; actions.setLoadMoreTrigger(trigger) })
+    onDeactivated(() => { active = false; disconnect() })
+    onBeforeUnmount(disconnect)
   }
 
   const vm = computed(() => ({

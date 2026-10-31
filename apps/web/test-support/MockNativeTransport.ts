@@ -1,21 +1,5 @@
-import type {
-  AudioMode,
-  BootstrapSnapshotDto,
-  FavoriteNodeDto,
-  HybridErrorDto,
-  HybridEventDto,
-  ModelDto,
-  NativeMethod,
-  NativeMethodMap,
-  PlayerSessionDto,
-  RequestOf,
-  ResponseOf,
-  SearchPageDto,
-  SettingsDto,
-  TaskDto,
-  VideoDetailDto,
-  VideoSummaryDto,
-} from '@contracts/generated/hybrid'
+import type { BootstrapSnapshotDto, FavoriteNodeDto, HybridErrorDto, HybridEventDto, PlayerSessionDto, SearchPageDto, SettingsDto, VideoDetailDto, VideoSummaryDto } from '@contracts/generated/hybrid'
+import type { NativeMethod, NativeMethodMap, RequestOf, ResponseOf } from '@contracts/app-methods'
 import type { NativeEventListener, NativeTransport } from '@/hybrid/NativeTransport'
 
 interface MockNativeOptions {
@@ -62,14 +46,12 @@ function removeNode(root: FavoriteNodeDto, nodeId: string): boolean {
 
 export class MockNativeTransport implements NativeTransport {
   readonly #listeners = new Set<NativeEventListener>()
-  readonly #jobTickMs: number
   #sequence = 0
   #revision = 1
   #folderSequence = 0
   #snapshot: BootstrapSnapshotDto
 
   constructor(options: MockNativeOptions = {}) {
-    this.#jobTickMs = options.jobTickMs ?? 80
     this.#snapshot = {
       platform: options.platform ?? 'browser',
       auth: {
@@ -93,17 +75,10 @@ export class MockNativeTransport implements NativeTransport {
         durationMs: video.durationMs,
         coverResourceId: video.coverResourceId,
       })),
-      models: [
-        { id: 'uvr-karaoke-fast', name: 'UVR Karaoke Fast', version: '94440723', sizeBytes: 29_704_436, status: 'available', progressPermille: 0, active: false },
-        { id: 'uvr-karaoke-v2', name: 'UVR Karaoke 2', version: '94440723', sizeBytes: 52_786_726, status: 'available', progressPermille: 0, active: false },
-        { id: 'uvr-inst-hq3', name: 'UVR Instrumental HQ 3', version: '94440723', sizeBytes: 66_759_214, status: 'available', progressPermille: 0, active: false },
-      ],
-      settings: { wifiOnly: true, resumePlayback: true, autoProfile: true, followSystem: true },
-      tasks: [],
+      settings: { resumePlayback: true, followSystem: true },
       player: null,
       revision: '1',
-      storage: { mediaCacheBytes: 210_000_000, separationBytes: 176_000_000, modelBytes: 0, totalBytes: 386_000_000 },
-      inferenceRuntime: { deviceKind: 'gpu', provider: 'WebGPU (Vulkan)', accelerated: true },
+      storage: { mediaCacheBytes: 210_000_000, totalBytes: 210_000_000 },
     }
   }
 
@@ -121,7 +96,11 @@ export class MockNativeTransport implements NativeTransport {
   async #dispatch<M extends NativeMethod>(method: M, payload: NativeMethodMap[M]['request']): Promise<NativeMethodMap[M]['response']> {
     switch (method) {
       case 'system.handshake':
-        return { selectedProtocolVersion: 1, platform: this.#snapshot.platform, capabilities: ['auth', 'search', 'favorites', 'player', 'separation', 'models', 'settings'] } as NativeMethodMap[M]['response']
+        return { selectedProtocolVersion: 1, platform: this.#snapshot.platform, capabilities: ['auth', 'search', 'favorites', 'native-media-pipeline', 'plugins', 'settings'] } as NativeMethodMap[M]['response']
+      case 'app.getCoreSnapshot':
+        return this.#snapshot as NativeMethodMap[M]['response']
+      case 'storage.getUsage':
+        return this.#snapshot.storage as NativeMethodMap[M]['response']
       case 'app.getBootstrapSnapshot':
         return this.#snapshot as NativeMethodMap[M]['response']
       case 'auth.startQrLogin':
@@ -150,32 +129,15 @@ export class MockNativeTransport implements NativeTransport {
         return this.#renameFolder(payload as NativeMethodMap['favorite.renameNode']['request']) as NativeMethodMap[M]['response']
       case 'favorite.deleteNode':
         return this.#deleteFolder((payload as NativeMethodMap['favorite.deleteNode']['request']).nodeId) as NativeMethodMap[M]['response']
-      case 'player.createSession':
-        return this.#createPlayer(payload as NativeMethodMap['player.createSession']['request']) as NativeMethodMap[M]['response']
-      case 'player.updatePlaybackState':
-        return this.#updatePlayer(payload as NativeMethodMap['player.updatePlaybackState']['request']) as NativeMethodMap[M]['response']
-      case 'player.changeQuality':
-        return this.#updatePlayer({ quality: (payload as NativeMethodMap['player.changeQuality']['request']).quality }) as NativeMethodMap[M]['response']
-      case 'player.setAudioMode':
-        return this.#updatePlayer({ audioMode: (payload as NativeMethodMap['player.setAudioMode']['request']).audioMode }) as NativeMethodMap[M]['response']
-      case 'model.install':
-        return this.#startModelJob((payload as NativeMethodMap['model.install']['request']).modelId) as NativeMethodMap[M]['response']
-      case 'model.remove':
-        return this.#removeModel((payload as NativeMethodMap['model.remove']['request']).modelId) as NativeMethodMap[M]['response']
-      case 'separation.start':
-        return this.#startSeparationJob((payload as NativeMethodMap['separation.start']['request']).videoId) as NativeMethodMap[M]['response']
-      case 'separation.cancel':
-        return this.#cancelJob((payload as NativeMethodMap['separation.cancel']['request']).taskId) as NativeMethodMap[M]['response']
       case 'settings.update':
         this.#snapshot.settings = { ...this.#snapshot.settings, ...(payload as Partial<SettingsDto>) }
         this.#bump('settings.changed', this.#snapshot.settings)
         return this.#snapshot.settings as NativeMethodMap[M]['response']
       case 'cache.clear':
         this.#snapshot.storage.mediaCacheBytes = 0
-        this.#snapshot.storage.separationBytes = 0
-        this.#snapshot.storage.totalBytes = this.#snapshot.storage.modelBytes
+        this.#snapshot.storage.totalBytes = 0
         this.#bump('cache.statsChanged', { usedBytes: 0 })
-        return { clearedBytes: 386_000_000 } as NativeMethodMap[M]['response']
+        return { clearedBytes: 210_000_000 } as NativeMethodMap[M]['response']
       default:
         throw hybridError('METHOD_NOT_FOUND', 'validation', false)
     }
@@ -236,101 +198,6 @@ export class MockNativeTransport implements NativeTransport {
     return { revision: this.#bump('favorite.treeChanged', this.#snapshot.favorites) }
   }
 
-  #createPlayer(payload: NativeMethodMap['player.createSession']['request']): PlayerSessionDto {
-    const detail = this.#videoDetail(payload.videoId)
-    this.#snapshot.player = {
-      id: `player-${detail.id}`,
-      videoId: detail.id,
-      partId: payload.partId || detail.parts[0].id,
-      title: detail.title,
-      creator: detail.creator,
-      durationMs: detail.durationMs,
-      positionMs: 0,
-      playing: true,
-      quality: 80,
-      audioMode: 'original',
-      mediaUrl: 'data:audio/wav;base64,UklGRiwAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQgAAAAAAAAAAAAAAA==',
-      videoUrl: 'data:video/mp4;base64,',
-      audioUrl: '',
-    }
-    this.#bump('player.sessionChanged', this.#snapshot.player)
-    return this.#snapshot.player
-  }
-
-  #updatePlayer(patch: Partial<Pick<PlayerSessionDto, 'positionMs' | 'playing' | 'quality' | 'audioMode'>>): PlayerSessionDto {
-    if (!this.#snapshot.player) throw hybridError('PLAYER_NOT_READY', 'media', true)
-    this.#snapshot.player = { ...this.#snapshot.player, ...patch }
-    if (patch.audioMode) this.#snapshot.player.audioUrl = patch.audioMode === 'original' ? '' : this.#snapshot.player.mediaUrl
-    this.#bump('player.sessionChanged', this.#snapshot.player)
-    return this.#snapshot.player
-  }
-
-  #startModelJob(modelId: string): { taskId: string } {
-    const model = this.#snapshot.models.find((item) => item.id === modelId)
-    if (!model) throw hybridError('MODEL_NOT_FOUND', 'model', false)
-    model.status = 'installing'
-    model.progressPermille = 0
-    return this.#runJob('model', model)
-  }
-
-  #startSeparationJob(videoId: string): { taskId: string } {
-    this.#videoDetail(videoId)
-    return this.#runJob('separation')
-  }
-
-  #runJob(kind: 'model' | 'separation', model?: ModelDto): { taskId: string } {
-    const taskId = `${kind}-task-${this.#snapshot.tasks.length + 1}`
-    const task: TaskDto = { id: taskId, kind, status: 'running', progressPermille: 0, phase: 'downloading', playable: false }
-    this.#snapshot.tasks.push(task)
-    const timer = globalThis.setInterval(() => {
-      const current = this.#snapshot.tasks.find((item) => item.id === taskId)
-      if (!current || current.status !== 'running') {
-        globalThis.clearInterval(timer)
-        return
-      }
-      current.progressPermille = Math.min(1000, current.progressPermille + 250)
-      current.phase = current.progressPermille < 500 ? 'downloading' : 'separating'
-      if (kind === 'separation' && current.progressPermille >= 500) current.playable = true
-      if (model) model.progressPermille = current.progressPermille
-      this.#bump(`${kind}.progressChanged`, current)
-      if (current.progressPermille === 1000) {
-        current.status = 'completed'
-        current.phase = 'ready'
-        current.playable = kind === 'separation'
-        if (model) {
-          for (const candidate of this.#snapshot.models) {
-            candidate.status = candidate.id === model.id ? 'installed' : 'available'
-            candidate.progressPermille = candidate.id === model.id ? 1000 : 0
-            candidate.active = candidate.id === model.id
-          }
-          this.#snapshot.storage.modelBytes = model.sizeBytes
-          this.#snapshot.storage.totalBytes = this.#snapshot.storage.mediaCacheBytes + this.#snapshot.storage.separationBytes + model.sizeBytes
-        }
-        globalThis.clearInterval(timer)
-      }
-    }, this.#jobTickMs)
-    return { taskId }
-  }
-
-  #cancelJob(taskId: string): { cancelled: boolean } {
-    const task = this.#snapshot.tasks.find((item) => item.id === taskId)
-    if (!task) throw hybridError('TASK_NOT_FOUND', 'resource', false)
-    task.status = 'cancelled'
-    task.phase = 'cancelled'
-    this.#bump(`${task.kind}.progressChanged`, task)
-    return { cancelled: true }
-  }
-
-  #removeModel(modelId: string): { removed: boolean } {
-    const model = this.#snapshot.models.find((item) => item.id === modelId)
-    if (!model) throw hybridError('MODEL_NOT_FOUND', 'model', false)
-    model.status = 'available'
-    model.progressPermille = 0
-    model.active = false
-    this.#bump('model.progressChanged', model)
-    return { removed: true }
-  }
-
   #bump(topic: string, payload: unknown): string {
     this.#revision += 1
     this.#snapshot.revision = String(this.#revision)
@@ -346,4 +213,4 @@ export class MockNativeTransport implements NativeTransport {
 }
 
 export const mockVideoFixtures = VIDEO_FIXTURES
-export type MockAudioMode = AudioMode
+

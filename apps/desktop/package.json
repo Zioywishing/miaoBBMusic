@@ -1,7 +1,7 @@
 {
   "name": "miaobbmusic-desktop",
   "version": "0.1.0",
-  "description": "Bilibili 本地 KTV 播放器",
+  "description": "Bilibili 原生音视频播放器",
   "author": "miaoBBMusic",
   "desktopName": "miaoBBMusic.desktop",
   "private": true,
@@ -11,15 +11,16 @@
   },
   "main": "src/main.mjs",
   "scripts": {
-    "build:native": "cargo build --manifest-path ../../Cargo.toml -p miaobb-native-host",
+    "build:native": "node ../../tool/build-desktop-runtime.mjs",
     "dev": "npm run build:native && electron .",
     "test:cdp": "node cdp/run-desktop-cases.mjs",
     "test:cdp:live": "node cdp/run-live-source-smoke.mjs",
     "test:cdp:edge": "node cdp/run-packaged-edge-cases.mjs",
-    "prepare:release": "npm run build:media && npm --prefix ../web run build && cargo build --manifest-path ../../Cargo.toml -p miaobb-native-host --release",
+    "prepare:release": "npm run build:media && npm --prefix ../web run build && node ../../tool/build-desktop-runtime.mjs --release",
     "release:linux": "npm run prepare:release && electron-builder --linux AppImage",
     "verify:release": "bash tool/verify-release-appimage.sh",
-    "build:media": "python3 ../../tool/build-media-toolchain.py linux"
+    "build:media": "python3 ../../tool/build-media-toolchain.py linux",
+    "test:pipeline": "node ../../tool/plugin-pipeline/run-app-e2e.mjs --platform=desktop"
   },
   "devDependencies": {
     "electron": "44.2.0",
@@ -35,9 +36,19 @@
       "src/main.mjs",
       "src/preload.cjs",
       "src/native-sidecar.mjs",
+      "src/media-worker.mjs",
+      "src/native-video.mjs",
       "src/platform-conditions.mjs"
     ],
     "extraResources": [
+      {
+        "from": "../../target/release/miaobb-media-worker",
+        "to": "native/miaobb-media-worker"
+      },
+      {
+        "from": "../../target/release/miaobb-desktop-bridge.node",
+        "to": "native/miaobb-desktop-bridge.node"
+      },
       {
         "from": "../web/dist",
         "to": "web"
@@ -47,12 +58,8 @@
         "to": "native/miaobb-native-host"
       },
       {
-        "from": "../../target/release/libwebgpu_dawn.so",
-        "to": "native/libwebgpu_dawn.so"
-      },
-      {
-        "from": "../../target/media-toolchain/linux/bin",
-        "to": "native/media"
+        "from": "../../target/media-toolchain/linux/bin/media-toolchain-notices",
+        "to": "native/media-toolchain-notices"
       }
     ],
     "directories": {

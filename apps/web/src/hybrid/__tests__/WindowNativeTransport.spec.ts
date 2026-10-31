@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { reactive } from 'vue'
 import { WindowNativeTransport } from '@/hybrid/WindowNativeTransport'
 
 describe('WindowNativeTransport', () => {
@@ -29,4 +30,12 @@ describe('WindowNativeTransport', () => {
     expect(subscribe).toHaveBeenCalledWith(listener)
     expect(unsubscribe).toHaveBeenCalledOnce()
   })
+  it('passes reactive control DTOs as plain values across the Electron boundary', async () => {
+    const request=vi.fn(async (_method:string,payload:unknown)=>structuredClone(payload))
+    window.miaoNative={request}
+    const nodes=reactive([{pluginId:'org.example.gain',nodeId:'gain',parameters:{0:.8}}])
+    await new WindowNativeTransport().request('nativePlayer.setNodes',{nodes})
+    expect(request.mock.calls[0]?.[1]).toEqual({nodes:[{pluginId:'org.example.gain',nodeId:'gain',parameters:{0:.8}}]})
+  })
+
 })

@@ -1,6 +1,6 @@
 use miaobb_contracts::generated::{
     BootstrapSnapshotDto, FavoriteNodeDto, HybridErrorDto, HybridEventDto, HybridRequestEnvelope,
-    HybridResponseEnvelope, InferenceRuntimeDto, SettingsDto, StorageUsageDto,
+    HybridResponseEnvelope, SettingsDto, StorageUsageDto,
 };
 
 #[test]
@@ -14,37 +14,26 @@ fn generated_rust_dto_uses_the_same_camel_case_json_shape_as_hybrid() {
             children: vec![],
             video_ids: vec![],
         }),
-        models: vec![],
         settings: Some(SettingsDto {
-            wifi_only: true,
             resume_playback: true,
-            auto_profile: true,
             follow_system: true,
         }),
-        tasks: vec![],
         player: None,
         revision: "1".into(),
         storage: Some(StorageUsageDto {
             media_cache_bytes: 1,
-            separation_bytes: 2,
-            model_bytes: 3,
-            total_bytes: 6,
+            total_bytes: 1,
         }),
         favorite_videos: vec![],
-        inference_runtime: Some(InferenceRuntimeDto {
-            device_kind: "gpu".into(),
-            provider: "WebGPU (Vulkan)".into(),
-            accelerated: true,
-            fallback_reason: None,
-        }),
     };
 
     let json = serde_json::to_value(snapshot).unwrap();
     assert_eq!(json["platform"], "desktop");
     assert_eq!(json["favorites"]["videoIds"], serde_json::json!([]));
-    assert_eq!(json["settings"]["wifiOnly"], true);
-    assert_eq!(json["storage"]["totalBytes"], 6);
-    assert_eq!(json["inferenceRuntime"]["deviceKind"], "gpu");
+    assert_eq!(json["settings"]["resumePlayback"], true);
+    assert_eq!(json["storage"]["totalBytes"], 1);
+    assert!(json.get("models").is_none());
+    assert!(json.get("tasks").is_none());
 }
 
 #[test]
@@ -64,6 +53,7 @@ fn generated_hybrid_envelopes_and_events_use_one_camel_case_wire_contract() {
             retryable: true,
             user_action: Some("retry".into()),
             trace_id: "trace-1".into(),
+            message: Some("Source unavailable".into()),
         }),
         protocol_version: 1,
     };

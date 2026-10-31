@@ -19,10 +19,9 @@ pub struct StoredFavoriteVideo {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
-    pub wifi_only: bool,
     pub resume_playback: bool,
-    pub auto_profile: bool,
     pub follow_system: bool,
+    #[serde(default,flatten)]pub extra:std::collections::BTreeMap<String,serde_json::Value>,
 }
 
 impl FavoriteRepository for SqliteUserDataStore {
@@ -40,10 +39,9 @@ impl FavoriteRepository for SqliteUserDataStore {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            wifi_only: true,
             resume_playback: true,
-            auto_profile: true,
-            follow_system: true,
+            follow_system: false,
+            extra:Default::default(),
         }
     }
 }
@@ -85,6 +83,13 @@ impl SqliteUserDataStore {
         )?;
         Ok(Self { connection })
     }
+
+    pub fn read_all_state(&self)->Result<std::collections::BTreeMap<String,serde_json::Value>,StorageError> {
+        let mut statement=self.connection.prepare("SELECT state_key,state_json FROM app_state")?;
+        let rows=statement.query_map([],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))?;
+        let mut values=std::collections::BTreeMap::new();for row in rows {let (key,value)=row?;values.insert(key,serde_json::from_str(&value)?);}Ok(values)
+    }
+    pub fn read_state(&self,key:&str)->Result<Option<serde_json::Value>,StorageError> {self.load_json(key)}
 
     pub fn load_favorites(&self) -> Result<FavoriteTree, StorageError> {
         self.load_json("favorites")

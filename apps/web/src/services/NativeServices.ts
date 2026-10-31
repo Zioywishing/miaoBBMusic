@@ -1,12 +1,10 @@
-import { NativePlaybackResources } from '@/hybrid/playback/NativePlaybackResources'
-import { NativeArtifactResources } from '@/hybrid/playback/NativeArtifactResources'
-import type { SeparationEnsureRequest, SeparationCommand } from '@contracts/generated/miaobb/v2/playback'
+import type { CoreSnapshotDto } from '@contracts/app-methods'
+import type { NativePlayerOpen, ProcessingNodeSelection } from '@contracts/native-player'
 import type {
   BootstrapSnapshotDto,
   FavoriteNodeDto,
   FavoriteVideoDto,
   HybridErrorDto,
-  ModelDto,
   PlayerSessionDto,
   SearchPageDto,
   VideoDetailDto,
@@ -21,7 +19,6 @@ import {
   type AuthState,
   type FavoriteTreeNode,
   type FavoriteVideoModel,
-  type ModelItem,
   type PlayerSession,
   type SearchResultModel,
   type VideoCardModel,
@@ -61,10 +58,6 @@ function mapFavoriteVideo(dto: FavoriteVideoDto): FavoriteVideoModel {
   return { videoId: dto.id, bvid: dto.bvid, title: dto.title, authorName: dto.creator, durationMs: dto.durationMs, coverId: dto.coverResourceId }
 }
 
-function mapModel(dto: ModelDto): ModelItem {
-  return { modelId: dto.id, label: dto.name, version: dto.version, sizeBytes: dto.sizeBytes, status: dto.status, progress: dto.progressPermille / 10, active: dto.active }
-}
-
 function mapPlayer(dto: PlayerSessionDto | null): PlayerSession | null {
   if (!dto) return null
   return {
@@ -77,30 +70,21 @@ function mapPlayer(dto: PlayerSessionDto | null): PlayerSession | null {
     positionMs: dto.positionMs,
     playing: dto.playing,
     quality: dto.quality,
-    audioMode: dto.audioMode,
-    mediaUrl: dto.mediaUrl,
-    videoUrl: dto.videoUrl,
-    audioUrl: dto.audioUrl,
   }
 }
 
-function mapSnapshot(dto: BootstrapSnapshotDto): AppSnapshot {
+function mapCore(dto: CoreSnapshotDto) {
   return {
     platform: dto.platform,
     authStatus: dto.auth.status,
-    user: dto.auth.user ? { userId: dto.auth.user.id, displayName: dto.auth.user.name, avatarId: dto.auth.user.avatarResourceId } : null,
+    user: mapAuth(dto.auth).user,
     favoriteTree: mapFavorite(dto.favorites),
     favoriteVideos: dto.favoriteVideos.map(mapFavoriteVideo),
-    models: dto.models.map(mapModel),
     settings: { ...dto.settings },
-    tasks: dto.tasks.map((task) => ({ taskId: task.id, kind: task.kind, status: task.status, progress: task.progressPermille / 10, phase: task.phase, playable: task.playable, errorCode: task.errorCode })),
     player: mapPlayer(dto.player),
     revision: dto.revision,
-    storage: { ...dto.storage },
-    inferenceRuntime: { ...dto.inferenceRuntime },
   }
 }
-
 function mapAuth(dto: BootstrapSnapshotDto['auth']): AuthState {
   return {
     status: dto.status,
@@ -113,12 +97,31 @@ async function call<T>(operation: () => Promise<T>): Promise<T> {
     return await operation()
   } catch (error) {
     const nativeError = error as Partial<HybridErrorDto>
-    if (typeof nativeError.code === 'string') throw new AppError(nativeError.code, nativeError.retryable === true)
+    if (typeof nativeError.code === 'string') throw new AppError(nativeError.code, nativeError.retryable === true, nativeError.message)
     throw new AppError('UNEXPECTED_ERROR', false)
   }
 }
 
 export class NativeServices {
+  #videoReady: Promise<unknown> | undefined
+  readonly nativePlayer = {
+    reportOutputFailure: (error: string) => this.#transport.request('nativePlayer.reportOutputFailure', { error }),
+    fullscreen: (fullscreen: boolean) => this.#transport.request('nativePlayer.fullscreen', { fullscreen }),
+    attachVideo: () => this.#videoReady ??= this.#transport.request('nativePlayer.attachVideo', {}).catch(error => { this.#videoReady = undefined; throw error }),
+    detachVideo: async () => { this.#videoReady = undefined; return this.#transport.request('nativePlayer.detachVideo', {}) },
+    layout: (rect: { x: number; y: number; width: number; height: number; visible: boolean }) => this.#transport.request('nativePlayer.videoLayout', rect),
+    open: (request: NativePlayerOpen) => this.#transport.request('nativePlayer.open', request),
+    snapshot: () => this.#transport.request('nativePlayer.snapshot', {}),
+    play: () => this.#transport.request('nativePlayer.play', {}),
+    pause: () => this.#transport.request('nativePlayer.pause', {}),
+    stop: () => this.#transport.request('nativePlayer.stop', {}),
+    seek: (positionMs: number) => this.#transport.request('nativePlayer.seek', { positionMs }),
+    volume: (volume: number) => this.#transport.request('nativePlayer.volume', { volume }),
+    rate: (rate: number) => this.#transport.request('nativePlayer.rate', { rate }),
+    setGraph: (nodes: ProcessingNodeSelection[], edges: import('@contracts/native-player').ProcessingGraphEdge[], expectedRevision?: number) => this.#transport.request('nativePlayer.setGraph', { nodes, edges, expectedRevision }),
+    setNodes: (nodes: ProcessingNodeSelection[], expectedRevision?: number) => this.#transport.request('nativePlayer.setNodes', { nodes, expectedRevision }),
+    graph: () => this.#transport.request('nativePlayer.getGraph', {}),
+  }
   readonly #transport: NativeTransport
   readonly #listeners = new Set<(event: AppEvent) => void | Promise<void>>()
   #eventSequence = 0
@@ -137,19 +140,42 @@ export class NativeServices {
     },
   }
 
+  #handshake: Promise<void> | undefined
+  private handshake(): Promise<void> {
+    return this.#handshake ??= this.#transport.request('system.handshake', {
+      webBuildVersion: '0.2.0', protocolMinVersion: 1, protocolMaxVersion: 1,
+    }).then(result => {
+      if (result.selectedProtocolVersion !== 1) throw { code: 'PROTOCOL_VERSION_MISMATCH', retryable: false }
+    }).catch(error => { this.#handshake = undefined; throw error })
+  }
+
   readonly app = {
     getBootstrapSnapshot: (): Promise<AppSnapshot> => call(async () => {
-      const handshake = await this.#transport.request('system.handshake', {
-        webBuildVersion: '0.1.0',
-        protocolMinVersion: 1,
-        protocolMaxVersion: 1,
-      })
-      if (handshake.selectedProtocolVersion !== 1) {
-        throw { code: 'PROTOCOL_VERSION_MISMATCH', retryable: false }
-      }
-      return mapSnapshot(await this.#transport.request('app.getBootstrapSnapshot', {}))
+      await this.handshake()
+      const dto = await this.#transport.request('app.getBootstrapSnapshot', {}); return { ...mapCore(dto), storage: dto.storage }
+    }),
+    getCoreSnapshot: () => call(async () => {
+      await this.handshake()
+      return mapCore(await this.#transport.request('app.getCoreSnapshot', {}))
     }),
   }
+  readonly plugins = {
+    call: (id: string, method: string, payload: Record<string, unknown> = {}) => this.#transport.request('plugins.call', { id, method, payload }),
+    addRepository: (owner: string, repository: string) => this.#transport.request('plugins.addRepository', { source: { owner, repository, includePrerelease: false } }),
+    checkUpdate: (id: string, force = false) => this.#transport.request('plugins.checkUpdate', { id, force }),
+    pinVersion: (plugin: import('@contracts/plugin-methods').InstalledPlugin, version: string | null) => this.#transport.request('plugins.subscribe', { id: plugin.manifest.id, source: { ...plugin.source!, pinnedVersion: version } }),
+    downloadUpdate: (id: string) => this.#transport.request('plugins.downloadUpdate', { id }),
+    list: () => this.#transport.request('plugins.list', {}),
+    importLocal: async () => {
+      const { path } = await this.#transport.request('plugins.pickImport', {})
+      return path ? this.#transport.request('plugins.import', { path }) : null
+    },
+    setEnabled: (id: string, enabled: boolean) => this.#transport.request('plugins.setEnabled', { id, enabled }),
+    activatePending: (id: string) => this.#transport.request('plugins.activatePending', { id }),
+    panel: (id: string) => this.#transport.request('plugins.panel', { id }),
+    uninstall: (id: string, deleteData = false) => this.#transport.request('plugins.uninstall', { id, deleteData }),
+  }
+  readonly storage = { usage: () => call(() => this.#transport.request('storage.getUsage', {})) }
 
   readonly auth = {
     startQrLogin: () => this.#mutate('auth.changed', () => this.#transport.request('auth.startQrLogin', {})),
@@ -177,21 +203,8 @@ export class NativeServices {
       if (!part) throw new AppError('VIDEO_PART_NOT_FOUND', false)
       return { sessionId: 'resource:' + crypto.randomUUID(), videoId: input.videoId, partId: input.partId,
         title: video.title, authorName: video.authorName, durationMs: part.durationMs,
-        positionMs: 0, playing: false, quality: 80, audioMode: 'original', mediaUrl: '', videoUrl: '', audioUrl: '' }
+        positionMs: 0, playing: false, quality: 80 }
     },
-    resolve: (videoId: string, partId: string, quality: number) => NativePlaybackResources.resolve(this.#transport,
-      { source: { provider: 'bilibili', videoId, partId, sourceVersion: '' }, quality }),
-    artifact: (key: string) => NativeArtifactResources.acquire(this.#transport, key),
-    configuration: () => this.#transport.requestPlayback!('separation.configuration', {}),
-    ensure: (request: SeparationEnsureRequest) => this.#transport.requestPlayback!('separation.ensure', request),
-    task: (taskId: string) => this.#transport.requestPlayback!('separation.get', { taskId }),
-    command: (operation: 'pause' | 'cancel' | 'resume', request: SeparationCommand) => this.#transport.requestPlayback!(`separation.${operation}`, request),
-    releaseRequest: (requestId: string) => this.#transport.requestPlayback!('separation.releaseRequest', { requestId }),
-  }
-
-  readonly models = {
-    install: (modelId: string) => call(() => this.#transport.request('model.install', { modelId })),
-    remove: (modelId: string) => call(() => this.#transport.request('model.remove', { modelId })),
   }
 
   readonly settings = {

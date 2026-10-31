@@ -159,28 +159,20 @@ fn asynchronous_requests_are_bounded_owned_and_delivered_once() {
 }
 
 #[test]
-fn native_scheduler_permission_is_owned_by_retained_service_handle() {
-    use miaobb_native_host::ffi::{
-        miaobb_host_retain, miaobb_host_scheduler_busy, miaobb_host_scheduler_set,
-    };
+fn retained_service_handle_keeps_the_generic_host_available_after_ui_disposal() {
+    use miaobb_native_host::ffi::miaobb_host_retain;
     let temp = tempfile::tempdir().unwrap();
-    let config = CString::new(json!({"platform":"mobile","dataDir":temp.path(),"sourceMode":"bilibili",
-        "mediaExecutable":std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/media-toolchain/linux/bin/ffmpeg")}).to_string()).unwrap();
+    let config = CString::new(json!({"platform":"mobile","dataDir":temp.path(),"sourceMode":"bilibili"}).to_string()).unwrap();
     let ui = unsafe { miaobb_host_create(config.as_ptr()) };
     assert_ne!(ui, 0);
     let service = miaobb_host_retain(ui);
-    assert_eq!(miaobb_host_scheduler_set(service, 1), 1);
-    assert_eq!(miaobb_host_scheduler_set(service, 1), 1);
+    assert_ne!(service, 0);
     miaobb_host_destroy(ui);
-    assert!(miaobb_host_scheduler_busy(service) <= 1);
+    assert_eq!(request(service, "system.handshake", json!({}))["platform"], "mobile");
     let next_ui = unsafe { miaobb_host_create(config.as_ptr()) };
     assert_ne!(next_ui, 0);
     miaobb_host_destroy(service);
-    assert_eq!(miaobb_host_scheduler_set(service, 1), 0);
-    assert_eq!(miaobb_host_scheduler_busy(service), 2);
-    assert_eq!(
-        request(next_ui, "system.handshake", json!({}))["platform"],
-        "mobile"
-    );
+    assert_eq!(request(next_ui, "system.handshake", json!({}))["platform"], "mobile");
     miaobb_host_destroy(next_ui);
+    assert_eq!(miaobb_host_retain(next_ui), 0);
 }

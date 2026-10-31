@@ -61,6 +61,7 @@ final class HybridEnvelopeCodec {
         category: _requiredString(errorValue, 'category'),
         retryable: _requiredBool(errorValue, 'retryable'),
         traceId: _requiredString(errorValue, 'traceId'),
+        message: errorValue['message'] as String?,
         userAction: errorValue['userAction'] is String
             ? errorValue['userAction']! as String
             : null,
@@ -73,12 +74,13 @@ final class HybridEnvelopeCodec {
     return _encodeResponse(response);
   }
 
-  static String failure(String requestId, {int protocolVersion = 1}) =>
+  static String failure(String requestId, {int protocolVersion = 1, String? message}) =>
       _encodeResponse(
         HybridResponseEnvelope(
           requestId: requestId,
           error: HybridErrorDto(
             code: 'NATIVE_BRIDGE_FAILURE',
+            message: message,
             category: 'internal',
             retryable: true,
             traceId: 'mobile-$requestId',
@@ -99,6 +101,7 @@ final class HybridEnvelopeCodec {
             if (response.error.hasUserAction())
               'userAction': response.error.userAction,
             'traceId': response.error.traceId,
+            if (response.error.hasMessage()) 'message': response.error.message,
           },
         'protocolVersion': response.protocolVersion,
       });

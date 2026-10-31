@@ -1,0 +1,21 @@
+[package]
+name = "miaobb-desktop-bridge"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+
+[dependencies]
+napi = { version = "2", default-features = false, features = ["napi8"] }
+napi-derive = "2"
+libc = "0.2"
+miaobb-media-platform = { path = "../media-platform", default-features = false }
+
+[build-dependencies]
+napi-build = "2"
+
+[lints.rust]
+unsafe_code = "allow"

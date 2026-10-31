@@ -9,25 +9,18 @@ export class NativeSidecarHost {
   #closed = false
   #timeout
 
-  constructor({ binaryPath, dataDirectory, mediaExecutable, sourceMode = 'bilibili', requestTimeoutMs = 60_000 }) {
+  constructor({ binaryPath, dataDirectory, sourceMode = 'bilibili', requestTimeoutMs = 60_000 }) {
     if (!existsSync(binaryPath)) throw new Error(`Native sidecar not found: ${binaryPath}`)
     if (!Number.isFinite(requestTimeoutMs) || requestTimeoutMs <= 0) throw new Error('INVALID_REQUEST_TIMEOUT')
     this.#timeout = requestTimeoutMs
-    const {
-      MIAOBB_UVR_EXECUTABLE: _ignoredUvrExecutable,
-      MIAOBB_UVR_MODEL: _ignoredUvrModel,
-      MIAOBB_MEDIA_EXECUTABLE: _ignoredMediaExecutable,
-      ...inheritedEnvironment
-    } = process.env
     this.#child = spawn(binaryPath, [], {
       stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
       env: {
-        ...inheritedEnvironment,
+        ...process.env,
         MIAOBB_PLATFORM: 'desktop',
         MIAOBB_PLATFORM_CONDITIONS_FD: '3',
         MIAOBB_DATA_DIR: dataDirectory,
         MIAOBB_SOURCE_MODE: sourceMode,
-        ...(mediaExecutable ? { MIAOBB_MEDIA_EXECUTABLE: mediaExecutable } : {}),
       },
     })
     createInterface({ input: this.#child.stdout }).on('line', (line) => this.#resolve(line))
@@ -39,8 +32,8 @@ export class NativeSidecarHost {
   }
 
   // Private inherited descriptor; renderer RPC can never impersonate platform observations.
-  setConditions(charging, unmetered, idle) {
-    if (!this.#closed) this.#child.stdio[3].write(Buffer.from([Number(charging) | Number(unmetered) << 1 | Number(idle) << 2]))
+  setConditions(conditions) {
+    if (!this.#closed) this.#child.stdio[3].write(`${JSON.stringify(conditions)}\n`)
   }
 
   request(method, payload, protocolVersion = 1) {
@@ -65,6 +58,7 @@ export class NativeSidecarHost {
     this.#rejectAll(new Error('NATIVE_HOST_CLOSED'))
     this.#child.stdio[3].end()
     this.#child.stdin.end()
+    if (this.#child.exitCode === null) this.#child.kill('SIGTERM')
   }
 
   #rejectAll(error) {

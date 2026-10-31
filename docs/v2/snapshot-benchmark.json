@@ -1,0 +1,23 @@
+{
+  "files": 2000,
+  "samples": 30,
+  "unit": "ms",
+  "methods": {
+    "app.getBootstrapSnapshot": {
+      "median": 5.399,
+      "p95": 7.8
+    },
+    "app.getCoreSnapshot": {
+      "median": 0.513,
+      "p95": 0.555
+    },
+    "plugin.getSnapshot": {
+      "median": 0.595,
+      "p95": 0.756
+    },
+    "storage.getUsage": {
+      "median": 4.673,
+      "p95": 5.889
+    }
+  }
+}

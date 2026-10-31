@@ -1,0 +1,27 @@
+[package]
+name = "miaobb-separation-plugin"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+miaobb-plugin-contracts = { path = "../../packages/plugin-contracts/rust" }
+serde_json = "1"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+miaobb-plugin-sdk = { path = "../../packages/plugin-sdk/rust" }
+sha2 = "0.10"
+rusqlite = { version = "0.38", features = ["bundled"] }
+rustfft = "6.4.1"
+ndarray = "0.17"
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "ndarray", "download-binaries", "tls-rustls", "copy-dylibs", "webgpu"] }
+[target.'cfg(all(target_os = "android", target_arch = "aarch64"))'.dependencies]
+miaobb-separation-gpu = { path = "gpu" }
+
+[lints.rust]
+unsafe_code = "allow"

@@ -1,0 +1,38 @@
+[
+  {
+    "id": "uvr-karaoke-fast",
+    "name": "UVR Karaoke Fast",
+    "filename": "UVR_MDXNET_KARA.onnx",
+    "size_bytes": 29704436,
+    "url": "https://huggingface.co/notabilia/uvr5-models/resolve/94440723d4f98c98e1b767f7a20786a99e651ca3/UVR_MDXNET_KARA.onnx?download=true",
+    "sha256": "e3167c87333a48548413e972a286bf40bf5694001d2853861eb1435953f02d63",
+    "license_filename": "UVR_MDXNET_KARA.LICENSE",
+    "license_size_bytes": 1951,
+    "license_url": "https://huggingface.co/notabilia/uvr5-models/resolve/94440723d4f98c98e1b767f7a20786a99e651ca3/UVR_MDXNET_KARA.LICENSE?download=true",
+    "license_sha256": "243174e0ad588d53859d4fbc6261bbaab57b5801386bd7f776a182240c774c89"
+  },
+  {
+    "id": "uvr-karaoke-v2",
+    "name": "UVR Karaoke 2",
+    "filename": "UVR_MDXNET_KARA_2.onnx",
+    "size_bytes": 52786726,
+    "url": "https://huggingface.co/notabilia/uvr5-models/resolve/94440723d4f98c98e1b767f7a20786a99e651ca3/UVR_MDXNET_KARA_2.onnx?download=true",
+    "sha256": "bf32e15105a09c0f7dddd2b67346146334d6f3ecb399ed7638eba2ab07cbf5f4",
+    "license_filename": "UVR_MDXNET_KARA_2.LICENSE",
+    "license_size_bytes": 1955,
+    "license_url": "https://huggingface.co/notabilia/uvr5-models/resolve/94440723d4f98c98e1b767f7a20786a99e651ca3/UVR_MDXNET_KARA_2.LICENSE?download=true",
+    "license_sha256": "e0623884ebc12474850ed39b9d4ba63ed8fc5fe157ff0f65d9c5dfdbdda8cd85"
+  },
+  {
+    "id": "uvr-inst-hq3",
+    "name": "UVR Instrumental HQ 3",
+    "filename": "UVR-MDX-NET-Inst_HQ_3.onnx",
+    "size_bytes": 66759214,
+    "url": "https://huggingface.co/notabilia/uvr5-models/resolve/94440723d4f98c98e1b767f7a20786a99e651ca3/UVR-MDX-NET-Inst_HQ_3.onnx?download=true",
+    "sha256": "317554b07fe1ea5279a77f2b1520a41ea4b93432560c4ffd08792c30fddf9adc",
+    "license_filename": "UVR-MDX-NET-Inst_HQ_3.LICENSE",
+    "license_size_bytes": 1963,
+    "license_url": "https://huggingface.co/notabilia/uvr5-models/resolve/94440723d4f98c98e1b767f7a20786a99e651ca3/UVR-MDX-NET-Inst_HQ_3.LICENSE?download=true",
+    "license_sha256": "1c2acb3d4b350e70123e432794b555a95ec6f1721b560cbb43f3c83be5dd4ba5"
+  }
+]

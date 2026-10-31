@@ -62,7 +62,7 @@ void main() {
       );
 
       final String createFolderEnvelope = jsonEncode(<String, Object?>{
-        'requestId': 'flutter-ffi-deduplicated-folder',
+        'requestId': 'flutter-ffi-folder',
         'method': 'favorite.createFolder',
         'payloadJson': jsonEncode(<String, Object?>{
           'parentId': 'root',
@@ -70,12 +70,8 @@ void main() {
         }),
         'protocolVersion': 1,
       });
-      final List<String> duplicateResponses =
-          await Future.wait(<Future<String>>[
-            bridge.handleEnvelope(createFolderEnvelope),
-            bridge.handleEnvelope(createFolderEnvelope),
-          ]);
-      expect(duplicateResponses[0], duplicateResponses[1]);
+      final String created = await bridge.handleEnvelope(createFolderEnvelope);
+      expect((jsonDecode(created) as Map<String, dynamic>)['error'], isNull);
       final String snapshotResponseJson = await bridge.handleEnvelope(
         jsonEncode(<String, Object?>{
           'requestId': 'flutter-ffi-snapshot-after-deduplication',

@@ -1,19 +1,16 @@
 <script setup lang="ts">
+import PageFrame from '@/components/app-shell/PageFrame.vue'
+import PlayerPluginList from '@/components/PlayerPluginList.vue'
 import { useRouter } from 'vue-router'
 import PlayerView from '@/pages/player/components/PlayerView.vue'
-import { useSegmentedPlayerPage } from '@/pages/player/hooks/useSegmentedPlayerPage'
+import { useNativePlayerPage } from '@/pages/player/hooks/useNativePlayerPage'
 import { useServices } from '@/services/context'
-
+import { navigateBack } from '@/app/navigation/back'
 const router = useRouter()
-const { vm, actions } = useSegmentedPlayerPage(useServices())
+const { vm, actions } = useNativePlayerPage(useServices())
 </script>
-
-<template>
-  <PlayerView v-if="vm.session" :session="vm.session" :separation-status="vm.separationStatus" :instrumental-pending="vm.instrumentalPending" :separation-title="vm.separationTitle" :separation-description="vm.separationDescription" :separation-progress-style="vm.separationProgressStyle" :playback-buffering="vm.playbackBuffering" :playback-error="vm.playbackError" :playback-failed="vm.playbackFailed" :desired-playing="vm.desiredPlaying" :volume="vm.volume" :volume-label="vm.volumeLabel" :playback-rate-label="vm.playbackRateLabel" @back="router.back" @retry="actions.retryPlayback" @toggle="actions.togglePlayback" @seek="actions.seek" @volume="actions.setVolume" @playback-rate="actions.cyclePlaybackRate" @quality="actions.changeQuality" @original="actions.setAudioMode('original')" @instrumental="actions.enableInstrumental" @cancel-separation="actions.cancelCurrentSeparation" @media-time="actions.captureMediaTime" @media-ended="actions.mediaEnded" @media-ready="actions.syncMedia" @fullscreen="actions.fullscreen" />
+<template><PageFrame immersive>
+  <PlayerView v-if="vm.session" :session="vm.session" :epoch="vm.epoch" :output-generation="vm.outputGeneration" :video-width="vm.videoWidth" :video-height="vm.videoHeight" :video-qualities="vm.videoQualities" :audio-qualities="vm.audioQualities" :audio-quality="vm.audioQuality" :quality-pending="vm.qualityPending" :playback-buffering="vm.playbackBuffering" :wait-reason="vm.waitReason" :playback-error="vm.playbackError" :playback-failed="vm.playbackFailed" :desired-playing="vm.desiredPlaying" :volume="vm.volume" :volume-label="vm.volumeLabel" :playback-rate-label="vm.playbackRateLabel" @back="navigateBack(router, `/video/${encodeURIComponent(vm.session.videoId)}`)" @retry="actions.retryPlayback" @toggle="actions.togglePlayback" @seek="actions.seek" @volume="actions.setVolume" @playback-rate="actions.cyclePlaybackRate" @quality="actions.changeQuality" @audio-quality="actions.changeAudioQuality" @fullscreen="actions.fullscreen" @error="actions.report"><template #plugins><PlayerPluginList :nodes="vm.nodes" :edges="vm.edges" :revision="vm.graphRevision" :apply-nodes="actions.setNodes" :apply-graph="actions.setGraph" /></template></PlayerView>
   <section v-else class="empty"><h1>还没有正在播放的视频</h1><button @click="router.push('/search')">去搜索</button></section>
-</template>
-
-<style scoped>
-.empty { min-height: 60vh; display: grid; place-items: center; align-content: center; gap: 18px; }.empty button { min-height: 44px; padding: 0 20px; color: #fff; background: var(--blue); border: 0; border-radius: 12px; }
-@media (max-width: 750px) { .empty { min-height: 80rem; gap: 3.2rem; }.empty h1 { font-size: 5.3333rem; }.empty button { min-height: 10.6667rem; padding: 0 4.2667rem; border-radius: 2.4rem; font-size: 3.4667rem; } }
-</style>
+</PageFrame></template>
+<style scoped>.empty { color: var(--ink); background: var(--surface); min-height: 100dvh; display: grid; justify-items: center; align-content: center; gap: 1.5rem; } .empty h1 { font-size: 1rem; }</style>

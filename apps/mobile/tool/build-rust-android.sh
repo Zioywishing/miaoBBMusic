@@ -41,24 +41,9 @@ export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="${ANDROID_TOOLCHAIN}/x86_64-lin
 export CC_x86_64_linux_android="${ANDROID_TOOLCHAIN}/x86_64-linux-android26-clang"
 export AR_x86_64_linux_android="${ANDROID_AR}"
 
-if [[ "${RUST_MODE}" == "production" ]]; then
-  python3 "${REPOSITORY_ROOT}/tool/build-media-toolchain.py" android
-  cargo build --manifest-path "${REPOSITORY_ROOT}/Cargo.toml" --package miaobb-native-host --target aarch64-linux-android "${CARGO_PROFILE_ARGS[@]}" "${CARGO_FEATURE_ARGS[@]}"
-else
-  cargo build --manifest-path "${REPOSITORY_ROOT}/Cargo.toml" --package miaobb-native-host --target x86_64-linux-android "${CARGO_PROFILE_ARGS[@]}" "${CARGO_FEATURE_ARGS[@]}"
-fi
-if [[ "${RUST_MODE}" == "production" ]]; then
-  install -Dm755 \
-    "${REPOSITORY_ROOT}/target/aarch64-linux-android/${OUTPUT_PROFILE}/libmiaobb_native_host.so" \
-    "${REPOSITORY_ROOT}/apps/mobile/android/app/src/main/jniLibs/arm64-v8a/libmiaobb_native_host.so"
-  install -Dm755 \
-    "${ANDROID_SYSROOT_LIB}/aarch64-linux-android/libc++_shared.so" \
-    "${REPOSITORY_ROOT}/apps/mobile/android/app/src/main/jniLibs/arm64-v8a/libc++_shared.so"
-  rm -f \
-    "${REPOSITORY_ROOT}/apps/mobile/android/app/src/main/jniLibs/x86_64/libmiaobb_native_host.so" \
-    "${REPOSITORY_ROOT}/apps/mobile/android/app/src/main/jniLibs/x86_64/libc++_shared.so"
-else
-  install -Dm755 \
-    "${REPOSITORY_ROOT}/target/x86_64-linux-android/${OUTPUT_PROFILE}/libmiaobb_native_host.so" \
-    "${REPOSITORY_ROOT}/apps/mobile/android/app/src/main/jniLibs/x86_64/libmiaobb_native_host.so"
-fi
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384"
+python3 "${REPOSITORY_ROOT}/tool/build-media-toolchain.py" android
+cargo build --manifest-path "${REPOSITORY_ROOT}/Cargo.toml" --package miaobb-native-host --package miaobb-media-worker --lib --target aarch64-linux-android "${CARGO_PROFILE_ARGS[@]}" "${CARGO_FEATURE_ARGS[@]}"
+NATIVE_OUTPUT="${REPOSITORY_ROOT}/apps/mobile/build/app/generated/native-libs/arm64-v8a"
+install -Dm755 "${REPOSITORY_ROOT}/target/aarch64-linux-android/${OUTPUT_PROFILE}/libmiaobb_media_worker.so" "${NATIVE_OUTPUT}/libmiaobb_media_worker.so"
+install -Dm755 "${REPOSITORY_ROOT}/target/aarch64-linux-android/${OUTPUT_PROFILE}/libmiaobb_native_host.so" "${NATIVE_OUTPUT}/libmiaobb_native_host.so"

@@ -1,0 +1,62 @@
+{
+  "manifestVersion": 1,
+  "id": "org.miaobb.examples.media-gain",
+  "version": "1.0.0",
+  "name": "音视频 GPU 示例",
+  "author": "miaoBBMusic",
+  "description": "原始音频直通，原始视频 GPU 增益；用于组合流水线。",
+  "sdk": "^1.0.0",
+  "targets": [
+    {
+      "platform": "linux-x64",
+      "nativeEntry": "native/libplugin.so"
+    },
+    {
+      "platform": "android-arm64",
+      "nativeEntry": "native/libplugin.so",
+      "minSystem": 26
+    }
+  ],
+  "capabilities": [
+    "gpu"
+  ],
+  "files": {},
+  "nodes": [
+    {
+      "id": "gain",
+      "name": "音视频增益",
+      "interface": "media-node",
+      "abi": 1,
+      "ports": {
+        "inputs": [
+          {
+            "id": "audio",
+            "kind": "audio"
+          },
+          {
+            "id": "video",
+            "kind": "video"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "audio",
+            "kind": "audio",
+            "dependencies": [
+              0
+            ],
+            "latencyUs": 0
+          },
+          {
+            "id": "video",
+            "kind": "video",
+            "dependencies": [
+              1
+            ],
+            "latencyUs": 0
+          }
+        ]
+      }
+    }
+  ]
+}

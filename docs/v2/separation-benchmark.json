@@ -1,0 +1,487 @@
+{
+  "date": "2026-10-29",
+  "platform": "Linux",
+  "provider": "WebGPU (Vulkan)",
+  "model": "UVR-MDX-NET-Inst_HQ_3.onnx",
+  "notes": [
+    "Selected successful runs after CDN fallback and quality-switch measurement fixes; earlier failed runs are retained in artifacts.",
+    "E2E output was muted; assertions cover actual decoders, audio graph and video continuity, not subjective listening quality.",
+    "Codec samples are controlled 18-second transcodes starting at 45 seconds, not native lossless Bilibili streams."
+  ],
+  "videos": [
+    {
+      "id": "BV1q44y1T79h",
+      "artist": "苏打绿 / 鱼丁糸",
+      "title": "小情歌",
+      "kind": "官方 MV",
+      "quality": 80,
+      "status": "PASS",
+      "toggles": 20,
+      "firstOutputMs": 17642,
+      "firstMixMs": 20815,
+      "video": {
+        "srcCount": 1,
+        "pauses": [],
+        "emptied": [],
+        "waitings": [],
+        "advancedSeconds": 87.531438
+      },
+      "maximumMixedDriftMs": 35.66800000000114,
+      "runtime": {
+        "accelerated": true,
+        "deviceKind": "gpu",
+        "fallbackReason": null,
+        "provider": "WebGPU (Vulkan)"
+      },
+      "sourceReport": "artifacts/separation-mix-retest/report.json",
+      "observedRatios": [
+        0.25,
+        0.5,
+        0.75,
+        1.0
+      ],
+      "audio": {
+        "codec_name": "aac",
+        "profile": "LC",
+        "sample_rate": "44100",
+        "channels": 2,
+        "containerBitrate": 129633
+      }
+    },
+    {
+      "id": "BV1aF41177Zk",
+      "artist": "苏打绿",
+      "title": "无与伦比的美丽",
+      "kind": "合唱现场",
+      "quality": 64,
+      "status": "PASS",
+      "toggles": 20,
+      "firstOutputMs": 18133,
+      "firstMixMs": 26764,
+      "video": {
+        "srcCount": 1,
+        "pauses": [],
+        "emptied": [],
+        "waitings": [],
+        "advancedSeconds": 92.357521
+      },
+      "maximumMixedDriftMs": 37.33700000000795,
+      "runtime": {
+        "accelerated": true,
+        "deviceKind": "gpu",
+        "fallbackReason": null,
+        "provider": "WebGPU (Vulkan)"
+      },
+      "sourceReport": "artifacts/separation-mix-four/report.json",
+      "observedRatios": [
+        0.25,
+        0.5,
+        0.75,
+        1.0
+      ],
+      "audio": {
+        "codec_name": "aac",
+        "profile": "LC",
+        "sample_rate": "44100",
+        "channels": 2,
+        "containerBitrate": 129600
+      }
+    },
+    {
+      "id": "BV1Ph41147d7",
+      "artist": "周杰伦",
+      "title": "晴天",
+      "kind": "MV",
+      "quality": 80,
+      "status": "PASS",
+      "toggles": 20,
+      "firstOutputMs": 72722,
+      "firstMixMs": 127142,
+      "video": {
+        "srcCount": 1,
+        "pauses": [],
+        "emptied": [],
+        "waitings": [],
+        "advancedSeconds": 192.93935299999998
+      },
+      "maximumMixedDriftMs": 40.20099999999616,
+      "runtime": {
+        "accelerated": true,
+        "deviceKind": "gpu",
+        "fallbackReason": null,
+        "provider": "WebGPU (Vulkan)"
+      },
+      "sourceReport": "artifacts/separation-mix-four/report.json",
+      "observedRatios": [
+        0.25,
+        0.5,
+        0.74,
+        0.75,
+        0.99,
+        1.0
+      ],
+      "audio": {
+        "codec_name": "aac",
+        "profile": "LC",
+        "sample_rate": "44100",
+        "channels": 2,
+        "containerBitrate": 132587
+      }
+    },
+    {
+      "id": "BV1Fu41117eJ",
+      "artist": "周杰伦",
+      "title": "七里香",
+      "kind": "现场",
+      "quality": 64,
+      "status": "PASS",
+      "toggles": 20,
+      "firstOutputMs": 17483,
+      "firstMixMs": 25027,
+      "video": {
+        "srcCount": 1,
+        "pauses": [],
+        "emptied": [],
+        "waitings": [],
+        "advancedSeconds": 91.531203
+      },
+      "maximumMixedDriftMs": 37.85700000000247,
+      "runtime": {
+        "accelerated": true,
+        "deviceKind": "gpu",
+        "fallbackReason": null,
+        "provider": "WebGPU (Vulkan)"
+      },
+      "sourceReport": "artifacts/separation-mix-quality-settled/report.json",
+      "observedRatios": [
+        0.25,
+        0.49,
+        0.5,
+        0.75,
+        0.99,
+        1
+      ],
+      "audio": {
+        "codec_name": "aac",
+        "profile": "LC",
+        "sample_rate": "48000",
+        "channels": 2,
+        "containerBitrate": 319097
+      }
+    }
+  ],
+  "formats": [
+    {
+      "audioSeconds": 18.026666666666667,
+      "chunks": [
+        [
+          2.5024621910000002,
+          1019904,
+          true
+        ],
+        [
+          4.74181642,
+          1019904,
+          true
+        ],
+        [
+          6.979623539,
+          1019904,
+          true
+        ],
+        [
+          9.209395581,
+          120192,
+          true
+        ]
+      ],
+      "decodeSeconds": 0.031341388,
+      "elapsedSeconds": 9.210054823,
+      "file": "sodagreen-aac64-48k.m4a",
+      "firstChunkSeconds": 2.5024621910000002,
+      "model": "UVR-MDX-NET-Inst_HQ_3.onnx",
+      "modelPrepareSeconds": 0.185154108,
+      "nonSilent": true,
+      "runtime": {
+        "accelerated": true,
+        "fallbackReason": null,
+        "provider": "WebGPU (Vulkan)"
+      },
+      "speed": 1.9572811468667048,
+      "steadySpeed": 1.825527969717001
+    },
+    {
+      "audioSeconds": 18.041904761904764,
+      "chunks": [
+        [
+          2.267400429,
+          1019904,
+          true
+        ],
+        [
+          4.507402133,
+          1019904,
+          true
+        ],
+        [
+          6.742950539,
+          1019904,
+          true
+        ],
+        [
+          8.9662123,
+          122880,
+          true
+        ]
+      ],
+      "decodeSeconds": 0.029518077,
+      "elapsedSeconds": 8.966984081,
+      "file": "sodagreen-aac192-44k.m4a",
+      "firstChunkSeconds": 2.267400429,
+      "model": "UVR-MDX-NET-Inst_HQ_3.onnx",
+      "modelPrepareSeconds": 2e-06,
+      "nonSilent": true,
+      "runtime": {
+        "accelerated": true,
+        "fallbackReason": null,
+        "provider": "WebGPU (Vulkan)"
+      },
+      "speed": 2.012037112916646,
+      "steadySpeed": 1.8299847708837553
+    },
+    {
+      "audioSeconds": 17.99997732426304,
+      "chunks": [
+        [
+          2.250297386,
+          1019904,
+          true
+        ],
+        [
+          4.487603735,
+          1019904,
+          true
+        ],
+        [
+          6.729190555,
+          1019904,
+          true
+        ],
+        [
+          8.952293164,
+          115484,
+          true
+        ]
+      ],
+      "decodeSeconds": 0.015999674,
+      "elapsedSeconds": 8.952940784,
+      "file": "sodagreen-mp3-96-mono.mp3",
+      "firstChunkSeconds": 2.250297386,
+      "model": "UVR-MDX-NET-Inst_HQ_3.onnx",
+      "modelPrepareSeconds": 1.859e-06,
+      "nonSilent": true,
+      "runtime": {
+        "accelerated": true,
+        "fallbackReason": null,
+        "provider": "WebGPU (Vulkan)"
+      },
+      "speed": 2.010510038939518,
+      "steadySpeed": 1.8228940272170577
+    },
+    {
+      "audioSeconds": 18.000000000000004,
+      "chunks": [
+        [
+          2.266366773,
+          1019904,
+          true
+        ],
+        [
+          4.4974465630000005,
+          1019904,
+          true
+        ],
+        [
+          6.733784606,
+          1019904,
+          true
+        ],
+        [
+          8.952968878,
+          115488,
+          true
+        ]
+      ],
+      "decodeSeconds": 0.029118792,
+      "elapsedSeconds": 8.953650196,
+      "file": "sodagreen-flac24-48k.flac",
+      "firstChunkSeconds": 2.266366773,
+      "model": "UVR-MDX-NET-Inst_HQ_3.onnx",
+      "modelPrepareSeconds": 1.868e-06,
+      "nonSilent": true,
+      "runtime": {
+        "accelerated": true,
+        "fallbackReason": null,
+        "provider": "WebGPU (Vulkan)"
+      },
+      "speed": 2.010353275588253,
+      "steadySpeed": 1.8270844107629818
+    },
+    {
+      "audioSeconds": 18.026666666666667,
+      "chunks": [
+        [
+          2.261268338,
+          1019904,
+          true
+        ],
+        [
+          4.499472289,
+          1019904,
+          true
+        ],
+        [
+          6.741732985,
+          1019904,
+          true
+        ],
+        [
+          8.961963296,
+          120192,
+          true
+        ]
+      ],
+      "decodeSeconds": 0.025607374999999998,
+      "elapsedSeconds": 8.962625818,
+      "file": "jay-aac64-48k.m4a",
+      "firstChunkSeconds": 2.261268338,
+      "model": "UVR-MDX-NET-Inst_HQ_3.onnx",
+      "modelPrepareSeconds": 1.876e-06,
+      "nonSilent": true,
+      "runtime": {
+        "accelerated": true,
+        "fallbackReason": null,
+        "provider": "WebGPU (Vulkan)"
+      },
+      "speed": 2.0113153257456085,
+      "steadySpeed": 1.82722649787423
+    },
+    {
+      "audioSeconds": 18.041904761904764,
+      "chunks": [
+        [
+          2.269053863,
+          1019904,
+          true
+        ],
+        [
+          4.501908146,
+          1019904,
+          true
+        ],
+        [
+          6.737397856,
+          1019904,
+          true
+        ],
+        [
+          8.967324136,
+          122880,
+          true
+        ]
+      ],
+      "decodeSeconds": 0.028978275,
+      "elapsedSeconds": 8.968026464,
+      "file": "jay-aac192-44k.m4a",
+      "firstChunkSeconds": 2.269053863,
+      "model": "UVR-MDX-NET-Inst_HQ_3.onnx",
+      "modelPrepareSeconds": 2.076e-06,
+      "nonSilent": true,
+      "runtime": {
+        "accelerated": true,
+        "fallbackReason": null,
+        "provider": "WebGPU (Vulkan)"
+      },
+      "speed": 2.0118032472729293,
+      "steadySpeed": 1.8301516940958409
+    },
+    {
+      "audioSeconds": 17.99997732426304,
+      "chunks": [
+        [
+          2.252279786,
+          1019904,
+          true
+        ],
+        [
+          4.48804217,
+          1019904,
+          true
+        ],
+        [
+          6.725498065,
+          1019904,
+          true
+        ],
+        [
+          8.953958645,
+          115484,
+          true
+        ]
+      ],
+      "decodeSeconds": 0.017670852,
+      "elapsedSeconds": 8.954635521,
+      "file": "jay-mp3-96-mono.mp3",
+      "firstChunkSeconds": 2.252279786,
+      "model": "UVR-MDX-NET-Inst_HQ_3.onnx",
+      "modelPrepareSeconds": 2.158e-06,
+      "nonSilent": true,
+      "runtime": {
+        "accelerated": true,
+        "fallbackReason": null,
+        "provider": "WebGPU (Vulkan)"
+      },
+      "speed": 2.0101295336979734,
+      "steadySpeed": 1.8229722652553364
+    },
+    {
+      "audioSeconds": 18.000000000000004,
+      "chunks": [
+        [
+          2.267265575,
+          1019904,
+          true
+        ],
+        [
+          4.505672931,
+          1019904,
+          true
+        ],
+        [
+          6.749553564,
+          1019904,
+          true
+        ],
+        [
+          8.980567709,
+          115488,
+          true
+        ]
+      ],
+      "decodeSeconds": 0.029868202,
+      "elapsedSeconds": 8.98125508,
+      "file": "jay-flac24-48k.flac",
+      "firstChunkSeconds": 2.267265575,
+      "model": "UVR-MDX-NET-Inst_HQ_3.onnx",
+      "modelPrepareSeconds": 2.059e-06,
+      "nonSilent": true,
+      "runtime": {
+        "accelerated": true,
+        "fallbackReason": null,
+        "provider": "WebGPU (Vulkan)"
+      },
+      "speed": 2.0041742317377764,
+      "steadySpeed": 1.819816859025163
+    }
+  ]
+}

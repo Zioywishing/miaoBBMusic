@@ -1,0 +1,134 @@
+syntax = "proto3";
+package miaobb.v2;
+
+// Metadata only. Media bytes and provider credentials never cross this boundary.
+message SourceKey {
+  string provider = 1;
+  string video_id = 2;
+  string part_id = 3;
+  string source_version = 4;
+}
+message MediaResolveRequest { SourceKey source = 1; uint32 quality = 2; optional uint32 audio_quality = 3; }
+message ResourceRequest { string resource_id = 1; }
+message Released { bool released = 1; }
+message SourceTimeline {
+  int64 origin_micros = 1;
+  int64 video_start_micros = 2;
+  int64 audio_start_micros = 3;
+  int64 duration_micros = 4;
+}
+message CoverageRange { uint64 start_ticks = 1; uint64 end_ticks = 2; }
+message FragmentDescriptor {
+  uint32 sequence = 1;
+  int64 start_ticks = 2;
+  uint64 duration_ticks = 3;
+  uint64 byte_length = 4;
+  string sha256 = 5;
+  string url = 6;
+}
+message TrackSnapshot {
+  string lease_id = 1;
+  string generation = 2;
+  uint64 revision = 3;
+  bool timeline_ready = 4;
+  string mime = 5;
+  uint32 timescale = 6;
+  int64 timestamp_offset_ticks = 7;
+  optional uint64 valid_duration_ticks = 8;
+  optional string init_url = 9;
+  optional string init_sha256 = 10;
+  repeated FragmentDescriptor fragments = 11;
+  repeated CoverageRange coverage = 12;
+  bool finalized = 13;
+  optional string error = 14;
+}
+message MediaQualitySelection {
+  uint32 video_quality = 1;
+  uint32 audio_quality = 2;
+  repeated uint32 video_qualities = 3;
+  repeated uint32 audio_qualities = 4;
+}
+message MediaResourceSnapshot {
+  string resource_id = 1;
+  SourceTimeline timeline = 2;
+  TrackSnapshot video = 3;
+  TrackSnapshot original = 4;
+  optional string error = 5;
+  MediaQualitySelection selection = 6;
+}
+message SeparationEnsureRequest {
+  SourceKey source = 1;
+  string model_hash = 2;
+  string processing_version = 3;
+  string request_id = 4;
+  int32 priority = 5;
+}
+message SeparationCommand {
+  string task_id = 1;
+  uint64 expected_revision = 2;
+  string request_id = 3;
+}
+message SeparationTaskRequest { string task_id = 1; }
+message SeparationReleaseRequest { string request_id = 1; }
+message SeparationTaskSnapshot {
+  string task_id = 1;
+  SourceKey source = 2;
+  optional string artifact_key = 3;
+  string provisional_key = 4;
+  string model_hash = 5;
+  string processing_version = 6;
+  string state = 7;
+  string phase = 8;
+  uint64 revision = 9;
+  uint64 generation = 10;
+  uint64 checkpoint = 11;
+  optional string error = 12;
+}
+message ArtifactRequest { string artifact_key = 1; optional uint64 known_revision = 2; }
+message LeaseRequest { string lease_id = 1; }
+message SchedulerPolicy {
+  uint64 revision = 1;
+  bool enabled = 2;
+  bool charging_only = 3;
+  bool wifi_only = 4;
+  bool idle_only = 5;
+  uint32 daily_budget_seconds = 6;
+  uint64 disk_budget_bytes = 7;
+}
+message EventRequest { string topic = 1; string epoch = 2; uint64 cursor = 3; }
+message ResourceEvent {
+  uint64 sequence = 1;
+  string topic = 2;
+  string object_id = 3;
+  uint64 revision = 4;
+  string generation = 5;
+}
+message EventBatch {
+  string epoch = 1;
+  uint64 cursor = 2;
+  bool resync_required = 3;
+  repeated ResourceEvent events = 4;
+}
+// Native-selected installed model and exact worker format; no frontend model paths.
+message SeparationConfiguration {
+  string model_id = 1;
+  string model_hash = 2;
+  string processing_version = 3;
+}
+message SchedulerStatus {
+  SchedulerPolicy policy = 1;
+  optional string blocked_reason = 2;
+  uint64 spent_millis_today = 3;
+}
+message AutomaticSeparationRule {
+  string id = 1;
+  uint64 revision = 2;
+  bool enabled = 3;
+  SourceKey source = 4;
+  string model_hash = 5;
+  string processing_version = 6;
+  int32 priority = 7;
+}
+message AutomaticSeparationRules { repeated AutomaticSeparationRule rules = 1; }
+message SeparationListRequest { string after_id = 1; uint32 limit = 2; }
+message SeparationTaskList { repeated SeparationTaskSnapshot tasks = 1; optional string next_after_id = 2; }

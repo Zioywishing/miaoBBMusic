@@ -1,10 +1,19 @@
 <script setup lang="ts">
+import PageFrame from '@/components/app-shell/PageFrame.vue'
+import { onActivated, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import SettingsPageView from '@/pages/settings/components/SettingsPageView.vue'
 import { useSettingsPage } from '@/pages/settings/hooks/useSettingsPage'
 import { useServices } from '@/services/context'
 
+defineOptions({ name: 'SettingsPage' })
 const router = useRouter()
 const { vm, actions } = useSettingsPage(useServices(), (path) => { void router.replace(path) })
+onMounted(actions.load)
+let firstActivation = true
+onActivated(() => {
+  if (firstActivation) { firstActivation = false; return }
+  void actions.load()
+})
 </script>
-<template><SettingsPageView :user-name="vm.userName" :logged-in="vm.loggedIn" :message="vm.message" :media-storage="vm.mediaStorage" :model-storage="vm.modelStorage" :total-storage-label="vm.totalStorageLabel" @clear="actions.clearCache" @logout="actions.logout" @login="actions.login" /></template>
+<template><PageFrame :ready="vm.loaded || !!vm.message"><SettingsPageView :follow-system="vm.followSystem" :busy="vm.busy" @appearance="actions.setAppearance" @reload="actions.load" :storage-loaded="vm.loaded" :user-name="vm.userName" :logged-in="vm.loggedIn" :message="vm.message" :media-storage="vm.mediaStorage" :total-storage-label="vm.totalStorageLabel" @clear="actions.clearCache" @logout="actions.logout" @login="actions.login" /></PageFrame></template>

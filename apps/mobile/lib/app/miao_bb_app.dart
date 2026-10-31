@@ -16,7 +16,7 @@ class MiaoBbApp extends StatelessWidget {
       theme: ThemeData(
         brightness: Brightness.light,
         colorSchemeSeed: const Color(0xFF5E6CFF),
-        scaffoldBackgroundColor: const Color(0xFFF7F8FC),
+        scaffoldBackgroundColor: const Color(0xFFFFFFFF),
       ),
       builder: (BuildContext context, Widget? child) {
         return AnnotatedRegion<SystemUiOverlayStyle>(

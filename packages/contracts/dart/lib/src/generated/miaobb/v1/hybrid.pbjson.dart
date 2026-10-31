@@ -50,42 +50,6 @@ final $typed_data.Uint8List authStatusDescriptor = $convert.base64Decode(
     'NfQU5PTllNT1VTEAESFwoTQVVUSF9TVEFUVVNfV0FJVElORxACEh0KGUFVVEhfU1RBVFVTX0FV'
     'VEhFTlRJQ0FURUQQAxIXChNBVVRIX1NUQVRVU19FWFBJUkVEEAQ=');
 
-@$core.Deprecated('Use jobStatusDescriptor instead')
-const JobStatus$json = {
-  '1': 'JobStatus',
-  '2': [
-    {'1': 'JOB_STATUS_UNSPECIFIED', '2': 0},
-    {'1': 'JOB_STATUS_QUEUED', '2': 1},
-    {'1': 'JOB_STATUS_RUNNING', '2': 2},
-    {'1': 'JOB_STATUS_COMPLETED', '2': 3},
-    {'1': 'JOB_STATUS_CANCELLED', '2': 4},
-    {'1': 'JOB_STATUS_FAILED', '2': 5},
-  ],
-};
-
-/// Descriptor for `JobStatus`. Decode as a `google.protobuf.EnumDescriptorProto`.
-final $typed_data.Uint8List jobStatusDescriptor = $convert.base64Decode(
-    'CglKb2JTdGF0dXMSGgoWSk9CX1NUQVRVU19VTlNQRUNJRklFRBAAEhUKEUpPQl9TVEFUVVNfUV'
-    'VFVUVEEAESFgoSSk9CX1NUQVRVU19SVU5OSU5HEAISGAoUSk9CX1NUQVRVU19DT01QTEVURUQQ'
-    'AxIYChRKT0JfU1RBVFVTX0NBTkNFTExFRBAEEhUKEUpPQl9TVEFUVVNfRkFJTEVEEAU=');
-
-@$core.Deprecated('Use audioModeDescriptor instead')
-const AudioMode$json = {
-  '1': 'AudioMode',
-  '2': [
-    {'1': 'AUDIO_MODE_UNSPECIFIED', '2': 0},
-    {'1': 'AUDIO_MODE_ORIGINAL', '2': 1},
-    {'1': 'AUDIO_MODE_INSTRUMENTAL', '2': 2},
-    {'1': 'AUDIO_MODE_VOCAL', '2': 3},
-  ],
-};
-
-/// Descriptor for `AudioMode`. Decode as a `google.protobuf.EnumDescriptorProto`.
-final $typed_data.Uint8List audioModeDescriptor = $convert.base64Decode(
-    'CglBdWRpb01vZGUSGgoWQVVESU9fTU9ERV9VTlNQRUNJRklFRBAAEhcKE0FVRElPX01PREVfT1'
-    'JJR0lOQUwQARIbChdBVURJT19NT0RFX0lOU1RSVU1FTlRBTBACEhQKEEFVRElPX01PREVfVk9D'
-    'QUwQAw==');
-
 @$core.Deprecated('Use userDtoDescriptor instead')
 const UserDto$json = {
   '1': 'UserDto',
@@ -271,79 +235,35 @@ final $typed_data.Uint8List favoriteVideoDtoDescriptor = $convert.base64Decode(
     'aW9uX21zGAUgASgEUgpkdXJhdGlvbk1zEioKEWNvdmVyX3Jlc291cmNlX2lkGAYgASgJUg9jb3'
     'ZlclJlc291cmNlSWQ=');
 
-@$core.Deprecated('Use modelDtoDescriptor instead')
-const ModelDto$json = {
-  '1': 'ModelDto',
-  '2': [
-    {'1': 'id', '3': 1, '4': 1, '5': 9, '10': 'id'},
-    {'1': 'name', '3': 2, '4': 1, '5': 9, '10': 'name'},
-    {'1': 'version', '3': 3, '4': 1, '5': 9, '10': 'version'},
-    {'1': 'size_bytes', '3': 4, '4': 1, '5': 4, '10': 'sizeBytes'},
-    {'1': 'status', '3': 5, '4': 1, '5': 9, '10': 'status'},
-    {
-      '1': 'progress_permille',
-      '3': 6,
-      '4': 1,
-      '5': 13,
-      '10': 'progressPermille'
-    },
-    {'1': 'active', '3': 7, '4': 1, '5': 8, '10': 'active'},
-  ],
-};
-
-/// Descriptor for `ModelDto`. Decode as a `google.protobuf.DescriptorProto`.
-final $typed_data.Uint8List modelDtoDescriptor = $convert.base64Decode(
-    'CghNb2RlbER0bxIOCgJpZBgBIAEoCVICaWQSEgoEbmFtZRgCIAEoCVIEbmFtZRIYCgd2ZXJzaW'
-    '9uGAMgASgJUgd2ZXJzaW9uEh0KCnNpemVfYnl0ZXMYBCABKARSCXNpemVCeXRlcxIWCgZzdGF0'
-    'dXMYBSABKAlSBnN0YXR1cxIrChFwcm9ncmVzc19wZXJtaWxsZRgGIAEoDVIQcHJvZ3Jlc3NQZX'
-    'JtaWxsZRIWCgZhY3RpdmUYByABKAhSBmFjdGl2ZQ==');
-
 @$core.Deprecated('Use settingsDtoDescriptor instead')
 const SettingsDto$json = {
   '1': 'SettingsDto',
   '2': [
-    {'1': 'wifi_only', '3': 1, '4': 1, '5': 8, '10': 'wifiOnly'},
     {'1': 'resume_playback', '3': 2, '4': 1, '5': 8, '10': 'resumePlayback'},
-    {'1': 'auto_profile', '3': 3, '4': 1, '5': 8, '10': 'autoProfile'},
     {'1': 'follow_system', '3': 4, '4': 1, '5': 8, '10': 'followSystem'},
+  ],
+  '9': [
+    {'1': 1, '2': 2},
+    {'1': 3, '2': 4},
   ],
 };
 
 /// Descriptor for `SettingsDto`. Decode as a `google.protobuf.DescriptorProto`.
 final $typed_data.Uint8List settingsDtoDescriptor = $convert.base64Decode(
-    'CgtTZXR0aW5nc0R0bxIbCgl3aWZpX29ubHkYASABKAhSCHdpZmlPbmx5EicKD3Jlc3VtZV9wbG'
-    'F5YmFjaxgCIAEoCFIOcmVzdW1lUGxheWJhY2sSIQoMYXV0b19wcm9maWxlGAMgASgIUgthdXRv'
-    'UHJvZmlsZRIjCg1mb2xsb3dfc3lzdGVtGAQgASgIUgxmb2xsb3dTeXN0ZW0=');
+    'CgtTZXR0aW5nc0R0bxInCg9yZXN1bWVfcGxheWJhY2sYAiABKAhSDnJlc3VtZVBsYXliYWNrEi'
+    'MKDWZvbGxvd19zeXN0ZW0YBCABKAhSDGZvbGxvd1N5c3RlbUoECAEQAkoECAMQBA==');
 
 @$core.Deprecated('Use settingsPatchDtoDescriptor instead')
 const SettingsPatchDto$json = {
   '1': 'SettingsPatchDto',
   '2': [
     {
-      '1': 'wifi_only',
-      '3': 1,
-      '4': 1,
-      '5': 8,
-      '9': 0,
-      '10': 'wifiOnly',
-      '17': true
-    },
-    {
       '1': 'resume_playback',
       '3': 2,
       '4': 1,
       '5': 8,
-      '9': 1,
+      '9': 0,
       '10': 'resumePlayback',
-      '17': true
-    },
-    {
-      '1': 'auto_profile',
-      '3': 3,
-      '4': 1,
-      '5': 8,
-      '9': 2,
-      '10': 'autoProfile',
       '17': true
     },
     {
@@ -351,111 +271,44 @@ const SettingsPatchDto$json = {
       '3': 4,
       '4': 1,
       '5': 8,
-      '9': 3,
+      '9': 1,
       '10': 'followSystem',
       '17': true
     },
   ],
   '8': [
-    {'1': '_wifi_only'},
     {'1': '_resume_playback'},
-    {'1': '_auto_profile'},
     {'1': '_follow_system'},
+  ],
+  '9': [
+    {'1': 1, '2': 2},
+    {'1': 3, '2': 4},
   ],
 };
 
 /// Descriptor for `SettingsPatchDto`. Decode as a `google.protobuf.DescriptorProto`.
 final $typed_data.Uint8List settingsPatchDtoDescriptor = $convert.base64Decode(
-    'ChBTZXR0aW5nc1BhdGNoRHRvEiAKCXdpZmlfb25seRgBIAEoCEgAUgh3aWZpT25seYgBARIsCg'
-    '9yZXN1bWVfcGxheWJhY2sYAiABKAhIAVIOcmVzdW1lUGxheWJhY2uIAQESJgoMYXV0b19wcm9m'
-    'aWxlGAMgASgISAJSC2F1dG9Qcm9maWxliAEBEigKDWZvbGxvd19zeXN0ZW0YBCABKAhIA1IMZm'
-    '9sbG93U3lzdGVtiAEBQgwKCl93aWZpX29ubHlCEgoQX3Jlc3VtZV9wbGF5YmFja0IPCg1fYXV0'
-    'b19wcm9maWxlQhAKDl9mb2xsb3dfc3lzdGVt');
-
-@$core.Deprecated('Use taskDtoDescriptor instead')
-const TaskDto$json = {
-  '1': 'TaskDto',
-  '2': [
-    {'1': 'id', '3': 1, '4': 1, '5': 9, '10': 'id'},
-    {'1': 'kind', '3': 2, '4': 1, '5': 9, '10': 'kind'},
-    {'1': 'status', '3': 3, '4': 1, '5': 9, '10': 'status'},
-    {
-      '1': 'progress_permille',
-      '3': 4,
-      '4': 1,
-      '5': 13,
-      '10': 'progressPermille'
-    },
-    {'1': 'phase', '3': 5, '4': 1, '5': 9, '10': 'phase'},
-    {'1': 'playable', '3': 6, '4': 1, '5': 8, '10': 'playable'},
-    {
-      '1': 'error_code',
-      '3': 7,
-      '4': 1,
-      '5': 9,
-      '9': 0,
-      '10': 'errorCode',
-      '17': true
-    },
-  ],
-  '8': [
-    {'1': '_error_code'},
-  ],
-};
-
-/// Descriptor for `TaskDto`. Decode as a `google.protobuf.DescriptorProto`.
-final $typed_data.Uint8List taskDtoDescriptor = $convert.base64Decode(
-    'CgdUYXNrRHRvEg4KAmlkGAEgASgJUgJpZBISCgRraW5kGAIgASgJUgRraW5kEhYKBnN0YXR1cx'
-    'gDIAEoCVIGc3RhdHVzEisKEXByb2dyZXNzX3Blcm1pbGxlGAQgASgNUhBwcm9ncmVzc1Blcm1p'
-    'bGxlEhQKBXBoYXNlGAUgASgJUgVwaGFzZRIaCghwbGF5YWJsZRgGIAEoCFIIcGxheWFibGUSIg'
-    'oKZXJyb3JfY29kZRgHIAEoCUgAUgllcnJvckNvZGWIAQFCDQoLX2Vycm9yX2NvZGU=');
+    'ChBTZXR0aW5nc1BhdGNoRHRvEiwKD3Jlc3VtZV9wbGF5YmFjaxgCIAEoCEgAUg5yZXN1bWVQbG'
+    'F5YmFja4gBARIoCg1mb2xsb3dfc3lzdGVtGAQgASgISAFSDGZvbGxvd1N5c3RlbYgBAUISChBf'
+    'cmVzdW1lX3BsYXliYWNrQhAKDl9mb2xsb3dfc3lzdGVtSgQIARACSgQIAxAE');
 
 @$core.Deprecated('Use storageUsageDtoDescriptor instead')
 const StorageUsageDto$json = {
   '1': 'StorageUsageDto',
   '2': [
     {'1': 'media_cache_bytes', '3': 1, '4': 1, '5': 4, '10': 'mediaCacheBytes'},
-    {'1': 'separation_bytes', '3': 2, '4': 1, '5': 4, '10': 'separationBytes'},
-    {'1': 'model_bytes', '3': 3, '4': 1, '5': 4, '10': 'modelBytes'},
     {'1': 'total_bytes', '3': 4, '4': 1, '5': 4, '10': 'totalBytes'},
+  ],
+  '9': [
+    {'1': 2, '2': 3},
+    {'1': 3, '2': 4},
   ],
 };
 
 /// Descriptor for `StorageUsageDto`. Decode as a `google.protobuf.DescriptorProto`.
 final $typed_data.Uint8List storageUsageDtoDescriptor = $convert.base64Decode(
     'Cg9TdG9yYWdlVXNhZ2VEdG8SKgoRbWVkaWFfY2FjaGVfYnl0ZXMYASABKARSD21lZGlhQ2FjaG'
-    'VCeXRlcxIpChBzZXBhcmF0aW9uX2J5dGVzGAIgASgEUg9zZXBhcmF0aW9uQnl0ZXMSHwoLbW9k'
-    'ZWxfYnl0ZXMYAyABKARSCm1vZGVsQnl0ZXMSHwoLdG90YWxfYnl0ZXMYBCABKARSCnRvdGFsQn'
-    'l0ZXM=');
-
-@$core.Deprecated('Use inferenceRuntimeDtoDescriptor instead')
-const InferenceRuntimeDto$json = {
-  '1': 'InferenceRuntimeDto',
-  '2': [
-    {'1': 'device_kind', '3': 1, '4': 1, '5': 9, '10': 'deviceKind'},
-    {'1': 'provider', '3': 2, '4': 1, '5': 9, '10': 'provider'},
-    {'1': 'accelerated', '3': 3, '4': 1, '5': 8, '10': 'accelerated'},
-    {
-      '1': 'fallback_reason',
-      '3': 4,
-      '4': 1,
-      '5': 9,
-      '9': 0,
-      '10': 'fallbackReason',
-      '17': true
-    },
-  ],
-  '8': [
-    {'1': '_fallback_reason'},
-  ],
-};
-
-/// Descriptor for `InferenceRuntimeDto`. Decode as a `google.protobuf.DescriptorProto`.
-final $typed_data.Uint8List inferenceRuntimeDtoDescriptor = $convert.base64Decode(
-    'ChNJbmZlcmVuY2VSdW50aW1lRHRvEh8KC2RldmljZV9raW5kGAEgASgJUgpkZXZpY2VLaW5kEh'
-    'oKCHByb3ZpZGVyGAIgASgJUghwcm92aWRlchIgCgthY2NlbGVyYXRlZBgDIAEoCFILYWNjZWxl'
-    'cmF0ZWQSLAoPZmFsbGJhY2tfcmVhc29uGAQgASgJSABSDmZhbGxiYWNrUmVhc29uiAEBQhIKEF'
-    '9mYWxsYmFja19yZWFzb24=');
+    'VCeXRlcxIfCgt0b3RhbF9ieXRlcxgEIAEoBFIKdG90YWxCeXRlc0oECAIQA0oECAMQBA==');
 
 @$core.Deprecated('Use playerSessionDtoDescriptor instead')
 const PlayerSessionDto$json = {
@@ -470,10 +323,9 @@ const PlayerSessionDto$json = {
     {'1': 'position_ms', '3': 7, '4': 1, '5': 4, '10': 'positionMs'},
     {'1': 'playing', '3': 8, '4': 1, '5': 8, '10': 'playing'},
     {'1': 'quality', '3': 9, '4': 1, '5': 13, '10': 'quality'},
-    {'1': 'audio_mode', '3': 10, '4': 1, '5': 9, '10': 'audioMode'},
-    {'1': 'media_url', '3': 11, '4': 1, '5': 9, '10': 'mediaUrl'},
-    {'1': 'video_url', '3': 12, '4': 1, '5': 9, '10': 'videoUrl'},
-    {'1': 'audio_url', '3': 13, '4': 1, '5': 9, '10': 'audioUrl'},
+  ],
+  '9': [
+    {'1': 10, '2': 14},
   ],
 };
 
@@ -483,9 +335,7 @@ final $typed_data.Uint8List playerSessionDtoDescriptor = $convert.base64Decode(
     'lkZW9JZBIXCgdwYXJ0X2lkGAMgASgJUgZwYXJ0SWQSFAoFdGl0bGUYBCABKAlSBXRpdGxlEhgK'
     'B2NyZWF0b3IYBSABKAlSB2NyZWF0b3ISHwoLZHVyYXRpb25fbXMYBiABKARSCmR1cmF0aW9uTX'
     'MSHwoLcG9zaXRpb25fbXMYByABKARSCnBvc2l0aW9uTXMSGAoHcGxheWluZxgIIAEoCFIHcGxh'
-    'eWluZxIYCgdxdWFsaXR5GAkgASgNUgdxdWFsaXR5Eh0KCmF1ZGlvX21vZGUYCiABKAlSCWF1ZG'
-    'lvTW9kZRIbCgltZWRpYV91cmwYCyABKAlSCG1lZGlhVXJsEhsKCXZpZGVvX3VybBgMIAEoCVII'
-    'dmlkZW9VcmwSGwoJYXVkaW9fdXJsGA0gASgJUghhdWRpb1VybA==');
+    'eWluZxIYCgdxdWFsaXR5GAkgASgNUgdxdWFsaXR5SgQIChAO');
 
 @$core.Deprecated('Use bootstrapSnapshotDtoDescriptor instead')
 const BootstrapSnapshotDto$json = {
@@ -509,28 +359,12 @@ const BootstrapSnapshotDto$json = {
       '10': 'favorites'
     },
     {
-      '1': 'models',
-      '3': 4,
-      '4': 3,
-      '5': 11,
-      '6': '.miaobb.v1.ModelDto',
-      '10': 'models'
-    },
-    {
       '1': 'settings',
       '3': 5,
       '4': 1,
       '5': 11,
       '6': '.miaobb.v1.SettingsDto',
       '10': 'settings'
-    },
-    {
-      '1': 'tasks',
-      '3': 6,
-      '4': 3,
-      '5': 11,
-      '6': '.miaobb.v1.TaskDto',
-      '10': 'tasks'
     },
     {
       '1': 'player',
@@ -559,17 +393,14 @@ const BootstrapSnapshotDto$json = {
       '6': '.miaobb.v1.FavoriteVideoDto',
       '10': 'favoriteVideos'
     },
-    {
-      '1': 'inference_runtime',
-      '3': 11,
-      '4': 1,
-      '5': 11,
-      '6': '.miaobb.v1.InferenceRuntimeDto',
-      '10': 'inferenceRuntime'
-    },
   ],
   '8': [
     {'1': '_player'},
+  ],
+  '9': [
+    {'1': 4, '2': 5},
+    {'1': 6, '2': 7},
+    {'1': 11, '2': 12},
   ],
 };
 
@@ -577,15 +408,13 @@ const BootstrapSnapshotDto$json = {
 final $typed_data.Uint8List bootstrapSnapshotDtoDescriptor = $convert.base64Decode(
     'ChRCb290c3RyYXBTbmFwc2hvdER0bxIaCghwbGF0Zm9ybRgBIAEoCVIIcGxhdGZvcm0SLgoEYX'
     'V0aBgCIAEoCzIaLm1pYW9iYi52MS5BdXRoU25hcHNob3REdG9SBGF1dGgSOAoJZmF2b3JpdGVz'
-    'GAMgASgLMhoubWlhb2JiLnYxLkZhdm9yaXRlTm9kZUR0b1IJZmF2b3JpdGVzEisKBm1vZGVscx'
-    'gEIAMoCzITLm1pYW9iYi52MS5Nb2RlbER0b1IGbW9kZWxzEjIKCHNldHRpbmdzGAUgASgLMhYu'
-    'bWlhb2JiLnYxLlNldHRpbmdzRHRvUghzZXR0aW5ncxIoCgV0YXNrcxgGIAMoCzISLm1pYW9iYi'
-    '52MS5UYXNrRHRvUgV0YXNrcxI4CgZwbGF5ZXIYByABKAsyGy5taWFvYmIudjEuUGxheWVyU2Vz'
-    'c2lvbkR0b0gAUgZwbGF5ZXKIAQESGgoIcmV2aXNpb24YCCABKAlSCHJldmlzaW9uEjQKB3N0b3'
-    'JhZ2UYCSABKAsyGi5taWFvYmIudjEuU3RvcmFnZVVzYWdlRHRvUgdzdG9yYWdlEkQKD2Zhdm9y'
-    'aXRlX3ZpZGVvcxgKIAMoCzIbLm1pYW9iYi52MS5GYXZvcml0ZVZpZGVvRHRvUg5mYXZvcml0ZV'
-    'ZpZGVvcxJLChFpbmZlcmVuY2VfcnVudGltZRgLIAEoCzIeLm1pYW9iYi52MS5JbmZlcmVuY2VS'
-    'dW50aW1lRHRvUhBpbmZlcmVuY2VSdW50aW1lQgkKB19wbGF5ZXI=');
+    'GAMgASgLMhoubWlhb2JiLnYxLkZhdm9yaXRlTm9kZUR0b1IJZmF2b3JpdGVzEjIKCHNldHRpbm'
+    'dzGAUgASgLMhYubWlhb2JiLnYxLlNldHRpbmdzRHRvUghzZXR0aW5ncxI4CgZwbGF5ZXIYByAB'
+    'KAsyGy5taWFvYmIudjEuUGxheWVyU2Vzc2lvbkR0b0gAUgZwbGF5ZXKIAQESGgoIcmV2aXNpb2'
+    '4YCCABKAlSCHJldmlzaW9uEjQKB3N0b3JhZ2UYCSABKAsyGi5taWFvYmIudjEuU3RvcmFnZVVz'
+    'YWdlRHRvUgdzdG9yYWdlEkQKD2Zhdm9yaXRlX3ZpZGVvcxgKIAMoCzIbLm1pYW9iYi52MS5GYX'
+    'Zvcml0ZVZpZGVvRHRvUg5mYXZvcml0ZVZpZGVvc0IJCgdfcGxheWVySgQIBBAFSgQIBhAHSgQI'
+    'CxAM');
 
 @$core.Deprecated('Use hybridErrorDtoDescriptor instead')
 const HybridErrorDto$json = {
@@ -604,9 +433,19 @@ const HybridErrorDto$json = {
       '17': true
     },
     {'1': 'trace_id', '3': 5, '4': 1, '5': 9, '10': 'traceId'},
+    {
+      '1': 'message',
+      '3': 6,
+      '4': 1,
+      '5': 9,
+      '9': 1,
+      '10': 'message',
+      '17': true
+    },
   ],
   '8': [
     {'1': '_user_action'},
+    {'1': '_message'},
   ],
 };
 
@@ -614,8 +453,8 @@ const HybridErrorDto$json = {
 final $typed_data.Uint8List hybridErrorDtoDescriptor = $convert.base64Decode(
     'Cg5IeWJyaWRFcnJvckR0bxISCgRjb2RlGAEgASgJUgRjb2RlEhoKCGNhdGVnb3J5GAIgASgJUg'
     'hjYXRlZ29yeRIcCglyZXRyeWFibGUYAyABKAhSCXJldHJ5YWJsZRIkCgt1c2VyX2FjdGlvbhgE'
-    'IAEoCUgAUgp1c2VyQWN0aW9uiAEBEhkKCHRyYWNlX2lkGAUgASgJUgd0cmFjZUlkQg4KDF91c2'
-    'VyX2FjdGlvbg==');
+    'IAEoCUgAUgp1c2VyQWN0aW9uiAEBEhkKCHRyYWNlX2lkGAUgASgJUgd0cmFjZUlkEh0KB21lc3'
+    'NhZ2UYBiABKAlIAVIHbWVzc2FnZYgBAUIOCgxfdXNlcl9hY3Rpb25CCgoIX21lc3NhZ2U=');
 
 @$core.Deprecated('Use hybridEventDtoDescriptor instead')
 const HybridEventDto$json = {
@@ -666,19 +505,6 @@ const BooleanResponse$json = {
 /// Descriptor for `BooleanResponse`. Decode as a `google.protobuf.DescriptorProto`.
 final $typed_data.Uint8List booleanResponseDescriptor = $convert
     .base64Decode('Cg9Cb29sZWFuUmVzcG9uc2USFAoFdmFsdWUYASABKAhSBXZhbHVl');
-
-@$core.Deprecated('Use taskStartedResponseDescriptor instead')
-const TaskStartedResponse$json = {
-  '1': 'TaskStartedResponse',
-  '2': [
-    {'1': 'task_id', '3': 1, '4': 1, '5': 9, '10': 'taskId'},
-  ],
-};
-
-/// Descriptor for `TaskStartedResponse`. Decode as a `google.protobuf.DescriptorProto`.
-final $typed_data.Uint8List taskStartedResponseDescriptor =
-    $convert.base64Decode(
-        'ChNUYXNrU3RhcnRlZFJlc3BvbnNlEhcKB3Rhc2tfaWQYASABKAlSBnRhc2tJZA==');
 
 @$core.Deprecated('Use handshakeRequestDescriptor instead')
 const HandshakeRequest$json = {
@@ -824,82 +650,23 @@ final $typed_data.Uint8List renameNodeRequestDescriptor = $convert.base64Decode(
     'ChFSZW5hbWVOb2RlUmVxdWVzdBIXCgdub2RlX2lkGAEgASgJUgZub2RlSWQSEgoEbmFtZRgCIA'
     'EoCVIEbmFtZQ==');
 
-@$core.Deprecated('Use createPlayerRequestDescriptor instead')
-const CreatePlayerRequest$json = {
-  '1': 'CreatePlayerRequest',
+@$core.Deprecated('Use mediaQualitySelectionDescriptor instead')
+const MediaQualitySelection$json = {
+  '1': 'MediaQualitySelection',
   '2': [
-    {'1': 'video_id', '3': 1, '4': 1, '5': 9, '10': 'videoId'},
-    {'1': 'part_id', '3': 2, '4': 1, '5': 9, '10': 'partId'},
+    {'1': 'video_quality', '3': 1, '4': 1, '5': 13, '10': 'videoQuality'},
+    {'1': 'audio_quality', '3': 2, '4': 1, '5': 13, '10': 'audioQuality'},
+    {'1': 'video_qualities', '3': 3, '4': 3, '5': 13, '10': 'videoQualities'},
+    {'1': 'audio_qualities', '3': 4, '4': 3, '5': 13, '10': 'audioQualities'},
   ],
 };
 
-/// Descriptor for `CreatePlayerRequest`. Decode as a `google.protobuf.DescriptorProto`.
-final $typed_data.Uint8List createPlayerRequestDescriptor = $convert.base64Decode(
-    'ChNDcmVhdGVQbGF5ZXJSZXF1ZXN0EhkKCHZpZGVvX2lkGAEgASgJUgd2aWRlb0lkEhcKB3Bhcn'
-    'RfaWQYAiABKAlSBnBhcnRJZA==');
-
-@$core.Deprecated('Use updatePlaybackRequestDescriptor instead')
-const UpdatePlaybackRequest$json = {
-  '1': 'UpdatePlaybackRequest',
-  '2': [
-    {'1': 'position_ms', '3': 1, '4': 1, '5': 4, '10': 'positionMs'},
-    {'1': 'playing', '3': 2, '4': 1, '5': 8, '10': 'playing'},
-  ],
-};
-
-/// Descriptor for `UpdatePlaybackRequest`. Decode as a `google.protobuf.DescriptorProto`.
-final $typed_data.Uint8List updatePlaybackRequestDescriptor = $convert.base64Decode(
-    'ChVVcGRhdGVQbGF5YmFja1JlcXVlc3QSHwoLcG9zaXRpb25fbXMYASABKARSCnBvc2l0aW9uTX'
-    'MSGAoHcGxheWluZxgCIAEoCFIHcGxheWluZw==');
-
-@$core.Deprecated('Use changeQualityRequestDescriptor instead')
-const ChangeQualityRequest$json = {
-  '1': 'ChangeQualityRequest',
-  '2': [
-    {'1': 'quality', '3': 1, '4': 1, '5': 13, '10': 'quality'},
-  ],
-};
-
-/// Descriptor for `ChangeQualityRequest`. Decode as a `google.protobuf.DescriptorProto`.
-final $typed_data.Uint8List changeQualityRequestDescriptor =
-    $convert.base64Decode(
-        'ChRDaGFuZ2VRdWFsaXR5UmVxdWVzdBIYCgdxdWFsaXR5GAEgASgNUgdxdWFsaXR5');
-
-@$core.Deprecated('Use setAudioModeRequestDescriptor instead')
-const SetAudioModeRequest$json = {
-  '1': 'SetAudioModeRequest',
-  '2': [
-    {'1': 'audio_mode', '3': 1, '4': 1, '5': 9, '10': 'audioMode'},
-  ],
-};
-
-/// Descriptor for `SetAudioModeRequest`. Decode as a `google.protobuf.DescriptorProto`.
-final $typed_data.Uint8List setAudioModeRequestDescriptor = $convert.base64Decode(
-    'ChNTZXRBdWRpb01vZGVSZXF1ZXN0Eh0KCmF1ZGlvX21vZGUYASABKAlSCWF1ZGlvTW9kZQ==');
-
-@$core.Deprecated('Use modelIdRequestDescriptor instead')
-const ModelIdRequest$json = {
-  '1': 'ModelIdRequest',
-  '2': [
-    {'1': 'model_id', '3': 1, '4': 1, '5': 9, '10': 'modelId'},
-  ],
-};
-
-/// Descriptor for `ModelIdRequest`. Decode as a `google.protobuf.DescriptorProto`.
-final $typed_data.Uint8List modelIdRequestDescriptor = $convert.base64Decode(
-    'Cg5Nb2RlbElkUmVxdWVzdBIZCghtb2RlbF9pZBgBIAEoCVIHbW9kZWxJZA==');
-
-@$core.Deprecated('Use taskIdRequestDescriptor instead')
-const TaskIdRequest$json = {
-  '1': 'TaskIdRequest',
-  '2': [
-    {'1': 'task_id', '3': 1, '4': 1, '5': 9, '10': 'taskId'},
-  ],
-};
-
-/// Descriptor for `TaskIdRequest`. Decode as a `google.protobuf.DescriptorProto`.
-final $typed_data.Uint8List taskIdRequestDescriptor = $convert
-    .base64Decode('Cg1UYXNrSWRSZXF1ZXN0EhcKB3Rhc2tfaWQYASABKAlSBnRhc2tJZA==');
+/// Descriptor for `MediaQualitySelection`. Decode as a `google.protobuf.DescriptorProto`.
+final $typed_data.Uint8List mediaQualitySelectionDescriptor = $convert.base64Decode(
+    'ChVNZWRpYVF1YWxpdHlTZWxlY3Rpb24SIwoNdmlkZW9fcXVhbGl0eRgBIAEoDVIMdmlkZW9RdW'
+    'FsaXR5EiMKDWF1ZGlvX3F1YWxpdHkYAiABKA1SDGF1ZGlvUXVhbGl0eRInCg92aWRlb19xdWFs'
+    'aXRpZXMYAyADKA1SDnZpZGVvUXVhbGl0aWVzEicKD2F1ZGlvX3F1YWxpdGllcxgEIAMoDVIOYX'
+    'VkaW9RdWFsaXRpZXM=');
 
 @$core.Deprecated('Use clearCacheResponseDescriptor instead')
 const ClearCacheResponse$json = {

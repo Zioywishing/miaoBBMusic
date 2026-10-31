@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'package:miaobbmusic_mobile/native/separation_background.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
@@ -19,6 +18,3 @@ Future<void> main() async {
 
   runApp(MiaoBbApp(config: HostConfig.fromEnvironment()));
 }
-
-@pragma('vm:entry-point')
-Future<void> separationBackgroundMain() => runSeparationBackground();

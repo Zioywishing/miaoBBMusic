@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
-"""Pinned, minimal LGPL FFmpeg CLI. Build artifacts remain under target/.
-
-Android installs the PIE executable as libmiaobb_ffmpeg.so in nativeLibraryDir;
-it is executed, never dlopened. Application data is not used for executable code.
+"""Pinned LGPL libav libraries for the native raw-media pipeline.
+CLI programs are development/plugin-export tools and are not app playback IPC.
 """
 import argparse
 import hashlib
@@ -42,15 +40,19 @@ def main():
              '--disable-gpl', '--disable-nonfree', '--disable-x86asm', '--enable-pic',
              '--enable-ffmpeg', '--enable-ffprobe', '--disable-ffplay',
              '--enable-protocol=file,pipe,fd,http,tcp', '--enable-demuxer=mov,wav,mp3,aac,pcm_s16le',
-             '--enable-muxer=mp4,wav,null,pcm_s16le', '--enable-decoder=pcm_s16le,pcm_f32le,aac,mp3,h264,flac',
-             '--enable-encoder=aac,pcm_s16le,flac', '--enable-parser=aac,mpegaudio,h264,flac',
-             '--enable-bsf=aac_adtstoasc,h264_mp4toannexb,extract_extradata',
-             '--enable-filter=aresample,anull,aformat,atrim,asetpts,null']
+             '--enable-muxer=mp4,wav,null,pcm_s16le', '--enable-decoder=pcm_s16le,pcm_f32le,aac,mp3,h264,hevc,vp9,av1,flac',
+             '--enable-encoder=aac,pcm_s16le,flac', '--enable-parser=aac,mpegaudio,h264,hevc,vp9,av1,flac',
+             '--enable-bsf=aac_adtstoasc,h264_mp4toannexb,hevc_mp4toannexb,extract_extradata',
+             '--enable-filter=aresample,anull,aformat,atrim,asetpts,null,atempo,abuffer,abuffersink']
+    if args.platform == 'linux':
+        flags += ['--enable-libdrm', '--enable-vaapi', '--enable-hwaccel=h264_vaapi,hevc_vaapi,vp9_vaapi,av1_vaapi']
+        if os.environ.get('MIAOBB_VA_INCLUDE_DIR'): flags += [f"--extra-cflags=-I{os.environ['MIAOBB_VA_INCLUDE_DIR']} -I{os.environ['MIAOBB_VA_INCLUDE_DIR']}/libdrm"]
+        if os.environ.get('MIAOBB_VA_LIBRARY_DIR'): flags += [f"--extra-ldflags=-L{os.environ['MIAOBB_VA_LIBRARY_DIR']}"]
     if args.platform == 'android':
         sdk = Path(os.environ.get('ANDROID_HOME', str(Path.home() / 'Android/Sdk')))
         ndk = Path(os.environ.get('ANDROID_NDK_HOME', str(sdk / 'ndk/27.0.12077973')))
         toolchain = ndk / 'toolchains/llvm/prebuilt/linux-x86_64/bin'
-        flags += ['--target-os=android', '--arch=aarch64', '--enable-cross-compile',
+        flags += ['--enable-jni', '--enable-mediacodec', '--enable-decoder=h264_mediacodec,hevc_mediacodec,av1_mediacodec', '--target-os=android', '--arch=aarch64', '--enable-cross-compile',
                   f'--cc={toolchain}/aarch64-linux-android26-clang', f'--cxx={toolchain}/aarch64-linux-android26-clang++',
                   f'--ar={toolchain}/llvm-ar', f'--nm={toolchain}/llvm-nm', f'--ranlib={toolchain}/llvm-ranlib',
                   f'--strip={toolchain}/llvm-strip', '--extra-cflags=-fPIE',
@@ -62,12 +64,8 @@ def main():
         stamp.write_text(configuration)
     subprocess.run(['make', f'-j{args.jobs}', 'ffmpeg', 'ffprobe'], cwd=build, check=True)
     binaries = {}
-    if args.platform == 'android':
-        destination = ROOT / 'apps/mobile/android/app/src/main/jniLibs/arm64-v8a'
-        destination.mkdir(parents=True, exist_ok=True)
-    else:
-        destination = build / 'bin'
-        destination.mkdir(exist_ok=True)
+    destination = build / 'bin'
+    destination.mkdir(exist_ok=True)
     for program in ['ffmpeg', 'ffprobe']:
         name = f'libmiaobb_{program}.so' if args.platform == 'android' else program
         path = destination / name

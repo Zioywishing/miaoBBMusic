@@ -1,13 +1,17 @@
 {
-  "name": "miaobbmusic-desktop",
-  "version": "0.1.0",
-  "description": "Bilibili 本地 KTV 播放器",
+  "name": "miaobbmusic",
+  "version": "0.2.0",
+  "description": "Bilibili 三端视频客户端",
   "author": "miaoBBMusic",
   "desktopName": "miaoBBMusic.desktop",
   "private": true,
   "type": "module",
-  "imports": {
-    "#native-sidecar": "./src/native-sidecar.mjs"
-  },
-  "main": "src/main.mjs"
+  "scripts": {
+    "dev": "node tool/dev-desktop.mjs",
+    "build:web": "npm --prefix apps/web run build",
+    "build:native": "node tool/build-desktop-runtime.mjs",
+    "build:media": "python3 tool/build-media-toolchain.py linux",
+    "test:web": "npm --prefix apps/web test",
+    "bench:snapshots": "node tool/benchmark-snapshots.mjs"
+  }
 }
