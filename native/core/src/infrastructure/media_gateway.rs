@@ -7,7 +7,7 @@ use axum::body::{Body, HttpBody};
 use axum::extract::{Path, State};
 use axum::http::header::{
     ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
-    ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
+    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
 };
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
 use axum::routing::get;
@@ -276,6 +276,7 @@ async fn serve_media(
         let mut builder = Response::builder()
             .status(status)
             .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(ACCESS_CONTROL_EXPOSE_HEADERS, "Content-Range, Content-Length, Accept-Ranges, ETag, Last-Modified")
             .header(ACCESS_CONTROL_ALLOW_HEADERS, "Range")
             .header(ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
             .header(ACCEPT_RANGES, "bytes")
@@ -374,6 +375,7 @@ fn response(
         .status(status)
         .header(ACCEPT_RANGES, "bytes")
         .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(ACCESS_CONTROL_EXPOSE_HEADERS, "Content-Range, Content-Length, Accept-Ranges, ETag, Last-Modified")
         .header(ACCESS_CONTROL_ALLOW_HEADERS, "Range")
         .header(ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
         .header(CONTENT_LENGTH, size.to_string());

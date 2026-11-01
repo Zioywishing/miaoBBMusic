@@ -1,8 +1,0 @@
-[package]
-name = "miaobb-media-core"
-version = "0.1.0"
-edition.workspace = true
-publish = false
-
-[lints]
-workspace = true

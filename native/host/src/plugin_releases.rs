@@ -1,5 +1,5 @@
 use crate::host::HostError;
-use miaobb_plugin_host::registry::Subscription;
+use miaobb_plugin_packages::registry::Subscription;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tokio::io::AsyncWriteExt;

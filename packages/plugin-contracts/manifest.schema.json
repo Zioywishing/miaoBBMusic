@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "miaoBBMusic Plugin Manifest v1",
+  "title": "miaoBBMusic Web Plugin Manifest v2",
   "type": "object",
   "required": [
     "manifestVersion",
@@ -9,84 +9,38 @@
     "name",
     "description",
     "sdk",
-    "targets",
+    "entry",
+    "nodes",
     "files"
   ],
   "properties": {
     "manifestVersion": {
-      "const": 1
+      "const": 2
     },
     "id": {
       "type": "string",
-      "minLength": 1,
-      "maxLength": 128,
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]+$"
     },
     "version": {
-      "type": "string",
-      "description": "Semantic version; validated by the installer"
+      "type": "string"
     },
     "name": {
-      "type": "string",
-      "minLength": 1
+      "type": "string"
     },
     "description": {
       "type": "string"
     },
     "sdk": {
-      "type": "string",
-      "description": "SDK semver requirement"
+      "type": "string"
     },
-    "targets": {
-      "type": "array",
-      "minItems": 1,
-      "items": {
-        "type": "object",
-        "required": [
-          "platform"
-        ],
-        "properties": {
-          "platform": {
-            "enum": [
-              "universal",
-              "linux-x64",
-              "android-arm64",
-              "windows-x64",
-              "macos-arm64",
-              "macos-x64"
-            ]
-          },
-          "nativeEntry": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "libraries": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "Native dependencies loaded in order before the entry library"
-          },
-          "minSystem": {
-            "type": [
-              "integer",
-              "null"
-            ],
-            "minimum": 26,
-            "description": "Android minimum API level"
-          },
-          "runtimeConflicts": {
-            "type": "array",
-            "uniqueItems": true,
-            "items": {
-              "type": "string"
-            },
-            "description": "Exclusive backend namespaces. Conflicting plugins cannot share this execution group."
-          }
-        }
-      }
+    "entry": {
+      "type": "string"
+    },
+    "ui": {
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "nodes": {
       "type": "array",
@@ -96,7 +50,7 @@
           "id",
           "name",
           "interface",
-          "abi"
+          "ports"
         ],
         "properties": {
           "id": {
@@ -107,250 +61,34 @@
           },
           "interface": {
             "enum": [
-              "streaming-audio",
-              "audio-node",
-              "media-node"
+              "web-audio",
+              "web-video",
+              "web-media"
             ]
           },
-          "abi": {
-            "const": 1
+          "blockFrames": {
+            "type": "integer",
+            "minimum": 1
           },
           "ports": {
             "type": "object",
             "required": [
               "inputs",
               "outputs"
-            ],
-            "properties": {
-              "inputs": {
-                "type": "array",
-                "minItems": 1,
-                "maxItems": 32,
-                "items": {
-                  "type": "object",
-                  "required": [
-                    "id",
-                    "kind"
-                  ],
-                  "properties": {
-                    "id": {
-                      "type": "string",
-                      "minLength": 1
-                    },
-                    "kind": {
-                      "enum": [
-                        "audio",
-                        "video",
-                        "metadata"
-                      ]
-                    },
-                    "dependencies": {
-                      "type": [
-                        "array",
-                        "null"
-                      ],
-                      "items": {
-                        "type": "integer",
-                        "minimum": 0
-                      },
-                      "description": "Output dependencies by input port index; omit means all inputs."
-                    },
-                    "latencyUs": {
-                      "type": [
-                        "integer",
-                        "null"
-                      ],
-                      "minimum": 0,
-                      "description": "Per-output latency override; zero is valid."
-                    }
-                  }
-                }
-              },
-              "outputs": {
-                "type": "array",
-                "minItems": 1,
-                "maxItems": 32,
-                "items": {
-                  "type": "object",
-                  "required": [
-                    "id",
-                    "kind"
-                  ],
-                  "properties": {
-                    "id": {
-                      "type": "string",
-                      "minLength": 1
-                    },
-                    "kind": {
-                      "enum": [
-                        "audio",
-                        "video",
-                        "metadata"
-                      ]
-                    },
-                    "dependencies": {
-                      "type": [
-                        "array",
-                        "null"
-                      ],
-                      "items": {
-                        "type": "integer",
-                        "minimum": 0
-                      },
-                      "description": "Output dependencies by input port index; omit means all inputs."
-                    },
-                    "latencyUs": {
-                      "type": [
-                        "integer",
-                        "null"
-                      ],
-                      "minimum": 0,
-                      "description": "Per-output latency override; zero is valid."
-                    }
-                  }
-                }
-              }
-            }
+            ]
           },
-          "latencyUs": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "historyUs": {
-            "type": "integer",
-            "minimum": 0
+          "internal": {
+            "type": "boolean",
+            "default": false
           }
-        },
-        "allOf": [
-          {
-            "if": {
-              "properties": {
-                "interface": {
-                  "enum": [
-                    "audio-node",
-                    "media-node"
-                  ]
-                }
-              }
-            },
-            "then": {
-              "required": [
-                "ports"
-              ]
-            }
-          }
-        ]
+        }
       }
-    },
-    "ui": {
-      "type": [
-        "string",
-        "null"
-      ],
-      "description": "Self-contained HTML panel; bundle JS/CSS into the HTML"
     },
     "files": {
       "type": "object",
       "additionalProperties": {
         "type": "string",
         "pattern": "^[a-f0-9]{64}$"
-      }
-    },
-    "tasks": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "required": [
-          "id",
-          "name",
-          "abi"
-        ],
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          },
-          "abi": {
-            "const": 1
-          }
-        }
-      }
-    },
-    "author": {
-      "type": [
-        "string",
-        "null"
-      ]
-    },
-    "capabilities": {
-      "type": "array",
-      "uniqueItems": true,
-      "items": {
-        "enum": [
-          "app-info",
-          "credentials",
-          "storage",
-          "download",
-          "media-source",
-          "native-player",
-          "background-tasks",
-          "events",
-          "gpu"
-        ]
-      }
-    },
-    "data": {
-      "type": [
-        "object",
-        "null"
-      ],
-      "required": [
-        "version",
-        "minReadable",
-        "maxReadable"
-      ],
-      "properties": {
-        "version": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "minReadable": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "maxReadable": {
-          "type": "integer",
-          "minimum": 0
-        }
-      }
-    },
-    "backgroundTasks": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "required": [
-          "kind",
-          "triggers"
-        ],
-        "properties": {
-          "kind": {
-            "type": "string"
-          },
-          "triggers": {
-            "type": "array",
-            "items": {
-              "enum": [
-                "startup",
-                "system.conditions",
-                "accounts",
-                "favorites",
-                "settings"
-              ]
-            }
-          }
-        }
       }
     }
   }

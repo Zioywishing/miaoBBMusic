@@ -23,11 +23,7 @@ APP_ROOT="${AUDIT_DIRECTORY}/squashfs-root"
 for required_path in \
   "resources/web/index.html" \
   "resources/web/build-provenance.json" \
-  "resources/native/miaobb-native-host" \
-  "resources/native/miaobb-media-worker" \
-  "resources/native/miaobb-desktop-bridge.node" \
-  "resources/native/media-toolchain-notices/build.json" \
-  "resources/native/media-toolchain-notices/COPYING.LGPLv2.1"; do
+  "resources/native/miaobb-native-host"; do
   if [[ ! -f "${APP_ROOT}/${required_path}" ]]; then
     echo "release AppImage is missing ${required_path}" >&2
     exit 1

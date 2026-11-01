@@ -1,3 +1,5 @@
+> 历史方案：当前 Web 流水线以 [plugin-pipeline](../plugin-pipeline/README.md) 为准，本文不再作为实现或验收约束。
+
 # 当前设备验收预算 v1
 
 冻结文件：`artifacts/playback-v1/m0-budgets-v1.json`。本文件规定工程门槛，不把门槛当成实测值；完整歌曲功能测试不计入本地性能样本。测量失败时保留失败，不能回写此版本放宽门槛。

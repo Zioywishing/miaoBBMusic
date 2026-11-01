@@ -42,8 +42,7 @@ export CC_x86_64_linux_android="${ANDROID_TOOLCHAIN}/x86_64-linux-android26-clan
 export AR_x86_64_linux_android="${ANDROID_AR}"
 
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384"
-python3 "${REPOSITORY_ROOT}/tool/build-media-toolchain.py" android
-cargo build --manifest-path "${REPOSITORY_ROOT}/Cargo.toml" --package miaobb-native-host --package miaobb-media-worker --lib --target aarch64-linux-android "${CARGO_PROFILE_ARGS[@]}" "${CARGO_FEATURE_ARGS[@]}"
+cargo build --manifest-path "${REPOSITORY_ROOT}/Cargo.toml" --package miaobb-native-host --lib --target aarch64-linux-android "${CARGO_PROFILE_ARGS[@]}" "${CARGO_FEATURE_ARGS[@]}"
 NATIVE_OUTPUT="${REPOSITORY_ROOT}/apps/mobile/build/app/generated/native-libs/arm64-v8a"
-install -Dm755 "${REPOSITORY_ROOT}/target/aarch64-linux-android/${OUTPUT_PROFILE}/libmiaobb_media_worker.so" "${NATIVE_OUTPUT}/libmiaobb_media_worker.so"
+rm -f "${NATIVE_OUTPUT}/libmiaobb_media_worker.so"
 install -Dm755 "${REPOSITORY_ROOT}/target/aarch64-linux-android/${OUTPUT_PROFILE}/libmiaobb_native_host.so" "${NATIVE_OUTPUT}/libmiaobb_native_host.so"

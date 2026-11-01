@@ -34,7 +34,7 @@ describe('WindowNativeTransport', () => {
     const request=vi.fn(async (_method:string,payload:unknown)=>structuredClone(payload))
     window.miaoNative={request}
     const nodes=reactive([{pluginId:'org.example.gain',nodeId:'gain',parameters:{0:.8}}])
-    await new WindowNativeTransport().request('nativePlayer.setNodes',{nodes})
+    await new WindowNativeTransport().request('player.setNodes',{nodes})
     expect(request.mock.calls[0]?.[1]).toEqual({nodes:[{pluginId:'org.example.gain',nodeId:'gain',parameters:{0:.8}}]})
   })
 

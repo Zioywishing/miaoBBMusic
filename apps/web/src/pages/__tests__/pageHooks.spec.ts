@@ -1,3 +1,4 @@
+import { mockWebPipeline } from '@test/mockWebPipeline'
 import { createPinia, setActivePinia } from 'pinia'
 import { effectScope, ref } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -16,7 +17,7 @@ import { usePlayerStore } from '@/stores/player'
 import { useStorageStore } from '@/stores/storage'
 
 async function setup() {
-  const services = new NativeServices(new MockNativeTransport({ jobTickMs: 1 }))
+  const services = new NativeServices(new MockNativeTransport({ jobTickMs: 1 }), mockWebPipeline)
   await useAppBootstrap(services).start()
   return services
 }

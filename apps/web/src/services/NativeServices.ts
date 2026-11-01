@@ -1,5 +1,6 @@
+import { WebPipeline } from '@/playback/WebPipeline'
 import type { CoreSnapshotDto } from '@contracts/app-methods'
-import type { NativePlayerOpen, ProcessingNodeSelection } from '@contracts/native-player'
+import type { WebPlayerMethods, WebPlayerOpen, ProcessingNodeSelection } from '@contracts/player'
 import type {
   BootstrapSnapshotDto,
   FavoriteNodeDto,
@@ -103,31 +104,35 @@ async function call<T>(operation: () => Promise<T>): Promise<T> {
 }
 
 export class NativeServices {
+  readonly #pipelineFactory: (transport: NativeTransport) => WebPipeline
+  #web: WebPipeline | undefined
+  get webPipeline() { return this.#web ??= this.#pipelineFactory(this.#transport) }
   #videoReady: Promise<unknown> | undefined
-  readonly nativePlayer = {
-    reportOutputFailure: (error: string) => this.#transport.request('nativePlayer.reportOutputFailure', { error }),
-    fullscreen: (fullscreen: boolean) => this.#transport.request('nativePlayer.fullscreen', { fullscreen }),
-    attachVideo: () => this.#videoReady ??= this.#transport.request('nativePlayer.attachVideo', {}).catch(error => { this.#videoReady = undefined; throw error }),
-    detachVideo: async () => { this.#videoReady = undefined; return this.#transport.request('nativePlayer.detachVideo', {}) },
-    layout: (rect: { x: number; y: number; width: number; height: number; visible: boolean }) => this.#transport.request('nativePlayer.videoLayout', rect),
-    open: (request: NativePlayerOpen) => this.#transport.request('nativePlayer.open', request),
-    snapshot: () => this.#transport.request('nativePlayer.snapshot', {}),
-    play: () => this.#transport.request('nativePlayer.play', {}),
-    pause: () => this.#transport.request('nativePlayer.pause', {}),
-    stop: () => this.#transport.request('nativePlayer.stop', {}),
-    seek: (positionMs: number) => this.#transport.request('nativePlayer.seek', { positionMs }),
-    volume: (volume: number) => this.#transport.request('nativePlayer.volume', { volume }),
-    rate: (rate: number) => this.#transport.request('nativePlayer.rate', { rate }),
-    setGraph: (nodes: ProcessingNodeSelection[], edges: import('@contracts/native-player').ProcessingGraphEdge[], expectedRevision?: number) => this.#transport.request('nativePlayer.setGraph', { nodes, edges, expectedRevision }),
-    setNodes: (nodes: ProcessingNodeSelection[], expectedRevision?: number) => this.#transport.request('nativePlayer.setNodes', { nodes, expectedRevision }),
-    graph: () => this.#transport.request('nativePlayer.getGraph', {}),
+  readonly player = {
+    reportOutputFailure: (error: string) => this.webPipeline.request('player.reportOutputFailure', { error }),
+    fullscreen: (fullscreen: boolean) => this.webPipeline.request('player.fullscreen', { fullscreen }),
+    attachVideo: () => this.#videoReady ??= this.webPipeline.request('player.attachVideo', {}).catch(error => { this.#videoReady = undefined; throw error }),
+    detachVideo: async () => { this.#videoReady = undefined; return this.webPipeline.request('player.detachVideo', {}) },
+    layout: (rect: { x: number; y: number; width: number; height: number; visible: boolean }) => this.webPipeline.request('player.videoLayout', rect),
+    open: (request: WebPlayerOpen) => this.webPipeline.request('player.open', request),
+    snapshot: () => this.webPipeline.request('player.snapshot', {}),
+    play: () => this.webPipeline.request('player.play', {}),
+    pause: () => this.webPipeline.request('player.pause', {}),
+    stop: () => this.webPipeline.request('player.stop', {}),
+    seek: (positionMs: number) => this.webPipeline.request('player.seek', { positionMs }),
+    volume: (volume: number) => this.webPipeline.request('player.volume', { volume }),
+    rate: (rate: number) => this.webPipeline.request('player.rate', { rate }),
+    setGraph: (nodes: ProcessingNodeSelection[], edges: import('@contracts/player').ProcessingGraphEdge[], expectedRevision?: number) => this.webPipeline.request('player.setGraph', { nodes, edges, expectedRevision }),
+    setNodes: (nodes: ProcessingNodeSelection[], expectedRevision?: number) => this.webPipeline.request('player.setNodes', { nodes, expectedRevision }),
+    graph: (): Promise<WebPlayerMethods['player.getGraph']['response']> => this.webPipeline.request('player.getGraph', {}),
   }
   readonly #transport: NativeTransport
   readonly #listeners = new Set<(event: AppEvent) => void | Promise<void>>()
   #eventSequence = 0
 
-  constructor(transport: NativeTransport) {
+  constructor(transport: NativeTransport, pipelineFactory: (transport: NativeTransport) => WebPipeline = transport => new WebPipeline(transport)) {
     this.#transport = transport
+    this.#pipelineFactory = pipelineFactory
     this.#transport.subscribe((event) => {
       void this.#emit({ topic: event.topic, sequence: this.#nextSequence() })
     })
@@ -152,7 +157,7 @@ export class NativeServices {
   readonly app = {
     getBootstrapSnapshot: (): Promise<AppSnapshot> => call(async () => {
       await this.handshake()
-      const dto = await this.#transport.request('app.getBootstrapSnapshot', {}); return { ...mapCore(dto), storage: dto.storage }
+      const dto = await this.#transport.request('app.getBootstrapSnapshot', {}); void this.webPipeline.activate('startup'); return { ...mapCore(dto), storage: dto.storage }
     }),
     getCoreSnapshot: () => call(async () => {
       await this.handshake()
@@ -160,7 +165,7 @@ export class NativeServices {
     }),
   }
   readonly plugins = {
-    call: (id: string, method: string, payload: Record<string, unknown> = {}) => this.#transport.request('plugins.call', { id, method, payload }),
+    call: (id: string, method: string, payload: Record<string, unknown> = {}) => this.webPipeline.pluginCall(id, method, payload),
     addRepository: (owner: string, repository: string) => this.#transport.request('plugins.addRepository', { source: { owner, repository, includePrerelease: false } }),
     checkUpdate: (id: string, force = false) => this.#transport.request('plugins.checkUpdate', { id, force }),
     pinVersion: (plugin: import('@contracts/plugin-methods').InstalledPlugin, version: string | null) => this.#transport.request('plugins.subscribe', { id: plugin.manifest.id, source: { ...plugin.source!, pinnedVersion: version } }),
@@ -170,10 +175,10 @@ export class NativeServices {
       const { path } = await this.#transport.request('plugins.pickImport', {})
       return path ? this.#transport.request('plugins.import', { path }) : null
     },
-    setEnabled: (id: string, enabled: boolean) => this.#transport.request('plugins.setEnabled', { id, enabled }),
-    activatePending: (id: string) => this.#transport.request('plugins.activatePending', { id }),
+    setEnabled: (id: string, enabled: boolean) => this.webPipeline.mutatePlugin('plugins.setEnabled', { id, enabled }),
+    activatePending: (id: string) => this.webPipeline.mutatePlugin('plugins.activatePending', { id }),
     panel: (id: string) => this.#transport.request('plugins.panel', { id }),
-    uninstall: (id: string, deleteData = false) => this.#transport.request('plugins.uninstall', { id, deleteData }),
+    uninstall: (id: string, deleteData = false) => this.webPipeline.mutatePlugin('plugins.uninstall', { id, deleteData }),
   }
   readonly storage = { usage: () => call(() => this.#transport.request('storage.getUsage', {})) }
 
@@ -216,6 +221,7 @@ export class NativeServices {
   }
 
   async #emit(event: AppEvent): Promise<void> {
+    if(this.#web)void this.#web.activate(event.topic)
     await Promise.all(Array.from(this.#listeners, (listener) => listener(event)))
   }
 

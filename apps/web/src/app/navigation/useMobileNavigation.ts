@@ -8,9 +8,9 @@ import { usePlayerStore } from '@/stores/player'
 export function useMobileNavigation() {
   const router = useRouter(), app = useAppStore(), player = usePlayerStore()
   function updatePlayback() {
-    if (app.ready) publishMobilePlayback(player.session, router.currentRoute.value.path === '/player' && !!player.session, player.playbackIntent)
+    if (app.ready) publishMobilePlayback(player.session, router.currentRoute.value.meta.player === true && !!player.session, player.playbackIntent)
   }
-  const back = () => handleBack(router, player.session && router.currentRoute.value.path === '/player' ? `/video/${encodeURIComponent(player.session.videoId)}` : undefined)
+  const back = () => handleBack(router, player.session && router.currentRoute.value.meta.player === true ? `/video/${encodeURIComponent(player.session.videoId)}` : undefined)
   window.__miaoMobileBack = back
   // Update media controls; foreground protection is owned by the native app lifetime.
   watch(() => [app.ready, router.currentRoute.value.path, player.session?.sessionId, player.playbackIntent, player.session?.playing], updatePlayback, { flush: 'post' })

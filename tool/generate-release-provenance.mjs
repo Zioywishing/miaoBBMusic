@@ -20,32 +20,33 @@ const excludedDirectories = new Set([
   'release',
   'target',
   'test-results',
+  '__tests__',
+  'tests',
+  'test',
+  'test_support',
+  'test-support',
 ])
+// Host identity tracks its runtime/build inputs. Independently installed plugins bind their own manifest/file hashes.
 const stableSourceRoots = [
   'apps/desktop/build',
-  'apps/desktop/cdp',
   'apps/desktop/src',
-  'apps/desktop/tool',
   'apps/mobile/android/app/src',
   'apps/mobile/android/gradle',
-  'apps/mobile/cdp',
   'apps/mobile/lib',
-  'apps/mobile/test',
-  'apps/mobile/test_support',
   'apps/mobile/tool',
   'apps/web/public',
   'apps/web/scripts',
   'apps/web/src',
-  'apps/web/test-support',
   'native',
   'packages',
-  'tool',
 ]
 const excludedPrefixes = ['apps/mobile/android/app/src/main/jniLibs/']
 const sourceFiles = [
   'Cargo.lock',
   'Cargo.toml',
   'package.json',
+  'tool/build-desktop-runtime.mjs',
+  'tool/generate-release-provenance.mjs',
   'apps/desktop/package-lock.json',
   'apps/desktop/package.json',
   'apps/mobile/analysis_options.yaml',
@@ -59,7 +60,6 @@ const sourceFiles = [
   'apps/mobile/package.json',
   'apps/mobile/pubspec.lock',
   'apps/mobile/pubspec.yaml',
-  'apps/web/README.md',
   'apps/web/index.html',
   'apps/web/package-lock.json',
   'apps/web/package.json',
@@ -76,7 +76,7 @@ function collectFiles(path) {
     const repositoryRelative = `${relative(repositoryRoot, absolute).replaceAll('\\', '/')}${entry.isDirectory() ? '/' : ''}`
     if (excludedPrefixes.some((prefix) => repositoryRelative.startsWith(prefix))) continue
     if (entry.isDirectory()) result.push(...collectFiles(absolute))
-    else if (entry.isFile() && absolute !== outputPath) result.push(absolute)
+    else if (entry.isFile() && !entry.name.endsWith('.md') && absolute !== outputPath) result.push(absolute)
   }
   return result
 }

@@ -57,16 +57,7 @@ open class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        MediaWorkerClient.attach(this)
-        flutterEngine.platformViewsController.registry.registerViewFactory("miaobb/native-video", NativeVideoViewFactory())
         NativeTools.configure(this, flutterEngine.dartExecutor.binaryMessenger, true)
     }
 
-    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
-        if (isFinishing) {
-            MediaWorkerClient.detachUi()
-            AppHostService.uiClosed(this)
-        }
-        super.cleanUpFlutterEngine(flutterEngine)
-    }
 }

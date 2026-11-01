@@ -1,3 +1,5 @@
+> 历史方案：当前 Web 流水线以 [plugin-pipeline](../plugin-pipeline/README.md) 为准，本文不再作为实现或验收约束。
+
 # 播放与 KTV 最终人工回归交接
 
 更新日期：2026-09-13

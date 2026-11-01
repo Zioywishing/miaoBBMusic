@@ -1,23 +1,82 @@
 {
-  "manifestVersion": 1,
+  "manifestVersion": 2,
   "id": "org.miaobb.separation",
-  "version": "1.0.0",
+  "version": "2.1.7",
   "name": "人声分离",
-  "description": "独立的 MDX 人声与伴奏处理插件，模型和缓存由插件管理。",
-  "sdk": "^1.0.0",
-  "targets": [],
+  "description": "分离与调整人声、伴奏，支持离线处理。",
+  "sdk": "^1.1.0",
+  "entry": "index.mjs",
+  "ui": "panel.html",
   "nodes": [
     {
       "id": "mix",
-      "name": "人声与伴奏混合",
-      "interface": "audio-node",
+      "name": "人声／伴奏混合",
+      "interface": "web-audio",
       "abi": 1,
-      "latencyUs": 6000000,
-      "historyUs": 65000,
+      "blockFrames": 277440,
       "ports": {
         "inputs": [
           {
-            "id": "audio",
+            "id": "original",
+            "kind": "audio"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "mix",
+            "kind": "audio"
+          },
+          {
+            "id": "vocals",
+            "kind": "audio"
+          },
+          {
+            "id": "instrumental",
+            "kind": "audio"
+          }
+        ]
+      }
+    },
+    {
+      "id": "stems",
+      "name": "声部分离",
+      "interface": "web-audio",
+      "abi": 1,
+      "internal": true,
+      "blockFrames": 277440,
+      "ports": {
+        "inputs": [
+          {
+            "id": "original",
+            "kind": "audio"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "vocals",
+            "kind": "audio"
+          },
+          {
+            "id": "instrumental",
+            "kind": "audio"
+          }
+        ]
+      }
+    },
+    {
+      "id": "blend",
+      "name": "声部混合",
+      "interface": "web-audio",
+      "abi": 1,
+      "internal": true,
+      "ports": {
+        "inputs": [
+          {
+            "id": "vocals",
+            "kind": "audio"
+          },
+          {
+            "id": "instrumental",
             "kind": "audio"
           }
         ],
@@ -28,76 +87,25 @@
           }
         ]
       }
-    },
-    {
-      "id": "separate",
-      "name": "人声与伴奏双输出",
-      "interface": "audio-node",
-      "abi": 1,
-      "latencyUs": 6000000,
-      "historyUs": 65000,
-      "ports": {
-        "inputs": [
-          {
-            "id": "audio",
-            "kind": "audio"
-          }
-        ],
-        "outputs": [
-          {
-            "id": "instrumental",
-            "kind": "audio"
-          },
-          {
-            "id": "vocal",
-            "kind": "audio"
-          }
-        ]
-      }
     }
   ],
-  "ui": "panel.html",
-  "files": {},
   "tasks": [
     {
       "id": "batch",
-      "name": "后台分离",
-      "abi": 1
-    },
-    {
-      "id": "migrate",
-      "name": "导入旧任务和产物",
-      "abi": 1
-    },
-    {
-      "id": "schedule",
-      "name": "自动规则调度",
+      "name": "离线分离",
       "abi": 1
     }
   ],
-  "author": "miaoBBMusic",
-  "capabilities": [
-    "storage",
-    "media-source",
-    "background-tasks",
-    "events",
-    "app-info",
-    "native-player",
-    "download",
-    "gpu"
-  ],
-  "data": {
-    "version": 1,
-    "minReadable": 1,
-    "maxReadable": 1
-  },
+  "files": {},
   "backgroundTasks": [
     {
-      "kind": "schedule",
+      "kind": "precompute",
       "triggers": [
         "startup",
-        "system.conditions",
-        "accounts"
+        "favorites.changed",
+        "settings.changed",
+        "auth.changed",
+        "player.changed"
       ]
     }
   ]

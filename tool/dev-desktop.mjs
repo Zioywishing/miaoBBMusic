@@ -21,8 +21,7 @@ function stop(code = 0) {
 }
 process.on('SIGINT', () => stop())
 process.on('SIGTERM', () => stop())
-// Keep UI hot reload, but run DSP/inference with the same optimization as a
-// shipped application. Opt into debug native code only when debugging Rust.
+// Keep UI hot reload; the Rust build contains only generic application services.
 const nativeProfile = process.env.MIAOBB_NATIVE_PROFILE ?? 'release'
 if (!['debug', 'release'].includes(nativeProfile)) throw Error('MIAOBB_NATIVE_PROFILE must be debug or release')
 const build = launch(process.execPath, ['tool/build-desktop-runtime.mjs'], { env: { ...process.env, MIAOBB_NATIVE_PROFILE: nativeProfile } })

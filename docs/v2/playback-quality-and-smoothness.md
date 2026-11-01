@@ -1,3 +1,5 @@
+> 历史方案：当前 Web 流水线以 [plugin-pipeline](../plugin-pipeline/README.md) 为准，本文不再作为实现或验收约束。
+
 # 播放画质、音质与流畅度回归
 
 > 当前策略已更正：下述 CPU 推理方案已撤回，CPU 数据仅作为历史诊断记录。当前版本要求模型通过硬件验证，否则禁用分离。请以 [硬件推理门禁与诊断](hardware-only-separation.md) 为准。

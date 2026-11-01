@@ -1,6 +1,6 @@
 # 应用与插件协议
 
-`miaobb/v1/hybrid.proto` 是应用 DTO／信封的唯一字段来源。Rust 在构建时生成；`tool/generate-core-contracts.py` 使用 protoc descriptor 生成供界面导入的 `src/generated/hybrid.ts`，同时生成 Dart 类型。`src/core-methods.ts` 维护方法名映射，原生会话／处理图和插件管理分别由 `src/native-player.ts`、`src/plugin-methods.ts` 补充，`src/app-methods.ts` 汇总。
+`miaobb/v1/hybrid.proto` 是应用 DTO／信封的唯一字段来源。Rust 在构建时生成；`tool/generate-core-contracts.py` 使用 protoc descriptor 生成供界面导入的 `src/generated/hybrid.ts`，同时生成 Dart 类型。`src/core-methods.ts` 维护方法名映射，Web 播放／处理图和插件管理分别由 `src/player.ts`、`src/plugin-methods.ts` 补充，`src/app-methods.ts` 汇总。
 
 ```bash
 python3 -m pip install -r tool/requirements-core-contracts.txt

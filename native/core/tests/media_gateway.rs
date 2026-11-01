@@ -3,7 +3,7 @@ use std::sync::Arc;
 use miaobb_native_core::infrastructure::media_gateway::NativeMediaGateway;
 use reqwest::Method;
 use reqwest::header::{
-    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, CONTENT_LENGTH, CONTENT_RANGE,
+    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_EXPOSE_HEADERS, CONTENT_LENGTH, CONTENT_RANGE,
     RANGE,
 };
 
@@ -94,6 +94,7 @@ async fn serves_registered_native_media_with_http_range_support() {
 
     assert_eq!(response.status(), 206);
     assert_eq!(response.headers()[CONTENT_RANGE], "bytes 2-5/10");
+    assert!(response.headers()[ACCESS_CONTROL_EXPOSE_HEADERS].to_str().unwrap().contains("Content-Range"));
     assert_eq!(response.headers()[CONTENT_LENGTH], "4");
     assert_eq!(response.bytes().await.unwrap(), "2345");
     task.abort();

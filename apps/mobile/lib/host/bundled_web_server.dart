@@ -21,7 +21,7 @@ class BundledWebServer {
   static Future<BundledWebServer> start() async {
     final HttpServer server = await HttpServer.bind(
       InternetAddress.loopbackIPv4,
-      0,
+      39177,
       shared: false,
     );
     final BundledWebServer bundledServer = BundledWebServer._(server);
@@ -52,9 +52,9 @@ class BundledWebServer {
       request.response.headers.contentType = _contentType(path);
       request.response.headers.set(
         HttpHeaders.cacheControlHeader,
-        path == 'index.html'
-            ? 'no-cache, no-store, must-revalidate'
-            : 'public, max-age=31536000, immutable',
+        path.startsWith('assets/')
+            ? 'public, max-age=31536000, immutable'
+            : 'no-cache, no-store, must-revalidate',
       );
       request.response.contentLength = asset.lengthInBytes;
       if (request.method == 'GET') {
@@ -73,7 +73,8 @@ class BundledWebServer {
 
   static ContentType _contentType(String path) {
     if (path.endsWith('.html')) return ContentType.html;
-    if (path.endsWith('.js')) {
+    if (path.endsWith('.wasm')) return ContentType('application','wasm');
+    if (path.endsWith('.js') || path.endsWith('.mjs')) {
       return ContentType('application', 'javascript', charset: 'utf-8');
     }
     if (path.endsWith('.css')) {

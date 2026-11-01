@@ -1,3 +1,4 @@
+import { mockWebPipeline } from '@test/mockWebPipeline'
 import { defineComponent, h } from 'vue'
 import { mount } from '@vue/test-utils'
 import { describe, expect, it } from 'vitest'
@@ -7,7 +8,7 @@ import { SERVICES_KEY, useServices } from '@/services/context'
 
 describe('service context', () => {
   it('returns the provided service instance', () => {
-    const services = new NativeServices(new MockNativeTransport())
+    const services = new NativeServices(new MockNativeTransport(), mockWebPipeline)
     const component = defineComponent({
       setup() {
         expect(useServices()).toBe(services)

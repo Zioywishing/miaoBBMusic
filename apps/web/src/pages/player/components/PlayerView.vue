@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ArrowLeft, Maximize2, Pause, Play, Volume2, VolumeX, MoreHorizontal, X } from '@lucide/vue'
-import NativeVideoSurface from '@/components/media/NativeVideoSurface.vue'
+import WebVideoSurface from '@/components/media/WebVideoSurface.vue'
 interface PlayerSessionView { sessionId: string; title: string; positionMs: number; durationMs: number; positionLabel: string; durationLabel: string; quality: number; qualityLabel: string }
 import { registerBackHandler } from '@/app/navigation/back'
-const props = withDefaults(defineProps<{ session: PlayerSessionView; epoch: number; outputGeneration?: number; videoWidth?: number; videoHeight?: number; videoQualities?: { value: number; label: string }[]; audioQualities?: { value: number; label: string }[]; audioQuality?: number; qualityPending?: boolean; playbackBuffering: boolean; waitReason?: string; playbackError?: string; playbackFailed?: boolean; desiredPlaying?: boolean; volume: number; volumeLabel: string; playbackRateLabel: string }>(), { desiredPlaying: false })
+const props = withDefaults(defineProps<{ session: PlayerSessionView; epoch: number; outputGeneration?: number; videoWidth?: number; videoHeight?: number; videoQualities?: { value: number; label: string }[]; audioQualities?: { value: number; label: string }[]; audioQuality?: number; qualityPending?: boolean; playbackBuffering: boolean; waitReason?: string; playbackError?: string; playbackFailed?: boolean; covered?: boolean; desiredPlaying?: boolean; volume: number; volumeLabel: string; playbackRateLabel: string }>(), { desiredPlaying: false })
 const emit = defineEmits<{ back: []; retry: []; toggle: []; quality: [value: number]; audioQuality: [value: number]; seek: [value: number]; volume: [value: number]; playbackRate: []; fullscreen: []; error: [error: unknown] }>()
 const root = ref<HTMLElement>()
 const panel = ref<HTMLElement>()
@@ -23,7 +23,9 @@ function reveal() {
 }
 async function openSidebar() { sidebar.value = true; reveal(); await nextTick(); panel.value?.querySelector<HTMLButtonElement>('button')?.focus() }
 function closeSidebar() { sidebar.value = false; reveal(); pluginButton.value?.focus() }
+function documentKeydown(event:KeyboardEvent){if(event.key==='Escape'&&!event.defaultPrevented&&sidebar.value&&!props.covered&&!document.querySelector('dialog[open]')){event.preventDefault();closeSidebar()}}
 function keydown(event: KeyboardEvent) {
+  if(props.covered)return
   if (event.key === 'Escape' && sidebar.value) { event.preventDefault(); closeSidebar(); return }
   if (sidebar.value) {
     if (event.key === 'Tab') {
@@ -46,14 +48,15 @@ function keydown(event: KeyboardEvent) {
   }
 }
 watch(playing, reveal)
+watch(()=>props.covered,async covered=>{if(!covered&&sidebar.value){await nextTick();panel.value?.querySelector<HTMLButtonElement>('button')?.focus()}})
 watch(() => props.session.sessionId, () => { sidebar.value = false; reveal() })
-onMounted(() => { root.value?.focus({ preventScroll: true }); reveal() })
-const removeBackHandler = registerBackHandler(() => { if (!sidebar.value) return false; closeSidebar(); return true })
-onBeforeUnmount(() => { clearTimeout(hideTimer); removeBackHandler() })
+onMounted(() => { document.addEventListener('keydown',documentKeydown);root.value?.focus({ preventScroll: true }); reveal() })
+const removeBackHandler = registerBackHandler(() => { if (props.covered || !sidebar.value) return false; closeSidebar(); return true })
+onBeforeUnmount(() => { document.removeEventListener('keydown',documentKeydown);clearTimeout(hideTimer); removeBackHandler() })
 </script>
 <template>
-  <section ref="root" class="player-page" :class="{ 'controls-hidden': !showControls }" tabindex="0" aria-label="视频播放器" @pointermove="reveal" @pointerdown="reveal" @keydown="keydown" @focusin="reveal">
-    <NativeVideoSurface :epoch="epoch" :output-generation="outputGeneration" :width="videoWidth" :height="videoHeight" @click="emit('toggle')" @dblclick="emit('fullscreen')" @error="emit('error', $event)" />
+  <section ref="root" class="player-page" :inert="covered" :class="{ 'controls-hidden': !showControls }" tabindex="0" aria-label="视频播放器" @pointermove="reveal" @pointerdown="reveal" @keydown="keydown" @focusin="reveal">
+    <WebVideoSurface :epoch="epoch" :output-generation="outputGeneration" :width="videoWidth" :height="videoHeight" @click="emit('toggle')" @dblclick="emit('fullscreen')" @error="emit('error', $event)" />
     <div class="overlay-top" :inert="!showControls"><button class="player-button" aria-label="返回" @click="emit('back')"><ArrowLeft /></button><span>{{ session.title }}</span></div>
     <div v-if="playbackBuffering" class="buffering" role="status"><span class="spinner"></span><span>{{ waitReason || '正在加载音视频' }}</span></div>
     <button v-else-if="!playing && !playbackFailed && !sidebar" class="center-play" aria-label="播放" @click="emit('toggle')"><Play fill="currentColor" /></button>

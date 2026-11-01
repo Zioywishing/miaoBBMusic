@@ -6,6 +6,8 @@ export default defineConfig({
   plugins: [vue() as never],
   resolve: {
     alias: {
+      '@plugin-dsp': fileURLToPath(new URL('../../packages/plugin-sdk/src/resample.ts', import.meta.url)),
+      '@plugin-sdk': fileURLToPath(new URL('../../packages/plugin-sdk/src/index.ts', import.meta.url)),
       '@': fileURLToPath(new URL('src', import.meta.url)),
       '@contracts': fileURLToPath(new URL('../../packages/contracts/src', import.meta.url)),
       '@test': fileURLToPath(new URL('test-support', import.meta.url)),

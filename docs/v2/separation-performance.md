@@ -1,3 +1,5 @@
+> 历史方案：当前 Web 流水线以 [plugin-pipeline](../plugin-pipeline/README.md) 为准，本文不再作为实现或验收约束。
+
 # 人声分离与连续混音验证
 
 > 2026-10-30 补充：下面是上一轮 GPU 吞吐与开关测试，不能作为无掉帧证明。当前 Linux 默认推理策略、帧呈现测试、音质选择与安卓音频恢复见 [最新回归](playback-quality-and-smoothness.md)。

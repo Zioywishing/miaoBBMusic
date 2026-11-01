@@ -8,8 +8,6 @@ use thiserror::Error;
 pub enum CacheKind {
     Video,
     OriginalAudio,
-    Instrumental,
-    Vocal,
     Cover,
 }
 
@@ -18,8 +16,6 @@ impl CacheKind {
         match self {
             Self::Video => "video",
             Self::OriginalAudio => "original",
-            Self::Instrumental => "instrumental",
-            Self::Vocal => "vocal",
             Self::Cover => "cover",
         }
     }

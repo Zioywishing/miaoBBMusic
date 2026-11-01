@@ -2,27 +2,10 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:flutter/services.dart';
 import 'package:miaobbmusic_mobile/native/ffi_native_bridge.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-  setUp(() {
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(
-          const MethodChannel('miaobb/native-tools'),
-          (MethodCall call) async => File(
-            '../../target/media-toolchain/linux/bin/ffmpeg',
-          ).absolute.path,
-        );
-  });
-  tearDown(() {
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(
-          const MethodChannel('miaobb/native-tools'),
-          null,
-        );
-  });
   test(
     'Flutter bridge dispatches a generated envelope through Rust FFI',
     () async {

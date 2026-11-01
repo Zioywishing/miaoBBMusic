@@ -11,7 +11,7 @@ import { usePlayerStore } from '@/stores/player'
 const routers: ReturnType<typeof createRouter>[] = []
 async function routerAt(path: string) {
   window.history.replaceState(null, '', '/#/search')
-  const router = createRouter({ history: createWebHashHistory(), routes: ['/search', '/favorites', '/settings', '/player', '/video/:videoId'].map(path => ({ path, component: { template: '<div />' } })) })
+  const router = createRouter({ history: createWebHashHistory(), routes: ['/search', '/favorites', '/settings', '/player', '/video/:videoId'].map(path => ({ path, component: { template: '<div />' }, ...(path==='/player'?{meta:{player:true},children:[{path:'plugins/:pluginId',component:{template:'<div />'}}]}:{}) })) })
   routers.push(router)
   await router.push(path)
   await router.isReady()
@@ -71,6 +71,8 @@ it('publishes media intent and attachment independently of app lifetime', async 
   expect(latest()).toMatchObject({ type: 'playback', attached: true, playing: true, buffering: true })
   player.session!.playing = true; await nextTick()
   expect(latest()).toMatchObject({ playing: true, buffering: false })
+  await router.push('/player/plugins/org.example.effect'); await nextTick()
+  expect(latest()).toMatchObject({ attached: true, playing: true, buffering: false })
   player.playbackIntent = false; await nextTick()
   expect(latest()).toMatchObject({ attached: true, playing: false })
   await router.push('/favorites'); await nextTick()

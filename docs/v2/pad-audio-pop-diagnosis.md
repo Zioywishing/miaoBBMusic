@@ -1,3 +1,5 @@
+> 历史方案：当前 Web 流水线以 [plugin-pipeline](../plugin-pipeline/README.md) 为准，本文不再作为实现或验收约束。
+
 # Pad 间歇爆响排查（2026-10-31）
 
 结论：在这台 M2105K81AC / Adreno 650 上，GPU 分离负载会触发 Android 低延迟音频输出通路的 FIFO 欠载。问题发生在 Web Audio 混音输出之后，不能通过检查分离文件是否非零、或仅看应用 AudioTrack 是否欠载来排除。尚未把资源争用进一步归因到 CPU 调度、内存带宽或驱动内部。

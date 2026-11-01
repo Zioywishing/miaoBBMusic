@@ -1,6 +1,9 @@
 // Application method names are maintained here; DTO fields come from the proto.
 import type { HandshakeRequest, HandshakeResponse, BootstrapSnapshotDto, QrLoginResponse, AuthSnapshotDto, SearchVideosRequest, SearchPageDto, VideoByIdRequest, VideoDetailDto, CreateFolderRequest, RevisionResponse, FolderVideoRequest, RenameNodeRequest, NodeIdRequest, SettingsPatchDto, SettingsDto, ClearCacheResponse } from './generated/hybrid'
 export interface NativeMethodMap {
+  'window.fullscreen': { request: { fullscreen: boolean }; response: { fullscreen: boolean } }
+  'media.resolve': { request: { videoId: string; partId: string; quality?: number; audioQuality?: number }; response: { sourceId: string; videoUrl: string; audioUrl: string; durationMs: number; contentIdentity: unknown } }
+  'media.release': { request: { sourceId: string }; response: { released: boolean } }
   'system.handshake': { request: HandshakeRequest; response: HandshakeResponse }
   'app.getBootstrapSnapshot': { request: Record<string, never>; response: BootstrapSnapshotDto }
   'auth.startQrLogin': { request: Record<string, never>; response: QrLoginResponse }

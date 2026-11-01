@@ -10,8 +10,8 @@ export interface PluginManifest {
   capabilities?: string[]
   data?: { version: number; minReadable: number; maxReadable: number } | null
   backgroundTasks?: { kind: string; triggers: string[] }[]
-  targets: { platform: string; nativeEntry?: string | null; libraries?: string[]; minSystem?: number | null; runtimeConflicts?: string[] }[]
-  nodes: { id: string; name: string; interface: string; abi: number; latencyUs?: number; historyUs?: number; ports?: { inputs: PluginPort[]; outputs: PluginPort[] } | null }[]
+  entry: string
+  nodes: { id: string; name: string; interface: string; abi: number; internal?: boolean; blockFrames?: number; latencyUs?: number; historyUs?: number; ports?: { inputs: PluginPort[]; outputs: PluginPort[] } | null }[]
   tasks?: { id: string; name: string; abi: number }[]
   ui?: string | null
   files: Record<string, string>
@@ -30,6 +30,8 @@ export interface InstalledPlugin {
   source?: PluginSubscription | null
 }
 export interface PluginMethodMap {
+  'plugins.assets': { request: { id: string }; response: { manifest: PluginManifest; assets: Record<string, string> } }
+  'plugins.requireEnabled': { request: { id: string }; response: { enabled: boolean } }
   'plugins.call': { request: { id: string; method: string; payload: Record<string, unknown> }; response: unknown }
   'plugins.addRepository': { request: { source: PluginSubscription }; response: InstalledPlugin }
   'plugins.checkUpdate': { request: { id: string; force?: boolean }; response: { update: { version: string; name: string; url: string; size: number } | null } }

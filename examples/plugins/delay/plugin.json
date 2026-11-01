@@ -1,1 +1,0 @@
-{"manifestVersion":1,"id":"org.miaobb.examples.delay","version":"1.0.0","name":"可控延迟测试","description":"仅测试：延迟和失败注入，不随应用发行。","sdk":"^1.0.0","targets":[],"files":{},"nodes":[{"id":"delay","name":"延迟","interface":"streaming-audio","abi":1}]}

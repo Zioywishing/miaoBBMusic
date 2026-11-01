@@ -16,7 +16,7 @@ window.addEventListener('message', event => {
     else item.resolve(data.value)
   }
   port.start()
-  connected()
+  connected(event.data.context ?? { mode: 'settings' })
 })
 export async function request(method, payload = {}) {
   await ready
@@ -38,3 +38,5 @@ export async function subscribe(topics, callback, { signal } = {}) {
     if (update.resnapshot || update.items.length) await callback(update)
   }
 }
+
+export async function panelContext() { return ready }

@@ -298,27 +298,6 @@ pub extern "C" fn miaobb_host_request_cancel(handle: u64, id: u64) {
 }
 
 
-#[cfg(target_os="android")]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_miaobb_music_miaobbmusic_1mobile_AppHostService_nativeAcquire(mut env:jni::JNIEnv,_class:jni::objects::JClass,config:jni::objects::JString)->jni::sys::jlong {
-    let Ok(config)=env.get_string(&config) else {return 0;};let Ok(config)=CString::new(config.to_bytes()) else {return 0;};unsafe {miaobb_host_create(config.as_ptr()) as i64}
-}
-#[cfg(target_os="android")]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_miaobb_music_miaobbmusic_1mobile_AppHostService_nativeRelease(_env:jni::JNIEnv,_class:jni::objects::JClass,handle:jni::sys::jlong) {miaobb_host_destroy(handle as u64);}
-#[cfg(target_os="android")]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_miaobb_music_miaobbmusic_1mobile_AppHostService_nativeConditions(mut env:jni::JNIEnv,_class:jni::objects::JClass,handle:jni::sys::jlong,state:jni::objects::JString) {
-    let Ok(text)=env.get_string(&state) else {return;};let Ok(value)=serde_json::from_slice::<serde_json::Value>(text.to_bytes()) else {return;};
-    if let Some(host)=hosts().lock().unwrap().handles.get(&(handle as u64)).cloned() {host.host.update_platform_state(value);}
-}
-#[cfg(target_os="android")]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_miaobb_music_miaobbmusic_1mobile_AppHostService_nativeActive(_env:jni::JNIEnv,_class:jni::objects::JClass,handle:jni::sys::jlong)->jni::sys::jboolean {
-    let owner=hosts().lock().unwrap().handles.get(&(handle as u64)).cloned();
-    owner.is_some_and(|owner|owner.runtime.block_on(owner.host.runtime_active())) as u8
-}
-
 // Dart SDK dart_native_api.h: versioned Dart_CObject union, 64-bit supported
 // platforms. We use only Int64, String and Array. VM copies strings on posting.
 #[repr(C)]#[derive(Clone,Copy)]struct DartArray {length:isize,values:*mut *mut DartObject}

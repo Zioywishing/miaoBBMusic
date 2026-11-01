@@ -1,3 +1,5 @@
+> 历史方案：当前 Web 流水线以 [plugin-pipeline](../plugin-pipeline/README.md) 为准，本文不再作为实现或验收约束。
+
 # Pad 当前播放卡住的诊断
 
 2026-10-31，目标 Pad 为 M2105K81AC，ADB transport 3。本次直接检查用户当时正在打开的吴青峰 / 孙燕姿《醉鬼阿Q》MV（BV1ZY4y1T7mc），没有用以前通过的歌曲替代当前故障。

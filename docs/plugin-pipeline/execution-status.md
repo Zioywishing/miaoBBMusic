@@ -1,50 +1,61 @@
-# 实施状态
+# 当前执行状态：2.1.7 已通过
 
-> 更新日期：2026-10-31。源码接入与本轮收尾已写入，进入集中生成、构建和验证。以下是源码状态，不是运行通过声明；完整 Linux／小米 Pad 应用 E2E 尚未完成。
+2026-11-01：本轮四项已一起完成并验收：P0 性能优化、插件自动设计图、独立设置/播放二级页面、现有 UI 风格统一。先完成阶段 A 的全部实现和废弃清理，随后才执行阶段 B 的构建、测试和设备验证；阶段 A 没有运行测试或试跑。
 
-## 执行顺序
+宿主：`workspace-sha256:00c9c919fbb0523372bb7999d6845b4ae277be27a4ddaea8dea733310f27eb03`。两端使用同一 Web 资源和通用分离插件 **2.1.7**；模型仍是 **UVR Karaoke Fast / FP32**，`UVR_MDXNET_KARA.onnx`，SHA-256 `e3167c87333a48548413e972a286bf40bf5694001d2853861eb1435953f02d63`。原生路线回退提交 `21ec36f90b6709ebd29b23dbfcc93a3b1eb281a3` 保留；本轮实现随此执行记录提交，未推送。
 
-按用户要求先完成代码，再统一生成协议、构建、检查和测试。用户调整顺序后的连续编码期间，没有逐模块运行测试。构建／测试发现的问题在同一集中验证阶段修复；P0–P7 退出条件仍用于最终验收。
+## 完成内容
 
-## 源码范围
+- SDK 1.1 `createPlan` 由插件定义局部节点、分支/混合与显式出口。宿主只做通用组装和校验。声明约束优先，无声明关系保持启用顺序，支持简单列表调整；矛盾约束拒绝候选并保留原图，参数更新不重启 epoch。
+- 播放器改为插件列表→独立 `/player/plugins/:pluginId` 页面，保持播放器实例与时间线；设置使用 `/plugins/:pluginId`。实时比例只在播放页，模型/缓存/自动任务只在设置页。主题、字体、内容宽度、返回、暗色和 320px 一致；产品图编辑器、原始 JSON 和内嵌详情已移除。
+- 插件自己的计算 Worker、WASM SIMD SRC/STFT/ISTFT、FP32 静态 GPU 图/融合与向量矩阵内核、GPU 有界提交、共享模型/在途合并和异步缓存持久化。插件自己管理缓存、任务、续做及双声部导出，主应用没有分离业务引用。
+- 重型窗口预计算，轻量尾链按 40ms 交付；比例更新约 0.3 秒生效。设备时钟也呈现到期视频，避免慢 rAF 连带阻塞音频；修复了倍速跨音频包插值、排序后返回焦点以及播放恢复后旧错误提示残留。
+- 统一缓冲、暂停/seek 优先级、epoch、所有权/端口/时间正确性保留。没有 CPU 整模型回退、FP16/量化、跳过效果、固定睡眠限速或逐算子 CPU 等待。
+- 宿主版本和独立插件摘要分别绑定；插件更新不要求重打宿主包，测试/文档改动不改变宿主运行指纹。环境 SDK 与安装器共用 1.1.0 常量。Cookie/Token、原始应用状态和存储接口两端均实际可读，只记录布尔结果。
 
-| 范围 | 已接入源码 |
-| --- | --- |
-| 原生会话 | 单一内容时钟、原生音频／视频输出、播放意图和 seek 代次、倍速／音量、结束排空、网络／设备恢复、统一缓冲；最终连续输出区间决定恢复，暂停意图不被恢复覆盖 |
-| 原始媒体图 | 类型端口 DAG、串联／分支／汇合、多输入／输出、同插件多实例；输出端口分别声明输入依赖和延迟，累计所需历史；独立音频不因后台隐藏视频而继续解码视频 |
-| 热路径 | 兼容节点同组直接执行，快速音频链原位处理；有界队列／反压、分支共享、必要写时复制、必要格式转换、GPU fence 和异步回收。长延迟支路按需要解除有限解码池的占用，普通路径不强制复制 |
-| 参数及图事务 | 值变化在原实例更新，带生效内容时间和短增益平滑；无结构变化不重建模型或 seek。静态图预检、revision 冲突检查、重型结构替换允许停旧后缓冲加载 |
-| Linux | ALSA、FFmpeg／VAAPI → DRM、GLES／GBM、DMA-BUF；最终多平面纹理由媒体进程经文件描述符传到 Electron，ACK 后回收 |
-| Android | AAudio、MediaCodec → ImageReader／AHardwareBuffer → 原始媒体图 → 原生 SurfaceView；媒体会话、音频焦点、后台可见性和前台服务；导入使用 SAF，插件包复制到应用私有目录后解包 |
-| 宿主与插件生命周期 | UI／控制进程和兼容媒体工作进程分离；原生库固定到进程寿命。激活／卸载受控停止、保存任务请求和播放位置、重启、重接输出、恢复图／任务；重载期间的新暂停、定位、音量／倍速／可见性保留。旧执行代次的 RPC 拒绝 |
-| 公开 SDK | C／Rust 媒体及任务 ABI、JS 独立面板、TS 控制类型；原始凭据、全部持久 JSON／应用快照、私有存储、网络／下载、独立媒体游标、源注册／释放、合并事件订阅和导出。字段清单见 [公开 API](public-api.md) |
-| 通用任务 | 固定工作池、后台线程优先级、取消和可取消 IO、终态结果／事件、任务计数；Android 通用 AppHostService 保留 NativeHost，后台任务不以 Flutter 页面的寿命为准 |
-| 独立分离插件 | 自有模型／许可证、Linux ORT／WebGPU、Android MNN／OpenCL 及转换库、推理与缓存、混合／双输出节点、异步可选缓存写入；批处理 RF64 两路产物、持久检查点、暂停／续算、条件与每日预算规则、导出／删除、旧目录与任务／规则迁移。分离标识及业务仅在插件内 |
-| 管理与 UI | 本地包、GitHub 预构建 Releases、订阅／锁定／待激活版本、独立插件面板、播放器插件列表、实例顺序／复制、端口连接编辑器；自定义连接需要显式修改 |
-| 退出旧链路 | 本体分离服务、模型／分离 FFI、专用 MSE／混音路径及内置推理构建退出；旧专用字段仅作为未知持久信息供插件迁移；旧性能报告留作历史 |
-| 工具 | 单一 proto 生成实际导入的 TS／Dart；Rust 使用相同 Schema。公开 ABI 布局用例、独立增益／限幅／GPU 视频／延迟故障／通用控制面板示例，应用 CDP／SAF E2E 驱动、平台发布检查和开发文档 |
+## 数值与性能
 
-## 明确边界和待验证事项
+下表为同一真实音频、热模型、**没有结果缓存**，5 次插件窗处理样本：5.78 秒 PCM→双声部，含 SRC、频谱、GPU 完成/读回和重建；不含首次模型初始化、网络和媒体解码。p95 是这 5 个样本的分位数，不是机型总体保证。
 
-1. 所有新增源码尚待集中编译与链接；当前不能证明类型、ABI、线程、GPU 格式、设备时序或安装产物正确。生成的 Dart／TS 需要首先同步。
-2. 首版承载通用 JS 控制面板和 Rust／C／C++ 原生媒体处理。WASM 是清单设计中的可选扩展，当前没有媒体执行器；不发布伪装可运行的 WASM 节点。Java／Kotlin 动态执行及其他桌面平台后置。
-3. 当前原生媒体节点使用一个兼容组；冲突后端明确拒绝，不宣称额外隔离媒体组已经实现。额外组只在实际后端需要时增加，最终记录兼容矩阵；这不允许退回单插件独占。
-4. 分离检查点复用实际源响应的强 ETag，不要求播放前额外 HEAD、完整下载或全文件哈希。缺失／改变身份时保留已生成文件并明确要求新建任务，不能冒充续算成功。真实源的验证可用性须纳入设备回归。
-5. 轻量诊断默认仅计数；详细模式记录宿主节点调用分布、队列／GPU 资源计数。宿主调用耗时不等于异步 GPU 推理耗时；不据此虚报计算效率。当前同步在途调用预算为 120 秒、冷加载 300 秒，异步节点可报告实际状态和预算；需设备标定。
-6. 自动任务有条件、并发与时间预算，业务缓存由插件管理。没有默认在实时热路径扫描磁盘或为了严格可选缓存限额阻塞播放。
-7. 最终还需 Linux 和指定 Pad 的真实应用 E2E、实际音视频同步与性能对照；脚本和源码存在不构成证据。验证失败继续修复，不以初期探针替代。
+| 平台 | GPU 完成/读回 p50 | 插件窗 p50 | 插件窗 p95 | 范围 |
+| --- | ---: | ---: | ---: | ---: |
+| Linux | 0.333s | 0.531s | 0.558s | 0.478–0.564s |
+| Pad | 1.680s | 1.921s | 1.974s | 1.885–1.987s |
 
-## 设备和证据
+Pad 已通过 2.8–3.0 秒目标。历史原生 Fast 的 Pad GPU 为约 2.16–2.30 秒；Linux 的原生 Fast 算子隔离记录为约 0.556–0.806 秒（零谱图）。它们是历史参考，条件不同，未重新做同条件原生 A/B，不宣称确认的原生百分比。
 
-- 指定 Pad：`adb-e9073cd6-n7orx0._adb-tls-connect._tcp`，Xiaomi Pad 5 Pro，API 33；所有 ADB 命令绑定该序列号。
-- `artifacts/plugin-pipeline/native-probes/report.json` 只对应早期内核／C 插件探针。Pad 的 ADB shell 运行不能证明应用 UID、Surface／GPU 或 UI E2E。
-- 新报告绑定源码／构建标识、插件包摘要／版本、设备、图、性能样本和 UI 截图；区分计数验证、可视结果及声学测量，不能用前者冒充后者。
-- 已完成一轮 Web 56 项、Flutter 15 项、Rust 44 项（另 1 项忽略）测试；随后发现并修改的显示／音频边界还须重跑相关验证。应用 E2E 尚未通过，目标保持 active。
+两端对 CPU FP32 的相对 L2 分别为 `5.42e-07` / `1.18e-06`，SNR 为 125.31 / 118.55 dB。真实导出声部跨端相对 L2 约 6.1e-7、SNR 约 124.3dB。WASM 频谱往返最大误差约 1.2–1.8e-7，SRC 通带往返约 86.2dB。
 
-## 集中验证中发现的问题
+实际应用、真实视频、清空插件结果缓存的持续测量（完整窗起点 121.38 秒，媒体源保持不变）：
 
-- Electron 44.2.0 的 Linux 共享纹理仅声明 GLES／Raster／Display 用途，未声明 WebGPU 用途，见 [对应源码](https://github.com/electron/electron/blob/v44.2.0/shell/common/api/electron_api_shared_texture.cc)。显示端采用 GLES 画布，Native 继续调度帧。`MediaStreamTrackGenerator`／HTML video 路径实测触发 renderer 139，线程栈在 `VideoFrameCompositor`／V8 回调；该输出路径退出。当前 Linux 显示器的扩展亮度 HDR 输出明确报不支持，不静默压成 SDR；HDR 整体验收尚未满足。
-- Linux 初期工具链未启用 libdrm，VAAPI → DRM 导出缺失，观测到硬件读回。工具链已加入 libdrm，正在重建和重验；必要格式兼容读回有独立计数，不冒充零复制。
-- 音频提交预算必须满足设备实际启动阈值并换算播放速率。固定内容时间上限会让 Pad／桌面倍速播放停在初始时钟。AAudio 使用协商缓冲，ALSA 以实际 period 配置启动阈值。
-- AAudio 正常 pause／start 改为异步状态推进；GPU 输出完成主动唤醒会话。实际不支持保留 FIFO 暂停的 ALSA 设备需在已呈现位置重新准备同一图；保留兼容模型实例。相关暂停、seek 与缓冲行为还在设备回归中。
-- 源视频时间基换算的亚毫秒相邻间隙允许至多 1 ms 的量化容差；超过容差的缺口不当作就绪。Pad 目前仍需完整回归，不能凭这一调整声明问题已全部解决。
+| 平台 | 墙钟 / 内容推进 | 绘制 / 丢弃帧 | 设备再缓冲 | 比例生效 |
+| --- | --- | --- | ---: | ---: |
+| Linux | 45.73s / 45.73s | 1372 / 0 | 0 | 296ms |
+| Pad | 52.83s / 52.83s | 1567 / 18 | 0 | 327ms |
+
+此时模型内存起初未加载，播放请求到首次输出约为 Linux 1.56s、Pad 6.03s；不声称清空了驱动编译缓存。已有模型时 Pad 另测约 2.57 秒首次输出。视频并行时插件窗 p50/p95：Linux 约 0.476/0.502 秒，Pad 约 2.238/2.310 秒。
+
+非对齐冷跳转在短尾窗口后可能等待下一窗口，本轮确有该统一缓冲记录。另一次持续测量观察到一次约 29ms 等待，记录保留；不能由单块推理余量推断所有网络/呈现条件都不缓冲。未为此增加所有跳转都要等待的整窗预填。缓存命中成绩单独列在应用报告，未替代冷计算。
+
+## 实际验收与产物
+
+Linux **14 组**、Android **15 组**完整场景通过，覆盖真实搜索/详情/播放、基础控制和画面、多插件/重复实例/分支、声明约束和冲突保留原图、列表排序、二级页连续播放/Android Back、主题/窄屏、慢处理统一缓冲及暂停/跳转、错误恢复、WebGPU/缓存、任务/双声部导出/真实保存对话框、全屏、EOF/重播、禁用/卸载/重新导入，以及 Android Home/系统媒体控制。Android 本地导入经过真实 SAF；Linux 系统保存经过真实 KDE 门户，AT-SPI 自动化另外验证成功。
+
+- Web：**81 项**；架构规则、UI 规则、TypeScript 和生产构建通过。
+- Rust 工作区：**38 项通过，1 项按原条件忽略**；SDK 环境版本补充回归通过。Flutter：**15 项**（含真实 FFI），分析通过；桌面宿主：**2 项**。
+- AppImage / APK 的结构、来源指纹和依赖审计通过。APK 没有旧媒体 worker、MNN 或原生模型推理库，仅保留通用宿主与应用壳。
+- 测试示例插件与测试任务/导出文件已清理，分离插件启用、播放暂停、模型会话已释放。Android 全程未执行锁屏，结束为 Awake、StayOn，恢复原 StayOn=7。
+
+[Linux AppImage](../../apps/desktop/release/miaoBBMusic-0.1.0.AppImage) · [Android 验收 APK（profile）](../../apps/mobile/build/app/outputs/flutter-apk/app-profile.apk) · [通用插件 2.1.7](../../target/plugins/web/org.miaobb.separation-2.1.7-web.mbplugin) · [产物摘要](../../artifacts/plugin-pipeline/artifacts-final.sha256)
+
+[Linux 应用报告](../../artifacts/plugin-pipeline/web-e2e/linux-release/report.json) · [Android 应用报告](../../artifacts/plugin-pipeline/web-e2e/android-accepted/report.json) · [Linux 数值/独立吞吐](../../artifacts/plugin-pipeline/performance-v2/linux-clean/report.json) · [Android 数值/独立吞吐](../../artifacts/plugin-pipeline/performance-v2/android-clean/report.json)
+
+[Linux 持续播放](../../artifacts/plugin-pipeline/live-final/linux-accepted/report.json) · [Android 持续播放](../../artifacts/plugin-pipeline/live-final/android-final/report.json) · [跨端 PCM](../../artifacts/plugin-pipeline/web-e2e/parity-final.json) · [信息接口](../../artifacts/plugin-pipeline/web-e2e/api-final.json) · [KDE 实际导出](../../artifacts/plugin-pipeline/web-e2e/desktop-save-atspi.json) · [收尾](../../artifacts/plugin-pipeline/web-e2e/cleanup-final.json)
+
+## 边界
+
+环境为 Linux i5-4670K / AMD RX 470（Polaris）、Electron 44.2.0，及指定 Xiaomi Pad 5 Pro / Android 13 / WebView 147 / Adreno 6xx。Linux 当前未连接显示输出；帧数是 Canvas 绘制/丢弃统计，不是物理显示器 present。实际视频为 Bilibili `BV1MRo5BwEru`、1080P/H.264/高品质 AAC，测量选定片段及远端 EOF，不声称播完整个 27 分钟视频。数字波形/PCM 不等于扬声器声学回录。
+
+Android 为 profile APK，Rust 宿主为 release；未进行正式分发签名验收。GitHub 订阅注册、查询、选资产及安装契约保留并通过宿主测试；没有发布新的公共 Web 插件 Release，不宣称完成该新资产的线上下载验收。HDR 和其他机型/模型不在本轮实测范围；按用户修正使用 Linux，没有 Windows 验收。
+
+中间失败和修复过程留在带版本的原始报告中；2.0.5 旧结论归档到 [历史记录](history/web-2.0.5-acceptance.md)，不替代本轮证据。性能原因和实现取舍见 [性能记录](performance.md)。

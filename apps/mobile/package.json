@@ -7,8 +7,6 @@
     "#cdp-client": "./cdp/cdp-client.mjs"
   },
   "scripts": {
-    "test:cdp": "node cdp/run-mobile-cases.mjs",
-    "test:cdp:live": "node cdp/run-live-source-smoke.mjs",
     "test:pipeline": "node ../../tool/plugin-pipeline/run-app-e2e.mjs --platform=android"
   },
   "devDependencies": {

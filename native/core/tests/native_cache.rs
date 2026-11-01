@@ -1,18 +1,18 @@
 use miaobb_native_core::infrastructure::cache::{CacheKind, NativeFileCache};
 
 #[test]
-fn stores_music_artifacts_under_native_owned_content_addresses() {
+fn stores_media_under_native_owned_content_addresses() {
     let temp = tempfile::tempdir().unwrap();
     let cache = NativeFileCache::new(temp.path()).unwrap();
 
     let original = cache
         .put(CacheKind::OriginalAudio, b"source-audio")
         .unwrap();
-    let instrumental = cache
-        .put(CacheKind::Instrumental, b"separated-audio")
+    let downloaded = cache
+        .put(CacheKind::OriginalAudio, b"downloaded-audio")
         .unwrap();
 
-    assert_ne!(original.resource_id, instrumental.resource_id);
+    assert_ne!(original.resource_id, downloaded.resource_id);
     assert_eq!(cache.read(&original.resource_id).unwrap(), b"source-audio");
     assert!(original.path.starts_with(temp.path()));
     assert!(!original.path.to_string_lossy().contains(".."));

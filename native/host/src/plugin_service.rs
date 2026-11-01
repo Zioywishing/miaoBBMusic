@@ -1,5 +1,5 @@
 use crate::host::HostError;
-use miaobb_plugin_host::registry::{Registry, Subscription};
+use miaobb_plugin_packages::registry::{Registry, Subscription};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -7,11 +7,10 @@ use std::{
 };
 
 pub(crate) struct PluginService {
-    generation:Arc<std::sync::atomic::AtomicU64>,registry: Arc<Mutex<Registry>>,
+    registry: Arc<Mutex<Registry>>,
     client: reqwest::Client,
     downloads: PathBuf,
     transfers:crate::plugin_downloads::Downloads,
-    host_bridge:Mutex<Option<Value>>,
     releases:tokio::sync::Mutex<std::collections::BTreeMap<String,(std::time::Instant,Option<crate::plugin_releases::Candidate>)>>,
 }
 fn failure(error: impl std::fmt::Debug) -> HostError {
@@ -23,15 +22,7 @@ fn id(payload: &Value) -> Result<&str, HostError> {
 
 impl PluginService {
     pub fn new(data: &Path) -> Result<Self, HostError> {
-        let platform = if cfg!(all(target_os = "android", target_arch = "aarch64")) {
-            "android-arm64"
-        } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            "linux-x64"
-        } else if cfg!(target_os = "windows") {
-            "windows-x64"
-        } else {
-            "unsupported"
-        };
+        let platform = "web";
         let downloads = data.join("plugin-downloads");
         std::fs::create_dir_all(&downloads).map_err(failure)?;
         let client = reqwest::Client::builder()
@@ -39,20 +30,16 @@ impl PluginService {
             .build()
             .map_err(failure)?;
         let registry=Arc::new(Mutex::new(
-                Registry::new(data.join("plugins"), platform).map_err(failure)?,
+                Registry::new(data.join("plugins-web"), platform).map_err(failure)?,
             ));
         Ok(Self {
-            generation:Arc::new(std::sync::atomic::AtomicU64::new(1)),transfers:crate::plugin_downloads::Downloads::new(registry.clone(),client.clone()),
-            host_bridge:Mutex::new(None),
+            transfers:crate::plugin_downloads::Downloads::new(registry.clone(),client.clone()),
             releases:tokio::sync::Mutex::new(Default::default()),
             registry,
             client,
             downloads,
         })
     }
-    pub fn set_execution_generation(&self,generation:u64) {self.generation.store(generation,std::sync::atomic::Ordering::Release);if let Some(bridge)=self.host_bridge.lock().unwrap().as_mut() {bridge["executionGeneration"]=json!(generation);}}
-    pub fn bridge(&self)->Value {self.host_bridge.lock().unwrap().clone().unwrap_or(Value::Null)}
-    pub fn set_bridge(&self,bridge:Value) {*self.host_bridge.lock().unwrap()=Some(bridge);}
     pub async fn dispatch(&self, method: &str, payload: Value) -> Result<Value, HostError> {
         if method=="plugin.network.request" {
             let request=&payload["request"];let url=reqwest::Url::parse(request["url"].as_str().ok_or(HostError::InvalidPayload)?).map_err(failure)?;if !["http","https"].contains(&url.scheme()) {return Err(HostError::InvalidPayload);}
@@ -71,50 +58,16 @@ impl PluginService {
         ) {
             return self.repository(method, payload).await;
         }
-        let registry = self.registry.clone();let execution=self.generation.clone();
-        let bridge=self.host_bridge.lock().map_err(failure)?.clone();
+        let registry = self.registry.clone();
         let method = method.to_owned();
         // File extraction and cold metadata operations never occupy the media worker.
         tokio::task::spawn_blocking(move || {
             let registry = registry.lock().map_err(failure)?;
-            if payload["executionGeneration"].as_u64().is_some_and(|generation|generation!=execution.load(std::sync::atomic::Ordering::Acquire)) {return Err(HostError::Media("EXECUTION_REPLACED".into()));}
             match method.as_str() {
                 "plugins.requireEnabled"=>{
                     if !registry.get(id(&payload)?).map_err(failure)?.enabled {return Err(HostError::InvalidPayload);}
                     Ok(json!({"enabled":true}))
                 },
-                "plugins.resolveNodes"=>{
-                    let mut nodes=Vec::new();
-                    for selection in payload["nodes"].as_array().ok_or(HostError::InvalidPayload)? {
-                        let id=selection["pluginId"].as_str().ok_or(HostError::InvalidPayload)?;
-                        if id=="$host" {
-                            let interface=selection["nodeId"].as_str().ok_or(HostError::InvalidPayload)?;if !["mix","compose"].contains(&interface) {return Err(HostError::InvalidPayload);}
-                            let parameters=selection.get("parameters").cloned().unwrap_or_else(||json!({}));let count=parameters.as_object().ok_or(HostError::InvalidPayload)?.keys().filter_map(|key|key.parse::<usize>().ok()).max().map_or(2,|key|(key+1).max(2));if count>32 {return Err(HostError::InvalidPayload);}
-                            let kind=if interface=="mix" {"audio"}else{"video"};let ports=json!({"inputs":(0..count).map(|index|json!({"id":format!("input{index}"),"kind":kind})).collect::<Vec<_>>(),"outputs":[{"id":"output","kind":kind}]});
-                            nodes.push(json!({"id":id,"path":"","instanceId":selection["instanceId"],"interface":interface,"parameters":parameters,"config":{"nodePorts":ports}}));continue;
-                        }
-                        let state=registry.get(id).map_err(failure)?;
-                        let node=selection["nodeId"].as_str().ok_or(HostError::InvalidPayload)?;
-                        let descriptor=state.manifest.nodes.iter().find(|n|n.id==node && ["streaming-audio","audio-node","media-node"].contains(&n.interface.as_str())).ok_or(HostError::InvalidPayload)?;
-                        if !state.enabled {return Err(HostError::InvalidPayload);}
-                        let mut config=registry.runtime_config(id).map_err(failure)?;
-                        config["pluginId"]=json!(id);config["hostBridge"]=json!(bridge);if let Some(ports)=&descriptor.ports {config["nodePorts"]=json!(ports);}config["instance"]=selection.get("configuration").cloned().unwrap_or(json!({}));
-                        nodes.push(json!({"id":id,"nodeId":node,"interface":descriptor.interface,"latencyUs":descriptor.latency_us,"historyUs":descriptor.history_us,"config":config,"dependencies":registry.libraries(id).map_err(failure)?,"instanceId":selection.get("instanceId").cloned().unwrap_or_else(||json!(format!("{}:{}:{}",id,node,nodes.len()))),"path":registry.native_entry(id).map_err(failure)?,"parameters":selection.get("parameters").cloned().unwrap_or_else(||json!({}))}));
-                    }
-                    let mut conflicts=std::collections::BTreeMap::new();
-                    for node in &nodes {let Some(plugin)=node["id"].as_str().filter(|id|*id!="$host") else {continue;};let state=registry.get(plugin).map_err(failure)?;if let Some(target)=state.manifest.targets.iter().find(|target|target.platform==registry.platform()) {for conflict in &target.runtime_conflicts {if let Some(previous)=conflicts.insert(conflict.clone(),plugin.to_owned()) {if previous!=plugin {return Err(HostError::Media(format!("EXECUTION_GROUP_CONFLICT:{conflict}:{previous}:{plugin}")));}}}}}
-                    let configs:Vec<miaobb_plugin_host::audio_graph::NodeConfig>=serde_json::from_value(json!(nodes))?;
-                    let edges:Option<Vec<miaobb_plugin_host::audio_graph::Edge>>=serde_json::from_value(payload.get("edges").cloned().unwrap_or(Value::Null))?;
-                    miaobb_plugin_host::declared_graph::validate(&configs,edges.as_deref()).map_err(failure)?;
-                    Ok(json!({"nodes":configs}))
-                },
-                "plugins.resolveTask"=>{
-                    let id=id(&payload)?;let state=registry.get(id).map_err(failure)?;let kind=payload["kind"].as_str().ok_or(HostError::InvalidPayload)?;
-                    if !state.enabled || !state.manifest.tasks.iter().any(|task|task.id==kind && task.abi==1) {return Err(HostError::InvalidPayload);}
-                    let mut config=registry.runtime_config(id).map_err(failure)?;config["pluginId"]=json!(id);config["hostBridge"]=json!(bridge);
-                    Ok(json!({"config":config,"path":registry.native_entry(id).map_err(failure)?,"dependencies":registry.libraries(id).map_err(failure)?}))
-                },
-                "plugins.backgroundTasks"=>Ok(json!({"items":registry.list().map_err(failure)?.into_iter().filter(|plugin|plugin.enabled).flat_map(|plugin|plugin.manifest.background_tasks.into_iter().map(move |task|json!({"pluginId":plugin.manifest.id,"kind":task.kind,"triggers":task.triggers}))).collect::<Vec<_>>()})),
                 "plugins.list" => Ok(json!({"items":registry.list().map_err(failure)?})),
                 "plugins.import" => {
                     let path =
@@ -158,6 +111,15 @@ impl PluginService {
                     let request=&payload["request"];
                     let path=registry.private_path(id(&payload)?,request["area"].as_str().unwrap_or("data"),request["path"].as_str().unwrap_or("")).map_err(failure)?;
                     match method {
+                        "plugin.storage.writeBinary"=>{
+                            use base64::Engine;
+                            if let Some(parent)=path.parent(){std::fs::create_dir_all(parent).map_err(failure)?;}
+                            let bytes=base64::engine::general_purpose::STANDARD.decode(request["base64"].as_str().ok_or(HostError::InvalidPayload)?).map_err(failure)?;
+                            use std::io::Write;
+                            let append=request["append"].as_bool().unwrap_or(false);
+                            let mut file=std::fs::OpenOptions::new().create(true).write(true).truncate(!append).append(append).open(path).map_err(failure)?;
+                            file.write_all(&bytes).map_err(failure)?;Ok(json!({"written":bytes.len()}))
+                        },
                         "plugin.storage.resolve"=>{let metadata=std::fs::metadata(&path).map_err(failure)?;if !metadata.is_file() {return Err(HostError::InvalidPayload);}Ok(json!({"path":path,"size":metadata.len()}))},
                         "plugin.storage.paths"=>Ok(registry.runtime_config(id(&payload)?).map_err(failure)?),
                         "plugin.storage.read"=>Ok(json!({"text":std::fs::read_to_string(path).map_err(failure)?})),
@@ -250,6 +212,7 @@ impl PluginService {
         let _ = tokio::fs::remove_file(path).await;
         result
     }
+    pub fn web_assets(&self,id:&str)->Result<(Value,Vec<(String,PathBuf)>),HostError> {let registry=self.registry.lock().map_err(failure)?;let state=registry.get(id).map_err(failure)?;if !state.enabled {return Err(HostError::InvalidPayload);}Ok((json!(state.manifest),registry.assets(id).map_err(failure)?))}
     pub fn require_enabled(&self, id: &str) -> Result<(), HostError> {
         let state = self
             .registry

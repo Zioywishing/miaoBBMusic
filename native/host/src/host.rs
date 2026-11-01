@@ -50,11 +50,11 @@ pub enum HostError {
     #[error("task still running")]TaskRunning,
     #[error("invalid payload")]InvalidPayload,
 }
-struct NativeSource {urls:Vec<String>,owner:Option<String>}
+struct NativeSource {urls:Vec<String>}
 struct HostState {auth:Option<SourceUser>,qr_key:Option<String>,revision:u64,videos:HashMap<String,VideoDetail>,conditions:Value}
 pub struct NativeHost {
     events:Arc<crate::events::Events>,
-    runtime:crate::native_runtime::NativeRuntime,native_sources:Mutex<HashMap<String,NativeSource>>,pub(crate) plugins:crate::plugin_service::PluginService,
+    native_sources:Mutex<HashMap<String,NativeSource>>,pub(crate) plugins:crate::plugin_service::PluginService,
     config:HostConfig,source:Arc<dyn SourceAdapter>,store:Mutex<SqliteUserDataStore>,cache:Arc<NativeFileCache>,gateway:Arc<NativeMediaGateway>,state:Arc<Mutex<HostState>>,_directory_lock:std::fs::File,
 }
 impl NativeHost {
@@ -76,29 +76,10 @@ impl NativeHost {
         let gateway=Arc::new(NativeMediaGateway::bind_local().await.map_err(|e|HostError::Media(e.to_string()))?);
         let server=gateway.clone();tokio::spawn(async move {let _=server.serve().await;});
         let auth=source.current_user().await.unwrap_or(None).map(|mut user| {user.avatar_url=gateway.register_remote(&user.avatar_url,"image/jpeg",source.session().as_deref()).unwrap_or_default();user});
-        let host=Arc::new(Self {events:Arc::new(crate::events::Events::default()),runtime:crate::native_runtime::NativeRuntime::new()?,native_sources:Mutex::new(HashMap::new()),plugins:crate::plugin_service::PluginService::new(&config.data_dir)?,config,source,store:Mutex::new(store),cache,gateway,
+        let host=Arc::new(Self {events:Arc::new(crate::events::Events::default()),native_sources:Mutex::new(HashMap::new()),plugins:crate::plugin_service::PluginService::new(&config.data_dir)?,config,source,store:Mutex::new(store),cache,gateway,
             state:Arc::new(Mutex::new(HostState {auth,qr_key:None,revision:1,videos:HashMap::new(),conditions:json!({"charging":false,"unmetered":false,"idle":false})})),_directory_lock:directory_lock});
-        host.plugins.set_bridge(crate::plugin_bridge::start(&host).await?);host.plugins.set_execution_generation(host.runtime.execution_generation());
-        let events=host.events.clone();let owner=Arc::downgrade(&host);
-        tokio::spawn(async move {let mut cursor=0;let mut dirty=std::collections::BTreeSet::new();loop {
-            let update=events.wait(&json!({"after":cursor,"waitMs":25000})).await;cursor=update["cursor"].as_u64().unwrap_or(cursor);
-            let Some(host)=owner.upgrade() else {break;};
-            let topics=update["items"].as_array().unwrap().iter().filter_map(|item|item["topic"].as_str()).collect::<Vec<_>>();
-            if topics.is_empty() {continue;}
-            if let Ok(tasks)=host.plugins.dispatch("plugins.backgroundTasks",json!({})).await {for task in tasks["items"].as_array().into_iter().flatten() {
-                let (Some(id),Some(kind))=(task["pluginId"].as_str(),task["kind"].as_str()) else {continue;};
-                let key=(id.to_owned(),kind.to_owned());let triggers=task["triggers"].as_array();let own_terminal=format!("plugin.{id}.tasks.{kind}");
-                let external=topics.iter().any(|topic|*topic=="runtime" || *topic=="plugins" || topic.starts_with(&format!("plugin.{id}.tasks.")) && *topic!=own_terminal.as_str() || triggers.is_some_and(|triggers|triggers.iter().any(|trigger|trigger.as_str()==Some(*topic))));
-                if external {dirty.insert(key.clone());}
-                if dirty.contains(&key) && (external || topics.iter().any(|topic|*topic==own_terminal)) {
-                    if host.runtime.task(&host,id,"plugin.tasks.start",json!({"kind":kind,"jobId":format!("activation-{kind}"),"parameters":{}})).await.is_ok() {dirty.remove(&key);}
-                }
-            }}
-        }});
         Ok(host)
     }
-    pub(crate) fn execution_generation(&self)->u64 {self.runtime.execution_generation()}
-    pub(crate) async fn runtime_active(&self)->bool {self.runtime.active().await}
     pub fn update_platform_state(&self,value:Value) {if value.is_object() {let mut state=self.state.lock().unwrap();if state.conditions==value {return;}state.conditions=value;drop(state);self.events.publish("system.conditions");}}
     pub fn set_platform_conditions(&self,charging:bool,unmetered:bool,idle:bool) {self.update_platform_state(json!({"charging":charging,"unmetered":unmetered,"idle":idle}));}
     pub async fn handle_envelope_json(&self, request_json: &str) -> String {
@@ -145,7 +126,7 @@ impl NativeHost {
         serde_json::to_string(&response).expect("response envelope serialization")
     }
 
-    pub(crate) async fn prepare_native_source(&self,payload:&Value)->Result<Value,HostError> {
+    pub(crate) async fn prepare_source(&self,payload:&Value)->Result<Value,HostError> {
         let video_id=payload["videoId"].as_str().ok_or(HostError::InvalidPayload)?;
         let part_id=payload["partId"].as_str().ok_or(HostError::InvalidPayload)?;
         let quality=payload["quality"].as_u64().unwrap_or(80) as u32;
@@ -160,50 +141,46 @@ impl NativeHost {
         };
         let descriptor=|stream:&crate::source::PlayableStream|json!({"path":reqwest::Url::parse(&stream.url).ok().map(|url|url.path().to_owned()),"codecIdentity":"source-path","verification":"unverified"});
         let upstream=json!({"video":descriptor(&streams.video),"audio":streams.audio.as_ref().map(&descriptor)});
-        if payload["_executionGeneration"].as_u64().is_some_and(|generation|generation!=self.execution_generation()) {return Err(HostError::Media("EXECUTION_REPLACED".into()));}
+
         let video=register(streams.video)?;
         let audio=match streams.audio {Some(stream)=>match register(stream) {Ok(url)=>url,Err(error)=>{self.gateway.unregister(&video);return Err(error);}},None=>video.clone()};
         let id=uuid::Uuid::new_v4().to_string();
-        self.native_sources.lock().expect("sources lock poisoned").insert(id.clone(),NativeSource {urls:if audio==video {vec![video.clone()]} else {vec![video.clone(),audio.clone()]},owner:payload["_pluginOwner"].as_str().map(str::to_owned)});
+        self.native_sources.lock().expect("sources lock poisoned").insert(id.clone(),NativeSource {urls:if audio==video {vec![video.clone()]} else {vec![video.clone(),audio.clone()]}});
         Ok(json!({"sourceId":id,"videoUrl":video,"audioUrl":audio,"durationMs":duration,"contentIdentity":{"upstream":upstream,"provider":self.config.source_mode.as_deref().unwrap_or("bilibili"),"videoId":video_id,"partId":part_id,"selection":streams.selection},"selection":streams.selection}))
     }
 
-    fn register_plugin_source(&self,id:&str,method:&str,request:&Value)->Result<Value,HostError> {
+    fn register_plugin_source(&self,_id:&str,method:&str,request:&Value)->Result<Value,HostError> {
         let content_type=request["contentType"].as_str().unwrap_or("application/octet-stream");
         let url=if method=="media.registerFile" {self.gateway.register(std::path::Path::new(request["path"].as_str().ok_or(HostError::InvalidPayload)?),content_type)}else {
             let mut headers=reqwest::header::HeaderMap::new();if let Some(values)=request["headers"].as_object() {for (name,value) in values {headers.insert(reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_|HostError::InvalidPayload)?,reqwest::header::HeaderValue::from_str(value.as_str().ok_or(HostError::InvalidPayload)?).map_err(|_|HostError::InvalidPayload)?);}}
             self.gateway.register_remote_headers(request["url"].as_str().ok_or(HostError::InvalidPayload)?,content_type,headers)
         }.map_err(|error|HostError::Media(error.to_string()))?;
-        let source_id=Uuid::new_v4().to_string();self.native_sources.lock().unwrap().insert(source_id.clone(),NativeSource {urls:vec![url.clone()],owner:Some(id.into())});Ok(json!({"sourceId":source_id,"url":url}))
+        let source_id=Uuid::new_v4().to_string();self.native_sources.lock().unwrap().insert(source_id.clone(),NativeSource {urls:vec![url.clone()]});Ok(json!({"sourceId":source_id,"url":url}))
     }
-    pub(crate) fn release_native_source(&self,id:&str) {if let Some(source)=self.native_sources.lock().unwrap().remove(id) {for url in source.urls {self.gateway.unregister(&url);}}}
-    pub(crate) fn release_plugin_sources(&self) {let mut sources=self.native_sources.lock().unwrap();let ids=sources.iter().filter(|(_,source)|source.owner.is_some()).map(|(id,_)|id.clone()).collect::<Vec<_>>();for id in ids {if let Some(source)=sources.remove(&id) {for url in source.urls {self.gateway.unregister(&url);}}}}
+    pub(crate) fn release_source(&self,id:&str) {if let Some(source)=self.native_sources.lock().unwrap().remove(id) {for url in source.urls {self.gateway.unregister(&url);}}}
+
     pub async fn dispatch(&self,method:&str,payload:Value)->Result<Value,HostError> {
         let result=self.dispatch_inner(method,payload).await;
-        if result.is_ok() {let topic=match method {"auth.pollQrLogin"|"auth.logout"=>Some("accounts"),"settings.update"=>Some("settings"),method if method.starts_with("favorite.")=>Some("favorites"),method if method.starts_with("plugins.") && !matches!(method,"plugins.call"|"plugins.list"|"plugins.panel"|"plugins.requireEnabled"|"plugins.checkUpdate"|"plugins.resolveNodes"|"plugins.resolveTask")=>Some("plugins"),method if method.starts_with("nativePlayer.") && !matches!(method,"nativePlayer.snapshot"|"nativePlayer.getGraph")=>Some("player"),_=>None};if let Some(topic)=topic {self.events.publish(topic);}}
+        if result.is_ok() {let topic=match method {"auth.pollQrLogin"|"auth.logout"=>Some("accounts"),"settings.update"=>Some("settings"),method if method.starts_with("favorite.")=>Some("favorites"),method if method.starts_with("plugins.") && !matches!(method,"plugins.call"|"plugins.list"|"plugins.panel"|"plugins.requireEnabled"|"plugins.checkUpdate"|"plugins.resolveNodes"|"plugins.resolveTask")=>Some("plugins"),_=>None};if let Some(topic)=topic {self.events.publish(topic);}}
         result
     }
     async fn dispatch_inner(&self, method: &str, payload: Value) -> Result<Value, HostError> {
-        if method=="system.prepareMediaRestart" {return self.runtime.prepare_restart(self,payload["excludePlugin"].as_str(),&payload).await;}
-        if method=="system.abandonPlayback" {self.runtime.abandon_playback(self).await;return Ok(json!({"abandoned":true}));}
-        if method=="system.restoreMediaRuntime" {return self.runtime.restore_restart(self).await;}
-        if method=="system.abortMediaRestart" {self.runtime.abort_restart(payload["error"].as_str().unwrap_or("MEDIA_RESTART_FAILED"));return Ok(json!({"aborted":true}));}
-        if method=="system.setMediaRuntimeBridge" {self.runtime.set_bridge(payload)?;let result=self.runtime.connect_control(self.plugins.bridge()).await?;self.events.publish("runtime");return Ok(result);}
-        if method.starts_with("nativePlayer.") {return Box::pin(self.runtime.dispatch(self,method,payload)).await;}
-        if matches!(method,"plugins.setEnabled"|"plugins.activatePending"|"plugins.uninstall") {return Box::pin(self.runtime.mutate_plugin(self,method,payload)).await;}
+        if method=="plugins.assets" {
+            let (manifest,files)=self.plugins.web_assets(payload["id"].as_str().ok_or(HostError::InvalidPayload)?)?;
+            let mut assets=serde_json::Map::new();
+            for (name,path) in files {let mime=if name.ends_with(".js") || name.ends_with(".mjs") {"text/javascript"}else if name.ends_with(".wasm") {"application/wasm"}else{"application/octet-stream"};assets.insert(name,json!(self.gateway.register(&path,mime).map_err(|e|HostError::Media(e.to_string()))?));}
+            return Ok(json!({"manifest":manifest,"assets":assets}));
+        }
         if method=="plugins.call" {
             let id=payload["id"].as_str().ok_or(HostError::InvalidPayload)?;
             self.plugins.require_enabled(id)?;
-            let execution=payload["executionGeneration"].as_u64();if execution.is_some_and(|generation|generation!=self.runtime.execution_generation()) {return Err(HostError::Media("EXECUTION_REPLACED".into()));}
             let method=payload["method"].as_str().ok_or(HostError::InvalidPayload)?;
             if matches!(method,"media.registerFile"|"media.registerRemote") {return self.register_plugin_source(id,method,&payload["payload"]);}
-            if method=="media.prepareNative" {let mut request=payload["payload"].clone();request["_pluginOwner"]=json!(id);if let Some(generation)=execution {request["_executionGeneration"]=json!(generation);}return self.prepare_native_source(&request).await;}
+            if method=="media.resolve" {return self.prepare_source(&payload["payload"]).await;}
             if method=="plugin.events.publish" {let topic=payload["payload"]["topic"].as_str().ok_or(HostError::InvalidPayload)?;if topic.len()>64 || !topic.bytes().all(|byte|byte.is_ascii_alphanumeric() || b"._-".contains(&byte)) {return Err(HostError::InvalidPayload);}self.events.publish(&format!("plugin.{id}.{topic}"));return Ok(json!({"published":true}));}
             if method=="plugin.events.wait" {return Ok(self.events.wait(&payload["payload"]).await);}
-            if method.starts_with("plugin.tasks.") {let mut request=payload["payload"].clone();if let Some(generation)=execution {request["_executionGeneration"]=json!(generation);}return Box::pin(self.runtime.task(self,id,method,request)).await;}
-            if method.starts_with("plugin.") {return self.plugins.dispatch(method,json!({"id":id,"executionGeneration":execution,"request":payload.get("payload").cloned().unwrap_or_else(||json!({}))})).await;}
-            if method.starts_with("plugins.") && !["plugins.list","plugins.panel","plugins.checkUpdate"].contains(&method) {return Err(HostError::InvalidPayload);}
-            let mut request=payload["payload"].clone();if let Some(generation)=execution {request["_executionGeneration"]=json!(generation);}return Box::pin(self.dispatch(method,request)).await;
+            if method.starts_with("plugin.") {return self.plugins.dispatch(method,json!({"id":id,"request":payload.get("payload").cloned().unwrap_or_else(||json!({}))})).await;}
+            return Box::pin(self.dispatch(method,payload["payload"].clone())).await;
         }
         if method.starts_with("plugins.") {
             return self.plugins.dispatch(method,payload).await;
@@ -211,12 +188,12 @@ impl NativeHost {
         match method {
             "app.getRawSnapshot"=>self.raw_snapshot(),
             "app.getStoredState"=>{let key=payload["key"].as_str().ok_or(HostError::InvalidPayload)?;Ok(json!({"key":key,"value":self.store.lock().unwrap().read_state(key).map_err(|e|HostError::Storage(e.to_string()))?}))},
-            "system.getEnvironment"=>Ok(json!({"platform":self.config.platform,"dataDirectory":self.config.data_dir,"pluginSdk":"1.0.0","conditions":self.state.lock().unwrap().conditions})),
-            "media.prepareNative" => self.prepare_native_source(&payload).await,
+            "system.getEnvironment"=>Ok(json!({"platform":self.config.platform,"dataDirectory":self.config.data_dir,"pluginSdk":miaobb_plugin_packages::registry::SDK_VERSION,"conditions":self.state.lock().unwrap().conditions})),
+            "media.resolve" => self.prepare_source(&payload).await,
             "media.getSourceIdentity"=>{let id=payload["sourceId"].as_str().ok_or(HostError::InvalidPayload)?;let sources=self.native_sources.lock().unwrap();let source=sources.get(id).ok_or(HostError::InvalidPayload)?;Ok(json!({"resources":source.urls.iter().map(|url|json!({"url":url,"identity":self.gateway.resource_identity(url)})).collect::<Vec<_>>()}))},
-            "media.releaseNative" => {
+            "media.release" => {
                 let id=payload["sourceId"].as_str().ok_or(HostError::InvalidPayload)?;
-                self.release_native_source(id);
+                self.release_source(id);
                 Ok(json!({"released":true}))
             },
             "accounts.getCredentials" => Ok(json!({
@@ -226,7 +203,7 @@ impl NativeHost {
             "system.handshake" => Ok(json!({
                 "selectedProtocolVersion": 1,
                 "platform": self.config.platform,
-                "capabilities": ["auth", "search", "favorites", "settings", "plugins", "native-media-pipeline"],
+                "capabilities": ["auth", "search", "favorites", "settings", "plugins", "web-media-pipeline"],
             })),
             "app.getBootstrapSnapshot" => self.bootstrap(),
             "app.getCoreSnapshot" => self.core_snapshot(),

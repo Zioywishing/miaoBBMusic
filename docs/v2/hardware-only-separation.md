@@ -1,3 +1,5 @@
+> 历史方案：当前 Web 流水线以 [plugin-pipeline](../plugin-pipeline/README.md) 为准，本文不再作为实现或验收约束。
+
 # 硬件推理门禁与诊断
 
 > 2026-10-31 更新：完整 Fast 模型已通过 Pad 的 OpenCL GPU 路径。以下 NNAPI 失败记录保留作诊断历史；当前实现与实测见 [Pad OpenCL 人声分离](android-gpu-separation.md)。

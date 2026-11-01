@@ -1,19 +1,6 @@
 [workspace]
-members = [
-  "native/media-core",
-  "plugins/separation",
-  "plugins/separation/gpu",
-  "native/media-worker",
-  "native/media-platform",
-  "native/desktop-bridge",
-  "native/plugin-host",
-  "packages/plugin-contracts/rust",
-  "packages/plugin-sdk/rust",
-  "native/core",
-  "native/host",
-  "packages/contracts/rust",
-]
-default-members = ["native/core", "native/host", "native/media-core", "native/media-platform", "native/media-worker", "native/plugin-host", "native/desktop-bridge", "packages/contracts/rust", "packages/plugin-contracts/rust"]
+members = ["native/core", "native/host", "native/plugin-packages", "packages/contracts/rust"]
+default-members = ["native/core", "native/host", "native/plugin-packages", "packages/contracts/rust"]
 resolver = "3"
 
 [profile.release]

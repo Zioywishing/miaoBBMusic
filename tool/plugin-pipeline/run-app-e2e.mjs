@@ -1,144 +1,87 @@
-// App/UI driver for the native pipeline. Run only after the complete code build.
+// Real application regression. Execute after the complete Web migration/build.
 import assert from 'node:assert/strict'
-import { createRequire } from 'node:module'
-import { mkdir, writeFile } from 'node:fs/promises'
-import { createReadStream } from 'node:fs'
-import { createHash } from 'node:crypto'
-import { execFileSync } from 'node:child_process'
-import { resolve, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
-const root = fileURLToPath(new URL('../../', import.meta.url))
-const require = createRequire(join(root, 'apps/desktop/package.json'))
-const { chromium } = require('playwright')
-const options = Object.fromEntries(process.argv.slice(2).map(value => { const index=value.indexOf('='); if (!value.startsWith('--') || index<0) throw Error('Use --name=value arguments'); return [value.slice(2,index),value.slice(index+1)] }))
-const platform = options.platform ?? 'desktop'
-const application = options.package ?? 'com.miaobb.music.miaobbmusic_mobile'
-const full = options.scope !== 'core'
-if (full) for (const item of ['gain','clip','video','delay','separation']) if (!options[item]) throw Error(`Full acceptance requires --${item}=package.mbplugin; use --scope=core for an explicitly partial run`)
-if (!['desktop','android'].includes(platform)) throw Error('INVALID_PLATFORM')
-if (platform === 'android' && !options.serial) throw Error('An exact --serial is required; never select the first ADB device')
-const output = resolve(options.output ?? join(root,'artifacts/plugin-pipeline/app-e2e',platform))
-await mkdir(output,{recursive:true})
-const browser = await chromium.connectOverCDP(options.cdp ?? `http://127.0.0.1:${platform==='android'?9225:9222}`)
-const pages = browser.contexts().flatMap(context=>context.pages())
-const page = pages.find(page=>/index\.html|127\.0\.0\.1:4173/.test(page.url()))
-if (!page) throw Error('APP_PAGE_NOT_FOUND')
-const errors=[];page.on('pageerror',error=>errors.push(error.message))
-await page.evaluate(() => {
-  const pending=new Map();let sequence=0;const previous=window.__miaoNativeResolve
-  window.__miaoNativeResolve=(id,response)=>{previous?.(id,response);const request=pending.get(id);if(!request)return;pending.delete(id);clearTimeout(request.timer);if(response.error)request.reject(Error(response.error.message??response.error.code));else {try{request.resolve(JSON.parse(response.resultJson??'null'))}catch(error){request.reject(error)}}}
-  window.__pipelineRequest=(method,payload={})=>window.miaoNative ? window.miaoNative.request(method,payload) : new Promise((resolve,reject)=>{const id=`pipeline-e2e-${++sequence}`;const timer=setTimeout(()=>{pending.delete(id);reject(Error(`RPC_TIMEOUT:${method}`))},65000);pending.set(id,{resolve,reject,timer});window.MiaoNative.postMessage(JSON.stringify({requestId:id,protocolVersion:1,method,payloadJson:JSON.stringify(payload)}))})
-})
-const request=(method,payload={})=>page.evaluate(({method,payload})=>window.__pipelineRequest(method,payload),{method,payload})
-const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))
-const report={buildId:options['build-id']??null,application,plugins:[],platform,serial:options.serial??null,startedAt:new Date().toISOString(),scope:full?'application UID, native output/UI and plugin matrix; counters are not acoustic loopback proof':'PARTIAL core-only run; not full acceptance',cases:[],samples:[],errors,status:'RUNNING'}
-async function capture(filename) {
-  if(platform==='android')await writeFile(join(output,filename),execFileSync('adb',['-s',options.serial,'exec-out','screencap','-p'],{maxBuffer:32*1024*1024}))
-  else await page.screenshot({path:join(output,filename)})
+import {createRequire} from 'node:module'
+import {mkdir,writeFile,readFile} from 'node:fs/promises'
+import {execFileSync} from 'node:child_process'
+import {createHash} from 'node:crypto'
+import {resolve,join} from 'node:path'
+const root=resolve(new URL('../../',import.meta.url).pathname),require=createRequire(join(root,'apps/desktop/package.json')),{chromium}=require('playwright')
+process.chdir(root)
+const o=Object.fromEntries(process.argv.slice(2).map(v=>{const i=v.indexOf('=');return[v.slice(2,i),v.slice(i+1)]})),android=o.platform==='android',serial=o.serial,output=resolve(o.output??`artifacts/plugin-pipeline/web-e2e/${o.platform??'linux'}`),app='com.miaobb.music.miaobbmusic_mobile'
+if(android&&!serial)throw Error('Exact Android serial required')
+await mkdir(output,{recursive:true});const adb=(...args)=>execFileSync('adb',['-s',serial,...args],{encoding:'utf8',stdio:['ignore','pipe','pipe']})
+// Never lock/sleep the user's Pad. Restore this setting on completion/interruption.
+let stayAwake
+if(android){stayAwake=adb('shell','settings','get','global','stay_on_while_plugged_in').trim();adb('shell','settings','put','global','stay_on_while_plugged_in','7');adb('shell','input','keyevent','KEYCODE_WAKEUP');adb('shell','wm','dismiss-keyguard');adb('shell','am','start','-n',`${app}/.MainActivity`)}
+const browser=await chromium.connectOverCDP(o.cdp??`http://127.0.0.1:${android?9225:9222}`),page=browser.contexts().flatMap(c=>c.pages()).find(p=>/index\.html|4173/.test(p.url()));if(!page)throw Error('APP_PAGE_MISSING')
+await page.reload({waitUntil:'load'});
+const errors=[];page.on('pageerror',e=>errors.push(e.message));const request=(method,payload={})=>page.evaluate(({method,payload})=>window.miaoWeb.request(method,payload),{method,payload}),sleep=ms=>new Promise(r=>setTimeout(r,ms))
+const report={platform:o.platform??'linux',serial:serial??null,source:'real Bilibili application',startedAt:new Date().toISOString(),status:'RUNNING',cases:[],plugins:[],performance:[],errors}
+async function save(){await writeFile(join(output,'report.json'),JSON.stringify(report,null,2)+'\n')}
+async function phase(name,run){const at=Date.now();await run();report.cases.push({name,status:'PASS',durationMs:Date.now()-at});await save()}
+async function snap(){return request('player.snapshot')}
+async function timedSnapshot(){return page.evaluate(async()=>{const snapshot=await window.miaoWeb.request('player.snapshot');return{snapshot,time:performance.now()}})}
+async function until(check,timeout=180000){const end=Date.now()+timeout;let value;while(Date.now()<end){value=await snap();if(value.state==='error')throw Error(value.error);if(check(value))return value;await sleep(100)}throw Error(`STATE_TIMEOUT:${JSON.stringify(value)}`)}
+async function openPluginList(){await page.mouse.move(40,40);await page.mouse.move(41,40);const button=page.getByRole('button',{name:'插件列表',exact:true});await button.focus();await button.click()}
+async function graph(nodes,edges){const current=await request('player.getGraph');return request(edges?'player.setGraph':'player.setNodes',{nodes,edges,expectedRevision:current.graphRevision})}
+async function progress(){const before=await snap();await request('player.play');const after=await until(v=>v.state==='playing'&&v.positionMs>=before.positionMs+700);assert(after.renderedFrames>0&&after.audioFramesSubmitted>0);return after}
+async function pause(){await request('player.pause');await sleep(100);const before=await snap();await sleep(400);const after=await snap();assert.equal(after.desired,'paused');assert(Math.abs(after.positionMs-before.positionMs)<40)}
+async function capture(name){if(android)await writeFile(join(output,name),execFileSync('adb',['-s',serial,'exec-out','screencap','-p'],{maxBuffer:32*1024*1024}));else await page.screenshot({path:join(output,name)})}
+async function pick(name,path){
+ adb('push',path,`/sdcard/Download/web-pipeline-${name}.mbplugin`);const selected=request('plugins.pickImport');selected.catch(()=>{});let reset=false
+ for(let attempt=0;attempt<25;attempt++){
+  await sleep(400);try{adb('shell','uiautomator','dump','/sdcard/web-pipeline.xml')}catch(e){if(e.status===137)continue;throw e}
+  const xml=adb('shell','cat','/sdcard/web-pipeline.xml');if(!xml.includes('com.google.android.documentsui'))continue
+  const nodes=(xml.match(/<node\s[^>]+>/g)??[]).flatMap(tag=>{const box=tag.match(/bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/);if(!box||+box[3]<=+box[1]||+box[4]<=+box[2])return[];return[{text:tag.match(/text="([^"]*)"/)?.[1],description:tag.match(/content-desc="([^"]*)"/)?.[1],id:tag.match(/resource-id="([^"]*)"/)?.[1],x:(+box[1]+ +box[3])>>1,y:(+box[2]+ +box[4])>>1}]})
+  const tap=n=>adb('shell','input','tap',String(n.x),String(n.y)),drawer=nodes.some(n=>n.id?.endsWith('/roots_list'))
+  if(drawer){const folder=nodes.find(n=>['下载内容','下载','Downloads'].includes(n.text)&&n.y>180);if(folder){tap(folder);reset=false}continue}
+  const downloads=nodes.some(n=>['下载内容','下载','Downloads'].includes(n.text)&&n.y<170)
+  if(!downloads){const roots=nodes.find(n=>['显示根目录','Show roots'].includes(n.description));if(roots)tap(roots);continue}
+  const file=nodes.find(n=>n.text===`web-pipeline-${name}.mbplugin`&&n.y>180);if(file){tap(file);return(await selected).path}
+  adb('shell','input','swipe','1800',reset?'1300':'500','1800',reset?'600':'1400','350');reset=true
+ }
+ throw Error(`IMPORT_PICKER_FAILED:${name}`)
 }
-async function snapshot(){const value=await request('nativePlayer.snapshot');report.samples.push({...value,sampledAt:Date.now()});return value}
-async function until(predicate,timeout=30000){const end=Date.now()+timeout;let value;do{value=await snapshot();if(value.state==='error')throw Error(value.error??'PLAYER_ERROR');if(predicate(value))return value;await sleep(100)}while(Date.now()<end);throw Error(`STATE_TIMEOUT:${JSON.stringify(value)}`)}
-async function phase(name,operation){const at=Date.now();await operation();report.cases.push({name,durationMs:Date.now()-at,status:'PASS'});await writeFile(join(output,'report.json'),JSON.stringify(report,null,2)+'\n')}
-const originalGraph=await request('nativePlayer.getGraph'), original=await snapshot()
+async function install(kind){const id=kind==='separation'?'org.miaobb.separation':`org.miaobb.examples.${kind}`,version=JSON.parse(await readFile(join(root,'plugins/separation/plugin.json'),'utf8')).version,path=resolve(`target/plugins/web/${id}-${version}-web.mbplugin`),bytes=await readFile(path);report.plugins.push({id,version,sha256:createHash('sha256').update(bytes).digest('hex')});const list=await request('plugins.list'),existing=list.items.find(p=>p.manifest.id===id);if(!existing||existing.manifest.version!==version){await request('plugins.import',{path:android?await pick(kind,path):path});if(existing)await request('plugins.activatePending',{id})}await request('plugins.setEnabled',{id,enabled:true})}
 const node=(pluginId,nodeId,parameters={},instanceId=crypto.randomUUID())=>({pluginId,nodeId,parameters,instanceId})
-async function graph(nodes,edges){const current=await request('nativePlayer.getGraph');return request(edges?'nativePlayer.setGraph':'nativePlayer.setNodes',{nodes,...(edges?{edges}:{}),expectedRevision:current.graphRevision})}
-async function progress(){const before=await snapshot();await request('nativePlayer.play');const after=await until(value=>value.state==='playing'&&value.positionMs>=before.positionMs+500,120000);assert(after.audioFramesSubmitted>0);assert(after.renderedFrames>0)}
-async function pauseFreeze(){await request('nativePlayer.pause');const before=await snapshot();await sleep(400);const after=await snapshot();assert.equal(after.desired,'paused');assert.equal(after.state,'paused');assert(Math.abs(after.positionMs-before.positionMs)<40,'Paused content clock advanced')}
-function adb(...args){return execFileSync('adb',['-s',options.serial,...args],{encoding:'utf8',stdio:['ignore','pipe','pipe']})}
-async function pickAndroid(name,path) {
-  const filename=`pipeline-${name}.mbplugin`;execFileSync('adb',['-s',options.serial,'push',path,`/sdcard/Download/${filename}`],{stdio:'pipe'})
-  const selected=request('plugins.pickImport');selected.catch(()=>{});let clicked=false
-  function tap(labels) {
-    try{adb('shell','uiautomator','dump','/sdcard/pipeline-window.xml')}catch(error){if(error.status===137)return false;throw error}const xml=adb('shell','cat','/sdcard/pipeline-window.xml')
-    for(const node of xml.match(/<node\s[^>]+>/g)??[]) {
-      const text=node.match(/text="([^"]*)"/)?.[1]??'',description=node.match(/content-desc="([^"]*)"/)?.[1]??''
-      if(!labels.some(label=>text===label||description===label||description.startsWith(label+',')))continue
-      const box=node.match(/bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/);if(!box)continue
-      adb('shell','input','tap',String((Number(box[1])+Number(box[3]))>>1),String((Number(box[2])+Number(box[4]))>>1));return true
-    }return false
+try{
+ await page.waitForFunction(()=>!!window.miaoWeb)
+ report.build=await page.evaluate(()=>fetch('./build-provenance.json',{cache:'no-store'}).then(r=>r.json()))
+ await phase('real search/detail/play through UI',async()=>{await page.evaluate(()=>location.hash='/search');await page.getByRole('searchbox',{name:'搜索关键词'}).fill(o.query??'BV1MRo5BwEru');await page.getByRole('button',{name:'搜索',exact:true}).click();await page.getByTestId('video-card').first().click();await page.getByRole('button',{name:'立即播放'}).click();await page.locator('[data-player-media] canvas').waitFor();await until(v=>v.durationMs>0&&v.state==='playing');await progress()})
+ await phase('no plugin: pause, seek, volume, rate and visible frame',async()=>{await graph([]);await progress();await pause();await request('player.seek',{positionMs:3000});await request('player.volume',{volume:.6});await request('player.rate',{rate:1.25});await progress();await request('player.rate',{rate:1});await request('player.volume',{volume:1});await capture('baseline.png');const pixels=await page.locator('[data-player-media] canvas').evaluate(c=>{const ctx=c.getContext('2d');const p=ctx.getImageData(0,0,c.width,c.height).data;let nonBlack=0;for(let i=0;i<p.length;i+=400)if(p[i]+p[i+1]+p[i+2]>30)nonBlack++;return{width:c.width,height:c.height,nonBlack}});assert(pixels.nonBlack>10);report.baselinePixels=pixels})
+ for(const kind of ['gain','clip','delay','media-gain','separation'])await install(kind)
+ await phase('automatic plugin plans and stable declared ordering',async()=>{
+  const gain=node('org.miaobb.examples.gain','gain',{0:.8},'auto-gain'),clip=node('org.miaobb.examples.clip','clip',{0:.9},'auto-clip');await graph([gain,clip]);let current=await request('player.getGraph');assert.deepEqual(current.nodes.map(n=>n.instanceId),['auto-clip','auto-gain']);assert(current.resolvedGraph.edges.some(e=>e.from.node==='auto-clip/effect'&&e.to.node==='auto-gain/effect'));const preserved=await snap();await assert.rejects(()=>graph([{...gain,configuration:{order:{stage:300,before:['org.miaobb.examples.clip']}}},clip]),/PLUGIN_ORDER_CONFLICT/);assert.equal((await snap()).epoch,preserved.epoch);assert.deepEqual((await request('player.getGraph')).nodes.map(n=>n.instanceId),['auto-clip','auto-gain']);const epoch=(await snap()).epoch;gain.parameters[0]=.7;await graph([gain,clip]);assert.equal((await snap()).epoch,epoch,'Parameter update rebuilt constrained graph');
+  const second=node('org.miaobb.examples.gain','gain',{0:.6},'auto-second');await graph([gain,second]);await openPluginList();await page.getByText('调整顺序',{exact:true}).click();await page.getByRole('button',{name:'上移插件',exact:true}).nth(1).click();const deadline=Date.now()+10000;do{current=await request('player.getGraph');if(current.nodes[0].instanceId==='auto-second')break;await sleep(100)}while(Date.now()<deadline);assert.equal(current.nodes[0].instanceId,'auto-second');assert.equal(await page.getByText('编辑处理图',{exact:true}).count(),0);await page.keyboard.press('Escape');await graph([])
+ })
+ await phase('independent playback/settings pages preserve playback and share the application theme',async()=>{
+  await progress();const before=await snap();await openPluginList();await page.getByRole('link',{name:'人声分离',exact:true}).click();await page.waitForURL(/#\/player\/plugins\/org.miaobb.separation/);const panel=page.frameLocator('iframe[title="人声分离"]');await panel.getByRole('switch',{name:'人声分离',exact:true}).waitFor();await sleep(1000);let after=await snap();assert.equal(after.epoch,before.epoch);assert(after.positionMs>before.positionMs+500,'Opening plugin page interrupted playback');assert.equal(await panel.getByLabel('分离模型',{exact:true}).count(),0);
+  await panel.getByRole('switch',{name:'人声分离',exact:true}).check();await until(v=>v.state==='playing'&&v.nodes.some(n=>n.pluginId==='org.miaobb.separation'),300000);let current=await request('player.getGraph');assert(current.resolvedGraph.nodes.some(n=>n.nodeId==='stems'));assert(current.resolvedGraph.nodes.some(n=>n.nodeId==='blend'));const activeEpoch=(await snap()).epoch;await panel.getByLabel('人声比例',{exact:true}).evaluate(e=>{e.value='.35';e.dispatchEvent(new Event('input',{bubbles:true}))});const deadline=Date.now()+10000;do{current=await request('player.getGraph');if(Math.abs(current.nodes.find(n=>n.pluginId==='org.miaobb.separation').parameters[0]-.35)<.001)break;await sleep(100)}while(Date.now()<deadline);assert.equal((await snap()).epoch,activeEpoch);assert.equal(current.nodes.find(n=>n.pluginId==='org.miaobb.separation').parameters[0],.35);await capture('playback-secondary.png');await panel.getByRole('switch',{name:'人声分离',exact:true}).uncheck();await until(v=>!v.nodes.some(n=>n.pluginId==='org.miaobb.separation'));const exitEpoch=(await snap()).epoch;await page.getByRole('button',{name:'返回插件列表',exact:true}).click();await page.waitForURL(/#\/player$/);assert.equal((await snap()).epoch,exitEpoch);if(android){await page.getByRole('link',{name:'人声分离',exact:true}).click();await page.waitForURL(/#\/player\/plugins\/org.miaobb.separation/);adb('shell','input','keyevent','KEYCODE_BACK');await page.waitForURL(/#\/player$/);assert.equal((await snap()).epoch,exitEpoch)}await page.keyboard.press('Escape');
+  await page.evaluate(()=>location.hash='/plugins');await page.locator('a[href="#/plugins/org.miaobb.separation"]').click();await page.waitForURL(/#\/plugins\/org.miaobb.separation/);const settings=page.frameLocator('iframe[title="人声分离"]');await settings.getByLabel('分离模型',{exact:true}).waitFor();assert.equal(await settings.getByLabel('人声比例',{exact:true}).count(),0);assert.equal(await settings.getByRole('switch',{name:'人声分离',exact:true}).count(),0);assert.equal(await settings.getByLabel('分离模型',{exact:true}).inputValue(),'UVR_MDXNET_KARA.onnx');assert((await settings.getByLabel('分离模型',{exact:true}).textContent()).includes('UVR Karaoke Fast'));await capture('settings-secondary.png');
+  try{await page.setViewportSize({width:320,height:780});await sleep(200);assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));await capture('settings-320.png')}finally{const session=await page.context().newCDPSession(page);await session.send('Emulation.clearDeviceMetricsOverride');await session.detach()}const appearance=await page.evaluate(()=>document.documentElement.dataset.appearance);try{await page.emulateMedia({colorScheme:'dark'});await page.evaluate(()=>document.documentElement.dataset.appearance='system');await sleep(200);await capture('settings-dark.png');assert.equal(await settings.locator('body').evaluate(e=>getComputedStyle(e).backgroundColor),'rgb(22, 22, 22)')}finally{await page.evaluate(a=>document.documentElement.dataset.appearance=a,appearance);await page.emulateMedia({colorScheme:null})}
+  await page.evaluate(()=>location.hash='/player');await page.locator('[data-player-media] canvas').waitFor();await progress();report.pluginPages={playbackPreserved:true,settingsSeparate:true,theme:true,narrow320:true}
+ })
+ await phase('multiple plugins, reorder, instances, parameters and branch/join',async()=>{const a=node('org.miaobb.examples.gain','gain',{0:.8},'a'),b=node('org.miaobb.examples.clip','clip',{0:.7},'b'),c=node('org.miaobb.examples.gain','gain',{0:.6},'c');await graph([a,b,c]);await progress();await graph([c,b,a]);await progress();const epoch=(await snap()).epoch;a.parameters[0]=.5;await graph([c,b,a]);assert.equal((await snap()).epoch,epoch);const mix=node('$host','mix',{0:.5,1:.5},'mix');await graph([a,b,mix],[{from:{node:'$source',port:0},to:{node:'a',port:0}},{from:{node:'$source',port:0},to:{node:'b',port:0}},{from:{node:'a',port:0},to:{node:'mix',port:0}},{from:{node:'b',port:0},to:{node:'mix',port:1}},{from:{node:'mix',port:0},to:{node:'$audioOutput',port:0}}]);await progress();const before=await snap();await assert.rejects(()=>graph([a,a]));assert.equal((await snap()).epoch,before.epoch);await graph([])})
+ await phase('raw audio/video Web plugin',async()=>{await graph([node('org.miaobb.examples.media-gain','gain',{0:.7})]);await progress();await capture('video-plugin.png');await graph([])})
+ await phase('unified processing buffering, pause during wait, seek and explicit failure',async()=>{await graph([node('org.miaobb.examples.delay','delay',{0:1200,1:0})]);await request('player.play');await until(v=>v.state==='buffering');await pause();await sleep(1400);assert.equal((await snap()).desired,'paused');await request('player.seek',{positionMs:8000});await graph([]);await progress();await graph([node('org.miaobb.examples.delay','delay',{0:0,1:1})]);const end=Date.now()+15000;let failure;do{failure=await snap();if(failure.state==='error')break;await sleep(100)}while(Date.now()<end);assert.equal(failure.state,'error');assert(failure.error.includes('EXAMPLE_PLUGIN_FAILURE'));await page.locator('.playback-error').waitFor();await graph([]);await request('player.seek',{positionMs:3000});await progress();await page.locator('.playback-error').waitFor({state:'hidden'})})
+ await phase('WebGPU separation and cached controls',async()=>{await request('plugins.call',{id:'org.miaobb.separation',method:'plugin.cache.clear',payload:{}});await request('player.seek',{positionMs:60000});await graph([node('org.miaobb.separation','mix',{0:1,1:0,2:1})]);await progress();await pause();await capture('separation.png');const current=await request('player.getGraph'),before=await snap();current.nodes[0].parameters={0:.2,1:.8,2:1};await graph(current.nodes);assert.equal((await snap()).epoch,before.epoch);await progress();report.gpu=await request('plugins.call',{id:'org.miaobb.separation',method:'separation.status',payload:{}});assert(report.gpu.items.some(item=>item.backend==='webgpu'&&item.runs>0));report.separationCache=await request('plugins.call',{id:'org.miaobb.separation',method:'plugin.cache.list',payload:{}});assert(report.separationCache.items.length>0);await graph([])})
+ await phase('plugin-owned task completes, persists and exports both stems',async()=>{await pause();const source=(await request('player.getGraph')).source,state=await snap(),jobId=`web-e2e-${Date.now()}`;await request('plugins.call',{id:'org.miaobb.separation',method:'plugin.tasks.start',payload:{jobId,parameters:{...source,positionMs:60000,endMs:64000}}});const end=Date.now()+300000;let job;do{job=(await request('plugins.call',{id:'org.miaobb.separation',method:'plugin.tasks.list',payload:{}})).items.find(j=>j.jobId===jobId);if(['completed','failed','cancelled'].includes(job?.state))break;await sleep(500)}while(Date.now()<end);assert.equal(job?.state,'completed',JSON.stringify(job));report.task=job;for(const stem of ['vocals','instrumental']){const exported=await page.evaluate(async({jobId,stem})=>{const result=await window.miaoWeb.request('plugins.call',{id:'org.miaobb.separation',method:'plugin.tasks.export',payload:{jobId,stem}});const header=await window.miaoWeb.request('plugins.call',{id:'org.miaobb.separation',method:result.stream.method,payload:{...result.stream.request,index:0}});return{bytes:result.bytes,header:Array.from(new Uint8Array(header.buffer,0,4))}},{jobId,stem});assert(exported.bytes>44);assert.deepEqual(exported.header,[82,73,70,70])}})
+ await phase('bounded streaming export through the real system file picker',async()=>{
+  const descriptor=await request('plugins.call',{id:'org.miaobb.separation',method:'plugin.tasks.export',payload:{jobId:report.task.jobId,stem:'vocals'}}),selected=request('plugins.call',{id:'org.miaobb.separation',method:'plugin.exportStream',payload:descriptor});selected.catch(()=>{})
+  if(android){
+   function tap(labels){const xml=adb('shell','cat','/sdcard/web-export.xml');if(!xml.includes('com.google.android.documentsui'))return false;for(const node of xml.match(/<node\s[^>]+>/g)??[]){const text=node.match(/text="([^"]*)"/)?.[1],description=node.match(/content-desc="([^"]*)"/)?.[1];if(!labels.includes(text)&&!labels.includes(description))continue;const b=node.match(/bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/);if(!b||+b[3]<=+b[1])continue;adb('shell','input','tap',String((+b[1]+ +b[3])>>1),String((+b[2]+ +b[4])>>1));return true}return false}
+   let saved=false;for(let attempt=0;attempt<15;attempt++){await sleep(700);try{adb('shell','uiautomator','dump','/sdcard/web-export.xml')}catch(error){if(error.status===137)continue;throw error}if(attempt===1)tap(['显示根目录','Show roots']);else if(attempt===2)tap(['下载内容','下载','Downloads']);else if(attempt>=3&&tap(['保存','SAVE','Save'])){saved=true;break}}assert(saved,'Android save picker not completed')
+   const result=await selected;assert.equal(result.exported,true);report.export=result;const path=`/sdcard/Download/${descriptor.filename}`,bytes=execFileSync('adb',['-s',serial,'exec-out','cat',path],{maxBuffer:16*1024*1024});await writeFile(join(output,'export-vocals.wav'),bytes);assert.equal(bytes.length,descriptor.bytes);assert.equal(bytes.subarray(0,4).toString(),'RIFF')
+  }else{
+   const path=join(output,'export-vocals.wav');await sleep(100);execFileSync('python3',[join(root,'tool/plugin-pipeline/save-desktop-dialog.py'),path],{stdio:'inherit'});const result=await selected;assert.equal(result.exported,true);const bytes=await readFile(path);assert.equal(bytes.length,descriptor.bytes);assert.equal(bytes.subarray(0,4).toString(),'RIFF');report.export={...result,bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')}
   }
-  for(let attempt=0;attempt<12;++attempt) {
-    await sleep(500)
-    if(tap([filename])){clicked=true;break}
-    if(attempt===1)tap(['显示根目录','Show roots','显示位置','Show locations'])
-    if(attempt===2||attempt===5)tap(['下载','下载内容','Downloads'])
-  }
-  if(!clicked)throw Error(`SAF_PICKER_FILE_NOT_FOUND:${filename}`)
-  const result=await selected;if(!result.path)throw Error('PLUGIN_IMPORT_CANCELLED');return result.path
-}
-async function install(name){
-  const path=options[name];if(!path)return false;const local=resolve(path)
-  const manifest=JSON.parse(execFileSync('python3',['-c','import json,sys,zipfile;print(zipfile.ZipFile(sys.argv[1]).read("manifest.json").decode())',local],{encoding:'utf8'}));const hash=createHash('sha256');for await(const chunk of createReadStream(local))hash.update(chunk)
-  report.plugins.push({name,id:manifest.id,version:manifest.version,sha256:hash.digest('hex')})
-  const existing=(await request('plugins.list')).items.find(plugin=>plugin.manifest.id===manifest.id)
-  if(existing&&existing.manifest.version!==manifest.version)throw Error(`PLUGIN_VERSION_CONFLICT:${manifest.id}`)
-  if(!existing){const nativePath=platform==='android'?await pickAndroid(name,local):local;await request('plugins.import',{path:nativePath})}
-  await request('plugins.setEnabled',{id:manifest.id,enabled:true});if(name==='separation'&&options.model)await request('plugins.call',{id:manifest.id,method:'plugin.storage.write',payload:{path:'config.json',text:JSON.stringify({model:options.model})}});return true
-}
-try {
-  if (!await page.locator('[data-player-media]').count() || !originalGraph.source || original.state==='idle') {
-    await page.evaluate(()=>{location.hash='/search'})
-    await page.getByRole('searchbox',{name:'搜索关键词'}).fill(options.query??'音乐现场')
-    await page.getByRole('button',{name:'搜索',exact:true}).click()
-    await page.getByTestId('video-card').first().click()
-    await page.getByRole('button',{name:'立即播放'}).click()
-    await page.locator('[data-player-media]').waitFor()
-  }
-  await until(value=>value.durationMs>0&&!!value.contentIdentity?.videoId&&!['idle','ended'].includes(value.state),120000)
-  await phase('without plugins: native output, pause, seek, volume, rate',async()=>{
-    await graph([]);await progress();await pauseFreeze();await request('nativePlayer.seek',{positionMs:3000});await until(value=>value.desired==='paused'&&value.positionMs>=2990);await request('nativePlayer.volume',{volume:.6});await request('nativePlayer.rate',{rate:1.25});await progress();await request('nativePlayer.rate',{rate:1});await request('nativePlayer.volume',{volume:1})
-  })
-  const gain=await install('gain'),clip=await install('clip'),video=await install('video'),delay=await install('delay'),separation=await install('separation')
-  if(gain&&clip) await phase('multiple audio plugins, duplicate instance and branch/join',async()=>{
-    const a=node('org.miaobb.examples.gain','gain',{0:.8},'gain-a'),b=node('org.miaobb.examples.clip','clip',{0:.9},'clip-b'),c=node('org.miaobb.examples.gain','gain',{0:.6},'gain-c')
-    await graph([a,b,c]);await progress();await graph([c,b,a]);await progress();const prior=await snapshot();a.parameters[0]=.7;await graph([c,b,a]);const updated=await until(value=>value.graphState==='ready');assert.equal(updated.epoch,prior.epoch,'Parameter-only transaction restarted the epoch')
-    const mix=node('$host','mix',{0:.5,1:.5},'mix');const edges=[{from:{node:'$source',port:0},to:{node:a.instanceId,port:0}},{from:{node:'$source',port:0},to:{node:b.instanceId,port:0}},{from:{node:a.instanceId,port:0},to:{node:'mix',port:0}},{from:{node:b.instanceId,port:0},to:{node:'mix',port:1}},{from:{node:'mix',port:0},to:{node:'$output',port:0}}]
-    await graph([a,b,mix],edges);await progress();await pauseFreeze();await graph([])
-  })
-  if(gain) await phase('invalid graph rejected before interrupting the current graph',async()=>{
-    await graph([node('org.miaobb.examples.gain','gain',{0:.8},'valid')]);await progress();const before=await request('nativePlayer.getGraph'),state=await snapshot()
-    await assert.rejects(()=>graph([node('org.miaobb.examples.gain','gain',{},'same'),node('org.miaobb.examples.gain','gain',{},'same')]))
-    const after=await request('nativePlayer.getGraph');assert.equal(after.graphRevision,before.graphRevision);assert.equal((await snapshot()).epoch,state.epoch);await progress();await graph([])
-  })
-  if(video) await phase('raw audio/video plugin and GPU output',async()=>{await graph([node('org.miaobb.examples.media-gain','gain',{0:.8})]);await progress();await pauseFreeze();await graph([])})
-  if(delay) await phase('slow processing uses unified buffering and preserves pause/seek',async()=>{
-    await graph([node('org.miaobb.examples.delay','delay',{0:1500,1:0})]);await request('nativePlayer.play');await until(value=>['buffering','seeking','preparing'].includes(value.state),30000);await pauseFreeze();await sleep(1800);assert.equal((await snapshot()).desired,'paused');await request('nativePlayer.seek',{positionMs:8000});await graph([]);await until(value=>value.desired==='paused');await progress()
-  })
-  if(delay) await phase('plugin failure is explicit and does not bypass processing',async()=>{
-    await graph([node('org.miaobb.examples.delay','delay',{0:0,1:1})]);await request('nativePlayer.play')
-    const end=Date.now()+30000;let failed;while(Date.now()<end){failed=await snapshot();if(failed.state==='error')break;await sleep(100)}
-    assert.equal(failed.state,'error');assert(failed.error);const position=failed.positionMs;await sleep(400);assert(Math.abs((await snapshot()).positionMs-position)<40);report.pluginFailure=failed;await graph([]);await request('nativePlayer.seek',{positionMs:3000});await progress()
-  })
-  if(separation) await phase('separation live controls and independent checkpointed task',async()=>{
-    const selected=node('org.miaobb.separation','mix',{0:1,1:0,2:1});await graph([selected]);await progress();await pauseFreeze();selected.parameters[0]=.2;selected.parameters[1]=.8;const before=await snapshot();await graph([selected]);assert.equal((await until(value=>value.graphState==='ready',120000)).epoch,before.epoch);await progress()
-    const source=(await request('nativePlayer.getGraph')).source;const jobId=`e2e-${Date.now()}`;await request('plugins.call',{id:'org.miaobb.separation',method:'plugin.tasks.start',payload:{kind:'batch',jobId,parameters:source}});await request('nativePlayer.seek',{positionMs:12000});await pauseFreeze();await request('plugins.call',{id:'org.miaobb.separation',method:'plugin.tasks.cancel',payload:{jobId}})
-    let terminal;const end=Date.now()+120000;do {terminal=(await request('plugins.call',{id:'org.miaobb.separation',method:'plugin.tasks.list',payload:{}})).items.find(job=>job.jobId===jobId);if(terminal&&!['running','queued','cancelling'].includes(terminal.state))break;await sleep(200)}while(Date.now()<end)
-    assert(terminal&&!['running','queued','cancelling'].includes(terminal.state),'Batch task failed to reach its checkpoint/cancel boundary');report.separationTask=terminal
-    const record=await request('plugins.call',{id:'org.miaobb.separation',method:'plugin.storage.read',payload:{path:`jobs/${jobId}/request.json`}});assert(JSON.parse(record.text).videoId);await graph([])
-  })
-  await phase('UI plugin list and fullscreen',async()=>{await page.getByRole('button',{name:'插件列表',exact:true}).click();await capture('plugin-list.png');await page.keyboard.press('Escape');await request('nativePlayer.fullscreen',{fullscreen:true});await capture('fullscreen.png');await request('nativePlayer.fullscreen',{fullscreen:false})})
-  if(platform==='android') await phase('Android Home, screen-off and system media controls',async()=>{
-    await progress();adb('shell','input','keyevent','KEYCODE_HOME');await sleep(1200);const background=await snapshot();assert.equal(background.desired,'playing');adb('shell','input','keyevent','KEYCODE_MEDIA_PAUSE');await until(value=>value.desired==='paused');adb('shell','input','keyevent','KEYCODE_MEDIA_PLAY');await progress();const screen=await snapshot();adb('shell','input','keyevent','KEYCODE_SLEEP');await sleep(2500);adb('shell','input','keyevent','KEYCODE_WAKEUP');adb('shell','wm','dismiss-keyguard');adb('shell','am','start','-n',`${application}/com.miaobb.music.miaobbmusic_mobile.MainActivity`);await until(value=>value.positionMs>screen.positionMs+1000);await capture('android-resumed.png');report.androidMediaSession=adb('shell','dumpsys','media_session')
-  })
-  await phase('default and detailed diagnostic overhead',async()=>{
-    report.performance=[]
-    for(const scenario of [{name:'baseline',nodes:[]},{name:'baseline-diagnostics',nodes:[],diagnostics:true},...(gain?[{name:'audio-plugin',nodes:[node('org.miaobb.examples.gain','gain',{0:.8})]}]:[]),...(video?[{name:'video-plugin',nodes:[node('org.miaobb.examples.media-gain','gain',{0:.8})]}]:[]),...(separation?[{name:'separation-plugin',nodes:[node('org.miaobb.separation','mix',{0:1,1:0,2:1})]}]:[])]) {
-      const enabled=scenario.diagnostics??false;await graph(scenario.nodes);await request('nativePlayer.seek',{positionMs:0});await request('nativePlayer.diagnostics',{enabled});await progress()
-      const before=await request('nativePlayer.metrics'),started=Date.now();await sleep(10000);const after=await request('nativePlayer.metrics');const elapsed=Date.now()-started
-      assert.notEqual(after.snapshot.state,'error');report.performance.push({scenario:scenario.name,diagnostics:enabled,wallMs:elapsed,cpuPercent:before.process.available&&after.process.available?(after.process.cpuTimeUs-before.process.cpuTimeUs)/(elapsed*10):null,maxRssKiB:after.process.maxRssKiB,renderedFrames:after.snapshot.renderedFrames-before.snapshot.renderedFrames,droppedFrames:after.snapshot.droppedFrames-before.snapshot.droppedFrames,bufferingEpisodes:(after.snapshot.bufferingCount??0)-(before.snapshot.bufferingCount??0),advancedMs:after.snapshot.positionMs-before.snapshot.positionMs,details:after.snapshot.diagnostics})
-    }
-    await request('nativePlayer.diagnostics',{enabled:false})
-  })
-  if(gain) await phase('controlled uninstall restarts the group and restores playback intent',async()=>{
-    await graph([]);await pauseFreeze();const before=await snapshot();await request('plugins.uninstall',{id:'org.miaobb.examples.gain',deleteData:false});const after=await snapshot();assert.equal(after.desired,'paused');assert(Math.abs(after.positionMs-before.positionMs)<80);await install('gain');await progress()
-  })
-  if(options.upgrade) await phase('staged plugin update and controlled activation',async()=>{
-    await graph([node('org.miaobb.examples.gain','gain',{0:.8})]);await pauseFreeze();const prior=await snapshot();const path=platform==='android'?await pickAndroid('upgrade',resolve(options.upgrade)):resolve(options.upgrade);const imported=await request('plugins.import',{path});report.upgradeImport=imported;await request('plugins.activatePending',{id:'org.miaobb.examples.gain'});assert.equal((await snapshot()).desired,'paused');assert(Math.abs((await snapshot()).positionMs-prior.positionMs)<80);await progress();await graph([])
-  })
-  if(platform==='android'){const identity=await request('nativePlayer.metrics');const info=adb('shell','dumpsys','package',application);const uid=Number(info.match(/userId=(\d+)/)?.[1]);assert.equal(identity.process.uid,uid,'Media pipeline did not run under the application UID');report.applicationUid=uid}
-  assert.deepEqual(errors,[]);report.status='PASS'
-} catch(error){report.status='FAIL';report.failure=error.stack;throw error}
-finally{
-  await request('nativePlayer.pause').catch(()=>{});await graph(originalGraph.nodes,originalGraph.edges??undefined).catch(()=>{});await request('nativePlayer.volume',{volume:original.volume}).catch(()=>{});await request('nativePlayer.rate',{rate:original.rate}).catch(()=>{});if(!originalGraph.source || original.state==='idle'){await request('nativePlayer.stop').catch(()=>{})}else{await request('nativePlayer.seek',{positionMs:original.positionMs}).catch(()=>{});if(original.desired==='playing')await request('nativePlayer.play').catch(()=>{})}report.finishedAt=new Date().toISOString();await writeFile(join(output,'report.json'),JSON.stringify(report,null,2)+'\n');await browser.close()
-}
+ })
+ await phase('plugin list and fullscreen UI',async()=>{await openPluginList();await capture('plugin-list.png');await page.keyboard.press('Escape');await request('player.fullscreen',{fullscreen:true});await capture('fullscreen.png');await request('player.fullscreen',{fullscreen:false})})
+ await phase('output waveform and steady state performance with and without plugin',async()=>{await request('player.diagnostics',{enabled:true});for(const scenario of [{name:'baseline',nodes:[]},{name:'gain',nodes:[node('org.miaobb.examples.gain','gain',{0:.8})]},{name:'separation-cold',nodes:[node('org.miaobb.separation','mix',{0:1,1:0,2:1})],cold:true},{name:'separation-cached',nodes:[node('org.miaobb.separation','mix',{0:1,1:0,2:1})]}]){if(scenario.cold)await request('plugins.call',{id:'org.miaobb.separation',method:'plugin.cache.clear',payload:{}});await graph(scenario.nodes);await request('player.seek',{positionMs:60000});await progress();const first=await timedSnapshot(),before=first.snapshot;let peakRms=0;for(let i=0;i<20;i++){await sleep(500);const metrics=await request('player.metrics');peakRms=Math.max(peakRms,metrics.audioRms??0)}const last=await timedSnapshot(),after=last.snapshot,wallMs=last.time-first.time,result={scenario:scenario.name,wallMs,advancedMs:after.positionMs-before.positionMs,bufferingEpisodes:after.bufferingCount-before.bufferingCount,renderedFrames:after.renderedFrames-before.renderedFrames,droppedFrames:after.droppedFrames-before.droppedFrames,peakRms};if(scenario.nodes.some(n=>n.pluginId==='org.miaobb.separation'))result.processing=await request('plugins.call',{id:'org.miaobb.separation',method:'separation.status',payload:{}});report.performance.push(result);await save();assert(peakRms>.00001,'No Web Audio waveform reached output');assert(result.advancedMs>=wallMs*.95,'Playback failed to sustain real time');assert(result.renderedFrames>=wallMs/1000*27,'Video drawing fell below 27fps');assert.equal(result.bufferingEpisodes,0,'Steady playback rebuffered')}await request('player.diagnostics',{enabled:false});await graph([])})
+ if(android)await phase('Android Home and system media controls without locking',async()=>{await progress();const before=await snap();adb('shell','input','keyevent','KEYCODE_HOME');await sleep(2000);assert((await snap()).positionMs>before.positionMs+1000);adb('shell','input','keyevent','KEYCODE_MEDIA_PAUSE');await until(v=>v.desired==='paused');adb('shell','input','keyevent','KEYCODE_MEDIA_PLAY');await sleep(1000);adb('shell','am','start','-n',`${app}/.MainActivity`);await progress();await capture('android-resumed.png');report.androidAudio=adb('shell','dumpsys','audio');report.androidMediaSession=adb('shell','dumpsys','media_session')})
+ await phase('end of media and replay from start',async()=>{await graph([]);const current=await snap();await request('player.seek',{positionMs:current.durationMs-800});await request('player.play');await until(v=>v.state==='ended');await request('player.play');await until(v=>v.state==='playing'&&v.positionMs>500&&v.positionMs<5000);await pause()})
+ await phase('disable/re-enable and uninstall safely preserve intent',async()=>{await graph([node('org.miaobb.examples.gain','gain',{0:.8})]);await pause();const before=await snap();await request('plugins.setEnabled',{id:'org.miaobb.examples.gain',enabled:false});assert.equal((await snap()).desired,'paused');assert(Math.abs((await snap()).positionMs-before.positionMs)<50);await request('plugins.setEnabled',{id:'org.miaobb.examples.gain',enabled:true});await graph([]);await request('plugins.uninstall',{id:'org.miaobb.examples.gain',deleteData:false});await install('gain');await progress()})
+ assert.deepEqual(errors,[]);report.status='PASS'
+}catch(error){report.status='FAIL';report.failure=error.stack;throw error}
+finally{await request('player.pause').catch(()=>{});await graph([]).catch(()=>{});await capture('final.png').catch(()=>{});report.finishedAt=new Date().toISOString();await save();if(android&&stayAwake!==undefined)adb('shell','settings','put','global','stay_on_while_plugged_in',stayAwake);await browser.close()}
 console.log(`${report.status}: ${join(output,'report.json')}`)

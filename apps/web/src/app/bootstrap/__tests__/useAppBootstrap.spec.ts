@@ -1,3 +1,4 @@
+import { mockWebPipeline } from '@test/mockWebPipeline'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { MockNativeTransport } from '@test/MockNativeTransport'
@@ -13,7 +14,7 @@ describe('useAppBootstrap', () => {
   it('hydrates core stores without loading plugins or scanning storage', async () => {
     const transport = new MockNativeTransport()
     const request = vi.spyOn(transport, 'request')
-    const services = new NativeServices(transport)
+    const services = new NativeServices(transport, mockWebPipeline)
     const bootstrap = useAppBootstrap(services)
 
     await bootstrap.start()
@@ -27,7 +28,7 @@ describe('useAppBootstrap', () => {
 
   it('re-hydrates after a native event sequence gap', async () => {
     const transport = new MockNativeTransport()
-    const services = new NativeServices(transport)
+    const services = new NativeServices(transport, mockWebPipeline)
     const bootstrap = useAppBootstrap(services)
     await bootstrap.start()
 

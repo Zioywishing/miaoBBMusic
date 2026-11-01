@@ -7,7 +7,6 @@ declare global {
     miaoNative?: {
       request(method: string, payload: unknown): Promise<unknown>
       subscribe?(listener: (event: HybridEventDto) => void): () => void
-      subscribeVideo?(listener: (texture: { getVideoFrame(): VideoFrame }, metadata: { generation: number; epoch: string; color?: number[] }) => Promise<void>): () => void
       platform?: 'desktop' | 'mobile'
     }
   }

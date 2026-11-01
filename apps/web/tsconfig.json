@@ -3,7 +3,11 @@
     "target": "ES2022",
     "useDefineForClassFields": true,
     "module": "ESNext",
-    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "lib": [
+      "ES2022",
+      "DOM",
+      "DOM.Iterable"
+    ],
     "skipLibCheck": true,
     "moduleResolution": "Bundler",
     "resolveJsonModule": true,
@@ -14,10 +18,32 @@
     "noEmit": true,
     "baseUrl": ".",
     "paths": {
-      "@/*": ["src/*"],
-      "@contracts/*": ["../../packages/contracts/src/*"],
-      "@test/*": ["test-support/*"]
-    }
+      "@/*": [
+        "src/*"
+      ],
+      "@contracts/*": [
+        "../../packages/contracts/src/*"
+      ],
+      "@test/*": [
+        "test-support/*"
+      ],
+      "@plugin-sdk": [
+        "../../packages/plugin-sdk/src/index.ts"
+      ],
+      "@plugin-dsp": [
+        "../../packages/plugin-sdk/src/resample.ts"
+      ]
+    },
+    "types": [
+      "vite/client"
+    ]
   },
-  "include": ["src/**/*.ts", "src/**/*.vue", "test-support/**/*.ts", "../../packages/contracts/src/**/*.ts", "vite.config.ts", "vitest.config.ts"]
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.vue",
+    "test-support/**/*.ts",
+    "../../packages/contracts/src/**/*.ts",
+    "vite.config.ts",
+    "vitest.config.ts"
+  ]
 }

@@ -1,6 +1,6 @@
 //! Generic transfer jobs in the requesting plugin's private storage.
 use crate::host::HostError;
-use miaobb_plugin_host::registry::Registry;
+use miaobb_plugin_packages::registry::Registry;
 use serde::Serialize;
 use serde_json::{Value,json};
 use sha2::{Digest,Sha256};

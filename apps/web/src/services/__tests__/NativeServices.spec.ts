@@ -1,3 +1,4 @@
+import { mockWebPipeline } from '@test/mockWebPipeline'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { MockNativeTransport } from '@test/MockNativeTransport'
 import { NativeServices } from '@/services/NativeServices'
@@ -7,7 +8,7 @@ describe('NativeServices', () => {
   let services: NativeServices
 
   beforeEach(() => {
-    services = new NativeServices(new MockNativeTransport({ jobTickMs: 1 }))
+    services = new NativeServices(new MockNativeTransport({ jobTickMs: 1 }), mockWebPipeline)
   })
 
   it('maps the native bootstrap DTO to app-owned models', async () => {
@@ -73,7 +74,7 @@ describe('NativeServices', () => {
       request: vi.fn().mockRejectedValue(new Error('socket closed')) as NativeTransport['request'],
       subscribe: () => () => undefined,
     }
-    const failingServices = new NativeServices(transport)
+    const failingServices = new NativeServices(transport, mockWebPipeline)
 
     await expect(failingServices.cache.clear()).rejects.toMatchObject({ name: 'AppError', code: 'UNEXPECTED_ERROR', canRetry: false })
   })
@@ -81,7 +82,7 @@ describe('NativeServices', () => {
   it('rejects an incompatible native protocol before bootstrap', async () => {
     const transport = new MockNativeTransport({ jobTickMs: 1 })
     const request = vi.spyOn(transport, 'request').mockResolvedValueOnce({ selectedProtocolVersion: 2, platform: 'desktop', capabilities: [] } as never)
-    const incompatibleServices = new NativeServices(transport)
+    const incompatibleServices = new NativeServices(transport, mockWebPipeline)
 
     await expect(incompatibleServices.app.getBootstrapSnapshot()).rejects.toMatchObject({
       name: 'AppError',

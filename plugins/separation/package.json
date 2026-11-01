@@ -1,0 +1,12 @@
+{
+  "name": "@miaobb/plugin-separation",
+  "version": "2.1.7",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@miaobb/plugin-sdk": "file:../../packages/plugin-sdk"
+  },
+  "devDependencies": {
+    "onnxruntime-web": "1.31.1"
+  }
+}

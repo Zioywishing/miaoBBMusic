@@ -1,3 +1,5 @@
+> 历史方案：当前 Web 流水线以 [plugin-pipeline](../plugin-pipeline/README.md) 为准，本文不再作为实现或验收约束。
+
 # 模型效果基线试听（等待人工结论）
 
 这些是获 CC BY 3.0 授权的评测混音及同模型渐进输出，未做额外响度归一化。每段 30 秒；原声、模型伴奏、参考伴奏可对比。来源与修改说明见 [素材署名](test-media-attribution.md)。

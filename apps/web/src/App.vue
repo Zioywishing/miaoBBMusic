@@ -23,13 +23,12 @@ onBeforeUnmount(bootstrap.stop)
 <template>
   <div v-if="!app.ready && bootstrap.error.value" class="launch-state" role="alert"><h1>暂时无法启动</h1><p>请重试，或重新打开应用。</p><button @click="bootstrap.refresh">重试</button></div>
   <div v-else-if="!app.ready" class="launch-state" role="status">miaoBBMusic</div>
-  <AppShell v-else :has-player="!!player.session" :immersive="immersive"><RouterView v-slot="{ Component, route: pageRoute }"><PageTransition><KeepAlive :include="['SearchPage', 'FavoritesPage', 'VideoDetailPage', 'SettingsPage']" :max="10"><component :is="Component" :key="pageRoute.path" /></KeepAlive></PageTransition></RouterView></AppShell>
+  <AppShell v-else :has-player="!!player.session" :immersive="immersive"><RouterView v-slot="{ Component, route: pageRoute }"><PageTransition><KeepAlive :include="['SearchPage', 'FavoritesPage', 'VideoDetailPage', 'SettingsPage']" :max="10"><component :is="Component" :key="pageRoute.meta.player ? 'player' : pageRoute.path" /></KeepAlive></PageTransition></RouterView></AppShell>
 </template>
 <style>
 :root { font-family: "Inter", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif; font-synthesis: none; line-height: 1.5; color: var(--ink); background: var(--surface); color-scheme: light; --ink: #191919; --muted: #858585; --line: #e8e8e8; --surface: #fff; --soft: #f6f6f6; --focus: #797979; --motion-duration: .15s; --motion-easing: ease; }
 * { box-sizing: border-box; }
 body { margin: 0; }
-html:has(.native-player-surface), html:has(.native-player-surface) body, html:has(.native-player-surface) #app { background: transparent; }
 html, body, #app { min-width: 320px; height: 100%; overflow: hidden; }
 button, input, select { font: inherit; }
 button, a, input, select, summary { -webkit-tap-highlight-color: transparent; }

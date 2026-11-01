@@ -1,3 +1,5 @@
+> 历史方案：当前 Web 流水线以 [plugin-pipeline](../plugin-pipeline/README.md) 为准，本文不再作为实现或验收约束。
+
 # Pad OpenCL 人声分离
 
 > 后续现场发现另一首 MV 的原声播放启动问题，GPU 推理仍正常；原因、修复及同片实测见 [Pad 当前播放卡住的诊断](pad-playback-gap-diagnosis.md)。本文的 GPU 通过记录不代表所有媒体时间轴都已覆盖。

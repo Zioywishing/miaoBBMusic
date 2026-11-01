@@ -1,25 +1,62 @@
-# 公开信息与接口覆盖
+# Web 插件 SDK 1.1
 
-安装即信任，应用实际持有的信息通过版本化接口开放。以下是当前字段归属与变更入口；新持久字段要同步原始快照及相应主题，不新增逐项授权。
+包格式为 [manifest schema](../../packages/plugin-contracts/manifest.schema.json)。公共 TypeScript 契约在 [SDK](../../packages/plugin-sdk/src/index.ts)，播放控制协议在 [player.ts](../../packages/contracts/src/player.ts)。入口必须是打包后的 ESM；不依赖宿主的 npm 路径或平台原生库。
 
-| 信息 | 读取入口 | 变化主题／条件 |
-| --- | --- | --- |
-| 平台、数据根目录、SDK 版本 | `system.getEnvironment` | 启动后稳定 |
-| 网络连接／是否不限流量、电源、空闲、屏幕及后台条件 | `system.getEnvironment.conditions` | `system.conditions`；字段未知时保留未知，不伪造为满足插件规则 |
-| 当前用户和登录状态 | `app.getCoreSnapshot.auth` | `accounts` |
-| 原始 Cookie／会话 Token | `accounts.getCredentials.session`、`app.getRawSnapshot.stored` | 登录、退出、凭据刷新后重读 |
-| QR 登录键及已加载详情 | `app.getRawSnapshot.volatile` | 账号／相关查询变更；详情还可使用 `video.getDetail` |
-| 收藏树、收藏视频信息 | `app.getCoreSnapshot`、原始持久快照 | `favorites` |
-| 当前设置及未知旧持久字段 | `app.getCoreSnapshot.settings`、`app.getStoredState`、`app.getRawSnapshot.stored` | `settings`；旧字段不重新加入当前业务 DTO |
-| 应用播放缓存使用量 | `storage.getUsage` | 显式读取；本体清缓存不修改插件目录 |
-| 插件清单、版本、订阅、锁定、启停、待更新版本 | `plugins.list` | `plugins` |
-| 播放意图、设备内容时间、epoch、图版本、错误和基础计数 | `nativePlayer.snapshot` | 控制／状态以原生会话为准，UI 不覆盖内容时钟 |
-| 图、实例、参数、端口连接、当前源请求 | `nativePlayer.getGraph` | `player`；写入带预期 revision |
-| 解析后的媒体源、质量、上游路径身份 | `media.prepareNative` | 独立源租约，显式 `releaseNative` |
-| 源响应强 ETag／验证状态 | `media.getSourceIdentity` | 从实际媒体请求响应复用，不额外要求完整下载或预哈希 |
-| 插件私有文件、下载、运行任务 | `plugin.storage`、`plugin.download`、`plugin.tasks` | 身份绑定调用插件；持久业务结构由插件解释 |
-| 自选 HTTP 与媒体源 | `plugin.network.request`、`media.registerRemote/registerFile` | 自选 headers 可携带插件取得的原始凭据 |
+```ts
+export function createPlan(context, selection) {
+  return {
+    nodes: [{ id: 'effect', nodeId: selection.nodeId }], edges: [],
+    inputs: [{ kind: 'audio', to: { node: 'effect', port: 0 } }],
+    outputs: [{ kind: 'audio', from: { node: 'effect', port: 0 } }],
+    order: { stage: 300 },
+  }
+}
+export function createNode(nodeId, context, configuration) {
+  return {
+    process(inputs, parameters, signal) {
+      const input = inputs[0]
+      return [{ ...input, data: Float32Array.from(input.data, value => value * (parameters[0] ?? 1)) }]
+    },
+    dispose() {},
+  }
+}
+export async function call(method, payload, context) { /* 插件自有控制和任务 */ }
+export async function dispose() { /* 取消任务并释放共享会话 */ }
+```
 
-`plugin.events.wait` 是合并后的失效通知，不是历史日志。原生会话／任务还有平台通知和权威快照；不能把事件是否被某个面板收到作为播放恢复条件。原始媒体经同组句柄／平台资源传递，不放进这些 JSON 控制接口。
+`context.assets` 给出版本资源的 CORS URL；`context.storage` 提供插件独立的结构化持久存储；`context.call` 访问通用宿主能力；`context.decodeAudio` 为离线任务提供同样的流式解码；`context.publish` 发布插件事件。模块共享资源，createNode 的实例状态分别持有。
 
-首期实际实现以 Linux x64、Android arm64、一个兼容原生媒体组及独立控制进程为基线。通用 JS 控制面板已接入源码；WASM 媒体执行器、后续平台和冲突后端的额外媒体组不宣称已经运行。清单不兼容时明确报错，不静默替换效果或进程模型。相关后端需要额外组时仍按完整技术方案处理，不能将当前限制当成已通过相应验收。
+当前规范化输入为 48 kHz 双声道；模型的特定采样率转换属于插件，可使用 SDK 的 `@miaobb/plugin-sdk/resample`。`process` 可读取 AbortSignal，在协作让出执行权后检查取消；已提交的 GPU 推理等待完成后释放。
+
+音频输入：`kind=audio`、秒制 timestamp、sampleRate、channels、frames、交错 Float32Array。输出保持样本时间、帧数和格式。视频输入：`kind=video`、timestamp、VideoFrame；修改时返回新帧，颜色和时间描述由浏览器帧保留。所有输入只读。返回数组按当前媒体类型的输出端口顺序排列，不能把已返回的帧关闭或缓冲转移给另一个所有者。
+
+标准调用：
+
+| 调用 | 用途 |
+| --- | --- |
+| `player.snapshot/getGraph/open/play/pause/seek/volume/rate/setNodes/setGraph` | Web 播放状态和处理图；更改图使用 expectedRevision |
+| `media.resolve/release` | 媒体源解析和释放 |
+| `accounts.getCredentials` | 原始账号 Cookie/Token |
+| `app.getRawSnapshot/getStoredState/getCoreSnapshot` | 原始应用状态、收藏、设置 |
+| `system.getEnvironment` / `storage.getUsage` / `auth.*` | 宿主环境、存储用量与账号流程 |
+| `plugin.storage.*` / `plugin.download.*` / `plugin.network.request` | 通用宿主文件、下载和网络能力 |
+| `plugin.exportBlob` / `plugin.exportStream` | 小二进制或插件分块结果通过桌面保存/Android SAF 导出 |
+| 插件自有 `plugin.settings.*` / `plugin.cache.*` / `plugin.tasks.*` | 转交插件模块，宿主不定义业务格式 |
+
+`plugin.exportStream` 接受 `{filename, bytes, stream: {method, request, chunks}}`；宿主顺序调用插件的 method 并附加 index，插件每次返回 `{buffer: ArrayBuffer}`。块内再按 192 KiB 写入临时文件，完成后打开系统保存对话框并清理临时文件。`plugin.exportBlob` 接受小文件的 `{filename, buffer}`。两者只在用户导出时使用；原始媒体热路径不经 JSON/base64。面板通过 MessageChannel 调用 API，面板与播放器界面没有业务耦合。
+
+默认处理方案由插件 createPlan 指定局部结构和显式出口；旧 SDK 单节点包有同类第一输出兼容适配。开发 API 的显式图可以连接任一已声明输出。分支共享原始输入；`$host` mix/compose 按输入索引读取权重。每个 Web 媒体类型独立执行；输出依赖同类输入，不支持跨媒体出口互相阻塞。
+
+除保留的通用宿主命名空间外，`plugins.call` 将方法原样交给插件 `call`，不要求使用特定业务方法名。manifest 的 backgroundTasks.triggers 声明需要的应用事件，运行时调用插件 `plugin.activate`；事件只提供激活机会，任务策略和缓存解释由插件实现。媒体回调内的 player 调用只允许读状态，避免等待自身所在的控制事务；面板和后台任务可通过同一接口控制播放。
+
+## 自动处理方案
+
+WebPlugin.createPlan(context, selection) 返回 PluginPlan：局部 nodes、edges、inputs（外部媒体类型到局部输入端口）、outputs（媒体类型到显式局部输出端口）、order（可选 stage、before、after）。局部节点 id 在宿主中以插件实例命名空间展开。createNode 只负责节点执行，不负责替换整张图。没有 createPlan 的简单插件使用显式 manifest 节点端口兼容适配；多输出插件应明确声明输出。
+
+顺序约束优先于启用顺序；无约束稳定保序。用户简单上下移动作为稳定排序的偏好，不能覆盖硬约束。player.getGraph 返回最近一次编译的结构快照 resolvedGraph，以及插件选择 nodes；当前实时参数以 nodes 为准，参数更新作用于原局部节点。显式 player.setGraph 保留为开发 API，普通 UI 不提供图编辑器。
+
+面板接收 miaobb:connect 消息与 MessagePort，并带 context.mode（settings/playback）和 theme。插件页面仅展示当前上下文职责。宿主负责主题同步/高度适配，插件负责业务与交互。公共接口不得加入 separation、vocal、instrumental、模型名等专用控制方法。
+
+计算窗与交付粒度分离：blockFrames 声明长窗的节点及其祖先预计算，下游轻量节点在 40ms 交付块上执行。插件参数按其依赖节点的下一次处理生效，宿主不假装已预计算的重节点结果可以即时重写。局部 host 节点默认使用其 parameters 固定权重；inheritParameters=true 时才继承所属效果的参数。
+
+宿主源码指纹与独立插件包摘要分开验证。system.getEnvironment.pluginSdk 来自与安装器共用的 SDK_VERSION，当前为 1.1.0；插件必须在 manifest.sdk 声明其最低能力版本。

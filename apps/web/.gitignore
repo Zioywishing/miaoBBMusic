@@ -15,6 +15,7 @@
 
 # vite
 /dist/
+/public/build-provenance.json
 
 # misc
 .DS_Store

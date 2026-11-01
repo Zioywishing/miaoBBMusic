@@ -15,10 +15,7 @@ APK_LIST="$(unzip -Z1 "${APK_PATH}")"
 for required_entry in \
   assets/flutter_assets/assets/web/index.html \
   assets/flutter_assets/assets/web/build-provenance.json \
-  lib/arm64-v8a/libmiaobb_native_host.so \
-  lib/arm64-v8a/libmiaobb_media_worker.so \
-  assets/media-toolchain-notices/build.json \
-  assets/media-toolchain-notices/COPYING.LGPLv2.1; do
+  lib/arm64-v8a/libmiaobb_native_host.so; do
   if ! grep -Fxq "${required_entry}" <<<"${APK_LIST}"; then
     echo "release APK is missing ${required_entry}" >&2
     exit 1
@@ -75,7 +72,6 @@ verify_elf_dependencies() {
 verify_elf_dependencies \
   arm64-v8a \
   "${AUDIT_DIRECTORY}/lib/arm64-v8a/libmiaobb_native_host.so"
-verify_elf_dependencies arm64-v8a "${AUDIT_DIRECTORY}/lib/arm64-v8a/libmiaobb_media_worker.so"
 if rg -q 'lib(onnxruntime|webgpu_dawn|MNN|miaobb_separation)' <<<"${APK_LIST}"; then
   echo "release APK contains a plugin inference runtime" >&2
   exit 1

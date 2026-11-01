@@ -10,8 +10,7 @@
     "dev": "node tool/dev-desktop.mjs",
     "build:web": "npm --prefix apps/web run build",
     "build:native": "node tool/build-desktop-runtime.mjs",
-    "build:media": "python3 tool/build-media-toolchain.py linux",
     "test:web": "npm --prefix apps/web test",
-    "bench:snapshots": "node tool/benchmark-snapshots.mjs"
+    "build:plugins": "node tool/plugin-pipeline/build-web-plugins.mjs"
   }
 }

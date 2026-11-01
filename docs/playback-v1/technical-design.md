@@ -1,3 +1,5 @@
+> 历史方案：当前 Web 流水线以 [plugin-pipeline](../plugin-pipeline/README.md) 为准，本文不再作为实现或验收约束。
+
 # 技术方案：单时间线播放与独立分离任务
 
 > 本文为历史设计。最新目标见 [插件系统与原生音视频流水线技术方案](../plugin-pipeline/technical-design.md)，统一缓冲与异常行为见 [缓冲规范](../plugin-pipeline/buffering-and-errors.md)。旧 MSE 输出、分离专属宿主服务及账号信息边界以新方案为准；下文实施状态仅针对历史阶段。
