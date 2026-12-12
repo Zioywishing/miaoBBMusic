@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
+import { routerKey } from 'vue-router'
 import {
   Check,
   Coins,
   Copy,
+  ListPlus,
   Sparkles,
   Star,
   ThumbsUp,
@@ -46,12 +47,13 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   openFavorite: []
+  addQueue: []
   openSpace: [mid: string]
   relationChange: [relation: VideoRelationModel, stats: VideoStatsModel | null]
 }>()
 
 const services = useServices()
-const router = useRouter()
+const router = inject(routerKey, undefined)
 
 const avatarBroken = ref(false)
 const liked = ref(false)
@@ -72,7 +74,9 @@ const coinDialogOpen = ref(false)
 const coinAmount = ref<1 | 2>(1)
 const coinSelectLike = ref(true)
 const copied = ref(false)
+const queuedFlash = ref(false)
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
+let queuedTimer: ReturnType<typeof setTimeout> | null = null
 
 function syncFromProps() {
   avatarBroken.value = false
@@ -102,6 +106,7 @@ watch(
     feedbackError.value = false
     coinDialogOpen.value = false
     copied.value = false
+    queuedFlash.value = false
   },
 )
 
@@ -117,15 +122,23 @@ const viewCount = computed(() => props.stats?.view ?? props.plays ?? 0)
 const danmakuTotal = computed(() => props.stats?.danmaku ?? props.danmakuCount ?? null)
 const pubdateLabel = computed(() => (props.pubdate ? formatDate(props.pubdate) : ''))
 
+const metaParts = computed(() => {
+  const parts: string[] = []
+  if (viewCount.value > 0) parts.push(`${formatCompactCount(viewCount.value)}播放`)
+  if (danmakuTotal.value !== null) parts.push(`${formatCompactCount(danmakuTotal.value)}弹幕`)
+  if (pubdateLabel.value) parts.push(pubdateLabel.value)
+  return parts
+})
+
 const likeLabel = computed(() =>
-  likeCount.value > 0 ? formatCompactCount(likeCount.value) : '点赞',
+  likeCount.value > 0 ? formatCompactCount(likeCount.value) : '赞',
 )
 const coinLabel = computed(() =>
   coinCount.value > 0 ? formatCompactCount(coinCount.value) : '投币',
 )
 const favoriteLabel = computed(() =>
   favoriteCount.value > 0
-    ? `${isFavorited.value ? '已收藏' : '收藏'} ${formatCompactCount(favoriteCount.value)}`
+    ? formatCompactCount(favoriteCount.value)
     : isFavorited.value
       ? '已收藏'
       : '收藏',
@@ -177,6 +190,17 @@ function openAuthor() {
 
 function goToLogin() {
   void router?.push('/login')
+}
+
+function handleAddQueue() {
+  if (props.disabled) return
+  emit('addQueue')
+  queuedFlash.value = true
+  if (queuedTimer) clearTimeout(queuedTimer)
+  queuedTimer = setTimeout(() => {
+    queuedFlash.value = false
+    queuedTimer = null
+  }, 1_600)
 }
 
 async function toggleFollow() {
@@ -354,7 +378,7 @@ async function copyBvid() {
     copiedTimer = setTimeout(() => {
       copied.value = false
       copiedTimer = null
-    }, 2000)
+    }, 1_800)
   } else {
     feedback.value = `无法自动复制，BV 号：${value}`
     feedbackNeedsLogin.value = false
@@ -380,16 +404,27 @@ function formatDate(timestamp: number): string {
 
 onBeforeUnmount(() => {
   if (copiedTimer) clearTimeout(copiedTimer)
+  if (queuedTimer) clearTimeout(queuedTimer)
 })
 </script>
 
 <template>
   <div class="interact-bar">
     <div class="meta-strip">
-      <span v-if="viewCount > 0">{{ formatCompactCount(viewCount) }}播放</span>
-      <span v-if="danmakuTotal !== null">{{ formatCompactCount(danmakuTotal) }}弹幕</span>
-      <span v-if="pubdateLabel">{{ pubdateLabel }}</span>
-      <span v-if="displayBvid" class="bvid-tag">{{ displayBvid }}</span>
+      <span v-if="metaParts.length > 0" class="meta-stats">{{ metaParts.join(' · ') }}</span>
+      <button
+        v-if="displayBvid"
+        type="button"
+        class="bvid-copy-btn"
+        :class="{ 'is-copied': copied }"
+        :disabled="disabled"
+        aria-label="复制 BV 号"
+        @click="copyBvid"
+      >
+        <span>{{ copied ? '已复制' : displayBvid }}</span>
+        <Check v-if="copied" class="copy-icon" aria-hidden="true" />
+        <Copy v-else class="copy-icon" aria-hidden="true" />
+      </button>
     </div>
 
     <div class="up-card">
@@ -417,7 +452,7 @@ onBeforeUnmount(() => {
       <UiButton
         v-if="authorId"
         class="follow-btn"
-        :class="{ primary: !following }"
+        :class="following ? 'is-following' : 'primary'"
         :loading="pendingAction === 'follow'"
         :disabled="disabled || (!!pendingAction && pendingAction !== 'follow')"
         :aria-pressed="following"
@@ -432,20 +467,20 @@ onBeforeUnmount(() => {
     <div class="interact-actions" role="group" aria-label="视频互动">
       <UiButton
         class="interact-btn"
-        :class="{ primary: liked }"
+        :class="{ 'is-active': liked }"
         :loading="pendingAction === 'like'"
         :disabled="disabled || (!!pendingAction && pendingAction !== 'like')"
         :aria-pressed="liked"
         aria-label="点赞"
         @click="toggleLike"
       >
-        <ThumbsUp />
+        <ThumbsUp :fill="liked ? 'currentColor' : 'none'" />
         <span>{{ likeLabel }}</span>
       </UiButton>
 
       <UiButton
         class="interact-btn"
-        :class="{ primary: coined > 0 }"
+        :class="{ 'is-active': coined > 0 }"
         :loading="pendingAction === 'coin'"
         :disabled="disabled || (!!pendingAction && pendingAction !== 'coin')"
         :aria-pressed="coined > 0"
@@ -458,39 +493,39 @@ onBeforeUnmount(() => {
 
       <UiButton
         class="interact-btn"
-        :class="{ primary: isTripled }"
+        :class="{ 'is-active': isTripled }"
         :loading="pendingAction === 'triple'"
         :disabled="disabled || (!!pendingAction && pendingAction !== 'triple')"
         :aria-pressed="isTripled"
         aria-label="一键三连"
         @click="triggerTriple"
       >
-        <Sparkles />
-        <span>{{ isTripled ? '已三连' : '一键三连' }}</span>
+        <Sparkles :fill="isTripled ? 'currentColor' : 'none'" />
+        <span>{{ isTripled ? '已三连' : '三连' }}</span>
       </UiButton>
 
       <UiButton
         class="interact-btn"
-        :class="{ primary: isFavorited }"
+        :class="{ 'is-active': isFavorited }"
         :disabled="disabled"
         :aria-pressed="isFavorited"
         aria-label="收藏"
         @click="emit('openFavorite')"
       >
-        <Check v-if="isFavorited" />
-        <Star v-else />
+        <Star :fill="isFavorited ? 'currentColor' : 'none'" />
         <span>{{ favoriteLabel }}</span>
       </UiButton>
 
       <UiButton
-        class="interact-btn copy-btn"
+        class="interact-btn"
+        :class="{ 'is-active': queuedFlash }"
         :disabled="disabled"
-        aria-label="复制 BV 号"
-        @click="copyBvid"
+        aria-label="加入队列"
+        @click="handleAddQueue"
       >
-        <Check v-if="copied" />
-        <Copy v-else />
-        <span>{{ copied ? '已复制' : '复制 BV 号' }}</span>
+        <Check v-if="queuedFlash" />
+        <ListPlus v-else />
+        <span>{{ queuedFlash ? '已加队列' : '队列' }}</span>
       </UiButton>
     </div>
 
@@ -501,7 +536,9 @@ onBeforeUnmount(() => {
       :role="feedbackError ? 'alert' : 'status'"
     >
       <span>{{ feedback }}</span>
-      <UiButton v-if="feedbackNeedsLogin" class="feedback-login-btn" @click="goToLogin">去登录</UiButton>
+      <UiButton v-if="feedbackNeedsLogin" class="text-button feedback-login-btn" @click="goToLogin">
+        去登录
+      </UiButton>
     </div>
 
     <Transition name="dialog-motion">
@@ -558,28 +595,59 @@ onBeforeUnmount(() => {
 <style scoped>
 .interact-bar {
   display: grid;
-  gap: .85rem;
-  padding-bottom: 1rem;
-  border-bottom: 1px solid var(--line);
+  gap: .55rem;
 }
 
 .meta-strip {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: .35rem .85rem;
-  font-size: .78rem;
+  gap: .15rem .75rem;
+  font-size: .76rem;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+  line-height: 1.5;
 }
 
-.bvid-tag {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: .74rem;
-  padding: .05rem .35rem;
-  border-radius: .2rem;
+.meta-stats {
+  min-width: 0;
+}
+
+.bvid-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: .3rem;
+  min-height: 2.5rem;
+  margin: -.45rem 0;
+  padding: .2rem .25rem .2rem 0;
+  border: 0;
+  border-radius: var(--ui-radius, .25rem);
+  background: transparent;
+  color: var(--muted);
+  font-size: .76rem;
+  font-variant-numeric: tabular-nums;
+  transition: color var(--motion-duration) var(--motion-easing), background var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
+}
+
+.bvid-copy-btn:hover:not(:disabled) {
   background: var(--soft);
-  border: 1px solid var(--line);
+  color: var(--ink);
+}
+
+.bvid-copy-btn:active:not(:disabled) {
+  background: var(--soft);
+  opacity: .78;
+}
+
+.bvid-copy-btn.is-copied {
+  color: var(--ink);
+  font-weight: 550;
+}
+
+.copy-icon {
+  width: .75rem;
+  height: .75rem;
+  flex-shrink: 0;
 }
 
 .up-card {
@@ -587,6 +655,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: .75rem;
+  padding-top: .25rem;
 }
 
 .up-identity {
@@ -595,8 +664,9 @@ onBeforeUnmount(() => {
   gap: .65rem;
   min-width: 0;
   min-height: 2.5rem;
-  padding: 0;
+  padding: .15rem 0;
   border: 0;
+  border-radius: var(--ui-radius, .25rem);
   background: transparent;
   color: var(--ink);
   text-align: left;
@@ -608,6 +678,11 @@ onBeforeUnmount(() => {
 
 .up-identity:hover:not(:disabled) .up-name {
   text-decoration: underline;
+}
+
+.up-identity:active:not(:disabled) {
+  background: var(--soft);
+  opacity: .78;
 }
 
 .up-avatar {
@@ -645,19 +720,68 @@ onBeforeUnmount(() => {
 
 .follow-btn {
   flex-shrink: 0;
-  font-size: .82rem;
+  min-height: 2.5rem;
+  padding: .35rem .85rem;
+  font-size: .8rem;
+}
+
+.follow-btn.is-following {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+}
+
+.follow-btn.is-following:hover:not(:disabled) {
+  background: var(--soft);
+  color: var(--ink);
+}
+
+.follow-btn:active:not(:disabled) {
+  opacity: .78;
 }
 
 .interact-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: .5rem;
+  align-items: center;
+  gap: .25rem .75rem;
+  padding: .25rem 0 .65rem;
+  border-bottom: 1px solid var(--line);
 }
 
 .interact-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  min-height: 2.5rem;
+  padding: .35rem .55rem;
+  border: 0;
+  border-radius: var(--ui-radius, .25rem);
+  background: transparent;
+  color: var(--muted);
   font-size: .82rem;
   font-variant-numeric: tabular-nums;
-  padding: .35rem .75rem;
+  white-space: nowrap;
+  transition: background var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
+}
+
+.interact-btn:first-child {
+  margin-left: -.55rem;
+}
+
+.interact-btn:hover:not(:disabled) {
+  background: var(--soft);
+  color: var(--ink);
+}
+
+.interact-btn:active:not(:disabled) {
+  background: var(--soft);
+  opacity: .78;
+}
+
+.interact-btn.is-active {
+  color: var(--ink);
+  font-weight: 600;
 }
 
 .interact-btn svg {
@@ -671,11 +795,10 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: .5rem;
-  padding: .55rem .75rem;
-  border: 1px solid var(--line);
-  border-radius: var(--ui-radius, .25rem);
-  background: var(--soft);
-  color: var(--ink);
+  padding: .45rem 0;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
   font-size: .8rem;
 }
 
@@ -684,9 +807,11 @@ onBeforeUnmount(() => {
 }
 
 .feedback-login-btn {
-  min-height: 2rem;
-  padding: .2rem .65rem;
-  font-size: .78rem;
+  min-height: 2.5rem;
+  padding: .25rem .45rem;
+  color: var(--ink);
+  font-weight: 550;
+  font-size: .8rem;
 }
 
 .coin-dialog {
@@ -736,5 +861,43 @@ onBeforeUnmount(() => {
   display: flex;
   justify-content: flex-end;
   gap: .5rem;
+}
+
+@media (max-width: 600px) {
+  .interact-actions {
+    gap: .15rem .35rem;
+  }
+
+  .interact-btn,
+  .follow-btn,
+  .bvid-copy-btn {
+    min-height: 2.75rem;
+  }
+
+  .bvid-copy-btn {
+    margin: -.55rem 0;
+  }
+}
+
+@media (max-width: 480px) {
+  .interact-actions {
+    gap: .1rem .2rem;
+  }
+
+  .interact-btn {
+    padding: .35rem .36rem;
+    gap: .25rem;
+    font-size: .78rem;
+    min-height: 2.75rem;
+  }
+
+  .interact-btn:first-child {
+    margin-left: -.36rem;
+  }
+
+  .interact-btn svg {
+    width: .92rem;
+    height: .92rem;
+  }
 }
 </style>

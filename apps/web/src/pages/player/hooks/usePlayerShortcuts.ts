@@ -28,6 +28,7 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
       { keys: ['M'], label: '静音 / 取消静音' },
       { keys: ['F'], label: '切换全屏' },
       { keys: ['D'], label: '开关弹幕' },
+      { keys: ['C'], label: '开关字幕' },
       { keys: ['Esc'], label: '关闭面板 / 退出全屏' },
     ],
   },
@@ -54,6 +55,8 @@ export interface PlayerShortcutOptions {
   onEscape?: () => void
   stepSpeed?: (delta: -1 | 1) => void
   toggleDanmaku?: () => void
+  toggleSubtitles?: () => void
+  toggleAudioFocus?: () => void
   setLoopA?: () => void
   setLoopB?: () => void
   clearLoop?: () => void
@@ -110,6 +113,8 @@ function resolveAction(event: KeyboardEvent, options: PlayerShortcutOptions): ((
       return bindArg(options.stepSpeed, 1)
     case 'd':
       return options.toggleDanmaku
+    case 'c':
+      return options.toggleSubtitles
     case 'a':
       return options.setLoopA
     case 'b':

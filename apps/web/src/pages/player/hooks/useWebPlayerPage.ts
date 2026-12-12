@@ -1,28 +1,30 @@
 import { computed, onMounted, onUnmounted, ref, watch, watchEffect } from 'vue'
-import { normalizeAudioEffects } from '@/playback/AudioEffectsChain'
 import type { NativeServices } from '@/services/NativeServices'
 import type {
-  AudioEffectsConfig,
   ProcessingGraphEdge,
   ProcessingNodeSelection,
   WebPlayerSnapshot,
 } from '@contracts/player'
 import type { MobileMediaCommand } from '@/hybrid/MobileHost'
+import { useSleepTimerController } from '@/pages/player/hooks/useSleepTimerController'
 import type { AutoNextTarget } from '@/pages/player/types'
 import { useHistoryStore } from '@/stores/history'
 import { usePlayerStore } from '@/stores/player'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
+import { useSleepTimerStore, type SleepTimerPreset } from '@/stores/sleepTimer'
+import { findActiveCueIndex, pickPreferredTrack, useSubtitlesStore } from '@/stores/subtitles'
 import { AppError, type VideoCardModel, type VideoPartModel } from '@/types/app'
+import type { PracticeBookmark } from '@/types/bookmarks'
 import type { DanmakuMode, DanmakuOverlayItem, DanmakuSettings } from '@/types/danmaku'
 import type { PlayMode } from '@/types/queue'
+import type { SubtitleCue, SubtitleTrack } from '@/types/subtitles'
 
 export const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2] as const
 
 const LOOP_MIN_SPAN_MS = 500
 const AUTO_NEXT_SECONDS = 3
 const HISTORY_SAVE_INTERVAL_MS = 15_000
-const EQ_PERSIST_DEBOUNCE_MS = 300
 const HUD_TOAST_DURATION_MS = 1400
 
 const PLAY_MODE_TOAST: Record<PlayMode, string> = {
@@ -62,6 +64,8 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   const settingsStore = useSettingsStore()
   const queueStore = useQueueStore()
   const historyStore = useHistoryStore()
+  const sleepTimerStore = useSleepTimerStore()
+  const subtitlesStore = useSubtitlesStore()
 
   const snapshot = ref<WebPlayerSnapshot>()
   const volume = ref(1)
@@ -83,15 +87,20 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   const danmakuRestoreDraft = ref<{ token: number; text: string } | null>(null)
   let danmakuRequestId = 0
 
-  // Audio effects (10-band EQ) state
-  const audioEffects = computed(() => settingsStore.settings.audioEffects)
-  let eqPersistTimer: ReturnType<typeof setTimeout> | undefined
-
-  // A-B Practice Loop state
+  // A-B Practice Loop & Bookmarks state
   const loopA = ref<number | null>(null)
   const loopB = ref<number | null>(null)
   const loopCount = ref(0)
   let loopTriggeredEpoch = -1
+  const bookmarks = ref<PracticeBookmark[]>([])
+  const bookmarksLoading = ref(false)
+  const bookmarkSaving = ref(false)
+  const bookmarkError = ref('')
+  let bookmarkRequestId = 0
+
+  // Subtitles request guards
+  let subtitleListToken = 0
+  let subtitleCuesToken = 0
 
   // Auto-Next countdown state
   const autoNextTarget = ref<AutoNextTarget | null>(null)
@@ -265,6 +274,94 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     }
   }
 
+  async function loadSubtitleCues(track: SubtitleTrack, cidHint?: string | number) {
+    const cached = subtitlesStore.cuesCache[track.subtitleUrl]
+    if (cached) {
+      subtitlesStore.setCues(track.subtitleUrl, cached)
+      return
+    }
+    if (typeof services.subtitles?.load !== 'function') return
+    const token = ++subtitleCuesToken
+    subtitlesStore.beginCues()
+    try {
+      const res = await services.subtitles.load({
+        url: track.subtitleUrl,
+        cid: cidHint ?? subtitlesStore.cid,
+        trackId: track.id,
+      })
+      if (!mounted || token !== subtitleCuesToken) return
+      subtitlesStore.setCues(track.subtitleUrl, res.cues)
+    } catch {
+      if (mounted && token === subtitleCuesToken) {
+        subtitlesStore.failCues('字幕加载失败，请稍后重试')
+      }
+    }
+  }
+
+  async function loadSubtitles() {
+    const session = store.session
+    if (!session || typeof services.subtitles?.list !== 'function') {
+      subtitlesStore.reset()
+      return
+    }
+    const token = ++subtitleListToken
+    subtitleCuesToken++
+    subtitlesStore.setPreference(
+      settingsStore.settings.subtitleEnabled,
+      settingsStore.settings.subtitlePreferredLan,
+    )
+    subtitlesStore.beginTracks(session.partId)
+    try {
+      const result = await services.subtitles.list({
+        videoId: session.videoId,
+        partId: session.partId,
+        aid: store.videoContext?.detail?.aid ?? undefined,
+      })
+      if (!mounted || token !== subtitleListToken || store.session?.partId !== session.partId) return
+      const chosen = subtitlesStore.setTracks(
+        String(result.cid || session.partId),
+        result.tracks,
+        result.needLogin,
+      )
+      if (chosen) {
+        void loadSubtitleCues(chosen, result.cid || session.partId)
+      }
+    } catch {
+      if (mounted && token === subtitleListToken) {
+        subtitlesStore.failTracks('字幕列表加载失败，请稍后重试')
+      }
+    }
+  }
+
+  async function loadBookmarks() {
+    const session = store.session
+    const reqId = ++bookmarkRequestId
+    bookmarkError.value = ''
+    if (!session || typeof services.bookmarks?.list !== 'function') {
+      bookmarks.value = []
+      bookmarksLoading.value = false
+      return
+    }
+    bookmarksLoading.value = true
+    try {
+      const items = await services.bookmarks.list({
+        videoId: session.videoId,
+        partId: session.partId,
+      })
+      if (mounted && reqId === bookmarkRequestId) {
+        bookmarks.value = items
+      }
+    } catch {
+      if (mounted && reqId === bookmarkRequestId) {
+        bookmarks.value = []
+      }
+    } finally {
+      if (mounted && reqId === bookmarkRequestId) {
+        bookmarksLoading.value = false
+      }
+    }
+  }
+
   function cancelAutoNext() {
     clearInterval(autoNextTimer)
     autoNextTimer = undefined
@@ -339,6 +436,13 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     if (handledEndedEpoch === value.epoch) return
     handledEndedEpoch = value.epoch
 
+    // 0. Sleep timer end-of-track intercepts before single-loop / Auto-Next
+    if (sleepTimer.handleTrackEnded()) {
+      wanted.value = false
+      store.playbackIntent = false
+      return
+    }
+
     // 1. Single-track repeat
     if (queueStore.playMode === 'single') {
       wanted.value = true
@@ -396,7 +500,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     snapshot.value = value
     publishSystemMedia(value)
     volume.value = value.volume
-    if (value.volume > 0) lastNonZeroVolume = value.volume
+    if (value.volume > 0 && !sleepTimerStore.fading) lastNonZeroVolume = value.volume
     rate.value = value.rate
     if (value.nodes) nodes.value = value.nodes
     if (value.edges !== undefined) edges.value = value.edges
@@ -551,6 +655,36 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     }
   }
 
+  const sleepTimer = useSleepTimerController({
+    isPlaying: () => wanted.value,
+    getVolume: () => volume.value,
+    async applyFadeVolume(nextVol: number) {
+      const clamped = Math.max(0, Math.min(1, nextVol))
+      volume.value = clamped
+      if (typeof services.player?.volume === 'function') {
+        await services.player.volume(clamped)
+      }
+    },
+    async restoreVolume(savedVol: number) {
+      const clamped = Math.max(0, Math.min(1, savedVol))
+      volume.value = clamped
+      if (clamped > 0) lastNonZeroVolume = clamped
+      if (typeof services.player?.volume === 'function') {
+        await services.player.volume(clamped)
+      }
+    },
+    async pausePlayback() {
+      cancelAutoNext()
+      wanted.value = false
+      store.playbackIntent = false
+      saveWatchHistory(true)
+      if (!opening.value) {
+        await action(() => services.player.pause())
+      }
+    },
+    notify: showHudToast,
+  })
+
   const actions = {
     togglePlayback() {
       cancelAutoNext()
@@ -586,6 +720,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       return bind(store.session?.positionMs ?? 0, store.session?.quality ?? 80, value)
     },
     setVolume(value: number) {
+      sleepTimer.onManualVolumeChange()
       const clamped = Math.max(0, Math.min(1, value))
       if (clamped > 0) lastNonZeroVolume = clamped
       volume.value = clamped
@@ -693,23 +828,6 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
         danmakuSending.value = false
       }
     },
-    async updateAudioEffects(patch: Partial<AudioEffectsConfig>) {
-      const optimistic = normalizeAudioEffects(patch, settingsStore.settings.audioEffects)
-      settingsStore.patch({ audioEffects: optimistic })
-      try {
-        if (services.player?.audioEffects) {
-          const applied = await services.player.audioEffects(patch)
-          settingsStore.patch({ audioEffects: applied })
-        }
-      } catch {}
-      clearTimeout(eqPersistTimer)
-      eqPersistTimer = setTimeout(() => {
-        eqPersistTimer = undefined
-        if (services.settings?.update) {
-          void services.settings.update({ audioEffects: settingsStore.settings.audioEffects }).catch(() => {})
-        }
-      }, EQ_PERSIST_DEBOUNCE_MS)
-    },
     setLoopA(ms?: number) {
       const maxDur = currentDurationMs()
       const raw = ms ?? currentPositionMs()
@@ -754,6 +872,163 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     },
     clearLoop() {
       clearLoopState(true)
+    },
+    setLoopRange(
+      startMs: number,
+      endMs: number,
+      opts: { seekAndPlay?: boolean; toast?: string } = {},
+    ) {
+      const maxDuration = currentDurationMs()
+      const safeStart = Math.max(0, Math.round(startMs))
+      let safeEnd = Math.max(safeStart + LOOP_MIN_SPAN_MS, Math.round(endMs))
+      if (maxDuration > 0) {
+        safeEnd = Math.min(maxDuration, safeEnd)
+      }
+      if (safeEnd <= safeStart) return
+      loopA.value = safeStart
+      loopB.value = safeEnd
+      loopCount.value = 0
+      loopTriggeredEpoch = -1
+      showHudToast(opts.toast ?? `A-B 循环 ${duration(safeStart)} – ${duration(safeEnd)}`)
+      if (opts.seekAndPlay !== false) {
+        if (!wanted.value) {
+          wanted.value = true
+          store.playbackIntent = true
+          void action(async () => {
+            await services.player.seek(safeStart)
+            return services.player.play()
+          })
+        } else {
+          void actions.seek(safeStart)
+        }
+      }
+    },
+    toggleCueLoop(cue: SubtitleCue) {
+      const dur = currentDurationMs()
+      const startMs = Math.max(0, Math.round(cue.fromMs - 200))
+      const rawEnd = Math.max(Math.round(cue.toMs + 200), startMs + 600)
+      const endMs = dur > 0 ? Math.min(dur, rawEnd) : rawEnd
+      if (
+        loopA.value !== null &&
+        loopB.value !== null &&
+        Math.abs(loopA.value - startMs) <= 50 &&
+        Math.abs(loopB.value - endMs) <= 50
+      ) {
+        clearLoopState(true)
+        return
+      }
+      actions.setLoopRange(startMs, endMs, {
+        seekAndPlay: true,
+        toast: `已循环此句（${duration(startMs)} – ${duration(endMs)}）`,
+      })
+    },
+    async saveBookmark(label: string) {
+      const session = store.session
+      if (!session || loopA.value === null || loopB.value === null || loopB.value <= loopA.value) return
+      if (bookmarkSaving.value || typeof services.bookmarks?.save !== 'function') return
+      bookmarkSaving.value = true
+      bookmarkError.value = ''
+      try {
+        const res = await services.bookmarks.save({
+          videoId: session.videoId,
+          partId: session.partId,
+          label: label.trim() || undefined,
+          startMs: Math.round(loopA.value),
+          endMs: Math.round(loopB.value),
+        })
+        bookmarks.value = res.items
+        showHudToast(`已保存书签：${res.item.label}`)
+      } catch {
+        bookmarkError.value = '书签保存失败，请重试'
+      } finally {
+        bookmarkSaving.value = false
+      }
+    },
+    applyBookmark(bm: PracticeBookmark) {
+      actions.setLoopRange(bm.startMs, bm.endMs, {
+        seekAndPlay: true,
+        toast: `已加载书签：${bm.label}`,
+      })
+    },
+    async removeBookmark(id: string) {
+      const session = store.session
+      const previous = [...bookmarks.value]
+      bookmarks.value = bookmarks.value.filter((item) => item.id !== id)
+      bookmarkError.value = ''
+      if (typeof services.bookmarks?.remove !== 'function') return
+      try {
+        const res = await services.bookmarks.remove({
+          videoId: session?.videoId,
+          partId: session?.partId,
+          id,
+        })
+        bookmarks.value = res.items
+      } catch {
+        bookmarks.value = previous
+        bookmarkError.value = '删除书签失败，请重试'
+      }
+    },
+    toggleSubtitles() {
+      const currentlyEnabled = settingsStore.settings.subtitleEnabled
+      if (!currentlyEnabled) {
+        if (!subtitlesStore.tracks.length) {
+          showHudToast(subtitlesStore.needLogin ? '登录后可查看字幕' : '当前视频暂无字幕')
+          return
+        }
+        settingsStore.patch({ subtitleEnabled: true })
+        subtitlesStore.setPreference(true, settingsStore.settings.subtitlePreferredLan)
+        if (services.settings?.update) {
+          void services.settings.update({ subtitleEnabled: true }).catch(() => {})
+        }
+        if (!subtitlesStore.activeTrackId) {
+          const picked = pickPreferredTrack(subtitlesStore.tracks, settingsStore.settings.subtitlePreferredLan)
+          if (picked) {
+            subtitlesStore.selectTrack(picked.id)
+            void loadSubtitleCues(picked)
+          }
+        }
+        showHudToast('字幕已开')
+      } else {
+        settingsStore.patch({ subtitleEnabled: false })
+        subtitlesStore.setPreference(false)
+        if (services.settings?.update) {
+          void services.settings.update({ subtitleEnabled: false }).catch(() => {})
+        }
+        showHudToast('字幕已关')
+      }
+    },
+    selectSubtitleTrack(trackId: string | null) {
+      if (!trackId) {
+        subtitlesStore.setPreference(false)
+        settingsStore.patch({ subtitleEnabled: false })
+        if (services.settings?.update) {
+          void services.settings.update({ subtitleEnabled: false }).catch(() => {})
+        }
+        showHudToast('字幕已关')
+        return
+      }
+      const track = subtitlesStore.selectTrack(trackId)
+      if (!track) return
+      settingsStore.patch({ subtitleEnabled: true, subtitlePreferredLan: track.lan })
+      if (services.settings?.update) {
+        void services.settings.update({ subtitleEnabled: true, subtitlePreferredLan: track.lan }).catch(() => {})
+      }
+      void loadSubtitleCues(track)
+      showHudToast(`字幕：${track.lanDoc}`)
+    },
+    retrySubtitles() {
+      void loadSubtitles()
+    },
+    toggleAudioFocus() {
+      store.toggleAudioFocusMode()
+      showHudToast(store.audioFocusMode ? '纯听省电模式已开启' : '已恢复视频画面')
+    },
+    setAudioFocusMode(enabled: boolean) {
+      store.setAudioFocusMode(enabled)
+      showHudToast(enabled ? '纯听省电模式已开启' : '已恢复视频画面')
+    },
+    selectSleepPreset(preset: SleepTimerPreset) {
+      sleepTimer.selectPreset(preset)
     },
     nudgeLoopA(deltaMs: number) {
       if (loopA.value === null) return
@@ -914,6 +1189,8 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       systemMedia.setActionHandler('previoustrack', () => { actions.playPrev() })
     }
     void loadDanmaku(store.session?.partId)
+    void loadSubtitles()
+    void loadBookmarks()
     void services.player.graph()
       .then(value => { nodes.value = value.nodes; edges.value = value.edges ?? null })
       .then(() => bind())
@@ -932,9 +1209,31 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     }
   })
 
-  watch(() => store.session?.partId, (partId) => {
-    if (mounted) void loadDanmaku(partId)
-  })
+  watch(
+    () => [store.session?.videoId, store.session?.partId] as const,
+    ([, partId]) => {
+      if (!mounted) return
+      void loadDanmaku(partId)
+      void loadSubtitles()
+      void loadBookmarks()
+    },
+  )
+
+  watch(
+    () => subtitlesStore.pendingLoopRequest,
+    (req) => {
+      if (!req) return
+      if (req.clear) {
+        clearLoopState(true)
+      } else {
+        actions.setLoopRange(req.startMs, req.endMs, {
+          seekAndPlay: true,
+          toast: `已循环此句（${duration(req.startMs)} – ${duration(req.endMs)}）`,
+        })
+      }
+      subtitlesStore.clearPendingLoopRequest()
+    },
+  )
 
   const bufferedMs = computed(() => {
     const ranges = snapshot.value?.readyRanges
@@ -961,8 +1260,25 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     () => opening.value || ['preparing', 'seeking', 'buffering'].includes(snapshot.value?.state ?? ''),
   )
 
+  const activeCueIndex = computed(() => {
+    if (!settingsStore.settings.subtitleEnabled || !subtitlesStore.activeTrackId || !subtitlesStore.cues.length) {
+      return -1
+    }
+    return findActiveCueIndex(subtitlesStore.cues, currentPositionMs())
+  })
+
+  const activeSubtitleText = computed(() =>
+    activeCueIndex.value >= 0 ? (subtitlesStore.cues[activeCueIndex.value]?.text ?? '') : '',
+  )
+
   watchEffect(() => {
     rememberSessionMeta()
+    store.setActiveSubtitleText(activeSubtitleText.value)
+    subtitlesStore.setActiveLoopRange(
+      loopA.value !== null && loopB.value !== null && loopB.value > loopA.value
+        ? { startMs: loopA.value, endMs: loopB.value }
+        : null,
+    )
     store.syncRuntime({
       buffering: playbackBuffering.value,
       playbackError: message.value,
@@ -979,13 +1295,6 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     clearTimeout(poll)
     clearTimeout(hudToastTimer)
     cancelAutoNext()
-    if (eqPersistTimer) {
-      clearTimeout(eqPersistTimer)
-      eqPersistTimer = undefined
-      if (services.settings?.update) {
-        void services.settings.update({ audioEffects: settingsStore.settings.audioEffects }).catch(() => {})
-      }
-    }
     if (systemMedia) {
       for (const actionName of ['play', 'pause', 'stop', 'seekto', 'seekbackward', 'seekforward', 'nexttrack', 'previoustrack'] as MediaSessionAction[]) {
         systemMedia.setActionHandler(actionName, null)
@@ -1042,7 +1351,6 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       danmakuSending: danmakuSending.value,
       danmakuError: danmakuError.value,
       danmakuRestoreDraft: danmakuRestoreDraft.value,
-      audioEffects: audioEffects.value,
       loopA: loopA.value,
       loopB: loopB.value,
       loopCount: loopCount.value,
@@ -1056,6 +1364,27 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       canPrev: canPrev.value,
       canNext: canNext.value,
       hudToast: hudToast.value,
+      audioFocusMode: store.audioFocusMode,
+      activePluginCount: nodes.value.length,
+      vocalActive: nodes.value.some((n) => n.pluginId === 'org.miaobb.separation'),
+      subtitleTracks: subtitlesStore.tracks,
+      subtitleCues: subtitlesStore.cues,
+      subtitleActiveTrackId: subtitlesStore.activeTrackId,
+      subtitleStatus: subtitlesStore.status,
+      subtitleCuesStatus: subtitlesStore.cuesStatus,
+      subtitleNeedLogin: subtitlesStore.needLogin,
+      subtitleEnabled: settingsStore.settings.subtitleEnabled,
+      subtitleError: subtitlesStore.error ?? '',
+      activeCueIndex: activeCueIndex.value,
+      activeSubtitleText: activeSubtitleText.value,
+      sleepMode: sleepTimerStore.mode,
+      sleepPreset: sleepTimerStore.preset,
+      sleepFormattedRemaining: sleepTimerStore.formattedRemaining,
+      sleepFading: sleepTimerStore.fading,
+      bookmarks: bookmarks.value,
+      bookmarksLoading: bookmarksLoading.value,
+      bookmarkSaving: bookmarkSaving.value,
+      bookmarkError: bookmarkError.value,
     })),
   }
 }

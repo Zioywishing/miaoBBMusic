@@ -7,6 +7,8 @@
 
 ---
 
+> **永久产品宪章约束**：本迭代所有页面（`/following` 关注动态、`/favorites` 稍后再看、`/history` 云端历史、`ugc_season` 合集、评论区与 `VideoTile` 快捷菜单）均须 100% 遵守 [`docs/sprints/product-principles.md`](./product-principles.md)——采用「A · 纯白」无框细线编辑极简美学、细下划线标签切换、零卡片边框与零徽章汤；任何音视频增强一律走 `.mbplugin`，严禁写入 Core。
+
 ## 0. 产品愿景与 Sprint 4 目标
 
 经过 Sprint 1–3，MiaoMusic 已具备顶级的听歌练唱工作室能力与核心 B 站观影闭环。**Sprint 4 旨在补齐重度 B 站用户日常高频使用的最后 5 块核心拼图，实现真正意义上的「无痛替代官方客户端」**：

@@ -1,0 +1,352 @@
+import type { SleepTimerMode, SleepTimerPreset } from '@/stores/sleepTimer'
+import type { ThemeMode } from '@/types/app'
+
+export type CommandGroupId = 'search' | 'navigation' | 'playback' | 'appearance'
+
+export type CommandIconKey =
+  | 'search'
+  | 'user'
+  | 'home'
+  | 'history'
+  | 'heart'
+  | 'settings'
+  | 'puzzle'
+  | 'sun'
+  | 'moon'
+  | 'monitor'
+  | 'play'
+  | 'pause'
+  | 'next'
+  | 'headphones'
+  | 'message'
+  | 'captions'
+  | 'clock'
+
+export interface CommandItem {
+  id: string
+  group: CommandGroupId
+  groupLabel: string
+  title: string
+  keywords: string[]
+  icon: CommandIconKey
+  hint?: string
+  active?: boolean
+  run: () => void | Promise<void>
+}
+
+export interface CommandContext {
+  query: string
+  currentPath: string
+  themeMode: ThemeMode
+  hasSession: boolean
+  playing: boolean
+  canNext: boolean
+  audioFocusMode: boolean
+  danmakuEnabled: boolean
+  subtitleEnabled: boolean
+  sleepTimerMode: SleepTimerMode
+  sleepTimerFormatted: string
+  navigate: (to: string | { path: string; query?: Record<string, string> }) => void
+  setThemeMode: (mode: ThemeMode) => void
+  togglePlayback: () => void
+  playNext: () => void
+  toggleAudioFocus: () => void
+  toggleDanmaku: () => void
+  toggleSubtitles: () => void
+  selectSleepTimer: (preset: SleepTimerPreset) => void
+  openPlugins: () => void
+}
+
+export interface CommandGroup {
+  id: CommandGroupId
+  label: string
+  items: CommandItem[]
+}
+
+export function buildCommandItems(ctx: CommandContext): CommandItem[] {
+  const items: CommandItem[] = []
+  const trimmed = ctx.query.trim()
+
+  items.push(
+    {
+      id: 'nav:home',
+      group: 'navigation',
+      groupLabel: '页面',
+      title: '前往首页',
+      keywords: ['home', 'shouye', 'discover', '发现', '推荐', '首页'],
+      icon: 'home',
+      hint: ctx.currentPath === '/home' ? '当前' : undefined,
+      active: ctx.currentPath === '/home',
+      run: () => ctx.navigate('/home'),
+    },
+    {
+      id: 'nav:search',
+      group: 'navigation',
+      groupLabel: '页面',
+      title: '前往搜索',
+      keywords: ['search', 'sousuo', 'find', '搜索', '查找'],
+      icon: 'search',
+      hint: ctx.currentPath === '/search' ? '当前' : undefined,
+      active: ctx.currentPath === '/search',
+      run: () => ctx.navigate('/search'),
+    },
+    {
+      id: 'nav:history',
+      group: 'navigation',
+      groupLabel: '页面',
+      title: '前往观看历史',
+      keywords: ['history', 'lishi', '历史', '观看记录'],
+      icon: 'history',
+      hint: ctx.currentPath === '/history' ? '当前' : undefined,
+      active: ctx.currentPath === '/history',
+      run: () => ctx.navigate('/history'),
+    },
+    {
+      id: 'nav:favorites',
+      group: 'navigation',
+      groupLabel: '页面',
+      title: '前往我的收藏',
+      keywords: ['favorites', 'shoucang', 'cloud', '收藏', '收藏夹', '云端'],
+      icon: 'heart',
+      hint: ctx.currentPath === '/favorites' ? '当前' : undefined,
+      active: ctx.currentPath === '/favorites',
+      run: () => ctx.navigate('/favorites'),
+    },
+    {
+      id: 'nav:plugins',
+      group: 'navigation',
+      groupLabel: '页面',
+      title: '打开插件管理',
+      keywords: ['plugins', 'chajian', 'eq', 'equalizer', '均衡器', '人声分离', '音效'],
+      icon: 'puzzle',
+      hint: ctx.currentPath === '/plugins' ? '当前' : undefined,
+      active: ctx.currentPath === '/plugins',
+      run: () => ctx.navigate('/plugins'),
+    },
+    {
+      id: 'nav:settings',
+      group: 'navigation',
+      groupLabel: '页面',
+      title: '前往设置',
+      keywords: ['settings', 'shezhi', 'preferences', '设置'],
+      icon: 'settings',
+      hint: ctx.currentPath === '/settings' ? '当前' : undefined,
+      active: ctx.currentPath === '/settings',
+      run: () => ctx.navigate('/settings'),
+    },
+  )
+
+  if (ctx.hasSession) {
+    items.push({
+      id: 'playback:toggle',
+      group: 'playback',
+      groupLabel: '播放与唱练',
+      title: ctx.playing ? '暂停播放' : '继续播放',
+      keywords: ['play', 'pause', 'toggle', '播放', '暂停'],
+      icon: ctx.playing ? 'pause' : 'play',
+      hint: 'Space',
+      run: () => ctx.togglePlayback(),
+    })
+
+    if (ctx.canNext) {
+      items.push({
+        id: 'playback:next',
+        group: 'playback',
+        groupLabel: '播放与唱练',
+        title: '播放下一首',
+        keywords: ['next', 'skip', '下一首', '切歌'],
+        icon: 'next',
+        run: () => ctx.playNext(),
+      })
+    }
+
+    items.push(
+      {
+        id: 'playback:audio-focus',
+        group: 'playback',
+        groupLabel: '播放与唱练',
+        title: ctx.audioFocusMode ? '退出纯听模式' : '切换纯听模式',
+        keywords: ['audio', 'focus', '纯听', '纯音频', '省电'],
+        icon: 'headphones',
+        hint: ctx.audioFocusMode ? '已开启' : undefined,
+        active: ctx.audioFocusMode,
+        run: () => ctx.toggleAudioFocus(),
+      },
+      {
+        id: 'playback:danmaku',
+        group: 'playback',
+        groupLabel: '播放与唱练',
+        title: ctx.danmakuEnabled ? '关闭弹幕' : '开启弹幕',
+        keywords: ['danmaku', 'dm', '弹幕'],
+        icon: 'message',
+        hint: ctx.danmakuEnabled ? '已开启' : '已关闭',
+        run: () => ctx.toggleDanmaku(),
+      },
+      {
+        id: 'playback:subtitles',
+        group: 'playback',
+        groupLabel: '播放与唱练',
+        title: ctx.subtitleEnabled ? '关闭 CC 字幕' : '开启 CC 字幕',
+        keywords: ['subtitle', 'captions', 'cc', '字幕', '歌词'],
+        icon: 'captions',
+        hint: ctx.subtitleEnabled ? '已开启' : '已关闭',
+        run: () => ctx.toggleSubtitles(),
+      },
+      {
+        id: 'playback:plugins',
+        group: 'playback',
+        groupLabel: '播放与唱练',
+        title: '打开音效插件',
+        keywords: ['plugin', 'eq', 'equalizer', 'separation', '音效', '均衡器', '人声分离'],
+        icon: 'puzzle',
+        run: () => ctx.openPlugins(),
+      },
+      {
+        id: 'playback:sleep-15',
+        group: 'playback',
+        groupLabel: '播放与唱练',
+        title: '定时关闭：15 分钟',
+        keywords: ['sleep', 'timer', '15', '定时', '睡眠'],
+        icon: 'clock',
+        run: () => ctx.selectSleepTimer(15),
+      },
+      {
+        id: 'playback:sleep-30',
+        group: 'playback',
+        groupLabel: '播放与唱练',
+        title: '定时关闭：30 分钟',
+        keywords: ['sleep', 'timer', '30', '定时', '睡眠'],
+        icon: 'clock',
+        run: () => ctx.selectSleepTimer(30),
+      },
+      {
+        id: 'playback:sleep-60',
+        group: 'playback',
+        groupLabel: '播放与唱练',
+        title: '定时关闭：60 分钟',
+        keywords: ['sleep', 'timer', '60', '定时', '睡眠'],
+        icon: 'clock',
+        run: () => ctx.selectSleepTimer(60),
+      },
+      {
+        id: 'playback:sleep-eot',
+        group: 'playback',
+        groupLabel: '播放与唱练',
+        title: '定时关闭：播完当前视频停止',
+        keywords: ['sleep', 'timer', 'end', '播完', '当前', '定时'],
+        icon: 'clock',
+        run: () => ctx.selectSleepTimer('end-of-track'),
+      },
+    )
+
+    if (ctx.sleepTimerMode !== 'off') {
+      items.push({
+        id: 'playback:sleep-off',
+        group: 'playback',
+        groupLabel: '播放与唱练',
+        title: '取消定时关闭',
+        keywords: ['sleep', 'timer', 'cancel', 'off', '取消', '关闭定时'],
+        icon: 'clock',
+        hint: ctx.sleepTimerFormatted || '已设定',
+        active: true,
+        run: () => ctx.selectSleepTimer(0),
+      })
+    }
+  }
+
+  items.push(
+    {
+      id: 'theme:system',
+      group: 'appearance',
+      groupLabel: '外观',
+      title: '外观：跟随系统',
+      keywords: ['theme', 'appearance', 'system', '主题', '外观', '系统'],
+      icon: 'monitor',
+      hint: ctx.themeMode === 'system' ? '当前' : undefined,
+      active: ctx.themeMode === 'system',
+      run: () => ctx.setThemeMode('system'),
+    },
+    {
+      id: 'theme:light',
+      group: 'appearance',
+      groupLabel: '外观',
+      title: '外观：浅色（纯白）',
+      keywords: ['theme', 'appearance', 'light', 'white', '主题', '外观', '浅色', '日间'],
+      icon: 'sun',
+      hint: ctx.themeMode === 'light' ? '当前' : undefined,
+      active: ctx.themeMode === 'light',
+      run: () => ctx.setThemeMode('light'),
+    },
+    {
+      id: 'theme:dark',
+      group: 'appearance',
+      groupLabel: '外观',
+      title: '外观：深色',
+      keywords: ['theme', 'appearance', 'dark', 'night', '主题', '外观', '深色', '暗色', '夜间'],
+      icon: 'moon',
+      hint: ctx.themeMode === 'dark' ? '当前' : undefined,
+      active: ctx.themeMode === 'dark',
+      run: () => ctx.setThemeMode('dark'),
+    },
+  )
+
+  if (trimmed) {
+    items.push(
+      {
+        id: 'search:video',
+        group: 'search',
+        groupLabel: '搜索',
+        title: `搜索视频：「${trimmed}」`,
+        keywords: ['search', 'video', '视频', trimmed],
+        icon: 'search',
+        hint: '视频',
+        run: () => ctx.navigate({ path: '/search', query: { q: trimmed, tab: 'video' } }),
+      },
+      {
+        id: 'search:user',
+        group: 'search',
+        groupLabel: '搜索',
+        title: `搜索 UP 主：「${trimmed}」`,
+        keywords: ['search', 'up', 'user', '作者', '空间', trimmed],
+        icon: 'user',
+        hint: 'UP 主',
+        run: () => ctx.navigate({ path: '/search', query: { q: trimmed, tab: 'user' } }),
+      },
+    )
+  }
+
+  return items
+}
+
+export function filterCommands(items: ReadonlyArray<CommandItem>, rawQuery: string): CommandItem[] {
+  const tokens = rawQuery
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+
+  if (!tokens.length) return [...items]
+
+  return items.filter((item) => {
+    if (item.group === 'search') return true
+    const haystack = [item.title, item.groupLabel, item.hint ?? '', ...item.keywords]
+      .join(' ')
+      .toLowerCase()
+    return tokens.every((token) => haystack.includes(token))
+  })
+}
+
+export function groupCommands(items: ReadonlyArray<CommandItem>): CommandGroup[] {
+  const groups: CommandGroup[] = []
+  const byId = new Map<CommandGroupId, CommandGroup>()
+  for (const item of items) {
+    let group = byId.get(item.group)
+    if (!group) {
+      group = { id: item.group, label: item.groupLabel, items: [] }
+      byId.set(item.group, group)
+      groups.push(group)
+    }
+    group.items.push(item)
+  }
+  return groups
+}

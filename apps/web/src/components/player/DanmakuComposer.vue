@@ -218,14 +218,33 @@ function submit() {
 
 .danmaku-composer.is-inline .composer-bar,
 .danmaku-composer.is-inline .login-gate {
-  background: rgba(16, 16, 16, 0.74);
-  border-color: rgba(255, 255, 255, 0.22);
+  background: rgba(14, 14, 14, 0.72);
+  border: 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: var(--ui-radius, 0.25rem);
   color: #f5f5f5;
   backdrop-filter: blur(8px);
 }
 
 .danmaku-composer.is-inline .composer-input::placeholder {
   color: rgba(255, 255, 255, 0.62);
+}
+
+.danmaku-composer.is-inline .send-btn {
+  border: 0;
+  background: transparent;
+  color: #ffffff;
+  padding: 0.2rem 0.5rem;
+}
+
+.danmaku-composer.is-inline .send-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.danmaku-composer.is-inline .send-btn:disabled {
+  background: transparent;
+  color: rgba(255, 255, 255, 0.42);
+  opacity: 1;
 }
 
 .login-gate {

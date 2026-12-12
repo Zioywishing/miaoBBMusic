@@ -130,6 +130,7 @@ async function mountAppHost(initialUrl: string) {
         void r.push(`/video/${encodeURIComponent(player.session.videoId)}`)
       }
       function closeMiniPlayer() {
+        mediaPlayerRef.value?.selectSleepPreset?.(0)
         player.replace(null)
       }
       return {
@@ -154,7 +155,6 @@ async function mountAppHost(initialUrl: string) {
           :buffering="player.buffering"
           :playback-error="player.playbackError"
           :loop-active="player.loopActive"
-          :eq-enabled="settings.settings.audioEffects.enabled"
           :parts="miniParts"
           :queue-items="queueStore.items"
           :current-queue-index="queueStore.currentIndex"
@@ -221,7 +221,8 @@ describe('VideoDetailPage <-> Persistent Global MediaPlayer integration', () => 
       const createSpy = vi.spyOn(services.playback, 'create')
       const getVideoSpy = vi.spyOn(services.catalog, 'getVideo')
 
-      // Open the player's queue/parts sidebar and click P2
+      // Open the serene ··· hub -> queue/parts sidebar and click P2
+      await wrapper.get('[aria-label="播放器设置"]').trigger('click')
       await wrapper.get('[aria-label="播放队列"]').trigger('click')
       const partOptions = wrapper.findAll('[aria-label="分P列表"] [role="option"]')
       expect(partOptions).toHaveLength(parts.length)
@@ -396,6 +397,33 @@ describe('VideoDetailPage <-> Persistent Global MediaPlayer integration', () => 
       await vi.waitFor(() => {
         expect(addVideoSpy).toHaveBeenCalledTimes(1)
       })
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('pauses video decoding via player.visibility(false) in Audio Focus Mode without stopping audio', async () => {
+    const { wrapper, pinia, stopSpy, visibilitySpy } = await mountAppHost('/video/video-1')
+    try {
+      const playerStore = usePlayerStore(pinia)
+      await vi.waitFor(() => {
+        expect(playerStore.dockHost).not.toBeNull()
+      })
+      expect(visibilitySpy).toHaveBeenLastCalledWith(true)
+
+      await wrapper.get('[aria-label="纯听模式"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(playerStore.audioFocusMode).toBe(true)
+        expect(wrapper.find('.audio-focus-stage').exists()).toBe(true)
+      })
+      expect(visibilitySpy).toHaveBeenLastCalledWith(false)
+      expect(stopSpy).not.toHaveBeenCalled()
+
+      await wrapper.get('[aria-label="纯听模式"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(playerStore.audioFocusMode).toBe(false)
+      })
+      expect(visibilitySpy).toHaveBeenLastCalledWith(true)
     } finally {
       wrapper.unmount()
     }

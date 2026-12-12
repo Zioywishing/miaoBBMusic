@@ -6,6 +6,7 @@ import { useFavoriteStore } from '@/stores/favorites'
 import { usePlayerStore } from '@/stores/player'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
+import { useSubtitlesStore } from '@/stores/subtitles'
 
 export function useAppBootstrap(services: NativeServices) {
   const appStore = useAppStore()
@@ -14,6 +15,7 @@ export function useAppBootstrap(services: NativeServices) {
   const playerStore = usePlayerStore()
   const queueStore = useQueueStore()
   const settingsStore = useSettingsStore()
+  const subtitlesStore = useSubtitlesStore()
   const error = ref<string | null>(null)
   let hydrated = false
   let unsubscribe: (() => void) | null = null
@@ -28,11 +30,9 @@ export function useAppBootstrap(services: NativeServices) {
       settingsStore.replace(snapshot.settings)
       queueStore.setPlayMode(snapshot.settings.playMode)
       queueStore.setAutoNext(snapshot.settings.autoNext)
+      subtitlesStore.setPreference(snapshot.settings.subtitleEnabled, snapshot.settings.subtitlePreferredLan)
       if (!hydrated) {
         if (!playerStore.session) playerStore.replace(snapshot.player)
-        if (typeof services.player?.audioEffects === 'function') {
-          void services.player.audioEffects(snapshot.settings.audioEffects).catch(() => {})
-        }
       }
       hydrated = true
       appStore.replace(snapshot.platform, snapshot.revision)

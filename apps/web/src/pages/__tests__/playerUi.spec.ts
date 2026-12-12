@@ -4,22 +4,72 @@ import { afterEach, expect, it, vi } from 'vitest'
 import PlayerView from '@/pages/player/components/PlayerView.vue'
 import type { PlayerSessionView } from '@/pages/player/types'
 
-const session: PlayerSessionView = { sessionId: 'session', videoId: 'video', partId: 'part', title: 'Video', authorName: 'Author', durationMs: 60000, positionMs: 10000, playing: true, quality: 80, positionLabel: '0:10', durationLabel: '1:00', qualityLabel: '1080P', nextQuality: 64 }
-const props = { session, epoch: 1, desiredPlaying: true, playbackBuffering: false, volume: 1, volumeLabel: '100%', playbackRateLabel: '1×' }
-afterEach(() => vi.useRealTimers())
+const session: PlayerSessionView = {
+  sessionId: 'session',
+  videoId: 'video',
+  partId: 'part',
+  title: 'Video',
+  authorName: 'Author',
+  durationMs: 60000,
+  positionMs: 10000,
+  playing: true,
+  quality: 80,
+  positionLabel: '0:10',
+  durationLabel: '1:00',
+  qualityLabel: '1080P',
+  nextQuality: 64,
+}
+const props = {
+  session,
+  epoch: 1,
+  desiredPlaying: true,
+  playbackBuffering: false,
+  volume: 1,
+  volumeLabel: '100%',
+  playbackRateLabel: '1×',
+}
 
-it('loads enhancement UI only while the sidebar is open and restores focus on Escape', async () => {
-  const start = vi.fn(), stop = vi.fn()
-  const Settings = defineComponent({ setup() { onMounted(start); onUnmounted(stop); return {} }, template: '<button>插件设置</button>' })
-  const view = mount(PlayerView, { props, global: { stubs: { WebVideoSurface: true } }, slots: { plugins: Settings }, attachTo: document.body })
+afterEach(() => {
+  vi.useRealTimers()
+  vi.restoreAllMocks()
+  document.body.replaceChildren()
+})
+
+it('loads enhancement UI only while the plugins sidebar is open via ··· hub and restores focus on Escape', async () => {
+  const start = vi.fn()
+  const stop = vi.fn()
+  const Settings = defineComponent({
+    setup() {
+      onMounted(start)
+      onUnmounted(stop)
+      return {}
+    },
+    template: '<button>插件设置</button>',
+  })
+  const view = mount(PlayerView, {
+    props: { ...props, activePluginCount: 1 },
+    global: { stubs: { WebVideoSurface: true } },
+    slots: { plugins: Settings },
+    attachTo: document.body,
+  })
+
+  // Serene Frame-05 bottom bar: zero hardcoded EQ button, active white indicator dot on ···
+  expect(view.find('[aria-label="均衡器"]').exists()).toBe(false)
+  expect(view.get('[aria-label="播放器设置"]').classes()).toContain('is-active')
   expect(start).not.toHaveBeenCalled()
   expect(view.find('[role=dialog]').exists()).toBe(false)
+
+  // Open ··· hub -> drill into plugins -> plugin UI mounts lazily
+  await view.get('[aria-label="播放器设置"]').trigger('click')
+  expect(start).not.toHaveBeenCalled()
   await view.get('[aria-label="插件列表"]').trigger('click')
   expect(start).toHaveBeenCalledOnce()
-  expect(view.get('[role=dialog]').attributes('aria-label')).toBe('播放器插件')
+  expect(view.get('[role=dialog]').attributes('aria-label')).toBe('音效与插件')
+
+  // Escape closes sidebar, unmounts plugin UI, and restores focus to ··· trigger
   await view.trigger('keydown', { key: 'Escape' })
   expect(stop).toHaveBeenCalledOnce()
-  expect(document.activeElement).toBe(view.get('[aria-label="插件列表"]').element)
+  expect(document.activeElement).toBe(view.get('[aria-label="播放器设置"]').element)
   view.unmount()
 })
 
@@ -38,14 +88,23 @@ it('hides overlay controls during playback and leaves range keyboard interaction
   expect(vi.getTimerCount()).toBe(0)
 })
 
-it('offers actual resolution and audio options independently', async () => {
-  const view = mount(PlayerView, { global: { stubs: { WebVideoSurface: true } }, props: { ...props, videoQualities: [{ value: 80, label: '1080P' }, { value: 32, label: '480P' }], audioQuality: 30280, audioQualities: [{ value: 30280, label: '高品质 · AAC' }, { value: 30216, label: '标准 · AAC' }] } })
+it('offers actual resolution and audio options independently via ··· hub', async () => {
+  const view = mount(PlayerView, {
+    global: { stubs: { WebVideoSurface: true } },
+    props: {
+      ...props,
+      videoQualities: [{ value: 80, label: '1080P' }, { value: 32, label: '480P' }],
+      audioQuality: 30280,
+      audioQualities: [{ value: 30280, label: '高品质 · AAC' }, { value: 30216, label: '标准 · AAC' }],
+    },
+  })
+  await view.get('[aria-label="播放器设置"]').trigger('click')
   await view.get('[aria-label="分辨率"]').trigger('click')
-  expect(view.findAll('[role="option"]').map(option => option.text())).toEqual(['1080P', '480P'])
+  expect(view.findAll('[role="option"]').map((option) => option.text())).toEqual(['1080P', '480P'])
   await view.findAll('[role="option"]')[1]!.trigger('click')
   expect(view.emitted('quality')).toEqual([[32]])
   expect(view.emitted('audioQuality')).toBeUndefined()
-  await view.get('[aria-label="关闭插件"]').trigger('click')
+  await view.get('[aria-label="返回设置列表"]').trigger('click')
   await view.get('[aria-label="音轨质量"]').trigger('click')
   await view.findAll('[role="option"]')[1]!.trigger('click')
   expect(view.emitted('audioQuality')).toEqual([[30216]])
@@ -75,13 +134,21 @@ it('keeps a seek draft through playback polling and commits it once on release',
 it('cancels a seek draft on pointer cancellation, source replacement, or failure', async () => {
   const view = mount(PlayerView, { props, global: { stubs: { WebVideoSurface: true } } })
   const slider = view.get('[aria-label="播放进度"]')
-  const preview = async () => { await slider.trigger('pointerdown'); (slider.element as HTMLInputElement).value = '40000'; await slider.trigger('input') }
-  await preview(); await slider.trigger('pointercancel')
+  const preview = async () => {
+    await slider.trigger('pointerdown')
+    ;(slider.element as HTMLInputElement).value = '40000'
+    await slider.trigger('input')
+  }
+  await preview()
+  await slider.trigger('pointercancel')
   expect((slider.element as HTMLInputElement).value).toBe('10000')
   expect(view.emitted('seek')).toBeUndefined()
-  await preview(); await view.setProps({ session: { ...session, sessionId: 'next', positionMs: 2000 } })
+  await preview()
+  await view.setProps({ session: { ...session, sessionId: 'next', positionMs: 2000 } })
   expect((slider.element as HTMLInputElement).value).toBe('2000')
-  await preview(); await slider.trigger('change'); await view.setProps({ playbackError: 'Seek failed' })
+  await preview()
+  await slider.trigger('change')
+  await view.setProps({ playbackError: 'Seek failed' })
   expect((slider.element as HTMLInputElement).value).toBe('2000')
   view.unmount()
 })
@@ -90,20 +157,43 @@ it('commits native keyboard range input without requiring a pointer gesture', as
   const view = mount(PlayerView, { props, global: { stubs: { WebVideoSurface: true } } })
   const slider = view.get('[aria-label="播放进度"]')
   ;(slider.element as HTMLInputElement).value = '11000'
-  await slider.trigger('input'); await slider.trigger('change')
+  await slider.trigger('input')
+  await slider.trigger('change')
   expect(view.emitted('seek')).toEqual([[11000]])
   view.unmount()
 })
 
+it('closes the plugin list with Escape after a list reorder or child page removed focus', async () => {
+  const view = mount(PlayerView, {
+    props,
+    global: { stubs: { WebVideoSurface: true } },
+    slots: { plugins: '<button>Effect</button>' },
+    attachTo: document.body,
+  })
+  await view.get('[aria-label="播放器设置"]').trigger('click')
+  await view.get('[aria-label="插件列表"]').trigger('click')
+  ;(document.activeElement as HTMLElement | null)?.blur()
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+  await view.vm.$nextTick()
+  expect(view.find('[role=dialog]').exists()).toBe(false)
+  view.unmount()
+})
 
-it('closes the plugin list with Escape after a list reorder or child page removed focus',async()=>{const view=mount(PlayerView,{props,global:{stubs:{WebVideoSurface:true}},slots:{plugins:'<button>Effect</button>'},attachTo:document.body});await view.get('[aria-label="插件列表"]').trigger('click');(document.activeElement as HTMLElement|null)?.blur();document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await view.vm.$nextTick();expect(view.find('[role=dialog]').exists()).toBe(false);view.unmount()})
-
-it('opens EQ, Danmaku, Loop, Queue, and full 6-speed panels and renders A-B markers and auto-next pill', async () => {
+it('drills into Danmaku, Loop+Bookmarks, SleepTimer, Subtitles, Queue, and 6-speed panels via 3-group Hub', async () => {
   const view = mount(PlayerView, {
     props: {
       ...props,
       rate: 1,
-      danmakuSettings: { enabled: true, opacity: 0.85, area: 0.5, fontSize: 20, speed: 1, blockTop: false, blockBottom: false, blockScroll: false },
+      danmakuSettings: {
+        enabled: true,
+        opacity: 0.85,
+        area: 0.5,
+        fontSize: 20,
+        speed: 1,
+        blockTop: false,
+        blockBottom: false,
+        blockScroll: false,
+      },
       danmakuItems: [
         { id: '1', timeMs: 1000, mode: 1, fontSize: 25, color: '#fff', text: 'A' },
         { id: '2', timeMs: 2000, mode: 1, fontSize: 25, color: '#fff', text: 'B' },
@@ -111,6 +201,24 @@ it('opens EQ, Danmaku, Loop, Queue, and full 6-speed panels and renders A-B mark
       loopA: 10000,
       loopB: 30000,
       loopCount: 2,
+      bookmarks: [
+        { id: 'bm-1', videoId: 'video', partId: 'part', label: '副歌', startMs: 10000, endMs: 30000, createdAt: 100 },
+      ],
+      sleepMode: 'countdown',
+      sleepPreset: 15,
+      sleepFormattedRemaining: '14:52',
+      subtitleTracks: [
+        { id: 'tr-1', lan: 'zh-CN', lanDoc: '中文', isAi: false, subtitleUrl: 'https://aisubtitle.hdslb.com/1.json' },
+      ],
+      subtitleCues: [
+        { index: 0, fromMs: 8000, toMs: 13000, text: '风吹过操场' },
+      ],
+      subtitleActiveTrackId: 'tr-1',
+      subtitleStatus: 'ready',
+      subtitleCuesStatus: 'ready',
+      subtitleEnabled: true,
+      activeCueIndex: 0,
+      activeSubtitleText: '风吹过操场',
       parts: [
         { partId: 'part', label: 'P1 现场', durationMs: 60000 },
         { partId: 'part-2', label: 'P2 返场', durationMs: 65000 },
@@ -124,9 +232,14 @@ it('opens EQ, Danmaku, Loop, Queue, and full 6-speed panels and renders A-B mark
     attachTo: document.body,
   })
 
-  // Timeline A-B loop highlight and pins
+  // Timeline A-B loop highlight and A/B markers + top pills
   expect(view.find('.timeline-loop-range').exists()).toBe(true)
-  expect(view.findAll('.timeline-pin')).toHaveLength(2)
+  expect(view.findAll('.timeline-marker')).toHaveLength(2)
+  expect(view.find('[aria-label="管理区间循环"]').text()).toContain('A-B')
+  expect(view.find('[aria-label="管理定时关闭"]').text()).toContain('14:52')
+
+  // SubtitleOverlay visible while audioFocusMode is false
+  expect(view.find('.subtitle-overlay').text()).toBe('风吹过操场')
 
   // Auto-next pill actions
   expect(view.find('.auto-next-pill').text()).toContain('即将播放：下一首现场 (3s)')
@@ -135,38 +248,117 @@ it('opens EQ, Danmaku, Loop, Queue, and full 6-speed panels and renders A-B mark
   await view.findAll('.auto-next-pill .pill-btn')[1]!.trigger('click')
   expect(view.emitted('cancelAutoNext')).toHaveLength(1)
 
+  // Open 3-group Hub and check all groups
+  await view.get('[aria-label="播放器设置"]').trigger('click')
+  expect(view.text()).toContain('音效与插件')
+  expect(view.text()).toContain('唱练与聆听')
+  expect(view.text()).toContain('播放与弹幕')
+
   // Full 6 speeds
   await view.get('[aria-label="播放速度"]').trigger('click')
   expect(view.findAll('[role="option"]').map((o) => o.text())).toEqual(['0.5×', '0.75×', '1×', '1.25×', '1.5×', '2×'])
   await view.findAll('[role="option"]')[1]!.trigger('click')
   expect(view.emitted('rate')).toEqual([[0.75]])
 
-  // EQ panel
-  await view.get('[aria-label="关闭插件"]').trigger('click')
-  await view.get('[aria-label="均衡器"]').trigger('click')
-  expect(view.text()).toContain('音效增强')
-  await view.findAll('.preset-chip').find((c) => c.text() === '人声')!.trigger('click')
-  expect(view.emitted('updateAudioEffects')?.[0]?.[0]).toMatchObject({ preset: 'vocal' })
-
   // Danmaku quick toggle and panel
-  await view.get('[aria-label="关闭插件"]').trigger('click')
   await view.get('[aria-label="开关弹幕"]').trigger('click')
   expect(view.emitted('toggleDanmaku')).toHaveLength(1)
+  await view.get('[aria-label="返回设置列表"]').trigger('click')
   await view.get('[aria-label="弹幕设置"]').trigger('click')
   expect(view.text()).toContain('共 2 条弹幕')
 
-  // Loop panel
-  await view.get('[aria-label="关闭插件"]').trigger('click')
+  // Loop + Bookmarks panel
+  await view.get('[aria-label="返回设置列表"]').trigger('click')
   await view.get('[aria-label="区间循环"]').trigger('click')
   expect(view.text()).toContain('已循环 2 次')
+  expect(view.text()).toContain('副歌')
+  await view.get('.bookmark-input').setValue('桥段')
+  await view.get('.bookmark-form').trigger('submit')
+  expect(view.emitted('saveBookmark')).toEqual([['桥段']])
+  await view.get('.bookmark-apply').trigger('click')
+  expect(view.emitted('applyBookmark')?.[0]?.[0]).toMatchObject({ id: 'bm-1' })
+  await view.get('[aria-label="删除书签 副歌"]').trigger('click')
+  expect(view.emitted('removeBookmark')).toEqual([['bm-1']])
+
+  // Sleep Timer panel
+  await view.get('[aria-label="返回设置列表"]').trigger('click')
+  await view.get('[aria-label="定时关闭"]').trigger('click')
+  expect(view.text()).toContain('将在 14:52 后渐弱暂停')
+  await view.findAll('.sleep-option').find((o) => o.text().includes('30 分钟'))!.trigger('click')
+  expect(view.emitted('selectSleepPreset')).toEqual([[30]])
+
+  // Subtitles & Lyrics panel
+  await view.get('[aria-label="返回设置列表"]').trigger('click')
+  await view.get('[aria-label="字幕与歌词"]').trigger('click')
+  await view.get('.cue-seek-btn').trigger('click')
+  expect(view.emitted('seek')).toEqual([[8000]])
+  await view.get('.cue-loop-btn').trigger('click')
+  expect(view.emitted('toggleCueLoop')?.[0]?.[0]).toMatchObject({ text: '风吹过操场' })
 
   // Queue panel
-  await view.get('[aria-label="关闭插件"]').trigger('click')
+  await view.get('[aria-label="返回设置列表"]').trigger('click')
   await view.get('[aria-label="播放队列"]').trigger('click')
   expect(view.text()).toContain('分 P (2)')
   await view.get('[aria-label="切换播放模式"]').trigger('click')
   expect(view.emitted('cyclePlayMode')).toHaveLength(1)
 
+  view.unmount()
+})
+
+it('switches cleanly between SubtitleOverlay and AudioFocusStage with zero duplicate captions', async () => {
+  const view = mount(PlayerView, {
+    props: {
+      ...props,
+      audioFocusMode: false,
+      activeSubtitleText: '副歌高潮部分',
+      posterUrl: 'mock-cover-1',
+    },
+    global: { stubs: { WebVideoSurface: true } },
+    attachTo: document.body,
+  })
+  expect(view.find('.subtitle-overlay').text()).toBe('副歌高潮部分')
+  expect(view.find('.audio-focus-stage').exists()).toBe(false)
+
+  await view.get('[aria-label="纯听模式"]').trigger('click')
+  expect(view.emitted('toggleAudioFocus')).toHaveLength(1)
+
+  await view.setProps({ audioFocusMode: true })
+  expect(view.find('.subtitle-overlay').exists()).toBe(false)
+  expect(view.find('.audio-focus-stage').exists()).toBe(true)
+  expect(view.find('.audio-focus-stage .focus-lyric').text()).toBe('副歌高潮部分')
+  view.unmount()
+})
+
+it('teleports sidebar as a fixed bottom sheet on short inline phone stages (< 300px tall, UXO #1)', async () => {
+  const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+    x: 0,
+    y: 0,
+    left: 0,
+    top: 0,
+    right: 390,
+    bottom: 219,
+    width: 390,
+    height: 219,
+    toJSON: () => ({}),
+  })
+  const view = mount(PlayerView, {
+    props: { ...props, embedded: true, fullscreen: false },
+    global: { stubs: { WebVideoSurface: true } },
+    attachTo: document.body,
+  })
+  await view.vm.$nextTick()
+
+  await view.get('[aria-label="播放器设置"]').trigger('click')
+  const sheet = document.body.querySelector('aside.plugin-panel.is-sheet')
+  expect(sheet).not.toBeNull()
+  expect(view.element.contains(sheet!)).toBe(false)
+  expect(document.body.querySelector('.sidebar-dismiss.is-sheet-backdrop')).not.toBeNull()
+
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+  await view.vm.$nextTick()
+  expect(document.body.querySelector('aside.plugin-panel.is-sheet')).toBeNull()
+
+  rectSpy.mockRestore()
   view.unmount()
 })
 
@@ -186,24 +378,20 @@ it('uses touch-friendly tap to reveal/hide controls without pausing and double-t
     await view.vm.$nextTick()
   }
 
-  // Hide controls first
   await vi.advanceTimersByTimeAsync(2500)
   expect(view.classes()).toContain('controls-hidden')
 
-  // Touch tap when hidden reveals controls WITHOUT emitting toggle
   await touchTap(450)
   await stage.trigger('click')
   expect(view.classes()).not.toContain('controls-hidden')
   expect(view.emitted('toggle')).toBeUndefined()
 
-  // Single touch tap when controls are visible hides controls after 240ms without pausing
   await vi.advanceTimersByTimeAsync(350)
   await touchTap(450)
   await vi.advanceTimersByTimeAsync(250)
   expect(view.classes()).toContain('controls-hidden')
   expect(view.emitted('toggle')).toBeUndefined()
 
-  // Reveal again, then double-tap right third seeks +10s with HUD toast
   await vi.advanceTimersByTimeAsync(350)
   await touchTap(450)
   await vi.advanceTimersByTimeAsync(350)
@@ -213,7 +401,6 @@ it('uses touch-friendly tap to reveal/hide controls without pausing and double-t
   expect(view.emitted('seek')).toEqual([[20000]])
   expect(view.find('.hud-toast').text()).toBe('快进 10s')
 
-  // Double-tap left third seeks -10s with HUD toast
   await vi.advanceTimersByTimeAsync(350)
   await touchTap(100)
   await vi.advanceTimersByTimeAsync(120)
@@ -221,7 +408,6 @@ it('uses touch-friendly tap to reveal/hide controls without pausing and double-t
   expect(view.emitted('seek')).toEqual([[20000], [0]])
   expect(view.find('.hud-toast').text()).toBe('快退 10s')
 
-  // Desktop mouse click after touch cooldown toggles playback
   await vi.advanceTimersByTimeAsync(500)
   await stage.trigger('click')
   expect(view.emitted('toggle')).toHaveLength(1)
@@ -235,7 +421,6 @@ it('never freezes seekPhase on external epoch jump, pending timeout, or orphaned
   const view = mount(PlayerView, { props, global: { stubs: { WebVideoSurface: true } }, attachTo: document.body })
   const slider = view.get('[aria-label="播放进度"]')
 
-  // 1. Pending seek followed by external epoch jump to distant timestamp (e.g. comment timestamp 0:05)
   await slider.trigger('pointerdown')
   ;(slider.element as HTMLInputElement).value = '40000'
   await slider.trigger('input')
@@ -244,7 +429,6 @@ it('never freezes seekPhase on external epoch jump, pending timeout, or orphaned
   await view.setProps({ epoch: 2, session: { ...session, positionMs: 5000, positionLabel: '0:05' } })
   expect((slider.element as HTMLInputElement).value).toBe('5000')
 
-  // 2. Pending seek whose target never arrives clears after 1200ms safety fallback
   await slider.trigger('pointerdown')
   ;(slider.element as HTMLInputElement).value = '48000'
   await slider.trigger('input')
@@ -253,7 +437,6 @@ it('never freezes seekPhase on external epoch jump, pending timeout, or orphaned
   await vi.advanceTimersByTimeAsync(1250)
   expect((slider.element as HTMLInputElement).value).toBe('5000')
 
-  // 3. Orphaned drag (pointerdown on slider, pointerup outside window without change) resets cleanly
   await slider.trigger('pointerdown')
   ;(slider.element as HTMLInputElement).value = '30000'
   await slider.trigger('input')
@@ -266,34 +449,14 @@ it('never freezes seekPhase on external epoch jump, pending timeout, or orphaned
   expect(vi.getTimerCount()).toBe(0)
 })
 
-it('provides unified settings hub with drill-down and non-blocking LoopPanel shortcuts (UXO P0-1/P1-1/P1-2)', async () => {
+it('keeps A/B/X/Space shortcuts working inside LoopPanel without blocking playback controls (UXO P1-2)', async () => {
   const view = mount(PlayerView, {
-    props: {
-      ...props,
-      danmakuCount: 5,
-      authenticated: true,
-    },
+    props: { ...props, danmakuCount: 5, authenticated: true },
     global: { stubs: { WebVideoSurface: true } },
     attachTo: document.body,
   })
-
-  // Open unified settings hub
   await view.get('[aria-label="播放器设置"]').trigger('click')
-  expect(view.get('[role="dialog"]').attributes('aria-label')).toBe('播放器设置')
-  expect(view.find('.hub-volume').exists()).toBe(true)
-  expect(view.text()).toContain('弹幕设置与发送')
-  expect(view.text()).toContain('均衡器与音效')
-  expect(view.text()).toContain('A-B 区间循环')
-
-  // Drill down into Danmaku panel (narrow player shows composer inside panel) and return via back button
-  await view.findAll('.hub-row').find((item) => item.text().includes('弹幕设置与发送'))!.trigger('click')
-  expect(view.text()).toContain('共 5 条弹幕')
-  expect(view.find('.danmaku-composer').exists()).toBe(true)
-  await view.get('[aria-label="返回设置列表"]').trigger('click')
-  expect(view.get('[role="dialog"]').attributes('aria-label')).toBe('播放器设置')
-
-  // Drill down into LoopPanel and verify A/B/X/Space shortcuts remain live (non-blocking sidebar!)
-  await view.findAll('.hub-row').find((item) => item.text().includes('A-B 区间循环'))!.trigger('click')
+  await view.get('[aria-label="区间循环"]').trigger('click')
   await view.trigger('keydown', { key: 'a' })
   await view.trigger('keydown', { key: 'b' })
   await view.trigger('keydown', { key: 'x' })
@@ -302,7 +465,6 @@ it('provides unified settings hub with drill-down and non-blocking LoopPanel sho
   expect(view.emitted('setLoopB')).toHaveLength(1)
   expect(view.emitted('clearLoop')).toHaveLength(1)
   expect(view.emitted('toggle')).toHaveLength(1)
-
   view.unmount()
 })
 
@@ -318,7 +480,6 @@ it('hides duplicate back button and title when embedded inline, showing them in 
   await view.setProps({ fullscreen: true })
   expect(view.find('.overlay-top [aria-label="返回"]').exists()).toBe(true)
   expect(view.find('.overlay-top .top-title').text()).toContain('Video')
-
   view.unmount()
 })
 
@@ -337,24 +498,109 @@ it('supports inline DanmakuComposer in fullscreen with shortcut isolation, auto-
 
   const input = view.get('.danmaku-composer .composer-input')
   await input.trigger('focusin')
-  // Auto-hide timer must NOT hide controls while typing danmaku
   await vi.advanceTimersByTimeAsync(4000)
   expect(view.classes()).not.toContain('controls-hidden')
 
-  // Typing Space inside input must NOT toggle video playback
   await input.trigger('keydown', { key: ' ' })
   expect(view.emitted('toggle')).toBeUndefined()
 
-  // Submit danmaku payload
   await input.setValue('神仙翻唱！')
   await view.get('.danmaku-composer [aria-label="发送弹幕"]').trigger('click')
   expect(view.emitted('sendDanmaku')).toEqual([[{ text: '神仙翻唱！', color: '#FFFFFF', mode: 1 }]])
   expect((input.element as HTMLInputElement).value).toBe('')
 
-  // Failed send restores draft text via danmakuRestoreDraft prop
   await view.setProps({ danmakuRestoreDraft: { token: 1, text: '神仙翻唱！' } })
   expect((input.element as HTMLInputElement).value).toBe('神仙翻唱！')
 
   view.unmount()
   expect(vi.getTimerCount()).toBe(0)
+})
+
+it('closes open sidebar and never teleports bottom sheet when covered inside 1x1 background dock (Blocker #3)', async () => {
+  let height = 219
+  const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(() => ({
+    x: 0,
+    y: 0,
+    left: 0,
+    top: 0,
+    right: 390,
+    bottom: height,
+    width: 390,
+    height,
+    toJSON: () => ({}),
+  }))
+
+  const view = mount(PlayerView, {
+    props: { ...props, embedded: true, fullscreen: false, covered: false },
+    global: { stubs: { WebVideoSurface: true } },
+    attachTo: document.body,
+  })
+  await view.vm.$nextTick()
+
+  // Open bottom sheet while active on short phone stage
+  await view.get('[aria-label="播放器设置"]').trigger('click')
+  expect(document.body.querySelector('aside.plugin-panel.is-sheet')).not.toBeNull()
+  expect(document.body.querySelector('.sidebar-dismiss.is-sheet-backdrop')).not.toBeNull()
+
+  // Leaving watch page parks player into 1x1 background dock (covered=true, containerHeight=1)
+  height = 1
+  await view.setProps({ covered: true })
+  await view.vm.$nextTick()
+  expect(document.body.querySelector('aside.plugin-panel.is-sheet')).toBeNull()
+  expect(document.body.querySelector('.sidebar-dismiss.is-sheet-backdrop')).toBeNull()
+  expect(view.find('[role=dialog]').exists()).toBe(false)
+
+  rectSpy.mockRestore()
+  view.unmount()
+})
+
+it('restores exact savedVolume when selectSleepPreset(0) aborts a mid-fade sleep timer (Blocker #1 & #2)', async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(new Date('2026-12-12T23:00:00Z'))
+  const { createPinia, setActivePinia } = await import('pinia')
+  const { useSleepTimerController } = await import('@/pages/player/hooks/useSleepTimerController')
+  const { useSleepTimerStore } = await import('@/stores/sleepTimer')
+  setActivePinia(createPinia())
+
+  let currentVolume = 0.85
+  const restored: number[] = []
+  let controller!: ReturnType<typeof useSleepTimerController>
+  const Host = defineComponent({
+    setup() {
+      controller = useSleepTimerController({
+        isPlaying: () => true,
+        getVolume: () => currentVolume,
+        async applyFadeVolume(v) {
+          currentVolume = v
+        },
+        async restoreVolume(v) {
+          currentVolume = v
+          restored.push(v)
+        },
+        async pausePlayback() {},
+        notify() {},
+      })
+      return () => null
+    },
+  })
+  const host = mount(Host)
+  const sleepStore = useSleepTimerStore()
+  try {
+    controller.selectPreset(15)
+    // Advance into the final 5-second fade window
+    await vi.advanceTimersByTimeAsync(15 * 60_000 - 2_000)
+    expect(sleepStore.fading).toBe(true)
+    expect(currentVolume).toBeLessThan(0.85)
+
+    // Dismissing MiniPlayer calls selectSleepPreset(0) before player.replace(null)
+    controller.selectPreset(0)
+    expect(sleepStore.mode).toBe('off')
+    expect(sleepStore.fading).toBe(false)
+    expect(currentVolume).toBe(0.85)
+    expect(restored).toEqual([0.85])
+  } finally {
+    host.unmount()
+    expect(vi.getTimerCount()).toBe(0)
+    vi.useRealTimers()
+  }
 })

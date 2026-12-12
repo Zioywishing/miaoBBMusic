@@ -1,5 +1,5 @@
-import { normalizeAudioEffects } from '@/playback/AudioEffectsChain'
 import { WebPipeline } from '@/playback/WebPipeline'
+import { SUBTITLES_CUES_RPC } from '@contracts/app-methods'
 import type {
   CloudFavoriteFolderDto,
   CloudFavoriteVideoDto,
@@ -8,6 +8,7 @@ import type {
   DanmakuItemDto,
   EnrichedSearchPageDto,
   HotSearchItemDto,
+  PracticeBookmarkDto,
   SearchUserItemDto,
   SettingsDto,
   SettingsPatchDto,
@@ -17,7 +18,6 @@ import type {
   WatchHistoryItemDto,
 } from '@contracts/app-methods'
 import type {
-  AudioEffectsConfig,
   ProcessingGraphEdge,
   ProcessingNodeSelection,
   WebPlayerMethods,
@@ -33,7 +33,6 @@ import type {
 import type { NativeTransport } from '@/hybrid/NativeTransport'
 import {
   AppError,
-  DEFAULT_AUDIO_EFFECTS_STATE,
   type AppEvent,
   type AppSettings,
   type AppSnapshot,
@@ -76,7 +75,9 @@ import {
 import type { FeedCategory, FeedPageModel } from '@/types/feed'
 import type { HotSearchItem, WatchHistoryItem, WatchHistoryUpsertInput } from '@/types/history'
 import type { PlayMode } from '@/types/queue'
+import type { PracticeBookmark, PracticeBookmarkSaveInput } from '@/types/bookmarks'
 import type { SpaceProfileModel, SpaceVideoOrder, SpaceVideosPageModel } from '@/types/space'
+import type { SubtitleFetchModel, SubtitleTracksModel } from '@/types/subtitles'
 
 const VALID_THEME_MODES = new Set<ThemeMode>(['system', 'light', 'dark'])
 const VALID_PLAY_MODES = new Set<PlayMode>(['order', 'single', 'loop', 'shuffle'])
@@ -216,7 +217,8 @@ function mapSettings(dto: SettingsDto): AppSettings {
     autoNext: typeof dto.autoNext === 'boolean' ? dto.autoNext : true,
     playMode,
     danmaku: mapDanmakuSettings(dto.danmaku),
-    audioEffects: normalizeAudioEffects(dto.audioEffects, DEFAULT_AUDIO_EFFECTS_STATE),
+    subtitleEnabled: typeof dto.subtitleEnabled === 'boolean' ? dto.subtitleEnabled : true,
+    subtitlePreferredLan: typeof dto.subtitlePreferredLan === 'string' && dto.subtitlePreferredLan.trim() ? dto.subtitlePreferredLan.trim() : 'zh-CN',
   }
 }
 
@@ -291,6 +293,18 @@ function mapDanmakuItem(dto: DanmakuItemDto): DanmakuOverlayItem {
   }
 }
 
+function mapBookmark(dto: PracticeBookmarkDto): PracticeBookmark {
+  return {
+    id: dto.id,
+    videoId: dto.videoId,
+    partId: dto.partId ?? null,
+    label: dto.label,
+    startMs: dto.startMs,
+    endMs: dto.endMs,
+    createdAt: dto.createdAt,
+  }
+}
+
 function mapHotSearch(dto: HotSearchItemDto): HotSearchItem {
   return {
     keyword: dto.keyword,
@@ -350,7 +364,6 @@ export class NativeServices {
     seek: (positionMs: number) => this.webPipeline.request('player.seek', { positionMs }),
     volume: (volume: number) => this.webPipeline.request('player.volume', { volume }),
     rate: (rate: number) => this.webPipeline.request('player.rate', { rate }),
-    audioEffects: (patch: Partial<AudioEffectsConfig> = {}): Promise<AudioEffectsConfig> => this.webPipeline.request('player.audioEffects', patch),
     setGraph: (nodes: ProcessingNodeSelection[], edges: ProcessingGraphEdge[], expectedRevision?: number) => this.webPipeline.request('player.setGraph', { nodes, edges, expectedRevision }),
     setNodes: (nodes: ProcessingNodeSelection[], expectedRevision?: number) => this.webPipeline.request('player.setNodes', { nodes, expectedRevision }),
     graph: (): Promise<WebPlayerMethods['player.getGraph']['response']> => this.webPipeline.request('player.getGraph', {}),
@@ -573,6 +586,59 @@ export class NativeServices {
           cid: dto.cid,
           dmid: dto.dmid,
           item: { ...mapDanmakuItem(dto.item), isSelf: true },
+        }
+      }),
+  }
+
+
+  readonly subtitles = {
+    list: (input: { videoId?: string; bvid?: string; aid?: number; cid?: number | string; partId?: string }): Promise<SubtitleTracksModel> =>
+      call(async () => {
+        const dto = await this.#transport.request('subtitles.list', input)
+        return {
+          cid: dto.cid,
+          needLogin: Boolean(dto.needLogin),
+          tracks: dto.tracks.map((track) => ({
+            id: track.id,
+            lan: track.lan,
+            lanDoc: track.lanDoc,
+            isAi: Boolean(track.isAi),
+            subtitleUrl: track.subtitleUrl,
+          })),
+        }
+      }),
+    load: (input: { url: string; cid?: number | string; trackId?: string }): Promise<SubtitleFetchModel> =>
+      call(async () => {
+        const dto = await this.#transport.request(SUBTITLES_CUES_RPC, input)
+        return {
+          url: dto.url,
+          cues: dto.cues.map((cue) => ({
+            index: cue.index,
+            fromMs: cue.fromMs,
+            toMs: cue.toMs,
+            text: cue.text,
+          })),
+        }
+      }),
+  }
+
+  readonly bookmarks = {
+    list: (input: { videoId: string; partId?: string }): Promise<PracticeBookmark[]> =>
+      call(async () => (await this.#transport.request('bookmarks.list', input)).items.map(mapBookmark)),
+    save: (input: PracticeBookmarkSaveInput): Promise<{ item: PracticeBookmark; items: PracticeBookmark[] }> =>
+      call(async () => {
+        const dto = await this.#transport.request('bookmarks.save', input)
+        return {
+          item: mapBookmark(dto.item),
+          items: dto.items.map(mapBookmark),
+        }
+      }),
+    remove: (input: { videoId?: string; partId?: string; id: string }): Promise<{ removedId: string; items: PracticeBookmark[] }> =>
+      call(async () => {
+        const dto = await this.#transport.request('bookmarks.remove', input)
+        return {
+          removedId: dto.removedId,
+          items: dto.items.map(mapBookmark),
         }
       }),
   }

@@ -8,6 +8,7 @@ import RelatedVideosList from '@/components/video/RelatedVideosList.vue'
 import VideoInteractBar from '@/components/video/VideoInteractBar.vue'
 import WatchQueuePanel from '@/components/video/WatchQueuePanel.vue'
 import { useFavoritesPage } from '@/pages/favorites/hooks/useFavoritesPage'
+import VideoDetailView from '@/pages/video-detail/components/VideoDetailView.vue'
 import { useVideoDetailPage } from '@/pages/video-detail/hooks/useVideoDetailPage'
 import { NativeServices } from '@/services/NativeServices'
 import { SERVICES_KEY } from '@/services/context'
@@ -42,7 +43,7 @@ async function createTestContext() {
   return { pinia, services, router }
 }
 
-describe('CommentSection and Watch Page Wave 2C-2 components', () => {
+describe('CommentSection and Watch Page editorial components', () => {
   beforeEach(() => {
     vi.restoreAllMocks()
   })
@@ -164,7 +165,7 @@ describe('CommentSection and Watch Page Wave 2C-2 components', () => {
     wrapper.unmount()
   })
 
-  it('posts top-level comments and nested replies, expands sub-replies, and switches sort order', async () => {
+  it('expands bottom-hairline composer on focus-within or draft content, posts comments/replies, and switches sort tabs', async () => {
     const { pinia, services, router } = await createTestContext()
     const listSpy = vi.spyOn(services.comments, 'list')
     const postSpy = vi.spyOn(services.comments, 'post')
@@ -181,16 +182,32 @@ describe('CommentSection and Watch Page Wave 2C-2 components', () => {
 
     await flushPromises()
 
-    // Top-level comment composer + emoji picker
-    await wrapper.get('button[aria-label="选择表情"]').trigger('click')
+    // UXO #3: Composer starts collapsed, expands on focusin and stays expanded when focusing submit or holding draft text
+    const form = wrapper.get('form.composer')
+    const composer = wrapper.get('textarea[aria-label="发表评论"]')
+    expect(form.classes()).not.toContain('is-expanded')
+
+    await composer.trigger('focusin')
+    expect(form.classes()).toContain('is-expanded')
+
+    // Moving focus to emoji popover button inside form keeps composer expanded
+    const emojiTrigger = wrapper.get('button[aria-label="选择表情"]')
+    await form.trigger('focusout', { relatedTarget: emojiTrigger.element })
+    expect(form.classes()).toContain('is-expanded')
+
+    await emojiTrigger.trigger('click')
     const emojiButtons = wrapper.findAll('button.emoji-option')
     expect(emojiButtons.length).toBeGreaterThan(0)
     await emojiButtons[0]!.trigger('click')
 
-    const composer = wrapper.get('textarea[aria-label="发表评论"]')
     expect((composer.element as HTMLTextAreaElement).value).toBe('[doge]')
+    // Even after focus leaves form, non-empty draft keeps composer expanded
+    await form.trigger('focusout', { relatedTarget: document.body })
+    expect(form.classes()).toContain('has-content')
+    expect(form.classes()).toContain('is-expanded')
+
     await composer.setValue('[doge] 这场现场太顶了')
-    await wrapper.get('form.composer').trigger('submit')
+    await form.trigger('submit')
     await flushPromises()
 
     expect(postSpy).toHaveBeenCalledWith({
@@ -236,8 +253,8 @@ describe('CommentSection and Watch Page Wave 2C-2 components', () => {
     expect(collapseBtn).toBeTruthy()
     await collapseBtn!.trigger('click')
 
-    // Switch sort from hot -> time via UiSegmented
-    const sortButtons = wrapper.findAll('m-segmented button.ui-segment')
+    // Switch sort from hot -> time via borderless editorial underline tabs
+    const sortButtons = wrapper.findAll('.sort-tabs button[role="tab"]')
     expect(sortButtons.map((btn) => btn.text())).toEqual(['按热度', '按时间'])
     await sortButtons[1]!.trigger('click')
     await flushPromises()
@@ -282,9 +299,14 @@ describe('CommentSection and Watch Page Wave 2C-2 components', () => {
     wrapper.unmount()
   })
 
-  it('handles VideoInteractBar optimistic like, triple, follow, and AUTH_REQUIRED prompt', async () => {
+  it('handles VideoInteractBar borderless actions, inline BV copy, enqueue, triple, follow, and AUTH_REQUIRED prompt', async () => {
     const { pinia, services, router } = await createTestContext()
     const interactSpy = vi.spyOn(services.catalog, 'interact')
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    })
 
     const wrapper = mount(VideoInteractBar, {
       props: {
@@ -310,6 +332,17 @@ describe('CommentSection and Watch Page Wave 2C-2 components', () => {
     expect(wrapper.text()).toContain('12.5万播放')
     expect(wrapper.text()).toContain('560弹幕')
     expect(wrapper.text()).toContain('BV1MOCK001')
+
+    // UXO #6: Inline BV copy button
+    const bvidBtn = wrapper.get('button.bvid-copy-btn')
+    await bvidBtn.trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledWith('BV1MOCK001')
+    expect(bvidBtn.text()).toContain('已复制')
+
+    // Add to queue action
+    await wrapper.get('button[aria-label="加入队列"]').trigger('click')
+    expect(wrapper.emitted('addQueue')).toHaveLength(1)
 
     // Optimistic like
     const likeBtn = wrapper.get('button[aria-label="点赞"]')
@@ -382,7 +415,7 @@ describe('CommentSection and Watch Page Wave 2C-2 components', () => {
     wrapper.unmount()
   })
 
-  it('cycles playMode and manages queue items in WatchQueuePanel', async () => {
+  it('cycles playMode and manages queue items in borderless WatchQueuePanel', async () => {
     const { pinia, services, router } = await createTestContext()
     const settingsSpy = vi.spyOn(services.settings, 'update')
     const queue = useQueueStore()
@@ -410,8 +443,8 @@ describe('CommentSection and Watch Page Wave 2C-2 components', () => {
       attachTo: document.body,
     })
 
-    // Switch segmented tab from parts to queue
-    const tabs = wrapper.findAll('m-segmented button.ui-segment')
+    // Switch borderless underline tab from parts to queue
+    const tabs = wrapper.findAll('.editorial-tabs button[role="tab"]')
     expect(tabs).toHaveLength(2)
     await tabs[1]!.trigger('click')
     await flushPromises()
@@ -474,16 +507,13 @@ describe('CommentSection and Watch Page Wave 2C-2 components', () => {
   })
 })
 
-import VideoDetailView from '@/pages/video-detail/components/VideoDetailView.vue'
-
-describe('VideoDetailView layout, lightbox, and coin dialog', () => {
+describe('VideoDetailView layout, lightbox, coin dialog, and 4-tab bar', () => {
   afterEach(() => {
     document.body.innerHTML = ''
     vi.restoreAllMocks()
   })
 
   it('opens a lightbox modal for comment pictures and submits coin modal choices', async () => {
-    // Polyfill HTMLDialogElement.showModal for jsdom if absent
     if (typeof HTMLDialogElement !== 'undefined' && !HTMLDialogElement.prototype.showModal) {
       HTMLDialogElement.prototype.showModal = function showModal() {
         this.setAttribute('open', '')
@@ -515,7 +545,6 @@ describe('VideoDetailView layout, lightbox, and coin dialog', () => {
     expect(lightbox.attributes('src')).toBe('https://example.com/pic-1.jpg')
     commentsView.unmount()
 
-    // Coin modal dialog in VideoInteractBar
     const interactSpy = vi.spyOn(services.catalog, 'interact')
     const interactView = mount(VideoInteractBar, {
       props: {
@@ -551,7 +580,7 @@ describe('VideoDetailView layout, lightbox, and coin dialog', () => {
     interactView.unmount()
   })
 
-  it('keeps stable 2-column desktop layout and switches to 3-tab mobile layout under 1000px', async () => {
+  it('keeps stable 2-column desktop layout with subtitles rail switcher and renders single-row 4-tab mobile layout under 1000px', async () => {
     const { pinia, services, router } = await createTestContext()
     const mockMatchMedia = (matches: boolean) =>
       vi.fn().mockImplementation((query: string) => ({
@@ -603,7 +632,7 @@ describe('VideoDetailView layout, lightbox, and coin dialog', () => {
       activePartId: 'p1',
     }
 
-    // Desktop (>= 1000px): 2-column grid with watch-side and no external 立即播放 button
+    // Desktop (>= 1000px): 2-column grid with watch-side switcher (相关与选集 | 字幕)
     vi.stubGlobal('matchMedia', mockMatchMedia(true))
     const desktopView = mount(VideoDetailView, {
       props: baseProps,
@@ -623,9 +652,15 @@ describe('VideoDetailView layout, lightbox, and coin dialog', () => {
     expect(desktopView.text()).toContain('上次看到 00:42')
     await desktopView.get('button.resume-btn').trigger('click')
     expect(desktopView.emitted('resumeWatch')).toHaveLength(1)
+
+    const sideTabs = desktopView.findAll('.side-tab-bar button[role="tab"]')
+    expect(sideTabs.map((tab) => tab.text())).toEqual(['相关与选集', '字幕'])
+    await sideTabs[1]!.trigger('click')
+    await flushPromises()
+    expect(desktopView.find('.subtitle-lyrics-panel').exists()).toBe(true)
     desktopView.unmount()
 
-    // Mobile (< 1000px): single column with 3 tabs
+    // Mobile (< 1000px): single column with 4 borderless underline tabs (简介 / 评论 / 选集 / 字幕)
     vi.stubGlobal('matchMedia', mockMatchMedia(false))
     const mobileView = mount(VideoDetailView, {
       props: baseProps,
@@ -638,14 +673,17 @@ describe('VideoDetailView layout, lightbox, and coin dialog', () => {
     await flushPromises()
 
     expect(mobileView.find('aside.watch-side').exists()).toBe(false)
-    const mobileTabs = mobileView.findAll('.mobile-tab-bar button.ui-segment')
-    expect(mobileTabs.map((btn) => btn.text())).toEqual(['简介与相关', '评论 (3)', '分P与队列'])
+    const mobileTabs = mobileView.findAll('.mobile-tab-bar button[role="tab"]')
+    expect(mobileTabs.map((btn) => btn.text())).toEqual(['简介', '评论3', '选集', '字幕'])
     await mobileTabs[1]!.trigger('click')
     await flushPromises()
     expect(mobileView.find('.comment-section').exists()).toBe(true)
     await mobileTabs[2]!.trigger('click')
     await flushPromises()
     expect(mobileView.find('.queue-panel').exists()).toBe(true)
+    await mobileTabs[3]!.trigger('click')
+    await flushPromises()
+    expect(mobileView.find('.subtitle-lyrics-panel').exists()).toBe(true)
 
     mobileView.unmount()
     vi.unstubAllGlobals()

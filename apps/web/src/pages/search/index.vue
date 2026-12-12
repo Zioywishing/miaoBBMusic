@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { onActivated, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { onActivated, onMounted, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import PageFrame from '@/components/app-shell/PageFrame.vue'
 import SearchPageView from '@/pages/search/components/SearchPageView.vue'
 import { useSearchPage } from '@/pages/search/hooks/useSearchPage'
@@ -8,12 +8,43 @@ import { useServices } from '@/services/context'
 
 defineOptions({ name: 'SearchPage' })
 
+const route = useRoute()
 const router = useRouter()
 const { vm, actions } = useSearchPage(useServices(), (path) => { void router.push(path) })
-onMounted(() => { void actions.loadMeta() })
+
+let lastAppliedQueryKey = ''
+
+function applyRouteQuery() {
+  if (route.path !== '/search') return
+  const rawQ = typeof route.query.q === 'string' ? route.query.q.trim() : ''
+  const rawTab = route.query.tab === 'user' ? 'user' : route.query.tab === 'video' ? 'video' : ''
+  if (!rawQ && !rawTab) return
+  const key = `${rawTab}|${rawQ}`
+  if (key === lastAppliedQueryKey) return
+  lastAppliedQueryKey = key
+
+  if (rawTab) {
+    void actions.setActiveTab(rawTab)
+  }
+  if (rawQ) {
+    void actions.selectKeyword(rawQ)
+  }
+}
+
+watch(
+  () => [route.path, route.query.q, route.query.tab],
+  () => { applyRouteQuery() },
+)
+
+onMounted(() => {
+  void actions.loadMeta()
+  applyRouteQuery()
+})
+
 let firstActivation = true
 onActivated(() => {
   if (firstActivation) { firstActivation = false; return }
+  applyRouteQuery()
   if (vm.value.status === 'idle' && vm.value.userStatus === 'idle') void actions.loadMeta()
 })
 </script>

@@ -47,7 +47,7 @@ const folders = computed(() => flatten(props.tree))
 <template>
   <section aria-label="本地收藏">
     <p v-if="message" class="message error" role="alert">{{ message }}</p>
-    <p v-if="notice" class="message notice" role="status">{{ notice }}</p>
+    <p v-if="notice" class="notice" role="status">{{ notice }}</p>
 
     <header class="folder-toolbar">
       <UiSelect
@@ -63,7 +63,7 @@ const folders = computed(() => flatten(props.tree))
             <Play />
             <span>播放全部</span>
           </UiButton>
-          <UiButton class="queue-action" @click="emit('enqueueAll')">
+          <UiButton class="text-button ghost-action" @click="emit('enqueueAll')">
             <ListPlus />
             <span>加入队列</span>
           </UiButton>
@@ -85,9 +85,10 @@ const folders = computed(() => flatten(props.tree))
       <UiButton
         v-for="folder in selectedNode.nodes"
         :key="folder.nodeId"
+        class="text-button child-folder-btn"
         @click="emit('select', folder.nodeId)"
       >
-        <Folder />{{ folder.label }}
+        <Folder /><span>{{ folder.label }}</span>
       </UiButton>
     </div>
 
@@ -164,10 +165,9 @@ const folders = computed(() => flatten(props.tree))
 <style scoped>
 .notice {
   margin: 0 0 1rem;
-  padding: .55rem .8rem;
-  border: 1px solid var(--line);
-  border-radius: var(--ui-radius, .25rem);
-  background: var(--soft);
+  padding: .45rem 0;
+  border-bottom: 1px solid var(--line);
+  font-size: .8rem;
   color: var(--ink);
 }
 
@@ -177,28 +177,45 @@ const folders = computed(() => flatten(props.tree))
   align-items: center;
   justify-content: space-between;
   gap: .75rem 1rem;
-  margin-bottom: 2rem;
+  padding-bottom: .75rem;
+  margin-bottom: 1.75rem;
+  border-bottom: 1px solid var(--line);
 }
 
 .folder-toolbar > :deep(m-select) {
   max-width: 100%;
   padding-left: 0;
-  font-size: .85rem;
+  font-size: .88rem;
+  font-weight: 550;
 }
 
 .folder-tools {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: .45rem;
+  gap: .4rem;
 }
 
 .queue-action {
-  font-size: .82rem;
-  padding: .35rem .75rem;
+  min-height: 2.5rem;
+  font-size: .8rem;
+  padding: .35rem .8rem;
 }
 
-.queue-action svg {
+.ghost-action {
+  min-height: 2.5rem;
+  font-size: .8rem;
+  padding: .35rem .6rem;
+  color: var(--muted);
+}
+
+.ghost-action:hover:not(:disabled) {
+  color: var(--ink);
+  background: var(--soft);
+}
+
+.queue-action svg,
+.ghost-action svg {
   width: .95rem;
   height: .95rem;
 }
@@ -206,24 +223,28 @@ const folders = computed(() => flatten(props.tree))
 .child-folders {
   display: flex;
   flex-wrap: wrap;
-  gap: 1rem;
-  margin-bottom: 2rem;
+  gap: .25rem 1.25rem;
+  margin-bottom: 1.75rem;
 }
 
-.child-folders button {
-  border: 0;
-  padding: .5rem 0;
-  font-size: .85rem;
+.child-folder-btn {
+  padding: .45rem .25rem;
+  font-size: .84rem;
+  color: var(--ink);
 }
 
-.child-folders svg {
+.child-folder-btn:hover {
+  background: var(--soft);
+}
+
+.child-folder-btn svg {
   color: var(--muted);
 }
 
 .favorites-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(15.5rem, 1fr));
-  gap: 2rem 1.5rem;
+  gap: 2rem 1.25rem;
 }
 
 .remove-video {
@@ -232,9 +253,9 @@ const folders = computed(() => flatten(props.tree))
   min-height: 2.5rem;
   padding: .5rem;
   background: var(--surface);
-  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  background: color-mix(in srgb, var(--surface) 90%, transparent);
   color: var(--ink);
-  border: 1px solid var(--line);
+  border: 0;
   opacity: 0;
   transition: opacity var(--motion-duration) var(--motion-easing), background var(--motion-duration) var(--motion-easing);
 }
@@ -252,7 +273,7 @@ const folders = computed(() => flatten(props.tree))
 
 @media (hover: none), (pointer: coarse), (max-width: 600px) {
   .remove-video {
-    opacity: .78;
+    opacity: .82;
   }
 
   .remove-video:hover,
@@ -281,18 +302,26 @@ const folders = computed(() => flatten(props.tree))
 }
 
 @media (max-width: 600px) {
+  .queue-action,
+  .ghost-action {
+    min-height: 2.75rem;
+  }
+
   .favorites-grid {
     grid-template-columns: 1fr;
     gap: 1.25rem;
   }
 
   .remove-video {
+    width: 2.75rem;
+    min-width: 2.75rem;
+    min-height: 2.75rem;
     background: var(--surface);
     color: var(--ink);
   }
 
   .folder-toolbar {
-    margin-bottom: 1.5rem;
+    margin-bottom: 1.25rem;
   }
 }
 </style>

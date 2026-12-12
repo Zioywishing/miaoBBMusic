@@ -7,7 +7,7 @@ import styles from '@ui/styles.css?raw'
 import runtime from '@ui/elements.js?raw'
 const props = withDefaults(defineProps<{ id: string; title: string; html: string; mode?: 'settings' | 'playback' }>(), { mode: 'settings' })
 const emit = defineEmits<{ back: [] }>()
-const container = ref<HTMLElement>(), frame = ref<HTMLIFrameElement>(), height = ref(320), connected = ref(false), initialTheme = ref<Record<string, string>>()
+const container = ref<HTMLElement>(), frame = ref<HTMLIFrameElement>(), height = ref(192), connected = ref(false), initialTheme = ref<Record<string, string>>()
 const services = useServices()
 let port: MessagePort | undefined, generation = 0
 const names = ['--ink', '--muted', '--line', '--surface', '--soft', '--focus', '--motion-duration', '--motion-easing', '--motion-loading-duration', '--ui-radius', '--ui-control-height']
@@ -37,7 +37,7 @@ const documentHtml = computed(() => {
       }
     });
     addEventListener('message',event=>{if(event.source!==parent||event.data?.type!=='miaobb:theme')return;for(const[key,value]of Object.entries(event.data.theme))document.documentElement.style.setProperty(key,value)});
-    let lastHeight=0;new ResizeObserver(()=>{const height=Math.max(320,Math.ceil(document.body.getBoundingClientRect().height));if(height!==lastHeight){lastHeight=height;parent.postMessage({type:'miaobb:resize',height},'*')}}).observe(document.body);
+    let lastHeight=0;new ResizeObserver(()=>{const height=Math.max(48,Math.ceil(document.body.getBoundingClientRect().height));if(height!==lastHeight){lastHeight=height;parent.postMessage({type:'miaobb:resize',height},'*')}}).observe(document.body);
   `
   doc.body.append(bridge)
   return '<!doctype html>' + doc.documentElement.outerHTML
@@ -62,13 +62,13 @@ function message(event: MessageEvent) {
     const target = event.data.backward ? items[index - 1] ?? items.at(-1) : items[index + 1] ?? items[0]
     target?.focus({ preventScroll: true })
   }
-  if (event.data?.type === 'miaobb:resize' && Number.isFinite(event.data.height) && event.data.height >= 320) height.value = event.data.height
+  if (event.data?.type === 'miaobb:resize' && Number.isFinite(event.data.height) && event.data.height >= 48) height.value = event.data.height
 }
 function sendTheme() { frame.value?.contentWindow?.postMessage({ type: 'miaobb:theme', theme: theme() }, '*') }
 const appearance = new MutationObserver(sendTheme), dark = matchMedia('(prefers-color-scheme: dark)'), motion = matchMedia('(prefers-reduced-motion: reduce)')
 onMounted(() => { initialTheme.value = theme(); window.addEventListener('message', message); appearance.observe(document.documentElement, { attributes: true, attributeFilter: ['data-appearance'] }); dark.addEventListener('change', sendTheme); motion.addEventListener('change', sendTheme) })
-watch(() => props.id, () => { generation++; port?.close(); height.value = 320; connected.value = false })
+watch(() => props.id, () => { generation++; port?.close(); height.value = 192; connected.value = false })
 onBeforeUnmount(() => { generation++; port?.close(); window.removeEventListener('message', message); appearance.disconnect(); dark.removeEventListener('change', sendTheme); motion.removeEventListener('change', sendTheme) })
 </script>
 <template><div ref="container" class="plugin-frame" :aria-busy="!connected"><UiSkeleton v-if="!connected" class="frame-skeleton" :lines="7" /><iframe v-if="documentHtml" ref="frame" :title="title" :srcdoc="documentHtml" :style="{ height: `${height}px` }" sandbox="allow-scripts allow-downloads" scrolling="no" @load="connect" /></div></template>
-<style scoped>.plugin-frame{position:relative;min-height:20rem}.frame-skeleton{position:absolute;inset:0;z-index:1;background:var(--surface);padding:.5rem}iframe{display:block;width:100%;border:0;color:inherit;background:transparent}</style>
+<style scoped>.plugin-frame{position:relative;min-height:0}.plugin-frame[aria-busy="true"]{min-height:12rem}.frame-skeleton{position:absolute;inset:0;z-index:1;background:var(--surface);padding:.5rem}iframe{display:block;width:100%;border:0;color:inherit;background:transparent}</style>

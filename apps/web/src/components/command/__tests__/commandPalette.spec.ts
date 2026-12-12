@@ -1,0 +1,255 @@
+import { mockWebPipeline } from '@test/mockWebPipeline'
+import { MockNativeTransport } from '@test/MockNativeTransport'
+import { mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { nextTick } from 'vue'
+import { createMemoryHistory, createRouter } from 'vue-router'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
+import CommandPalette from '@/components/command/CommandPalette.vue'
+import { buildCommandItems, filterCommands } from '@/components/command/commandRegistry'
+import MiniPlayerBar from '@/components/media/MiniPlayerBar.vue'
+import { EditorialTabs } from '@/components/ui'
+import { SERVICES_KEY } from '@/services/context'
+import { NativeServices } from '@/services/NativeServices'
+import { usePlayerStore } from '@/stores/player'
+import { useSettingsStore } from '@/stores/settings'
+import { useSleepTimerStore } from '@/stores/sleepTimer'
+
+async function setup() {
+  const services = new NativeServices(new MockNativeTransport({ jobTickMs: 1 }), mockWebPipeline)
+  await useAppBootstrap(services).start()
+  return services
+}
+
+async function createTestRouter() {
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/home', component: { template: '<div />' } },
+      { path: '/search', component: { template: '<div />' } },
+      { path: '/history', component: { template: '<div />' } },
+      { path: '/favorites', component: { template: '<div />' } },
+      { path: '/plugins', component: { template: '<div />' } },
+      { path: '/settings', component: { template: '<div />' } },
+    ],
+  })
+  await router.push('/home')
+  await router.isReady()
+  return router
+}
+
+describe('CommandPalette, EditorialTabs & MiniPlayerBar v2', () => {
+  beforeEach(() => {
+    if (typeof HTMLDialogElement !== 'undefined') {
+      HTMLDialogElement.prototype.showModal ??= function () { this.setAttribute('open', '') }
+      HTMLDialogElement.prototype.close ??= function () { this.removeAttribute('open') }
+    }
+    setActivePinia(createPinia())
+  })
+
+  it('builds and filters dynamic search, navigation, playback, and appearance commands', () => {
+    const baseCtx = {
+      query: '',
+      currentPath: '/home',
+      themeMode: 'system' as const,
+      hasSession: false,
+      playing: false,
+      canNext: false,
+      audioFocusMode: false,
+      danmakuEnabled: true,
+      subtitleEnabled: true,
+      sleepTimerMode: 'off' as const,
+      sleepTimerFormatted: '',
+      navigate: vi.fn(),
+      setThemeMode: vi.fn(),
+      togglePlayback: vi.fn(),
+      playNext: vi.fn(),
+      toggleAudioFocus: vi.fn(),
+      toggleDanmaku: vi.fn(),
+      toggleSubtitles: vi.fn(),
+      selectSleepTimer: vi.fn(),
+      openPlugins: vi.fn(),
+    }
+
+    const idleItems = buildCommandItems(baseCtx)
+    expect(idleItems.some((item) => item.group === 'playback')).toBe(false)
+    expect(idleItems.some((item) => item.id === 'nav:home' && item.active)).toBe(true)
+    expect(idleItems.some((item) => item.id === 'theme:dark')).toBe(true)
+
+    const activeItems = buildCommandItems({
+      ...baseCtx,
+      query: '周杰伦',
+      hasSession: true,
+      playing: true,
+      canNext: true,
+      sleepTimerMode: 'countdown',
+      sleepTimerFormatted: '14:52',
+    })
+    expect(activeItems.at(-2)!.id).toBe('search:video')
+    expect(activeItems.at(-1)!.id).toBe('search:user')
+    expect(activeItems.some((item) => item.id === 'playback:toggle' && item.title === '暂停播放')).toBe(true)
+    expect(activeItems.some((item) => item.id === 'playback:sleep-off')).toBe(true)
+
+    // S3-UXO-3: exact built-in command matches ALWAYS rank at index 0 above generic search fallbacks
+    const darkItems = buildCommandItems({ ...baseCtx, query: '深色' })
+    const darkRanked = filterCommands(darkItems, '深色')
+    expect(darkRanked.map((item) => item.id)).toEqual(['theme:dark', 'search:video', 'search:user'])
+
+    const homeItems = buildCommandItems({ ...baseCtx, query: '首页' })
+    const homeRanked = filterCommands(homeItems, '首页')
+    expect(homeRanked.map((item) => item.id)).toEqual(['nav:home', 'search:video', 'search:user'])
+
+    const queryOnlyRanked = filterCommands(activeItems, '周杰伦')
+    expect(queryOnlyRanked.map((item) => item.id)).toEqual(['search:video', 'search:user'])
+  })
+
+  it('toggles via Ctrl+K, isolates shortcuts, runs live search, theme switch, and playback commands', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const services = await setup()
+    const router = await createTestRouter()
+    const playerStore = usePlayerStore(pinia)
+    const settingsStore = useSettingsStore(pinia)
+    const sleepTimerStore = useSleepTimerStore(pinia)
+    const updateSpy = vi.spyOn(services.settings, 'update')
+
+    playerStore.replace({
+      sessionId: 'sess-1',
+      videoId: 'video-1',
+      partId: 'part-1',
+      title: '测试歌曲',
+      authorName: '歌手',
+      durationMs: 180_000,
+      positionMs: 45_000,
+      playing: true,
+      quality: 80,
+    })
+
+    const onTogglePlayback = vi.fn()
+    const onToggleAudioFocus = vi.fn()
+    const onSelectSleepTimer = vi.fn((preset) => {
+      if (preset === 15) sleepTimerStore.startCountdown(15)
+    })
+
+    const wrapper = mount(CommandPalette, {
+      attachTo: document.body,
+      global: {
+        plugins: [pinia, router],
+        provide: { [SERVICES_KEY as symbol]: services },
+      },
+      props: {
+        onTogglePlayback,
+        onToggleAudioFocus,
+        onSelectSleepTimer,
+      },
+    })
+
+    expect(playerStore.commandPaletteOpen).toBe(false)
+    expect(wrapper.find('[data-testid="command-palette"]').exists()).toBe(false)
+
+    // Ctrl+K opens palette and activates shortcut isolation
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, cancelable: true }))
+    await nextTick()
+    expect(playerStore.commandPaletteOpen).toBe(true)
+    expect(wrapper.find('[data-testid="command-palette"]').exists()).toBe(true)
+
+    // Typing query prepends search video & search UP commands; ArrowDown + Enter searches UP
+    const input = wrapper.get('input.command-input')
+    await input.setValue('林俊杰')
+    await input.trigger('keydown', { key: 'ArrowDown' })
+    await input.trigger('keydown', { key: 'Enter' })
+    await vi.waitFor(() => {
+      expect(router.currentRoute.value.path).toBe('/search')
+      expect(router.currentRoute.value.query).toEqual({ q: '林俊杰', tab: 'user' })
+    })
+    expect(playerStore.commandPaletteOpen).toBe(false)
+
+    // Cmd+K reopens; typing "深色" ranks Dark Theme at index 0 so immediate Enter executes it
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'K', metaKey: true, cancelable: true }))
+    await nextTick()
+    const input2 = wrapper.get('input.command-input')
+    await input2.setValue('深色')
+    await input2.trigger('keydown', { key: 'Enter' })
+    await vi.waitFor(() => expect(settingsStore.settings.themeMode).toBe('dark'))
+    expect(updateSpy).toHaveBeenCalledWith(expect.objectContaining({ themeMode: 'dark' }))
+
+    // Reopen and trigger playback + sleep timer via click, then Escape closes
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, cancelable: true }))
+    await nextTick()
+    const buttons = wrapper.findAll('button.command-row')
+    await buttons.find((btn) => btn.text().includes('切换纯听模式'))!.trigger('click')
+    expect(onToggleAudioFocus).toHaveBeenCalledTimes(1)
+    expect(playerStore.commandPaletteOpen).toBe(false)
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, cancelable: true }))
+    await nextTick()
+    await wrapper.findAll('button.command-row').find((btn) => btn.text().includes('定时关闭：15 分钟'))!.trigger('click')
+    expect(onSelectSleepTimer).toHaveBeenCalledWith(15)
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, cancelable: true }))
+    await nextTick()
+    await wrapper.get('input.command-input').trigger('keydown', { key: 'Escape' })
+    await nextTick()
+    expect(playerStore.commandPaletteOpen).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('supports keyboard navigation in EditorialTabs', async () => {
+    const wrapper = mount(EditorialTabs, {
+      attachTo: document.body,
+      props: {
+        modelValue: 'a',
+        ariaLabel: '测试标签',
+        items: [
+          { value: 'a', label: '推荐' },
+          { value: 'b', label: '音乐' },
+          { value: 'c', label: '现场' },
+        ],
+      },
+    })
+
+    const tabs = wrapper.findAll('[role="tab"]')
+    expect(tabs[0]!.attributes('aria-selected')).toBe('true')
+    await tabs[0]!.trigger('keydown', { key: 'ArrowRight' })
+    expect(wrapper.emitted('change')?.[0]).toEqual(['b'])
+    await tabs[0]!.trigger('keydown', { key: 'End' })
+    expect(wrapper.emitted('change')?.[1]).toEqual(['c'])
+    wrapper.unmount()
+  })
+
+  it('renders clean docked MiniPlayerBar without badge soup and exposes SleepTimer inside drawer', async () => {
+    const wrapper = mount(MiniPlayerBar, {
+      attachTo: document.body,
+      props: {
+        session: {
+          sessionId: 's1',
+          videoId: 'v1',
+          partId: 'p1',
+          title: '夜曲 Live',
+          authorName: '音乐现场',
+          durationMs: 240_000,
+          positionMs: 120_000,
+          playing: true,
+          quality: 80,
+        },
+        canNext: true,
+        sleepTimerMode: 'countdown',
+        sleepTimerPreset: 15,
+        sleepTimerFormatted: '14:52',
+      },
+    })
+
+    expect(wrapper.find('.mini-badge').exists()).toBe(false)
+    expect(wrapper.text()).toContain('夜曲 Live')
+    expect(wrapper.text()).toContain('音乐现场')
+    expect(wrapper.text()).toContain('14:52')
+
+    await wrapper.get('button[aria-label^="定时关闭"]').trigger('click')
+    await nextTick()
+    expect(wrapper.text()).toContain('15 分钟')
+    await wrapper.findAll('button').find((btn) => btn.text().includes('30 分钟'))!.trigger('click')
+    expect(wrapper.emitted('selectSleepTimer')?.[0]).toEqual([30])
+    wrapper.unmount()
+  })
+})

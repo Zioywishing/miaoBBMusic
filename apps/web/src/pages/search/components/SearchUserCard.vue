@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { UserCheck, UserPlus } from '@lucide/vue'
 import { UiButton } from '@/components/ui'
 import type { SearchUserView } from '@/pages/search/types'
@@ -16,6 +16,8 @@ const emit = defineEmits<{
 
 const avatarBroken = ref(false)
 watch(() => props.user.avatarUrl, () => { avatarBroken.value = false })
+
+const bioLine = computed(() => props.user.officialDesc || props.user.sign)
 </script>
 
 <template>
@@ -37,11 +39,12 @@ watch(() => props.user.avatarUrl, () => { avatarBroken.value = false })
         <button type="button" class="user-name" @click.stop="emit('openSpace', user.mid)">
           {{ user.name }}
         </button>
-        <span v-if="user.level > 0" class="level-badge">LV{{ user.level }}</span>
-        <span v-if="user.isLive" class="live-badge">直播中</span>
+        <span v-if="user.isLive" class="live-indicator">
+          <span class="live-dot" aria-hidden="true" />
+          <span>直播中</span>
+        </span>
       </div>
-      <p v-if="user.officialDesc" class="official-desc">{{ user.officialDesc }}</p>
-      <p class="user-sign">{{ user.sign }}</p>
+      <p class="user-sign">{{ bioLine }}</p>
       <p class="user-stats">{{ user.fansLabel }}粉丝 · {{ user.videosLabel }} 视频</p>
     </div>
 
@@ -64,26 +67,25 @@ watch(() => props.user.avatarUrl, () => { avatarBroken.value = false })
 </template>
 
 <style scoped>
-.user-card { display: grid; grid-template-columns: 3rem minmax(0, 1fr) auto; align-items: start; gap: .85rem; padding: 1rem; border: 1px solid var(--line); border-radius: .25rem; background: var(--surface); cursor: pointer; transition: background var(--motion-duration) var(--motion-easing), border-color var(--motion-duration) var(--motion-easing); }
+.user-card { display: grid; grid-template-columns: 2.75rem minmax(0, 1fr) auto; align-items: center; gap: .85rem; padding: .9rem .25rem; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: transparent; cursor: pointer; transition: background var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing); }
 .user-card:hover { background: var(--soft); }
-.avatar-wrap { width: 3rem; height: 3rem; border-radius: 50%; overflow: hidden; border: 1px solid var(--line); background: var(--soft); display: grid; place-items: center; flex-shrink: 0; }
+.user-card:active { background: var(--soft); opacity: .78; }
+.avatar-wrap { width: 2.75rem; height: 2.75rem; border-radius: 50%; overflow: hidden; border: 1px solid var(--line); background: var(--soft); display: grid; place-items: center; flex-shrink: 0; }
 .avatar { display: block; width: 100%; height: 100%; object-fit: cover; }
-.avatar-fallback { font-size: .95rem; font-weight: 600; color: var(--muted); }
-.user-body { display: grid; gap: .25rem; min-width: 0; }
-.user-head { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; min-width: 0; }
-.user-name { display: inline; min-height: 0; padding: 0; border: 0; border-radius: .15rem; background: transparent; font-size: .9rem; font-weight: 600; color: var(--ink); text-align: left; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.avatar-fallback { font-size: .92rem; font-weight: 600; color: var(--muted); }
+.user-body { display: grid; gap: .18rem; min-width: 0; }
+.user-head { display: flex; align-items: center; gap: .45rem; min-width: 0; }
+.user-name { display: inline; min-height: 0; padding: 0; border: 0; border-radius: .15rem; background: transparent; font-size: .9rem; font-weight: 600; color: var(--ink); text-align: left; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .user-name:hover { background: transparent; text-decoration: underline; }
-.level-badge, .live-badge { padding: .02rem .32rem; border: 1px solid var(--line); border-radius: .2rem; font-size: .65rem; line-height: 1.45; white-space: nowrap; flex-shrink: 0; }
-.level-badge { background: var(--soft); color: var(--muted); font-weight: 600; font-variant-numeric: tabular-nums; }
-.live-badge { background: var(--ink); border-color: var(--ink); color: var(--surface); font-weight: 550; }
-.official-desc { font-size: .72rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.user-sign { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: .78rem; color: var(--muted); line-height: 1.45; }
-.user-stats { font-size: .74rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.live-indicator { display: inline-flex; align-items: center; gap: .3rem; font-size: .72rem; color: var(--muted); white-space: nowrap; flex-shrink: 0; }
+.live-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--ink); flex-shrink: 0; }
+.user-sign { font-size: .78rem; color: var(--muted); line-height: 1.4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.user-stats { font-size: .74rem; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .user-action { flex-shrink: 0; align-self: center; }
-.follow-btn { min-width: 5.25rem; font-size: .78rem; padding: .35rem .7rem; white-space: nowrap; }
-@media (max-width: 480px) {
-  .user-card { grid-template-columns: 2.75rem minmax(0, 1fr); gap: .75rem; padding: .85rem; }
-  .avatar-wrap { width: 2.75rem; height: 2.75rem; }
-  .user-action { grid-column: 1 / -1; justify-self: end; }
+.follow-btn { min-width: 4.5rem; min-height: 2.5rem; font-size: .78rem; padding: .35rem .65rem; white-space: nowrap; }
+.follow-btn svg { width: .9rem; height: .9rem; }
+@media (max-width: 420px) {
+  .user-card { gap: .65rem; padding: .85rem .15rem; }
+  .follow-btn { min-width: 4.25rem; padding: .35rem .55rem; font-size: .76rem; }
 }
 </style>

@@ -14,5 +14,5 @@ export async function buildPluginPanel(entryPath, htmlPath) {
     readFile(join(root, 'packages/ui/src/tokens.css'), 'utf8'),
     readFile(join(root, 'packages/ui/src/styles.css'), 'utf8'),
   ])
-  return html.replace('__PLUGIN_UI_STYLES__', tokens + '\n' + styles).replace('__PLUGIN_PANEL__', javascript.outputFiles[0].text)
+  return html.replace('__PLUGIN_UI_STYLES__', () => tokens + '\n' + styles).replace('__PLUGIN_PANEL__', () => javascript.outputFiles[0].text)
 }

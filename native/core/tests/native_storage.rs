@@ -137,3 +137,91 @@ fn persists_deduplicates_and_caps_search_history() {
     reopened.clear_search_history().unwrap();
     assert!(reopened.load_search_history().unwrap().is_empty());
 }
+
+#[test]
+fn persists_sorts_truncates_and_caps_loop_bookmarks() {
+    use miaobb_native_core::infrastructure::storage::sqlite::StoredLoopBookmark;
+
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("user-data.sqlite3");
+    let store = SqliteUserDataStore::open(&database).unwrap();
+
+    // Auto-generated default label when blank
+    let (auto_item, _) = store
+        .save_loop_bookmark(StoredLoopBookmark {
+            id: "b-auto".into(),
+            video_id: "BV1LOOP".into(),
+            part_id: Some("1001".into()),
+            label: "   ".into(),
+            start_ms: 65_000,
+            end_ms: 85_000,
+            created_at: 100,
+        })
+        .unwrap();
+    assert_eq!(auto_item.label, "片段 01:05–01:25");
+
+    // Truncates CJK label cleanly to 40 Unicode chars
+    let long_label = "副歌高音练习".repeat(10); // 60 chars
+    let (trunc_item, scoped) = store
+        .save_loop_bookmark(StoredLoopBookmark {
+            id: "b-early".into(),
+            video_id: "BV1LOOP".into(),
+            part_id: Some("1001".into()),
+            label: long_label,
+            start_ms: 12_000,
+            end_ms: 25_000,
+            created_at: 200,
+        })
+        .unwrap();
+    assert_eq!(trunc_item.label.chars().count(), 40);
+    // Sorted ascending by start_ms
+    assert_eq!(scoped.len(), 2);
+    assert_eq!(scoped[0].id, "b-early");
+    assert_eq!(scoped[1].id, "b-auto");
+
+    // Different partId is isolated from the 50-bookmark cap
+    store
+        .save_loop_bookmark(StoredLoopBookmark {
+            id: "b-p2".into(),
+            video_id: "BV1LOOP".into(),
+            part_id: Some("1002".into()),
+            label: "P2 副歌".into(),
+            start_ms: 10_000,
+            end_ms: 20_000,
+            created_at: 50,
+        })
+        .unwrap();
+
+    // Insert 55 bookmarks into part 1001 -> capped at 50 (oldest created_at evicted)
+    for i in 0..55_u64 {
+        store
+            .save_loop_bookmark(StoredLoopBookmark {
+                id: format!("b-cap-{i:02}"),
+                video_id: "BV1LOOP".into(),
+                part_id: Some("1001".into()),
+                label: format!("段 {i}"),
+                start_ms: 100_000 + i * 1_000,
+                end_ms: 100_500 + i * 1_000,
+                created_at: 1_000 + i,
+            })
+            .unwrap();
+    }
+    let part1 = store.load_loop_bookmarks("BV1LOOP", Some("1001")).unwrap();
+    assert_eq!(part1.len(), 50);
+    assert!(!part1.iter().any(|b| b.id == "b-auto"));
+    assert_eq!(
+        store.load_loop_bookmarks("BV1LOOP", Some("1002")).unwrap().len(),
+        1
+    );
+
+    // Remove by id without video_id and reopen database to verify SQLite durability
+    store.remove_loop_bookmark(None, None, "b-p2").unwrap();
+    drop(store);
+
+    let reopened = SqliteUserDataStore::open(&database).unwrap();
+    assert!(reopened.load_loop_bookmarks("BV1LOOP", Some("1002")).unwrap().is_empty());
+    assert_eq!(
+        reopened.load_loop_bookmarks("BV1LOOP", Some("1001")).unwrap().len(),
+        50
+    );
+}

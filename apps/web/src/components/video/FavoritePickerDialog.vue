@@ -271,7 +271,7 @@ function onClose() {
             <span>B 站云端收藏夹</span>
           </h3>
 
-          <div v-if="!isAuthenticated" class="cloud-login-prompt">
+          <div v-if="!isAuthenticated" class="cloud-inline-state">
             <p>登录后可同步到 B 站云端收藏夹</p>
             <UiButton class="text-button" @click="goLogin">去登录</UiButton>
           </div>
@@ -280,11 +280,11 @@ function onClose() {
             <UiSkeleton v-for="idx in 3" :key="idx" height="2.25rem" />
           </div>
 
-          <div v-else-if="cloudStatus === 'error'" class="cloud-error" role="alert">
+          <div v-else-if="cloudStatus === 'error'" class="cloud-inline-state" role="alert">
             <p>{{ cloudError }}</p>
             <div class="inline-actions">
               <UiButton v-if="cloudAuthExpired" class="primary" @click="goLogin">去登录</UiButton>
-              <UiButton v-else @click="loadCloudFolders">重试</UiButton>
+              <UiButton v-else class="text-button" @click="loadCloudFolders">重试</UiButton>
             </div>
           </div>
 
@@ -301,16 +301,14 @@ function onClose() {
                 @change="checked => toggleCloud(folder.id, checked)"
               />
               <span class="folder-name">{{ folder.title }}</span>
-              <span v-if="folder.isPrivate" class="private-badge" aria-label="私密收藏夹" title="私密收藏夹">
-                <Lock aria-hidden="true" />
-              </span>
+              <Lock v-if="folder.isPrivate" class="private-lock" aria-label="私密收藏夹" title="私密收藏夹" />
               <span class="folder-count">{{ folder.mediaCount }}</span>
             </label>
           </div>
 
           <p v-else class="section-empty">暂无云端收藏夹</p>
 
-          <div v-if="cloudError && cloudStatus === 'ready'" class="deal-error" role="alert">
+          <div v-if="cloudError && cloudStatus === 'ready'" class="cloud-inline-state is-error" role="alert">
             <span>{{ cloudError }}</span>
             <div class="inline-actions">
               <UiButton v-if="cloudAuthExpired" class="text-button" @click="goLogin">去登录</UiButton>
@@ -329,21 +327,21 @@ function onClose() {
 </template>
 
 <style scoped>
-.picker-sections { display: grid; gap: 1.25rem; }
-.picker-section { display: grid; gap: .6rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+.picker-sections { display: grid; gap: 1.15rem; }
+.picker-section { display: grid; gap: .5rem; padding-top: 1rem; border-top: 1px solid var(--line); }
 .picker-section:first-child { padding-top: 0; border-top: 0; }
-.section-heading { display: inline-flex; align-items: center; gap: .45rem; font-size: .8rem; font-weight: 550; color: var(--muted); }
-.section-icon { width: .9rem; height: .9rem; }
-.folder-list { display: grid; gap: .15rem; max-height: 12rem; overflow-y: auto; }
-.folder-row { display: flex; align-items: center; gap: .55rem; min-height: 2.5rem; padding: .2rem .25rem; border-radius: .25rem; cursor: pointer; font-size: .85rem; }
+.section-heading { display: inline-flex; align-items: center; gap: .45rem; font-size: .78rem; font-weight: 500; color: var(--muted); }
+.section-icon { width: .88rem; height: .88rem; }
+.folder-list { display: grid; gap: .1rem; max-height: 12.5rem; overflow-y: auto; }
+.folder-row { display: flex; align-items: center; gap: .55rem; min-height: 2.75rem; padding: .2rem .35rem; border-radius: .25rem; cursor: pointer; font-size: .85rem; transition: background var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing); }
 .folder-row:hover { background: var(--soft); }
+.folder-row:active { background: var(--soft); opacity: .78; }
 .folder-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
-.private-badge { display: inline-flex; align-items: center; color: var(--muted); flex-shrink: 0; }
-.private-badge svg { width: .8rem; height: .8rem; }
+.private-lock { width: .78rem; height: .78rem; color: var(--muted); flex-shrink: 0; }
 .folder-count { font-size: .75rem; color: var(--muted); font-variant-numeric: tabular-nums; flex-shrink: 0; }
 .cloud-skeletons { display: grid; gap: .5rem; }
-.cloud-login-prompt, .cloud-error, .deal-error { display: flex; align-items: center; justify-content: space-between; gap: .75rem; padding: .6rem .75rem; border: 1px solid var(--line); border-radius: .25rem; background: var(--soft); font-size: .8rem; color: var(--muted); }
-.deal-error { color: #b44137; }
+.cloud-inline-state { display: flex; align-items: center; justify-content: space-between; gap: .75rem; padding: .5rem 0; font-size: .8rem; color: var(--muted); }
+.cloud-inline-state.is-error { color: var(--error, #b44137); }
 .inline-actions { display: flex; align-items: center; gap: .5rem; flex-shrink: 0; }
 .section-empty { font-size: .8rem; color: var(--muted); padding: .25rem 0; }
 .section-message { font-size: .78rem; color: var(--muted); }

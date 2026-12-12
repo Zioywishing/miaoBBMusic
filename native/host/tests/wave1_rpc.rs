@@ -5,7 +5,7 @@ use miaobb_native_core::domain::catalog::{
     CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CommentEmote,
     CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest,
     DanmakuSendResult, FeedPage, HotSearchItem, InteractResult, SearchPage, SearchUsersPage,
-    SpaceProfile, SpaceVideosPage, VideoDetail, VideoPart, VideoRelation, VideoStats, VideoSummary,
+    SpaceProfile, SpaceVideosPage, SubtitleCue, SubtitleTracksPage, VideoDetail, VideoPart, VideoRelation, VideoStats, VideoSummary,
 };
 use miaobb_native_core::infrastructure::bilibili::QrLogin;
 use miaobb_native_core::infrastructure::storage::sqlite::SqliteUserDataStore;
@@ -394,6 +394,24 @@ impl SourceAdapter for MockSource {
         })
     }
 
+    async fn subtitle_tracks(
+        &self,
+        bvid: Option<&str>,
+        _aid: Option<u64>,
+        cid: u64,
+    ) -> Result<SubtitleTracksPage, SourceError> {
+        Ok(SubtitleTracksPage {
+            bvid: bvid.unwrap_or("").to_owned(),
+            cid,
+            need_login: false,
+            tracks: Vec::new(),
+        })
+    }
+
+    async fn fetch_subtitle_cues(&self, _url: &str) -> Result<Vec<SubtitleCue>, SourceError> {
+        Ok(Vec::new())
+    }
+
     fn session(&self) -> Option<String> {
         None
     }
@@ -613,17 +631,20 @@ async fn settings_update_persists_extended_wave1_preferences_across_restart() {
     assert_eq!(updated["autoNext"], true);
     assert_eq!(updated["playMode"], "shuffle");
     assert_eq!(updated["danmaku"]["opacity"], 0.85);
-    assert_eq!(updated["audioEffects"]["preset"], "live");
+    // Legacy audioEffects patches are silently tolerated without error and never emitted
+    assert!(updated.get("audioEffects").is_none());
     drop(host);
 
-    // Reload with a fresh NativeHost and verify bootstrap snapshot + settings persistence
-    let restarted = NativeHost::with_parts(
-        config,
-        SqliteUserDataStore::open(&db_path).unwrap(),
-        Arc::new(MockSource),
-    )
-    .await
-    .unwrap();
+    // Reload with a fresh NativeHost (even if SQLite holds a legacy extra key) and verify persistence
+    let legacy_store = SqliteUserDataStore::open(&db_path).unwrap();
+    let mut stored_settings = legacy_store.load_settings().unwrap();
+    stored_settings
+        .extra
+        .insert("audioEffects".into(), json!({ "preset": "rock", "bands": [3, 2, 1] }));
+    legacy_store.save_settings(&stored_settings).unwrap();
+    let restarted = NativeHost::with_parts(config, legacy_store, Arc::new(MockSource))
+        .await
+        .unwrap();
     let snapshot = rpc(&restarted, "app.getCoreSnapshot", json!({})).await;
     let settings = &snapshot["settings"];
     assert_eq!(settings["resumePlayback"], false);
@@ -632,16 +653,16 @@ async fn settings_update_persists_extended_wave1_preferences_across_restart() {
     assert_eq!(settings["autoNext"], true);
     assert_eq!(settings["playMode"], "shuffle");
     assert_eq!(settings["danmaku"]["enabled"], true);
-    assert_eq!(settings["audioEffects"]["eqGains"], json!([2, 1, 0, -1, 2]));
+    assert!(settings.get("audioEffects").is_none());
 
     // Verify passing null clears an optional key without affecting others
     let cleared = rpc(
         &restarted,
         "settings.update",
-        json!({ "audioEffects": null, "followSystem": true }),
+        json!({ "danmaku": null, "followSystem": true }),
     )
     .await;
     assert_eq!(cleared["followSystem"], true);
     assert_eq!(cleared["themeMode"], "dark");
-    assert!(cleared.get("audioEffects").is_none());
+    assert!(cleared.get("danmaku").is_none());
 }

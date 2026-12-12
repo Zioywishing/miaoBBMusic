@@ -1,26 +1,7 @@
 import { defineStore } from 'pinia'
-import {
-  DEFAULT_AUDIO_EFFECTS_STATE,
-  type AppSettings,
-  type AudioEffectsState,
-  type ThemeMode,
-} from '@/types/app'
+import type { AppSettings, ThemeMode } from '@/types/app'
 import { DEFAULT_DANMAKU_SETTINGS, type DanmakuSettings } from '@/types/danmaku'
 import type { PlayMode } from '@/types/queue'
-
-function cloneAudioEffects(source?: Partial<AudioEffectsState>): AudioEffectsState {
-  const bands = Array.isArray(source?.bands) && source.bands.length === 10
-    ? [...source.bands]
-    : [...DEFAULT_AUDIO_EFFECTS_STATE.bands]
-  return {
-    enabled: source?.enabled ?? DEFAULT_AUDIO_EFFECTS_STATE.enabled,
-    preset: source?.preset ?? DEFAULT_AUDIO_EFFECTS_STATE.preset,
-    bands,
-    bassBoost: source?.bassBoost ?? DEFAULT_AUDIO_EFFECTS_STATE.bassBoost,
-    stereoWidth: source?.stereoWidth ?? DEFAULT_AUDIO_EFFECTS_STATE.stereoWidth,
-    reverb: source?.reverb ?? DEFAULT_AUDIO_EFFECTS_STATE.reverb,
-  }
-}
 
 function cloneDanmaku(source?: Partial<DanmakuSettings>): DanmakuSettings {
   return {
@@ -37,7 +18,8 @@ function createDefaultSettings(): AppSettings {
     autoNext: true,
     playMode: 'order',
     danmaku: cloneDanmaku(),
-    audioEffects: cloneAudioEffects(),
+    subtitleEnabled: true,
+    subtitlePreferredLan: 'zh-CN',
   }
 }
 
@@ -97,7 +79,10 @@ function normalizeSettings(input: Partial<AppSettings>, base: AppSettings, curre
     autoNext: typeof input.autoNext === 'boolean' ? input.autoNext : base.autoNext,
     playMode,
     danmaku: input.danmaku ? cloneDanmaku({ ...base.danmaku, ...input.danmaku }) : cloneDanmaku(base.danmaku),
-    audioEffects: input.audioEffects ? cloneAudioEffects(input.audioEffects) : cloneAudioEffects(base.audioEffects),
+    subtitleEnabled: typeof input.subtitleEnabled === 'boolean' ? input.subtitleEnabled : base.subtitleEnabled,
+    subtitlePreferredLan: typeof input.subtitlePreferredLan === 'string' && input.subtitlePreferredLan.trim()
+      ? input.subtitlePreferredLan.trim()
+      : base.subtitlePreferredLan,
   }
 }
 

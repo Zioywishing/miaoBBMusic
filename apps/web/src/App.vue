@@ -5,6 +5,7 @@ import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
 import { useMobileNavigation } from '@/app/navigation/useMobileNavigation'
 import AppShell from '@/components/app-shell/AppShell.vue'
 import PageTransition from '@/components/app-shell/PageTransition.vue'
+import CommandPalette from '@/components/command/CommandPalette.vue'
 import MediaPlayer from '@/components/media/MediaPlayer.vue'
 import MiniPlayerBar from '@/components/media/MiniPlayerBar.vue'
 import { UiSpinner } from '@/components/ui'
@@ -14,17 +15,34 @@ import { useMediaStore } from '@/stores/media'
 import { usePlayerStore } from '@/stores/player'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
+import { useSleepTimerStore, type SleepTimerPreset } from '@/stores/sleepTimer'
+import { useSubtitlesStore } from '@/stores/subtitles'
+import type { MediaPlayerExposed } from '@/types/app'
 
+type MediaPlayerBridge = Partial<MediaPlayerExposed> & {
+  removeQueueItem?: (index: number) => void
+  cyclePlayMode?: () => void
+  toggleAutoNext?: (enabled: boolean) => void
+  clearQueue?: () => void
+  openPlugins?: () => void
+}
+
+const services = useServices()
 const app = useAppStore()
 const player = usePlayerStore()
 const mediaStore = useMediaStore()
 const queueStore = useQueueStore()
 const settings = useSettingsStore()
+const sleepTimer = useSleepTimerStore()
+const subtitles = useSubtitlesStore()
 const route = useRoute()
 const router = useRouter()
-const bootstrap = useAppBootstrap(useServices())
+const bootstrap = useAppBootstrap(services)
 
 const mediaPlayerRef = ref<InstanceType<typeof MediaPlayer> | null>(null)
+const playerBridge = computed<MediaPlayerBridge | null>(
+  () => mediaPlayerRef.value as unknown as MediaPlayerBridge | null,
+)
 const immersive = computed(() => player.expanded)
 
 const showMiniPlayer = computed(
@@ -56,7 +74,74 @@ function openMiniPlayerVideo() {
 }
 
 function closeMiniPlayer() {
+  if (playerBridge.value?.selectSleepPreset) {
+    playerBridge.value.selectSleepPreset(0)
+  } else {
+    sleepTimer.cancel()
+  }
   player.replace(null)
+}
+
+function handleToggleAudioFocus() {
+  if (playerBridge.value?.toggleAudioFocus) {
+    playerBridge.value.toggleAudioFocus()
+    return
+  }
+  player.toggleAudioFocusMode()
+}
+
+function handleToggleDanmaku() {
+  if (playerBridge.value?.toggleDanmaku) {
+    playerBridge.value.toggleDanmaku()
+    return
+  }
+  const previous = settings.settings
+  const nextDanmaku = { ...previous.danmaku, enabled: !previous.danmaku.enabled }
+  settings.replace({ ...previous, danmaku: nextDanmaku })
+  void services.settings
+    .update({ danmaku: nextDanmaku })
+    .then((next) => settings.replace(next))
+    .catch(() => settings.replace(previous))
+}
+
+function handleToggleSubtitles() {
+  if (playerBridge.value?.toggleSubtitles) {
+    playerBridge.value.toggleSubtitles()
+    return
+  }
+  const previous = settings.settings
+  const nextEnabled = !previous.subtitleEnabled
+  settings.replace({ ...previous, subtitleEnabled: nextEnabled })
+  subtitles.setPreference(nextEnabled)
+  void services.settings
+    .update({ subtitleEnabled: nextEnabled })
+    .then((next) => settings.replace(next))
+    .catch(() => {
+      settings.replace(previous)
+      subtitles.setPreference(previous.subtitleEnabled)
+    })
+}
+
+function handleSelectSleepTimer(preset: SleepTimerPreset) {
+  if (playerBridge.value?.selectSleepPreset) {
+    playerBridge.value.selectSleepPreset(preset)
+    return
+  }
+  if (preset === 0) {
+    sleepTimer.cancel()
+  } else if (preset === 'end-of-track') {
+    sleepTimer.startEndOfTrack()
+  } else {
+    sleepTimer.startCountdown(preset)
+  }
+}
+
+function handleOpenPlugins() {
+  if (playerBridge.value?.openPlugins) {
+    playerBridge.value.openPlugins()
+    return
+  }
+  void router.push('/plugins')
 }
 
 useMobileNavigation()
@@ -99,27 +184,41 @@ onBeforeUnmount(bootstrap.stop)
             :buffering="player.buffering"
             :playback-error="player.playbackError"
             :loop-active="player.loopActive"
-            :eq-enabled="settings.settings.audioEffects.enabled"
             :parts="miniParts"
             :queue-items="queueStore.items"
             :current-queue-index="queueStore.currentIndex"
             :play-mode="queueStore.playMode"
             :auto-next="queueStore.autoNext"
             :can-next="player.canNext"
+            :sleep-timer-mode="sleepTimer.mode"
+            :sleep-timer-preset="sleepTimer.preset"
+            :sleep-timer-formatted="sleepTimer.formattedRemaining"
+            :sleep-timer-fading="sleepTimer.fading"
             @open="openMiniPlayerVideo"
-            @toggle="mediaPlayerRef?.togglePlayback()"
-            @next="mediaPlayerRef?.playNext()"
+            @toggle="playerBridge?.togglePlayback?.()"
+            @next="playerBridge?.playNext?.()"
             @close="closeMiniPlayer"
-            @select-part="mediaPlayerRef?.selectPart($event)"
-            @select-queue-item="mediaPlayerRef?.selectQueueItem($event)"
-            @remove-queue-item="mediaPlayerRef?.removeQueueItem($event)"
-            @cycle-play-mode="mediaPlayerRef?.cyclePlayMode()"
-            @toggle-auto-next="mediaPlayerRef?.toggleAutoNext($event)"
-            @clear-queue="mediaPlayerRef?.clearQueue()"
+            @select-part="playerBridge?.selectPart?.($event)"
+            @select-queue-item="playerBridge?.selectQueueItem?.($event)"
+            @remove-queue-item="playerBridge?.removeQueueItem?.($event)"
+            @cycle-play-mode="playerBridge?.cyclePlayMode?.()"
+            @toggle-auto-next="playerBridge?.toggleAutoNext?.($event)"
+            @clear-queue="playerBridge?.clearQueue?.()"
+            @select-sleep-timer="handleSelectSleepTimer"
           />
         </Transition>
       </template>
     </AppShell>
+
+    <CommandPalette
+      :on-toggle-playback="() => playerBridge?.togglePlayback?.()"
+      :on-play-next="() => playerBridge?.playNext?.()"
+      :on-toggle-audio-focus="handleToggleAudioFocus"
+      :on-toggle-danmaku="handleToggleDanmaku"
+      :on-toggle-subtitles="handleToggleSubtitles"
+      :on-select-sleep-timer="handleSelectSleepTimer"
+      :on-open-plugins="handleOpenPlugins"
+    />
 
     <div
       v-if="player.session"
@@ -133,29 +232,33 @@ onBeforeUnmount(bootstrap.stop)
 </template>
 
 <style>
-:root { font-family: "Inter", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif; font-synthesis: none; line-height: 1.5; color: var(--ink); background: var(--surface); color-scheme: light; }
+:root { font-family: "Inter", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif; font-synthesis: none; line-height: 1.5; color: var(--ink); background: var(--surface); color-scheme: light; --error: #b44137; }
 :root:has(.shell.immersive) { background: #000; }
 body { margin: 0; }
 html, body, #app { min-width: 320px; height: 100%; overflow: hidden; }
 button, input, select { font: inherit; }
 button, a, input, select, summary { -webkit-tap-highlight-color: transparent; }
 button { display: inline-flex; justify-content: center; align-items: center; gap: .45rem; min-height: 2.5rem; padding: .4rem .9rem; border: 1px solid var(--line); border-radius: .25rem; background: var(--surface); color: var(--ink); cursor: pointer; }
-button:hover { background: var(--soft); }button:active:not(:disabled) { filter: brightness(.9); }button:disabled { opacity: .45; cursor: default; }
+button:hover { background: var(--soft); }
+button:active:not(:disabled) { background: var(--soft); opacity: .78; }
+button:disabled { opacity: .45; cursor: default; }
 button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 4px; }
 a { color: inherit; text-underline-offset: .25em; }svg { width: 1.1rem; height: 1.1rem; flex-shrink: 0; stroke-width: 1.5; }
 input, select { min-width: 0; color: inherit; accent-color: var(--ink); }select { max-width: 100%; background: var(--surface); border: 0; padding: .5rem; }
 input[type=text] { padding: .65rem .75rem; border: 1px solid var(--line); border-radius: .25rem; background: var(--surface); }
 h1, h2, h3, p { margin: 0; }h1 { font-size: 1.3rem; line-height: 1.5; font-weight: 600; }h2 { font-size: 1rem; font-weight: 550; }
-.primary { background: var(--ink); color: var(--surface); border-color: var(--ink); }.primary:hover { opacity: .85; background: var(--ink); }
-.icon-button { width: 2.5rem; padding: .5rem; border: 0; background: transparent; }.text-button { padding: .5rem 0; background: transparent; border: 0; color: var(--muted); }
+.primary { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+.primary:hover { opacity: .85; background: var(--ink); }
+.primary:active:not(:disabled) { background: var(--ink); opacity: .78; }
+.icon-button { width: 2.5rem; padding: .5rem; border: 0; background: transparent; }
+.text-button { padding: .5rem 0; background: transparent; border: 0; color: var(--muted); }
 .empty-state { display: grid; justify-items: center; align-content: center; gap: 1rem; min-height: 45vh; color: var(--muted); font-size: .85rem; text-align: center; }
-.message { margin-top: 1rem; color: var(--muted); font-size: .8rem; }.error { color: #b44137; }
+.message { margin-top: 1rem; color: var(--muted); font-size: .8rem; }.error { color: var(--error, #b44137); }
 .launch-state { display: grid; justify-items: center; align-content: center; gap: 1rem; min-height: 100dvh; font-size: .85rem; }.launch-state p { color: var(--muted); }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
 .player-background-dock { position: fixed; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; visibility: hidden; overflow: hidden; }
 .mini-player-motion-enter-active, .mini-player-motion-leave-active { transition: opacity var(--motion-duration) var(--motion-easing), transform var(--motion-duration) var(--motion-easing); }
-.mini-player-motion-enter-from, .mini-player-motion-leave-to { opacity: 0; transform: translate(-50%, 1rem); }
-@media (max-width: 600px) { .mini-player-motion-enter-from, .mini-player-motion-leave-to { transform: translateY(1rem); } }
+.mini-player-motion-enter-from, .mini-player-motion-leave-to { opacity: 0; transform: translateY(1rem); }
 .fade-enter-active, .fade-leave-active { transition: opacity var(--motion-duration) var(--motion-easing); }
 .fade-enter-from, .fade-leave-to { opacity: 0; }
 .panel-enter-active, .panel-leave-active { transition: transform var(--motion-duration) var(--motion-easing); }
@@ -170,7 +273,7 @@ h1, h2, h3, p { margin: 0; }h1 { font-size: 1.3rem; line-height: 1.5; font-weigh
 .dialog-motion-enter-from, .dialog-motion-leave-to { opacity: 0; transform: translateY(.5rem) scale(.98); }
 .dialog-motion-enter-from::backdrop, .dialog-motion-leave-to::backdrop { opacity: 0; }
 .dialog-motion-leave-active { pointer-events: none; }
-:root[data-appearance="dark"] { color-scheme: dark; --ink: #ededed; --muted: #929292; --line: #303030; --surface: #161616; --soft: #222; --focus: #aaa; }
-@media (prefers-color-scheme: dark) { :root[data-appearance="system"] { color-scheme: dark; --ink: #ededed; --muted: #929292; --line: #303030; --surface: #161616; --soft: #222; --focus: #aaa; } }
+:root[data-appearance="dark"] { color-scheme: dark; --ink: #eeeeee; --muted: #9a9a9a; --line: #2b2b2b; --surface: #141414; --soft: #202020; --focus: #b8b8b8; --error: #e07a70; }
+@media (prefers-color-scheme: dark) { :root[data-appearance="system"] { color-scheme: dark; --ink: #eeeeee; --muted: #9a9a9a; --line: #2b2b2b; --surface: #141414; --soft: #202020; --focus: #b8b8b8; --error: #e07a70; } }
 @media (prefers-reduced-motion: reduce) { :root { --motion-duration: 0s; } *, *::before, *::after { scroll-behavior: auto !important; } }
 </style>

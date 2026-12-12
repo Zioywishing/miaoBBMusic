@@ -16,14 +16,21 @@ onActivated(() => { if (scroller.value) scroller.value.scrollTop = scrollTop })
 </script>
 <template><div ref="scroller" class="page-frame" :class="{ 'is-immersive': immersive, 'is-wide': wide }" :data-page-ready="ready" :data-page-path="path" :data-page-depth="depth" :data-page-order="order"><div class="page-body"><slot /></div></div></template>
 <style scoped>
-.page-frame { position: absolute; inset: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable both-edges; padding: 1.75rem 2.5rem calc(4rem + var(--mini-player-offset, 0px)); background: var(--surface); --page-height: calc(100svh - var(--bar-height) - 5.75rem); }
+.page-frame { position: absolute; inset: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable both-edges; padding: 1.5rem 2.5rem calc(3.5rem + var(--mini-player-offset, 0px)); background: var(--surface); --page-height: calc(100svh - var(--bar-height) - 5rem); }
 .page-body { width: min(100%, 61rem); min-height: var(--page-height); margin: 0 auto; }
 .is-wide > .page-body { width: min(100%, 78rem); }
 .page-frame.is-immersive { position: fixed; inset: 0; padding: 0; overflow: hidden; scrollbar-gutter: auto; background: transparent; }
 .is-immersive .page-body { width: 100%; height: 100%; min-height: 0; margin: 0; }
 @media (max-height: 760px) and (min-width: 751px) {
-  .page-frame { padding-top: 1rem; --page-height: calc(100svh - var(--bar-height) - 4.5rem); }
+  .page-frame { padding-top: 1rem; --page-height: calc(100svh - var(--bar-height) - 4.25rem); }
   .page-frame.is-immersive { padding: 0; }
 }
-@media (max-width: 750px) { .page-frame { padding: 1.5rem 1.25rem calc(2rem + var(--mini-player-offset, 0px)); --page-height: calc(100svh - var(--bar-height) - 3.5rem); }.page-frame.is-immersive { padding: 0; } }
+@media (max-width: 750px) {
+  .page-frame { padding: 1.25rem 1.25rem calc(2rem + var(--mini-player-offset, 0px)); --page-height: calc(100svh - var(--bar-height) - 3.25rem); }
+  .page-frame.is-immersive { padding: 0; }
+}
+@media (max-width: 420px) {
+  .page-frame { padding: 1rem .85rem calc(2rem + var(--mini-player-offset, 0px)); }
+  .page-frame.is-immersive { padding: 0; }
+}
 </style>

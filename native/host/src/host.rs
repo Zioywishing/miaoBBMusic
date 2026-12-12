@@ -1,9 +1,9 @@
-use std::collections::{HashMap,HashSet};
+use std::collections::{HashMap,HashSet,VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc,Mutex};
 use miaobb_contracts::generated::{HybridErrorDto,HybridRequestEnvelope,HybridResponseEnvelope};
-use miaobb_native_core::domain::catalog::{CommentItem,DanmakuSendRequest,VideoDetail,VideoSummary};
-use miaobb_native_core::infrastructure::{bilibili::{BilibiliError,normalize_image_url},cache::NativeFileCache,media_gateway::NativeMediaGateway,storage::sqlite::{AppSettings,SqliteUserDataStore,StoredFavoriteVideo,StoredWatchHistoryItem}};
+use miaobb_native_core::domain::catalog::{CommentItem,DanmakuSendRequest,SubtitleCue,VideoDetail,VideoSummary};
+use miaobb_native_core::infrastructure::{bilibili::{BilibiliError,normalize_image_url,normalize_subtitle_fetch_url},cache::NativeFileCache,media_gateway::NativeMediaGateway,storage::sqlite::{AppSettings,SqliteUserDataStore,StoredFavoriteVideo,StoredLoopBookmark,StoredWatchHistoryItem}};
 use qrcode::{QrCode,render::svg};
 use serde::Deserialize;
 use serde_json::{Value,json};
@@ -51,7 +51,7 @@ pub enum HostError {
     #[error("invalid payload")]InvalidPayload,
 }
 struct NativeSource {urls:Vec<String>}
-struct HostState {auth:Option<SourceUser>,qr_key:Option<String>,revision:u64,videos:HashMap<String,VideoDetail>,video_summaries:HashMap<String,VideoSummary>,video_aids:HashMap<String,u64>,cover_urls:HashMap<String,String>,conditions:Value}
+struct HostState {auth:Option<SourceUser>,qr_key:Option<String>,revision:u64,videos:HashMap<String,VideoDetail>,video_summaries:HashMap<String,VideoSummary>,video_aids:HashMap<String,u64>,cover_urls:HashMap<String,String>,subtitle_cache:HashMap<String,Vec<SubtitleCue>>,subtitle_cache_order:VecDeque<String>,conditions:Value}
 pub struct NativeHost {
     events:Arc<crate::events::Events>,
     native_sources:Mutex<HashMap<String,NativeSource>>,pub(crate) plugins:crate::plugin_service::PluginService,
@@ -77,7 +77,7 @@ impl NativeHost {
         let server=gateway.clone();tokio::spawn(async move {let _=server.serve().await;});
         let auth=source.current_user().await.unwrap_or(None).map(|mut user| {user.avatar_url=gateway.register_remote(&user.avatar_url,"image/jpeg",source.session().as_deref()).unwrap_or_default();user});
         let host=Arc::new(Self {events:Arc::new(crate::events::Events::default()),native_sources:Mutex::new(HashMap::new()),plugins:crate::plugin_service::PluginService::new(&config.data_dir)?,config,source,store:Mutex::new(store),cache,gateway,
-            state:Arc::new(Mutex::new(HostState {auth,qr_key:None,revision:1,videos:HashMap::new(),video_summaries:HashMap::new(),video_aids:HashMap::new(),cover_urls:HashMap::new(),conditions:json!({"charging":false,"unmetered":false,"idle":false})})),_directory_lock:directory_lock});
+            state:Arc::new(Mutex::new(HostState {auth,qr_key:None,revision:1,videos:HashMap::new(),video_summaries:HashMap::new(),video_aids:HashMap::new(),cover_urls:HashMap::new(),subtitle_cache:HashMap::new(),subtitle_cache_order:VecDeque::new(),conditions:json!({"charging":false,"unmetered":false,"idle":false})})),_directory_lock:directory_lock});
         Ok(host)
     }
     pub fn update_platform_state(&self,value:Value) {if value.is_object() {let mut state=self.state.lock().unwrap();if state.conditions==value {return;}state.conditions=value;drop(state);self.events.publish("system.conditions");}}
@@ -206,7 +206,7 @@ impl NativeHost {
                 "capabilities": [
                     "auth", "search", "favorites", "settings", "plugins",
                     "web-media-pipeline", "feed", "comments", "danmaku", "space", "history",
-                    "cloud-favorites", "danmaku-send", "search-users"
+                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks"
                 ],
             })),
             "app.getBootstrapSnapshot" => self.bootstrap(),
@@ -238,6 +238,11 @@ impl NativeHost {
             "cloudFavorites.folders" | "fav.cloud.folders" => self.cloud_favorites_folders(&payload).await,
             "cloudFavorites.resources" | "fav.cloud.resources" => self.cloud_favorites_resources(&payload).await,
             "cloudFavorites.deal" | "fav.cloud.deal" => self.cloud_favorites_deal(&payload).await,
+            "subtitles.list" | "subtitle.tracks" => self.subtitles_list(&payload).await,
+            "subtitles.fetch" | "subtitle.fetch" => self.subtitles_fetch(&payload).await,
+            "bookmarks.list" => self.bookmarks_list(&payload),
+            "bookmarks.save" => self.bookmarks_save(&payload),
+            "bookmarks.remove" | "bookmarks.delete" => self.bookmarks_remove(&payload),
             "history.list" => self.history_list(),
             "history.upsert" => self.history_upsert(&payload),
             "history.remove" => self.history_remove(&payload),
@@ -725,6 +730,182 @@ impl NativeHost {
                 "timestamp": result.item.timestamp,
                 "text": result.item.text,
             }
+        }))
+    }
+
+    async fn subtitles_list(&self, payload: &Value) -> Result<Value, HostError> {
+        let cid = optional_u64_field(payload, "cid")
+            .or_else(|| optional_u64_field(payload, "partId"))
+            .filter(|&value| value > 0)
+            .ok_or(HostError::InvalidPayload)?;
+        let bvid = payload
+            .get("bvid")
+            .or_else(|| payload.get("videoId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let mut aid = optional_u64_field(payload, "aid").filter(|&value| value > 0);
+        if aid.is_none()
+            && let Some(vid) = bvid
+        {
+            let state = self.state.lock().expect("state lock poisoned");
+            aid = state
+                .videos
+                .get(vid)
+                .and_then(|detail| detail.aid.or(detail.summary.aid))
+                .or_else(|| state.video_aids.get(vid).copied());
+        }
+        if bvid.is_none() && aid.is_none() {
+            return Err(HostError::InvalidPayload);
+        }
+        let page = self.source.subtitle_tracks(bvid, aid, cid).await?;
+        let tracks: Vec<Value> = page
+            .tracks
+            .into_iter()
+            .map(|track| {
+                json!({
+                    "id": track.id,
+                    "lan": track.lan,
+                    "lanDoc": track.lan_doc,
+                    "isAi": track.is_ai,
+                    "subtitleUrl": track.subtitle_url,
+                    "url": track.subtitle_url,
+                    "aiType": track.ai_type,
+                    "aiStatus": track.ai_status,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "bvid": page.bvid,
+            "cid": page.cid,
+            "needLogin": page.need_login,
+            "tracks": tracks,
+        }))
+    }
+
+    async fn subtitles_fetch(&self, payload: &Value) -> Result<Value, HostError> {
+        const MAX_SUBTITLE_CACHE_ENTRIES: usize = 32;
+        let raw_url = string_field(payload, "url")?;
+        let normalized_url = normalize_subtitle_fetch_url(raw_url);
+        if normalized_url.is_empty() {
+            return Err(HostError::InvalidPayload);
+        }
+        if let Some(cached) = self
+            .state
+            .lock()
+            .expect("state lock poisoned")
+            .subtitle_cache
+            .get(&normalized_url)
+            .cloned()
+        {
+            return Ok(subtitle_fetch_dto(&normalized_url, &cached));
+        }
+        let cues = self.source.fetch_subtitle_cues(&normalized_url).await?;
+        {
+            let mut state = self.state.lock().expect("state lock poisoned");
+            if !state.subtitle_cache.contains_key(&normalized_url) {
+                while state.subtitle_cache.len() >= MAX_SUBTITLE_CACHE_ENTRIES {
+                    let Some(oldest) = state.subtitle_cache_order.pop_front() else {
+                        break;
+                    };
+                    state.subtitle_cache.remove(&oldest);
+                }
+                state.subtitle_cache_order.push_back(normalized_url.clone());
+            }
+            state
+                .subtitle_cache
+                .insert(normalized_url.clone(), cues.clone());
+        }
+        Ok(subtitle_fetch_dto(&normalized_url, &cues))
+    }
+
+    fn bookmarks_list(&self, payload: &Value) -> Result<Value, HostError> {
+        let video_id = string_field(payload, "videoId")?.trim();
+        if video_id.is_empty() {
+            return Err(HostError::InvalidPayload);
+        }
+        let part_id = optional_string_or_u64(payload, "partId");
+        let items = self
+            .store
+            .lock()
+            .expect("storage lock poisoned")
+            .load_loop_bookmarks(video_id, part_id.as_deref())
+            .map_err(|error| HostError::Storage(error.to_string()))?;
+        Ok(json!({
+            "videoId": video_id,
+            "items": items.iter().map(bookmark_dto).collect::<Vec<_>>(),
+        }))
+    }
+
+    fn bookmarks_save(&self, payload: &Value) -> Result<Value, HostError> {
+        let video_id = string_field(payload, "videoId")?.trim().to_owned();
+        if video_id.is_empty() {
+            return Err(HostError::InvalidPayload);
+        }
+        let start_ms =
+            optional_u64_or_f64_field(payload, "startMs").ok_or(HostError::InvalidPayload)?;
+        let end_ms =
+            optional_u64_or_f64_field(payload, "endMs").ok_or(HostError::InvalidPayload)?;
+        if start_ms >= end_ms || end_ms.saturating_sub(start_ms) < 100 {
+            return Err(HostError::InvalidPayload);
+        }
+        let part_id = optional_string_or_u64(payload, "partId");
+        let label = payload
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let id = payload
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+        let created_at = optional_u64_field(payload, "createdAt")
+            .filter(|&value| value > 0)
+            .unwrap_or_else(now_ms);
+        let entry = StoredLoopBookmark {
+            id,
+            video_id,
+            part_id,
+            label,
+            start_ms,
+            end_ms,
+            created_at,
+        };
+        let (saved, items) = self
+            .store
+            .lock()
+            .expect("storage lock poisoned")
+            .save_loop_bookmark(entry)
+            .map_err(|error| HostError::Storage(error.to_string()))?;
+        Ok(json!({
+            "item": bookmark_dto(&saved),
+            "items": items.iter().map(bookmark_dto).collect::<Vec<_>>(),
+        }))
+    }
+
+    fn bookmarks_remove(&self, payload: &Value) -> Result<Value, HostError> {
+        let id = string_field(payload, "id")?.trim();
+        if id.is_empty() {
+            return Err(HostError::InvalidPayload);
+        }
+        let video_id = payload
+            .get("videoId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let part_id = optional_string_or_u64(payload, "partId");
+        let items = self
+            .store
+            .lock()
+            .expect("storage lock poisoned")
+            .remove_loop_bookmark(video_id, part_id.as_deref(), id)
+            .map_err(|error| HostError::Storage(error.to_string()))?;
+        Ok(json!({
+            "removedId": id,
+            "items": items.iter().map(bookmark_dto).collect::<Vec<_>>(),
         }))
     }
 
@@ -1539,7 +1720,7 @@ impl NativeHost {
             settings.follow_system = value;
         }
 
-        for key in ["themeMode", "autoNext", "playMode", "danmaku", "audioEffects"] {
+        for key in ["themeMode", "autoNext", "playMode", "danmaku", "subtitleEnabled", "subtitlePreferredLan"] {
             if let Some(value) = payload.get(key) {
                 if value.is_null() {
                     settings.extra.remove(key);
@@ -1598,7 +1779,7 @@ fn settings_dto(settings: &AppSettings) -> Value {
     let mut object = serde_json::Map::new();
     object.insert("resumePlayback".into(), json!(settings.resume_playback));
     object.insert("followSystem".into(), json!(settings.follow_system));
-    for key in ["themeMode", "autoNext", "playMode", "danmaku", "audioEffects"] {
+    for key in ["themeMode", "autoNext", "playMode", "danmaku", "subtitleEnabled", "subtitlePreferredLan"] {
         if let Some(value) = settings.extra.get(key)
             && !value.is_null()
         {
@@ -1634,6 +1815,7 @@ fn error_dto(error:&HostError)->HybridErrorDto {
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36703, .. }))=>("RATE_LIMITED","rate_limit",true,Some("retry")),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36704, .. }))=>("DANMAKU_DISABLED","validation",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36701 | 36702, .. }))=>("INVALID_REQUEST","validation",false,None),
+        HostError::Source(SourceError::Bilibili(BilibiliError::InvalidSubtitleUrl))=>("INVALID_REQUEST","validation",false,None),
         HostError::Source(_)=>("SOURCE_ERROR","source",true,Some("retry")),
         HostError::Storage(_)|HostError::Favorite(_)=>("STORAGE_ERROR","storage",false,None),
         HostError::Media(_)=>("MEDIA_ERROR","media",true,Some("retry")),
@@ -1739,3 +1921,34 @@ fn parse_danmaku_color(value: Option<&Value>) -> u32 {
 }
 
 fn now_ms()->u64 {std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64}
+
+fn subtitle_fetch_dto(url: &str, cues: &[SubtitleCue]) -> Value {
+    let cue_dtos: Vec<Value> = cues
+        .iter()
+        .map(|cue| {
+            json!({
+                "index": cue.index,
+                "fromMs": cue.from_ms,
+                "toMs": cue.to_ms,
+                "text": cue.text,
+                "content": cue.text,
+            })
+        })
+        .collect();
+    json!({
+        "url": url,
+        "cues": cue_dtos,
+    })
+}
+
+fn bookmark_dto(item: &StoredLoopBookmark) -> Value {
+    json!({
+        "id": item.id,
+        "videoId": item.video_id,
+        "partId": item.part_id,
+        "label": item.label,
+        "startMs": item.start_ms,
+        "endMs": item.end_ms,
+        "createdAt": item.created_at,
+    })
+}

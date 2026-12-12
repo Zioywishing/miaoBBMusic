@@ -2,7 +2,7 @@
 import { onActivated, onDeactivated, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import PageFrame from '@/components/app-shell/PageFrame.vue'
-import { UiSegmented } from '@/components/ui'
+import { EditorialTabs } from '@/components/ui'
 import CloudFavoritesView from '@/pages/favorites/components/CloudFavoritesView.vue'
 import FavoritesPageView from '@/pages/favorites/components/FavoritesPageView.vue'
 import { useCloudFavoritesPage } from '@/pages/favorites/hooks/useCloudFavoritesPage'
@@ -56,7 +56,7 @@ onDeactivated(() => {
   <PageFrame :wide="activeTab === 'cloud'">
     <div class="favorites-shell">
       <div class="favorites-tabs-bar">
-        <UiSegmented
+        <EditorialTabs
           class="favorites-tabs"
           aria-label="收藏来源"
           :model-value="activeTab"
@@ -121,9 +121,6 @@ onDeactivated(() => {
 
 <style scoped>
 .favorites-shell { display: grid; gap: 1.5rem; align-content: start; }
-.favorites-tabs-bar { display: flex; align-items: center; }
-.favorites-tabs { width: min(100%, 18rem); font-size: .82rem; }
-@media (max-width: 600px) {
-  .favorites-tabs { width: 100%; }
-}
+.favorites-tabs-bar { min-width: 0; }
+.favorites-tabs { width: 100%; }
 </style>

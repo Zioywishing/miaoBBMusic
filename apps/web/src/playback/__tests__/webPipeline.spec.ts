@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { AUDIO_EFFECT_PRESETS } from '@/playback/AudioEffectsChain'
 import { WebPipeline } from '@/playback/WebPipeline'
 import { mockWebPipeline } from '@test/mockWebPipeline'
 
@@ -32,7 +31,10 @@ function installWebMediaMocks() {
         node.connections.push(target)
         return target
       },
-      disconnect: vi.fn(),
+      disconnect: vi.fn((target?: FakeNode) => {
+        if (target) node.connections = node.connections.filter((entry) => entry !== target)
+        else node.connections = []
+      }),
       ...extra,
     }
     return node
@@ -110,8 +112,14 @@ function installWebMediaMocks() {
     createAnalyser = vi.fn(() => {
       const analyser = makeNode('analyser', {
         fftSize: 8,
+        smoothingTimeConstant: 0.8,
+        minDecibels: -100,
+        maxDecibels: -30,
         getFloatTimeDomainData: vi.fn((arr: Float32Array) => {
           arr.fill(0.5)
+        }),
+        getByteFrequencyData: vi.fn((arr: Uint8Array) => {
+          for (let i = 0; i < arr.length; i++) arr[i] = (i * 3) & 0xff
         }),
       })
       this.analysers.push(analyser)
@@ -173,99 +181,26 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('WebPipeline audioEffects integration and ended guard', () => {
-  it('applies player.audioEffects without restarting epoch, persists across opens/seeks, and connects analyser post-effects', async () => {
+describe('WebPipeline pure playback core, visibility, and ended guard', () => {
+  it('routes AudioWorkletNode directly to destination and attaches diagnostics analyser cleanly', async () => {
     const mocks = installWebMediaMocks()
     const host = createHostStub()
     const pipeline = new WebPipeline(host)
 
-    // Configure audio effects before audio initialization
-    const preOpen = await pipeline.request('player.audioEffects', { enabled: true, preset: 'live' })
-    expect(preOpen).toEqual({
-      enabled: true,
-      preset: 'live',
-      bands: [...AUDIO_EFFECT_PRESETS.live.bands],
-      bassBoost: AUDIO_EFFECT_PRESETS.live.bassBoost,
-      stereoWidth: AUDIO_EFFECT_PRESETS.live.stereoWidth,
-      reverb: AUDIO_EFFECT_PRESETS.live.reverb,
-    })
-
-    // Open video: worklet -> effectsChain.input -> effectsChain.output -> destination
-    const opened = await pipeline.request('player.open', { videoId: 'v1', partId: 'p1', quality: 80 })
+    await pipeline.request('player.open', { videoId: 'v1', partId: 'p1', quality: 80 })
     expect(mocks.createdContexts).toHaveLength(1)
     expect(mocks.createdWorklets).toHaveLength(1)
 
-    const ctx = mocks.createdContexts[0]
-    const worklet = mocks.createdWorklets[0]
-    const chainInput = ctx.gains[0]
-    const chainOutput = ctx.gains[1]
-    const wetGain = ctx.gains[9]
-    expect(worklet.connections).toContain(chainInput)
-    expect(chainOutput.connections).toContain(ctx.destination)
+    const ctx = mocks.createdContexts[0]!
+    const worklet = mocks.createdWorklets[0]!
+    expect(worklet.connections).toContain(ctx.destination)
+    expect(ctx.analysers).toHaveLength(0)
 
-    // Enabling diagnostics connects analyser to effectsChain.output so audioRms reflects presented audio
     await pipeline.request('player.diagnostics', { enabled: true })
     expect(ctx.analysers).toHaveLength(1)
-    expect(chainOutput.connections).toContain(ctx.analysers[0])
+    expect(worklet.connections).toContain(ctx.analysers[0])
     const metrics = await pipeline.request('player.metrics', {})
     expect(metrics.audioRms).toBeCloseTo(0.5, 5)
-
-    // Changing effects mid-playback does NOT bump epoch
-    const epochBefore = opened.epoch
-    const updated = await pipeline.request('player.audioEffects', { preset: 'rock' })
-    expect(updated.preset).toBe('rock')
-    expect(updated.enabled).toBe(true)
-    expect(pipeline.snapshot().epoch).toBe(epochBefore)
-
-    // Seek silences reverb tails, then worklet 'playing' restores active wet level while preserving effects config
-    worklet.port.onmessage?.({
-      data: {
-        type: 'position',
-        epoch: epochBefore,
-        state: 'playing',
-        startPosition: 0,
-        position: 1,
-        contextTime: 2.0,
-        produced: 4800,
-        sampleRate: 48000,
-        rate: 1,
-      },
-    })
-    expect((wetGain.gain as { value: number }).value).toBeGreaterThan(0)
-
-    await pipeline.request('player.seek', { positionMs: 30_000 })
-    expect((wetGain.gain as { value: number }).value).toBe(0)
-
-    const newEpoch = pipeline.snapshot().epoch
-    expect(newEpoch).toBe(epochBefore + 1)
-    worklet.port.onmessage?.({
-      data: {
-        type: 'position',
-        epoch: newEpoch,
-        state: 'playing',
-        startPosition: 30,
-        position: 30.1,
-        contextTime: 2.1,
-        produced: 4800,
-        sampleRate: 48000,
-        rate: 1,
-      },
-    })
-    expect((wetGain.gain as { value: number }).value).toBeGreaterThan(0)
-
-    // Pause silences reverb tails; play restores active wet level
-    await pipeline.request('player.pause', {})
-    expect((wetGain.gain as { value: number }).value).toBe(0)
-    await pipeline.request('player.play', {})
-    expect((wetGain.gain as { value: number }).value).toBeGreaterThan(0)
-
-    // Stop silences tails; opening a second video preserves the configured effects
-    await pipeline.request('player.stop', {})
-    expect((wetGain.gain as { value: number }).value).toBe(0)
-    await pipeline.request('player.open', { videoId: 'v2', partId: 'p1', quality: 80 })
-    const queried = await pipeline.request('player.audioEffects', {})
-    expect(queried.preset).toBe('rock')
-    expect(queried.enabled).toBe(true)
   })
 
   it('activates player.changed only once when transitioning to ended across repeated snapshot polls', async () => {
@@ -274,13 +209,11 @@ describe('WebPipeline audioEffects integration and ended guard', () => {
     const pipeline = new WebPipeline(host)
     const activateSpy = vi.spyOn(pipeline, 'activate').mockResolvedValue(undefined)
 
-    await pipeline.request('player.audioEffects', { enabled: true, preset: 'live' })
     const opened = await pipeline.request('player.open', { videoId: 'v1', partId: 'p1', quality: 80 })
     activateSpy.mockClear()
 
     const ctx = mocks.createdContexts[0]
     const worklet = mocks.createdWorklets[0]
-    const wetGain = ctx.gains[9]
 
     // First playing, then ended reported by worklet timeline
     worklet.port.onmessage?.({
@@ -296,8 +229,6 @@ describe('WebPipeline audioEffects integration and ended guard', () => {
         rate: 1,
       },
     })
-    expect((wetGain.gain as { value: number }).value).toBeGreaterThan(0)
-
     ctx.currentTime = 3.0
     worklet.port.onmessage?.({
       data: {
@@ -320,7 +251,6 @@ describe('WebPipeline audioEffects integration and ended guard', () => {
     expect(first.state).toBe('ended')
     expect(activateSpy).toHaveBeenCalledTimes(1)
     expect(activateSpy).toHaveBeenCalledWith('player.changed')
-    expect((wetGain.gain as { value: number }).value).toBe(0)
     const controlAfterFirst = worklet.portMessages.filter((m) => m.type === 'control').length
     expect(controlAfterFirst).toBe(controlBefore + 1)
 
@@ -330,21 +260,6 @@ describe('WebPipeline audioEffects integration and ended guard', () => {
     expect(pipeline.snapshot().state).toBe('ended')
     expect(activateSpy).toHaveBeenCalledTimes(1)
     expect(worklet.portMessages.filter((m) => m.type === 'control').length).toBe(controlAfterFirst)
-  })
-
-  it('supports player.audioEffects in mockWebPipeline without delegating to native transport', async () => {
-    const transportRequest = vi.fn(async () => ({ ok: true }))
-    const mockPipe = mockWebPipeline({ request: transportRequest, subscribe: () => () => {} } as any)
-
-    const initial = await mockPipe.request('player.audioEffects', {})
-    expect(initial.enabled).toBe(false)
-    expect(initial.preset).toBe('flat')
-
-    const updated = await mockPipe.request('player.audioEffects', { enabled: true, preset: 'vocal' })
-    expect(updated.enabled).toBe(true)
-    expect(updated.preset).toBe('vocal')
-    expect(updated.bands).toEqual([...AUDIO_EFFECT_PRESETS.vocal.bands])
-    expect(transportRequest).not.toHaveBeenCalled()
   })
 
   it('pauses and resumes video via player.visibility with 0ms audio dropout, no epoch bump, and videoCatchingUp horizon guard', async () => {
@@ -519,4 +434,5 @@ describe('WebPipeline audioEffects integration and ended guard', () => {
     expect(shown.diagnostics?.visible).toBe(true)
     expect(transportRequest).not.toHaveBeenCalled()
   })
+
 })

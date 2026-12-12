@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { ListOrdered, Repeat, Repeat1, Shuffle, X } from '@lucide/vue'
-import { UiButton, UiEmptyState, UiIconButton, UiSegmented, type UiOption } from '@/components/ui'
+import { UiButton, UiEmptyState, UiIconButton } from '@/components/ui'
 import { useServices } from '@/services/context'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
@@ -58,11 +58,6 @@ watch(
   { immediate: true },
 )
 
-const tabOptions = computed<UiOption[]>(() => [
-  { value: 'parts', label: `分P (${props.parts.length})` },
-  { value: 'queue', label: `播放队列 (${queueStore.items.length})` },
-])
-
 const effectiveTab = computed<'parts' | 'queue'>(() => {
   if (showToggle.value) return activeTab.value
   if (hasMultipart.value) return 'parts'
@@ -88,10 +83,6 @@ const playModeLabel = computed(() => {
       return '顺序'
   }
 })
-
-function handleTabChange(value: string | number) {
-  activeTab.value = value === 'queue' ? 'queue' : 'parts'
-}
 
 async function handleCyclePlayMode() {
   if (modePending.value) return
@@ -132,13 +123,28 @@ function formatDuration(ms: number): string {
 <template>
   <section v-if="showPanel" class="queue-panel" aria-label="分P与播放队列">
     <header class="panel-header">
-      <UiSegmented
-        v-if="showToggle"
-        aria-label="切换分P与播放队列"
-        :model-value="activeTab"
-        :items="tabOptions"
-        @change="handleTabChange"
-      />
+      <div v-if="showToggle" class="editorial-tabs" role="tablist" aria-label="切换分P与播放队列">
+        <button
+          type="button"
+          role="tab"
+          class="editorial-tab"
+          :class="{ 'is-active': activeTab === 'parts' }"
+          :aria-selected="activeTab === 'parts'"
+          @click="activeTab = 'parts'"
+        >
+          分 P <span class="tab-count">{{ parts.length }}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="editorial-tab"
+          :class="{ 'is-active': activeTab === 'queue' }"
+          :aria-selected="activeTab === 'queue'"
+          @click="activeTab = 'queue'"
+        >
+          播放队列 <span class="tab-count">{{ queueStore.items.length }}</span>
+        </button>
+      </div>
       <template v-else-if="effectiveTab === 'parts'">
         <h2>分 P 列表</h2>
         <span class="panel-count">共 {{ parts.length }} P</span>
@@ -160,7 +166,7 @@ function formatDuration(ms: number): string {
         :loading="playPending === part.partId"
         @click="emit('playPart', part.partId)"
       >
-        <span class="row-index">P{{ index + 1 }}</span>
+        <span class="row-index">{{ index + 1 }}</span>
         <span class="row-title">{{ part.label }}</span>
         <span class="row-time">{{ part.durationLabel }}</span>
       </UiButton>
@@ -171,7 +177,7 @@ function formatDuration(ms: number): string {
         <span class="queue-progress">{{ displayQueuePosition }}</span>
         <div class="queue-controls">
           <UiButton
-            class="mode-btn"
+            class="text-button mode-btn"
             :disabled="modePending"
             :aria-label="`切换播放模式，当前${playModeLabel}`"
             @click="handleCyclePlayMode"
@@ -225,7 +231,7 @@ function formatDuration(ms: number): string {
       </ul>
 
       <UiEmptyState v-else>
-        播放队列为空，可在收藏夹点击“播放全部”添加
+        播放队列为空，可在收藏夹或视频互动栏点击“队列”添加
       </UiEmptyState>
     </div>
   </section>
@@ -234,27 +240,89 @@ function formatDuration(ms: number): string {
 <style scoped>
 .queue-panel {
   display: grid;
-  gap: .75rem;
-  padding: .9rem;
-  border: 1px solid var(--line);
-  border-radius: var(--ui-radius, .25rem);
-  background: var(--surface);
+  gap: .5rem;
+  min-width: 0;
 }
 
 .panel-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: .5rem;
+  gap: .75rem;
+  min-height: 2.5rem;
+  border-bottom: 1px solid var(--line);
 }
 
 .panel-header h2 {
-  font-size: .92rem;
-  font-weight: 600;
+  font-size: .88rem;
+  font-weight: 550;
+  color: var(--ink);
 }
 
 .panel-count {
-  font-size: .76rem;
+  font-size: .75rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.editorial-tabs {
+  display: flex;
+  align-items: center;
+  gap: 1.25rem;
+  min-width: 0;
+}
+
+.editorial-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: .3rem;
+  min-height: 2.5rem;
+  padding: .45rem 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: .84rem;
+  font-weight: 450;
+  white-space: nowrap;
+  transition: color var(--motion-duration) var(--motion-easing);
+}
+
+.editorial-tab:hover {
+  background: transparent;
+  color: var(--ink);
+}
+
+.editorial-tab:active:not(:disabled) {
+  background: var(--soft);
+  opacity: .78;
+}
+
+.editorial-tab.is-active {
+  color: var(--ink);
+  font-weight: 550;
+}
+
+.editorial-tab::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1.5px;
+  background: var(--ink);
+  transform: scaleX(0);
+  transform-origin: center;
+  transition: transform var(--motion-duration) var(--motion-easing);
+}
+
+.editorial-tab.is-active::after {
+  transform: scaleX(1);
+}
+
+.tab-count {
+  font-size: .74rem;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
@@ -262,30 +330,38 @@ function formatDuration(ms: number): string {
 .parts-list {
   display: grid;
   max-height: 20rem;
-  overflow: auto;
+  overflow-y: auto;
 }
 
 .part-row {
   width: 100%;
   min-height: 2.75rem;
   display: grid;
-  grid-template-columns: 2.1rem minmax(0, 1fr) auto;
+  grid-template-columns: 1.5rem minmax(0, 1fr) auto;
   align-items: center;
   text-align: left;
   justify-content: start;
   gap: .5rem;
-  padding: .45rem .55rem;
+  padding: .45rem .5rem;
   border: 0;
+  border-left: 2px solid transparent;
   border-bottom: 1px solid var(--line);
   border-radius: 0;
-  font-size: .82rem;
+  background: transparent;
+  font-size: .83rem;
 }
 
-.part-row:last-child {
-  border-bottom: 0;
+.part-row:hover:not(:disabled) {
+  background: var(--soft);
+}
+
+.part-row:active:not(:disabled) {
+  background: var(--soft);
+  opacity: .78;
 }
 
 .part-row.active {
+  border-left-color: var(--ink);
   background: var(--soft);
   font-weight: 600;
 }
@@ -311,7 +387,7 @@ function formatDuration(ms: number): string {
 
 .queue-content {
   display: grid;
-  gap: .6rem;
+  gap: .35rem;
 }
 
 .queue-toolbar {
@@ -319,12 +395,12 @@ function formatDuration(ms: number): string {
   align-items: center;
   justify-content: space-between;
   gap: .5rem;
-  padding-bottom: .5rem;
+  padding-bottom: .25rem;
   border-bottom: 1px solid var(--line);
 }
 
 .queue-progress {
-  font-size: .76rem;
+  font-size: .75rem;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
@@ -332,24 +408,32 @@ function formatDuration(ms: number): string {
 .queue-controls {
   display: inline-flex;
   align-items: center;
-  gap: .4rem;
+  gap: .25rem;
 }
 
-.mode-btn {
-  min-height: 2rem;
-  padding: .25rem .6rem;
-  font-size: .76rem;
+.mode-btn,
+.clear-btn {
+  min-height: 2.5rem;
+  padding: .35rem .5rem;
+  font-size: .78rem;
+  color: var(--muted);
+}
+
+.mode-btn:hover:not(:disabled),
+.clear-btn:hover:not(:disabled) {
+  background: var(--soft);
+  color: var(--ink);
+}
+
+.mode-btn:active:not(:disabled),
+.clear-btn:active:not(:disabled) {
+  background: var(--soft);
+  opacity: .78;
 }
 
 .mode-btn svg {
   width: .9rem;
   height: .9rem;
-}
-
-.clear-btn {
-  min-height: 2rem;
-  padding: .25rem .4rem;
-  font-size: .76rem;
 }
 
 .mode-error {
@@ -363,27 +447,25 @@ function formatDuration(ms: number): string {
   padding: 0;
   list-style: none;
   max-height: 20rem;
-  overflow: auto;
+  overflow-y: auto;
 }
 
 .queue-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
+  border-left: 2px solid transparent;
   border-bottom: 1px solid var(--line);
 }
 
-.queue-row:last-child {
-  border-bottom: 0;
-}
-
 .queue-row.active {
+  border-left-color: var(--ink);
   background: var(--soft);
 }
 
 .queue-select {
   display: grid;
-  grid-template-columns: 1.5rem minmax(0, 1fr) auto;
+  grid-template-columns: 1.4rem minmax(0, 1fr) auto;
   align-items: center;
   gap: .5rem;
   width: 100%;
@@ -398,6 +480,11 @@ function formatDuration(ms: number): string {
 
 .queue-select:hover {
   background: var(--soft);
+}
+
+.queue-select:active:not(:disabled) {
+  background: var(--soft);
+  opacity: .78;
 }
 
 .queue-text {
@@ -424,14 +511,36 @@ function formatDuration(ms: number): string {
 }
 
 .remove-btn {
-  width: 2rem;
-  min-height: 2rem;
-  padding: .3rem;
+  width: 2.5rem;
+  min-width: 2.5rem;
+  min-height: 2.5rem;
+  padding: .45rem;
   color: var(--muted);
+}
+
+.remove-btn:hover {
+  color: var(--ink);
+}
+
+.remove-btn:active:not(:disabled) {
+  background: var(--soft);
+  opacity: .78;
 }
 
 .remove-btn svg {
   width: .9rem;
   height: .9rem;
+}
+
+@media (max-width: 600px) {
+  .editorial-tab,
+  .remove-btn {
+    min-height: 2.75rem;
+  }
+
+  .remove-btn {
+    width: 2.75rem;
+    min-width: 2.75rem;
+  }
 }
 </style>

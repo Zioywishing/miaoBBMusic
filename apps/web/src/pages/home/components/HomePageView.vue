@@ -2,7 +2,7 @@
 import { computed, type ComponentPublicInstance } from 'vue'
 import { RefreshCw } from '@lucide/vue'
 import VideoTile from '@/components/media/VideoTile.vue'
-import { UiButton, UiSegmented, UiSkeleton } from '@/components/ui'
+import { EditorialTabs, UiButton, UiSkeleton } from '@/components/ui'
 import type { HomePageViewModel } from '@/pages/home/types'
 import type { FeedCategory } from '@/types/feed'
 
@@ -28,23 +28,23 @@ function onCategoryChange(value: string | number) {
 <template>
   <section class="home-page" aria-label="发现音乐与视频">
     <header class="home-toolbar">
-      <div class="category-scroll">
-        <UiSegmented
-          class="category-tabs"
-          aria-label="发现分区"
-          :model-value="model.activeCategory"
-          :items="categoryItems"
-          @change="onCategoryChange"
-        />
-      </div>
+      <EditorialTabs
+        class="category-tabs"
+        borderless
+        aria-label="发现分区"
+        :model-value="model.activeCategory"
+        :items="categoryItems"
+        @change="onCategoryChange"
+      />
       <UiButton
-        class="refresh-btn"
+        class="text-button refresh-btn"
+        aria-label="换一换"
         :loading="model.refreshing"
         :disabled="model.status === 'loading' && !model.videos.length"
         @click="emit('refresh')"
       >
         <RefreshCw v-if="!model.refreshing" aria-hidden="true" />
-        <span>换一换</span>
+        <span class="refresh-label">换一换</span>
       </UiButton>
     </header>
 
@@ -77,15 +77,13 @@ function onCategoryChange(value: string | number) {
           :key="video.videoId"
           :video="video"
           :play-count-label="video.playCountLabel"
-          :danmaku-label="video.danmakuLabel"
-          :rcmd-reason="video.rcmdReason"
           :author-id="video.authorId"
           @open="emit('openVideo', $event)"
         />
       </div>
 
       <div v-if="model.hasMore" :ref="loadMoreTrigger" class="feed-footer" data-testid="home-load-more">
-        <UiButton class="load-more-btn" :loading="model.loadingMore" @click="emit('loadMore')">
+        <UiButton class="text-button load-more-btn" :loading="model.loadingMore" @click="emit('loadMore')">
           {{ model.loadingMore ? '加载中…' : '加载更多' }}
         </UiButton>
       </div>
@@ -95,13 +93,14 @@ function onCategoryChange(value: string | number) {
 </template>
 <style scoped>
 .home-page { display: grid; gap: 1.5rem; align-content: start; }
-.home-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-width: 0; }
-.category-scroll { min-width: 0; flex: 1; overflow-x: auto; scrollbar-width: none; }
-.category-scroll::-webkit-scrollbar { display: none; }
-.category-tabs { display: inline-flex; flex-wrap: nowrap; width: max-content; font-size: .82rem; }
-.refresh-btn { flex-shrink: 0; font-size: .82rem; white-space: nowrap; }
-.inline-banner { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .6rem .9rem; border: 1px solid var(--line); border-radius: .25rem; background: var(--soft); font-size: .8rem; color: var(--muted); }
-.feed-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(15.5rem, 1fr)); gap: 1.75rem 1.25rem; contain: layout style; }
+.home-toolbar { display: flex; align-items: flex-end; justify-content: space-between; gap: 1rem; min-width: 0; border-bottom: 1px solid var(--line); }
+.category-tabs { flex: 1; min-width: 0; }
+.refresh-btn { flex-shrink: 0; min-height: 2.75rem; padding: .4rem .35rem; font-size: .8rem; color: var(--muted); white-space: nowrap; }
+.refresh-btn:hover:not(:disabled) { color: var(--ink); background: var(--soft); }
+.refresh-btn:active:not(:disabled) { background: var(--soft); opacity: .78; }
+.refresh-btn svg { width: .95rem; height: .95rem; }
+.inline-banner { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .5rem 0; border-bottom: 1px solid var(--line); font-size: .8rem; color: var(--muted); }
+.feed-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(15.5rem, 1fr)); gap: 2rem 1.25rem; contain: layout style; }
 .feed-grid > :deep(.video-tile) { content-visibility: auto; contain-intrinsic-size: auto 16rem; }
 .feed-skeleton { display: grid; gap: .6rem; min-width: 0; align-content: start; contain: layout style; content-visibility: auto; contain-intrinsic-size: auto 16rem; }
 .feed-footer { display: flex; justify-content: center; padding: 1.25rem 0 .5rem; }
@@ -109,10 +108,14 @@ function onCategoryChange(value: string | number) {
 .feed-end { text-align: center; padding: 1.25rem 0 .5rem; font-size: .75rem; color: var(--muted); }
 @media (max-width: 600px) {
   .home-page { gap: 1.15rem; }
-  .home-toolbar { gap: .6rem; }
-  .refresh-btn { padding: .4rem .65rem; font-size: .78rem; }
+  .home-toolbar { gap: .5rem; }
+  .refresh-btn { padding: .4rem .35rem; font-size: .78rem; }
   .feed-grid { grid-template-columns: 1fr; gap: 1.25rem; }
   .feed-grid > :deep(.video-tile) { contain-intrinsic-size: auto 5.5rem; }
   .feed-skeleton { grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; align-items: start; contain-intrinsic-size: auto 5.5rem; }
+}
+@media (max-width: 360px) {
+  .refresh-btn { width: 2.75rem; min-width: 2.75rem; min-height: 2.75rem; padding: 0; }
+  .refresh-label { display: none; }
 }
 </style>

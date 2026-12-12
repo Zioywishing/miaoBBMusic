@@ -1,4 +1,5 @@
 export * from '@/components/ui/controls'
+export { default as EditorialTabs, type EditorialTabItem } from '@/components/ui/EditorialTabs.vue'
 export { default as UiSkeleton } from '@/components/ui/UiSkeleton.vue'
 export { default as UiDialog } from '@/components/ModalDialog.vue'
 export { default as UiDrawer } from '@/components/ui/UiDrawer.vue'

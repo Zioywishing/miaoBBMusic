@@ -271,3 +271,30 @@ pub struct SearchUsersPage {
     pub total: u64,
     pub has_more: bool,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubtitleTrack {
+    pub id: String,
+    pub lan: String,
+    pub lan_doc: String,
+    pub is_ai: bool,
+    pub subtitle_url: String,
+    pub ai_type: i32,
+    pub ai_status: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubtitleTracksPage {
+    pub bvid: String,
+    pub cid: u64,
+    pub need_login: bool,
+    pub tracks: Vec<SubtitleTrack>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubtitleCue {
+    pub index: usize,
+    pub from_ms: u64,
+    pub to_ms: u64,
+    pub text: String,
+}

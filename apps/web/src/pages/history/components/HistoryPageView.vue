@@ -44,7 +44,7 @@ const emit = defineEmits<{
           </UiIconButton>
         </div>
         <UiButton
-          class="clear-btn"
+          class="text-button clear-btn"
           :disabled="!model.totalCount || model.clearing"
           :loading="model.clearing"
           @click="emit('openClear')"
@@ -91,7 +91,8 @@ const emit = defineEmits<{
             @open="emit('openVideo', $event)"
           >
             <template #meta>
-              <span class="position-badge">{{ item.positionLabel }}</span>
+              <span class="position-meta">{{ item.positionLabel }}</span>
+              <span v-if="item.watchedTimeLabel" class="meta-dot" aria-hidden="true">·</span>
               <span v-if="item.watchedTimeLabel" class="watched-time">{{ item.watchedTimeLabel }}</span>
             </template>
             <template #actions>
@@ -123,39 +124,41 @@ const emit = defineEmits<{
 </template>
 <style scoped>
 .history-page { display: grid; gap: 1.5rem; align-content: start; }
-.history-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1rem; padding-bottom: 1rem; border-bottom: 1px solid var(--line); }
+.history-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1rem; padding-bottom: .85rem; border-bottom: 1px solid var(--line); }
 .header-title { display: flex; align-items: baseline; gap: .6rem; }
 .count-label { font-size: .78rem; color: var(--muted); font-variant-numeric: tabular-nums; }
-.header-tools { display: flex; align-items: center; gap: .75rem; flex: 1; justify-content: flex-end; min-width: min(100%, 18rem); }
-.filter-field { position: relative; display: flex; align-items: center; flex: 1; max-width: 18rem; min-width: 0; border: 1px solid var(--line); border-radius: .25rem; background: var(--surface); padding: 0 .25rem 0 .65rem; }
-.filter-field:focus-within { border-color: var(--focus); }
-.filter-icon { width: .95rem; height: .95rem; color: var(--muted); flex-shrink: 0; }
-.filter-input { border: 0; background: transparent; padding: .45rem .5rem; min-height: 2.5rem; font-size: .82rem; }
+.header-tools { display: flex; align-items: center; gap: 1rem; flex: 1; justify-content: flex-end; min-width: min(100%, 18rem); }
+.filter-field { position: relative; display: flex; align-items: center; flex: 1; max-width: 17rem; min-width: 0; border-bottom: 1px solid var(--line); transition: border-color var(--motion-duration) var(--motion-easing); }
+.filter-field:focus-within { border-bottom-color: var(--ink); }
+.filter-icon { width: .92rem; height: .92rem; color: var(--muted); flex-shrink: 0; }
+.filter-input { border: 0; border-radius: 0; background: transparent; padding: .45rem .45rem; min-height: 2.5rem; font-size: .82rem; }
 .filter-input:focus { outline: none; border-color: transparent; }
 .clear-filter-btn { width: 2.5rem; min-width: 2.5rem; min-height: 2.5rem; padding: .4rem; color: var(--muted); }
-.clear-btn { flex-shrink: 0; font-size: .8rem; white-space: nowrap; }
+.clear-btn { flex-shrink: 0; min-height: 2.5rem; padding: .35rem .45rem; font-size: .8rem; color: var(--muted); white-space: nowrap; }
+.clear-btn:hover:not(:disabled) { color: var(--error, #b44137); background: var(--soft); }
+.clear-btn svg { width: .92rem; height: .92rem; }
 .history-groups { display: grid; gap: 2rem; }
 .history-group { display: grid; gap: 1rem; }
-.group-heading { font-size: .85rem; font-weight: 550; color: var(--muted); letter-spacing: .02em; }
-.history-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(15.5rem, 1fr)); gap: 1.75rem 1.25rem; }
+.group-heading { font-size: .84rem; font-weight: 550; color: var(--muted); letter-spacing: .02em; }
+.history-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(13.5rem, 1fr)); gap: 1.75rem 1.25rem; }
 .history-skeleton { display: grid; gap: .6rem; min-width: 0; align-content: start; }
-.position-badge { display: inline-block; padding: .02rem .35rem; border: 1px solid var(--line); border-radius: .2rem; background: var(--soft); color: var(--ink); font-size: .68rem; font-variant-numeric: tabular-nums; }
-.watched-time { font-size: .68rem; color: var(--muted); font-variant-numeric: tabular-nums; }
-.remove-history { width: 2.5rem; min-width: 2.5rem; min-height: 2.5rem; padding: .5rem; background: var(--surface); background: color-mix(in srgb, var(--surface) 88%, transparent); color: var(--ink); border: 1px solid var(--line); opacity: 0; transition: opacity var(--motion-duration) var(--motion-easing), background var(--motion-duration) var(--motion-easing); }
+.position-meta, .watched-time, .meta-dot { font-size: .72rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.remove-history { width: 2.5rem; min-width: 2.5rem; min-height: 2.5rem; padding: .5rem; background: var(--surface); background: color-mix(in srgb, var(--surface) 90%, transparent); color: var(--ink); border: 0; opacity: 0; transition: opacity var(--motion-duration) var(--motion-easing), background var(--motion-duration) var(--motion-easing); }
 .remove-history svg { width: 1rem; height: 1rem; }
 :deep(.video-tile:hover) .remove-history, :deep(.video-tile:focus-within) .remove-history, .remove-history:focus-visible { opacity: 1; }
 .dialog-copy { font-size: .88rem; color: var(--muted); line-height: 1.6; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: .5rem; margin-top: 1.5rem; }
 @media (hover: none), (pointer: coarse), (max-width: 600px) {
-  .remove-history { opacity: .78; }
+  .remove-history { opacity: .82; }
   .remove-history:hover, .remove-history:focus-visible, .remove-history:active { opacity: 1; }
 }
 @media (max-width: 600px) {
   .history-header { gap: .75rem; }
-  .header-tools { width: 100%; justify-content: space-between; }
+  .clear-btn { min-height: 2.75rem; }
+  .header-tools { width: 100%; justify-content: space-between; gap: .65rem; }
   .filter-field { max-width: none; }
   .history-grid { grid-template-columns: 1fr; gap: 1.25rem; }
   .history-skeleton { grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; align-items: start; }
-  .remove-history { background: var(--surface); color: var(--ink); }
+  .remove-history { width: 2.75rem; min-width: 2.75rem; min-height: 2.75rem; background: var(--surface); color: var(--ink); }
 }
 </style>

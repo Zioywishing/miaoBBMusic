@@ -56,7 +56,6 @@ it('keeps inline player expansion independent from Android always-fullscreen sys
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { useHistoryStore } from '@/stores/history'
-import { normalizeAudioEffects } from '@/playback/AudioEffectsChain'
 import { PLAYBACK_RATES } from '@/pages/player/hooks/useWebPlayerPage'
 
 it('enforces A-B loop epoch guard, swap/nudge constraints, 45ms polling, and overrides ended auto-next', async () => {
@@ -175,7 +174,6 @@ it('supports full playback speeds, mute volume memory, immediate EQ with debounc
     seek: vi.fn(async (positionMs: number) => (snap = { ...snap, positionMs })),
     volume: vi.fn(async (vol: number) => (snap = { ...snap, volume: vol })),
     rate: vi.fn(async (r: number) => (snap = { ...snap, rate: r })),
-    audioEffects: vi.fn(async (patch: Record<string, unknown>) => normalizeAudioEffects(patch, settingsStore.settings.audioEffects)),
     snapshot: vi.fn(async () => snap),
     stop: async () => ({ ...snap, state: 'idle', desired: 'paused' }),
   }
@@ -217,18 +215,10 @@ it('supports full playback speeds, mute volume memory, immediate EQ with debounc
     await page.actions.stepPlaybackRate(-1)
     expect(page.vm.value.rate).toBe(0.5)
 
-    // EQ updates immediately via player.audioEffects and debounces settings.update by 300ms
-    await page.actions.updateAudioEffects({ enabled: true, preset: 'vocal' })
-    await page.actions.updateAudioEffects({ reverb: 30 })
-    expect(player.audioEffects).toHaveBeenCalledTimes(2)
-    expect(settings.update).not.toHaveBeenCalled()
-    await vi.advanceTimersByTimeAsync(300)
-    expect(settings.update).toHaveBeenCalledTimes(1)
-
     // Danmaku toggle persists immediately
     page.actions.toggleDanmaku()
     expect(page.vm.value.danmakuSettings.enabled).toBe(false)
-    expect(settings.update).toHaveBeenCalledTimes(2)
+    expect(settings.update).toHaveBeenCalledTimes(1)
 
     // Watch history saved on seek
     await page.actions.seek(25000)
@@ -333,6 +323,136 @@ it('handles live danmaku send (optimistic + auto-enable + error restore), visibi
     expect(onNavigateVideo).toHaveBeenCalledWith('v2', { partId: 'p2', keepFullscreen: false })
   } finally {
     view.unmount()
+    vi.useRealTimers()
+  }
+})
+
+it('runs Sprint 3 sleep timer 5s fade + exact volume restore, subtitles load + pendingLoopRequest, and practice bookmarks CRUD', async () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(new Date('2026-12-12T22:00:00Z'))
+  setActivePinia(createPinia())
+  const { useSubtitlesStore } = await import('@/stores/subtitles')
+  const { useSleepTimerStore } = await import('@/stores/sleepTimer')
+  const { useQueueStore } = await import('@/stores/queue')
+
+  const store = usePlayerStore()
+  const subtitlesStore = useSubtitlesStore()
+  const sleepStore = useSleepTimerStore()
+  const queueStore = useQueueStore()
+
+  store.replace({ sessionId: 's3-1', videoId: 'v1', partId: 'p1', title: 'Song', authorName: 'Singer', durationMs: 120_000, positionMs: 10_000, playing: true, quality: 80 })
+  queueStore.setQueue([
+    { videoId: 'v1', partId: 'p1', title: 'Song', authorName: 'Singer', durationMs: 120_000 },
+    { videoId: 'v2', partId: 'p2', title: 'Next', authorName: 'Singer', durationMs: 120_000 },
+  ], 0)
+
+  let snap = { state: 'playing', desired: 'playing', epoch: 1, graphRevision: 0, positionMs: 10_000, durationMs: 120_000, volume: 0.8, rate: 1, nodes: [], edges: null, error: null }
+  const volumeCalls: number[] = []
+  const player = {
+    fullscreen: vi.fn(async (fullscreen: boolean) => ({ fullscreen })),
+    visibility: vi.fn(async (visible: boolean) => ({ visible })),
+    graph: async () => ({ nodes: [], edges: null }),
+    attachVideo: async () => {},
+    detachVideo: async () => {},
+    pause: vi.fn(async () => (snap = { ...snap, state: 'paused', desired: 'paused' })),
+    open: async () => (snap = { ...snap, state: 'paused', desired: 'paused' }),
+    play: async () => (snap = { ...snap, state: 'playing', desired: 'playing' }),
+    seek: vi.fn(async (positionMs: number) => (snap = { ...snap, positionMs })),
+    volume: vi.fn(async (v: number) => {
+      volumeCalls.push(v)
+      snap = { ...snap, volume: v }
+      return snap
+    }),
+    snapshot: vi.fn(async () => snap),
+    stop: async () => ({ ...snap, state: 'idle', desired: 'paused' }),
+  }
+  const subtitles = {
+    list: vi.fn(async () => ({
+      cid: 1,
+      needLogin: false,
+      tracks: [{ id: 't1', lan: 'zh-CN', lanDoc: '中文', isAi: false, subtitleUrl: 'https://aisubtitle.hdslb.com/1.json' }],
+    })),
+    load: vi.fn(async () => ({
+      url: 'https://aisubtitle.hdslb.com/1.json',
+      cues: [{ index: 0, fromMs: 8_000, toMs: 15_000, text: '第一句歌词' }],
+    })),
+  }
+  const bookmarksData = [
+    { id: 'b1', videoId: 'v1', partId: 'p1', label: '主歌', startMs: 5_000, endMs: 12_000, createdAt: 1 },
+  ]
+  const bookmarks = {
+    list: vi.fn(async () => [...bookmarksData]),
+    save: vi.fn(async (input: { label?: string; startMs: number; endMs: number }) => {
+      const item = { id: 'b2', videoId: 'v1', partId: 'p1', label: input.label || '片段', startMs: input.startMs, endMs: input.endMs, createdAt: 2 }
+      return { item, items: [...bookmarksData, item] }
+    }),
+    remove: vi.fn(async ({ id }: { id: string }) => ({ removedId: id, items: bookmarksData.filter((b) => b.id !== id) })),
+  }
+  const onNavigateVideo = vi.fn()
+
+  let page!: ReturnType<typeof useWebPlayerPage>
+  const view = mount(defineComponent({
+    setup() {
+      page = useWebPlayerPage({ player, subtitles, bookmarks } as unknown as NativeServices, { onNavigateVideo })
+      return () => h('div')
+    },
+  }))
+
+  try {
+    await vi.advanceTimersByTimeAsync(10)
+    // 1. Subtitles auto-loaded + active cue matched
+    expect(subtitles.list).toHaveBeenCalledTimes(1)
+    expect(subtitles.load).toHaveBeenCalledTimes(1)
+    expect(page.vm.value.activeSubtitleText).toBe('第一句歌词')
+
+    // 2. pendingLoopRequest from SubtitleLyricsPanel activates A-B loop & seeks
+    subtitlesStore.requestLoopRange({ startMs: 7_800, endMs: 15_200 })
+    await vi.advanceTimersByTimeAsync(1)
+    expect(page.vm.value.loopA).toBe(7_800)
+    expect(page.vm.value.loopB).toBe(15_200)
+    expect(player.seek).toHaveBeenCalledWith(7_800)
+    expect(subtitlesStore.pendingLoopRequest).toBeNull()
+
+    // 3. Bookmarks CRUD
+    expect(page.vm.value.bookmarks).toHaveLength(1)
+    await page.actions.saveBookmark('副歌练习')
+    expect(bookmarks.save).toHaveBeenCalledWith({ videoId: 'v1', partId: 'p1', label: '副歌练习', startMs: 7_800, endMs: 15_200 })
+    expect(page.vm.value.bookmarks).toHaveLength(2)
+    page.actions.applyBookmark(bookmarksData[0]!)
+    expect(page.vm.value.loopA).toBe(5_000)
+    expect(page.vm.value.loopB).toBe(12_000)
+    await page.actions.removeBookmark('b1')
+    expect(bookmarks.remove).toHaveBeenCalledWith({ videoId: 'v1', partId: 'p1', id: 'b1' })
+
+    // 4. Sleep Timer 5s smooth fade -> pause -> exact savedVolume (0.8) restoration
+    page.actions.clearLoop()
+    await page.actions.setVolume(0.8)
+    volumeCalls.length = 0
+    page.actions.selectSleepPreset(15)
+    expect(sleepStore.mode).toBe('countdown')
+    // Jump right to 3 seconds before deadline (inside 5s fade window)
+    await vi.advanceTimersByTimeAsync(15 * 60_000 - 3_000)
+    expect(sleepStore.fading).toBe(true)
+    expect(volumeCalls.some((v) => v > 0 && v < 0.8)).toBe(true)
+    // Finish remaining 3 seconds
+    await vi.advanceTimersByTimeAsync(3_200)
+    expect(sleepStore.mode).toBe('off')
+    expect(player.pause).toHaveBeenCalled()
+    expect(page.vm.value.volume).toBe(0.8)
+    expect(volumeCalls[volumeCalls.length - 1]).toBe(0.8)
+
+    // 5. end-of-track intercepts ended BEFORE Auto-Next
+    page.actions.togglePlayback()
+    await vi.advanceTimersByTimeAsync(10)
+    page.actions.selectSleepPreset('end-of-track')
+    snap = { ...snap, state: 'ended', desired: 'paused', epoch: 2, positionMs: 120_000 }
+    await vi.advanceTimersByTimeAsync(1050)
+    expect(sleepStore.mode).toBe('off')
+    expect(onNavigateVideo).not.toHaveBeenCalled()
+    expect(page.vm.value.autoNextTarget).toBeNull()
+  } finally {
+    view.unmount()
+    expect(vi.getTimerCount()).toBe(0)
     vi.useRealTimers()
   }
 })

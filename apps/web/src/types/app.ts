@@ -5,30 +5,13 @@ export type HostPlatform = 'browser' | 'desktop' | 'mobile'
 export type AuthStatus = 'anonymous' | 'waiting' | 'authenticated' | 'expired'
 export type JobStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed'
 export type ThemeMode = 'system' | 'light' | 'dark'
-export type AudioEffectsPresetModel = 'flat' | 'vocal' | 'live' | 'pop' | 'rock' | 'bass' | 'edm' | 'custom'
 export type SearchTab = 'video' | 'user'
 export type SearchOrder = 'totalrank' | 'click' | 'pubdate' | 'dm' | 'stow'
 export type SearchVideoOrder = SearchOrder
 export type SearchDuration = 0 | 1 | 2 | 3 | 4
 export type SearchVideoDuration = SearchDuration
 
-export interface AudioEffectsState {
-  enabled: boolean
-  preset: AudioEffectsPresetModel
-  bands: number[]
-  bassBoost: number
-  stereoWidth: number
-  reverb: number
-}
 
-export const DEFAULT_AUDIO_EFFECTS_STATE: Readonly<AudioEffectsState> = Object.freeze({
-  enabled: false,
-  preset: 'flat',
-  bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-  bassBoost: 0,
-  stereoWidth: 100,
-  reverb: 0,
-})
 
 export interface AppUser {
   userId: string
@@ -162,7 +145,8 @@ export interface AppSettings {
   autoNext: boolean
   playMode: PlayMode
   danmaku: DanmakuSettings
-  audioEffects: AudioEffectsState
+  subtitleEnabled: boolean
+  subtitlePreferredLan: string
 }
 
 export type SettingsState = AppSettings
@@ -211,4 +195,16 @@ export class AppError extends Error {
     this.code = code
     this.canRetry = canRetry
   }
+}
+
+export interface MediaPlayerExposed {
+  togglePlayback: () => void
+  playNext: () => void
+  playPrev: () => void
+  selectPart: (partId: string) => void | Promise<void>
+  selectQueueItem: (index: number) => void
+  toggleDanmaku: () => void
+  toggleSubtitles: () => void
+  toggleAudioFocus: () => void
+  selectSleepPreset: (preset: 0 | 15 | 30 | 45 | 60 | 'end-of-track') => void
 }

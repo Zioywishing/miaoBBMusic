@@ -3,7 +3,7 @@ use miaobb_native_core::domain::catalog::{
     CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CommentItem,
     CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, FeedPage,
     HotSearchItem, InteractResult, SearchPage, SearchUsersPage, SpaceProfile, SpaceVideosPage,
-    VideoDetail, VideoSummary,
+    SubtitleCue, SubtitleTracksPage, VideoDetail, VideoSummary,
 };
 use miaobb_native_core::infrastructure::bilibili::{
     BilibiliClient, BilibiliError, LoginPollState, QrLogin,
@@ -208,6 +208,13 @@ pub trait SourceAdapter: Send + Sync {
         &self,
         request: &DanmakuSendRequest,
     ) -> Result<DanmakuSendResult, SourceError>;
+    async fn subtitle_tracks(
+        &self,
+        bvid: Option<&str>,
+        aid: Option<u64>,
+        cid: u64,
+    ) -> Result<SubtitleTracksPage, SourceError>;
+    async fn fetch_subtitle_cues(&self, url: &str) -> Result<Vec<SubtitleCue>, SourceError>;
     fn session(&self) -> Option<String>;
     fn logout(&self);
 }
@@ -621,6 +628,19 @@ impl SourceAdapter for BilibiliSource {
         request: &DanmakuSendRequest,
     ) -> Result<DanmakuSendResult, SourceError> {
         Ok(self.client.send_danmaku(request).await?)
+    }
+
+    async fn subtitle_tracks(
+        &self,
+        bvid: Option<&str>,
+        aid: Option<u64>,
+        cid: u64,
+    ) -> Result<SubtitleTracksPage, SourceError> {
+        Ok(self.client.subtitle_tracks(bvid, aid, cid).await?)
+    }
+
+    async fn fetch_subtitle_cues(&self, url: &str) -> Result<Vec<SubtitleCue>, SourceError> {
+        Ok(self.client.fetch_subtitle_cues(url).await?)
     }
 
     fn session(&self) -> Option<String> {

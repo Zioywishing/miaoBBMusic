@@ -5,8 +5,8 @@ use miaobb_native_core::domain::catalog::{
     CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudFavoriteVideo,
     CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest,
     DanmakuSendResult, FeedPage, HotSearchItem, InteractResult, SearchPage, SearchUserItem,
-    SearchUsersPage, SpaceProfile, SpaceVideosPage, VideoDetail, VideoPart, VideoRelation,
-    VideoStats, VideoSummary,
+    SearchUsersPage, SpaceProfile, SpaceVideosPage, SubtitleCue, SubtitleTrack, SubtitleTracksPage,
+    VideoDetail, VideoPart, VideoRelation, VideoStats, VideoSummary,
 };
 use miaobb_native_core::infrastructure::bilibili::QrLogin;
 
@@ -621,6 +621,74 @@ impl SourceAdapter for FixtureSource {
             dmid,
             item,
         })
+    }
+
+    async fn subtitle_tracks(
+        &self,
+        bvid: Option<&str>,
+        _aid: Option<u64>,
+        cid: u64,
+    ) -> Result<SubtitleTracksPage, SourceError> {
+        Ok(SubtitleTracksPage {
+            bvid: bvid.unwrap_or("BV1FIXTURE001").to_owned(),
+            cid,
+            need_login: false,
+            tracks: vec![
+                SubtitleTrack {
+                    id: format!("fixture-{cid}-zh"),
+                    lan: "zh-CN".into(),
+                    lan_doc: "中文（简体）".into(),
+                    is_ai: false,
+                    subtitle_url: format!(
+                        "https://i0.hdslb.com/bfs/subtitle/fixture-{cid}-zh-cn.json"
+                    ),
+                    ai_type: 0,
+                    ai_status: 0,
+                },
+                SubtitleTrack {
+                    id: format!("fixture-{cid}-ai-zh"),
+                    lan: "ai-zh".into(),
+                    lan_doc: "中文（自动生成）".into(),
+                    is_ai: true,
+                    subtitle_url: format!(
+                        "https://aisubtitle.hdslb.com/bfs/ai_subtitle/fixture-{cid}-ai-zh.json"
+                    ),
+                    ai_type: 1,
+                    ai_status: 2,
+                },
+            ],
+        })
+    }
+
+    async fn fetch_subtitle_cues(&self, url: &str) -> Result<Vec<SubtitleCue>, SourceError> {
+        let normalized = miaobb_native_core::infrastructure::bilibili::normalize_subtitle_fetch_url(url);
+        let parsed = reqwest::Url::parse(&normalized)
+            .map_err(|_| miaobb_native_core::infrastructure::bilibili::BilibiliError::InvalidSubtitleUrl)?;
+        if !miaobb_native_core::infrastructure::bilibili::is_allowed_subtitle_url(&parsed, None) {
+            return Err(SourceError::Bilibili(
+                miaobb_native_core::infrastructure::bilibili::BilibiliError::InvalidSubtitleUrl,
+            ));
+        }
+        let lines = [
+            (0_u64, 5_200_u64, "故事的小黄花 从出生那年就飘着"),
+            (5_400, 10_800, "童年的荡秋千 随记忆一直晃到现在"),
+            (11_200, 16_500, "吹着前奏望着天空 我想起花瓣试着掉落"),
+            (17_000, 22_400, "为你翘课的那一天 花落的那一天"),
+            (22_800, 28_200, "教室的那一间 我怎么看不见"),
+            (28_600, 34_000, "消失的下雨天 我好想再淋一遍"),
+            (34_400, 39_800, "没想到失去的勇气我还留着"),
+            (40_200, 45_000, "好想再问一遍 你会等待还是离开"),
+        ];
+        Ok(lines
+            .into_iter()
+            .enumerate()
+            .map(|(index, (from_ms, to_ms, text))| SubtitleCue {
+                index,
+                from_ms,
+                to_ms,
+                text: text.into(),
+            })
+            .collect())
     }
 
     fn session(&self) -> Option<String> {

@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
-import { Smile, RotateCcw } from '@lucide/vue'
+import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
+import { routerKey } from 'vue-router'
+import { RotateCcw, Smile } from '@lucide/vue'
 import CommentItem, { type CommentReplyRequest } from '@/components/comments/CommentItem.vue'
 import ModalDialog from '@/components/ModalDialog.vue'
 import {
@@ -9,9 +9,7 @@ import {
   UiEmptyState,
   UiInlineMessage,
   UiPopover,
-  UiSegmented,
   UiSkeleton,
-  type UiOption,
 } from '@/components/ui'
 import { useServices } from '@/services/context'
 import { useAuthStore } from '@/stores/auth'
@@ -34,7 +32,7 @@ const QUICK_EMOJIS = [
   '(ง •̀_•́)ง',
 ] as const
 
-const SORT_OPTIONS: UiOption[] = [
+const SORT_OPTIONS: ReadonlyArray<{ value: CommentSort; label: string }> = [
   { value: 'hot', label: '按热度' },
   { value: 'time', label: '按时间' },
 ]
@@ -51,11 +49,13 @@ const emit = defineEmits<{
 const services = useServices()
 const commentsStore = useCommentsStore()
 const authStore = useAuthStore()
-const router = useRouter()
+const router = inject(routerKey, undefined)
 
+const composerFormRef = ref<HTMLFormElement | null>(null)
 const composerRef = ref<HTMLTextAreaElement | null>(null)
 const loadMoreSentinel = ref<HTMLElement | null>(null)
 const draft = ref('')
+const composerFocused = ref(false)
 const posting = ref(false)
 const postError = ref('')
 const loadingMore = ref(false)
@@ -73,8 +73,11 @@ const lightboxImage = ref<string | null>(null)
 let listIntent = 0
 let disposed = false
 let observer: IntersectionObserver | null = null
+let active = true
 
 const isAuthenticated = computed(() => authStore.status === 'authenticated')
+const hasDraftContent = computed(() => draft.value.trim().length > 0)
+const isComposerExpanded = computed(() => composerFocused.value || hasDraftContent.value)
 const commentsState = computed(() => commentsStore.byVideo[props.videoId] ?? null)
 const currentSort = computed<CommentSort>(() => commentsState.value?.sort ?? 'hot')
 const totalCount = computed(() => commentsState.value?.total ?? 0)
@@ -124,6 +127,17 @@ function goToLogin() {
 function openUserSpace(mid: string) {
   if (!mid) return
   void router?.push(`/space/${encodeURIComponent(mid)}`)
+}
+
+function handleComposerFocusIn() {
+  composerFocused.value = true
+}
+
+function handleComposerFocusOut(event: FocusEvent) {
+  const form = composerFormRef.value
+  const nextTarget = event.relatedTarget as Node | null
+  if (form && nextTarget && form.contains(nextTarget)) return
+  composerFocused.value = false
 }
 
 function autoResizeComposer() {
@@ -204,8 +218,7 @@ async function loadComments(sort: CommentSort = currentSort.value, append = fals
   }
 }
 
-function handleSortChange(value: string | number) {
-  const nextSort: CommentSort = value === 'time' ? 'time' : 'hot'
+function handleSortChange(nextSort: CommentSort) {
   if (nextSort === currentSort.value && status.value === 'ready') return
   void loadComments(nextSort, false)
 }
@@ -333,7 +346,11 @@ async function submitReply() {
     })
     if (disposed || id !== props.videoId) return
     const rootComment = displayComments.value.find((item) => item.rpid === target.root)
-    const needsExpand = Boolean(rootComment && rootComment.repliesPreview.length >= 3 && !expandedRoots.value[target.root])
+    const needsExpand = Boolean(
+      rootComment &&
+        rootComment.repliesPreview.length >= 3 &&
+        !expandedRoots.value[target.root],
+    )
     commentsStore.prependPosted(id, created)
     if (needsExpand) {
       handleExpandReplies(target.root)
@@ -387,14 +404,19 @@ function handleCollapseReplies(rootRpid: number) {
   expandedRoots.value = { ...expandedRoots.value, [rootRpid]: false }
 }
 
-function setupObserver() {
+function disconnectObserver() {
   observer?.disconnect()
   observer = null
+}
+
+function setupObserver() {
+  disconnectObserver()
   const el = loadMoreSentinel.value
-  if (!el || typeof IntersectionObserver === 'undefined') return
+  if (!el || !active || typeof IntersectionObserver === 'undefined') return
   observer = new IntersectionObserver(
     (entries) => {
       if (
+        active &&
         entries.some((entry) => entry.isIntersecting) &&
         canLoadMore.value &&
         !loadingMore.value &&
@@ -416,6 +438,7 @@ watch(
   () => props.videoId,
   (id) => {
     draft.value = ''
+    composerFocused.value = false
     postError.value = ''
     actionNotice.value = ''
     actionNoticeNeedsLogin.value = false
@@ -433,11 +456,21 @@ watch(
   { immediate: true },
 )
 
+onActivated(() => {
+  active = true
+  setupObserver()
+})
+
+onDeactivated(() => {
+  active = false
+  disconnectObserver()
+})
+
 onBeforeUnmount(() => {
   disposed = true
+  active = false
   listIntent++
-  observer?.disconnect()
-  observer = null
+  disconnectObserver()
 })
 </script>
 
@@ -445,24 +478,36 @@ onBeforeUnmount(() => {
   <section class="comment-section" aria-label="评论区">
     <header class="section-header">
       <h2>评论 <span class="count">{{ totalCount }}</span></h2>
-      <UiSegmented
-        aria-label="评论排序"
-        :model-value="currentSort"
-        :items="SORT_OPTIONS"
-        @change="handleSortChange"
-      />
+      <div class="sort-tabs" role="tablist" aria-label="评论排序">
+        <button
+          v-for="option in SORT_OPTIONS"
+          :key="option.value"
+          type="button"
+          role="tab"
+          class="sort-tab"
+          :class="{ 'is-active': currentSort === option.value }"
+          :aria-selected="currentSort === option.value"
+          @click="handleSortChange(option.value)"
+        >
+          {{ option.label }}
+        </button>
+      </div>
     </header>
 
     <form
       v-if="isAuthenticated"
+      ref="composerFormRef"
       class="composer"
+      :class="{ 'has-content': hasDraftContent, 'is-expanded': isComposerExpanded }"
+      @focusin="handleComposerFocusIn"
+      @focusout="handleComposerFocusOut"
       @submit.prevent="submitComment"
     >
       <textarea
         ref="composerRef"
         v-model="draft"
-        class="ui-field composer-input"
-        rows="2"
+        class="composer-input"
+        rows="1"
         placeholder="发一条友善的评论..."
         aria-label="发表评论"
         :disabled="posting"
@@ -489,9 +534,9 @@ onBeforeUnmount(() => {
           type="submit"
           class="primary submit-btn"
           :loading="posting"
-          :disabled="!draft.trim() || posting"
+          :disabled="!hasDraftContent || posting"
         >
-          发表评论
+          发送
         </UiButton>
       </div>
       <UiInlineMessage v-if="postError" error>{{ postError }}</UiInlineMessage>
@@ -499,12 +544,14 @@ onBeforeUnmount(() => {
 
     <div v-else class="login-prompt">
       <span>登录后即可发表评论、点赞和回复</span>
-      <UiButton class="primary" @click="goToLogin">去登录</UiButton>
+      <UiButton class="text-button login-cta" @click="goToLogin">去登录</UiButton>
     </div>
 
     <div v-if="actionNotice" class="action-notice" role="status">
       <span>{{ actionNotice }}</span>
-      <UiButton v-if="actionNoticeNeedsLogin" class="notice-login-btn" @click="goToLogin">去登录</UiButton>
+      <UiButton v-if="actionNoticeNeedsLogin" class="text-button notice-login-btn" @click="goToLogin">
+        去登录
+      </UiButton>
     </div>
 
     <div v-if="isInitialLoading" class="skeleton-list" aria-busy="true">
@@ -560,6 +607,7 @@ onBeforeUnmount(() => {
 
       <div v-if="canLoadMore" ref="loadMoreSentinel" class="load-more-row">
         <UiButton
+          class="text-button load-more-btn"
           :loading="loadingMore"
           :disabled="loadingMore"
           @click="loadComments(currentSort, true)"
@@ -583,7 +631,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .comment-section {
   display: grid;
-  gap: 1rem;
+  gap: .85rem;
   margin-top: 1.5rem;
 }
 
@@ -593,7 +641,6 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: .75rem;
-  padding-bottom: .75rem;
   border-bottom: 1px solid var(--line);
 }
 
@@ -601,27 +648,105 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: baseline;
   gap: .4rem;
-  font-size: 1rem;
+  font-size: .95rem;
   font-weight: 600;
 }
 
 .section-header .count {
-  font-size: .82rem;
+  font-size: .8rem;
   font-weight: 400;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
 
+.sort-tabs {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+}
+
+.sort-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.5rem;
+  padding: .45rem 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: .82rem;
+  font-weight: 450;
+  white-space: nowrap;
+  transition: color var(--motion-duration) var(--motion-easing);
+}
+
+.sort-tab:hover {
+  background: transparent;
+  color: var(--ink);
+}
+
+.sort-tab:active:not(:disabled) {
+  background: var(--soft);
+  opacity: .78;
+}
+
+.sort-tab.is-active {
+  color: var(--ink);
+  font-weight: 550;
+}
+
+.sort-tab::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1.5px;
+  background: var(--ink);
+  transform: scaleX(0);
+  transform-origin: center;
+  transition: transform var(--motion-duration) var(--motion-easing);
+}
+
+.sort-tab.is-active::after {
+  transform: scaleX(1);
+}
+
 .composer {
   display: grid;
-  gap: .6rem;
+  gap: 0;
 }
 
 .composer-input {
-  resize: vertical;
-  min-height: 4.25rem;
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-height: 2.6rem;
+  padding: .6rem 0;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
   font-size: .88rem;
   line-height: 1.55;
+  resize: none;
+  transition: border-color var(--motion-duration) var(--motion-easing);
+}
+
+.composer-input:focus {
+  outline: none;
+  border-bottom-color: var(--ink);
+}
+
+.composer:focus-within .composer-input,
+.composer.has-content .composer-input,
+.composer.is-expanded .composer-input {
+  min-height: 3.75rem;
+  resize: vertical;
+  border-bottom-color: var(--ink);
 }
 
 .composer-bar {
@@ -629,6 +754,20 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: .75rem;
+  max-height: 0;
+  opacity: 0;
+  overflow: hidden;
+  margin-top: 0;
+  transition: max-height var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing), margin-top var(--motion-duration) var(--motion-easing);
+}
+
+.composer:focus-within .composer-bar,
+.composer.has-content .composer-bar,
+.composer.is-expanded .composer-bar {
+  max-height: 4.5rem;
+  opacity: 1;
+  overflow: visible;
+  margin-top: .55rem;
 }
 
 .emoji-popover :deep(.ui-popover-content) {
@@ -646,7 +785,7 @@ onBeforeUnmount(() => {
 
 .emoji-popover :deep(.emoji-option) {
   width: 100%;
-  min-height: 2rem;
+  min-height: 2.25rem;
   padding: .25rem .4rem;
   border: 1px solid transparent;
   border-radius: var(--ui-radius, .25rem);
@@ -663,7 +802,9 @@ onBeforeUnmount(() => {
 }
 
 .submit-btn {
-  font-size: .85rem;
+  font-size: .84rem;
+  min-height: 2.5rem;
+  padding: .35rem .95rem;
 }
 
 .login-prompt {
@@ -672,12 +813,18 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: .75rem;
-  padding: .85rem 1rem;
-  border: 1px solid var(--line);
-  border-radius: var(--ui-radius, .25rem);
-  background: var(--soft);
+  padding: .5rem 0;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
   color: var(--muted);
-  font-size: .85rem;
+  font-size: .84rem;
+}
+
+.login-cta {
+  min-height: 2.5rem;
+  padding: .35rem .45rem;
+  color: var(--ink);
+  font-weight: 550;
 }
 
 .action-notice {
@@ -686,18 +833,19 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: .6rem;
-  padding: .65rem .85rem;
-  border: 1px solid var(--line);
-  border-radius: var(--ui-radius, .25rem);
-  background: var(--soft);
-  color: var(--ink);
+  padding: .45rem 0;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
   font-size: .8rem;
 }
 
 .notice-login-btn {
-  min-height: 2rem;
-  padding: .25rem .65rem;
-  font-size: .78rem;
+  min-height: 2.5rem;
+  padding: .25rem .45rem;
+  color: var(--ink);
+  font-weight: 550;
+  font-size: .8rem;
 }
 
 .skeleton-list {
@@ -746,7 +894,13 @@ onBeforeUnmount(() => {
 .load-more-row {
   display: flex;
   justify-content: center;
-  padding-top: 1.25rem;
+  padding-top: 1rem;
+}
+
+.load-more-btn {
+  min-height: 2.5rem;
+  padding: .4rem 1rem;
+  color: var(--ink);
 }
 
 .list-end {
@@ -768,5 +922,14 @@ onBeforeUnmount(() => {
   max-height: 68dvh;
   border-radius: var(--ui-radius, .25rem);
   object-fit: contain;
+}
+
+@media (max-width: 600px) {
+  .sort-tab,
+  .submit-btn,
+  .login-cta,
+  .notice-login-btn {
+    min-height: 2.75rem;
+  }
 }
 </style>

@@ -1,15 +1,28 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import { UiButton } from '@/components/ui'
+import { computed, ref } from 'vue'
+import { Trash2 } from '@lucide/vue'
+import type { PracticeBookmark } from '@/types/bookmarks'
 
-const props = defineProps<{
-  loopA: number | null
-  loopB: number | null
-  loopCount: number
-  positionMs: number
-  durationMs: number
-  rate: number
-}>()
+const props = withDefaults(
+  defineProps<{
+    loopA: number | null
+    loopB: number | null
+    loopCount: number
+    positionMs: number
+    durationMs: number
+    rate: number
+    bookmarks?: PracticeBookmark[]
+    bookmarksLoading?: boolean
+    bookmarkSaving?: boolean
+    bookmarkError?: string
+  }>(),
+  {
+    bookmarks: () => [],
+    bookmarksLoading: false,
+    bookmarkSaving: false,
+    bookmarkError: '',
+  },
+)
 
 const emit = defineEmits<{
   setA: []
@@ -18,11 +31,19 @@ const emit = defineEmits<{
   nudgeA: [deltaMs: number]
   nudgeB: [deltaMs: number]
   rate: [value: number]
+  saveBookmark: [label: string]
+  applyBookmark: [bookmark: PracticeBookmark]
+  removeBookmark: [id: string]
 }>()
 
-const PRACTICE_RATES = [0.5, 0.75, 1] as const
+const PRACTICE_RATES = [0.5, 0.75, 0.85, 1, 1.25, 1.5] as const
+const bookmarkDraft = ref('')
 
-const activeLoop = computed(() => props.loopA !== null && props.loopB !== null)
+const activeLoop = computed(() => props.loopA !== null && props.loopB !== null && props.loopB > props.loopA)
+
+const sortedBookmarks = computed(() =>
+  [...props.bookmarks].sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs || a.createdAt - b.createdAt),
+)
 
 function formatTimestamp(ms: number | null): string {
   if (ms === null || !Number.isFinite(ms)) return '--:--.-'
@@ -32,14 +53,35 @@ function formatTimestamp(ms: number | null): string {
   const tenths = Math.floor((clamped % 1000) / 100)
   return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}.${tenths}`
 }
+
+function isBookmarkActive(bm: PracticeBookmark): boolean {
+  if (props.loopA === null || props.loopB === null) return false
+  return Math.abs(props.loopA - bm.startMs) <= 100 && Math.abs(props.loopB - bm.endMs) <= 100
+}
+
+function submitBookmark() {
+  if (!activeLoop.value || props.bookmarkSaving) return
+  emit('saveBookmark', bookmarkDraft.value.trim())
+  bookmarkDraft.value = ''
+}
 </script>
 
 <template>
-  <section class="loop-panel" aria-label="区间循环">
-    <header class="panel-header">
-      <h3 class="panel-title">A-B 区间循环</h3>
-      <span v-if="activeLoop || loopCount > 0" class="loop-badge">已循环 {{ loopCount }} 次</span>
-    </header>
+  <section class="loop-panel" aria-label="区间循环与书签">
+    <div class="loop-status-row">
+      <span class="loop-meta">
+        <template v-if="activeLoop || loopCount > 0">已循环 {{ loopCount }} 次</template>
+        <template v-else>按 A / B 键快速标记区间</template>
+      </span>
+      <button
+        v-if="loopA !== null || loopB !== null"
+        type="button"
+        class="ghost-link"
+        @click="emit('clear')"
+      >
+        清除循环 (X)
+      </button>
+    </div>
 
     <div class="point-list">
       <div class="point-row">
@@ -47,23 +89,28 @@ function formatTimestamp(ms: number | null): string {
           <span class="point-label">A 点</span>
           <span class="point-time">{{ formatTimestamp(loopA) }}</span>
         </div>
-        <div class="nudge-group">
-          <UiButton
-            class="nudge-btn"
+        <div class="point-actions">
+          <button
+            type="button"
+            class="ghost-btn"
             aria-label="A 点提前 0.5 秒"
             :disabled="loopA === null || loopA <= 0"
             @click="emit('nudgeA', -500)"
           >
             -0.5s
-          </UiButton>
-          <UiButton
-            class="nudge-btn"
+          </button>
+          <button
+            type="button"
+            class="ghost-btn"
             aria-label="A 点延后 0.5 秒"
             :disabled="loopA === null || (loopB !== null && loopA + 500 > loopB - 500)"
             @click="emit('nudgeA', 500)"
           >
             +0.5s
-          </UiButton>
+          </button>
+          <button type="button" class="ghost-btn accent" aria-label="设 A 点" @click="emit('setA')">
+            设当前
+          </button>
         </div>
       </div>
 
@@ -72,53 +119,105 @@ function formatTimestamp(ms: number | null): string {
           <span class="point-label">B 点</span>
           <span class="point-time">{{ formatTimestamp(loopB) }}</span>
         </div>
-        <div class="nudge-group">
-          <UiButton
-            class="nudge-btn"
+        <div class="point-actions">
+          <button
+            type="button"
+            class="ghost-btn"
             aria-label="B 点提前 0.5 秒"
             :disabled="loopB === null || (loopA !== null && loopB - 500 < loopA + 500)"
             @click="emit('nudgeB', -500)"
           >
             -0.5s
-          </UiButton>
-          <UiButton
-            class="nudge-btn"
+          </button>
+          <button
+            type="button"
+            class="ghost-btn"
             aria-label="B 点延后 0.5 秒"
             :disabled="loopB === null || (durationMs > 0 && loopB >= durationMs)"
             @click="emit('nudgeB', 500)"
           >
             +0.5s
-          </UiButton>
+          </button>
+          <button type="button" class="ghost-btn accent" aria-label="设 B 点" @click="emit('setB')">
+            设当前
+          </button>
         </div>
       </div>
     </div>
 
-    <div class="action-grid">
-      <UiButton @click="emit('setA')">设 A 点 (A)</UiButton>
-      <UiButton @click="emit('setB')">设 B 点 (B)</UiButton>
-      <UiButton
-        class="clear-btn"
-        :disabled="loopA === null && loopB === null"
-        @click="emit('clear')"
-      >
-        清除循环 (X)
-      </UiButton>
-    </div>
-
     <div class="speed-section">
       <span class="section-label">练唱倍速</span>
-      <div class="speed-grid" role="group" aria-label="快捷倍速">
+      <div class="speed-strip" role="group" aria-label="快捷倍速">
         <button
           v-for="speed in PRACTICE_RATES"
           :key="speed"
           type="button"
-          class="speed-chip"
+          class="speed-tab"
           :class="{ active: Math.abs(rate - speed) < 0.01 }"
           :aria-pressed="Math.abs(rate - speed) < 0.01"
           @click="emit('rate', speed)"
         >
-          {{ speed.toFixed(speed === 1 ? 1 : speed === 0.5 ? 1 : 2) }}×
+          {{ speed }}×
         </button>
+      </div>
+    </div>
+
+    <div class="bookmark-section">
+      <div class="section-head">
+        <span class="section-label">练唱书签</span>
+        <span class="bookmark-count">{{ sortedBookmarks.length }}/50</span>
+      </div>
+
+      <form v-if="activeLoop" class="bookmark-form" @submit.prevent="submitBookmark">
+        <input
+          v-model="bookmarkDraft"
+          type="text"
+          class="bookmark-input"
+          maxlength="40"
+          placeholder="片段名，如 副歌（留空自动命名）"
+          aria-label="练唱书签名称"
+          :disabled="bookmarkSaving"
+          @keydown.stop
+        />
+        <button
+          type="submit"
+          class="bookmark-save-btn"
+          :disabled="bookmarkSaving"
+        >
+          {{ bookmarkSaving ? '保存中' : '保存' }}
+        </button>
+      </form>
+      <p v-else class="bookmark-hint">设定 A-B 区间后可保存常用练唱片段</p>
+
+      <p v-if="bookmarkError" class="bookmark-error" role="alert">{{ bookmarkError }}</p>
+
+      <div v-if="sortedBookmarks.length" class="bookmark-list" role="list" aria-label="已保存练唱书签">
+        <div
+          v-for="bm in sortedBookmarks"
+          :key="bm.id"
+          class="bookmark-row"
+          :class="{ 'is-active': isBookmarkActive(bm) }"
+          role="listitem"
+        >
+          <button
+            type="button"
+            class="bookmark-apply"
+            @click="emit('applyBookmark', bm)"
+          >
+            <span class="bookmark-label">{{ bm.label }}</span>
+            <span class="bookmark-range">
+              {{ formatTimestamp(bm.startMs) }} – {{ formatTimestamp(bm.endMs) }}
+            </span>
+          </button>
+          <button
+            type="button"
+            class="bookmark-delete"
+            :aria-label="`删除书签 ${bm.label}`"
+            @click.stop="emit('removeBookmark', bm.id)"
+          >
+            <Trash2 aria-hidden="true" />
+          </button>
+        </div>
       </div>
     </div>
   </section>
@@ -127,40 +226,44 @@ function formatTimestamp(ms: number | null): string {
 <style scoped>
 .loop-panel {
   display: grid;
-  gap: 1rem;
+  gap: 0.9rem;
   color: var(--ink);
 }
 
-.panel-header {
+.loop-status-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
-  padding-bottom: 0.75rem;
+  min-height: 2.25rem;
+  padding-bottom: 0.45rem;
   border-bottom: 1px solid var(--line);
 }
 
-.panel-title {
-  margin: 0;
-  font-size: 0.9rem;
-  font-weight: 600;
+.loop-meta {
+  font-size: 0.78rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 
-.loop-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 0.1rem 0.45rem;
-  border: 1px solid var(--line);
+.ghost-link {
+  min-height: 2.5rem;
+  padding: 0.25rem 0.45rem;
+  border: 0;
   border-radius: var(--ui-radius, 0.25rem);
-  background: var(--soft);
+  background: transparent;
   color: var(--ink);
-  font-size: 0.72rem;
-  font-variant-numeric: tabular-nums;
+  font: inherit;
+  font-size: 0.76rem;
+  cursor: pointer;
+}
+
+.ghost-link:hover {
+  background: var(--soft);
 }
 
 .point-list {
   display: grid;
-  gap: 0.5rem;
 }
 
 .point-row {
@@ -168,93 +271,275 @@ function formatTimestamp(ms: number | null): string {
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
-  padding: 0.5rem 0;
+  min-height: 3.1rem;
+  padding: 0.35rem 0;
   border-bottom: 1px solid var(--line);
 }
 
 .point-info {
   display: grid;
-  gap: 0.15rem;
+  gap: 0.1rem;
+  min-width: 0;
 }
 
 .point-label {
+  font-size: 0.72rem;
   color: var(--muted);
-  font-size: 0.74rem;
 }
 
 .point-time {
   font-size: 0.9rem;
+  font-weight: 550;
   font-variant-numeric: tabular-nums;
 }
 
-.nudge-group {
+.point-actions {
   display: flex;
-  gap: 0.35rem;
-}
-
-.nudge-btn {
-  min-height: 2.5rem;
-  padding: 0.3rem 0.55rem;
-  font-size: 0.74rem;
-  font-variant-numeric: tabular-nums;
-}
-
-.action-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0.5rem;
-}
-
-.clear-btn {
-  grid-column: 1 / -1;
-}
-
-.speed-section {
-  display: grid;
-  gap: 0.5rem;
-  padding-top: 0.5rem;
-  border-top: 1px solid var(--line);
-}
-
-.section-label {
-  color: var(--muted);
-  font-size: 0.78rem;
-}
-
-.speed-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 0.4rem;
-}
-
-.speed-chip {
-  display: inline-flex;
   align-items: center;
-  justify-content: center;
+  gap: 0.15rem;
+  flex-shrink: 0;
+}
+
+.ghost-btn {
   min-height: 2.5rem;
-  padding: 0.35rem 0.5rem;
-  border: 1px solid var(--line);
+  min-width: 2.5rem;
+  padding: 0.2rem 0.45rem;
+  border: 0;
   border-radius: var(--ui-radius, 0.25rem);
-  background: var(--surface);
+  background: transparent;
   color: var(--muted);
   font: inherit;
-  font-size: 0.8rem;
+  font-size: 0.74rem;
   font-variant-numeric: tabular-nums;
   cursor: pointer;
 }
 
-.speed-chip:hover {
+.ghost-btn:hover:not(:disabled) {
   background: var(--soft);
   color: var(--ink);
 }
 
-.speed-chip.active {
-  background: var(--ink);
-  border-color: var(--ink);
-  color: var(--surface);
+.ghost-btn.accent {
+  color: var(--ink);
+  font-weight: 550;
 }
 
-.speed-chip:focus-visible {
+.ghost-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.speed-section {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.section-label {
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+
+.speed-strip {
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid var(--line);
+}
+
+.speed-tab {
+  position: relative;
+  flex: 1;
+  min-height: 2.5rem;
+  padding: 0.25rem 0.15rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.76rem;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.speed-tab:hover {
+  color: var(--ink);
+}
+
+.speed-tab.active {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.speed-tab.active::after {
+  content: '';
+  position: absolute;
+  left: 12%;
+  right: 12%;
+  bottom: -1px;
+  height: 1.5px;
+  background: var(--ink);
+}
+
+.bookmark-section {
+  display: grid;
+  gap: 0.6rem;
+  padding-top: 0.35rem;
+}
+
+.bookmark-count {
+  font-size: 0.72rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.bookmark-form {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.bookmark-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 2.5rem;
+  padding: 0.35rem 0.1rem;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.8rem;
+}
+
+.bookmark-input:focus {
+  outline: none;
+  border-bottom-color: var(--ink);
+}
+
+.bookmark-input::placeholder {
+  color: var(--muted);
+}
+
+.bookmark-save-btn {
+  min-height: 2.5rem;
+  padding: 0.25rem 0.75rem;
+  border: 1px solid var(--ink);
+  border-radius: var(--ui-radius, 0.25rem);
+  background: var(--ink);
+  color: var(--surface);
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 550;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.bookmark-save-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.bookmark-hint {
+  margin: 0;
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+
+.bookmark-error {
+  margin: 0;
+  font-size: 0.76rem;
+  color: #f08a80;
+}
+
+.bookmark-list {
+  display: grid;
+}
+
+.bookmark-row {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  min-height: 3rem;
+  padding: 0.25rem 0 0.25rem 0.6rem;
+  border-bottom: 1px solid var(--line);
+  border-left: 2px solid transparent;
+}
+
+.bookmark-row.is-active {
+  border-left-color: var(--ink);
+  background: var(--soft);
+}
+
+.bookmark-apply {
+  flex: 1;
+  min-width: 0;
+  min-height: 2.5rem;
+  display: grid;
+  gap: 0.1rem;
+  padding: 0.25rem 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+
+.bookmark-label {
+  font-size: 0.82rem;
+  font-weight: 500;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bookmark-range {
+  font-size: 0.72rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.bookmark-delete {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.5rem;
+  height: 2.5rem;
+  min-width: 2.5rem;
+  min-height: 2.5rem;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ui-radius, 0.25rem);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.bookmark-delete:hover {
+  background: var(--soft);
+  color: var(--ink);
+}
+
+.bookmark-delete svg {
+  width: 0.95rem;
+  height: 0.95rem;
+}
+
+.ghost-link:focus-visible,
+.ghost-btn:focus-visible,
+.speed-tab:focus-visible,
+.bookmark-save-btn:focus-visible,
+.bookmark-apply:focus-visible,
+.bookmark-delete:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
 }

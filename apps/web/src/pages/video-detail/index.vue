@@ -227,6 +227,7 @@ function openSpace(mid: string) {
       @close-favorite="actions.closeFavorite"
       @save-local-favorites="actions.saveLocalFavorites"
       @cloud-favorite-changed="actions.handleCloudFavoriteChanged"
+      @add-queue="actions.enqueueCurrentVideo"
       @stage-host-change="handleStageHostChange"
       @seek="actions.seekTo"
       @resume-watch="actions.resumeFromHistory"

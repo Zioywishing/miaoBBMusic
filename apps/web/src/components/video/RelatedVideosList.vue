@@ -139,20 +139,22 @@ function formatPlayCount(count: number): string {
             class="title-trigger"
             @click="openRelated(item)"
           >
-            {{ item.title }}
+            <span class="title-clamp">{{ item.title }}</span>
           </button>
 
-          <button
-            v-if="item.authorId"
-            type="button"
-            class="author-trigger"
-            @click="openAuthor(item)"
-          >
-            {{ item.authorName }}
-          </button>
-          <span v-else class="author-plain">{{ item.authorName }}</span>
-
-          <span class="play-meta">{{ formatPlayCount(item.plays) }}播放</span>
+          <div class="related-meta">
+            <button
+              v-if="item.authorId"
+              type="button"
+              class="author-trigger"
+              @click="openAuthor(item)"
+            >
+              {{ item.authorName }}
+            </button>
+            <span v-else class="author-plain">{{ item.authorName }}</span>
+            <span class="meta-dot" aria-hidden="true">·</span>
+            <span class="play-meta">{{ formatPlayCount(item.plays) }}播放</span>
+          </div>
         </div>
       </li>
     </ul>
@@ -162,7 +164,8 @@ function formatPlayCount(count: number): string {
 <style scoped>
 .related-panel {
   display: grid;
-  gap: .85rem;
+  gap: .5rem;
+  min-width: 0;
 }
 
 .related-header {
@@ -170,20 +173,21 @@ function formatPlayCount(count: number): string {
   align-items: center;
   justify-content: space-between;
   gap: .75rem;
-  padding-bottom: .5rem;
+  min-height: 2.5rem;
   border-bottom: 1px solid var(--line);
 }
 
 .related-header h2 {
-  font-size: .95rem;
-  font-weight: 600;
+  font-size: .88rem;
+  font-weight: 550;
+  color: var(--ink);
 }
 
 .auto-next-control {
   display: inline-flex;
   align-items: center;
   gap: .45rem;
-  font-size: .78rem;
+  font-size: .76rem;
   color: var(--muted);
   cursor: pointer;
 }
@@ -195,14 +199,15 @@ function formatPlayCount(count: number): string {
 
 .related-skeletons {
   display: grid;
-  gap: .85rem;
 }
 
 .related-skeleton-row {
   display: grid;
-  grid-template-columns: 8.5rem minmax(0, 1fr);
+  grid-template-columns: 7.75rem minmax(0, 1fr);
   gap: .65rem;
   align-items: start;
+  padding: .65rem 0;
+  border-bottom: 1px solid var(--line);
 }
 
 .related-error {
@@ -224,7 +229,6 @@ function formatPlayCount(count: number): string {
 
 .related-list {
   display: grid;
-  gap: .85rem;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -232,9 +236,21 @@ function formatPlayCount(count: number): string {
 
 .related-card {
   display: grid;
-  grid-template-columns: 8.5rem minmax(0, 1fr);
-  gap: .65rem;
+  grid-template-columns: 7.75rem minmax(0, 1fr);
+  gap: .7rem;
   align-items: start;
+  padding: .65rem .25rem;
+  border-bottom: 1px solid var(--line);
+  border-radius: var(--ui-radius, .25rem);
+  transition: background var(--motion-duration) var(--motion-easing);
+}
+
+.related-card:hover {
+  background: var(--soft);
+}
+
+.related-card:last-child {
+  border-bottom: 0;
 }
 
 .cover-trigger {
@@ -247,6 +263,10 @@ function formatPlayCount(count: number): string {
   background: transparent;
 }
 
+.cover-trigger:hover {
+  background: transparent;
+}
+
 .related-cover {
   position: relative;
   display: block;
@@ -255,6 +275,7 @@ function formatPlayCount(count: number): string {
   overflow: hidden;
   border-radius: var(--ui-radius, .25rem);
   background: var(--soft);
+  contain: layout paint;
 }
 
 .duration-badge {
@@ -273,25 +294,34 @@ function formatPlayCount(count: number): string {
 .related-info {
   min-width: 0;
   display: grid;
-  gap: .25rem;
+  gap: .3rem;
   align-content: start;
 }
 
 .title-trigger {
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  width: 100%;
+  min-height: 2.5rem;
+  margin: -.15rem 0;
+  padding: .15rem 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: .83rem;
+  font-weight: 500;
+  line-height: 1.42;
+  text-align: left;
+}
+
+.title-clamp {
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  min-height: 0;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--ink);
-  font-size: .82rem;
-  font-weight: 500;
-  line-height: 1.45;
-  text-align: left;
-  justify-content: flex-start;
+  min-width: 0;
 }
 
 .title-trigger:hover {
@@ -299,24 +329,44 @@ function formatPlayCount(count: number): string {
   text-decoration: underline;
 }
 
+.title-trigger:active:not(:disabled) {
+  opacity: .78;
+}
+
+.related-meta {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .15rem .35rem;
+  min-width: 0;
+  font-size: .73rem;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
 .author-trigger,
 .author-plain {
-  font-size: .74rem;
+  font-size: .73rem;
   color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  max-width: 9rem;
 }
 
 .author-trigger {
-  display: inline-block;
-  min-height: 1.35rem;
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.5rem;
+  margin: -.55rem 0;
   padding: 0;
   border: 0;
+  border-radius: 0;
   background: transparent;
   text-align: left;
   justify-content: flex-start;
-  max-width: 100%;
 }
 
 .author-trigger:hover {
@@ -324,9 +374,32 @@ function formatPlayCount(count: number): string {
   color: var(--ink);
 }
 
+.author-trigger:active:not(:disabled) {
+  opacity: .78;
+  color: var(--ink);
+}
+
+@media (max-width: 600px), (pointer: coarse) {
+  .title-trigger {
+    min-height: 2.75rem;
+    margin: -.25rem 0;
+    padding: .25rem 0;
+  }
+
+  .author-trigger {
+    min-height: 2.75rem;
+    margin: -.65rem 0;
+  }
+}
+
+.meta-dot {
+  opacity: .55;
+}
+
 .play-meta {
   font-size: .72rem;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 </style>

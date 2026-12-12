@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { MessageSquare, ThumbsUp, ChevronDown, ChevronUp } from '@lucide/vue'
+import { ChevronDown, ChevronUp, MessageSquare, ThumbsUp } from '@lucide/vue'
 import { parseCommentRichText } from '@/components/comments/richText'
 import { UiButton, UiInlineMessage, UiSkeleton } from '@/components/ui'
 import type { SubRepliesState } from '@/stores/comments'
@@ -178,9 +178,9 @@ function formatRelativeTime(ctime: number): string {
         >
           {{ comment.memberName }}
         </button>
-        <span v-if="comment.isUp" class="badge badge-up">UP</span>
-        <span v-if="comment.isPinned" class="badge badge-pin">置顶</span>
-        <span v-if="comment.memberLevel > 0" class="badge badge-lv">LV{{ comment.memberLevel }}</span>
+        <span v-if="comment.isUp" class="tag-up">UP</span>
+        <span v-if="comment.isPinned" class="tag-pin">置顶</span>
+        <span v-if="comment.memberLevel > 0" class="tag-lv">LV{{ comment.memberLevel }}</span>
       </header>
 
       <p class="comment-message">
@@ -233,7 +233,7 @@ function formatRelativeTime(ctime: number): string {
           :disabled="isLiking"
           @click="emit('like', comment)"
         >
-          <ThumbsUp />
+          <ThumbsUp :fill="comment.liked ? 'currentColor' : 'none'" />
           <span>{{ likeLabel }}</span>
         </button>
         <button
@@ -255,7 +255,7 @@ function formatRelativeTime(ctime: number): string {
         @submit.prevent="emit('submitReply')"
       >
         <textarea
-          class="ui-field reply-textarea"
+          class="reply-textarea"
           rows="2"
           :value="replyDraft"
           :placeholder="`回复 @${comment.memberName}：`"
@@ -361,7 +361,7 @@ function formatRelativeTime(ctime: number): string {
 .comment-item.is-sub {
   grid-template-columns: 1.65rem minmax(0, 1fr);
   gap: .55rem;
-  padding: .6rem 0;
+  padding: .55rem 0;
   border-bottom: 1px solid var(--line);
 }
 
@@ -404,13 +404,13 @@ function formatRelativeTime(ctime: number): string {
 .comment-body {
   min-width: 0;
   display: grid;
-  gap: .4rem;
+  gap: .35rem;
 }
 
 .comment-header {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: baseline;
   gap: .4rem;
 }
 
@@ -418,6 +418,7 @@ function formatRelativeTime(ctime: number): string {
   min-height: 1.5rem;
   padding: 0;
   border: 0;
+  border-radius: 0;
   background: transparent;
   color: var(--ink);
   font-size: .84rem;
@@ -430,31 +431,28 @@ function formatRelativeTime(ctime: number): string {
   text-decoration: underline;
 }
 
-.badge {
-  display: inline-flex;
-  align-items: center;
-  padding: .05rem .32rem;
-  border-radius: .2rem;
+.tag-up {
   font-size: .68rem;
-  line-height: 1.4;
-  font-weight: 500;
-}
-
-.badge-up {
-  background: var(--ink);
-  color: var(--surface);
-}
-
-.badge-pin {
-  border: 1px solid var(--ink);
+  font-weight: 600;
   color: var(--ink);
-  background: transparent;
+  letter-spacing: .04em;
+  background: var(--soft);
+  padding: .04rem .3rem;
+  border-radius: .2rem;
+  line-height: 1.4;
 }
 
-.badge-lv {
-  border: 1px solid var(--line);
+.tag-pin {
+  font-size: .7rem;
+  font-weight: 550;
+  color: var(--ink);
+  letter-spacing: .02em;
+}
+
+.tag-lv {
+  font-size: .7rem;
   color: var(--muted);
-  background: var(--soft);
+  font-variant-numeric: tabular-nums;
 }
 
 .comment-message {
@@ -480,31 +478,36 @@ function formatRelativeTime(ctime: number): string {
 .seg-mention {
   color: var(--ink);
   font-weight: 550;
-  padding: 0 .15rem;
-  border-radius: .2rem;
-  background: var(--soft);
 }
 
 .timestamp-jump {
   display: inline-flex;
   align-items: center;
   min-height: 0;
-  padding: .02rem .35rem;
-  margin: 0 .1rem;
-  border: 1px solid var(--line);
-  border-radius: .2rem;
-  background: var(--soft);
+  padding: 0 .15rem;
+  margin: 0 .05rem;
+  border: 0;
+  border-radius: .15rem;
+  background: transparent;
   color: var(--ink);
-  font-size: .82em;
+  font-size: .85em;
   font-variant-numeric: tabular-nums;
   line-height: 1.45;
+  text-decoration: underline;
+  text-decoration-color: var(--line);
+  text-underline-offset: .22em;
   vertical-align: baseline;
+  transition: text-decoration-color var(--motion-duration) var(--motion-easing), background var(--motion-duration) var(--motion-easing);
 }
 
 .timestamp-jump:hover {
-  background: var(--ink);
-  color: var(--surface);
-  border-color: var(--ink);
+  background: var(--soft);
+  text-decoration-color: var(--ink);
+}
+
+.timestamp-jump:active:not(:disabled) {
+  background: var(--soft);
+  opacity: .78;
 }
 
 .comment-pictures {
@@ -536,7 +539,7 @@ function formatRelativeTime(ctime: number): string {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: .25rem .85rem;
+  gap: .15rem .75rem;
   font-size: .75rem;
   color: var(--muted);
 }
@@ -549,20 +552,26 @@ function formatRelativeTime(ctime: number): string {
   display: inline-flex;
   align-items: center;
   gap: .3rem;
-  min-height: 2rem;
-  padding: .2rem .4rem;
-  margin-left: -.3rem;
+  min-height: 2.5rem;
+  padding: .25rem .45rem;
+  margin: -.35rem 0 -.35rem -.35rem;
   border: 0;
   border-radius: var(--ui-radius, .25rem);
   background: transparent;
   color: var(--muted);
-  font-size: .75rem;
+  font-size: .76rem;
   font-variant-numeric: tabular-nums;
+  transition: background var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
 }
 
 .action-btn:hover:not(:disabled) {
   background: var(--soft);
   color: var(--ink);
+}
+
+.action-btn:active:not(:disabled) {
+  background: var(--soft);
+  opacity: .78;
 }
 
 .action-btn.active {
@@ -571,25 +580,38 @@ function formatRelativeTime(ctime: number): string {
 }
 
 .action-btn svg {
-  width: .88rem;
-  height: .88rem;
+  width: .9rem;
+  height: .9rem;
 }
 
 .reply-composer {
   display: grid;
-  gap: .5rem;
+  gap: .45rem;
   margin-top: .35rem;
-  padding: .65rem;
-  border: 1px solid var(--line);
-  border-radius: var(--ui-radius, .25rem);
-  background: var(--soft);
+  padding: .25rem 0;
 }
 
 .reply-textarea {
-  resize: vertical;
-  min-height: 3.75rem;
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-height: 3.25rem;
+  padding: .45rem 0;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
   font-size: .84rem;
-  line-height: 1.5;
+  line-height: 1.55;
+  resize: vertical;
+  transition: border-color var(--motion-duration) var(--motion-easing);
+}
+
+.reply-textarea:focus {
+  outline: none;
+  border-bottom-color: var(--ink);
 }
 
 .reply-composer-actions {
@@ -605,10 +627,10 @@ function formatRelativeTime(ctime: number): string {
 
 .sub-replies {
   margin-top: .4rem;
-  padding: .25rem .75rem .5rem;
-  border-radius: var(--ui-radius, .25rem);
-  background: var(--soft);
-  border: 1px solid var(--line);
+  margin-left: .2rem;
+  padding: .1rem 0 .15rem .9rem;
+  border-left: 1px solid var(--line);
+  background: transparent;
 }
 
 .sub-replies-skeleton {
@@ -627,24 +649,31 @@ function formatRelativeTime(ctime: number): string {
   flex-wrap: wrap;
   align-items: center;
   gap: .75rem;
-  padding-top: .25rem;
+  padding-top: .15rem;
 }
 
 .sub-toggle-btn {
   display: inline-flex;
   align-items: center;
   gap: .25rem;
-  min-height: 2rem;
-  padding: .15rem .25rem;
+  min-height: 2.5rem;
+  padding: .2rem .3rem;
+  margin-left: -.3rem;
   border: 0;
+  border-radius: var(--ui-radius, .25rem);
   background: transparent;
   color: var(--muted);
   font-size: .76rem;
 }
 
 .sub-toggle-btn:hover {
-  background: transparent;
+  background: var(--soft);
   color: var(--ink);
+}
+
+.sub-toggle-btn:active:not(:disabled) {
+  background: var(--soft);
+  opacity: .78;
 }
 
 .sub-toggle-btn svg {
@@ -653,7 +682,14 @@ function formatRelativeTime(ctime: number): string {
 }
 
 .sub-action-btn {
-  min-height: 2rem;
+  min-height: 2.5rem;
   font-size: .76rem;
+}
+
+@media (max-width: 600px) {
+  .action-btn,
+  .sub-toggle-btn {
+    min-height: 2.75rem;
+  }
 }
 </style>

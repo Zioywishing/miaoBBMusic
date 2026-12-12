@@ -1,0 +1,34 @@
+{
+  "manifestVersion": 2,
+  "id": "org.miaobb.equalizer",
+  "version": "1.0.0",
+  "name": "均衡器与声场",
+  "description": "10 段参量均衡器、低音增强与立体声声场扩展，支持与人声分离自由串联。",
+  "sdk": "^1.1.0",
+  "entry": "index.mjs",
+  "ui": "panel.html",
+  "nodes": [
+    {
+      "id": "eq",
+      "name": "均衡器与声场",
+      "interface": "web-audio",
+      "abi": 1,
+      "blockFrames": 4096,
+      "ports": {
+        "inputs": [
+          {
+            "id": "in",
+            "kind": "audio"
+          }
+        ],
+        "outputs": [
+          {
+            "id": "out",
+            "kind": "audio"
+          }
+        ]
+      }
+    }
+  ],
+  "files": {}
+}

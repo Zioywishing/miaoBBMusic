@@ -15,6 +15,7 @@ import { useMediaStore } from '@/stores/media'
 import { usePlayerStore } from '@/stores/player'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
+import { useSubtitlesStore } from '@/stores/subtitles'
 
 export function useVideoDetailPage(
   services: NativeServices,
@@ -28,6 +29,7 @@ export function useVideoDetailPage(
   const mediaStore = useMediaStore()
   const queueStore = useQueueStore()
   const settingsStore = useSettingsStore()
+  const subtitlesStore = useSubtitlesStore()
 
   const playbackStarted = ref(false)
   const playPending = ref('')
@@ -45,6 +47,7 @@ export function useVideoDetailPage(
   let loadIntent = 0
   let relatedIntent = 0
   let playIntent = 0
+  let subtitlesIntent = 0
   let disposed = false
   let autoplayAttempted = false
 
@@ -54,6 +57,7 @@ export function useVideoDetailPage(
       loadIntent++
       relatedIntent++
       playIntent++
+      subtitlesIntent++
     })
   }
 
@@ -74,6 +78,47 @@ export function useVideoDetailPage(
     } catch {
       if (!disposed && intent === relatedIntent && id === toValue(videoId)) {
         relatedStatus.value = 'error'
+      }
+    }
+  }
+
+  async function loadSubtitles(video: VideoDetailModel, partId?: string) {
+    if (typeof services.subtitles?.list !== 'function') return
+    const cidKey = (partId || video.parts[0]?.partId || video.videoId).trim()
+    if (!cidKey) return
+    if (subtitlesStore.cid === cidKey && (subtitlesStore.status === 'ready' || subtitlesStore.status === 'empty')) {
+      return
+    }
+    const intent = ++subtitlesIntent
+    subtitlesStore.beginTracks(cidKey)
+    try {
+      const result = await services.subtitles.list({
+        videoId: video.videoId,
+        bvid: video.bvid || undefined,
+        aid: video.aid ?? undefined,
+        partId: partId || video.parts[0]?.partId || undefined,
+      })
+      if (disposed || intent !== subtitlesIntent || video.videoId !== toValue(videoId)) return
+      const chosen = subtitlesStore.setTracks(cidKey, result.tracks, result.needLogin)
+      if (chosen && subtitlesStore.cuesStatus === 'idle' && typeof services.subtitles.load === 'function') {
+        subtitlesStore.beginCues()
+        try {
+          const loaded = await services.subtitles.load({
+            url: chosen.subtitleUrl,
+            cid: result.cid || cidKey,
+            trackId: chosen.id,
+          })
+          if (disposed || intent !== subtitlesIntent || video.videoId !== toValue(videoId)) return
+          subtitlesStore.setCues(chosen.subtitleUrl, loaded.cues)
+        } catch {
+          if (!disposed && intent === subtitlesIntent) {
+            subtitlesStore.failCues('字幕内容加载失败，请稍后重试')
+          }
+        }
+      }
+    } catch {
+      if (!disposed && intent === subtitlesIntent && video.videoId === toValue(videoId)) {
+        subtitlesStore.failTracks('字幕加载失败，请稍后重试')
       }
     }
   }
@@ -106,6 +151,12 @@ export function useVideoDetailPage(
       if (disposed || intent !== loadIntent || id !== toValue(videoId)) return
       detail.value = result
       status.value = 'ready'
+      const requestedPartId = toValue(preferredPartId) ?? undefined
+      const initialPartId =
+        playerStore.session?.videoId === id
+          ? playerStore.session.partId
+          : (requestedPartId || result.parts[0]?.partId)
+      void loadSubtitles(result, initialPartId)
     } catch {
       if (!disposed && intent === loadIntent && id === toValue(videoId)) status.value = 'error'
     }
@@ -124,6 +175,9 @@ export function useVideoDetailPage(
       playbackStarted.value = true
       if (!queueStore.setCurrentByVideo(id, partId)) {
         queueStore.setCurrentByVideo(id)
+      }
+      if (detail.value) {
+        void loadSubtitles(detail.value, partId)
       }
     } catch {
       if (!disposed && intent === playIntent) {
@@ -233,6 +287,25 @@ export function useVideoDetailPage(
       },
       stats: nextStats,
     }
+  }
+
+  function enqueueCurrentVideo() {
+    const current = detail.value
+    if (!current) return
+    const partId =
+      playerStore.session?.videoId === current.videoId
+        ? playerStore.session.partId
+        : (current.parts[0]?.partId ?? '')
+    const matchedPart = current.parts.find((part) => part.partId === partId)
+    queueStore.enqueue({
+      videoId: current.videoId,
+      partId,
+      title: current.title,
+      authorName: current.authorName,
+      authorId: current.authorId ?? null,
+      coverId: current.coverId,
+      durationMs: matchedPart?.durationMs ?? current.durationMs,
+    })
   }
 
   async function seekTo(ms: number) {
@@ -348,6 +421,7 @@ export function useVideoDetailPage(
       addFavorite,
       saveLocalFavorites,
       handleCloudFavoriteChanged,
+      enqueueCurrentVideo,
       seekTo,
       resumeFromHistory,
       dismissResume,

@@ -17,8 +17,9 @@ use crate::domain::catalog::{
     CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudFavoriteVideo,
     CommentEmote, CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest,
     DanmakuSendResult, FeedPage, HotSearchItem, InteractResult, MediaStream, PlayStreams,
-    SearchPage, SearchUserItem, SearchUsersPage, SpaceProfile, SpaceVideosPage, VideoDetail,
-    VideoPart, VideoRelation, VideoStats, VideoSummary,
+    SearchPage, SearchUserItem, SearchUsersPage, SpaceProfile, SpaceVideosPage, SubtitleCue,
+    SubtitleTrack, SubtitleTracksPage, VideoDetail, VideoPart, VideoRelation, VideoStats,
+    VideoSummary,
 };
 use crate::infrastructure::http::webpki_client_builder;
 
@@ -68,14 +69,18 @@ pub enum BilibiliError {
     InvalidWbiKey,
     #[error("authentication required: login session with bili_jct is missing")]
     NotAuthenticated,
+    #[error("subtitle URL is not an allowed HTTPS Bilibili CDN URL")]
+    InvalidSubtitleUrl,
 }
 
 pub struct BilibiliClient {
     client: Client,
+    subtitle_client: Client,
     cookies: Arc<Jar>,
     api_origin: String,
     passport_origin: String,
     suggest_origin: String,
+    allowed_subtitle_test_origin: Option<reqwest::Url>,
     wbi_cache: Mutex<Option<(Instant, WbiSigner)>>,
 }
 
@@ -133,18 +138,38 @@ impl BilibiliClient {
             HeaderValue::from_static("https://www.bilibili.com/"),
         );
         headers.insert(ORIGIN, HeaderValue::from_static("https://www.bilibili.com"));
+        let allowed_subtitle_test_origin = (api_origin != DEFAULT_API_ORIGIN)
+            .then(|| reqwest::Url::parse(&api_origin).ok())
+            .flatten();
+        let redirect_test_origin = allowed_subtitle_test_origin.clone();
+        let subtitle_headers = headers.clone();
         let client = webpki_client_builder()
             .cookie_provider(cookies.clone())
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
             .default_headers(headers)
             .referer(true)
             .build()?;
+        let subtitle_client = webpki_client_builder()
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+            .default_headers(subtitle_headers)
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                if attempt.previous().len() < 5
+                    && is_allowed_subtitle_url(attempt.url(), redirect_test_origin.as_ref())
+                {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            }))
+            .build()?;
         Ok(Self {
             client,
+            subtitle_client,
             cookies,
             api_origin,
             passport_origin,
             suggest_origin,
+            allowed_subtitle_test_origin,
             wbi_cache: Mutex::new(None),
         })
     }
@@ -1719,6 +1744,89 @@ impl BilibiliClient {
         })
     }
 
+    pub async fn subtitle_tracks(
+        &self,
+        bvid: Option<&str>,
+        aid: Option<u64>,
+        cid: u64,
+    ) -> Result<SubtitleTracksPage, BilibiliError> {
+        let signer = self.get_wbi_signer().await?;
+        let cid_value = cid.to_string();
+        let aid_value = aid.filter(|&value| value > 0).map(|value| value.to_string());
+        let bvid_trimmed = bvid.map(str::trim).filter(|value| !value.is_empty());
+        let mut params: Vec<(&str, &str)> = vec![("cid", &cid_value)];
+        if let Some(bvid) = bvid_trimmed {
+            params.push(("bvid", bvid));
+        } else if let Some(ref aid_str) = aid_value {
+            params.push(("aid", aid_str));
+        }
+        let signed = signer.sign_at(&params, unix_timestamp()?);
+        let response: ApiResponse<PlayerV2Data> = self
+            .client
+            .get(self.api_url("/x/player/wbi/v2"))
+            .query(&parse_signed_query(&signed))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.optional_data()?.unwrap_or_default();
+        let tracks: Vec<SubtitleTrack> = data
+            .subtitle
+            .map(|sub| sub.subtitles)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|raw| {
+                let subtitle_url = normalize_image_url(raw.subtitle_url);
+                if subtitle_url.is_empty() {
+                    return None;
+                }
+                let id = if !raw.id_str.trim().is_empty() {
+                    raw.id_str.trim().to_owned()
+                } else if raw.id > 0 {
+                    raw.id.to_string()
+                } else {
+                    raw.lan.clone()
+                };
+                let is_ai = raw.ai_type == 1 || raw.lan.starts_with("ai-");
+                Some(SubtitleTrack {
+                    id,
+                    lan: raw.lan,
+                    lan_doc: raw.lan_doc,
+                    is_ai,
+                    subtitle_url,
+                    ai_type: raw.ai_type,
+                    ai_status: raw.ai_status,
+                })
+            })
+            .collect();
+        Ok(SubtitleTracksPage {
+            bvid: bvid_trimmed.unwrap_or("").to_owned(),
+            cid,
+            need_login: data.need_login_subtitle,
+            tracks,
+        })
+    }
+
+    pub async fn fetch_subtitle_cues(&self, raw_url: &str) -> Result<Vec<SubtitleCue>, BilibiliError> {
+        let candidate = normalize_subtitle_fetch_url(raw_url);
+        let parsed =
+            reqwest::Url::parse(&candidate).map_err(|_| BilibiliError::InvalidSubtitleUrl)?;
+        if !is_allowed_subtitle_url(&parsed, self.allowed_subtitle_test_origin.as_ref()) {
+            return Err(BilibiliError::InvalidSubtitleUrl);
+        }
+        let response = self.subtitle_client.get(parsed).send().await?;
+        if response.status().is_redirection() {
+            return Err(BilibiliError::InvalidSubtitleUrl);
+        }
+        let response = response.error_for_status()?;
+        if !is_allowed_subtitle_url(response.url(), self.allowed_subtitle_test_origin.as_ref()) {
+            return Err(BilibiliError::InvalidSubtitleUrl);
+        }
+        let body: RawSubtitleBody = response.json().await?;
+        Ok(parse_subtitle_cues(body.body))
+    }
+
     fn api_url(&self, path: &str) -> String {
         format!("{}{path}", self.api_origin.trim_end_matches('/'))
     }
@@ -3152,4 +3260,123 @@ struct DanmakuPostData {
     dmid: u64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     dmid_str: String,
+}
+
+pub fn normalize_subtitle_fetch_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn subtitle_host_matches(host: &str, domain: &str) -> bool {
+    host == domain || host.ends_with(&format!(".{domain}"))
+}
+
+pub fn is_allowed_subtitle_url(url: &reqwest::Url, test_origin: Option<&reqwest::Url>) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    if let Some(origin) = test_origin
+        && url.scheme() == origin.scheme()
+        && url.host_str() == origin.host_str()
+        && url.port_or_known_default() == origin.port_or_known_default()
+    {
+        return true;
+    }
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    subtitle_host_matches(&lower, "hdslb.com")
+        || subtitle_host_matches(&lower, "bilibili.com")
+        || subtitle_host_matches(&lower, "bilivideo.com")
+}
+
+fn parse_subtitle_cues(raw_cues: Vec<RawSubtitleCue>) -> Vec<SubtitleCue> {
+    let mut cues: Vec<(u64, u64, String)> = raw_cues
+        .into_iter()
+        .filter_map(|raw| {
+            let text = raw.content.trim().to_owned();
+            if text.is_empty() {
+                return None;
+            }
+            let from_secs = if raw.from.is_finite() && raw.from >= 0.0 {
+                raw.from
+            } else {
+                0.0
+            };
+            let to_secs = if raw.to.is_finite() && raw.to >= from_secs {
+                raw.to
+            } else {
+                from_secs
+            };
+            let from_ms = (from_secs * 1_000.0).round() as u64;
+            let to_ms = (to_secs * 1_000.0).round() as u64;
+            Some((from_ms, to_ms, text))
+        })
+        .collect();
+    cues.sort_by_key(|(from_ms, to_ms, _)| (*from_ms, *to_ms));
+    cues.into_iter()
+        .enumerate()
+        .map(|(index, (from_ms, to_ms, text))| SubtitleCue {
+            index,
+            from_ms,
+            to_ms,
+            text,
+        })
+        .collect()
+}
+
+#[derive(Default, Deserialize)]
+struct PlayerV2Data {
+    #[serde(default)]
+    need_login_subtitle: bool,
+    #[serde(default)]
+    subtitle: Option<PlayerV2Subtitle>,
+}
+
+#[derive(Default, Deserialize)]
+struct PlayerV2Subtitle {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    subtitles: Vec<RawSubtitleTrack>,
+}
+
+#[derive(Deserialize)]
+struct RawSubtitleTrack {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    id_str: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    lan: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    lan_doc: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    subtitle_url: String,
+    #[serde(default)]
+    ai_type: i32,
+    #[serde(default)]
+    ai_status: i32,
+}
+
+#[derive(Default, Deserialize)]
+struct RawSubtitleBody {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    body: Vec<RawSubtitleCue>,
+}
+
+#[derive(Deserialize)]
+struct RawSubtitleCue {
+    #[serde(default)]
+    from: f64,
+    #[serde(default)]
+    to: f64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    content: String,
 }

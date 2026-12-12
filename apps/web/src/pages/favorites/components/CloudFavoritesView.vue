@@ -2,7 +2,7 @@
 import { computed, ref, type ComponentPublicInstance } from 'vue'
 import { ArrowLeft, Cloud, Download, Folder, ListPlus, Lock, Play, RefreshCw } from '@lucide/vue'
 import VideoTile from '@/components/media/VideoTile.vue'
-import { UiButton, UiDialog, UiIconButton, UiProgress, UiSegmented, UiSelect, UiSkeleton, UiTextField } from '@/components/ui'
+import { EditorialTabs, UiButton, UiDialog, UiIconButton, UiProgress, UiSelect, UiSkeleton, UiTextField } from '@/components/ui'
 import type { CloudFavoritesViewModel } from '@/pages/favorites/types'
 
 const IMPORT_MODES = [
@@ -73,7 +73,7 @@ function onImportModeChange(value: string | number) {
     <div v-else-if="model.foldersStatus === 'loading' && !model.folders.length" class="cloud-layout" aria-busy="true" aria-label="正在加载 B 站收藏夹">
       <aside class="folder-rail">
         <div class="rail-skeletons">
-          <UiSkeleton v-for="idx in 4" :key="idx" height="3.75rem" />
+          <UiSkeleton v-for="idx in 4" :key="idx" height="3.5rem" />
         </div>
       </aside>
       <div class="folder-detail">
@@ -131,10 +131,7 @@ function onImportModeChange(value: string | number) {
               <strong class="folder-title">{{ folder.title }}</strong>
               <span class="folder-sub">
                 <span>{{ folder.mediaCount }} 个视频</span>
-                <span v-if="folder.isPrivate" class="private-pill" aria-label="私密收藏夹">
-                  <Lock aria-hidden="true" />
-                  <span>私密</span>
-                </span>
+                <Lock v-if="folder.isPrivate" class="private-lock" aria-label="私密收藏夹" title="私密收藏夹" />
               </span>
             </span>
           </button>
@@ -153,10 +150,7 @@ function onImportModeChange(value: string | number) {
           <div class="detail-title-block">
             <div class="detail-title-row">
               <h2>{{ model.selectedFolder.title }}</h2>
-              <span v-if="model.selectedFolder.isPrivate" class="private-pill">
-                <Lock aria-hidden="true" />
-                <span>私密</span>
-              </span>
+              <Lock v-if="model.selectedFolder.isPrivate" class="private-lock" aria-label="私密收藏夹" title="私密收藏夹" />
             </div>
             <p class="detail-subtitle">共 {{ model.selectedFolder.mediaCount }} 个视频</p>
           </div>
@@ -171,7 +165,7 @@ function onImportModeChange(value: string | number) {
               <span>播放全部</span>
             </UiButton>
             <UiButton
-              class="action-btn"
+              class="text-button ghost-action"
               :disabled="model.validCount === 0"
               @click="emit('enqueueAll')"
             >
@@ -179,7 +173,7 @@ function onImportModeChange(value: string | number) {
               <span>加入队列</span>
             </UiButton>
             <UiButton
-              class="action-btn"
+              class="text-button ghost-action"
               :disabled="!model.selectedFolder.mediaCount || model.importProgress.active"
               @click="emit('openImport')"
             >
@@ -225,7 +219,7 @@ function onImportModeChange(value: string | number) {
                 data-testid="invalid-cloud-video"
               >
                 <div class="invalid-cover">
-                  <span class="invalid-badge">已失效</span>
+                  <span class="invalid-label">已失效</span>
                 </div>
                 <div class="invalid-caption">
                   <strong>{{ video.title }}</strong>
@@ -236,7 +230,6 @@ function onImportModeChange(value: string | number) {
                 v-else
                 :video="video"
                 :play-count-label="video.playCountLabel"
-                :danmaku-label="video.danmakuLabel"
                 :author-id="video.authorId"
                 @open="emit('openVideo', $event)"
               />
@@ -244,7 +237,7 @@ function onImportModeChange(value: string | number) {
           </div>
 
           <div v-if="model.hasMore" :ref="loadMoreTrigger" class="cloud-footer">
-            <UiButton :loading="model.loadingMore" @click="emit('loadMore')">
+            <UiButton class="text-button" :loading="model.loadingMore" @click="emit('loadMore')">
               {{ model.loadingMore ? '加载中…' : '加载更多' }}
             </UiButton>
           </div>
@@ -256,7 +249,9 @@ function onImportModeChange(value: string | number) {
     <Transition name="dialog-motion">
       <UiDialog v-if="model.importDialogOpen" title="导入到本地收藏夹" @close="emit('closeImport')">
         <form class="import-form" @submit.prevent="emit('confirmImport')">
-          <UiSegmented
+          <EditorialTabs
+            stretch
+            compact
             aria-label="导入方式"
             :disabled="model.importProgress.active"
             :model-value="model.importMode"
@@ -331,43 +326,46 @@ function onImportModeChange(value: string | number) {
 .login-gate p { color: var(--muted); font-size: .85rem; max-width: 24rem; }
 .error-actions { display: flex; gap: .75rem; flex-wrap: wrap; justify-content: center; }
 .cloud-layout { display: grid; grid-template-columns: 16rem minmax(0, 1fr); gap: 1.75rem; align-items: start; }
-.folder-rail { display: grid; gap: .65rem; min-width: 0; border-right: 1px solid var(--line); padding-right: 1.25rem; }
-.rail-header { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
-.rail-title { font-size: .8rem; font-weight: 550; color: var(--muted); font-variant-numeric: tabular-nums; }
-.rail-refresh { width: 2.25rem; min-height: 2.25rem; padding: .35rem; color: var(--muted); }
+.folder-rail { display: grid; gap: .5rem; min-width: 0; border-right: 1px solid var(--line); padding-right: 1.15rem; }
+.rail-header { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding-bottom: .35rem; }
+.rail-title { font-size: .78rem; font-weight: 500; color: var(--muted); font-variant-numeric: tabular-nums; }
+.rail-refresh { width: 2.5rem; min-width: 2.5rem; min-height: 2.5rem; padding: .4rem; color: var(--muted); }
 .rail-refresh svg { width: .95rem; height: .95rem; }
-.rail-skeletons { display: grid; gap: .6rem; }
-.rail-list { display: grid; gap: .4rem; }
-.folder-item { display: grid; grid-template-columns: 3.75rem minmax(0, 1fr); gap: .65rem; align-items: center; width: 100%; min-height: 3.75rem; padding: .45rem .55rem; border: 1px solid transparent; border-radius: .25rem; background: transparent; text-align: left; justify-content: start; }
+.rail-skeletons { display: grid; gap: .5rem; }
+.rail-list { display: grid; gap: .2rem; }
+.folder-item { display: grid; grid-template-columns: 3.5rem minmax(0, 1fr); gap: .65rem; align-items: center; width: 100%; min-height: 3.5rem; padding: .45rem .55rem; border: 0; border-left: 2px solid transparent; border-radius: 0 .25rem .25rem 0; background: transparent; text-align: left; justify-content: start; transition: background var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing); }
 .folder-item:hover { background: var(--soft); }
-.folder-item.active { background: var(--soft); border-color: var(--line); }
-.folder-thumb { display: grid; place-items: center; width: 3.75rem; aspect-ratio: 16/9; border-radius: .2rem; overflow: hidden; background: var(--soft); border: 1px solid var(--line); flex-shrink: 0; }
+.folder-item:active:not(:disabled) { background: var(--soft); opacity: .78; }
+.folder-item.active { background: var(--soft); border-left-color: var(--ink); }
+.folder-thumb { display: grid; place-items: center; width: 3.5rem; aspect-ratio: 16/9; border-radius: .2rem; overflow: hidden; background: var(--soft); flex-shrink: 0; }
 .folder-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .thumb-fallback { width: 1rem; height: 1rem; color: var(--muted); }
-.folder-meta { display: grid; gap: .2rem; min-width: 0; }
-.folder-title { font-size: .82rem; font-weight: 550; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.folder-sub { display: flex; align-items: center; gap: .4rem; font-size: .72rem; color: var(--muted); font-variant-numeric: tabular-nums; }
-.private-pill { display: inline-flex; align-items: center; gap: .2rem; padding: .02rem .32rem; border: 1px solid var(--line); border-radius: .2rem; background: var(--soft); color: var(--muted); font-size: .65rem; line-height: 1.4; flex-shrink: 0; }
-.private-pill svg { width: .68rem; height: .68rem; }
+.folder-meta { display: grid; gap: .18rem; min-width: 0; }
+.folder-title { font-size: .83rem; font-weight: 550; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.folder-sub { display: inline-flex; align-items: center; gap: .35rem; font-size: .72rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.private-lock { width: .78rem; height: .78rem; color: var(--muted); flex-shrink: 0; }
 .folder-detail { display: grid; gap: 1.25rem; min-width: 0; align-content: start; }
 .mobile-back-row { display: none; }
-.back-btn { justify-content: flex-start; gap: .35rem; font-size: .82rem; }
+.back-btn { justify-content: flex-start; gap: .35rem; font-size: .82rem; min-height: 2.75rem; }
 .detail-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .85rem 1rem; padding-bottom: 1rem; border-bottom: 1px solid var(--line); }
 .detail-title-block { display: grid; gap: .2rem; min-width: 0; }
-.detail-title-row { display: flex; align-items: center; gap: .5rem; min-width: 0; }
+.detail-title-row { display: flex; align-items: center; gap: .45rem; min-width: 0; }
 .detail-title-row h2 { font-size: 1.05rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .detail-subtitle { font-size: .76rem; color: var(--muted); font-variant-numeric: tabular-nums; }
-.detail-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
-.action-btn { font-size: .8rem; padding: .35rem .75rem; }
-.notice-banner { padding: .6rem .85rem; border: 1px solid var(--line); border-radius: .25rem; background: var(--soft); font-size: .8rem; color: var(--ink); }
-.cloud-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: 1.75rem 1.25rem; }
+.detail-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+.action-btn { min-height: 2.5rem; font-size: .8rem; padding: .35rem .8rem; }
+.ghost-action { min-height: 2.5rem; font-size: .8rem; padding: .35rem .6rem; color: var(--muted); }
+.ghost-action:hover:not(:disabled) { color: var(--ink); background: var(--soft); }
+.action-btn svg, .ghost-action svg { width: .95rem; height: .95rem; }
+.notice-banner { padding: .45rem 0; border-bottom: 1px solid var(--line); font-size: .8rem; color: var(--ink); }
+.cloud-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: 2rem 1.25rem; }
 .cloud-skeleton { display: grid; gap: .6rem; min-width: 0; align-content: start; }
-.invalid-tile { display: flex; flex-direction: column; min-width: 0; opacity: .58; filter: grayscale(1); cursor: default; }
-.invalid-cover { position: relative; display: grid; place-items: center; width: 100%; aspect-ratio: 16/9; border-radius: .25rem; border: 1px solid var(--line); background: var(--soft); }
-.invalid-badge { padding: .15rem .5rem; border: 1px solid var(--line); border-radius: .2rem; background: var(--surface); color: var(--muted); font-size: .72rem; }
+.invalid-tile { display: flex; flex-direction: column; min-width: 0; opacity: .55; filter: grayscale(1); cursor: default; }
+.invalid-cover { position: relative; display: grid; place-items: center; width: 100%; aspect-ratio: 16/9; border-radius: .25rem; background: var(--soft); }
+.invalid-label { color: var(--muted); font-size: .76rem; letter-spacing: .04em; }
 .invalid-caption { display: grid; gap: .25rem; padding-top: .6rem; min-width: 0; }
 .invalid-caption strong { font-size: .85rem; font-weight: 500; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.invalid-caption small { font-size: .75rem; color: var(--muted); }
+.invalid-caption small { font-size: .74rem; color: var(--muted); }
 .cloud-footer { display: flex; justify-content: center; padding: 1rem 0 .5rem; }
 .cloud-end { text-align: center; padding: 1rem 0 .5rem; font-size: .75rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 .import-form { display: grid; gap: 1rem; }
@@ -385,6 +383,7 @@ function onImportModeChange(value: string | number) {
 }
 
 @media (max-width: 600px) {
+  .action-btn, .ghost-action { min-height: 2.75rem; }
   .cloud-grid { grid-template-columns: 1fr; gap: 1.25rem; }
   .cloud-skeleton { grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; align-items: start; }
   .invalid-tile { display: grid; grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; align-items: start; }

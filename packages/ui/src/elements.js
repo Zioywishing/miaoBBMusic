@@ -123,9 +123,28 @@ class Segmented extends HTMLElement {
   get disabled() { return flag(this, 'disabled') } set disabled(value) { this.toggleAttribute('disabled', Boolean(value)) }
   update() {
     if (!this.isConnected) return
-    const focused = [...this.children].findIndex(child => child === document.activeElement)
-    this.replaceChildren(...this._items.map(item => { const button = document.createElement('button'); button.type = 'button'; button.className = 'ui-segment'; button.textContent = item.label; button.disabled = this.disabled || Boolean(item.disabled); button.setAttribute('aria-pressed', String(String(item.value) === this.value)); button.onclick = () => { this.value = item.value; this.dispatchEvent(new Event('change', { bubbles: true })) }; return button }))
-    if (focused >= 0) this.children[focused]?.focus({ preventScroll: true })
+    const items = this._items
+    const value = this.value
+    const disabled = this.disabled
+    while (this.children.length > items.length) this.lastElementChild?.remove()
+    for (let index = 0; index < items.length; index++) {
+      const item = items[index]
+      let button = this.children[index]
+      if (!button || button.tagName !== 'BUTTON') {
+        button = document.createElement('button')
+        button.type = 'button'
+        button.className = 'ui-segment'
+        if (this.children[index]) this.replaceChild(button, this.children[index])
+        else this.append(button)
+      }
+      const label = String(item.label ?? '')
+      if (button.textContent !== label) button.textContent = label
+      const isDisabled = disabled || Boolean(item.disabled)
+      if (button.disabled !== isDisabled) button.disabled = isDisabled
+      const pressed = String(String(item.value) === value)
+      if (button.getAttribute('aria-pressed') !== pressed) button.setAttribute('aria-pressed', pressed)
+      button.onclick = () => { this.value = item.value; this.dispatchEvent(new Event('change', { bubbles: true })) }
+    }
   }
 }
 class Accordion extends HTMLElement {

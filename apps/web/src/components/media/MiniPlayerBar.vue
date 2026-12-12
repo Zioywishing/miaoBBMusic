@@ -1,11 +1,18 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
-import { ListMusic, Music2, Pause, Play, SkipForward, X } from '@lucide/vue'
+import { Clock, ListMusic, Music2, Pause, Play, SkipForward, X } from '@lucide/vue'
 import { registerBackHandler } from '@/app/navigation/back'
 import PlayerQueuePanel from '@/components/player/PlayerQueuePanel.vue'
-import { UiDrawer, UiIconButton } from '@/components/ui'
+import SleepTimerPanel from '@/components/player/SleepTimerPanel.vue'
+import { EditorialTabs, UiDrawer, UiIconButton } from '@/components/ui'
+import type { SleepTimerMode, SleepTimerPreset } from '@/stores/sleepTimer'
 import type { PlayerSession, VideoPartModel } from '@/types/app'
 import type { PlayMode, QueueItem } from '@/types/queue'
+
+const DRAWER_TABS = [
+  { value: 'queue', label: '播放队列' },
+  { value: 'sleep', label: '定时关闭' },
+]
 
 const props = withDefaults(
   defineProps<{
@@ -14,26 +21,32 @@ const props = withDefaults(
     buffering?: boolean
     playbackError?: string
     loopActive?: boolean
-    eqEnabled?: boolean
     parts?: VideoPartModel[]
     queueItems?: QueueItem[]
     currentQueueIndex?: number
     playMode?: PlayMode
     autoNext?: boolean
     canNext?: boolean
+    sleepTimerMode?: SleepTimerMode
+    sleepTimerPreset?: SleepTimerPreset
+    sleepTimerFormatted?: string
+    sleepTimerFading?: boolean
   }>(),
   {
     posterUrl: '',
     buffering: false,
     playbackError: '',
     loopActive: false,
-    eqEnabled: false,
     parts: () => [],
     queueItems: () => [],
     currentQueueIndex: -1,
     playMode: 'order',
     autoNext: true,
     canNext: false,
+    sleepTimerMode: 'off',
+    sleepTimerPreset: 0,
+    sleepTimerFormatted: '',
+    sleepTimerFading: false,
   },
 )
 
@@ -48,9 +61,11 @@ const emit = defineEmits<{
   cyclePlayMode: []
   toggleAutoNext: [enabled: boolean]
   clearQueue: []
+  selectSleepTimer: [preset: SleepTimerPreset]
 }>()
 
-const queueOpen = ref(false)
+const drawerOpen = ref(false)
+const drawerTab = ref<'queue' | 'sleep'>('queue')
 
 const progressPercent = computed(() =>
   props.session.durationMs > 0
@@ -58,20 +73,34 @@ const progressPercent = computed(() =>
     : 0,
 )
 
-const partBadge = computed(() => {
-  if (props.parts.length <= 1) return ''
-  const index = props.parts.findIndex((part) => part.partId === props.session.partId)
-  return index >= 0 ? `P${index + 1}` : ''
+const sleepActive = computed(() => props.sleepTimerMode !== 'off')
+const sleepInlineText = computed(() => {
+  if (!sleepActive.value) return ''
+  if (props.sleepTimerFading) return '即将暂停'
+  return props.sleepTimerFormatted || ''
 })
 
-const queueBadge = computed(() => {
-  if (props.queueItems.length <= 1 || props.currentQueueIndex < 0) return ''
-  return `${props.currentQueueIndex + 1}/${props.queueItems.length}`
-})
+function openDrawer(tab: 'queue' | 'sleep') {
+  if (drawerOpen.value && drawerTab.value === tab) {
+    drawerOpen.value = false
+    return
+  }
+  drawerTab.value = tab
+  drawerOpen.value = true
+}
+
+function onDrawerTabChange(value: string | number) {
+  drawerTab.value = value === 'sleep' ? 'sleep' : 'queue'
+}
+
+function triggerDrawerNext() {
+  if (!props.canNext) return
+  emit('next')
+}
 
 const removeBack = registerBackHandler(() => {
-  if (!queueOpen.value) return false
-  queueOpen.value = false
+  if (!drawerOpen.value) return false
+  drawerOpen.value = false
   return true
 })
 
@@ -103,10 +132,9 @@ onBeforeUnmount(removeBack)
           <span class="mini-title">{{ session.title }}</span>
           <span class="mini-sub">
             <span class="mini-author">{{ session.authorName }}</span>
-            <span v-if="partBadge" class="mini-badge">{{ partBadge }}</span>
-            <span v-if="queueBadge" class="mini-badge">{{ queueBadge }}</span>
-            <span v-if="eqEnabled" class="mini-badge">EQ</span>
-            <span v-if="loopActive" class="mini-badge">A-B</span>
+            <span v-if="sleepInlineText" class="mini-sleep-meta" aria-label="定时关闭状态">
+              · {{ sleepInlineText }}
+            </span>
             <span v-if="playbackError" class="mini-error-dot" aria-label="播放异常" title="播放异常" />
           </span>
         </span>
@@ -122,7 +150,7 @@ onBeforeUnmount(removeBack)
           <Play v-else />
         </UiIconButton>
         <UiIconButton
-          class="mini-btn"
+          class="mini-btn mini-next-btn"
           aria-label="下一首"
           :disabled="!canNext"
           @click="emit('next')"
@@ -130,10 +158,19 @@ onBeforeUnmount(removeBack)
           <SkipForward />
         </UiIconButton>
         <UiIconButton
+          class="mini-btn mini-sleep-btn"
+          :class="{ 'is-active': sleepActive }"
+          :aria-label="sleepInlineText ? `定时关闭 (${sleepInlineText})` : '定时关闭'"
+          :aria-expanded="drawerOpen && drawerTab === 'sleep'"
+          @click="openDrawer('sleep')"
+        >
+          <Clock />
+        </UiIconButton>
+        <UiIconButton
           class="mini-btn"
           aria-label="播放队列"
-          :aria-expanded="queueOpen"
-          @click="queueOpen = !queueOpen"
+          :aria-expanded="drawerOpen && drawerTab === 'queue'"
+          @click="openDrawer('queue')"
         >
           <ListMusic />
         </UiIconButton>
@@ -148,21 +185,57 @@ onBeforeUnmount(removeBack)
     </div>
 
     <Transition name="dialog-motion">
-      <UiDrawer v-if="queueOpen" title="播放队列" @close="queueOpen = false">
-        <PlayerQueuePanel
-          :parts="parts"
-          :active-part-id="session.partId"
-          :queue-items="queueItems"
-          :current-queue-index="currentQueueIndex"
-          :play-mode="playMode"
-          :auto-next="autoNext"
-          @select-part="emit('selectPart', $event)"
-          @select-queue-item="emit('selectQueueItem', $event)"
-          @remove-queue-item="emit('removeQueueItem', $event)"
-          @cycle-play-mode="emit('cyclePlayMode')"
-          @toggle-auto-next="emit('toggleAutoNext', $event)"
-          @clear-queue="emit('clearQueue')"
-        />
+      <UiDrawer
+        v-if="drawerOpen"
+        :title="drawerTab === 'sleep' ? '定时关闭' : '播放队列'"
+        @close="drawerOpen = false"
+      >
+        <div class="mini-drawer-content">
+          <EditorialTabs
+            stretch
+            compact
+            aria-label="迷你播放器面板"
+            :model-value="drawerTab"
+            :items="DRAWER_TABS"
+            @change="onDrawerTabChange"
+          />
+
+          <div v-if="drawerTab === 'queue'" class="mini-drawer-body">
+            <button
+              v-if="canNext"
+              type="button"
+              class="drawer-next-btn"
+              @click="triggerDrawerNext"
+            >
+              <SkipForward aria-hidden="true" />
+              <span>播放下一首</span>
+            </button>
+            <PlayerQueuePanel
+              :parts="parts"
+              :active-part-id="session.partId"
+              :queue-items="queueItems"
+              :current-queue-index="currentQueueIndex"
+              :play-mode="playMode"
+              :auto-next="autoNext"
+              @select-part="emit('selectPart', $event)"
+              @select-queue-item="emit('selectQueueItem', $event)"
+              @remove-queue-item="emit('removeQueueItem', $event)"
+              @cycle-play-mode="emit('cyclePlayMode')"
+              @toggle-auto-next="emit('toggleAutoNext', $event)"
+              @clear-queue="emit('clearQueue')"
+            />
+          </div>
+
+          <div v-else class="mini-drawer-body">
+            <SleepTimerPanel
+              :mode="sleepTimerMode"
+              :preset="sleepTimerPreset"
+              :formatted-remaining="sleepTimerFormatted"
+              :fading="sleepTimerFading"
+              @select="emit('selectSleepTimer', $event)"
+            />
+          </div>
+        </div>
       </UiDrawer>
     </Transition>
   </aside>
@@ -172,23 +245,24 @@ onBeforeUnmount(removeBack)
 .mini-player-bar {
   position: fixed;
   z-index: 40;
-  left: 50%;
-  bottom: 0.75rem;
-  transform: translateX(-50%);
-  width: min(calc(100% - 5rem), 73rem);
+  left: 0;
+  right: 0;
+  bottom: 0;
+  width: 100%;
   background: var(--surface);
   color: var(--ink);
-  border: 1px solid var(--line);
-  border-radius: var(--ui-radius, 0.25rem);
-  overflow: hidden;
-  box-shadow: 0 6px 24px #00000018;
+  border-top: 1px solid var(--line);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
 .mini-progress-track {
-  position: relative;
-  width: 100%;
-  height: 2px;
-  background: var(--line);
+  position: absolute;
+  top: -1px;
+  left: 0;
+  right: 0;
+  height: 1.5px;
+  background: transparent;
+  pointer-events: none;
 }
 
 .mini-progress-fill {
@@ -202,12 +276,14 @@ onBeforeUnmount(removeBack)
 }
 
 .mini-player-inner {
+  max-width: 78rem;
+  margin: 0 auto;
+  height: 3.75rem;
+  padding: 0 2.5rem;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.75rem;
-  height: 3.625rem;
-  padding: 0 0.6rem;
+  gap: 1rem;
 }
 
 .mini-main {
@@ -224,10 +300,16 @@ onBeforeUnmount(removeBack)
   color: inherit;
   text-align: left;
   cursor: pointer;
+  transition: background var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
 }
 
 .mini-main:hover {
   background: var(--soft);
+}
+
+.mini-main:active:not(:disabled) {
+  background: var(--soft);
+  opacity: 0.78;
 }
 
 .mini-cover {
@@ -237,7 +319,8 @@ onBeforeUnmount(removeBack)
   width: 4rem;
   height: 2.25rem;
   flex-shrink: 0;
-  border-radius: var(--ui-radius, 0.25rem);
+  border-radius: 0.2rem;
+  border: 1px solid var(--line);
   background: var(--soft);
   color: var(--muted);
   overflow: hidden;
@@ -263,7 +346,7 @@ onBeforeUnmount(removeBack)
 }
 
 .mini-title {
-  font-size: 0.84rem;
+  font-size: 0.85rem;
   font-weight: 550;
   color: var(--ink);
   overflow: hidden;
@@ -274,9 +357,9 @@ onBeforeUnmount(removeBack)
 .mini-sub {
   display: flex;
   align-items: center;
-  gap: 0.35rem;
+  gap: 0.3rem;
   min-width: 0;
-  font-size: 0.72rem;
+  font-size: 0.73rem;
   color: var(--muted);
 }
 
@@ -287,25 +370,17 @@ onBeforeUnmount(removeBack)
   min-width: 0;
 }
 
-.mini-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 0 0.32rem;
-  border: 1px solid var(--line);
-  border-radius: var(--ui-radius, 0.25rem);
-  background: var(--soft);
-  color: var(--muted);
-  font-size: 0.66rem;
-  line-height: 1.45;
-  font-variant-numeric: tabular-nums;
+.mini-sleep-meta {
   flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
 }
 
 .mini-error-dot {
-  width: 0.45rem;
-  height: 0.45rem;
+  width: 0.4rem;
+  height: 0.4rem;
   border-radius: 50%;
-  background: #b44137;
+  background: var(--error, #b44137);
   flex-shrink: 0;
 }
 
@@ -317,8 +392,58 @@ onBeforeUnmount(removeBack)
 }
 
 .mini-btn {
+  width: 2.5rem;
   min-width: 2.5rem;
   min-height: 2.5rem;
+  color: var(--ink);
+}
+
+.mini-btn:active:not(:disabled) {
+  background: var(--soft);
+  opacity: 0.78;
+}
+
+.mini-sleep-btn {
+  color: var(--muted);
+}
+
+.mini-sleep-btn.is-active {
+  color: var(--ink);
+}
+
+.mini-drawer-content {
+  display: grid;
+  gap: 1rem;
+}
+
+.mini-drawer-body {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.drawer-next-btn {
+  display: none;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 0.5rem;
+  width: 100%;
+  min-height: 2.75rem;
+  padding: 0.45rem 0.25rem;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 0.84rem;
+}
+
+.drawer-next-btn:hover {
+  background: var(--soft);
+}
+
+.drawer-next-btn:active:not(:disabled) {
+  background: var(--soft);
+  opacity: 0.78;
 }
 
 @keyframes mini-pulse {
@@ -331,39 +456,62 @@ onBeforeUnmount(removeBack)
 }
 
 @media (max-width: 750px) {
-  .mini-player-bar {
-    width: calc(100% - 2.5rem);
-  }
-}
-
-@media (max-width: 600px) {
-  .mini-player-bar {
-    left: 0;
-    right: 0;
-    bottom: 0;
-    transform: none;
-    width: 100%;
-    border-radius: 0;
-    border-left: 0;
-    border-right: 0;
-    border-bottom: 0;
-    padding-bottom: env(safe-area-inset-bottom, 0px);
-  }
-
   .mini-player-inner {
-    gap: 0.35rem;
-    padding: 0 0.45rem;
-  }
-
-  .mini-cover {
-    width: 3.4rem;
-    height: 1.95rem;
+    padding: 0 1.25rem;
+    gap: 0.6rem;
   }
 
   .mini-btn {
-    min-width: 2.5rem;
-    width: 2.5rem;
-    min-height: 2.5rem;
+    width: 2.75rem;
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+  }
+}
+
+@media (max-width: 519px) {
+  .mini-sleep-btn {
+    display: none;
+  }
+}
+
+@media (max-width: 420px) {
+  .mini-player-inner {
+    padding: 0 0.6rem;
+    gap: 0.35rem;
+  }
+
+  .mini-main {
+    gap: 0.55rem;
+    padding: 0.2rem 0.1rem;
+  }
+
+  .mini-cover {
+    width: 3rem;
+    height: 1.875rem;
+  }
+
+  .mini-controls {
+    gap: 0.1rem;
+  }
+
+  .mini-next-btn {
+    display: none;
+  }
+
+  .drawer-next-btn {
+    display: flex;
+  }
+}
+
+@media (max-width: 340px) {
+  .mini-player-inner {
+    padding: 0 0.5rem;
+    gap: 0.25rem;
+  }
+
+  .mini-cover {
+    width: 2.75rem;
+    height: 1.75rem;
   }
 }
 </style>

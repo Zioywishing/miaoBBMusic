@@ -6,7 +6,7 @@ use miaobb_native_core::domain::catalog::{
     CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudFavoriteVideo,
     CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest,
     DanmakuSendResult, FeedPage, HotSearchItem, InteractResult, SearchPage, SearchUserItem,
-    SearchUsersPage, SpaceProfile, SpaceVideosPage, VideoDetail, VideoPart, VideoRelation,
+    SearchUsersPage, SpaceProfile, SpaceVideosPage, SubtitleCue, SubtitleTracksPage, VideoDetail, VideoPart, VideoRelation,
     VideoStats, VideoSummary,
 };
 use miaobb_native_core::infrastructure::bilibili::{BilibiliError, QrLogin};
@@ -431,6 +431,24 @@ impl SourceAdapter for Sprint2MockSource {
                 text: request.text.clone(),
             },
         })
+    }
+
+    async fn subtitle_tracks(
+        &self,
+        bvid: Option<&str>,
+        _aid: Option<u64>,
+        cid: u64,
+    ) -> Result<SubtitleTracksPage, SourceError> {
+        Ok(SubtitleTracksPage {
+            bvid: bvid.unwrap_or("").to_owned(),
+            cid,
+            need_login: false,
+            tracks: Vec::new(),
+        })
+    }
+
+    async fn fetch_subtitle_cues(&self, _url: &str) -> Result<Vec<SubtitleCue>, SourceError> {
+        Ok(Vec::new())
     }
 
     fn session(&self) -> Option<String> {

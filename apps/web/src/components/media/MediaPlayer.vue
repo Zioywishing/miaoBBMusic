@@ -173,9 +173,10 @@ const removeBack = registerBackHandler(() => {
   return true
 })
 
-// Zero-audio-dropout visibility sync with WebPipeline
+// Zero-audio-dropout visibility sync with WebPipeline (background OR pure audio focus pauses video decode)
+const stageNeedsVideo = computed(() => !isBackground.value && !player.audioFocusMode)
 watch(
-  () => !isBackground.value,
+  stageNeedsVideo,
   (visible) => {
     void actions.setVisibility(visible)
   },
@@ -279,6 +280,10 @@ defineExpose({
   cyclePlayMode: actions.cyclePlayMode,
   toggleAutoNext: actions.toggleAutoNext,
   clearQueue: actions.clearQueue,
+  toggleDanmaku: actions.toggleDanmaku,
+  toggleSubtitles: actions.toggleSubtitles,
+  toggleAudioFocus: actions.toggleAudioFocus,
+  selectSleepPreset: actions.selectSleepPreset,
   fullscreen: actions.fullscreen,
   exitFullscreen: actions.exitFullscreen,
 })
@@ -297,6 +302,7 @@ defineExpose({
           embedded
           :covered="isBackground"
           :background-hidden="isBackground"
+          :command-palette-open="player.commandPaletteOpen"
           :poster-url="activePosterUrl"
           :session="vm.session"
           :epoch="vm.epoch"
@@ -328,7 +334,6 @@ defineExpose({
           :danmaku-error="vm.danmakuError"
           :danmaku-restore-draft="vm.danmakuRestoreDraft"
           :authenticated="authStore.status === 'authenticated'"
-          :audio-effects="vm.audioEffects"
           :loop-a="vm.loopA"
           :loop-b="vm.loopB"
           :loop-count="vm.loopCount"
@@ -342,6 +347,27 @@ defineExpose({
           :can-prev="vm.canPrev"
           :can-next="vm.canNext"
           :hud-toast="vm.hudToast"
+          :active-plugin-count="vm.activePluginCount"
+          :vocal-active="vm.vocalActive"
+          :audio-focus-mode="vm.audioFocusMode"
+          :subtitle-tracks="vm.subtitleTracks"
+          :subtitle-cues="vm.subtitleCues"
+          :subtitle-active-track-id="vm.subtitleActiveTrackId"
+          :subtitle-status="vm.subtitleStatus"
+          :subtitle-cues-status="vm.subtitleCuesStatus"
+          :subtitle-need-login="vm.subtitleNeedLogin"
+          :subtitle-enabled="vm.subtitleEnabled"
+          :subtitle-error="vm.subtitleError"
+          :active-cue-index="vm.activeCueIndex"
+          :active-subtitle-text="vm.activeSubtitleText"
+          :sleep-mode="vm.sleepMode"
+          :sleep-preset="vm.sleepPreset"
+          :sleep-formatted-remaining="vm.sleepFormattedRemaining"
+          :sleep-fading="vm.sleepFading"
+          :bookmarks="vm.bookmarks"
+          :bookmarks-loading="vm.bookmarksLoading"
+          :bookmark-saving="vm.bookmarkSaving"
+          :bookmark-error="vm.bookmarkError"
           @back="back"
           @retry="actions.retryPlayback"
           @toggle="actions.togglePlayback"
@@ -360,7 +386,6 @@ defineExpose({
           @update-danmaku="actions.updateDanmaku"
           @send-danmaku="actions.sendDanmaku"
           @login="handleLogin"
-          @update-audio-effects="actions.updateAudioEffects"
           @set-loop-a="actions.setLoopA()"
           @set-loop-b="actions.setLoopB()"
           @clear-loop="actions.clearLoop"
@@ -374,6 +399,16 @@ defineExpose({
           @clear-queue="actions.clearQueue"
           @next-track="actions.playNext"
           @prev-track="actions.playPrev"
+          @toggle-audio-focus="actions.toggleAudioFocus"
+          @set-audio-focus="actions.setAudioFocusMode"
+          @toggle-subtitles="actions.toggleSubtitles"
+          @select-subtitle-track="actions.selectSubtitleTrack"
+          @retry-subtitles="actions.retrySubtitles"
+          @toggle-cue-loop="actions.toggleCueLoop"
+          @select-sleep-preset="actions.selectSleepPreset"
+          @save-bookmark="actions.saveBookmark"
+          @apply-bookmark="actions.applyBookmark"
+          @remove-bookmark="actions.removeBookmark"
           @confirm-auto-next="actions.confirmAutoNext"
           @cancel-auto-next="actions.cancelAutoNext"
         >

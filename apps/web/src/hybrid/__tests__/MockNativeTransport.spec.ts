@@ -155,4 +155,29 @@ describe('MockNativeTransport', () => {
     await expect(transport.request("cloudFavorites.deal", { videoId: "video-1", addFolderIds: [folders.folders[0]!.id] })).rejects.toMatchObject({ code: "AUTH_REQUIRED" })
     await expect(transport.request("danmaku.send", { cid: 2048, text: "未登录", timeMs: 1000 })).rejects.toMatchObject({ code: "AUTH_REQUIRED" })
   })
+
+  it('supports Sprint 3 subtitles, practice bookmarks, and subtitle settings RPCs', async () => {
+    const transport = new MockNativeTransport()
+
+    const list = await transport.request('subtitles.list', { cid: 2048 })
+    expect(list.needLogin).toBe(false)
+    expect(list.tracks.map((t) => t.lan)).toEqual(['zh-CN', 'ai-zh'])
+
+    const fetched = await transport.request('subtitles.fetch', { url: list.tracks[0]!.subtitleUrl })
+    expect(fetched.cues).toHaveLength(8)
+
+    const bm1 = await transport.request('bookmarks.save', { videoId: 'video-1', partId: 'p1', startMs: 40_000, endMs: 55_000 })
+    expect(bm1.item.label).toBe('片段 00:40–00:55')
+    const bm2 = await transport.request('bookmarks.save', { videoId: 'video-1', partId: 'p1', label: '前奏', startMs: 5_000, endMs: 15_000 })
+    expect(bm2.items.map((i) => i.label)).toEqual(['前奏', '片段 00:40–00:55'])
+    await expect(transport.request('bookmarks.save', { videoId: 'video-1', startMs: 10_000, endMs: 10_050 }))
+      .rejects.toMatchObject({ code: 'INVALID_PAYLOAD' })
+
+    const afterRemove = await transport.request('bookmarks.remove', { videoId: 'video-1', partId: 'p1', id: bm2.item.id })
+    expect(afterRemove.items).toHaveLength(1)
+
+    await transport.request('auth.logout', {})
+    const guestSubs = await transport.request('subtitles.list', { cid: 2048 })
+    expect(guestSubs).toEqual({ cid: 2048, needLogin: true, tracks: [] })
+  })
 })

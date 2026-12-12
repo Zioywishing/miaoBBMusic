@@ -1,6 +1,6 @@
 import { mount } from '@vue/test-utils'
 import { expect, it } from 'vitest'
-import { UiSwitch, UiSlider, UiSelect, UiAccordion } from '@/components/ui'
+import { UiSwitch, UiSlider, UiSelect, UiSegmented, UiAccordion } from '@/components/ui'
 
 it('exposes switch state and emits the checked value from the native keyboard control', async () => {
   const view = mount(UiSwitch, { props: { modelValue: false }, attrs: { 'aria-label': '启用效果' }, attachTo: document.body })
@@ -43,5 +43,20 @@ it('preserves accordion content while toggling its accessible expanded state', a
   await button.trigger('click')
   expect(button.attributes('aria-expanded')).toBe('true')
   expect(view.get('input').element.value).toBe('保留内容')
+  view.unmount()
+})
+
+it('reuses existing segment button DOM nodes in-place when switching active value', async () => {
+  const items = [{ value: 'a', label: '推荐' }, { value: 'b', label: '热门' }, { value: 'c', label: '音乐' }]
+  const view = mount(UiSegmented, { props: { modelValue: 'a', items }, attrs: { 'aria-label': '分区' }, attachTo: document.body })
+  const initialButtons = view.findAll('button').map((b) => b.element)
+  expect(initialButtons).toHaveLength(3)
+  expect(initialButtons[0]!.getAttribute('aria-pressed')).toBe('true')
+  await view.setProps({ modelValue: 'b' })
+  const nextButtons = view.findAll('button').map((b) => b.element)
+  expect(nextButtons[0]).toBe(initialButtons[0])
+  expect(nextButtons[1]).toBe(initialButtons[1])
+  expect(nextButtons[2]).toBe(initialButtons[2])
+  expect(nextButtons[1]!.getAttribute('aria-pressed')).toBe('true')
   view.unmount()
 })

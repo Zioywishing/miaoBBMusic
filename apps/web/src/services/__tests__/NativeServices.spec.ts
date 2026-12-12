@@ -92,7 +92,7 @@ describe('NativeServices', () => {
     expect(request).toHaveBeenCalledOnce()
   })
 
-  it('supports feed, related/interact, comments, space, danmaku, searchMeta, history, and player.audioEffects', async () => {
+  it('supports feed, related/interact, comments, space, danmaku, searchMeta, and history', async () => {
     const feed = await services.feed.recommended('music', 1, 1)
     expect(feed.category).toBe('music')
     expect(feed.items.length).toBeGreaterThan(0)
@@ -145,9 +145,6 @@ describe('NativeServices', () => {
     expect(await services.history.remove('video-2')).not.toContainEqual(expect.objectContaining({ videoId: 'video-2' }))
     expect(await services.history.clear()).toEqual([])
 
-    const effects = await services.player.audioEffects({ enabled: true, preset: 'vocal' })
-    expect(effects).toMatchObject({ enabled: true, preset: 'vocal' })
-
     const darkSettings = await services.settings.update({ themeMode: 'dark', autoNext: false, playMode: 'loop' })
     expect(darkSettings).toMatchObject({ themeMode: 'dark', followSystem: false, autoNext: false, playMode: 'loop' })
   })
@@ -188,5 +185,33 @@ describe('NativeServices', () => {
     })
     expect(sent.dmid).toBeTruthy()
     expect(sent.item).toMatchObject({ text: "这版现场无敌", mode: 5, color: "#66ccff", isSelf: true })
+  })
+
+  it('supports Sprint 3 subtitles, practice bookmarks, and subtitle settings', async () => {
+    const tracks = await services.subtitles.list({ videoId: 'video-1', partId: 'video-1-part-1' })
+    expect(tracks.needLogin).toBe(false)
+    expect(tracks.tracks).toHaveLength(2)
+
+    const fetched = await services.subtitles.load({ url: tracks.tracks[0]!.subtitleUrl })
+    expect(fetched.cues.length).toBeGreaterThanOrEqual(8)
+    expect(fetched.cues[0]!.fromMs).toBeLessThan(fetched.cues[0]!.toMs)
+
+    expect(await services.bookmarks.list({ videoId: 'video-1', partId: 'video-1-part-1' })).toEqual([])
+    const saved = await services.bookmarks.save({
+      videoId: 'video-1',
+      partId: 'video-1-part-1',
+      label: '副歌高音',
+      startMs: 30_000,
+      endMs: 48_000,
+    })
+    expect(saved.item).toMatchObject({ label: '副歌高音', startMs: 30_000, endMs: 48_000 })
+    expect(saved.items).toHaveLength(1)
+
+    const removed = await services.bookmarks.remove({ videoId: 'video-1', partId: 'video-1-part-1', id: saved.item.id })
+    expect(removed.removedId).toBe(saved.item.id)
+    expect(removed.items).toEqual([])
+
+    const updatedSettings = await services.settings.update({ subtitleEnabled: false, subtitlePreferredLan: 'ai-zh' })
+    expect(updatedSettings).toMatchObject({ subtitleEnabled: false, subtitlePreferredLan: 'ai-zh' })
   })
 })

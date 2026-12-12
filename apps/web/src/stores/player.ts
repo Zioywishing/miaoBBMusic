@@ -29,6 +29,9 @@ export const usePlayerStore = defineStore('player', {
     playbackIntent: boolean
     attached: boolean
     expanded: boolean
+    audioFocusMode: boolean
+    activeSubtitleText: string
+    commandPaletteOpen: boolean
     dockVideoId: string | null
     dockHost: HTMLElement | null
     videoContext: PlayerVideoContext | null
@@ -43,6 +46,9 @@ export const usePlayerStore = defineStore('player', {
     playbackIntent: false,
     attached: false,
     expanded: false,
+    audioFocusMode: false,
+    activeSubtitleText: '',
+    commandPaletteOpen: false,
     dockVideoId: null,
     dockHost: null,
     videoContext: null,
@@ -60,6 +66,8 @@ export const usePlayerStore = defineStore('player', {
       if (!session) {
         this.attached = false
         this.expanded = false
+        this.audioFocusMode = false
+        this.activeSubtitleText = ''
         this.dockVideoId = null
         this.dockHost = null
         this.videoContext = null
@@ -70,6 +78,18 @@ export const usePlayerStore = defineStore('player', {
         this.canPrev = false
         this.canNext = false
       }
+    },
+    setAudioFocusMode(enabled: boolean) {
+      this.audioFocusMode = Boolean(enabled)
+    },
+    toggleAudioFocusMode() {
+      this.audioFocusMode = !this.audioFocusMode
+    },
+    setActiveSubtitleText(text: string) {
+      this.activeSubtitleText = text
+    },
+    setCommandPaletteOpen(open: boolean) {
+      this.commandPaletteOpen = Boolean(open)
     },
     setDockTarget(videoId: string, element: HTMLElement) {
       this.dockVideoId = videoId

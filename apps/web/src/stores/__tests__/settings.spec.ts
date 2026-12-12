@@ -12,7 +12,8 @@ describe('useSettingsStore', () => {
     expect(store.settings.autoNext).toBe(true)
     expect(store.settings.playMode).toBe('order')
     expect(store.settings.danmaku.enabled).toBe(true)
-    expect(store.settings.audioEffects.preset).toBe('flat')
+    expect(store.settings.subtitleEnabled).toBe(true)
+    expect(store.settings.subtitlePreferredLan).toBe('zh-CN')
 
     // Legacy followSystem-only replace derives themeMode
     store.replace({ resumePlayback: false, followSystem: true })
@@ -27,20 +28,18 @@ describe('useSettingsStore', () => {
     expect(store.settings.autoNext).toBe(false)
     expect(store.settings.playMode).toBe('shuffle')
 
-    // Patching danmaku and audioEffects preserves sibling fields and clones bands
-    const bands = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    // Patching danmaku and subtitle preferences preserves sibling fields
     store.patch({
       danmaku: { ...store.settings.danmaku, opacity: 0.5 },
-      audioEffects: { ...store.settings.audioEffects, enabled: true, preset: 'custom', bands },
+      subtitleEnabled: false,
+      subtitlePreferredLan: 'en-US',
     })
-    bands[0] = -12
     expect(store.settings.danmaku.opacity).toBe(0.5)
-    expect(store.settings.audioEffects.bands[0]).toBe(1)
+    expect(store.settings.subtitleEnabled).toBe(false)
+    expect(store.settings.subtitlePreferredLan).toBe('en-US')
 
-    // Invalid partial replace falls back safely to defaults
-    store.replace({ audioEffects: { enabled: true, preset: 'vocal', bands: [1, 2], bassBoost: 5, stereoWidth: 100, reverb: 0 } })
-    expect(store.settings.audioEffects.bands).toHaveLength(10)
-    store.patch({})
+    store.replace({})
     expect(store.settings.themeMode).toBe('light')
+    expect(store.settings.subtitleEnabled).toBe(true)
   })
 })

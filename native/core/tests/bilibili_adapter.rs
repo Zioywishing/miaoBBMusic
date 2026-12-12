@@ -1227,3 +1227,216 @@ async fn cloud_favorite_deal_and_send_danmaku_enforce_csrf_validation_and_errors
         Err(BilibiliError::Api { code: 36703, .. })
     ));
 }
+
+#[tokio::test]
+async fn subtitle_tracks_handles_need_login_and_normalizes_track_urls() {
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/nav"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "wbi_img": {
+                "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+            }}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/player/wbi/v2"))
+        .and(query_param("cid", "1001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "need_login_subtitle": true,
+                "subtitle": { "subtitles": [] }
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/player/wbi/v2"))
+        .and(query_param("cid", "1002"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "need_login_subtitle": false,
+                "subtitle": {
+                    "subtitles": [
+                        {
+                            "id": 111,
+                            "id_str": "111",
+                            "lan": "zh-CN",
+                            "lan_doc": "中文（简体）",
+                            "subtitle_url": "//i0.hdslb.com/bfs/subtitle/zh.json",
+                            "ai_type": 0,
+                            "ai_status": 0
+                        },
+                        {
+                            "id": 222,
+                            "id_str": "222",
+                            "lan": "ai-zh",
+                            "lan_doc": "中文（自动生成）",
+                            "subtitle_url": "http://aisubtitle.hdslb.com/bfs/ai_subtitle/ai.json",
+                            "ai_type": 1,
+                            "ai_status": 2
+                        },
+                        {
+                            "id": 333,
+                            "lan": "en-US",
+                            "lan_doc": "English",
+                            "subtitle_url": ""
+                        }
+                    ]
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    let guest = client
+        .subtitle_tracks(Some("BV1SUB"), None, 1001)
+        .await
+        .unwrap();
+    assert!(guest.need_login);
+    assert!(guest.tracks.is_empty());
+
+    let authed = client
+        .subtitle_tracks(Some("BV1SUB"), None, 1002)
+        .await
+        .unwrap();
+    assert!(!authed.need_login);
+    assert_eq!(authed.tracks.len(), 2);
+    assert_eq!(authed.tracks[0].lan, "zh-CN");
+    assert!(!authed.tracks[0].is_ai);
+    assert_eq!(
+        authed.tracks[0].subtitle_url,
+        "https://i0.hdslb.com/bfs/subtitle/zh.json"
+    );
+    assert_eq!(authed.tracks[1].lan, "ai-zh");
+    assert!(authed.tracks[1].is_ai);
+    assert_eq!(authed.tracks[1].ai_type, 1);
+    assert_eq!(authed.tracks[1].ai_status, 2);
+    assert_eq!(
+        authed.tracks[1].subtitle_url,
+        "https://aisubtitle.hdslb.com/bfs/ai_subtitle/ai.json"
+    );
+}
+
+#[tokio::test]
+async fn fetch_subtitle_cues_parses_sorts_and_enforces_strict_ssrf_allowlist() {
+    use miaobb_native_core::infrastructure::bilibili::{BilibiliError, is_allowed_subtitle_url};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/bfs/subtitle/demo.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "body": [
+                { "from": 5.5, "to": 9.25, "content": "  第二句歌词  " },
+                { "from": 1.2, "to": 4.8, "content": "第一句歌词" },
+                { "from": 10.0, "to": 12.0, "content": "   " }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let test_client = BilibiliClient::for_test(server.uri()).unwrap();
+    let cues = test_client
+        .fetch_subtitle_cues(&format!("{}/bfs/subtitle/demo.json", server.uri()))
+        .await
+        .unwrap();
+    assert_eq!(cues.len(), 2);
+    assert_eq!(cues[0].index, 0);
+    assert_eq!(cues[0].from_ms, 1_200);
+    assert_eq!(cues[0].to_ms, 4_800);
+    assert_eq!(cues[0].text, "第一句歌词");
+    assert_eq!(cues[1].index, 1);
+    assert_eq!(cues[1].from_ms, 5_500);
+    assert_eq!(cues[1].to_ms, 9_250);
+    assert_eq!(cues[1].text, "第二句歌词");
+
+    // SSRF allowlist checks on production client (no test-origin override!)
+    let prod_client = BilibiliClient::new().unwrap();
+    for blocked in [
+        "http://127.0.0.1:8080/secret.json",
+        "http://169.254.169.254/latest/meta-data",
+        "https://evil.example.com/sub.json",
+        "https://bilibili.com.evil.com/sub.json",
+        "https://hdslb.com.attacker.net/sub.json",
+        "http://i0.hdslb.com/bfs/subtitle/cleartext.json",
+        "file:///etc/passwd",
+        "https://user:pass@i0.hdslb.com/bfs/subtitle/auth.json",
+    ] {
+        let err = prod_client.fetch_subtitle_cues(blocked).await.unwrap_err();
+        assert!(
+            matches!(err, BilibiliError::InvalidSubtitleUrl),
+            "expected InvalidSubtitleUrl for {blocked}, got {err:?}"
+        );
+    }
+
+    // Valid Bilibili CDN HTTPS URLs pass allowlist
+    for allowed in [
+        "https://aisubtitle.hdslb.com/bfs/ai_subtitle/test.json",
+        "https://i0.hdslb.com/bfs/subtitle/test.json",
+        "https://api.bilibili.com/sub.json",
+        "https://upos-sz-mirror.bilivideo.com/sub.json",
+    ] {
+        let parsed = reqwest::Url::parse(allowed).unwrap();
+        assert!(is_allowed_subtitle_url(&parsed, None), "should allow {allowed}");
+    }
+}
+
+#[tokio::test]
+async fn fetch_subtitle_cues_rejects_stopped_ssrf_and_exhausted_redirects() {
+    use miaobb_native_core::infrastructure::bilibili::BilibiliError;
+
+    let server = MockServer::start().await;
+    // 1. Redirect to disallowed host (even with valid JSON body on the 302!)
+    Mock::given(method("GET"))
+        .and(path("/bfs/subtitle/redirect-evil.json"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", "http://169.254.169.254/latest/meta-data")
+                .set_body_json(serde_json::json!({
+                    "body": [{ "from": 0.0, "to": 1.0, "content": "should never parse" }]
+                })),
+        )
+        .mount(&server)
+        .await;
+
+    // 2. Self-redirect loop exhausting max redirect hops (5)
+    Mock::given(method("GET"))
+        .and(path("/bfs/subtitle/redirect-loop.json"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{}/bfs/subtitle/redirect-loop.json", server.uri()))
+                .set_body_json(serde_json::json!({
+                    "body": [{ "from": 0.0, "to": 1.0, "content": "loop body" }]
+                })),
+        )
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+
+    let evil_err = client
+        .fetch_subtitle_cues(&format!("{}/bfs/subtitle/redirect-evil.json", server.uri()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(evil_err, BilibiliError::InvalidSubtitleUrl),
+        "expected InvalidSubtitleUrl on blocked 302 redirect, got {evil_err:?}"
+    );
+
+    let loop_err = client
+        .fetch_subtitle_cues(&format!("{}/bfs/subtitle/redirect-loop.json", server.uri()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(loop_err, BilibiliError::InvalidSubtitleUrl),
+        "expected InvalidSubtitleUrl when max redirects exhausted, got {loop_err:?}"
+    );
+}

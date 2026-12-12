@@ -6,6 +6,8 @@ import type {
   CoreSnapshotDto,
   DanmakuItemDto,
   HotSearchItemDto,
+  PracticeBookmarkDto,
+  SubtitleCueDto,
   NativeMethod,
   NativeMethodMap,
   RequestOf,
@@ -21,7 +23,6 @@ import type {
   WatchHistoryItemDto,
 } from '@contracts/app-methods'
 import type { NativeEventListener, NativeTransport } from '@/hybrid/NativeTransport'
-import { DEFAULT_AUDIO_EFFECTS } from '@/playback/AudioEffectsChain'
 import { DEFAULT_DANMAKU_SETTINGS } from '@/types/danmaku'
 
 interface MockNativeOptions {
@@ -217,6 +218,8 @@ export class MockNativeTransport implements NativeTransport {
   #folderSequence = 0
   #commentSequence = 9_000_000
   #danmakuSequence = 80_000
+  #bookmarkSequence = 0
+  readonly #bookmarks = new Map<string, PracticeBookmarkDto[]>()
   #snapshot: CoreSnapshotDto & { storage: StorageUsageDto }
   readonly #relations = new Map<string, VideoRelationDto>()
   readonly #stats = new Map<string, VideoStatsDto>()
@@ -305,7 +308,8 @@ export class MockNativeTransport implements NativeTransport {
         autoNext: true,
         playMode: 'order',
         danmaku: { ...DEFAULT_DANMAKU_SETTINGS },
-        audioEffects: { ...DEFAULT_AUDIO_EFFECTS, bands: [...DEFAULT_AUDIO_EFFECTS.bands] },
+        subtitleEnabled: true,
+        subtitlePreferredLan: 'zh-CN',
       },
       player: null,
       revision: '1',
@@ -397,6 +401,16 @@ export class MockNativeTransport implements NativeTransport {
         return this.#danmakuList(payload as NativeMethodMap['danmaku.list']['request']) as NativeMethodMap[M]['response']
       case 'danmaku.send':
         return this.#danmakuSend(payload as NativeMethodMap['danmaku.send']['request']) as NativeMethodMap[M]['response']
+      case 'subtitles.list':
+        return this.#subtitlesList(payload as NativeMethodMap['subtitles.list']['request']) as NativeMethodMap[M]['response']
+      case 'subtitles.fetch':
+        return this.#subtitlesFetch(payload as NativeMethodMap['subtitles.fetch']['request']) as NativeMethodMap[M]['response']
+      case 'bookmarks.list':
+        return this.#bookmarksList(payload as NativeMethodMap['bookmarks.list']['request']) as NativeMethodMap[M]['response']
+      case 'bookmarks.save':
+        return this.#bookmarksSave(payload as NativeMethodMap['bookmarks.save']['request']) as NativeMethodMap[M]['response']
+      case 'bookmarks.remove':
+        return this.#bookmarksRemove(payload as NativeMethodMap['bookmarks.remove']['request']) as NativeMethodMap[M]['response']
       case 'search.hot':
         return { items: HOT_SEARCH_FIXTURES } as NativeMethodMap[M]['response']
       case 'search.suggest':
@@ -437,7 +451,8 @@ export class MockNativeTransport implements NativeTransport {
     if (typeof patch.autoNext === 'boolean') next.autoNext = patch.autoNext
     if (patch.playMode !== undefined && patch.playMode !== null) next.playMode = patch.playMode
     if (patch.danmaku !== undefined && patch.danmaku !== null) next.danmaku = clone(patch.danmaku)
-    if (patch.audioEffects !== undefined && patch.audioEffects !== null) next.audioEffects = clone(patch.audioEffects)
+    if (typeof patch.subtitleEnabled === 'boolean') next.subtitleEnabled = patch.subtitleEnabled
+    if (typeof patch.subtitlePreferredLan === 'string' && patch.subtitlePreferredLan.trim()) next.subtitlePreferredLan = patch.subtitlePreferredLan.trim()
     this.#snapshot.settings = next
     this.#bump('settings.changed', this.#snapshot.settings)
     return this.#snapshot.settings
@@ -972,6 +987,114 @@ export class MockNativeTransport implements NativeTransport {
     list.push(item)
     this.#sentDanmaku.set(cid, list)
     return { cid, dmid, item }
+  }
+
+  #subtitlesList(payload: NativeMethodMap['subtitles.list']['request']): NativeMethodMap['subtitles.list']['response'] {
+    const cid = this.#resolveCid(payload)
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      return { cid, needLogin: true, tracks: [] }
+    }
+    return {
+      cid,
+      needLogin: false,
+      tracks: [
+        {
+          id: `${cid}-zh-cn`,
+          lan: 'zh-CN',
+          lanDoc: '中文（简体）',
+          isAi: false,
+          subtitleUrl: `https://aisubtitle.hdslb.com/bfs/subtitle/mock-${cid}-zh-CN.json`,
+        },
+        {
+          id: `${cid}-ai-zh`,
+          lan: 'ai-zh',
+          lanDoc: '中文（自动生成）',
+          isAi: true,
+          subtitleUrl: `https://aisubtitle.hdslb.com/bfs/subtitle/mock-${cid}-ai-zh.json`,
+        },
+      ],
+    }
+  }
+
+  #subtitlesFetch(payload: NativeMethodMap['subtitles.fetch']['request']): NativeMethodMap['subtitles.fetch']['response'] {
+    const url = payload.url.trim()
+    if (!url || !url.startsWith('https://')) throw hybridError('INVALID_PAYLOAD', 'validation', false)
+    const isAi = url.includes('ai-zh')
+    const lines = isAi
+      ? ['（前奏木吉他进入）', '故事的小黄花 从出生那年就飘着', '童年的荡秋千 随记忆一直晃到现在', '吹着前奏望着天空', '我想起花瓣试着掉落', '为你翘课的那一天 花落的那一天', '教室的那一间 我怎么看不见', '消失的下雨天 我好想再淋一遍']
+      : ['故事的小黄花 从出生那年就飘着', '童年的荡秋千 随记忆一直晃到现在', 'Re So So Si Do Si La', 'So La Si Si Si Si La Si La So', '吹着前奏望着天空 我想起花瓣试着掉落', '为你翘课的那一天 花落的那一天', '教室的那一间 我怎么看不见', '消失的下雨天 我好想再淋一遍']
+    const cues: SubtitleCueDto[] = lines.map((text, index) => ({
+      index,
+      fromMs: 1_000 + index * 5_500,
+      toMs: 5_800 + index * 5_500,
+      text,
+    }))
+    return { url, cues }
+  }
+
+  #bookmarkBucketKey(videoId: string, partId?: string | null): string {
+    return `${videoId.trim()}::${(partId ?? '').trim()}`
+  }
+
+  #formatBookmarkTime(ms: number): string {
+    const totalSeconds = Math.max(0, Math.floor(ms / 1_000))
+    const m = Math.floor(totalSeconds / 60)
+    const s = totalSeconds % 60
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+  }
+
+  #bookmarksList(payload: NativeMethodMap['bookmarks.list']['request']): NativeMethodMap['bookmarks.list']['response'] {
+    const videoId = payload.videoId.trim()
+    if (!videoId) throw hybridError('INVALID_PAYLOAD', 'validation', false)
+    const key = this.#bookmarkBucketKey(videoId, payload.partId)
+    return { videoId, items: [...(this.#bookmarks.get(key) ?? [])] }
+  }
+
+  #bookmarksSave(payload: NativeMethodMap['bookmarks.save']['request']): NativeMethodMap['bookmarks.save']['response'] {
+    const videoId = payload.videoId.trim()
+    const startMs = Math.max(0, Math.round(payload.startMs))
+    const endMs = Math.max(0, Math.round(payload.endMs))
+    if (!videoId || endMs <= startMs || endMs - startMs < 100) {
+      throw hybridError('INVALID_PAYLOAD', 'validation', false)
+    }
+    const partId = payload.partId?.trim() || null
+    const rawLabel = (payload.label ?? '').trim()
+    const label = rawLabel ? [...rawLabel].slice(0, 40).join('') : `片段 ${this.#formatBookmarkTime(startMs)}–${this.#formatBookmarkTime(endMs)}`
+    const key = this.#bookmarkBucketKey(videoId, partId)
+    const item: PracticeBookmarkDto = {
+      id: `bm-${++this.#bookmarkSequence}`,
+      videoId,
+      partId,
+      label,
+      startMs,
+      endMs,
+      createdAt: Math.floor(Date.now() / 1000),
+    }
+    let list = [...(this.#bookmarks.get(key) ?? []), item]
+    if (list.length > 50) {
+      list.sort((a, b) => a.createdAt - b.createdAt)
+      list = list.slice(list.length - 50)
+    }
+    list.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs || a.createdAt - b.createdAt)
+    this.#bookmarks.set(key, list)
+    return { item, items: [...list] }
+  }
+
+  #bookmarksRemove(payload: NativeMethodMap['bookmarks.remove']['request']): NativeMethodMap['bookmarks.remove']['response'] {
+    const id = payload.id.trim()
+    if (!id) throw hybridError('INVALID_PAYLOAD', 'validation', false)
+    let targetKey = payload.videoId ? this.#bookmarkBucketKey(payload.videoId, payload.partId) : ''
+    if (!targetKey || !this.#bookmarks.has(targetKey)) {
+      for (const [k, entries] of this.#bookmarks.entries()) {
+        if (entries.some((entry) => entry.id === id)) {
+          targetKey = k
+          break
+        }
+      }
+    }
+    const list = (this.#bookmarks.get(targetKey) ?? []).filter((entry) => entry.id !== id)
+    if (targetKey) this.#bookmarks.set(targetKey, list)
+    return { removedId: id, items: [...list] }
   }
 
   #searchSuggest(payload: NativeMethodMap['search.suggest']['request']): NativeMethodMap['search.suggest']['response'] {

@@ -7,7 +7,7 @@ import type {
   VideoSummaryDto as BaseVideoSummaryDto,
 } from './generated/hybrid'
 import type { PluginMethodMap } from './plugin-methods'
-import type { AudioEffectsConfig, WebPlayerMethods } from './player'
+import type { WebPlayerMethods } from './player'
 
 export type ThemeModeDto = 'system' | 'light' | 'dark'
 export type PlayModeDto = 'order' | 'single' | 'loop' | 'shuffle'
@@ -35,7 +35,8 @@ export interface SettingsDto extends BaseSettingsDto {
   autoNext?: boolean
   playMode?: PlayModeDto
   danmaku?: DanmakuSettingsDto
-  audioEffects?: AudioEffectsConfig
+  subtitleEnabled?: boolean
+  subtitlePreferredLan?: string
 }
 
 export interface SettingsPatchDto extends BaseSettingsPatchDto {
@@ -43,7 +44,8 @@ export interface SettingsPatchDto extends BaseSettingsPatchDto {
   autoNext?: boolean | null
   playMode?: PlayModeDto | null
   danmaku?: DanmakuSettingsDto | null
-  audioEffects?: AudioEffectsConfig | null
+  subtitleEnabled?: boolean | null
+  subtitlePreferredLan?: string | null
 }
 
 export interface VideoStatsDto {
@@ -215,6 +217,43 @@ export interface DanmakuSendResponseDto {
   item: DanmakuItemDto
 }
 
+
+export interface SubtitleTrackDto {
+  id: string
+  lan: string
+  lanDoc: string
+  isAi: boolean
+  subtitleUrl: string
+}
+
+export interface SubtitleTracksResponseDto {
+  cid: number
+  needLogin: boolean
+  tracks: SubtitleTrackDto[]
+}
+
+export interface SubtitleCueDto {
+  index: number
+  fromMs: number
+  toMs: number
+  text: string
+}
+
+export interface SubtitleFetchResponseDto {
+  url: string
+  cues: SubtitleCueDto[]
+}
+
+export interface PracticeBookmarkDto {
+  id: string
+  videoId: string
+  partId: string | null
+  label: string
+  startMs: number
+  endMs: number
+  createdAt: number
+}
+
 export interface HotSearchItemDto {
   keyword: string
   showName: string
@@ -354,6 +393,31 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
     response: DanmakuSendResponseDto
   }
 
+
+  // Official Bilibili CC Subtitles
+  'subtitles.list': {
+    request: { videoId?: string; bvid?: string; aid?: number; cid?: number | string; partId?: string }
+    response: SubtitleTracksResponseDto
+  }
+  'subtitles.fetch': {
+    request: { url: string; cid?: number | string; trackId?: string }
+    response: SubtitleFetchResponseDto
+  }
+
+  // Persistent per-video Practice A-B Bookmarks
+  'bookmarks.list': {
+    request: { videoId: string; partId?: string }
+    response: { videoId: string; items: PracticeBookmarkDto[] }
+  }
+  'bookmarks.save': {
+    request: { videoId: string; partId?: string; label?: string; startMs: number; endMs: number }
+    response: { item: PracticeBookmarkDto; items: PracticeBookmarkDto[] }
+  }
+  'bookmarks.remove': {
+    request: { videoId?: string; partId?: string; id: string }
+    response: { removedId: string; items: PracticeBookmarkDto[] }
+  }
+
   // Search metadata & history
   'search.hot': {
     request: Record<string, never>
@@ -413,3 +477,5 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
 export type NativeMethod = keyof NativeMethodMap
 export type RequestOf<M extends NativeMethod> = NativeMethodMap[M]['request']
 export type ResponseOf<M extends NativeMethod> = NativeMethodMap[M]['response']
+
+export const SUBTITLES_CUES_RPC = 'subtitles.fetch' as const

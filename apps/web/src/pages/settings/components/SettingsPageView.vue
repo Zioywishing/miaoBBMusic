@@ -122,8 +122,9 @@ function onThemeChange(value: string | number) {
 .setting-label { display: grid; gap: .15rem; min-width: 0; }
 .setting-hint { color: var(--muted); font-size: .75rem; font-weight: 400; }
 .value, .text-button { color: var(--muted); font-size: .85rem; }
-.row-link { color: var(--muted); font-size: .85rem; text-decoration: none; }
+.row-link { display: inline-flex; align-items: center; min-height: 2.5rem; color: var(--muted); font-size: .85rem; text-decoration: none; }
 .row-link:hover { color: var(--ink); text-decoration: underline; }
+.row-link:active { opacity: .78; }
 .theme-segmented { flex-shrink: 0; font-size: .8rem; }
 .storage-action { display: flex; justify-content: flex-end; margin-top: 1.5rem; }
 .storage-action button { font-size: .8rem; }
@@ -131,6 +132,7 @@ function onThemeChange(value: string | number) {
   .settings-page { margin-top: 1.5rem; }
   .setting-row { min-height: 4.25rem; font-size: .85rem; }
   .setting-row-appearance { flex-wrap: wrap; }
+  .row-link { min-height: 2.75rem; }
   .theme-segmented { width: 100%; }
 }
 </style>

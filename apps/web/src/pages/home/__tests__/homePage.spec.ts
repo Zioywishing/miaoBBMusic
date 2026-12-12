@@ -67,7 +67,7 @@ describe('HomePage', () => {
     expect(page.vm.value.videos.length).toBeGreaterThan(0)
   })
 
-  it('navigates to UP space from VideoTile author button without triggering video open', async () => {
+  it('renders editorial underline tabs, quiet VideoTile metadata without badge soup, and navigates to UP space', async () => {
     const pinia = createPinia()
     const router = createRouter({
       history: createMemoryHistory(),
@@ -85,7 +85,10 @@ describe('HomePage', () => {
         loadMoreTrigger: () => undefined,
         model: {
           activeCategory: 'rcmd',
-          categories: [{ id: 'rcmd', label: '推荐' }],
+          categories: [
+            { id: 'rcmd', label: '推荐' },
+            { id: 'music', label: '音乐' },
+          ],
           status: 'ready',
           videos: [{
             videoId: 'video-1',
@@ -106,8 +109,14 @@ describe('HomePage', () => {
     })
 
     expect(wrapper.findComponent(VideoTile).exists()).toBe(true)
-    expect(wrapper.text()).toContain('编辑精选')
+    expect(wrapper.find('.rcmd-pill').exists()).toBe(false)
+    expect(wrapper.text()).toContain('音乐现场')
     expect(wrapper.text()).toContain('12.3万播放')
+
+    const tabs = wrapper.findAll('[role="tab"]')
+    expect(tabs).toHaveLength(2)
+    await tabs[1]!.trigger('click')
+    expect(wrapper.emitted('selectCategory')?.[0]).toEqual(['music'])
 
     await wrapper.get('.author-link').trigger('click')
     await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/space/10001'))

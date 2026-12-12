@@ -1,0 +1,10 @@
+{
+  "name": "@miaobb/plugin-equalizer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@miaobb/plugin-sdk": "file:../../packages/plugin-sdk",
+    "@miaomusic/ui": "file:../../packages/ui"
+  }
+}

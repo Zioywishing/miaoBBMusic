@@ -9,6 +9,8 @@ use crate::domain::favorites::FavoriteTree;
 
 const MAX_WATCH_HISTORY_ITEMS: usize = 200;
 const MAX_SEARCH_HISTORY_ITEMS: usize = 30;
+const MAX_BOOKMARKS_PER_SCOPE: usize = 50;
+const MAX_BOOKMARK_LABEL_CHARS: usize = 40;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredFavoriteVideo {
@@ -18,6 +20,40 @@ pub struct StoredFavoriteVideo {
     pub creator: String,
     pub duration_ms: u64,
     pub cover_url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredLoopBookmark {
+    pub id: String,
+    pub video_id: String,
+    #[serde(default)]
+    pub part_id: Option<String>,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub start_ms: u64,
+    #[serde(default)]
+    pub end_ms: u64,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+pub fn format_bookmark_default_label(start_ms: u64, end_ms: u64) -> String {
+    fn fmt_mm_ss(ms: u64) -> String {
+        let total_secs = ms / 1_000;
+        let minutes = total_secs / 60;
+        let seconds = total_secs % 60;
+        format!("{minutes:02}:{seconds:02}")
+    }
+    format!("片段 {}–{}", fmt_mm_ss(start_ms), fmt_mm_ss(end_ms))
+}
+
+pub fn normalize_bookmark_label(raw: Option<&str>, start_ms: u64, end_ms: u64) -> String {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return format_bookmark_default_label(start_ms, end_ms);
+    }
+    trimmed.chars().take(MAX_BOOKMARK_LABEL_CHARS).collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +291,127 @@ impl SqliteUserDataStore {
         self.save_json::<Vec<String>>("search_history", &Vec::new())
     }
 
+    pub fn load_loop_bookmarks(
+        &self,
+        video_id: &str,
+        part_id: Option<&str>,
+    ) -> Result<Vec<StoredLoopBookmark>, StorageError> {
+        let map: std::collections::BTreeMap<String, Vec<StoredLoopBookmark>> =
+            self.load_json("loop_bookmarks")?.unwrap_or_default();
+        let part_filter = part_id.map(str::trim).filter(|pid| !pid.is_empty());
+        let mut items: Vec<StoredLoopBookmark> = map
+            .get(video_id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|item| match part_filter {
+                Some(pid) => item.part_id.as_deref() == Some(pid),
+                None => true,
+            })
+            .collect();
+        sort_loop_bookmarks(&mut items);
+        Ok(items)
+    }
+
+    pub fn save_loop_bookmark(
+        &self,
+        mut item: StoredLoopBookmark,
+    ) -> Result<(StoredLoopBookmark, Vec<StoredLoopBookmark>), StorageError> {
+        item.video_id = item.video_id.trim().to_owned();
+        item.part_id = item
+            .part_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|pid| !pid.is_empty())
+            .map(str::to_owned);
+        item.label = normalize_bookmark_label(Some(&item.label), item.start_ms, item.end_ms);
+        if item.id.trim().is_empty() {
+            item.id = uuid::Uuid::new_v4().simple().to_string();
+        }
+        let mut map: std::collections::BTreeMap<String, Vec<StoredLoopBookmark>> =
+            self.load_json("loop_bookmarks")?.unwrap_or_default();
+        let entries = map.entry(item.video_id.clone()).or_default();
+        entries.retain(|existing| existing.id != item.id);
+        entries.push(item.clone());
+
+        // Enforce cap of 50 bookmarks per (video_id, part_id), evicting oldest created_at first.
+        loop {
+            let scope_indices: Vec<usize> = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.part_id == item.part_id)
+                .map(|(index, _)| index)
+                .collect();
+            if scope_indices.len() <= MAX_BOOKMARKS_PER_SCOPE {
+                break;
+            }
+            if let Some(&oldest_idx) = scope_indices
+                .iter()
+                .min_by_key(|&&idx| (entries[idx].created_at, idx))
+            {
+                entries.remove(oldest_idx);
+            } else {
+                break;
+            }
+        }
+
+        sort_loop_bookmarks(entries);
+        let mut scoped: Vec<StoredLoopBookmark> = entries
+            .iter()
+            .filter(|entry| match item.part_id.as_deref() {
+                Some(pid) => entry.part_id.as_deref() == Some(pid),
+                None => true,
+            })
+            .cloned()
+            .collect();
+        sort_loop_bookmarks(&mut scoped);
+        self.save_json("loop_bookmarks", &map)?;
+        Ok((item, scoped))
+    }
+
+    pub fn remove_loop_bookmark(
+        &self,
+        video_id: Option<&str>,
+        part_id: Option<&str>,
+        id: &str,
+    ) -> Result<Vec<StoredLoopBookmark>, StorageError> {
+        let mut map: std::collections::BTreeMap<String, Vec<StoredLoopBookmark>> =
+            self.load_json("loop_bookmarks")?.unwrap_or_default();
+        let resolved_video_id = video_id
+            .map(str::trim)
+            .filter(|vid| !vid.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                map.iter()
+                    .find(|(_, items)| items.iter().any(|item| item.id == id))
+                    .map(|(vid, _)| vid.clone())
+            });
+        let Some(target_video_id) = resolved_video_id else {
+            return Ok(Vec::new());
+        };
+        if let Some(entries) = map.get_mut(&target_video_id) {
+            entries.retain(|item| item.id != id);
+            sort_loop_bookmarks(entries);
+            if entries.is_empty() {
+                map.remove(&target_video_id);
+            }
+        }
+        self.save_json("loop_bookmarks", &map)?;
+        let part_filter = part_id.map(str::trim).filter(|pid| !pid.is_empty());
+        let mut remaining: Vec<StoredLoopBookmark> = map
+            .get(&target_video_id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|item| match part_filter {
+                Some(pid) => item.part_id.as_deref() == Some(pid),
+                None => true,
+            })
+            .collect();
+        sort_loop_bookmarks(&mut remaining);
+        Ok(remaining)
+    }
+
     fn load_json<T: for<'de> Deserialize<'de>>(
         &self,
         key: &str,
@@ -284,4 +441,8 @@ impl SqliteUserDataStore {
         )?;
         Ok(())
     }
+}
+
+fn sort_loop_bookmarks(items: &mut [StoredLoopBookmark]) {
+    items.sort_by_key(|item| (item.start_ms, item.end_ms, item.created_at));
 }

@@ -188,14 +188,8 @@ function update(patch: Partial<DanmakuSettings>) {
 }
 
 .count-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 0.1rem 0.45rem;
-  border: 1px solid var(--line);
-  border-radius: var(--ui-radius, 0.25rem);
-  background: var(--soft);
   color: var(--muted);
-  font-size: 0.7rem;
+  font-size: 0.74rem;
   font-variant-numeric: tabular-nums;
 }
 
