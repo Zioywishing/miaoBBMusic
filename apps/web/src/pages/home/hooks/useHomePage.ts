@@ -1,10 +1,15 @@
-import { computed, getCurrentInstance, ref, watch } from 'vue'
+import { computed, getCurrentInstance, onBeforeUnmount, onDeactivated, ref, toRaw, watch } from 'vue'
 import type { NativeServices } from '@/services/NativeServices'
 import { useFeedStore } from '@/stores/feed'
 import { useSettingsStore } from '@/stores/settings'
-import { AppError } from '@/types/app'
-import { FEED_CATEGORIES, type FeedCategory } from '@/types/feed'
+import { AppError, type VideoCardModel } from '@/types/app'
+import { FEED_CATEGORIES, type FeedCategory, type FeedPageModel } from '@/types/feed'
 import type { HomePageViewModel, HomeVideoView } from '@/pages/home/types'
+
+const APPEND_CHUNK_SIZE = 2
+const APPEND_IDLE_MIN_MS = 8
+const APPEND_IDLE_TIMEOUT_MS = 120
+const APPEND_FALLBACK_DELAY_MS = 32
 
 export function useHomePage(services: NativeServices, navigate: (path: string) => void) {
   const store = useFeedStore()
@@ -16,14 +21,119 @@ export function useHomePage(services: NativeServices, navigate: (path: string) =
   const inFlight = new Set<FeedCategory>()
   const tokens = new Map<FeedCategory, number>()
 
+  let appendIdleId: number | null = null
+  let appendTimerId: ReturnType<typeof setTimeout> | null = null
+  let appendCategory: FeedCategory | null = null
+  let appendResolve: (() => void) | null = null
+
   function nextToken(category: FeedCategory): number {
     const token = (tokens.get(category) ?? 0) + 1
     tokens.set(category, token)
     return token
   }
 
+  function scheduleIdleChunk(callback: (deadline?: IdleDeadline) => void) {
+    if (typeof requestIdleCallback === 'function') {
+      appendIdleId = requestIdleCallback(
+        (deadline) => {
+          appendIdleId = null
+          callback(deadline)
+        },
+        { timeout: APPEND_IDLE_TIMEOUT_MS },
+      )
+    } else {
+      appendTimerId = setTimeout(() => {
+        appendTimerId = null
+        callback(undefined)
+      }, APPEND_FALLBACK_DELAY_MS)
+    }
+  }
+
+  function cancelPendingAppend(invalidateCategory = true) {
+    if (appendIdleId !== null && typeof cancelIdleCallback === 'function') {
+      cancelIdleCallback(appendIdleId)
+    }
+    appendIdleId = null
+    if (appendTimerId !== null) {
+      clearTimeout(appendTimerId)
+    }
+    appendTimerId = null
+    const category = appendCategory
+    appendCategory = null
+    if (category) {
+      if (invalidateCategory) nextToken(category)
+      inFlight.delete(category)
+      if (loadingMoreCategory.value === category) loadingMoreCategory.value = null
+    }
+    const done = appendResolve
+    appendResolve = null
+    done?.()
+  }
+
+  function appendInChunks(
+    category: FeedCategory,
+    token: number,
+    result: FeedPageModel,
+    uniqueIncoming: VideoCardModel[],
+  ): Promise<void> {
+    if (uniqueIncoming.length <= APPEND_CHUNK_SIZE) {
+      store.complete(category, { ...result, items: uniqueIncoming }, true)
+      return Promise.resolve()
+    }
+    cancelPendingAppend(false)
+    return new Promise<void>((resolve) => {
+      let offset = 0
+      appendCategory = category
+      appendResolve = resolve
+
+      const flushChunk = (deadline?: IdleDeadline) => {
+        if (tokens.get(category) !== token) {
+          if (appendCategory === category) appendCategory = null
+          const done = appendResolve
+          appendResolve = null
+          done?.()
+          return
+        }
+        if (deadline && !deadline.didTimeout && deadline.timeRemaining() < APPEND_IDLE_MIN_MS) {
+          scheduleIdleChunk(flushChunk)
+          return
+        }
+        const slice = uniqueIncoming.slice(offset, offset + APPEND_CHUNK_SIZE)
+        offset += slice.length
+        store.complete(category, { ...result, items: slice }, true)
+        if (offset < uniqueIncoming.length) {
+          scheduleIdleChunk(flushChunk)
+        } else {
+          if (appendCategory === category) appendCategory = null
+          const done = appendResolve
+          appendResolve = null
+          done?.()
+        }
+      }
+
+      scheduleIdleChunk(flushChunk)
+    })
+  }
+
+  function isValidFeedCategory(value: unknown): value is FeedCategory {
+    return typeof value === 'string' && FEED_CATEGORIES.some((item) => item.id === value)
+  }
+
+  function preferredSavedCategory(): FeedCategory {
+    const saved = settingsStore.settings.lastFeedCategory
+    return isValidFeedCategory(saved) ? saved : 'rcmd'
+  }
+
   function resolveActiveCategory(): FeedCategory {
     return settingsStore.settings.showHomeCategories ? store.activeCategory : 'rcmd'
+  }
+
+  // Restore saved category immediately when Home categories are opt-in enabled (Law 5: default stays 'rcmd')
+  if (settingsStore.settings.showHomeCategories) {
+    const saved = preferredSavedCategory()
+    if (store.activeCategory !== saved) {
+      store.setCategory(saved)
+    }
   }
 
   async function requestFeed(category: FeedCategory, page: number, freshIdx: number, mode: 'initial' | 'refresh' | 'append') {
@@ -46,7 +156,19 @@ export function useHomePage(services: NativeServices, navigate: (path: string) =
     try {
       const result = await services.feed.recommended(category, page, freshIdx)
       if (tokens.get(category) !== token) return
-      store.complete(category, result, mode === 'append')
+      if (mode === 'append') {
+        const existingIds = new Set(store.bucket(category).items.map((item) => item.videoId))
+        const uniqueIncoming: VideoCardModel[] = []
+        for (const item of result.items) {
+          if (!existingIds.has(item.videoId)) {
+            existingIds.add(item.videoId)
+            uniqueIncoming.push(item)
+          }
+        }
+        await appendInChunks(category, token, result, uniqueIncoming)
+      } else {
+        store.complete(category, result, false)
+      }
     } catch (error) {
       if (tokens.get(category) !== token) return
       const appError = error instanceof AppError ? error : new AppError('UNEXPECTED_ERROR', true)
@@ -61,9 +183,11 @@ export function useHomePage(services: NativeServices, navigate: (path: string) =
         store.fail(category, text)
       }
     } finally {
-      inFlight.delete(category)
-      if (refreshingCategory.value === category) refreshingCategory.value = null
-      if (loadingMoreCategory.value === category) loadingMoreCategory.value = null
+      if (tokens.get(category) === token) {
+        inFlight.delete(category)
+        if (refreshingCategory.value === category) refreshingCategory.value = null
+        if (loadingMoreCategory.value === category) loadingMoreCategory.value = null
+      }
     }
   }
 
@@ -75,12 +199,28 @@ export function useHomePage(services: NativeServices, navigate: (path: string) =
       }
     },
     async selectCategory(category: FeedCategory) {
+      cancelPendingAppend(true)
+      const keepCategoriesVisible = settingsStore.settings.showHomeCategories
       store.setCategory(category)
+      settingsStore.patch({ lastFeedCategory: category })
+      const persist =
+        typeof services.settings?.update === 'function'
+          ? services.settings
+              .update({ lastFeedCategory: category })
+              .then(() => {
+                if (keepCategoriesVisible && !settingsStore.settings.showHomeCategories) {
+                  settingsStore.setSwitch('showHomeCategories', true)
+                }
+              })
+              .catch(() => undefined)
+          : null
       inlineError.value = null
       loadMoreError.value = null
       await actions.ensureLoaded(category)
+      if (persist) await persist
     },
     async refresh() {
+      cancelPendingAppend(true)
       const category = resolveActiveCategory()
       const bucket = store.bucket(category)
       const nextFreshIdx = Math.max(1, bucket.freshIdx || 1) + 1
@@ -94,6 +234,7 @@ export function useHomePage(services: NativeServices, navigate: (path: string) =
       await requestFeed(category, nextPage, Math.max(1, bucket.freshIdx || 1), 'append')
     },
     async retry() {
+      cancelPendingAppend(true)
       const category = resolveActiveCategory()
       const bucket = store.bucket(category)
       await requestFeed(category, 1, Math.max(1, bucket.freshIdx || 1), bucket.items.length > 0 ? 'refresh' : 'initial')
@@ -104,21 +245,49 @@ export function useHomePage(services: NativeServices, navigate: (path: string) =
   }
 
   if (getCurrentInstance()) {
+    onDeactivated(() => cancelPendingAppend(true))
+    onBeforeUnmount(() => cancelPendingAppend(true))
     watch(
       () => settingsStore.settings.showHomeCategories,
       (visible) => {
-        if (!visible && store.activeCategory !== 'rcmd') {
-          store.setCategory('rcmd')
-          void actions.ensureLoaded('rcmd')
+        if (!visible) {
+          if (store.activeCategory !== 'rcmd') {
+            cancelPendingAppend(true)
+            store.setCategory('rcmd')
+            void actions.ensureLoaded('rcmd')
+          }
+        } else {
+          const saved = preferredSavedCategory()
+          if (store.activeCategory !== saved) {
+            cancelPendingAppend(true)
+            store.setCategory(saved)
+            void actions.ensureLoaded(saved)
+          }
+        }
+      },
+    )
+    watch(
+      () => settingsStore.settings.lastFeedCategory,
+      (saved) => {
+        if (!settingsStore.settings.showHomeCategories || !isValidFeedCategory(saved)) return
+        if (store.activeCategory !== saved) {
+          cancelPendingAppend(true)
+          store.setCategory(saved)
+          void actions.ensureLoaded(saved)
         }
       },
     )
   }
 
-  const vm = computed<HomePageViewModel>(() => {
-    const category = resolveActiveCategory()
-    const bucket = store.bucket(category)
-    const videos: HomeVideoView[] = bucket.items.map((video) => ({
+  const videoViewCache = new WeakMap<VideoCardModel, HomeVideoView>()
+
+  function mapVideoView(video: VideoCardModel): HomeVideoView {
+    const raw = toRaw(video)
+    const cached = videoViewCache.get(raw)
+    if (cached && cached.coverUrl === video.coverId && cached.title === video.title) {
+      return cached
+    }
+    const mapped: HomeVideoView = {
       videoId: video.videoId,
       title: video.title,
       authorName: video.authorName,
@@ -126,9 +295,20 @@ export function useHomePage(services: NativeServices, navigate: (path: string) =
       coverUrl: video.coverId,
       durationLabel: formatDuration(video.durationMs),
       playCountLabel: formatCount(video.plays),
-      danmakuLabel: typeof video.danmakuCount === 'number' && video.danmakuCount > 0 ? formatCount(video.danmakuCount) : undefined,
+      danmakuLabel:
+        typeof video.danmakuCount === 'number' && video.danmakuCount > 0
+          ? formatCount(video.danmakuCount)
+          : undefined,
       rcmdReason: video.rcmdReason ?? undefined,
-    }))
+    }
+    videoViewCache.set(raw, mapped)
+    return mapped
+  }
+
+  const vm = computed<HomePageViewModel>(() => {
+    const category = resolveActiveCategory()
+    const bucket = store.bucket(category)
+    const videos: HomeVideoView[] = bucket.items.map(mapVideoView)
     return {
       activeCategory: category,
       categories: FEED_CATEGORIES,

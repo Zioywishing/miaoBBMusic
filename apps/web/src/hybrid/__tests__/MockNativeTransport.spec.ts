@@ -241,4 +241,28 @@ describe('MockNativeTransport', () => {
     await expect(transport.request('history.cloudList', {})).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
     await expect(transport.request('comments.delete', { videoId: 'video-1', rpid: 1 })).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
   })
+
+  it('handles Sprint 5 window.miniMode, window.mediaKeysActive, and settings extensions', async () => {
+    const transport = new MockNativeTransport()
+    const snap = await transport.request('app.getBootstrapSnapshot', {})
+    expect(snap.settings.lastFeedCategory).toBe('rcmd')
+    expect(snap.settings.mobileNavPosition).toBe('auto')
+
+    expect(await transport.request('window.miniMode', { enabled: true })).toEqual({ enabled: true, supported: true })
+    expect(await transport.request('window.mediaKeysActive', { active: true })).toMatchObject({ active: true })
+
+    const updated = await transport.request('settings.update', {
+      lastFeedCategory: 'live',
+      mobileNavPosition: 'bottom',
+    })
+    expect(updated.lastFeedCategory).toBe('live')
+    expect(updated.mobileNavPosition).toBe('bottom')
+
+    const reset = await transport.request('settings.update', {
+      lastFeedCategory: null,
+      mobileNavPosition: null,
+    })
+    expect(reset.lastFeedCategory).toBe('rcmd')
+    expect(reset.mobileNavPosition).toBe('auto')
+  })
 })

@@ -1,6 +1,7 @@
 import { mockWebPipeline } from '@test/mockWebPipeline'
 import { MockNativeTransport } from '@test/MockNativeTransport'
 import { mount } from '@vue/test-utils'
+import { defineComponent, h } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -132,5 +133,120 @@ describe('HomePage', () => {
     await wrapper.get('.author-link').trigger('click')
     await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/space/10001'))
     expect(wrapper.emitted('openVideo')).toBeUndefined()
+  })
+
+  it('appends >2 loadMore items in 2-card requestIdleCallback slices, defers low-timeRemaining frames, and cancels cleanly on refresh and unmount (S5-UXO-2)', async () => {
+    const services = await setup()
+    const idleQueue = new Map<number, IdleRequestCallback>()
+    let nextIdleId = 1
+    const ricMock = vi.fn((cb: IdleRequestCallback, _opts?: IdleRequestOptions) => {
+      const id = nextIdleId++
+      idleQueue.set(id, cb)
+      return id
+    })
+    const cicMock = vi.fn((id: number) => {
+      idleQueue.delete(id)
+    })
+    vi.stubGlobal('requestIdleCallback', ricMock)
+    vi.stubGlobal('cancelIdleCallback', cicMock)
+
+    const flushIdleSlice = (remainingMs = 14, didTimeout = false) => {
+      const first = idleQueue.entries().next()
+      if (first.done) return false
+      const [id, cb] = first.value
+      idleQueue.delete(id)
+      cb({ didTimeout, timeRemaining: () => remainingMs })
+      return true
+    }
+
+    const makeBatch = (prefix: string, count: number) =>
+      Array.from({ length: count }, (_, idx) => ({
+        videoId: `${prefix}-${idx + 1}`,
+        bvid: `BV1${prefix}${idx + 1}`,
+        title: `${prefix} ${idx + 1}`,
+        authorName: 'Band',
+        authorId: '10001',
+        coverId: 'mock-cover-1',
+        durationMs: 180_000,
+        plays: 1000 + idx,
+        tone: 'neutral',
+      }))
+
+    const recSpy = vi.spyOn(services.feed, 'recommended')
+      .mockResolvedValueOnce({ category: 'rcmd', items: makeBatch('p1', 6), page: 1, freshIdx: 1, hasMore: true })
+      .mockResolvedValueOnce({ category: 'rcmd', items: makeBatch('p2', 6), page: 2, freshIdx: 1, hasMore: true })
+      .mockResolvedValueOnce({ category: 'rcmd', items: makeBatch('p3', 6), page: 3, freshIdx: 1, hasMore: true })
+      .mockResolvedValueOnce({ category: 'rcmd', items: makeBatch('ref', 6), page: 1, freshIdx: 2, hasMore: true })
+      .mockResolvedValueOnce({ category: 'rcmd', items: makeBatch('p4', 6), page: 2, freshIdx: 2, hasMore: true })
+
+    let page!: ReturnType<typeof useHomePage>
+    const host = mount(defineComponent({
+      setup() {
+        page = useHomePage(services, vi.fn())
+        return () => h('div')
+      },
+    }))
+
+    try {
+      await page.actions.ensureLoaded()
+      expect(page.vm.value.videos).toHaveLength(6)
+      const existingRefs = [...page.vm.value.videos]
+
+      // 1. 6-item loadMore schedules requestIdleCallback({ timeout: 120 })
+      const loadPromise = page.actions.loadMore()
+      await vi.waitFor(() => expect(idleQueue.size).toBe(1))
+      expect(ricMock).toHaveBeenCalledWith(expect.any(Function), { timeout: 120 })
+      expect(page.vm.value.loadingMore).toBe(true)
+
+      // Low timeRemaining (< 8ms) with didTimeout=false defers without appending!
+      expect(flushIdleSlice(3, false)).toBe(true)
+      expect(page.vm.value.videos).toHaveLength(6)
+      expect(idleQueue.size).toBe(1)
+
+      // Sufficient slack appends 2 cards and preserves existing HomeVideoView references!
+      expect(flushIdleSlice(14, false)).toBe(true)
+      expect(page.vm.value.videos).toHaveLength(8)
+      expect(page.vm.value.loadingMore).toBe(true)
+      for (let i = 0; i < existingRefs.length; i++) {
+        expect(page.vm.value.videos[i]).toBe(existingRefs[i])
+      }
+
+      // didTimeout=true flushes 2 cards even if timeRemaining is 0
+      expect(flushIdleSlice(0, true)).toBe(true)
+      expect(page.vm.value.videos).toHaveLength(10)
+      expect(page.vm.value.loadingMore).toBe(true)
+
+      // Final 2 cards complete the batch
+      expect(flushIdleSlice(12, false)).toBe(true)
+      await loadPromise
+      expect(page.vm.value.videos).toHaveLength(12)
+      expect(page.vm.value.loadingMore).toBe(false)
+      expect(page.vm.value.videos[0]).toBe(existingRefs[0])
+
+      // 2. Pull-to-refresh mid-slice cancels pending idle callback cleanly
+      const loadInterrupted = page.actions.loadMore()
+      await vi.waitFor(() => expect(idleQueue.size).toBe(1))
+      expect(flushIdleSlice(12, false)).toBe(true)
+      expect(page.vm.value.videos).toHaveLength(14)
+      expect(idleQueue.size).toBe(1)
+
+      await page.actions.refresh()
+      await loadInterrupted
+      expect(cicMock).toHaveBeenCalled()
+      expect(idleQueue.size).toBe(0)
+      expect(page.vm.value.videos).toHaveLength(6)
+      expect(page.vm.value.videos[0]!.videoId).toBe('ref-1')
+
+      // 3. Unmount mid-slice cancels pending idle callback cleanly
+      const loadBeforeUnmount = page.actions.loadMore()
+      await vi.waitFor(() => expect(idleQueue.size).toBe(1))
+      host.unmount()
+      await loadBeforeUnmount
+      expect(idleQueue.size).toBe(0)
+      expect(recSpy).toHaveBeenCalledTimes(5)
+    } finally {
+      if (host.exists()) host.unmount()
+      vi.unstubAllGlobals()
+    }
   })
 })

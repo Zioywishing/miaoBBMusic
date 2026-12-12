@@ -26,6 +26,7 @@ const props = withDefaults(
     currentQueueIndex?: number
     playMode?: PlayMode
     autoNext?: boolean
+    canPrev?: boolean
     canNext?: boolean
     sleepTimerMode?: SleepTimerMode
     sleepTimerPreset?: SleepTimerPreset
@@ -42,6 +43,7 @@ const props = withDefaults(
     currentQueueIndex: -1,
     playMode: 'order',
     autoNext: true,
+    canPrev: false,
     canNext: false,
     sleepTimerMode: 'off',
     sleepTimerPreset: 0,
@@ -53,6 +55,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   open: []
   toggle: []
+  prev: []
   next: []
   close: []
   selectPart: [partId: string]
@@ -98,6 +101,97 @@ function triggerDrawerNext() {
   emit('next')
 }
 
+const EDGE_GUARD_PX = 28
+const SWIPE_LOCK_PX = 10
+const SWIPE_TRIGGER_PX = 48
+const SWIPE_RATIO = 1.5
+
+const swipeOffsetX = ref(0)
+let pointerId: number | null = null
+let startX = 0
+let startY = 0
+let axis: 'none' | 'x' | 'y' = 'none'
+let suppressNextClick = false
+
+function prefersReducedMotion(): boolean {
+  return typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+}
+
+const metaSwipeStyle = computed((): Record<string, string> => {
+  if (!swipeOffsetX.value) return {}
+  return { transform: `translateX(${swipeOffsetX.value}px)` }
+})
+
+function resetSwipe() {
+  pointerId = null
+  axis = 'none'
+  swipeOffsetX.value = 0
+}
+
+function onMainPointerDown(event: PointerEvent) {
+  if (event.pointerType === 'mouse' && event.button !== 0) return
+  const viewportW = typeof window !== 'undefined' ? window.innerWidth : 0
+  if (viewportW > 0 && (event.clientX < EDGE_GUARD_PX || event.clientX > viewportW - EDGE_GUARD_PX)) {
+    return
+  }
+  pointerId = event.pointerId
+  startX = event.clientX
+  startY = event.clientY
+  axis = 'none'
+  suppressNextClick = false
+  swipeOffsetX.value = 0
+}
+
+function onMainPointerMove(event: PointerEvent) {
+  if (pointerId === null || event.pointerId !== pointerId) return
+  const dx = event.clientX - startX
+  const dy = event.clientY - startY
+
+  if (axis === 'none') {
+    if (Math.hypot(dx, dy) < SWIPE_LOCK_PX) return
+    if (Math.abs(dx) > Math.abs(dy) * SWIPE_RATIO) {
+      axis = 'x'
+      suppressNextClick = true
+    } else {
+      axis = 'y'
+      return
+    }
+  }
+
+  if (axis !== 'x') return
+  swipeOffsetX.value = prefersReducedMotion() ? 0 : Math.max(-36, Math.min(36, Math.round(dx * 0.4)))
+}
+
+function onMainPointerUp(event: PointerEvent) {
+  if (pointerId === null || event.pointerId !== pointerId) return
+  const dx = event.clientX - startX
+  const dy = event.clientY - startY
+  const wasHorizontal = axis === 'x'
+  resetSwipe()
+
+  if (!wasHorizontal) return
+  if (Math.abs(dx) >= SWIPE_TRIGGER_PX && Math.abs(dx) > Math.abs(dy) * SWIPE_RATIO) {
+    if (dx <= -SWIPE_TRIGGER_PX && props.canNext) emit('next')
+    else if (dx >= SWIPE_TRIGGER_PX && props.canPrev) emit('prev')
+  }
+}
+
+function onMainPointerCancel(event: PointerEvent) {
+  if (pointerId === null || event.pointerId !== pointerId) return
+  suppressNextClick = false
+  resetSwipe()
+}
+
+function onMainClick() {
+  if (suppressNextClick) {
+    suppressNextClick = false
+    return
+  }
+  emit('open')
+}
+
 const removeBack = registerBackHandler(() => {
   if (!drawerOpen.value) return false
   drawerOpen.value = false
@@ -122,13 +216,17 @@ onBeforeUnmount(removeBack)
         type="button"
         class="mini-main"
         aria-label="返回视频播放"
-        @click="emit('open')"
+        @pointerdown="onMainPointerDown"
+        @pointermove="onMainPointerMove"
+        @pointerup="onMainPointerUp"
+        @pointercancel="onMainPointerCancel"
+        @click="onMainClick"
       >
         <span class="mini-cover">
           <img v-if="posterUrl" :src="posterUrl" alt="" aria-hidden="true" />
           <Music2 v-else aria-hidden="true" />
         </span>
-        <span class="mini-meta">
+        <span class="mini-meta" :style="metaSwipeStyle">
           <span class="mini-title">{{ session.title }}</span>
           <span class="mini-sub">
             <span class="mini-author">{{ session.authorName }}</span>
@@ -244,15 +342,15 @@ onBeforeUnmount(removeBack)
 <style scoped>
 .mini-player-bar {
   position: fixed;
-  z-index: 40;
+  z-index: 36;
   left: 0;
   right: 0;
-  bottom: 0;
+  bottom: var(--bottom-nav-offset, 0px);
   width: 100%;
   background: var(--surface);
   color: var(--ink);
   border-top: 1px solid var(--line);
-  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-bottom: var(--mini-player-safe-bottom, env(safe-area-inset-bottom, 0px));
 }
 
 .mini-progress-track {
@@ -278,7 +376,7 @@ onBeforeUnmount(removeBack)
 .mini-player-inner {
   max-width: 78rem;
   margin: 0 auto;
-  height: 3.75rem;
+  height: 3.5rem;
   padding: 0 2.5rem;
   display: flex;
   align-items: center;
@@ -300,6 +398,7 @@ onBeforeUnmount(removeBack)
   color: inherit;
   text-align: left;
   cursor: pointer;
+  touch-action: pan-y;
   transition: background var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
 }
 

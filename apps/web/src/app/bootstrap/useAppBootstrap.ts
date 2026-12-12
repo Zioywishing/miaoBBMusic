@@ -3,6 +3,7 @@ import type { NativeServices } from '@/services/NativeServices'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { useFavoriteStore } from '@/stores/favorites'
+import { useFeedStore } from '@/stores/feed'
 import { usePlayerStore } from '@/stores/player'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
@@ -12,6 +13,7 @@ export function useAppBootstrap(services: NativeServices) {
   const appStore = useAppStore()
   const authStore = useAuthStore()
   const favoriteStore = useFavoriteStore()
+  const feedStore = useFeedStore()
   const playerStore = usePlayerStore()
   const queueStore = useQueueStore()
   const settingsStore = useSettingsStore()
@@ -32,6 +34,7 @@ export function useAppBootstrap(services: NativeServices) {
       queueStore.setAutoNext(snapshot.settings.autoPlayNext)
       subtitlesStore.setPreference(snapshot.settings.showSubtitles, snapshot.settings.subtitlePreferredLan)
       if (!hydrated) {
+        feedStore.setCategory(snapshot.settings.showHomeCategories ? snapshot.settings.lastFeedCategory : 'rcmd')
         if (!playerStore.session) playerStore.replace(snapshot.player)
       }
       hydrated = true

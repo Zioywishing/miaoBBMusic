@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
-import type { AppSettings, FeatureSwitchKey, ThemeMode } from '@/types/app'
+import type { AppSettings, FeatureSwitchKey, MobileNavPosition, ThemeMode } from '@/types/app'
+import type { FeedCategory } from '@/types/feed'
 import { DEFAULT_DANMAKU_SETTINGS, type DanmakuSettings } from '@/types/danmaku'
 import type { PlayMode } from '@/types/queue'
 
@@ -45,7 +46,29 @@ export function createDefaultSettings(): AppSettings {
     showCommentBadges: DEFAULT_FEATURE_SWITCHES.showCommentBadges,
     showResumePrompt: DEFAULT_FEATURE_SWITCHES.showResumePrompt,
     showFollowingNav: DEFAULT_FEATURE_SWITCHES.showFollowingNav,
+    lastFeedCategory: 'rcmd',
+    mobileNavPosition: 'auto',
   }
+}
+
+function normalizeFeedCategory(value: unknown, fallback: FeedCategory): FeedCategory {
+  if (value === 'recommend') return 'rcmd'
+  if (
+    value === 'rcmd'
+    || value === 'popular'
+    || value === 'music'
+    || value === 'cover'
+    || value === 'performance'
+    || value === 'live'
+  ) {
+    return value
+  }
+  return fallback
+}
+
+function normalizeMobileNavPosition(value: unknown, fallback: MobileNavPosition): MobileNavPosition {
+  if (value === 'auto' || value === 'bottom' || value === 'top') return value
+  return fallback
 }
 
 function isThemeMode(value: unknown): value is ThemeMode {
@@ -167,6 +190,8 @@ export function normalizeSettings(
     showCommentBadges: typeof input.showCommentBadges === 'boolean' ? input.showCommentBadges : base.showCommentBadges,
     showResumePrompt: typeof input.showResumePrompt === 'boolean' ? input.showResumePrompt : base.showResumePrompt,
     showFollowingNav: typeof input.showFollowingNav === 'boolean' ? input.showFollowingNav : base.showFollowingNav,
+    lastFeedCategory: normalizeFeedCategory(input.lastFeedCategory, base.lastFeedCategory),
+    mobileNavPosition: normalizeMobileNavPosition(input.mobileNavPosition, base.mobileNavPosition),
   }
 }
 
@@ -184,6 +209,8 @@ export const useSettingsStore = defineStore('settings', {
     showCommentBadges: (state): boolean => state.settings.showCommentBadges,
     showResumePrompt: (state): boolean => state.settings.showResumePrompt,
     showFollowingNav: (state): boolean => state.settings.showFollowingNav,
+    lastFeedCategory: (state): FeedCategory => state.settings.lastFeedCategory,
+    mobileNavPosition: (state): MobileNavPosition => state.settings.mobileNavPosition,
   },
   actions: {
     hydrate(settings: Partial<AppSettings>) {

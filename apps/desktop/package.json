@@ -31,7 +31,9 @@
     "files": [
       "src/main.mjs",
       "src/preload.cjs",
-      "src/native-sidecar.mjs"
+      "src/native-sidecar.mjs",
+      "src/window-state.mjs",
+      "src/media-keys.mjs"
     ],
     "extraResources": [
       {

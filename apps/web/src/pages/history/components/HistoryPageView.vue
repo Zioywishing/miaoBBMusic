@@ -142,7 +142,8 @@ const emit = defineEmits<{
 .history-groups { display: grid; gap: 2rem; }
 .history-group { display: grid; gap: 1rem; }
 .group-heading { font-size: .84rem; font-weight: 550; color: var(--muted); letter-spacing: .02em; }
-.history-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(13.5rem, 1fr)); gap: 1.75rem 1.25rem; }
+.history-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(13.5rem, 1fr)); gap: 1.75rem 1.25rem; contain: layout style; }
+.history-grid > :deep(.video-tile) { content-visibility: auto; contain-intrinsic-size: auto 16rem; overflow-clip-margin: 6px; }
 .history-skeleton { display: grid; gap: .6rem; min-width: 0; align-content: start; }
 .position-meta, .watched-time, .meta-dot { font-size: .72rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 .remove-history { width: 2.5rem; min-width: 2.5rem; min-height: 2.5rem; padding: .5rem; background: var(--surface); background: color-mix(in srgb, var(--surface) 90%, transparent); color: var(--ink); border: 0; opacity: 0; transition: opacity var(--motion-duration) var(--motion-easing), background var(--motion-duration) var(--motion-easing); }
@@ -160,6 +161,7 @@ const emit = defineEmits<{
   .header-tools { width: 100%; justify-content: space-between; gap: .65rem; }
   .filter-field { max-width: none; }
   .history-grid { grid-template-columns: 1fr; gap: 1.25rem; }
+  .history-grid > :deep(.video-tile) { contain-intrinsic-size: auto 5.5rem; }
   .history-skeleton { grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; align-items: start; }
   .remove-history { width: 2.75rem; min-width: 2.75rem; min-height: 2.75rem; background: var(--surface); color: var(--ink); }
 }

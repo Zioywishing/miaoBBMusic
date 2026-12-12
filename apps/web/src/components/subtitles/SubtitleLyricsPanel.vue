@@ -15,6 +15,10 @@ import {
 import type { SubtitleCue, SubtitleTrack } from '@/types/subtitles'
 
 const MANUAL_SCROLL_PAUSE_MS = 4_000
+const VIRTUAL_THRESHOLD = 200
+const VIRTUAL_OVERSCAN = 60
+const VIRTUAL_SCROLL_STEP = 12
+const ESTIMATED_ROW_PX = 46
 const LOOP_PAD_MS = 200
 const LOOP_MIN_SPAN_MS = 600
 const LOOP_MATCH_TOLERANCE_MS = 250
@@ -57,6 +61,7 @@ const router = inject(routerKey, undefined)
 
 const listRef = ref<HTMLElement | null>(null)
 const manualScrollPaused = ref(false)
+const scrollAnchorIndex = ref(0)
 let pauseTimer: ReturnType<typeof setTimeout> | null = null
 let tracksIntent = 0
 let cuesIntent = 0
@@ -138,6 +143,37 @@ const cues = computed(() =>
 const activeCueIndex = computed(() => {
   if (!subtitlesStore.enabled || !subtitlesStore.activeTrackId) return -1
   return findActiveCueIndex(cues.value, effectivePositionMs.value)
+})
+
+const isVirtualized = computed(() => cues.value.length > VIRTUAL_THRESHOLD)
+
+const virtualWindow = computed(() => {
+  const total = cues.value.length
+  if (total <= VIRTUAL_THRESHOLD) {
+    return { start: 0, end: total, topPadPx: 0, bottomPadPx: 0 }
+  }
+  const center = manualScrollPaused.value
+    ? scrollAnchorIndex.value
+    : activeCueIndex.value >= 0
+      ? activeCueIndex.value
+      : scrollAnchorIndex.value
+  const clampedCenter = Math.max(0, Math.min(total - 1, center))
+  const start = Math.max(0, clampedCenter - VIRTUAL_OVERSCAN)
+  const end = Math.min(total, clampedCenter + VIRTUAL_OVERSCAN + 1)
+  return {
+    start,
+    end,
+    topPadPx: start * ESTIMATED_ROW_PX,
+    bottomPadPx: Math.max(0, total - end) * ESTIMATED_ROW_PX,
+  }
+})
+
+const visibleCues = computed(() => {
+  const { start, end } = virtualWindow.value
+  return cues.value.slice(start, end).map((cue, offset) => ({
+    cue,
+    idx: start + offset,
+  }))
 })
 
 const progressCounter = computed(() => {
@@ -312,7 +348,23 @@ function handleToggleLoopLine(cue: SubtitleCue) {
   emit('loopLine', range)
 }
 
+function handleListScroll() {
+  if (!isVirtualized.value || !manualScrollPaused.value) return
+  const container = listRef.value
+  if (!container) return
+  const approxIndex = Math.max(
+    0,
+    Math.min(cues.value.length - 1, Math.floor(container.scrollTop / ESTIMATED_ROW_PX)),
+  )
+  if (Math.abs(approxIndex - scrollAnchorIndex.value) >= VIRTUAL_SCROLL_STEP) {
+    scrollAnchorIndex.value = approxIndex
+  }
+}
+
 function markManualScroll() {
+  if (!manualScrollPaused.value && activeCueIndex.value >= 0) {
+    scrollAnchorIndex.value = activeCueIndex.value
+  }
   manualScrollPaused.value = true
   if (pauseTimer) clearTimeout(pauseTimer)
   pauseTimer = setTimeout(() => {
@@ -350,7 +402,12 @@ function resumeAutoScroll() {
     pauseTimer = null
   }
   manualScrollPaused.value = false
-  scrollToActiveCue(true)
+  if (activeCueIndex.value >= 0) {
+    scrollAnchorIndex.value = activeCueIndex.value
+  }
+  void nextTick(() => {
+    scrollToActiveCue(true)
+  })
 }
 
 watch(
@@ -361,6 +418,7 @@ watch(
       pauseTimer = null
     }
     manualScrollPaused.value = false
+    scrollAnchorIndex.value = 0
     void loadTracks(false)
   },
   { immediate: true },
@@ -368,6 +426,7 @@ watch(
 
 watch(activeCueIndex, (index) => {
   if (index < 0 || manualScrollPaused.value) return
+  scrollAnchorIndex.value = index
   void nextTick(() => {
     scrollToActiveCue(true)
   })
@@ -454,12 +513,19 @@ onBeforeUnmount(() => {
         class="lyrics-list"
         role="list"
         aria-label="字幕歌词列表"
+        @scroll.passive="handleListScroll"
         @wheel.passive="markManualScroll"
         @touchstart.passive="markManualScroll"
         @pointerdown.passive="markManualScroll"
       >
         <div
-          v-for="(cue, idx) in cues"
+          v-if="virtualWindow.topPadPx > 0"
+          class="virtual-spacer"
+          aria-hidden="true"
+          :style="{ height: `${virtualWindow.topPadPx}px` }"
+        />
+        <div
+          v-for="{ cue, idx } in visibleCues"
           :key="`${cue.index}-${cue.fromMs}`"
           role="listitem"
           class="lyric-row"
@@ -494,6 +560,12 @@ onBeforeUnmount(() => {
             <Repeat />
           </button>
         </div>
+        <div
+          v-if="virtualWindow.bottomPadPx > 0"
+          class="virtual-spacer"
+          aria-hidden="true"
+          :style="{ height: `${virtualWindow.bottomPadPx}px` }"
+        />
       </div>
 
       <Transition name="fade">
@@ -641,6 +713,12 @@ onBeforeUnmount(() => {
   overscroll-behavior: contain;
   position: relative;
   padding-bottom: 2.75rem;
+  contain: layout style;
+}
+
+.virtual-spacer {
+  width: 100%;
+  pointer-events: none;
 }
 
 .is-compact .lyrics-list {
@@ -654,6 +732,10 @@ onBeforeUnmount(() => {
   gap: .35rem;
   border-left: 2px solid transparent;
   border-radius: 0 var(--ui-radius, .25rem) var(--ui-radius, .25rem) 0;
+  contain: layout style;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 2.75rem;
+  overflow-clip-margin: 6px;
   transition: background var(--motion-duration) var(--motion-easing), border-color var(--motion-duration) var(--motion-easing);
 }
 
@@ -827,6 +909,10 @@ onBeforeUnmount(() => {
 
   .lyrics-list {
     max-height: min(26rem, 62svh);
+  }
+
+  .lyric-row {
+    contain-intrinsic-size: auto 3rem;
   }
 }
 </style>

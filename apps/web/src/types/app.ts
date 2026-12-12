@@ -1,10 +1,13 @@
 import type { DanmakuSettings } from '@/types/danmaku'
+import type { FeedCategory } from '@/types/feed'
 import type { PlayMode } from '@/types/queue'
 
 export type HostPlatform = 'browser' | 'desktop' | 'mobile'
 export type AuthStatus = 'anonymous' | 'waiting' | 'authenticated' | 'expired'
 export type JobStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed'
 export type ThemeMode = 'system' | 'light' | 'dark'
+export type MobileNavPosition = 'auto' | 'bottom' | 'top'
+export type PracticeStudioTab = 'plugins' | 'loop' | 'lyrics' | 'sleep'
 export type SearchTab = 'video' | 'user'
 export type SearchOrder = 'totalrank' | 'click' | 'pubdate' | 'dm' | 'stow'
 export type SearchVideoOrder = SearchOrder
@@ -200,6 +203,8 @@ export interface AppSettings {
   showCommentBadges: boolean
   showResumePrompt: boolean
   showFollowingNav: boolean
+  lastFeedCategory: FeedCategory
+  mobileNavPosition: MobileNavPosition
 }
 
 export type SettingsState = AppSettings
@@ -236,6 +241,7 @@ export interface AppSnapshot {
 export interface AppEvent {
   topic: string
   sequence: string
+  payload?: unknown
 }
 
 export class AppError extends Error {
@@ -260,4 +266,5 @@ export interface MediaPlayerExposed {
   toggleSubtitles: () => void
   toggleAudioFocus: () => void
   selectSleepPreset: (preset: 0 | 15 | 30 | 45 | 60 | 'end-of-track') => void
+  toggleMiniMode?: () => Promise<void>
 }

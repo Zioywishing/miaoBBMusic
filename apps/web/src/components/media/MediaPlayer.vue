@@ -140,6 +140,7 @@ async function switchTrackInBackground(videoId: string, preferredPartId?: string
 }
 
 const { vm, actions } = useWebPlayerPage(services, {
+  posterUrl: () => activePosterUrl.value,
   parts: () => activeParts.value,
   season: () => activeSeason.value,
   nextRelated: () => activeNextRelated.value,
@@ -164,9 +165,15 @@ const { vm, actions } = useWebPlayerPage(services, {
   },
 })
 
-const isBackground = computed(() => !vm.value.fullscreen && !moving.value && !canDock.value)
+const isBackground = computed(
+  () => !vm.value.fullscreen && !player.desktopMiniMode && !moving.value && !canDock.value,
+)
 const teleportTarget = computed<string | HTMLElement>(() =>
-  vm.value.fullscreen || moving.value ? 'body' : canDock.value ? player.dockHost! : 'body',
+  vm.value.fullscreen || player.desktopMiniMode || moving.value
+    ? 'body'
+    : canDock.value
+      ? player.dockHost!
+      : 'body',
 )
 const teleportDisabled = computed(() => isBackground.value)
 
@@ -199,6 +206,10 @@ function handleLogin() {
 }
 
 const removeBack = registerBackHandler(() => {
+  if (player.desktopMiniMode) {
+    void actions.toggleMiniMode()
+    return true
+  }
   if (!player.expanded) return false
   void actions.exitFullscreen()
   return true
@@ -319,6 +330,7 @@ defineExpose({
   selectSleepPreset: actions.selectSleepPreset,
   fullscreen: actions.fullscreen,
   exitFullscreen: actions.exitFullscreen,
+  toggleMiniMode: actions.toggleMiniMode,
 })
 </script>
 
@@ -328,7 +340,7 @@ defineExpose({
       <div
         ref="stage"
         class="media-player-stage"
-        :class="{ expanded: vm.fullscreen || moving, 'is-background': isBackground }"
+        :class="{ expanded: vm.fullscreen || player.desktopMiniMode || moving, 'is-desktop-mini': player.desktopMiniMode, 'is-background': isBackground }"
       >
         <PlayerView
           v-if="vm.session"
@@ -340,6 +352,9 @@ defineExpose({
           :session="vm.session"
           :epoch="vm.epoch"
           :fullscreen="vm.fullscreen"
+          :desktop-mini="vm.desktopMiniMode"
+          :desktop-mini-supported="vm.desktopMiniSupported"
+          :studio-tab="vm.lastStudioTab"
           :plugin-detail="showPluginDetail"
           :output-generation="vm.outputGeneration"
           :video-width="vm.videoWidth"
@@ -416,6 +431,8 @@ defineExpose({
           @quality="actions.changeQuality"
           @audio-quality="actions.changeAudioQuality"
           @fullscreen="actions.fullscreen"
+          @toggle-mini-mode="actions.toggleMiniMode"
+          @update-studio-tab="actions.setStudioTab"
           @error="actions.report"
           @close-plugin="router.replace(entryPath())"
           @toggle-danmaku="actions.toggleDanmaku"

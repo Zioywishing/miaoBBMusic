@@ -39,6 +39,7 @@ describe('Enhanced Settings (Sprint 3.5 4-Group User-Control Hub)', () => {
     expect(page.vm.value.showCommentBadges).toBe(false)
     expect(page.vm.value.showResumePrompt).toBe(false)
     expect(page.vm.value.showFollowingNav).toBe(false)
+    expect(page.vm.value.mobileNavPosition).toBe('auto')
 
     await page.actions.setThemeMode('dark')
     expect(updateSpy).toHaveBeenCalledWith({ themeMode: 'dark' })
@@ -48,6 +49,15 @@ describe('Enhanced Settings (Sprint 3.5 4-Group User-Control Hub)', () => {
     await page.actions.setFeatureSwitch('showFollowingNav', true)
     expect(updateSpy).toHaveBeenCalledWith({ showFollowingNav: true })
     expect(page.vm.value.showFollowingNav).toBe(true)
+
+    await page.actions.setMobileNavPosition('top')
+    expect(updateSpy).toHaveBeenCalledWith({ mobileNavPosition: 'top' })
+    expect(page.vm.value.mobileNavPosition).toBe('top')
+
+    updateSpy.mockRejectedValueOnce(new Error('offline'))
+    await page.actions.setMobileNavPosition('bottom')
+    expect(page.vm.value.mobileNavPosition).toBe('top')
+    expect(page.vm.value.message).toContain('保存失败')
 
     await page.actions.setFeatureSwitch('showHomeCategories', true)
     expect(updateSpy).toHaveBeenCalledWith({ showHomeCategories: true })
@@ -103,11 +113,18 @@ describe('Enhanced Settings (Sprint 3.5 4-Group User-Control Hub)', () => {
     expect(wrapper.text()).toContain('搜索热榜与历史')
     expect(wrapper.text()).toContain('后台迷你播放条')
     expect(wrapper.find('m-segmented').exists()).toBe(false)
-    expect(wrapper.findAll('[role="radio"]')).toHaveLength(3)
+    expect(wrapper.text()).toContain('手机端导航位置')
+    const themeRadios = wrapper.findAll('[aria-label="外观模式"] [role="radio"]')
+    const navRadios = wrapper.findAll('[aria-label="手机端导航位置"] [role="radio"]')
+    expect(themeRadios).toHaveLength(3)
+    expect(navRadios).toHaveLength(3)
     expect(wrapper.find('m-accordion').exists()).toBe(true)
     expect(wrapper.findAll('m-switch')).toHaveLength(12)
 
-    await wrapper.findAll('[role="radio"]')[1]!.trigger('click')
+    await themeRadios[1]!.trigger('click')
     expect(wrapper.emitted('themeMode')?.[0]).toEqual(['light'])
+
+    await navRadios[2]!.trigger('click')
+    expect(wrapper.emitted('mobileNavPosition')?.[0]).toEqual(['top'])
   })
 })

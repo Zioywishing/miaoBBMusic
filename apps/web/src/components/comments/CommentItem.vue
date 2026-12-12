@@ -417,6 +417,8 @@ function formatRelativeTime(ctime: number): string {
   gap: .75rem;
   padding: 1rem 0;
   border-bottom: 1px solid var(--line);
+  contain: layout style;
+  overflow-clip-margin: 6px;
 }
 
 .comment-item.is-sub {

@@ -2,6 +2,7 @@ import { markRaw } from 'vue'
 import { defineStore } from 'pinia'
 import type {
   PlayerSession,
+  PracticeStudioTab,
   VideoCardModel,
   VideoDetailModel,
   VideoPartModel,
@@ -43,6 +44,8 @@ export const usePlayerStore = defineStore('player', {
     loopActive: boolean
     canPrev: boolean
     canNext: boolean
+    desktopMiniMode: boolean
+    lastStudioTab: PracticeStudioTab
   } => ({
     session: null,
     playbackIntent: false,
@@ -60,6 +63,8 @@ export const usePlayerStore = defineStore('player', {
     loopActive: false,
     canPrev: false,
     canNext: false,
+    desktopMiniMode: false,
+    lastStudioTab: 'plugins',
   }),
   actions: {
     replace(session: PlayerSession | null) {
@@ -79,6 +84,7 @@ export const usePlayerStore = defineStore('player', {
         this.loopActive = false
         this.canPrev = false
         this.canNext = false
+        this.desktopMiniMode = false
       }
     },
     setAudioFocusMode(enabled: boolean) {
@@ -92,6 +98,12 @@ export const usePlayerStore = defineStore('player', {
     },
     setCommandPaletteOpen(open: boolean) {
       this.commandPaletteOpen = Boolean(open)
+    },
+    setDesktopMiniMode(enabled: boolean) {
+      this.desktopMiniMode = Boolean(enabled)
+    },
+    setLastStudioTab(tab: PracticeStudioTab) {
+      this.lastStudioTab = tab
     },
     setDockTarget(videoId: string, element: HTMLElement) {
       this.dockVideoId = videoId

@@ -12,8 +12,10 @@ const ORDER_ITEMS = [
   { value: 'stow', label: '最多收藏' },
 ]
 
+type SpaceVideoItem = SpacePageViewModel['videos'][number] & { pubdateLabel?: string }
+
 const props = defineProps<{
-  model: SpacePageViewModel
+  model: Omit<SpacePageViewModel, 'videos'> & { videos: SpaceVideoItem[] }
   loadMoreTrigger: (element: Element | ComponentPublicInstance | null) => void
 }>()
 
@@ -177,6 +179,7 @@ function onOrderChange(value: string | number) {
             :key="video.videoId"
             :video="video"
             hide-author
+            :subtitle="video.pubdateLabel"
             :play-count-label="video.playCountLabel"
             @open="emit('openVideo', $event)"
           />

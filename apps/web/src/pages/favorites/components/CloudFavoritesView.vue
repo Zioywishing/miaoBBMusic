@@ -358,7 +358,8 @@ function onImportModeChange(value: string | number) {
 .ghost-action:hover:not(:disabled) { color: var(--ink); background: var(--soft); }
 .action-btn svg, .ghost-action svg { width: .95rem; height: .95rem; }
 .notice-banner { padding: .45rem 0; border-bottom: 1px solid var(--line); font-size: .8rem; color: var(--ink); }
-.cloud-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: 2rem 1.25rem; }
+.cloud-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: 2rem 1.25rem; contain: layout style; }
+.cloud-grid > :deep(.video-tile), .cloud-grid > .invalid-tile { content-visibility: auto; contain-intrinsic-size: auto 16rem; overflow-clip-margin: 6px; }
 .cloud-skeleton { display: grid; gap: .6rem; min-width: 0; align-content: start; }
 .invalid-tile { display: flex; flex-direction: column; min-width: 0; opacity: .55; filter: grayscale(1); cursor: default; }
 .invalid-cover { position: relative; display: grid; place-items: center; width: 100%; aspect-ratio: 16/9; border-radius: .25rem; background: var(--soft); }
@@ -385,6 +386,7 @@ function onImportModeChange(value: string | number) {
 @media (max-width: 600px) {
   .action-btn, .ghost-action { min-height: 2.75rem; }
   .cloud-grid { grid-template-columns: 1fr; gap: 1.25rem; }
+  .cloud-grid > :deep(.video-tile), .cloud-grid > .invalid-tile { contain-intrinsic-size: auto 5.5rem; }
   .cloud-skeleton { grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; align-items: start; }
   .invalid-tile { display: grid; grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; align-items: start; }
   .invalid-caption { padding-top: .1rem; }

@@ -68,5 +68,16 @@ describe('useSettingsStore', () => {
     expect(store.settings.enableMiniPlayer).toBe(false)
     expect(store.settings.showSearchDiscovery).toBe(false)
     expect(store.settings.showComments).toBe(true)
+    expect(store.settings.lastFeedCategory).toBe('rcmd')
+    expect(store.settings.mobileNavPosition).toBe('auto')
+
+    // Sprint 5: lastFeedCategory & mobileNavPosition normalization
+    store.patch({ lastFeedCategory: 'music', mobileNavPosition: 'bottom' })
+    expect(store.lastFeedCategory).toBe('music')
+    expect(store.mobileNavPosition).toBe('bottom')
+    store.patch({ lastFeedCategory: 'recommend' as unknown as typeof store.settings.lastFeedCategory })
+    expect(store.lastFeedCategory).toBe('rcmd')
+    store.patch({ mobileNavPosition: 'invalid' as unknown as typeof store.settings.mobileNavPosition })
+    expect(store.mobileNavPosition).toBe('bottom')
   })
 })

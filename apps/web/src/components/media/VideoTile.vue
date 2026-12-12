@@ -32,12 +32,14 @@ const props = withDefaults(
     authorId?: string
     progressPercent?: number
     hideAuthor?: boolean
+    subtitle?: string
     metaLabel?: string
     menuRemoveLabel?: string
     showMenu?: boolean
   }>(),
   {
     hideAuthor: false,
+    subtitle: '',
     metaLabel: '',
     menuRemoveLabel: '',
     showMenu: true,
@@ -57,6 +59,7 @@ const menuBtnRef = ref<HTMLButtonElement | null>(null)
 
 const resolvedAuthorId = computed(() => (props.authorId ?? props.video.authorId ?? '').trim())
 const showAuthor = computed(() => !props.hideAuthor && Boolean(props.video.authorName?.trim()))
+const resolvedSubtitle = computed(() => (props.subtitle ?? '').trim())
 const resolvedPlayCount = computed(() => {
   const raw = (props.playCountLabel ?? props.video.playCountLabel ?? '').trim()
   if (!raw) return ''
@@ -164,7 +167,7 @@ function handleMenuArrowDown(event: KeyboardEvent) {
           <MoreHorizontal />
         </button>
       </div>
-      <div v-if="showAuthor || resolvedPlayCount || resolvedMetaLabel" class="meta-row">
+      <div v-if="showAuthor || resolvedSubtitle || resolvedPlayCount || resolvedMetaLabel" class="meta-row">
         <template v-if="showAuthor">
           <button
             v-if="resolvedAuthorId"
@@ -175,7 +178,8 @@ function handleMenuArrowDown(event: KeyboardEvent) {
           >{{ video.authorName }}</button>
           <span v-else class="author-name">{{ video.authorName }}</span>
         </template>
-        <span v-if="showAuthor && (resolvedPlayCount || resolvedMetaLabel)" class="meta-dot" aria-hidden="true">·</span>
+        <span v-else-if="resolvedSubtitle" class="meta-stat">{{ resolvedSubtitle }}</span>
+        <span v-if="(showAuthor || resolvedSubtitle) && (resolvedPlayCount || resolvedMetaLabel)" class="meta-dot" aria-hidden="true">·</span>
         <span v-if="resolvedPlayCount" class="meta-stat">{{ resolvedPlayCount }}</span>
         <span v-if="resolvedPlayCount && resolvedMetaLabel" class="meta-dot" aria-hidden="true">·</span>
         <span v-if="resolvedMetaLabel" class="meta-stat">{{ resolvedMetaLabel }}</span>
@@ -232,8 +236,10 @@ function handleMenuArrowDown(event: KeyboardEvent) {
   .meta-row, .author-link, .author-name { font-size: .72rem; }
   .meta-stat { font-size: .7rem; }
   .has-actions:not(.has-menu-remove) .caption { padding-right: 2.75rem; }
-  .has-menu-remove .tile-actions { display: none; }
   .tile-actions { top: auto; bottom: 0; right: 0; }
+}
+@media (max-width: 600px), (hover: none) {
+  .has-menu-remove .tile-actions { display: none; }
 }
 @media (max-width: 360px) {
   .video-tile { grid-template-columns: 6.5rem minmax(0, 1fr); gap: .6rem; }

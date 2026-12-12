@@ -5,11 +5,13 @@ withDefaults(
     visible?: boolean
     showControls?: boolean
     composerInlineVisible?: boolean
+    compact?: boolean
   }>(),
   {
     visible: true,
     showControls: false,
     composerInlineVisible: false,
+    compact: false,
   },
 )
 </script>
@@ -22,6 +24,7 @@ withDefaults(
       :class="{
         'is-lifted': showControls,
         'has-composer': showControls && composerInlineVisible,
+        'is-compact': compact,
       }"
       aria-live="off"
       aria-hidden="true"
@@ -72,7 +75,28 @@ withDefaults(
   text-wrap: balance;
 }
 
-/* UXO #5: Short Phone Inline Stage (158-220px tall) — prevent collision with top 纯听 bar */
+/* UXO #5: Desktop Compact PiP (420x276 / 360x240) — strict single-line ellipsis, zero line-2 bleed */
+.subtitle-overlay.is-compact {
+  bottom: 0.65rem;
+  width: min(92%, 24rem);
+}
+
+.subtitle-overlay.is-compact.is-lifted {
+  --sub-lift: -4.15rem;
+}
+
+.subtitle-overlay.is-compact .subtitle-pill {
+  display: block;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  -webkit-line-clamp: unset;
+  padding: 0.2rem 0.55rem;
+  font-size: 0.76rem;
+  line-height: 1.35;
+}
+
+/* UXO #5: Short Phone Inline Stage (158-220px tall) — strict single-line ellipsis, zero top collision */
 @container player (max-height: 260px) {
   .subtitle-overlay {
     bottom: 0.7rem;

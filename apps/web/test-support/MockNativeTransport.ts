@@ -316,6 +316,8 @@ export class MockNativeTransport implements NativeTransport {
       watchedAt: 1_710_100_000,
     },
   ]
+  #miniMode = false
+  #mediaKeysActive = false
   #watchLater: WatchLaterItemDto[] = [
     {
       ...VIDEO_FIXTURES[0]!,
@@ -470,6 +472,8 @@ export class MockNativeTransport implements NativeTransport {
         showCommentBadges: false,
         showResumePrompt: false,
         showFollowingNav: false,
+        lastFeedCategory: 'rcmd',
+        mobileNavPosition: 'auto',
       },
       player: null,
       revision: '1',
@@ -534,6 +538,21 @@ export class MockNativeTransport implements NativeTransport {
         return this.#cloudFavoritesDeal(payload as NativeMethodMap['cloudFavorites.deal']['request']) as NativeMethodMap[M]['response']
       case 'settings.update':
         return this.#updateSettings(payload as SettingsPatchDto) as NativeMethodMap[M]['response']
+      case 'window.miniMode': {
+        const input = payload as NativeMethodMap['window.miniMode']['request']
+        this.#miniMode = Boolean(input?.enabled)
+        return { enabled: this.#miniMode, supported: true } as NativeMethodMap[M]['response']
+      }
+      case 'window.mediaKeysActive': {
+        const input = payload as NativeMethodMap['window.mediaKeysActive']['request']
+        this.#mediaKeysActive = Boolean(input?.active)
+        return {
+          active: this.#mediaKeysActive,
+          registered: this.#mediaKeysActive
+            ? ['MediaPlayPause', 'MediaNextTrack', 'MediaPreviousTrack', 'MediaStop']
+            : [],
+        } as NativeMethodMap[M]['response']
+      }
       case 'cache.clear':
         this.#snapshot.storage.mediaCacheBytes = 0
         this.#snapshot.storage.totalBytes = 0
@@ -679,6 +698,27 @@ export class MockNativeTransport implements NativeTransport {
     else if (patch.showResumePrompt === null) next.showResumePrompt = false
     if (typeof patch.showFollowingNav === 'boolean') next.showFollowingNav = patch.showFollowingNav
     else if (patch.showFollowingNav === null) next.showFollowingNav = false
+    if (
+      patch.lastFeedCategory === 'rcmd'
+      || patch.lastFeedCategory === 'popular'
+      || patch.lastFeedCategory === 'music'
+      || patch.lastFeedCategory === 'cover'
+      || patch.lastFeedCategory === 'performance'
+      || patch.lastFeedCategory === 'live'
+    ) {
+      next.lastFeedCategory = patch.lastFeedCategory
+    } else if (patch.lastFeedCategory === null) {
+      next.lastFeedCategory = 'rcmd'
+    }
+    if (
+      patch.mobileNavPosition === 'auto'
+      || patch.mobileNavPosition === 'bottom'
+      || patch.mobileNavPosition === 'top'
+    ) {
+      next.mobileNavPosition = patch.mobileNavPosition
+    } else if (patch.mobileNavPosition === null) {
+      next.mobileNavPosition = 'auto'
+    }
     this.#snapshot.settings = next
     this.#bump('settings.changed', this.#snapshot.settings)
     return this.#snapshot.settings

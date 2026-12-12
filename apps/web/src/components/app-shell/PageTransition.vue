@@ -7,15 +7,19 @@ const leaves = new Map<HTMLElement, () => void>()
 const exitAnimations = new Map<HTMLElement, Animation>()
 const startingOpacity = new WeakMap<HTMLElement, string>()
 const mediaTransition = createMediaTransition()
-const pageFocus = new Map<string, HTMLElement>()
+const pageFocus = new Map<string, WeakRef<HTMLElement>>()
 let paintedPath = ''
+let interrupted = false
+let lastLeaveAt = 0
 function finishLeaves() {
-  for (const [element, finish] of leaves) {
+  if (!leaves.size) return
+  const pending = [...leaves]
+  leaves.clear()
+  for (const [element, finish] of pending) {
     exitAnimations.get(element)?.cancel()
     exitAnimations.delete(element)
     finish()
   }
-  leaves.clear()
 }
 function beforeEnter(element: Element) {
   const page = element as HTMLElement
@@ -39,6 +43,7 @@ function enter(element: Element, done: () => void) {
   function complete() {
     if (cancelled || finished) return
     finished = true
+    interrupted = false
     entries.delete(page)
     startingOpacity.delete(page)
     paintedPath = page.dataset.pagePath ?? ''
@@ -47,7 +52,7 @@ function enter(element: Element, done: () => void) {
     page.style.opacity = ''
     page.style.zIndex = ''
     page.inert = false
-    const focus = pageFocus.get(page.dataset.pagePath ?? '')
+    const focus = pageFocus.get(page.dataset.pagePath ?? '')?.deref()
     if (focus?.isConnected && page.contains(focus)) focus.focus({ preventScroll: true })
     animation?.cancel()
     done()
@@ -85,6 +90,11 @@ function enter(element: Element, done: () => void) {
     startingOpacity.delete(page)
     animation.onfinish = complete
   }
+  if (interrupted) {
+    interrupted = false
+    complete()
+    return
+  }
   entries.set(page, { finish: complete, cancel() {
     cancelled = true
     page.style.opacity = getComputedStyle(page).opacity
@@ -93,18 +103,31 @@ function enter(element: Element, done: () => void) {
   } })
   reveal()
 }
-function cancelEnter(element: Element) { const page = element as HTMLElement; entries.get(page)?.cancel(); entries.delete(page) }
+function cancelEnter(element: Element) {
+  const page = element as HTMLElement
+  const activeEnter = entries.get(page)
+  if (!activeEnter) return
+  interrupted = true
+  activeEnter.cancel()
+  entries.delete(page)
+}
 function leave(element: Element, done: () => void) {
+  const now = performance.now()
+  if (leaves.size > 0 || entries.size > 0 || (lastLeaveAt > 0 && now - lastLeaveAt < 240)) {
+    interrupted = true
+  }
+  lastLeaveAt = now
+  finishLeaves()
   const page = element as HTMLElement
   if (!paintedPath) paintedPath = page.dataset.pagePath ?? ''
   const active = document.activeElement
   if (active instanceof HTMLElement && page.contains(active)) {
-    pageFocus.set(page.dataset.pagePath ?? '', active)
+    pageFocus.set(page.dataset.pagePath ?? '', new WeakRef(active))
     if (pageFocus.size > 10) pageFocus.delete(pageFocus.keys().next().value!)
   }
   page.inert = true
   page.style.zIndex = '1'
-  // Keep the outgoing page in place until the prepared page covers it.
+  // Keep at most one outgoing page in place until the prepared page covers it.
   leaves.set(page, done)
 }
 function cancelLeave(element: Element) {

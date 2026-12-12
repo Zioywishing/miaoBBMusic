@@ -306,4 +306,31 @@ describe('NativeServices', () => {
     const afterList = await services.comments.list({ videoId: 'video-1', sort: 'time' })
     expect(afterList.items.some((item) => item.rpid === posted.rpid)).toBe(false)
   })
+
+  it('supports Sprint 5 window controls and lastFeedCategory / mobileNavPosition settings', async () => {
+    const transport = new MockNativeTransport()
+    const services = new NativeServices(transport)
+
+    expect(await services.window.setMiniMode(true)).toEqual({ enabled: true, supported: true })
+    expect(await services.window.setMiniMode(false)).toEqual({ enabled: false, supported: true })
+
+    const keysOn = await services.window.setMediaKeysActive(true)
+    expect(keysOn.active).toBe(true)
+    expect(keysOn.registered).toContain('MediaPlayPause')
+    expect((await services.window.setMediaKeysActive(false)).active).toBe(false)
+
+    // Graceful degradation when window RPC is unsupported
+    const reqSpy = vi.spyOn(transport, 'request').mockRejectedValueOnce(new Error('unsupported'))
+    expect(await services.window.setMiniMode(true)).toEqual({ enabled: false, supported: false })
+    reqSpy.mockRejectedValueOnce(new Error('unsupported'))
+    expect(await services.window.setMediaKeysActive(true)).toEqual({ active: false })
+    reqSpy.mockRestore()
+
+    const updated = await services.settings.update({
+      lastFeedCategory: 'cover',
+      mobileNavPosition: 'top',
+    })
+    expect(updated.lastFeedCategory).toBe('cover')
+    expect(updated.mobileNavPosition).toBe('top')
+  })
 })

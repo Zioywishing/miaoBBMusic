@@ -265,6 +265,7 @@ const pullFillStyle = computed(() => ({
 .wl-grid > :deep(.video-tile) {
   content-visibility: auto;
   contain-intrinsic-size: auto 16rem;
+  overflow-clip-margin: 6px;
 }
 
 .wl-skeleton {

@@ -562,7 +562,7 @@ function goToLogin() {
 .tile-menu-toast {
   position: fixed;
   left: 50%;
-  bottom: calc(1rem + var(--mini-player-offset, 0px));
+  bottom: calc(1rem + var(--bottom-chrome-offset, var(--mini-player-offset, 0px)));
   transform: translateX(-50%);
   z-index: 65;
   display: inline-flex;

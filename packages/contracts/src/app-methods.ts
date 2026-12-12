@@ -12,6 +12,7 @@ import type { WebPlayerMethods } from './player'
 export type ThemeModeDto = 'system' | 'light' | 'dark'
 export type PlayModeDto = 'order' | 'single' | 'loop' | 'shuffle'
 export type FeedCategoryDto = 'rcmd' | 'popular' | 'music' | 'cover' | 'performance' | 'live'
+export type MobileNavPositionDto = 'auto' | 'bottom' | 'top'
 export type CommentSortDto = 'hot' | 'time'
 export type SpaceVideoOrderDto = 'pubdate' | 'click' | 'stow'
 export type VideoInteractActionDto = 'like' | 'unlike' | 'coin' | 'triple' | 'follow' | 'unfollow'
@@ -48,6 +49,8 @@ export interface SettingsDto extends BaseSettingsDto {
   showCommentBadges?: boolean
   showResumePrompt?: boolean
   showFollowingNav?: boolean
+  lastFeedCategory?: FeedCategoryDto
+  mobileNavPosition?: MobileNavPositionDto
 }
 
 export interface SettingsPatchDto extends BaseSettingsPatchDto {
@@ -68,6 +71,8 @@ export interface SettingsPatchDto extends BaseSettingsPatchDto {
   showCommentBadges?: boolean | null
   showResumePrompt?: boolean | null
   showFollowingNav?: boolean | null
+  lastFeedCategory?: FeedCategoryDto | null
+  mobileNavPosition?: MobileNavPositionDto | null
 }
 
 export interface VideoStatsDto {
@@ -392,6 +397,8 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'video.getDetail': { request: { videoId: string }; response: VideoDetailDto }
   'settings.update': { request: SettingsPatchDto; response: SettingsDto }
   'window.fullscreen': { request: { fullscreen: boolean; restore?: boolean }; response: { fullscreen: boolean; locked?: boolean } }
+  'window.miniMode': { request: { enabled: boolean }; response: { enabled: boolean; supported?: boolean } }
+  'window.mediaKeysActive': { request: { active: boolean }; response: { active: boolean; registered?: string[] } }
   'media.resolve': { request: { videoId: string; partId: string; quality?: number; audioQuality?: number }; response: { sourceId: string; videoUrl: string; audioUrl: string; durationMs: number; contentIdentity: unknown } }
   'media.release': { request: { sourceId: string }; response: { released: boolean } }
   'app.getBootstrapSnapshot': { request: Record<string, never>; response: CoreSnapshotDto & { storage: StorageUsageDto } }

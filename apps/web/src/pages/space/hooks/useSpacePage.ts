@@ -5,6 +5,14 @@ import { AppError, type VideoCardModel } from '@/types/app'
 import type { SpaceProfileModel, SpaceVideoOrder } from '@/types/space'
 import type { SpacePageViewModel, SpaceProfileView, SpaceVideoView } from '@/pages/space/types'
 
+export interface SpaceVideoItemView extends SpaceVideoView {
+  pubdateLabel?: string
+}
+
+export interface SpacePageViewModelWithDates extends Omit<SpacePageViewModel, 'videos'> {
+  videos: SpaceVideoItemView[]
+}
+
 const PAGE_SIZE = 20
 
 export function useSpacePage(services: NativeServices, midSource: string | Ref<string>, navigate: (path: string) => void) {
@@ -218,7 +226,7 @@ export function useSpacePage(services: NativeServices, midSource: string | Ref<s
     onBeforeUnmount(disconnect)
   }
 
-  const vm = computed<SpacePageViewModel>(() => {
+  const vm = computed<SpacePageViewModelWithDates>(() => {
     const p = profile.value
     const profileView: SpaceProfileView | null = p
       ? {
@@ -236,7 +244,7 @@ export function useSpacePage(services: NativeServices, midSource: string | Ref<s
         }
       : null
 
-    const videoViews: SpaceVideoView[] = videos.value.map((video) => ({
+    const videoViews: SpaceVideoItemView[] = videos.value.map((video) => ({
       videoId: video.videoId,
       title: video.title,
       authorName: video.authorName || p?.name || '',
@@ -245,6 +253,7 @@ export function useSpacePage(services: NativeServices, midSource: string | Ref<s
       durationLabel: formatDuration(video.durationMs),
       playCountLabel: formatCount(video.plays),
       danmakuLabel: typeof video.danmakuCount === 'number' && video.danmakuCount > 0 ? formatCount(video.danmakuCount) : undefined,
+      pubdateLabel: formatPubdate(video.pubdate),
     }))
 
     return {
@@ -286,4 +295,15 @@ function formatCount(value: number): string {
   if (value >= 100_000_000) return `${(value / 100_000_000).toFixed(1)}亿`
   if (value >= 10_000) return `${(value / 10_000).toFixed(1)}万`
   return String(Math.floor(value))
+}
+
+function formatPubdate(pubdate?: number | null): string | undefined {
+  if (!pubdate || !Number.isFinite(pubdate) || pubdate <= 0) return undefined
+  const ms = pubdate > 1_000_000_000_000 ? pubdate : pubdate * 1_000
+  const date = new Date(ms)
+  if (Number.isNaN(date.getTime())) return undefined
+  const y = date.getFullYear()
+  const m = String(date.getMonth() + 1).padStart(2, '0')
+  const d = String(date.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
 }

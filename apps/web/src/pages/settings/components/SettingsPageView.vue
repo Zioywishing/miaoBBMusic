@@ -4,12 +4,18 @@ import { ChevronRight } from '@lucide/vue'
 import { RouterLink } from 'vue-router'
 import { UiAccordion, UiButton, UiSkeleton, UiSwitch } from '@/components/ui'
 import type { StorageRowView } from '@/pages/settings/types'
-import type { FeatureSwitchKey, ThemeMode } from '@/types/app'
+import type { FeatureSwitchKey, MobileNavPosition, ThemeMode } from '@/types/app'
 
 const THEME_OPTIONS: ReadonlyArray<{ value: ThemeMode; label: string }> = [
   { value: 'system', label: '跟随系统' },
   { value: 'light', label: '浅色' },
   { value: 'dark', label: '深色' },
+]
+
+const MOBILE_NAV_OPTIONS: ReadonlyArray<{ value: MobileNavPosition; label: string }> = [
+  { value: 'auto', label: '自动' },
+  { value: 'bottom', label: '底部' },
+  { value: 'top', label: '顶部' },
 ]
 
 const SHORTCUTS: ReadonlyArray<{ key: string; desc: string }> = [
@@ -26,6 +32,7 @@ const props = withDefaults(defineProps<{
   storageLoaded?: boolean
   loading?: boolean
   appearancePending?: boolean
+  mobileNavPending?: boolean
   autoNextPending?: boolean
   resumePending?: boolean
   logoutPending?: boolean
@@ -50,6 +57,7 @@ const props = withDefaults(defineProps<{
   showCommentBadges?: boolean
   showResumePrompt?: boolean
   showFollowingNav?: boolean
+  mobileNavPosition?: MobileNavPosition
   busy?: boolean
 }>(), {
   pendingKeys: () => ({}),
@@ -66,6 +74,7 @@ const props = withDefaults(defineProps<{
   showCommentBadges: false,
   showResumePrompt: false,
   showFollowingNav: false,
+  mobileNavPosition: 'auto',
 })
 
 const emit = defineEmits<{
@@ -74,6 +83,7 @@ const emit = defineEmits<{
   login: []
   appearance: [followSystem: boolean]
   themeMode: [themeMode: ThemeMode]
+  mobileNavPosition: [position: MobileNavPosition]
   featureSwitch: [key: FeatureSwitchKey, value: boolean]
   autoNext: [autoNext: boolean]
   resumePlayback: [resumePlayback: boolean]
@@ -87,6 +97,11 @@ function onThemeSelect(mode: ThemeMode) {
   if (props.appearancePending || mode === activeThemeMode.value) return
   emit('themeMode', mode)
   emit('appearance', mode === 'system')
+}
+
+function onMobileNavSelect(position: MobileNavPosition) {
+  if (props.mobileNavPending || position === props.mobileNavPosition) return
+  emit('mobileNavPosition', position)
 }
 
 function toggleSwitch(key: FeatureSwitchKey, value: boolean) {
@@ -149,6 +164,28 @@ function isSwitchPending(key: FeatureSwitchKey): boolean {
     <!-- 2. 界面精简 -->
     <section class="settings-group" aria-label="界面精简">
       <h2 class="settings-group-title">界面精简</h2>
+
+      <div class="setting-row setting-row-appearance">
+        <span class="setting-label">
+          <span>手机端导航位置</span>
+          <small class="setting-hint">自动在手机屏幕启用底部单手导航，或固定在顶部</small>
+        </span>
+        <div class="appearance-options" role="radiogroup" aria-label="手机端导航位置">
+          <button
+            v-for="item in MOBILE_NAV_OPTIONS"
+            :key="item.value"
+            type="button"
+            role="radio"
+            class="appearance-option"
+            :class="{ 'is-active': mobileNavPosition === item.value }"
+            :aria-checked="mobileNavPosition === item.value"
+            :disabled="mobileNavPending"
+            @click="onMobileNavSelect(item.value)"
+          >
+            {{ item.label }}
+          </button>
+        </div>
+      </div>
 
       <label class="setting-row is-toggle">
         <span class="setting-label">

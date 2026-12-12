@@ -135,6 +135,7 @@ onBeforeUnmount(unbindReclick)
           <VideoTile
             v-for="video in model.videos"
             :key="video.videoId"
+            v-memo="[video.videoId, video.title, video.coverUrl, video.playCountLabel, video.durationLabel]"
             :video="video"
             :play-count-label="video.playCountLabel"
             :author-id="video.authorId"

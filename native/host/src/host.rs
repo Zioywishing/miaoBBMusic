@@ -1973,6 +1973,14 @@ impl NativeHost {
                     if let Some(flag) = value.as_bool() {
                         settings.extra.insert(key.to_owned(), json!(flag));
                     }
+                } else if key == "lastFeedCategory" {
+                    if let Some(category) = value.as_str().filter(|v| is_valid_feed_category(v)) {
+                        settings.extra.insert(key.to_owned(), json!(category));
+                    }
+                } else if key == "mobileNavPosition" {
+                    if let Some(pos) = value.as_str().filter(|v| is_valid_mobile_nav_position(v)) {
+                        settings.extra.insert(key.to_owned(), json!(pos));
+                    }
                 } else {
                     settings.extra.insert(key.to_owned(), value.clone());
                 }
@@ -2109,6 +2117,8 @@ const SETTINGS_EXTRA_KEYS: &[&str] = &[
     "danmaku",
     "subtitleEnabled",
     "subtitlePreferredLan",
+    "lastFeedCategory",
+    "mobileNavPosition",
     "showHomeCategories",
     "showSearchDiscovery",
     "showDanmaku",
@@ -2121,6 +2131,17 @@ const SETTINGS_EXTRA_KEYS: &[&str] = &[
     "showResumePrompt",
     "showFollowingNav",
 ];
+
+fn is_valid_feed_category(value: &str) -> bool {
+    matches!(
+        value,
+        "rcmd" | "popular" | "music" | "cover" | "performance" | "live"
+    )
+}
+
+fn is_valid_mobile_nav_position(value: &str) -> bool {
+    matches!(value, "auto" | "bottom" | "top")
+}
 
 fn is_bool_settings_key(key: &str) -> bool {
     matches!(key, "autoNext" | "subtitleEnabled")
@@ -2141,11 +2162,22 @@ fn settings_dto(settings: &AppSettings) -> Value {
                 if let Some(flag) = value.as_bool() {
                     object.insert(key.to_owned(), json!(flag));
                 }
+            } else if key == "lastFeedCategory" {
+                if let Some(category) = value.as_str().filter(|v| is_valid_feed_category(v)) {
+                    object.insert(key.to_owned(), json!(category));
+                }
+            } else if key == "mobileNavPosition" {
+                if let Some(pos) = value.as_str().filter(|v| is_valid_mobile_nav_position(v)) {
+                    object.insert(key.to_owned(), json!(pos));
+                }
             } else {
                 object.insert(key.to_owned(), value.clone());
             }
         }
     }
+    object
+        .entry("mobileNavPosition".to_owned())
+        .or_insert_with(|| json!("auto"));
     // Resolve canonical defaults + legacy aliases for SQLite records predating Sprint 3.5.
     if !object.contains_key("autoPlayNext") {
         let resolved = settings

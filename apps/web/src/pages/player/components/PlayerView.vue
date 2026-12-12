@@ -12,6 +12,7 @@ import {
   Minimize2,
   MoreHorizontal,
   Pause,
+  PictureInPicture2,
   Play,
   Repeat,
   SkipBack,
@@ -27,6 +28,7 @@ import DanmakuOverlay from '@/components/player/DanmakuOverlay.vue'
 import DanmakuPanel from '@/components/player/DanmakuPanel.vue'
 import LoopPanel from '@/components/player/LoopPanel.vue'
 import PlayerQueuePanel from '@/components/player/PlayerQueuePanel.vue'
+import PracticeStudioPanel from '@/components/player/PracticeStudioPanel.vue'
 import SleepTimerPanel from '@/components/player/SleepTimerPanel.vue'
 import SubtitleOverlay from '@/components/player/SubtitleOverlay.vue'
 import { UiSkeleton, UiSlider, UiSwitch } from '@/components/ui'
@@ -34,7 +36,7 @@ import { usePlayerShortcuts } from '@/pages/player/hooks/usePlayerShortcuts'
 import type { AutoNextTarget, PlayerSessionView } from '@/pages/player/types'
 import type { SleepTimerMode, SleepTimerPreset } from '@/stores/sleepTimer'
 import type { SubtitleLoadStatus } from '@/stores/subtitles'
-import type { VideoPartModel, VideoSeason, VideoSeasonEpisode } from '@/types/app'
+import type { PracticeStudioTab, VideoPartModel, VideoSeason, VideoSeasonEpisode } from '@/types/app'
 import type { PracticeBookmark } from '@/types/bookmarks'
 import {
   DEFAULT_DANMAKU_SETTINGS,
@@ -65,6 +67,9 @@ const props = withDefaults(
     commandPaletteOpen?: boolean
     pluginDetail?: boolean
     fullscreen?: boolean
+    desktopMini?: boolean
+    desktopMiniSupported?: boolean
+    studioTab?: PracticeStudioTab
     posterUrl?: string
     embedded?: boolean
     desiredPlaying?: boolean
@@ -124,6 +129,9 @@ const props = withDefaults(
     desiredPlaying: false,
     backgroundHidden: false,
     commandPaletteOpen: false,
+    desktopMini: false,
+    desktopMiniSupported: false,
+    studioTab: 'plugins',
     rate: 1,
     playbackRates: () => [0.5, 0.75, 1, 1.25, 1.5, 2],
     bufferedMs: 0,
@@ -188,6 +196,8 @@ const emit = defineEmits<{
   rate: [value: number]
   stepRate: [delta: -1 | 1]
   fullscreen: []
+  toggleMiniMode: []
+  updateStudioTab: [tab: PracticeStudioTab]
   closePlugin: []
   error: [error: unknown]
   toggleAudioFocus: []
@@ -225,6 +235,7 @@ const emit = defineEmits<{
 
 type Panel =
   | 'hub'
+  | 'studio'
   | 'plugins'
   | 'subtitles'
   | 'loop'
@@ -246,7 +257,10 @@ const sidebarFromHub = ref(false)
 const sidebarTrigger = ref<HTMLElement | null>(null)
 const visible = ref(true)
 const composerFocused = ref(false)
+const pipHovered = ref(false)
+const pipFocused = ref(false)
 const containerHeight = ref(0)
+const activeStudioTab = ref<PracticeStudioTab>(props.studioTab)
 const seekDraft = ref<number | null>(null)
 const seekPhase = ref<'idle' | 'dragging' | 'pending'>('idle')
 const seekEpoch = ref(0)
@@ -265,23 +279,46 @@ let lastTouchTime = 0
 
 const playing = computed(() => props.desiredPlaying)
 const useBottomSheet = computed(
-  () => !props.covered && !props.fullscreen && containerHeight.value > 0 && containerHeight.value < 300,
+  () => !props.covered && !props.fullscreen && !props.desktopMini && containerHeight.value > 0 && containerHeight.value < 300,
 )
 const showTopHeader = computed(() => !props.embedded || Boolean(props.fullscreen))
 const showTopOverlay = computed(
-  () => showTopHeader.value || props.loopA !== null || Boolean(props.sleepFormattedRemaining),
+  () =>
+    !props.desktopMini &&
+    (showTopHeader.value ||
+      props.loopA !== null ||
+      Boolean(props.sleepFormattedRemaining) ||
+      Boolean(props.desktopMiniSupported)),
 )
 const resolvedDanmakuSettings = computed<DanmakuSettings>(
   () => props.danmakuSettings ?? DEFAULT_DANMAKU_SETTINGS,
 )
-const showControls = computed(
-  () =>
+const showControls = computed(() => {
+  if (props.desktopMini) {
+    return (
+      visible.value ||
+      !playing.value ||
+      props.playbackBuffering ||
+      !!props.playbackError ||
+      pipHovered.value ||
+      pipFocused.value
+    )
+  }
+  return (
     visible.value ||
     !playing.value ||
     props.playbackBuffering ||
     !!props.playbackError ||
     !!sidebar.value ||
-    composerFocused.value,
+    composerFocused.value
+  )
+})
+const hasActivePracticeTool = computed(
+  () =>
+    props.activePluginCount > 0 ||
+    loopActive.value ||
+    (props.showSubtitles && props.subtitleEnabled && Boolean(props.subtitleActiveTrackId)) ||
+    props.sleepMode !== 'off',
 )
 const activeHudToast = computed(() => props.hudToast || localToast.value)
 const effectiveDanmakuCount = computed(() => props.danmakuCount ?? props.danmakuItems.length)
@@ -349,6 +386,8 @@ const title = computed(() => {
   switch (sidebar.value) {
     case 'hub':
       return '播放器设置'
+    case 'studio':
+      return '唱练与工具'
     case 'plugins':
       return '音效与插件'
     case 'subtitles':
@@ -378,6 +417,24 @@ const queueHubMeta = computed(() => {
   return `${props.parts.length} P`
 })
 
+const STUDIO_TAB_LABELS: Record<PracticeStudioTab, string> = {
+  plugins: '插件',
+  loop: '循环',
+  lyrics: '歌词',
+  sleep: '定时',
+}
+
+const studioHubMeta = computed(() => {
+  const partsList: string[] = []
+  if (props.activePluginCount > 0) partsList.push(`${props.activePluginCount} 项插件`)
+  if (loopActive.value) partsList.push('A-B')
+  if (props.sleepFormattedRemaining) partsList.push(props.sleepFormattedRemaining)
+  if (partsList.length) return partsList.join(' · ')
+  const fallbackTab =
+    activeStudioTab.value === 'lyrics' && !props.showSubtitles ? 'plugins' : activeStudioTab.value
+  return STUDIO_TAB_LABELS[fallbackTab]
+})
+
 function formatTime(ms: number) {
   const s = Math.max(0, Math.floor(ms / 1000))
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
@@ -400,15 +457,45 @@ function flashLocalToast(text: string) {
 
 function scheduleHide() {
   clearTimeout(hideTimer)
-  if (!playing.value || sidebar.value || props.playbackBuffering || props.playbackError || composerFocused.value) return
+  if (
+    !playing.value ||
+    sidebar.value ||
+    props.playbackBuffering ||
+    props.playbackError ||
+    composerFocused.value ||
+    (props.desktopMini && (pipHovered.value || pipFocused.value))
+  ) {
+    return
+  }
   hideTimer = setTimeout(() => {
     visible.value = false
-  }, 2400)
+  }, props.desktopMini ? 1800 : 2400)
 }
 
 function reveal() {
   visible.value = true
   scheduleHide()
+}
+
+function setStudioTab(tab: PracticeStudioTab) {
+  const resolved: PracticeStudioTab = tab === 'lyrics' && !props.showSubtitles ? 'plugins' : tab
+  activeStudioTab.value = resolved
+  emit('updateStudioTab', resolved)
+}
+
+function openStudio(tab?: PracticeStudioTab, trigger?: HTMLElement | null, fromHub = false) {
+  const targetTab = tab ?? activeStudioTab.value
+  const resolved: PracticeStudioTab = targetTab === 'lyrics' && !props.showSubtitles ? 'plugins' : targetTab
+  if (sidebar.value === 'studio' && activeStudioTab.value === resolved && !fromHub) {
+    closeSidebar()
+    return
+  }
+  setStudioTab(resolved)
+  if (!fromHub && sidebar.value === null) {
+    sidebarTrigger.value = trigger ?? pluginButton.value ?? null
+  }
+  sidebarFromHub.value = fromHub
+  sidebar.value = 'studio'
 }
 
 function openSidebar(next: Panel, trigger?: HTMLElement | null, fromHub = false) {
@@ -433,12 +520,12 @@ function returnToHub() {
 }
 
 function closeSidebar(restore = true) {
-  const wasPlugins = sidebar.value === 'plugins'
+  const hadPluginHost = sidebar.value === 'plugins' || sidebar.value === 'studio'
   const trigger = sidebarTrigger.value ?? pluginButton.value
   sidebar.value = null
   sidebarFromHub.value = false
   sidebarTrigger.value = null
-  if (wasPlugins && props.pluginDetail) emit('closePlugin')
+  if (hadPluginHost && props.pluginDetail) emit('closePlugin')
   if (restore) {
     void nextTick(() => {
       if (trigger && trigger.isConnected) {
@@ -604,7 +691,15 @@ function onStageDoubleClick() {
 }
 
 function handleEscape() {
+  if (props.desktopMini) {
+    emit('toggleMiniMode')
+    return
+  }
   if (sidebar.value) {
+    if (props.pluginDetail) {
+      emit('closePlugin')
+      return
+    }
     closeSidebar()
     return
   }
@@ -679,17 +774,40 @@ usePlayerShortcuts({
   },
 })
 
+function onPanelKeydown(event: KeyboardEvent) {
+  // UXO Amendment #6: Intercept ONLY Escape inside .plugin-panel so A/B/X/Arrow/Space reach usePlayerShortcuts!
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    if (props.pluginDetail) {
+      emit('closePlugin')
+    } else {
+      closeSidebar()
+    }
+  }
+}
+
 function onKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape') {
+    if (props.desktopMini) {
+      event.preventDefault()
+      event.stopPropagation()
+      emit('toggleMiniMode')
+      return
+    }
     if (sidebar.value) {
       event.preventDefault()
       event.stopPropagation()
-      closeSidebar()
+      if (props.pluginDetail) {
+        emit('closePlugin')
+      } else {
+        closeSidebar()
+      }
     }
     return
   }
   const target = event.target as HTMLElement | null
-  if (target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA') return
+  if (target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA' || target?.tagName === 'SELECT') return
   if (event.key === ' ' && !event.metaKey && !event.ctrlKey && !event.altKey) {
     event.preventDefault()
     emit('toggle')
@@ -697,9 +815,44 @@ function onKeydown(event: KeyboardEvent) {
   }
 }
 
+function onWindowMiniShortcut(event: KeyboardEvent) {
+  if (props.covered || !props.desktopMiniSupported || event.defaultPrevented) return
+  if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'm') {
+    event.preventDefault()
+    emit('toggleMiniMode')
+  }
+}
+
+function onPipPointerEnter() {
+  if (!props.desktopMini) return
+  pipHovered.value = true
+  reveal()
+}
+
+function onPipPointerLeave() {
+  if (!props.desktopMini) return
+  pipHovered.value = false
+  scheduleHide()
+}
+
+function onPipFocusIn() {
+  if (!props.desktopMini) return
+  pipFocused.value = true
+  clearTimeout(hideTimer)
+  visible.value = true
+}
+
+function onPipFocusOut(event: FocusEvent) {
+  if (!props.desktopMini) return
+  const nextTarget = event.relatedTarget as Node | null
+  if (nextTarget && root.value?.contains(nextTarget)) return
+  pipFocused.value = false
+  scheduleHide()
+}
+
 const removeBack = registerBackHandler(() => {
   if (!sidebar.value) return false
-  if (sidebar.value === 'plugins' && props.pluginDetail) {
+  if ((sidebar.value === 'plugins' || sidebar.value === 'studio') && props.pluginDetail) {
     emit('closePlugin')
     return true
   }
@@ -736,12 +889,36 @@ watch(
 )
 
 watch(
+  () => props.studioTab,
+  (nextTab) => {
+    activeStudioTab.value = nextTab === 'lyrics' && !props.showSubtitles ? 'plugins' : nextTab
+  },
+)
+
+watch(
+  () => props.desktopMini,
+  (mini) => {
+    if (mini) {
+      if (sidebar.value) closeSidebar(false)
+      reveal()
+    } else {
+      pipHovered.value = false
+      pipFocused.value = false
+    }
+  },
+)
+
+watch(
   () => props.pluginDetail,
   (detail, was) => {
     if (detail) {
-      sidebar.value = 'plugins'
+      if (sidebar.value === 'studio') {
+        activeStudioTab.value = 'plugins'
+      } else {
+        sidebar.value = 'plugins'
+      }
       pluginScroll = panel.value?.scrollTop ?? 0
-    } else if (was && sidebar.value === 'plugins') {
+    } else if (was && (sidebar.value === 'plugins' || sidebar.value === 'studio')) {
       void nextTick(() => {
         if (panel.value) panel.value.scrollTop = pluginScroll
       })
@@ -786,6 +963,7 @@ onMounted(() => {
   window.addEventListener('pointerup', onWindowPointerEnd)
   window.addEventListener('pointercancel', onWindowPointerEnd)
   window.addEventListener('blur', onWindowBlur)
+  window.addEventListener('keydown', onWindowMiniShortcut)
   scheduleHide()
 })
 
@@ -794,6 +972,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('pointerup', onWindowPointerEnd)
   window.removeEventListener('pointercancel', onWindowPointerEnd)
   window.removeEventListener('blur', onWindowBlur)
+  window.removeEventListener('keydown', onWindowMiniShortcut)
   clearTimeout(hideTimer)
   clearTimeout(tapTimer)
   clearTimeout(localToastTimer)
@@ -806,15 +985,26 @@ onBeforeUnmount(() => {
   <section
     ref="root"
     class="player-page"
-    :class="{ embedded, 'controls-hidden': !showControls }"
+    :class="{
+      embedded,
+      'is-fullscreen': fullscreen,
+      'is-desktop-mini': desktopMini,
+      'has-split-panel': fullscreen && !!sidebar && !desktopMini && !useBottomSheet,
+      'controls-hidden': !showControls,
+    }"
     :data-media-key="session.videoId"
     data-media-kind="player"
     :inert="covered"
     tabindex="0"
     aria-label="视频播放器"
     @pointermove="reveal"
+    @pointerenter="onPipPointerEnter"
+    @pointerleave="onPipPointerLeave"
+    @focusin="onPipFocusIn"
+    @focusout="onPipFocusOut"
     @keydown="onKeydown"
   >
+    <div class="player-stage-column">
     <div
       ref="stageSurface"
       class="stage-surface"
@@ -862,7 +1052,26 @@ onBeforeUnmount(() => {
         :visible="!audioFocusMode"
         :show-controls="showControls"
         :composer-inline-visible="false"
+        :compact="desktopMini"
       />
+    </div>
+
+    <div
+      v-if="desktopMini"
+      class="pip-top"
+      :inert="!showControls"
+      @pointerdown.stop="reveal"
+    >
+      <span class="pip-title" :title="session.title">{{ session.title }}</span>
+      <button
+        type="button"
+        class="pip-button"
+        aria-label="还原主窗口"
+        title="还原主窗口 (Esc)"
+        @click="emit('toggleMiniMode')"
+      >
+        <Maximize2 />
+      </button>
     </div>
 
     <div
@@ -880,28 +1089,60 @@ onBeforeUnmount(() => {
       </template>
       <div v-else class="spacer" />
 
-      <div v-if="loopA !== null || sleepFormattedRemaining" class="top-actions">
-        <button
+      <div v-if="loopA !== null || sleepFormattedRemaining || desktopMiniSupported" class="top-actions">
+        <div
           v-if="loopA !== null"
-          type="button"
-          class="top-pill"
-          aria-label="管理区间循环"
-          @click="openSidebar('loop', $event.currentTarget as HTMLElement)"
+          class="ab-stage-pill"
+          :class="{ 'is-fullscreen-pill': fullscreen }"
         >
-          <span class="pill-full">A-B {{ loopRangeLabel }}</span>
-          <span class="pill-short">A-B</span>
-        </button>
+          <button
+            type="button"
+            class="ab-pill-main"
+            aria-label="管理区间循环"
+            @click="openStudio('loop', $event.currentTarget as HTMLElement)"
+          >
+            <span class="pill-full">
+              {{
+                loopB !== null
+                  ? `A-B ${loopRangeLabel}${loopCount > 0 ? ` · ×${loopCount}` : ''}`
+                  : `A ${formatTime(loopA)} – …`
+              }}
+            </span>
+            <span class="pill-short">
+              {{ loopB !== null ? (loopCount > 0 ? `A-B · ×${loopCount}` : 'A-B') : 'A' }}
+            </span>
+          </button>
+          <button
+            type="button"
+            class="ab-pill-clear"
+            aria-label="清除 A-B 循环"
+            @click.stop="emit('clearLoop')"
+          >
+            <X />
+          </button>
+        </div>
 
         <button
           v-if="sleepFormattedRemaining"
           type="button"
           class="top-pill"
           aria-label="管理定时关闭"
-          @click="openSidebar('sleep', $event.currentTarget as HTMLElement)"
+          @click="openStudio('sleep', $event.currentTarget as HTMLElement)"
         >
           <Clock class="pill-icon" aria-hidden="true" />
           <span class="pill-full">{{ sleepFormattedRemaining }}</span>
           <span class="pill-short">{{ sleepMode === 'end-of-track' ? '终' : sleepFormattedRemaining }}</span>
+        </button>
+
+        <button
+          v-if="desktopMiniSupported"
+          type="button"
+          class="player-button pip-trigger-btn"
+          aria-label="小窗置顶"
+          title="小窗置顶 (Ctrl+Shift+M)"
+          @click="emit('toggleMiniMode')"
+        >
+          <PictureInPicture2 />
         </button>
       </div>
     </div>
@@ -940,7 +1181,7 @@ onBeforeUnmount(() => {
 
     <Transition name="fade">
       <div
-        v-if="autoNextTarget && autoNextSeconds > 0"
+        v-if="!desktopMini && autoNextTarget && autoNextSeconds > 0"
         class="auto-next-pill"
         role="status"
         @pointerdown.stop
@@ -951,7 +1192,69 @@ onBeforeUnmount(() => {
       </div>
     </Transition>
 
-    <div class="overlay-controls" :inert="!showControls" @pointerdown.stop="reveal">
+    <div
+      v-if="desktopMini"
+      class="pip-controls"
+      :inert="!showControls"
+      @pointerdown.stop="reveal"
+    >
+      <div
+        class="timeline pip-timeline"
+        :style="{ '--played': `${progress}%`, '--buffered': `${bufferedPercent}%` }"
+      >
+        <div class="timeline-track" aria-hidden="true">
+          <div v-if="bufferedPercent > 0" class="timeline-buffered" />
+          <div class="timeline-fill" />
+        </div>
+        <input
+          type="range"
+          min="0"
+          :max="session.durationMs"
+          step="1000"
+          :value="position"
+          aria-label="播放进度"
+          :aria-valuetext="`${currentTimeLabel} / ${session.durationLabel}`"
+          @pointerdown="beginSeek"
+          @pointercancel="cancelSeek"
+          @input="previewSeek"
+          @change="commitSeek"
+          @keydown.stop
+        />
+      </div>
+      <div class="pip-row">
+        <button
+          type="button"
+          class="pip-button"
+          :aria-label="playing ? '暂停' : '播放'"
+          @click="emit('toggle')"
+        >
+          <Pause v-if="playing" />
+          <Play v-else />
+        </button>
+        <button
+          v-if="canNext"
+          type="button"
+          class="pip-button"
+          aria-label="下一首"
+          @click="emit('nextTrack')"
+        >
+          <SkipForward />
+        </button>
+        <span class="pip-time">{{ currentTimeLabel }} / {{ session.durationLabel }}</span>
+        <div class="spacer" />
+        <button
+          type="button"
+          class="pip-button"
+          :aria-label="volume === 0 ? '取消静音' : '静音'"
+          @click="emit('toggleMute')"
+        >
+          <VolumeX v-if="volume === 0" />
+          <Volume2 v-else />
+        </button>
+      </div>
+    </div>
+
+    <div v-else class="overlay-controls" :inert="!showControls" @pointerdown.stop="reveal">
       <div
         class="timeline"
         :style="{ '--played': `${progress}%`, '--buffered': `${bufferedPercent}%` }"
@@ -1079,7 +1382,7 @@ onBeforeUnmount(() => {
           ref="pluginButton"
           type="button"
           class="player-button hub-trigger"
-          :class="{ 'is-active': activePluginCount > 0 }"
+          :class="{ 'is-active': hasActivePracticeTool }"
           aria-label="播放器设置"
           :aria-expanded="sidebar !== null"
           @click="openSidebar('hub', pluginButton)"
@@ -1098,11 +1401,12 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </div>
+    </div>
 
     <Teleport to="body" :disabled="!useBottomSheet">
       <Transition name="fade">
         <div
-          v-if="sidebar"
+          v-if="sidebar && !desktopMini"
           class="sidebar-dismiss"
           :class="{ 'is-sheet-backdrop': useBottomSheet }"
           aria-hidden="true"
@@ -1112,21 +1416,21 @@ onBeforeUnmount(() => {
 
       <Transition :name="useBottomSheet ? 'sheet-motion' : 'panel'">
         <aside
-          v-if="sidebar"
+          v-if="sidebar && !desktopMini"
           ref="panel"
           class="plugin-panel"
           :class="{ 'is-sheet': useBottomSheet }"
           role="dialog"
           :aria-label="title"
           @pointerdown.stop
-          @keydown.stop="onKeydown"
+          @keydown="onPanelKeydown"
         >
           <div v-if="useBottomSheet" class="sheet-handle" aria-hidden="true" />
 
           <header class="plugin-header">
             <div class="plugin-header-left">
               <button
-                v-if="sidebar !== 'hub' && (sidebarFromHub || (sidebar === 'plugins' && pluginDetail))"
+                v-if="sidebar !== 'hub' && (sidebarFromHub || ((sidebar === 'plugins' || sidebar === 'studio') && pluginDetail))"
                 type="button"
                 class="player-button hub-back-btn"
                 aria-label="返回设置列表"
@@ -1147,6 +1451,18 @@ onBeforeUnmount(() => {
           </header>
 
           <div v-if="sidebar === 'hub'" class="hub-list">
+            <p class="hub-group-label">唱练工作台</p>
+            <button
+              type="button"
+              class="hub-row"
+              aria-label="唱练与工具"
+              @click="openStudio(activeStudioTab, undefined, true)"
+            >
+              <span>唱练与工具</span>
+              <span class="hub-meta">{{ studioHubMeta }}</span>
+              <ChevronRight />
+            </button>
+
             <p class="hub-group-label">音效与插件</p>
             <button
               type="button"
@@ -1278,6 +1594,60 @@ onBeforeUnmount(() => {
               <ChevronRight />
             </button>
           </div>
+
+          <PracticeStudioPanel
+            v-else-if="sidebar === 'studio'"
+            :model-value="activeStudioTab"
+            :show-subtitles="showSubtitles"
+            :active-plugin-count="activePluginCount"
+            :plugin-detail="pluginDetail"
+            :loop-a="loopA"
+            :loop-b="loopB"
+            :loop-count="loopCount"
+            :position-ms="position"
+            :duration-ms="session.durationMs"
+            :rate="rate"
+            :bookmarks="bookmarks"
+            :bookmarks-loading="bookmarksLoading"
+            :bookmark-saving="bookmarkSaving"
+            :bookmark-error="bookmarkError"
+            :subtitle-tracks="subtitleTracks"
+            :subtitle-cues="subtitleCues"
+            :subtitle-active-track-id="subtitleActiveTrackId"
+            :subtitle-status="subtitleStatus"
+            :subtitle-cues-status="subtitleCuesStatus"
+            :subtitle-need-login="subtitleNeedLogin"
+            :subtitle-enabled="subtitleEnabled"
+            :subtitle-error="subtitleError"
+            :active-cue-index="activeCueIndex"
+            :sleep-mode="sleepMode"
+            :sleep-preset="sleepPreset"
+            :sleep-formatted-remaining="sleepFormattedRemaining"
+            :sleep-fading="sleepFading"
+            @update:model-value="setStudioTab"
+            @set-a="emit('setLoopA')"
+            @set-b="emit('setLoopB')"
+            @clear-loop="emit('clearLoop')"
+            @nudge-a="emit('nudgeLoopA', $event)"
+            @nudge-b="emit('nudgeLoopB', $event)"
+            @rate="emit('rate', $event)"
+            @save-bookmark="emit('saveBookmark', $event)"
+            @apply-bookmark="emit('applyBookmark', $event)"
+            @remove-bookmark="emit('removeBookmark', $event)"
+            @select-subtitle-track="emit('selectSubtitleTrack', $event)"
+            @retry-subtitles="emit('retrySubtitles')"
+            @login="emit('login')"
+            @seek="emit('seek', $event)"
+            @toggle-cue-loop="emit('toggleCueLoop', $event)"
+            @select-sleep-preset="emit('selectSleepPreset', $event)"
+          >
+            <template #plugins>
+              <slot name="plugins" />
+            </template>
+            <template #plugin-detail>
+              <slot name="plugin-detail" />
+            </template>
+          </PracticeStudioPanel>
 
           <div v-else-if="sidebar === 'plugins'" class="plugin-content" :class="{ 'is-detail': pluginDetail }">
             <Transition name="content-motion">
@@ -1476,7 +1846,6 @@ onBeforeUnmount(() => {
   inset: 0;
   width: 100%;
   height: 100dvh;
-  container: player / size;
   overflow: clip;
   outline: none;
   color: #fff;
@@ -1486,6 +1855,16 @@ onBeforeUnmount(() => {
 .player-page.embedded {
   position: absolute;
   height: 100%;
+}
+
+.player-stage-column {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  container: player / size;
+  overflow: clip;
 }
 
 .stage-surface {
@@ -2368,6 +2747,216 @@ onBeforeUnmount(() => {
 
   .pill-short {
     display: inline;
+  }
+}
+
+/* UXO Amendment #7: Always Dark-Anchored Stage A-B Capsule (40px embedded, 44px fullscreen) */
+.ab-stage-pill {
+  display: inline-flex;
+  align-items: stretch;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: var(--ui-radius, 0.25rem);
+  background: rgba(14, 14, 14, 0.74);
+  color: #f5f5f5;
+  overflow: hidden;
+  font-size: 0.74rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.ab-pill-main {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.5rem;
+  height: 2.5rem;
+  padding: 0 0.55rem;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ab-pill-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 2.5rem;
+  min-height: 2.5rem;
+  height: 2.5rem;
+  padding: 0;
+  border: 0;
+  border-left: 1px solid rgba(255, 255, 255, 0.14);
+  background: transparent;
+  color: rgba(255, 255, 255, 0.74);
+  cursor: pointer;
+}
+
+.ab-pill-clear svg {
+  width: 0.85rem;
+  height: 0.85rem;
+}
+
+.ab-stage-pill.is-fullscreen-pill .ab-pill-main,
+.ab-stage-pill.is-fullscreen-pill .ab-pill-clear {
+  min-height: 2.75rem;
+  height: 2.75rem;
+}
+
+.ab-stage-pill.is-fullscreen-pill .ab-pill-clear {
+  min-width: 2.75rem;
+}
+
+.ab-pill-main:hover,
+.ab-pill-clear:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+
+.ab-pill-main:active,
+.ab-pill-clear:active {
+  opacity: 0.7;
+}
+
+.pip-trigger-btn {
+  min-width: 2.5rem;
+  min-height: 2.5rem;
+  color: rgba(255, 255, 255, 0.86);
+}
+
+.pip-trigger-btn:active {
+  transform: scale(0.94);
+}
+
+/* Desktop Electron Compact PiP (420x276 / min 360x240) — UXO #5 hover + :focus-within reveal */
+.pip-top,
+.pip-controls {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 6;
+  transition: opacity var(--motion-duration, 0.16s) var(--motion-easing, ease);
+}
+
+.pip-top {
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.4rem 0.5rem 1.25rem;
+  background: linear-gradient(to bottom, rgba(0, 0, 0, 0.74), transparent);
+}
+
+.pip-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 0.74rem;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.88);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pip-controls {
+  bottom: 0;
+  display: grid;
+  gap: 0.1rem;
+  padding: 1.35rem 0.5rem 0.4rem;
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.8), transparent);
+}
+
+.pip-timeline {
+  height: 1.75rem;
+  margin-bottom: -0.25rem;
+}
+
+.pip-row {
+  display: flex;
+  align-items: center;
+  gap: 0.2rem;
+  min-width: 0;
+}
+
+.pip-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  min-width: 2.25rem;
+  min-height: 2.25rem;
+  padding: 0;
+  border: 0;
+  border-radius: 0.25rem;
+  background: transparent;
+  color: #f5f5f5;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.pip-button:hover {
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.pip-button:active {
+  opacity: 0.72;
+}
+
+.pip-button svg {
+  width: 1rem;
+  height: 1rem;
+}
+
+.pip-time {
+  font-size: 0.7rem;
+  color: rgba(255, 255, 255, 0.88);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  padding: 0 0.25rem;
+}
+
+.controls-hidden .pip-top,
+.controls-hidden .pip-controls {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.player-page.is-desktop-mini:hover .pip-top,
+.player-page.is-desktop-mini:hover .pip-controls,
+.player-page.is-desktop-mini:focus-within .pip-top,
+.player-page.is-desktop-mini:focus-within .pip-controls {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* Pad Landscape (1138x710) & Desktop Fullscreen Split-View (>= 960px) — Matte #141414, opaque matte surface */
+@media (min-width: 960px) {
+  .player-page.is-fullscreen.has-split-panel {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 22rem;
+  }
+
+  .player-page.is-fullscreen.has-split-panel .sidebar-dismiss {
+    display: none;
+  }
+
+  .player-page.is-fullscreen.has-split-panel .plugin-panel {
+    position: relative;
+    top: auto;
+    right: auto;
+    bottom: auto;
+    width: 22rem;
+    background: #141414;
+    border-left: 1px solid rgba(255, 255, 255, 0.12);
+    --surface: #141414;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pip-top,
+  .pip-controls {
+    transition: none;
   }
 }
 </style>

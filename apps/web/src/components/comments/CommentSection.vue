@@ -502,7 +502,13 @@ watch(
     }
     if (!id || !enabled) {
       disconnectObserver()
+      if (commentsStore.activeVideoId === id) {
+        commentsStore.setActiveVideo(null)
+      }
       return
+    }
+    if (active) {
+      commentsStore.setActiveVideo(id)
     }
     const existing = commentsStore.byVideo[id]
     if (!existing || existing.status === 'idle' || existing.status === 'error') {
@@ -514,12 +520,18 @@ watch(
 
 onActivated(() => {
   active = true
+  if (props.videoId && showComments.value) {
+    commentsStore.setActiveVideo(props.videoId)
+  }
   setupObserver()
 })
 
 onDeactivated(() => {
   active = false
   disconnectObserver()
+  if (commentsStore.activeVideoId === props.videoId) {
+    commentsStore.setActiveVideo(null)
+  }
 })
 
 onBeforeUnmount(() => {
@@ -527,6 +539,9 @@ onBeforeUnmount(() => {
   active = false
   listIntent++
   disconnectObserver()
+  if (commentsStore.activeVideoId === props.videoId) {
+    commentsStore.setActiveVideo(null)
+  }
 })
 </script>
 
@@ -940,6 +955,13 @@ onBeforeUnmount(() => {
 
 .comment-list {
   display: grid;
+  contain: layout style;
+}
+
+.comment-list > :deep(.comment-item) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 6.5rem;
+  overflow-clip-margin: 6px;
 }
 
 .load-more-error {
@@ -990,6 +1012,10 @@ onBeforeUnmount(() => {
   .login-cta,
   .notice-login-btn {
     min-height: 2.75rem;
+  }
+
+  .comment-list > :deep(.comment-item) {
+    contain-intrinsic-size: auto 7.5rem;
   }
 }
 </style>

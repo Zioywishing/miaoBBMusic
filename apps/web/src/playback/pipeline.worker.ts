@@ -15,6 +15,7 @@ interface ActiveDecode {
   videoTrack?: any
   videoGeneration: number
   pendingVideoStart?: number
+  pendingVideoSingleFrame?: boolean
   fail?: (error: unknown) => void
   inputs: ReturnType<typeof mediaInput>[]
 }
@@ -113,10 +114,12 @@ function startVideoLoop(
   videoAbort: AbortController,
   videoGeneration: number,
   fail: (error: unknown) => void,
+  singleFrame = false,
 ) {
   const videoSignal = videoAbort.signal
+  const resumePos = Math.max(0, start)
   const isAborted = () => masterSignal.aborted || videoSignal.aborted || current !== epoch
-  const iterator = new VideoSampleSink(videoTrack).samples(Math.max(0, start))[Symbol.asyncIterator]()
+  const iterator = new VideoSampleSink(videoTrack).samples(resumePos)[Symbol.asyncIterator]()
   const closeIterator = () => {
     if (typeof iterator.return === 'function') void Promise.resolve(iterator.return()).catch(() => {})
   }
@@ -138,14 +141,21 @@ function startVideoLoop(
             if (result.kind === 'video') result.frame.close()
             break
           }
+          const frameDurationUs = result.kind === 'video' ? (result.frame.duration ?? 33333) : 33333
+          const frameEnd = sample.timestamp + frameDurationUs / 1e6
+          if (singleFrame && frameEnd < resumePos - 0.05) {
+            if (result.kind === 'video') result.frame.close()
+            continue
+          }
           queue.push(emit(result, current, videoSignal, videoGeneration))
+          if (singleFrame) break
           if (queue.length >= 6) await queue.shift()
         } finally {
           sample.close()
           if (raw && (result?.kind !== 'video' || result.frame !== raw)) raw.close()
         }
       }
-      if (!isAborted()) {
+      if (!isAborted() && !singleFrame) {
         post({ type: 'video-end', epoch: current, videoGeneration })
         await Promise.all(queue)
       }
@@ -160,10 +170,11 @@ function pauseVideo(targetEpoch?: number) {
   visible = false
   if (active && (targetEpoch === undefined || targetEpoch === epoch)) {
     active.pendingVideoStart = undefined
+    active.pendingVideoSingleFrame = undefined
     stopVideoLoop()
   }
 }
-function resumeVideoAt(position: number, targetEpoch?: number, nextGen?: number) {
+function resumeVideoAt(position: number, targetEpoch?: number, nextGen?: number, singleFrame = false) {
   visible = true
   const resumePos = Math.max(0, Number.isFinite(position) ? position : 0)
   if (active && (targetEpoch === undefined || targetEpoch === epoch) && !active.abort.signal.aborted) {
@@ -173,9 +184,10 @@ function resumeVideoAt(position: number, targetEpoch?: number, nextGen?: number)
     if (active.videoTrack && active.fail) {
       const videoAbort = new AbortController()
       active.videoAbort = videoAbort
-      startVideoLoop(active.videoTrack, resumePos, epoch, active.abort.signal, videoAbort, videoGeneration, active.fail)
+      startVideoLoop(active.videoTrack, resumePos, epoch, active.abort.signal, videoAbort, videoGeneration, active.fail, singleFrame)
     } else {
       active.pendingVideoStart = resumePos
+      active.pendingVideoSingleFrame = singleFrame
     }
   }
 }
@@ -215,17 +227,19 @@ async function decode(source: any, start: number, current: number, initialVisibl
   })().catch(fail)
   if (visible && !signal.aborted) {
     const videoStart = currentActive.pendingVideoStart ?? start
+    const singleFrame = Boolean(currentActive.pendingVideoSingleFrame)
     currentActive.pendingVideoStart = undefined
+    currentActive.pendingVideoSingleFrame = undefined
     const videoAbort = new AbortController()
     currentActive.videoAbort = videoAbort
-    startVideoLoop(videoTrack, videoStart, current, signal, videoAbort, currentActive.videoGeneration, fail)
+    startVideoLoop(videoTrack, videoStart, current, signal, videoAbort, currentActive.videoGeneration, fail, singleFrame)
   }
 }
 scope.onmessage = async ({ data: d }) => {
   if (d.type === 'host-result') { const p = pending.get(d.id); pending.delete(d.id); if (d.error) p?.reject(Error(d.error)); else p?.resolve(d.value); return }
   if (d.type === 'video-pause') { pauseVideo(d.epoch); return }
-  if (d.type === 'video-resume') { resumeVideoAt(Number(d.position ?? 0), d.epoch, d.videoGeneration); return }
-  if (d.type === 'visibility') { if (d.visible) resumeVideoAt(Number(d.position ?? 0), d.epoch, d.videoGeneration); else pauseVideo(d.epoch); return }
+  if (d.type === 'video-resume') { resumeVideoAt(Number(d.position ?? 0), d.epoch, d.videoGeneration, Boolean(d.singleFrame)); return }
+  if (d.type === 'visibility') { if (d.visible) resumeVideoAt(Number(d.position ?? 0), d.epoch, d.videoGeneration, Boolean(d.singleFrame)); else pauseVideo(d.epoch); return }
   if (d.type === 'credit') { if (d.epoch === epoch) { credits.get(d.id)?.release(); credits.delete(d.id) } return }
   try {
     let value: unknown

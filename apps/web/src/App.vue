@@ -12,6 +12,7 @@ import VideoTileContextMenu from '@/components/media/VideoTileContextMenu.vue'
 import { UiSpinner } from '@/components/ui'
 import { useServices } from '@/services/context'
 import { useAppStore } from '@/stores/app'
+import { useAuthStore } from '@/stores/auth'
 import { useMediaStore } from '@/stores/media'
 import { usePlayerStore } from '@/stores/player'
 import { useQueueStore } from '@/stores/queue'
@@ -32,6 +33,7 @@ type MediaPlayerBridge = Partial<MediaPlayerExposed> & {
 
 const services = useServices()
 const app = useAppStore()
+const auth = useAuthStore()
 const player = usePlayerStore()
 const mediaStore = useMediaStore()
 const queueStore = useQueueStore()
@@ -46,7 +48,7 @@ const mediaPlayerRef = ref<InstanceType<typeof MediaPlayer> | null>(null)
 const playerBridge = computed<MediaPlayerBridge | null>(
   () => mediaPlayerRef.value as unknown as MediaPlayerBridge | null,
 )
-const immersive = computed(() => player.expanded)
+const immersive = computed(() => player.expanded || player.desktopMiniMode)
 
 const onActiveWatchPage = computed(
   () => Boolean(player.session) && route.meta.mediaEntry === true && route.params.videoId === player.session?.videoId,
@@ -57,6 +59,7 @@ const showMiniPlayer = computed(
     settings.settings.enableMiniPlayer &&
     !!player.session &&
     !player.expanded &&
+    !player.desktopMiniMode &&
     route.path !== '/login' &&
     !onActiveWatchPage.value,
 )
@@ -167,6 +170,27 @@ watch(
   },
 )
 
+watch(
+  () => player.commandPaletteOpen,
+  (open) => {
+    if (!open || !player.desktopMiniMode) return
+    if (playerBridge.value?.toggleMiniMode) {
+      void playerBridge.value.toggleMiniMode()
+    } else {
+      player.setCommandPaletteOpen(false)
+    }
+  },
+)
+
+watch(
+  () => player.desktopMiniMode,
+  (mini) => {
+    if (mini && player.commandPaletteOpen) {
+      player.setCommandPaletteOpen(false)
+    }
+  },
+)
+
 useMobileNavigation()
 watchEffect(() => {
   document.documentElement.dataset.appearance = settings.settings.themeMode ?? (settings.settings.followSystem ? 'system' : 'light')
@@ -183,12 +207,21 @@ onBeforeUnmount(bootstrap.stop)
   </div>
   <div v-else-if="!app.ready" class="launch-state"><UiSpinner /></div>
   <template v-else>
-    <AppShell :has-player="settings.settings.enableMiniPlayer && !!player.session && !onActiveWatchPage" :mini-player-visible="showMiniPlayer" :immersive="immersive">
+    <AppShell
+      :has-player="settings.settings.enableMiniPlayer && !!player.session && !onActiveWatchPage"
+      :mini-player-visible="showMiniPlayer"
+      :immersive="immersive"
+      :authenticated="auth.status === 'authenticated'"
+      :user-name="auth.user?.displayName ?? ''"
+      :user-avatar-url="auth.user?.avatarId ?? ''"
+      :user-id="auth.user?.userId ?? ''"
+      :mobile-nav-position="settings.settings.mobileNavPosition"
+    >
       <RouterView v-slot="{ Component, route: pageRoute }">
         <PageTransition>
           <KeepAlive
-            :include="['HomePage', 'FollowingPage', 'SearchPage', 'HistoryPage', 'FavoritesPage', 'VideoDetailPage', 'SpacePage', 'SettingsPage']"
-            :max="14"
+            :include="['HomePage', 'FollowingPage', 'SearchPage', 'HistoryPage', 'FavoritesPage', 'SpacePage', 'SettingsPage']"
+            :max="7"
           >
             <component
               :is="Component"
@@ -212,6 +245,7 @@ onBeforeUnmount(bootstrap.stop)
             :current-queue-index="queueStore.currentIndex"
             :play-mode="queueStore.playMode"
             :auto-next="queueStore.autoNext"
+            :can-prev="player.canPrev"
             :can-next="player.canNext"
             :sleep-timer-mode="sleepTimer.mode"
             :sleep-timer-preset="sleepTimer.preset"
@@ -219,6 +253,7 @@ onBeforeUnmount(bootstrap.stop)
             :sleep-timer-fading="sleepTimer.fading"
             @open="openMiniPlayerVideo"
             @toggle="playerBridge?.togglePlayback?.()"
+            @prev="playerBridge?.playPrev?.()"
             @next="playerBridge?.playNext?.()"
             @close="closeMiniPlayer"
             @select-part="playerBridge?.selectPart?.($event)"
@@ -258,6 +293,16 @@ onBeforeUnmount(bootstrap.stop)
 
 <style>
 :root { font-family: "Inter", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif; font-synthesis: none; line-height: 1.5; color: var(--ink); background: var(--surface); color-scheme: light; --error: #b44137; }
+:root { --bottom-nav-offset: 0px; --mini-player-offset: 0px; --bottom-chrome-offset: 0px; }
+:root:has(.shell.has-mini-player) { --mini-player-offset: calc(3.5rem + env(safe-area-inset-bottom, 0px)); --bottom-chrome-offset: var(--mini-player-offset); }
+@media (max-width: 600px) {
+  :root:has(.shell.nav-mode-auto.has-bottom-nav) { --bottom-nav-offset: calc(3.25rem + env(safe-area-inset-bottom, 0px)); --bottom-chrome-offset: var(--bottom-nav-offset); }
+  :root:has(.shell.nav-mode-auto.has-bottom-nav.has-mini-player) { --mini-player-offset: 3.5rem; --bottom-chrome-offset: calc(var(--bottom-nav-offset) + var(--mini-player-offset)); }
+}
+@media (max-width: 750px) {
+  :root:has(.shell.nav-mode-bottom.has-bottom-nav) { --bottom-nav-offset: calc(3.25rem + env(safe-area-inset-bottom, 0px)); --bottom-chrome-offset: var(--bottom-nav-offset); }
+  :root:has(.shell.nav-mode-bottom.has-bottom-nav.has-mini-player) { --mini-player-offset: 3.5rem; --bottom-chrome-offset: calc(var(--bottom-nav-offset) + var(--mini-player-offset)); }
+}
 :root:has(.shell.immersive) { background: #000; }
 body { margin: 0; }
 html, body, #app { min-width: 320px; height: 100%; overflow: hidden; }

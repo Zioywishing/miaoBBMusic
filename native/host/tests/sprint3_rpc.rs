@@ -893,3 +893,102 @@ async fn sprint3_5_feature_switches_defaults_roundtrip_alias_sync_and_unknown_ke
     assert_eq!(ls["showDanmaku"], false);
     assert!(ls.get("unknownLegacyBlob").is_none());
 }
+
+#[tokio::test]
+async fn sprint5_settings_last_feed_category_and_mobile_nav_position_persist_and_validate() {
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("user-data.sqlite3");
+    let config = HostConfig {
+        platform: "desktop".into(),
+        data_dir: temp.path().to_path_buf(),
+        source_mode: None,
+    };
+
+    let host = NativeHost::with_parts(
+        config.clone(),
+        SqliteUserDataStore::open(&db_path).unwrap(),
+        Arc::new(Sprint3MockSource::new(false)),
+    )
+    .await
+    .unwrap();
+
+    // 1. Fresh DB defaults: mobileNavPosition == "auto", lastFeedCategory omitted, all 11 switches intact
+    let snap0 = unwrap_result(&envelope_call(&host, "app.getCoreSnapshot", json!({})).await);
+    assert_eq!(snap0["settings"]["mobileNavPosition"], "auto");
+    assert!(snap0["settings"].get("lastFeedCategory").is_none());
+    assert_eq!(snap0["settings"]["showHomeCategories"], false);
+    assert_eq!(snap0["settings"]["showFollowingNav"], false);
+    assert_eq!(snap0["settings"]["enableMiniPlayer"], true);
+
+    // 2. Valid enum values persist cleanly
+    let updated = unwrap_result(
+        &envelope_call(
+            &host,
+            "settings.update",
+            json!({
+                "lastFeedCategory": "music",
+                "mobileNavPosition": "bottom",
+            }),
+        )
+        .await,
+    );
+    assert_eq!(updated["lastFeedCategory"], "music");
+    assert_eq!(updated["mobileNavPosition"], "bottom");
+
+    // 3. Invalid enum strings or wrong types are silently ignored without overwriting valid values
+    let invalid = unwrap_result(
+        &envelope_call(
+            &host,
+            "settings.update",
+            json!({
+                "lastFeedCategory": "nonexistent-tab",
+                "mobileNavPosition": "left",
+            }),
+        )
+        .await,
+    );
+    assert_eq!(invalid["lastFeedCategory"], "music");
+    assert_eq!(invalid["mobileNavPosition"], "bottom");
+
+    let non_string = unwrap_result(
+        &envelope_call(
+            &host,
+            "settings.update",
+            json!({
+                "lastFeedCategory": 42,
+                "mobileNavPosition": false,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(non_string["lastFeedCategory"], "music");
+    assert_eq!(non_string["mobileNavPosition"], "bottom");
+    drop(host);
+
+    // 4. Persisted across restart in SQLite
+    let restarted = NativeHost::with_parts(
+        config,
+        SqliteUserDataStore::open(&db_path).unwrap(),
+        Arc::new(Sprint3MockSource::new(false)),
+    )
+    .await
+    .unwrap();
+    let snap1 = unwrap_result(&envelope_call(&restarted, "app.getCoreSnapshot", json!({})).await);
+    assert_eq!(snap1["settings"]["lastFeedCategory"], "music");
+    assert_eq!(snap1["settings"]["mobileNavPosition"], "bottom");
+
+    // 5. Passing null clears lastFeedCategory and resets mobileNavPosition back to "auto"
+    let reset = unwrap_result(
+        &envelope_call(
+            &restarted,
+            "settings.update",
+            json!({
+                "lastFeedCategory": null,
+                "mobileNavPosition": null,
+            }),
+        )
+        .await,
+    );
+    assert!(reset.get("lastFeedCategory").is_none());
+    assert_eq!(reset["mobileNavPosition"], "auto");
+}

@@ -247,6 +247,13 @@ const folders = computed(() => flatten(props.tree))
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(15.5rem, 1fr));
   gap: 2rem 1.25rem;
+  contain: layout style;
+}
+
+.favorites-grid > :deep(.video-tile) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 16rem;
+  overflow-clip-margin: 6px;
 }
 
 .remove-video {
@@ -312,6 +319,10 @@ const folders = computed(() => flatten(props.tree))
   .favorites-grid {
     grid-template-columns: 1fr;
     gap: 1.25rem;
+  }
+
+  .favorites-grid > :deep(.video-tile) {
+    contain-intrinsic-size: auto 5.5rem;
   }
 
   .remove-video {

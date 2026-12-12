@@ -237,7 +237,7 @@ onBeforeUnmount(unbindReclick)
 .up-chip.is-active .up-name { font-weight: 600; }
 .inline-banner { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .5rem 0; border-bottom: 1px solid var(--line); font-size: .8rem; color: var(--muted); }
 .feed-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(15.25rem, 1fr)); gap: 2rem 1.25rem; contain: layout style; }
-.feed-grid > :deep(.video-tile) { content-visibility: auto; contain-intrinsic-size: auto 16rem; }
+.feed-grid > :deep(.video-tile) { content-visibility: auto; contain-intrinsic-size: auto 16rem; overflow-clip-margin: 6px; }
 .feed-skeleton { display: grid; gap: .6rem; min-width: 0; align-content: start; contain: layout style; content-visibility: auto; contain-intrinsic-size: auto 16rem; }
 .infinite-sentinel { height: 1px; width: 100%; pointer-events: none; }
 .feed-loading { display: flex; align-items: center; justify-content: center; height: 2rem; padding: .5rem 0; }

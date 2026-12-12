@@ -8,6 +8,7 @@ import type {
 import type { MobileMediaCommand } from '@/hybrid/MobileHost'
 import { useSleepTimerController } from '@/pages/player/hooks/useSleepTimerController'
 import type { AutoNextTarget } from '@/pages/player/types'
+import { useAppStore } from '@/stores/app'
 import { useHistoryStore } from '@/stores/history'
 import { usePlayerStore } from '@/stores/player'
 import { useQueueStore } from '@/stores/queue'
@@ -16,6 +17,7 @@ import { useSleepTimerStore, type SleepTimerPreset } from '@/stores/sleepTimer'
 import { findActiveCueIndex, pickPreferredTrack, useSubtitlesStore } from '@/stores/subtitles'
 import {
   AppError,
+  type PracticeStudioTab,
   type VideoCardModel,
   type VideoPartModel,
   type VideoSeason,
@@ -53,6 +55,7 @@ export function findAdjacentSeasonEpisode(
 }
 
 export interface UseWebPlayerPageOptions {
+  posterUrl?: () => string
   parts?: () => VideoPartModel[]
   season?: () => VideoSeason | null
   nextRelated?: () => VideoCardModel | null
@@ -80,6 +83,7 @@ function mapDanmakuSendError(error: unknown): string {
 }
 
 export function useWebPlayerPage(services: NativeServices, options: UseWebPlayerPageOptions = {}) {
+  const appStore = useAppStore()
   const store = usePlayerStore()
   const settingsStore = useSettingsStore()
   const queueStore = useQueueStore()
@@ -164,8 +168,39 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     return fullscreenQueue
   }
 
-  const systemMedia = 'mediaSession' in navigator ? navigator.mediaSession : undefined
+  const systemMedia = typeof navigator !== 'undefined' && 'mediaSession' in navigator ? navigator.mediaSession : undefined
   let systemAnchor: { position: number; rate: number; time: number; state: string; epoch: number } | undefined
+  let lastMediaKeyAt = -Infinity
+  let lastMediaKeyGroup = ''
+  let unsubscribeEvents: (() => void) | undefined
+  let mediaKeysRegistered = false
+
+  function syncSystemMediaMetadata() {
+    if (!systemMedia || typeof MediaMetadata === 'undefined') return
+    const session = store.session
+    if (!session) {
+      systemMedia.metadata = null
+      return
+    }
+    const poster =
+      options.posterUrl?.() ||
+      (store.videoContext?.videoId === session.videoId ? store.videoContext.posterUrl : '') ||
+      ''
+    systemMedia.metadata = new MediaMetadata({
+      title: session.title,
+      artist: session.authorName,
+      album: 'MiaoMusic',
+      artwork: poster ? [{ src: poster }] : [],
+    })
+  }
+
+  function syncDesktopMediaKeys(active: boolean) {
+    if (active === mediaKeysRegistered) return
+    mediaKeysRegistered = active
+    if (typeof services.window?.setMediaKeysActive === 'function') {
+      void services.window.setMediaKeysActive(active).catch(() => {})
+    }
+  }
 
   function publishSystemMedia(value: WebPlayerSnapshot) {
     if (!systemMedia) return
@@ -1287,7 +1322,62 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     exitFullscreen() {
       return setFullscreen(false, true)
     },
+    async toggleMiniMode() {
+      const next = !store.desktopMiniMode
+      if (typeof services.window?.setMiniMode !== 'function') {
+        store.setDesktopMiniMode(false)
+        return
+      }
+      const res = await services.window.setMiniMode(next)
+      const applied = res.supported === false ? false : Boolean(res.enabled)
+      store.setDesktopMiniMode(applied)
+      if (applied && store.expanded) {
+        store.expanded = false
+      }
+    },
+    setStudioTab(tab: PracticeStudioTab) {
+      store.setLastStudioTab(tab)
+    },
     report,
+  }
+
+  function dispatchMediaCommand(
+    command: 'play' | 'pause' | 'toggle' | 'next' | 'prev' | 'stop',
+    _source: 'session' | 'desktop',
+  ) {
+    const group = command === 'play' || command === 'pause' || command === 'toggle' ? 'playback' : command
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
+    if (group === lastMediaKeyGroup && now - lastMediaKeyAt < 250) return
+    lastMediaKeyAt = now
+    lastMediaKeyGroup = group
+
+    if (command === 'toggle') {
+      actions.togglePlayback()
+    } else if (command === 'play') {
+      cancelAutoNext()
+      wanted.value = true
+      store.playbackIntent = true
+      if (!opening.value) {
+        if (snapshot.value?.state === 'idle') void bind(0)
+        else void action(() => services.player.play())
+      }
+    } else if (command === 'pause') {
+      cancelAutoNext()
+      wanted.value = false
+      store.playbackIntent = false
+      saveWatchHistory(true)
+      if (!opening.value) void action(() => services.player.pause())
+    } else if (command === 'stop') {
+      cancelAutoNext()
+      wanted.value = false
+      store.playbackIntent = false
+      saveWatchHistory(true)
+      if (!opening.value) void action(() => services.player.stop())
+    } else if (command === 'next') {
+      actions.playNext()
+    } else if (command === 'prev') {
+      actions.playPrev()
+    }
   }
 
   function mediaCommand(command: MobileMediaCommand, positionMs?: number) {
@@ -1300,23 +1390,27 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     window.__miaoMobileMediaCommand = mediaCommand
     store.attached = !!store.session
     if (systemMedia) {
-      systemMedia.metadata = new MediaMetadata({ title: store.session?.title ?? '', artist: store.session?.authorName ?? '' })
-      systemMedia.setActionHandler('play', () => {
-        if (snapshot.value?.state === 'idle') {
-          store.playbackIntent = true
-          void bind(0)
-        } else {
-          void action(() => services.player.play())
-        }
-      })
-      systemMedia.setActionHandler('pause', () => { void action(() => services.player.pause()) })
-      systemMedia.setActionHandler('stop', () => { void action(() => services.player.stop()) })
+      syncSystemMediaMetadata()
+      systemMedia.setActionHandler('play', () => dispatchMediaCommand('play', 'session'))
+      systemMedia.setActionHandler('pause', () => dispatchMediaCommand('pause', 'session'))
+      systemMedia.setActionHandler('stop', () => dispatchMediaCommand('stop', 'session'))
       systemMedia.setActionHandler('seekto', event => { if (event.seekTime !== undefined) void actions.seek(event.seekTime * 1000) })
       systemMedia.setActionHandler('seekbackward', event => { void actions.seek((snapshot.value?.positionMs ?? 0) - (event.seekOffset ?? 10) * 1000) })
       systemMedia.setActionHandler('seekforward', event => { void actions.seek((snapshot.value?.positionMs ?? 0) + (event.seekOffset ?? 10) * 1000) })
-      systemMedia.setActionHandler('nexttrack', () => { actions.playNext() })
-      systemMedia.setActionHandler('previoustrack', () => { actions.playPrev() })
+      systemMedia.setActionHandler('nexttrack', () => dispatchMediaCommand('next', 'session'))
+      systemMedia.setActionHandler('previoustrack', () => dispatchMediaCommand('prev', 'session'))
     }
+    if (typeof services.events?.subscribe === 'function') {
+      unsubscribeEvents = services.events.subscribe((event) => {
+        const raw = event as { topic: string; payload?: unknown }
+        if (raw.topic !== 'desktop.mediaKey') return
+        const cmd = (raw.payload as { command?: string } | undefined)?.command
+        if (cmd === 'toggle' || cmd === 'next' || cmd === 'prev' || cmd === 'stop') {
+          dispatchMediaCommand(cmd, 'desktop')
+        }
+      })
+    }
+    syncDesktopMediaKeys(appStore.platform === 'desktop' && Boolean(store.session))
     void loadDanmaku(store.session?.partId)
     void loadSubtitles()
     void loadBookmarks()
@@ -1331,9 +1425,8 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     cancelAutoNext()
     if (mounted) {
       store.attached = !!store.session
-      if (systemMedia && store.session) {
-        systemMedia.metadata = new MediaMetadata({ title: store.session.title, artist: store.session.authorName })
-      }
+      syncSystemMediaMetadata()
+      syncDesktopMediaKeys(appStore.platform === 'desktop' && Boolean(store.session))
       void bind()
     }
   })
@@ -1444,6 +1537,15 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     activeCueIndex.value >= 0 ? (subtitlesStore.cues[activeCueIndex.value]?.text ?? '') : '',
   )
 
+  watch(
+    () => [appStore.platform, Boolean(store.session), options.posterUrl?.() ?? ''] as const,
+    ([platform, hasSession]) => {
+      if (!mounted) return
+      syncSystemMediaMetadata()
+      syncDesktopMediaKeys(platform === 'desktop' && hasSession)
+    },
+  )
+
   watchEffect(() => {
     rememberSessionMeta()
     store.setActiveSubtitleText(activeSubtitleText.value)
@@ -1475,6 +1577,15 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       systemMedia.playbackState = 'none'
       systemMedia.metadata = null
     }
+    unsubscribeEvents?.()
+    unsubscribeEvents = undefined
+    syncDesktopMediaKeys(false)
+    if (store.desktopMiniMode) {
+      store.setDesktopMiniMode(false)
+      if (typeof services.window?.setMiniMode === 'function') {
+        void services.window.setMiniMode(false).catch(() => {})
+      }
+    }
     store.attached = false
     store.expanded = false
     if (requestedNativeFullscreen) void setFullscreen(false, true)
@@ -1502,6 +1613,9 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       audioQualities: (selection.value?.audioQualities ?? []).map(value => ({ value, label: audioQuality(value) })).reverse(),
       audioQuality: selection.value?.audioQuality ?? 0,
       fullscreen: store.expanded,
+      desktopMiniMode: store.desktopMiniMode,
+      desktopMiniSupported: appStore.platform === 'desktop',
+      lastStudioTab: store.lastStudioTab,
       qualityPending: opening.value,
       playbackBuffering: playbackBuffering.value,
       waitReason: snapshot.value?.waitReason ?? undefined,

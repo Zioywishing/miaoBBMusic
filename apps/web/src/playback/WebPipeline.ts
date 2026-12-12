@@ -19,6 +19,7 @@ export class WebPipeline {
   private stageVisible = true
   private visible = !document.hidden
   private videoCatchingUp = false
+  private videoPendingResume = false
   private videoGeneration = 0
   private lastDeviceTime = 0
   private preferredTopology = ''; private resolvedGraph: unknown; private horizon = 0; private videoEnded = false; private source?: any; private analyser?: AnalyserNode; private opening?: WebPlayerOpen; private diagnostics = false; private control = Promise.resolve<unknown>(undefined)
@@ -51,6 +52,7 @@ export class WebPipeline {
     if (!nextVisible) {
       this.visible = false
       this.videoCatchingUp = false
+      this.videoPendingResume = false
       this.videoGeneration++
       this.clearVideo()
       this.worker?.postMessage({ type: 'video-pause', epoch: this.value.epoch })
@@ -63,11 +65,28 @@ export class WebPipeline {
     this.clearVideo()
     this.videoEnded = false
     if (this.source && this.value.state !== 'idle') {
+      if (this.value.desired === 'paused') {
+        this.videoCatchingUp = false
+        this.videoPendingResume = true
+        const frameFresh = this.lastDrawn >= 0 && Math.abs(this.lastDrawn - position) <= 0.15
+        if (!frameFresh) {
+          this.worker?.postMessage({
+            type: 'video-resume',
+            position,
+            epoch: this.value.epoch,
+            videoGeneration: this.videoGeneration,
+            singleFrame: true,
+          })
+        }
+        return
+      }
+      this.videoPendingResume = false
       this.videoCatchingUp = true
       this.sendControl()
       this.worker?.postMessage({ type: 'video-resume', position, epoch: this.value.epoch, videoGeneration: this.videoGeneration })
     } else {
       this.videoCatchingUp = false
+      this.videoPendingResume = false
       this.worker?.postMessage({ type: 'video-resume', position, epoch: this.value.epoch, videoGeneration: this.videoGeneration })
     }
   }
@@ -176,7 +195,7 @@ export class WebPipeline {
     this.control=run.catch(()=>{});await run
   }
   private async restart(position: number) {
-    this.clearVideo(); this.value.epoch++; this.videoGeneration++; this.videoCatchingUp = false; this.lastDrawn = -1; this.videoEnded = false; this.horizon = position; this.clock = { position, time: this.audio!.currentTime, playing: false }; this.value.positionMs = position * 1000; this.value.error = null;this.timeline.reset(position);this.outputState='paused'
+    this.clearVideo(); this.value.epoch++; this.videoGeneration++; this.videoCatchingUp = false; this.videoPendingResume = false; this.lastDrawn = -1; this.videoEnded = false; this.horizon = position; this.clock = { position, time: this.audio!.currentTime, playing: false }; this.value.positionMs = position * 1000; this.value.error = null;this.timeline.reset(position);this.outputState='paused'
     this.output!.port.postMessage({ type: 'reset', epoch: this.value.epoch, position }); this.value.state = this.value.desired === 'playing' ? 'buffering' : 'paused'
     try {
       try { await this.rpc('open', { epoch: this.value.epoch, source: this.source, position, visible: this.visible, videoGeneration: this.videoGeneration }) }
@@ -203,7 +222,7 @@ export class WebPipeline {
       return { ...this.snapshot(), selection: source.selection, contentIdentity: source.contentIdentity }
     }
     if (method === 'player.pause') { this.clock.position = this.position(); this.clock.time = this.audio?.currentTime ?? 0; this.clock.playing = false; this.value.desired = 'paused'; if (this.value.state !== 'idle' && this.value.state !== 'error') this.value.state = 'paused'; this.sendControl() }
-    if (method === 'player.play') { if(this.value.state==='error')throw Error(this.value.error??'PLAYER_ERROR'); if (!this.source) throw Error('PLAYER_NOT_OPEN'); await this.initializeAudio();const ended=this.snapshot().state==='ended'; this.value.desired = 'playing'; this.value.state = 'buffering';if(ended){this.refreshBudget=1;await this.restart(0)} this.sendControl(); this.draw() }
+    if (method === 'player.play') { if(this.value.state==='error')throw Error(this.value.error??'PLAYER_ERROR'); if (!this.source) throw Error('PLAYER_NOT_OPEN'); await this.initializeAudio();const ended=this.snapshot().state==='ended'; this.value.desired = 'playing'; this.value.state = 'buffering'; if(ended){this.refreshBudget=1;await this.restart(0)} else if (this.videoPendingResume && this.visible) { this.videoPendingResume = false; this.videoCatchingUp = true; this.videoGeneration++; this.worker?.postMessage({ type: 'video-resume', position: this.position(), epoch: this.value.epoch, videoGeneration: this.videoGeneration }) } this.sendControl(); this.draw() }
     if (method === 'player.seek') { if (!Number.isFinite(p.positionMs)) throw Error('INVALID_POSITION'); if (this.source) await this.restart(Math.max(0, Math.min(p.positionMs / 1000, this.value.durationMs / 1000))) }
     if (method === 'player.volume') { if (!Number.isFinite(p.volume) || p.volume < 0 || p.volume > 1) throw Error('INVALID_VOLUME'); this.value.volume = p.volume; this.sendControl() }
     if (method === 'player.rate') { if (!Number.isFinite(p.rate) || p.rate < .5 || p.rate > 2) throw Error('INVALID_RATE'); this.clock.position = this.position(); this.clock.time = this.audio?.currentTime ?? 0; this.value.rate = p.rate; this.sendControl() }
@@ -216,7 +235,7 @@ export class WebPipeline {
       else { const prepared=await this.rpc('prepare', { nodes, edges, source:this.opening }); this.resolvedGraph=prepared.resolvedGraph; nodes.splice(0,nodes.length,...prepared.nodes); if (this.source) await this.restart(this.position()) }
       this.preferredTopology=preference; this.value.nodes = nodes; this.value.edges = edges; this.value.graphRevision!++; this.value.graphState = 'ready'
     }
-    if (method === 'player.stop') { this.clock.position=this.position();this.clock.time=this.audio?.currentTime??0;this.value.epoch++;this.timeline.reset(this.clock.position);this.output?.port.postMessage({type:'reset',epoch:this.value.epoch,position:this.clock.position});this.value.desired = 'paused'; this.value.state = 'idle'; this.clock.playing = false; this.sendControl(); this.clearVideo(); if (this.worker) await this.rpc('stop'); if (this.source) await this.host('media.release', { sourceId: this.source.sourceId }); this.source = undefined; this.opening = undefined }
+    if (method === 'player.stop') { this.clock.position=this.position();this.clock.time=this.audio?.currentTime??0;this.value.epoch++;this.timeline.reset(this.clock.position);this.output?.port.postMessage({type:'reset',epoch:this.value.epoch,position:this.clock.position});this.videoPendingResume = false; this.videoCatchingUp = false; this.value.desired = 'paused'; this.value.state = 'idle'; this.clock.playing = false; this.sendControl(); this.clearVideo(); if (this.worker) await this.rpc('stop'); if (this.source) await this.host('media.release', { sourceId: this.source.sourceId }); this.source = undefined; this.opening = undefined }
     if (method === 'player.reportOutputFailure') this.fail(p.error)
     return this.snapshot()
   }

@@ -435,4 +435,114 @@ describe('WebPipeline pure playback core, visibility, and ended guard', () => {
     expect(transportRequest).not.toHaveBeenCalled()
   })
 
+  it('uses singleFrame video-resume without restart() when returning visible while paused, then resumes full decode on play', async () => {
+    const mocks = installWebMediaMocks()
+    const host = createHostStub()
+    const pipeline = new WebPipeline(host)
+
+    const opened = await pipeline.request('player.open', {
+      videoId: 'v-paused',
+      partId: 'p1',
+      quality: 80,
+      autoplay: false,
+      positionMs: 12_000,
+    })
+    const worker = mocks.createdWorkers[0]!
+    const worklet = mocks.createdWorklets[0]!
+    const initialEpoch = opened.epoch
+    expect(pipeline.snapshot().state).toBe('paused')
+
+    // Hide while paused (e.g. background/AudioFocus)
+    await pipeline.request('player.visibility', { visible: false })
+    const resumeBeforeShow = worker.posted.filter((m) => m.type === 'video-resume').length
+
+    // Return visible while still paused & canvas has no fresh frame -> singleFrame: true, 0 epoch bump, stays paused
+    await pipeline.request('player.visibility', { visible: true })
+    const resumesAfterShow = worker.posted.filter((m) => m.type === 'video-resume')
+    expect(resumesAfterShow).toHaveLength(resumeBeforeShow + 1)
+    expect(resumesAfterShow.at(-1)).toMatchObject({
+      type: 'video-resume',
+      epoch: initialEpoch,
+      singleFrame: true,
+    })
+    expect(resumesAfterShow.at(-1).position).toBeCloseTo(12, 1)
+    expect(pipeline.snapshot().epoch).toBe(initialEpoch)
+    expect(pipeline.snapshot().state).toBe('paused')
+    expect(worker.posted.filter((m) => m.type === 'open')).toHaveLength(1)
+
+    // Press play -> hands off cleanly to full continuous video-resume (no singleFrame) without restart()
+    await pipeline.request('player.play')
+    const resumesAfterPlay = worker.posted.filter((m) => m.type === 'video-resume')
+    expect(resumesAfterPlay).toHaveLength(resumeBeforeShow + 2)
+    expect(resumesAfterPlay.at(-1).singleFrame).toBeUndefined()
+    expect(resumesAfterPlay.at(-1).epoch).toBe(initialEpoch)
+    expect(pipeline.snapshot().epoch).toBe(initialEpoch)
+    expect(worklet.portMessages.filter((m) => m.type === 'control').at(-1).horizon).toBe(Infinity)
+    expect(worker.posted.filter((m) => m.type === 'open')).toHaveLength(1)
+  })
+
+  it('skips even singleFrame decode on paused visibility return when lastDrawn frame is already fresh within 0.15s', async () => {
+    const mocks = installWebMediaMocks()
+    const host = createHostStub()
+    const pipeline = new WebPipeline(host)
+
+    const rafCallbacks: FrameRequestCallback[] = []
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      rafCallbacks.push(cb)
+      return rafCallbacks.length
+    })
+    vi.stubGlobal('cancelAnimationFrame', vi.fn())
+
+    const drawImage = vi.fn()
+    const canvas = {
+      width: 0,
+      height: 0,
+      getContext: () => ({ drawImage }),
+    } as unknown as HTMLCanvasElement
+    pipeline.attach(canvas)
+
+    const opened = await pipeline.request('player.open', {
+      videoId: 'v-fresh',
+      partId: 'p1',
+      quality: 80,
+      autoplay: false,
+      positionMs: 5_000,
+    })
+    const worker = mocks.createdWorkers[0]!
+    const openMsg = worker.posted.find((m) => m.type === 'open')
+
+    // Deliver and draw frame at 5.0s so lastDrawn = 5.0
+    const closeFrame = vi.fn()
+    worker.onmessage?.({
+      data: {
+        type: 'video',
+        epoch: opened.epoch,
+        id: 501,
+        videoGeneration: openMsg.videoGeneration,
+        timestamp: 5.0,
+        frame: {
+          duration: 33333,
+          displayWidth: 1280,
+          displayHeight: 720,
+          colorSpace: { transfer: 'bt709' },
+          close: closeFrame,
+        },
+      },
+    })
+    while (rafCallbacks.length) rafCallbacks.shift()!(16)
+    expect(drawImage).toHaveBeenCalledTimes(1)
+
+    // Hide & show while paused at 5.0s -> frameFresh === true -> ZERO video-resume posted!
+    await pipeline.request('player.visibility', { visible: false })
+    const resumesBefore = worker.posted.filter((m) => m.type === 'video-resume').length
+    await pipeline.request('player.visibility', { visible: true })
+    expect(worker.posted.filter((m) => m.type === 'video-resume')).toHaveLength(resumesBefore)
+    expect(pipeline.snapshot().state).toBe('paused')
+
+    // Play -> resumes full video decode cleanly
+    await pipeline.request('player.play')
+    const resumesAfterPlay = worker.posted.filter((m) => m.type === 'video-resume')
+    expect(resumesAfterPlay).toHaveLength(resumesBefore + 1)
+    expect(resumesAfterPlay.at(-1).singleFrame).toBeUndefined()
+  })
 })

@@ -5,7 +5,7 @@ import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { useStorageStore } from '@/stores/storage'
 import { useSubtitlesStore } from '@/stores/subtitles'
-import type { FeatureSwitchKey, ThemeMode } from '@/types/app'
+import type { FeatureSwitchKey, MobileNavPosition, ThemeMode } from '@/types/app'
 
 export function useSettingsPage(services: NativeServices, navigate: (path: string) => void = () => undefined) {
   const settingsStore = useSettingsStore()
@@ -18,6 +18,7 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
   const loaded = ref(false)
   const loading = ref(false)
   const appearancePending = ref(false)
+  const mobileNavPending = ref(false)
   const autoNextPending = ref(false)
   const resumePending = ref(false)
   const logoutPending = ref(false)
@@ -46,6 +47,22 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
       message.value = '外观设置保存失败，请重试。'
     } finally {
       appearancePending.value = false
+    }
+  }
+
+  async function setMobileNavPosition(mobileNavPosition: MobileNavPosition) {
+    if (mobileNavPending.value) return
+    const previous = { ...settingsStore.settings }
+    mobileNavPending.value = true
+    message.value = ''
+    settingsStore.patch({ mobileNavPosition })
+    try {
+      settingsStore.replace(await services.settings.update({ mobileNavPosition }))
+    } catch {
+      settingsStore.replace(previous)
+      message.value = '导航位置设置保存失败，请重试。'
+    } finally {
+      mobileNavPending.value = false
     }
   }
 
@@ -85,6 +102,7 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
       finally { loading.value = false }
     },
     setThemeMode,
+    setMobileNavPosition,
     setAppearance(value: boolean | ThemeMode) {
       const themeMode: ThemeMode = typeof value === 'boolean' ? (value ? 'system' : 'light') : value
       return setThemeMode(themeMode)
@@ -168,6 +186,7 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
         loaded: loaded.value,
         loading: loading.value,
         appearancePending: appearancePending.value,
+        mobileNavPending: mobileNavPending.value,
         autoNextPending: autoNextPending.value,
         resumePending: resumePending.value,
         logoutPending: logoutPending.value,
@@ -187,6 +206,7 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
         showCommentBadges: s.showCommentBadges,
         showResumePrompt: s.showResumePrompt,
         showFollowingNav: s.showFollowingNav,
+        mobileNavPosition: s.mobileNavPosition,
         busy: busy.value,
       }
     }),

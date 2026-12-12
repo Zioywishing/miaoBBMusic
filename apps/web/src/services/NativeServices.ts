@@ -44,6 +44,7 @@ import {
   type AuthState,
   type FavoriteTreeNode,
   type FavoriteVideoModel,
+  type MobileNavPosition,
   type PlayerSession,
   type SearchDuration,
   type SearchOrder,
@@ -96,6 +97,7 @@ import type { SubtitleFetchModel, SubtitleTracksModel } from '@/types/subtitles'
 const VALID_THEME_MODES = new Set<ThemeMode>(['system', 'light', 'dark'])
 const VALID_PLAY_MODES = new Set<PlayMode>(['order', 'single', 'loop', 'shuffle'])
 const VALID_FEED_CATEGORIES = new Set<FeedCategory>(['rcmd', 'popular', 'music', 'cover', 'performance', 'live'])
+const VALID_MOBILE_NAV_POSITIONS = new Set<MobileNavPosition>(['auto', 'bottom', 'top'])
 
 function mapVideo(dto: VideoSummaryDto): VideoCardModel {
   const video: VideoCardModel = {
@@ -332,6 +334,12 @@ function mapSettings(dto: SettingsDto): AppSettings {
     showCommentBadges: typeof dto.showCommentBadges === 'boolean' ? dto.showCommentBadges : false,
     showResumePrompt: typeof dto.showResumePrompt === 'boolean' ? dto.showResumePrompt : false,
     showFollowingNav: typeof dto.showFollowingNav === 'boolean' ? dto.showFollowingNav : false,
+    lastFeedCategory: dto.lastFeedCategory !== undefined && VALID_FEED_CATEGORIES.has(dto.lastFeedCategory)
+      ? dto.lastFeedCategory
+      : 'rcmd',
+    mobileNavPosition: dto.mobileNavPosition !== undefined && VALID_MOBILE_NAV_POSITIONS.has(dto.mobileNavPosition)
+      ? dto.mobileNavPosition
+      : 'auto',
   }
 }
 
@@ -489,7 +497,7 @@ export class NativeServices {
     this.#transport = transport
     this.#pipelineFactory = pipelineFactory
     this.#transport.subscribe((event) => {
-      void this.#emit({ topic: event.topic, sequence: this.#nextSequence() })
+      void this.#emit({ topic: event.topic, sequence: this.#nextSequence(), payload: (event as { payload?: unknown }).payload })
     })
   }
 
@@ -892,6 +900,15 @@ export class NativeServices {
         }
         return mapSettings(await this.#transport.request('settings.update', wirePatch))
       }),
+  }
+
+  readonly window = {
+    setMiniMode: (enabled: boolean): Promise<{ enabled: boolean; supported?: boolean }> =>
+      call(() => this.#transport.request('window.miniMode', { enabled }))
+        .catch(() => ({ enabled: false, supported: false })),
+    setMediaKeysActive: (active: boolean): Promise<{ active: boolean; registered?: string[] }> =>
+      call(() => this.#transport.request('window.mediaKeysActive', { active }))
+        .catch(() => ({ active: false })),
   }
 
   readonly cache = {
