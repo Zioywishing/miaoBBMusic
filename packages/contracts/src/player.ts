@@ -50,7 +50,7 @@ export interface WebPlayerMethods {
   'player.getGraph': { request: Record<string, never>; response: { nodes: ProcessingNodeSelection[]; edges?: ProcessingGraphEdge[] | null; graphRevision: number; source?: WebPlayerOpen | null; resolvedGraph?: { nodes: ProcessingNodeSelection[]; edges: ProcessingGraphEdge[] } } }
   'player.attachVideo': { request: Record<string, never>; response: { attached: boolean } }
   'player.visibility': { request: { visible: boolean }; response: WebPlayerSnapshot }
-  'player.fullscreen': { request: { fullscreen: boolean }; response: { fullscreen: boolean } }
+  'player.fullscreen': { request: { fullscreen: boolean; restore?: boolean }; response: { fullscreen: boolean; locked?: boolean } }
   'player.detachVideo': { request: Record<string, never>; response: { attached: boolean } }
   'player.videoLayout': { request: { x: number; y: number; width: number; height: number; visible: boolean }; response: { attached: boolean } }
 }

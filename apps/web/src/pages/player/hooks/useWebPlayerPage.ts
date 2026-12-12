@@ -3,7 +3,6 @@ import type { NativeServices } from '@/services/NativeServices'
 import type { WebPlayerSnapshot, ProcessingNodeSelection, ProcessingGraphEdge } from '@contracts/player'
 import { usePlayerStore } from '@/stores/player'
 import type { MobileMediaCommand } from '@/hybrid/MobileHost'
-import { registerBackHandler } from '@/app/navigation/back'
 
 export function useWebPlayerPage(services: NativeServices) {
   const store = usePlayerStore()
@@ -12,7 +11,18 @@ export function useWebPlayerPage(services: NativeServices) {
   const selection = ref<{ videoQualities: number[]; audioQualities: number[]; audioQuality: number }>()
   const nodes = ref<ProcessingNodeSelection[]>([])
   const edges = ref<ProcessingGraphEdge[] | null>(null)
-  const fullscreen = ref(false)
+  let fullscreenQueue = Promise.resolve(), requestedNativeFullscreen = false
+  function setFullscreen(enabled: boolean, restore = false) {
+    // The player stage is independent of the Android application's system bars.
+    store.expanded = enabled
+    fullscreenQueue = fullscreenQueue.then(async () => {
+      if (!mounted && !restore) return
+      if (enabled) requestedNativeFullscreen = true
+      await services.player.fullscreen(enabled, restore || !enabled)
+      if (!enabled) requestedNativeFullscreen = false
+    }).catch(() => { if (mounted) { store.expanded = false; message.value = '暂时无法切换全屏。' } })
+    return fullscreenQueue
+  }
   const systemMedia = 'mediaSession' in navigator ? navigator.mediaSession : undefined
   let systemAnchor: { position: number; rate: number; time: number; state: string; epoch: number } | undefined
   function publishSystemMedia(value: WebPlayerSnapshot) {
@@ -107,7 +117,9 @@ export function useWebPlayerPage(services: NativeServices) {
     cyclePlaybackRate() { const rates = [1, 1.25, 1.5, 2]; rate.value = rates[(rates.indexOf(rate.value) + 1) % rates.length]!; return action(() => services.player.rate(rate.value)) },
     async setNodes(value: ProcessingNodeSelection[]) { if (!await action(() => services.player.setNodes(value, snapshot.value?.graphRevision))) throw new Error(message.value) },
     async setGraph(value: ProcessingNodeSelection[], connections: ProcessingGraphEdge[], revision?: number) { if (await action(() => services.player.setGraph(value, connections, revision ?? snapshot.value?.graphRevision))) { nodes.value = value; edges.value = connections } else throw new Error(message.value) },
-    async fullscreen() { try { const result = await services.player.fullscreen(!fullscreen.value); fullscreen.value = result.fullscreen } catch (error) { report(error) } },
+    fullscreen() { return setFullscreen(!store.expanded) },
+    exitFullscreen() { return setFullscreen(false, true) },
+    setPlaybackRate(value: number) { rate.value = value; return action(() => services.player.rate(value)) },
     report,
   }
   function mediaCommand(command: MobileMediaCommand, positionMs?: number) {
@@ -116,6 +128,7 @@ export function useWebPlayerPage(services: NativeServices) {
   }
   onMounted(() => {
     mounted = true; window.__miaoMobileMediaCommand = mediaCommand
+    store.attached = !!store.session
     if (systemMedia) {
       systemMedia.metadata = new MediaMetadata({ title: store.session?.title ?? '', artist: store.session?.authorName ?? '' })
       systemMedia.setActionHandler('play', () => { if (snapshot.value?.state === 'idle') { store.playbackIntent = true; void bind(0) } else void action(() => services.player.play()) })
@@ -127,13 +140,13 @@ export function useWebPlayerPage(services: NativeServices) {
     }
     void services.player.graph().then(value => { nodes.value = value.nodes; edges.value = value.edges ?? null }).then(() => bind()).catch(report)
   })
-  const removeFullscreenBack = registerBackHandler(() => { if (!fullscreen.value) return false; void actions.fullscreen(); return true })
   watch(() => store.session?.sessionId, () => { if (mounted) void bind() })
   onUnmounted(() => {
     mounted = false; generation++; clearTimeout(poll)
-    removeFullscreenBack()
     if (systemMedia) { for (const action of ['play', 'pause', 'stop', 'seekto', 'seekbackward', 'seekforward'] as MediaSessionAction[]) systemMedia.setActionHandler(action, null); systemMedia.playbackState = 'none'; systemMedia.metadata = null }
-    if (fullscreen.value) void services.player.fullscreen(false).catch(() => {})
+    store.attached = false
+    store.expanded = false
+    if (requestedNativeFullscreen) void setFullscreen(false, true)
     if (window.__miaoMobileMediaCommand === mediaCommand) delete window.__miaoMobileMediaCommand
     void services.player.stop().finally(() => services.player.detachVideo()).catch(() => {})
   })
@@ -142,7 +155,7 @@ export function useWebPlayerPage(services: NativeServices) {
     epoch: snapshot.value?.epoch ?? 0, outputGeneration: snapshot.value?.outputGeneration ?? 0, videoWidth: snapshot.value?.videoWidth, videoHeight: snapshot.value?.videoHeight,
     videoQualities: (selection.value?.videoQualities ?? []).map(value => ({ value, label: videoQuality(value) })).reverse(),
     audioQualities: (selection.value?.audioQualities ?? []).map(value => ({ value, label: audioQuality(value) })).reverse(), audioQuality: selection.value?.audioQuality ?? 0,
-    qualityPending: opening.value, playbackBuffering: opening.value || ['preparing', 'seeking', 'buffering'].includes(snapshot.value?.state ?? ''),
+    fullscreen: store.expanded, qualityPending: opening.value, playbackBuffering: opening.value || ['preparing', 'seeking', 'buffering'].includes(snapshot.value?.state ?? ''),
     waitReason: snapshot.value?.waitReason ?? undefined, playbackError: message.value, playbackFailed: snapshot.value?.state === 'error', desiredPlaying: wanted.value,
     volume: volume.value, volumeLabel: `${Math.round(volume.value * 100)}%`, playbackRateLabel: `${rate.value}×`, nodes: nodes.value, edges: edges.value, graphRevision: snapshot.value?.graphRevision ?? 0,
   })) }

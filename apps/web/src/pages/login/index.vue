@@ -10,4 +10,4 @@ const { vm, actions } = useLoginPage(useServices(), (path) => { void router.repl
 onMounted(() => { if (vm.value.status !== 'authenticated') void actions.start() })
 onBeforeUnmount(actions.stop)
 </script>
-<template><PageFrame :ready="!!vm.qrImageUrl || !!vm.errorMessage || vm.status === 'authenticated'"><LoginPageView :status="vm.status" :qr-image-url="vm.qrImageUrl" :error-message="vm.errorMessage" @start="actions.start" @poll="actions.poll" /></PageFrame></template>
+<template><PageFrame :ready="!!vm.qrImageUrl || !!vm.errorMessage || vm.status === 'authenticated'"><LoginPageView :status="vm.status" :requesting="vm.requesting" :refreshing="vm.refreshing" :qr-image-url="vm.qrImageUrl" :error-message="vm.errorMessage" @start="actions.start" @poll="actions.poll" /></PageFrame></template>

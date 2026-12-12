@@ -24,6 +24,5 @@ export function handleBack(router: Router, fallback?: string): boolean {
     return true
   }
   for (const handler of [...handlers].reverse()) if (handler()) return true
-  if (document.fullscreenElement) { void document.exitFullscreen().catch(() => undefined); return true }
   return navigateBack(router, fallback)
 }

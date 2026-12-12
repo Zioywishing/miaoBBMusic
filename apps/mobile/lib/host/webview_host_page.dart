@@ -6,9 +6,9 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:miaobbmusic_mobile/host/bundled_web_server.dart';
 import 'package:miaobbmusic_mobile/host/host_config.dart';
-import 'package:miaobbmusic_mobile/host/fullscreen_webview_page.dart';
 import 'package:miaobbmusic_mobile/host/hybrid_envelope_codec.dart';
 import 'package:miaobbmusic_mobile/host/mobile_playback_state.dart';
+import 'package:miaobbmusic_mobile/host/mobile_appearance.dart';
 import 'package:miaobbmusic_mobile/native/ffi_native_bridge.dart';
 import 'package:miaobbmusic_mobile/native/native_host_bridge.dart';
 import 'package:path_provider/path_provider.dart';
@@ -16,9 +16,10 @@ import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 
 class WebViewHostPage extends StatefulWidget {
-  const WebViewHostPage({required this.config, super.key});
+  const WebViewHostPage({required this.config, this.onAppearanceChanged, super.key});
 
   final HostConfig config;
+  final ValueChanged<MobileAppearance>? onAppearanceChanged;
 
   @override
   State<WebViewHostPage> createState() => _WebViewHostPageState();
@@ -30,13 +31,38 @@ class _WebViewHostPageState extends State<WebViewHostPage> with WidgetsBindingOb
   BundledWebServer? _webServer;
   Object? _initializationError;
   bool _handlingBack = false;
-  Route<void>? _fullscreenRoute;
-  bool _fullscreen = false;
+  bool _fullscreen = defaultTargetPlatform == TargetPlatform.android;
+  bool? _fullscreenOrigin;
+  Timer? _systemBarsTimer;
+
+  Future<void> _restoreAndroidImmersiveMode() async {
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    if (!mounted) return;
+    // Keep the native insets policy effective on target SDKs enforcing edge-to-edge.
+    await const MethodChannel('miaobb/native-tools')
+        .invokeMethod<bool>('setPlayerFullscreen', true);
+  }
+
+  @override
+  void didChangeMetrics() {
+    if (defaultTargetPlatform != TargetPlatform.android) return;
+    _systemBarsTimer?.cancel();
+    // Android temporarily locks system UI visibility after dismissing the IME.
+    if (View.of(context).viewInsets.bottom == 0) {
+      _systemBarsTimer = Timer(const Duration(milliseconds: 1100), () {
+        if (!mounted || View.of(context).viewInsets.bottom != 0) return;
+        unawaited(_restoreAndroidImmersiveMode());
+      });
+    }
+  }
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      unawaited(_restoreAndroidImmersiveMode());
+    }
     const MethodChannel('miaobb/native-tools').setMethodCallHandler((
       call,
     ) async {
@@ -49,7 +75,12 @@ class _WebViewHostPageState extends State<WebViewHostPage> with WidgetsBindingOb
     unawaited(_initialize());
   }
 
-  Future<void> _handlePlaybackState(JavaScriptMessage message) async {
+  Future<void> _handleHostMessage(JavaScriptMessage message) async {
+    final appearance = decodeMobileAppearance(message.message);
+    if (appearance != null) {
+      widget.onAppearanceChanged?.call(appearance);
+      return;
+    }
     if (defaultTargetPlatform != TargetPlatform.android) return;
     final state = decodeMobilePlaybackState(message.message);
     if (state == null) return;
@@ -77,7 +108,9 @@ class _WebViewHostPageState extends State<WebViewHostPage> with WidgetsBindingOb
         sourceMode: widget.config.sourceMode,
       );
       webServer = widget.config.isBundledAsset
-          ? await BundledWebServer.start()
+          ? await BundledWebServer.start(
+              port: const int.fromEnvironment('MIAOBB_WEB_PORT', defaultValue: 39177),
+            )
           : null;
       final Uri loadedWebUri = webServer?.entryUri ?? widget.config.webUri;
       final WebViewController controller = WebViewController()
@@ -85,7 +118,7 @@ class _WebViewHostPageState extends State<WebViewHostPage> with WidgetsBindingOb
         ..setBackgroundColor(Colors.transparent)
         ..addJavaScriptChannel(
           'MiaoHost',
-          onMessageReceived: _handlePlaybackState,
+          onMessageReceived: _handleHostMessage,
         )
         ..addJavaScriptChannel(
           'MiaoNative',
@@ -120,26 +153,9 @@ class _WebViewHostPageState extends State<WebViewHostPage> with WidgetsBindingOb
       if (platformController is AndroidWebViewController) {
         await platformController.setMediaPlaybackRequiresUserGesture(false);
         await platformController.setCustomWidgetCallbacks(
-          onShowCustomWidget: (widget, onHide) {
-            if (!mounted || _fullscreenRoute != null) {
-              onHide();
-              return;
-            }
-            final route = MaterialPageRoute<void>(
-              builder: (_) => FullscreenWebViewPage(
-                onExit: () => unawaited(_handleBack(exitFullscreen: onHide)),
-                child: widget,
-              ),
-              fullscreenDialog: true,
-            );
-            _fullscreenRoute = route;
-            unawaited(Navigator.of(context).push(route));
-          },
-          onHideCustomWidget: () {
-            final route = _fullscreenRoute;
-            _fullscreenRoute = null;
-            if (route?.isActive == true) route!.navigator?.removeRoute(route);
-          },
+          // Playback stays in the existing WebView and uses the host window.
+          onShowCustomWidget: (widget, onHide) => onHide(),
+          onHideCustomWidget: () {},
         );
       }
       if (!mounted) {
@@ -167,7 +183,7 @@ class _WebViewHostPageState extends State<WebViewHostPage> with WidgetsBindingOb
     }
   }
 
-  Future<void> _handleBack({VoidCallback? exitFullscreen}) async {
+  Future<void> _handleBack() async {
     if (_handlingBack) return;
     _handlingBack = true;
     try {
@@ -175,10 +191,6 @@ class _WebViewHostPageState extends State<WebViewHostPage> with WidgetsBindingOb
         'window.__miaoMobileBack?.() ?? false',
       );
       if (handled == true || handled == 'true') return;
-      if (exitFullscreen != null) {
-        exitFullscreen();
-        return;
-      }
       // Keep the Activity/WebView alive at the root, including on Android 11.
       // SystemNavigator.pop would finish it and lose the in-memory player.
       if (defaultTargetPlatform == TargetPlatform.android) {
@@ -190,7 +202,6 @@ class _WebViewHostPageState extends State<WebViewHostPage> with WidgetsBindingOb
       }
     } catch (error) {
       if (kDebugMode) debugPrint('Back navigation failed: $error');
-      exitFullscreen?.call();
     } finally {
       _handlingBack = false;
     }
@@ -222,10 +233,17 @@ class _WebViewHostPageState extends State<WebViewHostPage> with WidgetsBindingOb
       final payload = Map<String, dynamic>.from(jsonDecode(request.payloadJson) as Map);
       String responseText;
       if (request.method == 'window.fullscreen') {
-        final enabled = payload['fullscreen'] == true;
-        await const MethodChannel('miaobb/native-tools').invokeMethod<bool>('setPlayerFullscreen',enabled);
+        if (payload['fullscreen'] == true) _fullscreenOrigin ??= _fullscreen;
+        final enabled = defaultTargetPlatform == TargetPlatform.android ||
+            (payload['restore'] == true ? (_fullscreenOrigin ?? _fullscreen) : payload['fullscreen'] == true);
+        if (payload['restore'] == true) _fullscreenOrigin = null;
+        if (defaultTargetPlatform == TargetPlatform.android) {
+          await const MethodChannel('miaobb/native-tools').invokeMethod<bool>('setPlayerFullscreen', enabled);
+        } else {
+          await SystemChrome.setEnabledSystemUIMode(enabled ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge);
+        }
         if (mounted) setState(() { _fullscreen = enabled; });
-        responseText = jsonEncode({'requestId': request.requestId, 'protocolVersion': protocolVersion, 'resultJson': jsonEncode({'fullscreen':enabled})});
+        responseText = jsonEncode({'requestId': request.requestId, 'protocolVersion': protocolVersion, 'resultJson': jsonEncode({'fullscreen':enabled, 'locked':defaultTargetPlatform == TargetPlatform.android})});
       } else if (request.method == 'plugins.call' && payload['method'] == 'plugin.exportFile') {
         final sourceText=await nativeHost.handleEnvelope(jsonEncode({'requestId':'export-source','protocolVersion':1,'method':'plugins.call','payloadJson':jsonEncode({'id':payload['id'],'method':'plugin.storage.resolve','payload':payload['payload']})}));
         final source=jsonDecode(jsonDecode(sourceText)['resultJson'] as String) as Map;
@@ -313,6 +331,7 @@ class _WebViewHostPageState extends State<WebViewHostPage> with WidgetsBindingOb
 
   @override
   void dispose() {
+    _systemBarsTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     const MethodChannel('miaobb/native-tools').setMethodCallHandler(null);
     unawaited(_nativeHost?.dispose());

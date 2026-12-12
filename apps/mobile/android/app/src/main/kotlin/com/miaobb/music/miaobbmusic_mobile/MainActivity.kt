@@ -10,26 +10,27 @@ open class MainActivity : FlutterActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
         if (!PluginImports.onActivityResult(this, requestCode, resultCode, data) && !PluginExports.onActivityResult(this, requestCode, resultCode, data)) super.onActivityResult(requestCode, resultCode, data)
     }
-    private var playerFullscreen = false
-
-    fun setPlayerFullscreen(enabled: Boolean) {
-        playerFullscreen = enabled
-        applyPlayerFullscreen()
+    override fun onCreate(savedInstanceState: android.os.Bundle?) {
+        super.onCreate(savedInstanceState)
+        applyImmersiveMode()
     }
 
-    private fun applyPlayerFullscreen() {
+    // Immersive mode belongs to the application, including search and favorites.
+    fun applyImmersiveMode() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         val controller = WindowCompat.getInsetsController(window, window.decorView)
-        if (playerFullscreen) {
-            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            controller.hide(WindowInsetsCompat.Type.systemBars())
-        } else {
-            controller.show(WindowInsetsCompat.Type.systemBars())
-        }
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+    }
+
+    override fun onResume() {
+        super.onResume()
+        applyImmersiveMode()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && playerFullscreen) applyPlayerFullscreen()
+        if (hasFocus) applyImmersiveMode()
     }
 
     private val notificationWaiters = mutableListOf<() -> Unit>()

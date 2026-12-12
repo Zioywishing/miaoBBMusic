@@ -2,6 +2,7 @@ import { createRequire } from 'node:module'
 import { readFile, writeFile, mkdir, readdir, copyFile } from 'node:fs/promises'
 import {execFileSync} from 'node:child_process'
 import {homedir} from 'node:os'
+import {buildPluginPanel} from './build-panel.mjs'
 import {compileMdxModel} from './compile-mdx-model.mjs'
 import { createHash } from 'node:crypto'
 import { join, resolve, basename } from 'node:path'
@@ -11,10 +12,17 @@ async function pack(manifest,files){manifest.files=Object.fromEntries(Object.ent
 const separation=JSON.parse(await readFile(join(root,'plugins/separation/plugin.json'),'utf8')),scratch=join(root,'target/plugin-pipeline/web-build');await mkdir(scratch,{recursive:true})
 await build({entryPoints:[join(root,'plugins/separation/web/index.js')],outfile:join(scratch,'index.mjs'),bundle:true,format:'esm',platform:'browser',target:'chrome121',minify:true,nodePaths:[join(root,'apps/web/node_modules')],legalComments:'eof'})
 await build({entryPoints:[join(root,'plugins/separation/web/compute.worker.js')],outfile:join(scratch,'compute.worker.mjs'),bundle:true,format:'esm',platform:'browser',target:'chrome121',minify:true,legalComments:'eof'})
-const panel=await build({entryPoints:[join(root,'plugins/separation/web/panel.js')],bundle:true,write:false,format:'esm',platform:'browser',target:'chrome121',minify:true})
-const html=(await readFile(join(root,'plugins/separation/panel.html'),'utf8')).replace('__PLUGIN_PANEL__',panel.outputFiles[0].text)
+const html=await buildPluginPanel(join(root,'plugins/separation/web/panel.js'),join(root,'plugins/separation/panel.html'))
 execFileSync('cargo',['build','--manifest-path',join(root,'plugins/separation/dsp/Cargo.toml'),'--target','wasm32-unknown-unknown','--release','--target-dir',join(root,'target/plugin-pipeline/dsp-build')],{stdio:'inherit',env:{...process.env,RUSTFLAGS:`${process.env.RUSTFLAGS??''} -C target-feature=+simd128`}})
 const files={'index.mjs':new Uint8Array(await readFile(join(scratch,'index.mjs'))),'compute.worker.mjs':new Uint8Array(await readFile(join(scratch,'compute.worker.mjs'))),'panel.html':new TextEncoder().encode(html),'dsp.wasm':new Uint8Array(await readFile(join(root,'target/plugin-pipeline/dsp-build/wasm32-unknown-unknown/release/miaobb_separation_dsp.wasm')))}
+// The upstream bundle wraps its Emscripten factory in an AudioWorklet adapter.
+// Our PCM graph already runs in a Worker and owns the playback clock.
+const stretchRequire=createRequire(join(root,'plugins/separation/package.json'))
+const stretchSource=await readFile(stretchRequire.resolve('signalsmith-stretch'),'utf8')
+const factoryStart=stretchSource.indexOf('var SignalsmithStretch =')
+const factoryEnd=stretchSource.indexOf("if (typeof exports === 'object'",factoryStart)
+if(factoryStart<0||factoryEnd<0)throw Error('Unexpected Signalsmith Stretch bundle format')
+files['pitch-dsp.mjs']=new TextEncoder().encode(stretchSource.slice(factoryStart,factoryEnd)+'\nexport default SignalsmithStretch;\n')
 // The ONNX parser is build-time only. Its existing runtime license files remain packaged with the model.
 for(const name of ['LICENSE','ThirdPartyNotices.txt'])files[`onnxruntime-${name}`]=new Uint8Array(await readFile(join(root,'plugins/separation/licenses',`onnxruntime-1.31.1-${name}`)))
 files['DSP-NOTICES.txt']=new TextEncoder().encode('DSP uses RustFFT 6.4.1 (MIT OR Apache-2.0), num-complex/num-traits (MIT OR Apache-2.0), primal-check/strength_reduce (MIT OR Apache-2.0), transpose (MIT). Source and license copies are included in this plugin.\n')

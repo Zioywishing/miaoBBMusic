@@ -17,7 +17,7 @@ export function useFavoritesPage(services: NativeServices) {
   const selectedNodeId = ref(store.tree.nodes[0]?.nodeId ?? store.tree.nodeId)
   const dialogMode = ref<'create' | 'rename' | null>(null)
   const deleteDialogOpen = ref(false)
-  const folderName = ref('')
+  const folderName = ref(''), pending = ref(''), message = ref('')
 
   const actions = {
     selectNode(nodeId: string) {
@@ -46,14 +46,14 @@ export function useFavoritesPage(services: NativeServices) {
       return created.nodeId
     },
     async submitFolder() {
-      if (!folderName.value.trim()) return
-      if (dialogMode.value === 'rename') {
-        await actions.renameNode(selectedNodeId.value, folderName.value.trim())
-      } else {
-        await actions.createFolder(folderName.value.trim())
-      }
-      folderName.value = ''
-      dialogMode.value = null
+      if (!folderName.value.trim() || pending.value) return
+      pending.value = 'folder'; message.value = ''
+      try {
+        if (dialogMode.value === 'rename') await actions.renameNode(selectedNodeId.value, folderName.value.trim())
+        else await actions.createFolder(folderName.value.trim())
+        folderName.value = ''; dialogMode.value = null
+      } catch { message.value = '收藏夹保存失败，请重试。' }
+      finally { pending.value = '' }
     },
     async createPendingFolder() {
       await actions.submitFolder()
@@ -65,12 +65,20 @@ export function useFavoritesPage(services: NativeServices) {
       deleteDialogOpen.value = false
     },
     async confirmDelete() {
-      await services.favorites.deleteNode(selectedNodeId.value)
-      selectedNodeId.value = store.tree.nodeId
-      deleteDialogOpen.value = false
+      if (pending.value) return
+      pending.value = 'delete'; message.value = ''
+      try { await services.favorites.deleteNode(selectedNodeId.value); selectedNodeId.value = store.tree.nodeId; deleteDialogOpen.value = false }
+      catch { message.value = '删除收藏夹失败，请重试。' }
+      finally { pending.value = '' }
     },
     addVideo: (nodeId: string, videoId: string) => services.favorites.addVideo({ nodeId, videoId }),
-    removeVideo: (nodeId: string, videoId: string) => services.favorites.removeVideo({ nodeId, videoId }),
+    async removeVideo(nodeId: string, videoId: string) {
+      if (pending.value) return
+      pending.value = `remove:${videoId}`; message.value = ''
+      try { return await services.favorites.removeVideo({ nodeId, videoId }) }
+      catch { message.value = '移除收藏失败，请重试。' }
+      finally { pending.value = '' }
+    },
     renameNode: (nodeId: string, label: string) => services.favorites.renameNode({ nodeId, label }),
     deleteNode: (nodeId: string) => services.favorites.deleteNode(nodeId),
   }
@@ -90,6 +98,8 @@ export function useFavoritesPage(services: NativeServices) {
         dialogMode: dialogMode.value ?? 'create',
         deleteDialogOpen: deleteDialogOpen.value,
         folderName: folderName.value,
+        pending: pending.value,
+        message: message.value,
       }
     }),
     actions,

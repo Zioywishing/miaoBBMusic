@@ -3,7 +3,7 @@
   "version": "0.2.0",
   "description": "Bilibili 三端视频客户端",
   "author": "miaoBBMusic",
-  "desktopName": "miaoBBMusic.desktop",
+  "desktopName": "MiaoMusic.desktop",
   "private": true,
   "type": "module",
   "scripts": {

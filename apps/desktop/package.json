@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Bilibili Web 音视频播放器",
   "author": "miaoBBMusic",
-  "desktopName": "miaoBBMusic.desktop",
+  "desktopName": "MiaoMusic.desktop",
   "private": true,
   "type": "module",
   "imports": {
@@ -25,7 +25,7 @@
   },
   "build": {
     "appId": "com.miaobb.music.desktop",
-    "productName": "miaoBBMusic",
+    "productName": "MiaoMusic",
     "icon": "build/icon.png",
     "asar": true,
     "files": [

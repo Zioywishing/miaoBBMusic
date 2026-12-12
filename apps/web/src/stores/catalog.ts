@@ -20,6 +20,8 @@ export const useCatalogStore = defineStore('catalog', {
       this.errorCode = null
       this.canRetry = false
       if (!append) {
+        this.videos = []
+        this.total = 0
         this.nextCursor = ''
       }
     },

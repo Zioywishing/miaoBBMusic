@@ -13,7 +13,7 @@ class WebPlaybackService: Service() {
     override fun onCreate() {
         super.onCreate()
         getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("web-playback", "媒体播放", NotificationManager.IMPORTANCE_LOW))
-        session = MediaSession(this, "miaoBBMusic Web").apply {
+        session = MediaSession(this, "MiaoMusic Web").apply {
             setCallback(object: MediaSession.Callback() {
                 override fun onPlay() { NativeTools.command("play") }
                 override fun onPause() { NativeTools.command("pause") }
@@ -30,7 +30,7 @@ class WebPlaybackService: Service() {
         if(playing && wake==null){wake=(getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"miaobb:web-playback").apply{acquire()}}
         if(!playing){wake?.release();wake=null}
         val open=PendingIntent.getActivity(this,0,Intent(this,MainActivity::class.java),PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-        startForeground(8301,Notification.Builder(this,"web-playback").setSmallIcon(android.R.drawable.ic_media_play).setContentTitle(intent.getStringExtra("title")?:"miaoBBMusic").setContentText(if(buffering)"缓冲中" else if(playing)"正在播放" else "已暂停").setContentIntent(open).setStyle(Notification.MediaStyle().setMediaSession(session.sessionToken)).setOngoing(playing).build())
+        startForeground(8301,Notification.Builder(this,"web-playback").setSmallIcon(android.R.drawable.ic_media_play).setContentTitle(intent.getStringExtra("title")?:"MiaoMusic").setContentText(if(buffering)"缓冲中" else if(playing)"正在播放" else "已暂停").setContentIntent(open).setStyle(Notification.MediaStyle().setMediaSession(session.sessionToken)).setOngoing(playing).build())
         return START_NOT_STICKY
     }
     override fun onDestroy(){wake?.release();wake=null;session.release();super.onDestroy()}

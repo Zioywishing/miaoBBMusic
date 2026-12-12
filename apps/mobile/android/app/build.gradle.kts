@@ -9,6 +9,10 @@ val releaseStorePassword = providers.environmentVariable("MIAOBB_ANDROID_STORE_P
 val releaseKeyAlias = providers.environmentVariable("MIAOBB_ANDROID_KEY_ALIAS").orNull
 val releaseKeyPassword = providers.environmentVariable("MIAOBB_ANDROID_KEY_PASSWORD").orNull
 val testFixturesRequested = providers.environmentVariable("MIAOBB_MOBILE_TEST_FIXTURES").orNull == "1"
+val uiAcceptanceSuffix = providers.gradleProperty("miaobbUiAcceptanceSuffix").orNull
+if (uiAcceptanceSuffix != null && !testFixturesRequested) {
+    error("An isolated UI acceptance package requires test fixtures")
+}
 if (testFixturesRequested && gradle.startParameter.taskNames.any { it.contains("release", ignoreCase = true) }) {
     error("MIAOBB_MOBILE_TEST_FIXTURES is test-only and cannot be used by an Android release build")
 }
@@ -25,6 +29,7 @@ android {
 
     defaultConfig {
         applicationId = "com.miaobb.music.miaobbmusic_mobile"
+        applicationIdSuffix = uiAcceptanceSuffix
         minSdk = 26
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode

@@ -112,7 +112,7 @@ const webGitRevision = command('git', ['-C', 'apps/web', 'rev-parse', 'HEAD'])
 
 const provenance = {
   schemaVersion: 1,
-  product: 'miaoBBMusic',
+  product: 'MiaoMusic',
   version: '0.1.0',
   sourceRevision: `workspace-sha256:${digest}`,
   webGitRevision,

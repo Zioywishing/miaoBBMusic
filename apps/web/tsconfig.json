@@ -32,6 +32,9 @@
       ],
       "@plugin-dsp": [
         "../../packages/plugin-sdk/src/resample.ts"
+      ],
+      "@ui/*": [
+        "../../packages/ui/src/*"
       ]
     },
     "types": [

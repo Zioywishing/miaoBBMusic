@@ -10,15 +10,23 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
   const authStore = useAuthStore()
   const storageStore = useStorageStore()
   const message = ref('')
-  const loaded = ref(false)
+  const loaded = ref(false), loading = ref(false), appearancePending = ref(false), logoutPending = ref(false)
   const actions = {
     async load() {
+      if (loading.value) return
+      loading.value = true
       try { storageStore.replace(await services.storage.usage()); loaded.value = true }
       catch { message.value = '无法读取存储信息，请重试。' }
+      finally { loading.value = false }
     },
     async setAppearance(followSystem: boolean) {
+      if (appearancePending.value) return
+      const previous = { ...settingsStore.settings }
+      appearancePending.value = true
+      settingsStore.replace({ ...previous, followSystem })
       try { settingsStore.replace(await services.settings.update({ followSystem })) }
-      catch { message.value = '外观设置保存失败，请重试。' }
+      catch { settingsStore.replace(previous); message.value = '外观设置保存失败，请重试。' }
+      finally { appearancePending.value = false }
     },
     async clearCache() {
       if (busy.value) return 0
@@ -33,8 +41,11 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
       finally { busy.value = false }
     },
     async logout() {
-      await services.auth.logout()
-      navigate('/login')
+      if (logoutPending.value) return
+      logoutPending.value = true
+      try { await services.auth.logout(); navigate('/login') }
+      catch { message.value = '退出登录失败，请重试。' }
+      finally { logoutPending.value = false }
     },
     login() {
       navigate('/login')
@@ -54,6 +65,9 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
       },
       totalStorageLabel: loaded.value ? formatSize(usage.totalBytes) : '未读取',
       loaded: loaded.value,
+      loading: loading.value,
+      appearancePending: appearancePending.value,
+      logoutPending: logoutPending.value,
       followSystem: settingsStore.settings.followSystem,
       busy: busy.value,
     }

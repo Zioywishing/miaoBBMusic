@@ -32,6 +32,17 @@ void main() {
     expect(scriptResponse.body, isNotEmpty);
     expect(scriptUri.origin, indexUri.origin);
   });
+
+  test('isolated acceptance origins can coexist with the normal app', () async {
+    final normal = await BundledWebServer.start();
+    addTearDown(normal.close);
+    final isolated = await BundledWebServer.start(port: 0);
+    addTearDown(isolated.close);
+    expect(normal.entryUri.port, 39177);
+    expect(isolated.entryUri.origin, isNot(normal.entryUri.origin));
+    final response = await _get(isolated.entryUri.replace(fragment: ''));
+    expect(response.statusLine, contains(' 200 '));
+  });
 }
 
 Future<_RawResponse> _get(Uri uri) async {

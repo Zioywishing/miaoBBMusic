@@ -110,7 +110,7 @@ export class NativeServices {
   #videoReady: Promise<unknown> | undefined
   readonly player = {
     reportOutputFailure: (error: string) => this.webPipeline.request('player.reportOutputFailure', { error }),
-    fullscreen: (fullscreen: boolean) => this.webPipeline.request('player.fullscreen', { fullscreen }),
+    fullscreen: (fullscreen: boolean, restore = false) => this.webPipeline.request('player.fullscreen', { fullscreen, restore }),
     attachVideo: () => this.#videoReady ??= this.webPipeline.request('player.attachVideo', {}).catch(error => { this.#videoReady = undefined; throw error }),
     detachVideo: async () => { this.#videoReady = undefined; return this.webPipeline.request('player.detachVideo', {}) },
     layout: (rect: { x: number; y: number; width: number; height: number; visible: boolean }) => this.webPipeline.request('player.videoLayout', rect),
@@ -202,8 +202,8 @@ export class NativeServices {
   }
 
   readonly playback = {
-    create: async (input: { videoId: string; partId: string }): Promise<PlayerSession> => {
-      const video = await this.catalog.getVideo(input.videoId)
+    create: async (input: { videoId: string; partId: string }, prepared?: VideoDetailModel): Promise<PlayerSession> => {
+      const video = prepared?.videoId === input.videoId ? prepared : await this.catalog.getVideo(input.videoId)
       const part = video.parts.find(part => part.partId === input.partId)
       if (!part) throw new AppError('VIDEO_PART_NOT_FOUND', false)
       return { sessionId: 'resource:' + crypto.randomUUID(), videoId: input.videoId, partId: input.partId,

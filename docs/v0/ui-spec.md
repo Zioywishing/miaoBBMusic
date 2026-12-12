@@ -1,5 +1,7 @@
 # miaoBBMusic v0 UI 与交互规范
 
+> 历史记录。当前实现遵守 [MiaoMusic UI 规范](../ui-guidelines.md)，所有 Web UI 统一使用 `border-box`，不设例外。
+
 > 状态：Release Candidate 实现基线  
 > 日期：2026-09-05  
 > 原则：桌面与移动共用 Vue 路由和业务组件，只改变导航与响应式布局。

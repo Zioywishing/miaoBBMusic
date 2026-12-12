@@ -1,4 +1,6 @@
-# miaoBBMusic
+# MiaoMusic
+
+UI 实现遵守 [当前 UI 规范](docs/ui-guidelines.md)，全部 Web UI 统一使用 `border-box`，不设局部例外。
 
 Bilibili 音视频客户端：Vue 界面与统一 WebCodecs / Web Audio / WebGPU 音视频流水线，Electron 和 Android WebView 复用同一套插件。Rust 仅提供账号、目录、存储、网络代理和插件包管理服务。
 

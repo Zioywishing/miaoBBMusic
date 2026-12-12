@@ -44,7 +44,7 @@ unzip -qq "${APK_PATH}" -d "${AUDIT_DIRECTORY}"
 node -e '
 const fs = require("fs");
 const manifest = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-if (manifest.product !== "miaoBBMusic" || manifest.version !== "0.1.0" ||
+if (manifest.product !== "MiaoMusic" || manifest.version !== "0.1.0" ||
     !/^workspace-sha256:[a-f0-9]{64}$/.test(manifest.sourceRevision) ||
     !/^[a-f0-9]{64}$/.test(manifest.contractSchemaSha256)) process.exit(1);
 ' "${AUDIT_DIRECTORY}/assets/flutter_assets/assets/web/build-provenance.json" || {

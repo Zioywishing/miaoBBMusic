@@ -11,6 +11,7 @@ export default defineConfig({
   },
   resolve: {
     alias: {
+      '@ui': fileURLToPath(new URL('../../packages/ui/src', import.meta.url)),
       '@plugin-dsp': fileURLToPath(new URL('../../packages/plugin-sdk/src/resample.ts', import.meta.url)),
       '@plugin-sdk': fileURLToPath(new URL('../../packages/plugin-sdk/src/index.ts', import.meta.url)),
       '@': fileURLToPath(new URL('src', import.meta.url)),

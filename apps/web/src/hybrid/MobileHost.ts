@@ -15,3 +15,9 @@ export function publishMobilePlayback(session: PlayerSession | null, attached: b
     title: session?.title ?? '', artist: session?.authorName ?? '',
     positionMs: session?.positionMs ?? 0, durationMs: session?.durationMs ?? 0 }))
 }
+
+export function publishMobileAppearance(appearance: { dark: boolean; background: string }): boolean {
+  if (!window.MiaoHost) return false
+  window.MiaoHost.postMessage(JSON.stringify({ version: 1, type: 'appearance', ...appearance }))
+  return true
+}

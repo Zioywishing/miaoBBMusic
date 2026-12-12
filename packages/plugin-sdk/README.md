@@ -11,3 +11,5 @@ order.stage（数值）、before/after（插件 ID）是硬约束；未声明按
 `@miaobb/plugin-sdk/panel` 提供 request、panelContext 和事件订阅。panelContext 返回 mode=settings 或 playback。模型/缓存/任务与当前播放效果分开呈现；宿主提供主题和自动高度。插件使用主题变量 `--ink --muted --line --surface --soft --focus`，避免另建视觉风格或输出原始 JSON。
 
 context.storage、decodeAudio、call 和 publish 是标准能力。安装即信任，可请求原始凭据；宿主不持有插件的模型、任务或业务缓存。
+
+插件基础控件使用 [MiaoMusic UI](../ui/README.md)。`m-switch`、`m-slider`、`m-select`、`m-segmented`、`m-accordion` 与主应用共享底层实现；宿主注入主题和动画变量，插件打包工具同时携带相同的控件运行时与样式。播放器仅提供专用外壳，插件无需实现另一套播放器控件。

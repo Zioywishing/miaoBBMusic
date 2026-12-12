@@ -8,7 +8,7 @@
   "scripts": {
     "dev": "vite",
     "check:architecture": "node scripts/check-architecture.mjs",
-    "check:ui-rules": "node scripts/check-ui-rules.mjs",
+    "check:ui-rules": "node --test scripts/__tests__/ui-box-model.test.mjs && node scripts/check-ui-rules.mjs",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "build": "node ../../tool/generate-release-provenance.mjs && npm run check:architecture && npm run check:ui-rules && vue-tsc --noEmit && vite build",

@@ -8,13 +8,14 @@ import { useServices } from '@/services/context'
 import { useAppStore } from '@/stores/app'
 import { usePlayerStore } from '@/stores/player'
 import { useSettingsStore } from '@/stores/settings'
+import { UiSpinner } from '@/components/ui'
 import { useMobileNavigation } from '@/app/navigation/useMobileNavigation'
 const route = useRoute()
 const app = useAppStore()
 const player = usePlayerStore()
 const settings = useSettingsStore()
 const bootstrap = useAppBootstrap(useServices())
-const immersive = computed(() => route.meta.player === true)
+const immersive = computed(() => player.expanded)
 useMobileNavigation()
 watchEffect(() => { document.documentElement.dataset.appearance = settings.settings.followSystem ? 'system' : 'light' })
 void bootstrap.start().catch(() => undefined)
@@ -22,18 +23,18 @@ onBeforeUnmount(bootstrap.stop)
 </script>
 <template>
   <div v-if="!app.ready && bootstrap.error.value" class="launch-state" role="alert"><h1>暂时无法启动</h1><p>请重试，或重新打开应用。</p><button @click="bootstrap.refresh">重试</button></div>
-  <div v-else-if="!app.ready" class="launch-state" role="status">miaoBBMusic</div>
-  <AppShell v-else :has-player="!!player.session" :immersive="immersive"><RouterView v-slot="{ Component, route: pageRoute }"><PageTransition><KeepAlive :include="['SearchPage', 'FavoritesPage', 'VideoDetailPage', 'SettingsPage']" :max="10"><component :is="Component" :key="pageRoute.meta.player ? 'player' : pageRoute.path" /></KeepAlive></PageTransition></RouterView></AppShell>
+  <div v-else-if="!app.ready" class="launch-state"><UiSpinner /></div>
+  <AppShell v-else :has-player="!!player.session" :immersive="immersive"><RouterView v-slot="{ Component, route: pageRoute }"><PageTransition><KeepAlive :include="['SearchPage', 'FavoritesPage', 'VideoDetailPage', 'SettingsPage']" :max="10"><component :is="Component" :key="pageRoute.meta.mediaEntry ? `/video/${pageRoute.params.videoId}` : pageRoute.meta.player ? 'player' : pageRoute.path" /></KeepAlive></PageTransition></RouterView></AppShell>
 </template>
 <style>
-:root { font-family: "Inter", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif; font-synthesis: none; line-height: 1.5; color: var(--ink); background: var(--surface); color-scheme: light; --ink: #191919; --muted: #858585; --line: #e8e8e8; --surface: #fff; --soft: #f6f6f6; --focus: #797979; --motion-duration: .15s; --motion-easing: ease; }
-* { box-sizing: border-box; }
+:root { font-family: "Inter", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif; font-synthesis: none; line-height: 1.5; color: var(--ink); background: var(--surface); color-scheme: light; }
+:root:has(.shell.immersive) { background: #000; }
 body { margin: 0; }
 html, body, #app { min-width: 320px; height: 100%; overflow: hidden; }
 button, input, select { font: inherit; }
 button, a, input, select, summary { -webkit-tap-highlight-color: transparent; }
 button { display: inline-flex; justify-content: center; align-items: center; gap: .45rem; min-height: 2.5rem; padding: .4rem .9rem; border: 1px solid var(--line); border-radius: .25rem; background: var(--surface); color: var(--ink); cursor: pointer; }
-button:hover { background: var(--soft); }button:disabled { opacity: .45; cursor: default; }
+button:hover { background: var(--soft); }button:active:not(:disabled) { filter: brightness(.9); }button:disabled { opacity: .45; cursor: default; }
 button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 4px; }
 a { color: inherit; text-underline-offset: .25em; }svg { width: 1.1rem; height: 1.1rem; flex-shrink: 0; stroke-width: 1.5; }
 input, select { min-width: 0; color: inherit; accent-color: var(--ink); }select { max-width: 100%; background: var(--surface); border: 0; padding: .5rem; }
@@ -47,11 +48,16 @@ h1, h2, h3, p { margin: 0; }h1 { font-size: 1.3rem; line-height: 1.5; font-weigh
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
 .fade-enter-active, .fade-leave-active { transition: opacity var(--motion-duration) var(--motion-easing); }
 .fade-enter-from, .fade-leave-to { opacity: 0; }
-.panel-enter-active, .panel-leave-active { transition: transform var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing); }
-.panel-enter-from, .panel-leave-to { transform: translateX(100%); opacity: 0; }
+.panel-enter-active, .panel-leave-active { transition: transform var(--motion-duration) var(--motion-easing); }
+.panel-enter-from, .panel-leave-to { transform: translateX(100%); }
+.content-motion-enter-active, .content-motion-leave-active, .popover-motion-enter-active, .popover-motion-leave-active { transition: opacity var(--motion-duration) var(--motion-easing), transform var(--motion-duration) var(--motion-easing); }
+.content-motion-enter-from { opacity: 0; transform: translateX(.75rem); }
+.content-motion-leave-to { opacity: 0; transform: translateX(-.5rem); }
+.popover-motion-enter-from, .popover-motion-leave-to { opacity: 0; transform: translateY(-.25rem) scale(.98); }
+.popover-motion-enter-active, .popover-motion-leave-active { transform-origin: top right; }
 .dialog-motion-enter-active, .dialog-motion-leave-active { transition: opacity var(--motion-duration) var(--motion-easing), transform var(--motion-duration) var(--motion-easing); }
 .dialog-motion-enter-active::backdrop, .dialog-motion-leave-active::backdrop { transition: opacity var(--motion-duration) var(--motion-easing); }
-.dialog-motion-enter-from, .dialog-motion-leave-to { opacity: 0; transform: translateY(.4rem); }
+.dialog-motion-enter-from, .dialog-motion-leave-to { opacity: 0; transform: translateY(.5rem) scale(.98); }
 .dialog-motion-enter-from::backdrop, .dialog-motion-leave-to::backdrop { opacity: 0; }
 .dialog-motion-leave-active { pointer-events: none; }
 @media (prefers-color-scheme: dark) { :root[data-appearance=system] { color-scheme: dark; --ink: #ededed; --muted: #929292; --line: #303030; --surface: #161616; --soft: #222; --focus: #aaa; } }

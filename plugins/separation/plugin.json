@@ -1,9 +1,9 @@
 {
   "manifestVersion": 2,
   "id": "org.miaobb.separation",
-  "version": "2.1.7",
+  "version": "2.2.0",
   "name": "人声分离",
-  "description": "分离与调整人声、伴奏，支持离线处理。",
+  "description": "分离人声与伴奏，支持播放时升降调和离线分轨。",
   "sdk": "^1.1.0",
   "entry": "index.mjs",
   "ui": "panel.html",

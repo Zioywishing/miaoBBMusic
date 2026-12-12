@@ -66,6 +66,7 @@ it('publishes media intent and attachment independently of app lifetime', async 
   const app = useAppStore(pinia), player = usePlayerStore(pinia)
   player.replace({ sessionId: 'one', videoId: 'video', partId: 'part', title: 'Video', authorName: 'Author', durationMs: 60000, positionMs: 42000, playing: false, quality: 80 })
   app.replace('mobile', '1')
+  player.attached = true
   await router.push('/player'); await nextTick()
   const latest = () => JSON.parse(postMessage.mock.calls.at(-1)![0])
   expect(latest()).toMatchObject({ type: 'playback', attached: true, playing: true, buffering: true })
@@ -75,6 +76,7 @@ it('publishes media intent and attachment independently of app lifetime', async 
   expect(latest()).toMatchObject({ attached: true, playing: true, buffering: false })
   player.playbackIntent = false; await nextTick()
   expect(latest()).toMatchObject({ attached: true, playing: false })
+  player.attached = false
   await router.push('/favorites'); await nextTick()
   expect(latest()).toMatchObject({ attached: false, playing: false })
   view.unmount()

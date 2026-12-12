@@ -1,4 +1,5 @@
 import {engine,disposeEngine} from './engine.js'
+import {createPitch} from './pitch.js'
 import catalog from '../models.json'
 const jobs=new Map(),taskRunners=new Map();let disposing=false,activating=false,playbackActive=false;const idleWaiters=new Set()
 function updatePlayback(player){playbackActive=player.desired==='playing';if(!playbackActive)for(const done of [...idleWaiters])done()}
@@ -6,11 +7,12 @@ async function waitIdle(signal){while(playbackActive&&!signal.aborted)await new 
 const inferStems=async(input,context,name,signal)=>(await engine(context)).request('infer',{input,name},signal)
 export function createPlan(context,selection){if(selection.nodeId!=='mix')throw Error('UNKNOWN_EFFECT');return{nodes:[{id:'stems',nodeId:'stems'},{id:'blend',nodeId:'blend'}],edges:[{from:{node:'stems',port:0},to:{node:'blend',port:0}},{from:{node:'stems',port:1},to:{node:'blend',port:1}}],inputs:[{kind:'audio',to:{node:'stems',port:0}}],outputs:[{kind:'audio',from:{node:'blend',port:0}}],order:{stage:200}}}
 export async function createNode(id,context,configuration={}){
- if(id==='blend')return{process([voice,backing],parameters){const vocal=parameters[0]??1,instrumental=parameters[1]??0,gain=parameters[2]??1,data=new Float32Array(voice.data.length);for(let i=0;i<data.length;i++)data[i]=(voice.data[i]*vocal+backing.data[i]*instrumental)*gain;return[{...voice,data}]}}
+ const transpose=createPitch(context.assets['pitch-dsp.mjs'])
+ if(id==='blend')return{async process([voice,backing],parameters,signal){const vocal=parameters[0]??1,instrumental=parameters[1]??0,gain=parameters[2]??1,data=new Float32Array(voice.data.length);for(let i=0;i<data.length;i++)data[i]=(voice.data[i]*vocal+backing.data[i]*instrumental)*gain;return[await transpose({...voice,data},parameters[3],signal)]}}
  const name=configuration.model??context.configuration.model??'UVR_MDXNET_KARA.onnx';if(!context.assets[name]||!context.assets[`${name}.graph.json`])throw Error('MODEL_NOT_INSTALLED');await engine(context)
  if(id==='stems')return{async process([input],parameters,signal){const parts=await inferStems(input,context,name,signal);return[{...input,data:parts.vocals},{...input,data:parts.instrumental}]}}
  // Explicit diagnostic graphs may still address the complete effect directly.
- if(id==='mix')return{async process([input],parameters,signal){const parts=await inferStems(input,context,name,signal),gain=parameters[2]??1,data=new Float32Array(input.data.length);for(let i=0;i<data.length;i++)data[i]=(parts.vocals[i]*(parameters[0]??1)+parts.instrumental[i]*(parameters[1]??0))*gain;return[{...input,data},{...input,data:parts.vocals},{...input,data:parts.instrumental}]}}
+ if(id==='mix')return{async process([input],parameters,signal){const parts=await inferStems(input,context,name,signal),gain=parameters[2]??1,data=new Float32Array(input.data.length);for(let i=0;i<data.length;i++)data[i]=(parts.vocals[i]*(parameters[0]??1)+parts.instrumental[i]*(parameters[1]??0))*gain;return[await transpose({...input,data},parameters[3],signal),{...input,data:parts.vocals},{...input,data:parts.instrumental}]}}
  throw Error('UNKNOWN_NODE')
 }
 function wavHeader(frames,sampleRate){const bytes=frames*8;if(bytes>0xffffffff-36)throw Error('WAV_SIZE_LIMIT');const buffer=new ArrayBuffer(44),view=new DataView(buffer);let at=0
@@ -39,13 +41,23 @@ export async function call(method,payload,context){
  if(method==='plugin.tasks.export'){const job=await exportJob(payload,context),stem=payload.stem??'vocals',frames=await frameCount(job,stem,context);return{filename:`${payload.jobId}-${stem}.wav`,bytes:44+frames*8,stream:{method:'plugin.tasks.exportChunk',request:{jobId:payload.jobId,stem},chunks:job.chunks+1}}}
  if(method==='plugin.tasks.exportChunk'){const job=await exportJob(payload,context),stem=payload.stem??'vocals',index=Number(payload.index);if(!Number.isSafeInteger(index)||index<0||index>job.chunks)throw Error('EXPORT_CHUNK_OUT_OF_RANGE');if(index===0)return{buffer:wavHeader(await frameCount(job,stem,context),job.sampleRate??44100)};const data=await context.storage.get(`job-data:${job.jobId}:${stem}:${index-1}`);return{buffer:data.buffer.slice(data.byteOffset,data.byteOffset+data.byteLength)}}
  if(method==='plugin.tasks.start'){
-  const jobId=String(payload.jobId??crypto.randomUUID());if(jobs.has(jobId))throw Error('TASK_ALREADY_RUNNING');const previous=await context.storage.get(`job:${jobId}`),parameters=payload.parameters??previous?.parameters;if(!parameters?.videoId||!parameters?.partId)throw Error('TASK_SOURCE_REQUIRED')
-  const abort=new AbortController();jobs.set(jobId,abort);const state={...previous,jobId,parameters,kind:'batch',state:'running',chunks:previous?.chunks??0,sampleRate:previous?.sampleRate??(previous?.chunks?44100:48000),model:previous?.model??context.configuration.model??'UVR_MDXNET_KARA.onnx',chunkFrames:previous?.chunkFrames??(previous?.chunks?undefined:[]),positionMs:previous?.positionMs??parameters.positionMs??0,error:null};await context.storage.put(`job:${jobId}`,state)
+  const jobId=String(payload.jobId??crypto.randomUUID());if(jobs.has(jobId))throw Error('TASK_ALREADY_RUNNING');if(disposing)throw Error('PLUGIN_DISPOSING')
+  const abort=new AbortController();jobs.set(jobId,abort)
+  let ready,failed
+  const started=new Promise((resolve,reject)=>{ready=resolve;failed=reject})
+  const runner=(async()=>{try{
+  const previous=await context.storage.get(`job:${jobId}`),parameters=payload.parameters??previous?.parameters;if(!parameters?.videoId||!parameters?.partId)throw Error('TASK_SOURCE_REQUIRED')
+  const state={...previous,jobId,parameters,kind:'batch',state:'running',chunks:previous?.chunks??0,sampleRate:previous?.sampleRate??(previous?.chunks?44100:48000),model:previous?.model??context.configuration.model??'UVR_MDXNET_KARA.onnx',chunkFrames:previous?.chunkFrames??(previous?.chunks?undefined:[]),positionMs:previous?.positionMs??parameters.positionMs??0,error:null};await context.storage.put(`job:${jobId}`,state)
   updatePlayback(await context.call('player.snapshot'));state.state=playbackActive?'queued':'running';await context.storage.put(`job:${jobId}`,state);
-  const runner=(async()=>{try{await waitIdle(abort.signal);const name=state.model;for await(const input of context.decodeAudio({...parameters,positionMs:state.positionMs,sampleRate:state.sampleRate},Math.round(state.sampleRate*5.78),abort.signal)){
+  ready(state);try{await waitIdle(abort.signal);const name=state.model;for await(const input of context.decodeAudio({...parameters,positionMs:state.positionMs,sampleRate:state.sampleRate},Math.round(state.sampleRate*5.78),abort.signal)){
     if(abort.signal.aborted)break;if(playbackActive){state.state='queued';await context.storage.put(`job:${jobId}`,state);await waitIdle(abort.signal)}state.state='running';const parts=await inferStems(input,context,name,abort.signal);if(abort.signal.aborted)break
     await context.storage.put(`job-data:${jobId}:vocals:${state.chunks}`,parts.vocals);await context.storage.put(`job-data:${jobId}:instrumental:${state.chunks}`,parts.instrumental);state.chunkFrames?.push(input.frames);state.chunks++;state.positionMs=(input.timestamp+input.frames/input.sampleRate)*1000;await context.storage.put(`job:${jobId}`,state);context.publish('tasks',state);await new Promise(r=>setTimeout(r,0))
-   }state.state=abort.signal.aborted?'cancelled':'completed'}catch(error){state.state=abort.signal.aborted?'cancelled':'failed';state.error=abort.signal.aborted?null:String(error)}finally{jobs.delete(jobId);await context.storage.put(`job:${jobId}`,state);context.publish('tasks',state);if(jobId.startsWith('auto-'))void call('plugin.activate',{},context)}})();taskRunners.set(jobId,runner);void runner.finally(()=>taskRunners.delete(jobId)).catch(error=>context.publish('task-storage-error',String(error)));return state
+   }state.state=abort.signal.aborted?'cancelled':'completed'}catch(error){state.state=abort.signal.aborted?'cancelled':'failed';state.error=abort.signal.aborted?null:String(error)}finally{await context.storage.put(`job:${jobId}`,state);context.publish('tasks',state)}
+  }catch(error){failed(error);throw error}finally{jobs.delete(jobId);taskRunners.delete(jobId)}
+  })()
+  taskRunners.set(jobId,runner)
+  void runner.then(()=>{if(jobId.startsWith('auto-')&&!disposing)return call('plugin.activate',{},context)}).catch(error=>context.publish('task-storage-error',String(error)))
+  return started
  }
  throw Error('PLUGIN_METHOD_NOT_FOUND')
 }

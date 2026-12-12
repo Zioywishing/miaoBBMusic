@@ -18,10 +18,10 @@ class BundledWebServer {
     fragment: '/search',
   );
 
-  static Future<BundledWebServer> start() async {
+  static Future<BundledWebServer> start({int port = 39177}) async {
     final HttpServer server = await HttpServer.bind(
       InternetAddress.loopbackIPv4,
-      39177,
+      port,
       shared: false,
     );
     final BundledWebServer bundledServer = BundledWebServer._(server);

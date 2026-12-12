@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onBeforeUnmount, ref } from 'vue'
+import { UiIconButton } from '@/components/ui/controls'
 import { X } from '@lucide/vue'
 defineProps<{ title: string }>()
 const emit = defineEmits<{ close: [] }>()
@@ -16,7 +17,7 @@ onBeforeUnmount(() => {
   observer.observe(document.documentElement, { childList: true, subtree: true })
 })
 </script>
-<template><dialog ref="panel" aria-modal="true" :aria-label="title" @cancel.prevent="emit('close')" @click="event => { if (event.target === panel) emit('close') }"><div class="dialog-body"><header><h2>{{ title }}</h2><button class="icon-button" aria-label="关闭" @click="emit('close')"><X /></button></header><slot /></div></dialog></template>
+<template><dialog ref="panel" aria-modal="true" :aria-label="title" @cancel.prevent="emit('close')" @click="event => { if (event.target === panel) emit('close') }"><div class="dialog-body"><header><h2>{{ title }}</h2><UiIconButton aria-label="关闭" @click="emit('close')"><X /></UiIconButton></header><slot /></div></dialog></template>
 <style scoped>
 dialog { width: min(27rem, calc(100% - 2rem)); max-height: 85dvh; margin: auto; padding: 0; overflow: auto; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: .4rem; }dialog::backdrop { background: #0004; }.dialog-body { padding: 1.5rem; }header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 1.25rem; }header button { margin: -.5rem -.5rem -.5rem 0; }
 </style>

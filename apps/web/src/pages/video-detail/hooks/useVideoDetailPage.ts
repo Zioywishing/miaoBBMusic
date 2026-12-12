@@ -4,20 +4,28 @@ import type { VideoDetailModel } from '@/types/app'
 import type { VideoDetailViewModel } from '@/pages/video-detail/types'
 import { usePlayerStore } from '@/stores/player'
 import { useFavoriteStore } from '@/stores/favorites'
+import { useMediaStore } from '@/stores/media'
+import { useSettingsStore } from '@/stores/settings'
 
 export function useVideoDetailPage(services: NativeServices, videoId: MaybeRefOrGetter<string>, navigate: (path: string) => void) {
   const playerStore = usePlayerStore()
   const favoriteStore = useFavoriteStore()
+  const mediaStore = useMediaStore()
+  const settingsStore = useSettingsStore()
+  const playbackStarted = ref(false), playPending = ref(''), favoritePending = ref(false), message = ref('')
+  const playError = ref(false)
   const detail = ref<VideoDetailModel | null>(null)
   const status = ref<'loading' | 'ready' | 'error'>('loading')
   const favoriteDialogOpen = ref(false)
   const selectedFavoriteNodeId = ref(favoriteStore.tree.nodeId)
   let loadIntent = 0, playIntent = 0, disposed = false
+  let autoplayAttempted = false
   if (getCurrentScope()) onScopeDispose(() => { disposed = true; loadIntent++; playIntent++ })
 
   async function load() {
     const intent = ++loadIntent, id = toValue(videoId)
     playIntent++
+    autoplayAttempted = false
     status.value = 'loading'
     try {
       const result = await services.catalog.getVideo(id)
@@ -31,21 +39,46 @@ export function useVideoDetailPage(services: NativeServices, videoId: MaybeRefOr
 
   async function play(partId: string) {
     const intent = ++playIntent, id = toValue(videoId)
-    const session = await services.playback.create({ videoId: id, partId })
-    if (disposed || intent !== playIntent || id !== toValue(videoId)) return
-    playerStore.replace(session)
-    navigate('/player')
+    playPending.value = partId; playError.value = false; message.value = ''
+    try {
+      const session = await services.playback.create({ videoId: id, partId }, detail.value ?? undefined)
+      if (disposed || intent !== playIntent || id !== toValue(videoId)) return
+      playerStore.replace(session)
+      playbackStarted.value = true
+    } catch { if (!disposed && intent === playIntent) { playError.value = true; message.value = '暂时无法开始播放，请重试。' } }
+    finally { if (intent === playIntent) playPending.value = '' }
+  }
+
+  async function autoplay() {
+    if (disposed || autoplayAttempted || playbackStarted.value || playPending.value || status.value !== 'ready') return
+    const part = detail.value?.parts[0]
+    if (!part) return
+    autoplayAttempted = true
+    const session = playerStore.session
+    if (settingsStore.settings.resumePlayback && session?.videoId === toValue(videoId) && detail.value?.parts.some(part => part.partId === session.partId)) {
+      playerStore.playbackIntent = true
+      playbackStarted.value = true
+    } else await play(part.partId)
   }
 
   async function addFavorite() {
-    await services.favorites.addVideo({ nodeId: selectedFavoriteNodeId.value, videoId: toValue(videoId) })
-    favoriteDialogOpen.value = false
+    if (favoritePending.value) return
+    favoritePending.value = true; message.value = ''
+    try { await services.favorites.addVideo({ nodeId: selectedFavoriteNodeId.value, videoId: toValue(videoId) }); favoriteDialogOpen.value = false }
+    catch { message.value = '收藏失败，请重试。' }
+    finally { favoritePending.value = false }
   }
 
   return {
     vm: computed(() => ({
       status: status.value,
-      detail: detail.value ? mapDetail(detail.value) : null,
+      detail: detail.value ? { ...mapDetail(detail.value), coverUrl: mediaStore.previews[toValue(videoId)]?.coverUrl ?? detail.value.coverId } : null,
+      preview: mediaStore.previews[toValue(videoId)] ?? null,
+      playbackStarted: playbackStarted.value,
+      playPending: playPending.value,
+      playError: playError.value,
+      favoritePending: favoritePending.value,
+      message: message.value,
       favoriteDialogOpen: favoriteDialogOpen.value,
       favoriteFolders: flattenFolders(favoriteStore.tree),
       selectedFavoriteNodeId: selectedFavoriteNodeId.value,
@@ -54,7 +87,11 @@ export function useVideoDetailPage(services: NativeServices, videoId: MaybeRefOr
     actions: {
       load,
       play,
-      deactivate: () => { playIntent++; favoriteDialogOpen.value = false },
+      autoplay,
+      retryAutoplay: () => { autoplayAttempted = false; return autoplay() },
+      deactivate: () => { playIntent++; autoplayAttempted = false; playPending.value = ''; playbackStarted.value = false; favoriteDialogOpen.value = false },
+      resume: () => { if (playerStore.session?.videoId === toValue(videoId)) playbackStarted.value = true },
+      stopPlayback: () => { playbackStarted.value = false },
       back: () => navigate('/search'),
       openFavorite: () => { favoriteDialogOpen.value = true },
       closeFavorite: () => { favoriteDialogOpen.value = false },

@@ -1,15 +1,16 @@
 <script setup lang="ts">
+import { UiButton, UiSelect, UiSkeleton } from '@/components/ui'
 import type { StorageRowView } from '@/pages/settings/types'
-defineProps<{ storageLoaded?: boolean; userName: string; loggedIn: boolean; message: string; mediaStorage: StorageRowView; totalStorageLabel: string; followSystem?: boolean; busy?: boolean }>()
+defineProps<{ storageLoaded?: boolean; loading?: boolean; appearancePending?: boolean; logoutPending?: boolean; userName: string; loggedIn: boolean; message: string; mediaStorage: StorageRowView; totalStorageLabel: string; followSystem?: boolean; busy?: boolean }>()
 const emit = defineEmits<{ clear: []; logout: []; login: []; appearance: [followSystem: boolean]; reload: [] }>()
 </script>
 <template>
   <section class="settings-page" aria-label="设置">
-    <div class="setting-row"><span>账号</span><div><span class="value">{{ loggedIn ? userName : '未登录' }}</span><button class="text-button" @click="loggedIn ? emit('logout') : emit('login')">{{ loggedIn ? '退出' : '登录' }}</button></div></div>
-    <label class="setting-row"><span>外观</span><select aria-label="外观" :value="followSystem ? 'system' : 'light'" @change="emit('appearance', ($event.target as HTMLSelectElement).value === 'system')"><option value="light">浅色</option><option value="system">跟随系统</option></select></label>
-    <div class="setting-row"><span>缓存</span><span v-if="storageLoaded" class="value">{{ mediaStorage.sizeLabel }}</span><button v-else class="text-button" @click="emit('reload')">重新读取</button></div>
+    <div class="setting-row"><span>账号</span><div><span class="value">{{ loggedIn ? userName : '未登录' }}</span><UiButton class="text-button" :loading="logoutPending" @click="loggedIn ? emit('logout') : emit('login')">{{ loggedIn ? '退出' : '登录' }}</UiButton></div></div>
+    <label class="setting-row"><span>外观</span><UiSelect :disabled="appearancePending" :aria-busy="appearancePending" aria-label="外观" :model-value="followSystem ? 'system' : 'light'" :items="[{ value: 'light', label: '浅色' }, { value: 'system', label: '跟随系统' }]" @change="value => emit('appearance', value === 'system')" /></label>
+    <div class="setting-row"><span>缓存</span><UiSkeleton v-if="loading" width="5rem" height=".85rem" label="正在读取存储用量" /><span v-else-if="storageLoaded" class="value">{{ mediaStorage.sizeLabel }}</span><UiButton v-else class="text-button" @click="emit('reload')">重新读取</UiButton></div>
     <div class="setting-row"><span>插件</span><RouterLink to="/plugins">管理插件与插件数据</RouterLink></div>
-    <div class="storage-action"><button :disabled="busy || !storageLoaded" @click="emit('clear')">{{ busy ? '清理中…' : '清理缓存' }}</button></div>
+    <div class="storage-action"><UiButton :loading="busy" :disabled="!storageLoaded" @click="emit('clear')">{{ busy ? '清理中…' : '清理缓存' }}</UiButton></div>
     <p v-if="message" class="message" role="status">{{ message }}</p>
   </section>
 </template>

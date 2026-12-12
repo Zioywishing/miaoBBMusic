@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DESKTOP_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPOSITORY_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
-APPIMAGE_PATH="${1:-${DESKTOP_ROOT}/release/miaoBBMusic-0.1.0.AppImage}"
+APPIMAGE_PATH="${1:-${DESKTOP_ROOT}/release/MiaoMusic-0.1.0.AppImage}"
 
 if [[ ! -f "${APPIMAGE_PATH}" ]]; then
   echo "release AppImage does not exist: ${APPIMAGE_PATH}" >&2
@@ -33,7 +33,7 @@ done
 node -e '
 const fs = require("fs");
 const manifest = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-if (manifest.product !== "miaoBBMusic" || manifest.version !== "0.1.0" ||
+if (manifest.product !== "MiaoMusic" || manifest.version !== "0.1.0" ||
     !/^workspace-sha256:[a-f0-9]{64}$/.test(manifest.sourceRevision) ||
     !/^[a-f0-9]{64}$/.test(manifest.contractSchemaSha256)) process.exit(1);
 ' "${APP_ROOT}/resources/web/build-provenance.json" || {

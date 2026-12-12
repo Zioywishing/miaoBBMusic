@@ -15,6 +15,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useCatalogStore } from '@/stores/catalog'
 import { usePlayerStore } from '@/stores/player'
 import { useStorageStore } from '@/stores/storage'
+import { useMediaStore } from '@/stores/media'
 
 async function setup() {
   const services = new NativeServices(new MockNativeTransport({ jobTickMs: 1 }), mockWebPipeline)
@@ -26,6 +27,92 @@ describe('page hooks', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.useRealTimers()
+  })
+
+  it('exposes the clicked media preview before detail I/O and starts playback inline without reloading detail', async () => {
+    const services = await setup()
+    useMediaStore().remember({ mediaKey: 'video-1', title: '立即呈现', authorName: 'UP', coverUrl: 'search-proxy-url' })
+    const load = vi.spyOn(services.catalog, 'getVideo')
+    const navigate = vi.fn(), page = useVideoDetailPage(services, 'video-1', navigate)
+    expect(page.vm.value).toMatchObject({ status: 'loading', preview: { title: '立即呈现', coverUrl: 'search-proxy-url' } })
+    await page.actions.load()
+    expect(page.vm.value.detail?.coverUrl).toBe('search-proxy-url')
+    const calls = load.mock.calls.length
+    await page.actions.play('video-1-part-1')
+    expect(load).toHaveBeenCalledTimes(calls)
+    expect(page.vm.value.playbackStarted).toBe(true)
+    expect(usePlayerStore().expanded).toBe(false)
+    expect(navigate).not.toHaveBeenCalled()
+  })
+
+  it('responds to pending playback immediately and clears busy state with an actionable failure', async () => {
+    const services = await setup()
+    let reject!: (error: Error) => void
+    vi.spyOn(services.playback, 'create').mockImplementation(() => new Promise((_resolve, failed) => { reject = failed }))
+    const page = useVideoDetailPage(services, 'video-1', vi.fn())
+    const pending = page.actions.play('part')
+    expect(page.vm.value.playPending).toBe('part')
+    reject(new Error('offline')); await pending
+    expect(page.vm.value).toMatchObject({ playPending: '', playbackStarted: false, message: '暂时无法开始播放，请重试。' })
+  })
+
+  it('autoplays once after metadata is ready and never expands the player automatically', async () => {
+    const services = await setup(), create = vi.spyOn(services.playback, 'create')
+    const page = useVideoDetailPage(services, 'video-1', vi.fn())
+    await page.actions.autoplay()
+    expect(create).not.toHaveBeenCalled()
+    await page.actions.load()
+    await Promise.all([page.actions.autoplay(), page.actions.autoplay()])
+    expect(create).toHaveBeenCalledOnce()
+    expect(page.vm.value.playbackStarted).toBe(true)
+    expect(usePlayerStore().expanded).toBe(false)
+  })
+
+  it('resumes the existing selected part on return without replacing its session or losing position', async () => {
+    const services = await setup(), page = useVideoDetailPage(services, 'video-1', vi.fn())
+    await page.actions.load(); await page.actions.autoplay()
+    const player = usePlayerStore(), id = player.session!.sessionId
+    player.session!.positionMs = 42000
+    page.actions.deactivate()
+    await page.actions.autoplay()
+    expect(player.session).toMatchObject({ sessionId: id, positionMs: 42000 })
+    expect(player.playbackIntent).toBe(true)
+  })
+
+  it('does not loop failed automatic playback and allows an explicit retry', async () => {
+    const services = await setup(), page = useVideoDetailPage(services, 'video-1', vi.fn())
+    await page.actions.load()
+    const create = vi.spyOn(services.playback, 'create').mockRejectedValueOnce(new Error('offline'))
+    await page.actions.autoplay(); await page.actions.autoplay()
+    expect(create).toHaveBeenCalledOnce()
+    expect(page.vm.value.playError).toBe(true)
+    await page.actions.retryAutoplay()
+    expect(create).toHaveBeenCalledTimes(2)
+    expect(page.vm.value.playbackStarted).toBe(true)
+  })
+
+  it('applies appearance changes immediately and rolls them back if saving fails', async () => {
+    const services = await setup()
+    let reject!: (error: Error) => void
+    vi.spyOn(services.settings, 'update').mockImplementation(() => new Promise((_resolve, failed) => { reject = failed }))
+    const page = useSettingsPage(services), original = page.vm.value.followSystem
+    const pending = page.actions.setAppearance(!original)
+    expect(page.vm.value).toMatchObject({ followSystem: !original, appearancePending: true })
+    reject(new Error('offline')); await pending
+    expect(page.vm.value).toMatchObject({ followSystem: original, appearancePending: false, message: '外观设置保存失败，请重试。' })
+  })
+
+  it('blocks duplicate favorite removals while exposing immediate progress and clearing it on failure', async () => {
+    const services = await setup()
+    let reject!: (error: Error) => void
+    const remove = vi.spyOn(services.favorites, 'removeVideo').mockImplementation(() => new Promise((_resolve, failed) => { reject = failed }))
+    const page = useFavoritesPage(services)
+    const pending = page.actions.removeVideo('root', 'video-1')
+    expect(page.vm.value.pending).toBe('remove:video-1')
+    await page.actions.removeVideo('root', 'video-1')
+    expect(remove).toHaveBeenCalledOnce()
+    reject(new Error('offline')); await pending
+    expect(page.vm.value).toMatchObject({ pending: '', message: '移除收藏失败，请重试。' })
   })
 
   it('drives search success, pagination, empty, error and navigation', async () => {
@@ -353,7 +440,8 @@ describe('page hooks', () => {
     expect(page.vm.value.favoriteDialogOpen).toBe(false)
     await page.actions.play('video-1-part-2')
     page.actions.back()
-    expect(visited).toEqual(['/player', '/search'])
+    expect(visited).toEqual(['/search'])
+    expect(page.vm.value.playbackStarted).toBe(true)
   })
 
   it('surfaces a video detail loading failure', async () => {
@@ -377,7 +465,8 @@ describe('page hooks', () => {
     replies.reverse().forEach(reply => reply())
     await Promise.all(pending)
     expect(usePlayerStore().session?.partId).toBe('part-99')
-    expect(visited).toEqual(['/player'])
+    expect(visited).toEqual([])
+    expect(page.vm.value.playbackStarted).toBe(true)
     scope.stop()
   })
 

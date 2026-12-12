@@ -6,7 +6,7 @@ export type CoreSnapshotDto = Pick<BootstrapSnapshotDto, 'platform' | 'auth' | '
 export interface StorageUsageDto { mediaCacheBytes: number; totalBytes: number }
 type CoreMethods = Pick<CoreWireMethods, 'system.handshake' | 'auth.startQrLogin' | 'auth.pollQrLogin' | 'auth.logout' | 'search.videos' | 'video.getDetail' | 'favorite.createFolder' | 'favorite.addVideo' | 'favorite.removeVideo' | 'favorite.renameNode' | 'favorite.deleteNode' | 'settings.update' | 'cache.clear'>
 export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayerMethods {
-  'window.fullscreen': { request: { fullscreen: boolean }; response: { fullscreen: boolean } }
+  'window.fullscreen': { request: { fullscreen: boolean; restore?: boolean }; response: { fullscreen: boolean; locked?: boolean } }
   'media.resolve': { request: { videoId: string; partId: string; quality?: number; audioQuality?: number }; response: { sourceId: string; videoUrl: string; audioUrl: string; durationMs: number; contentIdentity: unknown } }
   'media.release': { request: { sourceId: string }; response: { released: boolean } }
   'app.getBootstrapSnapshot': { request: Record<string, never>; response: CoreSnapshotDto & { storage: StorageUsageDto } }

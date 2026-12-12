@@ -6,6 +6,7 @@ export default defineConfig({
   plugins: [vue() as never],
   resolve: {
     alias: {
+      '@ui': fileURLToPath(new URL('../../packages/ui/src', import.meta.url)),
       '@plugin-dsp': fileURLToPath(new URL('../../packages/plugin-sdk/src/resample.ts', import.meta.url)),
       '@plugin-sdk': fileURLToPath(new URL('../../packages/plugin-sdk/src/index.ts', import.meta.url)),
       '@': fileURLToPath(new URL('src', import.meta.url)),
@@ -15,7 +16,7 @@ export default defineConfig({
   },
   test: {
     environment: 'jsdom',
-    exclude: ['e2e/**', 'node_modules/**'],
+    exclude: ['e2e/**', 'scripts/**', 'node_modules/**'],
     setupFiles: [fileURLToPath(new URL('src/test-support/setup.ts', import.meta.url))],
     coverage: {
       provider: 'v8',

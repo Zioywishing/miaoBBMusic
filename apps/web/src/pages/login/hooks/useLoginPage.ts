@@ -6,6 +6,7 @@ export function useLoginPage(services: NativeServices, navigate: (path: string) 
   const store = useAuthStore()
   const qrImageUrl = ref('')
   const errorMessage = ref('')
+  const requesting = ref(false), refreshing = ref(false)
   let pollingTimer = 0
   let generation = 0, disposed = false, polling = false
 
@@ -17,7 +18,7 @@ export function useLoginPage(services: NativeServices, navigate: (path: string) 
   async function poll() {
     if (disposed || polling) return
     const current = generation
-    polling = true
+    polling = true; refreshing.value = true
     try {
       const auth = await services.auth.pollQrLogin()
       if (disposed || current !== generation) return
@@ -34,12 +35,13 @@ export function useLoginPage(services: NativeServices, navigate: (path: string) 
     } catch {
       if (disposed || current !== generation) return
       errorMessage.value = '暂时无法刷新登录状态，请检查网络后重试。'
-    } finally { polling = false }
+    } finally { polling = false; refreshing.value = false }
   }
 
   const actions = {
     async start() {
-      if (disposed) return
+      if (disposed || requesting.value) return
+      requesting.value = true; errorMessage.value = ''
       const current = ++generation
       stopPolling()
       try {
@@ -53,7 +55,7 @@ export function useLoginPage(services: NativeServices, navigate: (path: string) 
       } catch {
         if (disposed || current !== generation) return
         errorMessage.value = '登录二维码生成失败，请检查网络后重试。'
-      }
+      } finally { if (current === generation) requesting.value = false }
     },
     poll,
     async logout() {
@@ -64,5 +66,5 @@ export function useLoginPage(services: NativeServices, navigate: (path: string) 
     stop() { disposed = true; generation++; stopPolling() },
   }
 
-  return { vm: computed(() => ({ status: store.status, user: store.user, qrImageUrl: qrImageUrl.value, errorMessage: errorMessage.value })), actions }
+  return { vm: computed(() => ({ status: store.status, requesting: requesting.value, refreshing: refreshing.value, user: store.user, qrImageUrl: qrImageUrl.value, errorMessage: errorMessage.value })), actions }
 }
