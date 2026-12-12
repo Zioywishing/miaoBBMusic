@@ -1,9 +1,10 @@
 use async_trait::async_trait;
 use miaobb_native_core::domain::catalog::{
-    CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CommentItem,
-    CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, FeedPage,
-    HotSearchItem, InteractResult, SearchPage, SearchUsersPage, SpaceProfile, SpaceVideosPage,
-    SubtitleCue, SubtitleTracksPage, VideoDetail, VideoSummary,
+    CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudHistoryPage,
+    CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest,
+    DanmakuSendResult, FeedPage, FollowingFeedPage, FollowingUp, HotSearchItem, InteractResult,
+    SearchPage, SearchUsersPage, SpaceProfile, SpaceVideosPage, SubtitleCue, SubtitleTracksPage,
+    VideoDetail, VideoSummary, WatchLaterPage,
 };
 use miaobb_native_core::infrastructure::bilibili::{
     BilibiliClient, BilibiliError, LoginPollState, QrLogin,
@@ -215,6 +216,28 @@ pub trait SourceAdapter: Send + Sync {
         cid: u64,
     ) -> Result<SubtitleTracksPage, SourceError>;
     async fn fetch_subtitle_cues(&self, url: &str) -> Result<Vec<SubtitleCue>, SourceError>;
+    async fn delete_comment(&self, aid: u64, rpid: u64) -> Result<(), SourceError>;
+    async fn following_feed(
+        &self,
+        offset: Option<&str>,
+        host_mid: Option<&str>,
+    ) -> Result<FollowingFeedPage, SourceError>;
+    async fn following_portal(&self) -> Result<Vec<FollowingUp>, SourceError>;
+    async fn watch_later_list(&self) -> Result<WatchLaterPage, SourceError>;
+    async fn watch_later_add(
+        &self,
+        bvid: Option<&str>,
+        aid: Option<u64>,
+    ) -> Result<(), SourceError>;
+    async fn watch_later_remove(&self, aid: u64) -> Result<(), SourceError>;
+    async fn watch_later_clear_viewed(&self) -> Result<(), SourceError>;
+    async fn cloud_history_list(
+        &self,
+        max: Option<u64>,
+        view_at: Option<u64>,
+        page_size: u32,
+    ) -> Result<CloudHistoryPage, SourceError>;
+    async fn cloud_history_remove(&self, aid: u64) -> Result<(), SourceError>;
     fn session(&self) -> Option<String>;
     fn logout(&self);
 }
@@ -641,6 +664,58 @@ impl SourceAdapter for BilibiliSource {
 
     async fn fetch_subtitle_cues(&self, url: &str) -> Result<Vec<SubtitleCue>, SourceError> {
         Ok(self.client.fetch_subtitle_cues(url).await?)
+    }
+
+    async fn delete_comment(&self, aid: u64, rpid: u64) -> Result<(), SourceError> {
+        Ok(self.client.delete_comment(aid, rpid).await?)
+    }
+
+    async fn following_feed(
+        &self,
+        offset: Option<&str>,
+        host_mid: Option<&str>,
+    ) -> Result<FollowingFeedPage, SourceError> {
+        Ok(self.client.following_feed(offset, host_mid).await?)
+    }
+
+    async fn following_portal(&self) -> Result<Vec<FollowingUp>, SourceError> {
+        Ok(self.client.following_portal().await?)
+    }
+
+    async fn watch_later_list(&self) -> Result<WatchLaterPage, SourceError> {
+        Ok(self.client.watch_later_list().await?)
+    }
+
+    async fn watch_later_add(
+        &self,
+        bvid: Option<&str>,
+        aid: Option<u64>,
+    ) -> Result<(), SourceError> {
+        Ok(self.client.watch_later_add(bvid, aid).await?)
+    }
+
+    async fn watch_later_remove(&self, aid: u64) -> Result<(), SourceError> {
+        Ok(self.client.watch_later_remove(aid).await?)
+    }
+
+    async fn watch_later_clear_viewed(&self) -> Result<(), SourceError> {
+        Ok(self.client.watch_later_clear_viewed().await?)
+    }
+
+    async fn cloud_history_list(
+        &self,
+        max: Option<u64>,
+        view_at: Option<u64>,
+        page_size: u32,
+    ) -> Result<CloudHistoryPage, SourceError> {
+        Ok(self
+            .client
+            .cloud_history_list(max, view_at, page_size)
+            .await?)
+    }
+
+    async fn cloud_history_remove(&self, aid: u64) -> Result<(), SourceError> {
+        Ok(self.client.cloud_history_remove(aid).await?)
     }
 
     fn session(&self) -> Option<String> {

@@ -3,10 +3,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use miaobb_native_core::domain::catalog::{
     CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudFavoriteVideo,
-    CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest,
-    DanmakuSendResult, FeedPage, HotSearchItem, InteractResult, SearchPage, SearchUserItem,
-    SearchUsersPage, SpaceProfile, SpaceVideosPage, SubtitleCue, SubtitleTrack, SubtitleTracksPage,
-    VideoDetail, VideoPart, VideoRelation, VideoStats, VideoSummary,
+    CloudHistoryItem, CloudHistoryPage, CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem,
+    DanmakuSendRequest, DanmakuSendResult, FeedPage, FollowingFeedPage, FollowingUp,
+    FollowingVideoItem, HotSearchItem, InteractResult, SearchPage, SearchUserItem, SearchUsersPage,
+    SpaceProfile, SpaceVideosPage, SubtitleCue, SubtitleTrack, SubtitleTracksPage, VideoDetail,
+    VideoPart, VideoRelation, VideoSeason, VideoSeasonEpisode, VideoSeasonSection, VideoStats,
+    VideoSummary, WatchLaterItem, WatchLaterPage,
 };
 use miaobb_native_core::infrastructure::bilibili::QrLogin;
 
@@ -106,6 +108,7 @@ impl SourceAdapter for FixtureSource {
                 share: 4_800,
             }),
             relation: Some(VideoRelation::default()),
+            season: Some(fixture_season()),
             summary,
             description: "通过生产 Native Host Fixture Source 返回的详情。".into(),
             parts: (0_usize..4)
@@ -691,6 +694,154 @@ impl SourceAdapter for FixtureSource {
             .collect())
     }
 
+    async fn delete_comment(&self, _aid: u64, _rpid: u64) -> Result<(), SourceError> {
+        Ok(())
+    }
+
+    async fn following_feed(
+        &self,
+        offset: Option<&str>,
+        host_mid: Option<&str>,
+    ) -> Result<FollowingFeedPage, SourceError> {
+        let mut items: Vec<FollowingVideoItem> = videos()
+            .into_iter()
+            .take(6)
+            .enumerate()
+            .map(|(index, summary)| FollowingVideoItem {
+                dynamic_id: format!("dyn-fixture-{}", index + 1),
+                pub_ts: 1_700_100_000 - index as u64 * 3_600,
+                pub_time_label: format!("{}小时前", index + 1),
+                summary,
+            })
+            .collect();
+        if let Some(mid) = host_mid.map(str::trim).filter(|m| !m.is_empty()) {
+            items.retain(|item| item.summary.author_id.as_deref() == Some(mid));
+        }
+        let has_more = offset.is_none_or(|o| o.is_empty());
+        Ok(FollowingFeedPage {
+            items,
+            offset: if has_more { "fixture-dyn-page-2".into() } else { String::new() },
+            has_more,
+        })
+    }
+
+    async fn following_portal(&self) -> Result<Vec<FollowingUp>, SourceError> {
+        Ok(vec![
+            FollowingUp {
+                mid: "10001".into(),
+                name: "音乐现场".into(),
+                avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+                has_update: true,
+            },
+            FollowingUp {
+                mid: "10002".into(),
+                name: "城市留声机".into(),
+                avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+                has_update: false,
+            },
+        ])
+    }
+
+    async fn watch_later_list(&self) -> Result<WatchLaterPage, SourceError> {
+        let all = videos();
+        let items = vec![
+            WatchLaterItem {
+                summary: all[0].clone(),
+                part_id: Some("1000".into()),
+                progress_ms: 90_000,
+                progress_percent: 37,
+                watched: false,
+                add_at: 1_700_050_000,
+                invalid: false,
+            },
+            WatchLaterItem {
+                summary: all[1].clone(),
+                part_id: Some("1000".into()),
+                progress_ms: all[1].duration_ms,
+                progress_percent: 100,
+                watched: true,
+                add_at: 1_700_040_000,
+                invalid: false,
+            },
+        ];
+        Ok(WatchLaterPage {
+            total: items.len() as u64,
+            items,
+        })
+    }
+
+    async fn watch_later_add(
+        &self,
+        _bvid: Option<&str>,
+        _aid: Option<u64>,
+    ) -> Result<(), SourceError> {
+        Ok(())
+    }
+
+    async fn watch_later_remove(&self, _aid: u64) -> Result<(), SourceError> {
+        Ok(())
+    }
+
+    async fn watch_later_clear_viewed(&self) -> Result<(), SourceError> {
+        Ok(())
+    }
+
+    async fn cloud_history_list(
+        &self,
+        max: Option<u64>,
+        _view_at: Option<u64>,
+        _page_size: u32,
+    ) -> Result<CloudHistoryPage, SourceError> {
+        let all = videos();
+        if max.is_some_and(|m| m > 0) {
+            return Ok(CloudHistoryPage {
+                items: Vec::new(),
+                max: 0,
+                view_at: 0,
+                has_more: false,
+            });
+        }
+        Ok(CloudHistoryPage {
+            items: vec![
+                CloudHistoryItem {
+                    video_id: all[0].bvid.clone(),
+                    aid: all[0].aid.unwrap_or(100_001),
+                    part_id: Some("1000".into()),
+                    title: all[0].title.clone(),
+                    author_name: all[0].creator.clone(),
+                    author_id: all[0].author_id.clone(),
+                    cover_url: all[0].cover_url.clone(),
+                    duration_ms: all[0].duration_ms,
+                    position_ms: 75_000,
+                    progress_percent: 31,
+                    finished: false,
+                    watched_at: 1_700_060_000,
+                },
+                CloudHistoryItem {
+                    video_id: all[1].bvid.clone(),
+                    aid: all[1].aid.unwrap_or(100_002),
+                    part_id: Some("1000".into()),
+                    title: all[1].title.clone(),
+                    author_name: all[1].creator.clone(),
+                    author_id: all[1].author_id.clone(),
+                    cover_url: all[1].cover_url.clone(),
+                    duration_ms: all[1].duration_ms,
+                    position_ms: all[1].duration_ms,
+                    progress_percent: 100,
+                    finished: true,
+                    watched_at: 1_700_055_000,
+                },
+            ],
+            max: 100_002,
+            view_at: 1_700_055_000,
+            has_more: false,
+        })
+    }
+
+    async fn cloud_history_remove(&self, _aid: u64) -> Result<(), SourceError> {
+        Ok(())
+    }
+
     fn session(&self) -> Option<String> {
         Some("SESSDATA=fixture; bili_jct=fixture-csrf".into())
     }
@@ -738,4 +889,64 @@ pub fn source_at(directory: &std::path::Path) -> Arc<dyn SourceAdapter> {
     Arc::new(FixtureSource {
         media: Some(directory.join("fixture-media.mp4")),
     })
+}
+
+fn fixture_season() -> VideoSeason {
+    let all = videos();
+    VideoSeason {
+        season_id: 9_765_160,
+        title: "经典现场合集".into(),
+        cover_url: Some("https://i0.hdslb.com/bfs/archive/fixture.jpg".into()),
+        ep_count: 4,
+        sections: vec![
+            VideoSeasonSection {
+                section_id: 101,
+                title: "第一辑 · 抒情现场".into(),
+                episodes: vec![
+                    VideoSeasonEpisode {
+                        ep_id: 1,
+                        aid: all[0].aid.unwrap_or(100_001),
+                        bvid: all[0].bvid.clone(),
+                        cid: 1000,
+                        title: all[0].title.clone(),
+                        duration_ms: all[0].duration_ms,
+                        cover_url: all[0].cover_url.clone(),
+                    },
+                    VideoSeasonEpisode {
+                        ep_id: 2,
+                        aid: all[1].aid.unwrap_or(100_002),
+                        bvid: all[1].bvid.clone(),
+                        cid: 1000,
+                        title: all[1].title.clone(),
+                        duration_ms: all[1].duration_ms,
+                        cover_url: all[1].cover_url.clone(),
+                    },
+                ],
+            },
+            VideoSeasonSection {
+                section_id: 102,
+                title: "第二辑 · 乐队安可".into(),
+                episodes: vec![
+                    VideoSeasonEpisode {
+                        ep_id: 3,
+                        aid: all[2].aid.unwrap_or(100_003),
+                        bvid: all[2].bvid.clone(),
+                        cid: 1000,
+                        title: all[2].title.clone(),
+                        duration_ms: all[2].duration_ms,
+                        cover_url: all[2].cover_url.clone(),
+                    },
+                    VideoSeasonEpisode {
+                        ep_id: 4,
+                        aid: all[3].aid.unwrap_or(100_004),
+                        bvid: all[3].bvid.clone(),
+                        cid: 1000,
+                        title: all[3].title.clone(),
+                        duration_ms: all[3].duration_ms,
+                        cover_url: all[3].cover_url.clone(),
+                    },
+                ],
+            },
+        ],
+    }
 }

@@ -60,6 +60,7 @@ pub struct VideoDetail {
     pub pubdate: Option<u64>,
     pub stats: Option<VideoStats>,
     pub relation: Option<VideoRelation>,
+    pub season: Option<VideoSeason>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -297,4 +298,95 @@ pub struct SubtitleCue {
     pub from_ms: u64,
     pub to_ms: u64,
     pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoSeasonEpisode {
+    pub ep_id: u64,
+    pub aid: u64,
+    pub bvid: String,
+    pub cid: u64,
+    pub title: String,
+    pub duration_ms: u64,
+    pub cover_url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoSeasonSection {
+    pub section_id: u64,
+    pub title: String,
+    pub episodes: Vec<VideoSeasonEpisode>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoSeason {
+    pub season_id: u64,
+    pub title: String,
+    pub cover_url: Option<String>,
+    pub ep_count: u64,
+    pub sections: Vec<VideoSeasonSection>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FollowingUp {
+    pub mid: String,
+    pub name: String,
+    pub avatar_url: String,
+    pub has_update: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FollowingVideoItem {
+    pub summary: VideoSummary,
+    pub dynamic_id: String,
+    pub pub_ts: u64,
+    pub pub_time_label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FollowingFeedPage {
+    pub items: Vec<FollowingVideoItem>,
+    pub offset: String,
+    pub has_more: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchLaterItem {
+    pub summary: VideoSummary,
+    pub part_id: Option<String>,
+    pub progress_ms: u64,
+    pub progress_percent: u8,
+    pub watched: bool,
+    pub add_at: u64,
+    pub invalid: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchLaterPage {
+    pub total: u64,
+    pub items: Vec<WatchLaterItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudHistoryItem {
+    pub video_id: String,
+    pub aid: u64,
+    pub part_id: Option<String>,
+    pub title: String,
+    pub author_name: String,
+    pub author_id: Option<String>,
+    pub cover_url: String,
+    pub duration_ms: u64,
+    pub position_ms: u64,
+    pub progress_percent: u8,
+    pub finished: bool,
+    pub watched_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudHistoryPage {
+    pub items: Vec<CloudHistoryItem>,
+    pub max: u64,
+    pub view_at: u64,
+    pub has_more: bool,
 }

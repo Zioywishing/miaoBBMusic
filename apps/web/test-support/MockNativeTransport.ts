@@ -2,25 +2,30 @@ import type { FavoriteNodeDto, HybridErrorDto, HybridEventDto } from '@contracts
 import type {
   CloudFavoriteFolderDto,
   CloudFavoriteVideoDto,
+  CloudHistoryItemDto,
   CommentItemDto,
   CoreSnapshotDto,
   DanmakuItemDto,
+  FollowingUpDto,
+  FollowingVideoItemDto,
   HotSearchItemDto,
-  PracticeBookmarkDto,
-  SubtitleCueDto,
   NativeMethod,
   NativeMethodMap,
+  PracticeBookmarkDto,
   RequestOf,
   ResponseOf,
   SearchUserItemDto,
   SettingsPatchDto,
   SpaceProfileDto,
   StorageUsageDto,
+  SubtitleCueDto,
   VideoDetailDto,
   VideoRelationDto,
+  VideoSeasonDto,
   VideoStatsDto,
   VideoSummaryDto,
   WatchHistoryItemDto,
+  WatchLaterItemDto,
 } from '@contracts/app-methods'
 import type { NativeEventListener, NativeTransport } from '@/hybrid/NativeTransport'
 import { DEFAULT_DANMAKU_SETTINGS } from '@/types/danmaku'
@@ -63,6 +68,41 @@ const VIDEO_FIXTURES: VideoSummaryDto[] = Array.from({ length: 12 }, (_, index) 
     tone: ['blue', 'pink', 'yellow', 'cyan', 'violet', 'orange'][index % 6]!,
   }
 })
+
+const SEASON_VIDEO_IDS = new Set(['video-1', 'video-2', 'video-3', 'video-4'])
+
+function buildMockSeason(): VideoSeasonDto {
+  const ep = (index: number, epId: number) => {
+    const v = VIDEO_FIXTURES[index]!
+    return {
+      epId,
+      aid: v.aid ?? 100_001 + index,
+      videoId: v.id,
+      partId: `${v.id}-part-1`,
+      title: v.title,
+      durationMs: v.durationMs,
+      coverResourceId: v.coverResourceId,
+    }
+  }
+  return {
+    seasonId: 9_765_160,
+    title: '周杰伦经典现场精选合集',
+    coverResourceId: 'mock-cover-1',
+    epCount: 4,
+    sections: [
+      {
+        sectionId: 501,
+        title: '经典现场篇',
+        episodes: [ep(0, 9001), ep(1, 9002)],
+      },
+      {
+        sectionId: 502,
+        title: '乐队纯享篇',
+        episodes: [ep(2, 9003), ep(3, 9004)],
+      },
+    ],
+  }
+}
 
 const HOT_SEARCH_FIXTURES: HotSearchItemDto[] = [
   { keyword: '周杰伦 现场', showName: '周杰伦 现场', iconResourceId: null, position: 1 },
@@ -276,6 +316,115 @@ export class MockNativeTransport implements NativeTransport {
       watchedAt: 1_710_100_000,
     },
   ]
+  #watchLater: WatchLaterItemDto[] = [
+    {
+      ...VIDEO_FIXTURES[0]!,
+      partId: `${VIDEO_FIXTURES[0]!.id}-part-1`,
+      progressMs: 0,
+      progressPercent: 0,
+      watched: false,
+      addAt: Math.floor(Date.now() / 1000) - 600,
+      invalid: false,
+    },
+    {
+      ...VIDEO_FIXTURES[1]!,
+      partId: `${VIDEO_FIXTURES[1]!.id}-part-1`,
+      progressMs: 85_000,
+      progressPercent: 35,
+      watched: false,
+      addAt: Math.floor(Date.now() / 1000) - 3_600,
+      invalid: false,
+    },
+    {
+      ...VIDEO_FIXTURES[2]!,
+      partId: `${VIDEO_FIXTURES[2]!.id}-part-1`,
+      progressMs: VIDEO_FIXTURES[2]!.durationMs,
+      progressPercent: 100,
+      watched: true,
+      addAt: Math.floor(Date.now() / 1000) - 7_200,
+      invalid: false,
+    },
+    {
+      id: 'invalid-wl-1',
+      bvid: '',
+      aid: 999_101,
+      title: '已失效的稍后再看视频',
+      creator: '未知 UP 主',
+      authorId: null,
+      authorAvatar: null,
+      durationMs: 0,
+      playCount: 0,
+      danmakuCount: 0,
+      pubdate: 1_700_000_000,
+      rcmdReason: null,
+      coverResourceId: '',
+      tone: 'gray',
+      partId: null,
+      progressMs: 0,
+      progressPercent: 0,
+      watched: false,
+      addAt: Math.floor(Date.now() / 1000) - 10_800,
+      invalid: true,
+    },
+  ]
+  #cloudHistory: CloudHistoryItemDto[] = [
+    {
+      videoId: VIDEO_FIXTURES[3]!.id,
+      aid: VIDEO_FIXTURES[3]!.aid ?? 100_004,
+      partId: `${VIDEO_FIXTURES[3]!.id}-part-1`,
+      title: VIDEO_FIXTURES[3]!.title,
+      authorName: VIDEO_FIXTURES[3]!.creator,
+      authorId: VIDEO_FIXTURES[3]!.authorId ?? null,
+      coverResourceId: VIDEO_FIXTURES[3]!.coverResourceId,
+      durationMs: VIDEO_FIXTURES[3]!.durationMs,
+      positionMs: 92_000,
+      progressPercent: 37,
+      finished: false,
+      watchedAt: Math.floor(Date.now() / 1000) - 1_800,
+    },
+    {
+      videoId: VIDEO_FIXTURES[4]!.id,
+      aid: VIDEO_FIXTURES[4]!.aid ?? 100_005,
+      partId: `${VIDEO_FIXTURES[4]!.id}-part-1`,
+      title: VIDEO_FIXTURES[4]!.title,
+      authorName: VIDEO_FIXTURES[4]!.creator,
+      authorId: VIDEO_FIXTURES[4]!.authorId ?? null,
+      coverResourceId: VIDEO_FIXTURES[4]!.coverResourceId,
+      durationMs: VIDEO_FIXTURES[4]!.durationMs,
+      positionMs: VIDEO_FIXTURES[4]!.durationMs,
+      progressPercent: 100,
+      finished: true,
+      watchedAt: Math.floor(Date.now() / 1000) - 3_600,
+    },
+    {
+      videoId: VIDEO_FIXTURES[5]!.id,
+      aid: VIDEO_FIXTURES[5]!.aid ?? 100_006,
+      partId: `${VIDEO_FIXTURES[5]!.id}-part-1`,
+      title: VIDEO_FIXTURES[5]!.title,
+      authorName: VIDEO_FIXTURES[5]!.creator,
+      authorId: VIDEO_FIXTURES[5]!.authorId ?? null,
+      coverResourceId: VIDEO_FIXTURES[5]!.coverResourceId,
+      durationMs: VIDEO_FIXTURES[5]!.durationMs,
+      positionMs: 65_000,
+      progressPercent: 25,
+      finished: false,
+      watchedAt: Math.floor(Date.now() / 1000) - 90_000,
+    },
+    {
+      videoId: VIDEO_FIXTURES[6]!.id,
+      aid: VIDEO_FIXTURES[6]!.aid ?? 100_007,
+      partId: `${VIDEO_FIXTURES[6]!.id}-part-1`,
+      title: VIDEO_FIXTURES[6]!.title,
+      authorName: VIDEO_FIXTURES[6]!.creator,
+      authorId: VIDEO_FIXTURES[6]!.authorId ?? null,
+      coverResourceId: VIDEO_FIXTURES[6]!.coverResourceId,
+      durationMs: VIDEO_FIXTURES[6]!.durationMs,
+      positionMs: 120_000,
+      progressPercent: 46,
+      finished: false,
+      watchedAt: Math.floor(Date.now() / 1000) - 5 * 86_400,
+    },
+  ]
 
   constructor(options: MockNativeOptions = {}) {
     this.#snapshot = {
@@ -320,6 +469,7 @@ export class MockNativeTransport implements NativeTransport {
         showRelated: true,
         showCommentBadges: false,
         showResumePrompt: false,
+        showFollowingNav: false,
       },
       player: null,
       revision: '1',
@@ -403,6 +553,20 @@ export class MockNativeTransport implements NativeTransport {
         return this.#commentsPost(payload as NativeMethodMap['comments.post']['request']) as NativeMethodMap[M]['response']
       case 'comments.like':
         return this.#commentsLike(payload as NativeMethodMap['comments.like']['request']) as NativeMethodMap[M]['response']
+      case 'comments.delete':
+        return this.#commentsDelete(payload as NativeMethodMap['comments.delete']['request']) as NativeMethodMap[M]['response']
+      case 'following.feed':
+        return this.#followingFeed(payload as NativeMethodMap['following.feed']['request']) as NativeMethodMap[M]['response']
+      case 'following.portal':
+        return this.#followingPortal() as NativeMethodMap[M]['response']
+      case 'watchLater.list':
+        return this.#watchLaterList() as NativeMethodMap[M]['response']
+      case 'watchLater.add':
+        return this.#watchLaterAdd(payload as NativeMethodMap['watchLater.add']['request']) as NativeMethodMap[M]['response']
+      case 'watchLater.remove':
+        return this.#watchLaterRemove(payload as NativeMethodMap['watchLater.remove']['request']) as NativeMethodMap[M]['response']
+      case 'watchLater.clearViewed':
+        return this.#watchLaterClearViewed() as NativeMethodMap[M]['response']
       case 'space.profile':
         return this.#spaceProfile(payload as NativeMethodMap['space.profile']['request']) as NativeMethodMap[M]['response']
       case 'space.videos':
@@ -443,6 +607,10 @@ export class MockNativeTransport implements NativeTransport {
       case 'history.clear':
         this.#watchHistory = []
         return { items: [] } as NativeMethodMap[M]['response']
+      case 'history.cloudList':
+        return this.#historyCloudList(payload as NativeMethodMap['history.cloudList']['request']) as NativeMethodMap[M]['response']
+      case 'history.cloudRemove':
+        return this.#historyCloudRemove(payload as NativeMethodMap['history.cloudRemove']['request']) as NativeMethodMap[M]['response']
       default:
         throw hybridError('METHOD_NOT_FOUND', 'validation', false)
     }
@@ -509,6 +677,8 @@ export class MockNativeTransport implements NativeTransport {
     else if (patch.showCommentBadges === null) next.showCommentBadges = false
     if (typeof patch.showResumePrompt === 'boolean') next.showResumePrompt = patch.showResumePrompt
     else if (patch.showResumePrompt === null) next.showResumePrompt = false
+    if (typeof patch.showFollowingNav === 'boolean') next.showFollowingNav = patch.showFollowingNav
+    else if (patch.showFollowingNav === null) next.showFollowingNav = false
     this.#snapshot.settings = next
     this.#bump('settings.changed', this.#snapshot.settings)
     return this.#snapshot.settings
@@ -668,6 +838,7 @@ export class MockNativeTransport implements NativeTransport {
       })),
       stats: this.#getOrCreateStats(video),
       relation: this.#getOrCreateRelation(video),
+      season: SEASON_VIDEO_IDS.has(video.id) ? buildMockSeason() : null,
     }
   }
 
@@ -958,6 +1129,169 @@ export class MockNativeTransport implements NativeTransport {
     }
     all.some(update)
     return { rpid: payload.rpid, liked: payload.liked }
+  }
+
+  #commentsDelete(payload: NativeMethodMap['comments.delete']['request']): NativeMethodMap['comments.delete']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const aid = this.#resolveAid(payload)
+    const all = this.#ensureComments(aid)
+    const topIndex = all.findIndex((item) => item.rpid === payload.rpid)
+    if (topIndex >= 0) {
+      all.splice(topIndex, 1)
+      return { aid, rpid: payload.rpid, deleted: true }
+    }
+    for (const parent of all) {
+      const replyIndex = parent.repliesPreview.findIndex((item) => item.rpid === payload.rpid)
+      if (replyIndex >= 0) {
+        parent.repliesPreview.splice(replyIndex, 1)
+        parent.replyCount = Math.max(0, parent.replyCount - 1)
+        return { aid, rpid: payload.rpid, deleted: true }
+      }
+    }
+    return { aid, rpid: payload.rpid, deleted: true }
+  }
+
+  #followingPortal(): NativeMethodMap['following.portal']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const items: FollowingUpDto[] = CREATORS.map((creator, index) => ({
+      mid: creator.mid,
+      name: creator.name,
+      avatarResourceId: creator.avatar,
+      hasUpdate: index !== 1,
+    }))
+    return { items }
+  }
+
+  #followingFeed(payload: NativeMethodMap['following.feed']['request']): NativeMethodMap['following.feed']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const nowSec = Math.floor(Date.now() / 1000)
+    const timeLabels = ['20分钟前', '1小时前', '3小时前', '6小时前', '昨天', '2天前']
+    let all: FollowingVideoItemDto[] = VIDEO_FIXTURES.map((video, index) => ({
+      ...video,
+      dynamicId: `dyn-${index + 1}`,
+      pubTs: nowSec - (index + 1) * 3_600,
+      pubTimeLabel: timeLabels[index % timeLabels.length]!,
+    }))
+    if (payload.hostMid?.trim()) {
+      const targetMid = payload.hostMid.trim()
+      all = all.filter((item) => item.authorId === targetMid)
+    }
+    const offsetIndex = payload.offset && payload.offset.startsWith('off-')
+      ? Math.max(0, Number.parseInt(payload.offset.slice(4), 10) || 0)
+      : 0
+    const pageSize = 6
+    const items = all.slice(offsetIndex, offsetIndex + pageSize)
+    const nextIndex = offsetIndex + items.length
+    const hasMore = nextIndex < all.length
+    return {
+      items,
+      offset: hasMore ? `off-${nextIndex}` : '',
+      hasMore,
+    }
+  }
+
+  #watchLaterList(): NativeMethodMap['watchLater.list']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    return {
+      total: this.#watchLater.length,
+      items: [...this.#watchLater],
+    }
+  }
+
+  #watchLaterAdd(payload: NativeMethodMap['watchLater.add']['request']): NativeMethodMap['watchLater.add']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const video = this.#findVideoByAidOrId({ videoId: payload.videoId ?? payload.bvid, aid: payload.aid })
+    const key = video?.id ?? payload.videoId ?? payload.bvid ?? (payload.aid ? `aid-${payload.aid}` : '')
+    if (!key) throw hybridError('INVALID_PAYLOAD', 'validation', false)
+    if (!this.#watchLater.some((item) => item.id === key || item.bvid === key || (payload.aid && item.aid === payload.aid))) {
+      const base = video ?? VIDEO_FIXTURES[0]!
+      this.#watchLater.unshift({
+        ...base,
+        id: video ? video.id : key,
+        bvid: video ? video.bvid : (payload.bvid ?? key),
+        aid: video?.aid ?? payload.aid ?? base.aid,
+        partId: `${video ? video.id : key}-part-1`,
+        progressMs: 0,
+        progressPercent: 0,
+        watched: false,
+        addAt: Math.floor(Date.now() / 1000),
+        invalid: false,
+      })
+    }
+    return { added: true }
+  }
+
+  #watchLaterRemove(payload: NativeMethodMap['watchLater.remove']['request']): NativeMethodMap['watchLater.remove']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const video = this.#findVideoByAidOrId(payload)
+    const targetId = video?.id ?? payload.videoId ?? ''
+    const targetBvid = video?.bvid ?? payload.videoId ?? ''
+    const targetAid = video?.aid ?? payload.aid
+    this.#watchLater = this.#watchLater.filter((item) => {
+      if (targetId && item.id === targetId) return false
+      if (targetBvid && item.bvid === targetBvid) return false
+      if (targetAid && item.aid === targetAid) return false
+      return true
+    })
+    return { removed: true }
+  }
+
+  #watchLaterClearViewed(): NativeMethodMap['watchLater.clearViewed']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    this.#watchLater = this.#watchLater.filter((item) => !item.watched)
+    return { cleared: true }
+  }
+
+  #historyCloudList(payload: NativeMethodMap['history.cloudList']['request']): NativeMethodMap['history.cloudList']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const pageSize = Math.max(1, Math.min(30, payload.pageSize ?? 20))
+    let list = [...this.#cloudHistory]
+    if (typeof payload.viewAt === 'number' && payload.viewAt > 0) {
+      list = list.filter((item) => item.watchedAt < payload.viewAt!)
+    } else if (typeof payload.max === 'number' && payload.max > 0) {
+      const idx = list.findIndex((item) => item.aid === payload.max)
+      if (idx >= 0) list = list.slice(idx + 1)
+    }
+    const items = list.slice(0, pageSize)
+    const last = items[items.length - 1]
+    const hasMore = items.length < list.length
+    return {
+      items,
+      max: last?.aid ?? 0,
+      viewAt: last?.watchedAt ?? 0,
+      hasMore,
+    }
+  }
+
+  #historyCloudRemove(payload: NativeMethodMap['history.cloudRemove']['request']): NativeMethodMap['history.cloudRemove']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const video = this.#findVideoByAidOrId(payload)
+    const targetId = video?.id ?? payload.videoId ?? ''
+    const targetAid = video?.aid ?? payload.aid
+    this.#cloudHistory = this.#cloudHistory.filter((item) => {
+      if (targetId && item.videoId === targetId) return false
+      if (targetAid && item.aid === targetAid) return false
+      return true
+    })
+    return { removed: true }
   }
 
   #spaceProfile(payload: NativeMethodMap['space.profile']['request']): SpaceProfileDto {

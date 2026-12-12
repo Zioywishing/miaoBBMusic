@@ -1,15 +1,21 @@
 <script setup lang="ts">
-import { computed, inject } from 'vue'
+import { computed, inject, ref } from 'vue'
 import { routerKey } from 'vue-router'
+import { MoreHorizontal } from '@lucide/vue'
 import MediaCover from '@/components/media/MediaCover.vue'
 import { useMediaStore } from '@/stores/media'
+import { useTileMenuStore } from '@/stores/tileMenu'
 
 export interface VideoTileItem {
   videoId: string
+  bvid?: string
+  aid?: number | null
+  partId?: string | null
   title: string
   authorName: string
   coverUrl: string
   durationLabel: string
+  durationMs?: number
   playCountLabel?: string
   danmakuLabel?: string
   rcmdReason?: string
@@ -27,16 +33,27 @@ const props = withDefaults(
     progressPercent?: number
     hideAuthor?: boolean
     metaLabel?: string
+    menuRemoveLabel?: string
+    showMenu?: boolean
   }>(),
   {
     hideAuthor: false,
     metaLabel: '',
+    menuRemoveLabel: '',
+    showMenu: true,
   },
 )
 
-const emit = defineEmits<{ open: [videoId: string]; openAuthor: [authorId: string] }>()
+const emit = defineEmits<{
+  open: [videoId: string]
+  openAuthor: [authorId: string]
+  menuRemove: []
+}>()
+
 const media = useMediaStore()
+const tileMenu = useTileMenuStore()
 const router = inject(routerKey, undefined)
+const menuBtnRef = ref<HTMLButtonElement | null>(null)
 
 const resolvedAuthorId = computed(() => (props.authorId ?? props.video.authorId ?? '').trim())
 const showAuthor = computed(() => !props.hideAuthor && Boolean(props.video.authorName?.trim()))
@@ -51,6 +68,16 @@ const resolvedProgress = computed(() => {
   if (!Number.isFinite(raw) || raw <= 0) return 0
   return Math.min(100, Math.max(0, raw))
 })
+const hasMenuRemove = computed(() => Boolean(props.menuRemoveLabel.trim()))
+const isMenuOpen = computed(() => tileMenu.isOpenFor(props.video.videoId, menuBtnRef.value))
+
+function parseDurationMs(label: string): number {
+  const parts = label.trim().split(':').map((part) => Number.parseInt(part, 10))
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return 0
+  if (parts.length === 2) return (parts[0]! * 60 + parts[1]!) * 1000
+  if (parts.length === 3) return (parts[0]! * 3600 + parts[1]! * 60 + parts[2]!) * 1000
+  return 0
+}
 
 function open() {
   media.remember({
@@ -68,9 +95,48 @@ function openAuthor() {
   emit('openAuthor', mid)
   if (router) void router.push(`/space/${encodeURIComponent(mid)}`)
 }
+
+function triggerMenu(openedByKeyboard: boolean) {
+  const anchor = menuBtnRef.value
+  if (!anchor) return
+  const removeLabel = props.menuRemoveLabel.trim()
+  tileMenu.open(
+    {
+      videoId: props.video.videoId,
+      bvid: props.video.bvid ?? props.video.videoId,
+      aid: props.video.aid ?? null,
+      partId: props.video.partId ?? null,
+      title: props.video.title,
+      authorName: props.video.authorName,
+      authorId: resolvedAuthorId.value || null,
+      coverUrl: props.video.coverUrl,
+      durationMs: props.video.durationMs ?? parseDurationMs(props.video.durationLabel),
+      removeLabel: removeLabel || null,
+      onRemove: removeLabel ? () => emit('menuRemove') : null,
+    },
+    anchor,
+    { openedByKeyboard },
+  )
+}
+
+function handleMenuClick(event: MouseEvent) {
+  triggerMenu(event.detail === 0)
+}
+
+function handleMenuArrowDown(event: KeyboardEvent) {
+  if (isMenuOpen.value) return
+  event.stopPropagation()
+  event.preventDefault()
+  triggerMenu(true)
+}
 </script>
 <template>
-  <article class="video-tile" :class="{ 'has-actions': !!$slots.actions }" data-testid="video-card" @click="open">
+  <article
+    class="video-tile"
+    :class="{ 'has-actions': !!$slots.actions, 'has-menu-remove': hasMenuRemove }"
+    data-testid="video-card"
+    @click="open"
+  >
     <button type="button" class="video-cover-btn" tabindex="-1" :aria-label="video.title" @click.stop="open">
       <MediaCover class="cover" :media-key="video.videoId" :src="video.coverUrl" lazy>
         <span v-if="video.durationLabel" class="duration-badge" :class="{ 'above-progress': resolvedProgress > 0 }">{{ video.durationLabel }}</span>
@@ -80,9 +146,24 @@ function openAuthor() {
       </MediaCover>
     </button>
     <div class="caption">
-      <button type="button" class="title-btn" @click.stop="open">
-        <strong>{{ video.title }}</strong>
-      </button>
+      <div class="caption-head">
+        <button type="button" class="title-btn" @click.stop="open">
+          <strong>{{ video.title }}</strong>
+        </button>
+        <button
+          v-if="showMenu"
+          ref="menuBtnRef"
+          type="button"
+          class="tile-menu-btn"
+          aria-label="更多操作"
+          aria-haspopup="menu"
+          :aria-expanded="isMenuOpen"
+          @click.stop="handleMenuClick"
+          @keydown.down="handleMenuArrowDown"
+        >
+          <MoreHorizontal />
+        </button>
+      </div>
       <div v-if="showAuthor || resolvedPlayCount || resolvedMetaLabel" class="meta-row">
         <template v-if="showAuthor">
           <button
@@ -115,9 +196,25 @@ function openAuthor() {
 .cover-progress { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: rgba(0, 0, 0, .55); }
 .cover-progress-fill { display: block; height: 100%; background: #ffffff; }
 .caption { display: grid; gap: .3rem; padding: .6rem 0 0; min-width: 0; }
+.caption-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: .15rem; min-width: 0; }
 .title-btn { display: block; width: 100%; min-height: 0; padding: 0; border: 0; border-radius: 0; background: transparent; text-align: left; justify-content: flex-start; }
 .title-btn:hover, .title-btn:active { background: transparent; }
 .title-btn strong { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: .86rem; font-weight: 500; line-height: 1.45; color: var(--ink); }
+.tile-menu-btn { display: inline-flex; align-items: center; justify-content: center; width: 2.5rem; height: 2.5rem; min-width: 2.5rem; min-height: 2.5rem; margin: -.25rem 0 0 0; padding: 0; border: 0; border-radius: var(--ui-radius, .25rem); background: transparent; color: var(--muted); cursor: pointer; flex-shrink: 0; transition: opacity var(--motion-duration) var(--motion-easing), background var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing); }
+.tile-menu-btn svg { width: 1rem; height: 1rem; }
+.tile-menu-btn:hover { background: var(--soft); color: var(--ink); }
+.tile-menu-btn:active { background: var(--soft); color: var(--ink); opacity: 1; }
+@media (hover: hover) and (pointer: fine) {
+  .tile-menu-btn { opacity: 0; }
+  .video-tile:hover .tile-menu-btn,
+  .video-tile:focus-within .tile-menu-btn,
+  .tile-menu-btn[aria-expanded="true"] { opacity: .8; }
+  .tile-menu-btn:hover,
+  .tile-menu-btn[aria-expanded="true"] { opacity: 1; }
+}
+@media (hover: none), (pointer: coarse) {
+  .tile-menu-btn { opacity: .72; }
+}
 .meta-row { display: flex; align-items: center; gap: .3rem; min-width: 0; font-size: .75rem; color: var(--muted); line-height: 1.4; }
 .author-link { display: inline; min-height: 0; padding: 0; border: 0; border-radius: .15rem; background: transparent; color: var(--muted); font-size: .75rem; line-height: 1.4; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: color var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing); }
 .author-link:hover { background: transparent; color: var(--ink); text-decoration: underline; }
@@ -131,9 +228,11 @@ function openAuthor() {
   .video-tile { display: grid; grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; align-items: start; contain-intrinsic-size: auto 5.5rem; }
   .caption { padding-top: .05rem; gap: .25rem; }
   .title-btn strong { font-size: .82rem; }
+  .tile-menu-btn { width: 2.75rem; height: 2.75rem; min-width: 2.75rem; min-height: 2.75rem; margin: -.25rem 0 0 0; }
   .meta-row, .author-link, .author-name { font-size: .72rem; }
   .meta-stat { font-size: .7rem; }
-  .has-actions .caption { padding-right: 2.75rem; }
+  .has-actions:not(.has-menu-remove) .caption { padding-right: 2.75rem; }
+  .has-menu-remove .tile-actions { display: none; }
   .tile-actions { top: auto; bottom: 0; right: 0; }
 }
 @media (max-width: 360px) {

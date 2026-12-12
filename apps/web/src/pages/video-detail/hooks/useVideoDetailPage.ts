@@ -188,6 +188,8 @@ export function useVideoDetailPage(
     const id = toValue(videoId)
     playIntent++
     autoplayAttempted = false
+    playbackStarted.value = false
+    playPending.value = ''
     status.value = 'loading'
     if (dismissedResumeVideoId.value !== null && dismissedResumeVideoId.value !== id) {
       dismissedResumeVideoId.value = null
@@ -506,6 +508,7 @@ function mapDetail(detail: VideoDetailModel): VideoDetailViewModel {
     })),
     stats: detail.stats ?? null,
     relation: detail.relation ?? null,
+    season: detail.season ?? null,
   }
 }
 

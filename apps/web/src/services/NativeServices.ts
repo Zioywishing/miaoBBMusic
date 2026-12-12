@@ -3,10 +3,13 @@ import { SUBTITLES_CUES_RPC } from '@contracts/app-methods'
 import type {
   CloudFavoriteFolderDto,
   CloudFavoriteVideoDto,
+  CloudHistoryItemDto,
   CommentItemDto,
   CoreSnapshotDto,
   DanmakuItemDto,
   EnrichedSearchPageDto,
+  FollowingUpDto,
+  FollowingVideoItemDto,
   HotSearchItemDto,
   PracticeBookmarkDto,
   SearchUserItemDto,
@@ -14,8 +17,10 @@ import type {
   SettingsPatchDto,
   SpaceProfileDto,
   VideoDetailDto,
+  VideoSeasonDto,
   VideoSummaryDto,
   WatchHistoryItemDto,
+  WatchLaterItemDto,
 } from '@contracts/app-methods'
 import type {
   ProcessingGraphEdge,
@@ -50,6 +55,7 @@ import {
   type VideoDetailModel,
   type VideoInteractInput,
   type VideoInteractResult,
+  type VideoSeason,
 } from '@/types/app'
 import type {
   CloudFavoriteDealResult,
@@ -73,7 +79,15 @@ import {
   type DanmakuSettings,
 } from '@/types/danmaku'
 import type { FeedCategory, FeedPageModel } from '@/types/feed'
-import type { HotSearchItem, WatchHistoryItem, WatchHistoryUpsertInput } from '@/types/history'
+import type { FollowingFeedPageModel, FollowingUp, FollowingVideoItem } from '@/types/following'
+import type {
+  CloudHistoryItem,
+  CloudHistoryPageModel,
+  HotSearchItem,
+  WatchHistoryItem,
+  WatchHistoryUpsertInput,
+} from '@/types/history'
+import type { WatchLaterItem, WatchLaterListModel } from '@/types/watchLater'
 import type { PlayMode } from '@/types/queue'
 import type { PracticeBookmark, PracticeBookmarkSaveInput } from '@/types/bookmarks'
 import type { SpaceProfileModel, SpaceVideoOrder, SpaceVideosPageModel } from '@/types/space'
@@ -103,6 +117,28 @@ function mapVideo(dto: VideoSummaryDto): VideoCardModel {
   return video
 }
 
+function mapSeason(dto: VideoSeasonDto): VideoSeason {
+  return {
+    seasonId: dto.seasonId,
+    title: dto.title,
+    coverId: dto.coverResourceId ?? null,
+    epCount: dto.epCount,
+    sections: (dto.sections ?? []).map((section) => ({
+      sectionId: section.sectionId,
+      title: section.title,
+      episodes: (section.episodes ?? []).map((ep) => ({
+        epId: ep.epId,
+        aid: ep.aid,
+        videoId: ep.videoId,
+        partId: ep.partId,
+        title: ep.title,
+        durationMs: ep.durationMs,
+        coverId: ep.coverResourceId,
+      })),
+    })),
+  }
+}
+
 function mapDetail(dto: VideoDetailDto): VideoDetailModel {
   const detail: VideoDetailModel = {
     ...mapVideo(dto),
@@ -111,7 +147,55 @@ function mapDetail(dto: VideoDetailDto): VideoDetailModel {
   }
   if (dto.stats !== undefined) detail.stats = dto.stats ? { ...dto.stats } : null
   if (dto.relation !== undefined) detail.relation = dto.relation ? { ...dto.relation } : null
+  if (dto.season !== undefined) detail.season = dto.season ? mapSeason(dto.season) : null
   return detail
+}
+
+function mapFollowingUp(dto: FollowingUpDto): FollowingUp {
+  return {
+    mid: dto.mid,
+    name: dto.name,
+    avatarId: dto.avatarResourceId,
+    hasUpdate: Boolean(dto.hasUpdate),
+  }
+}
+
+function mapFollowingVideo(dto: FollowingVideoItemDto): FollowingVideoItem {
+  return {
+    ...mapVideo(dto),
+    dynamicId: dto.dynamicId,
+    pubTs: dto.pubTs,
+    pubTimeLabel: dto.pubTimeLabel,
+  }
+}
+
+function mapWatchLaterItem(dto: WatchLaterItemDto): WatchLaterItem {
+  return {
+    ...mapVideo(dto),
+    partId: dto.partId ?? null,
+    progressMs: dto.progressMs,
+    progressPercent: dto.progressPercent,
+    watched: Boolean(dto.watched),
+    addAt: dto.addAt,
+    invalid: Boolean(dto.invalid),
+  }
+}
+
+function mapCloudHistoryItem(dto: CloudHistoryItemDto): CloudHistoryItem {
+  return {
+    videoId: dto.videoId,
+    aid: dto.aid,
+    partId: dto.partId ?? null,
+    title: dto.title,
+    authorName: dto.authorName,
+    authorId: dto.authorId ?? null,
+    coverId: dto.coverResourceId,
+    durationMs: dto.durationMs,
+    positionMs: dto.positionMs,
+    progressPercent: dto.progressPercent,
+    finished: Boolean(dto.finished),
+    watchedAt: dto.watchedAt,
+  }
 }
 
 function mapSearch(dto: EnrichedSearchPageDto): SearchResultModel {
@@ -247,6 +331,7 @@ function mapSettings(dto: SettingsDto): AppSettings {
     showRelated: typeof dto.showRelated === 'boolean' ? dto.showRelated : true,
     showCommentBadges: typeof dto.showCommentBadges === 'boolean' ? dto.showCommentBadges : false,
     showResumePrompt: typeof dto.showResumePrompt === 'boolean' ? dto.showResumePrompt : false,
+    showFollowingNav: typeof dto.showFollowingNav === 'boolean' ? dto.showFollowingNav : false,
   }
 }
 
@@ -568,6 +653,39 @@ export class NativeServices {
       call(async () => mapComment((await this.#transport.request('comments.post', params)).comment)),
     like: (params: { videoId?: string; aid?: number; rpid: number; liked: boolean }): Promise<{ rpid: number; liked: boolean }> =>
       call(() => this.#transport.request('comments.like', params)),
+    delete: (params: { videoId?: string; aid?: number; rpid: number }): Promise<{ aid: number; rpid: number; deleted: boolean }> =>
+      call(() => this.#transport.request('comments.delete', params)),
+  }
+
+  readonly following = {
+    feed: (input: { offset?: string; hostMid?: string } = {}): Promise<FollowingFeedPageModel> =>
+      call(async () => {
+        const dto = await this.#transport.request('following.feed', input)
+        return {
+          items: dto.items.map(mapFollowingVideo),
+          offset: dto.offset,
+          hasMore: Boolean(dto.hasMore),
+        }
+      }),
+    portal: (): Promise<FollowingUp[]> =>
+      call(async () => (await this.#transport.request('following.portal', {})).items.map(mapFollowingUp)),
+  }
+
+  readonly watchLater = {
+    list: (): Promise<WatchLaterListModel> =>
+      call(async () => {
+        const dto = await this.#transport.request('watchLater.list', {})
+        return {
+          total: dto.total,
+          items: dto.items.map(mapWatchLaterItem),
+        }
+      }),
+    add: (input: { videoId?: string; bvid?: string; aid?: number }): Promise<{ added: boolean }> =>
+      call(() => this.#transport.request('watchLater.add', input)),
+    remove: (input: { videoId?: string; aid?: number }): Promise<{ removed: boolean }> =>
+      call(() => this.#transport.request('watchLater.remove', input)),
+    clearViewed: (): Promise<{ cleared: boolean }> =>
+      call(() => this.#transport.request('watchLater.clearViewed', {})),
   }
 
   readonly space = {
@@ -712,6 +830,18 @@ export class NativeServices {
       call(async () => (await this.#transport.request('history.remove', { videoId })).items.map(mapHistoryItem)),
     clear: (): Promise<WatchHistoryItem[]> =>
       call(async () => (await this.#transport.request('history.clear', {})).items.map(mapHistoryItem)),
+    cloudList: (input: { max?: number; viewAt?: number; pageSize?: number } = {}): Promise<CloudHistoryPageModel> =>
+      call(async () => {
+        const dto = await this.#transport.request('history.cloudList', input)
+        return {
+          items: dto.items.map(mapCloudHistoryItem),
+          max: dto.max,
+          viewAt: dto.viewAt,
+          hasMore: Boolean(dto.hasMore),
+        }
+      }),
+    cloudRemove: (input: { videoId?: string; aid?: number }): Promise<{ removed: boolean }> =>
+      call(() => this.#transport.request('history.cloudRemove', input)),
   }
 
   readonly favorites = {

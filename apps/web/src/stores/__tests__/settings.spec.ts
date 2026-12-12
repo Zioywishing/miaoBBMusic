@@ -25,6 +25,7 @@ describe('useSettingsStore', () => {
     expect(store.settings.autoNext).toBe(false)
     expect(store.settings.showCommentBadges).toBe(false)
     expect(store.settings.showResumePrompt).toBe(false)
+    expect(store.settings.showFollowingNav).toBe(false)
 
     // 3 default-ON switches
     expect(store.settings.enableMiniPlayer).toBe(true)

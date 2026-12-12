@@ -203,4 +203,42 @@ describe('MockNativeTransport', () => {
     const reset = await transport.request('settings.update', { autoPlayNext: null, showSubtitles: null, enableMiniPlayer: null })
     expect(reset).toMatchObject({ autoPlayNext: false, autoNext: false, showSubtitles: false, subtitleEnabled: false, enableMiniPlayer: true })
   })
+
+  it('supports Sprint 4 RPCs and auth guards across following, watchLater, cloudHistory, season, and comments.delete', async () => {
+    const transport = new MockNativeTransport()
+    const snap = await transport.request('app.getCoreSnapshot', {})
+    expect(snap.settings.showFollowingNav).toBe(false)
+
+    const detail = await transport.request('video.getDetail', { videoId: 'video-1' })
+    expect(detail.season?.sections).toHaveLength(2)
+    expect((await transport.request('video.getDetail', { videoId: 'video-10' })).season).toBeNull()
+
+    expect((await transport.request('following.portal', {})).items).toHaveLength(3)
+    const feedPage1 = await transport.request('following.feed', {})
+    expect(feedPage1.items).toHaveLength(6)
+    expect(feedPage1.hasMore).toBe(true)
+
+    const wl = await transport.request('watchLater.list', {})
+    expect(wl.total).toBe(4)
+    expect(wl.items.filter((item) => item.watched)).toHaveLength(1)
+    await transport.request('watchLater.clearViewed', {})
+    expect((await transport.request('watchLater.list', {})).items.some((item) => item.watched)).toBe(false)
+
+    const ch = await transport.request('history.cloudList', { pageSize: 2 })
+    expect(ch.items).toHaveLength(2)
+    expect(ch.hasMore).toBe(true)
+    await transport.request('history.cloudRemove', { videoId: ch.items[0]!.videoId })
+    expect((await transport.request('history.cloudList', {})).items).toHaveLength(3)
+
+    const posted = await transport.request('comments.post', { videoId: 'video-1', message: '删除测试' })
+    expect(await transport.request('comments.delete', { videoId: 'video-1', rpid: posted.comment.rpid })).toMatchObject({ deleted: true })
+
+    await transport.request('auth.logout', {})
+    await expect(transport.request('following.portal', {})).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
+    await expect(transport.request('following.feed', {})).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
+    await expect(transport.request('watchLater.list', {})).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
+    await expect(transport.request('watchLater.add', { videoId: 'video-1' })).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
+    await expect(transport.request('history.cloudList', {})).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
+    await expect(transport.request('comments.delete', { videoId: 'video-1', rpid: 1 })).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
+  })
 })

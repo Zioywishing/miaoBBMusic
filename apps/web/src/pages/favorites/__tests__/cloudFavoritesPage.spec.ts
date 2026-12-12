@@ -5,11 +5,14 @@ import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
 import CloudFavoritesView from '@/pages/favorites/components/CloudFavoritesView.vue'
+import WatchLaterView from '@/pages/favorites/components/WatchLaterView.vue'
 import { useCloudFavoritesPage } from '@/pages/favorites/hooks/useCloudFavoritesPage'
+import { useWatchLaterPage } from '@/pages/favorites/hooks/useWatchLaterPage'
 import { NativeServices } from '@/services/NativeServices'
 import { useAuthStore } from '@/stores/auth'
 import { useFavoriteStore } from '@/stores/favorites'
 import { useQueueStore } from '@/stores/queue'
+import { useWatchLaterStore } from '@/stores/watchLater'
 
 async function setup() {
   const services = new NativeServices(new MockNativeTransport({ jobTickMs: 1 }), mockWebPipeline)
@@ -142,5 +145,134 @@ describe('CloudFavoritesPage', () => {
     expect(page.vm.value.importDialogOpen).toBe(false)
     expect(page.vm.value.notice).toContain('已导入 2 个视频')
     expect(page.vm.value.notice).toContain('跳过 1 个已失效')
+  })
+})
+
+
+describe('WatchLaterPage', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+  })
+
+  it('shows login gate when anonymous and routes to /login', async () => {
+    const services = await setup()
+    useAuthStore().replace('anonymous', null)
+    const visited: string[] = []
+    const page = useWatchLaterPage(services, (path) => visited.push(path))
+
+    await page.actions.load()
+    expect(page.vm.value.loggedIn).toBe(false)
+    expect(page.vm.value.videos).toEqual([])
+
+    const wrapper = mount(WatchLaterView, {
+      props: {
+        model: page.vm.value,
+        refreshHandler: page.actions.refresh,
+      },
+    })
+    expect(wrapper.find('[data-testid="watch-later-login-gate"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('登录后管理 B 站稍后再看')
+    await wrapper.findAll('button').find((btn) => btn.text() === '去登录')!.trigger('click')
+    expect(wrapper.emitted('goLogin')).toHaveLength(1)
+    page.actions.goLogin()
+    expect(visited).toEqual(['/login'])
+    wrapper.unmount()
+  })
+
+  it('renders watched / progress / invalid videos, skips invalid in Play All & Enqueue All, and omits retro refresh buttons', async () => {
+    const services = await setup()
+    const visited: string[] = []
+    const page = useWatchLaterPage(services, (path) => visited.push(path))
+
+    await page.actions.load()
+    expect(page.vm.value.videos).toHaveLength(4)
+    expect(page.vm.value.validCount).toBe(3)
+    expect(page.vm.value.watchedCount).toBe(1)
+
+    const wrapper = mount(WatchLaterView, {
+      props: {
+        model: page.vm.value,
+        refreshHandler: page.actions.refresh,
+      },
+    })
+    expect(wrapper.find('[data-testid="invalid-watch-later-video"]').text()).toContain('已失效')
+    expect(wrapper.text()).toContain('已看完')
+    expect(wrapper.text()).toContain('看到 01:25')
+    // Law 4: zero retro manual refresh buttons
+    expect(wrapper.find('button[aria-label*="刷新"]').exists()).toBe(false)
+    wrapper.unmount()
+
+    page.actions.enqueueAll()
+    expect(useQueueStore().items).toHaveLength(3)
+    expect(page.vm.value.notice).toContain('已加入 3 个视频')
+
+    page.actions.playAll()
+    expect(useQueueStore().items).toHaveLength(3)
+    expect(visited[0]).toBe(`/video/${encodeURIComponent(page.vm.value.videos[0]!.videoId)}`)
+  })
+
+  it('removes single item optimistically with rollback on error and clears viewed items', async () => {
+    const services = await setup()
+    const page = useWatchLaterPage(services, vi.fn())
+    await page.actions.load()
+    expect(page.vm.value.videos).toHaveLength(4)
+
+    // Rollback on remove error
+    const removeSpy = vi.spyOn(services.watchLater, 'remove').mockRejectedValueOnce(new Error('network fail'))
+    await page.actions.remove('video-1')
+    expect(removeSpy).toHaveBeenCalledTimes(1)
+    expect(page.vm.value.videos).toHaveLength(4)
+    expect(page.vm.value.errorMessage).toContain('network fail')
+
+    // Successful single removal
+    removeSpy.mockRestore()
+    await page.actions.remove('invalid-wl-1')
+    expect(page.vm.value.videos).toHaveLength(3)
+    expect(page.vm.value.videos.some((v) => v.videoId === 'invalid-wl-1')).toBe(false)
+
+    // Clear viewed items
+    await page.actions.clearViewed()
+    expect(page.vm.value.watchedCount).toBe(0)
+    expect(page.vm.value.videos).toHaveLength(2)
+    expect(page.vm.value.notice).toContain('已清除 1 个已看完视频')
+  })
+
+
+  it('returns removed item from watchLaterStore.markRemoved so failed removals restore full item & status cleanly', () => {
+    const store = useWatchLaterStore()
+    const item = {
+      videoId: 'video-1',
+      bvid: 'BV1MOCK001',
+      aid: 1001,
+      partId: 'video-1-part-1',
+      title: 'Night Live',
+      authorName: 'UP A',
+      authorId: '100',
+      coverId: 'cover-1',
+      durationMs: 180_000,
+      plays: 1200,
+      tone: 'blue',
+      progressMs: 0,
+      progressPercent: 0,
+      watched: false,
+      addAt: 1_710_000_000,
+      invalid: false,
+    }
+    store.setItems([item], 1)
+    expect(store.status).toBe('ready')
+
+    const removed = store.markRemoved('video-1')
+    expect(removed).toEqual(item)
+    expect(store.items).toEqual([])
+    expect(store.total).toBe(0)
+    expect(store.status).toBe('empty')
+    expect(store.hasVideo('video-1')).toBe(false)
+
+    store.markAdded('video-1', removed)
+    expect(store.items).toEqual([item])
+    expect(store.total).toBe(1)
+    expect(store.status).toBe('ready')
+    expect(store.hasVideo('video-1')).toBe(true)
+    expect(store.hasVideo('BV1MOCK001')).toBe(true)
   })
 })

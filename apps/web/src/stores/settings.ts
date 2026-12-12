@@ -14,6 +14,7 @@ export const DEFAULT_FEATURE_SWITCHES: Readonly<Record<FeatureSwitchKey, boolean
   showRelated: true,
   showCommentBadges: false,
   showResumePrompt: false,
+  showFollowingNav: false,
 })
 
 function cloneDanmaku(source?: Partial<DanmakuSettings>): DanmakuSettings {
@@ -43,6 +44,7 @@ export function createDefaultSettings(): AppSettings {
     showRelated: DEFAULT_FEATURE_SWITCHES.showRelated,
     showCommentBadges: DEFAULT_FEATURE_SWITCHES.showCommentBadges,
     showResumePrompt: DEFAULT_FEATURE_SWITCHES.showResumePrompt,
+    showFollowingNav: DEFAULT_FEATURE_SWITCHES.showFollowingNav,
   }
 }
 
@@ -164,6 +166,7 @@ export function normalizeSettings(
     showRelated: typeof input.showRelated === 'boolean' ? input.showRelated : base.showRelated,
     showCommentBadges: typeof input.showCommentBadges === 'boolean' ? input.showCommentBadges : base.showCommentBadges,
     showResumePrompt: typeof input.showResumePrompt === 'boolean' ? input.showResumePrompt : base.showResumePrompt,
+    showFollowingNav: typeof input.showFollowingNav === 'boolean' ? input.showFollowingNav : base.showFollowingNav,
   }
 }
 
@@ -180,6 +183,7 @@ export const useSettingsStore = defineStore('settings', {
     showRelated: (state): boolean => state.settings.showRelated,
     showCommentBadges: (state): boolean => state.settings.showCommentBadges,
     showResumePrompt: (state): boolean => state.settings.showResumePrompt,
+    showFollowingNav: (state): boolean => state.settings.showFollowingNav,
   },
   actions: {
     hydrate(settings: Partial<AppSettings>) {

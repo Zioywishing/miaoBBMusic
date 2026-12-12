@@ -8,6 +8,7 @@ import PageTransition from '@/components/app-shell/PageTransition.vue'
 import CommandPalette from '@/components/command/CommandPalette.vue'
 import MediaPlayer from '@/components/media/MediaPlayer.vue'
 import MiniPlayerBar from '@/components/media/MiniPlayerBar.vue'
+import VideoTileContextMenu from '@/components/media/VideoTileContextMenu.vue'
 import { UiSpinner } from '@/components/ui'
 import { useServices } from '@/services/context'
 import { useAppStore } from '@/stores/app'
@@ -186,7 +187,7 @@ onBeforeUnmount(bootstrap.stop)
       <RouterView v-slot="{ Component, route: pageRoute }">
         <PageTransition>
           <KeepAlive
-            :include="['HomePage', 'SearchPage', 'HistoryPage', 'FavoritesPage', 'VideoDetailPage', 'SpacePage', 'SettingsPage']"
+            :include="['HomePage', 'FollowingPage', 'SearchPage', 'HistoryPage', 'FavoritesPage', 'VideoDetailPage', 'SpacePage', 'SettingsPage']"
             :max="14"
           >
             <component
@@ -241,6 +242,8 @@ onBeforeUnmount(bootstrap.stop)
       :on-select-sleep-timer="handleSelectSleepTimer"
       :on-open-plugins="handleOpenPlugins"
     />
+
+    <VideoTileContextMenu />
 
     <div
       v-if="player.session"

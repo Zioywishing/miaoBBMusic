@@ -33,6 +33,7 @@ onActivated(() => {
       :show-related="vm.showRelated"
       :show-comment-badges="vm.showCommentBadges"
       :show-resume-prompt="vm.showResumePrompt"
+      :show-following-nav="vm.showFollowingNav"
       :pending-keys="vm.pendingKeys"
       :loading="vm.loading"
       :appearance-pending="vm.appearancePending"

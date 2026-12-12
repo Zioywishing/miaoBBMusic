@@ -6,6 +6,7 @@ export const router = createRouter({
     { path: '/', redirect: '/home' },
     { path: '/login', component: () => import('@/pages/login/index.vue') },
     { path: '/home', component: () => import('@/pages/home/index.vue'), meta: { motionOrder: 0 } },
+    { path: '/following', name: 'following', component: () => import('@/pages/following/index.vue'), meta: { motionOrder: 0.5 } },
     { path: '/search', component: () => import('@/pages/search/index.vue'), meta: { motionOrder: 1 } },
     { path: '/history', component: () => import('@/pages/history/index.vue'), meta: { motionOrder: 2 } },
     { path: '/favorites', component: () => import('@/pages/favorites/index.vue'), meta: { motionOrder: 3 } },

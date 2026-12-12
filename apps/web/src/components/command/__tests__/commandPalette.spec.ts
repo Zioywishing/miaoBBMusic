@@ -78,6 +78,9 @@ describe('CommandPalette, EditorialTabs & MiniPlayerBar v2', () => {
     const idleItems = buildCommandItems(baseCtx)
     expect(idleItems.some((item) => item.group === 'playback')).toBe(false)
     expect(idleItems.some((item) => item.id === 'nav:home' && item.active)).toBe(true)
+    expect(idleItems.some((item) => item.id === 'nav:following')).toBe(true)
+    expect(idleItems.some((item) => item.id === 'nav:watch-later')).toBe(true)
+    expect(idleItems.some((item) => item.id === 'nav:cloud-history')).toBe(true)
     expect(idleItems.some((item) => item.id === 'theme:dark')).toBe(true)
 
     const activeItems = buildCommandItems({

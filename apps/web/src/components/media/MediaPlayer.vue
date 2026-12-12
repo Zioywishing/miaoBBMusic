@@ -9,7 +9,8 @@ import { useServices } from '@/services/context'
 import { useAuthStore } from '@/stores/auth'
 import { useMediaStore } from '@/stores/media'
 import { usePlayerStore } from '@/stores/player'
-import type { VideoCardModel, VideoPartModel } from '@/types/app'
+import { useSettingsStore } from '@/stores/settings'
+import type { VideoCardModel, VideoPartModel, VideoSeason } from '@/types/app'
 
 const PlaybackPluginDetail = defineAsyncComponent(() => import('@/pages/plugin-detail/index.vue'))
 
@@ -18,6 +19,7 @@ const props = withDefaults(
     videoId?: string
     posterUrl?: string
     parts?: VideoPartModel[]
+    season?: VideoSeason | null
     nextRelated?: VideoCardModel | null
     autoExpand?: boolean
   }>(),
@@ -25,6 +27,7 @@ const props = withDefaults(
     videoId: '',
     posterUrl: '',
     parts: () => [],
+    season: null,
     nextRelated: null,
     autoExpand: false,
   },
@@ -42,6 +45,7 @@ const route = useRoute()
 const player = usePlayerStore()
 const mediaStore = useMediaStore()
 const authStore = useAuthStore()
+const settingsStore = useSettingsStore()
 
 const activeVideoId = computed(() => props.videoId || player.session?.videoId || '')
 const activePosterUrl = computed(
@@ -57,6 +61,13 @@ const activeParts = computed<VideoPartModel[]>(() =>
     : player.videoContext?.videoId === activeVideoId.value
       ? player.videoContext.parts
       : [],
+)
+const activeSeason = computed<VideoSeason | null>(
+  () =>
+    props.season ??
+    (player.videoContext?.videoId === activeVideoId.value
+      ? (player.videoContext.season ?? player.videoContext.detail?.season ?? null)
+      : null),
 )
 const activeNextRelated = computed<VideoCardModel | null>(() =>
   props.nextRelated ??
@@ -92,26 +103,37 @@ async function switchTrackInBackground(videoId: string, preferredPartId?: string
     if (!targetPartId) return
     const nextSession = await services.playback.create({ videoId, partId: targetPartId }, detail)
     if (intent !== bgNavIntent || !player.session) return
-    const poster = mediaStore.previews[videoId]?.coverUrl ?? detail.coverId
+    const poster = detail.coverId || mediaStore.previews[videoId]?.coverUrl || ''
+    if (poster) {
+      mediaStore.remember({
+        mediaKey: videoId,
+        title: detail.title,
+        authorName: detail.authorName,
+        coverUrl: poster,
+      })
+    }
     player.setVideoContext({
       videoId,
       posterUrl: poster,
       parts: detail.parts,
       nextRelated: null,
       detail,
+      season: detail.season ?? null,
     })
     player.replace(nextSession)
-    void services.catalog
-      .related(videoId)
-      .then((items) => {
-        if (player.videoContext?.videoId === videoId) {
-          player.setVideoContext({
-            ...player.videoContext,
-            nextRelated: items[0] ?? null,
-          })
-        }
-      })
-      .catch(() => undefined)
+    if (settingsStore.showRelated) {
+      void services.catalog
+        .related(videoId)
+        .then((items) => {
+          if (player.videoContext?.videoId === videoId) {
+            player.setVideoContext({
+              ...player.videoContext,
+              nextRelated: items[0] ?? null,
+            })
+          }
+        })
+        .catch(() => undefined)
+    }
   } catch {
     // Keep current session intact on background load failure
   }
@@ -119,8 +141,17 @@ async function switchTrackInBackground(videoId: string, preferredPartId?: string
 
 const { vm, actions } = useWebPlayerPage(services, {
   parts: () => activeParts.value,
+  season: () => activeSeason.value,
   nextRelated: () => activeNextRelated.value,
   isBackground: () => isBackground.value,
+  onRememberMedia(item) {
+    mediaStore.remember({
+      mediaKey: item.videoId,
+      title: item.title,
+      authorName: item.authorName,
+      coverUrl: item.coverId,
+    })
+  },
   onNavigateVideo(videoId, options) {
     if (isBackground.value) {
       void switchTrackInBackground(videoId, options?.partId)
@@ -275,6 +306,8 @@ defineExpose({
   playNext: actions.playNext,
   playPrev: actions.playPrev,
   selectPart: handleSelectPart,
+  selectSeasonEpisode: actions.selectSeasonEpisode,
+  enqueueSeason: actions.enqueueSeason,
   selectQueueItem: actions.selectQueueItem,
   removeQueueItem: actions.removeQueueItem,
   cyclePlayMode: actions.cyclePlayMode,
@@ -338,6 +371,7 @@ defineExpose({
           :loop-b="vm.loopB"
           :loop-count="vm.loopCount"
           :parts="vm.parts"
+          :season="vm.season"
           :queue-items="vm.queueItems"
           :current-queue-index="vm.currentQueueIndex"
           :play-mode="vm.playMode"
@@ -394,6 +428,8 @@ defineExpose({
           @nudge-loop-a="actions.nudgeLoopA"
           @nudge-loop-b="actions.nudgeLoopB"
           @select-part="handleSelectPart"
+          @select-season-episode="actions.selectSeasonEpisode"
+          @enqueue-season="actions.enqueueSeason"
           @select-queue-item="actions.selectQueueItem"
           @remove-queue-item="actions.removeQueueItem"
           @cycle-play-mode="actions.cyclePlayMode"

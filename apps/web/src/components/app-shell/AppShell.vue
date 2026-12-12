@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { Settings, Play } from '@lucide/vue'
+import { Play, Settings } from '@lucide/vue'
 import { RouterLink, useRoute } from 'vue-router'
+import { useSettingsStore } from '@/stores/settings'
 
 defineProps<{
   hasPlayer?: boolean
@@ -9,10 +10,17 @@ defineProps<{
 }>()
 
 const route = useRoute()
+const settingsStore = useSettingsStore()
 
 function onHomeClick() {
   if (route.path === '/home') {
     window.dispatchEvent(new CustomEvent('miaomusic:home-reclick'))
+  }
+}
+
+function onFollowingClick() {
+  if (route.path === '/following') {
+    window.dispatchEvent(new CustomEvent('miaomusic:following-reclick'))
   }
 }
 </script>
@@ -21,6 +29,7 @@ function onHomeClick() {
     <header class="topbar" :inert="immersive" :aria-hidden="immersive">
       <nav aria-label="主导航">
         <RouterLink to="/home" @click="onHomeClick">首页</RouterLink>
+        <RouterLink v-if="settingsStore.showFollowingNav" to="/following" @click="onFollowingClick">动态</RouterLink>
         <RouterLink to="/search">搜索</RouterLink>
         <RouterLink to="/history">历史</RouterLink>
         <RouterLink to="/favorites">收藏</RouterLink>
@@ -74,14 +83,17 @@ nav a.router-link-active::after { transform: scaleX(1); }
   .utilities { gap: 0; }
   .icon-link { width: 2.75rem; height: 2.75rem; }
 }
+@media (max-width: 520px) {
+  .unavailable { display: none; }
+}
 @media (max-width: 420px) {
   .topbar { padding: 0 .75rem; gap: .4rem; }
   nav { gap: .35rem; }
   nav a { font-size: .8rem; min-width: 2.25rem; min-height: 2.75rem; padding: .5rem .25rem; }
 }
-@media (max-width: 340px) {
+@media (max-width: 350px) {
   .topbar { padding: 0 .5rem; gap: .25rem; }
-  nav { gap: .15rem; }
-  nav a { font-size: .78rem; padding: .5rem .2rem; }
+  nav { gap: .2rem; }
+  nav a { font-size: .76rem; min-width: 2.25rem; min-height: 2.75rem; padding: .5rem .2rem; }
 }
 </style>

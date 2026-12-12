@@ -15,11 +15,13 @@ use thiserror::Error;
 
 use crate::domain::catalog::{
     CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudFavoriteVideo,
-    CommentEmote, CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest,
-    DanmakuSendResult, FeedPage, HotSearchItem, InteractResult, MediaStream, PlayStreams,
+    CloudHistoryItem, CloudHistoryPage, CommentEmote, CommentItem, CommentRepliesPage,
+    CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, FeedPage, FollowingFeedPage,
+    FollowingUp, FollowingVideoItem, HotSearchItem, InteractResult, MediaStream, PlayStreams,
     SearchPage, SearchUserItem, SearchUsersPage, SpaceProfile, SpaceVideosPage, SubtitleCue,
-    SubtitleTrack, SubtitleTracksPage, VideoDetail, VideoPart, VideoRelation, VideoStats,
-    VideoSummary,
+    SubtitleTrack, SubtitleTracksPage, VideoDetail, VideoPart, VideoRelation, VideoSeason,
+    VideoSeasonEpisode, VideoSeasonSection, VideoStats, VideoSummary, WatchLaterItem,
+    WatchLaterPage,
 };
 use crate::infrastructure::http::webpki_client_builder;
 
@@ -512,6 +514,7 @@ impl BilibiliClient {
             pubdate: data.pubdate,
             stats: Some(stats),
             relation: None,
+            season: data.ugc_season.and_then(map_ugc_season),
         })
     }
 
@@ -1827,6 +1830,204 @@ impl BilibiliClient {
         Ok(parse_subtitle_cues(body.body))
     }
 
+    pub async fn delete_comment(&self, aid: u64, rpid: u64) -> Result<(), BilibiliError> {
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let params = vec![
+            ("type", "1".to_owned()),
+            ("oid", aid.to_string()),
+            ("rpid", rpid.to_string()),
+            ("csrf", csrf),
+        ];
+        let response: ApiResponse<Value> = self.post_form("/x/v2/reply/del", &params).await?;
+        response.check_ok()
+    }
+
+    pub async fn following_feed(
+        &self,
+        offset: Option<&str>,
+        host_mid: Option<&str>,
+    ) -> Result<FollowingFeedPage, BilibiliError> {
+        if self.session().is_none() {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        let mut query = vec![
+            ("type", "video".to_owned()),
+            ("timezone_offset", "-480".to_owned()),
+        ];
+        if let Some(off) = offset.map(str::trim).filter(|value| !value.is_empty()) {
+            query.push(("offset", off.to_owned()));
+        }
+        if let Some(mid) = host_mid.map(str::trim).filter(|value| !value.is_empty()) {
+            query.push(("host_mid", mid.to_owned()));
+        }
+        let response: ApiResponse<DynamicFeedData> = self
+            .client
+            .get(self.api_url("/x/polymer/web-dynamic/v1/feed/all"))
+            .query(&query)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.optional_data()?.unwrap_or_default();
+        let items: Vec<FollowingVideoItem> = data
+            .items
+            .into_iter()
+            .filter_map(map_dynamic_video_item)
+            .collect();
+        Ok(FollowingFeedPage {
+            items,
+            offset: data.offset,
+            has_more: data.has_more,
+        })
+    }
+
+    pub async fn following_portal(&self) -> Result<Vec<FollowingUp>, BilibiliError> {
+        if self.session().is_none() {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        let response: ApiResponse<DynamicPortalData> = self
+            .client
+            .get(self.api_url("/x/polymer/web-dynamic/v1/portal"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.optional_data()?.unwrap_or_default();
+        Ok(data
+            .up_list
+            .into_iter()
+            .filter(|up| !up.mid.trim().is_empty())
+            .map(|up| FollowingUp {
+                mid: up.mid,
+                name: up.uname,
+                avatar_url: normalize_image_url(up.face),
+                has_update: up.has_update,
+            })
+            .collect())
+    }
+
+    pub async fn watch_later_list(&self) -> Result<WatchLaterPage, BilibiliError> {
+        if self.session().is_none() {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        let response: ApiResponse<ToViewData> = self
+            .client
+            .get(self.api_url("/x/v2/history/toview"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.optional_data()?.unwrap_or_default();
+        let items: Vec<WatchLaterItem> = data.list.into_iter().map(map_toview_item).collect();
+        let total = if data.count > 0 {
+            data.count
+        } else {
+            items.len() as u64
+        };
+        Ok(WatchLaterPage { total, items })
+    }
+
+    pub async fn watch_later_add(
+        &self,
+        bvid: Option<&str>,
+        aid: Option<u64>,
+    ) -> Result<(), BilibiliError> {
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let mut params = Vec::with_capacity(2);
+        if let Some(bvid) = bvid.map(str::trim).filter(|value| !value.is_empty()) {
+            params.push(("bvid", bvid.to_owned()));
+        } else if let Some(aid) = aid.filter(|&value| value > 0) {
+            params.push(("aid", aid.to_string()));
+        } else {
+            return Err(BilibiliError::Api {
+                code: -400,
+                message: "bvid or aid is required for watch later".into(),
+            });
+        }
+        params.push(("csrf", csrf));
+        let response: ApiResponse<Value> = self
+            .post_form("/x/v2/history/toview/add", &params)
+            .await?;
+        response.check_ok()
+    }
+
+    pub async fn watch_later_remove(&self, aid: u64) -> Result<(), BilibiliError> {
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let params = vec![("aid", aid.to_string()), ("csrf", csrf)];
+        let response: ApiResponse<Value> = self
+            .post_form("/x/v2/history/toview/del", &params)
+            .await?;
+        response.check_ok()
+    }
+
+    pub async fn watch_later_clear_viewed(&self) -> Result<(), BilibiliError> {
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let params = vec![("viewed", "true".to_owned()), ("csrf", csrf)];
+        let response: ApiResponse<Value> = self
+            .post_form("/x/v2/history/toview/del", &params)
+            .await?;
+        response.check_ok()
+    }
+
+    pub async fn cloud_history_list(
+        &self,
+        max: Option<u64>,
+        view_at: Option<u64>,
+        page_size: u32,
+    ) -> Result<CloudHistoryPage, BilibiliError> {
+        if self.session().is_none() {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        let ps = page_size.clamp(1, 30);
+        let mut query = vec![
+            ("business", "archive".to_owned()),
+            ("ps", ps.to_string()),
+        ];
+        if let Some(max) = max.filter(|&value| value > 0) {
+            query.push(("max", max.to_string()));
+        }
+        if let Some(view_at) = view_at.filter(|&value| value > 0) {
+            query.push(("view_at", view_at.to_string()));
+        }
+        let response: ApiResponse<CloudHistoryData> = self
+            .client
+            .get(self.api_url("/x/web-interface/history/cursor"))
+            .query(&query)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.optional_data()?.unwrap_or_default();
+        let raw_len = data.list.len();
+        let (next_max, next_view_at) = match data.cursor {
+            Some(cursor) => (cursor.max, cursor.view_at),
+            None => (0, 0),
+        };
+        let items: Vec<CloudHistoryItem> = data
+            .list
+            .into_iter()
+            .filter_map(map_cloud_history_item)
+            .collect();
+        let has_more = raw_len > 0 && (next_max > 0 || next_view_at > 0);
+        Ok(CloudHistoryPage {
+            items,
+            max: next_max,
+            view_at: next_view_at,
+            has_more,
+        })
+    }
+
+    pub async fn cloud_history_remove(&self, aid: u64) -> Result<(), BilibiliError> {
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let params = vec![("kid", format!("archive_{aid}")), ("csrf", csrf)];
+        let response: ApiResponse<Value> = self.post_form("/x/v2/history/delete", &params).await?;
+        response.check_ok()
+    }
+
     fn api_url(&self, path: &str) -> String {
         format!("{}{path}", self.api_origin.trim_end_matches('/'))
     }
@@ -2282,6 +2483,8 @@ struct ViewData {
     owner: ViewOwner,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pages: Vec<ViewPage>,
+    #[serde(default)]
+    ugc_season: Option<RawUgcSeason>,
 }
 
 #[derive(Deserialize)]
@@ -3379,4 +3582,497 @@ struct RawSubtitleCue {
     to: f64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     content: String,
+}
+
+pub fn parse_cn_count(raw: &str) -> u64 {
+    let trimmed = raw.trim().replace(',', "");
+    if trimmed.is_empty() || trimmed == "-" || trimmed == "--" {
+        return 0;
+    }
+    if let Some(prefix) = trimmed.strip_suffix('亿') {
+        return prefix
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| (v * 100_000_000.0).round() as u64)
+            .unwrap_or(0);
+    }
+    if let Some(prefix) = trimmed.strip_suffix('万') {
+        return prefix
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| (v * 10_000.0).round() as u64)
+            .unwrap_or(0);
+    }
+    trimmed.parse::<u64>().unwrap_or_else(|_| {
+        trimmed
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v.round() as u64)
+            .unwrap_or(0)
+    })
+}
+
+fn compute_watch_progress(progress_secs: i64, duration_ms: u64) -> (u64, u8, bool) {
+    if progress_secs < 0 {
+        return (duration_ms, 100, true);
+    }
+    if progress_secs == 0 {
+        return (0, 0, false);
+    }
+    let raw_ms = (progress_secs as u64).saturating_mul(1_000);
+    let progress_ms = if duration_ms > 0 {
+        raw_ms.min(duration_ms)
+    } else {
+        raw_ms
+    };
+    let progress_percent = if duration_ms > 0 {
+        ((progress_ms.saturating_mul(100)) / duration_ms).min(100) as u8
+    } else {
+        0
+    };
+    let watched = progress_percent >= 95;
+    (progress_ms, progress_percent, watched)
+}
+
+fn deserialize_i64_lenient<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::Number(num)) => num
+            .as_i64()
+            .or_else(|| num.as_u64().and_then(|v| i64::try_from(v).ok()))
+            .or_else(|| num.as_f64().map(|v| v as i64))
+            .unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    })
+}
+
+fn deserialize_i32_lenient<'de, D>(deserializer: D) -> Result<i32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::Number(num)) => num
+            .as_i64()
+            .and_then(|v| i32::try_from(v).ok())
+            .unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<i32>().unwrap_or(0),
+        _ => 0,
+    })
+}
+
+#[derive(Deserialize)]
+struct RawUgcSeason {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default)]
+    cover: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    ep_count: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    sections: Vec<RawSeasonSection>,
+}
+
+#[derive(Deserialize)]
+struct RawSeasonSection {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    episodes: Vec<RawSeasonEpisode>,
+}
+
+#[derive(Deserialize)]
+struct RawSeasonEpisode {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    id: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    aid: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    cid: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    bvid: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default)]
+    arc: Option<RawSeasonEpisodeArc>,
+    #[serde(default)]
+    page: Option<RawSeasonEpisodePage>,
+}
+
+#[derive(Deserialize)]
+struct RawSeasonEpisodeArc {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pic: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    duration: u64,
+}
+
+#[derive(Deserialize)]
+struct RawSeasonEpisodePage {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    cid: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    duration: u64,
+}
+
+fn map_ugc_season(raw: RawUgcSeason) -> Option<VideoSeason> {
+    let sections: Vec<VideoSeasonSection> = raw
+        .sections
+        .into_iter()
+        .filter_map(|section| {
+            let episodes: Vec<VideoSeasonEpisode> = section
+                .episodes
+                .into_iter()
+                .filter(|ep| !ep.bvid.trim().is_empty())
+                .map(|ep| {
+                    let page_cid = ep.page.as_ref().map_or(0, |p| p.cid);
+                    let page_dur = ep.page.as_ref().map_or(0, |p| p.duration);
+                    let (arc_pic, arc_dur) = match ep.arc {
+                        Some(arc) => (normalize_image_url(arc.pic), arc.duration),
+                        None => (String::new(), 0),
+                    };
+                    let cid = if ep.cid > 0 { ep.cid } else { page_cid };
+                    let duration_ms = arc_dur.max(page_dur).saturating_mul(1_000);
+                    VideoSeasonEpisode {
+                        ep_id: ep.id,
+                        aid: ep.aid,
+                        bvid: ep.bvid,
+                        cid,
+                        title: ep.title,
+                        duration_ms,
+                        cover_url: arc_pic,
+                    }
+                })
+                .collect();
+            (!episodes.is_empty()).then_some(VideoSeasonSection {
+                section_id: section.id,
+                title: section.title,
+                episodes,
+            })
+        })
+        .collect();
+    if sections.is_empty() {
+        return None;
+    }
+    let total_eps: u64 = sections.iter().map(|s| s.episodes.len() as u64).sum();
+    let ep_count = if raw.ep_count > 0 {
+        raw.ep_count
+    } else {
+        total_eps
+    };
+    let cover_url = raw
+        .cover
+        .map(normalize_image_url)
+        .filter(|url| !url.is_empty());
+    Some(VideoSeason {
+        season_id: raw.id,
+        title: raw.title,
+        cover_url,
+        ep_count,
+        sections,
+    })
+}
+
+#[derive(Default, Deserialize)]
+struct DynamicFeedData {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    items: Vec<RawDynamicItem>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    offset: String,
+    #[serde(default)]
+    has_more: bool,
+}
+
+#[derive(Deserialize)]
+struct RawDynamicItem {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    id_str: String,
+    #[serde(default)]
+    modules: Option<RawDynamicModules>,
+}
+
+#[derive(Deserialize)]
+struct RawDynamicModules {
+    #[serde(default)]
+    module_author: Option<RawDynamicAuthor>,
+    #[serde(default)]
+    module_dynamic: Option<RawDynamicBody>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawDynamicAuthor {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    mid: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    face: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    pub_ts: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub_time: String,
+}
+
+#[derive(Deserialize)]
+struct RawDynamicBody {
+    #[serde(default)]
+    major: Option<RawDynamicMajor>,
+}
+
+#[derive(Deserialize)]
+struct RawDynamicMajor {
+    #[serde(default)]
+    archive: Option<RawDynamicArchive>,
+}
+
+#[derive(Deserialize)]
+struct RawDynamicArchive {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    bvid: String,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    aid: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    cover: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    duration_text: String,
+    #[serde(default)]
+    stat: Option<RawDynamicArchiveStat>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawDynamicArchiveStat {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    play: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    danmaku: String,
+}
+
+fn map_dynamic_video_item(raw: RawDynamicItem) -> Option<FollowingVideoItem> {
+    let modules = raw.modules?;
+    let archive = modules.module_dynamic?.major?.archive?;
+    if archive.bvid.trim().is_empty() {
+        return None;
+    }
+    let author = modules.module_author.unwrap_or_default();
+    let stat = archive.stat.unwrap_or_default();
+    let author_id = (!author.mid.trim().is_empty() && author.mid.trim() != "0")
+        .then_some(author.mid);
+    let author_avatar = {
+        let normalized = normalize_image_url(author.face);
+        (!normalized.is_empty()).then_some(normalized)
+    };
+    let pub_ts = author.pub_ts;
+    let summary = VideoSummary {
+        bvid: archive.bvid,
+        title: strip_html(&archive.title),
+        creator: author.name,
+        duration_ms: parse_duration_ms(&archive.duration_text),
+        play_count: parse_cn_count(&stat.play),
+        cover_url: normalize_image_url(archive.cover),
+        aid: archive.aid.filter(|&value| value > 0),
+        author_id,
+        author_avatar,
+        danmaku_count: Some(parse_cn_count(&stat.danmaku)),
+        pubdate: (pub_ts > 0).then_some(pub_ts),
+        rcmd_reason: None,
+    };
+    Some(FollowingVideoItem {
+        summary,
+        dynamic_id: raw.id_str,
+        pub_ts,
+        pub_time_label: author.pub_time,
+    })
+}
+
+#[derive(Default, Deserialize)]
+struct DynamicPortalData {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    up_list: Vec<RawPortalUp>,
+}
+
+#[derive(Deserialize)]
+struct RawPortalUp {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    mid: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    uname: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    face: String,
+    #[serde(default)]
+    has_update: bool,
+}
+
+#[derive(Default, Deserialize)]
+struct ToViewData {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    count: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    list: Vec<RawToViewItem>,
+}
+
+#[derive(Deserialize)]
+struct RawToViewItem {
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    aid: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    bvid: String,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    cid: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pic: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    duration: u64,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    pubdate: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    add_at: u64,
+    #[serde(default, deserialize_with = "deserialize_i64_lenient")]
+    progress: i64,
+    #[serde(default, deserialize_with = "deserialize_i32_lenient")]
+    state: i32,
+    #[serde(default)]
+    owner: Option<ArchiveOwner>,
+    #[serde(default)]
+    stat: Option<ArchiveStat>,
+}
+
+fn map_toview_item(raw: RawToViewItem) -> WatchLaterItem {
+    let duration_ms = raw.duration.saturating_mul(1_000);
+    let (progress_ms, progress_percent, watched) =
+        compute_watch_progress(raw.progress, duration_ms);
+    let invalid = raw.state < 0 || raw.bvid.trim().is_empty();
+    let (creator, author_id, author_avatar) = match raw.owner {
+        Some(owner) => (
+            owner.name,
+            owner.mid.filter(|&mid| mid > 0).map(|mid| mid.to_string()),
+            owner
+                .face
+                .map(normalize_image_url)
+                .filter(|url| !url.is_empty()),
+        ),
+        None => (String::new(), None, None),
+    };
+    let (play_count, danmaku_count) = match raw.stat {
+        Some(stat) => (stat.view, stat.danmaku),
+        None => (0, None),
+    };
+    let part_id = raw.cid.filter(|&cid| cid > 0).map(|cid| cid.to_string());
+    let summary = VideoSummary {
+        bvid: raw.bvid,
+        title: raw.title,
+        creator,
+        duration_ms,
+        play_count,
+        cover_url: normalize_image_url(raw.pic),
+        aid: raw.aid.filter(|&value| value > 0),
+        author_id,
+        author_avatar,
+        danmaku_count,
+        pubdate: raw.pubdate,
+        rcmd_reason: None,
+    };
+    WatchLaterItem {
+        summary,
+        part_id,
+        progress_ms,
+        progress_percent,
+        watched,
+        add_at: raw.add_at,
+        invalid,
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct CloudHistoryData {
+    #[serde(default)]
+    cursor: Option<RawCloudHistoryCursor>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    list: Vec<RawCloudHistoryItem>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawCloudHistoryCursor {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    max: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    view_at: u64,
+}
+
+#[derive(Deserialize)]
+struct RawCloudHistoryItem {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    cover: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    author_name: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    author_mid: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    duration: u64,
+    #[serde(default, deserialize_with = "deserialize_i64_lenient")]
+    progress: i64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    view_at: u64,
+    #[serde(default)]
+    history: Option<RawCloudHistoryMeta>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawCloudHistoryMeta {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    oid: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    bvid: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    cid: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    business: String,
+}
+
+fn map_cloud_history_item(raw: RawCloudHistoryItem) -> Option<CloudHistoryItem> {
+    let meta = raw.history?;
+    if !meta.business.is_empty() && meta.business != "archive" {
+        return None;
+    }
+    if meta.bvid.trim().is_empty() {
+        return None;
+    }
+    let duration_ms = raw.duration.saturating_mul(1_000);
+    let (position_ms, progress_percent, finished) =
+        compute_watch_progress(raw.progress, duration_ms);
+    let author_id = (!raw.author_mid.trim().is_empty() && raw.author_mid.trim() != "0")
+        .then_some(raw.author_mid);
+    let part_id = (meta.cid > 0).then(|| meta.cid.to_string());
+    Some(CloudHistoryItem {
+        video_id: meta.bvid,
+        aid: meta.oid,
+        part_id,
+        title: raw.title,
+        author_name: raw.author_name,
+        author_id,
+        cover_url: normalize_image_url(raw.cover),
+        duration_ms,
+        position_ms,
+        progress_percent,
+        finished,
+        watched_at: raw.view_at,
+    })
 }

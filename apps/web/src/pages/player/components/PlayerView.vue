@@ -34,7 +34,7 @@ import { usePlayerShortcuts } from '@/pages/player/hooks/usePlayerShortcuts'
 import type { AutoNextTarget, PlayerSessionView } from '@/pages/player/types'
 import type { SleepTimerMode, SleepTimerPreset } from '@/stores/sleepTimer'
 import type { SubtitleLoadStatus } from '@/stores/subtitles'
-import type { VideoPartModel } from '@/types/app'
+import type { VideoPartModel, VideoSeason, VideoSeasonEpisode } from '@/types/app'
 import type { PracticeBookmark } from '@/types/bookmarks'
 import {
   DEFAULT_DANMAKU_SETTINGS,
@@ -109,6 +109,7 @@ const props = withDefaults(
     bookmarkSaving?: boolean
     bookmarkError?: string
     parts?: VideoPartModel[]
+    season?: VideoSeason | null
     queueItems?: QueueItem[]
     currentQueueIndex?: number
     playMode?: PlayMode
@@ -160,10 +161,11 @@ const props = withDefaults(
     bookmarkSaving: false,
     bookmarkError: '',
     parts: () => [],
+    season: null,
     queueItems: () => [],
     currentQueueIndex: -1,
     playMode: 'order',
-    autoNext: true,
+    autoNext: false,
     autoNextTarget: null,
     autoNextSeconds: 0,
     canPrev: false,
@@ -208,6 +210,8 @@ const emit = defineEmits<{
   applyBookmark: [bookmark: PracticeBookmark]
   removeBookmark: [id: string]
   selectPart: [partId: string]
+  selectSeasonEpisode: [episode: VideoSeasonEpisode]
+  enqueueSeason: [season: VideoSeason]
   selectQueueItem: [index: number]
   removeQueueItem: [index: number]
   cyclePlayMode: []
@@ -356,7 +360,7 @@ const title = computed(() => {
     case 'danmaku':
       return '弹幕设置'
     case 'queue':
-      return '播放队列'
+      return props.season ? '合集与队列' : '播放队列'
     case 'quality':
       return '画质'
     case 'audio':
@@ -366,6 +370,12 @@ const title = computed(() => {
     default:
       return ''
   }
+})
+
+const queueHubMeta = computed(() => {
+  if (props.queueItems.length > 0) return `${props.queueItems.length} 首`
+  if (props.season && props.season.epCount > 0) return `合集 · ${props.season.epCount} 集`
+  return `${props.parts.length} P`
 })
 
 function formatTime(ms: number) {
@@ -1229,9 +1239,9 @@ onBeforeUnmount(() => {
               aria-label="播放队列"
               @click="openSidebar('queue', undefined, true)"
             >
-              <span>播放队列与分 P</span>
+              <span>{{ season ? '合集与队列' : '播放队列与分 P' }}</span>
               <span class="hub-meta">
-                {{ queueItems.length ? `${queueItems.length} 首` : `${parts.length} P` }}
+                {{ queueHubMeta }}
               </span>
               <ChevronRight />
             </button>
@@ -1398,6 +1408,8 @@ onBeforeUnmount(() => {
 
           <PlayerQueuePanel
             v-else-if="sidebar === 'queue'"
+            :season="season"
+            :active-video-id="session.videoId"
             :parts="parts"
             :active-part-id="session.partId"
             :queue-items="queueItems"
@@ -1405,6 +1417,8 @@ onBeforeUnmount(() => {
             :play-mode="playMode"
             :auto-next="autoNext"
             @select-part="emit('selectPart', $event)"
+            @select-season-episode="emit('selectSeasonEpisode', $event)"
+            @enqueue-season="emit('enqueueSeason', $event)"
             @select-queue-item="emit('selectQueueItem', $event)"
             @remove-queue-item="emit('removeQueueItem', $event)"
             @cycle-play-mode="emit('cyclePlayMode')"
@@ -1929,8 +1943,8 @@ onBeforeUnmount(() => {
   overflow-x: hidden;
   padding: 1.25rem 1.35rem;
   border-left: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(16, 16, 16, 0.94);
-  backdrop-filter: blur(16px);
+  background: rgba(16, 16, 16, 0.96);
+  color-scheme: dark;
   color: #f5f5f5;
   --ink: #f5f5f5;
   --muted: #a8a8a8;

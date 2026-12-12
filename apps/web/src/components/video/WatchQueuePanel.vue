@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import { ListOrdered, Repeat, Repeat1, Shuffle, X } from '@lucide/vue'
-import { UiButton, UiEmptyState, UiIconButton } from '@/components/ui'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { ListOrdered, ListPlus, Repeat, Repeat1, Shuffle, X } from '@lucide/vue'
+import { UiButton, UiEmptyState, UiIconButton, UiSelect, type UiOption } from '@/components/ui'
 import { useServices } from '@/services/context'
+import { useMediaStore } from '@/stores/media'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
+import type { VideoSeasonEpisodeModel, VideoSeasonModel } from '@/types/app'
 import type { PlayMode, QueueItem } from '@/types/queue'
 
 export interface WatchPartItem {
@@ -13,15 +15,21 @@ export interface WatchPartItem {
   durationLabel: string
 }
 
+type PanelTab = 'season' | 'parts' | 'queue'
+
 const props = withDefaults(
   defineProps<{
     videoId: string
     parts: WatchPartItem[]
+    season?: VideoSeasonModel | null
+    authorName?: string
     activePartId?: string
     playPending?: string
     alwaysShow?: boolean
   }>(),
   {
+    season: null,
+    authorName: '',
     activePartId: '',
     playPending: '',
     alwaysShow: false,
@@ -31,38 +39,110 @@ const props = withDefaults(
 const emit = defineEmits<{
   playPart: [partId: string]
   openQueueItem: [item: QueueItem, index: number]
+  selectSeasonEpisode: [episode: VideoSeasonEpisodeModel]
 }>()
 
 const services = useServices()
+const mediaStore = useMediaStore()
 const queueStore = useQueueStore()
 const settingsStore = useSettingsStore()
 
+const seasonListRef = ref<HTMLElement | null>(null)
+const selectedSectionId = ref<number>(0)
+const seasonQueueFeedback = ref('')
+let seasonFeedbackTimer: ReturnType<typeof setTimeout> | null = null
+
+const seasonSections = computed(() => props.season?.sections ?? [])
+const flattenedEpisodes = computed<VideoSeasonEpisodeModel[]>(() =>
+  seasonSections.value.flatMap((section) => section.episodes),
+)
+const totalSeasonCount = computed(() =>
+  Math.max(props.season?.epCount ?? 0, flattenedEpisodes.value.length),
+)
+const hasSeason = computed(() => Boolean(props.season && flattenedEpisodes.value.length > 0))
 const hasMultipart = computed(() => props.parts.length > 1)
 const hasQueue = computed(() => queueStore.items.length > 0)
-const showPanel = computed(() => props.alwaysShow || hasMultipart.value || hasQueue.value)
-const showToggle = computed(() => hasMultipart.value && hasQueue.value)
+const showPanel = computed(
+  () => props.alwaysShow || hasSeason.value || hasMultipart.value || hasQueue.value,
+)
 
-const activeTab = ref<'parts' | 'queue'>(hasMultipart.value ? 'parts' : 'queue')
+const availableTabs = computed<PanelTab[]>(() => {
+  const tabs: PanelTab[] = []
+  if (hasSeason.value) tabs.push('season')
+  if (hasMultipart.value) tabs.push('parts')
+  if (hasQueue.value) tabs.push('queue')
+  return tabs
+})
+const showToggle = computed(() => availableTabs.value.length > 1)
+
+const activeTab = ref<PanelTab>(availableTabs.value[0] ?? 'parts')
 const modePending = ref(false)
 const modeError = ref('')
 
 watch(
-  [hasMultipart, hasQueue],
-  ([multi, queued]) => {
-    if (multi && !queued) {
-      activeTab.value = 'parts'
-    } else if (!multi && queued) {
-      activeTab.value = 'queue'
+  availableTabs,
+  (tabs) => {
+    if (!tabs.length) return
+    if (!tabs.includes(activeTab.value)) {
+      activeTab.value = tabs[0]!
     }
   },
   { immediate: true },
 )
 
-const effectiveTab = computed<'parts' | 'queue'>(() => {
-  if (showToggle.value) return activeTab.value
+const effectiveTab = computed<PanelTab>(() => {
+  if (showToggle.value && availableTabs.value.includes(activeTab.value)) {
+    return activeTab.value
+  }
+  if (hasSeason.value) return 'season'
   if (hasMultipart.value) return 'parts'
   if (hasQueue.value) return 'queue'
   return props.parts.length > 0 ? 'parts' : 'queue'
+})
+
+watch(
+  [() => props.season, () => props.videoId] as const,
+  ([season, id]) => {
+    if (!season || !season.sections.length) {
+      selectedSectionId.value = 0
+      return
+    }
+    const matchingSection = season.sections.find((section) =>
+      section.episodes.some((ep) => ep.videoId === id),
+    )
+    selectedSectionId.value = (matchingSection ?? season.sections[0]!).sectionId
+  },
+  { immediate: true },
+)
+
+const sectionOptions = computed<UiOption[]>(() =>
+  seasonSections.value.map((section) => ({
+    value: section.sectionId,
+    label: `${section.title}（${section.episodes.length}）`,
+  })),
+)
+
+const activeSection = computed(
+  () =>
+    seasonSections.value.find((section) => section.sectionId === selectedSectionId.value) ??
+    seasonSections.value[0] ??
+    null,
+)
+
+const visibleEpisodes = computed<VideoSeasonEpisodeModel[]>(
+  () => activeSection.value?.episodes ?? [],
+)
+
+const activeSeasonGlobalIndex = computed(() =>
+  flattenedEpisodes.value.findIndex((ep) => ep.videoId === props.videoId),
+)
+
+const seasonPositionLabel = computed(() => {
+  const total = totalSeasonCount.value
+  if (activeSeasonGlobalIndex.value >= 0) {
+    return `${activeSeasonGlobalIndex.value + 1} / ${total}`
+  }
+  return `共 ${total} 集`
 })
 
 const displayQueuePosition = computed(() => {
@@ -83,6 +163,74 @@ const playModeLabel = computed(() => {
       return '顺序'
   }
 })
+
+watch(
+  [effectiveTab, selectedSectionId, () => props.videoId] as const,
+  ([tab]) => {
+    if (tab !== 'season') return
+    void nextTick(() => {
+      const container = seasonListRef.value
+      if (!container) return
+      const activeRow = container.querySelector<HTMLElement>('.season-row.active')
+      if (!activeRow || typeof activeRow.scrollIntoView !== 'function') return
+      const reducedMotion =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      activeRow.scrollIntoView({
+        block: 'nearest',
+        behavior: reducedMotion ? 'auto' : 'smooth',
+      })
+    })
+  },
+  { immediate: true },
+)
+
+onBeforeUnmount(() => {
+  if (seasonFeedbackTimer) {
+    clearTimeout(seasonFeedbackTimer)
+    seasonFeedbackTimer = null
+  }
+})
+
+function handleSelectSection(value: string | number) {
+  const numeric = typeof value === 'number' ? value : Number.parseInt(value, 10)
+  if (Number.isFinite(numeric)) {
+    selectedSectionId.value = numeric
+  }
+}
+
+function handleSelectEpisode(episode: VideoSeasonEpisodeModel) {
+  if (episode.coverId) {
+    mediaStore.remember({
+      mediaKey: episode.videoId,
+      title: episode.title,
+      authorName: props.authorName,
+      coverUrl: episode.coverId,
+    })
+  }
+  emit('selectSeasonEpisode', episode)
+}
+
+function handleEnqueueSeason() {
+  const episodes = flattenedEpisodes.value
+  if (!episodes.length) return
+  const items: QueueItem[] = episodes.map((ep) => ({
+    videoId: ep.videoId,
+    partId: ep.partId,
+    title: ep.title,
+    authorName: props.authorName,
+    coverId: ep.coverId,
+    durationMs: ep.durationMs,
+  }))
+  queueStore.enqueueAll(items)
+  seasonQueueFeedback.value = `已将合集 ${episodes.length} 集加入队列`
+  if (seasonFeedbackTimer) clearTimeout(seasonFeedbackTimer)
+  seasonFeedbackTimer = setTimeout(() => {
+    seasonQueueFeedback.value = ''
+    seasonFeedbackTimer = null
+  }, 2200)
+}
 
 async function handleCyclePlayMode() {
   if (modePending.value) return
@@ -108,6 +256,10 @@ function isQueueItemActive(item: QueueItem, index: number): boolean {
   return !item.partId || !props.activePartId || item.partId === props.activePartId
 }
 
+function formatEpisodeIndex(index: number): string {
+  return String(index + 1).padStart(2, '0')
+}
+
 function formatDuration(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000))
   const hours = Math.floor(totalSec / 3600)
@@ -121,10 +273,22 @@ function formatDuration(ms: number): string {
 </script>
 
 <template>
-  <section v-if="showPanel" class="queue-panel" aria-label="分P与播放队列">
-    <header class="panel-header">
-      <div v-if="showToggle" class="editorial-tabs" role="tablist" aria-label="切换分P与播放队列">
+  <section v-if="showPanel" class="queue-panel" aria-label="合集、分P与播放队列">
+    <header v-if="showToggle || effectiveTab !== 'season'" class="panel-header">
+      <div v-if="showToggle" class="editorial-tabs" role="tablist" aria-label="切换合集、分P与播放队列">
         <button
+          v-if="hasSeason"
+          type="button"
+          role="tab"
+          class="editorial-tab"
+          :class="{ 'is-active': activeTab === 'season' }"
+          :aria-selected="activeTab === 'season'"
+          @click="activeTab = 'season'"
+        >
+          合集 <span class="tab-count">{{ totalSeasonCount }}</span>
+        </button>
+        <button
+          v-if="hasMultipart"
           type="button"
           role="tab"
           class="editorial-tab"
@@ -135,6 +299,7 @@ function formatDuration(ms: number): string {
           分 P <span class="tab-count">{{ parts.length }}</span>
         </button>
         <button
+          v-if="hasQueue"
           type="button"
           role="tab"
           class="editorial-tab"
@@ -155,7 +320,53 @@ function formatDuration(ms: number): string {
       </template>
     </header>
 
-    <div v-if="effectiveTab === 'parts'" class="parts-list" aria-label="分 P 列表">
+    <div v-if="effectiveTab === 'season' && season" class="season-content" aria-label="视频合集">
+      <div class="season-header">
+        <div class="season-title-row">
+          <h2 class="season-title" :title="season.title">{{ season.title }}</h2>
+          <span class="season-pos">{{ seasonPositionLabel }}</span>
+        </div>
+        <div class="season-toolbar">
+          <UiSelect
+            v-if="seasonSections.length > 1"
+            class="season-section-select"
+            :model-value="selectedSectionId"
+            :items="sectionOptions"
+            aria-label="选择合集分节"
+            @update:model-value="handleSelectSection"
+          />
+          <span v-else class="season-section-spacer" aria-hidden="true" />
+          <UiButton
+            class="text-button season-enqueue-btn"
+            aria-label="将合集全部加入播放队列"
+            @click="handleEnqueueSeason"
+          >
+            <ListPlus />
+            <span>加入队列</span>
+          </UiButton>
+        </div>
+        <p v-if="seasonQueueFeedback" class="season-feedback" role="status">{{ seasonQueueFeedback }}</p>
+      </div>
+
+      <div ref="seasonListRef" class="season-list" aria-label="合集剧集列表">
+        <button
+          v-for="(episode, index) in visibleEpisodes"
+          :key="`${episode.epId}-${episode.videoId}`"
+          type="button"
+          class="season-row"
+          :class="{ active: episode.videoId === videoId }"
+          :aria-label="`播放合集 ${episode.title}`"
+          :aria-current="episode.videoId === videoId ? 'true' : undefined"
+          @click="handleSelectEpisode(episode)"
+        >
+          <span class="row-index">{{ formatEpisodeIndex(index) }}</span>
+          <span class="row-title" :title="episode.title">{{ episode.title }}</span>
+          <span v-if="episode.durationMs > 0" class="row-time">{{ formatDuration(episode.durationMs) }}</span>
+        </button>
+      </div>
+    </div>
+
+    <div v-else-if="effectiveTab === 'parts'" class="parts-list" aria-label="分 P 列表">
       <UiButton
         v-for="(part, index) in parts"
         :key="part.partId"
@@ -231,7 +442,7 @@ function formatDuration(ms: number): string {
       </ul>
 
       <UiEmptyState v-else>
-        播放队列为空，可在收藏夹或视频互动栏点击“队列”添加
+        播放队列为空，可在收藏夹或视频更多菜单中添加
       </UiEmptyState>
     </div>
   </section>
@@ -241,22 +452,24 @@ function formatDuration(ms: number): string {
 .queue-panel {
   display: grid;
   gap: .5rem;
-  min-width: 0;
+  padding-bottom: .75rem;
+  border-bottom: 1px solid var(--line);
 }
 
 .panel-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: .75rem;
-  min-height: 2.5rem;
+  gap: .5rem;
   border-bottom: 1px solid var(--line);
+  padding-bottom: .15rem;
 }
 
 .panel-header h2 {
   font-size: .88rem;
   font-weight: 550;
   color: var(--ink);
+  padding: .35rem 0;
 }
 
 .panel-count {
@@ -268,7 +481,7 @@ function formatDuration(ms: number): string {
 .editorial-tabs {
   display: flex;
   align-items: center;
-  gap: 1.25rem;
+  gap: 1.1rem;
   min-width: 0;
 }
 
@@ -283,7 +496,7 @@ function formatDuration(ms: number): string {
   border-radius: 0;
   background: transparent;
   color: var(--muted);
-  font-size: .84rem;
+  font-size: .82rem;
   font-weight: 450;
   white-space: nowrap;
   transition: color var(--motion-duration) var(--motion-easing);
@@ -325,6 +538,135 @@ function formatDuration(ms: number): string {
   font-size: .74rem;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+}
+
+.season-content {
+  display: grid;
+  gap: .35rem;
+}
+
+.season-header {
+  display: grid;
+  gap: .25rem;
+  padding-bottom: .35rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.season-title-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: .75rem;
+  min-width: 0;
+}
+
+.season-title {
+  margin: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: .88rem;
+  font-weight: 550;
+  color: var(--ink);
+}
+
+.season-pos {
+  flex-shrink: 0;
+  font-size: .75rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.season-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  min-width: 0;
+}
+
+.season-section-select {
+  min-width: 0;
+  max-width: 13rem;
+  min-height: 2.5rem;
+  font-size: .8rem;
+  color: var(--muted);
+}
+
+.season-section-spacer {
+  flex: 1 1 auto;
+}
+
+.season-enqueue-btn {
+  flex-shrink: 0;
+  min-height: 2.5rem;
+  padding: .35rem .5rem;
+  font-size: .78rem;
+  color: var(--muted);
+}
+
+.season-enqueue-btn:hover:not(:disabled) {
+  background: var(--soft);
+  color: var(--ink);
+}
+
+.season-enqueue-btn:active:not(:disabled) {
+  background: var(--soft);
+  opacity: .78;
+}
+
+.season-enqueue-btn svg {
+  width: .9rem;
+  height: .9rem;
+}
+
+.season-feedback {
+  margin: 0;
+  font-size: .75rem;
+  color: var(--muted);
+}
+
+.season-list {
+  display: grid;
+  max-height: 22rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.season-row {
+  width: 100%;
+  min-height: 3rem;
+  display: grid;
+  grid-template-columns: 1.65rem minmax(0, 1fr) auto;
+  align-items: center;
+  text-align: left;
+  gap: .5rem;
+  padding: .45rem .5rem;
+  border: 0;
+  border-left: 2px solid transparent;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: .83rem;
+  cursor: pointer;
+  transition: background var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
+}
+
+.season-row:hover:not(:disabled) {
+  background: var(--soft);
+}
+
+.season-row:active:not(:disabled) {
+  background: var(--soft);
+  opacity: .72;
+}
+
+.season-row.active {
+  border-left-color: var(--ink);
+  background: var(--soft);
+  font-weight: 600;
 }
 
 .parts-list {
@@ -438,7 +780,7 @@ function formatDuration(ms: number): string {
 
 .mode-error {
   font-size: .76rem;
-  color: #b44137;
+  color: var(--error);
 }
 
 .queue-list {
@@ -534,8 +876,17 @@ function formatDuration(ms: number): string {
 
 @media (max-width: 600px) {
   .editorial-tab,
-  .remove-btn {
+  .remove-btn,
+  .season-enqueue-btn {
     min-height: 2.75rem;
+  }
+
+  .season-row {
+    min-height: 3.25rem;
+  }
+
+  .season-list {
+    max-height: none;
   }
 
   .remove-btn {

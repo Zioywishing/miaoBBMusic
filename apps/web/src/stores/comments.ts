@@ -8,6 +8,19 @@ import type {
 
 export type CommentsStatus = 'idle' | 'loading' | 'ready' | 'empty' | 'error'
 
+export interface CommentRemovalSnapshot {
+  location: 'pinned' | 'root' | 'sub'
+  comment: CommentModel
+  index: number
+  parentRoot?: number
+  previewIndex?: number
+  subIndex?: number
+  prevTotal: number
+  prevReplyCount?: number
+  prevSubTotal?: number
+  prevSubBucket?: SubRepliesState | null
+}
+
 export interface SubRepliesState {
   items: CommentModel[]
   page: number
@@ -179,6 +192,140 @@ export const useCommentsStore = defineStore('comments', {
       const sub = (state.replies[root] ??= createSubReplies())
       sub.loading = false
       sub.error = error
+    },
+    removeComment(videoId: string, rpid: number): CommentRemovalSnapshot | null {
+      const state = this.byVideo[videoId]
+      if (!state) return null
+
+      if (state.pinned && state.pinned.rpid === rpid) {
+        const snapshot: CommentRemovalSnapshot = {
+          location: 'pinned',
+          comment: state.pinned,
+          index: 0,
+          prevTotal: state.total,
+          prevSubBucket: state.replies[rpid] ?? null,
+        }
+        state.pinned = null
+        state.total = Math.max(0, state.total - 1)
+        delete state.replies[rpid]
+        state.status = state.items.length || state.pinned ? 'ready' : 'empty'
+        return snapshot
+      }
+
+      const rootIndex = state.items.findIndex((item) => item.rpid === rpid)
+      if (rootIndex >= 0) {
+        const [removed] = state.items.splice(rootIndex, 1)
+        const snapshot: CommentRemovalSnapshot = {
+          location: 'root',
+          comment: removed!,
+          index: rootIndex,
+          prevTotal: state.total,
+          prevSubBucket: state.replies[rpid] ?? null,
+        }
+        state.total = Math.max(0, state.total - 1)
+        delete state.replies[rpid]
+        state.status = state.items.length || state.pinned ? 'ready' : 'empty'
+        return snapshot
+      }
+
+      const roots = state.pinned ? [state.pinned, ...state.items] : state.items
+      for (const root of roots) {
+        const previewIndex = root.repliesPreview.findIndex((item) => item.rpid === rpid)
+        const subBucket = state.replies[root.rpid]
+        const subIndex = subBucket ? subBucket.items.findIndex((item) => item.rpid === rpid) : -1
+        if (previewIndex >= 0 || subIndex >= 0) {
+          const removed =
+            previewIndex >= 0
+              ? root.repliesPreview.splice(previewIndex, 1)[0]!
+              : subBucket!.items[subIndex]!
+          const prevReplyCount = root.replyCount
+          const prevSubTotal = subBucket?.total
+          if (subBucket && subIndex >= 0) {
+            subBucket.items.splice(subIndex, 1)
+            subBucket.total = Math.max(0, subBucket.total - 1)
+          }
+          root.replyCount = Math.max(0, root.replyCount - 1)
+          return {
+            location: 'sub',
+            comment: removed,
+            index: subIndex >= 0 ? subIndex : previewIndex,
+            parentRoot: root.rpid,
+            previewIndex,
+            subIndex,
+            prevTotal: state.total,
+            prevReplyCount,
+            prevSubTotal,
+          }
+        }
+      }
+
+      for (const [rootKey, subBucket] of Object.entries(state.replies)) {
+        const subIndex = subBucket.items.findIndex((item) => item.rpid === rpid)
+        if (subIndex >= 0) {
+          const [removed] = subBucket.items.splice(subIndex, 1)
+          const prevSubTotal = subBucket.total
+          subBucket.total = Math.max(0, subBucket.total - 1)
+          return {
+            location: 'sub',
+            comment: removed!,
+            index: subIndex,
+            parentRoot: Number(rootKey),
+            previewIndex: -1,
+            subIndex,
+            prevTotal: state.total,
+            prevSubTotal,
+          }
+        }
+      }
+
+      return null
+    },
+    restoreComment(videoId: string, snapshot: CommentRemovalSnapshot) {
+      const state = this.byVideo[videoId]
+      if (!state) return
+
+      if (snapshot.location === 'pinned') {
+        state.pinned = snapshot.comment
+        state.total = snapshot.prevTotal
+        if (snapshot.prevSubBucket) {
+          state.replies[snapshot.comment.rpid] = snapshot.prevSubBucket
+        }
+        state.status = 'ready'
+        return
+      }
+
+      if (snapshot.location === 'root') {
+        const insertAt = Math.max(0, Math.min(snapshot.index, state.items.length))
+        state.items.splice(insertAt, 0, snapshot.comment)
+        state.total = snapshot.prevTotal
+        if (snapshot.prevSubBucket) {
+          state.replies[snapshot.comment.rpid] = snapshot.prevSubBucket
+        }
+        state.status = 'ready'
+        return
+      }
+
+      if (snapshot.location === 'sub' && snapshot.parentRoot !== undefined) {
+        const roots = state.pinned ? [state.pinned, ...state.items] : state.items
+        const parent = roots.find((item) => item.rpid === snapshot.parentRoot)
+        if (parent) {
+          if (typeof snapshot.prevReplyCount === 'number') {
+            parent.replyCount = snapshot.prevReplyCount
+          }
+          if (typeof snapshot.previewIndex === 'number' && snapshot.previewIndex >= 0) {
+            const idx = Math.max(0, Math.min(snapshot.previewIndex, parent.repliesPreview.length))
+            parent.repliesPreview.splice(idx, 0, snapshot.comment)
+          }
+        }
+        const subBucket = state.replies[snapshot.parentRoot]
+        if (subBucket && typeof snapshot.subIndex === 'number' && snapshot.subIndex >= 0) {
+          const idx = Math.max(0, Math.min(snapshot.subIndex, subBucket.items.length))
+          subBucket.items.splice(idx, 0, snapshot.comment)
+          if (typeof snapshot.prevSubTotal === 'number') {
+            subBucket.total = snapshot.prevSubTotal
+          }
+        }
+      }
     },
     clear(videoId?: string) {
       if (videoId) {

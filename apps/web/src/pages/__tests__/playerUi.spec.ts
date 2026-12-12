@@ -667,3 +667,85 @@ it('restores exact savedVolume when selectSleepPreset(0) aborts a mid-fade sleep
     vi.useRealTimers()
   }
 })
+
+it('renders ugc_season section switcher and episodes inside PlayerQueuePanel while preserving Sprint 3.5 minimalist stage (Sprint 4)', async () => {
+  const season = {
+    seasonId: 9765160,
+    title: '深夜不插电合集',
+    coverId: 'cover-season',
+    epCount: 3,
+    sections: [
+      {
+        sectionId: 501,
+        title: '第一辑：木吉他篇',
+        episodes: [
+          { epId: 1, aid: 101, videoId: 'video', partId: 'part', title: '晴天 · 不插电', durationMs: 268_000, coverId: 'c1' },
+          { epId: 2, aid: 102, videoId: 'video-2', partId: 'part-2', title: '夜曲 · 室内乐', durationMs: 219_000, coverId: 'c2' },
+        ],
+      },
+      {
+        sectionId: 502,
+        title: '第二辑：钢琴篇',
+        episodes: [
+          { epId: 3, aid: 103, videoId: 'video-3', partId: 'part-3', title: '搁浅 · 钢琴独奏', durationMs: 243_000, coverId: 'c3' },
+        ],
+      },
+    ],
+  }
+
+  const view = mount(PlayerView, {
+    props: {
+      ...props,
+      embedded: true,
+      season,
+      parts: [{ partId: 'part-1', label: 'P1', durationMs: 268_000 }],
+      queueItems: [],
+    },
+    global: { stubs: { WebVideoSurface: true } },
+  })
+
+  // Sprint 3.5 minimalist invariants remain 100% intact
+  expect(view.find('.shortcut-help-btn').exists()).toBe(false)
+  expect(view.find('.audio-focus-btn').exists()).toBe(false)
+  expect(view.find('[aria-label="开关弹幕"]').exists()).toBe(false)
+  expect(view.find('[aria-label="开关字幕"]').exists()).toBe(false)
+
+  // Open Hub -> 合集与队列
+  await view.get('[aria-label="播放器设置"]').trigger('click')
+  expect(view.get('[aria-label="播放队列"]').text()).toContain('合集 · 3 集')
+  await view.get('[aria-label="播放队列"]').trigger('click')
+
+  // Single-part + empty queue omits sub-tab bar and shows Season directly
+  expect(view.find('[role="tablist"]').exists()).toBe(false)
+  expect(view.text()).toContain('深夜不插电合集')
+  expect(view.text()).toContain('1 / 3')
+  const epRows = view.findAll('[aria-label="合集剧集"] [role="option"]')
+  expect(epRows).toHaveLength(2)
+  expect(epRows[0]!.attributes('aria-selected')).toBe('true')
+
+  // Clicking episode emits selectSeasonEpisode; clicking 加入队列 emits enqueueSeason
+  await epRows[1]!.trigger('click')
+  expect(view.emitted('selectSeasonEpisode')?.[0]?.[0]).toMatchObject({ videoId: 'video-2', partId: 'part-2' })
+
+  await view.get('[aria-label="合集加入队列"]').trigger('click')
+  expect(view.emitted('enqueueSeason')?.[0]?.[0]).toMatchObject({ seasonId: 9765160 })
+
+  // Switching section via <UiSelect> updates visible episodes to Section 2
+  const sectionSelect = view.get('[aria-label="合集分节"]')
+  ;(sectionSelect.element as HTMLElement & { value: string }).value = '502'
+  await sectionSelect.trigger('change')
+  const sec2Rows = view.findAll('[aria-label="合集剧集"] [role="option"]')
+  expect(sec2Rows).toHaveLength(1)
+  expect(sec2Rows[0]!.text()).toContain('搁浅 · 钢琴独奏')
+
+  // Switching to multi-part shows compact borderless sub-tabs (合集 / 分 P / 播放队列)
+  await view.setProps({
+    parts: [
+      { partId: 'part-1', label: '上', durationMs: 120_000 },
+      { partId: 'part-2', label: '下', durationMs: 120_000 },
+    ],
+  })
+  expect(view.findAll('[role="tablist"] [role="tab"]').map((t) => t.text())).toEqual(['合集(3)', '分 P(2)', '播放队列(0)'])
+
+  view.unmount()
+})

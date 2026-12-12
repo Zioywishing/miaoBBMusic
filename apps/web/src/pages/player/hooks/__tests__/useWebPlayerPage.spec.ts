@@ -1,8 +1,8 @@
 import {mount} from '@vue/test-utils'
 import {createPinia,setActivePinia} from 'pinia'
-import {defineComponent,h} from 'vue'
+import {defineComponent,h,ref} from 'vue'
 import {expect,it,vi} from 'vitest'
-import {useWebPlayerPage} from '@/pages/player/hooks/useWebPlayerPage'
+import {findAdjacentSeasonEpisode,useWebPlayerPage} from '@/pages/player/hooks/useWebPlayerPage'
 import {usePlayerStore} from '@/stores/player'
 import type {NativeServices} from '@/services/NativeServices'
 
@@ -253,7 +253,7 @@ it('handles live danmaku send (optimistic + auto-enable + error restore), visibi
   const settingsStore = useSettingsStore()
 
   // Start with showDanmaku enabled but overlay toggled off to verify auto-enable on send
-  settingsStore.patch({ showDanmaku: true, danmaku: { ...settingsStore.settings.danmaku, enabled: false } })
+  settingsStore.patch({ showDanmaku: true, autoPlayNext: true, danmaku: { ...settingsStore.settings.danmaku, enabled: false } })
   store.replace({ sessionId: 'bg-1', videoId: 'v1', partId: 'p1', title: 'Track 1', authorName: 'Artist', durationMs: 60000, positionMs: 12000, playing: true, quality: 80 })
   queueStore.setQueue([
     { videoId: 'v1', partId: 'p1', title: 'Track 1', authorName: 'Artist', durationMs: 60000 },
@@ -551,6 +551,166 @@ it('skips danmaku and subtitle RPC calls by default and loads reactively when fe
     await vi.advanceTimersByTimeAsync(1)
     expect(page.vm.value.danmakuItems).toHaveLength(0)
     expect(page.vm.value.activeSubtitleText).toBe('')
+  } finally {
+    view.unmount()
+    vi.useRealTimers()
+  }
+})
+
+it('enforces Law 5 autoPlayNext default OFF and runs 4-tier Auto-Next (Queue -> Parts -> ugc_season -> Related) including silent background season progression (Sprint 4)', async () => {
+  vi.useFakeTimers()
+  setActivePinia(createPinia())
+  const { useQueueStore } = await import('@/stores/queue')
+  const { useSettingsStore } = await import('@/stores/settings')
+  const store = usePlayerStore()
+  const queueStore = useQueueStore()
+  const settingsStore = useSettingsStore()
+
+  const season = {
+    seasonId: 900,
+    title: '不插电合集',
+    coverId: 'cover-season',
+    epCount: 3,
+    sections: [
+      {
+        sectionId: 1,
+        title: '上辑',
+        episodes: [
+          { epId: 10, aid: 100, videoId: 's-ep-1', partId: 's-p-1', title: '第一集', durationMs: 60_000, coverId: 'c-1' },
+          { epId: 11, aid: 101, videoId: 's-ep-2', partId: 's-p-2', title: '第二集', durationMs: 65_000, coverId: 'c-2' },
+        ],
+      },
+      {
+        sectionId: 2,
+        title: '下辑',
+        episodes: [
+          { epId: 12, aid: 102, videoId: 's-ep-3', partId: 's-p-3', title: '第三集', durationMs: 70_000, coverId: 'c-3' },
+        ],
+      },
+    ],
+  }
+
+  // Pure helper cross-section verification
+  expect(findAdjacentSeasonEpisode(season, 's-ep-2', 1)?.videoId).toBe('s-ep-3')
+  expect(findAdjacentSeasonEpisode(season, 's-ep-3', -1)?.videoId).toBe('s-ep-2')
+  expect(findAdjacentSeasonEpisode(season, 's-ep-3', 1)).toBeNull()
+  expect(findAdjacentSeasonEpisode(season, 's-ep-1', -1)).toBeNull()
+
+  const parts = ref([
+    { partId: 's-p-2', label: 'P1', durationMs: 60_000 },
+    { partId: 's-p-2b', label: 'P2', durationMs: 60_000 },
+  ])
+  const related = ref({ videoId: 'rel-1', bvid: 'BV1rel1', title: '相关推荐', authorName: 'Up', coverId: 'c-rel', durationMs: 50_000, plays: 10, tone: 'neutral' })
+  const bg = ref(false)
+
+  store.replace({ sessionId: 's4-1', videoId: 's-ep-2', partId: 's-p-2', title: '第二集', authorName: 'Band', durationMs: 65_000, positionMs: 10_000, playing: true, quality: 80 })
+  queueStore.setQueue([
+    { videoId: 's-ep-2', partId: 's-p-2', title: '第二集', authorName: 'Band', durationMs: 65_000 },
+    { videoId: 'q-next', partId: 'q-p-1', title: '队列下一首', authorName: 'Band', durationMs: 50_000, coverId: 'c-q' },
+  ], 0)
+
+  let snap = { state: 'playing', desired: 'playing', epoch: 1, graphRevision: 0, positionMs: 10_000, durationMs: 65_000, volume: 1, rate: 1, nodes: [], edges: null, error: null }
+  const player = {
+    fullscreen: vi.fn(async (fullscreen: boolean) => ({ fullscreen })),
+    graph: async () => ({ nodes: [], edges: null }),
+    attachVideo: async () => {},
+    detachVideo: async () => {},
+    pause: async () => (snap = { ...snap, state: 'paused', desired: 'paused' }),
+    open: async () => (snap = { ...snap, state: 'paused', desired: 'paused' }),
+    play: async () => (snap = { ...snap, state: 'playing', desired: 'playing' }),
+    snapshot: vi.fn(async () => snap),
+    stop: async () => ({ ...snap, state: 'idle', desired: 'paused' }),
+  }
+  const onSelectPart = vi.fn()
+  const onNavigateVideo = vi.fn()
+  const onRememberMedia = vi.fn()
+
+  let page!: ReturnType<typeof useWebPlayerPage>
+  const view = mount(defineComponent({
+    setup() {
+      page = useWebPlayerPage({ player } as unknown as NativeServices, {
+        parts: () => parts.value,
+        season: () => season,
+        nextRelated: () => related.value,
+        isBackground: () => bg.value,
+        onSelectPart,
+        onRememberMedia,
+        onNavigateVideo,
+      })
+      return () => h('div')
+    },
+  }))
+
+  try {
+    await vi.advanceTimersByTimeAsync(10)
+
+    // Law 5: autoPlayNext default is OFF -> ended stops cleanly across ALL 4 tiers
+    expect(settingsStore.autoPlayNext).toBe(false)
+    snap = { ...snap, state: 'ended', desired: 'paused', epoch: 2, positionMs: 65_000 }
+    await vi.advanceTimersByTimeAsync(550)
+    expect(page.vm.value.autoNextTarget).toBeNull()
+    expect(onSelectPart).not.toHaveBeenCalled()
+    expect(onNavigateVideo).not.toHaveBeenCalled()
+
+    // Turn autoPlayNext ON -> Tier 1 (Active Queue) wins over Parts, Season, and Related
+    settingsStore.setSwitch('autoPlayNext', true)
+    await vi.advanceTimersByTimeAsync(1)
+    snap = { ...snap, state: 'ended', desired: 'paused', epoch: 3, positionMs: 65_000 }
+    await vi.advanceTimersByTimeAsync(550)
+    expect(page.vm.value.autoNextTarget?.videoId).toBe('q-next')
+    page.actions.cancelAutoNext()
+
+    // Tier 2 (Next Multi-Part) wins over Season and Related when queue is cleared
+    queueStore.clear()
+    snap = { ...snap, state: 'ended', desired: 'paused', epoch: 4, positionMs: 65_000 }
+    await vi.advanceTimersByTimeAsync(550)
+    expect(onSelectPart).toHaveBeenCalledWith('s-p-2b')
+
+    // Tier 3 (ugc_season cross-section jump) wins over Related and runs silently in background!
+    parts.value = [{ partId: 's-p-2', label: 'P1', durationMs: 65_000 }]
+    bg.value = true
+    snap = { ...snap, state: 'ended', desired: 'paused', epoch: 5, positionMs: 65_000 }
+    await vi.advanceTimersByTimeAsync(550)
+    expect(page.vm.value.autoNextTarget).toBeNull()
+    expect(onRememberMedia).toHaveBeenCalledWith(expect.objectContaining({ videoId: 's-ep-3', coverId: 'c-3' }))
+    expect(onNavigateVideo).toHaveBeenCalledWith('s-ep-3', { partId: 's-p-3', keepFullscreen: false })
+
+    // Tier 4 (Related) is blocked when showRelated is switched OFF
+    onNavigateVideo.mockClear()
+    bg.value = false
+    store.session!.videoId = 's-ep-3'
+    store.session!.partId = 's-p-3'
+    parts.value = [{ partId: 's-p-3', label: 'P1', durationMs: 70_000 }]
+    settingsStore.setSwitch('showRelated', false)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(settingsStore.showRelated).toBe(false)
+    snap = { ...snap, state: 'ended', desired: 'paused', epoch: 6, positionMs: 70_000 }
+    await vi.advanceTimersByTimeAsync(550)
+    expect(page.vm.value.autoNextTarget).toBeNull()
+
+    // Turning showRelated ON unlocks Tier 4 (Related)
+    settingsStore.setSwitch('showRelated', true)
+    await vi.advanceTimersByTimeAsync(1)
+    snap = { ...snap, state: 'ended', desired: 'paused', epoch: 7, positionMs: 70_000 }
+    await vi.advanceTimersByTimeAsync(550)
+    expect(page.vm.value.autoNextTarget?.videoId).toBe('rel-1')
+    page.actions.cancelAutoNext()
+
+    // Manual playPrev crosses back from section 2 (s-ep-3) to section 1 (s-ep-2)
+    onNavigateVideo.mockClear()
+    page.actions.playPrev()
+    expect(onNavigateVideo).toHaveBeenCalledWith('s-ep-2', { partId: 's-p-2', keepFullscreen: false })
+
+    // selectSeasonEpisode remembers cover & navigates; enqueueSeason enqueues all 3 episodes
+    onRememberMedia.mockClear()
+    onNavigateVideo.mockClear()
+    page.actions.selectSeasonEpisode(season.sections[0]!.episodes[0]!)
+    expect(onRememberMedia).toHaveBeenCalledWith(expect.objectContaining({ videoId: 's-ep-1', coverId: 'c-1' }))
+    expect(onNavigateVideo).toHaveBeenCalledWith('s-ep-1', { partId: 's-p-1', keepFullscreen: false })
+
+    page.actions.enqueueSeason(season)
+    expect(queueStore.items.map((item) => item.videoId)).toEqual(['s-ep-1', 's-ep-2', 's-ep-3'])
+    expect(page.vm.value.hudToast).toBe('已将合集 3 集加入队列')
   } finally {
     view.unmount()
     vi.useRealTimers()

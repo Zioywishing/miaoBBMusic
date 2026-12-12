@@ -47,6 +47,7 @@ export interface SettingsDto extends BaseSettingsDto {
   showRelated?: boolean
   showCommentBadges?: boolean
   showResumePrompt?: boolean
+  showFollowingNav?: boolean
 }
 
 export interface SettingsPatchDto extends BaseSettingsPatchDto {
@@ -66,6 +67,7 @@ export interface SettingsPatchDto extends BaseSettingsPatchDto {
   showRelated?: boolean | null
   showCommentBadges?: boolean | null
   showResumePrompt?: boolean | null
+  showFollowingNav?: boolean | null
 }
 
 export interface VideoStatsDto {
@@ -94,6 +96,67 @@ export interface VideoSummaryDto extends BaseVideoSummaryDto {
   rcmdReason?: string | null
 }
 
+export interface VideoSeasonEpisodeDto {
+  epId: number
+  aid: number
+  videoId: string
+  partId: string
+  title: string
+  durationMs: number
+  coverResourceId: string
+}
+
+export interface VideoSeasonSectionDto {
+  sectionId: number
+  title: string
+  episodes: VideoSeasonEpisodeDto[]
+}
+
+export interface VideoSeasonDto {
+  seasonId: number
+  title: string
+  coverResourceId: string | null
+  epCount: number
+  sections: VideoSeasonSectionDto[]
+}
+
+export interface FollowingUpDto {
+  mid: string
+  name: string
+  avatarResourceId: string
+  hasUpdate: boolean
+}
+
+export interface FollowingVideoItemDto extends VideoSummaryDto {
+  dynamicId: string
+  pubTs: number
+  pubTimeLabel: string
+}
+
+export interface WatchLaterItemDto extends VideoSummaryDto {
+  partId: string | null
+  progressMs: number
+  progressPercent: number
+  watched: boolean
+  addAt: number
+  invalid: boolean
+}
+
+export interface CloudHistoryItemDto {
+  videoId: string
+  aid: number
+  partId: string | null
+  title: string
+  authorName: string
+  authorId: string | null
+  coverResourceId: string
+  durationMs: number
+  positionMs: number
+  progressPercent: number
+  finished: boolean
+  watchedAt: number
+}
+
 export interface VideoDetailDto extends BaseVideoDetailDto {
   aid?: number | null
   authorId?: string | null
@@ -103,6 +166,7 @@ export interface VideoDetailDto extends BaseVideoDetailDto {
   rcmdReason?: string | null
   stats?: VideoStatsDto | null
   relation?: VideoRelationDto | null
+  season?: VideoSeasonDto | null
 }
 
 export interface EnrichedSearchPageDto {
@@ -382,6 +446,38 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
     request: { videoId?: string; aid?: number; rpid: number; liked: boolean }
     response: { rpid: number; liked: boolean }
   }
+  'comments.delete': {
+    request: { videoId?: string; aid?: number; rpid: number }
+    response: { aid: number; rpid: number; deleted: boolean }
+  }
+
+  // Following feed & UP portal
+  'following.feed': {
+    request: { offset?: string; hostMid?: string }
+    response: { items: FollowingVideoItemDto[]; offset: string; hasMore: boolean }
+  }
+  'following.portal': {
+    request: Record<string, never>
+    response: { items: FollowingUpDto[] }
+  }
+
+  // Watch Later (Bilibili toview)
+  'watchLater.list': {
+    request: Record<string, never>
+    response: { total: number; items: WatchLaterItemDto[] }
+  }
+  'watchLater.add': {
+    request: { videoId?: string; bvid?: string; aid?: number }
+    response: { added: boolean }
+  }
+  'watchLater.remove': {
+    request: { videoId?: string; aid?: number }
+    response: { removed: boolean }
+  }
+  'watchLater.clearViewed': {
+    request: Record<string, never>
+    response: { cleared: boolean }
+  }
 
   // Creator Space
   'space.profile': {
@@ -491,6 +587,14 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'history.clear': {
     request: Record<string, never>
     response: { items: WatchHistoryItemDto[] }
+  }
+  'history.cloudList': {
+    request: { max?: number; viewAt?: number; pageSize?: number }
+    response: { items: CloudHistoryItemDto[]; max: number; viewAt: number; hasMore: boolean }
+  }
+  'history.cloudRemove': {
+    request: { videoId?: string; aid?: number }
+    response: { removed: boolean }
   }
 }
 

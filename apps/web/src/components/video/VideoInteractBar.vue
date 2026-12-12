@@ -3,6 +3,7 @@ import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
 import { routerKey } from 'vue-router'
 import {
   Check,
+  Clock,
   Coins,
   Copy,
   ListPlus,
@@ -16,13 +17,19 @@ import {
 import ModalDialog from '@/components/ModalDialog.vue'
 import { UiButton, UiCheckbox } from '@/components/ui'
 import { useServices } from '@/services/context'
+import { useAuthStore } from '@/stores/auth'
 import { useSettingsStore } from '@/stores/settings'
+import { useWatchLaterStore } from '@/stores/watchLater'
 import { AppError, type VideoRelationModel, type VideoStatsModel } from '@/types/app'
+import type { WatchLaterItem } from '@/types/watchLater'
 
 const props = withDefaults(
   defineProps<{
     videoId: string
     bvid?: string
+    aid?: number | null
+    title?: string
+    coverUrl?: string
     authorId?: string | null
     authorName: string
     authorAvatar?: string | null
@@ -36,6 +43,9 @@ const props = withDefaults(
   }>(),
   {
     bvid: '',
+    aid: null,
+    title: '',
+    coverUrl: '',
     authorId: null,
     authorAvatar: null,
     plays: 0,
@@ -55,7 +65,9 @@ const emit = defineEmits<{
 }>()
 
 const services = useServices()
+const authStore = useAuthStore()
 const settingsStore = useSettingsStore()
+const watchLaterStore = useWatchLaterStore()
 const router = inject(routerKey, undefined)
 
 const moreBtnRef = ref<HTMLButtonElement | null>(null)
@@ -70,7 +82,8 @@ const likeCount = ref(0)
 const coinCount = ref(0)
 const favoriteCount = ref(0)
 
-const pendingAction = ref<'' | 'like' | 'coin' | 'triple' | 'follow'>('')
+const pendingAction = ref<'' | 'like' | 'coin' | 'triple' | 'follow' | 'watchLater'>('')
+const inWatchLater = computed(() => watchLaterStore.hasVideo(props.videoId))
 const feedback = ref('')
 const feedbackNeedsLogin = ref(false)
 const feedbackError = ref(false)
@@ -272,6 +285,70 @@ async function handleMenuTriple() {
 async function handleMenuCopyBvid() {
   await copyBvid()
   closeMoreMenu(true)
+}
+
+async function handleMenuWatchLater() {
+  closeMoreMenu(true)
+  if (props.disabled || pendingAction.value) return
+  clearFeedback()
+  if (authStore.status !== 'authenticated') {
+    feedback.value = '登录后可使用稍后再看'
+    feedbackNeedsLogin.value = true
+    feedbackError.value = false
+    return
+  }
+
+  const wasInWatchLater = watchLaterStore.hasVideo(props.videoId)
+  pendingAction.value = 'watchLater'
+  let removedItem: WatchLaterItem | undefined
+  if (wasInWatchLater) {
+    removedItem = watchLaterStore.markRemoved(props.videoId)
+  } else {
+    watchLaterStore.markAdded(props.videoId, {
+      videoId: props.videoId,
+      bvid: displayBvid.value || props.videoId,
+      aid: props.aid ?? null,
+      partId: `${props.videoId}-part-1`,
+      title: props.title || props.videoId,
+      authorName: props.authorName,
+      authorId: props.authorId ?? null,
+      coverId: props.coverUrl || '',
+      durationMs: 0,
+      plays: props.plays ?? 0,
+      tone: 'neutral',
+      progressMs: 0,
+      progressPercent: 0,
+      watched: false,
+      addAt: Math.floor(Date.now() / 1000),
+      invalid: false,
+    })
+  }
+
+  try {
+    if (wasInWatchLater) {
+      await services.watchLater.remove({
+        videoId: props.videoId,
+        aid: props.aid ?? undefined,
+      })
+      showTransientStatus('已移出稍后再看')
+    } else {
+      await services.watchLater.add({
+        videoId: props.videoId,
+        bvid: displayBvid.value || props.videoId,
+        aid: props.aid ?? undefined,
+      })
+      showTransientStatus('已加入稍后再看')
+    }
+  } catch (caught) {
+    if (wasInWatchLater) {
+      watchLaterStore.markAdded(props.videoId, removedItem)
+    } else {
+      watchLaterStore.markRemoved(props.videoId)
+    }
+    handleError(caught, '稍后再看操作失败，请重试。')
+  } finally {
+    pendingAction.value = ''
+  }
 }
 
 async function toggleFollow() {
@@ -630,6 +707,21 @@ onBeforeUnmount(() => {
             </button>
 
             <button
+              type="button"
+              role="menuitem"
+              class="more-item"
+              :class="{ 'is-active': inWatchLater }"
+              :disabled="disabled || (!!pendingAction && pendingAction !== 'watchLater')"
+              :aria-label="inWatchLater ? '移出稍后再看' : '稍后再看'"
+              data-testid="interact-watch-later"
+              @click="handleMenuWatchLater"
+            >
+              <Check v-if="inWatchLater" />
+              <Clock v-else />
+              <span>{{ inWatchLater ? '移出稍后再看' : '加入稍后再看' }}</span>
+            </button>
+
+            <button
               v-if="displayBvid"
               type="button"
               role="menuitem"
@@ -978,7 +1070,7 @@ onBeforeUnmount(() => {
 }
 
 .feedback-bar.is-error {
-  color: #b44137;
+  color: var(--error);
 }
 
 .feedback-login-btn {

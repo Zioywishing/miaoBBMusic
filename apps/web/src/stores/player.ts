@@ -5,6 +5,7 @@ import type {
   VideoCardModel,
   VideoDetailModel,
   VideoPartModel,
+  VideoSeasonModel,
 } from '@/types/app'
 
 export interface PlayerVideoContext {
@@ -13,6 +14,7 @@ export interface PlayerVideoContext {
   parts: VideoPartModel[]
   nextRelated: VideoCardModel | null
   detail: VideoDetailModel | null
+  season?: VideoSeasonModel | null
 }
 
 export interface PlayerRuntimeMirror {

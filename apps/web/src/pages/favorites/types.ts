@@ -1,4 +1,4 @@
-export type FavoritesTab = 'local' | 'cloud'
+export type FavoritesTab = 'local' | 'cloud' | 'watch-later'
 
 export interface FavoriteNodeView {
   nodeId: string
@@ -75,4 +75,36 @@ export interface CloudFavoritesViewModel {
   localFolderOptions: LocalFolderOption[]
   importProgress: CloudImportProgress
   importError: string
+}
+
+export interface WatchLaterVideoView {
+  videoId: string
+  bvid: string
+  aid: number | null
+  partId: string | null
+  title: string
+  authorName: string
+  authorId?: string
+  coverUrl: string
+  durationLabel: string
+  playCountLabel: string
+  progressPercent: number
+  watched: boolean
+  statusLabel: string
+  invalid: boolean
+}
+
+export interface WatchLaterViewModel {
+  loggedIn: boolean
+  status: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
+  videos: WatchLaterVideoView[]
+  total: number
+  validCount: number
+  watchedCount: number
+  refreshing: boolean
+  clearingViewed: boolean
+  removingId: string
+  errorMessage: string | null
+  authExpired: boolean
+  notice: string
 }

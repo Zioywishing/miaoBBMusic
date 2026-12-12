@@ -38,11 +38,16 @@ describe('Enhanced Settings (Sprint 3.5 4-Group User-Control Hub)', () => {
     expect(page.vm.value.showRelated).toBe(true)
     expect(page.vm.value.showCommentBadges).toBe(false)
     expect(page.vm.value.showResumePrompt).toBe(false)
+    expect(page.vm.value.showFollowingNav).toBe(false)
 
     await page.actions.setThemeMode('dark')
     expect(updateSpy).toHaveBeenCalledWith({ themeMode: 'dark' })
     expect(page.vm.value.themeMode).toBe('dark')
     expect(page.vm.value.followSystem).toBe(false)
+
+    await page.actions.setFeatureSwitch('showFollowingNav', true)
+    expect(updateSpy).toHaveBeenCalledWith({ showFollowingNav: true })
+    expect(page.vm.value.showFollowingNav).toBe(true)
 
     await page.actions.setFeatureSwitch('showHomeCategories', true)
     expect(updateSpy).toHaveBeenCalledWith({ showHomeCategories: true })
@@ -93,13 +98,14 @@ describe('Enhanced Settings (Sprint 3.5 4-Group User-Control Hub)', () => {
     expect(wrapper.text()).toContain('界面精简')
     expect(wrapper.text()).toContain('播放体验')
     expect(wrapper.text()).toContain('插件管理')
+    expect(wrapper.text()).toContain('顶栏显示「动态」')
     expect(wrapper.text()).toContain('首页分类栏')
     expect(wrapper.text()).toContain('搜索热榜与历史')
     expect(wrapper.text()).toContain('后台迷你播放条')
     expect(wrapper.find('m-segmented').exists()).toBe(false)
     expect(wrapper.findAll('[role="radio"]')).toHaveLength(3)
     expect(wrapper.find('m-accordion').exists()).toBe(true)
-    expect(wrapper.findAll('m-switch')).toHaveLength(11)
+    expect(wrapper.findAll('m-switch')).toHaveLength(12)
 
     await wrapper.findAll('[role="radio"]')[1]!.trigger('click')
     expect(wrapper.emitted('themeMode')?.[0]).toEqual(['light'])

@@ -88,7 +88,9 @@ const emit = defineEmits<{
             :video="item"
             :author-id="item.authorId"
             :progress-percent="item.progressPercent"
+            menu-remove-label="删除历史记录"
             @open="emit('openVideo', $event)"
+            @menu-remove="emit('remove', item.videoId)"
           >
             <template #meta>
               <span class="position-meta">{{ item.positionLabel }}</span>

@@ -20,7 +20,7 @@ import type { MediaPreview } from '@/stores/media'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { useSubtitlesStore, type SubtitleLoopRange } from '@/stores/subtitles'
-import type { VideoCardModel, VideoRelationModel, VideoStatsModel } from '@/types/app'
+import type { VideoCardModel, VideoRelationModel, VideoSeasonEpisodeModel, VideoStatsModel } from '@/types/app'
 import type { QueueItem } from '@/types/queue'
 
 type MobileTabId = 'info' | 'comments' | 'queue' | 'subtitles'
@@ -83,6 +83,7 @@ const emit = defineEmits<{
   dismissResume: []
   openVideo: [video: VideoCardModel]
   openQueueItem: [item: QueueItem, index: number]
+  selectSeasonEpisode: [episode: VideoSeasonEpisodeModel]
   openSpace: [mid: string]
   relationChange: [relation: VideoRelationModel, stats: VideoStatsModel | null]
 }>()
@@ -152,7 +153,12 @@ const showSubtitles = computed(() => settingsStore.showSubtitles)
 const showResumePrompt = computed(() => settingsStore.showResumePrompt)
 
 const isMultipart = computed(() => (props.detail?.parts.length ?? 0) > 1)
-const hasPartsOrQueue = computed(() => isMultipart.value || queueStore.items.length > 0)
+const hasSeason = computed(() =>
+  Boolean(props.detail?.season && props.detail.season.sections.some((section) => section.episodes.length > 0)),
+)
+const hasPartsOrQueue = computed(
+  () => hasSeason.value || isMultipart.value || queueStore.items.length > 0,
+)
 const hasDesktopBrowseContent = computed(() => showRelated.value || hasPartsOrQueue.value)
 const hasDesktopSide = computed(() => showSubtitles.value || hasDesktopBrowseContent.value)
 const isZenDesktop = computed(() => isDesktop.value && !hasDesktopSide.value)
@@ -163,7 +169,8 @@ const commentTotal = computed(
 )
 
 const queueTabLabel = computed(() => {
-  if (!isMultipart.value && queueStore.items.length > 0) return '队列'
+  if (hasSeason.value && !isMultipart.value) return '合集'
+  if (!hasSeason.value && !isMultipart.value && queueStore.items.length > 0) return '队列'
   return '选集'
 })
 
@@ -289,6 +296,9 @@ function handleTimestampSeek(ms: number) {
           <VideoInteractBar
             :video-id="detail.videoId"
             :bvid="detail.bvid"
+            :aid="detail.aid ?? null"
+            :title="detail.title"
+            :cover-url="detail.coverUrl"
             :author-id="detail.authorId"
             :author-name="detail.authorName"
             :author-avatar="detail.authorAvatar"
@@ -401,11 +411,14 @@ function handleTimestampSeek(ms: number) {
             <WatchQueuePanel
               :video-id="videoId"
               :parts="detail?.parts ?? []"
+              :season="detail?.season ?? null"
+              :author-name="detail?.authorName ?? ''"
               :active-part-id="activePartId"
               :play-pending="playPending"
               always-show
               @play-part="emit('play', $event)"
               @open-queue-item="(item, index) => emit('openQueueItem', item, index)"
+              @select-season-episode="emit('selectSeasonEpisode', $event)"
             />
           </div>
 
@@ -461,10 +474,13 @@ function handleTimestampSeek(ms: number) {
             v-if="detail && hasPartsOrQueue"
             :video-id="videoId"
             :parts="detail.parts"
+            :season="detail.season ?? null"
+            :author-name="detail.authorName"
             :active-part-id="activePartId"
             :play-pending="playPending"
             @play-part="emit('play', $event)"
             @open-queue-item="(item, index) => emit('openQueueItem', item, index)"
+            @select-season-episode="emit('selectSeasonEpisode', $event)"
           />
 
           <RelatedVideosList

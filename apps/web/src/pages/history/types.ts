@@ -1,3 +1,5 @@
+export type HistoryTab = 'local' | 'cloud'
+
 export interface HistoryVideoView {
   videoId: string
   partId: string | null
@@ -29,4 +31,38 @@ export interface HistoryPageViewModel {
   removingId: string
   errorMessage: string | null
   message: string
+}
+
+export interface CloudHistoryVideoView {
+  videoId: string
+  aid: number
+  partId: string | null
+  title: string
+  authorName: string
+  authorId?: string
+  coverUrl: string
+  durationLabel: string
+  progressPercent: number
+  finished: boolean
+  positionLabel: string
+  watchedTimeLabel: string
+}
+
+export interface CloudHistoryGroupView {
+  key: 'today' | 'yesterday' | 'earlier'
+  label: '今天' | '昨天' | '更早'
+  items: CloudHistoryVideoView[]
+}
+
+export interface CloudHistoryViewModel {
+  loggedIn: boolean
+  status: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
+  groups: CloudHistoryGroupView[]
+  totalCount: number
+  hasMore: boolean
+  loadingMore: boolean
+  refreshing: boolean
+  removingId: string
+  errorMessage: string | null
+  authExpired: boolean
 }

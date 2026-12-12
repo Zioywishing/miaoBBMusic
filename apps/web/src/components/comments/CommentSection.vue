@@ -70,6 +70,7 @@ const replyPosting = ref(false)
 const replyError = ref('')
 const expandedRoots = ref<Record<number, boolean>>({})
 const likingRpids = ref<Set<number>>(new Set())
+const deletingRpids = ref<Set<number>>(new Set())
 const lightboxImage = ref<string | null>(null)
 
 let listIntent = 0
@@ -78,6 +79,7 @@ let observer: IntersectionObserver | null = null
 let active = true
 
 const isAuthenticated = computed(() => authStore.status === 'authenticated')
+const currentUserId = computed(() => (isAuthenticated.value ? authStore.user?.userId ?? null : null))
 const showComments = computed(() => settingsStore.showComments)
 const showCommentBadges = computed(() => settingsStore.showCommentBadges)
 const hasDraftContent = computed(() => draft.value.trim().length > 0)
@@ -299,6 +301,50 @@ async function handleLike(comment: CommentModel) {
     const nextSet = new Set(likingRpids.value)
     nextSet.delete(comment.rpid)
     likingRpids.value = nextSet
+  }
+}
+
+async function handleDelete(comment: CommentModel) {
+  if (!isAuthenticated.value || !currentUserId.value) {
+    actionNotice.value = '登录后即可发表评论、点赞和回复'
+    actionNoticeNeedsLogin.value = true
+    return
+  }
+  if (String(comment.memberMid) !== String(currentUserId.value)) return
+  if (deletingRpids.value.has(comment.rpid)) return
+
+  const id = props.videoId
+  actionNotice.value = ''
+  actionNoticeNeedsLogin.value = false
+  deletingRpids.value = new Set(deletingRpids.value).add(comment.rpid)
+  const snapshot = commentsStore.removeComment(id, comment.rpid)
+  if (replyTarget.value?.parent === comment.rpid || replyTarget.value?.root === comment.rpid) {
+    replyTarget.value = null
+    replyDraft.value = ''
+    replyError.value = ''
+  }
+
+  try {
+    await services.comments.delete({
+      videoId: id,
+      aid: resolvedAid.value,
+      rpid: comment.rpid,
+    })
+  } catch (caught) {
+    if (snapshot) {
+      commentsStore.restoreComment(id, snapshot)
+    }
+    if (caught instanceof AppError && caught.code === 'AUTH_REQUIRED') {
+      actionNotice.value = '登录后即可发表评论、点赞和回复'
+      actionNoticeNeedsLogin.value = true
+    } else {
+      actionNotice.value = '删除评论失败，请重试。'
+      actionNoticeNeedsLogin.value = false
+    }
+  } finally {
+    const nextSet = new Set(deletingRpids.value)
+    nextSet.delete(comment.rpid)
+    deletingRpids.value = nextSet
   }
 }
 
@@ -597,9 +643,12 @@ onBeforeUnmount(() => {
         :reply-posting="replyPosting"
         :reply-error="replyError"
         :liking-rpids="likingRpids"
+        :deleting-rpids="deletingRpids"
+        :current-user-id="currentUserId"
         :show-badges="showCommentBadges"
         @seek="emit('seek', $event)"
         @like="handleLike"
+        @delete="handleDelete"
         @reply="handleOpenReply"
         @cancel-reply="cancelReply"
         @update:reply-draft="replyDraft = $event"

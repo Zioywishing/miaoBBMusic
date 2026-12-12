@@ -4,9 +4,13 @@ import { mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
+import CloudHistoryView from '@/pages/history/components/CloudHistoryView.vue'
 import HistoryPageView from '@/pages/history/components/HistoryPageView.vue'
+import { useCloudHistoryPage } from '@/pages/history/hooks/useCloudHistoryPage'
 import { normalizeTimestampMs, useHistoryPage } from '@/pages/history/hooks/useHistoryPage'
 import { NativeServices } from '@/services/NativeServices'
+import { useAuthStore } from '@/stores/auth'
+import { useHistoryStore } from '@/stores/history'
 import { useMediaStore } from '@/stores/media'
 
 async function setup() {
@@ -105,5 +109,143 @@ describe('HistoryPage', () => {
     expect(wrapper.text()).toContain('今天')
     expect(wrapper.text()).toContain('看到 02:00')
     expect(wrapper.find('.cover-progress-fill').attributes('style')).toContain('50%')
+  })
+})
+
+
+describe('CloudHistoryPage', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+  })
+
+  it('shows login gate when anonymous and navigates to /login', async () => {
+    const services = await setup()
+    useAuthStore().replace('anonymous', null)
+    const visited: string[] = []
+    const page = useCloudHistoryPage(services, (path) => visited.push(path))
+
+    await page.actions.load()
+    expect(page.vm.value.loggedIn).toBe(false)
+    expect(page.vm.value.totalCount).toBe(0)
+
+    const wrapper = mount(CloudHistoryView, {
+      props: {
+        model: page.vm.value,
+        refreshHandler: page.actions.refresh,
+        loadMoreHandler: page.actions.loadMore,
+      },
+    })
+    expect(wrapper.find('[data-testid="cloud-history-login-gate"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('登录后同步查看 B 站云端观看历史')
+    await wrapper.findAll('button').find((btn) => btn.text() === '去登录')!.trigger('click')
+    expect(wrapper.emitted('goLogin')).toHaveLength(1)
+    page.actions.goLogin()
+    expect(visited).toEqual(['/login'])
+    wrapper.unmount()
+  })
+
+  it('groups cloud history, omits manual load-more/refresh buttons, and sets cloudResumeHint only for unfinished videos', async () => {
+    const services = await setup()
+    const visited: string[] = []
+    const page = useCloudHistoryPage(services, (path) => visited.push(path))
+
+    await page.actions.load()
+    expect(page.vm.value.totalCount).toBe(4)
+    expect(page.vm.value.groups.map((g) => g.label)).toEqual(['今天', '昨天', '更早'])
+
+    const wrapper = mount(CloudHistoryView, {
+      props: {
+        model: page.vm.value,
+        refreshHandler: page.actions.refresh,
+        loadMoreHandler: page.actions.loadMore,
+      },
+    })
+    expect(wrapper.text()).toContain('今天')
+    expect(wrapper.text()).toContain('看到 01:32')
+    expect(wrapper.text()).toContain('已看完')
+    // Law 4: zero manual load-more or refresh buttons
+    expect(wrapper.findAll('button').some((btn) => btn.text().includes('加载更多'))).toBe(false)
+    expect(wrapper.find('button[aria-label*="刷新"]').exists()).toBe(false)
+    wrapper.unmount()
+
+    // Unfinished cloud item (video-4, 92_000ms) -> sets cloudResumeHint before navigating
+    const historyStore = useHistoryStore()
+    page.actions.openVideo('video-4')
+    expect(historyStore.getProgress('video-4')).toEqual({
+      positionMs: 92_000,
+      partId: 'video-4-part-1',
+    })
+    expect(visited[0]).toBe('/video/video-4')
+
+    // Finished cloud item (video-5) -> must NOT set a cloudResumeHint
+    page.actions.openVideo('video-5')
+    expect(historyStore.cloudResumeHints['video-5']).toBeUndefined()
+    expect(visited[1]).toBe('/video/video-5')
+  })
+
+  it('supports cursor pagination and optimistic cloud removal with rollback on error', async () => {
+    const services = await setup()
+    const nowSec = Math.floor(Date.now() / 1000)
+    const cloudListSpy = vi.spyOn(services.history, 'cloudList')
+      .mockResolvedValueOnce({
+        max: 201,
+        viewAt: nowSec - 1200,
+        hasMore: true,
+        items: [{
+          videoId: 'video-1',
+          aid: 201,
+          partId: 'video-1-part-1',
+          title: 'Page 1 Cloud Video',
+          authorName: 'UP A',
+          authorId: '1001',
+          coverId: 'cover-1',
+          durationMs: 240_000,
+          positionMs: 30_000,
+          progressPercent: 13,
+          finished: false,
+          watchedAt: nowSec - 600,
+        }],
+      })
+      .mockResolvedValueOnce({
+        max: 202,
+        viewAt: nowSec - 7200,
+        hasMore: false,
+        items: [{
+          videoId: 'video-2',
+          aid: 202,
+          partId: 'video-2-part-1',
+          title: 'Page 2 Cloud Video',
+          authorName: 'UP B',
+          authorId: '1002',
+          coverId: 'cover-2',
+          durationMs: 200_000,
+          positionMs: 50_000,
+          progressPercent: 25,
+          finished: false,
+          watchedAt: nowSec - 3600,
+        }],
+      })
+
+    const page = useCloudHistoryPage(services, vi.fn())
+    await page.actions.load()
+    expect(page.vm.value.totalCount).toBe(1)
+    expect(page.vm.value.hasMore).toBe(true)
+
+    await page.actions.loadMore()
+    expect(cloudListSpy).toHaveBeenNthCalledWith(2, { max: 201, viewAt: nowSec - 1200, pageSize: 20 })
+    expect(page.vm.value.totalCount).toBe(2)
+    expect(page.vm.value.hasMore).toBe(false)
+
+    // Rollback on cloudRemove failure
+    const removeSpy = vi.spyOn(services.history, 'cloudRemove').mockRejectedValueOnce(new Error('cloud fail'))
+    await page.actions.remove('video-1')
+    expect(removeSpy).toHaveBeenCalledTimes(1)
+    expect(page.vm.value.totalCount).toBe(2)
+    expect(page.vm.value.errorMessage).toContain('cloud fail')
+
+    // Successful cloudRemove
+    removeSpy.mockResolvedValueOnce({ removed: true })
+    await page.actions.remove('video-1')
+    expect(page.vm.value.totalCount).toBe(1)
   })
 })

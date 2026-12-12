@@ -1,4 +1,4 @@
-import type { VideoRelationModel, VideoStatsModel } from '@/types/app'
+import type { VideoRelationModel, VideoSeasonModel, VideoStatsModel } from '@/types/app'
 
 export interface VideoDetailViewModel {
   videoId: string
@@ -20,6 +20,7 @@ export interface VideoDetailViewModel {
   parts: Array<{ partId: string; label: string; durationLabel: string }>
   stats?: VideoStatsModel | null
   relation?: VideoRelationModel | null
+  season?: VideoSeasonModel | null
 }
 
 export interface FavoriteFolderOption {

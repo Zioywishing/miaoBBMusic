@@ -25,6 +25,8 @@ const props = withDefaults(
     replyPosting?: boolean
     replyError?: string | null
     likingRpids?: ReadonlySet<number>
+    deletingRpids?: ReadonlySet<number>
+    currentUserId?: string | null
     showBadges?: boolean
   }>(),
   {
@@ -35,6 +37,7 @@ const props = withDefaults(
     replyDraft: '',
     replyPosting: false,
     replyError: null,
+    currentUserId: null,
     showBadges: false,
   },
 )
@@ -42,6 +45,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   seek: [ms: number]
   like: [comment: CommentModel]
+  delete: [comment: CommentModel]
   reply: [target: CommentReplyRequest]
   cancelReply: []
   'update:replyDraft': [value: string]
@@ -83,6 +87,21 @@ const likeLabel = computed(() =>
 )
 
 const isLiking = computed(() => Boolean(props.likingRpids?.has(props.comment.rpid)))
+const isDeleting = computed(() => Boolean(props.deletingRpids?.has(props.comment.rpid)))
+const canDelete = computed(() =>
+  Boolean(
+    props.currentUserId &&
+      props.comment.memberMid &&
+      String(props.comment.memberMid) === String(props.currentUserId),
+  ),
+)
+const confirmDeleteOpen = ref(false)
+watch(
+  [() => props.comment.rpid, canDelete] as const,
+  () => {
+    confirmDeleteOpen.value = false
+  },
+)
 
 const isReplyOpen = computed(() => props.activeReplyParent === props.comment.rpid)
 
@@ -103,6 +122,12 @@ const hasRepliesBox = computed(
 const totalReplyCount = computed(() =>
   Math.max(props.comment.replyCount, props.subReplies?.total ?? 0),
 )
+
+function handleConfirmDelete() {
+  if (!canDelete.value || isDeleting.value) return
+  confirmDeleteOpen.value = false
+  emit('delete', props.comment)
+}
 
 function triggerReply() {
   emit('reply', {
@@ -249,6 +274,36 @@ function formatRelativeTime(ctime: number): string {
           <MessageSquare />
           <span>回复</span>
         </button>
+        <template v-if="canDelete">
+          <button
+            v-if="!confirmDeleteOpen"
+            type="button"
+            class="action-btn delete-btn"
+            aria-label="删除评论"
+            :disabled="isDeleting"
+            @click="confirmDeleteOpen = true"
+          >
+            <span>删除</span>
+          </button>
+          <span v-else class="delete-confirm" role="group" aria-label="确认删除评论">
+            <button
+              type="button"
+              class="action-btn delete-confirm-btn"
+              :disabled="isDeleting"
+              @click="handleConfirmDelete"
+            >
+              确认删除
+            </button>
+            <button
+              type="button"
+              class="action-btn delete-cancel-btn"
+              :disabled="isDeleting"
+              @click="confirmDeleteOpen = false"
+            >
+              取消
+            </button>
+          </span>
+        </template>
       </footer>
 
       <form
@@ -292,9 +347,12 @@ function formatRelativeTime(ctime: number): string {
           :reply-posting="replyPosting"
           :reply-error="replyError"
           :liking-rpids="likingRpids"
+          :deleting-rpids="deletingRpids"
+          :current-user-id="currentUserId"
           :show-badges="showBadges"
           @seek="emit('seek', $event)"
           @like="emit('like', $event)"
+          @delete="emit('delete', $event)"
           @reply="emit('reply', $event)"
           @cancel-reply="emit('cancelReply')"
           @update:reply-draft="emit('update:replyDraft', $event)"
@@ -687,6 +745,46 @@ function formatRelativeTime(ctime: number): string {
 .sub-action-btn {
   min-height: 2.5rem;
   font-size: .76rem;
+}
+
+.delete-btn {
+  color: var(--error);
+  opacity: .84;
+}
+
+.delete-btn:hover:not(:disabled),
+.delete-btn:active:not(:disabled) {
+  background: var(--soft);
+  color: var(--error);
+  opacity: 1;
+}
+
+.delete-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+}
+
+.delete-confirm-btn {
+  color: var(--error);
+  font-weight: 600;
+}
+
+.delete-confirm-btn:hover:not(:disabled),
+.delete-confirm-btn:active:not(:disabled) {
+  background: var(--soft);
+  color: var(--error);
+  opacity: .82;
+}
+
+.delete-cancel-btn {
+  color: var(--muted);
+}
+
+.delete-cancel-btn:hover:not(:disabled),
+.delete-cancel-btn:active:not(:disabled) {
+  background: var(--soft);
+  color: var(--ink);
 }
 
 @media (max-width: 600px) {

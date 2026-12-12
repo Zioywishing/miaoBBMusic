@@ -14,10 +14,16 @@ import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { useSleepTimerStore, type SleepTimerPreset } from '@/stores/sleepTimer'
 import { findActiveCueIndex, pickPreferredTrack, useSubtitlesStore } from '@/stores/subtitles'
-import { AppError, type VideoCardModel, type VideoPartModel } from '@/types/app'
+import {
+  AppError,
+  type VideoCardModel,
+  type VideoPartModel,
+  type VideoSeason,
+  type VideoSeasonEpisode,
+} from '@/types/app'
 import type { PracticeBookmark } from '@/types/bookmarks'
 import type { DanmakuMode, DanmakuOverlayItem, DanmakuSettings } from '@/types/danmaku'
-import type { PlayMode } from '@/types/queue'
+import type { PlayMode, QueueItem } from '@/types/queue'
 import type { SubtitleCue, SubtitleTrack } from '@/types/subtitles'
 
 export const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2] as const
@@ -34,11 +40,25 @@ const PLAY_MODE_TOAST: Record<PlayMode, string> = {
   shuffle: '随机播放',
 }
 
+export function findAdjacentSeasonEpisode(
+  season: VideoSeason | null | undefined,
+  currentVideoId: string,
+  delta: -1 | 1,
+): VideoSeasonEpisode | null {
+  if (!season || !currentVideoId) return null
+  const flat = season.sections.flatMap((section) => section.episodes)
+  const idx = flat.findIndex((ep) => ep.videoId === currentVideoId)
+  if (idx < 0) return null
+  return flat[idx + delta] ?? null
+}
+
 export interface UseWebPlayerPageOptions {
   parts?: () => VideoPartModel[]
+  season?: () => VideoSeason | null
   nextRelated?: () => VideoCardModel | null
   isBackground?: () => boolean
   onSelectPart?: (partId: string) => void | Promise<void>
+  onRememberMedia?: (item: { videoId: string; title: string; authorName: string; coverId: string }) => void
   onNavigateVideo?: (videoId: string, options?: { partId?: string; keepFullscreen?: boolean }) => void
 }
 
@@ -176,6 +196,13 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
 
   function currentParts(): VideoPartModel[] {
     return options.parts?.() ?? []
+  }
+
+  function currentSeason(): VideoSeason | null {
+    if (options.season) return options.season() ?? null
+    const videoId = store.session?.videoId
+    if (!videoId || store.videoContext?.videoId !== videoId) return null
+    return store.videoContext.season ?? store.videoContext.detail?.season ?? null
   }
 
   function currentPositionMs(): number {
@@ -374,6 +401,14 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
 
   function navigateToTarget(target: AutoNextTarget) {
     cancelAutoNext()
+    if (target.coverId && options.onRememberMedia) {
+      options.onRememberMedia({
+        videoId: target.videoId,
+        title: target.title,
+        authorName: target.authorName,
+        coverId: target.coverId,
+      })
+    }
     const keepFullscreen = store.expanded
     if (options.onNavigateVideo) {
       options.onNavigateVideo(target.videoId, { partId: target.partId, keepFullscreen })
@@ -446,7 +481,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       return
     }
 
-    // 1. Single-track repeat
+    // 0.5. Single-track repeat
     if (queueStore.playMode === 'single') {
       wanted.value = true
       store.playbackIntent = true
@@ -454,7 +489,31 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       return
     }
 
-    // 2. Next part in current video
+    // Law 5: Strict auto-next gate (default OFF)
+    if (!queueStore.autoNext) {
+      return
+    }
+
+    // Tier 1: Active Play Queue
+    if (queueStore.items.length > 0) {
+      const next = queueStore.nextItem()
+      if (next) {
+        if (store.session?.videoId === next.videoId && next.partId && next.partId !== store.session.partId) {
+          void selectPart(next.partId)
+        } else {
+          startAutoNextCountdown({
+            videoId: next.videoId,
+            partId: next.partId || undefined,
+            title: next.title,
+            authorName: next.authorName,
+            coverId: next.coverId,
+          })
+        }
+        return
+      }
+    }
+
+    // Tier 2: Next Multi-Part in current video
     const parts = currentParts()
     const partIndex = parts.findIndex((p) => p.partId === store.session?.partId)
     if (partIndex >= 0 && partIndex + 1 < parts.length) {
@@ -463,23 +522,21 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       return
     }
 
-    // 3. Next item in playback queue
-    if (queueStore.items.length > 0) {
-      const next = queueStore.nextItem()
-      if (next) {
-        startAutoNextCountdown({
-          videoId: next.videoId,
-          partId: next.partId,
-          title: next.title,
-          authorName: next.authorName,
-          coverId: next.coverId,
-        })
-        return
-      }
+    // Tier 3: Next ugc_season Episode (across sections)
+    const nextSeasonEp = findAdjacentSeasonEpisode(currentSeason(), store.session?.videoId ?? '', 1)
+    if (nextSeasonEp) {
+      startAutoNextCountdown({
+        videoId: nextSeasonEp.videoId,
+        partId: nextSeasonEp.partId || undefined,
+        title: nextSeasonEp.title,
+        authorName: store.session?.authorName ?? '',
+        coverId: nextSeasonEp.coverId || undefined,
+      })
+      return
     }
 
-    // 4. Auto-next to related recommendation
-    if (queueStore.autoNext) {
+    // Tier 4: First Related Video (only if settings.showRelated is ON)
+    if (settingsStore.showRelated) {
       const related = options.nextRelated?.() ?? null
       if (related) {
         startAutoNextCountdown({
@@ -1083,56 +1140,131 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
         void services.settings.update({ autoPlayNext: enabled, autoNext: enabled }).catch(() => {})
       }
     },
+    selectSeasonEpisode(episode: VideoSeasonEpisode) {
+      cancelAutoNext()
+      if (store.session?.videoId === episode.videoId && episode.partId && episode.partId !== store.session.partId) {
+        void selectPart(episode.partId)
+        return
+      }
+      navigateToTarget({
+        videoId: episode.videoId,
+        partId: episode.partId || undefined,
+        title: episode.title,
+        authorName: store.session?.authorName ?? '',
+        coverId: episode.coverId || undefined,
+      })
+    },
+    enqueueSeason(season: VideoSeason) {
+      const episodes = season.sections.flatMap((section) => section.episodes)
+      if (!episodes.length) return
+      const authorName = store.session?.authorName ?? ''
+      const authorId = store.videoContext?.detail?.authorId ?? null
+      const items: QueueItem[] = episodes.map((ep) => ({
+        videoId: ep.videoId,
+        partId: ep.partId,
+        title: ep.title,
+        authorName,
+        authorId,
+        coverId: ep.coverId || undefined,
+        durationMs: ep.durationMs,
+      }))
+      queueStore.enqueueAll(items)
+      if (store.session) {
+        if (!queueStore.setCurrentByVideo(store.session.videoId, store.session.partId)) {
+          queueStore.setCurrentByVideo(store.session.videoId)
+        }
+      }
+      showHudToast(`已将合集 ${episodes.length} 集加入队列`)
+    },
     playNext() {
       cancelAutoNext()
+      // Tier 1: Active Play Queue
+      if (queueStore.items.length > 0) {
+        const next = queueStore.nextItem({ manual: true })
+        if (next) {
+          if (store.session?.videoId === next.videoId && next.partId && next.partId !== store.session.partId) {
+            void selectPart(next.partId)
+          } else {
+            navigateToTarget({
+              videoId: next.videoId,
+              partId: next.partId || undefined,
+              title: next.title,
+              authorName: next.authorName,
+              coverId: next.coverId,
+            })
+          }
+          return
+        }
+      }
+      // Tier 2: Next Multi-Part
       const parts = currentParts()
       const partIndex = parts.findIndex((p) => p.partId === store.session?.partId)
       if (partIndex >= 0 && partIndex + 1 < parts.length) {
         void selectPart(parts[partIndex + 1]!.partId)
         return
       }
-      if (queueStore.items.length > 0) {
-        const next = queueStore.nextItem({ manual: true })
-        if (next) {
-          navigateToTarget({
-            videoId: next.videoId,
-            partId: next.partId,
-            title: next.title,
-            authorName: next.authorName,
-            coverId: next.coverId,
-          })
-          return
-        }
-      }
-      const related = options.nextRelated?.() ?? null
-      if (related) {
+      // Tier 3: Next ugc_season Episode
+      const nextSeasonEp = findAdjacentSeasonEpisode(currentSeason(), store.session?.videoId ?? '', 1)
+      if (nextSeasonEp) {
         navigateToTarget({
-          videoId: related.videoId,
-          title: related.title,
-          authorName: related.authorName,
-          coverId: related.coverId,
+          videoId: nextSeasonEp.videoId,
+          partId: nextSeasonEp.partId || undefined,
+          title: nextSeasonEp.title,
+          authorName: store.session?.authorName ?? '',
+          coverId: nextSeasonEp.coverId || undefined,
         })
+        return
+      }
+      // Tier 4: First Related Video (only if settings.showRelated is ON)
+      if (settingsStore.showRelated) {
+        const related = options.nextRelated?.() ?? null
+        if (related) {
+          navigateToTarget({
+            videoId: related.videoId,
+            title: related.title,
+            authorName: related.authorName,
+            coverId: related.coverId,
+          })
+        }
       }
     },
     playPrev() {
       cancelAutoNext()
+      // Tier 1: Active Play Queue
+      if (queueStore.items.length > 0) {
+        const prev = queueStore.prevItem()
+        if (prev) {
+          if (store.session?.videoId === prev.videoId && prev.partId && prev.partId !== store.session.partId) {
+            void selectPart(prev.partId)
+          } else {
+            navigateToTarget({
+              videoId: prev.videoId,
+              partId: prev.partId || undefined,
+              title: prev.title,
+              authorName: prev.authorName,
+              coverId: prev.coverId,
+            })
+          }
+          return
+        }
+      }
+      // Tier 2: Prev Multi-Part
       const parts = currentParts()
       const partIndex = parts.findIndex((p) => p.partId === store.session?.partId)
       if (partIndex > 0) {
         void selectPart(parts[partIndex - 1]!.partId)
         return
       }
-      if (queueStore.items.length > 0) {
-        const prev = queueStore.prevItem()
-        if (prev) {
-          navigateToTarget({
-            videoId: prev.videoId,
-            partId: prev.partId,
-            title: prev.title,
-            authorName: prev.authorName,
-            coverId: prev.coverId,
-          })
-        }
+      // Tier 3: Prev ugc_season Episode
+      const prevSeasonEp = findAdjacentSeasonEpisode(currentSeason(), store.session?.videoId ?? '', -1)
+      if (prevSeasonEp) {
+        navigateToTarget({
+          videoId: prevSeasonEp.videoId,
+          partId: prevSeasonEp.partId || undefined,
+          title: prevSeasonEp.title,
+          authorName: store.session?.authorName ?? '',
+          coverId: prevSeasonEp.coverId || undefined,
+        })
       }
     },
     confirmAutoNext,
@@ -1281,15 +1413,20 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   })
 
   const canPrev = computed(() => {
+    if (queueStore.hasPrev) return true
     const parts = currentParts()
     const partIndex = parts.findIndex((p) => p.partId === store.session?.partId)
-    return partIndex > 0 || queueStore.hasPrev
+    if (partIndex > 0) return true
+    return !!findAdjacentSeasonEpisode(currentSeason(), store.session?.videoId ?? '', -1)
   })
 
   const canNext = computed(() => {
+    if (queueStore.hasNext) return true
     const parts = currentParts()
     const partIndex = parts.findIndex((p) => p.partId === store.session?.partId)
-    return (partIndex >= 0 && partIndex + 1 < parts.length) || queueStore.hasNext || !!options.nextRelated?.()
+    if (partIndex >= 0 && partIndex + 1 < parts.length) return true
+    if (findAdjacentSeasonEpisode(currentSeason(), store.session?.videoId ?? '', 1)) return true
+    return settingsStore.showRelated && !!options.nextRelated?.()
   })
 
   const playbackBuffering = computed(
@@ -1391,6 +1528,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       loopB: loopB.value,
       loopCount: loopCount.value,
       parts: currentParts(),
+      season: currentSeason(),
       queueItems: queueStore.items,
       currentQueueIndex: queueStore.currentIndex,
       playMode: queueStore.playMode,

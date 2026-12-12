@@ -97,7 +97,9 @@ const folders = computed(() => flatten(props.tree))
         v-for="video in selectedVideos"
         :key="video.videoId"
         :video="video"
+        menu-remove-label="从收藏夹移除"
         @open="emit('openVideo', $event)"
+        @menu-remove="emit('removeVideo', video.videoId)"
       >
         <template #actions>
           <UiButton

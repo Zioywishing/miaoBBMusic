@@ -206,7 +206,7 @@ impl NativeHost {
                 "capabilities": [
                     "auth", "search", "favorites", "settings", "plugins",
                     "web-media-pipeline", "feed", "comments", "danmaku", "space", "history",
-                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks"
+                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons"
                 ],
             })),
             "app.getBootstrapSnapshot" => self.bootstrap(),
@@ -243,6 +243,15 @@ impl NativeHost {
             "bookmarks.list" => self.bookmarks_list(&payload),
             "bookmarks.save" => self.bookmarks_save(&payload),
             "bookmarks.remove" | "bookmarks.delete" => self.bookmarks_remove(&payload),
+            "comments.delete" => self.comments_delete(&payload).await,
+            "following.feed" | "feed.following" => self.following_feed(&payload).await,
+            "following.portal" | "feed.followingUps" => self.following_portal().await,
+            "watchLater.list" | "toview.list" => self.watch_later_list().await,
+            "watchLater.add" | "toview.add" => self.watch_later_add(&payload).await,
+            "watchLater.remove" | "toview.remove" => self.watch_later_remove(&payload).await,
+            "watchLater.clearViewed" | "toview.clearWatched" => self.watch_later_clear_viewed().await,
+            "history.cloudList" | "history.cloud.list" => self.history_cloud_list(&payload).await,
+            "history.cloudRemove" | "history.cloud.remove" => self.history_cloud_remove(&payload).await,
             "history.list" => self.history_list(),
             "history.upsert" => self.history_upsert(&payload),
             "history.remove" => self.history_remove(&payload),
@@ -409,6 +418,20 @@ impl NativeHost {
             state
                 .cover_urls
                 .insert(detail.summary.bvid.clone(), detail.summary.cover_url.clone());
+        }
+        if let Some(season) = detail.season.as_ref() {
+            for section in &season.sections {
+                for ep in &section.episodes {
+                    if !ep.bvid.is_empty() {
+                        if ep.aid > 0 {
+                            state.video_aids.insert(ep.bvid.clone(), ep.aid);
+                        }
+                        if !ep.cover_url.is_empty() {
+                            state.cover_urls.insert(ep.bvid.clone(), ep.cover_url.clone());
+                        }
+                    }
+                }
+            }
         }
         state.videos.insert(video_id.to_owned(), detail);
     }
@@ -907,6 +930,190 @@ impl NativeHost {
             "removedId": id,
             "items": items.iter().map(bookmark_dto).collect::<Vec<_>>(),
         }))
+    }
+
+    async fn comments_delete(&self, payload: &Value) -> Result<Value, HostError> {
+        let aid = self.resolve_aid(payload).await?;
+        let rpid = optional_u64_field(payload, "rpid")
+            .filter(|&value| value > 0)
+            .ok_or(HostError::InvalidPayload)?;
+        self.source.delete_comment(aid, rpid).await?;
+        Ok(json!({ "aid": aid, "rpid": rpid, "deleted": true }))
+    }
+
+    async fn following_feed(&self, payload: &Value) -> Result<Value, HostError> {
+        let offset = payload
+            .get("offset")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let host_mid = optional_string_or_u64(payload, "hostMid");
+        let page = self
+            .source
+            .following_feed(offset, host_mid.as_deref())
+            .await?;
+        let summaries: Vec<VideoSummary> = page
+            .items
+            .iter()
+            .map(|item| item.summary.clone())
+            .collect();
+        self.remember_summaries(&summaries);
+        let items = page
+            .items
+            .iter()
+            .map(|item| {
+                let mut dto = self.video_summary_dto(&item.summary)?;
+                let obj = dto.as_object_mut().expect("summary is an object");
+                obj.insert("dynamicId".into(), json!(item.dynamic_id));
+                obj.insert("pubTs".into(), json!(item.pub_ts));
+                obj.insert("pubTimeLabel".into(), json!(item.pub_time_label));
+                Ok(dto)
+            })
+            .collect::<Result<Vec<Value>, HostError>>()?;
+        Ok(json!({
+            "items": items,
+            "offset": page.offset,
+            "hasMore": page.has_more,
+        }))
+    }
+
+    async fn following_portal(&self) -> Result<Value, HostError> {
+        let ups = self.source.following_portal().await?;
+        let items: Vec<Value> = ups
+            .into_iter()
+            .map(|up| {
+                let avatar = self.proxy_image(&up.avatar_url);
+                json!({
+                    "mid": up.mid,
+                    "name": up.name,
+                    "avatarResourceId": avatar,
+                    "hasUpdate": up.has_update,
+                })
+            })
+            .collect();
+        Ok(json!({ "items": items }))
+    }
+
+    async fn watch_later_list(&self) -> Result<Value, HostError> {
+        let page = self.source.watch_later_list().await?;
+        let valid_summaries: Vec<VideoSummary> = page
+            .items
+            .iter()
+            .filter(|item| !item.invalid && !item.summary.bvid.is_empty())
+            .map(|item| item.summary.clone())
+            .collect();
+        self.remember_summaries(&valid_summaries);
+        let items = page
+            .items
+            .iter()
+            .map(|item| {
+                let mut dto = self.video_summary_dto(&item.summary)?;
+                let obj = dto.as_object_mut().expect("summary is an object");
+                obj.insert("partId".into(), json!(item.part_id));
+                obj.insert("progressMs".into(), json!(item.progress_ms));
+                obj.insert("progressPercent".into(), json!(item.progress_percent));
+                obj.insert("watched".into(), json!(item.watched));
+                obj.insert("addAt".into(), json!(item.add_at));
+                obj.insert("invalid".into(), json!(item.invalid));
+                Ok(dto)
+            })
+            .collect::<Result<Vec<Value>, HostError>>()?;
+        Ok(json!({
+            "total": page.total,
+            "items": items,
+        }))
+    }
+
+    async fn watch_later_add(&self, payload: &Value) -> Result<Value, HostError> {
+        let bvid = payload
+            .get("bvid")
+            .or_else(|| payload.get("videoId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let aid = optional_u64_field(payload, "aid").filter(|&value| value > 0);
+        if bvid.is_none() && aid.is_none() {
+            return Err(HostError::InvalidPayload);
+        }
+        self.source.watch_later_add(bvid, aid).await?;
+        Ok(json!({ "added": true }))
+    }
+
+    async fn watch_later_remove(&self, payload: &Value) -> Result<Value, HostError> {
+        let aid = self.resolve_aid(payload).await?;
+        self.source.watch_later_remove(aid).await?;
+        Ok(json!({ "removed": true }))
+    }
+
+    async fn watch_later_clear_viewed(&self) -> Result<Value, HostError> {
+        self.source.watch_later_clear_viewed().await?;
+        Ok(json!({ "cleared": true }))
+    }
+
+    async fn history_cloud_list(&self, payload: &Value) -> Result<Value, HostError> {
+        let max = optional_u64_field(payload, "max").filter(|&value| value > 0);
+        let view_at = optional_u64_field(payload, "viewAt").filter(|&value| value > 0);
+        let page_size = optional_u64_field(payload, "pageSize")
+            .unwrap_or(20)
+            .clamp(1, 30) as u32;
+        let page = self
+            .source
+            .cloud_history_list(max, view_at, page_size)
+            .await?;
+        {
+            let mut state = self.state.lock().expect("state lock poisoned");
+            if state.video_aids.len() > 2048 {
+                state.video_aids.clear();
+            }
+            if state.cover_urls.len() > 2048 {
+                state.cover_urls.clear();
+            }
+            for item in &page.items {
+                if !item.video_id.is_empty() {
+                    if item.aid > 0 {
+                        state.video_aids.insert(item.video_id.clone(), item.aid);
+                    }
+                    if !item.cover_url.is_empty() {
+                        state
+                            .cover_urls
+                            .insert(item.video_id.clone(), item.cover_url.clone());
+                    }
+                }
+            }
+        }
+        let items: Vec<Value> = page
+            .items
+            .iter()
+            .map(|item| {
+                let cover = self.proxy_image(&item.cover_url);
+                json!({
+                    "videoId": item.video_id,
+                    "aid": item.aid,
+                    "partId": item.part_id,
+                    "title": item.title,
+                    "authorName": item.author_name,
+                    "authorId": item.author_id,
+                    "coverResourceId": cover,
+                    "durationMs": item.duration_ms,
+                    "positionMs": item.position_ms,
+                    "progressPercent": item.progress_percent,
+                    "finished": item.finished,
+                    "watchedAt": item.watched_at,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "items": items,
+            "max": page.max,
+            "viewAt": page.view_at,
+            "hasMore": page.has_more,
+        }))
+    }
+
+    async fn history_cloud_remove(&self, payload: &Value) -> Result<Value, HostError> {
+        let aid = self.resolve_aid(payload).await?;
+        self.source.cloud_history_remove(aid).await?;
+        Ok(json!({ "removed": true }))
     }
 
     async fn search_hot(&self) -> Result<Value, HostError> {
@@ -1550,6 +1757,44 @@ impl NativeHost {
                     .collect::<Vec<_>>()
             ),
         );
+        let season_dto = detail.season.as_ref().map(|season| {
+            let cover = self.proxy_opt_image(season.cover_url.as_deref());
+            let sections: Vec<Value> = season
+                .sections
+                .iter()
+                .map(|section| {
+                    let episodes: Vec<Value> = section
+                        .episodes
+                        .iter()
+                        .map(|ep| {
+                            let ep_cover = self.proxy_image(&ep.cover_url);
+                            json!({
+                                "epId": ep.ep_id,
+                                "aid": ep.aid,
+                                "videoId": ep.bvid,
+                                "partId": ep.cid.to_string(),
+                                "title": ep.title,
+                                "durationMs": ep.duration_ms,
+                                "coverResourceId": ep_cover,
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "sectionId": section.section_id,
+                        "title": section.title,
+                        "episodes": episodes,
+                    })
+                })
+                .collect();
+            json!({
+                "seasonId": season.season_id,
+                "title": season.title,
+                "coverResourceId": cover,
+                "epCount": season.ep_count,
+                "sections": sections,
+            })
+        });
+        object.insert("season".into(), json!(season_dto));
         Ok(summary)
     }
 
@@ -1854,6 +2099,7 @@ const SETTINGS_FEATURE_DEFAULTS: &[(&str, bool)] = &[
     ("showRelated", true),
     ("showCommentBadges", false),
     ("showResumePrompt", false),
+    ("showFollowingNav", false),
 ];
 
 const SETTINGS_EXTRA_KEYS: &[&str] = &[
@@ -1873,6 +2119,7 @@ const SETTINGS_EXTRA_KEYS: &[&str] = &[
     "showRelated",
     "showCommentBadges",
     "showResumePrompt",
+    "showFollowingNav",
 ];
 
 fn is_bool_settings_key(key: &str) -> bool {

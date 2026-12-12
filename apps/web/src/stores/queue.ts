@@ -7,6 +7,15 @@ function itemKey(item: Pick<QueueItem, 'videoId' | 'partId'>): string {
   return `${item.videoId}::${item.partId}`
 }
 
+function isSameQueueItem(
+  a: Pick<QueueItem, 'videoId' | 'partId'>,
+  b: Pick<QueueItem, 'videoId' | 'partId'>,
+): boolean {
+  if (a.videoId !== b.videoId) return false
+  if (a.partId && b.partId) return a.partId === b.partId
+  return true
+}
+
 function pickShuffleIndex(length: number, currentIndex: number, random: () => number): number {
   if (length <= 1) return 0
   const candidate = Math.floor(Math.max(0, Math.min(0.999999, random())) * (length - 1))
@@ -23,7 +32,7 @@ export const useQueueStore = defineStore('queue', {
     items: [],
     currentIndex: -1,
     playMode: 'order',
-    autoNext: true,
+    autoNext: false,
   }),
   getters: {
     currentItem: (state): QueueItem | null =>
@@ -60,6 +69,35 @@ export const useQueueStore = defineStore('queue', {
       for (const item of items) {
         this.enqueue(item)
       }
+    },
+    insertNext(item: QueueItem) {
+      const nextItem: QueueItem = { ...item }
+      if (!this.items.length) {
+        this.items.push(nextItem)
+        // Keep currentIndex = -1 so hasNext === true and nextItem() returns this item immediately
+        return
+      }
+      const existingIndex = this.items.findIndex((entry) => isSameQueueItem(entry, nextItem))
+      if (existingIndex >= 0) {
+        if (existingIndex === this.currentIndex) {
+          const current = this.items[existingIndex]!
+          this.items[existingIndex] = {
+            ...current,
+            ...nextItem,
+            partId: nextItem.partId || current.partId,
+          }
+          return
+        }
+        const [existing] = this.items.splice(existingIndex, 1)
+        if (!nextItem.partId && existing?.partId) {
+          nextItem.partId = existing.partId
+        }
+        if (existingIndex < this.currentIndex) {
+          this.currentIndex -= 1
+        }
+      }
+      const insertIndex = Math.max(0, Math.min(this.currentIndex + 1, this.items.length))
+      this.items.splice(insertIndex, 0, nextItem)
     },
     removeAt(index: number) {
       if (index < 0 || index >= this.items.length) return

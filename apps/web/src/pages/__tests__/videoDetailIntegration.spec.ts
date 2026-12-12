@@ -481,4 +481,24 @@ describe('VideoDetailPage <-> Persistent Global MediaPlayer integration', () => 
       wrapper.unmount()
     }
   })
+  it('renders ugc_season collection on VideoDetailPage and switches to another season episode cleanly', async () => {
+    const { wrapper, router, pinia } = await mountAppHost('/video/video-1')
+    try {
+      await vi.waitFor(() => {
+        expect(wrapper.find('.season-title').exists()).toBe(true)
+      })
+      expect(wrapper.get('.season-title').text()).toContain('周杰伦经典现场精选合集')
+      const rows = wrapper.findAll('.season-row')
+      expect(rows.length).toBeGreaterThanOrEqual(2)
+      expect(rows[0]!.attributes('aria-current')).toBe('true')
+
+      await rows[1]!.trigger('click')
+      await vi.waitFor(() => {
+        expect(router.currentRoute.value.path).toBe('/video/video-2')
+        expect(usePlayerStore(pinia).session?.videoId).toBe('video-2')
+      })
+    } finally {
+      wrapper.unmount()
+    }
+  })
 })

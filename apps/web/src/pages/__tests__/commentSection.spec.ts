@@ -17,6 +17,7 @@ import { useHistoryStore } from '@/stores/history'
 import { useMediaStore } from '@/stores/media'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
+import { useWatchLaterStore } from '@/stores/watchLater'
 import { AppError } from '@/types/app'
 import { MockNativeTransport, mockVideoFixtures } from '@test/MockNativeTransport'
 import { mockWebPipeline } from '@test/mockWebPipeline'
@@ -820,6 +821,280 @@ describe('VideoDetailView Zen Collapse, dynamic tabs, lightbox, and coin dialog'
     expect(minimalMobileView.find('.mobile-tab-bar').exists()).toBe(false)
     minimalMobileView.unmount()
 
+    vi.unstubAllGlobals()
+  })
+  it('shows inline 2-tap own-comment deletion only for authenticated owner and rolls back on failure', async () => {
+    const { pinia, services, router } = await createTestContext()
+    const authStore = useAuthStore(pinia)
+    authStore.replace('authenticated', {
+      userId: '10001',
+      displayName: '音乐练习生',
+      avatarId: '',
+    })
+
+    const ownComment = {
+      rpid: 5001,
+      aid: 100001,
+      root: 0,
+      parent: 0,
+      memberMid: '10001',
+      memberName: '音乐练习生',
+      memberAvatar: '',
+      memberLevel: 5,
+      message: '我自己发的一条评论',
+      ctime: Math.floor(Date.now() / 1000) - 30,
+      likeCount: 3,
+      liked: false,
+      replyCount: 0,
+      isUp: false,
+      isPinned: false,
+      location: '',
+      emotes: {},
+      pictures: [],
+      repliesPreview: [],
+    }
+    const otherComment = {
+      ...ownComment,
+      rpid: 5002,
+      memberMid: '99999',
+      memberName: '其他用户',
+      message: '别人发的评论',
+    }
+    vi.spyOn(services.comments, 'list').mockResolvedValue({
+      aid: 100001,
+      total: 2,
+      next: 0,
+      nextOffset: null,
+      isEnd: true,
+      pinned: null,
+      items: [ownComment, otherComment],
+    })
+    const deleteSpy = vi.spyOn(services.comments, 'delete').mockResolvedValue({
+      aid: 100001,
+      rpid: 5001,
+      deleted: true,
+    })
+
+    const wrapper = mount(CommentSection, {
+      props: { videoId: 'video-del', aid: 100001 },
+      global: {
+        plugins: [pinia, router],
+        provide: { [SERVICES_KEY as symbol]: services },
+      },
+    })
+    await flushPromises()
+
+    const ownNode = wrapper.get('[data-rpid="5001"]')
+    const otherNode = wrapper.get('[data-rpid="5002"]')
+    expect(ownNode.find('[aria-label="删除评论"]').exists()).toBe(true)
+    expect(otherNode.find('[aria-label="删除评论"]').exists()).toBe(false)
+
+    // 2-tap inline confirm: 取消 keeps comment
+    await ownNode.get('[aria-label="删除评论"]').trigger('click')
+    expect(ownNode.find('.delete-confirm-btn').text()).toBe('确认删除')
+    await ownNode.get('.delete-cancel-btn').trigger('click')
+    expect(ownNode.find('[aria-label="删除评论"]').exists()).toBe(true)
+
+    // Confirm failure rolls back cleanly
+    deleteSpy.mockRejectedValueOnce(new Error('network down'))
+    await ownNode.get('[aria-label="删除评论"]').trigger('click')
+    await ownNode.get('.delete-confirm-btn').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-rpid="5001"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('删除评论失败')
+
+    // Confirm success removes immediately & decrements total
+    deleteSpy.mockResolvedValueOnce({ aid: 100001, rpid: 5001, deleted: true })
+    await wrapper.get('[data-rpid="5001"] [aria-label="删除评论"]').trigger('click')
+    await wrapper.get('[data-rpid="5001"] .delete-confirm-btn').trigger('click')
+    await flushPromises()
+    expect(deleteSpy).toHaveBeenCalledWith({ videoId: 'video-del', aid: 100001, rpid: 5001 })
+    expect(wrapper.find('[data-rpid="5001"]').exists()).toBe(false)
+    expect(wrapper.get('.section-header .count').text()).toBe('1')
+  })
+
+  it('toggles Watch Later inside VideoInteractBar ··· popover without adding any primary bar button', async () => {
+    const { pinia, services, router } = await createTestContext()
+    const watchLaterStore = useWatchLaterStore(pinia)
+    const addSpy = vi.spyOn(services.watchLater, 'add').mockResolvedValue({ added: true })
+    const removeSpy = vi.spyOn(services.watchLater, 'remove').mockResolvedValue({ removed: true })
+
+    const wrapper = mount(VideoInteractBar, {
+      props: {
+        videoId: 'video-1',
+        bvid: 'BV1miao0001',
+        aid: 100001,
+        title: '测试曲目',
+        authorId: 'up-1',
+        authorName: '测试UP',
+        plays: 12000,
+        alreadyFavorite: false,
+      },
+      global: {
+        plugins: [pinia, router],
+        provide: { [SERVICES_KEY as symbol]: services },
+      },
+    })
+
+    // Law 4/5: strictly 3 primary buttons (点赞 / 投币 / 收藏)
+    expect(wrapper.findAll('.interact-primary > .interact-btn')).toHaveLength(3)
+
+    // Open ··· popover -> 加入稍后再看
+    await wrapper.get('[aria-label="更多互动操作"]').trigger('click')
+    const wlBtn = wrapper.get('[data-testid="interact-watch-later"]')
+    expect(wlBtn.text()).toContain('加入稍后再看')
+    await wlBtn.trigger('click')
+    await flushPromises()
+    expect(addSpy).toHaveBeenCalledWith({ videoId: 'video-1', bvid: 'BV1miao0001', aid: 100001 })
+    expect(watchLaterStore.hasVideo('video-1')).toBe(true)
+
+    // Remove failure rolls back full WatchLaterItem + total count losslessly
+    const seeded = {
+      videoId: 'video-1',
+      bvid: 'BV1miao0001',
+      aid: 100001,
+      partId: 'video-1-part-1',
+      title: '测试曲目（完整元数据）',
+      authorName: '测试UP',
+      authorId: 'up-1',
+      coverId: '/c1.jpg',
+      durationMs: 180_000,
+      plays: 12000,
+      tone: 'neutral',
+      progressMs: 42_000,
+      progressPercent: 23,
+      watched: false,
+      addAt: 1_710_000_000,
+      invalid: false,
+    }
+    watchLaterStore.setItems([seeded], 1)
+    removeSpy.mockRejectedValueOnce(new Error('temporary error'))
+    await wrapper.get('[aria-label="更多互动操作"]').trigger('click')
+    expect(wrapper.get('[data-testid="interact-watch-later"]').text()).toContain('移出稍后再看')
+    await wrapper.get('[data-testid="interact-watch-later"]').trigger('click')
+    await flushPromises()
+    expect(watchLaterStore.hasVideo('video-1')).toBe(true)
+    expect(watchLaterStore.total).toBe(1)
+    expect(watchLaterStore.items).toEqual([seeded])
+
+    // Reopen ··· popover -> 移出稍后再看 succeeds cleanly
+    await wrapper.get('[aria-label="更多互动操作"]').trigger('click')
+    await wrapper.get('[data-testid="interact-watch-later"]').trigger('click')
+    await flushPromises()
+    expect(removeSpy).toHaveBeenCalledWith({ videoId: 'video-1', aid: 100001 })
+    expect(watchLaterStore.hasVideo('video-1')).toBe(false)
+    expect(watchLaterStore.items).toHaveLength(0)
+  })
+
+  it('renders ugc_season in WatchQueuePanel, switches sections, enqueues all, and labels Phone 3rd tab 合集 for single-part season videos', async () => {
+    const { pinia, services, router } = await createTestContext()
+    const queueStore = useQueueStore(pinia)
+    const mediaStore = useMediaStore(pinia)
+    const rememberSpy = vi.spyOn(mediaStore, 'remember')
+
+    const season = {
+      seasonId: 9765160,
+      title: '周杰伦经典现场精选合集',
+      coverId: '/season.jpg',
+      epCount: 3,
+      sections: [
+        {
+          sectionId: 501,
+          title: '经典现场篇',
+          episodes: [
+            { epId: 1, aid: 101, videoId: 'video-1', partId: 'p1', title: '晴天 Live', durationMs: 240_000, coverId: '/c1.jpg' },
+            { epId: 2, aid: 102, videoId: 'video-2', partId: 'p2', title: '夜曲 Live', durationMs: 210_000, coverId: '/c2.jpg' },
+          ],
+        },
+        {
+          sectionId: 502,
+          title: '乐队纯享篇',
+          episodes: [
+            { epId: 3, aid: 103, videoId: 'video-3', partId: 'p3', title: '搁浅 不插电', durationMs: 225_000, coverId: '/c3.jpg' },
+          ],
+        },
+      ],
+    }
+
+    const panel = mount(WatchQueuePanel, {
+      props: {
+        videoId: 'video-1',
+        parts: [{ partId: 'p1', label: '完整版', durationLabel: '04:00' }],
+        season,
+        authorName: '深夜音乐现场',
+      },
+      global: {
+        plugins: [pinia, router],
+        provide: { [SERVICES_KEY as symbol]: services },
+      },
+    })
+    await flushPromises()
+
+    // Anti-nesting: only season exists -> sub-tab bar omitted
+    expect(panel.find('.editorial-tabs').exists()).toBe(false)
+    expect(panel.get('.season-title').text()).toBe('周杰伦经典现场精选合集')
+    expect(panel.get('.season-pos').text()).toBe('1 / 3')
+    expect(panel.findAll('.season-row')).toHaveLength(2)
+    expect(panel.findAll('.season-row')[0]!.attributes('aria-current')).toBe('true')
+
+    // Enqueue all flattened episodes across sections
+    await panel.get('[aria-label="将合集全部加入播放队列"]').trigger('click')
+    expect(queueStore.items.map((item) => item.videoId)).toEqual(['video-1', 'video-2', 'video-3'])
+
+    // Click episode emits selectSeasonEpisode & remembers cover
+    await panel.findAll('.season-row')[1]!.trigger('click')
+    expect(rememberSpy).toHaveBeenCalledWith(expect.objectContaining({ mediaKey: 'video-2', coverUrl: '/c2.jpg' }))
+    expect(panel.emitted('selectSeasonEpisode')?.[0]?.[0]).toMatchObject({ videoId: 'video-2' })
+    panel.unmount()
+
+    // UXO Amendment #5: Phone single-part video with season labels 3rd tab 合集
+    vi.stubGlobal('matchMedia', () => ({
+      matches: false,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }))
+    queueStore.clear()
+    const mobileView = mount(VideoDetailView, {
+      props: {
+        videoId: 'video-1',
+        status: 'ready',
+        detail: {
+          videoId: 'video-1',
+          bvid: 'BV1season01',
+          aid: 101,
+          title: '晴天 Live',
+          coverUrl: '/c1.jpg',
+          authorId: 'up-1',
+          authorName: '深夜音乐现场',
+          plays: 1000,
+          durationLabel: '4:00',
+          tone: 'neutral',
+          description: 'desc',
+          partCountLabel: '共 1 P',
+          multipart: false,
+          parts: [{ partId: 'p1', label: '完整版', durationLabel: '4:00' }],
+          stats: { view: 1000, like: 10, coin: 2, favorite: 3, reply: 2, danmaku: 1, share: 0 },
+          relation: { liked: false, coined: 0, favorited: false, following: false },
+          season,
+        },
+        favoriteDialogOpen: false,
+        favoriteFolders: [],
+        alreadyFavorite: false,
+        related: [],
+        relatedStatus: 'ready',
+      },
+      global: {
+        plugins: [pinia, router],
+        provide: { [SERVICES_KEY as symbol]: services },
+      },
+    })
+    await flushPromises()
+    expect(mobileView.findAll('.mobile-tab-bar button[role="tab"]').map((btn) => btn.text())).toEqual([
+      '简介',
+      '评论2',
+      '合集',
+    ])
+    mobileView.unmount()
     vi.unstubAllGlobals()
   })
 })

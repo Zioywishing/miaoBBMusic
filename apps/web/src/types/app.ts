@@ -83,11 +83,40 @@ export interface VideoPartModel {
   durationMs: number
 }
 
+export interface VideoSeasonEpisode {
+  epId: number
+  aid: number
+  videoId: string
+  partId: string
+  title: string
+  durationMs: number
+  coverId: string
+}
+
+export interface VideoSeasonSection {
+  sectionId: number
+  title: string
+  episodes: VideoSeasonEpisode[]
+}
+
+export interface VideoSeason {
+  seasonId: number
+  title: string
+  coverId: string | null
+  epCount: number
+  sections: VideoSeasonSection[]
+}
+
+export type VideoSeasonEpisodeModel = VideoSeasonEpisode
+export type VideoSeasonSectionModel = VideoSeasonSection
+export type VideoSeasonModel = VideoSeason
+
 export interface VideoDetailModel extends VideoCardModel {
   description: string
   parts: VideoPartModel[]
   stats?: VideoStatsModel | null
   relation?: VideoRelationModel | null
+  season?: VideoSeason | null
 }
 
 export type VideoSummary = VideoCardModel
@@ -149,6 +178,7 @@ export type FeatureSwitchKey =
   | 'showRelated'
   | 'showCommentBadges'
   | 'showResumePrompt'
+  | 'showFollowingNav'
 
 export interface AppSettings {
   resumePlayback: boolean
@@ -169,6 +199,7 @@ export interface AppSettings {
   showRelated: boolean
   showCommentBadges: boolean
   showResumePrompt: boolean
+  showFollowingNav: boolean
 }
 
 export type SettingsState = AppSettings

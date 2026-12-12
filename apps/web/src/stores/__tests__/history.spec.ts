@@ -55,4 +55,26 @@ describe('useHistoryStore', () => {
     store.setHotSearch([{ keyword: 'Live', showName: 'Live 现场', iconId: null, position: 1 }])
     expect(store.hotSearch).toHaveLength(1)
   })
+
+  it('clears one-shot cloud resume hints when local watch history is upserted, removed, or cleared', () => {
+    const store = useHistoryStore()
+    store.setCloudResumeHint('v1', { partId: 'v1-p1', positionMs: 92_000 })
+    expect(store.getProgress('v1')).toEqual({ positionMs: 92_000, partId: 'v1-p1' })
+
+    // Fresh local playback progress supersedes stale cloud hint immediately
+    store.upsertWatchHistory(makeEntry('v1', 15_000, 'v1-p2'))
+    expect(store.cloudResumeHints['v1']).toBeUndefined()
+    expect(store.getProgress('v1')).toEqual({ positionMs: 15_000, partId: 'v1-p2' })
+
+    // removeWatchHistory clears any hint for that video
+    store.setCloudResumeHint('v2', { partId: 'v2-p1', positionMs: 45_000 })
+    store.removeWatchHistory('v2')
+    expect(store.cloudResumeHints['v2']).toBeUndefined()
+    expect(store.getProgress('v2')).toBeNull()
+
+    // clearWatchHistory clears all cloud resume hints
+    store.setCloudResumeHint('v3', { partId: null, positionMs: 60_000 })
+    store.clearWatchHistory()
+    expect(store.cloudResumeHints).toEqual({})
+  })
 })

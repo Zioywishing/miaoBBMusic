@@ -10,7 +10,7 @@ import { useMediaStore } from '@/stores/media'
 import { usePlayerStore } from '@/stores/player'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
-import type { VideoCardModel } from '@/types/app'
+import type { VideoCardModel, VideoSeasonEpisodeModel } from '@/types/app'
 import type { QueueItem } from '@/types/queue'
 
 defineOptions({ name: 'VideoDetailPage' })
@@ -197,6 +197,25 @@ function openQueueItem(item: QueueItem, index: number) {
   })
 }
 
+function openSeasonEpisode(episode: VideoSeasonEpisodeModel) {
+  if (episode.videoId === props.videoId) {
+    if (episode.partId) void actions.play(episode.partId)
+    return
+  }
+  if (episode.coverId) {
+    mediaStore.remember({
+      mediaKey: episode.videoId,
+      title: episode.title,
+      authorName: vm.value.detail?.authorName ?? '',
+      coverUrl: episode.coverId,
+    })
+  }
+  void router.push({
+    path: `/video/${encodeURIComponent(episode.videoId)}`,
+    query: episode.partId ? { part: episode.partId } : undefined,
+  })
+}
+
 function openSpace(mid: string) {
   if (!mid) return
   void router.push(`/space/${encodeURIComponent(mid)}`)
@@ -242,6 +261,7 @@ function openSpace(mid: string) {
       @dismiss-resume="actions.dismissResume"
       @open-video="openRelatedVideo"
       @open-queue-item="openQueueItem"
+      @select-season-episode="openSeasonEpisode"
       @open-space="openSpace"
       @relation-change="actions.syncRelation"
     />

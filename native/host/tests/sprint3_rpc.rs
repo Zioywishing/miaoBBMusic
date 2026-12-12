@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use miaobb_native_core::domain::catalog::{
-    CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CommentItem,
+    CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudHistoryPage, FollowingFeedPage, FollowingUp, WatchLaterPage, CommentItem,
     CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, FeedPage,
     HotSearchItem, InteractResult, SearchPage, SearchUsersPage, SpaceProfile, SpaceVideosPage,
     SubtitleCue, SubtitleTrack, SubtitleTracksPage, VideoDetail, VideoPart, VideoRelation,
@@ -94,6 +94,7 @@ impl SourceAdapter for Sprint3MockSource {
             pubdate: None,
             stats: Some(VideoStats::default()),
             relation: Some(VideoRelation::default()),
+            season: None,
         })
     }
 
@@ -368,6 +369,67 @@ impl SourceAdapter for Sprint3MockSource {
                 text: "第二句歌词".into(),
             },
         ])
+    }
+
+    async fn delete_comment(&self, _aid: u64, _rpid: u64) -> Result<(), SourceError> {
+        Ok(())
+    }
+
+    async fn following_feed(
+        &self,
+        _offset: Option<&str>,
+        _host_mid: Option<&str>,
+    ) -> Result<FollowingFeedPage, SourceError> {
+        Ok(FollowingFeedPage {
+            items: Vec::new(),
+            offset: String::new(),
+            has_more: false,
+        })
+    }
+
+    async fn following_portal(&self) -> Result<Vec<FollowingUp>, SourceError> {
+        Ok(Vec::new())
+    }
+
+    async fn watch_later_list(&self) -> Result<WatchLaterPage, SourceError> {
+        Ok(WatchLaterPage {
+            total: 0,
+            items: Vec::new(),
+        })
+    }
+
+    async fn watch_later_add(
+        &self,
+        _bvid: Option<&str>,
+        _aid: Option<u64>,
+    ) -> Result<(), SourceError> {
+        Ok(())
+    }
+
+    async fn watch_later_remove(&self, _aid: u64) -> Result<(), SourceError> {
+        Ok(())
+    }
+
+    async fn watch_later_clear_viewed(&self) -> Result<(), SourceError> {
+        Ok(())
+    }
+
+    async fn cloud_history_list(
+        &self,
+        _max: Option<u64>,
+        _view_at: Option<u64>,
+        _page_size: u32,
+    ) -> Result<CloudHistoryPage, SourceError> {
+        Ok(CloudHistoryPage {
+            items: Vec::new(),
+            max: 0,
+            view_at: 0,
+            has_more: false,
+        })
+    }
+
+    async fn cloud_history_remove(&self, _aid: u64) -> Result<(), SourceError> {
+        Ok(())
     }
 
     fn session(&self) -> Option<String> {

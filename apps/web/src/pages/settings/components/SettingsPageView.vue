@@ -49,6 +49,7 @@ const props = withDefaults(defineProps<{
   showRelated?: boolean
   showCommentBadges?: boolean
   showResumePrompt?: boolean
+  showFollowingNav?: boolean
   busy?: boolean
 }>(), {
   pendingKeys: () => ({}),
@@ -64,6 +65,7 @@ const props = withDefaults(defineProps<{
   showRelated: true,
   showCommentBadges: false,
   showResumePrompt: false,
+  showFollowingNav: false,
 })
 
 const emit = defineEmits<{
@@ -147,6 +149,20 @@ function isSwitchPending(key: FeatureSwitchKey): boolean {
     <!-- 2. 界面精简 -->
     <section class="settings-group" aria-label="界面精简">
       <h2 class="settings-group-title">界面精简</h2>
+
+      <label class="setting-row is-toggle">
+        <span class="setting-label">
+          <span>顶栏显示「动态」</span>
+          <small class="setting-hint">在顶部导航栏显示关注 UP 主动态入口</small>
+        </span>
+        <UiSwitch
+          aria-label="顶栏显示「动态」"
+          :model-value="showFollowingNav"
+          :disabled="isSwitchPending('showFollowingNav')"
+          :aria-busy="isSwitchPending('showFollowingNav')"
+          @change="value => toggleSwitch('showFollowingNav', value)"
+        />
+      </label>
 
       <label class="setting-row is-toggle">
         <span class="setting-label">

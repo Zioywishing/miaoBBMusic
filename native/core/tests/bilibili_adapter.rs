@@ -1440,3 +1440,392 @@ async fn fetch_subtitle_cues_rejects_stopped_ssrf_and_exhausted_redirects() {
         "expected InvalidSubtitleUrl when max redirects exhausted, got {loop_err:?}"
     );
 }
+
+#[test]
+fn parse_cn_count_handles_wan_yi_commas_and_dashes() {
+    use miaobb_native_core::infrastructure::bilibili::parse_cn_count;
+
+    assert_eq!(parse_cn_count("1.2万"), 12_000);
+    assert_eq!(parse_cn_count("12.35万"), 123_500);
+    assert_eq!(parse_cn_count("3.4亿"), 340_000_000);
+    assert_eq!(parse_cn_count("850"), 850);
+    assert_eq!(parse_cn_count("1,234"), 1_234);
+    assert_eq!(parse_cn_count("-"), 0);
+    assert_eq!(parse_cn_count("--"), 0);
+    assert_eq!(parse_cn_count("   "), 0);
+}
+
+#[tokio::test]
+async fn following_feed_and_portal_parse_cn_counts_skip_non_archive_and_require_auth() {
+    use miaobb_native_core::infrastructure::bilibili::BilibiliError;
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/polymer/web-dynamic/v1/feed/all"))
+        .and(query_param("type", "video"))
+        .and(query_param("host_mid", "888"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "offset": "dyn-offset-2",
+                "has_more": true,
+                "items": [
+                    {
+                        "id_str": "dyn-non-archive",
+                        "modules": {
+                            "module_author": { "mid": 888, "name": "音乐台", "face": "//i0.hdslb.com/up.jpg", "pub_ts": 1700000100, "pub_time": "1小时前" },
+                            "module_dynamic": { "major": { "draw": { "id": 1 } } }
+                        }
+                    },
+                    {
+                        "id_str": "dyn-video-1",
+                        "modules": {
+                            "module_author": { "mid": 888, "name": "音乐台", "face": "//i0.hdslb.com/up.jpg", "pub_ts": 1700000000, "pub_time": "2小时前" },
+                            "module_dynamic": {
+                                "major": {
+                                    "archive": {
+                                        "bvid": "BV1DYN001",
+                                        "aid": "55501",
+                                        "title": "最新现场Live",
+                                        "cover": "http://i0.hdslb.com/dyn.jpg",
+                                        "duration_text": "04:15",
+                                        "stat": { "play": "1.2万", "danmaku": "-" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/polymer/web-dynamic/v1/portal"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "up_list": [{
+                    "mid": 888,
+                    "uname": "音乐台",
+                    "face": "//i0.hdslb.com/up.jpg",
+                    "has_update": true
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let anon = BilibiliClient::for_test(server.uri()).unwrap();
+    assert!(matches!(
+        anon.following_feed(None, None).await,
+        Err(BilibiliError::NotAuthenticated)
+    ));
+    assert!(matches!(
+        anon.following_portal().await,
+        Err(BilibiliError::NotAuthenticated)
+    ));
+
+    let authed =
+        BilibiliClient::for_test_with_session(server.uri(), Some("SESSDATA=ok; bili_jct=csrf"))
+            .unwrap();
+    let feed = authed.following_feed(None, Some("888")).await.unwrap();
+    assert!(feed.has_more);
+    assert_eq!(feed.offset, "dyn-offset-2");
+    assert_eq!(feed.items.len(), 1);
+    assert_eq!(feed.items[0].dynamic_id, "dyn-video-1");
+    assert_eq!(feed.items[0].pub_time_label, "2小时前");
+    assert_eq!(feed.items[0].summary.bvid, "BV1DYN001");
+    assert_eq!(feed.items[0].summary.aid, Some(55501));
+    assert_eq!(feed.items[0].summary.play_count, 12_000);
+    assert_eq!(feed.items[0].summary.danmaku_count, Some(0));
+    assert_eq!(feed.items[0].summary.duration_ms, 255_000);
+    assert_eq!(feed.items[0].summary.cover_url, "https://i0.hdslb.com/dyn.jpg");
+    assert_eq!(
+        feed.items[0].summary.author_avatar.as_deref(),
+        Some("https://i0.hdslb.com/up.jpg")
+    );
+
+    let portal = authed.following_portal().await.unwrap();
+    assert_eq!(portal.len(), 1);
+    assert_eq!(portal[0].mid, "888");
+    assert_eq!(portal[0].name, "音乐台");
+    assert_eq!(portal[0].avatar_url, "https://i0.hdslb.com/up.jpg");
+    assert!(portal[0].has_update);
+}
+
+#[tokio::test]
+async fn watch_later_list_handles_negative_progress_and_mutations_require_csrf() {
+    use miaobb_native_core::infrastructure::bilibili::BilibiliError;
+    use wiremock::matchers::body_string_contains;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/v2/history/toview"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "count": 3,
+                "list": [
+                    {
+                        "aid": 1001,
+                        "bvid": "BV1WLFIN",
+                        "cid": 2001,
+                        "title": "已看完视频",
+                        "pic": "http://i0.hdslb.com/wl1.jpg",
+                        "duration": 200,
+                        "add_at": 1700000100,
+                        "progress": -1,
+                        "state": 0,
+                        "owner": { "mid": 77, "name": "UP1", "face": "//i0.hdslb.com/f1.jpg" },
+                        "stat": { "view": 5000, "danmaku": 30 }
+                    },
+                    {
+                        "aid": 1002,
+                        "bvid": "BV1WLHALF",
+                        "cid": 2002,
+                        "title": "看了一半",
+                        "pic": "https://i0.hdslb.com/wl2.jpg",
+                        "duration": 200,
+                        "add_at": 1700000200,
+                        "progress": 100,
+                        "state": 0,
+                        "owner": { "mid": 78, "name": "UP2" },
+                        "stat": { "view": 1000, "danmaku": 5 }
+                    },
+                    {
+                        "aid": 1003,
+                        "bvid": "BV1WLDEAD",
+                        "title": "已失效",
+                        "pic": "",
+                        "duration": 0,
+                        "progress": 0,
+                        "state": -1
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/x/v2/history/toview/add"))
+        .and(body_string_contains("bvid=BV1ADD"))
+        .and(body_string_contains("csrf=jct-s4"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "code": 0 })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/x/v2/history/toview/del"))
+        .and(body_string_contains("aid=1001"))
+        .and(body_string_contains("csrf=jct-s4"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "code": 0 })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/x/v2/history/toview/del"))
+        .and(body_string_contains("viewed=true"))
+        .and(body_string_contains("csrf=jct-s4"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "code": 0 })))
+        .mount(&server)
+        .await;
+
+    let anon = BilibiliClient::for_test(server.uri()).unwrap();
+    assert!(matches!(
+        anon.watch_later_list().await,
+        Err(BilibiliError::NotAuthenticated)
+    ));
+    assert!(matches!(
+        anon.watch_later_add(Some("BV1ADD"), None).await,
+        Err(BilibiliError::NotAuthenticated)
+    ));
+
+    let authed =
+        BilibiliClient::for_test_with_session(server.uri(), Some("SESSDATA=s; bili_jct=jct-s4"))
+            .unwrap();
+    let page = authed.watch_later_list().await.unwrap();
+    assert_eq!(page.total, 3);
+    assert_eq!(page.items.len(), 3);
+    // progress == -1 -> watched=true, progress_percent=100, progress_ms == duration_ms
+    assert!(page.items[0].watched);
+    assert_eq!(page.items[0].progress_percent, 100);
+    assert_eq!(page.items[0].progress_ms, 200_000);
+    assert_eq!(page.items[0].part_id.as_deref(), Some("2001"));
+    assert!(!page.items[0].invalid);
+    // partial progress 100s / 200s -> 50%, watched=false
+    assert!(!page.items[1].watched);
+    assert_eq!(page.items[1].progress_percent, 50);
+    assert_eq!(page.items[1].progress_ms, 100_000);
+    // state < 0 -> invalid=true
+    assert!(page.items[2].invalid);
+
+    authed.watch_later_add(Some("BV1ADD"), None).await.unwrap();
+    authed.watch_later_remove(1001).await.unwrap();
+    authed.watch_later_clear_viewed().await.unwrap();
+}
+
+#[tokio::test]
+async fn cloud_history_list_and_remove_filter_non_archive_and_post_archive_kid() {
+    use miaobb_native_core::infrastructure::bilibili::BilibiliError;
+    use wiremock::matchers::{body_string_contains, query_param};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/history/cursor"))
+        .and(query_param("business", "archive"))
+        .and(query_param("ps", "20"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "cursor": { "max": 88002, "view_at": 1700000500, "ps": 20 },
+                "list": [
+                    {
+                        "title": "直播间跳过",
+                        "cover": "https://i0.hdslb.com/live.jpg",
+                        "history": { "oid": 1, "bvid": "", "cid": 0, "business": "live" }
+                    },
+                    {
+                        "title": "云端历史视频",
+                        "cover": "//i0.hdslb.com/ch1.jpg",
+                        "author_name": "音乐UP",
+                        "author_mid": 4200,
+                        "duration": 180,
+                        "progress": -1,
+                        "view_at": 1700000600,
+                        "history": { "oid": 88001, "bvid": "BV1CH001", "cid": 33001, "page": 1, "business": "archive" }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/x/v2/history/delete"))
+        .and(body_string_contains("kid=archive_88001"))
+        .and(body_string_contains("csrf=jct-hist"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "code": 0 })))
+        .mount(&server)
+        .await;
+
+    let anon = BilibiliClient::for_test(server.uri()).unwrap();
+    assert!(matches!(
+        anon.cloud_history_list(None, None, 20).await,
+        Err(BilibiliError::NotAuthenticated)
+    ));
+
+    let authed =
+        BilibiliClient::for_test_with_session(server.uri(), Some("SESSDATA=s; bili_jct=jct-hist"))
+            .unwrap();
+    let page = authed.cloud_history_list(None, None, 20).await.unwrap();
+    assert!(page.has_more);
+    assert_eq!(page.max, 88002);
+    assert_eq!(page.view_at, 1700000500);
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].video_id, "BV1CH001");
+    assert_eq!(page.items[0].aid, 88001);
+    assert_eq!(page.items[0].part_id.as_deref(), Some("33001"));
+    assert!(page.items[0].finished);
+    assert_eq!(page.items[0].progress_percent, 100);
+    assert_eq!(page.items[0].position_ms, 180_000);
+    assert_eq!(page.items[0].cover_url, "https://i0.hdslb.com/ch1.jpg");
+
+    authed.cloud_history_remove(88001).await.unwrap();
+}
+
+#[tokio::test]
+async fn get_video_detail_parses_ugc_season_and_delete_comment_posts_csrf() {
+    use miaobb_native_core::infrastructure::bilibili::BilibiliError;
+    use wiremock::matchers::body_string_contains;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/wbi/view"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "bvid": "BV1SEASON",
+                "aid": 90001,
+                "title": "合集第一集",
+                "desc": "系列演出",
+                "pic": "https://i0.hdslb.com/ep1.jpg",
+                "duration": 240,
+                "stat": { "view": 10000 },
+                "owner": { "mid": 42, "name": "音乐台" },
+                "pages": [{ "cid": 7001, "page": 1, "part": "P1", "duration": 240 }],
+                "ugc_season": {
+                    "id": 9765160,
+                    "title": "精选合集",
+                    "cover": "http://archive.biliimg.com/bfs/archive/season.jpg",
+                    "ep_count": 2,
+                    "sections": [{
+                        "id": 11,
+                        "title": "正片",
+                        "episodes": [
+                            {
+                                "id": 101,
+                                "aid": 90001,
+                                "cid": 7001,
+                                "bvid": "BV1SEASON",
+                                "title": "合集第一集",
+                                "arc": { "pic": "http://i2.hdslb.com/ep1.jpg", "duration": 240 },
+                                "page": { "cid": 7001, "duration": 240 }
+                            },
+                            {
+                                "id": 102,
+                                "aid": 90002,
+                                "cid": 0,
+                                "bvid": "BV1SEASON2",
+                                "title": "合集第二集",
+                                "arc": { "pic": "//i2.hdslb.com/ep2.jpg", "duration": 180 },
+                                "page": { "cid": 7002, "duration": 185 }
+                            }
+                        ]
+                    }]
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/x/v2/reply/del"))
+        .and(body_string_contains("type=1"))
+        .and(body_string_contains("oid=90001"))
+        .and(body_string_contains("rpid=55555"))
+        .and(body_string_contains("csrf=jct-del"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "code": 0 })))
+        .mount(&server)
+        .await;
+
+    let signer = WbiSigner::new(
+        "7cd084941338484aae1ad9425b84077c",
+        "4932caff0ff746eab6f01bf08b70ac45",
+    );
+    let anon = BilibiliClient::for_test(server.uri()).unwrap();
+    let detail = anon.get_video_detail("BV1SEASON", &signer).await.unwrap();
+    let season = detail.season.expect("ugc_season should be parsed");
+    assert_eq!(season.season_id, 9_765_160);
+    assert_eq!(season.title, "精选合集");
+    assert_eq!(
+        season.cover_url.as_deref(),
+        Some("https://archive.biliimg.com/bfs/archive/season.jpg")
+    );
+    assert_eq!(season.ep_count, 2);
+    assert_eq!(season.sections.len(), 1);
+    assert_eq!(season.sections[0].episodes.len(), 2);
+    assert_eq!(season.sections[0].episodes[1].cid, 7002);
+    assert_eq!(season.sections[0].episodes[1].duration_ms, 185_000);
+    assert_eq!(
+        season.sections[0].episodes[1].cover_url,
+        "https://i2.hdslb.com/ep2.jpg"
+    );
+
+    assert!(matches!(
+        anon.delete_comment(90001, 55555).await,
+        Err(BilibiliError::NotAuthenticated)
+    ));
+
+    let authed =
+        BilibiliClient::for_test_with_session(server.uri(), Some("SESSDATA=s; bili_jct=jct-del"))
+            .unwrap();
+    authed.delete_comment(90001, 55555).await.unwrap();
+}

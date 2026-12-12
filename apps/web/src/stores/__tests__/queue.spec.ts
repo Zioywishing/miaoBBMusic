@@ -129,4 +129,53 @@ describe('useQueueStore', () => {
     store.setPlayMode('loop')
     expect(store.playMode).toBe('loop')
   })
+
+  it('supports insertNext on empty queue, middle insert, dedup moves (earlier/later), and currently-playing no-op (Sprint 4)', () => {
+    const store = useQueueStore()
+    // Law 5 default: autoNext starts false
+    expect(store.autoNext).toBe(false)
+
+    // 1. Empty queue: inserts at 0, keeps currentIndex = -1 so hasNext is true and nextItem() returns it immediately
+    store.insertNext(makeItem(1))
+    expect(store.items.map((i) => i.videoId)).toEqual(['video-1'])
+    expect(store.currentIndex).toBe(-1)
+    expect(store.hasNext).toBe(true)
+
+    // Repeated insertNext while currentIndex === -1 uses Play Next LIFO order at index 0
+    store.insertNext(makeItem(2))
+    expect(store.items.map((i) => i.videoId)).toEqual(['video-2', 'video-1'])
+    expect(store.currentIndex).toBe(-1)
+    expect(store.nextItem()?.videoId).toBe('video-2')
+    expect(store.currentIndex).toBe(0)
+
+    // 2. Middle insert right after currentIndex
+    store.setQueue([makeItem(1), makeItem(2), makeItem(3)], 0)
+    store.insertNext(makeItem(4))
+    expect(store.items.map((i) => i.videoId)).toEqual(['video-1', 'video-4', 'video-2', 'video-3'])
+    expect(store.currentIndex).toBe(0)
+    expect(store.nextItem()?.videoId).toBe('video-4')
+
+    // 3. Dedup moving an earlier item (existingIndex < currentIndex) keeps currentIndex on the same playing track
+    store.setQueue([makeItem(1), makeItem(2), makeItem(3), makeItem(4)], 2) // playing video-3
+    store.insertNext(makeItem(1))
+    expect(store.items.map((i) => i.videoId)).toEqual(['video-2', 'video-3', 'video-1', 'video-4'])
+    expect(store.currentIndex).toBe(1)
+    expect(store.currentItem?.videoId).toBe('video-3')
+    expect(store.nextItem()?.videoId).toBe('video-1')
+
+    // 4. Dedup moving a later item (existingIndex > currentIndex) moves it right after currentIndex
+    store.setQueue([makeItem(1), makeItem(2), makeItem(3), makeItem(4)], 0) // playing video-1
+    store.insertNext({ ...makeItem(4), partId: '' }) // empty partId from feed tile dedups by videoId & preserves real partId
+    expect(store.items.map((i) => i.videoId)).toEqual(['video-1', 'video-4', 'video-2', 'video-3'])
+    expect(store.items[1]!.partId).toBe('video-4-part-1')
+    expect(store.currentIndex).toBe(0)
+
+    // 5. Currently-playing item is a positional no-op (preserves partId & order)
+    store.setQueue([makeItem(1), makeItem(2), makeItem(3)], 1) // playing video-2
+    store.insertNext({ ...makeItem(2), partId: '', title: 'Track 2 Updated' })
+    expect(store.items.map((i) => i.videoId)).toEqual(['video-1', 'video-2', 'video-3'])
+    expect(store.currentIndex).toBe(1)
+    expect(store.items[1]!.partId).toBe('video-2-part-1')
+    expect(store.items[1]!.title).toBe('Track 2 Updated')
+  })
 })

@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { onActivated, onDeactivated, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import PageFrame from '@/components/app-shell/PageFrame.vue'
 import { EditorialTabs } from '@/components/ui'
 import CloudFavoritesView from '@/pages/favorites/components/CloudFavoritesView.vue'
 import FavoritesPageView from '@/pages/favorites/components/FavoritesPageView.vue'
+import WatchLaterView from '@/pages/favorites/components/WatchLaterView.vue'
 import { useCloudFavoritesPage } from '@/pages/favorites/hooks/useCloudFavoritesPage'
 import { useFavoritesPage } from '@/pages/favorites/hooks/useFavoritesPage'
+import { useWatchLaterPage } from '@/pages/favorites/hooks/useWatchLaterPage'
 import type { FavoritesTab } from '@/pages/favorites/types'
 import { useServices } from '@/services/context'
 
@@ -15,11 +17,19 @@ defineOptions({ name: 'FavoritesPage' })
 const FAVORITES_TABS = [
   { value: 'local', label: '本地收藏' },
   { value: 'cloud', label: 'B 站收藏夹' },
+  { value: 'watch-later', label: '稍后再看' },
 ]
 
+function parseTab(raw: unknown): FavoritesTab {
+  if (raw === 'cloud') return 'cloud'
+  if (raw === 'watch-later') return 'watch-later'
+  return 'local'
+}
+
+const route = useRoute()
 const router = useRouter()
 const services = useServices()
-const activeTab = ref<FavoritesTab>('local')
+const activeTab = ref<FavoritesTab>(parseTab(route.query.tab))
 
 const { vm, actions } = useFavoritesPage(services, (path) => {
   void router.push(path)
@@ -27,20 +37,61 @@ const { vm, actions } = useFavoritesPage(services, (path) => {
 const cloud = useCloudFavoritesPage(services, (path) => {
   void router.push(path)
 })
-
-function onTabChange(value: string | number) {
-  activeTab.value = value === 'cloud' ? 'cloud' : 'local'
-}
-
-watch(activeTab, (tab) => {
-  if (tab === 'cloud') {
-    void cloud.actions.loadFolders()
-  }
+const watchLater = useWatchLaterPage(services, (path) => {
+  void router.push(path)
 })
 
+function onTabChange(value: string | number) {
+  const next = parseTab(value)
+  if (next === activeTab.value) return
+  activeTab.value = next
+  const nextQuery = { ...route.query }
+  if (next === 'local') {
+    delete nextQuery.tab
+  } else {
+    nextQuery.tab = next
+  }
+  void router.replace({ query: nextQuery })
+}
+
+watch(
+  () => route.query.tab,
+  (tabQuery) => {
+    if (route.path !== '/favorites') return
+    const parsed = parseTab(tabQuery)
+    if (parsed !== activeTab.value) {
+      activeTab.value = parsed
+    }
+  },
+)
+
+watch(
+  activeTab,
+  (tab) => {
+    if (tab === 'cloud') {
+      void cloud.actions.loadFolders()
+    } else if (tab === 'watch-later') {
+      void watchLater.actions.load()
+    }
+  },
+  { immediate: true },
+)
+
+let firstActivation = true
 onActivated(() => {
+  if (firstActivation) {
+    firstActivation = false
+    return
+  }
+  const parsed = parseTab(route.query.tab)
+  if (route.query.tab && parsed !== activeTab.value) {
+    activeTab.value = parsed
+    return
+  }
   if (activeTab.value === 'cloud') {
     void cloud.actions.loadFolders()
+  } else if (activeTab.value === 'watch-later') {
+    void watchLater.actions.load()
   }
 })
 
@@ -49,11 +100,12 @@ onDeactivated(() => {
   actions.closeDelete()
   actions.clearNotice()
   cloud.actions.clearNotice()
+  watchLater.actions.clearNotice()
 })
 </script>
 
 <template>
-  <PageFrame :wide="activeTab === 'cloud'">
+  <PageFrame :wide="activeTab !== 'local'">
     <div class="favorites-shell">
       <div class="favorites-tabs-bar">
         <EditorialTabs
@@ -114,6 +166,19 @@ onDeactivated(() => {
         @import-parent-change="cloud.actions.setImportParentNodeId"
         @import-target-change="cloud.actions.setImportTargetNodeId"
         @confirm-import="cloud.actions.confirmImport"
+      />
+
+      <WatchLaterView
+        v-if="activeTab === 'watch-later'"
+        :model="watchLater.vm.value"
+        :refresh-handler="watchLater.actions.refresh"
+        @open-video="watchLater.actions.openVideo"
+        @remove="watchLater.actions.remove"
+        @play-all="watchLater.actions.playAll"
+        @enqueue-all="watchLater.actions.enqueueAll"
+        @clear-viewed="watchLater.actions.clearViewed"
+        @retry="watchLater.actions.retry"
+        @go-login="watchLater.actions.goLogin"
       />
     </div>
   </PageFrame>

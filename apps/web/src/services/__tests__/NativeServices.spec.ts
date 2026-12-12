@@ -259,4 +259,51 @@ describe('NativeServices', () => {
       showResumePrompt: true,
     })
   })
+
+  it('supports Sprint 4 following, watchLater, cloudHistory, ugc_season, comments.delete, and showFollowingNav', async () => {
+    const snapshot = await services.app.getBootstrapSnapshot()
+    expect(snapshot.settings.showFollowingNav).toBe(false)
+    const updated = await services.settings.update({ showFollowingNav: true })
+    expect(updated.showFollowingNav).toBe(true)
+
+    const detail = await services.catalog.getVideo('video-1')
+    expect(detail.season?.seasonId).toBe(9_765_160)
+    expect(detail.season?.sections).toHaveLength(2)
+    expect(detail.season?.sections[0]!.episodes[0]!.videoId).toBe('video-1')
+
+    const ups = await services.following.portal()
+    expect(ups).toHaveLength(3)
+    expect(ups[0]!.hasUpdate).toBe(true)
+
+    const feed = await services.following.feed({})
+    expect(feed.items).toHaveLength(6)
+    expect(feed.hasMore).toBe(true)
+    const filtered = await services.following.feed({ hostMid: '10001' })
+    expect(filtered.items.every((item) => item.authorId === '10001')).toBe(true)
+
+    const wl = await services.watchLater.list()
+    expect(wl.items.some((item) => item.watched)).toBe(true)
+    expect(wl.items.some((item) => item.invalid)).toBe(true)
+    await services.watchLater.add({ videoId: 'video-8' })
+    expect((await services.watchLater.list()).items.some((item) => item.videoId === 'video-8')).toBe(true)
+    await services.watchLater.clearViewed()
+    expect((await services.watchLater.list()).items.some((item) => item.watched)).toBe(false)
+    await services.watchLater.remove({ videoId: 'video-8' })
+    expect((await services.watchLater.list()).items.some((item) => item.videoId === 'video-8')).toBe(false)
+
+    const cloud = await services.history.cloudList({ pageSize: 2 })
+    expect(cloud.items).toHaveLength(2)
+    expect(cloud.hasMore).toBe(true)
+    expect(cloud.items[0]!.finished).toBe(false)
+    const page2 = await services.history.cloudList({ max: cloud.max, viewAt: cloud.viewAt, pageSize: 2 })
+    expect(page2.items).toHaveLength(2)
+    await services.history.cloudRemove({ videoId: cloud.items[0]!.videoId })
+    expect((await services.history.cloudList({})).items.some((item) => item.videoId === cloud.items[0]!.videoId)).toBe(false)
+
+    const posted = await services.comments.post({ videoId: 'video-1', message: '待删除的测试评论' })
+    const del = await services.comments.delete({ videoId: 'video-1', rpid: posted.rpid })
+    expect(del.deleted).toBe(true)
+    const afterList = await services.comments.list({ videoId: 'video-1', sort: 'time' })
+    expect(afterList.items.some((item) => item.rpid === posted.rpid)).toBe(false)
+  })
 })

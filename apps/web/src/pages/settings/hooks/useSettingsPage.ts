@@ -186,6 +186,7 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
         showRelated: s.showRelated,
         showCommentBadges: s.showCommentBadges,
         showResumePrompt: s.showResumePrompt,
+        showFollowingNav: s.showFollowingNav,
         busy: busy.value,
       }
     }),
