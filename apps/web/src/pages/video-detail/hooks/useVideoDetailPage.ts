@@ -1,32 +1,106 @@
 import { computed, getCurrentScope, onScopeDispose, ref, toValue, type MaybeRefOrGetter } from 'vue'
 import type { NativeServices } from '@/services/NativeServices'
-import type { VideoDetailModel } from '@/types/app'
-import type { VideoDetailViewModel } from '@/pages/video-detail/types'
-import { usePlayerStore } from '@/stores/player'
+import type {
+  FavoriteTreeNode,
+  VideoCardModel,
+  VideoDetailModel,
+  VideoPartModel,
+  VideoRelationModel,
+  VideoStatsModel,
+} from '@/types/app'
+import type { FavoriteFolderOption, VideoDetailViewModel } from '@/pages/video-detail/types'
 import { useFavoriteStore } from '@/stores/favorites'
+import { useHistoryStore } from '@/stores/history'
 import { useMediaStore } from '@/stores/media'
+import { usePlayerStore } from '@/stores/player'
+import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 
-export function useVideoDetailPage(services: NativeServices, videoId: MaybeRefOrGetter<string>, navigate: (path: string) => void) {
+export function useVideoDetailPage(
+  services: NativeServices,
+  videoId: MaybeRefOrGetter<string>,
+  navigate: (path: string) => void,
+  preferredPartId?: MaybeRefOrGetter<string | null | undefined>,
+) {
   const playerStore = usePlayerStore()
   const favoriteStore = useFavoriteStore()
+  const historyStore = useHistoryStore()
   const mediaStore = useMediaStore()
+  const queueStore = useQueueStore()
   const settingsStore = useSettingsStore()
-  const playbackStarted = ref(false), playPending = ref(''), favoritePending = ref(false), message = ref('')
+
+  const playbackStarted = ref(false)
+  const playPending = ref('')
+  const favoritePending = ref(false)
+  const message = ref('')
   const playError = ref(false)
   const detail = ref<VideoDetailModel | null>(null)
   const status = ref<'loading' | 'ready' | 'error'>('loading')
+  const related = ref<VideoCardModel[]>([])
+  const relatedStatus = ref<'loading' | 'ready' | 'error'>('loading')
   const favoriteDialogOpen = ref(false)
   const selectedFavoriteNodeId = ref(favoriteStore.tree.nodeId)
-  let loadIntent = 0, playIntent = 0, disposed = false
+  const dismissedResumeVideoId = ref<string | null>(null)
+
+  let loadIntent = 0
+  let relatedIntent = 0
+  let playIntent = 0
+  let disposed = false
   let autoplayAttempted = false
-  if (getCurrentScope()) onScopeDispose(() => { disposed = true; loadIntent++; playIntent++ })
+
+  if (getCurrentScope()) {
+    onScopeDispose(() => {
+      disposed = true
+      loadIntent++
+      relatedIntent++
+      playIntent++
+    })
+  }
+
+  async function loadRelated() {
+    const intent = ++relatedIntent
+    const id = toValue(videoId)
+    if (!id || typeof services.catalog?.related !== 'function') {
+      related.value = []
+      relatedStatus.value = 'ready'
+      return
+    }
+    relatedStatus.value = 'loading'
+    try {
+      const items = await services.catalog.related(id)
+      if (disposed || intent !== relatedIntent || id !== toValue(videoId)) return
+      related.value = items
+      relatedStatus.value = 'ready'
+    } catch {
+      if (!disposed && intent === relatedIntent && id === toValue(videoId)) {
+        relatedStatus.value = 'error'
+      }
+    }
+  }
+
+  function hydrateHistoryIfNeeded() {
+    if (historyStore.loaded || typeof services.history?.list !== 'function') return
+    void services.history
+      .list()
+      .then((items) => {
+        if (!disposed && !historyStore.loaded) {
+          historyStore.setWatchHistory(items)
+        }
+      })
+      .catch(() => undefined)
+  }
 
   async function load() {
-    const intent = ++loadIntent, id = toValue(videoId)
+    const intent = ++loadIntent
+    const id = toValue(videoId)
     playIntent++
     autoplayAttempted = false
     status.value = 'loading'
+    if (dismissedResumeVideoId.value !== null && dismissedResumeVideoId.value !== id) {
+      dismissedResumeVideoId.value = null
+    }
+    void loadRelated()
+    hydrateHistoryIfNeeded()
     try {
       const result = await services.catalog.getVideo(id)
       if (disposed || intent !== loadIntent || id !== toValue(videoId)) return
@@ -38,65 +112,184 @@ export function useVideoDetailPage(services: NativeServices, videoId: MaybeRefOr
   }
 
   async function play(partId: string) {
-    const intent = ++playIntent, id = toValue(videoId)
-    playPending.value = partId; playError.value = false; message.value = ''
+    const intent = ++playIntent
+    const id = toValue(videoId)
+    playPending.value = partId
+    playError.value = false
+    message.value = ''
     try {
       const session = await services.playback.create({ videoId: id, partId }, detail.value ?? undefined)
       if (disposed || intent !== playIntent || id !== toValue(videoId)) return
       playerStore.replace(session)
       playbackStarted.value = true
-    } catch { if (!disposed && intent === playIntent) { playError.value = true; message.value = '暂时无法开始播放，请重试。' } }
-    finally { if (intent === playIntent) playPending.value = '' }
+      if (!queueStore.setCurrentByVideo(id, partId)) {
+        queueStore.setCurrentByVideo(id)
+      }
+    } catch {
+      if (!disposed && intent === playIntent) {
+        playError.value = true
+        message.value = '暂时无法开始播放，请重试。'
+      }
+    } finally {
+      if (intent === playIntent) playPending.value = ''
+    }
   }
 
   async function autoplay() {
     if (disposed || autoplayAttempted || playbackStarted.value || playPending.value || status.value !== 'ready') return
-    const part = detail.value?.parts[0]
+    const parts = detail.value?.parts ?? []
+    const requestedPartId = toValue(preferredPartId)
+    const preferredPart = requestedPartId
+      ? parts.find((part) => part.partId === requestedPartId)
+      : undefined
+    const part = preferredPart ?? parts[0]
     if (!part) return
     autoplayAttempted = true
+    const id = toValue(videoId)
     const session = playerStore.session
-    if (settingsStore.settings.resumePlayback && session?.videoId === toValue(videoId) && detail.value?.parts.some(part => part.partId === session.partId)) {
+    if (
+      !preferredPart &&
+      settingsStore.settings.resumePlayback &&
+      session?.videoId === id &&
+      parts.some((candidate) => candidate.partId === session.partId)
+    ) {
       playerStore.playbackIntent = true
       playbackStarted.value = true
-    } else await play(part.partId)
+      if (!queueStore.setCurrentByVideo(id, session.partId)) {
+        queueStore.setCurrentByVideo(id)
+      }
+    } else {
+      await play(part.partId)
+    }
   }
 
   async function addFavorite() {
     if (favoritePending.value) return
-    favoritePending.value = true; message.value = ''
-    try { await services.favorites.addVideo({ nodeId: selectedFavoriteNodeId.value, videoId: toValue(videoId) }); favoriteDialogOpen.value = false }
-    catch { message.value = '收藏失败，请重试。' }
-    finally { favoritePending.value = false }
+    favoritePending.value = true
+    message.value = ''
+    try {
+      await services.favorites.addVideo({ nodeId: selectedFavoriteNodeId.value, videoId: toValue(videoId) })
+      favoriteDialogOpen.value = false
+    } catch {
+      message.value = '收藏失败，请重试。'
+    } finally {
+      favoritePending.value = false
+    }
+  }
+
+  async function seekTo(ms: number) {
+    const targetMs = Math.max(0, Math.floor(ms))
+    dismissedResumeVideoId.value = toValue(videoId)
+    try {
+      await services.player.seek(targetMs)
+    } catch {
+      // Player might not be attached yet; ignore cleanly.
+    }
+  }
+
+  async function resumeFromHistory() {
+    const id = toValue(videoId)
+    const progress = historyStore.getProgress(id)
+    dismissedResumeVideoId.value = id
+    if (!progress || progress.positionMs <= 0) return
+    await seekTo(progress.positionMs)
+  }
+
+  function dismissResume() {
+    dismissedResumeVideoId.value = toValue(videoId)
+  }
+
+  function syncRelation(relation: VideoRelationModel, stats: VideoStatsModel | null) {
+    if (!detail.value) return
+    detail.value = {
+      ...detail.value,
+      relation: { ...relation },
+      stats: stats ? { ...stats } : detail.value.stats,
+    }
   }
 
   return {
-    vm: computed(() => ({
-      status: status.value,
-      detail: detail.value ? { ...mapDetail(detail.value), coverUrl: mediaStore.previews[toValue(videoId)]?.coverUrl ?? detail.value.coverId } : null,
-      preview: mediaStore.previews[toValue(videoId)] ?? null,
-      playbackStarted: playbackStarted.value,
-      playPending: playPending.value,
-      playError: playError.value,
-      favoritePending: favoritePending.value,
-      message: message.value,
-      favoriteDialogOpen: favoriteDialogOpen.value,
-      favoriteFolders: flattenFolders(favoriteStore.tree),
-      selectedFavoriteNodeId: selectedFavoriteNodeId.value,
-      alreadyFavorite: containsVideo(favoriteStore.tree, toValue(videoId)),
-    })),
+    vm: computed(() => {
+      const id = toValue(videoId)
+      const progress = historyStore.getProgress(id)
+      const resumePositionMs =
+        progress && progress.positionMs > 5_000 && dismissedResumeVideoId.value !== id
+          ? progress.positionMs
+          : null
+      const parts: VideoPartModel[] = detail.value?.parts ?? []
+      const requestedPartId = toValue(preferredPartId)
+      const preferredPart = requestedPartId
+        ? parts.find((part) => part.partId === requestedPartId)
+        : undefined
+      const activePartId =
+        playerStore.session?.videoId === id
+          ? playerStore.session.partId
+          : (playPending.value || preferredPart?.partId || parts[0]?.partId || '')
+
+      return {
+        status: status.value,
+        detail: detail.value
+          ? {
+              ...mapDetail(detail.value),
+              coverUrl: mediaStore.previews[id]?.coverUrl ?? detail.value.coverId,
+            }
+          : null,
+        parts,
+        preview: mediaStore.previews[id] ?? null,
+        playbackStarted: playbackStarted.value,
+        playPending: playPending.value,
+        playError: playError.value,
+        favoritePending: favoritePending.value,
+        message: message.value,
+        favoriteDialogOpen: favoriteDialogOpen.value,
+        favoriteFolders: flattenFolders(favoriteStore.tree),
+        selectedFavoriteNodeId: selectedFavoriteNodeId.value,
+        alreadyFavorite: containsVideo(favoriteStore.tree, id),
+        related: related.value,
+        relatedStatus: relatedStatus.value,
+        nextRelated: related.value[0] ?? null,
+        resumePositionMs,
+        resumeLabel: resumePositionMs !== null ? formatTimestamp(resumePositionMs) : '',
+        activePartId,
+      }
+    }),
     actions: {
       load,
+      loadRelated,
       play,
       autoplay,
-      retryAutoplay: () => { autoplayAttempted = false; return autoplay() },
-      deactivate: () => { playIntent++; autoplayAttempted = false; playPending.value = ''; playbackStarted.value = false; favoriteDialogOpen.value = false },
-      resume: () => { if (playerStore.session?.videoId === toValue(videoId)) playbackStarted.value = true },
-      stopPlayback: () => { playbackStarted.value = false },
+      retryAutoplay: () => {
+        autoplayAttempted = false
+        return autoplay()
+      },
+      deactivate: () => {
+        playIntent++
+        autoplayAttempted = false
+        playPending.value = ''
+        playbackStarted.value = false
+        favoriteDialogOpen.value = false
+      },
+      resume: () => {
+        if (playerStore.session?.videoId === toValue(videoId)) playbackStarted.value = true
+      },
+      stopPlayback: () => {
+        playbackStarted.value = false
+      },
       back: () => navigate('/search'),
-      openFavorite: () => { favoriteDialogOpen.value = true },
-      closeFavorite: () => { favoriteDialogOpen.value = false },
-      selectFavoriteFolder: (nodeId: string) => { selectedFavoriteNodeId.value = nodeId },
+      openFavorite: () => {
+        favoriteDialogOpen.value = true
+      },
+      closeFavorite: () => {
+        favoriteDialogOpen.value = false
+      },
+      selectFavoriteFolder: (nodeId: string) => {
+        selectedFavoriteNodeId.value = nodeId
+      },
       addFavorite,
+      seekTo,
+      resumeFromHistory,
+      dismissResume,
+      syncRelation,
     },
   }
 }
@@ -104,9 +297,16 @@ export function useVideoDetailPage(services: NativeServices, videoId: MaybeRefOr
 function mapDetail(detail: VideoDetailModel): VideoDetailViewModel {
   return {
     videoId: detail.videoId,
+    bvid: detail.bvid,
+    aid: detail.aid ?? null,
     title: detail.title,
     coverUrl: detail.coverId,
+    authorId: detail.authorId ?? null,
     authorName: detail.authorName,
+    authorAvatar: detail.authorAvatar ?? null,
+    plays: detail.plays,
+    danmakuCount: detail.danmakuCount ?? null,
+    pubdate: detail.pubdate ?? null,
     durationLabel: formatDuration(detail.durationMs),
     tone: detail.tone,
     description: detail.description,
@@ -117,17 +317,33 @@ function mapDetail(detail: VideoDetailModel): VideoDetailViewModel {
       label: part.label,
       durationLabel: formatDuration(part.durationMs),
     })),
+    stats: detail.stats ?? null,
+    relation: detail.relation ?? null,
   }
 }
 
-function flattenFolders(root: import('@/types/app').FavoriteTreeNode, depth = 0): import('@/pages/video-detail/types').FavoriteFolderOption[] {
-  return [{ nodeId: root.nodeId, label: root.label, depth }, ...root.nodes.flatMap((node) => flattenFolders(node, depth + 1))]
+function flattenFolders(root: FavoriteTreeNode, depth = 0): FavoriteFolderOption[] {
+  return [
+    { nodeId: root.nodeId, label: root.label, depth },
+    ...root.nodes.flatMap((node) => flattenFolders(node, depth + 1)),
+  ]
 }
 
-function containsVideo(root: import('@/types/app').FavoriteTreeNode, videoId: string): boolean {
+function containsVideo(root: FavoriteTreeNode, videoId: string): boolean {
   return root.videoIds.includes(videoId) || root.nodes.some((node) => containsVideo(node, videoId))
 }
 
 function formatDuration(value: number): string {
-  return `${Math.floor(value / 60_000)}:${String(Math.floor(value % 60_000 / 1_000)).padStart(2, '0')}`
+  return `${Math.floor(value / 60_000)}:${String(Math.floor((value % 60_000) / 1_000)).padStart(2, '0')}`
+}
+
+function formatTimestamp(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000))
+  const hours = Math.floor(totalSec / 3600)
+  const mins = Math.floor((totalSec % 3600) / 60)
+  const secs = totalSec % 60
+  if (hours > 0) {
+    return `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
 }

@@ -1,12 +1,18 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use miaobb_native_core::domain::catalog::{SearchPage, VideoDetail, VideoPart, VideoSummary};
+use miaobb_native_core::domain::catalog::{
+    CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, FeedPage, HotSearchItem,
+    InteractResult, SearchPage, SpaceProfile, SpaceVideosPage, VideoDetail, VideoPart,
+    VideoRelation, VideoStats, VideoSummary,
+};
 use miaobb_native_core::infrastructure::bilibili::QrLogin;
 
 use crate::source::{LoginState, PlayableStream, SourceAdapter, SourceError, SourceUser};
 
-pub struct FixtureSource {media:Option<std::path::PathBuf>}
+pub struct FixtureSource {
+    media: Option<std::path::PathBuf>,
+}
 
 fn videos() -> Vec<VideoSummary> {
     (0..12)
@@ -17,8 +23,37 @@ fn videos() -> Vec<VideoSummary> {
             duration_ms: 240_000 + index as u64 * 3_000,
             play_count: 1_257_000 - index as u64 * 61_000,
             cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+            aid: Some(100_000 + index as u64 + 1),
+            author_id: Some(format!("{}", 10_000 + (index % 3) + 1)),
+            author_avatar: Some("https://i0.hdslb.com/fixture-avatar.jpg".into()),
+            danmaku_count: Some(320 + index as u64 * 11),
+            pubdate: Some(1_700_000_000 + index as u64 * 86_400),
+            rcmd_reason: (index % 2 == 0).then(|| "百万播放".into()),
         })
         .collect()
+}
+
+fn fixture_comment(rpid: u64, root: u64, message: &str, is_pinned: bool) -> CommentItem {
+    CommentItem {
+        rpid,
+        root,
+        parent: root,
+        member_mid: "10001".into(),
+        member_name: "音乐现场".into(),
+        member_avatar: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+        member_level: 6,
+        is_up: is_pinned,
+        is_pinned,
+        message: message.into(),
+        emotes: Vec::new(),
+        pictures: Vec::new(),
+        like_count: 42,
+        liked: false,
+        reply_count: if root == 0 { 1 } else { 0 },
+        ctime: 1_700_000_000,
+        location: Some("IP属地：上海".into()),
+        replies_preview: Vec::new(),
+    }
 }
 
 #[async_trait]
@@ -55,13 +90,28 @@ impl SourceAdapter for FixtureSource {
             .find(|video| video.bvid == video_id)
             .unwrap_or_else(|| videos()[0].clone());
         Ok(VideoDetail {
+            aid: summary.aid,
+            author_id: summary.author_id.clone(),
+            author_avatar: summary.author_avatar.clone(),
+            pubdate: summary.pubdate,
+            stats: Some(VideoStats {
+                view: summary.play_count,
+                like: 52_000,
+                coin: 12_000,
+                favorite: 31_000,
+                reply: 1_240,
+                danmaku: summary.danmaku_count.unwrap_or(320),
+                share: 4_800,
+            }),
+            relation: Some(VideoRelation::default()),
             summary,
             description: "通过生产 Native Host Fixture Source 返回的详情。".into(),
             parts: (0_usize..4)
                 .map(|index| VideoPart {
                     cid: 1000 + index as u64,
                     page: index as u32 + 1,
-                    title: ["完整现场版", "舞台近景机位", "乐队纯享版", "返场特别版"][index].into(),
+                    title: ["完整现场版", "舞台近景机位", "乐队纯享版", "返场特别版"][index]
+                        .into(),
                     duration_ms: 60_000,
                 })
                 .collect(),
@@ -74,7 +124,11 @@ impl SourceAdapter for FixtureSource {
         _part_id: &str,
         _quality: u32,
     ) -> Result<PlayableStream, SourceError> {
-        if let Some(path) = std::env::var_os("MIAOBB_FIXTURE_MEDIA").map(std::path::PathBuf::from).or_else(||self.media.clone()).filter(|path|path.is_file()) {
+        if let Some(path) = std::env::var_os("MIAOBB_FIXTURE_MEDIA")
+            .map(std::path::PathBuf::from)
+            .or_else(|| self.media.clone())
+            .filter(|path| path.is_file())
+        {
             return Ok(PlayableStream {
                 url: String::new(),
                 content_type: "video/mp4".into(),
@@ -104,8 +158,266 @@ impl SourceAdapter for FixtureSource {
         Ok(b"fixture-media".to_vec())
     }
 
+    async fn recommended_feed(
+        &self,
+        category: &str,
+        page: u32,
+        fresh_idx: u32,
+    ) -> Result<FeedPage, SourceError> {
+        let all = videos();
+        let start = ((page.saturating_sub(1)) * 6) as usize;
+        Ok(FeedPage {
+            category: category.to_owned(),
+            items: all.iter().skip(start).take(6).cloned().collect(),
+            page,
+            fresh_idx,
+            has_more: page < 2,
+        })
+    }
+
+    async fn related_videos(&self, video_id: &str) -> Result<Vec<VideoSummary>, SourceError> {
+        Ok(videos()
+            .into_iter()
+            .filter(|video| video.bvid != video_id)
+            .take(6)
+            .collect())
+    }
+
+    async fn comments_main(
+        &self,
+        aid: u64,
+        _sort: &str,
+        next: u64,
+        _offset: Option<&str>,
+    ) -> Result<CommentsPage, SourceError> {
+        let pinned = fixture_comment(900_001, 0, "欢迎来到现场音乐评论区", true);
+        let item = fixture_comment(900_002, 0, "这段吉他独奏太好听了！", false);
+        Ok(CommentsPage {
+            aid,
+            total: 2,
+            next: next + 1,
+            next_offset: None,
+            is_end: true,
+            pinned: Some(pinned),
+            items: vec![item],
+        })
+    }
+
+    async fn comments_replies(
+        &self,
+        aid: u64,
+        root: u64,
+        page: u32,
+        page_size: u32,
+    ) -> Result<CommentRepliesPage, SourceError> {
+        Ok(CommentRepliesPage {
+            aid,
+            root: Some(fixture_comment(root, 0, "这段吉他独奏太好听了！", false)),
+            items: vec![fixture_comment(900_003, root, "同感，循环了一整晚", false)],
+            page,
+            page_size,
+            total: 1,
+            has_more: false,
+        })
+    }
+
+    async fn post_comment(
+        &self,
+        _aid: u64,
+        message: &str,
+        root: Option<u64>,
+        parent: Option<u64>,
+    ) -> Result<CommentItem, SourceError> {
+        Ok(CommentItem {
+            rpid: 900_999,
+            root: root.unwrap_or(0),
+            parent: parent.unwrap_or(0),
+            member_mid: "fixture-user".into(),
+            member_name: "喵春".into(),
+            member_avatar: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+            member_level: 6,
+            is_up: false,
+            is_pinned: false,
+            message: message.to_owned(),
+            emotes: Vec::new(),
+            pictures: Vec::new(),
+            like_count: 0,
+            liked: false,
+            reply_count: 0,
+            ctime: 1_700_000_100,
+            location: None,
+            replies_preview: Vec::new(),
+        })
+    }
+
+    async fn like_comment(&self, _aid: u64, _rpid: u64, _liked: bool) -> Result<(), SourceError> {
+        Ok(())
+    }
+
+    async fn interact_video(
+        &self,
+        _video_id: &str,
+        action: &str,
+        multiply: u8,
+        select_like: bool,
+        _target_mid: Option<&str>,
+    ) -> Result<InteractResult, SourceError> {
+        Ok(match action {
+            "like" => InteractResult {
+                action: "like".into(),
+                liked: Some(true),
+                coined: None,
+                favorited: None,
+                following: None,
+                message: None,
+            },
+            "unlike" => InteractResult {
+                action: "unlike".into(),
+                liked: Some(false),
+                coined: None,
+                favorited: None,
+                following: None,
+                message: None,
+            },
+            "coin" => InteractResult {
+                action: "coin".into(),
+                liked: select_like.then_some(true),
+                coined: Some(u32::from(multiply.clamp(1, 2))),
+                favorited: None,
+                following: None,
+                message: None,
+            },
+            "triple" => InteractResult {
+                action: "triple".into(),
+                liked: Some(true),
+                coined: Some(2),
+                favorited: Some(true),
+                following: None,
+                message: None,
+            },
+            "follow" => InteractResult {
+                action: "follow".into(),
+                liked: None,
+                coined: None,
+                favorited: None,
+                following: Some(true),
+                message: None,
+            },
+            "unfollow" => InteractResult {
+                action: "unfollow".into(),
+                liked: None,
+                coined: None,
+                favorited: None,
+                following: Some(false),
+                message: None,
+            },
+            other => InteractResult {
+                action: other.to_owned(),
+                liked: None,
+                coined: None,
+                favorited: None,
+                following: None,
+                message: None,
+            },
+        })
+    }
+
+    async fn space_profile(&self, mid: &str) -> Result<SpaceProfile, SourceError> {
+        Ok(SpaceProfile {
+            mid: mid.to_owned(),
+            name: "音乐现场".into(),
+            avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+            sign: "高质量现场演出精选".into(),
+            level: 6,
+            fans: 128_000,
+            following_count: 24,
+            archive_count: 12,
+            like_num: 540_000,
+            top_photo: Some("https://i0.hdslb.com/bfs/archive/fixture.jpg".into()),
+            following: false,
+        })
+    }
+
+    async fn space_videos(
+        &self,
+        mid: &str,
+        page: u32,
+        page_size: u32,
+        _order: &str,
+        keyword: Option<&str>,
+    ) -> Result<SpaceVideosPage, SourceError> {
+        let mut items = videos();
+        if let Some(kw) = keyword.filter(|s| !s.trim().is_empty()) {
+            items.retain(|video| video.title.contains(kw));
+        }
+        let total = items.len() as u64;
+        let start = ((page.saturating_sub(1)) * page_size) as usize;
+        let page_items: Vec<_> = items
+            .into_iter()
+            .skip(start)
+            .take(page_size as usize)
+            .collect();
+        let has_more = u64::from(page) * u64::from(page_size) < total;
+        Ok(SpaceVideosPage {
+            mid: mid.to_owned(),
+            items: page_items,
+            page,
+            page_size,
+            total,
+            has_more,
+        })
+    }
+
+    async fn danmaku_list(&self, cid: u64) -> Result<Vec<DanmakuItem>, SourceError> {
+        Ok(vec![
+            DanmakuItem {
+                id: format!("{cid}-1"),
+                time_ms: 1_500,
+                mode: 1,
+                font_size: 25,
+                color: "#ffffff".into(),
+                timestamp: 1_700_000_000,
+                text: "前排打卡！".into(),
+            },
+            DanmakuItem {
+                id: format!("{cid}-2"),
+                time_ms: 8_200,
+                mode: 5,
+                font_size: 25,
+                color: "#fb7299".into(),
+                timestamp: 1_700_000_010,
+                text: "现场氛围拉满".into(),
+            },
+        ])
+    }
+
+    async fn search_hot(&self) -> Result<Vec<HotSearchItem>, SourceError> {
+        Ok(vec![
+            HotSearchItem {
+                keyword: "周杰伦 现场".into(),
+                show_name: "周杰伦 现场".into(),
+                icon: None,
+                position: 1,
+            },
+            HotSearchItem {
+                keyword: "乐队现场".into(),
+                show_name: "乐队现场".into(),
+                icon: None,
+                position: 2,
+            },
+        ])
+    }
+
+    async fn search_suggest(&self, term: &str) -> Result<Vec<String>, SourceError> {
+        Ok(vec![
+            format!("{term} 现场"),
+            format!("{term} Live"),
+            format!("{term} 纯享"),
+        ])
+    }
+
     fn session(&self) -> Option<String> {
-        Some("SESSDATA=fixture".into())
+        Some("SESSDATA=fixture; bili_jct=fixture-csrf".into())
     }
 
     fn logout(&self) {}
@@ -143,6 +455,12 @@ fn fixture_user() -> SourceUser {
     }
 }
 
-pub fn source()->Arc<dyn SourceAdapter> {Arc::new(FixtureSource {media:None})}
+pub fn source() -> Arc<dyn SourceAdapter> {
+    Arc::new(FixtureSource { media: None })
+}
 
-pub fn source_at(directory:&std::path::Path)->Arc<dyn SourceAdapter> {Arc::new(FixtureSource {media:Some(directory.join("fixture-media.mp4"))})}
+pub fn source_at(directory: &std::path::Path) -> Arc<dyn SourceAdapter> {
+    Arc::new(FixtureSource {
+        media: Some(directory.join("fixture-media.mp4")),
+    })
+}

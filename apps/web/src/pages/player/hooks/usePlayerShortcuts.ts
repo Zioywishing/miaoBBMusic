@@ -1,0 +1,151 @@
+import { onBeforeUnmount, onMounted } from 'vue'
+
+export interface ShortcutItem {
+  readonly keys: readonly string[]
+  readonly label: string
+}
+
+export interface ShortcutGroup {
+  readonly title: string
+  readonly items: readonly ShortcutItem[]
+}
+
+export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
+  {
+    title: '播放控制',
+    items: [
+      { keys: ['Space', 'K'], label: '播放 / 暂停' },
+      { keys: ['←', '→'], label: '快退 / 快进 5 秒' },
+      { keys: ['J', 'L'], label: '快退 / 快进 10 秒' },
+      { keys: ['0–9'], label: '跳转至 0%–90% 进度' },
+      { keys: ['[', ']'], label: '降低 / 提高播放速度' },
+    ],
+  },
+  {
+    title: '声音与画面',
+    items: [
+      { keys: ['↑', '↓'], label: '增大 / 减小音量' },
+      { keys: ['M'], label: '静音 / 取消静音' },
+      { keys: ['F'], label: '切换全屏' },
+      { keys: ['D'], label: '开关弹幕' },
+      { keys: ['Esc'], label: '关闭面板 / 退出全屏' },
+    ],
+  },
+  {
+    title: '循环与队列',
+    items: [
+      { keys: ['A'], label: '设定 A-B 循环起点' },
+      { keys: ['B'], label: '设定 A-B 循环终点' },
+      { keys: ['X'], label: '清除 A-B 循环' },
+      { keys: ['N', 'P'], label: '下一首 / 上一首' },
+      { keys: ['?'], label: '快捷键说明' },
+    ],
+  },
+]
+
+export interface PlayerShortcutOptions {
+  active: () => boolean
+  togglePlay?: () => void
+  seekBy?: (deltaMs: number) => void
+  seekPercent?: (ratio: number) => void
+  adjustVolume?: (delta: number) => void
+  toggleMute?: () => void
+  toggleFullscreen?: () => void
+  onEscape?: () => void
+  stepSpeed?: (delta: -1 | 1) => void
+  toggleDanmaku?: () => void
+  setLoopA?: () => void
+  setLoopB?: () => void
+  clearLoop?: () => void
+  nextTrack?: () => void
+  prevTrack?: () => void
+  toggleHelp?: () => void
+}
+
+function isEditableOrDialogTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return true
+  const editable = target.closest('[contenteditable]')
+  if (editable && editable.getAttribute('contenteditable') !== 'false') return true
+  return Boolean(target.closest('dialog[open]'))
+}
+
+function bindArg<T>(handler: ((arg: T) => void) | undefined, arg: T): (() => void) | undefined {
+  return handler ? () => handler(arg) : undefined
+}
+
+function resolveAction(event: KeyboardEvent, options: PlayerShortcutOptions): (() => void) | undefined {
+  const { key } = event
+  if (!event.shiftKey && key >= '0' && key <= '9') {
+    return bindArg(options.seekPercent, Number(key) / 10)
+  }
+  const normalized = key.length === 1 ? key.toLowerCase() : key
+  switch (normalized) {
+    case ' ':
+    case 'k':
+      return options.togglePlay
+    case 'ArrowLeft':
+      return bindArg(options.seekBy, -5000)
+    case 'ArrowRight':
+      return bindArg(options.seekBy, 5000)
+    case 'j':
+      return bindArg(options.seekBy, -10000)
+    case 'l':
+      return bindArg(options.seekBy, 10000)
+    case 'ArrowUp':
+      return bindArg(options.adjustVolume, 0.05)
+    case 'ArrowDown':
+      return bindArg(options.adjustVolume, -0.05)
+    case 'm':
+      return options.toggleMute
+    case 'f':
+      return options.toggleFullscreen
+    case 'Escape':
+      return options.onEscape
+    case '[':
+    case '<':
+      return bindArg(options.stepSpeed, -1)
+    case ']':
+    case '>':
+      return bindArg(options.stepSpeed, 1)
+    case 'd':
+      return options.toggleDanmaku
+    case 'a':
+      return options.setLoopA
+    case 'b':
+      return options.setLoopB
+    case 'x':
+      return options.clearLoop
+    case 'n':
+      return options.nextTrack
+    case 'p':
+      return options.prevTrack
+    case '?':
+      return options.toggleHelp
+    default:
+      return undefined
+  }
+}
+
+export function usePlayerShortcuts(options: PlayerShortcutOptions): () => void {
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (!options.active() || event.defaultPrevented) return
+    if (event.metaKey || event.ctrlKey || event.altKey) return
+    if (isEditableOrDialogTarget(event.target)) return
+    const action = resolveAction(event, options)
+    if (!action) return
+    event.preventDefault()
+    action()
+  }
+
+  const dispose = () => {
+    window.removeEventListener('keydown', onKeyDown)
+  }
+
+  onMounted(() => {
+    window.addEventListener('keydown', onKeyDown)
+  })
+  onBeforeUnmount(dispose)
+
+  return dispose
+}

@@ -13,3 +13,11 @@ export interface PlayerSessionView {
   qualityLabel: string
   nextQuality: number
 }
+
+export interface AutoNextTarget {
+  videoId: string
+  partId?: string
+  title: string
+  authorName: string
+  coverId?: string
+}

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::{Arc, RwLock};
 
@@ -7,7 +7,8 @@ use axum::body::{Body, HttpBody};
 use axum::extract::{Path, State};
 use axum::http::header::{
     ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
-    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
+    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_TYPE, RANGE,
 };
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
 use axum::routing::get;
@@ -18,6 +19,8 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::infrastructure::http::webpki_client_builder;
+
+const DEFAULT_MAX_ENTRIES: usize = 4096;
 
 #[derive(Debug, Error)]
 pub enum MediaGatewayError {
@@ -31,11 +34,15 @@ pub enum MediaGatewayError {
     AlreadyStarted,
 }
 
+type RemoteKey = (String, Option<String>);
+
 #[derive(Clone)]
 struct MediaEntry {
-    identity:Arc<RwLock<serde_json::Value>>,
+    identity: Arc<RwLock<serde_json::Value>>,
     source: MediaSource,
     content_type: HeaderValue,
+    generation: u64,
+    remote_key: Option<RemoteKey>,
 }
 
 #[derive(Clone)]
@@ -45,25 +52,133 @@ enum MediaSource {
     Remote {
         url: String,
         cookie_header: Option<HeaderValue>,
-        headers:Option<HeaderMap>,
+        headers: Option<HeaderMap>,
     },
+}
+
+struct MediaRegistry {
+    entries: HashMap<String, MediaEntry>,
+    remote_index: HashMap<RemoteKey, String>,
+    order: VecDeque<(String, u64)>,
+    generation: u64,
+    max_entries: usize,
+}
+
+impl MediaRegistry {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            remote_index: HashMap::new(),
+            order: VecDeque::new(),
+            generation: 0,
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn next_generation(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    fn touch(&mut self, token: &str) {
+        let generation = self.next_generation();
+        if let Some(entry) = self.entries.get_mut(token) {
+            entry.generation = generation;
+            self.order.push_back((token.to_owned(), generation));
+            self.compact_order_if_needed();
+        }
+    }
+
+    fn insert(
+        &mut self,
+        token: String,
+        source: MediaSource,
+        content_type: HeaderValue,
+        remote_key: Option<RemoteKey>,
+    ) {
+        self.evict_if_needed();
+        let generation = self.next_generation();
+        if let Some(ref key) = remote_key {
+            self.remote_index.insert(key.clone(), token.clone());
+        }
+        self.entries.insert(
+            token.clone(),
+            MediaEntry {
+                identity: Arc::new(RwLock::new(serde_json::Value::Null)),
+                source,
+                content_type,
+                generation,
+                remote_key,
+            },
+        );
+        self.order.push_back((token, generation));
+        self.compact_order_if_needed();
+    }
+
+    fn remove(&mut self, token: &str) -> bool {
+        let Some(removed) = self.entries.remove(token) else {
+            return false;
+        };
+        if let Some(ref key) = removed.remote_key
+            && self
+                .remote_index
+                .get(key)
+                .is_some_and(|mapped| mapped == token)
+        {
+            self.remote_index.remove(key);
+        }
+        true
+    }
+
+    fn evict_if_needed(&mut self) {
+        while self.entries.len() >= self.max_entries {
+            let Some((old_token, old_generation)) = self.order.pop_front() else {
+                break;
+            };
+            let is_live = self
+                .entries
+                .get(&old_token)
+                .is_some_and(|entry| entry.generation == old_generation);
+            if is_live {
+                self.remove(&old_token);
+            }
+        }
+    }
+
+    fn compact_order_if_needed(&mut self) {
+        let limit = self.max_entries.saturating_mul(4);
+        if self.order.len() > limit {
+            let entries = &self.entries;
+            self.order.retain(|(token, generation)| {
+                entries
+                    .get(token)
+                    .is_some_and(|entry| entry.generation == *generation)
+            });
+        }
+    }
 }
 
 pub struct NativeMediaGateway {
     origin: String,
     listener: Mutex<Option<TcpListener>>,
-    entries: RwLock<HashMap<String, MediaEntry>>,
+    registry: RwLock<MediaRegistry>,
     remote_client: reqwest::Client,
 }
 
 impl NativeMediaGateway {
     pub async fn bind_local() -> Result<Self, MediaGatewayError> {
+        Self::bind_local_with_max_entries(DEFAULT_MAX_ENTRIES).await
+    }
+
+    pub async fn bind_local_with_max_entries(
+        max_entries: usize,
+    ) -> Result<Self, MediaGatewayError> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let origin = format!("http://{}", listener.local_addr()?);
         Ok(Self {
             origin,
             listener: Mutex::new(Some(listener)),
-            entries: RwLock::new(HashMap::new()),
+            registry: RwLock::new(MediaRegistry::new(max_entries)),
             remote_client: webpki_client_builder()
                 .user_agent("Mozilla/5.0 miaoBBMusic/0.1")
                 .referer(true)
@@ -83,6 +198,14 @@ impl NativeMediaGateway {
         &self.origin
     }
 
+    pub fn entry_count(&self) -> usize {
+        self.registry
+            .read()
+            .expect("media registry poisoned")
+            .entries
+            .len()
+    }
+
     /// Release a registration owned by a media/artifact lease. Already-started
     /// requests may drain their Arc, while subsequent requests return 404.
     pub fn unregister(&self, resource_url: &str) -> bool {
@@ -93,14 +216,36 @@ impl NativeMediaGateway {
         if token.len() != 32 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return false;
         }
-        self.entries
+        self.registry
             .write()
             .expect("media registry poisoned")
             .remove(token)
-            .is_some()
     }
 
-    pub fn resource_identity(&self,url:&str)->Option<serde_json::Value> {let token=url.strip_prefix(&format!("{}/media/",self.origin))?;let entry=self.entries.read().unwrap().get(token).cloned()?;let identity=entry.identity.read().unwrap().clone();Some(identity)}
+    pub fn resource_identity(&self, url: &str) -> Option<serde_json::Value> {
+        let token = url.strip_prefix(&format!("{}/media/", self.origin))?;
+        let entry = self
+            .registry
+            .read()
+            .expect("media registry poisoned")
+            .entries
+            .get(token)
+            .cloned()?;
+        let identity = entry.identity.read().unwrap().clone();
+        Some(identity)
+    }
+
+    /// Resolve a gateway proxy URL back to its original remote HTTPS URL if registered.
+    pub fn remote_url_for(&self, resource_url: &str) -> Option<String> {
+        let prefix = format!("{}/media/", self.origin);
+        let token = resource_url.strip_prefix(&prefix)?;
+        let registry = self.registry.read().expect("media registry poisoned");
+        let entry = registry.entries.get(token)?;
+        match &entry.source {
+            MediaSource::Remote { url, .. } => Some(url.clone()),
+            _ => None,
+        }
+    }
 
     /// Only native-issued live registrations may be consumed by the media CLI.
     pub fn contains_registration(&self, url: &str) -> bool {
@@ -108,9 +253,10 @@ impl NativeMediaGateway {
         let Some(token) = url.strip_prefix(&prefix) else {
             return false;
         };
-        self.entries
+        self.registry
             .read()
             .expect("media registry poisoned")
+            .entries
             .contains_key(token)
     }
 
@@ -144,15 +290,14 @@ impl NativeMediaGateway {
         let content_type = HeaderValue::from_str(content_type)
             .map_err(|_| MediaGatewayError::InvalidContentType)?;
         let token = Uuid::new_v4().simple().to_string();
-        self.entries
+        self.registry
             .write()
             .expect("media registry poisoned")
             .insert(
                 token.clone(),
-                MediaEntry {
-                    identity:Arc::new(RwLock::new(serde_json::Value::Null)),source: MediaSource::File(path.canonicalize()?),
-                    content_type,
-                },
+                MediaSource::File(path.canonicalize()?),
+                content_type,
+                None,
             );
         Ok(format!("{}/media/{token}", self.origin))
     }
@@ -162,7 +307,7 @@ impl NativeMediaGateway {
         bytes: Vec<u8>,
         content_type: &str,
     ) -> Result<String, MediaGatewayError> {
-        self.register_source(MediaSource::Bytes(Arc::new(bytes)), content_type)
+        self.register_source(MediaSource::Bytes(Arc::new(bytes)), content_type, None)
     }
 
     pub fn register_remote(
@@ -180,39 +325,72 @@ impl NativeMediaGateway {
             .map(HeaderValue::from_str)
             .transpose()
             .map_err(|_| MediaGatewayError::InvalidContentType)?;
-        self.register_source(
+        let content_type = HeaderValue::from_str(content_type)
+            .map_err(|_| MediaGatewayError::InvalidContentType)?;
+        let remote_key: RemoteKey = (
+            url.to_owned(),
+            cookie_header
+                .as_ref()
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned),
+        );
+        let mut registry = self.registry.write().expect("media registry poisoned");
+        if let Some(existing_token) = registry.remote_index.get(&remote_key).cloned()
+            && registry.entries.contains_key(&existing_token)
+        {
+            registry.touch(&existing_token);
+            return Ok(format!("{}/media/{existing_token}", self.origin));
+        }
+        let token = Uuid::new_v4().simple().to_string();
+        registry.insert(
+            token.clone(),
             MediaSource::Remote {
                 url: url.to_owned(),
-                cookie_header,headers:None,
+                cookie_header,
+                headers: None,
             },
             content_type,
-        )
+            Some(remote_key),
+        );
+        Ok(format!("{}/media/{token}", self.origin))
     }
 
     /// Headers explicitly supplied by an installed trusted plugin. Unlike app
     /// account injection this does not infer or restrict the credential origin.
-    pub fn register_remote_headers(&self,url:&str,content_type:&str,headers:HeaderMap)->Result<String,MediaGatewayError> {
-        let parsed=reqwest::Url::parse(url).map_err(|_|MediaGatewayError::InvalidMediaPath)?;if !["http","https"].contains(&parsed.scheme()) {return Err(MediaGatewayError::InvalidMediaPath);}
-        self.register_source(MediaSource::Remote {url:url.into(),cookie_header:None,headers:Some(headers)},content_type)
+    pub fn register_remote_headers(
+        &self,
+        url: &str,
+        content_type: &str,
+        headers: HeaderMap,
+    ) -> Result<String, MediaGatewayError> {
+        let parsed = reqwest::Url::parse(url).map_err(|_| MediaGatewayError::InvalidMediaPath)?;
+        if !["http", "https"].contains(&parsed.scheme()) {
+            return Err(MediaGatewayError::InvalidMediaPath);
+        }
+        self.register_source(
+            MediaSource::Remote {
+                url: url.into(),
+                cookie_header: None,
+                headers: Some(headers),
+            },
+            content_type,
+            None,
+        )
     }
+
     fn register_source(
         &self,
         source: MediaSource,
         content_type: &str,
+        remote_key: Option<RemoteKey>,
     ) -> Result<String, MediaGatewayError> {
         let content_type = HeaderValue::from_str(content_type)
             .map_err(|_| MediaGatewayError::InvalidContentType)?;
         let token = Uuid::new_v4().simple().to_string();
-        self.entries
+        self.registry
             .write()
             .expect("media registry poisoned")
-            .insert(
-                token.clone(),
-                MediaEntry {
-                    identity:Arc::new(RwLock::new(serde_json::Value::Null)),source,
-                    content_type,
-                },
-            );
+            .insert(token.clone(), source, content_type, remote_key);
         Ok(format!("{}/media/{token}", self.origin))
     }
 
@@ -254,34 +432,73 @@ async fn serve_media(
     request_headers: HeaderMap,
 ) -> Response<Body> {
     let entry = gateway
-        .entries
+        .registry
         .read()
         .expect("media registry poisoned")
+        .entries
         .get(&token)
         .cloned();
     let Some(entry) = entry else {
         return response(StatusCode::NOT_FOUND, Body::empty(), &[], None);
     };
-    if let MediaSource::Remote { url, cookie_header,headers } = &entry.source {
-        let request=if let Some(headers)=headers {let mut headers=headers.clone();if let Some(range)=request_headers.get(RANGE) {headers.insert(RANGE,range.clone());}gateway.remote_client.get(url).headers(headers)}else{gateway.remote_request(url,cookie_header.as_ref(),request_headers.get(RANGE))};
-        let Ok(upstream) = request.send()
-            .await
-        else {
+    if let MediaSource::Remote {
+        url,
+        cookie_header,
+        headers,
+    } = &entry.source
+    {
+        let request = if let Some(headers) = headers {
+            let mut headers = headers.clone();
+            if let Some(range) = request_headers.get(RANGE) {
+                headers.insert(RANGE, range.clone());
+            }
+            gateway.remote_client.get(url).headers(headers)
+        } else {
+            gateway.remote_request(url, cookie_header.as_ref(), request_headers.get(RANGE))
+        };
+        let Ok(upstream) = request.send().await else {
             return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
         };
         let status = upstream.status();
         let headers = upstream.headers().clone();
-        let etag=headers.get(reqwest::header::ETAG).and_then(|value|value.to_str().ok()).filter(|etag|!etag.starts_with("W/"));
-        *entry.identity.write().unwrap()=serde_json::json!({"etag":etag,"verified":etag.is_some(),"kind":if etag.is_some() {"strong-etag"}else{"unverified"}});
+        let etag = headers
+            .get(reqwest::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .filter(|etag| !etag.starts_with("W/"));
+        *entry.identity.write().unwrap() = serde_json::json!({
+            "etag": etag,
+            "verified": etag.is_some(),
+            "kind": if etag.is_some() { "strong-etag" } else { "unverified" }
+        });
+        let effective_content_type = headers
+            .get(CONTENT_TYPE)
+            .filter(|value| {
+                value
+                    .to_str()
+                    .ok()
+                    .map(str::trim)
+                    .is_some_and(|ct| {
+                        !ct.is_empty() && !ct.eq_ignore_ascii_case("application/octet-stream")
+                    })
+            })
+            .cloned()
+            .unwrap_or_else(|| entry.content_type.clone());
         let mut builder = Response::builder()
             .status(status)
             .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header(ACCESS_CONTROL_EXPOSE_HEADERS, "Content-Range, Content-Length, Accept-Ranges, ETag, Last-Modified")
+            .header(
+                ACCESS_CONTROL_EXPOSE_HEADERS,
+                "Content-Range, Content-Length, Accept-Ranges, ETag, Last-Modified",
+            )
             .header(ACCESS_CONTROL_ALLOW_HEADERS, "Range")
             .header(ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
             .header(ACCEPT_RANGES, "bytes")
-            .header(CONTENT_TYPE, entry.content_type);
-        for name in [reqwest::header::ETAG,reqwest::header::LAST_MODIFIED] {if let Some(value)=headers.get(&name) {builder=builder.header(name,value);}}
+            .header(CONTENT_TYPE, effective_content_type);
+        for name in [reqwest::header::ETAG, reqwest::header::LAST_MODIFIED] {
+            if let Some(value) = headers.get(&name) {
+                builder = builder.header(name, value);
+            }
+        }
         if let Some(value) = headers.get(CONTENT_LENGTH) {
             builder = builder.header(CONTENT_LENGTH, value);
         }
@@ -375,7 +592,10 @@ fn response(
         .status(status)
         .header(ACCEPT_RANGES, "bytes")
         .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .header(ACCESS_CONTROL_EXPOSE_HEADERS, "Content-Range, Content-Length, Accept-Ranges, ETag, Last-Modified")
+        .header(
+            ACCESS_CONTROL_EXPOSE_HEADERS,
+            "Content-Range, Content-Length, Accept-Ranges, ETag, Last-Modified",
+        )
         .header(ACCESS_CONTROL_ALLOW_HEADERS, "Range")
         .header(ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
         .header(CONTENT_LENGTH, size.to_string());
@@ -452,8 +672,8 @@ mod tests {
             )
             .unwrap();
         let token = url.rsplit('/').next().unwrap();
-        let entries = gateway.entries.read().unwrap();
-        let MediaSource::Remote { cookie_header, .. } = &entries[token].source else {
+        let registry = gateway.registry.read().unwrap();
+        let MediaSource::Remote { cookie_header, .. } = &registry.entries[token].source else {
             panic!("remote source expected");
         };
         assert!(cookie_header.is_none());

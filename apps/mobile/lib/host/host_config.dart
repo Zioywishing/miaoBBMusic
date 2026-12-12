@@ -7,7 +7,7 @@ class HostConfig {
   factory HostConfig.fromEnvironment() {
     const String baseUrl = String.fromEnvironment(
       'MIAOBB_WEB_URL',
-      defaultValue: 'asset:///assets/web/index.html#/search',
+      defaultValue: 'asset:///assets/web/index.html#/home',
     );
     return HostConfig(webUri: resolve(baseUrl), sourceMode: 'bilibili');
   }

@@ -2,8 +2,8 @@ use std::collections::{HashMap,HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc,Mutex};
 use miaobb_contracts::generated::{HybridErrorDto,HybridRequestEnvelope,HybridResponseEnvelope};
-use miaobb_native_core::domain::catalog::{VideoDetail,VideoSummary};
-use miaobb_native_core::infrastructure::{cache::NativeFileCache,media_gateway::NativeMediaGateway,storage::sqlite::{AppSettings,SqliteUserDataStore,StoredFavoriteVideo}};
+use miaobb_native_core::domain::catalog::{CommentItem,VideoDetail,VideoSummary};
+use miaobb_native_core::infrastructure::{bilibili::{BilibiliError,normalize_image_url},cache::NativeFileCache,media_gateway::NativeMediaGateway,storage::sqlite::{AppSettings,SqliteUserDataStore,StoredFavoriteVideo,StoredWatchHistoryItem}};
 use qrcode::{QrCode,render::svg};
 use serde::Deserialize;
 use serde_json::{Value,json};
@@ -51,7 +51,7 @@ pub enum HostError {
     #[error("invalid payload")]InvalidPayload,
 }
 struct NativeSource {urls:Vec<String>}
-struct HostState {auth:Option<SourceUser>,qr_key:Option<String>,revision:u64,videos:HashMap<String,VideoDetail>,conditions:Value}
+struct HostState {auth:Option<SourceUser>,qr_key:Option<String>,revision:u64,videos:HashMap<String,VideoDetail>,video_aids:HashMap<String,u64>,cover_urls:HashMap<String,String>,conditions:Value}
 pub struct NativeHost {
     events:Arc<crate::events::Events>,
     native_sources:Mutex<HashMap<String,NativeSource>>,pub(crate) plugins:crate::plugin_service::PluginService,
@@ -77,7 +77,7 @@ impl NativeHost {
         let server=gateway.clone();tokio::spawn(async move {let _=server.serve().await;});
         let auth=source.current_user().await.unwrap_or(None).map(|mut user| {user.avatar_url=gateway.register_remote(&user.avatar_url,"image/jpeg",source.session().as_deref()).unwrap_or_default();user});
         let host=Arc::new(Self {events:Arc::new(crate::events::Events::default()),native_sources:Mutex::new(HashMap::new()),plugins:crate::plugin_service::PluginService::new(&config.data_dir)?,config,source,store:Mutex::new(store),cache,gateway,
-            state:Arc::new(Mutex::new(HostState {auth,qr_key:None,revision:1,videos:HashMap::new(),conditions:json!({"charging":false,"unmetered":false,"idle":false})})),_directory_lock:directory_lock});
+            state:Arc::new(Mutex::new(HostState {auth,qr_key:None,revision:1,videos:HashMap::new(),video_aids:HashMap::new(),cover_urls:HashMap::new(),conditions:json!({"charging":false,"unmetered":false,"idle":false})})),_directory_lock:directory_lock});
         Ok(host)
     }
     pub fn update_platform_state(&self,value:Value) {if value.is_object() {let mut state=self.state.lock().unwrap();if state.conditions==value {return;}state.conditions=value;drop(state);self.events.publish("system.conditions");}}
@@ -203,7 +203,10 @@ impl NativeHost {
             "system.handshake" => Ok(json!({
                 "selectedProtocolVersion": 1,
                 "platform": self.config.platform,
-                "capabilities": ["auth", "search", "favorites", "settings", "plugins", "web-media-pipeline"],
+                "capabilities": [
+                    "auth", "search", "favorites", "settings", "plugins",
+                    "web-media-pipeline", "feed", "comments", "danmaku", "space", "history"
+                ],
             })),
             "app.getBootstrapSnapshot" => self.bootstrap(),
             "app.getCoreSnapshot" => self.core_snapshot(),
@@ -212,7 +215,27 @@ impl NativeHost {
             "auth.pollQrLogin" => self.poll_login().await,
             "auth.logout" => self.logout(),
             "search.videos" => self.search(&payload).await,
+            "search.hot" => self.search_hot().await,
+            "search.suggest" => self.search_suggest(&payload).await,
+            "search.history.list" => self.search_history_list(),
+            "search.history.add" => self.search_history_add(&payload),
+            "search.history.remove" => self.search_history_remove(&payload),
+            "search.history.clear" => self.search_history_clear(),
+            "feed.recommended" => self.feed_recommended(&payload).await,
             "video.getDetail" => self.detail(&payload).await,
+            "video.related" => self.video_related(&payload).await,
+            "video.interact" => self.video_interact(&payload).await,
+            "comments.list" => self.comments_list(&payload).await,
+            "comments.replies" => self.comments_replies(&payload).await,
+            "comments.post" => self.comments_post(&payload).await,
+            "comments.like" => self.comments_like(&payload).await,
+            "space.profile" => self.space_profile(&payload).await,
+            "space.videos" => self.space_videos(&payload).await,
+            "danmaku.list" => self.danmaku_list(&payload).await,
+            "history.list" => self.history_list(),
+            "history.upsert" => self.history_upsert(&payload),
+            "history.remove" => self.history_remove(&payload),
+            "history.clear" => self.history_clear(),
             "favorite.createFolder" => self.create_folder(&payload),
             "favorite.addVideo" => self.favorite_video(&payload, true).await,
             "favorite.removeVideo" => self.favorite_video(&payload, false).await,
@@ -288,7 +311,7 @@ impl NativeHost {
             LoginState::Waiting|LoginState::Scanned=>Ok(auth_dto(None,true)),
             LoginState::Expired=>{let mut state=self.state.lock().unwrap();state.qr_key=None;bump(&mut state);Ok(json!({"status":"expired","user":null}))},
             LoginState::Authenticated(mut user)=>{
-                user.avatar_url=self.gateway.register_remote(&user.avatar_url,"image/jpeg",self.source.session().as_deref()).map_err(|error|HostError::Media(error.to_string()))?;
+                user.avatar_url=self.proxy_image(&user.avatar_url);
                 if let Some(session)=self.source.session() {self.store.lock().unwrap().save_session(&session).map_err(|error|HostError::Storage(error.to_string()))?;}
                 let mut state=self.state.lock().unwrap();state.auth=Some(user);state.qr_key=None;bump(&mut state);Ok(auth_dto(state.auth.as_ref(),false))
             },
@@ -309,6 +332,87 @@ impl NativeHost {
         Ok(auth_dto(None, false))
     }
 
+    fn proxy_image(&self, url: &str) -> String {
+        let normalized = normalize_image_url(url.to_owned());
+        if normalized.is_empty() {
+            return String::new();
+        }
+        self.gateway
+            .register_remote(&normalized, "image/jpeg", self.source.session().as_deref())
+            .unwrap_or_default()
+    }
+
+    fn proxy_opt_image(&self, url: Option<&str>) -> Option<String> {
+        url.map(|u| self.proxy_image(u)).filter(|u| !u.is_empty())
+    }
+
+    fn remember_summaries(&self, items: &[VideoSummary]) {
+        let mut state = self.state.lock().expect("state lock poisoned");
+        if state.video_aids.len() > 2048 {
+            state.video_aids.clear();
+        }
+        if state.cover_urls.len() > 2048 {
+            state.cover_urls.clear();
+        }
+        for item in items {
+            if let Some(aid) = item.aid {
+                state.video_aids.insert(item.bvid.clone(), aid);
+            }
+            if !item.cover_url.is_empty() {
+                state
+                    .cover_urls
+                    .insert(item.bvid.clone(), item.cover_url.clone());
+            }
+        }
+    }
+
+    fn remember_detail(&self, video_id: &str, detail: VideoDetail) {
+        let mut state = self.state.lock().expect("state lock poisoned");
+        if let Some(aid) = detail.aid.or(detail.summary.aid) {
+            state.video_aids.insert(video_id.to_owned(), aid);
+            state.video_aids.insert(detail.summary.bvid.clone(), aid);
+        }
+        if !detail.summary.cover_url.is_empty() {
+            state
+                .cover_urls
+                .insert(video_id.to_owned(), detail.summary.cover_url.clone());
+            state
+                .cover_urls
+                .insert(detail.summary.bvid.clone(), detail.summary.cover_url.clone());
+        }
+        state.videos.insert(video_id.to_owned(), detail);
+    }
+
+    async fn resolve_aid(&self, payload: &Value) -> Result<u64, HostError> {
+        if let Some(aid) = optional_u64_field(payload, "aid").filter(|&value| value > 0) {
+            return Ok(aid);
+        }
+        let video_id = payload
+            .get("videoId")
+            .or_else(|| payload.get("bvid"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or(HostError::InvalidPayload)?;
+        {
+            let state = self.state.lock().expect("state lock poisoned");
+            if let Some(aid) = state
+                .videos
+                .get(video_id)
+                .and_then(|detail| detail.aid.or(detail.summary.aid))
+                .or_else(|| state.video_aids.get(video_id).copied())
+                && aid > 0
+            {
+                return Ok(aid);
+            }
+        }
+        let detail = self.source.detail(video_id).await?;
+        let aid = detail.aid.or(detail.summary.aid);
+        self.remember_detail(video_id, detail);
+        aid.filter(|&value| value > 0)
+            .ok_or(HostError::VideoNotLoaded)
+    }
+
     async fn search(&self, payload: &Value) -> Result<Value, HostError> {
         let query = string_field(payload, "query")?;
         if query.trim().is_empty() {
@@ -316,6 +420,7 @@ impl NativeHost {
         }
         let page = cursor_page(payload.get("cursor").and_then(Value::as_str).unwrap_or(""));
         let result = self.source.search(query, page).await?;
+        self.remember_summaries(&result.items);
         let items = result
             .items
             .iter()
@@ -329,34 +434,587 @@ impl NativeHost {
         Ok(json!({ "items": items, "nextCursor": next, "total": result.total }))
     }
 
+    async fn search_hot(&self) -> Result<Value, HostError> {
+        let items = self.source.search_hot().await?;
+        let dtos: Vec<Value> = items
+            .into_iter()
+            .map(|item| {
+                let icon = self.proxy_opt_image(item.icon.as_deref());
+                json!({
+                    "keyword": item.keyword,
+                    "showName": item.show_name,
+                    "iconResourceId": icon,
+                    "position": item.position,
+                })
+            })
+            .collect();
+        Ok(json!({ "items": dtos }))
+    }
+
+    async fn search_suggest(&self, payload: &Value) -> Result<Value, HostError> {
+        let term = payload
+            .get("term")
+            .or_else(|| payload.get("query"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let items = self.source.search_suggest(term).await?;
+        Ok(json!({ "term": term, "items": items }))
+    }
+
+    fn search_history_list(&self) -> Result<Value, HostError> {
+        let items = self
+            .store
+            .lock()
+            .expect("storage lock poisoned")
+            .load_search_history()
+            .map_err(|error| HostError::Storage(error.to_string()))?;
+        Ok(json!({ "items": items }))
+    }
+
+    fn search_history_add(&self, payload: &Value) -> Result<Value, HostError> {
+        let keyword = payload
+            .get("keyword")
+            .or_else(|| payload.get("query"))
+            .and_then(Value::as_str)
+            .ok_or(HostError::InvalidPayload)?;
+        let items = self
+            .store
+            .lock()
+            .expect("storage lock poisoned")
+            .add_search_history(keyword)
+            .map_err(|error| HostError::Storage(error.to_string()))?;
+        Ok(json!({ "items": items }))
+    }
+
+    fn search_history_remove(&self, payload: &Value) -> Result<Value, HostError> {
+        let keyword = string_field(payload, "keyword")?;
+        let items = self
+            .store
+            .lock()
+            .expect("storage lock poisoned")
+            .remove_search_history(keyword)
+            .map_err(|error| HostError::Storage(error.to_string()))?;
+        Ok(json!({ "items": items }))
+    }
+
+    fn search_history_clear(&self) -> Result<Value, HostError> {
+        self.store
+            .lock()
+            .expect("storage lock poisoned")
+            .clear_search_history()
+            .map_err(|error| HostError::Storage(error.to_string()))?;
+        Ok(json!({ "items": [] }))
+    }
+
+    async fn feed_recommended(&self, payload: &Value) -> Result<Value, HostError> {
+        let category = payload
+            .get("category")
+            .and_then(Value::as_str)
+            .filter(|c| !c.trim().is_empty())
+            .unwrap_or("rcmd");
+        let page = optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32;
+        let fresh_idx = optional_u64_field(payload, "freshIdx")
+            .unwrap_or(u64::from(page))
+            .max(1) as u32;
+        let feed = self.source.recommended_feed(category, page, fresh_idx).await?;
+        self.remember_summaries(&feed.items);
+        let items = feed
+            .items
+            .iter()
+            .map(|item| self.video_summary_dto(item))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!({
+            "category": feed.category,
+            "items": items,
+            "page": feed.page,
+            "freshIdx": feed.fresh_idx,
+            "hasMore": feed.has_more,
+        }))
+    }
+
+    async fn video_related(&self, payload: &Value) -> Result<Value, HostError> {
+        let video_id = payload
+            .get("videoId")
+            .or_else(|| payload.get("bvid"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .ok_or(HostError::InvalidPayload)?;
+        let related = self.source.related_videos(video_id).await?;
+        self.remember_summaries(&related);
+        let items = related
+            .iter()
+            .map(|item| self.video_summary_dto(item))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!({ "videoId": video_id, "items": items }))
+    }
+
+    async fn comments_list(&self, payload: &Value) -> Result<Value, HostError> {
+        let aid = self.resolve_aid(payload).await?;
+        let sort = payload
+            .get("sort")
+            .and_then(Value::as_str)
+            .unwrap_or("hot");
+        let next = optional_u64_field(payload, "next").unwrap_or(0);
+        let offset = payload.get("offset").and_then(Value::as_str);
+        let page = self.source.comments_main(aid, sort, next, offset).await?;
+        Ok(json!({
+            "aid": page.aid,
+            "total": page.total,
+            "next": page.next,
+            "nextOffset": page.next_offset,
+            "isEnd": page.is_end,
+            "pinned": page.pinned.as_ref().map(|item| self.comment_item_dto(item)),
+            "items": page.items.iter().map(|item| self.comment_item_dto(item)).collect::<Vec<_>>(),
+        }))
+    }
+
+    async fn comments_replies(&self, payload: &Value) -> Result<Value, HostError> {
+        let aid = self.resolve_aid(payload).await?;
+        let root = optional_u64_field(payload, "root")
+            .filter(|&value| value > 0)
+            .ok_or(HostError::InvalidPayload)?;
+        let page = optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32;
+        let page_size = optional_u64_field(payload, "pageSize")
+            .unwrap_or(10)
+            .clamp(1, 50) as u32;
+        let result = self
+            .source
+            .comments_replies(aid, root, page, page_size)
+            .await?;
+        Ok(json!({
+            "aid": result.aid,
+            "root": result.root.as_ref().map(|item| self.comment_item_dto(item)),
+            "items": result.items.iter().map(|item| self.comment_item_dto(item)).collect::<Vec<_>>(),
+            "page": result.page,
+            "pageSize": result.page_size,
+            "total": result.total,
+            "hasMore": result.has_more,
+        }))
+    }
+
+    async fn comments_post(&self, payload: &Value) -> Result<Value, HostError> {
+        let aid = self.resolve_aid(payload).await?;
+        let message = string_field(payload, "message")?;
+        if message.trim().is_empty() {
+            return Err(HostError::InvalidPayload);
+        }
+        let root = optional_u64_field(payload, "root");
+        let parent = optional_u64_field(payload, "parent");
+        let comment = self
+            .source
+            .post_comment(aid, message, root, parent)
+            .await?;
+        Ok(json!({ "comment": self.comment_item_dto(&comment) }))
+    }
+
+    async fn comments_like(&self, payload: &Value) -> Result<Value, HostError> {
+        let aid = self.resolve_aid(payload).await?;
+        let rpid = optional_u64_field(payload, "rpid")
+            .filter(|&value| value > 0)
+            .ok_or(HostError::InvalidPayload)?;
+        let liked = payload
+            .get("liked")
+            .and_then(Value::as_bool)
+            .ok_or(HostError::InvalidPayload)?;
+        self.source.like_comment(aid, rpid, liked).await?;
+        Ok(json!({ "rpid": rpid, "liked": liked }))
+    }
+
+    async fn video_interact(&self, payload: &Value) -> Result<Value, HostError> {
+        let action = string_field(payload, "action")?;
+        let video_id = payload
+            .get("videoId")
+            .or_else(|| payload.get("bvid"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let multiply = optional_u64_field(payload, "multiply").unwrap_or(1) as u8;
+        let select_like = payload
+            .get("selectLike")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let mut target_mid = optional_string_or_u64(payload, "targetMid");
+        if matches!(action, "follow" | "unfollow") && target_mid.is_none() {
+            if let Some(vid) = video_id {
+                let cached_mid = self
+                    .state
+                    .lock()
+                    .expect("state lock poisoned")
+                    .videos
+                    .get(vid)
+                    .and_then(|detail| detail.author_id.clone().or(detail.summary.author_id.clone()));
+                target_mid = match cached_mid {
+                    Some(mid) => Some(mid),
+                    None => {
+                        let detail = self.source.detail(vid).await?;
+                        let mid = detail.author_id.clone().or(detail.summary.author_id.clone());
+                        self.remember_detail(vid, detail);
+                        mid
+                    }
+                };
+            }
+        }
+        let bvid = match action {
+            "follow" | "unfollow" => video_id.unwrap_or(""),
+            _ => video_id.ok_or(HostError::InvalidPayload)?,
+        };
+        let result = self
+            .source
+            .interact_video(bvid, action, multiply, select_like, target_mid.as_deref())
+            .await?;
+        if let Some(vid) = video_id {
+            let mut state = self.state.lock().expect("state lock poisoned");
+            if let Some(detail) = state.videos.get_mut(vid) {
+                let relation = detail.relation.get_or_insert_with(Default::default);
+                if let Some(liked) = result.liked {
+                    relation.liked = liked;
+                }
+                if let Some(coined) = result.coined {
+                    relation.coined = relation.coined.saturating_add(coined).min(2);
+                }
+                if let Some(favorited) = result.favorited {
+                    relation.favorited = favorited;
+                }
+                if let Some(following) = result.following {
+                    relation.following = following;
+                }
+            }
+        }
+        Ok(json!({
+            "action": result.action,
+            "liked": result.liked,
+            "coined": result.coined,
+            "favorited": result.favorited,
+            "following": result.following,
+            "message": result.message,
+        }))
+    }
+
+    async fn space_profile(&self, payload: &Value) -> Result<Value, HostError> {
+        let mid = optional_string_or_u64(payload, "mid").ok_or(HostError::InvalidPayload)?;
+        let profile = self.source.space_profile(&mid).await?;
+        let avatar = self.proxy_image(&profile.avatar_url);
+        let top_photo = self.proxy_opt_image(profile.top_photo.as_deref());
+        Ok(json!({
+            "mid": profile.mid,
+            "name": profile.name,
+            "avatarResourceId": avatar,
+            "sign": profile.sign,
+            "level": profile.level,
+            "fans": profile.fans,
+            "followingCount": profile.following_count,
+            "archiveCount": profile.archive_count,
+            "likeNum": profile.like_num,
+            "topPhotoResourceId": top_photo,
+            "following": profile.following,
+        }))
+    }
+
+    async fn space_videos(&self, payload: &Value) -> Result<Value, HostError> {
+        let mid = optional_string_or_u64(payload, "mid").ok_or(HostError::InvalidPayload)?;
+        let page = optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32;
+        let page_size = optional_u64_field(payload, "pageSize")
+            .unwrap_or(20)
+            .clamp(1, 50) as u32;
+        let order = payload
+            .get("order")
+            .and_then(Value::as_str)
+            .unwrap_or("pubdate");
+        let keyword = payload.get("keyword").and_then(Value::as_str);
+        let result = self
+            .source
+            .space_videos(&mid, page, page_size, order, keyword)
+            .await?;
+        self.remember_summaries(&result.items);
+        let items = result
+            .items
+            .iter()
+            .map(|item| self.video_summary_dto(item))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!({
+            "mid": result.mid,
+            "items": items,
+            "page": result.page,
+            "pageSize": result.page_size,
+            "total": result.total,
+            "hasMore": result.has_more,
+        }))
+    }
+
+    async fn danmaku_list(&self, payload: &Value) -> Result<Value, HostError> {
+        let cid = optional_u64_field(payload, "cid")
+            .or_else(|| optional_u64_field(payload, "partId"))
+            .filter(|&value| value > 0)
+            .ok_or(HostError::InvalidPayload)?;
+        let items = self.source.danmaku_list(cid).await?;
+        let dtos: Vec<Value> = items
+            .into_iter()
+            .map(|item| {
+                json!({
+                    "id": item.id,
+                    "timeMs": item.time_ms,
+                    "mode": item.mode,
+                    "fontSize": item.font_size,
+                    "color": item.color,
+                    "timestamp": item.timestamp,
+                    "text": item.text,
+                })
+            })
+            .collect();
+        Ok(json!({ "cid": cid, "items": dtos }))
+    }
+
+    fn history_list(&self) -> Result<Value, HostError> {
+        let items = self
+            .store
+            .lock()
+            .expect("storage lock poisoned")
+            .load_watch_history()
+            .map_err(|error| HostError::Storage(error.to_string()))?;
+        let dtos: Vec<Value> = items
+            .iter()
+            .map(|item| self.watch_history_dto(item))
+            .collect();
+        Ok(json!({ "items": dtos }))
+    }
+
+    fn history_upsert(&self, payload: &Value) -> Result<Value, HostError> {
+        let video_id = string_field(payload, "videoId")?.trim().to_owned();
+        if video_id.is_empty() {
+            return Err(HostError::InvalidPayload);
+        }
+        let store = self.store.lock().expect("storage lock poisoned");
+        let existing = store
+            .load_watch_history()
+            .map_err(|error| HostError::Storage(error.to_string()))?
+            .into_iter()
+            .find(|item| item.video_id == video_id);
+        let (cached_detail, cached_cover) = {
+            let state = self.state.lock().expect("state lock poisoned");
+            (
+                state.videos.get(&video_id).cloned(),
+                state.cover_urls.get(&video_id).cloned(),
+            )
+        };
+        let raw_cover = payload
+            .get("coverUrl")
+            .or_else(|| payload.get("coverResourceId"))
+            .and_then(Value::as_str)
+            .and_then(|candidate| self.resolve_raw_cover_url(candidate))
+            .or_else(|| {
+                cached_detail
+                    .as_ref()
+                    .map(|detail| detail.summary.cover_url.clone())
+                    .filter(|url| !url.is_empty())
+            })
+            .or_else(|| cached_cover.filter(|url| !url.is_empty()))
+            .or_else(|| {
+                existing
+                    .as_ref()
+                    .map(|item| item.cover_url.clone())
+                    .filter(|url| !url.is_empty())
+            })
+            .unwrap_or_default();
+
+        let title = payload
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| cached_detail.as_ref().map(|d| d.summary.title.clone()))
+            .or_else(|| existing.as_ref().map(|item| item.title.clone()))
+            .unwrap_or_default();
+        let author_name = payload
+            .get("authorName")
+            .or_else(|| payload.get("creator"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| cached_detail.as_ref().map(|d| d.summary.creator.clone()))
+            .or_else(|| existing.as_ref().map(|item| item.author_name.clone()))
+            .unwrap_or_default();
+        let author_id = optional_string_or_u64(payload, "authorId")
+            .or_else(|| {
+                cached_detail.as_ref().and_then(|d| {
+                    d.author_id
+                        .clone()
+                        .or_else(|| d.summary.author_id.clone())
+                })
+            })
+            .or_else(|| existing.as_ref().and_then(|item| item.author_id.clone()));
+        let part_id = optional_string_or_u64(payload, "partId")
+            .or_else(|| existing.as_ref().and_then(|item| item.part_id.clone()));
+        let duration_ms = optional_u64_field(payload, "durationMs")
+            .filter(|&value| value > 0)
+            .or_else(|| {
+                cached_detail
+                    .as_ref()
+                    .map(|d| d.summary.duration_ms)
+                    .filter(|&value| value > 0)
+            })
+            .or_else(|| existing.as_ref().map(|item| item.duration_ms))
+            .unwrap_or(0);
+        let position_ms = optional_u64_field(payload, "positionMs")
+            .or_else(|| existing.as_ref().map(|item| item.position_ms))
+            .unwrap_or(0);
+        let watched_at = optional_u64_field(payload, "watchedAt")
+            .filter(|&value| value > 0)
+            .unwrap_or_else(now_ms);
+
+        let entry = StoredWatchHistoryItem {
+            video_id,
+            part_id,
+            title,
+            author_name,
+            author_id,
+            cover_url: raw_cover,
+            duration_ms,
+            position_ms,
+            watched_at,
+        };
+        let updated = store
+            .upsert_watch_history(entry.clone())
+            .map_err(|error| HostError::Storage(error.to_string()))?;
+        drop(store);
+        let item_dto = self.watch_history_dto(&entry);
+        let dtos: Vec<Value> = updated
+            .iter()
+            .map(|item| self.watch_history_dto(item))
+            .collect();
+        Ok(json!({ "item": item_dto, "items": dtos }))
+    }
+
+    fn history_remove(&self, payload: &Value) -> Result<Value, HostError> {
+        let video_id = string_field(payload, "videoId")?;
+        let items = self
+            .store
+            .lock()
+            .expect("storage lock poisoned")
+            .remove_watch_history(video_id)
+            .map_err(|error| HostError::Storage(error.to_string()))?;
+        let dtos: Vec<Value> = items
+            .iter()
+            .map(|item| self.watch_history_dto(item))
+            .collect();
+        Ok(json!({ "items": dtos }))
+    }
+
+    fn history_clear(&self) -> Result<Value, HostError> {
+        self.store
+            .lock()
+            .expect("storage lock poisoned")
+            .clear_watch_history()
+            .map_err(|error| HostError::Storage(error.to_string()))?;
+        Ok(json!({ "items": [] }))
+    }
+
+    fn resolve_raw_cover_url(&self, candidate: &str) -> Option<String> {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(upstream) = self.gateway.remote_url_for(trimmed) {
+            return Some(upstream);
+        }
+        if trimmed.starts_with(self.gateway.origin())
+            || trimmed.starts_with("http://127.0.0.1:")
+            || trimmed.starts_with("http://localhost:")
+        {
+            return None;
+        }
+        if trimmed.starts_with("https://")
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("//")
+        {
+            return Some(normalize_image_url(trimmed.to_owned()));
+        }
+        None
+    }
+
+    fn watch_history_dto(&self, item: &StoredWatchHistoryItem) -> Value {
+        let cover = self.proxy_image(&item.cover_url);
+        json!({
+            "videoId": item.video_id,
+            "partId": item.part_id,
+            "title": item.title,
+            "authorName": item.author_name,
+            "authorId": item.author_id,
+            "coverResourceId": cover,
+            "durationMs": item.duration_ms,
+            "positionMs": item.position_ms,
+            "watchedAt": item.watched_at,
+        })
+    }
+
+    fn comment_item_dto(&self, item: &CommentItem) -> Value {
+        let avatar = self.proxy_image(&item.member_avatar);
+        let emotes: Vec<Value> = item
+            .emotes
+            .iter()
+            .filter_map(|emote| {
+                let url = self.proxy_image(&emote.url);
+                (!url.is_empty()).then(|| json!({ "text": emote.text, "url": url }))
+            })
+            .collect();
+        let pictures: Vec<String> = item
+            .pictures
+            .iter()
+            .map(|pic| self.proxy_image(pic))
+            .filter(|url| !url.is_empty())
+            .collect();
+        let replies_preview: Vec<Value> = item
+            .replies_preview
+            .iter()
+            .map(|sub| self.comment_item_dto(sub))
+            .collect();
+        json!({
+            "rpid": item.rpid,
+            "root": item.root,
+            "parent": item.parent,
+            "memberMid": item.member_mid,
+            "memberName": item.member_name,
+            "memberAvatar": avatar,
+            "memberLevel": item.member_level,
+            "isUp": item.is_up,
+            "isPinned": item.is_pinned,
+            "message": item.message,
+            "emotes": emotes,
+            "pictures": pictures,
+            "likeCount": item.like_count,
+            "liked": item.liked,
+            "replyCount": item.reply_count,
+            "ctime": item.ctime,
+            "location": item.location,
+            "repliesPreview": replies_preview,
+        })
+    }
+
     async fn detail(&self, payload: &Value) -> Result<Value, HostError> {
         let video_id = string_field(payload, "videoId")?;
         let detail = self.source.detail(video_id).await?;
         let dto = self.video_detail_dto(&detail)?;
-        self.state
-            .lock()
-            .expect("state lock poisoned")
-            .videos
-            .insert(video_id.to_owned(), detail);
+        self.remember_detail(video_id, detail);
         Ok(dto)
     }
 
     fn video_summary_dto(&self, video: &VideoSummary) -> Result<Value, HostError> {
-        let cover = self
-            .gateway
-            .register_remote(
-                &video.cover_url,
-                "image/jpeg",
-                self.source.session().as_deref(),
-            )
-            .map_err(|error| HostError::Media(error.to_string()))?;
+        let cover = self.proxy_image(&video.cover_url);
+        let author_avatar = self.proxy_opt_image(video.author_avatar.as_deref());
         Ok(json!({
             "id": video.bvid,
             "bvid": video.bvid,
+            "aid": video.aid,
             "title": video.title,
             "creator": video.creator,
+            "authorId": video.author_id,
+            "authorAvatar": author_avatar,
             "durationMs": video.duration_ms,
             "playCount": video.play_count,
+            "danmakuCount": video.danmaku_count,
+            "pubdate": video.pubdate,
+            "rcmdReason": video.rcmd_reason,
             "coverResourceId": cover,
             "tone": "blue",
         }))
@@ -364,8 +1022,45 @@ impl NativeHost {
 
     fn video_detail_dto(&self, detail: &VideoDetail) -> Result<Value, HostError> {
         let mut summary = self.video_summary_dto(&detail.summary)?;
+        let author_avatar = self.proxy_opt_image(
+            detail
+                .author_avatar
+                .as_deref()
+                .or(detail.summary.author_avatar.as_deref()),
+        );
         let object = summary.as_object_mut().expect("summary is an object");
         object.insert("description".into(), json!(detail.description));
+        object.insert("aid".into(), json!(detail.aid.or(detail.summary.aid)));
+        object.insert(
+            "authorId".into(),
+            json!(detail.author_id.as_deref().or(detail.summary.author_id.as_deref())),
+        );
+        object.insert("authorAvatar".into(), json!(author_avatar));
+        object.insert(
+            "pubdate".into(),
+            json!(detail.pubdate.or(detail.summary.pubdate)),
+        );
+        object.insert(
+            "stats".into(),
+            json!(detail.stats.as_ref().map(|stats| json!({
+                "view": stats.view,
+                "like": stats.like,
+                "coin": stats.coin,
+                "favorite": stats.favorite,
+                "reply": stats.reply,
+                "danmaku": stats.danmaku,
+                "share": stats.share,
+            }))),
+        );
+        object.insert(
+            "relation".into(),
+            json!(detail.relation.as_ref().map(|relation| json!({
+                "liked": relation.liked,
+                "coined": relation.coined,
+                "favorited": relation.favorited,
+                "following": relation.following,
+            }))),
+        );
         object.insert(
             "parts".into(),
             json!(
@@ -384,14 +1079,7 @@ impl NativeHost {
     }
 
     fn favorite_video_dto(&self, video: &StoredFavoriteVideo) -> Result<Value, HostError> {
-        let cover = self
-            .gateway
-            .register_remote(
-                &video.cover_url,
-                "image/jpeg",
-                self.source.session().as_deref(),
-            )
-            .map_err(|error| HostError::Media(error.to_string()))?;
+        let cover = self.proxy_image(&video.cover_url);
         Ok(json!({
             "id": video.id,
             "bvid": video.bvid,
@@ -521,6 +1209,25 @@ impl NativeHost {
         if let Some(value) = payload.get("followSystem").and_then(Value::as_bool) {
             settings.follow_system = value;
         }
+
+        for key in ["themeMode", "autoNext", "playMode", "danmaku", "audioEffects"] {
+            if let Some(value) = payload.get(key) {
+                if value.is_null() {
+                    settings.extra.remove(key);
+                } else {
+                    settings.extra.insert(key.to_owned(), value.clone());
+                }
+            }
+        }
+
+        if let Some(theme_mode) = payload.get("themeMode").and_then(Value::as_str) {
+            match theme_mode {
+                "system" => settings.follow_system = true,
+                "light" | "dark" => settings.follow_system = false,
+                _ => {}
+            }
+        }
+
         store
             .save_settings(&settings)
             .map_err(|error| HostError::Storage(error.to_string()))?;
@@ -559,10 +1266,17 @@ fn favorite_dto(node: &miaobb_native_core::domain::favorites::FavoriteNode) -> V
 }
 
 fn settings_dto(settings: &AppSettings) -> Value {
-    json!({
-        "resumePlayback": settings.resume_playback,
-        "followSystem": settings.follow_system,
-    })
+    let mut object = serde_json::Map::new();
+    object.insert("resumePlayback".into(), json!(settings.resume_playback));
+    object.insert("followSystem".into(), json!(settings.follow_system));
+    for key in ["themeMode", "autoNext", "playMode", "danmaku", "audioEffects"] {
+        if let Some(value) = settings.extra.get(key)
+            && !value.is_null()
+        {
+            object.insert(key.to_owned(), value.clone());
+        }
+    }
+    Value::Object(object)
 }
 
 fn retain_referenced_videos(
@@ -587,7 +1301,7 @@ fn retain_referenced_videos(
 fn error_dto(error:&HostError)->HybridErrorDto {
     let (code,category,retryable,action)=match error {
         HostError::InvalidRequest(_)|HostError::InvalidPayload=>("INVALID_REQUEST","validation",false,None),
-        HostError::Source(SourceError::NotAuthenticated)=>("AUTH_REQUIRED","auth",false,Some("login")),
+        HostError::Source(SourceError::NotAuthenticated)|HostError::Source(SourceError::Bilibili(BilibiliError::NotAuthenticated))=>("AUTH_REQUIRED","auth",false,Some("login")),
         HostError::Source(_)=>("SOURCE_ERROR","source",true,Some("retry")),
         HostError::Storage(_)|HostError::Favorite(_)=>("STORAGE_ERROR","storage",false,None),
         HostError::Media(_)=>("MEDIA_ERROR","media",true,Some("retry")),
@@ -616,5 +1330,22 @@ fn bump(state: &mut HostState) {
     state.revision += 1;
 }
 
+
+fn optional_u64_field(payload: &Value, name: &str) -> Option<u64> {
+    let value = payload.get(name)?;
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+fn optional_string_or_u64(payload: &Value, name: &str) -> Option<String> {
+    let value = payload.get(name)?;
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| value.as_u64().map(|n| n.to_string()))
+}
 
 fn now_ms()->u64 {std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64}

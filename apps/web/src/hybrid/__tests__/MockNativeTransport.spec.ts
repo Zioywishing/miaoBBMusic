@@ -74,4 +74,49 @@ describe('MockNativeTransport', () => {
     const transport = new MockNativeTransport()
     await expect(transport.request('missing.method' as never, {} as never)).rejects.toMatchObject({ code: 'METHOD_NOT_FOUND' })
   })
+
+  it('supports Wave 1/2B feed, comments, interact, space, danmaku, search meta, and watch history RPCs', async () => {
+    const transport = new MockNativeTransport()
+
+    const feed = await transport.request('feed.recommended', { category: 'live', page: 1, freshIdx: 1 })
+    expect(feed.items).toHaveLength(6)
+    expect(feed.hasMore).toBe(true)
+
+    const related = await transport.request('video.related', { videoId: 'video-1' })
+    expect(related.items.every((item) => item.id !== 'video-1')).toBe(true)
+
+    await expect(transport.request('video.interact', { videoId: 'video-1', action: 'coin', multiply: 2, selectLike: true }))
+      .resolves.toMatchObject({ liked: true, coined: 2 })
+    await expect(transport.request('video.interact', { videoId: 'video-1', action: 'unlike' }))
+      .resolves.toMatchObject({ liked: false })
+    await expect(transport.request('video.interact', { targetMid: '10002', action: 'follow' }))
+      .resolves.toMatchObject({ following: true })
+    await expect(transport.request('video.interact', { targetMid: '10002', action: 'unfollow' }))
+      .resolves.toMatchObject({ following: false })
+
+    const comments = await transport.request('comments.list', { videoId: 'video-1', sort: 'time' })
+    expect(comments.items.length).toBeGreaterThan(0)
+    const posted = await transport.request('comments.post', { videoId: 'video-1', message: '顶一个', root: comments.pinned!.rpid })
+    expect(posted.comment.root).toBe(comments.pinned!.rpid)
+
+    const profile = await transport.request('space.profile', { mid: '10001' })
+    expect(profile.name).toBe('音乐现场')
+    await expect(transport.request('space.profile', { mid: 'missing' })).rejects.toMatchObject({ code: 'SPACE_NOT_FOUND' })
+
+    const videos = await transport.request('space.videos', { mid: '10001', order: 'stow', keyword: '晴天' })
+    expect(videos.items.every((item) => item.title.includes('晴天'))).toBe(true)
+
+    const dm = await transport.request('danmaku.list', { cid: 2048 })
+    expect(dm.cid).toBe(2048)
+    expect(dm.items.length).toBeGreaterThan(0)
+
+    expect((await transport.request('search.hot', {})).items.length).toBeGreaterThan(0)
+    expect((await transport.request('search.suggest', { term: '' })).items).toEqual([])
+    expect((await transport.request('search.suggest', { term: '夜曲' })).items.length).toBeGreaterThan(0)
+
+    const updated = await transport.request('history.upsert', { videoId: 'video-3', positionMs: 12_345 })
+    expect(updated.item.positionMs).toBe(12_345)
+    await expect(transport.request('history.remove', { videoId: 'video-3' })).resolves.toBeTruthy()
+    await expect(transport.request('history.clear', {})).resolves.toEqual({ items: [] })
+  })
 })

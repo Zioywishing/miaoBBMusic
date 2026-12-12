@@ -1,11 +1,190 @@
-import type { BootstrapSnapshotDto, NativeMethodMap as CoreWireMethods } from './generated/hybrid'
+import type {
+  BootstrapSnapshotDto,
+  NativeMethodMap as CoreWireMethods,
+  SettingsDto as BaseSettingsDto,
+  SettingsPatchDto as BaseSettingsPatchDto,
+  VideoDetailDto as BaseVideoDetailDto,
+  VideoSummaryDto as BaseVideoSummaryDto,
+} from './generated/hybrid'
 import type { PluginMethodMap } from './plugin-methods'
-import type { WebPlayerMethods } from './player'
+import type { AudioEffectsConfig, WebPlayerMethods } from './player'
 
-export type CoreSnapshotDto = Pick<BootstrapSnapshotDto, 'platform' | 'auth' | 'favorites' | 'favoriteVideos' | 'settings' | 'player' | 'revision'>
-export interface StorageUsageDto { mediaCacheBytes: number; totalBytes: number }
-type CoreMethods = Pick<CoreWireMethods, 'system.handshake' | 'auth.startQrLogin' | 'auth.pollQrLogin' | 'auth.logout' | 'search.videos' | 'video.getDetail' | 'favorite.createFolder' | 'favorite.addVideo' | 'favorite.removeVideo' | 'favorite.renameNode' | 'favorite.deleteNode' | 'settings.update' | 'cache.clear'>
+export type ThemeModeDto = 'system' | 'light' | 'dark'
+export type PlayModeDto = 'order' | 'single' | 'loop' | 'shuffle'
+export type FeedCategoryDto = 'rcmd' | 'popular' | 'music' | 'cover' | 'performance' | 'live'
+export type CommentSortDto = 'hot' | 'time'
+export type SpaceVideoOrderDto = 'pubdate' | 'click' | 'stow'
+export type VideoInteractActionDto = 'like' | 'unlike' | 'coin' | 'triple' | 'follow' | 'unfollow'
+
+export interface DanmakuSettingsDto {
+  enabled: boolean
+  opacity: number
+  area: number
+  fontSize: number
+  speed: number
+  blockTop: boolean
+  blockBottom: boolean
+  blockScroll: boolean
+}
+
+export interface SettingsDto extends BaseSettingsDto {
+  themeMode?: ThemeModeDto
+  autoNext?: boolean
+  playMode?: PlayModeDto
+  danmaku?: DanmakuSettingsDto
+  audioEffects?: AudioEffectsConfig
+}
+
+export interface SettingsPatchDto extends BaseSettingsPatchDto {
+  themeMode?: ThemeModeDto | null
+  autoNext?: boolean | null
+  playMode?: PlayModeDto | null
+  danmaku?: DanmakuSettingsDto | null
+  audioEffects?: AudioEffectsConfig | null
+}
+
+export interface VideoStatsDto {
+  view: number
+  like: number
+  coin: number
+  favorite: number
+  reply: number
+  danmaku: number
+  share: number
+}
+
+export interface VideoRelationDto {
+  liked: boolean
+  coined: number
+  favorited: boolean
+  following: boolean
+}
+
+export interface VideoSummaryDto extends BaseVideoSummaryDto {
+  aid?: number | null
+  authorId?: string | null
+  authorAvatar?: string | null
+  danmakuCount?: number | null
+  pubdate?: number | null
+  rcmdReason?: string | null
+}
+
+export interface VideoDetailDto extends BaseVideoDetailDto {
+  aid?: number | null
+  authorId?: string | null
+  authorAvatar?: string | null
+  danmakuCount?: number | null
+  pubdate?: number | null
+  rcmdReason?: string | null
+  stats?: VideoStatsDto | null
+  relation?: VideoRelationDto | null
+}
+
+export interface EnrichedSearchPageDto {
+  items: VideoSummaryDto[]
+  nextCursor: string
+  total: number
+}
+
+export interface CommentEmoteDto {
+  text: string
+  url: string
+}
+
+export interface CommentItemDto {
+  rpid: number
+  root: number
+  parent: number
+  memberMid: string
+  memberName: string
+  memberAvatar: string
+  memberLevel: number
+  isUp: boolean
+  isPinned: boolean
+  message: string
+  emotes: CommentEmoteDto[]
+  pictures: string[]
+  likeCount: number
+  liked: boolean
+  replyCount: number
+  ctime: number
+  location: string | null
+  repliesPreview: CommentItemDto[]
+}
+
+export interface WatchHistoryItemDto {
+  videoId: string
+  partId: string | null
+  title: string
+  authorName: string
+  authorId: string | null
+  coverResourceId: string
+  durationMs: number
+  positionMs: number
+  watchedAt: number
+}
+
+export interface SpaceProfileDto {
+  mid: string
+  name: string
+  avatarResourceId: string
+  sign: string
+  level: number
+  fans: number
+  followingCount: number
+  archiveCount: number
+  likeNum: number
+  topPhotoResourceId: string | null
+  following: boolean
+}
+
+export interface DanmakuItemDto {
+  id: string
+  timeMs: number
+  mode: number
+  fontSize: number
+  color: string
+  timestamp: number
+  text: string
+}
+
+export interface HotSearchItemDto {
+  keyword: string
+  showName: string
+  iconResourceId: string | null
+  position: number
+}
+
+export type CoreSnapshotDto = Omit<
+  Pick<BootstrapSnapshotDto, 'platform' | 'auth' | 'favorites' | 'favoriteVideos' | 'settings' | 'player' | 'revision'>,
+  'settings'
+> & {
+  settings: SettingsDto
+}
+
+export interface StorageUsageDto {
+  mediaCacheBytes: number
+  totalBytes: number
+}
+
+type CoreMethods = Pick<
+  CoreWireMethods,
+  | 'system.handshake'
+  | 'auth.startQrLogin'
+  | 'auth.pollQrLogin'
+  | 'auth.logout'
+  | 'favorite.createFolder'
+  | 'favorite.addVideo'
+  | 'favorite.removeVideo'
+  | 'favorite.renameNode'
+  | 'favorite.deleteNode'
+  | 'cache.clear'
+>
+
 export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayerMethods {
+  'search.videos': { request: { query: string; cursor: string }; response: EnrichedSearchPageDto }
+  'video.getDetail': { request: { videoId: string }; response: VideoDetailDto }
+  'settings.update': { request: SettingsPatchDto; response: SettingsDto }
   'window.fullscreen': { request: { fullscreen: boolean; restore?: boolean }; response: { fullscreen: boolean; locked?: boolean } }
   'media.resolve': { request: { videoId: string; partId: string; quality?: number; audioQuality?: number }; response: { sourceId: string; videoUrl: string; audioUrl: string; durationMs: number; contentIdentity: unknown } }
   'media.release': { request: { sourceId: string }; response: { released: boolean } }
@@ -15,7 +194,111 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'app.getRawSnapshot': { request: Record<string, never>; response: { stored: Record<string, unknown>; environment: Record<string, unknown>; volatile: Record<string, unknown> } }
   'app.getStoredState': { request: { key: string }; response: { key: string; value: unknown } }
   'system.getEnvironment': { request: Record<string, never>; response: { platform: string; dataDirectory: string; pluginSdk: string; conditions: { charging?: boolean; unmetered?: boolean | null; idle?: boolean; connected?: boolean | null; interactive?: boolean; powerSave?: boolean; backgroundAllowed?: boolean; [key: string]: unknown } } }
+
+  // Feed & recommendations
+  'feed.recommended': {
+    request: { category?: FeedCategoryDto; page?: number; freshIdx?: number }
+    response: { category: string; items: VideoSummaryDto[]; page: number; freshIdx: number; hasMore: boolean }
+  }
+  'video.related': {
+    request: { videoId: string }
+    response: { videoId: string; items: VideoSummaryDto[] }
+  }
+  'video.interact': {
+    request: { videoId?: string; action: VideoInteractActionDto; multiply?: number; selectLike?: boolean; targetMid?: string }
+    response: { action: string; liked: boolean | null; coined: number | null; favorited: boolean | null; following: boolean | null; message: string | null }
+  }
+
+  // Comments
+  'comments.list': {
+    request: { videoId?: string; aid?: number; sort?: CommentSortDto; next?: number; offset?: string }
+    response: { aid: number; total: number; next: number; nextOffset: string | null; isEnd: boolean; pinned: CommentItemDto | null; items: CommentItemDto[] }
+  }
+  'comments.replies': {
+    request: { videoId?: string; aid?: number; root: number; page?: number; pageSize?: number }
+    response: { aid: number; root: CommentItemDto | null; items: CommentItemDto[]; page: number; pageSize: number; total: number; hasMore: boolean }
+  }
+  'comments.post': {
+    request: { videoId?: string; aid?: number; message: string; root?: number; parent?: number }
+    response: { comment: CommentItemDto }
+  }
+  'comments.like': {
+    request: { videoId?: string; aid?: number; rpid: number; liked: boolean }
+    response: { rpid: number; liked: boolean }
+  }
+
+  // Creator Space
+  'space.profile': {
+    request: { mid: string }
+    response: SpaceProfileDto
+  }
+  'space.videos': {
+    request: { mid: string; page?: number; pageSize?: number; order?: SpaceVideoOrderDto; keyword?: string }
+    response: { mid: string; items: VideoSummaryDto[]; page: number; pageSize: number; total: number; hasMore: boolean }
+  }
+
+  // Danmaku
+  'danmaku.list': {
+    request: { cid?: number | string; partId?: string }
+    response: { cid: number; items: DanmakuItemDto[] }
+  }
+
+  // Search metadata & history
+  'search.hot': {
+    request: Record<string, never>
+    response: { items: HotSearchItemDto[] }
+  }
+  'search.suggest': {
+    request: { term: string }
+    response: { term: string; items: string[] }
+  }
+  'search.history.list': {
+    request: Record<string, never>
+    response: { items: string[] }
+  }
+  'search.history.add': {
+    request: { keyword: string }
+    response: { items: string[] }
+  }
+  'search.history.remove': {
+    request: { keyword: string }
+    response: { items: string[] }
+  }
+  'search.history.clear': {
+    request: Record<string, never>
+    response: { items: string[] }
+  }
+
+  // Watch history
+  'history.list': {
+    request: Record<string, never>
+    response: { items: WatchHistoryItemDto[] }
+  }
+  'history.upsert': {
+    request: {
+      videoId: string
+      partId?: string | null
+      title?: string
+      authorName?: string
+      authorId?: string | null
+      coverUrl?: string
+      coverResourceId?: string
+      durationMs?: number
+      positionMs?: number
+      watchedAt?: number
+    }
+    response: { item: WatchHistoryItemDto; items: WatchHistoryItemDto[] }
+  }
+  'history.remove': {
+    request: { videoId: string }
+    response: { items: WatchHistoryItemDto[] }
+  }
+  'history.clear': {
+    request: Record<string, never>
+    response: { items: WatchHistoryItemDto[] }
+  }
 }
+
 export type NativeMethod = keyof NativeMethodMap
 export type RequestOf<M extends NativeMethod> = NativeMethodMap[M]['request']
 export type ResponseOf<M extends NativeMethod> = NativeMethodMap[M]['response']

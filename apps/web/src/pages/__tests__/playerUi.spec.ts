@@ -97,3 +97,135 @@ it('commits native keyboard range input without requiring a pointer gesture', as
 
 
 it('closes the plugin list with Escape after a list reorder or child page removed focus',async()=>{const view=mount(PlayerView,{props,global:{stubs:{WebVideoSurface:true}},slots:{plugins:'<button>Effect</button>'},attachTo:document.body});await view.get('[aria-label="插件列表"]').trigger('click');(document.activeElement as HTMLElement|null)?.blur();document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await view.vm.$nextTick();expect(view.find('[role=dialog]').exists()).toBe(false);view.unmount()})
+
+it('opens EQ, Danmaku, Loop, Queue, and full 6-speed panels and renders A-B markers and auto-next pill', async () => {
+  const view = mount(PlayerView, {
+    props: {
+      ...props,
+      rate: 1,
+      danmakuSettings: { enabled: true, opacity: 0.85, area: 0.5, fontSize: 20, speed: 1, blockTop: false, blockBottom: false, blockScroll: false },
+      danmakuItems: [
+        { id: '1', timeMs: 1000, mode: 1, fontSize: 25, color: '#fff', text: 'A' },
+        { id: '2', timeMs: 2000, mode: 1, fontSize: 25, color: '#fff', text: 'B' },
+      ],
+      loopA: 10000,
+      loopB: 30000,
+      loopCount: 2,
+      parts: [
+        { partId: 'part', label: 'P1 现场', durationMs: 60000 },
+        { partId: 'part-2', label: 'P2 返场', durationMs: 65000 },
+      ],
+      queueItems: [{ videoId: 'video', partId: 'part', title: 'Video', authorName: 'Author', durationMs: 60000 }],
+      currentQueueIndex: 0,
+      autoNextTarget: { videoId: 'next-video', title: '下一首现场', authorName: 'Band' },
+      autoNextSeconds: 3,
+    },
+    global: { stubs: { WebVideoSurface: true, DanmakuOverlay: true } },
+    attachTo: document.body,
+  })
+
+  // Timeline A-B loop highlight and pins
+  expect(view.find('.timeline-loop-range').exists()).toBe(true)
+  expect(view.findAll('.timeline-pin')).toHaveLength(2)
+
+  // Auto-next pill actions
+  expect(view.find('.auto-next-pill').text()).toContain('即将播放：下一首现场 (3s)')
+  await view.find('.auto-next-pill .pill-btn.primary').trigger('click')
+  expect(view.emitted('confirmAutoNext')).toHaveLength(1)
+  await view.findAll('.auto-next-pill .pill-btn')[1]!.trigger('click')
+  expect(view.emitted('cancelAutoNext')).toHaveLength(1)
+
+  // Full 6 speeds
+  await view.get('[aria-label="播放速度"]').trigger('click')
+  expect(view.findAll('[role="option"]').map((o) => o.text())).toEqual(['0.5×', '0.75×', '1×', '1.25×', '1.5×', '2×'])
+  await view.findAll('[role="option"]')[1]!.trigger('click')
+  expect(view.emitted('rate')).toEqual([[0.75]])
+
+  // EQ panel
+  await view.get('[aria-label="关闭插件"]').trigger('click')
+  await view.get('[aria-label="均衡器"]').trigger('click')
+  expect(view.text()).toContain('音效增强')
+  await view.findAll('.preset-chip').find((c) => c.text() === '人声')!.trigger('click')
+  expect(view.emitted('updateAudioEffects')?.[0]?.[0]).toMatchObject({ preset: 'vocal' })
+
+  // Danmaku quick toggle and panel
+  await view.get('[aria-label="关闭插件"]').trigger('click')
+  await view.get('[aria-label="开关弹幕"]').trigger('click')
+  expect(view.emitted('toggleDanmaku')).toHaveLength(1)
+  await view.get('[aria-label="弹幕设置"]').trigger('click')
+  expect(view.text()).toContain('共 2 条弹幕')
+
+  // Loop panel
+  await view.get('[aria-label="关闭插件"]').trigger('click')
+  await view.get('[aria-label="区间循环"]').trigger('click')
+  expect(view.text()).toContain('已循环 2 次')
+
+  // Queue panel
+  await view.get('[aria-label="关闭插件"]').trigger('click')
+  await view.get('[aria-label="播放队列"]').trigger('click')
+  expect(view.text()).toContain('分 P (2)')
+  await view.get('[aria-label="切换播放模式"]').trigger('click')
+  expect(view.emitted('cyclePlayMode')).toHaveLength(1)
+
+  view.unmount()
+})
+
+it('uses touch-friendly tap to reveal/hide controls without pausing and double-tap thirds to seek ±10s', async () => {
+  vi.useFakeTimers()
+  const view = mount(PlayerView, { props, global: { stubs: { WebVideoSurface: true } }, attachTo: document.body })
+  const stage = view.get('.stage-surface')
+  vi.spyOn(stage.element, 'getBoundingClientRect').mockReturnValue({
+    x: 0, y: 0, left: 0, top: 0, right: 900, bottom: 500, width: 900, height: 500, toJSON: () => ({}),
+  })
+  const touchTap = async (clientX: number, clientY = 250) => {
+    for (const type of ['pointerdown', 'pointerup'] as const) {
+      const ev = new MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY })
+      Object.defineProperty(ev, 'pointerType', { value: 'touch' })
+      stage.element.dispatchEvent(ev)
+    }
+    await view.vm.$nextTick()
+  }
+
+  // Hide controls first
+  await vi.advanceTimersByTimeAsync(2500)
+  expect(view.classes()).toContain('controls-hidden')
+
+  // Touch tap when hidden reveals controls WITHOUT emitting toggle
+  await touchTap(450)
+  await stage.trigger('click')
+  expect(view.classes()).not.toContain('controls-hidden')
+  expect(view.emitted('toggle')).toBeUndefined()
+
+  // Single touch tap when controls are visible hides controls after 240ms without pausing
+  await vi.advanceTimersByTimeAsync(350)
+  await touchTap(450)
+  await vi.advanceTimersByTimeAsync(250)
+  expect(view.classes()).toContain('controls-hidden')
+  expect(view.emitted('toggle')).toBeUndefined()
+
+  // Reveal again, then double-tap right third seeks +10s with HUD toast
+  await vi.advanceTimersByTimeAsync(350)
+  await touchTap(450)
+  await vi.advanceTimersByTimeAsync(350)
+  await touchTap(800)
+  await vi.advanceTimersByTimeAsync(120)
+  await touchTap(800)
+  expect(view.emitted('seek')).toEqual([[20000]])
+  expect(view.find('.hud-toast').text()).toBe('快进 10s')
+
+  // Double-tap left third seeks -10s with HUD toast
+  await vi.advanceTimersByTimeAsync(350)
+  await touchTap(100)
+  await vi.advanceTimersByTimeAsync(120)
+  await touchTap(100)
+  expect(view.emitted('seek')).toEqual([[20000], [0]])
+  expect(view.find('.hud-toast').text()).toBe('快退 10s')
+
+  // Desktop mouse click after touch cooldown toggles playback
+  await vi.advanceTimersByTimeAsync(500)
+  await stage.trigger('click')
+  expect(view.emitted('toggle')).toHaveLength(1)
+
+  view.unmount()
+  expect(vi.getTimerCount()).toBe(0)
+})

@@ -177,3 +177,131 @@ async fn released_registration_rejects_new_requests_without_touching_other_media
     );
     task.abort();
 }
+
+#[tokio::test]
+async fn deduplicates_remote_registrations_by_url_and_cookie() {
+    let gateway = NativeMediaGateway::bind_local().await.unwrap();
+    let first = gateway
+        .register_remote("https://i0.hdslb.com/bfs/face/avatar.jpg", "image/jpeg", None)
+        .unwrap();
+    let second = gateway
+        .register_remote("https://i0.hdslb.com/bfs/face/avatar.jpg", "image/jpeg", None)
+        .unwrap();
+    assert_eq!(first, second);
+    assert_eq!(gateway.entry_count(), 1);
+    assert_eq!(
+        gateway.remote_url_for(&first).as_deref(),
+        Some("https://i0.hdslb.com/bfs/face/avatar.jpg")
+    );
+
+    let bili_a = gateway
+        .register_remote(
+            "https://api.bilibili.com/cover.jpg",
+            "image/jpeg",
+            Some("SESSDATA=alpha"),
+        )
+        .unwrap();
+    let bili_a_dup = gateway
+        .register_remote(
+            "https://api.bilibili.com/cover.jpg",
+            "image/jpeg",
+            Some("SESSDATA=alpha"),
+        )
+        .unwrap();
+    let bili_b = gateway
+        .register_remote(
+            "https://api.bilibili.com/cover.jpg",
+            "image/jpeg",
+            Some("SESSDATA=beta"),
+        )
+        .unwrap();
+    assert_eq!(bili_a, bili_a_dup);
+    assert_ne!(bili_a, bili_b);
+    assert_eq!(gateway.entry_count(), 3);
+}
+
+#[tokio::test]
+async fn evicts_oldest_entries_when_registry_reaches_capacity() {
+    let gateway = NativeMediaGateway::bind_local_with_max_entries(3).await.unwrap();
+    let u1 = gateway
+        .register_remote("https://i0.hdslb.com/1.jpg", "image/jpeg", None)
+        .unwrap();
+    let u2 = gateway
+        .register_remote("https://i0.hdslb.com/2.jpg", "image/jpeg", None)
+        .unwrap();
+    let u3 = gateway
+        .register_remote("https://i0.hdslb.com/3.jpg", "image/jpeg", None)
+        .unwrap();
+    // Touch u1 by re-registering it so u2 becomes the oldest unused entry.
+    let u1_again = gateway
+        .register_remote("https://i0.hdslb.com/1.jpg", "image/jpeg", None)
+        .unwrap();
+    assert_eq!(u1, u1_again);
+    assert_eq!(gateway.entry_count(), 3);
+
+    let u4 = gateway
+        .register_remote("https://i0.hdslb.com/4.jpg", "image/jpeg", None)
+        .unwrap();
+    assert_eq!(gateway.entry_count(), 3);
+    assert!(gateway.contains_registration(&u1));
+    assert!(!gateway.contains_registration(&u2));
+    assert!(gateway.contains_registration(&u3));
+    assert!(gateway.contains_registration(&u4));
+}
+
+#[tokio::test]
+async fn preserves_upstream_content_type_and_falls_back_on_octet_stream() {
+    use reqwest::header::{CONTENT_TYPE, HeaderMap};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/emote.webp"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "image/webp")
+                .set_body_bytes(b"RIFFWEBP".to_vec()),
+        )
+        .mount(&upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/fallback.jpg"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/octet-stream")
+                .set_body_bytes(b"JPEGDATA".to_vec()),
+        )
+        .mount(&upstream)
+        .await;
+
+    let gateway = Arc::new(NativeMediaGateway::bind_local().await.unwrap());
+    let webp_url = gateway
+        .register_remote_headers(
+            &format!("{}/emote.webp", upstream.uri()),
+            "image/jpeg",
+            HeaderMap::new(),
+        )
+        .unwrap();
+    let fallback_url = gateway
+        .register_remote_headers(
+            &format!("{}/fallback.jpg", upstream.uri()),
+            "image/jpeg",
+            HeaderMap::new(),
+        )
+        .unwrap();
+    let server = gateway.clone();
+    let task = tokio::spawn(async move { server.serve().await });
+
+    let resp_webp = reqwest::get(webp_url).await.unwrap();
+    assert_eq!(resp_webp.status(), 200);
+    assert_eq!(resp_webp.headers()[CONTENT_TYPE], "image/webp");
+    assert_eq!(resp_webp.bytes().await.unwrap().as_ref(), b"RIFFWEBP");
+
+    let resp_fallback = reqwest::get(fallback_url).await.unwrap();
+    assert_eq!(resp_fallback.status(), 200);
+    assert_eq!(resp_fallback.headers()[CONTENT_TYPE], "image/jpeg");
+    assert_eq!(resp_fallback.bytes().await.unwrap().as_ref(), b"JPEGDATA");
+
+    task.abort();
+}

@@ -1,20 +1,30 @@
-use std::collections::BTreeMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use md5::{Digest, Md5};
 use reqwest::Client;
 use reqwest::cookie::{CookieStore, Jar};
-use reqwest::header::{HeaderMap, HeaderValue, ORIGIN, REFERER};
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue, ORIGIN, REFERER};
+use serde::de::{DeserializeOwned, Deserializer};
 use serde::Deserialize;
-use std::sync::Arc;
+use serde_json::Value;
 use thiserror::Error;
 
 use crate::domain::catalog::{
-    MediaStream, PlayStreams, SearchPage, VideoDetail, VideoPart, VideoSummary,
+    CommentEmote, CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, FeedPage,
+    HotSearchItem, InteractResult, MediaStream, PlayStreams, SearchPage, SpaceProfile,
+    SpaceVideosPage, VideoDetail, VideoPart, VideoRelation, VideoStats, VideoSummary,
 };
 use crate::infrastructure::http::webpki_client_builder;
 
 const DEFAULT_API_ORIGIN: &str = "https://api.bilibili.com";
+const DEFAULT_PASSPORT_ORIGIN: &str = "https://passport.bilibili.com";
+const DEFAULT_SUGGEST_ORIGIN: &str = "https://s.search.bilibili.com";
+const WBI_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_DANMAKU_ITEMS: usize = 3000;
 const MIXIN_KEY_ORDER: [usize; 64] = [
     46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19, 29,
     28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25,
@@ -54,6 +64,8 @@ pub enum BilibiliError {
     InvalidSystemTime,
     #[error("Bilibili WBI image keys are invalid")]
     InvalidWbiKey,
+    #[error("authentication required: login session with bili_jct is missing")]
+    NotAuthenticated,
 }
 
 pub struct BilibiliClient {
@@ -61,13 +73,16 @@ pub struct BilibiliClient {
     cookies: Arc<Jar>,
     api_origin: String,
     passport_origin: String,
+    suggest_origin: String,
+    wbi_cache: Mutex<Option<(Instant, WbiSigner)>>,
 }
 
 impl BilibiliClient {
     pub fn new() -> Result<Self, BilibiliError> {
         Self::with_origins_and_session(
             DEFAULT_API_ORIGIN.into(),
-            "https://passport.bilibili.com".into(),
+            DEFAULT_PASSPORT_ORIGIN.into(),
+            DEFAULT_SUGGEST_ORIGIN.into(),
             None,
         )
     }
@@ -75,18 +90,27 @@ impl BilibiliClient {
     pub fn with_session(session: Option<&str>) -> Result<Self, BilibiliError> {
         Self::with_origins_and_session(
             DEFAULT_API_ORIGIN.into(),
-            "https://passport.bilibili.com".into(),
+            DEFAULT_PASSPORT_ORIGIN.into(),
+            DEFAULT_SUGGEST_ORIGIN.into(),
             session,
         )
     }
 
     pub fn for_test(origin: String) -> Result<Self, BilibiliError> {
-        Self::with_origins_and_session(origin.clone(), origin, None)
+        Self::with_origins_and_session(origin.clone(), origin.clone(), origin, None)
+    }
+
+    pub fn for_test_with_session(
+        origin: String,
+        session: Option<&str>,
+    ) -> Result<Self, BilibiliError> {
+        Self::with_origins_and_session(origin.clone(), origin.clone(), origin, session)
     }
 
     fn with_origins_and_session(
         api_origin: String,
         passport_origin: String,
+        suggest_origin: String,
         session: Option<&str>,
     ) -> Result<Self, BilibiliError> {
         let cookies = Arc::new(Jar::default());
@@ -118,12 +142,30 @@ impl BilibiliClient {
             cookies,
             api_origin,
             passport_origin,
+            suggest_origin,
+            wbi_cache: Mutex::new(None),
         })
     }
 
     pub fn session(&self) -> Option<String> {
         let url = reqwest::Url::parse(&self.api_origin).ok()?;
         self.cookies.cookies(&url)?.to_str().ok().map(str::to_owned)
+    }
+
+    pub fn csrf_token(&self) -> Option<String> {
+        let session = self.session()?;
+        for part in session.split(';') {
+            let trimmed = part.trim();
+            if let Some((key, value)) = trimmed.split_once('=')
+                && key.trim() == "bili_jct"
+            {
+                let token = value.trim();
+                if !token.is_empty() {
+                    return Some(token.to_owned());
+                }
+            }
+        }
+        None
     }
 
     pub fn clear_session(&self) {
@@ -150,6 +192,30 @@ impl BilibiliClient {
                 );
             }
         }
+        if let Ok(mut cache) = self.wbi_cache.lock() {
+            *cache = None;
+        }
+    }
+
+    async fn post_form<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        params: &[(&str, String)],
+    ) -> Result<ApiResponse<T>, BilibiliError> {
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(params.iter().map(|(key, value)| (*key, value.as_str())))
+            .finish();
+        let response: ApiResponse<T> = self
+            .client
+            .post(self.api_url(path))
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(response)
     }
 
     pub async fn current_user(&self) -> Result<Option<CurrentUser>, BilibiliError> {
@@ -162,6 +228,13 @@ impl BilibiliClient {
             .json()
             .await?;
         let data = response.data_allow(&[-101])?;
+        if let Some(wbi) = data.wbi_img.as_ref()
+            && let (Some(img_key), Some(sub_key)) =
+                (key_from_url(&wbi.img_url), key_from_url(&wbi.sub_url))
+            && let Ok(mut cache) = self.wbi_cache.lock()
+        {
+            *cache = Some((Instant::now(), WbiSigner::new(&img_key, &sub_key)));
+        }
         if !data.is_login {
             return Ok(None);
         }
@@ -216,10 +289,7 @@ impl BilibiliClient {
         page: u32,
         signer: &WbiSigner,
     ) -> Result<SearchPage, BilibiliError> {
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| BilibiliError::InvalidSystemTime)?
-            .as_secs();
+        let timestamp = unix_timestamp()?;
         let page_value = page.to_string();
         let signed = signer.sign_at(
             &[
@@ -256,6 +326,12 @@ impl BilibiliClient {
     }
 
     pub async fn get_wbi_signer(&self) -> Result<WbiSigner, BilibiliError> {
+        if let Ok(cache) = self.wbi_cache.lock()
+            && let Some((fetched_at, signer)) = cache.as_ref()
+            && fetched_at.elapsed() < WBI_CACHE_TTL
+        {
+            return Ok(signer.clone());
+        }
         let response: ApiResponse<NavData> = self
             .client
             .get(self.api_url("/x/web-interface/nav"))
@@ -268,7 +344,11 @@ impl BilibiliClient {
         let wbi = data.wbi_img.ok_or(BilibiliError::InvalidWbiKey)?;
         let image_key = key_from_url(&wbi.img_url).ok_or(BilibiliError::InvalidWbiKey)?;
         let sub_key = key_from_url(&wbi.sub_url).ok_or(BilibiliError::InvalidWbiKey)?;
-        Ok(WbiSigner::new(&image_key, &sub_key))
+        let signer = WbiSigner::new(&image_key, &sub_key);
+        if let Ok(mut cache) = self.wbi_cache.lock() {
+            *cache = Some((Instant::now(), signer.clone()));
+        }
+        Ok(signer)
     }
 
     pub async fn get_video_detail(
@@ -287,6 +367,25 @@ impl BilibiliClient {
             .json()
             .await?;
         let data = response.data()?;
+        let author_id = data
+            .owner
+            .mid
+            .filter(|&mid| mid > 0)
+            .map(|mid| mid.to_string());
+        let author_avatar = data
+            .owner
+            .face
+            .filter(|face| !face.trim().is_empty())
+            .map(normalize_image_url);
+        let stats = VideoStats {
+            view: data.stat.view,
+            like: data.stat.like,
+            coin: data.stat.coin,
+            favorite: data.stat.favorite,
+            reply: data.stat.reply,
+            danmaku: data.stat.danmaku,
+            share: data.stat.share,
+        };
         Ok(VideoDetail {
             summary: VideoSummary {
                 bvid: data.bvid,
@@ -295,6 +394,12 @@ impl BilibiliClient {
                 duration_ms: data.duration * 1_000,
                 play_count: data.stat.view,
                 cover_url: normalize_image_url(data.pic),
+                aid: data.aid,
+                author_id: author_id.clone(),
+                author_avatar: author_avatar.clone(),
+                danmaku_count: Some(data.stat.danmaku),
+                pubdate: data.pubdate,
+                rcmd_reason: None,
             },
             description: data.desc,
             parts: data
@@ -307,6 +412,12 @@ impl BilibiliClient {
                     duration_ms: part.duration * 1_000,
                 })
                 .collect(),
+            aid: data.aid,
+            author_id,
+            author_avatar,
+            pubdate: data.pubdate,
+            stats: Some(stats),
+            relation: None,
         })
     }
 
@@ -392,6 +503,883 @@ impl BilibiliClient {
         })
     }
 
+    pub async fn recommended_feed(
+        &self,
+        category: &str,
+        page: u32,
+        fresh_idx: u32,
+    ) -> Result<FeedPage, BilibiliError> {
+        let page = page.max(1);
+        let fresh_idx = fresh_idx.max(1);
+        match category {
+            "rcmd" => {
+                if let Ok(feed) = self.fetch_rcmd_feed(page, fresh_idx).await
+                    && !feed.items.is_empty()
+                {
+                    return Ok(feed);
+                }
+                let mut fallback = self.fetch_popular_feed(page).await?;
+                fallback.category = "rcmd".into();
+                fallback.fresh_idx = fresh_idx;
+                Ok(fallback)
+            }
+            "popular" => self.fetch_popular_feed(page).await,
+            "music" => self.fetch_region_feed("music", 3, page).await,
+            "cover" => self.fetch_region_feed("cover", 31, page).await,
+            "performance" => self.fetch_region_feed("performance", 59, page).await,
+            "live" => self.fetch_region_feed("live", 29, page).await,
+            _ => {
+                let mut fallback = self.fetch_popular_feed(page).await?;
+                fallback.category = category.to_owned();
+                Ok(fallback)
+            }
+        }
+    }
+
+    async fn fetch_rcmd_feed(
+        &self,
+        page: u32,
+        fresh_idx: u32,
+    ) -> Result<FeedPage, BilibiliError> {
+        let signer = self.get_wbi_signer().await?;
+        let fresh_idx_str = fresh_idx.to_string();
+        let signed = signer.sign_at(
+            &[
+                ("ps", "20"),
+                ("fresh_type", "4"),
+                ("fresh_idx", &fresh_idx_str),
+                ("feed_version", "V8"),
+            ],
+            unix_timestamp()?,
+        );
+        let response: ApiResponse<RcmdFeedData> = self
+            .client
+            .get(self.api_url("/x/web-interface/wbi/index/top/feed/rcmd"))
+            .query(&parse_signed_query(&signed))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.data()?;
+        let items: Vec<VideoSummary> = data
+            .item
+            .into_iter()
+            .filter(|item| !item.bvid.is_empty())
+            .map(VideoSummary::from)
+            .collect();
+        let has_more = !items.is_empty();
+        Ok(FeedPage {
+            category: "rcmd".into(),
+            items,
+            page,
+            fresh_idx,
+            has_more,
+        })
+    }
+
+    async fn fetch_popular_feed(&self, page: u32) -> Result<FeedPage, BilibiliError> {
+        let response: ApiResponse<PopularFeedData> = self
+            .client
+            .get(self.api_url("/x/web-interface/popular"))
+            .query(&[("pn", page.to_string()), ("ps", "20".into())])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.data()?;
+        let items: Vec<VideoSummary> = data
+            .list
+            .into_iter()
+            .filter(|item| !item.bvid.is_empty())
+            .map(VideoSummary::from)
+            .collect();
+        let has_more = !data.no_more && !items.is_empty();
+        Ok(FeedPage {
+            category: "popular".into(),
+            items,
+            page,
+            fresh_idx: page,
+            has_more,
+        })
+    }
+
+    async fn fetch_region_feed(
+        &self,
+        category: &str,
+        rid: u32,
+        page: u32,
+    ) -> Result<FeedPage, BilibiliError> {
+        let region_result = self.fetch_dynamic_region(category, rid, page).await;
+        if let Ok(feed) = &region_result
+            && !feed.items.is_empty()
+        {
+            return region_result;
+        }
+        if page == 1
+            && let Ok(ranking) = self.fetch_ranking_v2(category, rid).await
+            && !ranking.items.is_empty()
+        {
+            return Ok(ranking);
+        }
+        if let Ok(ranked) = self.fetch_newlist_rank(category, rid, page).await
+            && !ranked.items.is_empty()
+        {
+            return Ok(ranked);
+        }
+        if let Ok(newlist) = self.fetch_newlist(category, rid, page).await
+            && !newlist.items.is_empty()
+        {
+            return Ok(newlist);
+        }
+        region_result
+    }
+
+    async fn fetch_newlist_rank(
+        &self,
+        category: &str,
+        rid: u32,
+        page: u32,
+    ) -> Result<FeedPage, BilibiliError> {
+        let now = unix_timestamp()?;
+        let time_to = yyyymmdd_from_unix_secs(now);
+        let time_from = yyyymmdd_from_unix_secs(now.saturating_sub(30 * 86_400));
+        let response: ApiResponse<NewlistRankData> = self
+            .client
+            .get(self.api_url("/x/web-interface/newlist_rank"))
+            .query(&[
+                ("main_ver", "v3".to_owned()),
+                ("search_type", "video".to_owned()),
+                ("view_type", "hot_rank".to_owned()),
+                ("copy_right", "-1".to_owned()),
+                ("new_web_tag", "1".to_owned()),
+                ("order", "click".to_owned()),
+                ("cate_id", rid.to_string()),
+                ("page", page.to_string()),
+                ("pagesize", "20".to_owned()),
+                ("time_from", time_from),
+                ("time_to", time_to),
+            ])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.data()?;
+        let items: Vec<VideoSummary> = data
+            .result
+            .into_iter()
+            .filter(|item| !item.bvid.is_empty())
+            .map(VideoSummary::from)
+            .collect();
+        let has_more = u64::from(page) * 20 < data.num_results && !items.is_empty();
+        Ok(FeedPage {
+            category: category.to_owned(),
+            items,
+            page,
+            fresh_idx: page,
+            has_more,
+        })
+    }
+
+    async fn fetch_newlist(
+        &self,
+        category: &str,
+        rid: u32,
+        page: u32,
+    ) -> Result<FeedPage, BilibiliError> {
+        let response: ApiResponse<RegionFeedData> = self
+            .client
+            .get(self.api_url("/x/web-interface/newlist"))
+            .query(&[
+                ("rid", rid.to_string()),
+                ("type", "0".into()),
+                ("pn", page.to_string()),
+                ("ps", "20".into()),
+            ])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.data()?;
+        let items: Vec<VideoSummary> = data
+            .archives
+            .into_iter()
+            .filter(|item| !item.bvid.is_empty())
+            .map(VideoSummary::from)
+            .collect();
+        let has_more = data
+            .page
+            .map(|p| u64::from(page) * u64::from(p.size.max(20)) < p.count)
+            .unwrap_or(!items.is_empty());
+        Ok(FeedPage {
+            category: category.to_owned(),
+            items,
+            page,
+            fresh_idx: page,
+            has_more,
+        })
+    }
+
+    async fn fetch_dynamic_region(
+        &self,
+        category: &str,
+        rid: u32,
+        page: u32,
+    ) -> Result<FeedPage, BilibiliError> {
+        let response: ApiResponse<RegionFeedData> = self
+            .client
+            .get(self.api_url("/x/web-interface/dynamic/region"))
+            .query(&[
+                ("rid", rid.to_string()),
+                ("pn", page.to_string()),
+                ("ps", "20".into()),
+            ])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.data()?;
+        let items: Vec<VideoSummary> = data
+            .archives
+            .into_iter()
+            .filter(|item| !item.bvid.is_empty())
+            .map(VideoSummary::from)
+            .collect();
+        let has_more = data
+            .page
+            .map(|p| u64::from(page) * u64::from(p.size.max(20)) < p.count)
+            .unwrap_or(!items.is_empty());
+        Ok(FeedPage {
+            category: category.to_owned(),
+            items,
+            page,
+            fresh_idx: page,
+            has_more,
+        })
+    }
+
+    async fn fetch_ranking_v2(&self, category: &str, rid: u32) -> Result<FeedPage, BilibiliError> {
+        let response: ApiResponse<RankingFeedData> = self
+            .client
+            .get(self.api_url("/x/web-interface/ranking/v2"))
+            .query(&[("rid", rid.to_string()), ("type", "all".into())])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.data()?;
+        let items: Vec<VideoSummary> = data
+            .list
+            .into_iter()
+            .filter(|item| !item.bvid.is_empty())
+            .map(VideoSummary::from)
+            .collect();
+        Ok(FeedPage {
+            category: category.to_owned(),
+            items,
+            page: 1,
+            fresh_idx: 1,
+            has_more: false,
+        })
+    }
+
+    pub async fn related_videos(&self, bvid: &str) -> Result<Vec<VideoSummary>, BilibiliError> {
+        let response: ApiResponse<Vec<ArchiveItem>> = self
+            .client
+            .get(self.api_url("/x/web-interface/archive/related"))
+            .query(&[("bvid", bvid)])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let items = response.data()?;
+        Ok(items
+            .into_iter()
+            .filter(|item| !item.bvid.is_empty())
+            .map(VideoSummary::from)
+            .collect())
+    }
+
+    pub async fn video_relation(&self, bvid: &str, owner_mid: Option<&str>) -> VideoRelation {
+        if self.session().is_none() {
+            return VideoRelation::default();
+        }
+        let like_fut = async {
+            let resp: ApiResponse<i64> = self
+                .client
+                .get(self.api_url("/x/web-interface/archive/has/like"))
+                .query(&[("bvid", bvid)])
+                .send()
+                .await
+                .ok()?
+                .error_for_status()
+                .ok()?
+                .json()
+                .await
+                .ok()?;
+            Some(resp.data().ok()? == 1)
+        };
+        let coin_fut = async {
+            let resp: ApiResponse<HasCoinsData> = self
+                .client
+                .get(self.api_url("/x/web-interface/archive/coins"))
+                .query(&[("bvid", bvid)])
+                .send()
+                .await
+                .ok()?
+                .error_for_status()
+                .ok()?
+                .json()
+                .await
+                .ok()?;
+            Some(resp.data().ok()?.multiply)
+        };
+        let fav_fut = async {
+            let resp: ApiResponse<FavouredData> = self
+                .client
+                .get(self.api_url("/x/v2/fav/video/favoured"))
+                .query(&[("aid", bvid)])
+                .send()
+                .await
+                .ok()?
+                .error_for_status()
+                .ok()?
+                .json()
+                .await
+                .ok()?;
+            Some(resp.data().ok()?.favoured)
+        };
+        let follow_fut = async {
+            let mid = owner_mid.map(str::trim).filter(|m| !m.is_empty())?;
+            self.fetch_following_status(mid).await
+        };
+        let (liked, coined, favorited, following) =
+            tokio::join!(like_fut, coin_fut, fav_fut, follow_fut);
+        VideoRelation {
+            liked: liked.unwrap_or(false),
+            coined: coined.unwrap_or(0),
+            favorited: favorited.unwrap_or(false),
+            following: following.unwrap_or(false),
+        }
+    }
+
+    async fn fetch_following_status(&self, mid: &str) -> Option<bool> {
+        let resp: ApiResponse<RelationData> = self
+            .client
+            .get(self.api_url("/x/relation"))
+            .query(&[("fid", mid)])
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        let data = resp.data().ok()?;
+        Some(data.attribute == 2 || data.attribute == 6)
+    }
+
+    pub async fn comments_main(
+        &self,
+        aid: u64,
+        sort: &str,
+        next: u64,
+        offset: Option<&str>,
+    ) -> Result<CommentsPage, BilibiliError> {
+        let mode = match sort {
+            "time" | "latest" | "2" => "2",
+            _ => "3",
+        };
+        let wbi_result = self.fetch_comments_wbi_main(aid, mode, offset).await;
+        match wbi_result {
+            Ok(page) => Ok(page),
+            Err(_) => self.fetch_comments_legacy_main(aid, mode, next).await,
+        }
+    }
+
+    async fn fetch_comments_wbi_main(
+        &self,
+        aid: u64,
+        mode: &str,
+        offset: Option<&str>,
+    ) -> Result<CommentsPage, BilibiliError> {
+        let signer = self.get_wbi_signer().await?;
+        let oid = aid.to_string();
+        let pagination_str = serde_json::json!({ "offset": offset.unwrap_or("") }).to_string();
+        let signed = signer.sign_at(
+            &[
+                ("oid", &oid),
+                ("type", "1"),
+                ("mode", mode),
+                ("plat", "1"),
+                ("seek_rpid", ""),
+                ("pagination_str", &pagination_str),
+            ],
+            unix_timestamp()?,
+        );
+        let response: ApiResponse<ReplyMainData> = self
+            .client
+            .get(self.api_url("/x/v2/reply/wbi/main"))
+            .query(&parse_signed_query(&signed))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.data()?;
+        Ok(map_reply_main_page(aid, data))
+    }
+
+    async fn fetch_comments_legacy_main(
+        &self,
+        aid: u64,
+        mode: &str,
+        next: u64,
+    ) -> Result<CommentsPage, BilibiliError> {
+        let response: ApiResponse<ReplyMainData> = self
+            .client
+            .get(self.api_url("/x/v2/reply/main"))
+            .query(&[
+                ("oid", aid.to_string()),
+                ("type", "1".into()),
+                ("mode", mode.to_owned()),
+                ("next", next.to_string()),
+            ])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.data()?;
+        Ok(map_reply_main_page(aid, data))
+    }
+
+    pub async fn comments_replies(
+        &self,
+        aid: u64,
+        root: u64,
+        page: u32,
+        page_size: u32,
+    ) -> Result<CommentRepliesPage, BilibiliError> {
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 50);
+        let response: ApiResponse<ReplySubData> = self
+            .client
+            .get(self.api_url("/x/v2/reply/reply"))
+            .query(&[
+                ("oid", aid.to_string()),
+                ("type", "1".into()),
+                ("root", root.to_string()),
+                ("pn", page.to_string()),
+                ("ps", page_size.to_string()),
+            ])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.data()?;
+        let upper_mid = data
+            .upper
+            .as_ref()
+            .map(|upper| upper.mid.clone())
+            .filter(|mid| !mid.is_empty());
+        let total = data.page.as_ref().map_or(0, |p| p.count);
+        let root_item = data
+            .root
+            .map(|reply| map_raw_reply(reply, upper_mid.as_deref(), false));
+        let items: Vec<CommentItem> = data
+            .replies
+            .into_iter()
+            .map(|reply| map_raw_reply(reply, upper_mid.as_deref(), false))
+            .collect();
+        let has_more = u64::from(page) * u64::from(page_size) < total && !items.is_empty();
+        Ok(CommentRepliesPage {
+            aid,
+            root: root_item,
+            items,
+            page,
+            page_size,
+            total,
+            has_more,
+        })
+    }
+
+    pub async fn post_comment(
+        &self,
+        aid: u64,
+        message: &str,
+        root: Option<u64>,
+        parent: Option<u64>,
+    ) -> Result<CommentItem, BilibiliError> {
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let mut params = vec![
+            ("oid", aid.to_string()),
+            ("type", "1".into()),
+            ("message", message.to_owned()),
+            ("plat", "1".into()),
+            ("csrf", csrf),
+        ];
+        if let Some(root) = root.filter(|&value| value > 0) {
+            params.push(("root", root.to_string()));
+        }
+        if let Some(parent) = parent.filter(|&value| value > 0) {
+            params.push(("parent", parent.to_string()));
+        }
+        let response: ApiResponse<ReplyAddData> = self.post_form("/x/v2/reply/add", &params).await?;
+        let data = response.data()?;
+        if let Some(reply) = data.reply {
+            return Ok(map_raw_reply(reply, None, false));
+        }
+        Ok(CommentItem {
+            rpid: data.rpid,
+            root: root.unwrap_or(0),
+            parent: parent.unwrap_or(0),
+            member_mid: String::new(),
+            member_name: String::new(),
+            member_avatar: String::new(),
+            member_level: 0,
+            is_up: false,
+            is_pinned: false,
+            message: message.to_owned(),
+            emotes: Vec::new(),
+            pictures: Vec::new(),
+            like_count: 0,
+            liked: false,
+            reply_count: 0,
+            ctime: unix_timestamp().unwrap_or(0),
+            location: None,
+            replies_preview: Vec::new(),
+        })
+    }
+
+    pub async fn like_comment(
+        &self,
+        aid: u64,
+        rpid: u64,
+        liked: bool,
+    ) -> Result<(), BilibiliError> {
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let params = vec![
+            ("oid", aid.to_string()),
+            ("type", "1".into()),
+            ("rpid", rpid.to_string()),
+            ("action", if liked { "1" } else { "0" }.into()),
+            ("csrf", csrf),
+        ];
+        let response: ApiResponse<Value> = self.post_form("/x/v2/reply/action", &params).await?;
+        response.check_ok()
+    }
+
+    pub async fn interact_video(
+        &self,
+        bvid: &str,
+        action: &str,
+        multiply: u8,
+        select_like: bool,
+        target_mid: Option<&str>,
+    ) -> Result<InteractResult, BilibiliError> {
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        match action {
+            "like" | "unlike" => {
+                let is_like = action == "like";
+                let params = vec![
+                    ("bvid", bvid.to_owned()),
+                    ("like", if is_like { "1" } else { "2" }.into()),
+                    ("csrf", csrf),
+                ];
+                let response: ApiResponse<Value> =
+                    self.post_form("/x/web-interface/archive/like", &params).await?;
+                response.check_ok()?;
+                Ok(InteractResult {
+                    action: action.to_owned(),
+                    liked: Some(is_like),
+                    coined: None,
+                    favorited: None,
+                    following: None,
+                    message: None,
+                })
+            }
+            "coin" => {
+                let mul = multiply.clamp(1, 2);
+                let params = vec![
+                    ("bvid", bvid.to_owned()),
+                    ("multiply", mul.to_string()),
+                    ("select_like", if select_like { "1" } else { "0" }.into()),
+                    ("csrf", csrf),
+                ];
+                let response: ApiResponse<CoinAddData> =
+                    self.post_form("/x/web-interface/coin/add", &params).await?;
+                if response.code != 0 {
+                    return Err(BilibiliError::Api {
+                        code: response.code,
+                        message: response.message,
+                    });
+                }
+                let liked = response
+                    .data
+                    .and_then(|d| d.like)
+                    .or(select_like.then_some(true));
+                Ok(InteractResult {
+                    action: "coin".into(),
+                    liked,
+                    coined: Some(u32::from(mul)),
+                    favorited: None,
+                    following: None,
+                    message: None,
+                })
+            }
+            "triple" => {
+                let params = vec![("bvid", bvid.to_owned()), ("csrf", csrf)];
+                let response: ApiResponse<TripleData> = self
+                    .post_form("/x/web-interface/archive/like/triple", &params)
+                    .await?;
+                let data = response.data()?;
+                let coined = data
+                    .multiply
+                    .unwrap_or(if data.coin { 2 } else { 0 });
+                Ok(InteractResult {
+                    action: "triple".into(),
+                    liked: Some(data.like),
+                    coined: Some(coined),
+                    favorited: Some(data.fav),
+                    following: None,
+                    message: None,
+                })
+            }
+            "follow" | "unfollow" => {
+                let fid = target_mid
+                    .map(str::trim)
+                    .filter(|mid| !mid.is_empty())
+                    .ok_or_else(|| BilibiliError::Api {
+                        code: -400,
+                        message: "target_mid is required for follow/unfollow".into(),
+                    })?;
+                let is_follow = action == "follow";
+                let params = vec![
+                    ("fid", fid.to_owned()),
+                    ("act", if is_follow { "1" } else { "2" }.into()),
+                    ("re_src", "11".into()),
+                    ("csrf", csrf),
+                ];
+                let response: ApiResponse<Value> =
+                    self.post_form("/x/relation/modify", &params).await?;
+                response.check_ok()?;
+                Ok(InteractResult {
+                    action: action.to_owned(),
+                    liked: None,
+                    coined: None,
+                    favorited: None,
+                    following: Some(is_follow),
+                    message: None,
+                })
+            }
+            other => Err(BilibiliError::Api {
+                code: -400,
+                message: format!("unsupported video interact action: {other}"),
+            }),
+        }
+    }
+
+    pub async fn space_profile(&self, mid: &str) -> Result<SpaceProfile, BilibiliError> {
+        let response: ApiResponse<CardResponseData> = self
+            .client
+            .get(self.api_url("/x/web-interface/card"))
+            .query(&[("mid", mid), ("photo", "true")])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.data()?;
+        let mut following = data.following.unwrap_or(false);
+        if self.session().is_some()
+            && !following
+            && let Some(status) = self.fetch_following_status(mid).await
+        {
+            following = status;
+        }
+        let top_photo = data
+            .space
+            .and_then(|space| {
+                if !space.l_img.trim().is_empty() {
+                    Some(space.l_img)
+                } else if !space.s_img.trim().is_empty() {
+                    Some(space.s_img)
+                } else {
+                    None
+                }
+            })
+            .map(normalize_image_url);
+        let profile_mid = if data.card.mid.is_empty() {
+            mid.to_owned()
+        } else {
+            data.card.mid
+        };
+        Ok(SpaceProfile {
+            mid: profile_mid,
+            name: data.card.name,
+            avatar_url: normalize_image_url(data.card.face),
+            sign: data.card.sign,
+            level: data.card.level_info.map_or(0, |info| info.current_level),
+            fans: data.follower.max(data.card.fans),
+            following_count: data.card.attention.max(data.card.friend),
+            archive_count: data.archive_count,
+            like_num: data.like_num,
+            top_photo,
+            following,
+        })
+    }
+
+    pub async fn space_videos(
+        &self,
+        mid: &str,
+        page: u32,
+        page_size: u32,
+        order: &str,
+        keyword: Option<&str>,
+    ) -> Result<SpaceVideosPage, BilibiliError> {
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 50);
+        let order = match order {
+            "click" => "click",
+            "stow" => "stow",
+            _ => "pubdate",
+        };
+        let signer = self.get_wbi_signer().await?;
+        let pn = page.to_string();
+        let ps = page_size.to_string();
+        let mut params: Vec<(&str, &str)> = vec![
+            ("mid", mid),
+            ("pn", &pn),
+            ("ps", &ps),
+            ("order", order),
+            ("tid", "0"),
+        ];
+        let trimmed_keyword = keyword.map(str::trim).filter(|kw| !kw.is_empty());
+        if let Some(kw) = trimmed_keyword {
+            params.push(("keyword", kw));
+        }
+        let signed = signer.sign_at(&params, unix_timestamp()?);
+        let response: ApiResponse<SpaceArcSearchData> = self
+            .client
+            .get(self.api_url("/x/space/wbi/arc/search"))
+            .query(&parse_signed_query(&signed))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.data()?;
+        let total = data.page.as_ref().map_or(0, |p| p.count);
+        let items: Vec<VideoSummary> = data
+            .list
+            .map(|list| list.vlist)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|item| !item.bvid.is_empty())
+            .map(VideoSummary::from)
+            .collect();
+        let has_more = u64::from(page) * u64::from(page_size) < total && !items.is_empty();
+        Ok(SpaceVideosPage {
+            mid: mid.to_owned(),
+            items,
+            page,
+            page_size,
+            total,
+            has_more,
+        })
+    }
+
+    pub async fn danmaku_list(&self, cid: u64) -> Result<Vec<DanmakuItem>, BilibiliError> {
+        let response = self
+            .client
+            .get(self.api_url(&format!("/x/v1/dm/list.so?oid={cid}")))
+            .send()
+            .await?
+            .error_for_status()?;
+        let bytes = response.bytes().await?;
+        let xml = decompress_danmaku(&bytes);
+        Ok(parse_danmaku_xml(cid, &xml))
+    }
+
+    pub async fn search_hot(&self) -> Result<Vec<HotSearchItem>, BilibiliError> {
+        if let Ok(items) = self.fetch_search_hot_wbi().await {
+            return Ok(items);
+        }
+        let response: ApiResponse<SearchSquareData> = self
+            .client
+            .get(self.api_url("/x/web-interface/search/square"))
+            .query(&[("limit", "12")])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.data()?;
+        Ok(map_hot_search(data))
+    }
+
+    async fn fetch_search_hot_wbi(&self) -> Result<Vec<HotSearchItem>, BilibiliError> {
+        let signer = self.get_wbi_signer().await?;
+        let signed = signer.sign_at(&[("limit", "12")], unix_timestamp()?);
+        let response: ApiResponse<SearchSquareData> = self
+            .client
+            .get(self.api_url("/x/web-interface/wbi/search/square"))
+            .query(&parse_signed_query(&signed))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.data()?;
+        Ok(map_hot_search(data))
+    }
+
+    pub async fn search_suggest(&self, term: &str) -> Result<Vec<String>, BilibiliError> {
+        let trimmed = term.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let value: Value = self
+            .client
+            .get(self.suggest_url("/main/suggest"))
+            .query(&[("term", trimmed), ("main_ver", "v1")])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let mut results = Vec::new();
+        if let Some(tags) = value
+            .get("result")
+            .and_then(|result| result.get("tag"))
+            .and_then(Value::as_array)
+        {
+            for tag in tags {
+                let candidate = tag
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .or_else(|| tag.get("term").and_then(Value::as_str))
+                    .or_else(|| tag.get("name").and_then(Value::as_str));
+                if let Some(text) = candidate {
+                    let clean = strip_html(text).trim().to_owned();
+                    if !clean.is_empty() && !results.contains(&clean) {
+                        results.push(clean);
+                    }
+                }
+            }
+        }
+        Ok(results)
+    }
+
     fn api_url(&self, path: &str) -> String {
         format!("{}{path}", self.api_origin.trim_end_matches('/'))
     }
@@ -399,8 +1387,13 @@ impl BilibiliClient {
     fn passport_url(&self, path: &str) -> String {
         format!("{}{path}", self.passport_origin.trim_end_matches('/'))
     }
+
+    fn suggest_url(&self, path: &str) -> String {
+        format!("{}{path}", self.suggest_origin.trim_end_matches('/'))
+    }
 }
 
+#[derive(Clone, Debug)]
 pub struct WbiSigner {
     mixin_key: String,
 }
@@ -451,6 +1444,21 @@ fn unix_timestamp() -> Result<u64, BilibiliError> {
         .map_err(|_| BilibiliError::InvalidSystemTime)
 }
 
+fn yyyymmdd_from_unix_secs(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}{m:02}{d:02}")
+}
+
 fn key_from_url(value: &str) -> Option<String> {
     let url = url::Url::parse(value).ok()?;
     let filename = url.path_segments()?.next_back()?;
@@ -461,16 +1469,230 @@ fn key_from_url(value: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+pub fn decompress_danmaku(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let trimmed = text.trim_start();
+        if trimmed.starts_with("<?xml") || trimmed.starts_with("<i") {
+            return text.to_owned();
+        }
+    }
+    let mut output = Vec::new();
+    if DeflateDecoder::new(bytes).read_to_end(&mut output).is_ok() && !output.is_empty() {
+        return String::from_utf8_lossy(&output).into_owned();
+    }
+    output.clear();
+    if ZlibDecoder::new(bytes).read_to_end(&mut output).is_ok() && !output.is_empty() {
+        return String::from_utf8_lossy(&output).into_owned();
+    }
+    output.clear();
+    if GzDecoder::new(bytes).read_to_end(&mut output).is_ok() && !output.is_empty() {
+        return String::from_utf8_lossy(&output).into_owned();
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+pub fn parse_danmaku_xml(cid: u64, xml: &str) -> Vec<DanmakuItem> {
+    let mut items = Vec::new();
+    let mut cursor = 0usize;
+    let mut index = 0usize;
+    while let Some(rel_start) = xml[cursor..].find("<d ") {
+        let tag_start = cursor + rel_start;
+        let Some(rel_gt) = xml[tag_start..].find('>') else {
+            break;
+        };
+        let attrs = &xml[tag_start + 3..tag_start + rel_gt];
+        let content_start = tag_start + rel_gt + 1;
+        let Some(rel_end) = xml[content_start..].find("</d>") else {
+            break;
+        };
+        let raw_text = &xml[content_start..content_start + rel_end];
+        cursor = content_start + rel_end + 4;
+
+        let Some(p_attr) = extract_xml_attr(attrs, "p") else {
+            continue;
+        };
+        let text = decode_xml_entities(raw_text).trim().to_owned();
+        if text.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = p_attr.split(',').collect();
+        let time_secs = parts
+            .first()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let time_ms = if time_secs.is_finite() && time_secs >= 0.0 {
+            (time_secs * 1000.0).round() as u64
+        } else {
+            0
+        };
+        let mode = parts.get(1).and_then(|v| v.parse::<u8>().ok()).unwrap_or(1);
+        let font_size = parts
+            .get(2)
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(25);
+        let color_num = parts
+            .get(3)
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0x00FF_FFFF);
+        let color = format!("#{:06x}", color_num & 0x00FF_FFFF);
+        let timestamp = parts.get(4).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        let id = parts
+            .get(7)
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{cid}-{index}"));
+        index += 1;
+        items.push(DanmakuItem {
+            id,
+            time_ms,
+            mode,
+            font_size,
+            color,
+            timestamp,
+            text,
+        });
+    }
+    items.sort_by_key(|item| (item.time_ms, item.timestamp));
+    items.truncate(MAX_DANMAKU_ITEMS);
+    items
+}
+
+fn extract_xml_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    let double_pat = format!("{name}=\"");
+    if let Some(pos) = attrs.find(&double_pat) {
+        let rest = &attrs[pos + double_pat.len()..];
+        let end = rest.find('"')?;
+        return Some(&rest[..end]);
+    }
+    let single_pat = format!("{name}='");
+    if let Some(pos) = attrs.find(&single_pat) {
+        let rest = &attrs[pos + single_pat.len()..];
+        let end = rest.find('\'')?;
+        return Some(&rest[..end]);
+    }
+    None
+}
+
+fn decode_xml_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        rest = &rest[amp_idx + 1..];
+        if let Some(semi_idx) = rest.find(';') {
+            let entity = &rest[..semi_idx];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => entity[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &rest[semi_idx + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+    }
+    out.push_str(rest);
+    out
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_u64_lenient<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value_to_u64(value).unwrap_or(0))
+}
+
+fn deserialize_opt_u64_lenient<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value_to_u64(value))
+}
+
+fn deserialize_string_or_u64<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::String(s)) => s,
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    })
+}
+
+fn value_to_u64(value: Option<Value>) -> Option<u64> {
+    match value? {
+        Value::Number(num) => num
+            .as_u64()
+            .or_else(|| num.as_i64().and_then(|v| u64::try_from(v).ok()))
+            .or_else(|| num.as_f64().filter(|v| *v >= 0.0).map(|v| v as u64)),
+        Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn extract_rcmd_reason(value: Option<Value>) -> Option<String> {
+    match value? {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Value::Object(map) => map
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
 #[derive(Deserialize)]
 struct ApiResponse<T> {
     code: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     message: String,
     data: Option<T>,
 }
 
 impl<T> ApiResponse<T> {
     fn data(self) -> Result<T, BilibiliError> {
+        if self.code == -101 {
+            return Err(BilibiliError::NotAuthenticated);
+        }
         if self.code != 0 {
             return Err(BilibiliError::Api {
                 code: self.code,
@@ -495,6 +1717,19 @@ impl<T> ApiResponse<T> {
             message: "response data is missing".into(),
         })
     }
+
+    fn check_ok(self) -> Result<(), BilibiliError> {
+        if self.code == -101 {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        if self.code != 0 {
+            return Err(BilibiliError::Api {
+                code: self.code,
+                message: self.message,
+            });
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -511,19 +1746,35 @@ struct QrPollData {
 
 #[derive(Deserialize)]
 struct SearchData {
-    #[serde(rename = "numResults")]
+    #[serde(rename = "numResults", default, deserialize_with = "deserialize_u64_lenient")]
     num_results: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     result: Vec<SearchVideo>,
 }
 
 #[derive(Deserialize)]
 struct SearchVideo {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     bvid: String,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    aid: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     author: String,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    mid: Option<u64>,
+    #[serde(default)]
+    upic: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     duration: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     play: u64,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    video_review: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    pubdate: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pic: String,
 }
 
@@ -531,11 +1782,11 @@ struct SearchVideo {
 struct NavData {
     #[serde(default, rename = "isLogin")]
     is_login: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     mid: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     uname: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     face: String,
     wbi_img: Option<WbiImage>,
 }
@@ -549,24 +1800,46 @@ struct WbiImage {
 #[derive(Deserialize)]
 struct ViewData {
     bvid: String,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    aid: Option<u64>,
     title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     desc: String,
     pic: String,
     duration: u64,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    pubdate: Option<u64>,
     stat: ViewStat,
     owner: ViewOwner,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pages: Vec<ViewPage>,
 }
 
 #[derive(Deserialize)]
 struct ViewStat {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     view: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    danmaku: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    reply: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    favorite: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    coin: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    share: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    like: u64,
 }
 
 #[derive(Deserialize)]
 struct ViewOwner {
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    mid: Option<u64>,
     name: String,
+    #[serde(default)]
+    face: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -582,22 +1855,22 @@ struct PlayUrlData {
     #[serde(default)]
     quality: u32,
     dash: Option<DashData>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     durl: Vec<ProgressiveStream>,
 }
 
 #[derive(Deserialize)]
 struct ProgressiveStream {
     url: String,
-    #[serde(rename = "backup_url", default)]
+    #[serde(rename = "backup_url", default, deserialize_with = "deserialize_null_default")]
     backup_url: Vec<String>,
 }
 
 #[derive(Deserialize)]
 struct DashData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     video: Vec<DashStream>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     audio: Vec<DashStream>,
 }
 
@@ -606,10 +1879,573 @@ struct DashStream {
     id: u32,
     #[serde(rename = "baseUrl")]
     base_url: String,
-    #[serde(rename = "backupUrl", default)]
+    #[serde(rename = "backupUrl", default, deserialize_with = "deserialize_null_default")]
     backup_url: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     codecs: String,
+}
+
+#[derive(Deserialize)]
+struct RcmdFeedData {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    item: Vec<ArchiveItem>,
+}
+
+#[derive(Deserialize)]
+struct PopularFeedData {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    list: Vec<ArchiveItem>,
+    #[serde(default)]
+    no_more: bool,
+}
+
+#[derive(Deserialize)]
+struct RegionFeedData {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    archives: Vec<ArchiveItem>,
+    #[serde(default)]
+    page: Option<RegionPageInfo>,
+}
+
+#[derive(Deserialize)]
+struct RegionPageInfo {
+    #[serde(default)]
+    size: u32,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    count: u64,
+}
+
+#[derive(Deserialize)]
+struct RankingFeedData {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    list: Vec<ArchiveItem>,
+}
+
+#[derive(Deserialize)]
+struct NewlistRankData {
+    #[serde(rename = "numResults", default, deserialize_with = "deserialize_u64_lenient")]
+    num_results: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    result: Vec<NewlistRankItem>,
+}
+
+#[derive(Deserialize)]
+struct NewlistRankItem {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    bvid: String,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    id: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    author: String,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    mid: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pic: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    duration: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    play: u64,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    video_review: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    senddate: Option<u64>,
+}
+
+impl From<NewlistRankItem> for VideoSummary {
+    fn from(value: NewlistRankItem) -> Self {
+        Self {
+            bvid: value.bvid,
+            title: strip_html(&value.title),
+            creator: value.author,
+            duration_ms: value.duration * 1_000,
+            play_count: value.play,
+            cover_url: normalize_image_url(value.pic),
+            aid: value.id,
+            author_id: value.mid.filter(|&mid| mid > 0).map(|mid| mid.to_string()),
+            author_avatar: None,
+            danmaku_count: value.video_review,
+            pubdate: value.senddate,
+            rcmd_reason: None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ArchiveItem {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    bvid: String,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    aid: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    id: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pic: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    duration: u64,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    pubdate: Option<u64>,
+    #[serde(default)]
+    owner: Option<ArchiveOwner>,
+    #[serde(default)]
+    stat: Option<ArchiveStat>,
+    #[serde(default)]
+    rcmd_reason: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct ArchiveOwner {
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    mid: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+    #[serde(default)]
+    face: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ArchiveStat {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    view: u64,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    danmaku: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct HasCoinsData {
+    #[serde(default)]
+    multiply: u32,
+}
+
+#[derive(Deserialize)]
+struct FavouredData {
+    #[serde(default)]
+    favoured: bool,
+}
+
+#[derive(Deserialize)]
+struct RelationData {
+    #[serde(default)]
+    attribute: u32,
+}
+
+#[derive(Deserialize)]
+struct CoinAddData {
+    #[serde(default)]
+    like: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct TripleData {
+    #[serde(default)]
+    like: bool,
+    #[serde(default)]
+    coin: bool,
+    #[serde(default)]
+    fav: bool,
+    #[serde(default)]
+    multiply: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct ReplyMainData {
+    #[serde(default)]
+    cursor: Option<ReplyCursor>,
+    #[serde(default)]
+    upper: Option<ReplyUpper>,
+    #[serde(default)]
+    top: Option<ReplyTop>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    top_replies: Vec<RawReply>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    replies: Vec<RawReply>,
+}
+
+#[derive(Deserialize)]
+struct ReplyCursor {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    all_count: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    next: u64,
+    #[serde(default)]
+    is_end: bool,
+    #[serde(default)]
+    pagination_reply: Option<ReplyPagination>,
+}
+
+#[derive(Deserialize)]
+struct ReplyPagination {
+    #[serde(default)]
+    next_offset: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReplyUpper {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    mid: String,
+}
+
+#[derive(Deserialize)]
+struct ReplyTop {
+    #[serde(default)]
+    upper: Option<RawReply>,
+}
+
+#[derive(Deserialize)]
+struct ReplySubData {
+    #[serde(default)]
+    page: Option<ReplySubPage>,
+    #[serde(default)]
+    upper: Option<ReplyUpper>,
+    #[serde(default)]
+    root: Option<RawReply>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    replies: Vec<RawReply>,
+}
+
+#[derive(Deserialize)]
+struct ReplySubPage {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    count: u64,
+}
+
+#[derive(Deserialize)]
+struct ReplyAddData {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    rpid: u64,
+    #[serde(default)]
+    reply: Option<RawReply>,
+}
+
+#[derive(Deserialize)]
+struct RawReply {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    rpid: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    root: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    parent: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    like: u64,
+    #[serde(default)]
+    action: i64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    rcount: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    count: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    ctime: u64,
+    #[serde(default)]
+    member: Option<RawReplyMember>,
+    #[serde(default)]
+    content: Option<RawReplyContent>,
+    #[serde(default)]
+    reply_control: Option<RawReplyControl>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    replies: Vec<RawReply>,
+}
+
+#[derive(Deserialize)]
+struct RawReplyMember {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    mid: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    uname: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    avatar: String,
+    #[serde(default)]
+    level_info: Option<LevelInfo>,
+}
+
+#[derive(Deserialize)]
+struct LevelInfo {
+    #[serde(default)]
+    current_level: u32,
+}
+
+#[derive(Deserialize)]
+struct RawReplyContent {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    message: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    emote: HashMap<String, RawReplyEmote>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pictures: Vec<RawReplyPicture>,
+}
+
+#[derive(Deserialize)]
+struct RawReplyEmote {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    text: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    url: String,
+}
+
+#[derive(Deserialize)]
+struct RawReplyPicture {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    img_src: String,
+}
+
+#[derive(Deserialize)]
+struct RawReplyControl {
+    #[serde(default)]
+    location: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CardResponseData {
+    card: CardDetail,
+    #[serde(default)]
+    space: Option<CardSpace>,
+    #[serde(default)]
+    following: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    archive_count: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    follower: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    like_num: u64,
+}
+
+#[derive(Deserialize)]
+struct CardDetail {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    mid: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    face: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    sign: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    fans: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    friend: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    attention: u64,
+    #[serde(default)]
+    level_info: Option<LevelInfo>,
+}
+
+#[derive(Deserialize)]
+struct CardSpace {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    l_img: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    s_img: String,
+}
+
+#[derive(Deserialize)]
+struct SpaceArcSearchData {
+    #[serde(default)]
+    list: Option<SpaceArcList>,
+    #[serde(default)]
+    page: Option<SpaceArcPage>,
+}
+
+#[derive(Deserialize)]
+struct SpaceArcList {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    vlist: Vec<SpaceVideoItem>,
+}
+
+#[derive(Deserialize)]
+struct SpaceArcPage {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    count: u64,
+}
+
+#[derive(Deserialize)]
+struct SpaceVideoItem {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    bvid: String,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    aid: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    author: String,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    mid: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pic: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    length: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    play: u64,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    video_review: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    created: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct SearchSquareData {
+    #[serde(default)]
+    trending: Option<SearchTrending>,
+}
+
+#[derive(Deserialize)]
+struct SearchTrending {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    list: Vec<RawHotSearchItem>,
+}
+
+#[derive(Deserialize)]
+struct RawHotSearchItem {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    keyword: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    show_name: String,
+    #[serde(default)]
+    icon: Option<String>,
+    #[serde(default)]
+    position: Option<u32>,
+}
+
+fn map_hot_search(data: SearchSquareData) -> Vec<HotSearchItem> {
+    data.trending
+        .map(|t| t.list)
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .filter(|(_, item)| !item.keyword.trim().is_empty())
+        .map(|(idx, item)| {
+            let show_name = if item.show_name.trim().is_empty() {
+                item.keyword.clone()
+            } else {
+                item.show_name
+            };
+            let icon = item
+                .icon
+                .filter(|url| !url.trim().is_empty())
+                .map(normalize_image_url);
+            HotSearchItem {
+                keyword: item.keyword,
+                show_name,
+                icon,
+                position: item.position.unwrap_or((idx + 1) as u32),
+            }
+        })
+        .collect()
+}
+
+fn map_reply_main_page(aid: u64, data: ReplyMainData) -> CommentsPage {
+    let upper_mid = data
+        .upper
+        .as_ref()
+        .map(|upper| upper.mid.clone())
+        .filter(|mid| !mid.is_empty());
+    let pinned_raw = data
+        .top
+        .and_then(|top| top.upper)
+        .or_else(|| data.top_replies.into_iter().next());
+    let pinned = pinned_raw.map(|reply| map_raw_reply(reply, upper_mid.as_deref(), true));
+    let items: Vec<CommentItem> = data
+        .replies
+        .into_iter()
+        .map(|reply| map_raw_reply(reply, upper_mid.as_deref(), false))
+        .collect();
+    let cursor = data.cursor;
+    let total = cursor.as_ref().map_or(items.len() as u64, |c| c.all_count);
+    let next = cursor.as_ref().map_or(0, |c| c.next);
+    let next_offset = cursor
+        .as_ref()
+        .and_then(|c| c.pagination_reply.as_ref())
+        .and_then(|p| p.next_offset.as_ref())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let is_end = cursor
+        .as_ref()
+        .map(|c| c.is_end)
+        .unwrap_or_else(|| items.is_empty());
+    CommentsPage {
+        aid,
+        total,
+        next,
+        next_offset,
+        is_end,
+        pinned,
+        items,
+    }
+}
+
+fn map_raw_reply(reply: RawReply, upper_mid: Option<&str>, is_pinned: bool) -> CommentItem {
+    let (member_mid, member_name, member_avatar, member_level) = match reply.member {
+        Some(member) => (
+            member.mid,
+            member.uname,
+            normalize_image_url(member.avatar),
+            member.level_info.map_or(0, |info| info.current_level),
+        ),
+        None => (String::new(), String::new(), String::new(), 0),
+    };
+    let is_up = upper_mid.is_some_and(|up| !up.is_empty() && up == member_mid);
+    let (message, emotes, pictures) = match reply.content {
+        Some(content) => {
+            let mut emotes: Vec<CommentEmote> = content
+                .emote
+                .into_iter()
+                .filter_map(|(key, emote)| {
+                    let url = normalize_image_url(emote.url);
+                    if url.is_empty() {
+                        return None;
+                    }
+                    let text = if emote.text.is_empty() {
+                        key
+                    } else {
+                        emote.text
+                    };
+                    Some(CommentEmote { text, url })
+                })
+                .collect();
+            emotes.sort_by(|a, b| a.text.cmp(&b.text));
+            let pictures: Vec<String> = content
+                .pictures
+                .into_iter()
+                .filter_map(|pic| {
+                    let url = normalize_image_url(pic.img_src);
+                    (!url.is_empty()).then_some(url)
+                })
+                .collect();
+            (content.message, emotes, pictures)
+        }
+        None => (String::new(), Vec::new(), Vec::new()),
+    };
+    let location = reply
+        .reply_control
+        .and_then(|control| control.location)
+        .map(|loc| loc.trim().to_owned())
+        .filter(|loc| !loc.is_empty());
+    let replies_preview = reply
+        .replies
+        .into_iter()
+        .map(|sub| map_raw_reply(sub, upper_mid, false))
+        .collect();
+    CommentItem {
+        rpid: reply.rpid,
+        root: reply.root,
+        parent: reply.parent,
+        member_mid,
+        member_name,
+        member_avatar,
+        member_level,
+        is_up,
+        is_pinned,
+        message,
+        emotes,
+        pictures,
+        like_count: reply.like,
+        liked: reply.action == 1,
+        reply_count: reply.rcount.max(reply.count),
+        ctime: reply.ctime,
+        location,
+        replies_preview,
+    }
 }
 
 impl From<DashStream> for MediaStream {
@@ -632,17 +2468,83 @@ impl From<SearchVideo> for VideoSummary {
             duration_ms: parse_duration_ms(&value.duration),
             play_count: value.play,
             cover_url: normalize_image_url(value.pic),
+            aid: value.aid,
+            author_id: value.mid.filter(|&mid| mid > 0).map(|mid| mid.to_string()),
+            author_avatar: value
+                .upic
+                .filter(|url| !url.trim().is_empty())
+                .map(normalize_image_url),
+            danmaku_count: value.video_review,
+            pubdate: value.pubdate,
+            rcmd_reason: None,
         }
     }
 }
 
-fn normalize_image_url(value: String) -> String {
-    if value.starts_with("//") {
-        format!("https:{value}")
-    } else if let Some(path) = value.strip_prefix("http://") {
+impl From<ArchiveItem> for VideoSummary {
+    fn from(value: ArchiveItem) -> Self {
+        let (creator, author_id, author_avatar) = match value.owner {
+            Some(owner) => (
+                owner.name,
+                owner.mid.filter(|&mid| mid > 0).map(|mid| mid.to_string()),
+                owner
+                    .face
+                    .filter(|face| !face.trim().is_empty())
+                    .map(normalize_image_url),
+            ),
+            None => (String::new(), None, None),
+        };
+        let (play_count, danmaku_count) = match value.stat {
+            Some(stat) => (stat.view, stat.danmaku),
+            None => (0, None),
+        };
+        Self {
+            bvid: value.bvid,
+            title: strip_html(&value.title),
+            creator,
+            duration_ms: value.duration * 1_000,
+            play_count,
+            cover_url: normalize_image_url(value.pic),
+            aid: value.aid.or(value.id),
+            author_id,
+            author_avatar,
+            danmaku_count,
+            pubdate: value.pubdate,
+            rcmd_reason: extract_rcmd_reason(value.rcmd_reason),
+        }
+    }
+}
+
+impl From<SpaceVideoItem> for VideoSummary {
+    fn from(value: SpaceVideoItem) -> Self {
+        Self {
+            bvid: value.bvid,
+            title: strip_html(&value.title),
+            creator: value.author,
+            duration_ms: parse_duration_ms(&value.length),
+            play_count: value.play,
+            cover_url: normalize_image_url(value.pic),
+            aid: value.aid,
+            author_id: value.mid.filter(|&mid| mid > 0).map(|mid| mid.to_string()),
+            author_avatar: None,
+            danmaku_count: value.video_review,
+            pubdate: value.created,
+            rcmd_reason: None,
+        }
+    }
+}
+
+pub fn normalize_image_url(value: String) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else if let Some(path) = trimmed.strip_prefix("http://") {
         format!("https://{path}")
     } else {
-        value
+        trimmed.to_owned()
     }
 }
 
@@ -663,7 +2565,7 @@ fn strip_html(value: &str) -> String {
 fn parse_duration_ms(value: &str) -> u64 {
     let parts: Vec<u64> = value
         .split(':')
-        .filter_map(|part| part.parse().ok())
+        .filter_map(|part| part.trim().parse().ok())
         .collect();
     let seconds = match parts.as_slice() {
         [minutes, seconds] => minutes * 60 + seconds,

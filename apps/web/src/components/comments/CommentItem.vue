@@ -1,0 +1,659 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { MessageSquare, ThumbsUp, ChevronDown, ChevronUp } from '@lucide/vue'
+import { parseCommentRichText } from '@/components/comments/richText'
+import { UiButton, UiInlineMessage, UiSkeleton } from '@/components/ui'
+import type { SubRepliesState } from '@/stores/comments'
+import type { CommentModel } from '@/types/comments'
+
+defineOptions({ name: 'CommentItem' })
+
+export interface CommentReplyRequest {
+  root: number
+  parent: number
+  memberName: string
+}
+
+const props = withDefaults(
+  defineProps<{
+    comment: CommentModel
+    isSubReply?: boolean
+    subReplies?: SubRepliesState | null
+    expanded?: boolean
+    activeReplyParent?: number | null
+    replyDraft?: string
+    replyPosting?: boolean
+    replyError?: string | null
+    likingRpids?: ReadonlySet<number>
+  }>(),
+  {
+    isSubReply: false,
+    subReplies: null,
+    expanded: false,
+    activeReplyParent: null,
+    replyDraft: '',
+    replyPosting: false,
+    replyError: null,
+  },
+)
+
+const emit = defineEmits<{
+  seek: [ms: number]
+  like: [comment: CommentModel]
+  reply: [target: CommentReplyRequest]
+  cancelReply: []
+  'update:replyDraft': [value: string]
+  submitReply: []
+  expandReplies: [rootRpid: number]
+  loadMoreReplies: [rootRpid: number]
+  collapseReplies: [rootRpid: number]
+  openUser: [mid: string]
+  previewImage: [url: string]
+}>()
+
+const avatarBroken = ref(false)
+watch(
+  () => props.comment.memberAvatar,
+  () => {
+    avatarBroken.value = false
+  },
+)
+
+const segments = computed(() =>
+  parseCommentRichText(props.comment.message, props.comment.emotes),
+)
+
+const avatarInitial = computed(() => {
+  const trimmed = props.comment.memberName.trim()
+  return trimmed ? trimmed.slice(0, 1).toUpperCase() : '?'
+})
+
+const relativeTimeLabel = computed(() => formatRelativeTime(props.comment.ctime))
+
+const locationLabel = computed(() => {
+  const raw = props.comment.location?.trim()
+  if (!raw) return ''
+  return raw.startsWith('IP属地') ? raw : `IP属地：${raw}`
+})
+
+const likeLabel = computed(() =>
+  props.comment.likeCount > 0 ? formatCompactCount(props.comment.likeCount) : '赞',
+)
+
+const isLiking = computed(() => Boolean(props.likingRpids?.has(props.comment.rpid)))
+
+const isReplyOpen = computed(() => props.activeReplyParent === props.comment.rpid)
+
+const visibleReplies = computed<CommentModel[]>(() => {
+  if (props.isSubReply) return []
+  if (props.expanded && props.subReplies && props.subReplies.items.length > 0) {
+    return props.subReplies.items
+  }
+  return props.comment.repliesPreview
+})
+
+const hasRepliesBox = computed(
+  () =>
+    !props.isSubReply &&
+    (visibleReplies.value.length > 0 || props.comment.replyCount > 0 || props.expanded),
+)
+
+const totalReplyCount = computed(() =>
+  Math.max(props.comment.replyCount, props.subReplies?.total ?? 0),
+)
+
+function triggerReply() {
+  emit('reply', {
+    root: props.isSubReply ? props.comment.root : props.comment.rpid,
+    parent: props.comment.rpid,
+    memberName: props.comment.memberName,
+  })
+}
+
+function handleOpenUser() {
+  if (props.comment.memberMid) {
+    emit('openUser', props.comment.memberMid)
+  }
+}
+
+function onReplyInput(event: Event) {
+  emit('update:replyDraft', (event.target as HTMLTextAreaElement).value)
+}
+
+function formatCompactCount(count: number): string {
+  if (count >= 100_000_000) return `${(count / 100_000_000).toFixed(1).replace(/\.0$/, '')}亿`
+  if (count >= 10_000) return `${(count / 10_000).toFixed(1).replace(/\.0$/, '')}万`
+  return String(count)
+}
+
+function formatRelativeTime(ctime: number): string {
+  if (!ctime) return ''
+  const timestampMs = ctime > 1_000_000_000_000 ? ctime : ctime * 1000
+  const diffSec = Math.floor((Date.now() - timestampMs) / 1000)
+  if (diffSec < 60) return '刚刚'
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}分钟前`
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}小时前`
+  if (diffSec < 86400 * 7) return `${Math.floor(diffSec / 86400)}天前`
+  const date = new Date(timestampMs)
+  const y = date.getFullYear()
+  const m = String(date.getMonth() + 1).padStart(2, '0')
+  const d = String(date.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+</script>
+
+<template>
+  <article
+    class="comment-item"
+    :class="{ 'is-sub': isSubReply }"
+    :data-rpid="comment.rpid"
+  >
+    <button
+      type="button"
+      class="avatar-btn"
+      :class="{ 'is-sub': isSubReply }"
+      :aria-label="`查看 ${comment.memberName} 的空间`"
+      :disabled="!comment.memberMid"
+      @click="handleOpenUser"
+    >
+      <img
+        v-if="comment.memberAvatar && !avatarBroken"
+        :src="comment.memberAvatar"
+        :alt="comment.memberName"
+        loading="lazy"
+        decoding="async"
+        class="avatar-img"
+        @error="avatarBroken = true"
+      />
+      <span v-else class="avatar-fallback" aria-hidden="true">{{ avatarInitial }}</span>
+    </button>
+
+    <div class="comment-body">
+      <header class="comment-header">
+        <button
+          type="button"
+          class="author-name"
+          :disabled="!comment.memberMid"
+          @click="handleOpenUser"
+        >
+          {{ comment.memberName }}
+        </button>
+        <span v-if="comment.isUp" class="badge badge-up">UP</span>
+        <span v-if="comment.isPinned" class="badge badge-pin">置顶</span>
+        <span v-if="comment.memberLevel > 0" class="badge badge-lv">LV{{ comment.memberLevel }}</span>
+      </header>
+
+      <p class="comment-message">
+        <template v-for="(segment, index) in segments" :key="index">
+          <span v-if="segment.type === 'text'" class="seg-text">{{ segment.text }}</span>
+          <img
+            v-else-if="segment.type === 'emote'"
+            class="seg-emote"
+            :src="segment.url"
+            :alt="segment.text"
+            :title="segment.text"
+            loading="lazy"
+            decoding="async"
+          />
+          <span v-else-if="segment.type === 'mention'" class="seg-mention">{{ segment.text }}</span>
+          <button
+            v-else-if="segment.type === 'timestamp'"
+            type="button"
+            class="timestamp-jump"
+            :aria-label="`跳转到 ${segment.text}`"
+            @click="emit('seek', segment.ms)"
+          >
+            {{ segment.text }}
+          </button>
+        </template>
+      </p>
+
+      <div v-if="comment.pictures.length" class="comment-pictures">
+        <button
+          v-for="(pic, idx) in comment.pictures"
+          :key="`${pic}-${idx}`"
+          type="button"
+          class="picture-thumb"
+          :aria-label="`查看评论图片 ${idx + 1}`"
+          @click="emit('previewImage', pic)"
+        >
+          <img :src="pic" alt="评论图片" loading="lazy" decoding="async" />
+        </button>
+      </div>
+
+      <footer class="comment-meta">
+        <span v-if="relativeTimeLabel" class="meta-text">{{ relativeTimeLabel }}</span>
+        <span v-if="locationLabel" class="meta-text">{{ locationLabel }}</span>
+        <button
+          type="button"
+          class="action-btn"
+          :class="{ active: comment.liked }"
+          :aria-pressed="comment.liked"
+          :aria-label="comment.liked ? '取消点赞评论' : '点赞评论'"
+          :disabled="isLiking"
+          @click="emit('like', comment)"
+        >
+          <ThumbsUp />
+          <span>{{ likeLabel }}</span>
+        </button>
+        <button
+          type="button"
+          class="action-btn"
+          :class="{ active: isReplyOpen }"
+          :aria-expanded="isReplyOpen"
+          aria-label="回复评论"
+          @click="triggerReply"
+        >
+          <MessageSquare />
+          <span>回复</span>
+        </button>
+      </footer>
+
+      <form
+        v-if="isReplyOpen"
+        class="reply-composer"
+        @submit.prevent="emit('submitReply')"
+      >
+        <textarea
+          class="ui-field reply-textarea"
+          rows="2"
+          :value="replyDraft"
+          :placeholder="`回复 @${comment.memberName}：`"
+          :aria-label="`回复 ${comment.memberName}`"
+          :disabled="replyPosting"
+          @input="onReplyInput"
+          @keydown.ctrl.enter.prevent="emit('submitReply')"
+          @keydown.meta.enter.prevent="emit('submitReply')"
+        />
+        <UiInlineMessage v-if="replyError" error>{{ replyError }}</UiInlineMessage>
+        <div class="reply-composer-actions">
+          <UiButton class="text-button" :disabled="replyPosting" @click="emit('cancelReply')">取消</UiButton>
+          <UiButton
+            type="submit"
+            class="primary reply-submit"
+            :loading="replyPosting"
+            :disabled="!replyDraft.trim() || replyPosting"
+          >
+            发送回复
+          </UiButton>
+        </div>
+      </form>
+
+      <div v-if="hasRepliesBox" class="sub-replies">
+        <CommentItem
+          v-for="sub in visibleReplies"
+          :key="sub.rpid"
+          :comment="sub"
+          is-sub-reply
+          :active-reply-parent="activeReplyParent"
+          :reply-draft="replyDraft"
+          :reply-posting="replyPosting"
+          :reply-error="replyError"
+          :liking-rpids="likingRpids"
+          @seek="emit('seek', $event)"
+          @like="emit('like', $event)"
+          @reply="emit('reply', $event)"
+          @cancel-reply="emit('cancelReply')"
+          @update:reply-draft="emit('update:replyDraft', $event)"
+          @submit-reply="emit('submitReply')"
+          @open-user="emit('openUser', $event)"
+          @preview-image="emit('previewImage', $event)"
+        />
+
+        <div v-if="expanded && subReplies?.loading" class="sub-replies-skeleton">
+          <UiSkeleton :lines="2" label="正在加载回复" />
+        </div>
+
+        <div v-if="expanded && subReplies?.error" class="sub-replies-error">
+          <UiInlineMessage error>{{ subReplies.error }}</UiInlineMessage>
+          <UiButton
+            class="text-button sub-action-btn"
+            @click="emit('expandReplies', comment.rpid)"
+          >
+            重试
+          </UiButton>
+        </div>
+
+        <div class="sub-replies-controls">
+          <button
+            v-if="!expanded && totalReplyCount > 0"
+            type="button"
+            class="sub-toggle-btn"
+            @click="emit('expandReplies', comment.rpid)"
+          >
+            <span>查看全部 {{ totalReplyCount }} 条回复</span>
+            <ChevronDown />
+          </button>
+          <template v-else-if="expanded">
+            <button
+              v-if="subReplies?.hasMore && !subReplies.loading"
+              type="button"
+              class="sub-toggle-btn"
+              @click="emit('loadMoreReplies', comment.rpid)"
+            >
+              <span>加载更多回复</span>
+              <ChevronDown />
+            </button>
+            <button
+              type="button"
+              class="sub-toggle-btn"
+              @click="emit('collapseReplies', comment.rpid)"
+            >
+              <span>收起</span>
+              <ChevronUp />
+            </button>
+          </template>
+        </div>
+      </div>
+    </div>
+  </article>
+</template>
+
+<style scoped>
+.comment-item {
+  display: grid;
+  grid-template-columns: 2.25rem minmax(0, 1fr);
+  gap: .75rem;
+  padding: 1rem 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.comment-item.is-sub {
+  grid-template-columns: 1.65rem minmax(0, 1fr);
+  gap: .55rem;
+  padding: .6rem 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.comment-item.is-sub:last-of-type {
+  border-bottom: 0;
+}
+
+.avatar-btn {
+  width: 2.25rem;
+  height: 2.25rem;
+  min-height: 2.25rem;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  overflow: hidden;
+  background: var(--soft);
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.avatar-btn.is-sub {
+  width: 1.65rem;
+  height: 1.65rem;
+  min-height: 1.65rem;
+}
+
+.avatar-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.avatar-fallback {
+  font-size: .78rem;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.comment-body {
+  min-width: 0;
+  display: grid;
+  gap: .4rem;
+}
+
+.comment-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .4rem;
+}
+
+.author-name {
+  min-height: 1.5rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: .84rem;
+  font-weight: 550;
+  text-align: left;
+}
+
+.author-name:hover:not(:disabled) {
+  background: transparent;
+  text-decoration: underline;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: .05rem .32rem;
+  border-radius: .2rem;
+  font-size: .68rem;
+  line-height: 1.4;
+  font-weight: 500;
+}
+
+.badge-up {
+  background: var(--ink);
+  color: var(--surface);
+}
+
+.badge-pin {
+  border: 1px solid var(--ink);
+  color: var(--ink);
+  background: transparent;
+}
+
+.badge-lv {
+  border: 1px solid var(--line);
+  color: var(--muted);
+  background: var(--soft);
+}
+
+.comment-message {
+  font-size: .88rem;
+  line-height: 1.65;
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.seg-text {
+  white-space: pre-wrap;
+}
+
+.seg-emote {
+  display: inline-block;
+  height: 1.35em;
+  width: auto;
+  vertical-align: middle;
+  margin: 0 .1em;
+}
+
+.seg-mention {
+  color: var(--ink);
+  font-weight: 550;
+  padding: 0 .15rem;
+  border-radius: .2rem;
+  background: var(--soft);
+}
+
+.timestamp-jump {
+  display: inline-flex;
+  align-items: center;
+  min-height: 0;
+  padding: .02rem .35rem;
+  margin: 0 .1rem;
+  border: 1px solid var(--line);
+  border-radius: .2rem;
+  background: var(--soft);
+  color: var(--ink);
+  font-size: .82em;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+  vertical-align: baseline;
+}
+
+.timestamp-jump:hover {
+  background: var(--ink);
+  color: var(--surface);
+  border-color: var(--ink);
+}
+
+.comment-pictures {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem;
+  margin-top: .15rem;
+}
+
+.picture-thumb {
+  width: 5.5rem;
+  height: 5.5rem;
+  min-height: 5.5rem;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--ui-radius, .25rem);
+  overflow: hidden;
+  background: var(--soft);
+}
+
+.picture-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.comment-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .25rem .85rem;
+  font-size: .75rem;
+  color: var(--muted);
+}
+
+.meta-text {
+  font-variant-numeric: tabular-nums;
+}
+
+.action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: .3rem;
+  min-height: 2rem;
+  padding: .2rem .4rem;
+  margin-left: -.3rem;
+  border: 0;
+  border-radius: var(--ui-radius, .25rem);
+  background: transparent;
+  color: var(--muted);
+  font-size: .75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.action-btn:hover:not(:disabled) {
+  background: var(--soft);
+  color: var(--ink);
+}
+
+.action-btn.active {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.action-btn svg {
+  width: .88rem;
+  height: .88rem;
+}
+
+.reply-composer {
+  display: grid;
+  gap: .5rem;
+  margin-top: .35rem;
+  padding: .65rem;
+  border: 1px solid var(--line);
+  border-radius: var(--ui-radius, .25rem);
+  background: var(--soft);
+}
+
+.reply-textarea {
+  resize: vertical;
+  min-height: 3.75rem;
+  font-size: .84rem;
+  line-height: 1.5;
+}
+
+.reply-composer-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: .5rem;
+}
+
+.reply-submit {
+  font-size: .82rem;
+}
+
+.sub-replies {
+  margin-top: .4rem;
+  padding: .25rem .75rem .5rem;
+  border-radius: var(--ui-radius, .25rem);
+  background: var(--soft);
+  border: 1px solid var(--line);
+}
+
+.sub-replies-skeleton {
+  padding: .5rem 0;
+}
+
+.sub-replies-error {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  padding: .35rem 0;
+}
+
+.sub-replies-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .75rem;
+  padding-top: .25rem;
+}
+
+.sub-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: .25rem;
+  min-height: 2rem;
+  padding: .15rem .25rem;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: .76rem;
+}
+
+.sub-toggle-btn:hover {
+  background: transparent;
+  color: var(--ink);
+}
+
+.sub-toggle-btn svg {
+  width: .85rem;
+  height: .85rem;
+}
+
+.sub-action-btn {
+  min-height: 2rem;
+  font-size: .76rem;
+}
+</style>

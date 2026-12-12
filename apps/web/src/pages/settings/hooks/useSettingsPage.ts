@@ -1,16 +1,41 @@
 import { computed, ref } from 'vue'
 import type { NativeServices } from '@/services/NativeServices'
-import { useSettingsStore } from '@/stores/settings'
 import { useAuthStore } from '@/stores/auth'
+import { useQueueStore } from '@/stores/queue'
+import { useSettingsStore } from '@/stores/settings'
 import { useStorageStore } from '@/stores/storage'
+import type { ThemeMode } from '@/types/app'
 
 export function useSettingsPage(services: NativeServices, navigate: (path: string) => void = () => undefined) {
   const settingsStore = useSettingsStore()
+  const queueStore = useQueueStore()
   const busy = ref(false)
   const authStore = useAuthStore()
   const storageStore = useStorageStore()
   const message = ref('')
-  const loaded = ref(false), loading = ref(false), appearancePending = ref(false), logoutPending = ref(false)
+  const loaded = ref(false)
+  const loading = ref(false)
+  const appearancePending = ref(false)
+  const autoNextPending = ref(false)
+  const resumePending = ref(false)
+  const logoutPending = ref(false)
+
+  async function setThemeMode(themeMode: ThemeMode) {
+    if (appearancePending.value) return
+    const previous = { ...settingsStore.settings }
+    appearancePending.value = true
+    message.value = ''
+    settingsStore.patch({ themeMode, followSystem: themeMode === 'system' })
+    try {
+      settingsStore.replace(await services.settings.update({ themeMode }))
+    } catch {
+      settingsStore.replace(previous)
+      message.value = '外观设置保存失败，请重试。'
+    } finally {
+      appearancePending.value = false
+    }
+  }
+
   const actions = {
     async load() {
       if (loading.value) return
@@ -19,24 +44,54 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
       catch { message.value = '无法读取存储信息，请重试。' }
       finally { loading.value = false }
     },
-    async setAppearance(followSystem: boolean) {
-      if (appearancePending.value) return
+    setThemeMode,
+    setAppearance(value: boolean | ThemeMode) {
+      const themeMode: ThemeMode = typeof value === 'boolean' ? (value ? 'system' : 'light') : value
+      return setThemeMode(themeMode)
+    },
+    async setAutoNext(autoNext: boolean) {
+      if (autoNextPending.value) return
       const previous = { ...settingsStore.settings }
-      appearancePending.value = true
-      settingsStore.replace({ ...previous, followSystem })
-      try { settingsStore.replace(await services.settings.update({ followSystem })) }
-      catch { settingsStore.replace(previous); message.value = '外观设置保存失败，请重试。' }
-      finally { appearancePending.value = false }
+      autoNextPending.value = true
+      message.value = ''
+      settingsStore.patch({ autoNext })
+      queueStore.setAutoNext(autoNext)
+      try {
+        const updated = await services.settings.update({ autoNext })
+        settingsStore.replace(updated)
+        queueStore.setAutoNext(updated.autoNext)
+      } catch {
+        settingsStore.replace(previous)
+        queueStore.setAutoNext(previous.autoNext)
+        message.value = '播放设置保存失败，请重试。'
+      } finally {
+        autoNextPending.value = false
+      }
+    },
+    async setResumePlayback(resumePlayback: boolean) {
+      if (resumePending.value) return
+      const previous = { ...settingsStore.settings }
+      resumePending.value = true
+      message.value = ''
+      settingsStore.patch({ resumePlayback })
+      try {
+        settingsStore.replace(await services.settings.update({ resumePlayback }))
+      } catch {
+        settingsStore.replace(previous)
+        message.value = '播放设置保存失败，请重试。'
+      } finally {
+        resumePending.value = false
+      }
     },
     async clearCache() {
       if (busy.value) return 0
       busy.value = true
       try {
-      const result = await services.cache.clear()
-      storageStore.replace(await services.storage.usage())
-      loaded.value = true
-      message.value = `已清理 ${Math.round(result.clearedBytes / 1_000_000)} MB 缓存`
-      return result.clearedBytes
+        const result = await services.cache.clear()
+        storageStore.replace(await services.storage.usage())
+        loaded.value = true
+        message.value = `已清理 ${Math.round(result.clearedBytes / 1_000_000)} MB 缓存`
+        return result.clearedBytes
       } catch { message.value = '缓存清理失败，请重试。'; return 0 }
       finally { busy.value = false }
     },
@@ -67,8 +122,13 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
       loaded: loaded.value,
       loading: loading.value,
       appearancePending: appearancePending.value,
+      autoNextPending: autoNextPending.value,
+      resumePending: resumePending.value,
       logoutPending: logoutPending.value,
       followSystem: settingsStore.settings.followSystem,
+      themeMode: settingsStore.settings.themeMode,
+      autoNext: settingsStore.settings.autoNext,
+      resumePlayback: settingsStore.settings.resumePlayback,
       busy: busy.value,
     }
   }), actions }

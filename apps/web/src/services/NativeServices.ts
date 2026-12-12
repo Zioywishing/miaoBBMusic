@@ -1,33 +1,74 @@
+import { normalizeAudioEffects } from '@/playback/AudioEffectsChain'
 import { WebPipeline } from '@/playback/WebPipeline'
-import type { CoreSnapshotDto } from '@contracts/app-methods'
-import type { WebPlayerMethods, WebPlayerOpen, ProcessingNodeSelection } from '@contracts/player'
+import type {
+  CommentItemDto,
+  CoreSnapshotDto,
+  DanmakuItemDto,
+  EnrichedSearchPageDto,
+  HotSearchItemDto,
+  SettingsDto,
+  SettingsPatchDto,
+  SpaceProfileDto,
+  VideoDetailDto,
+  VideoSummaryDto,
+  WatchHistoryItemDto,
+} from '@contracts/app-methods'
+import type {
+  AudioEffectsConfig,
+  ProcessingGraphEdge,
+  ProcessingNodeSelection,
+  WebPlayerMethods,
+  WebPlayerOpen,
+} from '@contracts/player'
 import type {
   BootstrapSnapshotDto,
   FavoriteNodeDto,
   FavoriteVideoDto,
   HybridErrorDto,
   PlayerSessionDto,
-  SearchPageDto,
-  VideoDetailDto,
-  VideoSummaryDto,
 } from '@contracts/generated/hybrid'
 import type { NativeTransport } from '@/hybrid/NativeTransport'
 import {
   AppError,
+  DEFAULT_AUDIO_EFFECTS_STATE,
   type AppEvent,
-  type AppSnapshot,
   type AppSettings,
+  type AppSnapshot,
   type AuthState,
   type FavoriteTreeNode,
   type FavoriteVideoModel,
   type PlayerSession,
   type SearchResultModel,
+  type ThemeMode,
   type VideoCardModel,
   type VideoDetailModel,
+  type VideoInteractInput,
+  type VideoInteractResult,
 } from '@/types/app'
+import type {
+  CommentEmoteMap,
+  CommentModel,
+  CommentRepliesPageModel,
+  CommentSort,
+  CommentsPageModel,
+} from '@/types/comments'
+import {
+  DEFAULT_DANMAKU_SETTINGS,
+  type DanmakuListModel,
+  type DanmakuOverlayItem,
+  type DanmakuSettings,
+} from '@/types/danmaku'
+import type { FeedCategory, FeedPageModel } from '@/types/feed'
+import type { HotSearchItem, WatchHistoryItem, WatchHistoryUpsertInput } from '@/types/history'
+import type { PlayMode } from '@/types/queue'
+import type { SpaceProfileModel, SpaceVideoOrder, SpaceVideosPageModel } from '@/types/space'
+
+const VALID_THEME_MODES = new Set<ThemeMode>(['system', 'light', 'dark'])
+const VALID_PLAY_MODES = new Set<PlayMode>(['order', 'single', 'loop', 'shuffle'])
+const VALID_FEED_CATEGORIES = new Set<FeedCategory>(['rcmd', 'popular', 'music', 'cover', 'performance', 'live'])
 
 function mapVideo(dto: VideoSummaryDto): VideoCardModel {
-  return {
+  const video: VideoCardModel = {
     videoId: dto.id,
     bvid: dto.bvid,
     title: dto.title,
@@ -37,17 +78,27 @@ function mapVideo(dto: VideoSummaryDto): VideoCardModel {
     coverId: dto.coverResourceId,
     tone: dto.tone,
   }
+  if (dto.aid !== undefined) video.aid = dto.aid
+  if (dto.authorId !== undefined) video.authorId = dto.authorId
+  if (dto.authorAvatar !== undefined) video.authorAvatar = dto.authorAvatar
+  if (dto.danmakuCount !== undefined) video.danmakuCount = dto.danmakuCount
+  if (dto.pubdate !== undefined) video.pubdate = dto.pubdate
+  if (dto.rcmdReason !== undefined) video.rcmdReason = dto.rcmdReason
+  return video
 }
 
 function mapDetail(dto: VideoDetailDto): VideoDetailModel {
-  return {
+  const detail: VideoDetailModel = {
     ...mapVideo(dto),
     description: dto.description,
     parts: dto.parts.map((part) => ({ partId: part.id, label: part.title, durationMs: part.durationMs })),
   }
+  if (dto.stats !== undefined) detail.stats = dto.stats ? { ...dto.stats } : null
+  if (dto.relation !== undefined) detail.relation = dto.relation ? { ...dto.relation } : null
+  return detail
 }
 
-function mapSearch(dto: SearchPageDto): SearchResultModel {
+function mapSearch(dto: EnrichedSearchPageDto): SearchResultModel {
   return { videos: dto.items.map(mapVideo), nextCursor: dto.nextCursor, total: dto.total }
 }
 
@@ -56,7 +107,14 @@ function mapFavorite(dto: FavoriteNodeDto): FavoriteTreeNode {
 }
 
 function mapFavoriteVideo(dto: FavoriteVideoDto): FavoriteVideoModel {
-  return { videoId: dto.id, bvid: dto.bvid, title: dto.title, authorName: dto.creator, durationMs: dto.durationMs, coverId: dto.coverResourceId }
+  return {
+    videoId: dto.id,
+    bvid: dto.bvid,
+    title: dto.title,
+    authorName: dto.creator,
+    durationMs: dto.durationMs,
+    coverId: dto.coverResourceId,
+  }
 }
 
 function mapPlayer(dto: PlayerSessionDto | null): PlayerSession | null {
@@ -74,6 +132,120 @@ function mapPlayer(dto: PlayerSessionDto | null): PlayerSession | null {
   }
 }
 
+function mapDanmakuSettings(raw?: Partial<DanmakuSettings> | null): DanmakuSettings {
+  if (!raw || typeof raw !== 'object') return { ...DEFAULT_DANMAKU_SETTINGS }
+  return {
+    enabled: typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_DANMAKU_SETTINGS.enabled,
+    opacity: typeof raw.opacity === 'number' && Number.isFinite(raw.opacity) ? raw.opacity : DEFAULT_DANMAKU_SETTINGS.opacity,
+    area: typeof raw.area === 'number' && Number.isFinite(raw.area) ? raw.area : DEFAULT_DANMAKU_SETTINGS.area,
+    fontSize: typeof raw.fontSize === 'number' && Number.isFinite(raw.fontSize) ? raw.fontSize : DEFAULT_DANMAKU_SETTINGS.fontSize,
+    speed: typeof raw.speed === 'number' && Number.isFinite(raw.speed) ? raw.speed : DEFAULT_DANMAKU_SETTINGS.speed,
+    blockTop: typeof raw.blockTop === 'boolean' ? raw.blockTop : DEFAULT_DANMAKU_SETTINGS.blockTop,
+    blockBottom: typeof raw.blockBottom === 'boolean' ? raw.blockBottom : DEFAULT_DANMAKU_SETTINGS.blockBottom,
+    blockScroll: typeof raw.blockScroll === 'boolean' ? raw.blockScroll : DEFAULT_DANMAKU_SETTINGS.blockScroll,
+  }
+}
+
+function mapSettings(dto: SettingsDto): AppSettings {
+  const hasValidTheme = dto.themeMode !== undefined && VALID_THEME_MODES.has(dto.themeMode)
+  const themeMode: ThemeMode = hasValidTheme
+    ? dto.themeMode!
+    : dto.followSystem
+      ? 'system'
+      : 'light'
+  const followSystem = hasValidTheme ? themeMode === 'system' : Boolean(dto.followSystem)
+  const playMode: PlayMode = dto.playMode !== undefined && VALID_PLAY_MODES.has(dto.playMode) ? dto.playMode : 'order'
+  return {
+    resumePlayback: typeof dto.resumePlayback === 'boolean' ? dto.resumePlayback : true,
+    followSystem,
+    themeMode,
+    autoNext: typeof dto.autoNext === 'boolean' ? dto.autoNext : true,
+    playMode,
+    danmaku: mapDanmakuSettings(dto.danmaku),
+    audioEffects: normalizeAudioEffects(dto.audioEffects, DEFAULT_AUDIO_EFFECTS_STATE),
+  }
+}
+
+function mapComment(dto: CommentItemDto): CommentModel {
+  const emotes: CommentEmoteMap = {}
+  for (const emote of dto.emotes ?? []) {
+    if (emote?.text && emote.url) {
+      emotes[emote.text] = { text: emote.text, url: emote.url }
+    }
+  }
+  return {
+    rpid: dto.rpid,
+    root: dto.root,
+    parent: dto.parent,
+    memberMid: dto.memberMid,
+    memberName: dto.memberName,
+    memberAvatar: dto.memberAvatar,
+    memberLevel: dto.memberLevel,
+    isUp: dto.isUp,
+    isPinned: dto.isPinned,
+    message: dto.message,
+    emotes,
+    pictures: [...(dto.pictures ?? [])],
+    likeCount: dto.likeCount,
+    liked: dto.liked,
+    replyCount: dto.replyCount,
+    ctime: dto.ctime,
+    location: dto.location ?? null,
+    repliesPreview: (dto.repliesPreview ?? []).map(mapComment),
+  }
+}
+
+function mapHistoryItem(dto: WatchHistoryItemDto): WatchHistoryItem {
+  return {
+    videoId: dto.videoId,
+    partId: dto.partId ?? null,
+    title: dto.title,
+    authorName: dto.authorName,
+    authorId: dto.authorId ?? null,
+    coverId: dto.coverResourceId,
+    durationMs: dto.durationMs,
+    positionMs: dto.positionMs,
+    watchedAt: dto.watchedAt,
+  }
+}
+
+function mapSpaceProfile(dto: SpaceProfileDto): SpaceProfileModel {
+  return {
+    mid: dto.mid,
+    name: dto.name,
+    avatarId: dto.avatarResourceId,
+    sign: dto.sign,
+    level: dto.level,
+    fans: dto.fans,
+    followingCount: dto.followingCount,
+    archiveCount: dto.archiveCount,
+    likeNum: dto.likeNum,
+    topPhotoId: dto.topPhotoResourceId ?? null,
+    following: dto.following,
+  }
+}
+
+function mapDanmakuItem(dto: DanmakuItemDto): DanmakuOverlayItem {
+  return {
+    id: dto.id,
+    timeMs: dto.timeMs,
+    mode: dto.mode,
+    fontSize: dto.fontSize,
+    color: dto.color,
+    text: dto.text,
+    timestamp: dto.timestamp,
+  }
+}
+
+function mapHotSearch(dto: HotSearchItemDto): HotSearchItem {
+  return {
+    keyword: dto.keyword,
+    showName: dto.showName,
+    iconId: dto.iconResourceId ?? null,
+    position: dto.position,
+  }
+}
+
 function mapCore(dto: CoreSnapshotDto) {
   return {
     platform: dto.platform,
@@ -81,11 +253,12 @@ function mapCore(dto: CoreSnapshotDto) {
     user: mapAuth(dto.auth).user,
     favoriteTree: mapFavorite(dto.favorites),
     favoriteVideos: dto.favoriteVideos.map(mapFavoriteVideo),
-    settings: { ...dto.settings },
+    settings: mapSettings(dto.settings),
     player: mapPlayer(dto.player),
     revision: dto.revision,
   }
 }
+
 function mapAuth(dto: BootstrapSnapshotDto['auth']): AuthState {
   return {
     status: dto.status,
@@ -122,7 +295,8 @@ export class NativeServices {
     seek: (positionMs: number) => this.webPipeline.request('player.seek', { positionMs }),
     volume: (volume: number) => this.webPipeline.request('player.volume', { volume }),
     rate: (rate: number) => this.webPipeline.request('player.rate', { rate }),
-    setGraph: (nodes: ProcessingNodeSelection[], edges: import('@contracts/player').ProcessingGraphEdge[], expectedRevision?: number) => this.webPipeline.request('player.setGraph', { nodes, edges, expectedRevision }),
+    audioEffects: (patch: Partial<AudioEffectsConfig> = {}): Promise<AudioEffectsConfig> => this.webPipeline.request('player.audioEffects', patch),
+    setGraph: (nodes: ProcessingNodeSelection[], edges: ProcessingGraphEdge[], expectedRevision?: number) => this.webPipeline.request('player.setGraph', { nodes, edges, expectedRevision }),
     setNodes: (nodes: ProcessingNodeSelection[], expectedRevision?: number) => this.webPipeline.request('player.setNodes', { nodes, expectedRevision }),
     graph: (): Promise<WebPlayerMethods['player.getGraph']['response']> => this.webPipeline.request('player.getGraph', {}),
   }
@@ -164,6 +338,7 @@ export class NativeServices {
       return mapCore(await this.#transport.request('app.getCoreSnapshot', {}))
     }),
   }
+
   readonly plugins = {
     call: (id: string, method: string, payload: Record<string, unknown> = {}) => this.webPipeline.pluginCall(id, method, payload),
     addRepository: (owner: string, repository: string) => this.#transport.request('plugins.addRepository', { source: { owner, repository, includePrerelease: false } }),
@@ -180,6 +355,7 @@ export class NativeServices {
     panel: (id: string) => this.#transport.request('plugins.panel', { id }),
     uninstall: (id: string, deleteData = false) => this.webPipeline.mutatePlugin('plugins.uninstall', { id, deleteData }),
   }
+
   readonly storage = { usage: () => call(() => this.#transport.request('storage.getUsage', {})) }
 
   readonly auth = {
@@ -188,9 +364,139 @@ export class NativeServices {
     logout: (): Promise<AuthState> => this.#mutate('auth.changed', async () => mapAuth(await this.#transport.request('auth.logout', {}))),
   }
 
+  readonly feed = {
+    recommended: (category: FeedCategory = 'rcmd', page = 1, freshIdx = 1): Promise<FeedPageModel> =>
+      call(async () => {
+        const dto = await this.#transport.request('feed.recommended', { category, page, freshIdx })
+        const normalizedCategory: FeedCategory = VALID_FEED_CATEGORIES.has(dto.category as FeedCategory)
+          ? (dto.category as FeedCategory)
+          : category
+        return {
+          category: normalizedCategory,
+          items: dto.items.map(mapVideo),
+          page: dto.page,
+          freshIdx: dto.freshIdx,
+          hasMore: dto.hasMore,
+        }
+      }),
+  }
+
   readonly catalog = {
-    search: (input: { keyword: string; cursor: string }): Promise<SearchResultModel> => call(async () => mapSearch(await this.#transport.request('search.videos', { query: input.keyword, cursor: input.cursor }))),
-    getVideo: (videoId: string): Promise<VideoDetailModel> => call(async () => mapDetail(await this.#transport.request('video.getDetail', { videoId }))),
+    search: (input: { keyword: string; cursor: string }): Promise<SearchResultModel> =>
+      call(async () => mapSearch(await this.#transport.request('search.videos', { query: input.keyword, cursor: input.cursor }))),
+    getVideo: (videoId: string): Promise<VideoDetailModel> =>
+      call(async () => mapDetail(await this.#transport.request('video.getDetail', { videoId }))),
+    detail: (videoId: string): Promise<VideoDetailModel> =>
+      call(async () => mapDetail(await this.#transport.request('video.getDetail', { videoId }))),
+    related: (videoId: string): Promise<VideoCardModel[]> =>
+      call(async () => (await this.#transport.request('video.related', { videoId })).items.map(mapVideo)),
+    interact: (params: VideoInteractInput): Promise<VideoInteractResult> =>
+      call(() => this.#transport.request('video.interact', params)),
+  }
+
+  readonly comments = {
+    list: (params: { videoId?: string; aid?: number; sort?: CommentSort; next?: number; offset?: string }): Promise<CommentsPageModel> =>
+      call(async () => {
+        const dto = await this.#transport.request('comments.list', params)
+        return {
+          aid: dto.aid,
+          total: dto.total,
+          next: dto.next,
+          nextOffset: dto.nextOffset ?? null,
+          isEnd: dto.isEnd,
+          pinned: dto.pinned ? mapComment(dto.pinned) : null,
+          items: dto.items.map(mapComment),
+        }
+      }),
+    replies: (params: { videoId?: string; aid?: number; root: number; page?: number; pageSize?: number }): Promise<CommentRepliesPageModel> =>
+      call(async () => {
+        const dto = await this.#transport.request('comments.replies', params)
+        return {
+          aid: dto.aid,
+          root: dto.root ? mapComment(dto.root) : null,
+          items: dto.items.map(mapComment),
+          page: dto.page,
+          pageSize: dto.pageSize,
+          total: dto.total,
+          hasMore: dto.hasMore,
+        }
+      }),
+    post: (params: { videoId?: string; aid?: number; message: string; root?: number; parent?: number }): Promise<CommentModel> =>
+      call(async () => mapComment((await this.#transport.request('comments.post', params)).comment)),
+    like: (params: { videoId?: string; aid?: number; rpid: number; liked: boolean }): Promise<{ rpid: number; liked: boolean }> =>
+      call(() => this.#transport.request('comments.like', params)),
+  }
+
+  readonly space = {
+    profile: (mid: string): Promise<SpaceProfileModel> =>
+      call(async () => mapSpaceProfile(await this.#transport.request('space.profile', { mid }))),
+    videos: (params: { mid: string; page?: number; pageSize?: number; order?: SpaceVideoOrder; keyword?: string }): Promise<SpaceVideosPageModel> =>
+      call(async () => {
+        const dto = await this.#transport.request('space.videos', params)
+        return {
+          mid: dto.mid,
+          items: dto.items.map(mapVideo),
+          page: dto.page,
+          pageSize: dto.pageSize,
+          total: dto.total,
+          hasMore: dto.hasMore,
+        }
+      }),
+  }
+
+  readonly danmaku = {
+    list: (cid: number | string): Promise<DanmakuListModel> =>
+      call(async () => {
+        const payload = typeof cid === 'number' ? { cid } : { cid, partId: cid }
+        const dto = await this.#transport.request('danmaku.list', payload)
+        return {
+          cid: dto.cid,
+          items: dto.items.map(mapDanmakuItem),
+        }
+      }),
+  }
+
+  readonly searchMeta = {
+    hot: (): Promise<HotSearchItem[]> =>
+      call(async () => (await this.#transport.request('search.hot', {})).items.map(mapHotSearch)),
+    suggest: (term: string): Promise<string[]> =>
+      call(async () => (await this.#transport.request('search.suggest', { term })).items),
+    history: (): Promise<string[]> =>
+      call(async () => (await this.#transport.request('search.history.list', {})).items),
+    addHistory: (keyword: string): Promise<string[]> =>
+      call(async () => (await this.#transport.request('search.history.add', { keyword })).items),
+    removeHistory: (keyword: string): Promise<string[]> =>
+      call(async () => (await this.#transport.request('search.history.remove', { keyword })).items),
+    clearHistory: (): Promise<string[]> =>
+      call(async () => (await this.#transport.request('search.history.clear', {})).items),
+  }
+
+  readonly history = {
+    list: (): Promise<WatchHistoryItem[]> =>
+      call(async () => (await this.#transport.request('history.list', {})).items.map(mapHistoryItem)),
+    upsert: (entry: WatchHistoryUpsertInput): Promise<{ item: WatchHistoryItem; items: WatchHistoryItem[] }> =>
+      call(async () => {
+        const dto = await this.#transport.request('history.upsert', {
+          videoId: entry.videoId,
+          partId: entry.partId,
+          title: entry.title,
+          authorName: entry.authorName,
+          authorId: entry.authorId,
+          coverUrl: entry.coverUrl,
+          coverResourceId: entry.coverId,
+          durationMs: entry.durationMs,
+          positionMs: entry.positionMs,
+          watchedAt: entry.watchedAt,
+        })
+        return {
+          item: mapHistoryItem(dto.item),
+          items: dto.items.map(mapHistoryItem),
+        }
+      }),
+    remove: (videoId: string): Promise<WatchHistoryItem[]> =>
+      call(async () => (await this.#transport.request('history.remove', { videoId })).items.map(mapHistoryItem)),
+    clear: (): Promise<WatchHistoryItem[]> =>
+      call(async () => (await this.#transport.request('history.clear', {})).items.map(mapHistoryItem)),
   }
 
   readonly favorites = {
@@ -206,14 +512,31 @@ export class NativeServices {
       const video = prepared?.videoId === input.videoId ? prepared : await this.catalog.getVideo(input.videoId)
       const part = video.parts.find(part => part.partId === input.partId)
       if (!part) throw new AppError('VIDEO_PART_NOT_FOUND', false)
-      return { sessionId: 'resource:' + crypto.randomUUID(), videoId: input.videoId, partId: input.partId,
-        title: video.title, authorName: video.authorName, durationMs: part.durationMs,
-        positionMs: 0, playing: false, quality: 80 }
+      return {
+        sessionId: 'resource:' + crypto.randomUUID(),
+        videoId: input.videoId,
+        partId: input.partId,
+        title: video.title,
+        authorName: video.authorName,
+        durationMs: part.durationMs,
+        positionMs: 0,
+        playing: false,
+        quality: 80,
+      }
     },
   }
 
   readonly settings = {
-    update: (patch: Partial<AppSettings>): Promise<AppSettings> => this.#mutate('settings.changed', () => this.#transport.request('settings.update', patch)),
+    update: (patch: Partial<AppSettings>): Promise<AppSettings> =>
+      this.#mutate('settings.changed', async () => {
+        const wirePatch: SettingsPatchDto = { ...patch }
+        if (patch.themeMode !== undefined && patch.followSystem === undefined) {
+          wirePatch.followSystem = patch.themeMode === 'system'
+        } else if (patch.followSystem !== undefined && patch.themeMode === undefined) {
+          wirePatch.themeMode = patch.followSystem ? 'system' : 'light'
+        }
+        return mapSettings(await this.#transport.request('settings.update', wirePatch))
+      }),
   }
 
   readonly cache = {
@@ -221,7 +544,7 @@ export class NativeServices {
   }
 
   async #emit(event: AppEvent): Promise<void> {
-    if(this.#web)void this.#web.activate(event.topic)
+    if (this.#web) void this.#web.activate(event.topic)
     await Promise.all(Array.from(this.#listeners, (listener) => listener(event)))
   }
 

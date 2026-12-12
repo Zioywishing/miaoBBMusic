@@ -1,5 +1,14 @@
 export interface ProcessingNodeSelection { pluginId: string; nodeId: string; instanceId?: string; parameters?: Record<string, number>; configuration?: Record<string, unknown> }
 export interface ProcessingGraphEdge { from: { node: string; port: number }; to: { node: string; port: number } }
+export type AudioEffectsPreset = 'flat' | 'vocal' | 'live' | 'pop' | 'rock' | 'bass' | 'edm' | 'custom'
+export interface AudioEffectsConfig {
+  enabled: boolean
+  preset: AudioEffectsPreset
+  bands: number[] // 10 bands in dB [-12, +12]: [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] Hz
+  bassBoost: number // 0..100
+  stereoWidth: number // 0..200 (100 = normal, 0 = mono, 200 = wide)
+  reverb: number // 0..100 (synthetic studio reverb wet mix)
+}
 export interface WebPlayerSnapshot {
   contentIdentity?: unknown
   epoch: number
@@ -45,6 +54,7 @@ export interface WebPlayerMethods {
   'player.seek': { request: { positionMs: number }; response: WebPlayerSnapshot }
   'player.volume': { request: { volume: number }; response: WebPlayerSnapshot }
   'player.rate': { request: { rate: number }; response: WebPlayerSnapshot }
+  'player.audioEffects': { request: Partial<AudioEffectsConfig>; response: AudioEffectsConfig }
   'player.setNodes': { request: { nodes: ProcessingNodeSelection[]; expectedRevision?: number }; response: WebPlayerSnapshot }
   'player.setGraph': { request: { nodes: ProcessingNodeSelection[]; edges: ProcessingGraphEdge[]; expectedRevision?: number }; response: WebPlayerSnapshot }
   'player.getGraph': { request: Record<string, never>; response: { nodes: ProcessingNodeSelection[]; edges?: ProcessingGraphEdge[] | null; graphRevision: number; source?: WebPlayerOpen | null; resolvedGraph?: { nodes: ProcessingNodeSelection[]; edges: ProcessingGraphEdge[] } } }

@@ -185,3 +185,613 @@ async fn restores_identity_and_resolves_a_progressive_player_stream() {
     assert_eq!(stream.url, "https://media.test/combined.mp4");
     assert_eq!(stream.quality, 64);
 }
+
+#[tokio::test]
+async fn caches_wbi_signer_across_repeated_requests() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/nav"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "wbi_img": {
+                "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+            }}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+
+    let first = client.get_wbi_signer().await.unwrap();
+    let second = client.get_wbi_signer().await.unwrap();
+    assert_eq!(
+        first.sign_at(&[("bvid", "BV1TEST")], 1_700_000_000),
+        second.sign_at(&[("bvid", "BV1TEST")], 1_700_000_000)
+    );
+}
+
+#[tokio::test]
+async fn fetches_recommended_popular_region_feeds_and_fallbacks() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/nav"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "wbi_img": {
+                "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+            }}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/wbi/index/top/feed/rcmd"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "item": [] }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/popular"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "no_more": false,
+                "list": [{
+                    "bvid": "BV1POPULAR",
+                    "aid": 12345,
+                    "title": "热门音乐现场",
+                    "pic": "http://i0.hdslb.com/pop.jpg",
+                    "duration": 210,
+                    "pubdate": 1700000000,
+                    "owner": { "mid": 888, "name": "音乐台", "face": "//i0.hdslb.com/up.jpg" },
+                    "stat": { "view": 99999, "danmaku": 456 },
+                    "rcmd_reason": { "content": "百万播放" }
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/dynamic/region"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "archives": [], "page": { "size": 20, "count": 0 } }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/ranking/v2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "list": [{
+                    "bvid": "BV1RANK",
+                    "aid": 54321,
+                    "title": "音乐区排行第一",
+                    "pic": "https://i0.hdslb.com/rank.jpg",
+                    "duration": 180,
+                    "owner": { "mid": 777, "name": "翻唱达人" },
+                    "stat": { "view": 500000, "danmaku": 1200 }
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    let rcmd = client.recommended_feed("rcmd", 1, 2).await.unwrap();
+    assert_eq!(rcmd.category, "rcmd");
+    assert_eq!(rcmd.items.len(), 1);
+    assert_eq!(rcmd.items[0].bvid, "BV1POPULAR");
+    assert_eq!(rcmd.items[0].aid, Some(12345));
+    assert_eq!(rcmd.items[0].author_id.as_deref(), Some("888"));
+    assert_eq!(
+        rcmd.items[0].author_avatar.as_deref(),
+        Some("https://i0.hdslb.com/up.jpg")
+    );
+    assert_eq!(rcmd.items[0].danmaku_count, Some(456));
+    assert_eq!(rcmd.items[0].rcmd_reason.as_deref(), Some("百万播放"));
+    assert!(rcmd.has_more);
+
+    let music = client.recommended_feed("music", 1, 1).await.unwrap();
+    assert_eq!(music.category, "music");
+    assert_eq!(music.items.len(), 1);
+    assert_eq!(music.items[0].bvid, "BV1RANK");
+}
+
+#[tokio::test]
+async fn fetches_related_videos_and_authenticated_video_relation() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/archive/related"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": [{
+                "bvid": "BV1REL",
+                "aid": 9001,
+                "title": "相关推荐视频",
+                "pic": "//i0.hdslb.com/rel.jpg",
+                "duration": 125,
+                "owner": { "mid": 42, "name": "UP主" },
+                "stat": { "view": 8888, "danmaku": 99 }
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/archive/has/like"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": 1
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/archive/coins"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "multiply": 2 }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/v2/fav/video/favoured"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "favoured": true }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/relation"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "attribute": 6 }
+        })))
+        .mount(&server)
+        .await;
+
+    let anon = BilibiliClient::for_test(server.uri()).unwrap();
+    let related = anon.related_videos("BV1TEST").await.unwrap();
+    assert_eq!(related.len(), 1);
+    assert_eq!(related[0].bvid, "BV1REL");
+    let anon_rel = anon.video_relation("BV1TEST", Some("42")).await;
+    assert!(!anon_rel.liked && anon_rel.coined == 0 && !anon_rel.favorited && !anon_rel.following);
+
+    let authed =
+        BilibiliClient::for_test_with_session(server.uri(), Some("SESSDATA=ok; bili_jct=csrf123"))
+            .unwrap();
+    assert_eq!(authed.csrf_token().as_deref(), Some("csrf123"));
+    let rel = authed.video_relation("BV1TEST", Some("42")).await;
+    assert!(rel.liked);
+    assert_eq!(rel.coined, 2);
+    assert!(rel.favorited);
+    assert!(rel.following);
+}
+
+#[tokio::test]
+async fn fetches_comments_replies_and_posts_or_likes_with_csrf() {
+    use wiremock::matchers::body_string_contains;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/nav"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "wbi_img": {
+                "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+            }}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/v2/reply/wbi/main"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "cursor": {
+                    "all_count": 120,
+                    "next": 2,
+                    "is_end": false,
+                    "pagination_reply": { "next_offset": "cursor-token-2" }
+                },
+                "upper": { "mid": 999 },
+                "top": {
+                    "upper": {
+                        "rpid": 1000,
+                        "root": 0,
+                        "parent": 0,
+                        "like": 500,
+                        "action": 1,
+                        "rcount": 2,
+                        "ctime": 1700000000,
+                        "member": {
+                            "mid": "999",
+                            "uname": "音乐UP",
+                            "avatar": "//i0.hdslb.com/up-face.jpg",
+                            "level_info": { "current_level": 6 }
+                        },
+                        "content": {
+                            "message": "置顶评论[doge]",
+                            "emote": {
+                                "[doge]": { "text": "[doge]", "url": "http://i0.hdslb.com/doge.png" }
+                            },
+                            "pictures": [{ "img_src": "//i0.hdslb.com/pic1.webp" }]
+                        },
+                        "reply_control": { "location": "IP属地：上海" },
+                        "replies": null
+                    }
+                },
+                "replies": [{
+                    "rpid": 1001,
+                    "root": 0,
+                    "parent": 0,
+                    "like": 15,
+                    "action": 0,
+                    "rcount": 1,
+                    "ctime": 1700000050,
+                    "member": {
+                        "mid": "1234",
+                        "uname": "听众A",
+                        "avatar": "https://i0.hdslb.com/a.jpg",
+                        "level_info": { "current_level": 5 }
+                    },
+                    "content": {
+                        "message": "前奏一响DNA动了",
+                        "emote": null,
+                        "pictures": null
+                    },
+                    "replies": [{
+                        "rpid": 1002,
+                        "root": 1001,
+                        "parent": 1001,
+                        "like": 3,
+                        "action": 0,
+                        "rcount": 0,
+                        "ctime": 1700000060,
+                        "member": {
+                            "mid": "999",
+                            "uname": "音乐UP",
+                            "avatar": "https://i0.hdslb.com/up-face.jpg",
+                            "level_info": { "current_level": 6 }
+                        },
+                        "content": { "message": "谢谢支持！" }
+                    }]
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/v2/reply/reply"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "page": { "num": 1, "size": 10, "count": 1 },
+                "upper": { "mid": 999 },
+                "root": {
+                    "rpid": 1001,
+                    "member": { "mid": "1234", "uname": "听众A", "avatar": "https://i0.hdslb.com/a.jpg" },
+                    "content": { "message": "前奏一响DNA动了" }
+                },
+                "replies": [{
+                    "rpid": 1002,
+                    "root": 1001,
+                    "parent": 1001,
+                    "member": { "mid": "999", "uname": "音乐UP", "avatar": "https://i0.hdslb.com/up-face.jpg" },
+                    "content": { "message": "谢谢支持！" }
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/x/v2/reply/add"))
+        .and(body_string_contains("csrf=csrf-token-1"))
+        .and(body_string_contains("oid=777"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "rpid": 2001,
+                "reply": {
+                    "rpid": 2001,
+                    "root": 0,
+                    "parent": 0,
+                    "member": { "mid": "555", "uname": "我", "avatar": "https://i0.hdslb.com/me.jpg" },
+                    "content": { "message": "太好听了！" }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/x/v2/reply/action"))
+        .and(body_string_contains("csrf=csrf-token-1"))
+        .and(body_string_contains("action=1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "message": "0"
+        })))
+        .mount(&server)
+        .await;
+
+    let anon = BilibiliClient::for_test(server.uri()).unwrap();
+    let page = anon.comments_main(777, "hot", 0, None).await.unwrap();
+    assert_eq!(page.total, 120);
+    assert_eq!(page.next_offset.as_deref(), Some("cursor-token-2"));
+    let pinned = page.pinned.unwrap();
+    assert!(pinned.is_pinned);
+    assert!(pinned.is_up);
+    assert!(pinned.liked);
+    assert_eq!(pinned.emotes.len(), 1);
+    assert_eq!(pinned.emotes[0].url, "https://i0.hdslb.com/doge.png");
+    assert_eq!(pinned.pictures, vec!["https://i0.hdslb.com/pic1.webp"]);
+    assert_eq!(pinned.location.as_deref(), Some("IP属地：上海"));
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].replies_preview.len(), 1);
+    assert!(page.items[0].replies_preview[0].is_up);
+
+    let sub = anon.comments_replies(777, 1001, 1, 10).await.unwrap();
+    assert_eq!(sub.total, 1);
+    assert!(!sub.has_more);
+    assert_eq!(sub.items[0].rpid, 1002);
+
+    assert!(anon.post_comment(777, "hi", None, None).await.is_err());
+    assert!(anon.like_comment(777, 1001, true).await.is_err());
+
+    let authed =
+        BilibiliClient::for_test_with_session(server.uri(), Some("bili_jct=csrf-token-1")).unwrap();
+    let posted = authed.post_comment(777, "太好听了！", None, None).await.unwrap();
+    assert_eq!(posted.rpid, 2001);
+    assert_eq!(posted.message, "太好听了！");
+    authed.like_comment(777, 1001, true).await.unwrap();
+}
+
+#[tokio::test]
+async fn interacts_with_videos_and_creator_relation() {
+    use wiremock::matchers::body_string_contains;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/x/web-interface/archive/like"))
+        .and(body_string_contains("like=1"))
+        .and(body_string_contains("csrf=jct99"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "code": 0 })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/x/web-interface/coin/add"))
+        .and(body_string_contains("multiply=2"))
+        .and(body_string_contains("select_like=1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "like": true }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/x/web-interface/archive/like/triple"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "like": true, "coin": true, "fav": true, "multiply": 2 }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/x/relation/modify"))
+        .and(body_string_contains("fid=888"))
+        .and(body_string_contains("act=1"))
+        .and(body_string_contains("re_src=11"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "code": 0 })))
+        .mount(&server)
+        .await;
+
+    let client =
+        BilibiliClient::for_test_with_session(server.uri(), Some("bili_jct=jct99")).unwrap();
+    let liked = client
+        .interact_video("BV1TEST", "like", 1, true, None)
+        .await
+        .unwrap();
+    assert_eq!(liked.liked, Some(true));
+
+    let coined = client
+        .interact_video("BV1TEST", "coin", 2, true, None)
+        .await
+        .unwrap();
+    assert_eq!(coined.coined, Some(2));
+    assert_eq!(coined.liked, Some(true));
+
+    let triple = client
+        .interact_video("BV1TEST", "triple", 2, true, None)
+        .await
+        .unwrap();
+    assert_eq!(triple.liked, Some(true));
+    assert_eq!(triple.coined, Some(2));
+    assert_eq!(triple.favorited, Some(true));
+
+    let follow = client
+        .interact_video("BV1TEST", "follow", 1, false, Some("888"))
+        .await
+        .unwrap();
+    assert_eq!(follow.following, Some(true));
+}
+
+#[tokio::test]
+async fn fetches_space_profile_and_videos_with_lenient_fields() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/nav"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "wbi_img": {
+                "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+            }}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/card"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "card": {
+                    "mid": "9988",
+                    "name": "深夜留声机",
+                    "face": "//i0.hdslb.com/face.jpg",
+                    "sign": "音乐现场合集",
+                    "fans": 54321,
+                    "attention": 12,
+                    "level_info": { "current_level": 6 }
+                },
+                "space": { "l_img": "http://i0.hdslb.com/banner.jpg", "s_img": "" },
+                "following": true,
+                "archive_count": 48,
+                "follower": 54321,
+                "like_num": 123456
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/space/wbi/arc/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "list": {
+                    "vlist": [{
+                        "bvid": "BV1SPACE1",
+                        "aid": 333,
+                        "title": "经典不插电",
+                        "author": "深夜留声机",
+                        "mid": 9988,
+                        "pic": "//i0.hdslb.com/v1.jpg",
+                        "length": "05:12",
+                        "play": "--",
+                        "video_review": 88,
+                        "created": 1700000100
+                    }]
+                },
+                "page": { "pn": 1, "ps": 20, "count": 48 }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    let profile = client.space_profile("9988").await.unwrap();
+    assert_eq!(profile.name, "深夜留声机");
+    assert_eq!(profile.avatar_url, "https://i0.hdslb.com/face.jpg");
+    assert_eq!(
+        profile.top_photo.as_deref(),
+        Some("https://i0.hdslb.com/banner.jpg")
+    );
+    assert_eq!(profile.fans, 54321);
+    assert!(profile.following);
+
+    let videos = client
+        .space_videos("9988", 1, 20, "pubdate", Some("不插电"))
+        .await
+        .unwrap();
+    assert_eq!(videos.total, 48);
+    assert!(videos.has_more);
+    assert_eq!(videos.items[0].bvid, "BV1SPACE1");
+    assert_eq!(videos.items[0].play_count, 0);
+    assert_eq!(videos.items[0].duration_ms, 312_000);
+}
+
+#[tokio::test]
+async fn decompresses_and_parses_deflate_danmaku_xml_with_entities() {
+    use flate2::Compression;
+    use flate2::write::DeflateEncoder;
+    use std::io::Write;
+
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?><i>
+        <d p="12.500,5,25,16711680,1700000010,0,user2,9002">Rock &amp; Roll &lt;Live&gt; &#x266a;</d>
+        <d p="2.250,1,25,255,1700000005,0,user1,9001">&quot;前排&quot; &apos;打卡&#39;</d>
+        <d p="5.000,1,25,16777215,1700000008,0,user3,9003">   </d>
+    </i>"#;
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(xml.as_bytes()).unwrap();
+    let compressed = encoder.finish().unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/v1/dm/list.so"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(compressed))
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    let items = client.danmaku_list(123456).await.unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].id, "9001");
+    assert_eq!(items[0].time_ms, 2_250);
+    assert_eq!(items[0].color, "#0000ff");
+    assert_eq!(items[0].text, "\"前排\" '打卡'");
+    assert_eq!(items[1].id, "9002");
+    assert_eq!(items[1].time_ms, 12_500);
+    assert_eq!(items[1].mode, 5);
+    assert_eq!(items[1].color, "#ff0000");
+    assert_eq!(items[1].text, "Rock & Roll <Live> ♪");
+}
+
+#[tokio::test]
+async fn fetches_hot_search_and_suggestions() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/nav"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "wbi_img": {
+                "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+            }}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/wbi/search/square"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "trending": {
+                    "list": [{
+                        "keyword": "周杰伦",
+                        "show_name": "周杰伦演唱会",
+                        "icon": "//i0.hdslb.com/hot.png",
+                        "position": 1
+                    }]
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/main/suggest"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "result": {
+                "tag": [
+                    { "value": "周杰伦 晴天", "name": "<em>周杰伦</em> 晴天" },
+                    { "term": "周杰伦 夜曲" }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    let hot = client.search_hot().await.unwrap();
+    assert_eq!(hot.len(), 1);
+    assert_eq!(hot[0].keyword, "周杰伦");
+    assert_eq!(hot[0].show_name, "周杰伦演唱会");
+    assert_eq!(hot[0].icon.as_deref(), Some("https://i0.hdslb.com/hot.png"));
+
+    let suggestions = client.search_suggest("周杰伦").await.unwrap();
+    assert_eq!(suggestions, vec!["周杰伦 晴天", "周杰伦 夜曲"]);
+}

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, watchEffect } from 'vue'
-import { RouterView, useRoute } from 'vue-router'
+import { RouterView } from 'vue-router'
 import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
 import AppShell from '@/components/app-shell/AppShell.vue'
 import PageTransition from '@/components/app-shell/PageTransition.vue'
@@ -10,21 +10,22 @@ import { usePlayerStore } from '@/stores/player'
 import { useSettingsStore } from '@/stores/settings'
 import { UiSpinner } from '@/components/ui'
 import { useMobileNavigation } from '@/app/navigation/useMobileNavigation'
-const route = useRoute()
 const app = useAppStore()
 const player = usePlayerStore()
 const settings = useSettingsStore()
 const bootstrap = useAppBootstrap(useServices())
 const immersive = computed(() => player.expanded)
 useMobileNavigation()
-watchEffect(() => { document.documentElement.dataset.appearance = settings.settings.followSystem ? 'system' : 'light' })
+watchEffect(() => {
+  document.documentElement.dataset.appearance = settings.settings.themeMode ?? (settings.settings.followSystem ? 'system' : 'light')
+})
 void bootstrap.start().catch(() => undefined)
 onBeforeUnmount(bootstrap.stop)
 </script>
 <template>
   <div v-if="!app.ready && bootstrap.error.value" class="launch-state" role="alert"><h1>暂时无法启动</h1><p>请重试，或重新打开应用。</p><button @click="bootstrap.refresh">重试</button></div>
   <div v-else-if="!app.ready" class="launch-state"><UiSpinner /></div>
-  <AppShell v-else :has-player="!!player.session" :immersive="immersive"><RouterView v-slot="{ Component, route: pageRoute }"><PageTransition><KeepAlive :include="['SearchPage', 'FavoritesPage', 'VideoDetailPage', 'SettingsPage']" :max="10"><component :is="Component" :key="pageRoute.meta.mediaEntry ? `/video/${pageRoute.params.videoId}` : pageRoute.meta.player ? 'player' : pageRoute.path" /></KeepAlive></PageTransition></RouterView></AppShell>
+  <AppShell v-else :has-player="!!player.session" :immersive="immersive"><RouterView v-slot="{ Component, route: pageRoute }"><PageTransition><KeepAlive :include="['HomePage', 'SearchPage', 'HistoryPage', 'FavoritesPage', 'VideoDetailPage', 'SpacePage', 'SettingsPage']" :max="14"><component :is="Component" :key="pageRoute.meta.mediaEntry ? `/video/${pageRoute.params.videoId}` : pageRoute.meta.player ? 'player' : pageRoute.path" /></KeepAlive></PageTransition></RouterView></AppShell>
 </template>
 <style>
 :root { font-family: "Inter", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif; font-synthesis: none; line-height: 1.5; color: var(--ink); background: var(--surface); color-scheme: light; }
@@ -60,6 +61,7 @@ h1, h2, h3, p { margin: 0; }h1 { font-size: 1.3rem; line-height: 1.5; font-weigh
 .dialog-motion-enter-from, .dialog-motion-leave-to { opacity: 0; transform: translateY(.5rem) scale(.98); }
 .dialog-motion-enter-from::backdrop, .dialog-motion-leave-to::backdrop { opacity: 0; }
 .dialog-motion-leave-active { pointer-events: none; }
-@media (prefers-color-scheme: dark) { :root[data-appearance=system] { color-scheme: dark; --ink: #ededed; --muted: #929292; --line: #303030; --surface: #161616; --soft: #222; --focus: #aaa; } }
+:root[data-appearance="dark"] { color-scheme: dark; --ink: #ededed; --muted: #929292; --line: #303030; --surface: #161616; --soft: #222; --focus: #aaa; }
+@media (prefers-color-scheme: dark) { :root[data-appearance="system"] { color-scheme: dark; --ink: #ededed; --muted: #929292; --line: #303030; --surface: #161616; --soft: #222; --focus: #aaa; } }
 @media (prefers-reduced-motion: reduce) { :root { --motion-duration: 0s; } *, *::before, *::after { scroll-behavior: auto !important; } }
 </style>

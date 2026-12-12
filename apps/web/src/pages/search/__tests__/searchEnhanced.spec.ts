@@ -1,0 +1,94 @@
+import { mockWebPipeline } from '@test/mockWebPipeline'
+import { MockNativeTransport } from '@test/MockNativeTransport'
+import { mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
+import SearchPageView from '@/pages/search/components/SearchPageView.vue'
+import { useSearchPage } from '@/pages/search/hooks/useSearchPage'
+import { NativeServices } from '@/services/NativeServices'
+
+async function setup() {
+  const services = new NativeServices(new MockNativeTransport({ jobTickMs: 1 }), mockWebPipeline)
+  await useAppBootstrap(services).start()
+  return services
+}
+
+describe('Enhanced Search', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('loads search history and hot search, debounces suggestions, and persists submitted keywords', async () => {
+    const services = await setup()
+    const addHistorySpy = vi.spyOn(services.searchMeta, 'addHistory')
+    const suggestSpy = vi.spyOn(services.searchMeta, 'suggest')
+    const page = useSearchPage(services, vi.fn())
+
+    await page.actions.loadMeta()
+    expect(page.vm.value.hotSearch.length).toBeGreaterThan(0)
+    expect(page.vm.value.searchHistory.length).toBeGreaterThan(0)
+
+    vi.useFakeTimers()
+    page.actions.setQuery('林俊杰')
+    expect(suggestSpy).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(200)
+    expect(suggestSpy).toHaveBeenCalledWith('林俊杰')
+    expect(page.vm.value.suggestOpen).toBe(true)
+    expect(page.vm.value.suggestions.length).toBeGreaterThan(0)
+
+    page.actions.moveSuggestion(1)
+    expect(page.vm.value.activeSuggestionIndex).toBe(0)
+    const firstSuggestion = page.vm.value.suggestions[0]!
+    vi.useRealTimers()
+
+    await page.actions.submitForm()
+    expect(page.vm.value.suggestOpen).toBe(false)
+    expect(page.vm.value.query).toBe(firstSuggestion)
+    expect(addHistorySpy).toHaveBeenCalledWith(firstSuggestion)
+    expect(page.vm.value.searchHistory[0]).toBe(firstSuggestion)
+
+    await page.actions.removeHistory(firstSuggestion)
+    expect(page.vm.value.searchHistory).not.toContain(firstSuggestion)
+
+    await page.actions.clearHistory()
+    expect(page.vm.value.searchHistory).toEqual([])
+  })
+
+  it('renders search history chips, hot search chips, and suggestion dropdown in SearchPageView', async () => {
+    const pinia = createPinia()
+    const wrapper = mount(SearchPageView, {
+      global: { plugins: [pinia] },
+      props: {
+        loadMoreTrigger: () => undefined,
+        model: {
+          query: '周杰伦',
+          status: 'idle',
+          videos: [],
+          totalLabel: '',
+          hasMore: false,
+          errorCode: null,
+          canRetry: false,
+          searchHistory: ['夜曲', '晴天'],
+          hotSearch: [{ keyword: '周杰伦现场', showName: '周杰伦演唱会现场', iconId: null, position: 1 }],
+          suggestions: ['周杰伦 现场版', '周杰伦 Live'],
+          suggestOpen: true,
+          activeSuggestionIndex: 0,
+        },
+      },
+    })
+
+    expect(wrapper.find('[data-testid="search-idle"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('搜索历史')
+    expect(wrapper.text()).toContain('夜曲')
+    expect(wrapper.text()).toContain('热门搜索')
+    expect(wrapper.text()).toContain('周杰伦演唱会现场')
+    expect(wrapper.find('[role="listbox"]').text()).toContain('周杰伦 现场版')
+
+    await wrapper.get('.chip-main').trigger('click')
+    expect(wrapper.emitted('selectKeyword')?.[0]).toEqual(['夜曲'])
+  })
+})

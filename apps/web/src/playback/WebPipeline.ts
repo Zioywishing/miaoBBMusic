@@ -1,6 +1,7 @@
 import { deletePluginStorage } from '@/playback/storage'
+import { AudioEffectsChain, DEFAULT_AUDIO_EFFECTS, normalizeAudioEffects } from '@/playback/AudioEffectsChain'
 import { PresentationClock } from '@/playback/PresentationClock'
-import type { WebPlayerSnapshot, WebPlayerOpen, ProcessingNodeSelection, ProcessingGraphEdge } from '@contracts/player'
+import type { AudioEffectsConfig, WebPlayerSnapshot, WebPlayerOpen, ProcessingNodeSelection, ProcessingGraphEdge } from '@contracts/player'
 import workletUrl from '@/playback/pcm.worklet.js?url'
 type VideoEntry = { frame: VideoFrame; id: number; timestamp: number; epoch: number }
 const nodeTopology=(nodes:ProcessingNodeSelection[])=>JSON.stringify(nodes.map(({parameters,...node})=>node))
@@ -8,7 +9,7 @@ type HostCall = (method: string, payload?: Record<string, unknown>) => Promise<a
 export class WebPipeline {
   readonly host: HostCall
   private worker?: Worker; private sequence = 0; private pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>()
-  private audio?: AudioContext; private output?: AudioWorkletNode; private video: VideoEntry[] = []; private canvas?: HTMLCanvasElement; private raf = 0
+  private audio?: AudioContext; private output?: AudioWorkletNode; private effectsChain?: AudioEffectsChain; private audioEffectsConfig: AudioEffectsConfig = normalizeAudioEffects(DEFAULT_AUDIO_EFFECTS); private video: VideoEntry[] = []; private canvas?: HTMLCanvasElement; private raf = 0
   private intentRevision = 0
   private requestedDesired: 'playing' | 'paused' = 'paused'
   private refreshingEpoch: number | undefined
@@ -34,7 +35,7 @@ export class WebPipeline {
   snapshot() {
     const presented=this.timeline.sample(this.presentedContextTime())
     const state=['idle','error','ended'].includes(this.value.state)?this.value.state:this.value.desired==='paused'?'paused':presented.state==='playing'?'playing':presented.state==='ended'?'ended':'buffering'
-    if(state==='ended'){this.value.state='ended';this.value.desired='paused';this.clock.position=presented.position;this.sendControl();void this.activate('player.changed')}
+    if(state==='ended'&&this.value.state!=='ended'){this.value.state='ended';this.value.desired='paused';this.clock.position=presented.position;this.effectsChain?.silenceTails();this.sendControl();void this.activate('player.changed')}
     const v = { ...this.value, state, positionMs: this.position() * 1000, waitReason:state==='buffering'?'正在缓冲':null } as WebPlayerSnapshot
     if (this.diagnostics) v.diagnostics = { videoQueue: this.video.length, audioContext: this.audio?.state, currentTime: this.audio?.currentTime, outputTimestamp:this.audio?.getOutputTimestamp(), baseLatency:this.audio?.baseLatency, outputLatency:this.audio?.outputLatency, submittedFrames: this.submitted }
     return v
@@ -65,13 +66,18 @@ export class WebPipeline {
     await this.initialize()
     if (!this.audio) {
       this.audio = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' }); await this.audio.audioWorklet.addModule(workletUrl)
-      this.output = new AudioWorkletNode(this.audio, 'miaobb-pcm', { outputChannelCount: [2] }); this.output.connect(this.audio.destination)
+      this.output = new AudioWorkletNode(this.audio, 'miaobb-pcm', { outputChannelCount: [2] })
+      this.effectsChain = new AudioEffectsChain(this.audio, this.audioEffectsConfig)
+      this.output.connect(this.effectsChain.input)
+      this.effectsChain.output.connect(this.audio.destination)
+      if (this.diagnostics && !this.analyser) { this.analyser = this.audio.createAnalyser(); this.effectsChain.output.connect(this.analyser) }
       this.output.port.onmessage = ({ data: d }) => {
         if (d.epoch !== this.value.epoch) return
         if (d.type === 'consumed') { this.credit(d.id, d.epoch); return }
         if (d.type === 'position') {
           if(d.state==='buffering'&&this.outputState!=='buffering'&&this.value.desired==='playing')this.value.bufferingCount=(this.value.bufferingCount??0)+1
           this.outputState=d.state;this.timeline.update(d)
+          this.effectsChain?.setActive(d.state === 'playing' && this.value.desired === 'playing')
           // The device clock also presents due frames when the compositor delays animation callbacks.
           this.presentVideo(); this.draw()
         }
@@ -83,7 +89,7 @@ export class WebPipeline {
   private credit(id: number, epoch: number) { this.worker?.postMessage({ type: 'credit', id, epoch }) }
   private sendControl() { this.output?.port.postMessage({ type: 'control', epoch: this.value.epoch, playing: this.value.desired === 'playing' && this.value.state !== 'error', volume: this.value.volume, rate: this.value.rate, horizon: this.visible?this.horizon:Infinity }) }
   private clearVideo() { cancelAnimationFrame(this.raf); this.raf = 0; for (const f of this.video) { f.frame.close(); this.credit(f.id, f.epoch) } this.video = [] }
-  private fail(error: string) { this.clock.position = this.position(); this.clock.playing = false; this.value.error = error; this.value.state = 'error';this.clearVideo(); this.sendControl(); if(this.worker)void this.rpc('stop').catch(() => {}) }
+  private fail(error: string) { this.clock.position = this.position(); this.clock.playing = false; this.value.error = error; this.value.state = 'error';this.clearVideo(); this.effectsChain?.silenceTails(); this.sendControl(); if(this.worker)void this.rpc('stop').catch(() => {}) }
   attach(canvas: HTMLCanvasElement) { this.canvas = canvas; this.draw() }
   detach(canvas: HTMLCanvasElement) { if (this.canvas === canvas) this.canvas = undefined }
   private draw = () => {
@@ -111,26 +117,30 @@ export class WebPipeline {
   }
   request(method: string, payload: any = {}): Promise<any> {
     payload = JSON.parse(JSON.stringify(payload))
-    if(['player.play','player.pause','player.stop'].includes(method)){this.intentRevision++;this.requestedDesired=method==='player.play'?'playing':'paused';if(method!=='player.play'){this.clock.position=this.position();this.clock.playing=false;this.value.desired='paused';this.sendControl()}}
+    if(['player.play','player.pause','player.stop'].includes(method)){this.intentRevision++;this.requestedDesired=method==='player.play'?'playing':'paused';if(method!=='player.play'){this.clock.position=this.position();this.clock.playing=false;this.value.desired='paused';this.effectsChain?.silenceTails();this.sendControl()}}
     const intent=this.intentRevision;payload._intentRevision=intent
     if (method === 'player.snapshot') return Promise.resolve(this.snapshot())
+    if (method === 'player.audioEffects') {
+      this.audioEffectsConfig = this.effectsChain ? this.effectsChain.apply(payload ?? {}) : normalizeAudioEffects(payload ?? {}, this.audioEffectsConfig)
+      return Promise.resolve(normalizeAudioEffects({}, this.audioEffectsConfig))
+    }
     if (method === 'player.getGraph') return Promise.resolve({ nodes: this.value.nodes, edges: this.value.edges, graphRevision: this.value.graphRevision, source: this.opening ?? null, resolvedGraph: this.resolvedGraph }).then(value=>structuredClone(value))
     if (method === 'player.metrics') { const waveform=this.analyser?new Float32Array(this.analyser.fftSize):undefined; if(waveform)this.analyser!.getFloatTimeDomainData(waveform); return Promise.resolve({ audioRms:waveform?Math.sqrt(waveform.reduce((sum,v)=>sum+v*v,0)/waveform.length):null, snapshot: this.snapshot(), runtime: 'web', tasks: {}, process: { available: false } }) }
-    if (method === 'player.diagnostics') { this.diagnostics = payload.enabled; if(this.diagnostics&&this.audio&&this.output&&!this.analyser){this.analyser=this.audio.createAnalyser();this.output.connect(this.analyser)} return Promise.resolve(this.snapshot()) }
+    if (method === 'player.diagnostics') { this.diagnostics = payload.enabled; if(this.diagnostics&&this.audio&&(this.effectsChain||this.output)&&!this.analyser){this.analyser=this.audio.createAnalyser();(this.effectsChain?.output??this.output!).connect(this.analyser)} return Promise.resolve(this.snapshot()) }
     if (['player.attachVideo', 'player.detachVideo', 'player.videoLayout'].includes(method)) return Promise.resolve({ attached: method !== 'player.detachVideo' })
     if (method === 'player.fullscreen') return this.host('window.fullscreen', payload)
     const run = this.control.then(() => ['player.play','player.pause'].includes(method)&&intent!==this.intentRevision?this.snapshot():this.mutate(method,payload)).then(value=>{if(['player.open','player.play','player.pause','player.stop'].includes(method))void this.activate('player.changed');return value}); this.control = run.catch(() => {}); return run
   }
   private async refreshSource(epoch: number) {
     const source=this.source,opening=this.opening!,position=this.position()
-    this.clock={position,time:this.audio!.currentTime,playing:false};this.value.state='buffering';this.value.waitReason='正在重新连接';this.output?.port.postMessage({type:'control',epoch,playing:false,volume:this.value.volume,rate:this.value.rate,horizon:position})
+    this.clock={position,time:this.audio!.currentTime,playing:false};this.value.state='buffering';this.value.waitReason='正在重新连接';this.effectsChain?.silenceTails();this.output?.port.postMessage({type:'control',epoch,playing:false,volume:this.value.volume,rate:this.value.rate,horizon:position})
     const refreshed=await this.host('media.resolve',{...opening})
     if(source.selection.videoQuality!==refreshed.selection.videoQuality||source.selection.audioQuality!==refreshed.selection.audioQuality){await this.host('media.release',{sourceId:refreshed.sourceId});throw Error('SOURCE_SELECTION_CHANGED')}
     const run=this.control.then(async()=>{if(this.value.epoch!==epoch){await this.host('media.release',{sourceId:refreshed.sourceId});return}this.source=refreshed;await this.restart(position);await this.host('media.release',{sourceId:source.sourceId})})
     this.control=run.catch(()=>{});await run
   }
   private async restart(position: number) {
-    this.clearVideo(); this.value.epoch++; this.lastDrawn = -1; this.videoEnded = false; this.horizon = position; this.clock = { position, time: this.audio!.currentTime, playing: false }; this.value.positionMs = position * 1000; this.value.error = null;this.timeline.reset(position);this.outputState='paused'
+    this.effectsChain?.silenceTails(); this.clearVideo(); this.value.epoch++; this.lastDrawn = -1; this.videoEnded = false; this.horizon = position; this.clock = { position, time: this.audio!.currentTime, playing: false }; this.value.positionMs = position * 1000; this.value.error = null;this.timeline.reset(position);this.outputState='paused'
     this.output!.port.postMessage({ type: 'reset', epoch: this.value.epoch, position }); this.value.state = this.value.desired === 'playing' ? 'buffering' : 'paused'
     try {
       try { await this.rpc('open', { epoch: this.value.epoch, source: this.source, position }) }
@@ -156,8 +166,8 @@ export class WebPipeline {
       if (previous) await this.host('media.release', { sourceId: previous.sourceId })
       return { ...this.snapshot(), selection: source.selection, contentIdentity: source.contentIdentity }
     }
-    if (method === 'player.pause') { this.clock.position = this.position(); this.clock.time = this.audio?.currentTime ?? 0; this.clock.playing = false; this.value.desired = 'paused'; if (this.value.state !== 'idle' && this.value.state !== 'error') this.value.state = 'paused'; this.sendControl() }
-    if (method === 'player.play') { if(this.value.state==='error')throw Error(this.value.error??'PLAYER_ERROR'); if (!this.source) throw Error('PLAYER_NOT_OPEN'); await this.initializeAudio();const ended=this.snapshot().state==='ended'; this.value.desired = 'playing'; this.value.state = 'buffering';if(ended){this.refreshBudget=1;await this.restart(0)} this.sendControl(); this.draw() }
+    if (method === 'player.pause') { this.clock.position = this.position(); this.clock.time = this.audio?.currentTime ?? 0; this.clock.playing = false; this.value.desired = 'paused'; if (this.value.state !== 'idle' && this.value.state !== 'error') this.value.state = 'paused'; this.effectsChain?.silenceTails(); this.sendControl() }
+    if (method === 'player.play') { if(this.value.state==='error')throw Error(this.value.error??'PLAYER_ERROR'); if (!this.source) throw Error('PLAYER_NOT_OPEN'); await this.initializeAudio();const ended=this.snapshot().state==='ended'; this.value.desired = 'playing'; this.value.state = 'buffering';if(ended){this.refreshBudget=1;await this.restart(0)} else {this.effectsChain?.setActive(true)} this.sendControl(); this.draw() }
     if (method === 'player.seek') { if (!Number.isFinite(p.positionMs)) throw Error('INVALID_POSITION'); if (this.source) await this.restart(Math.max(0, Math.min(p.positionMs / 1000, this.value.durationMs / 1000))) }
     if (method === 'player.volume') { if (!Number.isFinite(p.volume) || p.volume < 0 || p.volume > 1) throw Error('INVALID_VOLUME'); this.value.volume = p.volume; this.sendControl() }
     if (method === 'player.rate') { if (!Number.isFinite(p.rate) || p.rate < .5 || p.rate > 2) throw Error('INVALID_RATE'); this.clock.position = this.position(); this.clock.time = this.audio?.currentTime ?? 0; this.value.rate = p.rate; this.sendControl() }
@@ -170,7 +180,7 @@ export class WebPipeline {
       else { const prepared=await this.rpc('prepare', { nodes, edges, source:this.opening }); this.resolvedGraph=prepared.resolvedGraph; nodes.splice(0,nodes.length,...prepared.nodes); if (this.source) await this.restart(this.position()) }
       this.preferredTopology=preference; this.value.nodes = nodes; this.value.edges = edges; this.value.graphRevision!++; this.value.graphState = 'ready'
     }
-    if (method === 'player.stop') { this.clock.position=this.position();this.clock.time=this.audio?.currentTime??0;this.value.epoch++;this.timeline.reset(this.clock.position);this.output?.port.postMessage({type:'reset',epoch:this.value.epoch,position:this.clock.position});this.value.desired = 'paused'; this.value.state = 'idle'; this.clock.playing = false; this.sendControl(); this.clearVideo(); if (this.worker) await this.rpc('stop'); if (this.source) await this.host('media.release', { sourceId: this.source.sourceId }); this.source = undefined; this.opening = undefined }
+    if (method === 'player.stop') { this.clock.position=this.position();this.clock.time=this.audio?.currentTime??0;this.value.epoch++;this.timeline.reset(this.clock.position);this.output?.port.postMessage({type:'reset',epoch:this.value.epoch,position:this.clock.position});this.value.desired = 'paused'; this.value.state = 'idle'; this.clock.playing = false; this.effectsChain?.silenceTails(); this.sendControl(); this.clearVideo(); if (this.worker) await this.rpc('stop'); if (this.source) await this.host('media.release', { sourceId: this.source.sourceId }); this.source = undefined; this.opening = undefined }
     if (method === 'player.reportOutputFailure') this.fail(p.error)
     return this.snapshot()
   }
@@ -205,7 +215,7 @@ export class WebPipeline {
     const run = this.control.then(async () => {
       this.refreshBudget=1
       const position = this.position(), desired = this.value.desired, intent = this.intentRevision
-      this.clearVideo();this.value.epoch++;this.clock.position=position;this.timeline.reset(position);this.value.state=desired==='playing'?'buffering':this.value.state==='idle'?'idle':'paused';this.output?.port.postMessage({type:'reset',epoch:this.value.epoch,position})
+      this.effectsChain?.silenceTails();this.clearVideo();this.value.epoch++;this.clock.position=position;this.timeline.reset(position);this.value.state=desired==='playing'?'buffering':this.value.state==='idle'?'idle':'paused';this.output?.port.postMessage({type:'reset',epoch:this.value.epoch,position})
       if (this.worker) await this.rpc('unload', { pluginId: payload.id })
       const result = await this.host(method, payload)
       if(method==='plugins.uninstall'&&payload.deleteData===true)await deletePluginStorage(String(payload.id))

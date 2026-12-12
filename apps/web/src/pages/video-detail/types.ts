@@ -1,14 +1,25 @@
+import type { VideoRelationModel, VideoStatsModel } from '@/types/app'
+
 export interface VideoDetailViewModel {
   videoId: string
+  bvid: string
+  aid?: number | null
   title: string
   coverUrl: string
+  authorId?: string | null
   authorName: string
+  authorAvatar?: string | null
+  plays: number
+  danmakuCount?: number | null
+  pubdate?: number | null
   durationLabel: string
   tone: string
   description: string
   partCountLabel: string
   multipart: boolean
   parts: Array<{ partId: string; label: string; durationLabel: string }>
+  stats?: VideoStatsModel | null
+  relation?: VideoRelationModel | null
 }
 
 export interface FavoriteFolderOption {

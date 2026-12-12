@@ -1,0 +1,132 @@
+import { createPinia, setActivePinia } from 'pinia'
+import { beforeEach, describe, expect, it } from 'vitest'
+import { useQueueStore } from '@/stores/queue'
+import type { QueueItem } from '@/types/queue'
+
+const makeItem = (n: number, part = 1): QueueItem => ({
+  videoId: `video-${n}`,
+  partId: `video-${n}-part-${part}`,
+  title: `Track ${n}`,
+  authorName: `Artist ${n}`,
+  coverId: `cover-${n}`,
+  durationMs: 180_000 + n * 1_000,
+})
+
+describe('useQueueStore', () => {
+  beforeEach(() => setActivePinia(createPinia()))
+
+  it('sets, enqueues, dedupes, removes, moves, and clears queue items while tracking currentIndex', () => {
+    const store = useQueueStore()
+    expect(store.currentItem).toBeNull()
+    expect(store.hasNext).toBe(false)
+    expect(store.hasPrev).toBe(false)
+
+    store.setQueue([], 2)
+    expect(store.currentIndex).toBe(-1)
+
+    store.enqueue(makeItem(1))
+    expect(store.currentIndex).toBe(0)
+    expect(store.currentItem?.videoId).toBe('video-1')
+
+    // Enqueue dedupes by videoId+partId and updates metadata
+    store.enqueue({ ...makeItem(1), title: 'Track 1 Remastered' })
+    expect(store.items).toHaveLength(1)
+    expect(store.items[0]!.title).toBe('Track 1 Remastered')
+
+    store.enqueueAll([makeItem(2), makeItem(3), makeItem(4)])
+    expect(store.items).toHaveLength(4)
+    expect(store.hasNext).toBe(true)
+    expect(store.hasPrev).toBe(false)
+
+    // setCurrentByVideo
+    expect(store.setCurrentByVideo('video-3')).toBe(true)
+    expect(store.currentIndex).toBe(2)
+    expect(store.setCurrentByVideo('video-2', 'video-2-part-1')).toBe(true)
+    expect(store.currentIndex).toBe(1)
+    expect(store.setCurrentByVideo('missing')).toBe(false)
+
+    // moveItem keeps currentIndex pointing at the same playing track
+    store.moveItem(1, 3)
+    expect(store.currentItem?.videoId).toBe('video-2')
+    expect(store.currentIndex).toBe(3)
+
+    store.moveItem(0, 3) // from < current, to >= current
+    expect(store.currentItem?.videoId).toBe('video-2')
+    expect(store.currentIndex).toBe(2)
+
+    store.moveItem(3, 0) // from > current, to <= current
+    expect(store.currentItem?.videoId).toBe('video-2')
+    expect(store.currentIndex).toBe(3)
+
+    // Out-of-bounds or no-op moves are safely ignored
+    store.moveItem(-1, 1)
+    store.moveItem(1, 1)
+    expect(store.currentIndex).toBe(3)
+
+    // removeAt adjusts currentIndex cleanly
+    store.removeAt(-1)
+    store.removeAt(0) // before current -> decrements
+    expect(store.currentIndex).toBe(2)
+    store.removeAt(2) // at end -> clamps
+    expect(store.currentIndex).toBe(1)
+
+    store.clear()
+    expect(store.items).toEqual([])
+    expect(store.currentIndex).toBe(-1)
+
+    // Removing the only item resets currentIndex to -1
+    store.setQueue([makeItem(9)], 5)
+    expect(store.currentIndex).toBe(0)
+    store.removeAt(0)
+    expect(store.currentIndex).toBe(-1)
+  })
+
+  it('cycles playMode and navigates next/prev accurately across order, loop, single, and shuffle', () => {
+    const store = useQueueStore()
+    expect(store.nextItem()).toBeNull()
+    expect(store.prevItem()).toBeNull()
+
+    store.setQueue([makeItem(1), makeItem(2), makeItem(3)], 0)
+    store.setAutoNext(false)
+    expect(store.autoNext).toBe(false)
+
+    // Order mode stops at ends
+    expect(store.prevItem()).toBeNull()
+    expect(store.nextItem()?.videoId).toBe('video-2')
+    expect(store.nextItem()?.videoId).toBe('video-3')
+    expect(store.nextItem()).toBeNull()
+    expect(store.prevItem()?.videoId).toBe('video-2')
+
+    // Cycle -> loop
+    expect(store.cyclePlayMode()).toBe('loop')
+    store.setCurrentByVideo('video-3')
+    expect(store.nextItem()?.videoId).toBe('video-1')
+    expect(store.prevItem()?.videoId).toBe('video-3')
+    expect(store.prevItem()?.videoId).toBe('video-2')
+
+    // Cycle -> single
+    expect(store.cyclePlayMode()).toBe('single')
+    expect(store.nextItem()?.videoId).toBe('video-2') // auto repeat stays on current
+    expect(store.nextItem({ manual: true })?.videoId).toBe('video-3') // manual advances
+    expect(store.prevItem()?.videoId).toBe('video-2')
+    store.currentIndex = -1
+    expect(store.nextItem()?.videoId).toBe('video-1')
+
+    // Cycle -> shuffle
+    expect(store.cyclePlayMode()).toBe('shuffle')
+    const pickedNext = store.nextItem({ random: () => 0.1 })
+    expect(pickedNext?.videoId).not.toBe('video-1')
+    const pickedPrev = store.prevItem({ random: () => 0.9 })
+    expect(pickedPrev?.videoId).not.toBe(pickedNext?.videoId)
+
+    // Shuffle with 1 item returns that item
+    store.setQueue([makeItem(7)], 0)
+    expect(store.nextItem()?.videoId).toBe('video-7')
+    expect(store.prevItem()?.videoId).toBe('video-7')
+
+    // Cycle back -> order
+    expect(store.cyclePlayMode()).toBe('order')
+    store.setPlayMode('loop')
+    expect(store.playMode).toBe('loop')
+  })
+})

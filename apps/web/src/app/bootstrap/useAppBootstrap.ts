@@ -4,6 +4,7 @@ import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { useFavoriteStore } from '@/stores/favorites'
 import { usePlayerStore } from '@/stores/player'
+import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 
 export function useAppBootstrap(services: NativeServices) {
@@ -11,6 +12,7 @@ export function useAppBootstrap(services: NativeServices) {
   const authStore = useAuthStore()
   const favoriteStore = useFavoriteStore()
   const playerStore = usePlayerStore()
+  const queueStore = useQueueStore()
   const settingsStore = useSettingsStore()
   const error = ref<string | null>(null)
   let hydrated = false
@@ -24,7 +26,14 @@ export function useAppBootstrap(services: NativeServices) {
       authStore.replace(snapshot.authStatus, snapshot.user)
       favoriteStore.replace(snapshot.favoriteTree, snapshot.revision, snapshot.favoriteVideos)
       settingsStore.replace(snapshot.settings)
-      if (!hydrated && !playerStore.session) playerStore.replace(snapshot.player)
+      queueStore.setPlayMode(snapshot.settings.playMode)
+      queueStore.setAutoNext(snapshot.settings.autoNext)
+      if (!hydrated) {
+        if (!playerStore.session) playerStore.replace(snapshot.player)
+        if (typeof services.player?.audioEffects === 'function') {
+          void services.player.audioEffects(snapshot.settings.audioEffects).catch(() => {})
+        }
+      }
       hydrated = true
       appStore.replace(snapshot.platform, snapshot.revision)
     })()

@@ -52,3 +52,200 @@ it('keeps inline player expansion independent from Android always-fullscreen sys
   expect(fullscreen).toHaveBeenNthCalledWith(1,true,false);expect(fullscreen).toHaveBeenNthCalledWith(2,false,true)
  }finally{view.unmount();vi.useRealTimers()}
 })
+
+import { useQueueStore } from '@/stores/queue'
+import { useSettingsStore } from '@/stores/settings'
+import { useHistoryStore } from '@/stores/history'
+import { normalizeAudioEffects } from '@/playback/AudioEffectsChain'
+import { PLAYBACK_RATES } from '@/pages/player/hooks/useWebPlayerPage'
+
+it('enforces A-B loop epoch guard, swap/nudge constraints, 45ms polling, and overrides ended auto-next', async () => {
+  vi.useFakeTimers()
+  setActivePinia(createPinia())
+  const store = usePlayerStore()
+  store.replace({ sessionId: 'ab-loop', videoId: 'v1', partId: 'p1', title: 'Song', authorName: 'Band', durationMs: 60000, positionMs: 0, playing: true, quality: 80 })
+  let currentEpoch = 1
+  let currentPosition = 12000
+  let currentState: 'playing' | 'ended' = 'playing'
+  const makeSnap = () => ({ state: currentState, desired: 'playing', epoch: currentEpoch, graphRevision: 0, positionMs: currentPosition, durationMs: 60000, volume: 1, rate: 1, nodes: [], edges: null, error: null })
+  const seek = vi.fn(async (pos: number) => { currentEpoch += 1; currentPosition = pos; currentState = 'playing'; return makeSnap() })
+  const play = vi.fn(async () => { currentState = 'playing'; return makeSnap() })
+  const player = {
+    fullscreen: vi.fn(async (fullscreen: boolean) => ({ fullscreen })),
+    graph: async () => ({ nodes: [], edges: null }),
+    attachVideo: async () => {},
+    detachVideo: async () => {},
+    pause: async () => ({ ...makeSnap(), state: 'paused', desired: 'paused' }),
+    open: async () => ({ ...makeSnap(), state: 'paused', desired: 'paused' }),
+    play,
+    seek,
+    snapshot: vi.fn(async () => makeSnap()),
+    stop: async () => ({ ...makeSnap(), state: 'idle', desired: 'paused' }),
+  }
+  const onNavigateVideo = vi.fn()
+  let page!: ReturnType<typeof useWebPlayerPage>
+  const view = mount(defineComponent({
+    setup() {
+      page = useWebPlayerPage({ player } as unknown as NativeServices, {
+        nextRelated: () => ({ videoId: 'v2', bvid: 'BV2', title: 'Next', authorName: 'Band', durationMs: 60000, plays: 100, coverId: 'c2', tone: 'blue' }),
+        onNavigateVideo,
+      })
+      return () => h('div')
+    },
+  }))
+  try {
+    await vi.advanceTimersByTimeAsync(1)
+    // Set A=20s then B=10s -> swaps to A=10s, B=20s
+    page.actions.setLoopA(20000)
+    page.actions.setLoopB(10000)
+    expect(page.vm.value.loopA).toBe(10000)
+    expect(page.vm.value.loopB).toBe(20000)
+
+    // Nudge enforces minimum 500ms span
+    page.actions.nudgeLoopA(500)
+    page.actions.nudgeLoopB(-500)
+    expect(page.vm.value.loopA).toBe(10500)
+    expect(page.vm.value.loopB).toBe(19500)
+
+    // Reaching loopB at epoch 1 triggers seek once (even if another poll fires at epoch 1)
+    currentPosition = 19600
+    const seekDeferred = vi.fn()
+    let resolveSeek!: (v: ReturnType<typeof makeSnap>) => void
+    seek.mockImplementationOnce((pos: number) => {
+      seekDeferred(pos)
+      return new Promise((resolve) => { resolveSeek = resolve })
+    })
+    await vi.advanceTimersByTimeAsync(100)
+    expect(seekDeferred).toHaveBeenCalledWith(10500)
+    expect(page.vm.value.loopCount).toBe(1)
+
+    // While seek is still pending at same epoch, another poll at 45ms must NOT double-trigger loop
+    await vi.advanceTimersByTimeAsync(45)
+    expect(seek).toHaveBeenCalledTimes(1)
+    expect(page.vm.value.loopCount).toBe(1)
+
+    // Complete seek -> epoch increments to 2
+    currentEpoch = 2
+    currentPosition = 10500
+    resolveSeek(makeSnap())
+    await vi.advanceTimersByTimeAsync(1)
+
+    // Ended while A-B loop is active replays from A rather than navigating to nextRelated
+    currentState = 'ended'
+    currentPosition = 60000
+    await vi.advanceTimersByTimeAsync(45)
+    expect(seek).toHaveBeenCalledTimes(2)
+    expect(page.vm.value.loopCount).toBe(2)
+    expect(onNavigateVideo).not.toHaveBeenCalled()
+
+    page.actions.clearLoop()
+    expect(page.vm.value.loopA).toBeNull()
+    expect(page.vm.value.loopB).toBeNull()
+    expect(page.vm.value.loopCount).toBe(0)
+  } finally {
+    view.unmount()
+    vi.useRealTimers()
+  }
+})
+
+it('supports full playback speeds, mute volume memory, immediate EQ with debounced persistence, danmaku, and auto-next countdown', async () => {
+  vi.useFakeTimers()
+  setActivePinia(createPinia())
+  expect(PLAYBACK_RATES).toEqual([0.5, 0.75, 1, 1.25, 1.5, 2])
+
+  const store = usePlayerStore()
+  const queueStore = useQueueStore()
+  const settingsStore = useSettingsStore()
+  const historyStore = useHistoryStore()
+  store.replace({ sessionId: 'studio', videoId: 'v1', partId: 'p1', title: 'Live', authorName: 'Artist', durationMs: 60000, positionMs: 5000, playing: true, quality: 80 })
+  queueStore.setQueue([
+    { videoId: 'v1', partId: 'p1', title: 'Live', authorName: 'Artist', durationMs: 60000 },
+    { videoId: 'v2', partId: 'p2', title: 'Encore', authorName: 'Artist', durationMs: 60000 },
+  ], 0)
+
+  let snap = { state: 'playing', desired: 'playing', epoch: 1, graphRevision: 0, positionMs: 5000, durationMs: 60000, volume: 1, rate: 1, nodes: [], edges: null, error: null }
+  const player = {
+    fullscreen: vi.fn(async (fullscreen: boolean) => ({ fullscreen })),
+    graph: async () => ({ nodes: [], edges: null }),
+    attachVideo: async () => {},
+    detachVideo: async () => {},
+    pause: async () => (snap = { ...snap, state: 'paused', desired: 'paused' }),
+    open: async () => (snap = { ...snap, state: 'paused', desired: 'paused' }),
+    play: async () => (snap = { ...snap, state: 'playing', desired: 'playing' }),
+    seek: vi.fn(async (positionMs: number) => (snap = { ...snap, positionMs })),
+    volume: vi.fn(async (vol: number) => (snap = { ...snap, volume: vol })),
+    rate: vi.fn(async (r: number) => (snap = { ...snap, rate: r })),
+    audioEffects: vi.fn(async (patch: Record<string, unknown>) => normalizeAudioEffects(patch, settingsStore.settings.audioEffects)),
+    snapshot: vi.fn(async () => snap),
+    stop: async () => ({ ...snap, state: 'idle', desired: 'paused' }),
+  }
+  const danmaku = {
+    list: vi.fn(async () => ({ cid: 1, items: [{ id: 'd1', timeMs: 1000, mode: 1, fontSize: 25, color: '#fff', text: '好听' }] })),
+  }
+  const settings = {
+    update: vi.fn(async (patch: Record<string, unknown>) => ({ ...settingsStore.settings, ...patch })),
+  }
+  const history = {
+    upsert: vi.fn(async () => ({ item: {} as never, items: [] })),
+  }
+  const onNavigateVideo = vi.fn()
+
+  let page!: ReturnType<typeof useWebPlayerPage>
+  const view = mount(defineComponent({
+    setup() {
+      page = useWebPlayerPage({ player, danmaku, settings, history } as unknown as NativeServices, { onNavigateVideo })
+      return () => h('div')
+    },
+  }))
+
+  try {
+    await vi.advanceTimersByTimeAsync(1)
+    expect(danmaku.list).toHaveBeenCalledWith('p1')
+    expect(page.vm.value.danmakuItems).toHaveLength(1)
+
+    // Mute restores previous non-zero volume
+    await page.actions.setVolume(0.65)
+    expect(page.vm.value.volume).toBe(0.65)
+    await page.actions.toggleMute()
+    expect(page.vm.value.volume).toBe(0)
+    await page.actions.toggleMute()
+    expect(page.vm.value.volume).toBe(0.65)
+
+    // Speed stepping covers 0.75x and 0.5x
+    await page.actions.stepPlaybackRate(-1)
+    expect(page.vm.value.rate).toBe(0.75)
+    await page.actions.stepPlaybackRate(-1)
+    expect(page.vm.value.rate).toBe(0.5)
+
+    // EQ updates immediately via player.audioEffects and debounces settings.update by 300ms
+    await page.actions.updateAudioEffects({ enabled: true, preset: 'vocal' })
+    await page.actions.updateAudioEffects({ reverb: 30 })
+    expect(player.audioEffects).toHaveBeenCalledTimes(2)
+    expect(settings.update).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(300)
+    expect(settings.update).toHaveBeenCalledTimes(1)
+
+    // Danmaku toggle persists immediately
+    page.actions.toggleDanmaku()
+    expect(page.vm.value.danmakuSettings.enabled).toBe(false)
+    expect(settings.update).toHaveBeenCalledTimes(2)
+
+    // Watch history saved on seek
+    await page.actions.seek(25000)
+    expect(history.upsert).toHaveBeenCalled()
+    expect(historyStore.getProgress('v1')?.positionMs).toBe(25000)
+
+    // Ended triggers 3-second cancelable auto-next countdown to queue item v2
+    snap = { ...snap, state: 'ended', desired: 'paused', positionMs: 60000 }
+    await vi.advanceTimersByTimeAsync(100)
+    expect(page.vm.value.autoNextTarget?.videoId).toBe('v2')
+    expect(page.vm.value.autoNextSeconds).toBe(3)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(page.vm.value.autoNextSeconds).toBe(2)
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(onNavigateVideo).toHaveBeenCalledWith('v2', { partId: 'p2', keepFullscreen: false })
+  } finally {
+    view.unmount()
+    vi.useRealTimers()
+  }
+})

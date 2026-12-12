@@ -1,6 +1,29 @@
+import type { DanmakuSettings } from '@/types/danmaku'
+import type { PlayMode } from '@/types/queue'
+
 export type HostPlatform = 'browser' | 'desktop' | 'mobile'
 export type AuthStatus = 'anonymous' | 'waiting' | 'authenticated' | 'expired'
 export type JobStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed'
+export type ThemeMode = 'system' | 'light' | 'dark'
+export type AudioEffectsPresetModel = 'flat' | 'vocal' | 'live' | 'pop' | 'rock' | 'bass' | 'edm' | 'custom'
+
+export interface AudioEffectsState {
+  enabled: boolean
+  preset: AudioEffectsPresetModel
+  bands: number[]
+  bassBoost: number
+  stereoWidth: number
+  reverb: number
+}
+
+export const DEFAULT_AUDIO_EFFECTS_STATE: Readonly<AudioEffectsState> = Object.freeze({
+  enabled: false,
+  preset: 'flat',
+  bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  bassBoost: 0,
+  stereoWidth: 100,
+  reverb: 0,
+})
 
 export interface AppUser {
   userId: string
@@ -13,6 +36,42 @@ export interface AuthState {
   user: AppUser | null
 }
 
+export interface VideoStatsModel {
+  view: number
+  like: number
+  coin: number
+  favorite: number
+  reply: number
+  danmaku: number
+  share: number
+}
+
+export interface VideoRelationModel {
+  liked: boolean
+  coined: number
+  favorited: boolean
+  following: boolean
+}
+
+export type VideoInteractAction = 'like' | 'unlike' | 'coin' | 'triple' | 'follow' | 'unfollow'
+
+export interface VideoInteractInput {
+  videoId?: string
+  action: VideoInteractAction
+  multiply?: number
+  selectLike?: boolean
+  targetMid?: string
+}
+
+export interface VideoInteractResult {
+  action: string
+  liked: boolean | null
+  coined: number | null
+  favorited: boolean | null
+  following: boolean | null
+  message: string | null
+}
+
 export interface VideoCardModel {
   videoId: string
   bvid: string
@@ -22,6 +81,12 @@ export interface VideoCardModel {
   plays: number
   coverId: string
   tone: string
+  aid?: number | null
+  authorId?: string | null
+  authorAvatar?: string | null
+  danmakuCount?: number | null
+  pubdate?: number | null
+  rcmdReason?: string | null
 }
 
 export interface VideoPartModel {
@@ -33,7 +98,12 @@ export interface VideoPartModel {
 export interface VideoDetailModel extends VideoCardModel {
   description: string
   parts: VideoPartModel[]
+  stats?: VideoStatsModel | null
+  relation?: VideoRelationModel | null
 }
+
+export type VideoSummary = VideoCardModel
+export type VideoDetail = VideoDetailModel
 
 export interface SearchResultModel {
   videos: VideoCardModel[]
@@ -60,7 +130,14 @@ export interface FavoriteVideoModel {
 export interface AppSettings {
   resumePlayback: boolean
   followSystem: boolean
+  themeMode: ThemeMode
+  autoNext: boolean
+  playMode: PlayMode
+  danmaku: DanmakuSettings
+  audioEffects: AudioEffectsState
 }
+
+export type SettingsState = AppSettings
 
 export interface StorageUsage {
   mediaCacheBytes: number

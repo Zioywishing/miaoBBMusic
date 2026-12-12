@@ -15,7 +15,7 @@ class BundledWebServer {
     host: InternetAddress.loopbackIPv4.address,
     port: _server.port,
     path: '/index.html',
-    fragment: '/search',
+    fragment: '/home',
   );
 
   static Future<BundledWebServer> start({int port = 39177}) async {

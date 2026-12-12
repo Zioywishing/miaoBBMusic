@@ -3,7 +3,8 @@
   --motion-duration: .15s; --motion-easing: ease; --motion-loading-duration: calc(var(--motion-duration) * 6);
   --ui-radius: .25rem; --ui-control-height: 2.5rem; --ui-gap: .75rem;
 }
+:root[data-appearance="dark"] { color-scheme: dark; --ink: #ededed; --muted: #aaa; --line: #303030; --surface: #161616; --soft: #222; --focus: #aaa; }
 @media (prefers-color-scheme: dark) {
-  :root[data-appearance=system] { color-scheme: dark; --ink: #ededed; --muted: #aaa; --line: #303030; --surface: #161616; --soft: #222; --focus: #aaa; }
+  :root[data-appearance="system"] { color-scheme: dark; --ink: #ededed; --muted: #aaa; --line: #303030; --surface: #161616; --soft: #222; --focus: #aaa; }
 }
 @media (prefers-reduced-motion: reduce) { :root { --motion-duration: 0s; } }

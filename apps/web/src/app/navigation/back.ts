@@ -8,8 +8,8 @@ export function registerBackHandler(handler: () => boolean): () => void {
 }
 
 /** A page back button and Android Back use the same history, without adding a new entry. */
-export function navigateBack(router: Router, fallback = '/search'): boolean {
-  if (router.currentRoute.value.path === '/search') return false
+export function navigateBack(router: Router, fallback = '/home'): boolean {
+  if (router.currentRoute.value.path === '/home') return false
   const previous = router.options.history.state.back
   if (typeof previous === 'string' && previous.startsWith('/') && !previous.startsWith('//') && previous !== router.currentRoute.value.fullPath) router.back()
   else void router.replace(fallback)

@@ -10,8 +10,8 @@ import { usePlayerStore } from '@/stores/player'
 
 const routers: ReturnType<typeof createRouter>[] = []
 async function routerAt(path: string) {
-  window.history.replaceState(null, '', '/#/search')
-  const router = createRouter({ history: createWebHashHistory(), routes: ['/search', '/favorites', '/settings', '/player', '/video/:videoId'].map(path => ({ path, component: { template: '<div />' }, ...(path==='/player'?{meta:{player:true},children:[{path:'plugins/:pluginId',component:{template:'<div />'}}]}:{}) })) })
+  window.history.replaceState(null, '', '/#/home')
+  const router = createRouter({ history: createWebHashHistory(), routes: ['/home', '/search', '/history', '/favorites', '/settings', '/space/:mid', '/player', '/video/:videoId'].map(path => ({ path, component: { template: '<div />' }, ...(path==='/player'?{meta:{player:true},children:[{path:'plugins/:pluginId',component:{template:'<div />'}}]}:{}) })) })
   routers.push(router)
   await router.push(path)
   await router.isReady()
@@ -33,12 +33,12 @@ it('returns through actual page history without pushing another detail entry', a
   expect(back).toHaveBeenCalledOnce()
 })
 
-it('falls back for a direct player and backgrounds from the search root', async () => {
+it('falls back for a direct player and backgrounds from the home root', async () => {
   const router = await routerAt('/player')
   const replace = vi.spyOn(router, 'replace')
   expect(navigateBack(router, '/video/BV123')).toBe(true)
   expect(replace).toHaveBeenCalledWith('/video/BV123')
-  await router.replace('/search')
+  await router.replace('/home')
   expect(handleBack(router)).toBe(false)
 })
 
@@ -60,7 +60,7 @@ it('dismisses a modal before a sidebar and leaves navigation untouched', async (
 })
 
 it('publishes media intent and attachment independently of app lifetime', async () => {
-  const router = await routerAt('/search'), pinia = createPinia(), postMessage = vi.fn()
+  const router = await routerAt('/home'), pinia = createPinia(), postMessage = vi.fn()
   window.MiaoHost = { postMessage }
   const view = mount(defineComponent({ setup() { useMobileNavigation(); return {} }, template: '<div />' }), { global: { plugins: [pinia, router] } })
   const app = useAppStore(pinia), player = usePlayerStore(pinia)
@@ -81,4 +81,3 @@ it('publishes media intent and attachment independently of app lifetime', async 
   expect(latest()).toMatchObject({ attached: false, playing: false })
   view.unmount()
 })
-

@@ -16,4 +16,32 @@ onActivated(() => {
   void actions.load()
 })
 </script>
-<template><PageFrame :ready="vm.loaded || !!vm.message"><SettingsPageView :follow-system="vm.followSystem" :loading="vm.loading" :appearance-pending="vm.appearancePending" :logout-pending="vm.logoutPending" :busy="vm.busy" @appearance="actions.setAppearance" @reload="actions.load" :storage-loaded="vm.loaded" :user-name="vm.userName" :logged-in="vm.loggedIn" :message="vm.message" :media-storage="vm.mediaStorage" :total-storage-label="vm.totalStorageLabel" @clear="actions.clearCache" @logout="actions.logout" @login="actions.login" /></PageFrame></template>
+<template>
+  <PageFrame :ready="vm.loaded || !!vm.message">
+    <SettingsPageView
+      :follow-system="vm.followSystem"
+      :theme-mode="vm.themeMode"
+      :auto-next="vm.autoNext"
+      :resume-playback="vm.resumePlayback"
+      :loading="vm.loading"
+      :appearance-pending="vm.appearancePending"
+      :auto-next-pending="vm.autoNextPending"
+      :resume-pending="vm.resumePending"
+      :logout-pending="vm.logoutPending"
+      :busy="vm.busy"
+      :storage-loaded="vm.loaded"
+      :user-name="vm.userName"
+      :logged-in="vm.loggedIn"
+      :message="vm.message"
+      :media-storage="vm.mediaStorage"
+      :total-storage-label="vm.totalStorageLabel"
+      @theme-mode="actions.setThemeMode"
+      @auto-next="actions.setAutoNext"
+      @resume-playback="actions.setResumePlayback"
+      @reload="actions.load"
+      @clear="actions.clearCache"
+      @logout="actions.logout"
+      @login="actions.login"
+    />
+  </PageFrame>
+</template>

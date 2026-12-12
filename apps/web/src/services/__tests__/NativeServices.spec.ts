@@ -91,4 +91,64 @@ describe('NativeServices', () => {
     })
     expect(request).toHaveBeenCalledOnce()
   })
+
+  it('supports feed, related/interact, comments, space, danmaku, searchMeta, history, and player.audioEffects', async () => {
+    const feed = await services.feed.recommended('music', 1, 1)
+    expect(feed.category).toBe('music')
+    expect(feed.items.length).toBeGreaterThan(0)
+    expect(feed.items[0]!.aid).toBeGreaterThan(0)
+
+    const detail = await services.catalog.detail('video-1')
+    expect(detail.stats?.view).toBeGreaterThan(0)
+    expect(detail.relation?.liked).toBe(false)
+
+    const related = await services.catalog.related('video-1')
+    expect(related.every((v) => v.videoId !== 'video-1')).toBe(true)
+
+    const liked = await services.catalog.interact({ videoId: 'video-1', action: 'like' })
+    expect(liked.liked).toBe(true)
+    const tripled = await services.catalog.interact({ videoId: 'video-1', action: 'triple' })
+    expect(tripled).toMatchObject({ liked: true, coined: 2, favorited: true })
+    const followed = await services.catalog.interact({ targetMid: '10001', action: 'follow' })
+    expect(followed.following).toBe(true)
+
+    const commentsPage = await services.comments.list({ videoId: 'video-1', sort: 'hot' })
+    expect(commentsPage.pinned?.emotes['[doge]']?.url).toBeTruthy()
+    const replies = await services.comments.replies({ videoId: 'video-1', root: commentsPage.pinned!.rpid })
+    expect(replies.items.length).toBeGreaterThan(0)
+    const posted = await services.comments.post({ videoId: 'video-1', message: '现场太棒了' })
+    expect(posted.message).toBe('现场太棒了')
+    const commentLike = await services.comments.like({ videoId: 'video-1', rpid: posted.rpid, liked: true })
+    expect(commentLike).toEqual({ rpid: posted.rpid, liked: true })
+
+    const profile = await services.space.profile('10001')
+    expect(profile.following).toBe(true)
+    const spaceVideos = await services.space.videos({ mid: '10001', order: 'click' })
+    expect(spaceVideos.items.length).toBeGreaterThan(0)
+
+    const danmaku = await services.danmaku.list('video-1-part-1')
+    expect(danmaku.items.length).toBeGreaterThan(0)
+
+    const hot = await services.searchMeta.hot()
+    expect(hot.length).toBeGreaterThan(0)
+    const suggest = await services.searchMeta.suggest('晴天')
+    expect(suggest.length).toBeGreaterThan(0)
+    const afterAdd = await services.searchMeta.addHistory('花海')
+    expect(afterAdd[0]).toBe('花海')
+    expect(await services.searchMeta.history()).toContain('花海')
+    expect(await services.searchMeta.removeHistory('花海')).not.toContain('花海')
+    expect(await services.searchMeta.clearHistory()).toEqual([])
+
+    const upserted = await services.history.upsert({ videoId: 'video-2', partId: 'video-2-part-1', positionMs: 55_000 })
+    expect(upserted.item.positionMs).toBe(55_000)
+    expect((await services.history.list())[0]!.videoId).toBe('video-2')
+    expect(await services.history.remove('video-2')).not.toContainEqual(expect.objectContaining({ videoId: 'video-2' }))
+    expect(await services.history.clear()).toEqual([])
+
+    const effects = await services.player.audioEffects({ enabled: true, preset: 'vocal' })
+    expect(effects).toMatchObject({ enabled: true, preset: 'vocal' })
+
+    const darkSettings = await services.settings.update({ themeMode: 'dark', autoNext: false, playMode: 'loop' })
+    expect(darkSettings).toMatchObject({ themeMode: 'dark', followSystem: false, autoNext: false, playMode: 'loop' })
+  })
 })

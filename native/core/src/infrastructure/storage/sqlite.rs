@@ -7,6 +7,9 @@ use thiserror::Error;
 use crate::application::ports::{ApplicationError, FavoriteRepository};
 use crate::domain::favorites::FavoriteTree;
 
+const MAX_WATCH_HISTORY_ITEMS: usize = 200;
+const MAX_SEARCH_HISTORY_ITEMS: usize = 30;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredFavoriteVideo {
     pub id: String,
@@ -18,10 +21,32 @@ pub struct StoredFavoriteVideo {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredWatchHistoryItem {
+    pub video_id: String,
+    #[serde(default)]
+    pub part_id: Option<String>,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub author_name: String,
+    #[serde(default)]
+    pub author_id: Option<String>,
+    #[serde(default)]
+    pub cover_url: String,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub position_ms: u64,
+    #[serde(default)]
+    pub watched_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub resume_playback: bool,
     pub follow_system: bool,
-    #[serde(default,flatten)]pub extra:std::collections::BTreeMap<String,serde_json::Value>,
+    #[serde(default, flatten)]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl FavoriteRepository for SqliteUserDataStore {
@@ -41,7 +66,7 @@ impl Default for AppSettings {
         Self {
             resume_playback: true,
             follow_system: false,
-            extra:Default::default(),
+            extra: Default::default(),
         }
     }
 }
@@ -84,12 +109,26 @@ impl SqliteUserDataStore {
         Ok(Self { connection })
     }
 
-    pub fn read_all_state(&self)->Result<std::collections::BTreeMap<String,serde_json::Value>,StorageError> {
-        let mut statement=self.connection.prepare("SELECT state_key,state_json FROM app_state")?;
-        let rows=statement.query_map([],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))?;
-        let mut values=std::collections::BTreeMap::new();for row in rows {let (key,value)=row?;values.insert(key,serde_json::from_str(&value)?);}Ok(values)
+    pub fn read_all_state(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, serde_json::Value>, StorageError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT state_key,state_json FROM app_state")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut values = std::collections::BTreeMap::new();
+        for row in rows {
+            let (key, value) = row?;
+            values.insert(key, serde_json::from_str(&value)?);
+        }
+        Ok(values)
     }
-    pub fn read_state(&self,key:&str)->Result<Option<serde_json::Value>,StorageError> {self.load_json(key)}
+
+    pub fn read_state(&self, key: &str) -> Result<Option<serde_json::Value>, StorageError> {
+        self.load_json(key)
+    }
 
     pub fn load_favorites(&self) -> Result<FavoriteTree, StorageError> {
         self.load_json("favorites")
@@ -154,6 +193,66 @@ impl SqliteUserDataStore {
             params!["bilibili_session"],
         )?;
         Ok(())
+    }
+
+    pub fn load_watch_history(&self) -> Result<Vec<StoredWatchHistoryItem>, StorageError> {
+        self.load_json("watch_history")
+            .map(|value| value.unwrap_or_default())
+    }
+
+    pub fn upsert_watch_history(
+        &self,
+        item: StoredWatchHistoryItem,
+    ) -> Result<Vec<StoredWatchHistoryItem>, StorageError> {
+        let mut items = self.load_watch_history()?;
+        items.retain(|existing| existing.video_id != item.video_id);
+        items.insert(0, item);
+        items.truncate(MAX_WATCH_HISTORY_ITEMS);
+        self.save_json("watch_history", &items)?;
+        Ok(items)
+    }
+
+    pub fn remove_watch_history(
+        &self,
+        video_id: &str,
+    ) -> Result<Vec<StoredWatchHistoryItem>, StorageError> {
+        let mut items = self.load_watch_history()?;
+        items.retain(|existing| existing.video_id != video_id);
+        self.save_json("watch_history", &items)?;
+        Ok(items)
+    }
+
+    pub fn clear_watch_history(&self) -> Result<(), StorageError> {
+        self.save_json::<Vec<StoredWatchHistoryItem>>("watch_history", &Vec::new())
+    }
+
+    pub fn load_search_history(&self) -> Result<Vec<String>, StorageError> {
+        self.load_json("search_history")
+            .map(|value| value.unwrap_or_default())
+    }
+
+    pub fn add_search_history(&self, keyword: &str) -> Result<Vec<String>, StorageError> {
+        let trimmed = keyword.trim();
+        let mut items = self.load_search_history()?;
+        if trimmed.is_empty() {
+            return Ok(items);
+        }
+        items.retain(|existing| existing != trimmed);
+        items.insert(0, trimmed.to_owned());
+        items.truncate(MAX_SEARCH_HISTORY_ITEMS);
+        self.save_json("search_history", &items)?;
+        Ok(items)
+    }
+
+    pub fn remove_search_history(&self, keyword: &str) -> Result<Vec<String>, StorageError> {
+        let mut items = self.load_search_history()?;
+        items.retain(|existing| existing != keyword);
+        self.save_json("search_history", &items)?;
+        Ok(items)
+    }
+
+    pub fn clear_search_history(&self) -> Result<(), StorageError> {
+        self.save_json::<Vec<String>>("search_history", &Vec::new())
     }
 
     fn load_json<T: for<'de> Deserialize<'de>>(

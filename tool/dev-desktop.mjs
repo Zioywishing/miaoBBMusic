@@ -45,7 +45,7 @@ const ready = await new Promise(resolve => {
 if (!ready || stopping) { stop(1) }
 else {
   const desktop = launch(process.execPath, ['apps/desktop/node_modules/electron/cli.js', 'apps/desktop'], {
-    env: { ...process.env, MIAOBB_NATIVE_SIDECAR: process.env.MIAOBB_NATIVE_SIDECAR ?? join(root, 'target', nativeProfile, windows ? 'miaobb-native-host.exe' : 'miaobb-native-host'), MIAOBB_WEB_URL: 'http://127.0.0.1:4173/#/search' },
+    env: { ...process.env, MIAOBB_NATIVE_SIDECAR: process.env.MIAOBB_NATIVE_SIDECAR ?? join(root, 'target', nativeProfile, windows ? 'miaobb-native-host.exe' : 'miaobb-native-host'), MIAOBB_WEB_URL: 'http://127.0.0.1:4173/#/home' },
   })
   desktop.on('exit', code => stop(code ?? 0))
 }

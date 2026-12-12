@@ -12,6 +12,7 @@ void main() {
     final BundledWebServer server = await BundledWebServer.start();
     addTearDown(server.close);
 
+    expect(server.entryUri.fragment, '/home');
     final Uri indexUri = server.entryUri.replace(fragment: '');
     final _RawResponse indexResponse = await _get(indexUri);
     final String html = utf8.decode(indexResponse.body);

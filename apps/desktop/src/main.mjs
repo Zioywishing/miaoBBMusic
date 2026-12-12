@@ -10,7 +10,7 @@ const currentDirectory=dirname(fileURLToPath(import.meta.url))
 app.setPath('userData', process.env.MIAOBB_USER_DATA_DIR ?? ['miaobbmusic-desktop', 'miaoBBMusic'].map(name => join(app.getPath('appData'), name)).find(path => existsSync(path)) ?? join(app.getPath('appData'), 'miaobbmusic-desktop'))
 app.setName('MiaoMusic')
 const fullscreenOrigins = new WeakMap()
-const developmentWebUrl=process.env.MIAOBB_WEB_URL??'http://127.0.0.1:4173/?host=desktop#/search'
+const developmentWebUrl=process.env.MIAOBB_WEB_URL??'http://127.0.0.1:4173/?host=desktop#/home'
 const packagedWebPath=join(process.resourcesPath,'web/index.html')
 const nativeHost=new NativeSidecarHost({binaryPath:app.isPackaged?join(process.resourcesPath,'native/miaobb-native-host'):process.env.MIAOBB_NATIVE_SIDECAR??join(currentDirectory,'../../../target/debug/miaobb-native-host'),dataDirectory:process.env.MIAOBB_DATA_DIR??app.getPath('userData'),sourceMode:app.isPackaged?'bilibili':process.env.MIAOBB_SOURCE_MODE??'bilibili'})
 if(process.env.MIAOBB_CDP_PORT)app.commandLine.appendSwitch('remote-debugging-port',process.env.MIAOBB_CDP_PORT)
@@ -21,7 +21,7 @@ function trusted(candidate){try{const url=new URL(candidate);return app.isPackag
 function createWindow(){
  const window=new BrowserWindow({width:1440,height:940,minWidth:960,minHeight:680,show:process.env.MIAOBB_WINDOW_VISIBLE!=='false',title:'MiaoMusic',backgroundColor:'#ffffff',webPreferences:{preload:join(currentDirectory,'preload.cjs'),contextIsolation:true,sandbox:false,nodeIntegration:false}})
  window.webContents.setWindowOpenHandler(()=>({action:'deny'}));window.webContents.on('will-navigate',(event,url)=>{if(!trusted(url))event.preventDefault()})
- if(app.isPackaged)void window.loadURL('miaobb://app/index.html#/search');else void window.loadURL(developmentWebUrl)
+ if(app.isPackaged)void window.loadURL('miaobb://app/index.html#/home');else void window.loadURL(developmentWebUrl)
 }
 ipcMain.handle('miao-native-request',async(event,method,payload={})=>{
  if(!trusted(event.senderFrame?.url??''))throw Error('UNTRUSTED_RENDERER')

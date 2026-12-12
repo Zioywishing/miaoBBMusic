@@ -1151,6 +1151,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "axum",
+ "flate2",
  "md-5",
  "miaobb-contracts",
  "reqwest",

@@ -3,6 +3,13 @@ import 'package:miaobbmusic_mobile/host/host_config.dart';
 
 void main() {
   group('HostConfig', () {
+    test('defaults the bundled web entry route to /home', () {
+      final HostConfig config = HostConfig.fromEnvironment();
+
+      expect(config.isBundledAsset, isTrue);
+      expect(config.webUri.fragment, '/home');
+    });
+
     test('adds the mobile host parameter without losing an existing path', () {
       final Uri uri = HostConfig.resolve('http://127.0.0.1:4173/#/search');
 

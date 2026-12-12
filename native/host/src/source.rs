@@ -1,5 +1,8 @@
 use async_trait::async_trait;
-use miaobb_native_core::domain::catalog::{SearchPage, VideoDetail};
+use miaobb_native_core::domain::catalog::{
+    CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, FeedPage, HotSearchItem,
+    InteractResult, SearchPage, SpaceProfile, SpaceVideosPage, VideoDetail, VideoSummary,
+};
 use miaobb_native_core::infrastructure::bilibili::{
     BilibiliClient, BilibiliError, LoginPollState, QrLogin,
 };
@@ -122,6 +125,55 @@ pub trait SourceAdapter: Send + Sync {
         file.sync_all().await?;
         Ok(bytes.len() as u64)
     }
+    async fn recommended_feed(
+        &self,
+        category: &str,
+        page: u32,
+        fresh_idx: u32,
+    ) -> Result<FeedPage, SourceError>;
+    async fn related_videos(&self, video_id: &str) -> Result<Vec<VideoSummary>, SourceError>;
+    async fn comments_main(
+        &self,
+        aid: u64,
+        sort: &str,
+        next: u64,
+        offset: Option<&str>,
+    ) -> Result<CommentsPage, SourceError>;
+    async fn comments_replies(
+        &self,
+        aid: u64,
+        root: u64,
+        page: u32,
+        page_size: u32,
+    ) -> Result<CommentRepliesPage, SourceError>;
+    async fn post_comment(
+        &self,
+        aid: u64,
+        message: &str,
+        root: Option<u64>,
+        parent: Option<u64>,
+    ) -> Result<CommentItem, SourceError>;
+    async fn like_comment(&self, aid: u64, rpid: u64, liked: bool) -> Result<(), SourceError>;
+    async fn interact_video(
+        &self,
+        video_id: &str,
+        action: &str,
+        multiply: u8,
+        select_like: bool,
+        target_mid: Option<&str>,
+    ) -> Result<InteractResult, SourceError>;
+    async fn space_profile(&self, mid: &str) -> Result<SpaceProfile, SourceError>;
+    async fn space_videos(
+        &self,
+        mid: &str,
+        page: u32,
+        page_size: u32,
+        order: &str,
+        keyword: Option<&str>,
+    ) -> Result<SpaceVideosPage, SourceError>;
+    async fn danmaku_list(&self, cid: u64) -> Result<Vec<DanmakuItem>, SourceError>;
+    async fn search_hot(&self) -> Result<Vec<HotSearchItem>, SourceError>;
+    async fn search_suggest(&self, term: &str) -> Result<Vec<String>, SourceError>;
     fn session(&self) -> Option<String>;
     fn logout(&self);
 }
@@ -237,7 +289,13 @@ impl SourceAdapter for BilibiliSource {
 
     async fn detail(&self, video_id: &str) -> Result<VideoDetail, SourceError> {
         let signer = self.client.get_wbi_signer().await?;
-        Ok(self.client.get_video_detail(video_id, &signer).await?)
+        let mut detail = self.client.get_video_detail(video_id, &signer).await?;
+        let relation = self
+            .client
+            .video_relation(&detail.summary.bvid, detail.author_id.as_deref())
+            .await;
+        detail.relation = Some(relation);
+        Ok(detail)
     }
 
     async fn playable(
@@ -376,6 +434,100 @@ impl SourceAdapter for BilibiliSource {
             media_download_request(&self.download_client, url, session.as_deref())
         })
         .await
+    }
+
+    async fn recommended_feed(
+        &self,
+        category: &str,
+        page: u32,
+        fresh_idx: u32,
+    ) -> Result<FeedPage, SourceError> {
+        Ok(self.client.recommended_feed(category, page, fresh_idx).await?)
+    }
+
+    async fn related_videos(&self, video_id: &str) -> Result<Vec<VideoSummary>, SourceError> {
+        Ok(self.client.related_videos(video_id).await?)
+    }
+
+    async fn comments_main(
+        &self,
+        aid: u64,
+        sort: &str,
+        next: u64,
+        offset: Option<&str>,
+    ) -> Result<CommentsPage, SourceError> {
+        Ok(self.client.comments_main(aid, sort, next, offset).await?)
+    }
+
+    async fn comments_replies(
+        &self,
+        aid: u64,
+        root: u64,
+        page: u32,
+        page_size: u32,
+    ) -> Result<CommentRepliesPage, SourceError> {
+        Ok(self
+            .client
+            .comments_replies(aid, root, page, page_size)
+            .await?)
+    }
+
+    async fn post_comment(
+        &self,
+        aid: u64,
+        message: &str,
+        root: Option<u64>,
+        parent: Option<u64>,
+    ) -> Result<CommentItem, SourceError> {
+        Ok(self.client.post_comment(aid, message, root, parent).await?)
+    }
+
+    async fn like_comment(&self, aid: u64, rpid: u64, liked: bool) -> Result<(), SourceError> {
+        Ok(self.client.like_comment(aid, rpid, liked).await?)
+    }
+
+    async fn interact_video(
+        &self,
+        video_id: &str,
+        action: &str,
+        multiply: u8,
+        select_like: bool,
+        target_mid: Option<&str>,
+    ) -> Result<InteractResult, SourceError> {
+        Ok(self
+            .client
+            .interact_video(video_id, action, multiply, select_like, target_mid)
+            .await?)
+    }
+
+    async fn space_profile(&self, mid: &str) -> Result<SpaceProfile, SourceError> {
+        Ok(self.client.space_profile(mid).await?)
+    }
+
+    async fn space_videos(
+        &self,
+        mid: &str,
+        page: u32,
+        page_size: u32,
+        order: &str,
+        keyword: Option<&str>,
+    ) -> Result<SpaceVideosPage, SourceError> {
+        Ok(self
+            .client
+            .space_videos(mid, page, page_size, order, keyword)
+            .await?)
+    }
+
+    async fn danmaku_list(&self, cid: u64) -> Result<Vec<DanmakuItem>, SourceError> {
+        Ok(self.client.danmaku_list(cid).await?)
+    }
+
+    async fn search_hot(&self) -> Result<Vec<HotSearchItem>, SourceError> {
+        Ok(self.client.search_hot().await?)
+    }
+
+    async fn search_suggest(&self, term: &str) -> Result<Vec<String>, SourceError> {
+        Ok(self.client.search_suggest(term).await?)
     }
 
     fn session(&self) -> Option<String> {

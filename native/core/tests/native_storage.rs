@@ -44,3 +44,96 @@ fn creates_defaults_for_a_first_launch() {
     assert_eq!(store.load_settings().unwrap(), AppSettings::default());
     assert!(store.load_favorite_videos().unwrap().is_empty());
 }
+
+#[test]
+fn persists_deduplicates_and_caps_watch_history() {
+    use miaobb_native_core::infrastructure::storage::sqlite::StoredWatchHistoryItem;
+
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("user-data.sqlite3");
+    let store = SqliteUserDataStore::open(&database).unwrap();
+
+    for index in 0..205_u64 {
+        store
+            .upsert_watch_history(StoredWatchHistoryItem {
+                video_id: format!("BV1HIST{index:03}"),
+                part_id: Some("1001".into()),
+                title: format!("Video {index}"),
+                author_name: "Author".into(),
+                author_id: Some("42".into()),
+                cover_url: format!("https://i0.hdslb.com/{index}.jpg"),
+                duration_ms: 180_000,
+                position_ms: index * 1000,
+                watched_at: 1_700_000_000 + index,
+            })
+            .unwrap();
+    }
+    let loaded = store.load_watch_history().unwrap();
+    assert_eq!(loaded.len(), 200);
+    assert_eq!(loaded[0].video_id, "BV1HIST204");
+    assert_eq!(loaded[199].video_id, "BV1HIST005");
+
+    // Re-upserting an existing video deduplicates and moves it to index 0.
+    let updated = store
+        .upsert_watch_history(StoredWatchHistoryItem {
+            video_id: "BV1HIST010".into(),
+            part_id: Some("1002".into()),
+            title: "Video 10 Updated".into(),
+            author_name: "Author".into(),
+            author_id: Some("42".into()),
+            cover_url: "https://i0.hdslb.com/10.jpg".into(),
+            duration_ms: 180_000,
+            position_ms: 99_000,
+            watched_at: 1_800_000_000,
+        })
+        .unwrap();
+    assert_eq!(updated.len(), 200);
+    assert_eq!(updated[0].video_id, "BV1HIST010");
+    assert_eq!(updated[0].position_ms, 99_000);
+    assert_eq!(
+        updated.iter().filter(|item| item.video_id == "BV1HIST010").count(),
+        1
+    );
+
+    store.remove_watch_history("BV1HIST010").unwrap();
+    drop(store);
+
+    let reopened = SqliteUserDataStore::open(&database).unwrap();
+    let persisted = reopened.load_watch_history().unwrap();
+    assert_eq!(persisted.len(), 199);
+    assert_eq!(persisted[0].video_id, "BV1HIST204");
+
+    reopened.clear_watch_history().unwrap();
+    assert!(reopened.load_watch_history().unwrap().is_empty());
+}
+
+#[test]
+fn persists_deduplicates_and_caps_search_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("user-data.sqlite3");
+    let store = SqliteUserDataStore::open(&database).unwrap();
+
+    for index in 0..35_u32 {
+        store.add_search_history(&format!("  keyword-{index}  ")).unwrap();
+    }
+    let loaded = store.load_search_history().unwrap();
+    assert_eq!(loaded.len(), 30);
+    assert_eq!(loaded[0], "keyword-34");
+    assert_eq!(loaded[29], "keyword-5");
+
+    let deduped = store.add_search_history("keyword-10").unwrap();
+    assert_eq!(deduped.len(), 30);
+    assert_eq!(deduped[0], "keyword-10");
+    assert_eq!(deduped.iter().filter(|k| k.as_str() == "keyword-10").count(), 1);
+
+    store.remove_search_history("keyword-10").unwrap();
+    drop(store);
+
+    let reopened = SqliteUserDataStore::open(&database).unwrap();
+    let persisted = reopened.load_search_history().unwrap();
+    assert_eq!(persisted.len(), 29);
+    assert_eq!(persisted[0], "keyword-34");
+
+    reopened.clear_search_history().unwrap();
+    assert!(reopened.load_search_history().unwrap().is_empty());
+}
