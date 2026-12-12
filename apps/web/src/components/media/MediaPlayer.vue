@@ -324,6 +324,8 @@ defineExpose({
   cyclePlayMode: actions.cyclePlayMode,
   toggleAutoNext: actions.toggleAutoNext,
   clearQueue: actions.clearQueue,
+  startSimilarRadio: actions.startSimilarRadio,
+  stopSimilarRadio: actions.stopSimilarRadio,
   toggleDanmaku: actions.toggleDanmaku,
   toggleSubtitles: actions.toggleSubtitles,
   toggleAudioFocus: actions.toggleAudioFocus,
@@ -391,6 +393,7 @@ defineExpose({
           :current-queue-index="vm.currentQueueIndex"
           :play-mode="vm.playMode"
           :auto-next="vm.autoNext"
+          :radio-active="vm.radioActive"
           :auto-next-target="vm.autoNextTarget"
           :auto-next-seconds="vm.autoNextSeconds"
           :can-prev="vm.canPrev"
@@ -452,6 +455,8 @@ defineExpose({
           @cycle-play-mode="actions.cyclePlayMode"
           @toggle-auto-next="actions.toggleAutoNext"
           @clear-queue="actions.clearQueue"
+          @start-radio="actions.startSimilarRadio"
+          @stop-radio="actions.stopSimilarRadio"
           @next-track="actions.playNext"
           @prev-track="actions.playPrev"
           @toggle-audio-focus="actions.toggleAudioFocus"

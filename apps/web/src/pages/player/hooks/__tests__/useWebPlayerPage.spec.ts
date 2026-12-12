@@ -716,3 +716,123 @@ it('enforces Law 5 autoPlayNext default OFF and runs 4-tier Auto-Next (Queue -> 
     vi.useRealTimers()
   }
 })
+
+it('seeds Similar Radio, silently auto-refills when remaining <= 2 tracks, and stops cleanly (Sprint 6)', async () => {
+  vi.useFakeTimers()
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  const store = usePlayerStore(pinia)
+  const queueStore = useQueueStore(pinia)
+  store.replace({
+    sessionId: 's-radio',
+    videoId: 'seed-1',
+    partId: 'seed-p1',
+    title: '种子曲目',
+    authorName: '深夜乐队',
+    durationMs: 180_000,
+    positionMs: 0,
+    playing: true,
+    quality: 80,
+  })
+  store.setVideoContext({
+    videoId: 'seed-1',
+    posterUrl: '/seed.jpg',
+    parts: [{ partId: 'seed-p1', label: 'P1', durationMs: 180_000 }],
+    season: null,
+    nextRelated: null,
+    detail: null,
+  })
+
+  const relatedMock = vi.fn(async (videoId: string) => {
+    if (videoId === 'seed-1') {
+      return [
+        { videoId: 'rad-2', bvid: 'BV2', title: '相关曲目 2', authorName: 'UP2', durationMs: 120_000, plays: 100, coverId: '/c2.jpg', tone: 'neutral' },
+        { videoId: 'rad-3', bvid: 'BV3', title: '相关曲目 3', authorName: 'UP3', durationMs: 120_000, plays: 100, coverId: '/c3.jpg', tone: 'neutral' },
+        { videoId: 'rad-4', bvid: 'BV4', title: '相关曲目 4', authorName: 'UP4', durationMs: 120_000, plays: 100, coverId: '/c4.jpg', tone: 'neutral' },
+      ]
+    }
+    return [
+      { videoId: 'rad-3', bvid: 'BV3', title: '重复曲目 3', authorName: 'UP3', durationMs: 120_000, plays: 100, coverId: '/c3.jpg', tone: 'neutral' },
+      { videoId: 'rad-5', bvid: 'BV5', title: '续播曲目 5', authorName: 'UP5', durationMs: 120_000, plays: 100, coverId: '/c5.jpg', tone: 'neutral' },
+      { videoId: 'rad-6', bvid: 'BV6', title: '续播曲目 6', authorName: 'UP6', durationMs: 120_000, plays: 100, coverId: '/c6.jpg', tone: 'neutral' },
+    ]
+  })
+
+  const snap = {
+    epoch: 1,
+    outputGeneration: 1,
+    state: 'playing',
+    desired: 'playing',
+    positionMs: 10_000,
+    durationMs: 180_000,
+    volume: 1,
+    rate: 1,
+    bufferedMs: 30_000,
+    nodes: [],
+    edges: null,
+    graphRevision: 0,
+  }
+  const services = {
+    player: {
+      open: vi.fn(async () => snap),
+      snapshot: vi.fn(async () => snap),
+      play: vi.fn(async () => snap),
+      pause: vi.fn(async () => snap),
+      seek: vi.fn(async () => snap),
+      volume: vi.fn(async () => snap),
+      rate: vi.fn(async () => snap),
+      stop: vi.fn(async () => snap),
+      visibility: vi.fn(async () => ({ visible: true })),
+      fullscreen: vi.fn(async () => ({ fullscreen: false })),
+      attachVideo: vi.fn(async () => ({ attached: true })),
+      detachVideo: vi.fn(async () => ({ attached: false })),
+      graph: vi.fn(async () => ({ nodes: [], edges: null, graphRevision: 0, source: null, resolvedGraph: null })),
+    },
+    catalog: {
+      related: relatedMock,
+    },
+    settings: {
+      update: vi.fn(async (patch: Record<string, unknown>) => patch),
+    },
+    events: { subscribe: () => () => {} },
+  } as any
+
+  const onNavigateVideo = vi.fn()
+  let page!: ReturnType<typeof useWebPlayerPage>
+  const Host = defineComponent({
+    setup() {
+      page = useWebPlayerPage(services, { onNavigateVideo })
+      return () => null
+    },
+  })
+  const view = mount(Host, { global: { plugins: [pinia] } })
+  try {
+    await vi.advanceTimersByTimeAsync(10)
+    await page.actions.startSimilarRadio()
+    await vi.advanceTimersByTimeAsync(10)
+
+    expect(queueStore.radioActive).toBe(true)
+    expect(queueStore.autoNext).toBe(true)
+    expect(queueStore.items.map((item) => item.videoId)).toEqual(['seed-1', 'rad-2', 'rad-3', 'rad-4'])
+    expect(relatedMock).toHaveBeenCalledTimes(1)
+    expect(relatedMock).toHaveBeenCalledWith('seed-1')
+
+    // Advance once -> currentIndex = 1, remaining = 2 -> triggers silent auto-refill anchored on last track (rad-4)!
+    page.actions.playNext()
+    await vi.advanceTimersByTimeAsync(20)
+    expect(relatedMock).toHaveBeenCalledTimes(2)
+    expect(relatedMock).toHaveBeenLastCalledWith('rad-4')
+    // Deduplicates rad-3 and appends rad-5, rad-6
+    expect(queueStore.items.map((item) => item.videoId)).toEqual(['seed-1', 'rad-2', 'rad-3', 'rad-4', 'rad-5', 'rad-6'])
+
+    // Stopping radio clears radioActive cleanly and stops future refills
+    page.actions.stopSimilarRadio()
+    expect(queueStore.radioActive).toBe(false)
+    queueStore.currentIndex = queueStore.items.length - 1
+    await vi.advanceTimersByTimeAsync(20)
+    expect(relatedMock).toHaveBeenCalledTimes(2)
+  } finally {
+    view.unmount()
+    vi.useRealTimers()
+  }
+})

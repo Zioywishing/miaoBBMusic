@@ -89,9 +89,18 @@ impl SourceAdapter for FixtureSource {
     }
 
     async fn detail(&self, video_id: &str) -> Result<VideoDetail, SourceError> {
+        let trimmed = video_id.trim();
+        let parsed_aid = if trimmed.len() > 2 && trimmed.as_bytes()[..2].eq_ignore_ascii_case(b"av")
+        {
+            trimmed[2..].parse::<u64>().ok()
+        } else {
+            None
+        };
         let summary = videos()
             .into_iter()
-            .find(|video| video.bvid == video_id)
+            .find(|video| {
+                video.bvid == trimmed || (parsed_aid.is_some() && video.aid == parsed_aid)
+            })
             .unwrap_or_else(|| videos()[0].clone());
         Ok(VideoDetail {
             aid: summary.aid,
@@ -171,12 +180,19 @@ impl SourceAdapter for FixtureSource {
     ) -> Result<FeedPage, SourceError> {
         let all = videos();
         let start = ((page.saturating_sub(1)) * 6) as usize;
+        let chart_label = match category {
+            "weekly" => Some("2026第403期 12.04 - 12.10".into()),
+            "rank_music" => Some("音乐区热门榜".into()),
+            "rank_cover" => Some("翻唱区热门榜".into()),
+            _ => None,
+        };
         Ok(FeedPage {
             category: category.to_owned(),
             items: all.iter().skip(start).take(6).cloned().collect(),
             page,
             fresh_idx,
-            has_more: page < 2,
+            has_more: page < 2 && category != "rank_cover",
+            chart_label,
         })
     }
 

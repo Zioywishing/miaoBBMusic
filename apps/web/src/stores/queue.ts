@@ -2,6 +2,10 @@ import { defineStore } from 'pinia'
 import type { PlayMode, QueueItem } from '@/types/queue'
 
 const PLAY_MODE_ORDER: readonly PlayMode[] = ['order', 'loop', 'single', 'shuffle']
+const MAX_RADIO_SEEN_IDS = 120
+const MAX_RADIO_APPEND = 10
+const RADIO_TRIM_INDEX_THRESHOLD = 30
+const RADIO_KEEP_BEHIND_COUNT = 10
 
 function itemKey(item: Pick<QueueItem, 'videoId' | 'partId'>): string {
   return `${item.videoId}::${item.partId}`
@@ -22,17 +26,38 @@ function pickShuffleIndex(length: number, currentIndex: number, random: () => nu
   return candidate >= currentIndex ? candidate + 1 : candidate
 }
 
+function appendBoundedIds(existing: string[], additions: string[]): string[] {
+  const seen = new Set(existing)
+  const merged = [...existing]
+  for (const id of additions) {
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    merged.push(id)
+  }
+  return merged.length > MAX_RADIO_SEEN_IDS
+    ? merged.slice(merged.length - MAX_RADIO_SEEN_IDS)
+    : merged
+}
+
 export const useQueueStore = defineStore('queue', {
   state: (): {
     items: QueueItem[]
     currentIndex: number
     playMode: PlayMode
     autoNext: boolean
+    radioActive: boolean
+    radioSeedVideoId: string | null
+    radioSeedTitle: string
+    radioSeenIds: string[]
   } => ({
     items: [],
     currentIndex: -1,
     playMode: 'order',
     autoNext: false,
+    radioActive: false,
+    radioSeedVideoId: null,
+    radioSeedTitle: '',
+    radioSeenIds: [],
   }),
   getters: {
     currentItem: (state): QueueItem | null =>
@@ -45,13 +70,70 @@ export const useQueueStore = defineStore('queue', {
       state.items.length > 0 && (state.playMode !== 'order' || state.currentIndex > 0),
   },
   actions: {
+    stopRadio() {
+      this.radioActive = false
+      this.radioSeedVideoId = null
+      this.radioSeedTitle = ''
+      this.radioSeenIds = []
+    },
+    startRadio(seedItem: QueueItem, relatedItems: QueueItem[]) {
+      const seen = new Set<string>([seedItem.videoId])
+      const uniqueRelated: QueueItem[] = []
+      for (const item of relatedItems) {
+        if (!item.videoId || seen.has(item.videoId)) continue
+        seen.add(item.videoId)
+        uniqueRelated.push({ ...item })
+      }
+      this.items = [{ ...seedItem }, ...uniqueRelated]
+      this.currentIndex = 0
+      this.playMode = 'order'
+      this.autoNext = true
+      this.radioActive = true
+      this.radioSeedVideoId = seedItem.videoId
+      this.radioSeedTitle = seedItem.title
+      this.radioSeenIds = appendBoundedIds([], this.items.map((item) => item.videoId))
+    },
+    appendRadioItems(incoming: QueueItem[]): number {
+      if (!this.radioActive) return 0
+      const blocked = new Set<string>([
+        ...this.radioSeenIds,
+        ...this.items.map((item) => item.videoId),
+      ])
+      const fresh: QueueItem[] = []
+      for (const item of incoming) {
+        if (!item.videoId || blocked.has(item.videoId)) continue
+        blocked.add(item.videoId)
+        fresh.push({ ...item })
+        if (fresh.length >= MAX_RADIO_APPEND) break
+      }
+      if (fresh.length > 0) {
+        this.items.push(...fresh)
+        this.radioSeenIds = appendBoundedIds(
+          this.radioSeenIds,
+          fresh.map((item) => item.videoId),
+        )
+      }
+      if (this.currentIndex > RADIO_TRIM_INDEX_THRESHOLD) {
+        const dropCount = this.currentIndex - RADIO_KEEP_BEHIND_COUNT
+        this.items.splice(0, dropCount)
+        this.currentIndex -= dropCount
+      }
+      return fresh.length
+    },
+    appendRadioTracks(incoming: QueueItem[]): number {
+      return this.appendRadioItems(incoming)
+    },
     setQueue(items: QueueItem[], startIndex = 0) {
+      this.stopRadio()
       this.items = items.map((item) => ({ ...item }))
       if (!this.items.length) {
         this.currentIndex = -1
         return
       }
       this.currentIndex = Math.max(0, Math.min(startIndex, this.items.length - 1))
+    },
+    replaceQueue(items: QueueItem[], startIndex = 0) {
+      this.setQueue(items, startIndex)
     },
     enqueue(item: QueueItem) {
       const key = itemKey(item)
@@ -124,6 +206,7 @@ export const useQueueStore = defineStore('queue', {
       }
     },
     clear() {
+      this.stopRadio()
       this.items = []
       this.currentIndex = -1
     },

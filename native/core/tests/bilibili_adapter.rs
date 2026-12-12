@@ -1829,3 +1829,303 @@ async fn get_video_detail_parses_ugc_season_and_delete_comment_posts_csrf() {
             .unwrap();
     authed.delete_comment(90001, 55555).await.unwrap();
 }
+
+#[tokio::test]
+async fn get_video_detail_resolves_av_ids_to_canonical_bvid() {
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/wbi/view"))
+        .and(query_param("aid", "170001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "bvid": "BV17x411w7KC",
+                "aid": 170001,
+                "title": "经典测试 AV 视频",
+                "desc": "通过 aid 解析",
+                "duration": 240,
+                "pic": "//i0.hdslb.com/bfs/archive/av170001.jpg",
+                "pubdate": 1_700_000_000_u64,
+                "owner": { "mid": 1001, "name": "UP主", "face": "//i0.hdslb.com/face.jpg" },
+                "stat": { "view": 50000, "danmaku": 300, "like": 2000, "coin": 500, "favorite": 1000, "reply": 120, "share": 80 },
+                "pages": [{ "cid": 279786, "page": 1, "part": "P1", "duration": 240 }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let signer = WbiSigner::new(
+        "7cd084941338484aae1ad9425b84077c",
+        "4932caff0ff746eab6f01bf08b70ac45",
+    );
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+
+    let lower = client.get_video_detail("av170001", &signer).await.unwrap();
+    assert_eq!(lower.summary.bvid, "BV17x411w7KC");
+    assert_eq!(lower.aid, Some(170001));
+    assert_eq!(lower.parts.len(), 1);
+
+    let upper = client.get_video_detail("AV170001", &signer).await.unwrap();
+    assert_eq!(upper.summary.bvid, "BV17x411w7KC");
+    assert_eq!(upper.aid, Some(170001));
+}
+
+#[tokio::test]
+async fn weekly_chart_seeds_buvid3_parses_plain_rcmd_reason_and_keeps_guest_unauthenticated() {
+    use wiremock::matchers::{header_exists, query_param};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/frontend/finger/spi"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "b_3": "TEST-BUVID3-INFOC", "b_4": "TEST-BUVID4" }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/popular/series/list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "list": [
+                    { "number": 403, "name": "2026第403期 12.04 - 12.10", "subject": "周榜主题" }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/popular/series/one"))
+        .and(query_param("number", "403"))
+        .and(header_exists("cookie"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "config": {
+                    "number": 403,
+                    "name": "2026第403期 12.04 - 12.10",
+                    "label": "第403期(1211更新)"
+                },
+                "list": [
+                    {
+                        "bvid": "BV1WEEKLY001",
+                        "aid": 88001,
+                        "title": "每周必看音乐现场",
+                        "pic": "http://i0.hdslb.com/weekly1.jpg",
+                        "duration": 215,
+                        "pubdate": 1_700_000_111_u64,
+                        "owner": { "mid": 77, "name": "现场音乐人", "face": "//i0.hdslb.com/f77.jpg" },
+                        "stat": { "view": 1200000, "danmaku": 4500 },
+                        "rcmd_reason": "百万播放神仙现场"
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    assert!(client.session().is_none());
+
+    let page = client.recommended_feed("weekly", 1, 1).await.unwrap();
+    assert_eq!(page.category, "weekly");
+    assert_eq!(
+        page.chart_label.as_deref(),
+        Some("2026第403期 12.04 - 12.10")
+    );
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].bvid, "BV1WEEKLY001");
+    assert_eq!(
+        page.items[0].rcmd_reason.as_deref(),
+        Some("百万播放神仙现场")
+    );
+    assert_eq!(page.items[0].cover_url, "https://i0.hdslb.com/weekly1.jpg");
+    // Guest buvid3 must NOT masquerade as an authenticated user session!
+    assert!(client.session().is_none());
+    // Second call reuses seeded buvid3 without hitting /spi a second time (expect(1) verifies this).
+    let page2 = client.recommended_feed("weekly", 1, 1).await.unwrap();
+    assert_eq!(page2.items.len(), 1);
+}
+
+#[tokio::test]
+async fn weekly_chart_falls_back_to_popular_when_series_one_returns_minus_352() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/frontend/finger/spi"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "b_3": "TEST-B3" }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/popular/series/list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "list": [{ "number": 403, "name": "2026第403期" }] }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/popular/series/one"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": -352,
+            "message": "risk control"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/popular"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "no_more": false,
+                "list": [{
+                    "bvid": "BV1POPFALLBACK",
+                    "aid": 99001,
+                    "title": "热门兜底视频",
+                    "pic": "https://i0.hdslb.com/pop.jpg",
+                    "duration": 180,
+                    "owner": { "mid": 11, "name": "热门UP" },
+                    "stat": { "view": 500000, "danmaku": 1200 }
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    let page = client.recommended_feed("weekly", 1, 1).await.unwrap();
+    assert_eq!(page.category, "weekly");
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].bvid, "BV1POPFALLBACK");
+}
+
+#[tokio::test]
+async fn rank_music_and_rank_cover_parse_region_schema_and_enrich_to_20_items() {
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+
+    // 25 items in ranking/v2?rid=3: 12 are cover/performance (tid 31/59), rest are other music tids
+    let mut v2_list = Vec::new();
+    for i in 0..25_u64 {
+        let tid = if i == 0 {
+            31 // duplicate of region item 0 to test deduplication
+        } else if i <= 12 {
+            if i % 2 == 0 { 31 } else { 59 }
+        } else {
+            28
+        };
+        let bvid = if i == 0 {
+            "BV1COVREG00".to_owned()
+        } else {
+            format!("BV1MUSV2_{i:02}")
+        };
+        v2_list.push(serde_json::json!({
+            "bvid": bvid,
+            "aid": 30000 + i,
+            "tid": tid,
+            "title": format!("音乐榜第{}首", i + 1),
+            "pic": "http://i1.hdslb.com/m.jpg",
+            "duration": 200 + i,
+            "owner": { "mid": 500 + i, "name": "音乐人", "face": "//i1.hdslb.com/f.jpg" },
+            "stat": { "view": 100000 - i * 1000, "danmaku": 500 }
+        }));
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/ranking/v2"))
+        .and(query_param("rid", "3"))
+        .and(query_param("type", "all"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "list": v2_list }
+        })))
+        .mount(&server)
+        .await;
+
+    // 9 items from ranking/region?rid=31&day=7&original=0 with STRING aid and "M:SS" duration!
+    let mut region_list = Vec::new();
+    for i in 0..9_u64 {
+        region_list.push(serde_json::json!({
+            "aid": format!("{}", 114273007174600_u64 + i),
+            "bvid": format!("BV1COVREG{i:02}"),
+            "title": format!("翻唱榜单曲 {i}"),
+            "author": "翻唱UP主",
+            "mid": 88000 + i,
+            "pic": "http://i2.hdslb.com/cover.jpg",
+            "duration": "3:45",
+            "play": 2733738 - i * 1000,
+            "video_review": 29654
+        }));
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/ranking/region"))
+        .and(query_param("rid", "31"))
+        .and(query_param("day", "7"))
+        .and(query_param("original", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": region_list
+        })))
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+
+    // 1. rank_music paginates 20 items on page 1 with has_more = true
+    let music_p1 = client.recommended_feed("rank_music", 1, 1).await.unwrap();
+    assert_eq!(music_p1.category, "rank_music");
+    assert_eq!(music_p1.chart_label.as_deref(), Some("音乐区热门榜"));
+    assert_eq!(music_p1.items.len(), 20);
+    assert!(music_p1.has_more);
+    let music_p2 = client.recommended_feed("rank_music", 2, 2).await.unwrap();
+    assert_eq!(music_p2.items.len(), 5);
+    assert!(!music_p2.has_more);
+
+    // 2. rank_cover parses string aid + "3:45" duration (225_000 ms), deduplicates BV1COVREG00,
+    //    and enriches from tid 31/59 in ranking/v2 up to 20 items!
+    let cover = client.recommended_feed("rank_cover", 1, 1).await.unwrap();
+    assert_eq!(cover.category, "rank_cover");
+    assert_eq!(cover.chart_label.as_deref(), Some("翻唱区热门榜"));
+    assert_eq!(cover.items.len(), 20);
+    assert!(!cover.has_more);
+    assert_eq!(cover.items[0].bvid, "BV1COVREG00");
+    assert_eq!(cover.items[0].aid, Some(114273007174600));
+    assert_eq!(cover.items[0].duration_ms, 225_000);
+    assert_eq!(cover.items[0].creator, "翻唱UP主");
+    assert_eq!(cover.items[0].cover_url, "https://i2.hdslb.com/cover.jpg");
+    // Enriched items come from tid 31/59 entries (BV1MUSV2_01..BV1MUSV2_11) with zero duplicates
+    let unique: std::collections::HashSet<&str> =
+        cover.items.iter().map(|i| i.bvid.as_str()).collect();
+    assert_eq!(unique.len(), 20);
+    assert_eq!(cover.items[9].bvid, "BV1MUSV2_01");
+}
+
+#[tokio::test]
+#[ignore = "hits live public Bilibili endpoints for Sprint 6 schema verification"]
+async fn live_smoke_sprint6_charts_and_av() {
+    let client = BilibiliClient::new().unwrap();
+    let weekly = client.recommended_feed("weekly", 1, 1).await.unwrap();
+    assert!(!weekly.items.is_empty(), "weekly feed should have items");
+    assert!(weekly.chart_label.is_some(), "weekly should expose chart_label");
+    assert!(client.session().is_none(), "guest session stays None after buvid3 seeding");
+
+    let rank_music = client.recommended_feed("rank_music", 1, 1).await.unwrap();
+    assert_eq!(rank_music.items.len(), 20);
+
+    let rank_cover = client.recommended_feed("rank_cover", 1, 1).await.unwrap();
+    assert!(rank_cover.items.len() >= 10);
+
+    let signer = client.get_wbi_signer().await.unwrap();
+    let detail = client.get_video_detail("av170001", &signer).await.unwrap();
+    assert!(detail.summary.bvid.starts_with("BV"), "av170001 should resolve to BV...");
+}

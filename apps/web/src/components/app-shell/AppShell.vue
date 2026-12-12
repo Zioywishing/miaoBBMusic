@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { Bookmark, Clock, Home, Play, Radio, Search, Settings, User } from '@lucide/vue'
+import { Bookmark, Clock, Home, Play, Radio, Search, Settings, User, X } from '@lucide/vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { useSettingsStore } from '@/stores/settings'
 import type { MobileNavPosition } from '@/types/app'
@@ -14,6 +14,7 @@ const props = withDefaults(defineProps<{
   userAvatarUrl?: string
   userId?: string
   mobileNavPosition?: MobileNavPosition
+  sessionExpired?: boolean
 }>(), {
   hasPlayer: false,
   miniPlayerVisible: false,
@@ -23,7 +24,12 @@ const props = withDefaults(defineProps<{
   userAvatarUrl: '',
   userId: '',
   mobileNavPosition: 'auto',
+  sessionExpired: false,
 })
+
+const emit = defineEmits<{
+  dismissSessionExpired: []
+}>()
 
 const route = useRoute()
 const settingsStore = useSettingsStore()
@@ -37,6 +43,7 @@ watch(
 )
 
 const navModeClass = computed(() => `nav-mode-${props.mobileNavPosition}`)
+const showExpiryBanner = computed(() => Boolean(props.sessionExpired && !props.immersive))
 
 const hideBottomNav = computed(
   () =>
@@ -103,6 +110,7 @@ function onFollowingClick() {
         immersive,
         'has-mini-player': miniPlayerVisible,
         'has-bottom-nav': !hideBottomNav,
+        'has-expiry-banner': showExpiryBanner,
       },
     ]"
     data-testid="app-ready"
@@ -151,6 +159,33 @@ function onFollowingClick() {
         <RouterLink to="/settings" class="icon-link" aria-label="设置"><Settings /></RouterLink>
       </div>
     </header>
+
+    <div
+      v-if="showExpiryBanner"
+      class="session-expiry-banner"
+      role="status"
+      aria-live="polite"
+      data-testid="session-expiry-banner"
+    >
+      <div class="expiry-inner">
+        <span class="expiry-message">
+          <span class="expiry-dot" aria-hidden="true" />
+          <span class="expiry-copy-full">B 站登录状态已过期，本地播放与收藏不受影响</span>
+          <span class="expiry-copy-short">登录已过期</span>
+        </span>
+        <div class="expiry-actions">
+          <RouterLink to="/login" class="expiry-login-link">重新扫码登录</RouterLink>
+          <button
+            type="button"
+            class="expiry-dismiss-btn"
+            aria-label="关闭登录过期提示"
+            @click="emit('dismissSessionExpired')"
+          >
+            <X aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+    </div>
 
     <main class="content"><slot /></main>
 
@@ -214,6 +249,7 @@ function onFollowingClick() {
 <style scoped>
 .shell {
   --bar-height: 4.5rem;
+  --expiry-banner-offset: 0px;
   --bottom-nav-offset: 0px;
   --mini-player-offset: 0px;
   --mini-player-safe-bottom: env(safe-area-inset-bottom, 0px);
@@ -225,7 +261,8 @@ function onFollowingClick() {
 .shell.has-mini-player {
   --mini-player-offset: calc(3.5rem + env(safe-area-inset-bottom, 0px));
 }
-.shell.immersive { background: transparent; }
+.shell.has-expiry-banner { --expiry-banner-offset: 2.75rem; }
+.shell.immersive { background: transparent; --expiry-banner-offset: 0px; }
 .shell.immersive > .topbar { visibility: hidden; }
 .topbar { height: var(--bar-height); max-width: 78rem; margin: auto; padding: 0 2.5rem; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 1rem; }
 .mobile-title { display: none; min-width: 0; font-size: .95rem; font-weight: 600; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -246,7 +283,71 @@ function onFollowingClick() {
 .auth-avatar img { display: block; width: 100%; height: 100%; border-radius: 50%; object-fit: cover; }
 .auth-initial { font-size: .68rem; font-weight: 600; line-height: 1; }
 .auth-dot { position: absolute; right: -1px; bottom: -1px; width: 5px; height: 5px; border-radius: 50%; background: var(--ink); border: 1px solid var(--surface); }
-.content { position: relative; width: 100%; height: calc(100% - var(--bar-height)); }
+.session-expiry-banner {
+  background: var(--soft);
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  color: var(--ink);
+}
+.expiry-inner {
+  max-width: 78rem;
+  min-height: 2.75rem;
+  margin: 0 auto;
+  padding: 0 2.5rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+}
+.expiry-message {
+  display: inline-flex;
+  align-items: center;
+  gap: .5rem;
+  min-width: 0;
+  font-size: .8rem;
+  color: var(--ink);
+}
+.expiry-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--error, #b44137);
+  flex-shrink: 0;
+}
+.expiry-copy-full { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.expiry-copy-short { display: none; white-space: nowrap; }
+.expiry-actions { display: inline-flex; align-items: center; gap: .35rem; flex-shrink: 0; }
+.expiry-login-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.5rem;
+  padding: 0 .35rem;
+  font-size: .8rem;
+  font-weight: 600;
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: .25em;
+  white-space: nowrap;
+  border-radius: .25rem;
+}
+.expiry-login-link:hover { background: var(--surface); }
+.expiry-login-link:active { opacity: .72; }
+.expiry-dismiss-btn {
+  display: grid;
+  place-items: center;
+  width: 2.5rem;
+  min-width: 2.5rem;
+  min-height: 2.5rem;
+  padding: 0;
+  border: 0;
+  border-radius: .25rem;
+  background: transparent;
+  color: var(--muted);
+}
+.expiry-dismiss-btn:hover { background: var(--surface); color: var(--ink); }
+.expiry-dismiss-btn:active { background: var(--surface); opacity: .72; }
+.expiry-dismiss-btn svg { width: .95rem; height: .95rem; }
+.content { position: relative; width: 100%; height: calc(100% - var(--bar-height) - var(--expiry-banner-offset, 0px)); }
 .unavailable { visibility: hidden; pointer-events: none; }
 
 .bottom-nav {
@@ -305,6 +406,9 @@ function onFollowingClick() {
   .shell { --bar-height: 3.5rem; }
 }
 @media (max-width: 750px) {
+  .expiry-inner { padding: 0 1.25rem; }
+  .expiry-login-link, .expiry-dismiss-btn { min-height: 2.75rem; }
+  .expiry-dismiss-btn { width: 2.75rem; min-width: 2.75rem; }
   .shell { --bar-height: 3.75rem; }
   .topbar { padding: 0 1.25rem; gap: .75rem; }
   .top-nav { gap: .75rem; }
@@ -326,6 +430,9 @@ function onFollowingClick() {
   .shell.nav-mode-bottom .bottom-nav { display: grid; }
 }
 @media (max-width: 600px) {
+  .expiry-inner { padding: 0 1rem; gap: .5rem; }
+  .expiry-copy-full { display: none; }
+  .expiry-copy-short { display: inline; }
   .shell.nav-mode-auto { --bar-height: 3rem; }
   .shell.nav-mode-auto.has-bottom-nav {
     --bottom-nav-offset: calc(3.25rem + env(safe-area-inset-bottom, 0px));

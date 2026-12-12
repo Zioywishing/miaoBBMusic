@@ -1,7 +1,8 @@
 import type { SleepTimerMode, SleepTimerPreset } from '@/stores/sleepTimer'
 import type { ThemeMode } from '@/types/app'
+import { buildVideoJumpRoute, parseBilibiliVideoInput } from '@/utils/bilibiliUrl'
 
-export type CommandGroupId = 'search' | 'navigation' | 'playback' | 'appearance'
+export type CommandGroupId = 'jump' | 'search' | 'navigation' | 'playback' | 'appearance'
 
 export type CommandIconKey =
   | 'search'
@@ -21,6 +22,8 @@ export type CommandIconKey =
   | 'message'
   | 'captions'
   | 'clock'
+  | 'arrow-up-right'
+  | 'flame'
 
 export interface CommandItem {
   id: string
@@ -68,6 +71,20 @@ export interface CommandGroup {
 export function buildCommandItems(ctx: CommandContext): CommandItem[] {
   const items: CommandItem[] = []
   const trimmed = ctx.query.trim()
+  const parsedVideo = trimmed ? parseBilibiliVideoInput(trimmed) : null
+
+  if (parsedVideo) {
+    items.push({
+      id: 'jump:bilibili-video',
+      group: 'jump',
+      groupLabel: '直达视频',
+      title: parsedVideo.label,
+      keywords: [parsedVideo.videoId, trimmed],
+      icon: 'arrow-up-right',
+      hint: 'Enter 直达',
+      run: () => ctx.navigate(buildVideoJumpRoute(parsedVideo)),
+    })
+  }
 
   items.push(
     {
@@ -80,6 +97,46 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
       hint: ctx.currentPath === '/home' ? '当前' : undefined,
       active: ctx.currentPath === '/home',
       run: () => ctx.navigate('/home'),
+    },
+    {
+      id: 'nav:chart-music',
+      group: 'navigation',
+      groupLabel: '页面',
+      title: '打开音乐榜',
+      keywords: ['chart', 'rank', 'music', '音乐榜', '排行榜', '榜单'],
+      icon: 'flame',
+      hint: '榜单',
+      run: () => ctx.navigate({ path: '/home', query: { category: 'rank_music' } }),
+    },
+    {
+      id: 'nav:chart-weekly',
+      group: 'navigation',
+      groupLabel: '页面',
+      title: '打开每周必看',
+      keywords: ['chart', 'weekly', '每周必看', '必看', '榜单'],
+      icon: 'flame',
+      hint: '榜单',
+      run: () => ctx.navigate({ path: '/home', query: { category: 'weekly' } }),
+    },
+    {
+      id: 'nav:chart-cover',
+      group: 'navigation',
+      groupLabel: '页面',
+      title: '打开翻唱榜',
+      keywords: ['chart', 'cover', '翻唱榜', '翻唱', '榜单'],
+      icon: 'flame',
+      hint: '榜单',
+      run: () => ctx.navigate({ path: '/home', query: { category: 'rank_cover' } }),
+    },
+    {
+      id: 'nav:chart-popular',
+      group: 'navigation',
+      groupLabel: '页面',
+      title: '打开全站热门',
+      keywords: ['chart', 'popular', 'hot', '全站热门', '热门', '榜单'],
+      icon: 'flame',
+      hint: '榜单',
+      run: () => ctx.navigate({ path: '/home', query: { category: 'popular' } }),
     },
     {
       id: 'nav:following',
@@ -366,7 +423,7 @@ export function filterCommands(items: ReadonlyArray<CommandItem>, rawQuery: stri
   if (!tokens.length) return [...items]
 
   return items.filter((item) => {
-    if (item.group === 'search') return true
+    if (item.group === 'jump' || item.group === 'search') return true
     const haystack = [item.title, item.groupLabel, item.hint ?? '', ...item.keywords]
       .join(' ')
       .toLowerCase()

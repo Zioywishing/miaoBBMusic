@@ -9,6 +9,7 @@ export interface FeedBucket {
   page: number
   freshIdx: number
   hasMore: boolean
+  chartLabel: string
   status: FeedStatus
   error: string | null
 }
@@ -19,6 +20,7 @@ function createEmptyBucket(): FeedBucket {
     page: 0,
     freshIdx: 0,
     hasMore: true,
+    chartLabel: '',
     status: 'idle',
     error: null,
   }
@@ -28,6 +30,9 @@ function createInitialBuckets(): Record<FeedCategory, FeedBucket> {
   return {
     rcmd: createEmptyBucket(),
     popular: createEmptyBucket(),
+    weekly: createEmptyBucket(),
+    rank_music: createEmptyBucket(),
+    rank_cover: createEmptyBucket(),
     music: createEmptyBucket(),
     cover: createEmptyBucket(),
     performance: createEmptyBucket(),
@@ -73,6 +78,11 @@ export const useFeedStore = defineStore('feed', {
       target.page = result.page
       target.freshIdx = result.freshIdx
       target.hasMore = result.hasMore
+      if (typeof result.chartLabel === 'string') {
+        target.chartLabel = result.chartLabel
+      } else if (!append) {
+        target.chartLabel = ''
+      }
       target.error = null
       target.status = target.items.length ? 'ready' : 'empty'
     },

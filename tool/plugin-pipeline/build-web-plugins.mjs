@@ -79,6 +79,30 @@ async function buildEqualizer() {
   await pack(equalizer, files)
 }
 
+async function buildPitch() {
+  const pitch = JSON.parse(await readFile(join(root, 'plugins/pitch/plugin.json'), 'utf8'))
+  const entryOut = join(scratch, 'pitch-index.mjs')
+  await build({
+    entryPoints: [join(root, 'plugins/pitch/web/index.js')],
+    outfile: entryOut,
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    target: 'chrome121',
+    minify: true,
+    legalComments: 'eof',
+  })
+  const html = await buildStandalonePanel(
+    join(root, 'plugins/pitch/web/panel.js'),
+    join(root, 'plugins/pitch/panel.html'),
+  )
+  const files = {
+    'index.mjs': new Uint8Array(await readFile(entryOut)),
+    'panel.html': new TextEncoder().encode(html),
+  }
+  await pack(pitch, files)
+}
+
 async function buildSeparationAndExamples() {
   const separation = JSON.parse(await readFile(join(root, 'plugins/separation/plugin.json'), 'utf8'))
   await build({
@@ -212,12 +236,15 @@ async function buildSeparationAndExamples() {
 
 const onlyArg = process.argv.find((value) => value.startsWith('--only='))
 const only = onlyArg?.slice(7)
-if (only && !['equalizer', 'separation'].includes(only)) {
-  throw Error(`Unsupported --only=${only}. Expected "equalizer" or "separation".`)
+if (only && !['equalizer', 'pitch', 'separation'].includes(only)) {
+  throw Error(`Unsupported --only=${only}. Expected "equalizer", "pitch", or "separation".`)
 }
 
 if (!only || only === 'equalizer') {
   await buildEqualizer()
+}
+if (!only || only === 'pitch') {
+  await buildPitch()
 }
 if (!only || only === 'separation') {
   await buildSeparationAndExamples()

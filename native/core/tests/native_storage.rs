@@ -225,3 +225,252 @@ fn persists_sorts_truncates_and_caps_loop_bookmarks() {
         50
     );
 }
+
+#[test]
+fn exports_and_imports_library_backup_atomically_with_hard_bounds_and_m3u8_sanitization() {
+    use miaobb_native_core::infrastructure::storage::sqlite::{
+        LibraryImportMode, MAX_BACKUP_BOOKMARKS, MAX_BACKUP_BYTES, MAX_BACKUP_FOLDERS,
+        MAX_BACKUP_VIDEOS, StorageError, StoredLoopBookmark,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let src_db = temp.path().join("source.sqlite3");
+    let mut source = SqliteUserDataStore::open(&src_db).unwrap();
+
+    let mut tree = FavoriteTree::new("本地收藏");
+    let root_id = tree.root_id().to_owned();
+    let f_sing = tree.create_folder(&root_id, "练唱\r\n#EXT-X-INJECT").unwrap();
+    let f_sub = tree.create_folder(&f_sing, "高音段落").unwrap();
+    tree.add_video(&root_id, "BV1ROOT").unwrap();
+    tree.add_video(&f_sing, "BV1SONG1").unwrap();
+    tree.add_video(&f_sub, "BV1SONG2").unwrap();
+
+    source
+        .save_favorite_state(
+            &tree,
+            &[
+                StoredFavoriteVideo {
+                    id: "BV1ROOT".into(),
+                    bvid: "BV1ROOT".into(),
+                    title: "根收藏曲".into(),
+                    creator: "UP0".into(),
+                    duration_ms: 120_000,
+                    cover_url: "https://i0.hdslb.com/r.jpg".into(),
+                },
+                StoredFavoriteVideo {
+                    id: "BV1SONG1".into(),
+                    bvid: "BV1SONG1".into(),
+                    title: "晴天 Live\r\n#EXTINF:999,evil".into(),
+                    creator: "音乐现场\n#EXTM3U".into(),
+                    duration_ms: 245_000,
+                    cover_url: "https://i0.hdslb.com/1.jpg".into(),
+                },
+                StoredFavoriteVideo {
+                    id: "BV1SONG2".into(),
+                    bvid: "BV1SONG2".into(),
+                    title: "副歌练习".into(),
+                    creator: "歌手B".into(),
+                    duration_ms: 190_000,
+                    cover_url: "https://i0.hdslb.com/2.jpg".into(),
+                },
+            ],
+        )
+        .unwrap();
+
+    source
+        .save_loop_bookmark(StoredLoopBookmark {
+            id: "bm-1".into(),
+            video_id: "BV1SONG1".into(),
+            part_id: Some("1001".into()),
+            label: "副歌高音".into(),
+            start_ms: 42_000,
+            end_ms: 68_000,
+            created_at: 1000,
+        })
+        .unwrap();
+
+    // 1. M3U8 export sanitizes \r\n injection across playlist name, creator, and title
+    let m3u8 = source.export_folder_m3u8(&f_sing).unwrap();
+    assert_eq!(m3u8.count, 1);
+    assert_eq!(m3u8.mime_type, "audio/x-mpegurl");
+    let lines: Vec<&str> = m3u8.content.lines().collect();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[0], "#EXTM3U");
+    assert!(lines[1].starts_with("#PLAYLIST:"));
+    assert!(!lines[1].contains('\r'));
+    assert_eq!(
+        lines[2],
+        "#EXTINF:245,音乐现场 #EXTM3U - 晴天 Live #EXTINF:999,evil"
+    );
+    assert_eq!(lines[3], "https://www.bilibili.com/video/BV1SONG1");
+
+    // 2. JSON export
+    let exported = source.export_library_json().unwrap();
+    assert_eq!(exported.stats.folders, 2);
+    assert_eq!(exported.stats.videos, 3);
+    assert_eq!(exported.stats.bookmarks, 1);
+    assert!(exported.filename.ends_with(".miaomusic.json"));
+
+    // 3. Import into target DB that already has existing data (non-destructive merge)
+    let dst_db = temp.path().join("target.sqlite3");
+    let mut target = SqliteUserDataStore::open(&dst_db).unwrap();
+    let mut dst_tree = FavoriteTree::new("本地收藏");
+    let dst_root = dst_tree.root_id().to_owned();
+    let existing_folder = dst_tree.create_folder(&dst_root, "已有歌单").unwrap();
+    dst_tree.add_video(&existing_folder, "BV1EXISTING").unwrap();
+    target
+        .save_favorite_state(
+            &dst_tree,
+            &[StoredFavoriteVideo {
+                id: "BV1EXISTING".into(),
+                bvid: "BV1EXISTING".into(),
+                title: "保留曲目".into(),
+                creator: "原UP".into(),
+                duration_ms: 100_000,
+                cover_url: "https://i0.hdslb.com/e.jpg".into(),
+            }],
+        )
+        .unwrap();
+
+    let first_merge = target
+        .import_library_json(&exported.content, LibraryImportMode::Merge)
+        .unwrap();
+    assert_eq!(first_merge.imported_folders, 2);
+    assert_eq!(first_merge.imported_videos, 3);
+    assert_eq!(first_merge.imported_bookmarks, 1);
+    assert_eq!(first_merge.skipped_duplicates, 0);
+
+    // Existing folder & video must remain intact
+    let merged_tree = target.load_favorites().unwrap();
+    assert!(merged_tree
+        .root()
+        .children
+        .iter()
+        .any(|c| c.name == "已有歌单"));
+    assert_eq!(target.load_favorite_videos().unwrap().len(), 4);
+    assert_eq!(
+        target
+            .load_loop_bookmarks("BV1SONG1", Some("1001"))
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Re-importing identical backup in Merge mode deduplicates everything cleanly
+    let second_merge = target
+        .import_library_json(&exported.content, LibraryImportMode::Merge)
+        .unwrap();
+    assert_eq!(second_merge.imported_folders, 0);
+    assert_eq!(second_merge.imported_videos, 0);
+    assert_eq!(second_merge.imported_bookmarks, 0);
+    assert_eq!(second_merge.skipped_duplicates, 4);
+
+    // Subfolder mode mounts imported tree under "导入的收藏 · YYYY-MM-DD"
+    let sub_import = target
+        .import_library_json(&exported.content, LibraryImportMode::Subfolder)
+        .unwrap();
+    assert_eq!(sub_import.imported_folders, 3); // container + 2 imported folders
+    let sub_tree = target.load_favorites().unwrap();
+    assert!(sub_tree
+        .root()
+        .children
+        .iter()
+        .any(|c| c.name.starts_with("导入的收藏 · ")));
+
+    // 4. Hard validation bounds reject with InvalidBackupFormat and perform ZERO partial writes
+    let before_state = target.read_all_state().unwrap();
+
+    // Malformed JSON
+    assert!(matches!(
+        target.import_library_json("{bad json", LibraryImportMode::Merge),
+        Err(StorageError::InvalidBackupFormat(_))
+    ));
+    // Oversized > 5MB
+    let oversized = " ".repeat(MAX_BACKUP_BYTES + 1);
+    assert!(matches!(
+        target.import_library_json(&oversized, LibraryImportMode::Merge),
+        Err(StorageError::InvalidBackupFormat(_))
+    ));
+    // Unsupported schemaVersion
+    let bad_ver = serde_json::json!({
+        "schemaVersion": 2,
+        "app": "MiaoMusic",
+        "favorites": { "rootName": "本地收藏", "videoIds": [], "children": [] },
+        "videos": [],
+        "bookmarks": []
+    })
+    .to_string();
+    assert!(matches!(
+        target.import_library_json(&bad_ver, LibraryImportMode::Merge),
+        Err(StorageError::InvalidBackupFormat(_))
+    ));
+    // Depth > 10
+    let mut deep = serde_json::json!({ "name": "L11", "videoIds": [], "children": [] });
+    for lvl in (1..=10).rev() {
+        deep = serde_json::json!({ "name": format!("L{lvl}"), "videoIds": [], "children": [deep] });
+    }
+    let too_deep = serde_json::json!({
+        "schemaVersion": 1,
+        "app": "MiaoMusic",
+        "favorites": { "rootName": "本地收藏", "videoIds": [], "children": [deep] },
+        "videos": [],
+        "bookmarks": []
+    })
+    .to_string();
+    assert!(matches!(
+        target.import_library_json(&too_deep, LibraryImportMode::Merge),
+        Err(StorageError::InvalidBackupFormat(_))
+    ));
+    // Folders > 200
+    let many_folders: Vec<_> = (0..=MAX_BACKUP_FOLDERS)
+        .map(|i| serde_json::json!({ "name": format!("F{i}"), "videoIds": [], "children": [] }))
+        .collect();
+    let too_many_folders = serde_json::json!({
+        "schemaVersion": 1,
+        "app": "MiaoMusic",
+        "favorites": { "rootName": "本地收藏", "videoIds": [], "children": many_folders },
+        "videos": [],
+        "bookmarks": []
+    })
+    .to_string();
+    assert!(matches!(
+        target.import_library_json(&too_many_folders, LibraryImportMode::Merge),
+        Err(StorageError::InvalidBackupFormat(_))
+    ));
+    // Videos > 5000
+    let many_videos: Vec<_> = (0..=MAX_BACKUP_VIDEOS)
+        .map(|i| serde_json::json!({ "videoId": format!("BV{i}"), "bvid": format!("BV{i}") }))
+        .collect();
+    let too_many_videos = serde_json::json!({
+        "schemaVersion": 1,
+        "app": "MiaoMusic",
+        "favorites": { "rootName": "本地收藏", "videoIds": [], "children": [] },
+        "videos": many_videos,
+        "bookmarks": []
+    })
+    .to_string();
+    assert!(matches!(
+        target.import_library_json(&too_many_videos, LibraryImportMode::Merge),
+        Err(StorageError::InvalidBackupFormat(_))
+    ));
+    // Bookmarks > 2000
+    let many_bms: Vec<_> = (0..=MAX_BACKUP_BOOKMARKS)
+        .map(|i| serde_json::json!({ "videoId": "BV1", "startMs": i * 1000, "endMs": i * 1000 + 500 }))
+        .collect();
+    let too_many_bms = serde_json::json!({
+        "schemaVersion": 1,
+        "app": "MiaoMusic",
+        "favorites": { "rootName": "本地收藏", "videoIds": [], "children": [] },
+        "videos": [],
+        "bookmarks": many_bms
+    })
+    .to_string();
+    assert!(matches!(
+        target.import_library_json(&too_many_bms, LibraryImportMode::Merge),
+        Err(StorageError::InvalidBackupFormat(_))
+    ));
+
+    // Confirm ZERO partial writes occurred!
+    let after_state = target.read_all_state().unwrap();
+    assert_eq!(before_state, after_state);
+}

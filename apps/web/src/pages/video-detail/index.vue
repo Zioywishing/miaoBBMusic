@@ -12,6 +12,7 @@ import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import type { VideoCardModel, VideoSeasonEpisodeModel } from '@/types/app'
 import type { QueueItem } from '@/types/queue'
+import { parseTimestampSeconds } from '@/utils/bilibiliUrl'
 
 defineOptions({ name: 'VideoDetailPage' })
 const props = defineProps<{ videoId: string }>()
@@ -28,9 +29,32 @@ const routeActive = ref(true)
 const preferredPartId = computed(() =>
   typeof route.query.part === 'string' && route.query.part.trim() ? route.query.part : null,
 )
+const preferredPartNumber = computed<number | null>(() => {
+  if (route.params.videoId !== props.videoId) return null
+  const raw = Array.isArray(route.query.p) ? route.query.p[0] : route.query.p
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  const parsed = Number.parseInt(raw.trim(), 10)
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : null
+})
+const requestedStartMs = computed<number | null>(() => {
+  if (route.params.videoId !== props.videoId) return null
+  const raw = Array.isArray(route.query.t) ? route.query.t[0] : route.query.t
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  const sec = parseTimestampSeconds(raw.trim())
+  return sec !== null && sec > 0 ? sec * 1_000 : null
+})
 const wantFullscreen = computed(
   () => route.params.videoId === props.videoId && route.query.fs === '1',
 )
+
+function clearDeepLinkQuery() {
+  if (route.params.videoId !== props.videoId) return
+  if (route.query.p === undefined && route.query.t === undefined) return
+  const nextQuery = { ...route.query }
+  delete nextQuery.p
+  delete nextQuery.t
+  void router.replace({ path: route.path, query: nextQuery })
+}
 
 const { vm, actions } = useVideoDetailPage(
   useServices(),
@@ -39,6 +63,11 @@ const { vm, actions } = useVideoDetailPage(
     void router.push(path)
   },
   preferredPartId,
+  {
+    preferredPartNumber,
+    requestedStartMs,
+    onDeepLinkConsumed: clearDeepLinkQuery,
+  },
 )
 
 const isDocked = computed(
@@ -142,6 +171,28 @@ watch(preferredPartId, (nextPartId) => {
   if (player.session?.videoId === props.videoId && player.session.partId === nextPartId) return
   void actions.play(nextPartId)
 })
+
+watch(
+  () => [preferredPartNumber.value, requestedStartMs.value] as const,
+  ([partNum, startMs]) => {
+    if (partNum === null && startMs === null) return
+    if (route.params.videoId !== props.videoId || vm.value.status !== 'ready') return
+    if (!player.session || player.session.videoId !== props.videoId) return
+    const parts = vm.value.parts
+    if (!parts.length) return
+    const targetPart =
+      partNum !== null
+        ? parts[Math.max(0, Math.min(parts.length - 1, partNum - 1))]
+        : parts.find((part) => part.partId === player.session?.partId) ?? parts[0]
+    if (!targetPart) return
+    if (targetPart.partId !== player.session.partId) {
+      void actions.play(targetPart.partId, startMs)
+    } else if (startMs !== null) {
+      void actions.seekTo(startMs)
+    }
+    clearDeepLinkQuery()
+  },
+)
 
 function clearFullscreenQuery() {
   if (route.params.videoId !== props.videoId || route.query.fs === undefined) return

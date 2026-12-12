@@ -130,6 +130,7 @@ impl SourceAdapter for MockSource {
             page,
             fresh_idx,
             has_more: true,
+            chart_label: None,
         })
     }
 

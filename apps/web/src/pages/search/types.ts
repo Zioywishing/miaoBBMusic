@@ -1,5 +1,6 @@
 import type { SearchDuration, SearchOrder, SearchTab } from '@/types/app'
 import type { HotSearchItem } from '@/types/history'
+import type { ParsedBilibiliVideoInput } from '@/utils/bilibiliUrl'
 
 export interface SearchVideoView {
   videoId: string
@@ -30,6 +31,7 @@ export interface SearchUserView {
 
 export interface SearchPageViewModel {
   query: string
+  quickJump?: ParsedBilibiliVideoInput | null
   activeTab: SearchTab
   order: SearchOrder
   duration: SearchDuration

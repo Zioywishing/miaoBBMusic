@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -84,6 +85,7 @@ pub struct BilibiliClient {
     suggest_origin: String,
     allowed_subtitle_test_origin: Option<reqwest::Url>,
     wbi_cache: Mutex<Option<(Instant, WbiSigner)>>,
+    buvid_seeded: AtomicBool,
 }
 
 impl BilibiliClient {
@@ -173,12 +175,88 @@ impl BilibiliClient {
             suggest_origin,
             allowed_subtitle_test_origin,
             wbi_cache: Mutex::new(None),
+            buvid_seeded: AtomicBool::new(false),
         })
     }
 
-    pub fn session(&self) -> Option<String> {
+    fn raw_cookies(&self) -> Option<String> {
         let url = reqwest::Url::parse(&self.api_origin).ok()?;
         self.cookies.cookies(&url)?.to_str().ok().map(str::to_owned)
+    }
+
+    fn has_buvid3(&self) -> bool {
+        let Some(raw) = self.raw_cookies() else {
+            return false;
+        };
+        raw.split(';').any(|part| {
+            part.trim()
+                .split_once('=')
+                .map(|(k, v)| k.trim() == "buvid3" && !v.trim().is_empty())
+                .unwrap_or(false)
+        })
+    }
+
+    async fn ensure_buvid3(&self) {
+        if self.has_buvid3() || self.buvid_seeded.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(resp) = self
+            .client
+            .get(self.api_url("/x/frontend/finger/spi"))
+            .send()
+            .await
+        else {
+            return;
+        };
+        let Ok(resp) = resp.error_for_status() else {
+            return;
+        };
+        let Ok(parsed) = resp.json::<ApiResponse<FingerSpiData>>().await else {
+            return;
+        };
+        let Ok(data) = parsed.data() else {
+            return;
+        };
+        let b3 = data.b_3.trim();
+        if !b3.is_empty()
+            && let Ok(url) = reqwest::Url::parse(&self.api_origin)
+        {
+            let is_bili_domain = url
+                .host_str()
+                .is_some_and(|host| host == "bilibili.com" || host.ends_with(".bilibili.com"));
+            let b3_cookie = if is_bili_domain {
+                format!("buvid3={b3}; Domain=.bilibili.com; Path=/")
+            } else {
+                format!("buvid3={b3}; Path=/")
+            };
+            self.cookies.add_cookie_str(&b3_cookie, &url);
+            let b4 = data.b_4.trim();
+            if !b4.is_empty() {
+                let b4_cookie = if is_bili_domain {
+                    format!("buvid4={b4}; Domain=.bilibili.com; Path=/")
+                } else {
+                    format!("buvid4={b4}; Path=/")
+                };
+                self.cookies.add_cookie_str(&b4_cookie, &url);
+            }
+            self.buvid_seeded.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn session(&self) -> Option<String> {
+        let raw = self.raw_cookies()?;
+        let has_auth_cookie = raw.split(';').any(|part| {
+            part.trim()
+                .split_once('=')
+                .map(|(k, v)| {
+                    let key = k.trim();
+                    !key.is_empty()
+                        && !v.trim().is_empty()
+                        && !matches!(key, "buvid3" | "buvid4")
+                })
+                .unwrap_or(false)
+        });
+        has_auth_cookie.then_some(raw)
     }
 
     pub fn csrf_token(&self) -> Option<String> {
@@ -452,7 +530,11 @@ impl BilibiliClient {
         bvid: &str,
         signer: &WbiSigner,
     ) -> Result<VideoDetail, BilibiliError> {
-        let signed = signer.sign_at(&[("bvid", bvid)], unix_timestamp()?);
+        let signed = if let Some(aid) = parse_av_id(bvid) {
+            signer.sign_at(&[("aid", aid)], unix_timestamp()?)
+        } else {
+            signer.sign_at(&[("bvid", bvid.trim())], unix_timestamp()?)
+        };
         let response: ApiResponse<ViewData> = self
             .client
             .get(self.api_url("/x/web-interface/wbi/view"))
@@ -527,9 +609,14 @@ impl BilibiliClient {
     ) -> Result<PlayStreams, BilibiliError> {
         let cid_value = cid.to_string();
         let quality_value = quality.to_string();
+        let id_param = if let Some(aid) = parse_av_id(bvid) {
+            ("avid", aid)
+        } else {
+            ("bvid", bvid.trim())
+        };
         let signed = signer.sign_at(
             &[
-                ("bvid", bvid),
+                id_param,
                 ("cid", &cid_value),
                 ("fnval", "16"),
                 ("qn", &quality_value),
@@ -564,9 +651,14 @@ impl BilibiliClient {
     ) -> Result<MediaStream, BilibiliError> {
         let cid_value = cid.to_string();
         let quality_value = quality.to_string();
+        let id_param = if let Some(aid) = parse_av_id(bvid) {
+            ("avid", aid)
+        } else {
+            ("bvid", bvid.trim())
+        };
         let signed = signer.sign_at(
             &[
-                ("bvid", bvid),
+                id_param,
                 ("cid", &cid_value),
                 ("fnval", "0"),
                 ("qn", &quality_value),
@@ -621,6 +713,9 @@ impl BilibiliClient {
                 Ok(fallback)
             }
             "popular" => self.fetch_popular_feed(page).await,
+            "weekly" => self.fetch_weekly_feed(page).await,
+            "rank_music" => self.fetch_rank_music_feed(page).await,
+            "rank_cover" => self.fetch_rank_cover_feed().await,
             "music" => self.fetch_region_feed("music", 3, page).await,
             "cover" => self.fetch_region_feed("cover", 31, page).await,
             "performance" => self.fetch_region_feed("performance", 59, page).await,
@@ -672,6 +767,7 @@ impl BilibiliClient {
             page,
             fresh_idx,
             has_more,
+            chart_label: None,
         })
     }
 
@@ -699,7 +795,225 @@ impl BilibiliClient {
             page,
             fresh_idx: page,
             has_more,
+            chart_label: None,
         })
+    }
+
+    async fn fetch_weekly_feed(&self, page: u32) -> Result<FeedPage, BilibiliError> {
+        self.ensure_buvid3().await;
+        if let Ok(feed) = self.fetch_weekly_feed_inner(page).await
+            && !feed.items.is_empty()
+        {
+            return Ok(feed);
+        }
+        let mut fallback = self.fetch_popular_feed(1).await?;
+        fallback.category = "weekly".into();
+        fallback.page = page;
+        fallback.fresh_idx = page;
+        fallback.chart_label = None;
+        Ok(fallback)
+    }
+
+    async fn fetch_weekly_feed_inner(&self, page: u32) -> Result<FeedPage, BilibiliError> {
+        let list_resp: ApiResponse<WeeklySeriesListData> = self
+            .client
+            .get(self.api_url("/x/web-interface/popular/series/list"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let list_data = list_resp.data()?;
+        let latest = list_data
+            .list
+            .into_iter()
+            .find(|entry| entry.number > 0)
+            .ok_or_else(|| BilibiliError::Api {
+                code: -404,
+                message: "weekly series list is empty".into(),
+            })?;
+
+        let one_resp: ApiResponse<WeeklySeriesOneData> = self
+            .client
+            .get(self.api_url("/x/web-interface/popular/series/one"))
+            .query(&[("number", latest.number.to_string())])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let one_data = one_resp.data()?;
+        let chart_label = one_data
+            .config
+            .as_ref()
+            .and_then(|cfg| {
+                if !cfg.name.trim().is_empty() {
+                    Some(cfg.name.trim().to_owned())
+                } else if !latest.name.trim().is_empty() {
+                    Some(latest.name.trim().to_owned())
+                } else if !cfg.label.trim().is_empty() {
+                    Some(cfg.label.trim().to_owned())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                (!latest.name.trim().is_empty()).then(|| latest.name.trim().to_owned())
+            })
+            .unwrap_or_else(|| format!("第 {} 期", latest.number));
+
+        let all_items: Vec<VideoSummary> = one_data
+            .list
+            .into_iter()
+            .filter(|item| !item.bvid.is_empty())
+            .map(VideoSummary::from)
+            .collect();
+        let page_size: usize = 20;
+        let offset = (page.saturating_sub(1) as usize).saturating_mul(page_size);
+        let has_more = offset.saturating_add(page_size) < all_items.len();
+        let items: Vec<VideoSummary> = all_items
+            .into_iter()
+            .skip(offset)
+            .take(page_size)
+            .collect();
+        Ok(FeedPage {
+            category: "weekly".into(),
+            items,
+            page,
+            fresh_idx: page,
+            has_more,
+            chart_label: Some(chart_label),
+        })
+    }
+
+    async fn fetch_rank_music_feed(&self, page: u32) -> Result<FeedPage, BilibiliError> {
+        if let Ok(raw_items) = self.fetch_ranking_v2_raw(3).await {
+            let all_items: Vec<VideoSummary> = raw_items
+                .into_iter()
+                .filter(|item| !item.bvid.is_empty())
+                .map(VideoSummary::from)
+                .collect();
+            if !all_items.is_empty() {
+                let page_size: usize = 20;
+                let offset = (page.saturating_sub(1) as usize).saturating_mul(page_size);
+                let has_more = offset.saturating_add(page_size) < all_items.len();
+                let items: Vec<VideoSummary> = all_items
+                    .into_iter()
+                    .skip(offset)
+                    .take(page_size)
+                    .collect();
+                return Ok(FeedPage {
+                    category: "rank_music".into(),
+                    items,
+                    page,
+                    fresh_idx: page,
+                    has_more,
+                    chart_label: Some("音乐区热门榜".into()),
+                });
+            }
+        }
+        let mut fallback = self.fetch_region_feed("rank_music", 3, page).await?;
+        fallback.chart_label = Some("音乐区热门榜".into());
+        Ok(fallback)
+    }
+
+    async fn fetch_rank_cover_feed(&self) -> Result<FeedPage, BilibiliError> {
+        const TARGET_ITEMS: usize = 20;
+        let mut items: Vec<VideoSummary> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        if let Ok(region_items) = self.fetch_ranking_region_raw(31, 7).await {
+            for raw in region_items {
+                if raw.bvid.trim().is_empty() || !seen.insert(raw.bvid.clone()) {
+                    continue;
+                }
+                items.push(VideoSummary::from(raw));
+                if items.len() >= TARGET_ITEMS {
+                    break;
+                }
+            }
+        }
+
+        if items.len() < TARGET_ITEMS
+            && let Ok(music_items) = self.fetch_ranking_v2_raw(3).await
+        {
+            let mut deferred: Vec<ArchiveItem> = Vec::new();
+            for raw in music_items {
+                if raw.bvid.trim().is_empty() || seen.contains(&raw.bvid) {
+                    continue;
+                }
+                if matches!(raw.tid, 31 | 59) {
+                    seen.insert(raw.bvid.clone());
+                    items.push(VideoSummary::from(raw));
+                    if items.len() >= TARGET_ITEMS {
+                        break;
+                    }
+                } else {
+                    deferred.push(raw);
+                }
+            }
+            if items.len() < 10 {
+                for raw in deferred {
+                    if !seen.insert(raw.bvid.clone()) {
+                        continue;
+                    }
+                    items.push(VideoSummary::from(raw));
+                    if items.len() >= TARGET_ITEMS {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if items.is_empty() {
+            let mut fallback = self.fetch_region_feed("rank_cover", 31, 1).await?;
+            fallback.chart_label = Some("翻唱区热门榜".into());
+            return Ok(fallback);
+        }
+
+        items.truncate(TARGET_ITEMS);
+        Ok(FeedPage {
+            category: "rank_cover".into(),
+            items,
+            page: 1,
+            fresh_idx: 1,
+            has_more: false,
+            chart_label: Some("翻唱区热门榜".into()),
+        })
+    }
+
+    async fn fetch_ranking_region_raw(
+        &self,
+        rid: u32,
+        day: u32,
+    ) -> Result<Vec<RankingRegionItem>, BilibiliError> {
+        let response: ApiResponse<RankingRegionData> = self
+            .client
+            .get(self.api_url("/x/web-interface/ranking/region"))
+            .query(&[
+                ("rid", rid.to_string()),
+                ("day", day.to_string()),
+                ("original", "0".into()),
+            ])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(response.data()?.into_items())
+    }
+
+    async fn fetch_ranking_v2_raw(&self, rid: u32) -> Result<Vec<ArchiveItem>, BilibiliError> {
+        let response: ApiResponse<RankingFeedData> = self
+            .client
+            .get(self.api_url("/x/web-interface/ranking/v2"))
+            .query(&[("rid", rid.to_string()), ("type", "all".into())])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(response.data()?.list)
     }
 
     async fn fetch_region_feed(
@@ -777,6 +1091,7 @@ impl BilibiliClient {
             page,
             fresh_idx: page,
             has_more,
+            chart_label: None,
         })
     }
 
@@ -817,6 +1132,7 @@ impl BilibiliClient {
             page,
             fresh_idx: page,
             has_more,
+            chart_label: None,
         })
     }
 
@@ -856,22 +1172,13 @@ impl BilibiliClient {
             page,
             fresh_idx: page,
             has_more,
+            chart_label: None,
         })
     }
 
     async fn fetch_ranking_v2(&self, category: &str, rid: u32) -> Result<FeedPage, BilibiliError> {
-        let response: ApiResponse<RankingFeedData> = self
-            .client
-            .get(self.api_url("/x/web-interface/ranking/v2"))
-            .query(&[("rid", rid.to_string()), ("type", "all".into())])
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        let data = response.data()?;
-        let items: Vec<VideoSummary> = data
-            .list
+        let list = self.fetch_ranking_v2_raw(rid).await?;
+        let items: Vec<VideoSummary> = list
             .into_iter()
             .filter(|item| !item.bvid.is_empty())
             .map(VideoSummary::from)
@@ -882,14 +1189,20 @@ impl BilibiliClient {
             page: 1,
             fresh_idx: 1,
             has_more: false,
+            chart_label: None,
         })
     }
 
     pub async fn related_videos(&self, bvid: &str) -> Result<Vec<VideoSummary>, BilibiliError> {
+        let id_param = if let Some(aid) = parse_av_id(bvid) {
+            ("aid", aid)
+        } else {
+            ("bvid", bvid.trim())
+        };
         let response: ApiResponse<Vec<ArchiveItem>> = self
             .client
             .get(self.api_url("/x/web-interface/archive/related"))
-            .query(&[("bvid", bvid)])
+            .query(&[id_param])
             .send()
             .await?
             .error_for_status()?
@@ -2645,9 +2958,111 @@ impl From<NewlistRankItem> for VideoSummary {
 }
 
 #[derive(Deserialize)]
+struct FingerSpiData {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    b_3: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    b_4: String,
+}
+
+#[derive(Deserialize)]
+struct WeeklySeriesListData {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    list: Vec<WeeklySeriesEntry>,
+}
+
+#[derive(Deserialize)]
+struct WeeklySeriesEntry {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    number: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct WeeklySeriesOneData {
+    #[serde(default)]
+    config: Option<WeeklySeriesConfig>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    list: Vec<ArchiveItem>,
+}
+
+#[derive(Deserialize)]
+struct WeeklySeriesConfig {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    label: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RankingRegionData {
+    List(Vec<RankingRegionItem>),
+    Wrapped {
+        #[serde(default, deserialize_with = "deserialize_null_default")]
+        list: Vec<RankingRegionItem>,
+    },
+}
+
+impl RankingRegionData {
+    fn into_items(self) -> Vec<RankingRegionItem> {
+        match self {
+            Self::List(items) => items,
+            Self::Wrapped { list } => list,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RankingRegionItem {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    bvid: String,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    aid: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    author: String,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    mid: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pic: String,
+    #[serde(default)]
+    duration: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    play: u64,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    video_review: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    pubdate: Option<u64>,
+}
+
+impl From<RankingRegionItem> for VideoSummary {
+    fn from(value: RankingRegionItem) -> Self {
+        Self {
+            bvid: value.bvid,
+            title: strip_html(&value.title),
+            creator: value.author,
+            duration_ms: parse_duration_value_ms(value.duration.as_ref()),
+            play_count: value.play,
+            cover_url: normalize_image_url(value.pic),
+            aid: value.aid,
+            author_id: value.mid.filter(|&mid| mid > 0).map(|mid| mid.to_string()),
+            author_avatar: None,
+            danmaku_count: value.video_review,
+            pubdate: value.pubdate,
+            rcmd_reason: None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct ArchiveItem {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     bvid: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    tid: u64,
     #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
     aid: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
@@ -3232,6 +3647,39 @@ fn strip_html(value: &str) -> String {
         }
     }
     result
+}
+
+fn parse_av_id(video_id: &str) -> Option<&str> {
+    let trimmed = video_id.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() > 2
+        && bytes[0].eq_ignore_ascii_case(&b'a')
+        && bytes[1].eq_ignore_ascii_case(&b'v')
+        && bytes[2..].iter().all(u8::is_ascii_digit)
+    {
+        Some(&trimmed[2..])
+    } else {
+        None
+    }
+}
+
+fn parse_duration_value_ms(value: Option<&Value>) -> u64 {
+    match value {
+        Some(Value::Number(num)) => num
+            .as_u64()
+            .or_else(|| num.as_i64().and_then(|v| u64::try_from(v).ok()))
+            .unwrap_or(0)
+            .saturating_mul(1_000),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if let Ok(secs) = trimmed.parse::<u64>() {
+                secs.saturating_mul(1_000)
+            } else {
+                parse_duration_ms(trimmed)
+            }
+        }
+        _ => 0,
+    }
 }
 
 fn parse_duration_ms(value: &str) -> u64 {

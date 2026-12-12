@@ -119,6 +119,7 @@ const props = withDefaults(
     currentQueueIndex?: number
     playMode?: PlayMode
     autoNext?: boolean
+    radioActive?: boolean
     autoNextTarget?: AutoNextTarget | null
     autoNextSeconds?: number
     canPrev?: boolean
@@ -174,6 +175,7 @@ const props = withDefaults(
     currentQueueIndex: -1,
     playMode: 'order',
     autoNext: false,
+    radioActive: undefined,
     autoNextTarget: null,
     autoNextSeconds: 0,
     canPrev: false,
@@ -227,6 +229,8 @@ const emit = defineEmits<{
   cyclePlayMode: []
   toggleAutoNext: [enabled: boolean]
   clearQueue: []
+  startRadio: []
+  stopRadio: []
   nextTrack: []
   prevTrack: []
   confirmAutoNext: []
@@ -1786,6 +1790,7 @@ onBeforeUnmount(() => {
             :current-queue-index="currentQueueIndex"
             :play-mode="playMode"
             :auto-next="autoNext"
+            :radio-active="radioActive"
             @select-part="emit('selectPart', $event)"
             @select-season-episode="emit('selectSeasonEpisode', $event)"
             @enqueue-season="emit('enqueueSeason', $event)"
@@ -1794,6 +1799,8 @@ onBeforeUnmount(() => {
             @cycle-play-mode="emit('cyclePlayMode')"
             @toggle-auto-next="emit('toggleAutoNext', $event)"
             @clear-queue="emit('clearQueue')"
+            @start-radio="emit('startRadio')"
+            @stop-radio="emit('stopRadio')"
           />
 
           <div v-else class="player-options" role="listbox" :aria-label="title">
@@ -2331,6 +2338,7 @@ onBeforeUnmount(() => {
   --surface: #161616;
   --soft: rgba(255, 255, 255, 0.08);
   --focus: rgba(255, 255, 255, 0.75);
+  --error: #e07a70;
 }
 
 /* UXO #1: Phone Inline Bottom Sheet via Teleport to body */

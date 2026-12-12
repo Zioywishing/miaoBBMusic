@@ -143,6 +143,9 @@ onDeactivated(() => {
         @open-video="router.push(`/video/${$event}`)"
         @play-all="actions.playAll"
         @enqueue-all="actions.enqueueAll"
+        @export-m3u8="actions.exportM3u8"
+        @export-json="actions.exportJson"
+        @import-json="actions.importJson"
       />
 
       <CloudFavoritesView

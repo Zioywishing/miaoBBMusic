@@ -36,6 +36,8 @@ const props = withDefaults(
     metaLabel?: string
     menuRemoveLabel?: string
     showMenu?: boolean
+    rank?: number
+    rankIndex?: number
   }>(),
   {
     hideAuthor: false,
@@ -72,6 +74,11 @@ const resolvedProgress = computed(() => {
   return Math.min(100, Math.max(0, raw))
 })
 const hasMenuRemove = computed(() => Boolean(props.menuRemoveLabel.trim()))
+const resolvedRank = computed<number | null>(() => {
+  const raw = props.rank ?? props.rankIndex
+  return typeof raw === 'number' && Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : null
+})
+const rankLabel = computed(() => (resolvedRank.value !== null ? String(resolvedRank.value).padStart(2, '0') : ''))
 const isMenuOpen = computed(() => tileMenu.isOpenFor(props.video.videoId, menuBtnRef.value))
 
 function parseDurationMs(label: string): number {
@@ -151,7 +158,7 @@ function handleMenuArrowDown(event: KeyboardEvent) {
     <div class="caption">
       <div class="caption-head">
         <button type="button" class="title-btn" @click.stop="open">
-          <strong>{{ video.title }}</strong>
+          <strong><span v-if="rankLabel" class="rank-numeral" :class="{ 'is-top': (resolvedRank ?? 99) <= 3 }" data-testid="chart-rank">{{ rankLabel }}</span>{{ video.title }}</strong>
         </button>
         <button
           v-if="showMenu"
@@ -203,6 +210,8 @@ function handleMenuArrowDown(event: KeyboardEvent) {
 .caption-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: .15rem; min-width: 0; }
 .title-btn { display: block; width: 100%; min-height: 0; padding: 0; border: 0; border-radius: 0; background: transparent; text-align: left; justify-content: flex-start; }
 .title-btn:hover, .title-btn:active { background: transparent; }
+.rank-numeral { display: inline-block; margin-right: .45rem; font-variant-numeric: tabular-nums; font-weight: 450; color: var(--muted); }
+.rank-numeral.is-top { font-weight: 650; color: var(--ink); }
 .title-btn strong { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; font-size: .86rem; font-weight: 500; line-height: 1.45; color: var(--ink); }
 .tile-menu-btn { display: inline-flex; align-items: center; justify-content: center; width: 2.5rem; height: 2.5rem; min-width: 2.5rem; min-height: 2.5rem; margin: -.25rem 0 0 0; padding: 0; border: 0; border-radius: var(--ui-radius, .25rem); background: transparent; color: var(--muted); cursor: pointer; flex-shrink: 0; transition: opacity var(--motion-duration) var(--motion-easing), background var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing); }
 .tile-menu-btn svg { width: 1rem; height: 1rem; }

@@ -1,11 +1,12 @@
 import { computed, ref } from 'vue'
+import { openTextFile, saveTextFile } from '@/hybrid/FileTransfer'
 import type { NativeServices } from '@/services/NativeServices'
 import { useAuthStore } from '@/stores/auth'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { useStorageStore } from '@/stores/storage'
 import { useSubtitlesStore } from '@/stores/subtitles'
-import type { FeatureSwitchKey, MobileNavPosition, ThemeMode } from '@/types/app'
+import { AppError, type FeatureSwitchKey, type MobileNavPosition, type ThemeMode } from '@/types/app'
 
 export function useSettingsPage(services: NativeServices, navigate: (path: string) => void = () => undefined) {
   const settingsStore = useSettingsStore()
@@ -23,6 +24,9 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
   const resumePending = ref(false)
   const logoutPending = ref(false)
   const pendingKeys = ref<Record<string, boolean>>({})
+  const backupBusy = ref<'export' | 'import' | ''>('')
+  const backupMessage = ref('')
+  const backupError = ref(false)
 
   function setPending(key: string, value: boolean) {
     if (value) {
@@ -163,6 +167,58 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
       catch { message.value = '退出登录失败，请重试。' }
       finally { logoutPending.value = false }
     },
+    async exportBackup() {
+      if (backupBusy.value) return
+      backupBusy.value = 'export'
+      backupMessage.value = ''
+      backupError.value = false
+      try {
+        const result = await services.library.exportJson()
+        const saved = await saveTextFile(services, {
+          suggestedName: result.filename,
+          content: result.content,
+          mimeType: result.mimeType,
+          filters: [{ name: 'MiaoMusic 备份', extensions: ['json'] }],
+        })
+        if (saved.saved) {
+          backupMessage.value = `已导出备份（${result.stats.folders} 个收藏夹、${result.stats.videos} 个视频、${result.stats.bookmarks} 条书签）`
+        }
+      } catch (error) {
+        backupError.value = true
+        backupMessage.value = error instanceof AppError && error.message !== error.code
+          ? error.message
+          : '导出备份失败，请重试。'
+      } finally {
+        backupBusy.value = ''
+      }
+    },
+    async importBackup() {
+      if (backupBusy.value) return
+      backupBusy.value = 'import'
+      backupMessage.value = ''
+      backupError.value = false
+      try {
+        const file = await openTextFile(services, {
+          accept: '.json,.miaomusic.json,application/json',
+          filters: [{ name: 'MiaoMusic 备份', extensions: ['json'] }],
+        })
+        if (file.canceled || file.content === undefined) return
+        const result = await services.library.importJson({ content: file.content, mode: 'merge' })
+        const dupPart = result.skippedDuplicates > 0 ? `（跳过 ${result.skippedDuplicates} 条重复）` : ''
+        backupMessage.value = `已导入 ${result.importedFolders} 个收藏夹、${result.importedVideos} 个视频、${result.importedBookmarks} 条练唱书签${dupPart}`
+      } catch (error) {
+        backupError.value = true
+        if (error instanceof AppError && error.code === 'INVALID_BACKUP_FORMAT') {
+          backupMessage.value = '备份文件格式无效，请选择 MiaoMusic 导出的 JSON 文件。'
+        } else if (error instanceof AppError && error.code === 'BACKUP_TOO_LARGE') {
+          backupMessage.value = '备份文件超过 5 MB 上限，无法导入。'
+        } else {
+          backupMessage.value = '导入备份失败，请重试。'
+        }
+      } finally {
+        backupBusy.value = ''
+      }
+    },
     login() {
       navigate('/login')
     },
@@ -208,6 +264,9 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
         showFollowingNav: s.showFollowingNav,
         mobileNavPosition: s.mobileNavPosition,
         busy: busy.value,
+        backupBusy: backupBusy.value,
+        backupMessage: backupMessage.value,
+        backupError: backupError.value,
       }
     }),
     actions,

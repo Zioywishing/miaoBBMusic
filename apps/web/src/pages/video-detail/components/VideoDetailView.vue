@@ -153,6 +153,12 @@ const showSubtitles = computed(() => settingsStore.showSubtitles)
 const showResumePrompt = computed(() => settingsStore.showResumePrompt)
 
 const isMultipart = computed(() => (props.detail?.parts.length ?? 0) > 1)
+const activePartNumber = computed(() => {
+  const parts = props.detail?.parts ?? []
+  if (!parts.length || !props.activePartId) return 1
+  const idx = parts.findIndex((part) => part.partId === props.activePartId)
+  return idx >= 0 ? idx + 1 : 1
+})
 const hasSeason = computed(() =>
   Boolean(props.detail?.season && props.detail.season.sections.some((section) => section.episodes.length > 0)),
 )
@@ -299,6 +305,7 @@ function handleTimestampSeek(ms: number) {
             :aid="detail.aid ?? null"
             :title="detail.title"
             :cover-url="detail.coverUrl"
+            :part-number="activePartNumber"
             :author-id="detail.authorId"
             :author-name="detail.authorName"
             :author-avatar="detail.authorAvatar"
@@ -356,6 +363,7 @@ function handleTimestampSeek(ms: number) {
             v-if="showComments"
             :video-id="videoId"
             :aid="detail?.aid ?? null"
+            :author-mid="detail?.authorId ?? null"
             @seek="handleTimestampSeek"
           />
         </template>
@@ -403,6 +411,7 @@ function handleTimestampSeek(ms: number) {
             <CommentSection
               :video-id="videoId"
               :aid="detail?.aid ?? null"
+              :author-mid="detail?.authorId ?? null"
               @seek="handleTimestampSeek"
             />
           </div>
@@ -413,6 +422,8 @@ function handleTimestampSeek(ms: number) {
               :parts="detail?.parts ?? []"
               :season="detail?.season ?? null"
               :author-name="detail?.authorName ?? ''"
+              :video-title="detail?.title ?? ''"
+              :cover-url="detail?.coverUrl ?? ''"
               :active-part-id="activePartId"
               :play-pending="playPending"
               always-show
@@ -476,6 +487,8 @@ function handleTimestampSeek(ms: number) {
             :parts="detail.parts"
             :season="detail.season ?? null"
             :author-name="detail.authorName"
+            :video-title="detail.title"
+            :cover-url="detail.coverUrl"
             :active-part-id="activePartId"
             :play-pending="playPending"
             @play-part="emit('play', $event)"

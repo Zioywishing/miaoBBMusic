@@ -10,6 +10,7 @@ import VideoTile from '@/components/media/VideoTile.vue'
 import HomePageView from '@/pages/home/components/HomePageView.vue'
 import { useHomePage } from '@/pages/home/hooks/useHomePage'
 import { NativeServices } from '@/services/NativeServices'
+import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 
 async function setup() {
@@ -248,5 +249,56 @@ describe('HomePage', () => {
       if (host.exists()) host.unmount()
       vi.unstubAllGlobals()
     }
+  })
+
+  it('supports /home?category=weekly chart mode even when showHomeCategories is false, renders 01-20 ranks, and plays top 20 chart tracks (UXO #4)', async () => {
+    const services = await setup()
+    const visited: string[] = []
+    const page = useHomePage(services, (path) => visited.push(path))
+
+    // showHomeCategories remains false (Law 5 default), yet query jump activates chart sub-strip cleanly
+    expect(useSettingsStore().showHomeCategories).toBe(false)
+    await page.actions.applyRouteCategory('weekly')
+    expect(page.vm.value.chartMode).toBe(true)
+    expect(page.vm.value.activeCategory).toBe('weekly')
+    expect(page.vm.value.chartLabel).toContain('期')
+    expect(page.vm.value.videos.length).toBeGreaterThanOrEqual(6)
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/home', component: { template: '<div />' } },
+        { path: '/space/:mid', component: { template: '<div />' } },
+      ],
+    })
+    await router.push('/home?category=weekly')
+    await router.isReady()
+
+    const wrapper = mount(HomePageView, {
+      global: { plugins: [router] },
+      props: { model: page.vm.value },
+    })
+
+    expect(wrapper.find('[data-testid="home-chart-bar"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('全站热门')
+    expect(wrapper.text()).toContain('每周必看')
+    expect(wrapper.text()).toContain('音乐榜')
+    expect(wrapper.text()).toContain('翻唱榜')
+    const ranks = wrapper.findAll('[data-testid="chart-rank"]').map((el) => el.text())
+    expect(ranks.slice(0, 4)).toEqual(['01', '02', '03', '04'])
+    expect(wrapper.findAll('[data-testid="chart-rank"]')[0]!.classes()).toContain('is-top')
+    expect(wrapper.findAll('[data-testid="chart-rank"]')[3]!.classes()).not.toContain('is-top')
+
+    await wrapper.get('[data-testid="play-chart-btn"]').trigger('click')
+    expect(wrapper.emitted('playChart')).toHaveLength(1)
+    wrapper.unmount()
+
+    page.actions.playChart()
+    expect(useQueueStore().items.length).toBe(page.vm.value.videos.length)
+    expect(visited[0]).toBe(`/video/${encodeURIComponent(page.vm.value.videos[0]!.videoId)}`)
+
+    await page.actions.exitChartView()
+    expect(page.vm.value.chartMode).toBe(false)
+    expect(page.vm.value.activeCategory).toBe('rcmd')
   })
 })

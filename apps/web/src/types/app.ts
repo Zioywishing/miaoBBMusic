@@ -267,4 +267,6 @@ export interface MediaPlayerExposed {
   toggleAudioFocus: () => void
   selectSleepPreset: (preset: 0 | 15 | 30 | 45 | 60 | 'end-of-track') => void
   toggleMiniMode?: () => Promise<void>
+  startSimilarRadio?: () => void | Promise<void>
+  stopSimilarRadio?: () => void
 }

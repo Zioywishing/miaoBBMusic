@@ -53,6 +53,12 @@ export function useAppBootstrap(services: NativeServices) {
 
   async function start() {
     if (!unsubscribe) unsubscribe = services.events.subscribe(event => {
+      if (event.topic === 'auth.expired') {
+        if (authStore.status === 'authenticated') {
+          authStore.markSessionExpired()
+        }
+        return
+      }
       if (/^(auth|favorites?|settings)\./.test(event.topic)) return hydrate()
     })
     await hydrate()

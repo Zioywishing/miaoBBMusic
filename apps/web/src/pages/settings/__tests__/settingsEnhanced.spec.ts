@@ -127,4 +127,52 @@ describe('Enhanced Settings (Sprint 3.5 4-Group User-Control Hub)', () => {
     await navRadios[2]!.trigger('click')
     expect(wrapper.emitted('mobileNavPosition')?.[0]).toEqual(['top'])
   })
+
+  it('exports and imports backups cleanly in Settings and surfaces calm error on malformed JSON', async () => {
+    const services = await setup()
+    const page = useSettingsPage(services)
+
+    await page.actions.exportBackup()
+    expect(page.vm.value.backupError).toBe(false)
+    expect(page.vm.value.backupMessage).toContain('已导出备份')
+
+    await page.actions.importBackup()
+    expect(page.vm.value.backupError).toBe(false)
+    expect(page.vm.value.backupMessage).toContain('已导入')
+
+    vi.spyOn(services.system, 'openTextFile').mockResolvedValueOnce({
+      canceled: false,
+      filename: 'broken.json',
+      content: '{broken',
+      supported: true,
+    })
+    await page.actions.importBackup()
+    expect(page.vm.value.backupError).toBe(true)
+    expect(page.vm.value.backupMessage).toContain('格式无效')
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/settings', component: { template: '<div />' } }, { path: '/plugins', component: { template: '<div />' } }],
+    })
+    await router.push('/settings')
+    await router.isReady()
+
+    const wrapper = mount(SettingsPageView, {
+      global: { plugins: [router] },
+      props: {
+        storageLoaded: true,
+        userName: '喵春',
+        loggedIn: true,
+        message: '',
+        mediaStorage: { label: '播放缓存', sizeLabel: '12 MB', widthStyle: '20%' },
+        totalStorageLabel: '60 MB',
+        backupMessage: page.vm.value.backupMessage,
+        backupError: page.vm.value.backupError,
+      },
+    })
+    expect(wrapper.find('[data-testid="settings-export-backup"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="settings-import-backup"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="backup-status"]').classes()).toContain('is-error')
+    wrapper.unmount()
+  })
 })

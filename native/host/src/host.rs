@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc,Mutex};
 use miaobb_contracts::generated::{HybridErrorDto,HybridRequestEnvelope,HybridResponseEnvelope};
 use miaobb_native_core::domain::catalog::{CommentItem,DanmakuSendRequest,SubtitleCue,VideoDetail,VideoSummary};
-use miaobb_native_core::infrastructure::{bilibili::{BilibiliError,normalize_image_url,normalize_subtitle_fetch_url},cache::NativeFileCache,media_gateway::NativeMediaGateway,storage::sqlite::{AppSettings,SqliteUserDataStore,StoredFavoriteVideo,StoredLoopBookmark,StoredWatchHistoryItem}};
+use miaobb_native_core::infrastructure::{bilibili::{BilibiliError,normalize_image_url,normalize_subtitle_fetch_url},cache::NativeFileCache,media_gateway::NativeMediaGateway,storage::sqlite::{AppSettings,LibraryImportMode,SqliteUserDataStore,StorageError,StoredFavoriteVideo,StoredLoopBookmark,StoredWatchHistoryItem}};
 use qrcode::{QrCode,render::svg};
 use serde::Deserialize;
 use serde_json::{Value,json};
@@ -49,6 +49,7 @@ pub enum HostError {
     #[error("method not found")]MethodNotFound,
     #[error("task still running")]TaskRunning,
     #[error("invalid payload")]InvalidPayload,
+    #[error("invalid backup format: {0}")]InvalidBackupFormat(String),
 }
 struct NativeSource {urls:Vec<String>}
 struct HostState {auth:Option<SourceUser>,qr_key:Option<String>,revision:u64,videos:HashMap<String,VideoDetail>,video_summaries:HashMap<String,VideoSummary>,video_aids:HashMap<String,u64>,cover_urls:HashMap<String,String>,subtitle_cache:HashMap<String,Vec<SubtitleCue>>,subtitle_cache_order:VecDeque<String>,conditions:Value}
@@ -161,7 +162,23 @@ impl NativeHost {
 
     pub async fn dispatch(&self,method:&str,payload:Value)->Result<Value,HostError> {
         let result=self.dispatch_inner(method,payload).await;
-        if result.is_ok() {let topic=match method {"auth.pollQrLogin"|"auth.logout"=>Some("accounts"),"settings.update"=>Some("settings"),method if method.starts_with("favorite.")=>Some("favorites"),method if method.starts_with("plugins.") && !matches!(method,"plugins.call"|"plugins.list"|"plugins.panel"|"plugins.requireEnabled"|"plugins.checkUpdate"|"plugins.resolveNodes"|"plugins.resolveTask")=>Some("plugins"),_=>None};if let Some(topic)=topic {self.events.publish(topic);}}
+        if result.is_ok() {
+            if method == "library.importJson" {
+                self.events.publish("favorites");
+                self.events.publish("favorites.changed");
+            } else {
+                let topic = match method {
+                    "auth.pollQrLogin" | "auth.logout" => Some("accounts"),
+                    "settings.update" => Some("settings"),
+                    method if method.starts_with("favorite.") => Some("favorites"),
+                    method if method.starts_with("plugins.") && !matches!(method,"plugins.call"|"plugins.list"|"plugins.panel"|"plugins.requireEnabled"|"plugins.checkUpdate"|"plugins.resolveNodes"|"plugins.resolveTask") => Some("plugins"),
+                    _ => None,
+                };
+                if let Some(topic) = topic {
+                    self.events.publish(topic);
+                }
+            }
+        }
         result
     }
     async fn dispatch_inner(&self, method: &str, payload: Value) -> Result<Value, HostError> {
@@ -206,7 +223,7 @@ impl NativeHost {
                 "capabilities": [
                     "auth", "search", "favorites", "settings", "plugins",
                     "web-media-pipeline", "feed", "comments", "danmaku", "space", "history",
-                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons"
+                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability"
                 ],
             })),
             "app.getBootstrapSnapshot" => self.bootstrap(),
@@ -223,7 +240,7 @@ impl NativeHost {
             "search.history.add" => self.search_history_add(&payload),
             "search.history.remove" => self.search_history_remove(&payload),
             "search.history.clear" => self.search_history_clear(),
-            "feed.recommended" => self.feed_recommended(&payload).await,
+            "feed.recommended" | "feed.home" => self.feed_recommended(&payload).await,
             "video.getDetail" => self.detail(&payload).await,
             "video.related" => self.video_related(&payload).await,
             "video.interact" => self.video_interact(&payload).await,
@@ -261,6 +278,9 @@ impl NativeHost {
             "favorite.removeVideo" => self.favorite_video(&payload, false).await,
             "favorite.renameNode" => self.rename_folder(&payload),
             "favorite.deleteNode" => self.delete_folder(&payload),
+            "library.exportJson" => self.library_export_json(),
+            "library.exportM3u8" => self.library_export_m3u8(&payload),
+            "library.importJson" => self.library_import_json(&payload),
             "settings.update" => self.update_settings(&payload),
             "cache.clear" => self.clear_cache(),
             _ => Err(HostError::MethodNotFound),
@@ -432,6 +452,11 @@ impl NativeHost {
                     }
                 }
             }
+        }
+        if !detail.summary.bvid.is_empty() && detail.summary.bvid != video_id {
+            state
+                .videos
+                .insert(detail.summary.bvid.clone(), detail.clone());
         }
         state.videos.insert(video_id.to_owned(), detail);
     }
@@ -1205,13 +1230,17 @@ impl NativeHost {
             .iter()
             .map(|item| self.video_summary_dto(item))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(json!({
+        let mut dto = json!({
             "category": feed.category,
             "items": items,
             "page": feed.page,
             "freshIdx": feed.fresh_idx,
             "hasMore": feed.has_more,
-        }))
+        });
+        if let Some(chart_label) = feed.chart_label {
+            dto["chartLabel"] = json!(chart_label);
+        }
+        Ok(dto)
     }
 
     async fn video_related(&self, payload: &Value) -> Result<Value, HostError> {
@@ -1951,6 +1980,77 @@ impl NativeHost {
         Ok(json!({ "revision": self.next_revision() }))
     }
 
+    fn library_export_json(&self) -> Result<Value, HostError> {
+        let exported = self
+            .store
+            .lock()
+            .expect("storage lock poisoned")
+            .export_library_json()
+            .map_err(|error| HostError::Storage(error.to_string()))?;
+        Ok(json!({
+            "filename": exported.filename,
+            "mimeType": exported.mime_type,
+            "content": exported.content,
+            "stats": {
+                "folders": exported.stats.folders,
+                "videos": exported.stats.videos,
+                "bookmarks": exported.stats.bookmarks,
+            },
+        }))
+    }
+
+    fn library_export_m3u8(&self, payload: &Value) -> Result<Value, HostError> {
+        let node_id = string_field(payload, "nodeId")?;
+        let exported = self
+            .store
+            .lock()
+            .expect("storage lock poisoned")
+            .export_folder_m3u8(node_id)
+            .map_err(|error| match error {
+                StorageError::NotFound(message) => HostError::Favorite(message),
+                other => HostError::Storage(other.to_string()),
+            })?;
+        Ok(json!({
+            "filename": exported.filename,
+            "mimeType": exported.mime_type,
+            "content": exported.content,
+            "count": exported.count,
+        }))
+    }
+
+    fn library_import_json(&self, payload: &Value) -> Result<Value, HostError> {
+        let content = payload
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                HostError::InvalidBackupFormat("backup content must be a string".into())
+            })?;
+        let mode = match payload.get("mode").and_then(Value::as_str) {
+            None | Some("merge") => LibraryImportMode::Merge,
+            Some("subfolder") => LibraryImportMode::Subfolder,
+            Some(_) => return Err(HostError::InvalidPayload),
+        };
+        let summary = self
+            .store
+            .lock()
+            .expect("storage lock poisoned")
+            .import_library_json(content, mode)
+            .map_err(|error| match error {
+                StorageError::InvalidBackupFormat(message) => {
+                    HostError::InvalidBackupFormat(message)
+                }
+                other => HostError::Storage(other.to_string()),
+            })?;
+        let revision = self.next_revision();
+        Ok(json!({
+            "importedFolders": summary.imported_folders,
+            "importedVideos": summary.imported_videos,
+            "importedBookmarks": summary.imported_bookmarks,
+            "skippedDuplicates": summary.skipped_duplicates,
+            "revision": revision,
+        }))
+    }
+
     fn update_settings(&self, payload: &Value) -> Result<Value, HostError> {
         let store = self.store.lock().expect("storage lock poisoned");
         let mut settings = store
@@ -2135,7 +2235,15 @@ const SETTINGS_EXTRA_KEYS: &[&str] = &[
 fn is_valid_feed_category(value: &str) -> bool {
     matches!(
         value,
-        "rcmd" | "popular" | "music" | "cover" | "performance" | "live"
+        "rcmd"
+            | "popular"
+            | "weekly"
+            | "rank_music"
+            | "rank_cover"
+            | "music"
+            | "cover"
+            | "performance"
+            | "live"
     )
 }
 
@@ -2237,6 +2345,7 @@ fn error_dto(error:&HostError)->HybridErrorDto {
         HostError::VideoNotLoaded=>("VIDEO_NOT_FOUND","source",false,None),
         HostError::MethodNotFound=>("METHOD_NOT_FOUND","validation",false,None),
         HostError::TaskRunning=>("TASK_RUNNING","resource",true,Some("retry")),
+        HostError::InvalidBackupFormat(_)=> ("INVALID_BACKUP_FORMAT","validation",false,None),
     };
     HybridErrorDto {message:Some(error.to_string()),code:code.into(),category:category.into(),retryable,user_action:action.map(str::to_owned),trace_id:format!("native-{}",Uuid::new_v4())}
 }

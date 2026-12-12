@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <style>
+__PLUGIN_UI_STYLES__
+
+.intro, .hint { color: var(--muted); font-size: .8rem; line-height: 1.7; }
+.intro { margin-bottom: 1.25rem; }
+
+.control-block {
+  display: grid;
+  gap: .35rem;
+  padding: 1rem 0 .85rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.control-block.is-disabled { opacity: .45; }
+
+.stepper-row,
+.slider-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  font-size: .84rem;
+}
+
+.stepper-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: .2rem;
+}
+
+.stepper-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 2.5rem;
+  min-height: 2.5rem;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ui-radius, .25rem);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 1.05rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.stepper-value,
+.value-reset {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.5rem;
+  padding: 0 .45rem;
+  border: 0;
+  border-radius: var(--ui-radius, .25rem);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: .82rem;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.stepper-value { min-width: 4.75rem; }
+.value-reset { min-width: 3rem; justify-content: flex-end; }
+.stepper-value.is-neutral,
+.value-reset.is-neutral { color: var(--muted); font-weight: 450; }
+
+.stepper-btn:hover:not(:disabled),
+.stepper-value:hover:not(:disabled),
+.value-reset:hover:not(:disabled) { background: var(--soft); }
+
+.stepper-btn:active:not(:disabled),
+.stepper-value:active:not(:disabled),
+.value-reset:active:not(:disabled) { background: var(--soft); opacity: .72; }
+
+.stepper-btn:disabled,
+.stepper-value:disabled,
+.value-reset:disabled { opacity: .45; cursor: default; }
+
+.stepper-btn:focus-visible,
+.stepper-value:focus-visible,
+.value-reset:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+.control-block m-slider {
+  width: 100%;
+  margin: 0;
+  min-height: 2.5rem;
+}
+
+.scale-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: .68rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  margin-top: -.25rem;
+}
+
+.panel-actions,
+.action-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  margin-top: 1.15rem;
+}
+
+.panel-actions .ui-button,
+.action-row .ui-button {
+  min-height: 2.5rem;
+  font-size: .8rem;
+}
+
+.text-button {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  padding: .35rem .55rem;
+}
+
+.text-button:hover:not(:disabled) {
+  background: var(--soft);
+  color: var(--ink);
+}
+
+.text-button:active:not(:disabled) {
+  background: var(--soft);
+  opacity: .72;
+}
+
+m-select { text-align: right; max-width: 65%; color: var(--muted); }
+#status { color: var(--muted); font-size: .8rem; line-height: 1.7; margin-top: .85rem; min-height: 1.4em; }
+#status.error { color: var(--error, #b44137); }
+
+@media (max-width: 600px) {
+  .stepper-btn,
+  .stepper-value,
+  .value-reset,
+  .control-block m-slider,
+  .panel-actions .ui-button,
+  .action-row .ui-button {
+    min-height: 2.75rem;
+  }
+
+  .stepper-btn {
+    min-width: 2.75rem;
+  }
+}
+  </style>
+</head>
+<body>
+  <section id="playback" hidden>
+    <p class="intro">实时保速调节音高并平滑不同视频间的响度落差。</p>
+
+    <label class="ui-setting-row">
+      <span>升降调与音量均衡</span>
+      <m-switch id="enabled" aria-label="升降调与音量均衡"></m-switch>
+    </label>
+
+    <div id="semitone-block" class="control-block">
+      <div class="stepper-row">
+        <span>升降调</span>
+        <div class="stepper-controls" role="group" aria-label="半音步进调节">
+          <button type="button" id="semi-down" class="stepper-btn" aria-label="降一个半音">−</button>
+          <button type="button" id="semi-reset" class="stepper-value is-neutral" aria-label="重置为原调">原调</button>
+          <button type="button" id="semi-up" class="stepper-btn" aria-label="升一个半音">+</button>
+        </div>
+      </div>
+      <m-slider id="semitones" min="-12" max="12" step="1" value="0" aria-label="升降调半音"></m-slider>
+      <div class="scale-row" aria-hidden="true">
+        <span>-12</span>
+        <span>原调</span>
+        <span>+12</span>
+      </div>
+    </div>
+
+    <div id="cents-block" class="control-block">
+      <div class="slider-header">
+        <span>精细调音</span>
+        <button type="button" id="cents-reset" class="value-reset is-neutral" aria-label="重置精细调音">0¢</button>
+      </div>
+      <m-slider id="cents" min="-50" max="50" step="5" value="0" aria-label="精细调音音分"></m-slider>
+    </div>
+
+    <label class="ui-setting-row">
+      <span class="ui-setting-label">
+        智能音量均衡
+        <span class="ui-setting-hint">平滑不同视频间的音量落差</span>
+      </span>
+      <m-switch id="leveling" aria-label="智能音量均衡"></m-switch>
+    </label>
+
+    <label class="ui-setting-row">
+      <span class="ui-setting-label">
+        防削波软限幅
+        <span class="ui-setting-hint">高电平瞬间自动柔化峰值，避免破音</span>
+      </span>
+      <m-switch id="limiter" aria-label="防削波软限幅"></m-switch>
+    </label>
+
+    <div class="panel-actions">
+      <button type="button" class="ui-button text-button" id="reset">恢复默认</button>
+    </div>
+  </section>
+
+  <section id="settings" hidden>
+    <p class="intro">配置升降调与响度均衡的默认目标电平与保护策略。</p>
+
+    <label class="ui-setting-row">
+      <span>默认目标响度</span>
+      <m-select id="target-lufs" aria-label="默认目标响度"></m-select>
+    </label>
+
+    <label class="ui-setting-row">
+      <span class="ui-setting-label">
+        启用时默认开启音量均衡
+        <span class="ui-setting-hint">开启插件时自动平滑不同视频响度。</span>
+      </span>
+      <m-switch id="default-leveling" aria-label="启用时默认开启音量均衡"></m-switch>
+    </label>
+
+    <label class="ui-setting-row">
+      <span class="ui-setting-label">
+        防削波软限幅
+        <span class="ui-setting-hint">自动限制峰值不超过 -1 dBFS，防止破音。</span>
+      </span>
+      <m-switch id="default-limiter" aria-label="防削波软限幅"></m-switch>
+    </label>
+
+    <div class="action-row">
+      <button type="button" class="ui-button" id="restore-defaults">恢复默认参数</button>
+    </div>
+  </section>
+
+  <p id="status" role="status" aria-live="polite"></p>
+  <script type="module">__PLUGIN_PANEL__</script>
+</body>
+</html>

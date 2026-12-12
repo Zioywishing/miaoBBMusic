@@ -216,4 +216,33 @@ describe('Enhanced Search', () => {
     await page.actions.loadMore()
     expect(page.vm.value.users.length).toBeGreaterThan(firstCount)
   })
+
+  it('shows hairline quick-jump row for pasted Bilibili URLs and jumps with ?p=&t= on submit', async () => {
+    const services = await setup()
+    const visited: string[] = []
+    const searchSpy = vi.spyOn(services.catalog, 'search')
+    const page = useSearchPage(services, (path) => visited.push(path))
+
+    page.actions.setQuery('https://www.bilibili.com/video/BV1xx411c7mD?p=2&t=1m23s')
+    expect(page.vm.value.quickJump).toMatchObject({
+      videoId: 'BV1xx411c7mD',
+      partNumber: 2,
+      startSeconds: 83,
+      isUrl: true,
+    })
+
+    const wrapper = mount(SearchPageView, {
+      props: { model: page.vm.value },
+    })
+    const jumpRow = wrapper.find('[data-testid="search-quick-jump"]')
+    expect(jumpRow.exists()).toBe(true)
+    expect(jumpRow.text()).toContain('打开视频 BV1xx411c7mD（P2 · 跳至 01:23）')
+    await jumpRow.trigger('click')
+    expect(wrapper.emitted('openQuickJump')).toHaveLength(1)
+    wrapper.unmount()
+
+    await page.actions.submitForm()
+    expect(searchSpy).not.toHaveBeenCalled()
+    expect(visited).toEqual(['/video/BV1xx411c7mD?p=2&t=83'])
+  })
 })

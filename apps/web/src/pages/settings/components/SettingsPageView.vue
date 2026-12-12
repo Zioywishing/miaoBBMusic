@@ -59,6 +59,9 @@ const props = withDefaults(defineProps<{
   showFollowingNav?: boolean
   mobileNavPosition?: MobileNavPosition
   busy?: boolean
+  backupBusy?: 'export' | 'import' | ''
+  backupMessage?: string
+  backupError?: boolean
 }>(), {
   pendingKeys: () => ({}),
   autoNext: false,
@@ -75,10 +78,15 @@ const props = withDefaults(defineProps<{
   showResumePrompt: false,
   showFollowingNav: false,
   mobileNavPosition: 'auto',
+  backupBusy: '',
+  backupMessage: '',
+  backupError: false,
 })
 
 const emit = defineEmits<{
   clear: []
+  exportBackup: []
+  importBackup: []
   logout: []
   login: []
   appearance: [followSystem: boolean]
@@ -373,6 +381,43 @@ function isSwitchPending(key: FeatureSwitchKey): boolean {
         </RouterLink>
       </div>
 
+      <div class="setting-row setting-row-backup">
+        <span class="setting-label">
+          <span>备份与迁移</span>
+          <small class="setting-hint">备份或合并导入本地收藏夹与练唱书签 (.miaomusic.json)</small>
+        </span>
+        <div class="row-control">
+          <UiButton
+            class="text-button backup-import-btn"
+            :loading="backupBusy === 'import'"
+            :disabled="!!backupBusy"
+            data-testid="settings-import-backup"
+            @click="emit('importBackup')"
+          >
+            {{ backupBusy === 'import' ? '导入中…' : '导入备份' }}
+          </UiButton>
+          <UiButton
+            class="cache-btn backup-export-btn"
+            :loading="backupBusy === 'export'"
+            :disabled="!!backupBusy"
+            data-testid="settings-export-backup"
+            @click="emit('exportBackup')"
+          >
+            {{ backupBusy === 'export' ? '导出中…' : '导出备份' }}
+          </UiButton>
+        </div>
+      </div>
+
+      <p
+        v-if="backupMessage"
+        class="backup-status"
+        :class="{ 'is-error': backupError }"
+        role="status"
+        data-testid="backup-status"
+      >
+        {{ backupMessage }}
+      </p>
+
       <div class="setting-row">
         <span>本地缓存</span>
         <div class="row-control">
@@ -420,10 +465,12 @@ function isSwitchPending(key: FeatureSwitchKey): boolean {
 .row-link:active { opacity: .78; }
 .link-chevron { width: .95rem; height: .95rem; flex-shrink: 0; }
 .cache-btn { font-size: .8rem; min-height: 2.5rem; padding: .35rem .75rem; }
+.backup-status { margin: 0; padding: .55rem 0; border-bottom: 1px solid var(--line); font-size: .78rem; color: var(--muted); line-height: 1.5; }
+.backup-status.is-error { color: var(--error, #b44137); }
 @media (max-width: 600px) {
   .settings-page { margin-top: 1rem; gap: 2rem; }
   .setting-row { min-height: 4.5rem; font-size: .86rem; }
-  .setting-row-appearance { flex-wrap: wrap; gap: .35rem 1rem; }
+  .setting-row-appearance, .setting-row-backup { flex-wrap: wrap; gap: .5rem 1rem; }
   .appearance-options { gap: 1rem; }
   .appearance-option, .row-link, .cache-btn { min-height: 2.75rem; }
   .text-button { min-height: 2.75rem; }

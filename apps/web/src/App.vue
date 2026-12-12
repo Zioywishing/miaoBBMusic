@@ -216,6 +216,8 @@ onBeforeUnmount(bootstrap.stop)
       :user-avatar-url="auth.user?.avatarId ?? ''"
       :user-id="auth.user?.userId ?? ''"
       :mobile-nav-position="settings.settings.mobileNavPosition"
+      :session-expired="auth.sessionExpired"
+      @dismiss-session-expired="auth.clearSessionExpired()"
     >
       <RouterView v-slot="{ Component, route: pageRoute }">
         <PageTransition>
@@ -263,6 +265,8 @@ onBeforeUnmount(bootstrap.stop)
             @toggle-auto-next="playerBridge?.toggleAutoNext?.($event)"
             @clear-queue="playerBridge?.clearQueue?.()"
             @select-sleep-timer="handleSelectSleepTimer"
+            @start-radio="() => playerBridge?.startSimilarRadio?.()"
+            @stop-radio="() => playerBridge?.stopSimilarRadio?.()"
           />
         </Transition>
       </template>

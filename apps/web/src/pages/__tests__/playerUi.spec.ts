@@ -1,6 +1,7 @@
 import { mount } from '@vue/test-utils'
 import { defineComponent, onMounted, onUnmounted } from 'vue'
 import { afterEach, expect, it, vi } from 'vitest'
+import MiniPlayerBar from '@/components/media/MiniPlayerBar.vue'
 import PlayerView from '@/pages/player/components/PlayerView.vue'
 import type { PlayerSessionView } from '@/pages/player/types'
 
@@ -748,4 +749,55 @@ it('renders ugc_season section switcher and episodes inside PlayerQueuePanel whi
   expect(view.findAll('[role="tablist"] [role="tab"]').map((t) => t.text())).toEqual(['合集(3)', '分 P(2)', '播放队列(0)'])
 
   view.unmount()
+})
+
+it('renders Similar Radio controls inside PlayerQueuePanel and inline · 电台 indicator in MiniPlayerBar (Sprint 6)', async () => {
+  const view = mount(PlayerView, {
+    props: {
+      ...props,
+      embedded: true,
+      radioActive: false,
+      queueItems: [
+        { videoId: 'video-1', partId: 'part-1', title: '晴天 Live', authorName: '深夜现场', durationMs: 180_000 },
+      ],
+      currentQueueIndex: 0,
+    },
+    global: { stubs: { WebVideoSurface: true } },
+  })
+
+  await view.get('[aria-label="播放器设置"]').trigger('click')
+  await view.get('[aria-label="播放队列"]').trigger('click')
+  expect(view.find('[aria-label="开启相似电台"]').exists()).toBe(true)
+  await view.get('[aria-label="开启相似电台"]').trigger('click')
+  expect(view.emitted('startRadio')).toHaveLength(1)
+
+  await view.setProps({ radioActive: true })
+  expect(view.find('[data-testid="player-radio-banner"]').exists()).toBe(true)
+  expect(view.get('[data-testid="player-radio-banner"]').text()).toContain('相似电台 · 自动续播相关推荐')
+  await view.get('[aria-label="退出电台"]').trigger('click')
+  expect(view.emitted('stopRadio')).toHaveLength(1)
+  view.unmount()
+
+  // UXO #4: MiniPlayerBar shows plain inline · 电台 beside author
+  const mini = mount(MiniPlayerBar, {
+    props: {
+      session: {
+        sessionId: 's-mini',
+        videoId: 'video-1',
+        partId: 'part-1',
+        title: '深夜木吉他独奏',
+        authorName: '很长的音乐现场创作者名字测试截断效果',
+        durationMs: 180_000,
+        positionMs: 42_000,
+        playing: true,
+        quality: 80,
+      },
+      radioActive: true,
+      sleepTimerMode: 'countdown',
+      sleepTimerFormatted: '14:52',
+    },
+  })
+  expect(mini.find('.mini-radio-meta').text()).toBe('· 电台')
+  expect(mini.find('.mini-sleep-meta').text()).toContain('14:52')
+  mini.unmount()
 })

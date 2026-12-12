@@ -56,6 +56,9 @@ function normalizeFeedCategory(value: unknown, fallback: FeedCategory): FeedCate
   if (
     value === 'rcmd'
     || value === 'popular'
+    || value === 'weekly'
+    || value === 'rank_music'
+    || value === 'rank_cover'
     || value === 'music'
     || value === 'cover'
     || value === 'performance'

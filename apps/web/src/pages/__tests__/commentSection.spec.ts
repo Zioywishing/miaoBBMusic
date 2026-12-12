@@ -15,6 +15,7 @@ import { SERVICES_KEY } from '@/services/context'
 import { useAuthStore } from '@/stores/auth'
 import { useHistoryStore } from '@/stores/history'
 import { useMediaStore } from '@/stores/media'
+import { usePlayerStore } from '@/stores/player'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { useWatchLaterStore } from '@/stores/watchLater'
@@ -1096,5 +1097,167 @@ describe('VideoDetailView Zen Collapse, dynamic tabs, lightbox, and coin dialog'
     ])
     mobileView.unmount()
     vi.unstubAllGlobals()
+  })
+  it('copies video link & timestamped progress link inside unified VideoInteractBar ··· popover and toggles Similar Radio (Sprint 6)', async () => {
+    const { pinia, services, router } = await createTestContext()
+    const playerStore = usePlayerStore(pinia)
+    const queueStore = useQueueStore(pinia)
+    playerStore.replace({
+      sessionId: 's-share',
+      videoId: 'video-1',
+      partId: 'video-1-part-2',
+      title: '测试现场',
+      authorName: '测试UP',
+      durationMs: 240_000,
+      positionMs: 83_400,
+      playing: true,
+      quality: 80,
+    })
+
+    const writeText = vi.fn(async () => {})
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    })
+
+    const wrapper = mount(VideoInteractBar, {
+      props: {
+        videoId: 'video-1',
+        bvid: 'BV1miao0001',
+        aid: 100001,
+        title: '测试现场',
+        partNumber: 2,
+        authorId: 'up-1',
+        authorName: '测试UP',
+        plays: 12000,
+        alreadyFavorite: false,
+      },
+      global: {
+        plugins: [pinia, router],
+        provide: { [SERVICES_KEY as symbol]: services },
+      },
+    })
+
+    // Law 4 + UXO #3: strictly 3 primary buttons remain intact
+    expect(wrapper.findAll('.interact-primary > .interact-btn')).toHaveLength(3)
+
+    // S6-UXO-1: flips upward (.is-above) on short 320x640 phone when bottom clearance < 340px
+    const moreBtn = wrapper.get('[aria-label="更多互动操作"]')
+    Object.defineProperty(window, 'innerHeight', { value: 640, configurable: true })
+    vi.spyOn(moreBtn.element, 'getBoundingClientRect').mockReturnValue({
+      top: 440,
+      bottom: 484,
+      left: 260,
+      right: 304,
+      width: 44,
+      height: 44,
+      x: 260,
+      y: 440,
+      toJSON: () => ({}),
+    })
+
+    // Copy video link (with ?p=2, without ?t=)
+    await moreBtn.trigger('click')
+    expect(wrapper.get('[data-testid="interact-more-menu"]').classes()).toContain('is-above')
+    expect(wrapper.find('[data-testid="interact-copy-timestamp-link"]').text()).toContain('01:23')
+    await wrapper.get('[data-testid="interact-copy-link"]').trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledWith('https://www.bilibili.com/video/BV1miao0001?p=2')
+
+    // Copy current timestamp link (?p=2&t=83)
+    await wrapper.get('[aria-label="更多互动操作"]').trigger('click')
+    await wrapper.get('[data-testid="interact-copy-timestamp-link"]').trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledWith('https://www.bilibili.com/video/BV1miao0001?p=2&t=83')
+    expect(wrapper.text()).toContain('已复制 01:23 进度链接')
+
+    // Start & stop Similar Radio from unified ··· popover
+    await wrapper.get('[aria-label="更多互动操作"]').trigger('click')
+    await wrapper.get('[data-testid="interact-radio-toggle"]').trigger('click')
+    await flushPromises()
+    expect(queueStore.radioActive).toBe(true)
+    expect(queueStore.items.length).toBeGreaterThan(1)
+
+    await wrapper.get('[aria-label="更多互动操作"]').trigger('click')
+    expect(wrapper.get('[data-testid="interact-radio-toggle"]').text()).toContain('退出相似电台')
+    await wrapper.get('[data-testid="interact-radio-toggle"]').trigger('click')
+    await flushPromises()
+    expect(queueStore.radioActive).toBe(false)
+  })
+
+  it('filters comments client-side via borderless 只看 UP 主 toggle (including sub-replies) and shows P1 keyword filter at >= 20 items (Sprint 6)', async () => {
+    const { pinia, services, router } = await createTestContext()
+    const makeItem = (rpid: number, overrides: Record<string, unknown> = {}) => ({
+      rpid,
+      root: 0,
+      parent: 0,
+      memberMid: `mid-${rpid}`,
+      memberName: `听众${rpid}`,
+      memberAvatar: '',
+      memberLevel: 4,
+      message: `普通评论内容 ${rpid}`,
+      ctime: Math.floor(Date.now() / 1000) - rpid * 60,
+      likeCount: rpid,
+      liked: false,
+      replyCount: 0,
+      isUp: false,
+      isPinned: false,
+      location: '',
+      emotes: {},
+      pictures: [],
+      repliesPreview: [],
+      ...overrides,
+    })
+
+    const items = Array.from({ length: 20 }, (_, i) => makeItem(6000 + i))
+    items[2] = makeItem(6002, { memberMid: 'up-777', memberName: '主唱UP', isUp: true, message: '谢谢大家来听现场！' })
+    items[5] = makeItem(6005, {
+      message: '请问吉他降半音吗？',
+      replyCount: 1,
+      repliesPreview: [
+        makeItem(6900, { root: 6005, parent: 6005, memberMid: 'up-777', memberName: '主唱UP', isUp: false, message: '是的降了半音' }),
+      ],
+    })
+
+    const listSpy = vi.spyOn(services.comments, 'list').mockResolvedValue({
+      aid: 200001,
+      total: 128_000,
+      next: 2,
+      nextOffset: 'cursor-2',
+      isEnd: false,
+      pinned: null,
+      items,
+    })
+
+    const wrapper = mount(CommentSection, {
+      props: { videoId: 'video-up-filter', aid: 200001, authorMid: 'up-777' },
+      global: {
+        plugins: [pinia, router],
+        provide: { [SERVICES_KEY as symbol]: services },
+      },
+    })
+    await flushPromises()
+
+    // Compact count formatting for 320px header fit
+    expect(wrapper.get('.section-header .count').text()).toBe('12.8万')
+    expect(wrapper.findAll('.comment-item:not(.is-sub)')).toHaveLength(20)
+    // P1 keyword filter appears when >= 20 loaded comments
+    expect(wrapper.find('[data-testid="comment-keyword-filter"]').exists()).toBe(true)
+
+    // Toggle 只看 UP 主 -> keeps root UP comment (6002) AND thread with UP reply (6005), 0 extra API calls!
+    await wrapper.get('[data-testid="comment-up-only-toggle"]').trigger('click')
+    expect(listSpy).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid="comment-up-only-toggle"]').attributes('aria-pressed')).toBe('true')
+    const keptRpids = wrapper.findAll('.comment-item:not(.is-sub)').map((el) => el.attributes('data-rpid'))
+    expect(keptRpids).toEqual(['6002', '6005'])
+
+    // Combine with P1 keyword filter
+    await wrapper.get('[data-testid="comment-keyword-filter"]').setValue('半音')
+    expect(wrapper.findAll('.comment-item:not(.is-sub)').map((el) => el.attributes('data-rpid'))).toEqual(['6005'])
+
+    // No match shows calm empty notice while preserving 加载更多评论!
+    await wrapper.get('[data-testid="comment-keyword-filter"]').setValue('不存在的关键词')
+    expect(wrapper.find('[data-testid="comment-filter-empty"]').exists()).toBe(true)
+    expect(wrapper.find('.load-more-btn').exists()).toBe(true)
   })
 })

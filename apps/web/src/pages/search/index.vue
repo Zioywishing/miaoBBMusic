@@ -62,6 +62,7 @@ onActivated(() => {
       @duration-change="actions.setDuration"
       @reset-filters="actions.resetFilters"
       @open-video="actions.openVideo"
+      @open-quick-jump="actions.openQuickJump"
       @open-space="actions.openSpace"
       @toggle-follow-user="actions.toggleFollowUser"
       @go-login="actions.goLogin"

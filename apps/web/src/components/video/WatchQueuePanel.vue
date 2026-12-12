@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { ListOrdered, ListPlus, Repeat, Repeat1, Shuffle, X } from '@lucide/vue'
+import { ListOrdered, ListPlus, Radio, Repeat, Repeat1, Shuffle, X } from '@lucide/vue'
 import { UiButton, UiEmptyState, UiIconButton, UiSelect, type UiOption } from '@/components/ui'
 import { useServices } from '@/services/context'
 import { useMediaStore } from '@/stores/media'
+import { usePlayerStore } from '@/stores/player'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import type { VideoSeasonEpisodeModel, VideoSeasonModel } from '@/types/app'
@@ -23,6 +24,9 @@ const props = withDefaults(
     parts: WatchPartItem[]
     season?: VideoSeasonModel | null
     authorName?: string
+    videoTitle?: string
+    coverUrl?: string
+    durationMs?: number
     activePartId?: string
     playPending?: string
     alwaysShow?: boolean
@@ -30,6 +34,9 @@ const props = withDefaults(
   {
     season: null,
     authorName: '',
+    videoTitle: '',
+    coverUrl: '',
+    durationMs: 0,
     activePartId: '',
     playPending: '',
     alwaysShow: false,
@@ -44,7 +51,9 @@ const emit = defineEmits<{
 
 const services = useServices()
 const mediaStore = useMediaStore()
+const playerStore = usePlayerStore()
 const queueStore = useQueueStore()
+const radioPending = ref(false)
 const settingsStore = useSettingsStore()
 
 const seasonListRef = ref<HTMLElement | null>(null)
@@ -232,6 +241,49 @@ function handleEnqueueSeason() {
   }, 2200)
 }
 
+async function handleStartRadio() {
+  if (radioPending.value || !props.videoId) return
+  radioPending.value = true
+  modeError.value = ''
+  try {
+    const related =
+      typeof services.catalog?.related === 'function'
+        ? await services.catalog.related(props.videoId)
+        : []
+    const session = playerStore.session
+    const seedPartId =
+      props.activePartId || (session?.videoId === props.videoId ? session.partId : '') || props.parts[0]?.partId || ''
+    queueStore.startRadio(
+      {
+        videoId: props.videoId,
+        partId: seedPartId,
+        title: props.videoTitle || session?.title || props.videoId,
+        authorName: props.authorName || session?.authorName || '',
+        coverId: props.coverUrl || undefined,
+        durationMs: props.durationMs || (session?.videoId === props.videoId ? session.durationMs : 0),
+      },
+      related.map((card) => ({
+        videoId: card.videoId,
+        partId: '',
+        title: card.title,
+        authorName: card.authorName,
+        authorId: card.authorId ?? null,
+        coverId: card.coverId,
+        durationMs: card.durationMs,
+      })),
+    )
+    activeTab.value = 'queue'
+  } catch {
+    modeError.value = '开启相似电台失败，请重试'
+  } finally {
+    radioPending.value = false
+  }
+}
+
+function handleStopRadio() {
+  queueStore.stopRadio()
+}
+
 async function handleCyclePlayMode() {
   if (modePending.value) return
   const previous: PlayMode = queueStore.playMode
@@ -320,6 +372,21 @@ function formatDuration(ms: number): string {
       </template>
     </header>
 
+    <div v-if="queueStore.radioActive" class="radio-banner" data-testid="watch-radio-banner">
+      <span class="radio-banner-copy">
+        <Radio class="radio-icon is-active" aria-hidden="true" />
+        <span>相似电台 · 自动续播相关推荐</span>
+      </span>
+      <button
+        type="button"
+        class="radio-stop-btn"
+        aria-label="退出电台"
+        @click="handleStopRadio"
+      >
+        退出电台
+      </button>
+    </div>
+
     <div v-if="effectiveTab === 'season' && season" class="season-content" aria-label="视频合集">
       <div class="season-header">
         <div class="season-title-row">
@@ -398,6 +465,16 @@ function formatDuration(ms: number): string {
             <Shuffle v-else-if="queueStore.playMode === 'shuffle'" />
             <ListOrdered v-else />
             <span>{{ playModeLabel }}</span>
+          </UiButton>
+          <UiButton
+            v-if="!queueStore.radioActive"
+            class="text-button radio-btn"
+            :disabled="radioPending"
+            aria-label="开启相似电台"
+            @click="handleStartRadio"
+          >
+            <Radio />
+            <span>电台</span>
           </UiButton>
           <UiButton
             class="text-button clear-btn"
@@ -874,10 +951,92 @@ function formatDuration(ms: number): string {
   height: .9rem;
 }
 
+.radio-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  padding: .35rem 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.radio-banner-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  min-width: 0;
+  font-size: .78rem;
+  color: var(--muted);
+}
+
+.radio-banner-copy span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.radio-icon {
+  width: .9rem;
+  height: .9rem;
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.radio-icon.is-active {
+  color: var(--ink);
+}
+
+.radio-stop-btn {
+  flex-shrink: 0;
+  min-height: 2.5rem;
+  padding: .25rem .4rem;
+  border: 0;
+  border-radius: var(--ui-radius, .25rem);
+  background: transparent;
+  color: var(--ink);
+  font-size: .78rem;
+  text-decoration: underline;
+  text-underline-offset: .2em;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.radio-stop-btn:hover {
+  background: var(--soft);
+}
+
+.radio-stop-btn:active {
+  opacity: .72;
+}
+
+.radio-btn {
+  min-height: 2.5rem;
+  padding: .35rem .5rem;
+  font-size: .78rem;
+  color: var(--muted);
+}
+
+.radio-btn:hover:not(:disabled) {
+  background: var(--soft);
+  color: var(--ink);
+}
+
+.radio-btn:active:not(:disabled) {
+  background: var(--soft);
+  opacity: .78;
+}
+
+.radio-btn svg {
+  width: .88rem;
+  height: .88rem;
+}
+
 @media (max-width: 600px) {
   .editorial-tab,
   .remove-btn,
-  .season-enqueue-btn {
+  .season-enqueue-btn,
+  .radio-stop-btn,
+  .radio-btn {
     min-height: 2.75rem;
   }
 

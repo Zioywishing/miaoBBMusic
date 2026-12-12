@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
 import { routerKey } from 'vue-router'
-import { RotateCcw, Smile } from '@lucide/vue'
+import { RotateCcw, Search, Smile, X } from '@lucide/vue'
 import CommentItem, { type CommentReplyRequest } from '@/components/comments/CommentItem.vue'
 import ModalDialog from '@/components/ModalDialog.vue'
 import {
@@ -41,6 +41,7 @@ const SORT_OPTIONS: ReadonlyArray<{ value: CommentSort; label: string }> = [
 const props = defineProps<{
   videoId: string
   aid?: number | null
+  authorMid?: string | null
 }>()
 
 const emit = defineEmits<{
@@ -72,6 +73,8 @@ const expandedRoots = ref<Record<number, boolean>>({})
 const likingRpids = ref<Set<number>>(new Set())
 const deletingRpids = ref<Set<number>>(new Set())
 const lightboxImage = ref<string | null>(null)
+const upOnly = ref(false)
+const keywordFilter = ref('')
 
 let listIntent = 0
 let disposed = false
@@ -87,6 +90,12 @@ const isComposerExpanded = computed(() => composerFocused.value || hasDraftConte
 const commentsState = computed(() => commentsStore.byVideo[props.videoId] ?? null)
 const currentSort = computed<CommentSort>(() => commentsState.value?.sort ?? 'hot')
 const totalCount = computed(() => commentsState.value?.total ?? 0)
+const totalCountLabel = computed(() => {
+  const n = totalCount.value
+  if (n >= 100_000_000) return `${(n / 100_000_000).toFixed(1).replace(/\.0$/, '')}亿`
+  if (n >= 10_000) return `${(n / 10_000).toFixed(1).replace(/\.0$/, '')}万`
+  return String(n)
+})
 const status = computed(() => commentsState.value?.status ?? 'idle')
 const resolvedAid = computed(() => {
   const fromProp = props.aid ?? 0
@@ -111,6 +120,46 @@ const displayComments = computed<CommentModel[]>(() => {
     }
   }
   return result
+})
+
+const normalizedAuthorMid = computed(() => (props.authorMid ?? '').trim())
+const normalizedKeyword = computed(() => keywordFilter.value.trim().toLowerCase())
+const showKeywordFilter = computed(() => displayComments.value.length >= 20)
+
+function isCommentFromUp(comment: CommentModel): boolean {
+  if (comment.isUp) return true
+  const mid = normalizedAuthorMid.value
+  return Boolean(mid && comment.memberMid === mid)
+}
+
+function matchesKeyword(comment: CommentModel, keyword: string): boolean {
+  return (
+    comment.message.toLowerCase().includes(keyword) ||
+    comment.memberName.toLowerCase().includes(keyword)
+  )
+}
+
+const filteredComments = computed<CommentModel[]>(() => {
+  let list = displayComments.value
+  const state = commentsState.value
+  if (upOnly.value) {
+    list = list.filter((item) => {
+      if (isCommentFromUp(item)) return true
+      if (item.repliesPreview.some(isCommentFromUp)) return true
+      const loadedReplies = state?.replies[item.rpid]?.items
+      return Boolean(loadedReplies?.some(isCommentFromUp))
+    })
+  }
+  const kw = normalizedKeyword.value
+  if (kw) {
+    list = list.filter((item) => {
+      if (matchesKeyword(item, kw)) return true
+      if (item.repliesPreview.some((reply) => matchesKeyword(reply, kw))) return true
+      const loadedReplies = state?.replies[item.rpid]?.items
+      return Boolean(loadedReplies?.some((reply) => matchesKeyword(reply, kw)))
+    })
+  }
+  return list
 })
 
 const hasComments = computed(() => displayComments.value.length > 0)
@@ -499,6 +548,8 @@ watch(
       replyError.value = ''
       expandedRoots.value = {}
       lightboxImage.value = null
+      upOnly.value = false
+      keywordFilter.value = ''
     }
     if (!id || !enabled) {
       disconnectObserver()
@@ -548,19 +599,32 @@ onBeforeUnmount(() => {
 <template>
   <section v-if="showComments" class="comment-section" aria-label="评论区">
     <header class="section-header">
-      <h2>评论 <span class="count">{{ totalCount }}</span></h2>
-      <div class="sort-tabs" role="tablist" aria-label="评论排序">
+      <h2>评论 <span class="count">{{ totalCountLabel }}</span></h2>
+      <div class="header-controls">
+        <div class="sort-tabs" role="tablist" aria-label="评论排序">
+          <button
+            v-for="option in SORT_OPTIONS"
+            :key="option.value"
+            type="button"
+            role="tab"
+            class="sort-tab"
+            :class="{ 'is-active': currentSort === option.value }"
+            :aria-selected="currentSort === option.value"
+            @click="handleSortChange(option.value)"
+          >
+            {{ option.label }}
+          </button>
+        </div>
+        <span class="controls-divider" aria-hidden="true" />
         <button
-          v-for="option in SORT_OPTIONS"
-          :key="option.value"
           type="button"
-          role="tab"
-          class="sort-tab"
-          :class="{ 'is-active': currentSort === option.value }"
-          :aria-selected="currentSort === option.value"
-          @click="handleSortChange(option.value)"
+          class="sort-tab up-only-tab"
+          :class="{ 'is-active': upOnly }"
+          :aria-pressed="upOnly"
+          data-testid="comment-up-only-toggle"
+          @click="upOnly = !upOnly"
         >
-          {{ option.label }}
+          只看 UP 主
         </button>
       </div>
     </header>
@@ -647,8 +711,33 @@ onBeforeUnmount(() => {
     </UiEmptyState>
 
     <div v-else class="comment-list">
+      <div v-if="showKeywordFilter" class="comment-filter-bar">
+        <Search class="filter-icon" aria-hidden="true" />
+        <input
+          v-model="keywordFilter"
+          type="search"
+          class="comment-filter-input"
+          placeholder="筛选已加载评论…"
+          aria-label="筛选已加载评论"
+          data-testid="comment-keyword-filter"
+        />
+        <button
+          v-if="keywordFilter"
+          type="button"
+          class="filter-clear-btn"
+          aria-label="清空评论筛选"
+          @click="keywordFilter = ''"
+        >
+          <X />
+        </button>
+      </div>
+
+      <p v-if="filteredComments.length === 0" class="filter-empty" data-testid="comment-filter-empty">
+        {{ upOnly && !normalizedKeyword ? '已加载评论中暂无 UP 主发言' : '已加载评论中暂无匹配结果' }}
+      </p>
+
       <CommentItem
-        v-for="item in displayComments"
+        v-for="item in filteredComments"
         :key="item.rpid"
         :comment="item"
         :sub-replies="commentsState?.replies[item.rpid] ?? null"
@@ -734,10 +823,24 @@ onBeforeUnmount(() => {
   font-variant-numeric: tabular-nums;
 }
 
+.header-controls {
+  display: flex;
+  align-items: center;
+  gap: .85rem;
+  flex-shrink: 0;
+}
+
+.controls-divider {
+  width: 1px;
+  height: .85rem;
+  background: var(--line);
+  flex-shrink: 0;
+}
+
 .sort-tabs {
   display: flex;
   align-items: center;
-  gap: 1rem;
+  gap: .85rem;
 }
 
 .sort-tab {
@@ -953,6 +1056,80 @@ onBeforeUnmount(() => {
   text-align: center;
 }
 
+.comment-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: .15rem;
+  margin-bottom: .25rem;
+}
+
+.comment-filter-bar:focus-within {
+  border-bottom-color: var(--ink);
+}
+
+.filter-icon {
+  width: .88rem;
+  height: .88rem;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.comment-filter-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 2.5rem;
+  padding: .35rem 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: .82rem;
+}
+
+.comment-filter-input:focus {
+  outline: none;
+}
+
+.comment-filter-input::placeholder {
+  color: var(--muted);
+}
+
+.filter-clear-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.5rem;
+  min-width: 2.5rem;
+  min-height: 2.5rem;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ui-radius, .25rem);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.filter-clear-btn:hover {
+  background: var(--soft);
+  color: var(--ink);
+}
+
+.filter-clear-btn svg {
+  width: .85rem;
+  height: .85rem;
+}
+
+.filter-empty {
+  margin: 0;
+  padding: 1.75rem 0;
+  color: var(--muted);
+  font-size: .84rem;
+  text-align: center;
+}
+
 .comment-list {
   display: grid;
   contain: layout style;
@@ -1010,12 +1187,43 @@ onBeforeUnmount(() => {
   .sort-tab,
   .submit-btn,
   .login-cta,
-  .notice-login-btn {
+  .notice-login-btn,
+  .comment-filter-input,
+  .filter-clear-btn {
     min-height: 2.75rem;
+  }
+
+  .filter-clear-btn {
+    width: 2.75rem;
+    min-width: 2.75rem;
   }
 
   .comment-list > :deep(.comment-item) {
     contain-intrinsic-size: auto 7.5rem;
+  }
+}
+
+@media (max-width: 360px) {
+  .section-header {
+    gap: .4rem;
+  }
+
+  .section-header h2 {
+    font-size: .86rem;
+    gap: .25rem;
+  }
+
+  .section-header .count {
+    font-size: .74rem;
+  }
+
+  .header-controls,
+  .sort-tabs {
+    gap: .5rem;
+  }
+
+  .sort-tab {
+    font-size: .78rem;
   }
 }
 </style>

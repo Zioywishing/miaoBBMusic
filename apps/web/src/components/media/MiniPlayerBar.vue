@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, getCurrentInstance, onBeforeUnmount, ref } from 'vue'
+import type { Pinia } from 'pinia'
 import { Clock, ListMusic, Music2, Pause, Play, SkipForward, X } from '@lucide/vue'
 import { registerBackHandler } from '@/app/navigation/back'
 import PlayerQueuePanel from '@/components/player/PlayerQueuePanel.vue'
 import SleepTimerPanel from '@/components/player/SleepTimerPanel.vue'
 import { EditorialTabs, UiDrawer, UiIconButton } from '@/components/ui'
+import { useQueueStore } from '@/stores/queue'
 import type { SleepTimerMode, SleepTimerPreset } from '@/stores/sleepTimer'
 import type { PlayerSession, VideoPartModel } from '@/types/app'
 import type { PlayMode, QueueItem } from '@/types/queue'
@@ -32,6 +34,7 @@ const props = withDefaults(
     sleepTimerPreset?: SleepTimerPreset
     sleepTimerFormatted?: string
     sleepTimerFading?: boolean
+    radioActive?: boolean
   }>(),
   {
     posterUrl: '',
@@ -49,6 +52,7 @@ const props = withDefaults(
     sleepTimerPreset: 0,
     sleepTimerFormatted: '',
     sleepTimerFading: false,
+    radioActive: undefined,
   },
 )
 
@@ -64,6 +68,8 @@ const emit = defineEmits<{
   cyclePlayMode: []
   toggleAutoNext: [enabled: boolean]
   clearQueue: []
+  startRadio: []
+  stopRadio: []
   selectSleepTimer: [preset: SleepTimerPreset]
 }>()
 
@@ -76,6 +82,9 @@ const progressPercent = computed(() =>
     : 0,
 )
 
+const activePinia = (getCurrentInstance()?.appContext.config.globalProperties.$pinia as Pinia | undefined) ?? null
+const queueStore = activePinia ? useQueueStore(activePinia) : null
+const isRadioActive = computed(() => props.radioActive ?? queueStore?.radioActive ?? false)
 const sleepActive = computed(() => props.sleepTimerMode !== 'off')
 const sleepInlineText = computed(() => {
   if (!sleepActive.value) return ''
@@ -230,6 +239,7 @@ onBeforeUnmount(removeBack)
           <span class="mini-title">{{ session.title }}</span>
           <span class="mini-sub">
             <span class="mini-author">{{ session.authorName }}</span>
+            <span v-if="isRadioActive" class="mini-radio-meta" aria-label="相似电台已开启">· 电台</span>
             <span v-if="sleepInlineText" class="mini-sleep-meta" aria-label="定时关闭状态">
               · {{ sleepInlineText }}
             </span>
@@ -315,12 +325,16 @@ onBeforeUnmount(removeBack)
               :current-queue-index="currentQueueIndex"
               :play-mode="playMode"
               :auto-next="autoNext"
+              :active-video-id="session.videoId"
+              :radio-active="isRadioActive"
               @select-part="emit('selectPart', $event)"
               @select-queue-item="emit('selectQueueItem', $event)"
               @remove-queue-item="emit('removeQueueItem', $event)"
               @cycle-play-mode="emit('cyclePlayMode')"
               @toggle-auto-next="emit('toggleAutoNext', $event)"
               @clear-queue="emit('clearQueue')"
+              @start-radio="emit('startRadio')"
+              @stop-radio="emit('stopRadio')"
             />
           </div>
 
@@ -456,8 +470,9 @@ onBeforeUnmount(removeBack)
 .mini-sub {
   display: flex;
   align-items: center;
-  gap: 0.3rem;
+  gap: 0.25rem;
   min-width: 0;
+  overflow: hidden;
   font-size: 0.73rem;
   color: var(--muted);
 }
@@ -469,8 +484,15 @@ onBeforeUnmount(removeBack)
   min-width: 0;
 }
 
+.mini-radio-meta {
+  flex-shrink: 0;
+  white-space: nowrap;
+  color: var(--muted);
+}
+
 .mini-sleep-meta {
   flex-shrink: 0;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
   color: var(--ink);
 }

@@ -1,9 +1,11 @@
 import { computed, getCurrentInstance, onBeforeUnmount, onDeactivated, ref, toRaw, watch } from 'vue'
 import type { NativeServices } from '@/services/NativeServices'
 import { useFeedStore } from '@/stores/feed'
+import { useMediaStore } from '@/stores/media'
+import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { AppError, type VideoCardModel } from '@/types/app'
-import { FEED_CATEGORIES, type FeedCategory, type FeedPageModel } from '@/types/feed'
+import { CHART_SUBCATEGORIES, FEED_CATEGORIES, type ChartFeedCategory, type FeedCategory, type FeedPageModel } from '@/types/feed'
 import type { HomePageViewModel, HomeVideoView } from '@/pages/home/types'
 
 const APPEND_CHUNK_SIZE = 2
@@ -14,6 +16,9 @@ const APPEND_FALLBACK_DELAY_MS = 32
 export function useHomePage(services: NativeServices, navigate: (path: string) => void) {
   const store = useFeedStore()
   const settingsStore = useSettingsStore()
+  const queueStore = useQueueStore()
+  const mediaStore = useMediaStore()
+  const queryCategory = ref<FeedCategory | null>(null)
   const refreshingCategory = ref<FeedCategory | null>(null)
   const loadingMoreCategory = ref<FeedCategory | null>(null)
   const inlineError = ref<string | null>(null)
@@ -115,8 +120,24 @@ export function useHomePage(services: NativeServices, navigate: (path: string) =
     })
   }
 
+  const ALL_CATEGORIES = new Set<FeedCategory>([
+    'rcmd',
+    'popular',
+    'weekly',
+    'rank_music',
+    'rank_cover',
+    'music',
+    'cover',
+    'performance',
+    'live',
+  ])
+
   function isValidFeedCategory(value: unknown): value is FeedCategory {
-    return typeof value === 'string' && FEED_CATEGORIES.some((item) => item.id === value)
+    return typeof value === 'string' && ALL_CATEGORIES.has(value as FeedCategory)
+  }
+
+  function isChartCategory(value: FeedCategory): value is ChartFeedCategory {
+    return value === 'popular' || value === 'weekly' || value === 'rank_music' || value === 'rank_cover'
   }
 
   function preferredSavedCategory(): FeedCategory {
@@ -125,6 +146,7 @@ export function useHomePage(services: NativeServices, navigate: (path: string) =
   }
 
   function resolveActiveCategory(): FeedCategory {
+    if (queryCategory.value) return queryCategory.value
     return settingsStore.settings.showHomeCategories ? store.activeCategory : 'rcmd'
   }
 
@@ -198,13 +220,41 @@ export function useHomePage(services: NativeServices, navigate: (path: string) =
         await requestFeed(category, 1, Math.max(1, bucket.freshIdx || 1), 'initial')
       }
     },
+    async applyRouteCategory(rawCategory: unknown) {
+      if (isValidFeedCategory(rawCategory)) {
+        queryCategory.value = rawCategory
+        store.setCategory(rawCategory)
+        inlineError.value = null
+        loadMoreError.value = null
+        await actions.ensureLoaded(rawCategory)
+        return
+      }
+      if (queryCategory.value !== null) {
+        queryCategory.value = null
+        const fallback = settingsStore.settings.showHomeCategories ? preferredSavedCategory() : 'rcmd'
+        store.setCategory(fallback)
+        await actions.ensureLoaded(fallback)
+      }
+    },
+    async exitChartView() {
+      queryCategory.value = null
+      store.setCategory('rcmd')
+      inlineError.value = null
+      loadMoreError.value = null
+      await actions.ensureLoaded('rcmd')
+    },
     async selectCategory(category: FeedCategory) {
       cancelPendingAppend(true)
       const keepCategoriesVisible = settingsStore.settings.showHomeCategories
+      if (queryCategory.value !== null) {
+        queryCategory.value = category === 'rcmd' ? null : category
+      }
       store.setCategory(category)
-      settingsStore.patch({ lastFeedCategory: category })
+      if (keepCategoriesVisible) {
+        settingsStore.patch({ lastFeedCategory: category })
+      }
       const persist =
-        typeof services.settings?.update === 'function'
+        keepCategoriesVisible && typeof services.settings?.update === 'function'
           ? services.settings
               .update({ lastFeedCategory: category })
               .then(() => {
@@ -218,6 +268,29 @@ export function useHomePage(services: NativeServices, navigate: (path: string) =
       loadMoreError.value = null
       await actions.ensureLoaded(category)
       if (persist) await persist
+    },
+    playChart() {
+      const category = resolveActiveCategory()
+      const items = store.bucket(category).items.slice(0, 20)
+      if (!items.length) return
+      const queueItems = items.map((video) => ({
+        videoId: video.videoId,
+        partId: '',
+        title: video.title,
+        authorName: video.authorName,
+        authorId: video.authorId ?? undefined,
+        coverId: video.coverId,
+        durationMs: video.durationMs,
+      }))
+      queueStore.setQueue(queueItems, 0)
+      const first = items[0]!
+      mediaStore.remember({
+        mediaKey: first.videoId,
+        title: first.title,
+        authorName: first.authorName,
+        coverUrl: first.coverId,
+      })
+      navigate(`/video/${encodeURIComponent(first.videoId)}`)
     },
     async refresh() {
       cancelPendingAppend(true)
@@ -309,9 +382,14 @@ export function useHomePage(services: NativeServices, navigate: (path: string) =
     const category = resolveActiveCategory()
     const bucket = store.bucket(category)
     const videos: HomeVideoView[] = bucket.items.map(mapVideoView)
+    const chartMode = isChartCategory(category)
     return {
       activeCategory: category,
+      activePrimaryCategory: chartMode ? 'popular' : category,
       categories: FEED_CATEGORIES,
+      chartMode,
+      chartSubcategories: CHART_SUBCATEGORIES,
+      chartLabel: bucket.chartLabel,
       showHomeCategories: settingsStore.settings.showHomeCategories,
       status: bucket.status,
       videos,

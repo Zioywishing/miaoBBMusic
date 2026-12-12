@@ -2,7 +2,9 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
+  ArrowUpRight,
   Captions,
+  Flame,
   Clock,
   Headphones,
   Heart,
@@ -54,6 +56,8 @@ const ICONS: Record<CommandIconKey, Component> = {
   message: MessageSquare,
   captions: Captions,
   clock: Clock,
+  'arrow-up-right': ArrowUpRight,
+  flame: Flame,
 }
 
 const props = withDefaults(

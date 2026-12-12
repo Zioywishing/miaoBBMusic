@@ -11,7 +11,7 @@ import type { WebPlayerMethods } from './player'
 
 export type ThemeModeDto = 'system' | 'light' | 'dark'
 export type PlayModeDto = 'order' | 'single' | 'loop' | 'shuffle'
-export type FeedCategoryDto = 'rcmd' | 'popular' | 'music' | 'cover' | 'performance' | 'live'
+export type FeedCategoryDto = 'rcmd' | 'popular' | 'weekly' | 'rank_music' | 'rank_cover' | 'music' | 'cover' | 'performance' | 'live'
 export type MobileNavPositionDto = 'auto' | 'bottom' | 'top'
 export type CommentSortDto = 'hot' | 'time'
 export type SpaceVideoOrderDto = 'pubdate' | 'click' | 'stow'
@@ -357,6 +357,74 @@ export type CoreSnapshotDto = Omit<
   settings: SettingsDto
 }
 
+export type LibraryImportModeDto = 'merge' | 'subfolder'
+
+export interface LibraryExportStatsDto {
+  folders: number
+  videos: number
+  bookmarks: number
+}
+
+export interface LibraryExportJsonResultDto {
+  filename: string
+  mimeType: string
+  content: string
+  stats: LibraryExportStatsDto
+}
+
+export interface LibraryExportM3u8ResultDto {
+  filename: string
+  mimeType: string
+  content: string
+  count: number
+}
+
+export interface LibraryImportJsonResultDto {
+  importedFolders: number
+  importedVideos: number
+  importedBookmarks: number
+  skippedDuplicates: number
+  revision: string
+}
+
+export interface SystemFileFilterDto {
+  name: string
+  extensions: string[]
+}
+
+export interface SystemSaveTextFileRequestDto {
+  suggestedName: string
+  content: string
+  filters?: SystemFileFilterDto[]
+}
+
+export interface SystemSaveTextFileResultDto {
+  saved: boolean
+  canceled?: boolean
+  supported?: boolean
+}
+
+export interface SystemOpenTextFileRequestDto {
+  filters?: SystemFileFilterDto[]
+  maxBytes?: number
+}
+
+export interface SystemOpenTextFileResultDto {
+  canceled: boolean
+  filename?: string
+  content?: string
+  supported?: boolean
+}
+
+export interface FeedPageDto {
+  category: string
+  items: VideoSummaryDto[]
+  page: number
+  freshIdx: number
+  hasMore: boolean
+  chartLabel?: string
+}
+
 export interface StorageUsageDto {
   mediaCacheBytes: number
   totalBytes: number
@@ -399,6 +467,11 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'window.fullscreen': { request: { fullscreen: boolean; restore?: boolean }; response: { fullscreen: boolean; locked?: boolean } }
   'window.miniMode': { request: { enabled: boolean }; response: { enabled: boolean; supported?: boolean } }
   'window.mediaKeysActive': { request: { active: boolean }; response: { active: boolean; registered?: string[] } }
+  'system.saveTextFile': { request: SystemSaveTextFileRequestDto; response: SystemSaveTextFileResultDto }
+  'system.openTextFile': { request: SystemOpenTextFileRequestDto; response: SystemOpenTextFileResultDto }
+  'library.exportJson': { request: Record<string, never>; response: LibraryExportJsonResultDto }
+  'library.exportM3u8': { request: { nodeId: string }; response: LibraryExportM3u8ResultDto }
+  'library.importJson': { request: { content: string; mode?: LibraryImportModeDto }; response: LibraryImportJsonResultDto }
   'media.resolve': { request: { videoId: string; partId: string; quality?: number; audioQuality?: number }; response: { sourceId: string; videoUrl: string; audioUrl: string; durationMs: number; contentIdentity: unknown } }
   'media.release': { request: { sourceId: string }; response: { released: boolean } }
   'app.getBootstrapSnapshot': { request: Record<string, never>; response: CoreSnapshotDto & { storage: StorageUsageDto } }
@@ -411,7 +484,7 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   // Feed & recommendations
   'feed.recommended': {
     request: { category?: FeedCategoryDto; page?: number; freshIdx?: number }
-    response: { category: string; items: VideoSummaryDto[]; page: number; freshIdx: number; hasMore: boolean }
+    response: FeedPageDto
   }
   'video.related': {
     request: { videoId: string }

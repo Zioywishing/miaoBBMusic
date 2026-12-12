@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { ArrowRight, Clock, Flame, RotateCcw, Search, X } from '@lucide/vue'
+import { ArrowRight, ArrowUpRight, Clock, Flame, RotateCcw, Search, X } from '@lucide/vue'
 import VideoTile from '@/components/media/VideoTile.vue'
 import { EditorialTabs, UiButton, UiIconButton, UiSkeleton, UiSpinner, UiTextField } from '@/components/ui'
 import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
@@ -43,6 +43,7 @@ const emit = defineEmits<{
   durationChange: [duration: SearchDuration]
   resetFilters: []
   openVideo: [videoId: string]
+  openQuickJump: []
   openSpace: [mid: string]
   toggleFollowUser: [mid: string]
   goLogin: []
@@ -131,6 +132,18 @@ function onKeydown(event: KeyboardEvent) {
           <ArrowRight />
         </UiIconButton>
       </form>
+
+      <button
+        v-if="model.quickJump"
+        type="button"
+        class="quick-jump-row"
+        data-testid="search-quick-jump"
+        @click="emit('openQuickJump')"
+      >
+        <ArrowUpRight class="quick-jump-icon" aria-hidden="true" />
+        <span class="quick-jump-label">{{ model.quickJump.label }}</span>
+        <span class="quick-jump-hint">{{ model.quickJump.isUrl ? 'Enter 直达' : '点击直达' }}</span>
+      </button>
 
       <div
         v-if="model.suggestOpen && model.suggestions.length"
@@ -326,6 +339,12 @@ function onKeydown(event: KeyboardEvent) {
 .search-field button { color: var(--muted); }
 .clear-query-btn { width: 2.5rem; min-width: 2.5rem; min-height: 2.5rem; padding: .4rem; }
 .clear-query-btn svg { width: .9rem; height: .9rem; }
+.quick-jump-row { display: flex; align-items: center; gap: .55rem; width: 100%; max-width: 38rem; min-height: 2.75rem; margin-top: .45rem; padding: .45rem .65rem; border: 0; border-left: 2px solid var(--ink); border-bottom: 1px solid var(--line); border-radius: 0; background: transparent; color: var(--ink); font-size: .82rem; text-align: left; transition: background var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing); }
+.quick-jump-row:hover { background: var(--soft); }
+.quick-jump-row:active { background: var(--soft); opacity: .72; }
+.quick-jump-icon { width: .95rem; height: .95rem; color: var(--ink); flex-shrink: 0; }
+.quick-jump-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.quick-jump-hint { font-size: .72rem; color: var(--muted); white-space: nowrap; flex-shrink: 0; }
 .search-type-row { display: flex; justify-content: flex-start; width: 100%; }
 .search-type-tabs { width: 100%; max-width: 38rem; }
 .suggest-panel { position: absolute; left: 0; right: 0; top: 3.25rem; z-index: 20; display: grid; padding: .25rem 0; background: var(--surface); border: 1px solid var(--line); border-radius: .25rem; }

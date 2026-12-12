@@ -318,6 +318,7 @@ export class MockNativeTransport implements NativeTransport {
   ]
   #miniMode = false
   #mediaKeysActive = false
+  #lastSavedFile: { filename: string; content: string } | null = null
   #watchLater: WatchLaterItemDto[] = [
     {
       ...VIDEO_FIXTURES[0]!,
@@ -543,6 +544,16 @@ export class MockNativeTransport implements NativeTransport {
         this.#miniMode = Boolean(input?.enabled)
         return { enabled: this.#miniMode, supported: true } as NativeMethodMap[M]['response']
       }
+      case 'library.exportJson':
+        return this.#libraryExportJson() as NativeMethodMap[M]['response']
+      case 'library.exportM3u8':
+        return this.#libraryExportM3u8(payload as NativeMethodMap['library.exportM3u8']['request']) as NativeMethodMap[M]['response']
+      case 'library.importJson':
+        return this.#libraryImportJson(payload as NativeMethodMap['library.importJson']['request']) as NativeMethodMap[M]['response']
+      case 'system.saveTextFile':
+        return this.#systemSaveTextFile(payload as NativeMethodMap['system.saveTextFile']['request']) as NativeMethodMap[M]['response']
+      case 'system.openTextFile':
+        return this.#systemOpenTextFile(payload as NativeMethodMap['system.openTextFile']['request']) as NativeMethodMap[M]['response']
       case 'window.mediaKeysActive': {
         const input = payload as NativeMethodMap['window.mediaKeysActive']['request']
         this.#mediaKeysActive = Boolean(input?.active)
@@ -701,6 +712,9 @@ export class MockNativeTransport implements NativeTransport {
     if (
       patch.lastFeedCategory === 'rcmd'
       || patch.lastFeedCategory === 'popular'
+      || patch.lastFeedCategory === 'weekly'
+      || patch.lastFeedCategory === 'rank_music'
+      || patch.lastFeedCategory === 'rank_cover'
       || patch.lastFeedCategory === 'music'
       || patch.lastFeedCategory === 'cover'
       || patch.lastFeedCategory === 'performance'
@@ -822,7 +836,17 @@ export class MockNativeTransport implements NativeTransport {
   }
 
   #findVideo(videoId: string): VideoSummaryDto | undefined {
-    return VIDEO_FIXTURES.find((item) => item.id === videoId || item.bvid === videoId)
+    const trimmed = videoId.trim()
+    const direct = VIDEO_FIXTURES.find((item) => item.id === trimmed || item.bvid === trimmed)
+    if (direct) return direct
+    const avMatch = /^av([1-9]\d*)$/i.exec(trimmed)
+    if (avMatch) {
+      const aid = Number(avMatch[1])
+      const byAid = VIDEO_FIXTURES.find((item) => item.aid === aid)
+      if (byAid) return byAid
+      if (aid === 170001) return VIDEO_FIXTURES[0]
+    }
+    return undefined
   }
 
   #findVideoByAidOrId(payload: { videoId?: string; aid?: number }): VideoSummaryDto | undefined {
@@ -886,11 +910,34 @@ export class MockNativeTransport implements NativeTransport {
     const category = payload.category ?? 'rcmd'
     const page = Math.max(1, payload.page ?? 1)
     const freshIdx = Math.max(1, payload.freshIdx ?? 1)
-    const offsets: Record<string, number> = { rcmd: 0, popular: 2, music: 4, cover: 6, performance: 8, live: 10 }
+    const offsets: Record<string, number> = {
+      rcmd: 0,
+      popular: 2,
+      weekly: 1,
+      rank_music: 3,
+      rank_cover: 5,
+      music: 4,
+      cover: 6,
+      performance: 8,
+      live: 10,
+    }
+    const chartLabels: Record<string, string> = {
+      weekly: '2026第403期 12.04 - 12.10',
+      rank_music: '音乐综合榜',
+      rank_cover: '翻唱热度榜',
+    }
+    const isChart = category === 'weekly' || category === 'rank_music' || category === 'rank_cover'
     const shift = ((offsets[category] ?? 0) + (page - 1) * 6 + (freshIdx - 1) * 2) % VIDEO_FIXTURES.length
     const rotated = [...VIDEO_FIXTURES.slice(shift), ...VIDEO_FIXTURES.slice(0, shift)]
-    const items = rotated.slice(0, 6)
-    return { category, items, page, freshIdx, hasMore: page < 3 }
+    const items = rotated.slice(0, isChart ? Math.min(10, rotated.length) : 6)
+    return {
+      category,
+      items,
+      page,
+      freshIdx,
+      hasMore: isChart ? false : page < 3,
+      ...(chartLabels[category] ? { chartLabel: chartLabels[category] } : {}),
+    }
   }
 
   #videoRelated(payload: NativeMethodMap['video.related']['request']): NativeMethodMap['video.related']['response'] {
@@ -1605,6 +1652,242 @@ export class MockNativeTransport implements NativeTransport {
   #deleteFolder(nodeId: string): { revision: string } {
     if (!removeNode(this.#snapshot.favorites, nodeId)) throw hybridError('FOLDER_NOT_FOUND', 'storage', false)
     return { revision: this.#bump('favorite.treeChanged', this.#snapshot.favorites) }
+  }
+
+  #libraryExportJson(): NativeMethodMap['library.exportJson']['response'] {
+    const mapFolder = (node: FavoriteNodeDto): { name: string; videoIds: string[]; children: unknown[] } => ({
+      name: node.name,
+      videoIds: [...node.videoIds],
+      children: node.children.map(mapFolder),
+    })
+    const countFolders = (node: FavoriteNodeDto): number =>
+      node.children.reduce((acc, child) => acc + 1 + countFolders(child), 0)
+    const allBookmarks = [...this.#bookmarks.values()].flat()
+    const payload = {
+      schemaVersion: 1,
+      app: 'MiaoMusic',
+      exportedAt: new Date().toISOString(),
+      favorites: {
+        rootName: this.#snapshot.favorites.name,
+        videoIds: [...this.#snapshot.favorites.videoIds],
+        children: this.#snapshot.favorites.children.map(mapFolder),
+      },
+      videos: this.#snapshot.favoriteVideos.map((video) => ({
+        videoId: video.id,
+        bvid: video.bvid,
+        title: video.title,
+        creator: video.creator,
+        durationMs: video.durationMs,
+        coverUrl: video.coverResourceId,
+      })),
+      bookmarks: allBookmarks.map((bm) => ({
+        videoId: bm.videoId,
+        partId: bm.partId,
+        label: bm.label,
+        startMs: bm.startMs,
+        endMs: bm.endMs,
+        createdAt: bm.createdAt,
+      })),
+    }
+    const content = JSON.stringify(payload, null, 2)
+    return {
+      filename: 'miaomusic-backup-mock.miaomusic.json',
+      mimeType: 'application/json',
+      content,
+      stats: {
+        folders: countFolders(this.#snapshot.favorites),
+        videos: payload.videos.length,
+        bookmarks: payload.bookmarks.length,
+      },
+    }
+  }
+
+  #libraryExportM3u8(payload: NativeMethodMap['library.exportM3u8']['request']): NativeMethodMap['library.exportM3u8']['response'] {
+    const folder = findNode(this.#snapshot.favorites, payload.nodeId)
+    if (!folder) throw hybridError('FOLDER_NOT_FOUND', 'storage', false)
+    const clean = (value: string) => value.replace(/[\r\n]+/g, ' ').trim()
+    const lines = ['#EXTM3U', `#PLAYLIST:${clean(folder.name)}`]
+    let count = 0
+    for (const vid of folder.videoIds) {
+      const meta = this.#snapshot.favoriteVideos.find((v) => v.id === vid || v.bvid === vid)
+        ?? this.#findVideo(vid)
+      const bvid = meta?.bvid || vid
+      const durationSec = Math.max(0, Math.round((meta?.durationMs ?? 0) / 1000))
+      const creator = clean(meta?.creator ?? '')
+      const title = clean(meta?.title ?? bvid)
+      const display = creator ? `${creator} - ${title}` : title
+      lines.push(`#EXTINF:${durationSec},${display}`)
+      lines.push(`https://www.bilibili.com/video/${bvid}`)
+      count += 1
+    }
+    const safeName = clean(folder.name).replace(/[^\w一-龥-]+/g, '_') || 'playlist'
+    return {
+      filename: `${safeName}.m3u8`,
+      mimeType: 'application/vnd.apple.mpegurl',
+      content: `${lines.join('\n')}\n`,
+      count,
+    }
+  }
+
+  #libraryImportJson(payload: NativeMethodMap['library.importJson']['request']): NativeMethodMap['library.importJson']['response'] {
+    const raw = payload.content
+    if (typeof raw !== 'string' || raw.length === 0 || raw.length > 5 * 1024 * 1024) {
+      throw hybridError('INVALID_BACKUP_FORMAT', 'validation', false)
+    }
+    let parsed: Record<string, unknown>
+    try {
+      const candidate = JSON.parse(raw)
+      if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+        throw new Error('not object')
+      }
+      parsed = candidate as Record<string, unknown>
+    } catch {
+      throw hybridError('INVALID_BACKUP_FORMAT', 'validation', false)
+    }
+    if (parsed.schemaVersion !== 1 || !parsed.favorites || typeof parsed.favorites !== 'object') {
+      throw hybridError('INVALID_BACKUP_FORMAT', 'validation', false)
+    }
+
+    const favoritesObj = parsed.favorites as { rootName?: unknown; videoIds?: unknown; children?: unknown }
+    const incomingVideos = Array.isArray(parsed.videos) ? parsed.videos : []
+    const incomingBookmarks = Array.isArray(parsed.bookmarks) ? parsed.bookmarks : []
+
+    let importedFolders = 0
+    let importedVideos = 0
+    let importedBookmarks = 0
+    let skippedDuplicates = 0
+
+    const mergeNode = (target: FavoriteNodeDto, srcVideoIds: unknown, srcChildren: unknown, depth: number) => {
+      if (depth > 10) return
+      if (Array.isArray(srcVideoIds)) {
+        for (const vid of srcVideoIds) {
+          if (typeof vid !== 'string' || !vid.trim()) continue
+          const id = vid.trim()
+          if (target.videoIds.includes(id)) {
+            skippedDuplicates += 1
+          } else {
+            target.videoIds.push(id)
+          }
+        }
+      }
+      if (Array.isArray(srcChildren)) {
+        for (const childRaw of srcChildren) {
+          if (!childRaw || typeof childRaw !== 'object') continue
+          const childObj = childRaw as { name?: unknown; videoIds?: unknown; children?: unknown }
+          const name = typeof childObj.name === 'string' ? childObj.name.trim() : ''
+          if (!name) continue
+          let dest = target.children.find((existing) => existing.name.trim() === name)
+          if (!dest) {
+            dest = {
+              id: `folder-imported-${++this.#folderSequence}`,
+              name,
+              children: [],
+              videoIds: [],
+            }
+            target.children.push(dest)
+            importedFolders += 1
+          }
+          mergeNode(dest, childObj.videoIds, childObj.children, depth + 1)
+        }
+      }
+    }
+
+    let mountRoot = this.#snapshot.favorites
+    if (payload.mode === 'subfolder') {
+      const stamp = new Date().toISOString().slice(0, 10)
+      const wrapper: FavoriteNodeDto = {
+        id: `folder-imported-${++this.#folderSequence}`,
+        name: `导入的收藏 · ${stamp}`,
+        children: [],
+        videoIds: [],
+      }
+      this.#snapshot.favorites.children.push(wrapper)
+      importedFolders += 1
+      mountRoot = wrapper
+    }
+    mergeNode(mountRoot, favoritesObj.videoIds, favoritesObj.children, 0)
+
+    for (const rawVideo of incomingVideos) {
+      if (!rawVideo || typeof rawVideo !== 'object') continue
+      const v = rawVideo as { videoId?: unknown; bvid?: unknown; title?: unknown; creator?: unknown; durationMs?: unknown; coverUrl?: unknown }
+      const id = typeof v.videoId === 'string' && v.videoId.trim() ? v.videoId.trim() : ''
+      if (!id) continue
+      if (this.#snapshot.favoriteVideos.some((existing) => existing.id === id)) {
+        skippedDuplicates += 1
+        continue
+      }
+      this.#snapshot.favoriteVideos.push({
+        id,
+        bvid: typeof v.bvid === 'string' && v.bvid.trim() ? v.bvid.trim() : id,
+        title: typeof v.title === 'string' ? v.title.trim() : id,
+        creator: typeof v.creator === 'string' ? v.creator.trim() : '',
+        durationMs: typeof v.durationMs === 'number' && Number.isFinite(v.durationMs) ? Math.max(0, Math.round(v.durationMs)) : 0,
+        coverResourceId: typeof v.coverUrl === 'string' ? v.coverUrl : '',
+      })
+      importedVideos += 1
+    }
+
+    for (const rawBm of incomingBookmarks) {
+      if (!rawBm || typeof rawBm !== 'object') continue
+      const bm = rawBm as { videoId?: unknown; partId?: unknown; label?: unknown; startMs?: unknown; endMs?: unknown; createdAt?: unknown }
+      const videoId = typeof bm.videoId === 'string' ? bm.videoId.trim() : ''
+      const startMs = typeof bm.startMs === 'number' ? Math.max(0, Math.round(bm.startMs)) : -1
+      const endMs = typeof bm.endMs === 'number' ? Math.max(0, Math.round(bm.endMs)) : -1
+      if (!videoId || startMs < 0 || endMs - startMs < 100) continue
+      const partId = typeof bm.partId === 'string' && bm.partId.trim() ? bm.partId.trim() : null
+      const list = this.#bookmarks.get(videoId) ?? []
+      const dup = list.some(
+        (existing) => existing.partId === partId && existing.startMs === startMs && existing.endMs === endMs,
+      )
+      if (dup) {
+        skippedDuplicates += 1
+        continue
+      }
+      const next: PracticeBookmarkDto = {
+        id: `bm-imported-${++this.#bookmarkSequence}`,
+        videoId,
+        partId,
+        label: typeof bm.label === 'string' ? bm.label.trim().slice(0, 40) : '导入片段',
+        startMs,
+        endMs,
+        createdAt: typeof bm.createdAt === 'number' ? Math.round(bm.createdAt) : Date.now(),
+      }
+      this.#bookmarks.set(videoId, [...list, next])
+      importedBookmarks += 1
+    }
+
+    const revision = this.#bump('favorites.changed', this.#snapshot.favorites)
+    return {
+      importedFolders,
+      importedVideos,
+      importedBookmarks,
+      skippedDuplicates,
+      revision,
+    }
+  }
+
+  #systemSaveTextFile(payload: NativeMethodMap['system.saveTextFile']['request']): NativeMethodMap['system.saveTextFile']['response'] {
+    this.#lastSavedFile = {
+      filename: payload.suggestedName,
+      content: payload.content,
+    }
+    return { saved: true, supported: true }
+  }
+
+  #systemOpenTextFile(payload: NativeMethodMap['system.openTextFile']['request']): NativeMethodMap['system.openTextFile']['response'] {
+    const fallback = this.#lastSavedFile ?? {
+      filename: 'miaomusic-backup-mock.miaomusic.json',
+      content: this.#libraryExportJson().content,
+    }
+    if (typeof payload.maxBytes === 'number' && fallback.content.length > payload.maxBytes) {
+      throw hybridError('BACKUP_TOO_LARGE', 'validation', false)
+    }
+    return {
+      canceled: false,
+      filename: fallback.filename,
+      content: fallback.content,
+      supported: true,
+    }
   }
 
   #bump(topic: string, payload: unknown): string {

@@ -242,6 +242,7 @@ describe('CommandPalette, EditorialTabs & MiniPlayerBar v2', () => {
   it('renders clean docked MiniPlayerBar without badge soup and exposes SleepTimer inside drawer', async () => {
     const wrapper = mount(MiniPlayerBar, {
       attachTo: document.body,
+      global: { plugins: [createPinia()] },
       props: {
         session: {
           sessionId: 's1',
@@ -272,5 +273,44 @@ describe('CommandPalette, EditorialTabs & MiniPlayerBar v2', () => {
     await wrapper.findAll('button').find((btn) => btn.text().includes('30 分钟'))!.trigger('click')
     expect(wrapper.emitted('selectSleepTimer')?.[0]).toEqual([30])
     wrapper.unmount()
+  })
+
+  it('pins pasted Bilibili URL quick-jump at index 0 and exposes music chart shortcuts (UXO #4)', () => {
+    const navigated: Array<string | { path: string; query?: Record<string, string> }> = []
+    const baseCtx = {
+      currentPath: '/home',
+      themeMode: 'light' as const,
+      hasSession: false,
+      playing: false,
+      canNext: false,
+      audioFocusMode: false,
+      showDanmaku: false,
+      showSubtitles: false,
+      danmakuEnabled: false,
+      subtitleEnabled: false,
+      sleepTimerMode: 'off' as const,
+      sleepTimerFormatted: '',
+      navigate: (to: string | { path: string; query?: Record<string, string> }) => navigated.push(to),
+      setThemeMode: vi.fn(),
+      togglePlayback: vi.fn(),
+      playNext: vi.fn(),
+      toggleAudioFocus: vi.fn(),
+      toggleDanmaku: vi.fn(),
+      toggleSubtitles: vi.fn(),
+      selectSleepTimer: vi.fn(),
+      openPlugins: vi.fn(),
+    }
+
+    const urlQuery = 'https://www.bilibili.com/video/BV1xx411c7mD?p=2&t=1m23s'
+    const urlItems = filterCommands(buildCommandItems({ ...baseCtx, query: urlQuery }), urlQuery)
+    expect(urlItems[0]!.id).toBe('jump:bilibili-video')
+    expect(urlItems[0]!.title).toContain('BV1xx411c7mD')
+    urlItems[0]!.run()
+    expect(navigated[0]).toEqual({ path: '/video/BV1xx411c7mD', query: { p: '2', t: '83' } })
+
+    const chartItems = filterCommands(buildCommandItems({ ...baseCtx, query: '音乐榜' }), '音乐榜')
+    expect(chartItems[0]!.id).toBe('nav:chart-music')
+    chartItems[0]!.run()
+    expect(navigated[1]).toEqual({ path: '/home', query: { category: 'rank_music' } })
   })
 })

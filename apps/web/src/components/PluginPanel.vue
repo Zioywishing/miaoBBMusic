@@ -10,7 +10,7 @@ const emit = defineEmits<{ back: [] }>()
 const container = ref<HTMLElement>(), frame = ref<HTMLIFrameElement>(), height = ref(192), connected = ref(false), initialTheme = ref<Record<string, string>>()
 const services = useServices()
 let port: MessagePort | undefined, generation = 0
-const names = ['--ink', '--muted', '--line', '--surface', '--soft', '--focus', '--motion-duration', '--motion-easing', '--motion-loading-duration', '--ui-radius', '--ui-control-height']
+const names = ['--ink', '--muted', '--line', '--surface', '--soft', '--focus', '--error', '--motion-duration', '--motion-easing', '--motion-loading-duration', '--ui-radius', '--ui-control-height']
 function theme() {
   const css = getComputedStyle(container.value ?? document.documentElement)
   return Object.fromEntries([...names.map(name => [name, css.getPropertyValue(name).trim()]), ['font-family', css.fontFamily], ['color-scheme', css.colorScheme]])

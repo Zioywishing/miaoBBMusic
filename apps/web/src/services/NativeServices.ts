@@ -88,6 +88,16 @@ import type {
   WatchHistoryItem,
   WatchHistoryUpsertInput,
 } from '@/types/history'
+import type {
+  LibraryExportJsonResult,
+  LibraryExportM3u8Result,
+  LibraryImportJsonResult,
+  LibraryImportMode,
+  SystemOpenTextFileInput,
+  SystemOpenTextFileResult,
+  SystemSaveTextFileInput,
+  SystemSaveTextFileResult,
+} from '@/types/library'
 import type { WatchLaterItem, WatchLaterListModel } from '@/types/watchLater'
 import type { PlayMode } from '@/types/queue'
 import type { PracticeBookmark, PracticeBookmarkSaveInput } from '@/types/bookmarks'
@@ -96,7 +106,7 @@ import type { SubtitleFetchModel, SubtitleTracksModel } from '@/types/subtitles'
 
 const VALID_THEME_MODES = new Set<ThemeMode>(['system', 'light', 'dark'])
 const VALID_PLAY_MODES = new Set<PlayMode>(['order', 'single', 'loop', 'shuffle'])
-const VALID_FEED_CATEGORIES = new Set<FeedCategory>(['rcmd', 'popular', 'music', 'cover', 'performance', 'live'])
+const VALID_FEED_CATEGORIES = new Set<FeedCategory>(['rcmd', 'popular', 'weekly', 'rank_music', 'rank_cover', 'music', 'cover', 'performance', 'live'])
 const VALID_MOBILE_NAV_POSITIONS = new Set<MobileNavPosition>(['auto', 'bottom', 'top'])
 
 function mapVideo(dto: VideoSummaryDto): VideoCardModel {
@@ -455,13 +465,35 @@ function mapAuth(dto: BootstrapSnapshotDto['auth']): AuthState {
   }
 }
 
+function isUnsupportedNativeMethod(error: unknown): boolean {
+  if (error instanceof AppError) {
+    if (error.code === 'METHOD_NOT_FOUND' || error.code === 'NATIVE_HOST_UNAVAILABLE') return true
+    return error.message.includes('METHOD_NOT_FOUND') || error.message.includes('NATIVE_HOST_UNAVAILABLE')
+  }
+  if (error instanceof Error) {
+    return error.message.includes('METHOD_NOT_FOUND') || error.message.includes('NATIVE_HOST_UNAVAILABLE')
+  }
+  return false
+}
+
+function isFileTooLargeError(error: unknown): boolean {
+  if (error instanceof AppError) {
+    return error.code === 'FILE_TOO_LARGE' || error.code === 'BACKUP_TOO_LARGE' || error.message.includes('FILE_TOO_LARGE')
+  }
+  if (error instanceof Error) {
+    return error.message.includes('FILE_TOO_LARGE')
+  }
+  return false
+}
+
 async function call<T>(operation: () => Promise<T>): Promise<T> {
   try {
     return await operation()
   } catch (error) {
+    if (error instanceof AppError) throw error
     const nativeError = error as Partial<HybridErrorDto>
     if (typeof nativeError.code === 'string') throw new AppError(nativeError.code, nativeError.retryable === true, nativeError.message)
-    throw new AppError('UNEXPECTED_ERROR', false)
+    throw new AppError('UNEXPECTED_ERROR', false, error instanceof Error ? error.message : undefined)
   }
 }
 
@@ -518,11 +550,11 @@ export class NativeServices {
   }
 
   readonly app = {
-    getBootstrapSnapshot: (): Promise<AppSnapshot> => call(async () => {
+    getBootstrapSnapshot: (): Promise<AppSnapshot> => this.#call(async () => {
       await this.handshake()
       const dto = await this.#transport.request('app.getBootstrapSnapshot', {}); void this.webPipeline.activate('startup'); return { ...mapCore(dto), storage: dto.storage }
     }),
-    getCoreSnapshot: () => call(async () => {
+    getCoreSnapshot: () => this.#call(async () => {
       await this.handshake()
       return mapCore(await this.#transport.request('app.getCoreSnapshot', {}))
     }),
@@ -545,7 +577,7 @@ export class NativeServices {
     uninstall: (id: string, deleteData = false) => this.webPipeline.mutatePlugin('plugins.uninstall', { id, deleteData }),
   }
 
-  readonly storage = { usage: () => call(() => this.#transport.request('storage.getUsage', {})) }
+  readonly storage = { usage: () => this.#call(() => this.#transport.request('storage.getUsage', {})) }
 
   readonly auth = {
     startQrLogin: () => this.#mutate('auth.changed', () => this.#transport.request('auth.startQrLogin', {})),
@@ -555,7 +587,7 @@ export class NativeServices {
 
   readonly feed = {
     recommended: (category: FeedCategory = 'rcmd', page = 1, freshIdx = 1): Promise<FeedPageModel> =>
-      call(async () => {
+      this.#call(async () => {
         const dto = await this.#transport.request('feed.recommended', { category, page, freshIdx })
         const normalizedCategory: FeedCategory = VALID_FEED_CATEGORIES.has(dto.category as FeedCategory)
           ? (dto.category as FeedCategory)
@@ -566,20 +598,21 @@ export class NativeServices {
           page: dto.page,
           freshIdx: dto.freshIdx,
           hasMore: dto.hasMore,
+          ...(typeof dto.chartLabel === 'string' && dto.chartLabel ? { chartLabel: dto.chartLabel } : {}),
         }
       }),
   }
 
   readonly catalog = {
     search: (input: { keyword: string; cursor: string; order?: SearchOrder; duration?: SearchDuration }): Promise<SearchResultModel> =>
-      call(async () => mapSearch(await this.#transport.request('search.videos', {
+      this.#call(async () => mapSearch(await this.#transport.request('search.videos', {
         query: input.keyword,
         cursor: input.cursor,
         ...(input.order !== undefined ? { order: input.order } : {}),
         ...(input.duration !== undefined ? { duration: input.duration } : {}),
       }))),
     searchUsers: (input: { keyword: string; cursor?: string; page?: number }): Promise<SearchUsersPageModel> =>
-      call(async () => {
+      this.#call(async () => {
         const dto = await this.#transport.request('search.users', {
           query: input.keyword,
           ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
@@ -594,18 +627,18 @@ export class NativeServices {
         }
       }),
     getVideo: (videoId: string): Promise<VideoDetailModel> =>
-      call(async () => mapDetail(await this.#transport.request('video.getDetail', { videoId }))),
+      this.#call(async () => mapDetail(await this.#transport.request('video.getDetail', { videoId }))),
     detail: (videoId: string): Promise<VideoDetailModel> =>
-      call(async () => mapDetail(await this.#transport.request('video.getDetail', { videoId }))),
+      this.#call(async () => mapDetail(await this.#transport.request('video.getDetail', { videoId }))),
     related: (videoId: string): Promise<VideoCardModel[]> =>
-      call(async () => (await this.#transport.request('video.related', { videoId })).items.map(mapVideo)),
+      this.#call(async () => (await this.#transport.request('video.related', { videoId })).items.map(mapVideo)),
     interact: (params: VideoInteractInput): Promise<VideoInteractResult> =>
-      call(() => this.#transport.request('video.interact', params)),
+      this.#call(() => this.#transport.request('video.interact', params)),
   }
 
   readonly cloudFavorites = {
     folders: (input: { videoId?: string; aid?: number; mid?: string } = {}): Promise<{ mid: string; folders: CloudFavoriteFolder[] }> =>
-      call(async () => {
+      this.#call(async () => {
         const dto = await this.#transport.request('cloudFavorites.folders', input)
         return {
           mid: dto.mid,
@@ -613,7 +646,7 @@ export class NativeServices {
         }
       }),
     resources: (input: { folderId: number; page?: number; pageSize?: number; keyword?: string }): Promise<CloudFavoriteResourcesPageModel> =>
-      call(async () => {
+      this.#call(async () => {
         const dto = await this.#transport.request('cloudFavorites.resources', input)
         return {
           folderId: dto.folderId,
@@ -627,12 +660,12 @@ export class NativeServices {
         }
       }),
     deal: (input: { videoId?: string; aid?: number; addFolderIds?: number[]; delFolderIds?: number[] }): Promise<CloudFavoriteDealResult> =>
-      call(() => this.#transport.request('cloudFavorites.deal', input)),
+      this.#call(() => this.#transport.request('cloudFavorites.deal', input)),
   }
 
   readonly comments = {
     list: (params: { videoId?: string; aid?: number; sort?: CommentSort; next?: number; offset?: string }): Promise<CommentsPageModel> =>
-      call(async () => {
+      this.#call(async () => {
         const dto = await this.#transport.request('comments.list', params)
         return {
           aid: dto.aid,
@@ -645,7 +678,7 @@ export class NativeServices {
         }
       }),
     replies: (params: { videoId?: string; aid?: number; root: number; page?: number; pageSize?: number }): Promise<CommentRepliesPageModel> =>
-      call(async () => {
+      this.#call(async () => {
         const dto = await this.#transport.request('comments.replies', params)
         return {
           aid: dto.aid,
@@ -658,16 +691,16 @@ export class NativeServices {
         }
       }),
     post: (params: { videoId?: string; aid?: number; message: string; root?: number; parent?: number }): Promise<CommentModel> =>
-      call(async () => mapComment((await this.#transport.request('comments.post', params)).comment)),
+      this.#call(async () => mapComment((await this.#transport.request('comments.post', params)).comment)),
     like: (params: { videoId?: string; aid?: number; rpid: number; liked: boolean }): Promise<{ rpid: number; liked: boolean }> =>
-      call(() => this.#transport.request('comments.like', params)),
+      this.#call(() => this.#transport.request('comments.like', params)),
     delete: (params: { videoId?: string; aid?: number; rpid: number }): Promise<{ aid: number; rpid: number; deleted: boolean }> =>
-      call(() => this.#transport.request('comments.delete', params)),
+      this.#call(() => this.#transport.request('comments.delete', params)),
   }
 
   readonly following = {
     feed: (input: { offset?: string; hostMid?: string } = {}): Promise<FollowingFeedPageModel> =>
-      call(async () => {
+      this.#call(async () => {
         const dto = await this.#transport.request('following.feed', input)
         return {
           items: dto.items.map(mapFollowingVideo),
@@ -676,12 +709,12 @@ export class NativeServices {
         }
       }),
     portal: (): Promise<FollowingUp[]> =>
-      call(async () => (await this.#transport.request('following.portal', {})).items.map(mapFollowingUp)),
+      this.#call(async () => (await this.#transport.request('following.portal', {})).items.map(mapFollowingUp)),
   }
 
   readonly watchLater = {
     list: (): Promise<WatchLaterListModel> =>
-      call(async () => {
+      this.#call(async () => {
         const dto = await this.#transport.request('watchLater.list', {})
         return {
           total: dto.total,
@@ -689,18 +722,18 @@ export class NativeServices {
         }
       }),
     add: (input: { videoId?: string; bvid?: string; aid?: number }): Promise<{ added: boolean }> =>
-      call(() => this.#transport.request('watchLater.add', input)),
+      this.#call(() => this.#transport.request('watchLater.add', input)),
     remove: (input: { videoId?: string; aid?: number }): Promise<{ removed: boolean }> =>
-      call(() => this.#transport.request('watchLater.remove', input)),
+      this.#call(() => this.#transport.request('watchLater.remove', input)),
     clearViewed: (): Promise<{ cleared: boolean }> =>
-      call(() => this.#transport.request('watchLater.clearViewed', {})),
+      this.#call(() => this.#transport.request('watchLater.clearViewed', {})),
   }
 
   readonly space = {
     profile: (mid: string): Promise<SpaceProfileModel> =>
-      call(async () => mapSpaceProfile(await this.#transport.request('space.profile', { mid }))),
+      this.#call(async () => mapSpaceProfile(await this.#transport.request('space.profile', { mid }))),
     videos: (params: { mid: string; page?: number; pageSize?: number; order?: SpaceVideoOrder; keyword?: string }): Promise<SpaceVideosPageModel> =>
-      call(async () => {
+      this.#call(async () => {
         const dto = await this.#transport.request('space.videos', params)
         return {
           mid: dto.mid,
@@ -715,7 +748,7 @@ export class NativeServices {
 
   readonly danmaku = {
     list: (cid: number | string): Promise<DanmakuListModel> =>
-      call(async () => {
+      this.#call(async () => {
         const payload = typeof cid === 'number' ? { cid } : { cid, partId: cid }
         const dto = await this.#transport.request('danmaku.list', payload)
         return {
@@ -724,7 +757,7 @@ export class NativeServices {
         }
       }),
     send: (input: DanmakuSendInput): Promise<DanmakuSendResult> =>
-      call(async () => {
+      this.#call(async () => {
         const dto = await this.#transport.request('danmaku.send', {
           ...(input.cid !== undefined ? { cid: input.cid } : {}),
           ...(input.partId !== undefined ? { partId: input.partId } : {}),
@@ -747,7 +780,7 @@ export class NativeServices {
 
   readonly subtitles = {
     list: (input: { videoId?: string; bvid?: string; aid?: number; cid?: number | string; partId?: string }): Promise<SubtitleTracksModel> =>
-      call(async () => {
+      this.#call(async () => {
         const dto = await this.#transport.request('subtitles.list', input)
         return {
           cid: dto.cid,
@@ -762,7 +795,7 @@ export class NativeServices {
         }
       }),
     load: (input: { url: string; cid?: number | string; trackId?: string }): Promise<SubtitleFetchModel> =>
-      call(async () => {
+      this.#call(async () => {
         const dto = await this.#transport.request(SUBTITLES_CUES_RPC, input)
         return {
           url: dto.url,
@@ -778,9 +811,9 @@ export class NativeServices {
 
   readonly bookmarks = {
     list: (input: { videoId: string; partId?: string }): Promise<PracticeBookmark[]> =>
-      call(async () => (await this.#transport.request('bookmarks.list', input)).items.map(mapBookmark)),
+      this.#call(async () => (await this.#transport.request('bookmarks.list', input)).items.map(mapBookmark)),
     save: (input: PracticeBookmarkSaveInput): Promise<{ item: PracticeBookmark; items: PracticeBookmark[] }> =>
-      call(async () => {
+      this.#call(async () => {
         const dto = await this.#transport.request('bookmarks.save', input)
         return {
           item: mapBookmark(dto.item),
@@ -788,7 +821,7 @@ export class NativeServices {
         }
       }),
     remove: (input: { videoId?: string; partId?: string; id: string }): Promise<{ removedId: string; items: PracticeBookmark[] }> =>
-      call(async () => {
+      this.#call(async () => {
         const dto = await this.#transport.request('bookmarks.remove', input)
         return {
           removedId: dto.removedId,
@@ -799,24 +832,24 @@ export class NativeServices {
 
   readonly searchMeta = {
     hot: (): Promise<HotSearchItem[]> =>
-      call(async () => (await this.#transport.request('search.hot', {})).items.map(mapHotSearch)),
+      this.#call(async () => (await this.#transport.request('search.hot', {})).items.map(mapHotSearch)),
     suggest: (term: string): Promise<string[]> =>
-      call(async () => (await this.#transport.request('search.suggest', { term })).items),
+      this.#call(async () => (await this.#transport.request('search.suggest', { term })).items),
     history: (): Promise<string[]> =>
-      call(async () => (await this.#transport.request('search.history.list', {})).items),
+      this.#call(async () => (await this.#transport.request('search.history.list', {})).items),
     addHistory: (keyword: string): Promise<string[]> =>
-      call(async () => (await this.#transport.request('search.history.add', { keyword })).items),
+      this.#call(async () => (await this.#transport.request('search.history.add', { keyword })).items),
     removeHistory: (keyword: string): Promise<string[]> =>
-      call(async () => (await this.#transport.request('search.history.remove', { keyword })).items),
+      this.#call(async () => (await this.#transport.request('search.history.remove', { keyword })).items),
     clearHistory: (): Promise<string[]> =>
-      call(async () => (await this.#transport.request('search.history.clear', {})).items),
+      this.#call(async () => (await this.#transport.request('search.history.clear', {})).items),
   }
 
   readonly history = {
     list: (): Promise<WatchHistoryItem[]> =>
-      call(async () => (await this.#transport.request('history.list', {})).items.map(mapHistoryItem)),
+      this.#call(async () => (await this.#transport.request('history.list', {})).items.map(mapHistoryItem)),
     upsert: (entry: WatchHistoryUpsertInput): Promise<{ item: WatchHistoryItem; items: WatchHistoryItem[] }> =>
-      call(async () => {
+      this.#call(async () => {
         const dto = await this.#transport.request('history.upsert', {
           videoId: entry.videoId,
           partId: entry.partId,
@@ -835,11 +868,11 @@ export class NativeServices {
         }
       }),
     remove: (videoId: string): Promise<WatchHistoryItem[]> =>
-      call(async () => (await this.#transport.request('history.remove', { videoId })).items.map(mapHistoryItem)),
+      this.#call(async () => (await this.#transport.request('history.remove', { videoId })).items.map(mapHistoryItem)),
     clear: (): Promise<WatchHistoryItem[]> =>
-      call(async () => (await this.#transport.request('history.clear', {})).items.map(mapHistoryItem)),
+      this.#call(async () => (await this.#transport.request('history.clear', {})).items.map(mapHistoryItem)),
     cloudList: (input: { max?: number; viewAt?: number; pageSize?: number } = {}): Promise<CloudHistoryPageModel> =>
-      call(async () => {
+      this.#call(async () => {
         const dto = await this.#transport.request('history.cloudList', input)
         return {
           items: dto.items.map(mapCloudHistoryItem),
@@ -849,7 +882,7 @@ export class NativeServices {
         }
       }),
     cloudRemove: (input: { videoId?: string; aid?: number }): Promise<{ removed: boolean }> =>
-      call(() => this.#transport.request('history.cloudRemove', input)),
+      this.#call(() => this.#transport.request('history.cloudRemove', input)),
   }
 
   readonly favorites = {
@@ -904,15 +937,42 @@ export class NativeServices {
 
   readonly window = {
     setMiniMode: (enabled: boolean): Promise<{ enabled: boolean; supported?: boolean }> =>
-      call(() => this.#transport.request('window.miniMode', { enabled }))
+      this.#call(() => this.#transport.request('window.miniMode', { enabled }))
         .catch(() => ({ enabled: false, supported: false })),
     setMediaKeysActive: (active: boolean): Promise<{ active: boolean; registered?: string[] }> =>
-      call(() => this.#transport.request('window.mediaKeysActive', { active }))
+      this.#call(() => this.#transport.request('window.mediaKeysActive', { active }))
         .catch(() => ({ active: false })),
   }
 
+  readonly library = {
+    exportJson: (): Promise<LibraryExportJsonResult> =>
+      this.#call(() => this.#transport.request('library.exportJson', {})),
+    exportM3u8: (nodeId: string): Promise<LibraryExportM3u8Result> =>
+      this.#call(() => this.#transport.request('library.exportM3u8', { nodeId })),
+    importJson: (input: { content: string; mode?: LibraryImportMode }): Promise<LibraryImportJsonResult> =>
+      this.#mutate('favorites.changed', () => this.#transport.request('library.importJson', input)),
+  }
+
+  readonly system = {
+    saveTextFile: (input: SystemSaveTextFileInput): Promise<SystemSaveTextFileResult> =>
+      this.#call(() => this.#transport.request('system.saveTextFile', input))
+        .catch((error) => {
+          if (isUnsupportedNativeMethod(error)) return { saved: false, supported: false }
+          throw error
+        }),
+    openTextFile: (input: SystemOpenTextFileInput = {}): Promise<SystemOpenTextFileResult> =>
+      this.#call(() => this.#transport.request('system.openTextFile', input))
+        .catch((error) => {
+          if (isUnsupportedNativeMethod(error)) return { canceled: true, supported: false }
+          if (isFileTooLargeError(error)) {
+            throw new AppError('BACKUP_TOO_LARGE', false, '备份文件不能超过 5 MB')
+          }
+          throw error
+        }),
+  }
+
   readonly cache = {
-    clear: () => call(() => this.#transport.request('cache.clear', {})),
+    clear: () => this.#call(() => this.#transport.request('cache.clear', {})),
   }
 
   async #emit(event: AppEvent): Promise<void> {
@@ -925,8 +985,19 @@ export class NativeServices {
     return String(this.#eventSequence)
   }
 
+  async #call<T>(operation: () => Promise<T>): Promise<T> {
+    try {
+      return await call(operation)
+    } catch (error) {
+      if (error instanceof AppError && error.code === 'AUTH_REQUIRED') {
+        void this.#emit({ topic: 'auth.expired', sequence: this.#nextSequence() })
+      }
+      throw error
+    }
+  }
+
   async #mutate<T>(topic: string, operation: () => Promise<T>): Promise<T> {
-    const result = await call(operation)
+    const result = await this.#call(operation)
     await this.#emit({ topic, sequence: this.#nextSequence() })
     return result
   }

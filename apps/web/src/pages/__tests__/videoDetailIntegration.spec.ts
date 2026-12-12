@@ -178,6 +178,8 @@ async function mountAppHost(
           @cycle-play-mode="mediaPlayerRef?.cyclePlayMode()"
           @toggle-auto-next="mediaPlayerRef?.toggleAutoNext($event)"
           @clear-queue="mediaPlayerRef?.clearQueue()"
+          @start-radio="mediaPlayerRef?.startSimilarRadio()"
+          @stop-radio="mediaPlayerRef?.stopSimilarRadio()"
         />
         <div class="player-background-dock" inert>
           <MediaPlayer v-if="player.session" ref="mediaPlayerRef" />
@@ -496,6 +498,60 @@ describe('VideoDetailPage <-> Persistent Global MediaPlayer integration', () => 
       await vi.waitFor(() => {
         expect(router.currentRoute.value.path).toBe('/video/video-2')
         expect(usePlayerStore(pinia).session?.videoId).toBe('video-2')
+      })
+    } finally {
+      wrapper.unmount()
+    }
+  })
+  it('resolves ?p=2&t=83 deep-link on VideoDetailPage, starts at P2 @ 83s, and strips p/t from URL (Sprint 6)', async () => {
+    const { wrapper, router, pinia, openSpy } = await mountAppHost('/video/video-1?p=2&t=83')
+    try {
+      await vi.waitFor(() => {
+        expect(usePlayerStore(pinia).session?.partId).toBe('video-1-part-2')
+        expect(openSpy).toHaveBeenCalled()
+      })
+      const openCall = openSpy.mock.calls.at(-1)?.[0] as { positionMs?: number } | undefined
+      expect(openCall?.positionMs).toBe(83_000)
+
+      await vi.waitFor(() => {
+        expect(router.currentRoute.value.query.p).toBeUndefined()
+        expect(router.currentRoute.value.query.t).toBeUndefined()
+      })
+      expect(wrapper.find('.resume-banner').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+  it('starts and stops Similar Radio through MediaPlayer -> PlayerQueuePanel with strictly ONE video.related RPC call (Sprint 6)', async () => {
+    const { wrapper, pinia, relatedSpy } = await mountAppHost('/video/video-1')
+    try {
+      const playerStore = usePlayerStore(pinia)
+      const queueStore = useQueueStore(pinia)
+      await vi.waitFor(() => {
+        expect(playerStore.dockHost).not.toBeNull()
+        expect(playerStore.session?.videoId).toBe('video-1')
+      })
+
+      // Clear initial VideoDetailPage related load so we strictly count the Radio start call
+      relatedSpy.mockClear()
+
+      await wrapper.get('[aria-label="播放器设置"]').trigger('click')
+      await wrapper.get('[aria-label="播放队列"]').trigger('click')
+      await wrapper.get('.plugin-panel [aria-label="开启相似电台"]').trigger('click')
+
+      await vi.waitFor(() => {
+        expect(queueStore.radioActive).toBe(true)
+        expect(queueStore.items.length).toBeGreaterThan(1)
+        expect(wrapper.find('[data-testid="player-radio-banner"]').exists()).toBe(true)
+      })
+      // Strictly 1 video.related call (no duplicate call from PlayerQueuePanel!)
+      expect(relatedSpy).toHaveBeenCalledTimes(1)
+      expect(relatedSpy).toHaveBeenCalledWith('video-1')
+
+      await wrapper.get('[data-testid="player-radio-banner"] [aria-label="退出电台"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(queueStore.radioActive).toBe(false)
+        expect(wrapper.find('[data-testid="player-radio-banner"]').exists()).toBe(false)
       })
     } finally {
       wrapper.unmount()

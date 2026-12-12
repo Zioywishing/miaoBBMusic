@@ -265,4 +265,33 @@ describe('MockNativeTransport', () => {
     expect(reset.lastFeedCategory).toBe('rcmd')
     expect(reset.mobileNavPosition).toBe('auto')
   })
+
+  it('handles Sprint 6 charts, av170001 resolution, library backup validation/merge, and system text file RPCs', async () => {
+    const transport = new MockNativeTransport()
+
+    const weekly = await transport.request('feed.recommended', { category: 'weekly', page: 1 })
+    expect(weekly.chartLabel).toContain('期')
+    expect(weekly.hasMore).toBe(false)
+
+    const avDetail = await transport.request('video.getDetail', { videoId: 'av170001' })
+    expect(avDetail.bvid).toMatch(/^BV/)
+
+    const exported = await transport.request('library.exportJson', {})
+    expect(JSON.parse(exported.content)).toMatchObject({ schemaVersion: 1, app: 'MiaoMusic' })
+
+    const m3u8 = await transport.request('library.exportM3u8', { nodeId: 'folder-ktv' })
+    expect(m3u8.content).toContain('#EXTM3U')
+    expect(m3u8.count).toBeGreaterThan(0)
+
+    await expect(transport.request('library.importJson', { content: 'not-json' })).rejects.toMatchObject({ code: 'INVALID_BACKUP_FORMAT' })
+    await expect(transport.request('library.importJson', { content: JSON.stringify({ schemaVersion: 99 }) })).rejects.toMatchObject({ code: 'INVALID_BACKUP_FORMAT' })
+
+    const merged = await transport.request('library.importJson', { content: exported.content, mode: 'merge' })
+    expect(merged.skippedDuplicates).toBeGreaterThan(0)
+
+    expect(await transport.request('system.saveTextFile', { suggestedName: 'b.json', content: exported.content })).toMatchObject({ saved: true, supported: true })
+    const opened = await transport.request('system.openTextFile', {})
+    expect(opened.canceled).toBe(false)
+    expect(opened.content).toBe(exported.content)
+  })
 })

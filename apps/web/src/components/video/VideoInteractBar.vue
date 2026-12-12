@@ -1,13 +1,16 @@
 <script setup lang="ts">
-import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, getCurrentInstance, inject, onBeforeUnmount, ref, watch } from 'vue'
+import type { Pinia } from 'pinia'
 import { routerKey } from 'vue-router'
 import {
   Check,
   Clock,
   Coins,
   Copy,
+  Link2,
   ListPlus,
   MoreHorizontal,
+  Radio,
   Sparkles,
   Star,
   ThumbsUp,
@@ -19,8 +22,11 @@ import { UiButton, UiCheckbox } from '@/components/ui'
 import { useServices } from '@/services/context'
 import { useAuthStore } from '@/stores/auth'
 import { useSettingsStore } from '@/stores/settings'
+import { usePlayerStore } from '@/stores/player'
+import { useQueueStore } from '@/stores/queue'
 import { useWatchLaterStore } from '@/stores/watchLater'
 import { AppError, type VideoRelationModel, type VideoStatsModel } from '@/types/app'
+import { buildBilibiliShareUrl, formatTimestampClock } from '@/utils/bilibiliUrl'
 import type { WatchLaterItem } from '@/types/watchLater'
 
 const props = withDefaults(
@@ -30,6 +36,7 @@ const props = withDefaults(
     aid?: number | null
     title?: string
     coverUrl?: string
+    partNumber?: number | null
     authorId?: string | null
     authorName: string
     authorAvatar?: string | null
@@ -46,6 +53,7 @@ const props = withDefaults(
     aid: null,
     title: '',
     coverUrl: '',
+    partNumber: 1,
     authorId: null,
     authorAvatar: null,
     plays: 0,
@@ -68,10 +76,14 @@ const services = useServices()
 const authStore = useAuthStore()
 const settingsStore = useSettingsStore()
 const watchLaterStore = useWatchLaterStore()
+const activePinia = (getCurrentInstance()?.appContext.config.globalProperties.$pinia as Pinia | undefined) ?? null
+const playerStore = activePinia ? usePlayerStore(activePinia) : null
+const queueStore = activePinia ? useQueueStore(activePinia) : null
 const router = inject(routerKey, undefined)
 
 const moreBtnRef = ref<HTMLButtonElement | null>(null)
 const moreMenuOpen = ref(false)
+const moreMenuAbove = ref(false)
 const avatarBroken = ref(false)
 const liked = ref(false)
 const coined = ref(0)
@@ -82,8 +94,15 @@ const likeCount = ref(0)
 const coinCount = ref(0)
 const favoriteCount = ref(0)
 
-const pendingAction = ref<'' | 'like' | 'coin' | 'triple' | 'follow' | 'watchLater'>('')
+const pendingAction = ref<'' | 'like' | 'coin' | 'triple' | 'follow' | 'watchLater' | 'radio'>('')
 const inWatchLater = computed(() => watchLaterStore.hasVideo(props.videoId))
+const isRadioActive = computed(() => Boolean(queueStore?.radioActive))
+const currentSeconds = computed(() => {
+  const session = playerStore?.session
+  if (!session || session.videoId !== props.videoId) return 0
+  return Math.max(0, Math.floor(session.positionMs / 1000))
+})
+const currentTimestampLabel = computed(() => formatTimestampClock(currentSeconds.value))
 const feedback = ref('')
 const feedbackNeedsLogin = ref(false)
 const feedbackError = ref(false)
@@ -185,7 +204,17 @@ const favoriteLabel = computed(() =>
 
 function toggleMoreMenu() {
   if (props.disabled) return
-  moreMenuOpen.value = !moreMenuOpen.value
+  const nextOpen = !moreMenuOpen.value
+  if (nextOpen && typeof window !== 'undefined') {
+    const rect = moreBtnRef.value?.getBoundingClientRect()
+    if (rect) {
+      const spaceBelow = window.innerHeight - rect.bottom
+      moreMenuAbove.value = spaceBelow < 340 && rect.top > spaceBelow
+    } else {
+      moreMenuAbove.value = false
+    }
+  }
+  moreMenuOpen.value = nextOpen
 }
 
 function closeMoreMenu(restoreFocus = false) {
@@ -282,9 +311,107 @@ async function handleMenuTriple() {
   await triggerTriple()
 }
 
+async function copyTextValue(value: string): Promise<boolean> {
+  if (!value) return false
+  let ok = false
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value)
+      ok = true
+    }
+  } catch {
+    ok = false
+  }
+  if (!ok && typeof document !== 'undefined') {
+    try {
+      const textarea = document.createElement('textarea')
+      textarea.value = value
+      textarea.setAttribute('readonly', '')
+      textarea.style.position = 'fixed'
+      textarea.style.opacity = '0'
+      document.body.appendChild(textarea)
+      textarea.select()
+      ok = document.execCommand('copy')
+      document.body.removeChild(textarea)
+    } catch {
+      ok = false
+    }
+  }
+  return ok
+}
+
 async function handleMenuCopyBvid() {
   await copyBvid()
   closeMoreMenu(true)
+}
+
+async function handleMenuCopyShareLink(withTimestamp: boolean) {
+  const value = displayBvid.value
+  if (!value) return
+  const seconds = withTimestamp ? currentSeconds.value : 0
+  const url = buildBilibiliShareUrl(value, props.partNumber ?? 1, seconds > 0 ? seconds : null)
+  const ok = await copyTextValue(url)
+  closeMoreMenu(true)
+  if (ok) {
+    showTransientStatus(
+      withTimestamp && seconds > 0
+        ? `已复制 ${formatTimestampClock(seconds)} 进度链接`
+        : '已复制视频链接',
+    )
+  } else {
+    feedback.value = `无法自动复制，链接：${url}`
+    feedbackNeedsLogin.value = false
+    feedbackError.value = false
+  }
+}
+
+async function handleMenuToggleRadio() {
+  closeMoreMenu(true)
+  if (props.disabled || pendingAction.value || !queueStore) return
+  clearFeedback()
+  if (queueStore.radioActive) {
+    queueStore.stopRadio()
+    showTransientStatus('已退出相似电台')
+    return
+  }
+
+  pendingAction.value = 'radio'
+  try {
+    const related =
+      typeof services.catalog?.related === 'function'
+        ? await services.catalog.related(props.videoId)
+        : []
+    const session = playerStore?.session
+    const seedPartId = session?.videoId === props.videoId ? session.partId : ''
+    const seedDurationMs = session?.videoId === props.videoId ? session.durationMs : 0
+    queueStore.startRadio(
+      {
+        videoId: props.videoId,
+        partId: seedPartId,
+        title: props.title || session?.title || props.videoId,
+        authorName: props.authorName,
+        authorId: props.authorId ?? null,
+        coverId: props.coverUrl || undefined,
+        durationMs: seedDurationMs,
+      },
+      related.map((card) => ({
+        videoId: card.videoId,
+        partId: '',
+        title: card.title,
+        authorName: card.authorName,
+        authorId: card.authorId ?? null,
+        coverId: card.coverId,
+        durationMs: card.durationMs,
+      })),
+    )
+    showTransientStatus('相似电台已开启')
+  } catch {
+    feedback.value = '开启相似电台失败，请重试。'
+    feedbackNeedsLogin.value = false
+    feedbackError.value = true
+  } finally {
+    pendingAction.value = ''
+  }
 }
 
 async function handleMenuWatchLater() {
@@ -497,30 +624,7 @@ async function triggerTriple() {
 async function copyBvid() {
   const value = displayBvid.value
   if (!value) return
-  let ok = false
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(value)
-      ok = true
-    }
-  } catch {
-    ok = false
-  }
-  if (!ok && typeof document !== 'undefined') {
-    try {
-      const textarea = document.createElement('textarea')
-      textarea.value = value
-      textarea.setAttribute('readonly', '')
-      textarea.style.position = 'fixed'
-      textarea.style.opacity = '0'
-      document.body.appendChild(textarea)
-      textarea.select()
-      ok = document.execCommand('copy')
-      document.body.removeChild(textarea)
-    } catch {
-      ok = false
-    }
-  }
+  const ok = await copyTextValue(value)
   if (ok) {
     copied.value = true
     showTransientStatus(`已复制 ${value}`)
@@ -674,6 +778,7 @@ onBeforeUnmount(() => {
           <div
             v-if="moreMenuOpen"
             class="more-popover"
+            :class="{ 'is-above': moreMenuAbove }"
             role="menu"
             aria-label="更多互动操作"
             data-testid="interact-more-menu"
@@ -722,19 +827,65 @@ onBeforeUnmount(() => {
             </button>
 
             <button
-              v-if="displayBvid"
+              v-if="queueStore"
               type="button"
               role="menuitem"
               class="more-item"
-              :class="{ 'is-active': copied }"
-              :disabled="disabled"
-              aria-label="复制 BV 号"
-              @click="handleMenuCopyBvid"
+              :class="{ 'is-active': isRadioActive }"
+              :disabled="disabled || (!!pendingAction && pendingAction !== 'radio')"
+              :aria-label="isRadioActive ? '退出相似电台' : '开启相似电台'"
+              data-testid="interact-radio-toggle"
+              @click="handleMenuToggleRadio"
             >
-              <Check v-if="copied" />
-              <Copy v-else />
-              <span>{{ copied ? '已复制 BV 号' : `复制 BV 号（${displayBvid}）` }}</span>
+              <Radio />
+              <span>{{ isRadioActive ? '退出相似电台' : '开启相似电台' }}</span>
             </button>
+
+            <template v-if="displayBvid">
+              <div class="more-divider" role="separator" />
+
+              <button
+                type="button"
+                role="menuitem"
+                class="more-item"
+                :disabled="disabled"
+                aria-label="复制视频链接"
+                data-testid="interact-copy-link"
+                @click="handleMenuCopyShareLink(false)"
+              >
+                <Link2 />
+                <span>复制视频链接</span>
+              </button>
+
+              <button
+                v-if="currentSeconds > 0"
+                type="button"
+                role="menuitem"
+                class="more-item"
+                :disabled="disabled"
+                :aria-label="`复制当前进度链接（${currentTimestampLabel}）`"
+                data-testid="interact-copy-timestamp-link"
+                @click="handleMenuCopyShareLink(true)"
+              >
+                <Clock />
+                <span>复制当前进度链接（{{ currentTimestampLabel }}）</span>
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                class="more-item"
+                :class="{ 'is-active': copied }"
+                :disabled="disabled"
+                aria-label="复制 BV 号"
+                data-testid="interact-copy-bvid"
+                @click="handleMenuCopyBvid"
+              >
+                <Check v-if="copied" />
+                <Copy v-else />
+                <span>{{ copied ? '已复制 BV 号' : `仅复制 BV 号（${displayBvid}）` }}</span>
+              </button>
+            </template>
           </div>
         </Transition>
       </div>
@@ -999,11 +1150,24 @@ onBeforeUnmount(() => {
   width: max-content;
   min-width: 13.5rem;
   max-width: calc(100vw - 16px);
+  max-height: min(24rem, calc(100dvh - 24px));
+  overflow-y: auto;
   padding: .3rem;
   border: 1px solid var(--line);
   border-radius: var(--ui-radius, .25rem);
   background: var(--surface);
   color: var(--ink);
+}
+
+.more-popover.is-above {
+  top: auto;
+  bottom: calc(100% + .25rem);
+}
+
+.more-divider {
+  height: 1px;
+  margin: .2rem .35rem;
+  background: var(--line);
 }
 
 .more-item {
@@ -1160,6 +1324,10 @@ onBeforeUnmount(() => {
 
   .interact-primary > .interact-btn:first-child {
     margin-left: -.4rem;
+  }
+
+  .more-btn {
+    margin-right: 0;
   }
 
   .interact-btn svg {

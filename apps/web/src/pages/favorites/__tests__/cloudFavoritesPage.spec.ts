@@ -5,8 +5,10 @@ import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
 import CloudFavoritesView from '@/pages/favorites/components/CloudFavoritesView.vue'
+import FavoritesPageView from '@/pages/favorites/components/FavoritesPageView.vue'
 import WatchLaterView from '@/pages/favorites/components/WatchLaterView.vue'
 import { useCloudFavoritesPage } from '@/pages/favorites/hooks/useCloudFavoritesPage'
+import { useFavoritesPage } from '@/pages/favorites/hooks/useFavoritesPage'
 import { useWatchLaterPage } from '@/pages/favorites/hooks/useWatchLaterPage'
 import { NativeServices } from '@/services/NativeServices'
 import { useAuthStore } from '@/stores/auth'
@@ -274,5 +276,59 @@ describe('WatchLaterPage', () => {
     expect(store.status).toBe('ready')
     expect(store.hasVideo('video-1')).toBe(true)
     expect(store.hasVideo('BV1MOCK001')).toBe(true)
+  })
+})
+
+
+describe('Local Favorites Portability (UXO #1 Root Popover + M3U8/JSON)', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+  })
+
+  it('always mounts more-actions popover on root folder while gating rename/delete, and exports/imports cleanly', async () => {
+    const services = await setup()
+    const page = useFavoritesPage(services, vi.fn())
+    const vm = page.vm.value
+
+    const wrapper = mount(FavoritesPageView, {
+      props: {
+        tree: vm.tree,
+        selectedNode: vm.selectedNode,
+        selectedVideos: vm.selectedVideos,
+        selectedNodeId: vm.tree.nodeId,
+        dialogOpen: false,
+        dialogMode: 'create',
+        deleteDialogOpen: false,
+        folderName: '',
+      },
+    })
+
+    // Root folder ALWAYS renders the ⋯ popover (UXO #1), hides rename/delete, exposes export/import
+    const popoverTrigger = wrapper.find('[aria-label="收藏夹操作"]')
+    expect(popoverTrigger.exists()).toBe(true)
+    await popoverTrigger.trigger('click')
+    expect(wrapper.find('[aria-label="重命名收藏夹"]').exists()).toBe(false)
+    expect(wrapper.find('[aria-label="删除收藏夹"]').exists()).toBe(false)
+    expect(wrapper.find('[aria-label="导出当前歌单"]').exists()).toBe(true)
+    expect(wrapper.find('[aria-label="导出全部备份"]').exists()).toBe(true)
+    expect(wrapper.find('[aria-label="导入备份"]').exists()).toBe(true)
+    wrapper.unmount()
+
+    // Export JSON + Import JSON roundtrip through MockNativeTransport
+    await page.actions.exportJson()
+    expect(page.vm.value.notice).toContain('已导出备份')
+
+    await page.actions.importJson()
+    expect(page.vm.value.notice).toContain('已导入')
+
+    // Malformed backup surfaces calm inline error
+    vi.spyOn(services.system, 'openTextFile').mockResolvedValueOnce({
+      canceled: false,
+      filename: 'bad.json',
+      content: 'not-valid-json',
+      supported: true,
+    })
+    await page.actions.importJson()
+    expect(page.vm.value.message).toContain('格式无效')
   })
 })

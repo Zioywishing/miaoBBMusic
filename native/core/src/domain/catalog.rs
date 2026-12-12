@@ -84,6 +84,7 @@ pub struct FeedPage {
     pub page: u32,
     pub fresh_idx: u32,
     pub has_more: bool,
+    pub chart_label: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

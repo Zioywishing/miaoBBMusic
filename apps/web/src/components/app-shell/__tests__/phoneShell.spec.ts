@@ -157,6 +157,7 @@ describe('Phone Thumb Shell, Auth Deduplication, MiniPlayer Swipe & Drawer Swipe
 
   it('enforces 28px Android edge back-swipe guard and triggers next/prev on horizontal MiniPlayerBar swipe', async () => {
     const wrapper = mount(MiniPlayerBar, {
+      global: { plugins: [createPinia()] },
       props: {
         session: SAMPLE_SESSION,
         canPrev: true,
@@ -233,6 +234,33 @@ describe('Phone Thumb Shell, Auth Deduplication, MiniPlayer Swipe & Drawer Swipe
     dialog.dispatchEvent(makePointerEvent('pointermove', { clientX: 196, clientY: 105 }))
     dialog.dispatchEvent(makePointerEvent('pointerup', { clientX: 196, clientY: 105 }))
     expect(wrapper.emitted('close')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('renders non-blocking -101 session expiry hairline banner when expired, hides in immersive, and emits dismiss (UXO #6)', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const router = await createTestRouter('/home')
+
+    const wrapper = mount(AppShell, {
+      global: { plugins: [pinia, router] },
+      props: {
+        sessionExpired: false,
+      },
+    })
+    expect(wrapper.find('[data-testid="session-expiry-banner"]').exists()).toBe(false)
+
+    await wrapper.setProps({ sessionExpired: true })
+    const banner = wrapper.find('[data-testid="session-expiry-banner"]')
+    expect(banner.exists()).toBe(true)
+    expect(wrapper.classes()).toContain('has-expiry-banner')
+    expect(banner.find('a[href="/login"]').exists()).toBe(true)
+
+    await banner.get('button[aria-label="关闭登录过期提示"]').trigger('click')
+    expect(wrapper.emitted('dismissSessionExpired')).toHaveLength(1)
+
+    await wrapper.setProps({ immersive: true })
+    expect(wrapper.find('[data-testid="session-expiry-banner"]').exists()).toBe(false)
     wrapper.unmount()
   })
 })

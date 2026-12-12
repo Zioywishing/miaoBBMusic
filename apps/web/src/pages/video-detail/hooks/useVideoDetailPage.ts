@@ -17,11 +17,18 @@ import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { useSubtitlesStore } from '@/stores/subtitles'
 
+export interface VideoDetailDeepLinkOptions {
+  preferredPartNumber?: MaybeRefOrGetter<number | null | undefined>
+  requestedStartMs?: MaybeRefOrGetter<number | null | undefined>
+  onDeepLinkConsumed?: () => void
+}
+
 export function useVideoDetailPage(
   services: NativeServices,
   videoId: MaybeRefOrGetter<string>,
   navigate: (path: string) => void,
   preferredPartId?: MaybeRefOrGetter<string | null | undefined>,
+  deepLink?: VideoDetailDeepLinkOptions,
 ) {
   const playerStore = usePlayerStore()
   const favoriteStore = useFavoriteStore()
@@ -43,6 +50,7 @@ export function useVideoDetailPage(
   const favoriteDialogOpen = ref(false)
   const selectedFavoriteNodeId = ref(favoriteStore.tree.nodeId)
   const dismissedResumeVideoId = ref<string | null>(null)
+  const deepLinkOverriddenVideoId = ref<string | null>(null)
 
   let loadIntent = 0
   let relatedIntent = 0
@@ -194,6 +202,9 @@ export function useVideoDetailPage(
     if (dismissedResumeVideoId.value !== null && dismissedResumeVideoId.value !== id) {
       dismissedResumeVideoId.value = null
     }
+    if (deepLinkOverriddenVideoId.value !== null && deepLinkOverriddenVideoId.value !== id) {
+      deepLinkOverriddenVideoId.value = null
+    }
     void loadRelated()
     hydrateHistoryIfNeeded()
     try {
@@ -212,7 +223,27 @@ export function useVideoDetailPage(
     }
   }
 
-  async function play(partId: string) {
+  function resolveTargetPart(parts: VideoPartModel[]): VideoPartModel | undefined {
+    const requestedPartId = toValue(preferredPartId)
+    if (requestedPartId) {
+      const byId = parts.find((part) => part.partId === requestedPartId)
+      if (byId) return byId
+    }
+    const rawPartNumber = toValue(deepLink?.preferredPartNumber)
+    if (typeof rawPartNumber === 'number' && Number.isFinite(rawPartNumber) && rawPartNumber >= 1 && parts.length > 0) {
+      const clampedIndex = Math.max(0, Math.min(parts.length - 1, Math.floor(rawPartNumber) - 1))
+      return parts[clampedIndex]
+    }
+    return parts[0]
+  }
+
+  function resolveRequestedStartMs(): number | null {
+    const raw = toValue(deepLink?.requestedStartMs)
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return null
+    return Math.floor(raw)
+  }
+
+  async function play(partId: string, startPositionMs?: number | null) {
     const intent = ++playIntent
     const id = toValue(videoId)
     playPending.value = partId
@@ -221,6 +252,11 @@ export function useVideoDetailPage(
     try {
       const session = await services.playback.create({ videoId: id, partId }, detail.value ?? undefined)
       if (disposed || intent !== playIntent || id !== toValue(videoId)) return
+      if (typeof startPositionMs === 'number' && Number.isFinite(startPositionMs) && startPositionMs > 0) {
+        const maxStart = session.durationMs > 1_000 ? session.durationMs - 1_000 : session.durationMs
+        session.positionMs = maxStart > 0 ? Math.min(Math.floor(startPositionMs), maxStart) : Math.floor(startPositionMs)
+        deepLinkOverriddenVideoId.value = id
+      }
       playerStore.replace(session)
       playbackStarted.value = true
       if (!queueStore.setCurrentByVideo(id, partId)) {
@@ -243,10 +279,15 @@ export function useVideoDetailPage(
     if (disposed || autoplayAttempted || playbackStarted.value || playPending.value || status.value !== 'ready') return
     const parts = detail.value?.parts ?? []
     const requestedPartId = toValue(preferredPartId)
-    const preferredPart = requestedPartId
-      ? parts.find((part) => part.partId === requestedPartId)
-      : undefined
-    const part = preferredPart ?? parts[0]
+    const rawPartNumber = toValue(deepLink?.preferredPartNumber)
+    const hasExplicitPart =
+      Boolean(requestedPartId && parts.some((part) => part.partId === requestedPartId)) ||
+      (typeof rawPartNumber === 'number' && Number.isFinite(rawPartNumber) && rawPartNumber >= 1)
+    const startMs = resolveRequestedStartMs()
+    const hasDeepLink =
+      (typeof rawPartNumber === 'number' && Number.isFinite(rawPartNumber) && rawPartNumber >= 1) ||
+      startMs !== null
+    const part = resolveTargetPart(parts)
     if (!part) return
     autoplayAttempted = true
     const id = toValue(videoId)
@@ -254,7 +295,7 @@ export function useVideoDetailPage(
     if (
       playerStore.attached &&
       session?.videoId === id &&
-      (!requestedPartId || session.partId === requestedPartId) &&
+      (!hasExplicitPart || session.partId === part.partId) &&
       parts.some((candidate) => candidate.partId === session.partId)
     ) {
       // Live global player already owns this video/part (e.g. returning from MiniPlayerBar):
@@ -263,9 +304,14 @@ export function useVideoDetailPage(
       if (!queueStore.setCurrentByVideo(id, session.partId)) {
         queueStore.setCurrentByVideo(id)
       }
+      if (startMs !== null) {
+        deepLinkOverriddenVideoId.value = id
+        await seekTo(startMs)
+      }
     } else if (
       !playerStore.attached &&
-      !preferredPart &&
+      !hasExplicitPart &&
+      startMs === null &&
       settingsStore.settings.resumePlayback &&
       session?.videoId === id &&
       parts.some((candidate) => candidate.partId === session.partId)
@@ -276,7 +322,10 @@ export function useVideoDetailPage(
         queueStore.setCurrentByVideo(id)
       }
     } else {
-      await play(part.partId)
+      await play(part.partId, startMs)
+    }
+    if (hasDeepLink && !disposed && id === toValue(videoId)) {
+      deepLink?.onDeepLinkConsumed?.()
     }
   }
 
@@ -393,18 +442,17 @@ export function useVideoDetailPage(
     vm: computed(() => {
       const id = toValue(videoId)
       const progress = historyStore.getProgress(id)
+      const hasDeepLinkStart = resolveRequestedStartMs() !== null || deepLinkOverriddenVideoId.value === id
       const resumePositionMs =
         settingsStore.showResumePrompt &&
+        !hasDeepLinkStart &&
         progress &&
         progress.positionMs > 5_000 &&
         dismissedResumeVideoId.value !== id
           ? progress.positionMs
           : null
       const parts: VideoPartModel[] = detail.value?.parts ?? []
-      const requestedPartId = toValue(preferredPartId)
-      const preferredPart = requestedPartId
-        ? parts.find((part) => part.partId === requestedPartId)
-        : undefined
+      const preferredPart = resolveTargetPart(parts)
       const activePartId =
         playerStore.session?.videoId === id
           ? playerStore.session.partId

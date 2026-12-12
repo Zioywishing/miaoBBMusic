@@ -34,6 +34,9 @@ const emit = defineEmits<{
   removeVideo: [videoId: string]
   playAll: []
   enqueueAll: []
+  exportM3u8: []
+  exportJson: []
+  importJson: []
 }>()
 
 function flatten(node: FavoriteNodeView, path = ''): { id: string; label: string }[] {
@@ -69,10 +72,13 @@ const folders = computed(() => flatten(props.tree))
           </UiButton>
         </template>
 
-        <UiPopover v-if="selectedNodeId !== tree.nodeId" label="收藏夹操作">
+        <UiPopover label="收藏夹操作" data-testid="favorites-more-popover">
           <template #trigger><MoreHorizontal /></template>
-          <UiButton aria-label="重命名收藏夹" @click="emit('openRename')">重命名</UiButton>
-          <UiButton aria-label="删除收藏夹" @click="emit('openDelete')">删除</UiButton>
+          <UiButton v-if="selectedNodeId !== tree.nodeId" aria-label="重命名收藏夹" @click="emit('openRename')">重命名</UiButton>
+          <UiButton v-if="selectedNodeId !== tree.nodeId" aria-label="删除收藏夹" @click="emit('openDelete')">删除</UiButton>
+          <UiButton aria-label="导出当前歌单" :disabled="!!pending || !selectedVideos.length" @click="emit('exportM3u8')">导出当前歌单 (.m3u8)</UiButton>
+          <UiButton aria-label="导出全部备份" :disabled="!!pending" @click="emit('exportJson')">导出全部备份 (.json)</UiButton>
+          <UiButton aria-label="导入备份" :disabled="!!pending" @click="emit('importJson')">导入备份 (.json)</UiButton>
         </UiPopover>
 
         <UiIconButton class="icon-button" aria-label="新建子收藏夹" @click="emit('openCreate')">

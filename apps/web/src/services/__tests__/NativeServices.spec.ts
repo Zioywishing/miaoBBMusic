@@ -333,4 +333,66 @@ describe('NativeServices', () => {
     expect(updated.lastFeedCategory).toBe('cover')
     expect(updated.mobileNavPosition).toBe('top')
   })
+
+  it('supports Sprint 6 music charts, library export/import, system file transfer, and synthetic auth.expired events', async () => {
+    const transport = new MockNativeTransport()
+    const services = new NativeServices(transport)
+
+    const weekly = await services.feed.recommended('weekly', 1, 1)
+    expect(weekly.category).toBe('weekly')
+    expect(weekly.chartLabel).toContain('期')
+    expect(weekly.items.length).toBeGreaterThanOrEqual(6)
+
+    const rankCover = await services.feed.recommended('rank_cover', 1, 1)
+    expect(rankCover.category).toBe('rank_cover')
+    expect(rankCover.chartLabel).toBeTruthy()
+
+    const exported = await services.library.exportJson()
+    expect(exported.mimeType).toBe('application/json')
+    expect(exported.stats.videos).toBeGreaterThan(0)
+
+    const m3u8 = await services.library.exportM3u8('folder-ktv')
+    expect(m3u8.content).toContain('#EXTM3U')
+    expect(m3u8.content).toContain('https://www.bilibili.com/video/')
+
+    const imported = await services.library.importJson({ content: exported.content, mode: 'subfolder' })
+    expect(imported.importedFolders).toBeGreaterThan(0)
+
+    expect(await services.system.saveTextFile({ suggestedName: 'test.json', content: '{}' })).toMatchObject({ saved: true })
+    expect(await services.system.openTextFile()).toMatchObject({ canceled: false, content: '{}' })
+
+    const topics: string[] = []
+    const unsub = services.events.subscribe((event) => { topics.push(event.topic) })
+    await services.auth.logout()
+    await expect(services.watchLater.list()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
+    expect(topics).toContain('auth.expired')
+    unsub()
+  })
+
+  it('maps Electron FILE_TOO_LARGE to BACKUP_TOO_LARGE, rethrows real I/O errors, and degrades only METHOD_NOT_FOUND to supported:false', async () => {
+    const transport = new MockNativeTransport()
+    const services = new NativeServices(transport)
+    const reqSpy = vi.spyOn(transport, 'request')
+
+    // Electron IPC wrapped FILE_TOO_LARGE -> AppError('BACKUP_TOO_LARGE') (never triggers fallback picker)
+    reqSpy.mockRejectedValueOnce(new Error("Error invoking remote method 'miao-native-request': Error: FILE_TOO_LARGE"))
+    await expect(services.system.openTextFile()).rejects.toMatchObject({ code: 'BACKUP_TOO_LARGE' })
+
+    // Real disk write failure -> rethrows instead of returning supported:false
+    reqSpy.mockRejectedValueOnce(new Error('EACCES: permission denied'))
+    await expect(services.system.saveTextFile({ suggestedName: 'b.json', content: '{}' })).rejects.toMatchObject({
+      code: 'UNEXPECTED_ERROR',
+      message: 'EACCES: permission denied',
+    })
+
+    // METHOD_NOT_FOUND & NATIVE_HOST_UNAVAILABLE degrade cleanly to supported:false
+    reqSpy.mockRejectedValueOnce({ code: 'METHOD_NOT_FOUND', retryable: false })
+    expect(await services.system.openTextFile()).toEqual({ canceled: true, supported: false })
+
+    reqSpy.mockRejectedValueOnce({ code: 'NATIVE_HOST_UNAVAILABLE', retryable: false })
+    expect(await services.system.saveTextFile({ suggestedName: 'b.json', content: '{}' })).toEqual({
+      saved: false,
+      supported: false,
+    })
+  })
 })

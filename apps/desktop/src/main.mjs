@@ -1,6 +1,6 @@
 import { app, BrowserWindow, dialog, globalShortcut, ipcMain, nativeTheme, net, protocol, screen } from 'electron'
 import { existsSync } from 'node:fs'
-import { copyFile } from 'node:fs/promises'
+import { copyFile, readFile, stat, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { NativeSidecarHost } from '#native-sidecar'
@@ -16,6 +16,7 @@ import {
   resolveInitialBounds,
 } from './window-state.mjs'
 import { createMediaKeyEvent, createMediaKeysController } from './media-keys.mjs'
+import { createTextFileDialogHandlers } from './file-dialogs.mjs'
 
 protocol.registerSchemesAsPrivileged([
   {
@@ -45,6 +46,11 @@ app.setName('MiaoMusic')
 const fullscreenOrigins = new WeakMap()
 const miniModeSnapshots = new WeakMap()
 const isMiniMode = (win) => Boolean(win && miniModeSnapshots.has(win))
+
+const textFileDialogs = createTextFileDialogHandlers({
+  dialog,
+  fsPromises: { readFile, stat, writeFile },
+})
 
 const windowStateStore = createWindowStateStore({
   filePath: join(app.getPath('userData'), 'window-state.json'),
@@ -221,6 +227,14 @@ ipcMain.handle('miao-native-request', async (event, method, payload = {}) => {
 
   if (method === 'window.mediaKeysActive') {
     return mediaKeys.setActive(Boolean(payload?.active))
+  }
+
+  if (method === 'system.saveTextFile') {
+    return textFileDialogs.saveTextFile(payload)
+  }
+
+  if (method === 'system.openTextFile') {
+    return textFileDialogs.openTextFile(payload)
   }
 
   if (method === 'plugins.pickImport') {

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
-import { ListPlus, Repeat, Repeat1, Shuffle, Trash2 } from '@lucide/vue'
+import { ListPlus, Radio, Repeat, Repeat1, Shuffle, Trash2 } from '@lucide/vue'
 import { UiButton, UiIconButton, UiSelect, UiSwitch, type UiOption } from '@/components/ui'
 import type { VideoPartModel, VideoSeason, VideoSeasonEpisode } from '@/types/app'
 import type { PlayMode, QueueItem } from '@/types/queue'
@@ -17,11 +17,13 @@ const props = withDefaults(
     currentQueueIndex: number
     playMode: PlayMode
     autoNext: boolean
+    radioActive?: boolean
   }>(),
   {
     season: null,
     activeVideoId: '',
     parts: () => [],
+    radioActive: undefined,
   },
 )
 
@@ -34,11 +36,39 @@ const emit = defineEmits<{
   clearQueue: []
   selectSeasonEpisode: [episode: VideoSeasonEpisode]
   enqueueSeason: [season: VideoSeason]
+  startRadio: []
+  stopRadio: []
 }>()
+
+const isRadioActive = computed(() => Boolean(props.radioActive))
+const canStartRadio = computed(() =>
+  Boolean(
+    props.activeVideoId ||
+      props.queueItems[props.currentQueueIndex]?.videoId ||
+      props.queueItems[0]?.videoId,
+  ),
+)
+
+function handleStartRadio() {
+  emit('startRadio')
+}
+
+function handleStopRadio() {
+  emit('stopRadio')
+}
 
 const seasonListRef = ref<HTMLElement>()
 const activeTab = ref<QueueSubTab>('season')
 const selectedSectionId = ref<number>(0)
+
+watch(
+  () => isRadioActive.value,
+  (next, prev) => {
+    if (!prev && next) {
+      activeTab.value = 'queue'
+    }
+  },
+)
 
 const allSeasonEpisodes = computed<VideoSeasonEpisode[]>(() =>
   props.season?.sections.flatMap((section) => section.episodes) ?? [],
@@ -225,6 +255,32 @@ function formatEpisodeNumber(index: number): string {
         />
       </label>
     </header>
+
+    <div v-if="isRadioActive" class="radio-banner" data-testid="player-radio-banner">
+      <span class="radio-banner-copy">
+        <Radio class="radio-icon is-active" aria-hidden="true" />
+        <span>相似电台 · 自动续播相关推荐</span>
+      </span>
+      <button
+        type="button"
+        class="radio-stop-btn"
+        aria-label="退出电台"
+        @click="handleStopRadio"
+      >
+        退出电台
+      </button>
+    </div>
+    <div v-else-if="canStartRadio" class="radio-entry-row">
+      <button
+        type="button"
+        class="radio-trigger-btn"
+        aria-label="开启相似电台"
+        @click="handleStartRadio"
+      >
+        <Radio class="radio-icon" aria-hidden="true" />
+        <span>开启相似电台</span>
+      </button>
+    </div>
 
     <nav v-if="showSubTabs" class="sub-tabs" role="tablist" aria-label="选集与队列切换">
       <button
@@ -694,8 +750,106 @@ function formatEpisodeNumber(index: number): string {
   height: 0.95rem;
 }
 
+.radio-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.35rem 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.radio-banner-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.radio-banner-copy span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.radio-icon {
+  width: 0.9rem;
+  height: 0.9rem;
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.radio-icon.is-active {
+  color: var(--ink);
+}
+
+.radio-stop-btn {
+  flex-shrink: 0;
+  min-height: 2.5rem;
+  padding: 0.25rem 0.4rem;
+  border: 0;
+  border-radius: 0.25rem;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.78rem;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.radio-stop-btn:hover {
+  background: var(--soft);
+}
+
+.radio-stop-btn:active {
+  opacity: 0.72;
+}
+
+.radio-entry-row {
+  display: flex;
+  align-items: center;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 0.25rem;
+}
+
+.radio-trigger-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-height: 2.5rem;
+  padding: 0.25rem 0.45rem;
+  margin-left: -0.45rem;
+  border: 0;
+  border-radius: 0.25rem;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.radio-trigger-btn:hover:not(:disabled) {
+  background: var(--soft);
+  color: var(--ink);
+}
+
+.radio-trigger-btn:hover:not(:disabled) .radio-icon {
+  color: var(--ink);
+}
+
+.radio-trigger-btn:active:not(:disabled) {
+  background: var(--soft);
+  opacity: 0.72;
+}
+
 @media (max-width: 600px) {
-  .sub-tab {
+  .sub-tab,
+  .radio-stop-btn,
+  .radio-trigger-btn {
     min-height: 2.75rem;
   }
 

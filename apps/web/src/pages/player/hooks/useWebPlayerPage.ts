@@ -497,6 +497,93 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     }
   }
 
+  let radioRefilling = false
+  let lastRadioRefillAnchor = ''
+
+  function toRadioQueueItem(card: VideoCardModel): QueueItem {
+    return {
+      videoId: card.videoId,
+      partId: '',
+      title: card.title,
+      authorName: card.authorName,
+      authorId: card.authorId ?? null,
+      coverId: card.coverId,
+      durationMs: card.durationMs,
+    }
+  }
+
+  async function refillRadioIfNeeded(force = false) {
+    if (!mounted || !queueStore.radioActive || radioRefilling) return
+    if (typeof services.catalog?.related !== 'function') return
+    const remaining =
+      queueStore.currentIndex >= 0
+        ? Math.max(0, queueStore.items.length - 1 - queueStore.currentIndex)
+        : queueStore.items.length
+    if (!force && remaining > 2) return
+
+    const anchorItem = queueStore.items[queueStore.items.length - 1] ?? queueStore.currentItem
+    const anchorVideoId = anchorItem?.videoId || store.session?.videoId || ''
+    if (!anchorVideoId) return
+
+    const refillKey = `${anchorVideoId}:${queueStore.items.length}`
+    if (!force && lastRadioRefillAnchor === refillKey) return
+
+    radioRefilling = true
+    lastRadioRefillAnchor = refillKey
+    try {
+      const related = await services.catalog.related(anchorVideoId)
+      if (!mounted || !queueStore.radioActive) return
+      const added = queueStore.appendRadioItems(related.map(toRadioQueueItem))
+      if (added > 0) {
+        lastRadioRefillAnchor = ''
+      }
+    } catch {
+      // Silent refill failure: never interrupt playback
+    } finally {
+      radioRefilling = false
+    }
+  }
+
+  async function startSimilarRadio() {
+    const session = store.session
+    const currentQueue = queueStore.currentItem
+    const seedVideoId = session?.videoId || currentQueue?.videoId || ''
+    if (!seedVideoId) return
+
+    const seedItem: QueueItem = {
+      videoId: seedVideoId,
+      partId: session?.partId || currentQueue?.partId || '',
+      title: session?.title || currentQueue?.title || seedVideoId,
+      authorName: session?.authorName || currentQueue?.authorName || '',
+      authorId: store.videoContext?.detail?.authorId ?? currentQueue?.authorId ?? null,
+      coverId:
+        (store.videoContext?.videoId === seedVideoId ? store.videoContext.posterUrl : undefined) ??
+        currentQueue?.coverId,
+      durationMs: session?.durationMs || currentQueue?.durationMs || 0,
+    }
+
+    let related: VideoCardModel[] = []
+    if (typeof services.catalog?.related === 'function') {
+      try {
+        related = await services.catalog.related(seedVideoId)
+      } catch {
+        related = []
+      }
+    }
+    if (!mounted) return
+
+    lastRadioRefillAnchor = ''
+    queueStore.startRadio(seedItem, related.map(toRadioQueueItem))
+    showHudToast('相似电台已开启')
+  }
+
+  function stopSimilarRadio() {
+    if (!queueStore.radioActive) return
+    queueStore.stopRadio()
+    lastRadioRefillAnchor = ''
+    showHudToast('已退出相似电台')
+  }
+
   function clearLoopState(toast = true) {
     loopA.value = null
     loopB.value = null
@@ -1160,6 +1247,8 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     clearQueue() {
       queueStore.clear()
     },
+    startSimilarRadio,
+    stopSimilarRadio,
     cyclePlayMode() {
       const mode = queueStore.cyclePlayMode()
       settingsStore.patch({ playMode: mode })
@@ -1593,6 +1682,18 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     void services.player.stop().finally(() => services.player.detachVideo()).catch(() => {})
   })
 
+  watch(
+    () => [queueStore.radioActive, queueStore.currentIndex, queueStore.items.length, store.session?.videoId] as const,
+    ([active]) => {
+      if (!active) {
+        lastRadioRefillAnchor = ''
+        return
+      }
+      void refillRadioIfNeeded()
+    },
+    { immediate: true },
+  )
+
   return {
     actions,
     vm: computed(() => ({
@@ -1647,6 +1748,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       currentQueueIndex: queueStore.currentIndex,
       playMode: queueStore.playMode,
       autoNext: queueStore.autoNext,
+      radioActive: queueStore.radioActive,
       autoNextTarget: autoNextTarget.value,
       autoNextSeconds: autoNextSeconds.value,
       canPrev: canPrev.value,

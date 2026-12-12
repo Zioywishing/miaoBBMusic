@@ -184,6 +184,7 @@ impl SourceAdapter for Sprint2MockSource {
             page,
             fresh_idx,
             has_more: false,
+            chart_label: None,
         })
     }
 

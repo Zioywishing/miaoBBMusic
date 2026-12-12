@@ -134,6 +134,7 @@ impl SourceAdapter for Sprint3MockSource {
             page,
             fresh_idx,
             has_more: false,
+            chart_label: None,
         })
     }
 

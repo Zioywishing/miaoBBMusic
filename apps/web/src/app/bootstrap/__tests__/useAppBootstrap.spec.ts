@@ -37,4 +37,30 @@ describe('useAppBootstrap', () => {
 
     expect(useFavoriteStore().tree.nodes[0].nodes[0].label).toBe('子目录')
   })
+
+  it('marks authStore.sessionExpired on auth.expired ONLY when authenticated (ignores anonymous guests)', async () => {
+    const transport = new MockNativeTransport()
+    const services = new NativeServices(transport, mockWebPipeline)
+    const bootstrap = useAppBootstrap(services)
+    await bootstrap.start()
+
+    const authStore = useAuthStore()
+    expect(authStore.status).toBe('authenticated')
+    expect(authStore.sessionExpired).toBe(false)
+
+    // Simulate expired cookie (-101 -> AUTH_REQUIRED) while still authenticated in UI
+    vi.spyOn(transport, 'request').mockRejectedValueOnce({ code: 'AUTH_REQUIRED', retryable: false })
+    await expect(services.watchLater.list()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
+    await Promise.resolve()
+    expect(authStore.sessionExpired).toBe(true)
+
+    // Anonymous guests hitting AUTH_REQUIRED must NOT trigger sessionExpired banner
+    authStore.replace('anonymous', null)
+    expect(authStore.sessionExpired).toBe(false)
+    vi.spyOn(transport, 'request').mockRejectedValueOnce({ code: 'AUTH_REQUIRED', retryable: false })
+    await expect(services.watchLater.list()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
+    await Promise.resolve()
+    expect(authStore.sessionExpired).toBe(false)
+    bootstrap.stop()
+  })
 })
