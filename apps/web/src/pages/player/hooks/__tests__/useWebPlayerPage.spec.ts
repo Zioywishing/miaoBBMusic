@@ -249,3 +249,90 @@ it('supports full playback speeds, mute volume memory, immediate EQ with debounc
     vi.useRealTimers()
   }
 })
+
+it('handles live danmaku send (optimistic + auto-enable + error restore), visibility sync, and silent background auto-next', async () => {
+  vi.useFakeTimers()
+  setActivePinia(createPinia())
+  const { useQueueStore } = await import('@/stores/queue')
+  const { useSettingsStore } = await import('@/stores/settings')
+  const { AppError } = await import('@/types/app')
+
+  const store = usePlayerStore()
+  const queueStore = useQueueStore()
+  const settingsStore = useSettingsStore()
+
+  // Start with danmaku disabled to verify auto-enable on send
+  settingsStore.patch({ danmaku: { ...settingsStore.settings.danmaku, enabled: false } })
+  store.replace({ sessionId: 'bg-1', videoId: 'v1', partId: 'p1', title: 'Track 1', authorName: 'Artist', durationMs: 60000, positionMs: 12000, playing: true, quality: 80 })
+  queueStore.setQueue([
+    { videoId: 'v1', partId: 'p1', title: 'Track 1', authorName: 'Artist', durationMs: 60000 },
+    { videoId: 'v2', partId: 'p2', title: 'Track 2', authorName: 'Artist', durationMs: 60000 },
+  ], 0)
+
+  let snap = { state: 'playing', desired: 'playing', epoch: 1, graphRevision: 0, positionMs: 12000, durationMs: 60000, volume: 1, rate: 1, nodes: [], edges: null, error: null }
+  const player = {
+    fullscreen: vi.fn(async (fullscreen: boolean) => ({ fullscreen })),
+    visibility: vi.fn(async (visible: boolean) => ({ visible })),
+    graph: async () => ({ nodes: [], edges: null }),
+    attachVideo: async () => {},
+    detachVideo: async () => {},
+    pause: async () => (snap = { ...snap, state: 'paused', desired: 'paused' }),
+    open: async () => (snap = { ...snap, state: 'paused', desired: 'paused' }),
+    play: async () => (snap = { ...snap, state: 'playing', desired: 'playing' }),
+    snapshot: vi.fn(async () => snap),
+    stop: async () => ({ ...snap, state: 'idle', desired: 'paused' }),
+  }
+  const danmaku = {
+    list: vi.fn(async () => ({ cid: 1, items: [{ id: 'd1', timeMs: 1000, mode: 1, fontSize: 25, color: '#fff', text: 'old' }] })),
+    send: vi.fn()
+      .mockResolvedValueOnce({ dmid: '999', cid: 1, timeMs: 12000, mode: 1, color: '#66CCFF', text: '现场太稳了' })
+      .mockRejectedValueOnce(new AppError('RATE_LIMITED', true)),
+  }
+  const settings = {
+    update: vi.fn(async (patch: Record<string, unknown>) => ({ ...settingsStore.settings, ...patch })),
+  }
+  const onNavigateVideo = vi.fn()
+
+  let page!: ReturnType<typeof useWebPlayerPage>
+  const view = mount(defineComponent({
+    setup() {
+      page = useWebPlayerPage({ player, danmaku, settings } as unknown as NativeServices, {
+        isBackground: () => true,
+        onNavigateVideo,
+      })
+      return () => h('div')
+    },
+  }))
+
+  try {
+    await vi.advanceTimersByTimeAsync(1)
+    const initialListRef = page.vm.value.danmakuItems
+    expect(page.vm.value.danmakuCount).toBe(1)
+
+    // Visibility delegation
+    await page.actions.setVisibility(false)
+    expect(player.visibility).toHaveBeenCalledWith(false)
+
+    // Successful send auto-enables danmaku and emits optimistic latestSentDanmaku without replacing danmakuItems ref
+    await page.actions.sendDanmaku({ text: '现场太稳了', color: '#66CCFF', mode: 1 })
+    expect(page.vm.value.danmakuSettings.enabled).toBe(true)
+    expect(page.vm.value.latestSentDanmaku).toMatchObject({ text: '现场太稳了', color: '#66CCFF', isSelf: true })
+    expect(page.vm.value.danmakuItems).toBe(initialListRef)
+    expect(page.vm.value.danmakuCount).toBe(2)
+    expect(page.vm.value.danmakuError).toBe('')
+
+    // Rate-limited failure restores draft and surfaces readable Chinese message
+    await page.actions.sendDanmaku({ text: '再发一条', color: '#FFFFFF', mode: 5 })
+    expect(page.vm.value.danmakuError).toContain('发送过于频繁')
+    expect(page.vm.value.danmakuRestoreDraft?.text).toBe('再发一条')
+
+    // Background ended skips 3s countdown and advances immediately
+    snap = { ...snap, state: 'ended', desired: 'paused', positionMs: 60000 }
+    await vi.advanceTimersByTimeAsync(100)
+    expect(page.vm.value.autoNextTarget).toBeNull()
+    expect(onNavigateVideo).toHaveBeenCalledWith('v2', { partId: 'p2', keepFullscreen: false })
+  } finally {
+    view.unmount()
+    vi.useRealTimers()
+  }
+})

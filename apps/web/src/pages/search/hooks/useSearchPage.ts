@@ -2,7 +2,7 @@ import { computed, getCurrentInstance, onActivated, onBeforeUnmount, onDeactivat
 import type { NativeServices } from '@/services/NativeServices'
 import { useCatalogStore } from '@/stores/catalog'
 import { useHistoryStore } from '@/stores/history'
-import { AppError } from '@/types/app'
+import { AppError, type SearchDuration, type SearchOrder, type SearchTab } from '@/types/app'
 import type { SearchPageViewModel } from '@/pages/search/types'
 
 const SUGGEST_DEBOUNCE_MS = 200
@@ -14,6 +14,9 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
   const suggestions = ref<string[]>([])
   const suggestOpen = ref(false)
   const activeSuggestionIndex = ref(-1)
+  const followPendingMid = ref('')
+  const followError = ref('')
+  const followRequiresLogin = ref(false)
 
   let observer: IntersectionObserver | null = null
   let visibilityCheck = 0
@@ -22,6 +25,11 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
   let suggestDismissed = false
   let trigger: Element | null = null
   let active = true
+
+  let videoRequestVersion = 0
+  let inFlightVideoKey = ''
+  let userRequestVersion = 0
+  let inFlightUserKey = ''
 
   function clearSuggestTimer() {
     window.clearTimeout(suggestTimer)
@@ -43,25 +51,91 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
     activeSuggestionIndex.value = -1
   }
 
-  async function run(append: boolean) {
-    if (store.status === 'loading') return
-    const keyword = query.value.trim()
+  function recordSearchHistory(keyword: string) {
+    historyStore.addSearchHistory(keyword)
+    void services.searchMeta.addHistory(keyword)
+      .then((items) => { historyStore.setSearchHistory(items) })
+      .catch(() => undefined)
+  }
+
+  function resolveEffectiveKeyword(explicit?: string): string {
+    return (explicit ?? query.value).trim() || store.keyword.trim()
+  }
+
+  async function runVideos(append: boolean, explicitKeyword?: string) {
+    const keyword = (explicitKeyword ?? query.value).trim()
     if (!keyword) return
+    const cursor = append ? store.nextCursor : ''
+    if (append && !cursor) return
+
+    const requestKey = `${keyword}|${store.order}|${store.duration}|${cursor}`
+    if (store.status === 'loading' && inFlightVideoKey === requestKey) return
+    if (append && store.status === 'loading') return
+
     if (!append) {
       dismissSuggestions()
-      historyStore.addSearchHistory(keyword)
-      void services.searchMeta.addHistory(keyword)
-        .then((items) => { historyStore.setSearchHistory(items) })
-        .catch(() => undefined)
+      recordSearchHistory(keyword)
     }
+
+    const version = ++videoRequestVersion
+    inFlightVideoKey = requestKey
     store.begin(keyword, append)
+
     try {
-      const result = await services.catalog.search({ keyword, cursor: append ? store.nextCursor : '' })
+      const result = await services.catalog.search({
+        keyword,
+        cursor,
+        ...(store.order !== 'totalrank' ? { order: store.order } : {}),
+        ...(store.duration !== 0 ? { duration: store.duration } : {}),
+      })
+      if (version !== videoRequestVersion) return
       store.complete(result.videos, result.nextCursor, result.total, append)
     } catch (error) {
+      if (version !== videoRequestVersion) return
       const appError = error instanceof AppError ? error : new AppError('UNEXPECTED_ERROR', false)
       store.fail(appError.code, appError.canRetry)
+    } finally {
+      if (version === videoRequestVersion) inFlightVideoKey = ''
     }
+  }
+
+  async function runUsers(append: boolean, explicitKeyword?: string) {
+    const keyword = (explicitKeyword ?? query.value).trim()
+    if (!keyword) return
+    const cursor = append ? store.userNextCursor : ''
+    if (append && !cursor) return
+
+    const requestKey = `${keyword}|${cursor}`
+    if (store.userStatus === 'loading' && inFlightUserKey === requestKey) return
+    if (append && store.userStatus === 'loading') return
+
+    if (!append) {
+      dismissSuggestions()
+      recordSearchHistory(keyword)
+    }
+
+    const page = cursor.startsWith('page-') ? Math.max(1, Number.parseInt(cursor.slice(5), 10) || 1) : 1
+    const version = ++userRequestVersion
+    inFlightUserKey = requestKey
+    followError.value = ''
+    followRequiresLogin.value = false
+    store.beginUsers(keyword, append)
+
+    try {
+      const result = await services.catalog.searchUsers({ keyword, cursor: cursor || undefined, page })
+      if (version !== userRequestVersion) return
+      store.completeUsers(result.items, result.nextCursor, result.total, append)
+    } catch (error) {
+      if (version !== userRequestVersion) return
+      const appError = error instanceof AppError ? error : new AppError('UNEXPECTED_ERROR', false)
+      store.failUsers(appError.code, appError.canRetry)
+    } finally {
+      if (version === userRequestVersion) inFlightUserKey = ''
+    }
+  }
+
+  function runActive(append: boolean) {
+    return store.activeTab === 'user' ? runUsers(append) : runVideos(append)
   }
 
   function scheduleSuggest(raw: string) {
@@ -89,6 +163,13 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
         suggestOpen.value = false
       }
     }, SUGGEST_DEBOUNCE_MS)
+  }
+
+  function canTriggerAutoLoadMore(): boolean {
+    if (store.activeTab === 'user') {
+      return Boolean(store.userNextCursor) && store.userStatus === 'ready'
+    }
+    return Boolean(store.nextCursor) && store.status === 'ready'
   }
 
   const actions = {
@@ -133,14 +214,87 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
       if (!trimmed) return Promise.resolve()
       query.value = trimmed
       dismissSuggestions()
-      return run(false)
+      return runActive(false)
     },
     submitForm() {
       if (suggestOpen.value && activeSuggestionIndex.value >= 0) {
         const chosen = suggestions.value[activeSuggestionIndex.value]
         if (chosen) return actions.selectKeyword(chosen)
       }
-      return run(false)
+      return runActive(false)
+    },
+    setActiveTab(tab: SearchTab) {
+      if (store.activeTab === tab) return Promise.resolve()
+      store.setActiveTab(tab)
+      followError.value = ''
+      followRequiresLogin.value = false
+      const keyword = resolveEffectiveKeyword()
+      if (!keyword) return Promise.resolve()
+      if (tab === 'user') {
+        if (store.userKeyword !== keyword || store.userStatus === 'idle' || store.userStatus === 'error') {
+          return runUsers(false, keyword)
+        }
+        return Promise.resolve()
+      }
+      const expectedSig = `${keyword}|${store.order}|${store.duration}`
+      if (store.videoSignature !== expectedSig || store.status === 'idle' || store.status === 'error') {
+        return runVideos(false, keyword)
+      }
+      return Promise.resolve()
+    },
+    setOrder(order: SearchOrder) {
+      if (store.order === order) return Promise.resolve()
+      store.setOrder(order)
+      const keyword = resolveEffectiveKeyword()
+      if (!keyword) return Promise.resolve()
+      return runVideos(false, keyword)
+    },
+    setDuration(duration: SearchDuration) {
+      if (store.duration === duration) return Promise.resolve()
+      store.setDuration(duration)
+      const keyword = resolveEffectiveKeyword()
+      if (!keyword) return Promise.resolve()
+      return runVideos(false, keyword)
+    },
+    resetFilters() {
+      if (store.order === 'totalrank' && store.duration === 0) return Promise.resolve()
+      store.resetFilters()
+      const keyword = resolveEffectiveKeyword()
+      if (!keyword) return Promise.resolve()
+      return runVideos(false, keyword)
+    },
+    async toggleFollowUser(mid: string) {
+      if (followPendingMid.value) return
+      const target = store.users.find((user) => user.mid === mid)
+      if (!target) return
+      const previousFollowing = target.isFollowing
+      const nextFollowing = !previousFollowing
+
+      followPendingMid.value = mid
+      followError.value = ''
+      followRequiresLogin.value = false
+      store.setUserFollowing(mid, nextFollowing, nextFollowing ? 1 : -1)
+
+      try {
+        const result = await services.catalog.interact({
+          action: nextFollowing ? 'follow' : 'unfollow',
+          targetMid: mid,
+        })
+        if (typeof result.following === 'boolean' && result.following !== nextFollowing) {
+          store.setUserFollowing(mid, result.following)
+        }
+      } catch (error) {
+        store.setUserFollowing(mid, previousFollowing, nextFollowing ? -1 : 1)
+        const appError = error instanceof AppError ? error : new AppError('UNEXPECTED_ERROR', true)
+        if (appError.code === 'AUTH_REQUIRED') {
+          followRequiresLogin.value = true
+          followError.value = '请先登录后再关注 UP 主'
+        } else {
+          followError.value = '关注操作失败，请重试。'
+        }
+      } finally {
+        followPendingMid.value = ''
+      }
     },
     async removeHistory(keyword: string) {
       const previous = [...historyStore.searchHistory]
@@ -163,12 +317,23 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
         historyStore.setSearchHistory(previous)
       }
     },
-    search: () => run(false),
-    loadMore: () => store.nextCursor ? run(true) : Promise.resolve(),
+    search: () => runActive(false),
+    loadMore: () => {
+      if (store.activeTab === 'user') {
+        return store.userNextCursor ? runUsers(true) : Promise.resolve()
+      }
+      return store.nextCursor ? runVideos(true) : Promise.resolve()
+    },
     openVideo(videoId: string) {
       navigate(`/video/${videoId}`)
     },
-    retry: () => run(false),
+    openSpace(mid: string) {
+      navigate(`/space/${encodeURIComponent(mid)}`)
+    },
+    goLogin() {
+      navigate('/login')
+    },
+    retry: () => runActive(false),
     setLoadMoreTrigger(element: Element | ComponentPublicInstance | null) {
       observer?.disconnect()
       observer = null
@@ -176,15 +341,15 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
       trigger = element instanceof Element ? element : null
       if (!trigger || !active || typeof IntersectionObserver === 'undefined') return
       observer = new IntersectionObserver((entries) => {
-        if (active && entries.some((entry) => entry.isIntersecting) && store.nextCursor && store.status === 'ready') {
-          void run(true)
+        if (active && entries.some((entry) => entry.isIntersecting) && canTriggerAutoLoadMore()) {
+          void runActive(true)
         }
       }, { rootMargin: '360px 0px' })
       observer.observe(trigger)
       visibilityCheck = window.setTimeout(() => {
         const bounds = trigger?.getBoundingClientRect()
-        if (active && bounds && bounds.top <= window.innerHeight + 360 && bounds.bottom >= -360 && store.nextCursor && store.status === 'ready') {
-          void run(true)
+        if (active && bounds && bounds.top <= window.innerHeight + 360 && bounds.bottom >= -360 && canTriggerAutoLoadMore()) {
+          void runActive(true)
         }
       })
     },
@@ -198,6 +363,10 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
 
   const vm = computed<SearchPageViewModel>(() => ({
     query: query.value,
+    activeTab: store.activeTab,
+    order: store.order,
+    duration: store.duration,
+    hasActiveFilters: store.order !== 'totalrank' || store.duration !== 0,
     status: store.status,
     videos: store.videos.map((video) => ({
       videoId: video.videoId,
@@ -206,9 +375,9 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
       authorId: video.authorId ?? undefined,
       coverUrl: video.coverId,
       durationLabel: formatDuration(video.durationMs),
-      playCountLabel: video.plays >= 10_000 ? `${(video.plays / 10_000).toFixed(1)}万` : String(video.plays),
+      playCountLabel: formatCount(video.plays),
       danmakuLabel: typeof video.danmakuCount === 'number' && video.danmakuCount > 0
-        ? (video.danmakuCount >= 10_000 ? `${(video.danmakuCount / 10_000).toFixed(1)}万` : String(video.danmakuCount))
+        ? formatCount(video.danmakuCount)
         : undefined,
       rcmdReason: video.rcmdReason ?? undefined,
       tone: video.tone,
@@ -217,6 +386,27 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
     hasMore: Boolean(store.nextCursor),
     errorCode: store.errorCode,
     canRetry: store.canRetry,
+    userStatus: store.userStatus,
+    users: store.users.map((user) => ({
+      mid: user.mid,
+      name: user.name,
+      avatarUrl: user.avatarId,
+      initial: (user.name.trim()[0] ?? 'U').toUpperCase(),
+      sign: user.sign.trim() || '暂无简介',
+      level: user.level,
+      fansLabel: formatCount(user.fans),
+      videosLabel: formatCount(user.videos),
+      officialDesc: user.officialDesc,
+      isLive: user.isLive,
+      isFollowing: user.isFollowing,
+    })),
+    userTotalLabel: store.userTotal ? `${store.userTotal} 位 UP 主` : '',
+    userHasMore: Boolean(store.userNextCursor),
+    userErrorCode: store.userErrorCode,
+    userCanRetry: store.userCanRetry,
+    followPendingMid: followPendingMid.value,
+    followError: followError.value,
+    followRequiresLogin: followRequiresLogin.value,
     searchHistory: historyStore.searchHistory,
     hotSearch: historyStore.hotSearch,
     suggestions: suggestions.value,
@@ -230,4 +420,11 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
 function formatDuration(value: number): string {
   const minutes = Math.floor(value / 60_000)
   return `${String(minutes).padStart(2, '0')}:${String(Math.floor(value % 60_000 / 1_000)).padStart(2, '0')}`
+}
+
+function formatCount(value: number): string {
+  if (!Number.isFinite(value) || value < 0) return '0'
+  if (value >= 100_000_000) return `${(value / 100_000_000).toFixed(1)}亿`
+  if (value >= 10_000) return `${(value / 10_000).toFixed(1)}万`
+  return String(Math.floor(value))
 }

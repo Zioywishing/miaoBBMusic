@@ -148,6 +148,19 @@ export function useVideoDetailPage(
     const id = toValue(videoId)
     const session = playerStore.session
     if (
+      playerStore.attached &&
+      session?.videoId === id &&
+      (!requestedPartId || session.partId === requestedPartId) &&
+      parts.some((candidate) => candidate.partId === session.partId)
+    ) {
+      // Live global player already owns this video/part (e.g. returning from MiniPlayerBar):
+      // dock seamlessly without creating a new session or altering paused/playing intent.
+      playbackStarted.value = true
+      if (!queueStore.setCurrentByVideo(id, session.partId)) {
+        queueStore.setCurrentByVideo(id)
+      }
+    } else if (
+      !playerStore.attached &&
       !preferredPart &&
       settingsStore.settings.resumePlayback &&
       session?.videoId === id &&
@@ -174,6 +187,51 @@ export function useVideoDetailPage(
       message.value = '收藏失败，请重试。'
     } finally {
       favoritePending.value = false
+    }
+  }
+
+  async function saveLocalFavorites(payload: { addNodeIds: string[]; removeNodeIds: string[] }) {
+    if (favoritePending.value) return
+    const id = toValue(videoId)
+    if (!id) return
+    if (!payload.addNodeIds.length && !payload.removeNodeIds.length) return
+    favoritePending.value = true
+    message.value = ''
+    try {
+      for (const nodeId of payload.addNodeIds) {
+        await services.favorites.addVideo({ nodeId, videoId: id })
+      }
+      for (const nodeId of payload.removeNodeIds) {
+        await services.favorites.removeVideo({ nodeId, videoId: id })
+      }
+    } catch {
+      message.value = '收藏失败，请重试。'
+    } finally {
+      favoritePending.value = false
+    }
+  }
+
+  function handleCloudFavoriteChanged(payload: { favorited: boolean; delta: number }) {
+    if (!detail.value) return
+    const currentRelation: VideoRelationModel = detail.value.relation ?? {
+      liked: false,
+      coined: 0,
+      favorited: false,
+      following: false,
+    }
+    const nextStats = detail.value.stats
+      ? {
+          ...detail.value.stats,
+          favorite: Math.max(0, detail.value.stats.favorite + payload.delta),
+        }
+      : detail.value.stats
+    detail.value = {
+      ...detail.value,
+      relation: {
+        ...currentRelation,
+        favorited: payload.favorited,
+      },
+      stats: nextStats,
     }
   }
 
@@ -228,6 +286,7 @@ export function useVideoDetailPage(
 
       return {
         status: status.value,
+        rawDetail: detail.value,
         detail: detail.value
           ? {
               ...mapDetail(detail.value),
@@ -243,6 +302,7 @@ export function useVideoDetailPage(
         message: message.value,
         favoriteDialogOpen: favoriteDialogOpen.value,
         favoriteFolders: flattenFolders(favoriteStore.tree),
+        localCheckedIds: collectCheckedFolderIds(favoriteStore.tree, id),
         selectedFavoriteNodeId: selectedFavoriteNodeId.value,
         alreadyFavorite: containsVideo(favoriteStore.tree, id),
         related: related.value,
@@ -286,6 +346,8 @@ export function useVideoDetailPage(
         selectedFavoriteNodeId.value = nodeId
       },
       addFavorite,
+      saveLocalFavorites,
+      handleCloudFavoriteChanged,
       seekTo,
       resumeFromHistory,
       dismissResume,
@@ -327,6 +389,15 @@ function flattenFolders(root: FavoriteTreeNode, depth = 0): FavoriteFolderOption
     { nodeId: root.nodeId, label: root.label, depth },
     ...root.nodes.flatMap((node) => flattenFolders(node, depth + 1)),
   ]
+}
+
+function collectCheckedFolderIds(root: FavoriteTreeNode, videoId: string): string[] {
+  const ids: string[] = []
+  if (root.videoIds.includes(videoId)) ids.push(root.nodeId)
+  for (const child of root.nodes) {
+    ids.push(...collectCheckedFolderIds(child, videoId))
+  }
+  return ids
 }
 
 function containsVideo(root: FavoriteTreeNode, videoId: string): boolean {

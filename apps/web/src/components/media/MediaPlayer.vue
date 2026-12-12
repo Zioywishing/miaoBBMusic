@@ -1,23 +1,29 @@
 <script setup lang="ts">
-import { getCurrentInstance, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { RouterView, useRoute, useRouter } from 'vue-router'
-import { registerBackHandler } from '@/app/navigation/back'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { navigateBack, registerBackHandler } from '@/app/navigation/back'
 import PlayerPluginList from '@/components/PlayerPluginList.vue'
 import PlayerView from '@/pages/player/components/PlayerView.vue'
 import { useWebPlayerPage } from '@/pages/player/hooks/useWebPlayerPage'
 import { useServices } from '@/services/context'
+import { useAuthStore } from '@/stores/auth'
+import { useMediaStore } from '@/stores/media'
 import { usePlayerStore } from '@/stores/player'
 import type { VideoCardModel, VideoPartModel } from '@/types/app'
 
+const PlaybackPluginDetail = defineAsyncComponent(() => import('@/pages/plugin-detail/index.vue'))
+
 const props = withDefaults(
   defineProps<{
-    videoId: string
+    videoId?: string
     posterUrl?: string
     parts?: VideoPartModel[]
     nextRelated?: VideoCardModel | null
     autoExpand?: boolean
   }>(),
   {
+    videoId: '',
+    posterUrl: '',
     parts: () => [],
     nextRelated: null,
     autoExpand: false,
@@ -30,23 +36,96 @@ const emit = defineEmits<{
   autoExpanded: []
 }>()
 
+const services = useServices()
 const router = useRouter()
 const route = useRoute()
 const player = usePlayerStore()
-const instance = getCurrentInstance()
-const hasExternalSelectPart =
-  typeof instance?.vnode.props?.onSelectPart === 'function' ||
-  typeof instance?.vnode.props?.['onSelect-part'] === 'function'
+const mediaStore = useMediaStore()
+const authStore = useAuthStore()
 
-const { vm, actions } = useWebPlayerPage(useServices(), {
-  parts: () => props.parts,
-  nextRelated: () => props.nextRelated,
-  onSelectPart: hasExternalSelectPart
-    ? (partId) => {
-        emit('selectPart', partId)
-      }
-    : undefined,
+const activeVideoId = computed(() => props.videoId || player.session?.videoId || '')
+const activePosterUrl = computed(
+  () =>
+    props.posterUrl ||
+    (player.videoContext?.videoId === activeVideoId.value ? player.videoContext.posterUrl : '') ||
+    mediaStore.previews[activeVideoId.value]?.coverUrl ||
+    '',
+)
+const activeParts = computed<VideoPartModel[]>(() =>
+  props.parts.length
+    ? props.parts
+    : player.videoContext?.videoId === activeVideoId.value
+      ? player.videoContext.parts
+      : [],
+)
+const activeNextRelated = computed<VideoCardModel | null>(() =>
+  props.nextRelated ??
+  (player.videoContext?.videoId === activeVideoId.value ? player.videoContext.nextRelated : null),
+)
+
+const slot = ref<HTMLElement>()
+const stage = ref<HTMLElement>()
+const moving = ref(false)
+let animation: Animation | undefined
+let revision = 0
+let bgNavIntent = 0
+
+const canDock = computed(
+  () =>
+    !!player.session &&
+    !!player.dockHost &&
+    player.dockHost.isConnected &&
+    player.dockVideoId === player.session.videoId,
+)
+
+async function switchTrackInBackground(videoId: string, preferredPartId?: string) {
+  const intent = ++bgNavIntent
+  try {
+    const existingDetail =
+      player.videoContext?.videoId === videoId ? player.videoContext.detail : null
+    const detail = existingDetail ?? (await services.catalog.getVideo(videoId))
+    if (intent !== bgNavIntent || !player.session) return
+    const targetPartId =
+      (preferredPartId && detail.parts.some((p) => p.partId === preferredPartId)
+        ? preferredPartId
+        : detail.parts[0]?.partId) ?? ''
+    if (!targetPartId) return
+    const nextSession = await services.playback.create({ videoId, partId: targetPartId }, detail)
+    if (intent !== bgNavIntent || !player.session) return
+    const poster = mediaStore.previews[videoId]?.coverUrl ?? detail.coverId
+    player.setVideoContext({
+      videoId,
+      posterUrl: poster,
+      parts: detail.parts,
+      nextRelated: null,
+      detail,
+    })
+    player.replace(nextSession)
+    void services.catalog
+      .related(videoId)
+      .then((items) => {
+        if (player.videoContext?.videoId === videoId) {
+          player.setVideoContext({
+            ...player.videoContext,
+            nextRelated: items[0] ?? null,
+          })
+        }
+      })
+      .catch(() => undefined)
+  } catch {
+    // Keep current session intact on background load failure
+  }
+}
+
+const { vm, actions } = useWebPlayerPage(services, {
+  parts: () => activeParts.value,
+  nextRelated: () => activeNextRelated.value,
+  isBackground: () => isBackground.value,
   onNavigateVideo(videoId, options) {
+    if (isBackground.value) {
+      void switchTrackInBackground(videoId, options?.partId)
+      return
+    }
     const query: Record<string, string> = { play: '1' }
     if (options?.partId) query.part = options.partId
     if (options?.keepFullscreen) query.fs = '1'
@@ -54,26 +133,38 @@ const { vm, actions } = useWebPlayerPage(useServices(), {
   },
 })
 
-const slot = ref<HTMLElement>()
-const stage = ref<HTMLElement>()
-const moving = ref(false)
-let animation: Animation | undefined
-let revision = 0
-const entryPath = () => `/video/${encodeURIComponent(props.videoId)}`
+const isBackground = computed(() => !vm.value.fullscreen && !moving.value && !canDock.value)
+const teleportTarget = computed<string | HTMLElement>(() =>
+  vm.value.fullscreen || moving.value ? 'body' : canDock.value ? player.dockHost! : 'body',
+)
+const teleportDisabled = computed(() => isBackground.value)
+
+const showPluginDetail = computed(
+  () =>
+    route.meta.pluginMode === 'playback' &&
+    Boolean(route.params.pluginId) &&
+    (!isBackground.value || vm.value.fullscreen),
+)
+
+const entryPath = () => `/video/${encodeURIComponent(activeVideoId.value)}`
 
 function back() {
-  if (player.expanded) void actions.exitFullscreen()
-  else emit('close')
+  if (player.expanded) {
+    void actions.exitFullscreen()
+  } else {
+    emit('close')
+    navigateBack(router)
+  }
 }
 
 function handleSelectPart(partId: string) {
+  emit('selectPart', partId)
   void actions.selectPart(partId)
 }
 
-function applyAutoExpand() {
-  if (!props.autoExpand) return
-  if (!player.expanded) void actions.fullscreen()
-  emit('autoExpanded')
+function handleLogin() {
+  if (player.expanded) void actions.exitFullscreen()
+  void router.push('/login')
 }
 
 const removeBack = registerBackHandler(() => {
@@ -82,12 +173,44 @@ const removeBack = registerBackHandler(() => {
   return true
 })
 
+// Zero-audio-dropout visibility sync with WebPipeline
+watch(
+  () => !isBackground.value,
+  (visible) => {
+    void actions.setVisibility(visible)
+  },
+  { immediate: true },
+)
+
+// Auto-expand when ?fs=1 or pendingAutoExpand is requested
+watch(
+  () => [props.autoExpand, player.pendingAutoExpand, !!vm.value.session, vm.value.fullscreen] as const,
+  ([propAuto, storeAuto, hasSession, isFullscreen]) => {
+    if (!hasSession) return
+    if (!propAuto && !storeAuto) return
+    if (storeAuto) player.consumeAutoExpand()
+    if (!isFullscreen) {
+      void actions.fullscreen().finally(() => emit('autoExpanded'))
+    } else {
+      emit('autoExpanded')
+    }
+  },
+  { immediate: true },
+)
+
 watch(
   () => player.expanded,
   async (expanded) => {
+    if (!expanded && !canDock.value) {
+      settle()
+      return
+    }
     const element = stage.value
-    const placeholder = slot.value
-    if (!element || !placeholder) return
+    const placeholder = canDock.value ? player.dockHost : slot.value
+    if (!element || !placeholder || !placeholder.isConnected) {
+      settle()
+      return
+    }
     const current = ++revision
     const start = element.getBoundingClientRect()
     animation?.cancel()
@@ -112,7 +235,7 @@ watch(
       moving.value = false
       void nextTick(() => stage.value?.querySelector<HTMLElement>('.player-page')?.focus({ preventScroll: true }))
     }
-    if (!duration || !element.animate) {
+    if (!duration || !element.animate || (!start.width && !start.height)) {
       finish()
       return
     }
@@ -133,39 +256,52 @@ function settle() {
   moving.value = false
 }
 
-watch(
-  () => props.autoExpand,
-  (expand) => {
-    if (expand) applyAutoExpand()
-  },
-)
-
 const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)')
 onMounted(() => {
   window.addEventListener('resize', settle)
   reducedMotion?.addEventListener('change', settle)
-  applyAutoExpand()
 })
 onBeforeUnmount(() => {
+  bgNavIntent++
   settle()
   removeBack()
   window.removeEventListener('resize', settle)
   reducedMotion?.removeEventListener('change', settle)
 })
+
+defineExpose({
+  togglePlayback: actions.togglePlayback,
+  playNext: actions.playNext,
+  playPrev: actions.playPrev,
+  selectPart: handleSelectPart,
+  selectQueueItem: actions.selectQueueItem,
+  removeQueueItem: actions.removeQueueItem,
+  cyclePlayMode: actions.cyclePlayMode,
+  toggleAutoNext: actions.toggleAutoNext,
+  clearQueue: actions.clearQueue,
+  fullscreen: actions.fullscreen,
+  exitFullscreen: actions.exitFullscreen,
+})
 </script>
 
 <template>
   <div ref="slot" class="media-player-slot">
-    <Teleport to="body" :disabled="!vm.fullscreen && !moving">
-      <div ref="stage" class="media-player-stage" :class="{ expanded: vm.fullscreen || moving }">
+    <Teleport :to="teleportTarget" :disabled="teleportDisabled">
+      <div
+        ref="stage"
+        class="media-player-stage"
+        :class="{ expanded: vm.fullscreen || moving, 'is-background': isBackground }"
+      >
         <PlayerView
           v-if="vm.session"
           embedded
-          :poster-url="posterUrl"
+          :covered="isBackground"
+          :background-hidden="isBackground"
+          :poster-url="activePosterUrl"
           :session="vm.session"
           :epoch="vm.epoch"
           :fullscreen="vm.fullscreen"
-          :plugin-detail="!!route.params.pluginId"
+          :plugin-detail="showPluginDetail"
           :output-generation="vm.outputGeneration"
           :video-width="vm.videoWidth"
           :video-height="vm.videoHeight"
@@ -185,7 +321,13 @@ onBeforeUnmount(() => {
           :playback-rate-label="vm.playbackRateLabel"
           :buffered-ms="vm.bufferedMs"
           :danmaku-items="vm.danmakuItems"
+          :danmaku-count="vm.danmakuCount"
           :danmaku-settings="vm.danmakuSettings"
+          :latest-sent-danmaku="vm.latestSentDanmaku"
+          :danmaku-sending="vm.danmakuSending"
+          :danmaku-error="vm.danmakuError"
+          :danmaku-restore-draft="vm.danmakuRestoreDraft"
+          :authenticated="authStore.status === 'authenticated'"
           :audio-effects="vm.audioEffects"
           :loop-a="vm.loopA"
           :loop-b="vm.loopB"
@@ -216,6 +358,8 @@ onBeforeUnmount(() => {
           @close-plugin="router.replace(entryPath())"
           @toggle-danmaku="actions.toggleDanmaku"
           @update-danmaku="actions.updateDanmaku"
+          @send-danmaku="actions.sendDanmaku"
+          @login="handleLogin"
           @update-audio-effects="actions.updateAudioEffects"
           @set-loop-a="actions.setLoopA()"
           @set-loop-b="actions.setLoopB()"
@@ -237,9 +381,7 @@ onBeforeUnmount(() => {
             <PlayerPluginList :entry-path="entryPath()" :nodes="vm.nodes" :apply-nodes="actions.setNodes" />
           </template>
           <template #plugin-detail>
-            <RouterView v-slot="{ Component }">
-              <component :is="Component" v-if="Component" :key="String(route.params.pluginId)" />
-            </RouterView>
+            <PlaybackPluginDetail v-if="showPluginDetail" :key="String(route.params.pluginId)" />
           </template>
         </PlayerView>
       </div>
@@ -251,4 +393,5 @@ onBeforeUnmount(() => {
 .media-player-slot { position: relative; width: 100%; aspect-ratio: 16/9; background: #000; border-radius: 0.25rem; }
 .media-player-stage { position: absolute; inset: 0; width: 100%; height: 100%; overflow: clip; border-radius: 0.25rem; background: #000; color: #fff; }
 .media-player-stage.expanded { position: fixed; inset: auto; top: 0; left: 0; width: 100vw; height: 100dvh; z-index: 1000; border-radius: 0; }
+.media-player-stage.is-background { pointer-events: none; }
 </style>

@@ -15,6 +15,9 @@ export type FeedCategoryDto = 'rcmd' | 'popular' | 'music' | 'cover' | 'performa
 export type CommentSortDto = 'hot' | 'time'
 export type SpaceVideoOrderDto = 'pubdate' | 'click' | 'stow'
 export type VideoInteractActionDto = 'like' | 'unlike' | 'coin' | 'triple' | 'follow' | 'unfollow'
+export type SearchVideoOrderDto = 'totalrank' | 'click' | 'pubdate' | 'dm' | 'stow'
+export type SearchVideoDurationDto = 0 | 1 | 2 | 3 | 4
+export type DanmakuModeDto = 1 | 4 | 5
 
 export interface DanmakuSettingsDto {
   enabled: boolean
@@ -86,6 +89,64 @@ export interface EnrichedSearchPageDto {
   total: number
 }
 
+export interface SearchUserItemDto {
+  mid: string
+  name: string
+  avatarResourceId: string
+  sign: string
+  fans: number
+  videos: number
+  level: number
+  officialDesc: string | null
+  isLive: boolean
+  isFollowing: boolean
+}
+
+export interface SearchUsersPageDto {
+  items: SearchUserItemDto[]
+  page: number
+  total: number
+  nextCursor: string
+  hasMore: boolean
+}
+
+export interface CloudFavoriteFolderDto {
+  id: number
+  fid: number
+  mid: string
+  title: string
+  coverResourceId: string | null
+  mediaCount: number
+  attr: number
+  isPrivate: boolean
+  isDefault: boolean
+  favState: boolean
+}
+
+export interface CloudFavoriteVideoDto extends VideoSummaryDto {
+  invalid: boolean
+  favTime?: number | null
+}
+
+export interface CloudFavoriteResourcesPageDto {
+  folderId: number
+  title: string
+  coverResourceId: string | null
+  mediaCount: number
+  items: CloudFavoriteVideoDto[]
+  page: number
+  pageSize: number
+  hasMore: boolean
+}
+
+export interface CloudFavoriteDealResponseDto {
+  aid: number
+  addedFolderIds: number[]
+  removedFolderIds: number[]
+  favorited: boolean
+  prompt: boolean
+}
+
 export interface CommentEmoteDto {
   text: string
   url: string
@@ -148,6 +209,12 @@ export interface DanmakuItemDto {
   text: string
 }
 
+export interface DanmakuSendResponseDto {
+  cid: number
+  dmid: string
+  item: DanmakuItemDto
+}
+
 export interface HotSearchItemDto {
   keyword: string
   showName: string
@@ -182,7 +249,23 @@ type CoreMethods = Pick<
 >
 
 export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayerMethods {
-  'search.videos': { request: { query: string; cursor: string }; response: EnrichedSearchPageDto }
+  'search.videos': {
+    request: {
+      query: string
+      cursor: string
+      order?: SearchVideoOrderDto
+      duration?: SearchVideoDurationDto
+    }
+    response: EnrichedSearchPageDto
+  }
+  'search.users': {
+    request: {
+      query: string
+      cursor?: string
+      page?: number
+    }
+    response: SearchUsersPageDto
+  }
   'video.getDetail': { request: { videoId: string }; response: VideoDetailDto }
   'settings.update': { request: SettingsPatchDto; response: SettingsDto }
   'window.fullscreen': { request: { fullscreen: boolean; restore?: boolean }; response: { fullscreen: boolean; locked?: boolean } }
@@ -207,6 +290,20 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'video.interact': {
     request: { videoId?: string; action: VideoInteractActionDto; multiply?: number; selectLike?: boolean; targetMid?: string }
     response: { action: string; liked: boolean | null; coined: number | null; favorited: boolean | null; following: boolean | null; message: string | null }
+  }
+
+  // Cloud favorites (Bilibili)
+  'cloudFavorites.folders': {
+    request: { videoId?: string; aid?: number; mid?: string }
+    response: { mid: string; folders: CloudFavoriteFolderDto[] }
+  }
+  'cloudFavorites.resources': {
+    request: { folderId: number; page?: number; pageSize?: number; keyword?: string }
+    response: CloudFavoriteResourcesPageDto
+  }
+  'cloudFavorites.deal': {
+    request: { videoId?: string; aid?: number; addFolderIds?: number[]; delFolderIds?: number[] }
+    response: CloudFavoriteDealResponseDto
   }
 
   // Comments
@@ -241,6 +338,20 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'danmaku.list': {
     request: { cid?: number | string; partId?: string }
     response: { cid: number; items: DanmakuItemDto[] }
+  }
+  'danmaku.send': {
+    request: {
+      cid?: number | string
+      partId?: string
+      videoId?: string
+      bvid?: string
+      text: string
+      timeMs: number
+      color?: string | number
+      mode?: DanmakuModeDto
+      fontSize?: number
+    }
+    response: DanmakuSendResponseDto
   }
 
   // Search metadata & history

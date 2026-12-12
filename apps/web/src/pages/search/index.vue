@@ -14,7 +14,7 @@ onMounted(() => { void actions.loadMeta() })
 let firstActivation = true
 onActivated(() => {
   if (firstActivation) { firstActivation = false; return }
-  if (vm.value.status === 'idle') void actions.loadMeta()
+  if (vm.value.status === 'idle' && vm.value.userStatus === 'idle') void actions.loadMeta()
 })
 </script>
 
@@ -26,8 +26,16 @@ onActivated(() => {
       @query-change="actions.setQuery"
       @clear-query="actions.clearQuery"
       @submit="actions.submitForm"
+      @tab-change="actions.setActiveTab"
+      @order-change="actions.setOrder"
+      @duration-change="actions.setDuration"
+      @reset-filters="actions.resetFilters"
       @open-video="actions.openVideo"
+      @open-space="actions.openSpace"
+      @toggle-follow-user="actions.toggleFollowUser"
+      @go-login="actions.goLogin"
       @retry="actions.retry"
+      @load-more="actions.loadMore"
       @select-keyword="actions.selectKeyword"
       @remove-history="actions.removeHistory"
       @clear-history="actions.clearHistory"

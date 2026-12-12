@@ -14,9 +14,11 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::domain::catalog::{
-    CommentEmote, CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, FeedPage,
-    HotSearchItem, InteractResult, MediaStream, PlayStreams, SearchPage, SpaceProfile,
-    SpaceVideosPage, VideoDetail, VideoPart, VideoRelation, VideoStats, VideoSummary,
+    CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudFavoriteVideo,
+    CommentEmote, CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest,
+    DanmakuSendResult, FeedPage, HotSearchItem, InteractResult, MediaStream, PlayStreams,
+    SearchPage, SearchUserItem, SearchUsersPage, SpaceProfile, SpaceVideosPage, VideoDetail,
+    VideoPart, VideoRelation, VideoStats, VideoSummary,
 };
 use crate::infrastructure::http::webpki_client_builder;
 
@@ -289,15 +291,36 @@ impl BilibiliClient {
         page: u32,
         signer: &WbiSigner,
     ) -> Result<SearchPage, BilibiliError> {
+        self.search_videos_filtered(keyword, page, None, None, signer)
+            .await
+    }
+
+    pub async fn search_videos_filtered(
+        &self,
+        keyword: &str,
+        page: u32,
+        order: Option<&str>,
+        duration: Option<u8>,
+        signer: &WbiSigner,
+    ) -> Result<SearchPage, BilibiliError> {
         let timestamp = unix_timestamp()?;
+        let page = page.max(1);
         let page_value = page.to_string();
+        let normalized_order = match order.unwrap_or("totalrank") {
+            "click" => "click",
+            "pubdate" => "pubdate",
+            "dm" => "dm",
+            "stow" => "stow",
+            _ => "totalrank",
+        };
+        let duration_value = duration.filter(|&d| d <= 4).unwrap_or(0).to_string();
         let signed = signer.sign_at(
             &[
                 ("keyword", keyword),
                 ("page", &page_value),
                 ("search_type", "video"),
-                ("order", "totalrank"),
-                ("duration", "0"),
+                ("order", normalized_order),
+                ("duration", &duration_value),
                 ("tids", "0"),
             ],
             timestamp,
@@ -322,6 +345,52 @@ impl BilibiliClient {
             page,
             total: data.num_results,
             has_more: u64::from(page) * 20 < data.num_results,
+        })
+    }
+
+    pub async fn search_users(
+        &self,
+        keyword: &str,
+        page: u32,
+        signer: &WbiSigner,
+    ) -> Result<SearchUsersPage, BilibiliError> {
+        let timestamp = unix_timestamp()?;
+        let page = page.max(1);
+        let page_value = page.to_string();
+        let signed = signer.sign_at(
+            &[
+                ("keyword", keyword),
+                ("page", &page_value),
+                ("search_type", "bili_user"),
+            ],
+            timestamp,
+        );
+        let response: ApiResponse<SearchUsersData> = self
+            .client
+            .get(self.api_url("/x/web-interface/wbi/search/type"))
+            .query(&parse_signed_query(&signed))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.optional_data()?.unwrap_or_default();
+        let items: Vec<SearchUserItem> = data
+            .result
+            .into_iter()
+            .filter(|raw| !raw.mid.trim().is_empty())
+            .map(SearchUserItem::from)
+            .collect();
+        let has_more = if data.num_pages > 0 {
+            u64::from(page) < data.num_pages && !items.is_empty()
+        } else {
+            u64::from(page) * 20 < data.num_results && !items.is_empty()
+        };
+        Ok(SearchUsersPage {
+            items,
+            page,
+            total: data.num_results,
+            has_more,
         })
     }
 
@@ -1380,6 +1449,276 @@ impl BilibiliClient {
         Ok(results)
     }
 
+    pub async fn cloud_favorite_folders(
+        &self,
+        up_mid: &str,
+        rid: Option<u64>,
+    ) -> Result<Vec<CloudFavoriteFolder>, BilibiliError> {
+        let up_mid = up_mid.trim();
+        if up_mid.is_empty() {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        let response: ApiResponse<CloudFavFoldersData> = if let Some(aid) =
+            rid.filter(|&value| value > 0)
+        {
+            self.client
+                .get(self.api_url("/x/v3/fav/folder/created/list-all"))
+                .query(&[
+                    ("up_mid", up_mid.to_owned()),
+                    ("type", "2".to_owned()),
+                    ("rid", aid.to_string()),
+                ])
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?
+        } else {
+            self.client
+                .get(self.api_url("/x/v3/fav/folder/created/list"))
+                .query(&[
+                    ("pn", "1".to_owned()),
+                    ("ps", "50".to_owned()),
+                    ("up_mid", up_mid.to_owned()),
+                ])
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?
+        };
+        let Some(data) = response.optional_data()? else {
+            return Ok(Vec::new());
+        };
+        Ok(data
+            .list
+            .into_iter()
+            .filter(|folder| folder.id > 0)
+            .map(|raw| {
+                let mid = if raw.mid.trim().is_empty() {
+                    up_mid.to_owned()
+                } else {
+                    raw.mid
+                };
+                let cover_url = raw
+                    .cover
+                    .map(normalize_image_url)
+                    .filter(|url| !url.is_empty());
+                let intro = raw
+                    .intro
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty());
+                CloudFavoriteFolder {
+                    id: raw.id,
+                    fid: raw.fid,
+                    mid,
+                    title: raw.title,
+                    intro,
+                    cover_url,
+                    media_count: raw.media_count,
+                    attr: raw.attr,
+                    is_private: (raw.attr & 1) == 1,
+                    is_default: ((raw.attr >> 1) & 1) == 0,
+                    fav_state: raw.fav_state == 1,
+                }
+            })
+            .collect())
+    }
+
+    pub async fn cloud_favorite_resources(
+        &self,
+        folder_id: u64,
+        page: u32,
+        page_size: u32,
+        keyword: Option<&str>,
+    ) -> Result<CloudFavoriteResourcesPage, BilibiliError> {
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 20);
+        let mut query = vec![
+            ("media_id", folder_id.to_string()),
+            ("pn", page.to_string()),
+            ("ps", page_size.to_string()),
+            ("platform", "web".to_owned()),
+        ];
+        if let Some(kw) = keyword.map(str::trim).filter(|kw| !kw.is_empty()) {
+            query.push(("keyword", kw.to_owned()));
+        }
+        let response: ApiResponse<CloudFavResourcesData> = self
+            .client
+            .get(self.api_url("/x/v3/fav/resource/list"))
+            .query(&query)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.optional_data()?.unwrap_or_default();
+        let (resolved_folder_id, title, cover_url, media_count) = match data.info {
+            Some(info) => (
+                if info.id > 0 { info.id } else { folder_id },
+                info.title,
+                info.cover
+                    .map(normalize_image_url)
+                    .filter(|url| !url.is_empty()),
+                info.media_count,
+            ),
+            None => (folder_id, String::new(), None, 0),
+        };
+        let items: Vec<CloudFavoriteVideo> = data
+            .medias
+            .into_iter()
+            .map(CloudFavoriteVideo::from)
+            .collect();
+        Ok(CloudFavoriteResourcesPage {
+            folder_id: resolved_folder_id,
+            title,
+            cover_url,
+            media_count,
+            items,
+            page,
+            page_size,
+            has_more: data.has_more,
+        })
+    }
+
+    pub async fn cloud_favorite_deal(
+        &self,
+        aid: u64,
+        add_folder_ids: &[u64],
+        del_folder_ids: &[u64],
+    ) -> Result<CloudFavoriteDealResult, BilibiliError> {
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let add_ids: Vec<u64> = add_folder_ids
+            .iter()
+            .copied()
+            .filter(|&id| id > 0)
+            .collect();
+        let del_ids: Vec<u64> = del_folder_ids
+            .iter()
+            .copied()
+            .filter(|&id| id > 0)
+            .collect();
+        if add_ids.is_empty() && del_ids.is_empty() {
+            return Ok(CloudFavoriteDealResult {
+                aid,
+                added_folder_ids: Vec::new(),
+                removed_folder_ids: Vec::new(),
+                favorited: false,
+                prompt: false,
+            });
+        }
+        let add_csv = add_ids
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let del_csv = del_ids
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let params = vec![
+            ("rid", aid.to_string()),
+            ("type", "2".to_owned()),
+            ("add_media_ids", add_csv),
+            ("del_media_ids", del_csv),
+            ("platform", "web".to_owned()),
+            ("csrf", csrf),
+        ];
+        let response: ApiResponse<CloudFavDealData> =
+            self.post_form("/x/v3/fav/resource/deal", &params).await?;
+        let data = response.optional_data()?;
+        let prompt = data.map(|d| d.prompt).unwrap_or(false);
+        let favorited = !add_ids.is_empty();
+        Ok(CloudFavoriteDealResult {
+            aid,
+            added_folder_ids: add_ids,
+            removed_folder_ids: del_ids,
+            favorited,
+            prompt,
+        })
+    }
+
+    pub async fn send_danmaku(
+        &self,
+        request: &DanmakuSendRequest,
+    ) -> Result<DanmakuSendResult, BilibiliError> {
+        let trimmed = request.text.trim();
+        let char_len = trimmed.chars().count();
+        if char_len == 0 || char_len > 100 {
+            return Err(BilibiliError::Api {
+                code: 36701,
+                message: "弹幕长度必须在 1 到 100 字之间".into(),
+            });
+        }
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let mode = match request.mode {
+            4 => 4,
+            5 => 5,
+            _ => 1,
+        };
+        let font_size = if request.font_size == 0 {
+            25
+        } else {
+            request.font_size
+        };
+        let color_int = request.color & 0x00FF_FFFF;
+        let now_dur = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let now_secs = now_dur.as_secs();
+        let rnd = now_dur.as_micros().to_string();
+        let mut params = vec![
+            ("type", "1".to_owned()),
+            ("oid", request.cid.to_string()),
+            ("msg", trimmed.to_owned()),
+            ("progress", request.time_ms.to_string()),
+            ("color", color_int.to_string()),
+            ("fontsize", font_size.to_string()),
+            ("pool", "0".to_owned()),
+            ("mode", mode.to_string()),
+            ("rnd", rnd),
+            ("csrf", csrf),
+        ];
+        if let Some(bvid) = request
+            .bvid
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            params.push(("bvid", bvid.to_owned()));
+        }
+        let response: ApiResponse<DanmakuPostData> =
+            self.post_form("/x/v2/dm/post", &params).await?;
+        let data = response.optional_data()?;
+        let dmid = data
+            .and_then(|d| {
+                let s = d.dmid_str.trim();
+                if !s.is_empty() {
+                    Some(s.to_owned())
+                } else if d.dmid > 0 {
+                    Some(d.dmid.to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| format!("{}-{now_secs}", request.cid));
+        let item = DanmakuItem {
+            id: dmid.clone(),
+            time_ms: request.time_ms,
+            mode,
+            font_size,
+            color: format!("#{:06x}", color_int),
+            timestamp: now_secs,
+            text: trimmed.to_owned(),
+        };
+        Ok(DanmakuSendResult {
+            cid: request.cid,
+            dmid,
+            item,
+        })
+    }
+
     fn api_url(&self, path: &str) -> String {
         format!("{}{path}", self.api_origin.trim_end_matches('/'))
     }
@@ -1664,6 +2003,15 @@ fn value_to_u64(value: Option<Value>) -> Option<u64> {
     }
 }
 
+fn value_to_bool(value: Option<Value>) -> bool {
+    match value {
+        Some(Value::Bool(flag)) => flag,
+        Some(Value::Number(num)) => num.as_i64().unwrap_or(0) != 0,
+        Some(Value::String(s)) => matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true"),
+        _ => false,
+    }
+}
+
 fn extract_rcmd_reason(value: Option<Value>) -> Option<String> {
     match value? {
         Value::String(s) => {
@@ -1729,6 +2077,19 @@ impl<T> ApiResponse<T> {
             });
         }
         Ok(())
+    }
+
+    fn optional_data(self) -> Result<Option<T>, BilibiliError> {
+        if self.code == -101 {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        if self.code != 0 {
+            return Err(BilibiliError::Api {
+                code: self.code,
+                message: self.message,
+            });
+        }
+        Ok(self.data)
     }
 }
 
@@ -2573,4 +2934,222 @@ fn parse_duration_ms(value: &str) -> u64 {
         _ => 0,
     };
     seconds * 1_000
+}
+
+#[derive(Default, Deserialize)]
+struct SearchUsersData {
+    #[serde(rename = "numResults", default, deserialize_with = "deserialize_u64_lenient")]
+    num_results: u64,
+    #[serde(rename = "numPages", default, deserialize_with = "deserialize_u64_lenient")]
+    num_pages: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    result: Vec<SearchUserRaw>,
+}
+
+#[derive(Deserialize)]
+struct SearchUserRaw {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    mid: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    uname: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    upic: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    usign: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    fans: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    videos: u64,
+    #[serde(default)]
+    level: u32,
+    #[serde(default)]
+    is_live: i32,
+    #[serde(default)]
+    official_verify: Option<OfficialVerifyRaw>,
+    #[serde(default)]
+    is_follow: Option<Value>,
+    #[serde(default)]
+    is_following: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct OfficialVerifyRaw {
+    #[serde(rename = "type", default)]
+    verify_type: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    desc: String,
+}
+
+impl From<SearchUserRaw> for SearchUserItem {
+    fn from(raw: SearchUserRaw) -> Self {
+        let official_desc = raw
+            .official_verify
+            .filter(|verify| verify.verify_type >= 0 && !verify.desc.trim().is_empty())
+            .map(|verify| verify.desc.trim().to_owned());
+        Self {
+            mid: raw.mid,
+            name: strip_html(&raw.uname),
+            avatar_url: normalize_image_url(raw.upic),
+            sign: raw.usign,
+            fans: raw.fans,
+            videos: raw.videos,
+            level: raw.level,
+            official_desc,
+            is_live: raw.is_live == 1,
+            is_following: value_to_bool(raw.is_following.or(raw.is_follow)),
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct CloudFavFoldersData {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    list: Vec<CloudFavFolderRaw>,
+}
+
+#[derive(Deserialize)]
+struct CloudFavFolderRaw {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    id: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    fid: u64,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    mid: String,
+    #[serde(default)]
+    attr: u32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default)]
+    cover: Option<String>,
+    #[serde(default)]
+    intro: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    media_count: u64,
+    #[serde(default)]
+    fav_state: i32,
+}
+
+#[derive(Default, Deserialize)]
+struct CloudFavResourcesData {
+    #[serde(default)]
+    info: Option<CloudFavInfoRaw>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    medias: Vec<CloudFavMediaRaw>,
+    #[serde(default)]
+    has_more: bool,
+}
+
+#[derive(Deserialize)]
+struct CloudFavInfoRaw {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default)]
+    cover: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    media_count: u64,
+}
+
+#[derive(Deserialize)]
+struct CloudFavMediaRaw {
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    id: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    bvid: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    bv_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    cover: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    duration: u64,
+    #[serde(default)]
+    upper: Option<CloudFavUpperRaw>,
+    #[serde(default)]
+    cnt_info: Option<CloudFavCntInfoRaw>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    pubtime: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    fav_time: Option<u64>,
+    #[serde(default)]
+    attr: i32,
+}
+
+#[derive(Deserialize)]
+struct CloudFavUpperRaw {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    mid: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+    #[serde(default)]
+    face: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CloudFavCntInfoRaw {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    play: u64,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    danmaku: Option<u64>,
+}
+
+impl From<CloudFavMediaRaw> for CloudFavoriteVideo {
+    fn from(raw: CloudFavMediaRaw) -> Self {
+        let bvid = if !raw.bvid.trim().is_empty() {
+            raw.bvid
+        } else {
+            raw.bv_id
+        };
+        let invalid =
+            raw.attr != 0 || raw.title.trim() == "已失效视频" || bvid.trim().is_empty();
+        let (creator, author_id, author_avatar) = match raw.upper {
+            Some(upper) => (
+                upper.name,
+                (!upper.mid.trim().is_empty() && upper.mid.trim() != "0").then_some(upper.mid),
+                upper
+                    .face
+                    .map(normalize_image_url)
+                    .filter(|url| !url.is_empty()),
+            ),
+            None => (String::new(), None, None),
+        };
+        let (play_count, danmaku_count) = match raw.cnt_info {
+            Some(cnt) => (cnt.play, cnt.danmaku),
+            None => (0, None),
+        };
+        Self {
+            summary: VideoSummary {
+                bvid,
+                title: raw.title,
+                creator,
+                duration_ms: raw.duration * 1_000,
+                play_count,
+                cover_url: normalize_image_url(raw.cover),
+                aid: raw.id,
+                author_id,
+                author_avatar,
+                danmaku_count,
+                pubdate: raw.pubtime,
+                rcmd_reason: None,
+            },
+            invalid,
+            fav_time: raw.fav_time,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct CloudFavDealData {
+    #[serde(default)]
+    prompt: bool,
+}
+
+#[derive(Default, Deserialize)]
+struct DanmakuPostData {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    dmid: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    dmid_str: String,
 }

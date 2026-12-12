@@ -6,6 +6,11 @@ export type AuthStatus = 'anonymous' | 'waiting' | 'authenticated' | 'expired'
 export type JobStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'failed'
 export type ThemeMode = 'system' | 'light' | 'dark'
 export type AudioEffectsPresetModel = 'flat' | 'vocal' | 'live' | 'pop' | 'rock' | 'bass' | 'edm' | 'custom'
+export type SearchTab = 'video' | 'user'
+export type SearchOrder = 'totalrank' | 'click' | 'pubdate' | 'dm' | 'stow'
+export type SearchVideoOrder = SearchOrder
+export type SearchDuration = 0 | 1 | 2 | 3 | 4
+export type SearchVideoDuration = SearchDuration
 
 export interface AudioEffectsState {
   enabled: boolean
@@ -109,6 +114,29 @@ export interface SearchResultModel {
   videos: VideoCardModel[]
   nextCursor: string
   total: number
+}
+
+export interface SearchUserItem {
+  mid: string
+  name: string
+  avatarId: string
+  sign: string
+  fans: number
+  videos: number
+  level: number
+  officialDesc: string | null
+  isLive: boolean
+  isFollowing: boolean
+}
+
+export type SearchUserModel = SearchUserItem
+
+export interface SearchUsersPageModel {
+  items: SearchUserItem[]
+  page: number
+  total: number
+  nextCursor: string
+  hasMore: boolean
 }
 
 export interface FavoriteTreeNode {

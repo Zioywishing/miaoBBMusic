@@ -229,3 +229,132 @@ it('uses touch-friendly tap to reveal/hide controls without pausing and double-t
   view.unmount()
   expect(vi.getTimerCount()).toBe(0)
 })
+
+it('never freezes seekPhase on external epoch jump, pending timeout, or orphaned pointerup (UXO P0-4)', async () => {
+  vi.useFakeTimers()
+  const view = mount(PlayerView, { props, global: { stubs: { WebVideoSurface: true } }, attachTo: document.body })
+  const slider = view.get('[aria-label="播放进度"]')
+
+  // 1. Pending seek followed by external epoch jump to distant timestamp (e.g. comment timestamp 0:05)
+  await slider.trigger('pointerdown')
+  ;(slider.element as HTMLInputElement).value = '40000'
+  await slider.trigger('input')
+  await slider.trigger('change')
+  expect((slider.element as HTMLInputElement).value).toBe('40000')
+  await view.setProps({ epoch: 2, session: { ...session, positionMs: 5000, positionLabel: '0:05' } })
+  expect((slider.element as HTMLInputElement).value).toBe('5000')
+
+  // 2. Pending seek whose target never arrives clears after 1200ms safety fallback
+  await slider.trigger('pointerdown')
+  ;(slider.element as HTMLInputElement).value = '48000'
+  await slider.trigger('input')
+  await slider.trigger('change')
+  expect((slider.element as HTMLInputElement).value).toBe('48000')
+  await vi.advanceTimersByTimeAsync(1250)
+  expect((slider.element as HTMLInputElement).value).toBe('5000')
+
+  // 3. Orphaned drag (pointerdown on slider, pointerup outside window without change) resets cleanly
+  await slider.trigger('pointerdown')
+  ;(slider.element as HTMLInputElement).value = '30000'
+  await slider.trigger('input')
+  expect((slider.element as HTMLInputElement).value).toBe('30000')
+  window.dispatchEvent(new Event('pointerup'))
+  await vi.advanceTimersByTimeAsync(100)
+  expect((slider.element as HTMLInputElement).value).toBe('5000')
+
+  view.unmount()
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('provides unified settings hub with drill-down and non-blocking LoopPanel shortcuts (UXO P0-1/P1-1/P1-2)', async () => {
+  const view = mount(PlayerView, {
+    props: {
+      ...props,
+      danmakuCount: 5,
+      authenticated: true,
+    },
+    global: { stubs: { WebVideoSurface: true } },
+    attachTo: document.body,
+  })
+
+  // Open unified settings hub
+  await view.get('[aria-label="播放器设置"]').trigger('click')
+  expect(view.get('[role="dialog"]').attributes('aria-label')).toBe('播放器设置')
+  expect(view.find('.hub-volume').exists()).toBe(true)
+  expect(view.text()).toContain('弹幕设置与发送')
+  expect(view.text()).toContain('均衡器与音效')
+  expect(view.text()).toContain('A-B 区间循环')
+
+  // Drill down into Danmaku panel (narrow player shows composer inside panel) and return via back button
+  await view.findAll('.hub-row').find((item) => item.text().includes('弹幕设置与发送'))!.trigger('click')
+  expect(view.text()).toContain('共 5 条弹幕')
+  expect(view.find('.danmaku-composer').exists()).toBe(true)
+  await view.get('[aria-label="返回设置列表"]').trigger('click')
+  expect(view.get('[role="dialog"]').attributes('aria-label')).toBe('播放器设置')
+
+  // Drill down into LoopPanel and verify A/B/X/Space shortcuts remain live (non-blocking sidebar!)
+  await view.findAll('.hub-row').find((item) => item.text().includes('A-B 区间循环'))!.trigger('click')
+  await view.trigger('keydown', { key: 'a' })
+  await view.trigger('keydown', { key: 'b' })
+  await view.trigger('keydown', { key: 'x' })
+  await view.trigger('keydown', { key: ' ' })
+  expect(view.emitted('setLoopA')).toHaveLength(1)
+  expect(view.emitted('setLoopB')).toHaveLength(1)
+  expect(view.emitted('clearLoop')).toHaveLength(1)
+  expect(view.emitted('toggle')).toHaveLength(1)
+
+  view.unmount()
+})
+
+it('hides duplicate back button and title when embedded inline, showing them in fullscreen (UXO P1-3)', async () => {
+  const view = mount(PlayerView, {
+    props: { ...props, embedded: true, fullscreen: false },
+    global: { stubs: { WebVideoSurface: true } },
+    attachTo: document.body,
+  })
+  expect(view.find('.overlay-top [aria-label="返回"]').exists()).toBe(false)
+  expect(view.find('.overlay-top .top-title').exists()).toBe(false)
+
+  await view.setProps({ fullscreen: true })
+  expect(view.find('.overlay-top [aria-label="返回"]').exists()).toBe(true)
+  expect(view.find('.overlay-top .top-title').text()).toContain('Video')
+
+  view.unmount()
+})
+
+it('supports inline DanmakuComposer in fullscreen with shortcut isolation, auto-hide lock, and error draft restore', async () => {
+  vi.useFakeTimers()
+  const view = mount(PlayerView, {
+    props: {
+      ...props,
+      fullscreen: true,
+      authenticated: true,
+      danmakuRestoreDraft: null,
+    },
+    global: { stubs: { WebVideoSurface: true } },
+    attachTo: document.body,
+  })
+
+  const input = view.get('.danmaku-composer .composer-input')
+  await input.trigger('focusin')
+  // Auto-hide timer must NOT hide controls while typing danmaku
+  await vi.advanceTimersByTimeAsync(4000)
+  expect(view.classes()).not.toContain('controls-hidden')
+
+  // Typing Space inside input must NOT toggle video playback
+  await input.trigger('keydown', { key: ' ' })
+  expect(view.emitted('toggle')).toBeUndefined()
+
+  // Submit danmaku payload
+  await input.setValue('神仙翻唱！')
+  await view.get('.danmaku-composer [aria-label="发送弹幕"]').trigger('click')
+  expect(view.emitted('sendDanmaku')).toEqual([[{ text: '神仙翻唱！', color: '#FFFFFF', mode: 1 }]])
+  expect((input.element as HTMLInputElement).value).toBe('')
+
+  // Failed send restores draft text via danmakuRestoreDraft prop
+  await view.setProps({ danmakuRestoreDraft: { token: 1, text: '神仙翻唱！' } })
+  expect((input.element as HTMLInputElement).value).toBe('神仙翻唱！')
+
+  view.unmount()
+  expect(vi.getTimerCount()).toBe(0)
+})

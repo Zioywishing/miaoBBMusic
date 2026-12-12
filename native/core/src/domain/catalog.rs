@@ -188,3 +188,86 @@ pub struct HotSearchItem {
     pub icon: Option<String>,
     pub position: u32,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudFavoriteFolder {
+    pub id: u64,
+    pub fid: u64,
+    pub mid: String,
+    pub title: String,
+    pub intro: Option<String>,
+    pub cover_url: Option<String>,
+    pub media_count: u64,
+    pub attr: u32,
+    pub is_private: bool,
+    pub is_default: bool,
+    pub fav_state: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudFavoriteVideo {
+    pub summary: VideoSummary,
+    pub invalid: bool,
+    pub fav_time: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudFavoriteResourcesPage {
+    pub folder_id: u64,
+    pub title: String,
+    pub cover_url: Option<String>,
+    pub media_count: u64,
+    pub items: Vec<CloudFavoriteVideo>,
+    pub page: u32,
+    pub page_size: u32,
+    pub has_more: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudFavoriteDealResult {
+    pub aid: u64,
+    pub added_folder_ids: Vec<u64>,
+    pub removed_folder_ids: Vec<u64>,
+    pub favorited: bool,
+    pub prompt: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DanmakuSendRequest {
+    pub cid: u64,
+    pub bvid: Option<String>,
+    pub text: String,
+    pub time_ms: u64,
+    pub color: u32,
+    pub mode: u8,
+    pub font_size: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DanmakuSendResult {
+    pub cid: u64,
+    pub dmid: String,
+    pub item: DanmakuItem,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchUserItem {
+    pub mid: String,
+    pub name: String,
+    pub avatar_url: String,
+    pub sign: String,
+    pub fans: u64,
+    pub videos: u64,
+    pub level: u32,
+    pub official_desc: Option<String>,
+    pub is_live: bool,
+    pub is_following: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchUsersPage {
+    pub items: Vec<SearchUserItem>,
+    pub page: u32,
+    pub total: u64,
+    pub has_more: bool,
+}

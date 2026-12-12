@@ -2,9 +2,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use miaobb_native_core::domain::catalog::{
-    CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, FeedPage, HotSearchItem,
-    InteractResult, SearchPage, SpaceProfile, SpaceVideosPage, VideoDetail, VideoPart,
-    VideoRelation, VideoStats, VideoSummary,
+    CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudFavoriteVideo,
+    CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest,
+    DanmakuSendResult, FeedPage, HotSearchItem, InteractResult, SearchPage, SearchUserItem,
+    SearchUsersPage, SpaceProfile, SpaceVideosPage, VideoDetail, VideoPart, VideoRelation,
+    VideoStats, VideoSummary,
 };
 use miaobb_native_core::infrastructure::bilibili::QrLogin;
 
@@ -414,6 +416,211 @@ impl SourceAdapter for FixtureSource {
             format!("{term} Live"),
             format!("{term} 纯享"),
         ])
+    }
+
+    async fn search_filtered(
+        &self,
+        _query: &str,
+        page: u32,
+        order: Option<&str>,
+        duration: Option<u8>,
+    ) -> Result<SearchPage, SourceError> {
+        let mut all = videos();
+        if let Some(bucket) = duration {
+            all.retain(|item| match bucket {
+                1 => item.duration_ms < 600_000,
+                2 => (600_000..1_800_000).contains(&item.duration_ms),
+                3 => (1_800_000..3_600_000).contains(&item.duration_ms),
+                4 => item.duration_ms >= 3_600_000,
+                _ => true,
+            });
+        }
+        match order {
+            Some("click") => all.sort_by(|a, b| b.play_count.cmp(&a.play_count)),
+            Some("pubdate") => all.sort_by(|a, b| b.pubdate.cmp(&a.pubdate)),
+            Some("dm") => all.sort_by(|a, b| b.danmaku_count.cmp(&a.danmaku_count)),
+            _ => {}
+        }
+        let total = all.len() as u64;
+        let page = page.max(1);
+        let start = ((page - 1) * 6) as usize;
+        let items: Vec<_> = all.into_iter().skip(start).take(6).collect();
+        let has_more = u64::from(page) * 6 < total && !items.is_empty();
+        Ok(SearchPage {
+            items,
+            page,
+            total,
+            has_more,
+        })
+    }
+
+    async fn search_users(&self, query: &str, page: u32) -> Result<SearchUsersPage, SourceError> {
+        let page = page.max(1);
+        let items = if page == 1 {
+            vec![
+                SearchUserItem {
+                    mid: "10001".into(),
+                    name: format!("{query} · 音乐现场"),
+                    avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+                    sign: "高质量现场演出精选".into(),
+                    fans: 128_000,
+                    videos: 42,
+                    level: 6,
+                    official_desc: Some("知名音乐UP主".into()),
+                    is_live: false,
+                    is_following: false,
+                },
+                SearchUserItem {
+                    mid: "10002".into(),
+                    name: "城市留声机".into(),
+                    avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+                    sign: "黑胶与不插电现场".into(),
+                    fans: 64_500,
+                    videos: 19,
+                    level: 5,
+                    official_desc: None,
+                    is_live: true,
+                    is_following: false,
+                },
+            ]
+        } else {
+            Vec::new()
+        };
+        Ok(SearchUsersPage {
+            total: 2,
+            has_more: false,
+            items,
+            page,
+        })
+    }
+
+    async fn cloud_favorite_folders(
+        &self,
+        up_mid: &str,
+        rid: Option<u64>,
+    ) -> Result<Vec<CloudFavoriteFolder>, SourceError> {
+        let cover = rid.is_none().then(|| "https://i0.hdslb.com/bfs/archive/fixture.jpg".into());
+        Ok(vec![
+            CloudFavoriteFolder {
+                id: 3_709_891_227,
+                fid: 37_098_912,
+                mid: up_mid.to_owned(),
+                title: "默认收藏夹".into(),
+                intro: Some("常用现场歌单".into()),
+                cover_url: cover.clone(),
+                media_count: 4,
+                attr: 0,
+                is_private: false,
+                is_default: true,
+                fav_state: rid.is_some(),
+            },
+            CloudFavoriteFolder {
+                id: 3_709_891_228,
+                fid: 37_098_913,
+                mid: up_mid.to_owned(),
+                title: "深夜不插电".into(),
+                intro: Some("私密歌单".into()),
+                cover_url: cover,
+                media_count: 2,
+                attr: 3,
+                is_private: true,
+                is_default: false,
+                fav_state: false,
+            },
+        ])
+    }
+
+    async fn cloud_favorite_resources(
+        &self,
+        folder_id: u64,
+        page: u32,
+        page_size: u32,
+        keyword: Option<&str>,
+    ) -> Result<CloudFavoriteResourcesPage, SourceError> {
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 20);
+        let mut items: Vec<CloudFavoriteVideo> = videos()
+            .into_iter()
+            .take(3)
+            .enumerate()
+            .map(|(index, summary)| CloudFavoriteVideo {
+                summary,
+                invalid: false,
+                fav_time: Some(1_700_000_000 + index as u64 * 60),
+            })
+            .collect();
+        items.push(CloudFavoriteVideo {
+            summary: VideoSummary {
+                bvid: "BV1EXPIRED000".into(),
+                title: "已失效视频".into(),
+                creator: "已注销".into(),
+                duration_ms: 0,
+                play_count: 0,
+                cover_url: String::new(),
+                aid: Some(999_999),
+                author_id: None,
+                author_avatar: None,
+                danmaku_count: None,
+                pubdate: None,
+                rcmd_reason: None,
+            },
+            invalid: true,
+            fav_time: Some(1_699_000_000),
+        });
+        if let Some(kw) = keyword.map(str::trim).filter(|s| !s.is_empty()) {
+            items.retain(|item| item.summary.title.contains(kw));
+        }
+        let media_count = items.len() as u64;
+        let start = ((page - 1) * page_size) as usize;
+        let page_items: Vec<_> = items.into_iter().skip(start).take(page_size as usize).collect();
+        let has_more = u64::from(page) * u64::from(page_size) < media_count && !page_items.is_empty();
+        Ok(CloudFavoriteResourcesPage {
+            folder_id,
+            title: "默认收藏夹".into(),
+            cover_url: Some("https://i0.hdslb.com/bfs/archive/fixture.jpg".into()),
+            media_count,
+            items: page_items,
+            page,
+            page_size,
+            has_more,
+        })
+    }
+
+    async fn cloud_favorite_deal(
+        &self,
+        aid: u64,
+        add_folder_ids: &[u64],
+        del_folder_ids: &[u64],
+    ) -> Result<CloudFavoriteDealResult, SourceError> {
+        Ok(CloudFavoriteDealResult {
+            aid,
+            added_folder_ids: add_folder_ids.to_vec(),
+            removed_folder_ids: del_folder_ids.to_vec(),
+            favorited: !add_folder_ids.is_empty(),
+            prompt: false,
+        })
+    }
+
+    async fn send_danmaku(
+        &self,
+        request: &DanmakuSendRequest,
+    ) -> Result<DanmakuSendResult, SourceError> {
+        let dmid = format!("fixture-dm-{}-{}", request.cid, request.time_ms);
+        let color = format!("#{:06x}", request.color & 0x00FF_FFFF);
+        let item = DanmakuItem {
+            id: dmid.clone(),
+            time_ms: request.time_ms,
+            mode: request.mode,
+            font_size: if request.font_size == 0 { 25 } else { request.font_size },
+            color,
+            timestamp: 1_700_000_200,
+            text: request.text.trim().to_owned(),
+        };
+        Ok(DanmakuSendResult {
+            cid: request.cid,
+            dmid,
+            item,
+        })
     }
 
     fn session(&self) -> Option<String> {

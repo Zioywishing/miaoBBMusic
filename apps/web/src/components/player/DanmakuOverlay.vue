@@ -13,8 +13,10 @@ const props = withDefaults(
     playing: boolean
     rate?: number
     settings: DanmakuSettings
+    backgroundHidden?: boolean
+    latestSent?: DanmakuOverlayItem | null
   }>(),
-  { rate: 1 },
+  { rate: 1, backgroundHidden: false, latestSent: null },
 )
 
 interface ActiveScrollBullet {
@@ -27,6 +29,7 @@ interface ActiveScrollBullet {
   x: number
   y: number
   speedPxPerSec: number
+  isSelf: boolean
 }
 
 interface ActiveFixedBullet {
@@ -39,6 +42,7 @@ interface ActiveFixedBullet {
   position: 'top' | 'bottom'
   y: number
   expiresAtMs: number
+  isSelf: boolean
 }
 
 const FONT_FAMILY = 'system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif'
@@ -151,7 +155,7 @@ function measureTextWidth(text: string, fontPx: number): number {
   return Math.ceil(ctx.measureText(text).width)
 }
 
-function pickScrollLane(itemWidth: number, speedPxPerSec: number): number {
+function pickScrollLane(itemWidth: number, speedPxPerSec: number, force = false): number {
   const lanes = maxLanes()
   let bestLane = -1
   let bestClearance = -Infinity
@@ -188,10 +192,11 @@ function pickScrollLane(itemWidth: number, speedPxPerSec: number): number {
     }
   }
 
-  return bestClearance >= 0 ? bestLane : -1
+  if (bestClearance >= 0) return bestLane
+  return force ? Math.max(0, bestLane) : -1
 }
 
-function pickFixedLane(position: 'top' | 'bottom'): number {
+function pickFixedLane(position: 'top' | 'bottom', force = false): number {
   const lanes = maxLanes()
   const occupied = new Set<number>()
   for (const bullet of activeFixed) {
@@ -200,10 +205,10 @@ function pickFixedLane(position: 'top' | 'bottom'): number {
   for (let lane = 0; lane < lanes; lane++) {
     if (!occupied.has(lane)) return lane
   }
-  return -1
+  return force ? 0 : -1
 }
 
-function spawnItem(item: DanmakuOverlayItem) {
+function spawnItem(item: DanmakuOverlayItem, forceImmediate = false) {
   if (!cssWidth || !cssHeight) return
   if (spawnedIds.has(item.id)) return
 
@@ -215,23 +220,26 @@ function spawnItem(item: DanmakuOverlayItem) {
   const isBottom = mode === 4
   const isTop = mode === 5
 
-  if (isScroll && props.settings.blockScroll) return
-  if (isTop && props.settings.blockTop) return
-  if (isBottom && props.settings.blockBottom) return
+  if (!forceImmediate) {
+    if (isScroll && props.settings.blockScroll) return
+    if (isTop && props.settings.blockTop) return
+    if (isBottom && props.settings.blockBottom) return
+  }
   if (!isScroll && !isTop && !isBottom) return
 
   const fontPx = computeItemFontPx(item)
   const width = measureTextWidth(text, fontPx)
   const color = normalizeColor(item.color)
   const rowHeight = lineHeight()
+  const isSelf = item.isSelf === true
 
   if (isScroll) {
-    if (activeScroll.length >= MAX_ACTIVE_SCROLL) return
+    if (!forceImmediate && activeScroll.length >= MAX_ACTIVE_SCROLL) return
     const speedPxPerSec = ((cssWidth + width) / BASE_SCROLL_DURATION_S) * effectiveSpeed()
-    const lane = pickScrollLane(width, speedPxPerSec)
+    const lane = pickScrollLane(width, speedPxPerSec, forceImmediate)
     if (lane < 0) return
 
-    const elapsedSec = Math.max(0, (simTimeMs - item.timeMs) / 1000)
+    const elapsedSec = forceImmediate ? 0 : Math.max(0, (simTimeMs - item.timeMs) / 1000)
     const x = cssWidth - elapsedSec * speedPxPerSec
     if (x + width <= 0) return
 
@@ -246,16 +254,18 @@ function spawnItem(item: DanmakuOverlayItem) {
       x,
       y: lane * rowHeight + 4,
       speedPxPerSec,
+      isSelf,
     })
     return
   }
 
   const position: 'top' | 'bottom' = isTop ? 'top' : 'bottom'
-  const lane = pickFixedLane(position)
+  const lane = pickFixedLane(position, forceImmediate)
   if (lane < 0) return
 
   const durationMs = BASE_FIXED_DURATION_MS / clamp(props.settings.speed, 0.6, 1.6)
-  const expiresAtMs = item.timeMs + durationMs
+  const baseTime = forceImmediate ? Math.max(simTimeMs, item.timeMs) : item.timeMs
+  const expiresAtMs = baseTime + durationMs
   if (expiresAtMs <= simTimeMs) return
 
   const y = position === 'top'
@@ -273,7 +283,22 @@ function spawnItem(item: DanmakuOverlayItem) {
     position,
     y,
     expiresAtMs,
+    isSelf,
   })
+}
+
+function injectBullet(item: DanmakuOverlayItem) {
+  const selfItem: DanmakuOverlayItem = { ...item, isSelf: true }
+  if (!sortedItems.some((existing) => existing.id === selfItem.id)) {
+    const insertAt = binarySearchIndex(selfItem.timeMs)
+    sortedItems.splice(insertAt, 0, selfItem)
+    if (insertAt <= nextIndex) nextIndex += 1
+  }
+  if (!props.backgroundHidden && props.settings.enabled) {
+    spawnItem(selfItem, true)
+    drawFrame()
+    startLoopIfNeeded()
+  }
 }
 
 function advanceState(dtSec: number) {
@@ -306,47 +331,59 @@ function advanceState(dtSec: number) {
   }
 }
 
+function drawSelfBorder(x: number, y: number, width: number, fontPx: number) {
+  if (!ctx) return
+  ctx.save()
+  ctx.lineWidth = 1
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)'
+  ctx.strokeRect(x - 6, y - 3, width + 12, fontPx + 6)
+  ctx.restore()
+}
+
 function drawFrame() {
   if (!ctx || !canvasRef.value) return
   clearCanvas()
-  if (!props.settings.enabled || (!activeScroll.length && !activeFixed.length)) return
+  if (props.backgroundHidden || !props.settings.enabled || (!activeScroll.length && !activeFixed.length)) return
 
   ctx.save()
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
   ctx.globalAlpha = clamp(props.settings.opacity, 0.2, 1)
   ctx.textBaseline = 'top'
   ctx.lineJoin = 'round'
-  ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)'
 
   const rowHeight = lineHeight()
   const maxVisibleBottom = cssHeight * clamp(props.settings.area, 0.25, 1)
 
   for (const bullet of activeScroll) {
-    if (props.settings.blockScroll) continue
-    if (bullet.y + rowHeight * 0.5 > maxVisibleBottom) continue
+    if (props.settings.blockScroll && !bullet.isSelf) continue
+    if (bullet.y + rowHeight * 0.5 > maxVisibleBottom && !bullet.isSelf) continue
     ctx.font = `600 ${bullet.fontPx}px ${FONT_FAMILY}`
     ctx.lineWidth = Math.max(2, Math.round(bullet.fontPx * 0.11))
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)'
     ctx.fillStyle = bullet.color
     ctx.strokeText(bullet.text, bullet.x, bullet.y)
     ctx.fillText(bullet.text, bullet.x, bullet.y)
+    if (bullet.isSelf) drawSelfBorder(bullet.x, bullet.y, bullet.width, bullet.fontPx)
   }
 
   for (const bullet of activeFixed) {
-    if (bullet.position === 'top' && props.settings.blockTop) continue
-    if (bullet.position === 'bottom' && props.settings.blockBottom) continue
+    if (bullet.position === 'top' && props.settings.blockTop && !bullet.isSelf) continue
+    if (bullet.position === 'bottom' && props.settings.blockBottom && !bullet.isSelf) continue
     const x = Math.max(8, (cssWidth - bullet.width) / 2)
     ctx.font = `600 ${bullet.fontPx}px ${FONT_FAMILY}`
     ctx.lineWidth = Math.max(2, Math.round(bullet.fontPx * 0.11))
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)'
     ctx.fillStyle = bullet.color
     ctx.strokeText(bullet.text, x, bullet.y)
     ctx.fillText(bullet.text, x, bullet.y)
+    if (bullet.isSelf) drawSelfBorder(x, bullet.y, bullet.width, bullet.fontPx)
   }
 
   ctx.restore()
 }
 
 function tick(timestamp: number) {
-  if (!props.settings.enabled || !props.playing) {
+  if (props.backgroundHidden || !props.settings.enabled || !props.playing) {
     rafId = 0
     return
   }
@@ -364,7 +401,7 @@ function tick(timestamp: number) {
 }
 
 function startLoopIfNeeded() {
-  if (!props.settings.enabled) {
+  if (props.backgroundHidden || !props.settings.enabled) {
     stopLoop()
     resetBulletsForPosition(props.positionMs)
     return
@@ -407,8 +444,30 @@ watch(
 )
 
 watch(
+  () => props.latestSent,
+  (item) => {
+    if (item) injectBullet(item)
+  },
+)
+
+watch(
+  () => props.backgroundHidden,
+  (hidden) => {
+    if (hidden) {
+      stopLoop()
+      resetBulletsForPosition(props.positionMs)
+    } else {
+      resizeCanvas()
+      resetBulletsForPosition(props.positionMs)
+      startLoopIfNeeded()
+    }
+  },
+)
+
+watch(
   () => props.positionMs,
   (nextPos) => {
+    if (props.backgroundHidden) return
     const pos = Number.isFinite(nextPos) ? Math.max(0, nextPos) : 0
     const backwardJump = pos < lastPositionPropMs - SEEK_BACKWARD_THRESHOLD_MS
     const forwardJump = Math.abs(pos - simTimeMs) > SEEK_FORWARD_THRESHOLD_MS
@@ -484,6 +543,8 @@ onBeforeUnmount(() => {
   motionQuery = null
   ctx = null
 })
+
+defineExpose({ injectBullet })
 </script>
 
 <template>

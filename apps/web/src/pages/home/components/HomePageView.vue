@@ -101,8 +101,9 @@ function onCategoryChange(value: string | number) {
 .category-tabs { display: inline-flex; flex-wrap: nowrap; width: max-content; font-size: .82rem; }
 .refresh-btn { flex-shrink: 0; font-size: .82rem; white-space: nowrap; }
 .inline-banner { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .6rem .9rem; border: 1px solid var(--line); border-radius: .25rem; background: var(--soft); font-size: .8rem; color: var(--muted); }
-.feed-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(15.5rem, 1fr)); gap: 1.75rem 1.25rem; }
-.feed-skeleton { display: grid; gap: .6rem; min-width: 0; align-content: start; }
+.feed-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(15.5rem, 1fr)); gap: 1.75rem 1.25rem; contain: layout style; }
+.feed-grid > :deep(.video-tile) { content-visibility: auto; contain-intrinsic-size: auto 16rem; }
+.feed-skeleton { display: grid; gap: .6rem; min-width: 0; align-content: start; contain: layout style; content-visibility: auto; contain-intrinsic-size: auto 16rem; }
 .feed-footer { display: flex; justify-content: center; padding: 1.25rem 0 .5rem; }
 .load-more-btn { min-width: 8rem; font-size: .82rem; }
 .feed-end { text-align: center; padding: 1.25rem 0 .5rem; font-size: .75rem; color: var(--muted); }
@@ -111,6 +112,7 @@ function onCategoryChange(value: string | number) {
   .home-toolbar { gap: .6rem; }
   .refresh-btn { padding: .4rem .65rem; font-size: .78rem; }
   .feed-grid { grid-template-columns: 1fr; gap: 1.25rem; }
-  .feed-skeleton { grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; align-items: start; }
+  .feed-grid > :deep(.video-tile) { contain-intrinsic-size: auto 5.5rem; }
+  .feed-skeleton { grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; align-items: start; contain-intrinsic-size: auto 5.5rem; }
 }
 </style>

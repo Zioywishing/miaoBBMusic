@@ -1,17 +1,33 @@
 <script setup lang="ts">
+import DanmakuComposer from '@/components/player/DanmakuComposer.vue'
 import { UiSegmented, UiSlider, UiSwitch } from '@/components/ui'
-import type { DanmakuSettings } from '@/types/danmaku'
+import type { DanmakuMode, DanmakuSettings } from '@/types/danmaku'
 
-const props = withDefaults(
+withDefaults(
   defineProps<{
     modelValue: DanmakuSettings
     count?: number
+    showComposer?: boolean
+    authenticated?: boolean
+    sending?: boolean
+    error?: string
+    restoreDraft?: { token: number; text: string } | null
   }>(),
-  { count: 0 },
+  {
+    count: 0,
+    showComposer: false,
+    authenticated: true,
+    sending: false,
+    error: '',
+    restoreDraft: null,
+  },
 )
 
 const emit = defineEmits<{
   'update:modelValue': [patch: Partial<DanmakuSettings>]
+  sendDanmaku: [payload: { text: string; color: string; mode: DanmakuMode }]
+  composerFocusChange: [focused: boolean]
+  login: []
 }>()
 
 const AREA_OPTIONS = [
@@ -39,6 +55,19 @@ function update(patch: Partial<DanmakuSettings>) {
         @update:model-value="update({ enabled: $event })"
       />
     </header>
+
+    <div v-if="showComposer" class="composer-slot">
+      <DanmakuComposer
+        variant="panel"
+        :authenticated="authenticated"
+        :sending="sending"
+        :error="error"
+        :restore-draft="restoreDraft"
+        @send="emit('sendDanmaku', $event)"
+        @focus-change="emit('composerFocusChange', $event)"
+        @login="emit('login')"
+      />
+    </div>
 
     <div class="panel-body" :class="{ 'is-disabled': !modelValue.enabled }">
       <div class="control-block">
@@ -168,6 +197,11 @@ function update(patch: Partial<DanmakuSettings>) {
   color: var(--muted);
   font-size: 0.7rem;
   font-variant-numeric: tabular-nums;
+}
+
+.composer-slot {
+  padding-bottom: 0.75rem;
+  border-bottom: 1px solid var(--line);
 }
 
 .panel-body {

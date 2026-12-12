@@ -484,4 +484,23 @@ describe('page hooks', () => {
     scope.stop(); reply(); await second
     expect(visited).not.toHaveBeenCalled()
   })
+
+  it('reuses a live attached session on return without overwriting paused playbackIntent', async () => {
+    const services = await setup()
+    const playerStore = usePlayerStore()
+    const seed = await services.playback.create({ videoId: 'video-1', partId: 'video-1-part-2' })
+    playerStore.replace({ ...seed, playing: false, positionMs: 22_000 })
+    playerStore.attached = true
+    playerStore.playbackIntent = false
+    const createSpy = vi.spyOn(services.playback, 'create')
+
+    const page = useVideoDetailPage(services, 'video-1', () => undefined)
+    await page.actions.load()
+    await page.actions.autoplay()
+
+    expect(createSpy).not.toHaveBeenCalled()
+    expect(page.vm.value.playbackStarted).toBe(true)
+    expect(playerStore.playbackIntent).toBe(false)
+    expect(playerStore.session?.positionMs).toBe(22_000)
+  })
 })

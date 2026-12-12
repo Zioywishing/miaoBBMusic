@@ -1,4 +1,4 @@
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch, watchEffect } from 'vue'
 import { normalizeAudioEffects } from '@/playback/AudioEffectsChain'
 import type { NativeServices } from '@/services/NativeServices'
 import type {
@@ -10,12 +10,11 @@ import type {
 import type { MobileMediaCommand } from '@/hybrid/MobileHost'
 import type { AutoNextTarget } from '@/pages/player/types'
 import { useHistoryStore } from '@/stores/history'
-import { useMediaStore } from '@/stores/media'
 import { usePlayerStore } from '@/stores/player'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
-import type { VideoCardModel, VideoPartModel } from '@/types/app'
-import type { DanmakuOverlayItem, DanmakuSettings } from '@/types/danmaku'
+import { AppError, type VideoCardModel, type VideoPartModel } from '@/types/app'
+import type { DanmakuMode, DanmakuOverlayItem, DanmakuSettings } from '@/types/danmaku'
 import type { PlayMode } from '@/types/queue'
 
 export const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2] as const
@@ -36,8 +35,26 @@ const PLAY_MODE_TOAST: Record<PlayMode, string> = {
 export interface UseWebPlayerPageOptions {
   parts?: () => VideoPartModel[]
   nextRelated?: () => VideoCardModel | null
+  isBackground?: () => boolean
   onSelectPart?: (partId: string) => void | Promise<void>
   onNavigateVideo?: (videoId: string, options?: { partId?: string; keepFullscreen?: boolean }) => void
+}
+
+function mapDanmakuSendError(error: unknown): string {
+  const code = error instanceof AppError ? error.code : String(error instanceof Error ? error.message : error)
+  if (code.includes('AUTH_REQUIRED') || code.includes('-101') || code.includes('AUTH_EXPIRED')) {
+    return '请先登录 B 站账号'
+  }
+  if (code.includes('36703') || code.includes('RATE_LIMIT')) {
+    return '发送过于频繁，请稍后再试'
+  }
+  if (code.includes('36704')) {
+    return '该视频禁止发送弹幕'
+  }
+  if (code.includes('36701') || code.includes('36702') || code.includes('INVALID_DANMAKU')) {
+    return '弹幕内容或长度不符合规范'
+  }
+  return '弹幕发送失败，请重试'
 }
 
 export function useWebPlayerPage(services: NativeServices, options: UseWebPlayerPageOptions = {}) {
@@ -45,7 +62,6 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   const settingsStore = useSettingsStore()
   const queueStore = useQueueStore()
   const historyStore = useHistoryStore()
-  const mediaStore = useMediaStore()
 
   const snapshot = ref<WebPlayerSnapshot>()
   const volume = ref(1)
@@ -60,6 +76,11 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   // Danmaku state
   const danmakuItems = ref<DanmakuOverlayItem[]>([])
   const danmakuSettings = computed(() => settingsStore.settings.danmaku)
+  const latestSentDanmaku = ref<DanmakuOverlayItem | null>(null)
+  const sentDanmakuCount = ref(0)
+  const danmakuSending = ref(false)
+  const danmakuError = ref('')
+  const danmakuRestoreDraft = ref<{ token: number; text: string } | null>(null)
   let danmakuRequestId = 0
 
   // Audio effects (10-band EQ) state
@@ -155,8 +176,33 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     return snapshot.value?.durationMs || store.session?.durationMs || 0
   }
 
+  let lastSessionMeta: {
+    videoId: string
+    partId: string
+    title: string
+    authorName: string
+    authorId: string | null
+    coverId: string
+    durationMs: number
+  } | null = null
+
+  function rememberSessionMeta() {
+    const s = store.session
+    if (!s) return
+    lastSessionMeta = {
+      videoId: s.videoId,
+      partId: s.partId,
+      title: s.title,
+      authorName: s.authorName,
+      authorId: store.videoContext?.videoId === s.videoId ? (store.videoContext.detail?.authorId ?? null) : null,
+      coverId: store.videoContext?.videoId === s.videoId ? store.videoContext.posterUrl : '',
+      durationMs: s.durationMs,
+    }
+  }
+
   function saveWatchHistory(force = false, explicitPositionMs?: number) {
-    const session = store.session
+    rememberSessionMeta()
+    const session = store.session ?? lastSessionMeta
     if (!session) return
     const pos = Math.max(0, Math.round(explicitPositionMs ?? currentPositionMs()))
     if (pos <= 1000 && !force) return
@@ -165,13 +211,20 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     if (!force && now - lastHistorySaveTime < HISTORY_SAVE_INTERVAL_MS) return
     lastHistorySaveTime = now
 
-    const coverId = mediaStore.previews[session.videoId]?.coverUrl ?? ''
+    const coverId =
+      store.videoContext?.videoId === session.videoId
+        ? store.videoContext.posterUrl
+        : (lastSessionMeta?.videoId === session.videoId ? lastSessionMeta.coverId : '')
+    const authorId =
+      store.videoContext?.videoId === session.videoId
+        ? (store.videoContext.detail?.authorId ?? null)
+        : (lastSessionMeta?.videoId === session.videoId ? lastSessionMeta.authorId : null)
     historyStore.upsertWatchHistory({
       videoId: session.videoId,
       partId: session.partId,
       title: session.title,
       authorName: session.authorName,
-      authorId: null,
+      authorId,
       coverId,
       durationMs: session.durationMs,
       positionMs: pos,
@@ -187,18 +240,15 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
         coverId: coverId || undefined,
         durationMs: session.durationMs,
         positionMs: pos,
-      }).then((result) => {
-        if (Array.isArray(result?.items) && result.items.length > 0) {
-          historyStore.setWatchHistory(result.items)
-        } else if (result?.item && typeof result.item.videoId === 'string' && result.item.videoId) {
-          historyStore.upsertWatchHistory(result.item)
-        }
       }).catch(() => {})
     }
   }
 
   async function loadDanmaku(partId?: string) {
     const reqId = ++danmakuRequestId
+    latestSentDanmaku.value = null
+    sentDanmakuCount.value = 0
+    danmakuError.value = ''
     if (!partId || !services.danmaku?.list) {
       danmakuItems.value = []
       return
@@ -243,6 +293,10 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   }
 
   function startAutoNextCountdown(target: AutoNextTarget) {
+    if (options.isBackground?.()) {
+      navigateToTarget(target)
+      return
+    }
     cancelAutoNext()
     autoNextTarget.value = target
     autoNextSeconds.value = AUTO_NEXT_SECONDS
@@ -264,8 +318,9 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     }
     const session = store.session
     if (!session || !services.playback?.create) return
+    const prepared = store.videoContext?.videoId === session.videoId ? (store.videoContext.detail ?? undefined) : undefined
     try {
-      const next = await services.playback.create({ videoId: session.videoId, partId })
+      const next = await services.playback.create({ videoId: session.videoId, partId }, prepared)
       store.replace(next)
     } catch (error) {
       await report(error)
@@ -567,6 +622,12 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       showHudToast(`倍速 ${value}×`)
       return action(() => services.player.rate(value))
     },
+    setVisibility(visible: boolean) {
+      if (typeof services.player?.visibility === 'function') {
+        return services.player.visibility(visible).catch(() => undefined)
+      }
+      return Promise.resolve(undefined)
+    },
     toggleDanmaku() {
       const nextEnabled = !settingsStore.settings.danmaku.enabled
       actions.updateDanmaku({ enabled: nextEnabled })
@@ -577,6 +638,59 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       settingsStore.patch({ danmaku: next })
       if (services.settings?.update) {
         void services.settings.update({ danmaku: next }).catch(() => {})
+      }
+    },
+    async sendDanmaku(payload: { text: string; color?: string; mode?: DanmakuMode }) {
+      const session = store.session
+      const trimmed = payload.text.trim()
+      if (!session || !trimmed || trimmed.length > 100 || danmakuSending.value) return false
+
+      const wasDisabled = !settingsStore.settings.danmaku.enabled
+      if (wasDisabled) {
+        actions.updateDanmaku({ enabled: true })
+      }
+
+      const timeMs = Math.max(0, Math.round(currentPositionMs()))
+      const color = payload.color ?? '#FFFFFF'
+      const mode: DanmakuMode = payload.mode ?? 1
+      const optimistic: DanmakuOverlayItem = {
+        id: `local-${crypto.randomUUID()}`,
+        timeMs,
+        mode,
+        fontSize: 25,
+        color,
+        text: trimmed,
+        isSelf: true,
+      }
+
+      latestSentDanmaku.value = optimistic
+      sentDanmakuCount.value += 1
+      danmakuSending.value = true
+      danmakuError.value = ''
+
+      try {
+        if (typeof services.danmaku?.send === 'function') {
+          await services.danmaku.send({
+            cid: session.partId,
+            partId: session.partId,
+            videoId: session.videoId,
+            bvid: session.videoId,
+            text: trimmed,
+            timeMs,
+            color,
+            mode,
+            fontSize: 25,
+          })
+        }
+        showHudToast(wasDisabled ? '已发送（已开启弹幕）' : '弹幕已发送')
+        return true
+      } catch (error) {
+        sentDanmakuCount.value = Math.max(0, sentDanmakuCount.value - 1)
+        danmakuError.value = mapDanmakuSendError(error)
+        danmakuRestoreDraft.value = { token: Date.now(), text: trimmed }
+        return false
+      } finally {
+        danmakuSending.value = false
       }
     },
     async updateAudioEffects(patch: Partial<AudioEffectsConfig>) {
@@ -810,6 +924,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     clearLoopState(false)
     cancelAutoNext()
     if (mounted) {
+      store.attached = !!store.session
       if (systemMedia && store.session) {
         systemMedia.metadata = new MediaMetadata({ title: store.session.title, artist: store.session.authorName })
       }
@@ -819,6 +934,42 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
 
   watch(() => store.session?.partId, (partId) => {
     if (mounted) void loadDanmaku(partId)
+  })
+
+  const bufferedMs = computed(() => {
+    const ranges = snapshot.value?.readyRanges
+    if (!ranges) return 0
+    const audioEnd = ranges[0]?.[1] ?? 0
+    const videoEnd = ranges[1]?.[1] ?? 0
+    const endUs = audioEnd > 0 && videoEnd > 0 ? Math.min(audioEnd, videoEnd) : Math.max(audioEnd, videoEnd)
+    return Math.max(0, endUs / 1000)
+  })
+
+  const canPrev = computed(() => {
+    const parts = currentParts()
+    const partIndex = parts.findIndex((p) => p.partId === store.session?.partId)
+    return partIndex > 0 || queueStore.hasPrev
+  })
+
+  const canNext = computed(() => {
+    const parts = currentParts()
+    const partIndex = parts.findIndex((p) => p.partId === store.session?.partId)
+    return (partIndex >= 0 && partIndex + 1 < parts.length) || queueStore.hasNext || !!options.nextRelated?.()
+  })
+
+  const playbackBuffering = computed(
+    () => opening.value || ['preparing', 'seeking', 'buffering'].includes(snapshot.value?.state ?? ''),
+  )
+
+  watchEffect(() => {
+    rememberSessionMeta()
+    store.syncRuntime({
+      buffering: playbackBuffering.value,
+      playbackError: message.value,
+      loopActive: loopA.value !== null && loopB.value !== null,
+      canPrev: canPrev.value,
+      canNext: canNext.value,
+    })
   })
 
   onUnmounted(() => {
@@ -849,27 +1000,6 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     void services.player.stop().finally(() => services.player.detachVideo()).catch(() => {})
   })
 
-  const bufferedMs = computed(() => {
-    const ranges = snapshot.value?.readyRanges
-    if (!ranges) return 0
-    const audioEnd = ranges[0]?.[1] ?? 0
-    const videoEnd = ranges[1]?.[1] ?? 0
-    const endUs = audioEnd > 0 && videoEnd > 0 ? Math.min(audioEnd, videoEnd) : Math.max(audioEnd, videoEnd)
-    return Math.max(0, endUs / 1000)
-  })
-
-  const canPrev = computed(() => {
-    const parts = currentParts()
-    const partIndex = parts.findIndex((p) => p.partId === store.session?.partId)
-    return partIndex > 0 || queueStore.hasPrev
-  })
-
-  const canNext = computed(() => {
-    const parts = currentParts()
-    const partIndex = parts.findIndex((p) => p.partId === store.session?.partId)
-    return (partIndex >= 0 && partIndex + 1 < parts.length) || queueStore.hasNext || !!options.nextRelated?.()
-  })
-
   return {
     actions,
     vm: computed(() => ({
@@ -891,7 +1021,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       audioQuality: selection.value?.audioQuality ?? 0,
       fullscreen: store.expanded,
       qualityPending: opening.value,
-      playbackBuffering: opening.value || ['preparing', 'seeking', 'buffering'].includes(snapshot.value?.state ?? ''),
+      playbackBuffering: playbackBuffering.value,
       waitReason: snapshot.value?.waitReason ?? undefined,
       playbackError: message.value,
       playbackFailed: snapshot.value?.state === 'error',
@@ -906,7 +1036,12 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       edges: edges.value,
       graphRevision: snapshot.value?.graphRevision ?? 0,
       danmakuItems: danmakuItems.value,
+      danmakuCount: danmakuItems.value.length + sentDanmakuCount.value,
       danmakuSettings: danmakuSettings.value,
+      latestSentDanmaku: latestSentDanmaku.value,
+      danmakuSending: danmakuSending.value,
+      danmakuError: danmakuError.value,
+      danmakuRestoreDraft: danmakuRestoreDraft.value,
       audioEffects: audioEffects.value,
       loopA: loopA.value,
       loopB: loopB.value,

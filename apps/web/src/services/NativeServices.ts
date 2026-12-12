@@ -1,11 +1,14 @@
 import { normalizeAudioEffects } from '@/playback/AudioEffectsChain'
 import { WebPipeline } from '@/playback/WebPipeline'
 import type {
+  CloudFavoriteFolderDto,
+  CloudFavoriteVideoDto,
   CommentItemDto,
   CoreSnapshotDto,
   DanmakuItemDto,
   EnrichedSearchPageDto,
   HotSearchItemDto,
+  SearchUserItemDto,
   SettingsDto,
   SettingsPatchDto,
   SpaceProfileDto,
@@ -38,13 +41,23 @@ import {
   type FavoriteTreeNode,
   type FavoriteVideoModel,
   type PlayerSession,
+  type SearchDuration,
+  type SearchOrder,
   type SearchResultModel,
+  type SearchUserItem,
+  type SearchUsersPageModel,
   type ThemeMode,
   type VideoCardModel,
   type VideoDetailModel,
   type VideoInteractInput,
   type VideoInteractResult,
 } from '@/types/app'
+import type {
+  CloudFavoriteDealResult,
+  CloudFavoriteFolder,
+  CloudFavoriteResourceItem,
+  CloudFavoriteResourcesPageModel,
+} from '@/types/cloudFavorites'
 import type {
   CommentEmoteMap,
   CommentModel,
@@ -56,6 +69,8 @@ import {
   DEFAULT_DANMAKU_SETTINGS,
   type DanmakuListModel,
   type DanmakuOverlayItem,
+  type DanmakuSendInput,
+  type DanmakuSendResult,
   type DanmakuSettings,
 } from '@/types/danmaku'
 import type { FeedCategory, FeedPageModel } from '@/types/feed'
@@ -100,6 +115,45 @@ function mapDetail(dto: VideoDetailDto): VideoDetailModel {
 
 function mapSearch(dto: EnrichedSearchPageDto): SearchResultModel {
   return { videos: dto.items.map(mapVideo), nextCursor: dto.nextCursor, total: dto.total }
+}
+
+function mapSearchUser(dto: SearchUserItemDto): SearchUserItem {
+  return {
+    mid: dto.mid,
+    name: dto.name,
+    avatarId: dto.avatarResourceId,
+    sign: dto.sign,
+    fans: dto.fans,
+    videos: dto.videos,
+    level: dto.level,
+    officialDesc: dto.officialDesc ?? null,
+    isLive: Boolean(dto.isLive),
+    isFollowing: Boolean(dto.isFollowing),
+  }
+}
+
+function mapCloudFavoriteFolder(dto: CloudFavoriteFolderDto): CloudFavoriteFolder {
+  return {
+    id: dto.id,
+    fid: dto.fid,
+    mid: dto.mid,
+    title: dto.title,
+    coverId: dto.coverResourceId ?? null,
+    mediaCount: dto.mediaCount,
+    attr: dto.attr,
+    isPrivate: Boolean(dto.isPrivate),
+    isDefault: Boolean(dto.isDefault),
+    favState: Boolean(dto.favState),
+  }
+}
+
+function mapCloudFavoriteVideo(dto: CloudFavoriteVideoDto): CloudFavoriteResourceItem {
+  const item: CloudFavoriteResourceItem = {
+    ...mapVideo(dto),
+    invalid: Boolean(dto.invalid),
+  }
+  if (dto.favTime !== undefined) item.favTime = dto.favTime
+  return item
 }
 
 function mapFavorite(dto: FavoriteNodeDto): FavoriteTreeNode {
@@ -284,6 +338,7 @@ export class NativeServices {
   readonly player = {
     reportOutputFailure: (error: string) => this.webPipeline.request('player.reportOutputFailure', { error }),
     fullscreen: (fullscreen: boolean, restore = false) => this.webPipeline.request('player.fullscreen', { fullscreen, restore }),
+    visibility: (visible: boolean) => this.webPipeline.request('player.visibility', { visible }),
     attachVideo: () => this.#videoReady ??= this.webPipeline.request('player.attachVideo', {}).catch(error => { this.#videoReady = undefined; throw error }),
     detachVideo: async () => { this.#videoReady = undefined; return this.webPipeline.request('player.detachVideo', {}) },
     layout: (rect: { x: number; y: number; width: number; height: number; visible: boolean }) => this.webPipeline.request('player.videoLayout', rect),
@@ -382,8 +437,28 @@ export class NativeServices {
   }
 
   readonly catalog = {
-    search: (input: { keyword: string; cursor: string }): Promise<SearchResultModel> =>
-      call(async () => mapSearch(await this.#transport.request('search.videos', { query: input.keyword, cursor: input.cursor }))),
+    search: (input: { keyword: string; cursor: string; order?: SearchOrder; duration?: SearchDuration }): Promise<SearchResultModel> =>
+      call(async () => mapSearch(await this.#transport.request('search.videos', {
+        query: input.keyword,
+        cursor: input.cursor,
+        ...(input.order !== undefined ? { order: input.order } : {}),
+        ...(input.duration !== undefined ? { duration: input.duration } : {}),
+      }))),
+    searchUsers: (input: { keyword: string; cursor?: string; page?: number }): Promise<SearchUsersPageModel> =>
+      call(async () => {
+        const dto = await this.#transport.request('search.users', {
+          query: input.keyword,
+          ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+          ...(input.page !== undefined ? { page: input.page } : {}),
+        })
+        return {
+          items: dto.items.map(mapSearchUser),
+          page: dto.page,
+          total: dto.total,
+          nextCursor: dto.nextCursor,
+          hasMore: dto.hasMore,
+        }
+      }),
     getVideo: (videoId: string): Promise<VideoDetailModel> =>
       call(async () => mapDetail(await this.#transport.request('video.getDetail', { videoId }))),
     detail: (videoId: string): Promise<VideoDetailModel> =>
@@ -392,6 +467,33 @@ export class NativeServices {
       call(async () => (await this.#transport.request('video.related', { videoId })).items.map(mapVideo)),
     interact: (params: VideoInteractInput): Promise<VideoInteractResult> =>
       call(() => this.#transport.request('video.interact', params)),
+  }
+
+  readonly cloudFavorites = {
+    folders: (input: { videoId?: string; aid?: number; mid?: string } = {}): Promise<{ mid: string; folders: CloudFavoriteFolder[] }> =>
+      call(async () => {
+        const dto = await this.#transport.request('cloudFavorites.folders', input)
+        return {
+          mid: dto.mid,
+          folders: dto.folders.map(mapCloudFavoriteFolder),
+        }
+      }),
+    resources: (input: { folderId: number; page?: number; pageSize?: number; keyword?: string }): Promise<CloudFavoriteResourcesPageModel> =>
+      call(async () => {
+        const dto = await this.#transport.request('cloudFavorites.resources', input)
+        return {
+          folderId: dto.folderId,
+          title: dto.title,
+          coverId: dto.coverResourceId ?? null,
+          mediaCount: dto.mediaCount,
+          items: dto.items.map(mapCloudFavoriteVideo),
+          page: dto.page,
+          pageSize: dto.pageSize,
+          hasMore: dto.hasMore,
+        }
+      }),
+    deal: (input: { videoId?: string; aid?: number; addFolderIds?: number[]; delFolderIds?: number[] }): Promise<CloudFavoriteDealResult> =>
+      call(() => this.#transport.request('cloudFavorites.deal', input)),
   }
 
   readonly comments = {
@@ -452,6 +554,25 @@ export class NativeServices {
         return {
           cid: dto.cid,
           items: dto.items.map(mapDanmakuItem),
+        }
+      }),
+    send: (input: DanmakuSendInput): Promise<DanmakuSendResult> =>
+      call(async () => {
+        const dto = await this.#transport.request('danmaku.send', {
+          ...(input.cid !== undefined ? { cid: input.cid } : {}),
+          ...(input.partId !== undefined ? { partId: input.partId } : {}),
+          ...(input.videoId !== undefined ? { videoId: input.videoId } : {}),
+          ...(input.bvid !== undefined ? { bvid: input.bvid } : {}),
+          text: input.text,
+          timeMs: Math.max(0, Math.round(input.timeMs)),
+          ...(input.color !== undefined ? { color: input.color } : {}),
+          ...(input.mode !== undefined ? { mode: input.mode } : {}),
+          ...(input.fontSize !== undefined ? { fontSize: input.fontSize } : {}),
+        })
+        return {
+          cid: dto.cid,
+          dmid: dto.dmid,
+          item: { ...mapDanmakuItem(dto.item), isSelf: true },
         }
       }),
   }

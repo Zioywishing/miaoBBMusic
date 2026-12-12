@@ -1,7 +1,9 @@
 use async_trait::async_trait;
 use miaobb_native_core::domain::catalog::{
-    CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, FeedPage, HotSearchItem,
-    InteractResult, SearchPage, SpaceProfile, SpaceVideosPage, VideoDetail, VideoSummary,
+    CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CommentItem,
+    CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, FeedPage,
+    HotSearchItem, InteractResult, SearchPage, SearchUsersPage, SpaceProfile, SpaceVideosPage,
+    VideoDetail, VideoSummary,
 };
 use miaobb_native_core::infrastructure::bilibili::{
     BilibiliClient, BilibiliError, LoginPollState, QrLogin,
@@ -174,6 +176,38 @@ pub trait SourceAdapter: Send + Sync {
     async fn danmaku_list(&self, cid: u64) -> Result<Vec<DanmakuItem>, SourceError>;
     async fn search_hot(&self) -> Result<Vec<HotSearchItem>, SourceError>;
     async fn search_suggest(&self, term: &str) -> Result<Vec<String>, SourceError>;
+    async fn search_filtered(
+        &self,
+        query: &str,
+        page: u32,
+        _order: Option<&str>,
+        _duration: Option<u8>,
+    ) -> Result<SearchPage, SourceError> {
+        self.search(query, page).await
+    }
+    async fn search_users(&self, query: &str, page: u32) -> Result<SearchUsersPage, SourceError>;
+    async fn cloud_favorite_folders(
+        &self,
+        up_mid: &str,
+        rid: Option<u64>,
+    ) -> Result<Vec<CloudFavoriteFolder>, SourceError>;
+    async fn cloud_favorite_resources(
+        &self,
+        folder_id: u64,
+        page: u32,
+        page_size: u32,
+        keyword: Option<&str>,
+    ) -> Result<CloudFavoriteResourcesPage, SourceError>;
+    async fn cloud_favorite_deal(
+        &self,
+        aid: u64,
+        add_folder_ids: &[u64],
+        del_folder_ids: &[u64],
+    ) -> Result<CloudFavoriteDealResult, SourceError>;
+    async fn send_danmaku(
+        &self,
+        request: &DanmakuSendRequest,
+    ) -> Result<DanmakuSendResult, SourceError>;
     fn session(&self) -> Option<String>;
     fn logout(&self);
 }
@@ -528,6 +562,65 @@ impl SourceAdapter for BilibiliSource {
 
     async fn search_suggest(&self, term: &str) -> Result<Vec<String>, SourceError> {
         Ok(self.client.search_suggest(term).await?)
+    }
+
+    async fn search_filtered(
+        &self,
+        query: &str,
+        page: u32,
+        order: Option<&str>,
+        duration: Option<u8>,
+    ) -> Result<SearchPage, SourceError> {
+        let signer = self.client.get_wbi_signer().await?;
+        Ok(self
+            .client
+            .search_videos_filtered(query, page, order, duration, &signer)
+            .await?)
+    }
+
+    async fn search_users(&self, query: &str, page: u32) -> Result<SearchUsersPage, SourceError> {
+        let signer = self.client.get_wbi_signer().await?;
+        Ok(self.client.search_users(query, page, &signer).await?)
+    }
+
+    async fn cloud_favorite_folders(
+        &self,
+        up_mid: &str,
+        rid: Option<u64>,
+    ) -> Result<Vec<CloudFavoriteFolder>, SourceError> {
+        Ok(self.client.cloud_favorite_folders(up_mid, rid).await?)
+    }
+
+    async fn cloud_favorite_resources(
+        &self,
+        folder_id: u64,
+        page: u32,
+        page_size: u32,
+        keyword: Option<&str>,
+    ) -> Result<CloudFavoriteResourcesPage, SourceError> {
+        Ok(self
+            .client
+            .cloud_favorite_resources(folder_id, page, page_size, keyword)
+            .await?)
+    }
+
+    async fn cloud_favorite_deal(
+        &self,
+        aid: u64,
+        add_folder_ids: &[u64],
+        del_folder_ids: &[u64],
+    ) -> Result<CloudFavoriteDealResult, SourceError> {
+        Ok(self
+            .client
+            .cloud_favorite_deal(aid, add_folder_ids, del_folder_ids)
+            .await?)
+    }
+
+    async fn send_danmaku(
+        &self,
+        request: &DanmakuSendRequest,
+    ) -> Result<DanmakuSendResult, SourceError> {
+        Ok(self.client.send_danmaku(request).await?)
     }
 
     fn session(&self) -> Option<String> {

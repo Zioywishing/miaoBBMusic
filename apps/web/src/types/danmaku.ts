@@ -1,3 +1,5 @@
+export type DanmakuMode = 1 | 4 | 5
+
 export interface DanmakuOverlayItem {
   id: string
   timeMs: number
@@ -6,6 +8,7 @@ export interface DanmakuOverlayItem {
   color: string
   text: string
   timestamp?: number
+  isSelf?: boolean
 }
 
 export interface DanmakuSettings {
@@ -22,6 +25,24 @@ export interface DanmakuSettings {
 export interface DanmakuListModel {
   cid: number
   items: DanmakuOverlayItem[]
+}
+
+export interface DanmakuSendInput {
+  cid?: number | string
+  partId?: string
+  videoId?: string
+  bvid?: string
+  text: string
+  timeMs: number
+  color?: string | number
+  mode?: DanmakuMode
+  fontSize?: number
+}
+
+export interface DanmakuSendResult {
+  cid: number
+  dmid: string
+  item: DanmakuOverlayItem
 }
 
 export const DEFAULT_DANMAKU_SETTINGS: Readonly<DanmakuSettings> = Object.freeze({

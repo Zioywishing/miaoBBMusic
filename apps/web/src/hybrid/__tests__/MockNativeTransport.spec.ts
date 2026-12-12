@@ -119,4 +119,40 @@ describe('MockNativeTransport', () => {
     await expect(transport.request('history.remove', { videoId: 'video-3' })).resolves.toBeTruthy()
     await expect(transport.request('history.clear', {})).resolves.toEqual({ items: [] })
   })
+
+  it("supports Sprint 2 cloudFavorites, danmaku.send, filtered search.videos, and search.users RPCs", async () => {
+    const transport = new MockNativeTransport()
+
+    const byDuration = await transport.request("search.videos", { query: "现场", cursor: "", order: "pubdate", duration: 3 })
+    expect(byDuration.items.length).toBeGreaterThan(0)
+    expect(byDuration.items.every((item) => item.durationMs >= 1_800_000)).toBe(true)
+
+    const users = await transport.request("search.users", { query: "城市留声机" })
+    expect(users.items).toHaveLength(1)
+    expect(users.items[0]!.mid).toBe("10002")
+    expect((await transport.request("search.users", { query: "empty" })).items).toEqual([])
+
+    const folders = await transport.request("cloudFavorites.folders", { videoId: "video-1" })
+    expect(folders.folders).toHaveLength(3)
+    expect(folders.folders.find((f) => f.isPrivate)).toBeTruthy()
+
+    const res = await transport.request("cloudFavorites.resources", { folderId: folders.folders[0]!.id, page: 1, pageSize: 2 })
+    expect(res.items).toHaveLength(2)
+    expect(res.hasMore).toBe(true)
+
+    const deal = await transport.request("cloudFavorites.deal", { videoId: "video-8", addFolderIds: [folders.folders[2]!.id] })
+    expect(deal.favorited).toBe(true)
+    const afterFolders = await transport.request("cloudFavorites.folders", { videoId: "video-8" })
+    expect(afterFolders.folders.find((f) => f.id === folders.folders[2]!.id)?.favState).toBe(true)
+
+    const dmSent = await transport.request("danmaku.send", { cid: 2048, text: "太好听了", timeMs: 3_000, color: 0xff7204, mode: 1 })
+    expect(dmSent.item.color).toBe("#ff7204")
+    const dmList = await transport.request("danmaku.list", { cid: 2048 })
+    expect(dmList.items.some((item) => item.id === dmSent.dmid)).toBe(true)
+
+    await transport.request("auth.logout", {})
+    await expect(transport.request("cloudFavorites.folders", {})).rejects.toMatchObject({ code: "AUTH_REQUIRED" })
+    await expect(transport.request("cloudFavorites.deal", { videoId: "video-1", addFolderIds: [folders.folders[0]!.id] })).rejects.toMatchObject({ code: "AUTH_REQUIRED" })
+    await expect(transport.request("danmaku.send", { cid: 2048, text: "未登录", timeMs: 1000 })).rejects.toMatchObject({ code: "AUTH_REQUIRED" })
+  })
 })

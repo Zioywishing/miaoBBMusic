@@ -7,8 +7,18 @@ import type { WebPlugin, PluginContext, MediaFrame, PluginPlan } from '@plugin-s
 import type { ProcessingNodeSelection } from '@contracts/player'
 const scope = self as unknown as { postMessage(value: unknown, transfer?: Transferable[]): void; onmessage: ((event: MessageEvent) => void) | null }
 const post = (value: unknown, transfer?: Transferable[]) => scope.postMessage(value, transfer)
-let visible = true, resumeVideo: (() => void) | undefined
-let requestId = 0, epoch = 0, active: { abort: AbortController; inputs: ReturnType<typeof mediaInput>[] } | undefined, graph = new WebGraph([])
+let visible = true
+let requestId = 0, epoch = 0
+interface ActiveDecode {
+  abort: AbortController
+  videoAbort?: AbortController
+  videoTrack?: any
+  videoGeneration: number
+  pendingVideoStart?: number
+  fail?: (error: unknown) => void
+  inputs: ReturnType<typeof mediaInput>[]
+}
+let active: ActiveDecode | undefined, graph = new WebGraph([])
 const pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>()
 const call = (method: string, payload: Record<string, unknown> = {}): Promise<any> => new Promise((resolve, reject) => { const id = ++requestId; pending.set(id, { resolve, reject }); post({ type: 'host', id, method, payload }) })
 let moduleGeneration = 0
@@ -64,25 +74,128 @@ async function prepare(nodes: ProcessingNodeSelection[], edges: any, source?: Re
 }
 
 let serial = 0
-const credits = new Map<number, () => void>()
-function stop() { resumeVideo?.(); resumeVideo = undefined; active?.abort.abort(); for (const input of active?.inputs ?? []) input.dispose(); active = undefined; for (const release of credits.values()) release(); credits.clear() }
-async function emit(frame: MediaFrame, current: number, signal: AbortSignal) {
+const credits = new Map<number, { release: () => void; kind: 'audio' | 'video' }>()
+function releaseVideoCredits() {
+  for (const [id, entry] of credits) {
+    if (entry.kind === 'video') {
+      entry.release()
+      credits.delete(id)
+    }
+  }
+}
+function stopVideoLoop() {
+  if (!active) return
+  active.videoAbort?.abort()
+  active.videoAbort = undefined
+  releaseVideoCredits()
+}
+function stop() {
+  stopVideoLoop()
+  active?.abort.abort()
+  for (const input of active?.inputs ?? []) input.dispose()
+  active = undefined
+  for (const entry of credits.values()) entry.release()
+  credits.clear()
+}
+async function emit(frame: MediaFrame, current: number, signal: AbortSignal, videoGeneration?: number) {
   if (signal.aborted || current !== epoch) { if (frame.kind === 'video') frame.frame.close(); return }
   const id = ++serial
-  const consumed = new Promise<void>(resolve => credits.set(id, resolve))
+  const consumed = new Promise<void>(resolve => credits.set(id, { release: resolve, kind: frame.kind }))
   if (frame.kind === 'audio') post({ type: 'audio', epoch: current, id, ...frame }, [frame.data.buffer as ArrayBuffer])
-  else post({ type: 'video', epoch: current, id, ...frame }, [frame.frame])
+  else post({ type: 'video', epoch: current, id, videoGeneration, ...frame }, [frame.frame])
   return consumed
 }
-async function decode(source: any, start: number, current: number) {
-  stop(); epoch = current; const abort = new AbortController(), signal = abort.signal
+function startVideoLoop(
+  videoTrack: any,
+  start: number,
+  current: number,
+  masterSignal: AbortSignal,
+  videoAbort: AbortController,
+  videoGeneration: number,
+  fail: (error: unknown) => void,
+) {
+  const videoSignal = videoAbort.signal
+  const isAborted = () => masterSignal.aborted || videoSignal.aborted || current !== epoch
+  const iterator = new VideoSampleSink(videoTrack).samples(Math.max(0, start))[Symbol.asyncIterator]()
+  const closeIterator = () => {
+    if (typeof iterator.return === 'function') void Promise.resolve(iterator.return()).catch(() => {})
+  }
+  masterSignal.addEventListener('abort', closeIterator, { once: true })
+  videoSignal.addEventListener('abort', closeIterator, { once: true })
+  void (async () => {
+    const queue: Promise<void>[] = []
+    try {
+      while (!isAborted()) {
+        const next = await iterator.next()
+        if (next.done) break
+        const sample = next.value
+        let raw: VideoFrame | undefined, result: MediaFrame | undefined
+        try {
+          if (isAborted()) break
+          raw = sample.toVideoFrame()
+          result = await graph.process({ kind: 'video', timestamp: sample.timestamp, frame: raw }, videoSignal)
+          if (isAborted()) {
+            if (result.kind === 'video') result.frame.close()
+            break
+          }
+          queue.push(emit(result, current, videoSignal, videoGeneration))
+          if (queue.length >= 6) await queue.shift()
+        } finally {
+          sample.close()
+          if (raw && (result?.kind !== 'video' || result.frame !== raw)) raw.close()
+        }
+      }
+      if (!isAborted()) {
+        post({ type: 'video-end', epoch: current, videoGeneration })
+        await Promise.all(queue)
+      }
+    } finally {
+      masterSignal.removeEventListener('abort', closeIterator)
+      videoSignal.removeEventListener('abort', closeIterator)
+      closeIterator()
+    }
+  })().catch(error => { if (!isAborted()) fail(error) })
+}
+function pauseVideo(targetEpoch?: number) {
+  visible = false
+  if (active && (targetEpoch === undefined || targetEpoch === epoch)) {
+    active.pendingVideoStart = undefined
+    stopVideoLoop()
+  }
+}
+function resumeVideoAt(position: number, targetEpoch?: number, nextGen?: number) {
+  visible = true
+  const resumePos = Math.max(0, Number.isFinite(position) ? position : 0)
+  if (active && (targetEpoch === undefined || targetEpoch === epoch) && !active.abort.signal.aborted) {
+    const videoGeneration = typeof nextGen === 'number' ? nextGen : active.videoGeneration + 1
+    active.videoGeneration = videoGeneration
+    stopVideoLoop()
+    if (active.videoTrack && active.fail) {
+      const videoAbort = new AbortController()
+      active.videoAbort = videoAbort
+      startVideoLoop(active.videoTrack, resumePos, epoch, active.abort.signal, videoAbort, videoGeneration, active.fail)
+    } else {
+      active.pendingVideoStart = resumePos
+    }
+  }
+}
+async function decode(source: any, start: number, current: number, initialVisible?: boolean, initialVideoGeneration = 0) {
+  stop()
+  if (typeof initialVisible === 'boolean') visible = initialVisible
+  epoch = current
+  const abort = new AbortController(), signal = abort.signal
   const videoInput = mediaInput(source.videoUrl), audioInput = source.audioUrl === source.videoUrl ? videoInput : mediaInput(source.audioUrl)
-  active = { abort, inputs: [...new Set([videoInput, audioInput])] }
+  const currentActive: ActiveDecode = { abort, videoGeneration: initialVideoGeneration, inputs: [...new Set([videoInput, audioInput])] }
+  active = currentActive
   const [videoTrack,audioTrack]=await Promise.all([videoInput.getPrimaryVideoTrack(),audioInput.getPrimaryAudioTrack()])
+  if (signal.aborted || active !== currentActive) return
   if(!videoTrack)throw Error('VIDEO_TRACK_MISSING')
+  currentActive.videoTrack = videoTrack
   const durations=await Promise.all([videoTrack.getDurationFromMetadata(),audioTrack?.getDurationFromMetadata()]);const duration=Math.max(...durations.map(value=>value??0))||source.durationMs/1000
+  if (signal.aborted || active !== currentActive) return
   post({type:'metadata',epoch:current,durationMs:duration*1000})
   const fail = (error: unknown) => { if (!signal.aborted) { post({ type: 'failure', epoch: current, error: String(error) }); stop() } }
+  currentActive.fail = fail
   void (async () => {
     const packets:Promise<void>[]=[],windows:Promise<void>[]=[];let delivery=Promise.resolve(),end=start
     const enqueue=async(frame:import('@plugin-sdk').AudioFrame)=>{
@@ -100,30 +213,25 @@ async function decode(source: any, start: number, current: number) {
     await delivery
     if(!signal.aborted){post({type:'audio-end',epoch:current});await Promise.all(packets)}
   })().catch(fail)
-  void (async () => {
-    const track = videoTrack
-    const queue: Promise<void>[] = []
-    for await (const sample of new VideoSampleSink(track).samples(start)) {
-      let raw: VideoFrame | undefined, result: MediaFrame | undefined
-      try {
-        if (!visible && !signal.aborted) await new Promise<void>(resolve => { resumeVideo = resolve })
-        if (signal.aborted) break
-        raw = sample.toVideoFrame(); result = await graph.process({ kind: 'video', timestamp: sample.timestamp, frame: raw },signal)
-        queue.push(emit(result, current, signal)); if (queue.length >= 6) await queue.shift()
-      } finally { sample.close(); if (raw && (result?.kind !== 'video' || result.frame !== raw)) raw.close() }
-    }
-    if (!signal.aborted) { post({ type: 'video-end', epoch: current }); await Promise.all(queue) }
-  })().catch(fail)
+  if (visible && !signal.aborted) {
+    const videoStart = currentActive.pendingVideoStart ?? start
+    currentActive.pendingVideoStart = undefined
+    const videoAbort = new AbortController()
+    currentActive.videoAbort = videoAbort
+    startVideoLoop(videoTrack, videoStart, current, signal, videoAbort, currentActive.videoGeneration, fail)
+  }
 }
 scope.onmessage = async ({ data: d }) => {
   if (d.type === 'host-result') { const p = pending.get(d.id); pending.delete(d.id); if (d.error) p?.reject(Error(d.error)); else p?.resolve(d.value); return }
-  if (d.type === 'visibility') { visible = d.visible; if(visible){resumeVideo?.();resumeVideo=undefined} return }
-  if (d.type === 'credit') { if (d.epoch === epoch) { credits.get(d.id)?.(); credits.delete(d.id) } return }
+  if (d.type === 'video-pause') { pauseVideo(d.epoch); return }
+  if (d.type === 'video-resume') { resumeVideoAt(Number(d.position ?? 0), d.epoch, d.videoGeneration); return }
+  if (d.type === 'visibility') { if (d.visible) resumeVideoAt(Number(d.position ?? 0), d.epoch, d.videoGeneration); else pauseVideo(d.epoch); return }
+  if (d.type === 'credit') { if (d.epoch === epoch) { credits.get(d.id)?.release(); credits.delete(d.id) } return }
   try {
     let value: unknown
     if (d.type === 'prepare') value = await prepare(d.nodes, d.edges, d.source)
     if (d.type === 'parameters') { graph.parameters(d.nodes); value = {} }
-    if (d.type === 'open') { if (prepared) { const old = graph; graph = prepared; prepared = undefined; stop(); await old.dispose() } await decode(d.source, d.position, d.epoch); value = {} }
+    if (d.type === 'open') { if (prepared) { const old = graph; graph = prepared; prepared = undefined; stop(); await old.dispose() } await decode(d.source, d.position, d.epoch, d.visible, d.videoGeneration); value = {} }
     if (d.type === 'stop') { stop(); value = {} }
     if (d.type === 'plugin-call') { const { module, context } = await plugin(d.pluginId); if (!module.call) throw Error('PLUGIN_METHOD_NOT_FOUND'); value = await module.call(d.method, d.payload, context) }
     if (d.type === 'activate') {const{module,context}=await plugin(d.pluginId);value=await module.call?.('plugin.activate',{topic:d.topic},context)}

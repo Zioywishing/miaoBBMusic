@@ -151,4 +151,42 @@ describe('NativeServices', () => {
     const darkSettings = await services.settings.update({ themeMode: 'dark', autoNext: false, playMode: 'loop' })
     expect(darkSettings).toMatchObject({ themeMode: 'dark', followSystem: false, autoNext: false, playMode: 'loop' })
   })
+
+  it("supports Sprint 2 cloudFavorites, danmaku.send, filtered search.videos, and search.users", async () => {
+    const filtered = await services.catalog.search({ keyword: "晴天", cursor: "", order: "click", duration: 2 })
+    expect(filtered.videos.length).toBeGreaterThan(0)
+    expect(filtered.videos.every((v) => v.durationMs >= 600_000)).toBe(true)
+
+    const users = await services.catalog.searchUsers({ keyword: "现场" })
+    expect(users.items.length).toBeGreaterThan(0)
+    expect(users.items[0]).toMatchObject({ mid: expect.any(String), name: expect.any(String), avatarId: expect.any(String) })
+
+    const folders = await services.cloudFavorites.folders({ videoId: "video-1" })
+    expect(folders.folders.length).toBeGreaterThan(0)
+    expect(folders.folders[0]!.favState).toBe(true)
+
+    const resources = await services.cloudFavorites.resources({ folderId: folders.folders[0]!.id, page: 1, pageSize: 20 })
+    expect(resources.items.some((item) => item.invalid)).toBe(true)
+    expect(resources.items.some((item) => !item.invalid)).toBe(true)
+
+    const dealt = await services.cloudFavorites.deal({
+      videoId: "video-3",
+      addFolderIds: [folders.folders[1]!.id],
+      delFolderIds: [folders.folders[0]!.id],
+    })
+    expect(dealt.addedFolderIds).toEqual([folders.folders[1]!.id])
+    expect(dealt.removedFolderIds).toEqual([folders.folders[0]!.id])
+    expect(dealt.favorited).toBe(true)
+
+    const sent = await services.danmaku.send({
+      cid: "video-1-part-1",
+      videoId: "video-1",
+      text: "这版现场无敌",
+      timeMs: 12_500,
+      color: "#66CCFF",
+      mode: 5,
+    })
+    expect(sent.dmid).toBeTruthy()
+    expect(sent.item).toMatchObject({ text: "这版现场无敌", mode: 5, color: "#66ccff", isSelf: true })
+  })
 })

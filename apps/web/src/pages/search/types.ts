@@ -1,3 +1,4 @@
+import type { SearchDuration, SearchOrder, SearchTab } from '@/types/app'
 import type { HotSearchItem } from '@/types/history'
 
 export interface SearchVideoView {
@@ -13,14 +14,41 @@ export interface SearchVideoView {
   tone: string
 }
 
+export interface SearchUserView {
+  mid: string
+  name: string
+  avatarUrl: string
+  initial: string
+  sign: string
+  level: number
+  fansLabel: string
+  videosLabel: string
+  officialDesc: string | null
+  isLive: boolean
+  isFollowing: boolean
+}
+
 export interface SearchPageViewModel {
   query: string
+  activeTab: SearchTab
+  order: SearchOrder
+  duration: SearchDuration
+  hasActiveFilters: boolean
   status: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
   videos: SearchVideoView[]
   totalLabel: string
   hasMore: boolean
   errorCode: string | null
   canRetry: boolean
+  userStatus: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
+  users: SearchUserView[]
+  userTotalLabel: string
+  userHasMore: boolean
+  userErrorCode: string | null
+  userCanRetry: boolean
+  followPendingMid: string
+  followError: string
+  followRequiresLogin: boolean
   searchHistory: string[]
   hotSearch: HotSearchItem[]
   suggestions: string[]

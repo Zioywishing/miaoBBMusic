@@ -16,14 +16,18 @@ export class WebPipeline {
   private refreshBudget = 1
   private timeline = new PresentationClock()
   private outputState = 'paused'
+  private docVisible = !document.hidden
+  private stageVisible = true
   private visible = !document.hidden
+  private videoCatchingUp = false
+  private videoGeneration = 0
   private lastDeviceTime = 0
   private preferredTopology = ''; private resolvedGraph: unknown; private horizon = 0; private videoEnded = false; private source?: any; private analyser?: AnalyserNode; private opening?: WebPlayerOpen; private diagnostics = false; private control = Promise.resolve<unknown>(undefined)
   private clock = { position: 0, time: 0, playing: false }; private lastDrawn = -1; private submitted = 0
   private value: WebPlayerSnapshot = { epoch: 0, graphRevision: 0, graphState: 'ready', state: 'idle', desired: 'paused', positionMs: 0, durationMs: 0, volume: 1, rate: 1, renderedFrames: 0, droppedFrames: 0, audioFramesSubmitted: 0, bufferingCount: 0, backend: 'webcodecs-webaudio', nodes: [], edges: null }
   constructor(transport: { request: unknown }) {
     this.host = (method, payload = {}) => (transport.request as HostCall)(method, payload)
-    document.addEventListener('visibilitychange',()=>{const position=this.position(),visible=!document.hidden;this.visible=visible;this.worker?.postMessage({type:'visibility',visible});if(!visible){this.clearVideo();this.sendControl()}else if(this.source)void this.request('player.seek',{positionMs:position*1000}).catch(error=>this.fail(String(error)))})
+    document.addEventListener('visibilitychange', () => { this.docVisible = !document.hidden; this.applyVisibility(this.docVisible && this.stageVisible) })
   }
   private presentedContextTime() {
     if(!this.audio)return 0
@@ -40,9 +44,37 @@ export class WebPipeline {
     if (this.diagnostics) v.diagnostics = { videoQueue: this.video.length, audioContext: this.audio?.state, currentTime: this.audio?.currentTime, outputTimestamp:this.audio?.getOutputTimestamp(), baseLatency:this.audio?.baseLatency, outputLatency:this.audio?.outputLatency, submittedFrames: this.submitted }
     return v
   }
+  private effectiveHorizon() {
+    return this.visible && !this.videoCatchingUp ? this.horizon : Infinity
+  }
+  private applyVisibility(nextVisible: boolean) {
+    if (nextVisible === this.visible) return
+    if (!nextVisible) {
+      this.visible = false
+      this.videoCatchingUp = false
+      this.videoGeneration++
+      this.clearVideo()
+      this.worker?.postMessage({ type: 'video-pause', epoch: this.value.epoch })
+      this.sendControl()
+      return
+    }
+    const position = this.position()
+    this.visible = true
+    this.videoGeneration++
+    this.clearVideo()
+    this.videoEnded = false
+    if (this.source && this.value.state !== 'idle') {
+      this.videoCatchingUp = true
+      this.sendControl()
+      this.worker?.postMessage({ type: 'video-resume', position, epoch: this.value.epoch, videoGeneration: this.videoGeneration })
+    } else {
+      this.videoCatchingUp = false
+      this.worker?.postMessage({ type: 'video-resume', position, epoch: this.value.epoch, videoGeneration: this.videoGeneration })
+    }
+  }
   private position() {
     const position=this.value.desired==='paused'||['idle','error','ended'].includes(this.value.state)?this.clock.position:this.timeline.sample(this.presentedContextTime()).position
-    return Math.max(0,Math.min(this.value.durationMs/1000||Infinity,this.visible?this.horizon:Infinity,position))
+    return Math.max(0,Math.min(this.value.durationMs/1000||Infinity,this.effectiveHorizon(),position))
   }
   private async initialize() {
     if (!this.worker) {
@@ -54,10 +86,21 @@ export class WebPipeline {
         if (d.epoch !== this.value.epoch) { d.frame?.close(); return }
         if (d.type === 'failure') { if(this.refreshingEpoch===d.epoch)return; if(this.source&&this.opening&&this.refreshBudget>0&&/\b(?:403|410)\b/.test(d.error)){this.refreshBudget--;this.refreshingEpoch=d.epoch;void this.refreshSource(d.epoch).catch(error=>{if(this.value.epoch===d.epoch)this.fail(String(error))}).finally(()=>{if(this.refreshingEpoch===d.epoch)this.refreshingEpoch=undefined})}else this.fail(d.error); return }
         if (d.type === 'audio') { this.submitted += d.frames; this.value.audioFramesSubmitted += d.frames; this.output?.port.postMessage(d, [d.data.buffer]); return }
-        if (d.type === 'video') { this.video.push(d); this.horizon = Math.max(this.horizon, d.timestamp + (d.frame.duration ?? 33333) / 1e6); this.sendControl(); this.draw(); return }
+        if (d.type === 'video') {
+          if (!this.visible || (d.videoGeneration !== undefined && d.videoGeneration !== this.videoGeneration)) { d.frame.close(); this.credit(d.id, d.epoch); return }
+          const frameEnd = d.timestamp + (d.frame.duration ?? 33333) / 1e6
+          this.video.push(d)
+          if (this.videoCatchingUp) {
+            const audioPos = this.position()
+            if (frameEnd >= audioPos - 0.05) { this.videoCatchingUp = false; this.horizon = Math.max(frameEnd, audioPos); this.sendControl() }
+          } else {
+            this.horizon = Math.max(this.horizon, frameEnd); this.sendControl()
+          }
+          this.draw(); return
+        }
         if(d.type==='metadata'){this.value.durationMs=d.durationMs;return}
         if (d.type === 'audio-end') this.output?.port.postMessage({ type: 'end', epoch: d.epoch })
-        if (d.type === 'video-end') { this.videoEnded = true; this.horizon = Infinity; this.sendControl() }
+        if (d.type === 'video-end') { if (!this.visible || (d.videoGeneration !== undefined && d.videoGeneration !== this.videoGeneration)) return; this.videoCatchingUp = false; this.videoEnded = true; this.horizon = Infinity; this.sendControl() }
       }
       this.worker.onerror = event => { const error=Error(`MEDIA_WORKER_FAILED:${event.message??'script load failed'}`);this.worker?.terminate();this.worker=undefined;for(const pending of this.pending.values())pending.reject(error);this.pending.clear();this.fail(error.message) }
     }
@@ -87,13 +130,13 @@ export class WebPipeline {
   }
   private rpc(type: string, payload: Record<string, unknown> = {}): Promise<any> { const id = ++this.sequence; return new Promise((resolve, reject) => { this.pending.set(id, { resolve, reject }); this.worker!.postMessage({ type, id, ...payload }) }) }
   private credit(id: number, epoch: number) { this.worker?.postMessage({ type: 'credit', id, epoch }) }
-  private sendControl() { this.output?.port.postMessage({ type: 'control', epoch: this.value.epoch, playing: this.value.desired === 'playing' && this.value.state !== 'error', volume: this.value.volume, rate: this.value.rate, horizon: this.visible?this.horizon:Infinity }) }
+  private sendControl() { this.output?.port.postMessage({ type: 'control', epoch: this.value.epoch, playing: this.value.desired === 'playing' && this.value.state !== 'error', volume: this.value.volume, rate: this.value.rate, horizon: this.effectiveHorizon() }) }
   private clearVideo() { cancelAnimationFrame(this.raf); this.raf = 0; for (const f of this.video) { f.frame.close(); this.credit(f.id, f.epoch) } this.video = [] }
   private fail(error: string) { this.clock.position = this.position(); this.clock.playing = false; this.value.error = error; this.value.state = 'error';this.clearVideo(); this.effectsChain?.silenceTails(); this.sendControl(); if(this.worker)void this.rpc('stop').catch(() => {}) }
   attach(canvas: HTMLCanvasElement) { this.canvas = canvas; this.draw() }
   detach(canvas: HTMLCanvasElement) { if (this.canvas === canvas) this.canvas = undefined }
   private draw = () => {
-    if (!this.canvas || document.hidden || !this.video.length && this.value.state !== 'playing') return
+    if (!this.canvas || !this.visible || !this.video.length && this.value.state !== 'playing') return
     if (this.raf) return
     this.raf = requestAnimationFrame(() => {
       this.raf = 0
@@ -102,7 +145,7 @@ export class WebPipeline {
     })
   }
   private presentVideo() {
-    if (!this.canvas || document.hidden) return
+    if (!this.canvas || !this.visible) return
     const position = this.position(); let selected: VideoEntry | undefined
     while (this.video[0] && this.video[0].timestamp <= position + .012) { if (selected) { selected.frame.close(); this.credit(selected.id, selected.epoch); this.value.droppedFrames++ } selected = this.video.shift() }
     if (!selected) return
@@ -127,6 +170,7 @@ export class WebPipeline {
     if (method === 'player.getGraph') return Promise.resolve({ nodes: this.value.nodes, edges: this.value.edges, graphRevision: this.value.graphRevision, source: this.opening ?? null, resolvedGraph: this.resolvedGraph }).then(value=>structuredClone(value))
     if (method === 'player.metrics') { const waveform=this.analyser?new Float32Array(this.analyser.fftSize):undefined; if(waveform)this.analyser!.getFloatTimeDomainData(waveform); return Promise.resolve({ audioRms:waveform?Math.sqrt(waveform.reduce((sum,v)=>sum+v*v,0)/waveform.length):null, snapshot: this.snapshot(), runtime: 'web', tasks: {}, process: { available: false } }) }
     if (method === 'player.diagnostics') { this.diagnostics = payload.enabled; if(this.diagnostics&&this.audio&&(this.effectsChain||this.output)&&!this.analyser){this.analyser=this.audio.createAnalyser();(this.effectsChain?.output??this.output!).connect(this.analyser)} return Promise.resolve(this.snapshot()) }
+    if (method === 'player.visibility') { this.stageVisible = payload?.visible !== false; this.applyVisibility(this.docVisible && this.stageVisible); return Promise.resolve(this.snapshot()) }
     if (['player.attachVideo', 'player.detachVideo', 'player.videoLayout'].includes(method)) return Promise.resolve({ attached: method !== 'player.detachVideo' })
     if (method === 'player.fullscreen') return this.host('window.fullscreen', payload)
     const run = this.control.then(() => ['player.play','player.pause'].includes(method)&&intent!==this.intentRevision?this.snapshot():this.mutate(method,payload)).then(value=>{if(['player.open','player.play','player.pause','player.stop'].includes(method))void this.activate('player.changed');return value}); this.control = run.catch(() => {}); return run
@@ -140,16 +184,16 @@ export class WebPipeline {
     this.control=run.catch(()=>{});await run
   }
   private async restart(position: number) {
-    this.effectsChain?.silenceTails(); this.clearVideo(); this.value.epoch++; this.lastDrawn = -1; this.videoEnded = false; this.horizon = position; this.clock = { position, time: this.audio!.currentTime, playing: false }; this.value.positionMs = position * 1000; this.value.error = null;this.timeline.reset(position);this.outputState='paused'
+    this.effectsChain?.silenceTails(); this.clearVideo(); this.value.epoch++; this.videoGeneration++; this.videoCatchingUp = false; this.lastDrawn = -1; this.videoEnded = false; this.horizon = position; this.clock = { position, time: this.audio!.currentTime, playing: false }; this.value.positionMs = position * 1000; this.value.error = null;this.timeline.reset(position);this.outputState='paused'
     this.output!.port.postMessage({ type: 'reset', epoch: this.value.epoch, position }); this.value.state = this.value.desired === 'playing' ? 'buffering' : 'paused'
     try {
-      try { await this.rpc('open', { epoch: this.value.epoch, source: this.source, position }) }
+      try { await this.rpc('open', { epoch: this.value.epoch, source: this.source, position, visible: this.visible, videoGeneration: this.videoGeneration }) }
       catch(error) {
         if(!this.opening||this.refreshBudget<=0||! /\b(?:403|410)\b/.test(String(error)))throw error
         this.refreshBudget--;const previous=this.source,refreshed=await this.host('media.resolve',{...this.opening})
         if(previous.selection.videoQuality!==refreshed.selection.videoQuality||previous.selection.audioQuality!==refreshed.selection.audioQuality){await this.host('media.release',{sourceId:refreshed.sourceId});throw Error('SOURCE_SELECTION_CHANGED')}
         this.source=refreshed;await this.host('media.release',{sourceId:previous.sourceId})
-        await this.rpc('open',{epoch:this.value.epoch,source:this.source,position})
+        await this.rpc('open',{epoch:this.value.epoch,source:this.source,position,visible:this.visible,videoGeneration:this.videoGeneration})
       }
       this.sendControl(); this.draw()
     }catch(error){this.fail(String(error));throw error}

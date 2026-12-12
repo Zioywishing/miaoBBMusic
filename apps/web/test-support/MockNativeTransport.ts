@@ -1,5 +1,7 @@
 import type { FavoriteNodeDto, HybridErrorDto, HybridEventDto } from '@contracts/generated/hybrid'
 import type {
+  CloudFavoriteFolderDto,
+  CloudFavoriteVideoDto,
   CommentItemDto,
   CoreSnapshotDto,
   DanmakuItemDto,
@@ -8,6 +10,7 @@ import type {
   NativeMethodMap,
   RequestOf,
   ResponseOf,
+  SearchUserItemDto,
   SettingsPatchDto,
   SpaceProfileDto,
   StorageUsageDto,
@@ -27,9 +30,17 @@ interface MockNativeOptions {
 }
 
 const CREATORS = [
-  { mid: '10001', name: '音乐现场', avatar: 'mock-avatar-1', sign: '专注高品质现场演出与乐队排练录影。', fans: 482_000, likes: 3_210_000 },
-  { mid: '10002', name: '城市留声机', avatar: 'mock-avatar-2', sign: '深夜听歌指南，收录华语与独立音乐现场。', fans: 215_000, likes: 1_580_000 },
-  { mid: '10003', name: '深夜放映室', avatar: 'mock-avatar-3', sign: '原声配乐、木吉他翻唱与不插电弹唱。', fans: 129_000, likes: 890_000 },
+  { mid: '10001', name: '音乐现场', avatar: 'mock-avatar-1', sign: '专注高品质现场演出与乐队排练录影。', fans: 482_000, likes: 3_210_000, videos: 186, level: 6, officialDesc: '知名音乐现场 UP 主', isLive: true },
+  { mid: '10002', name: '城市留声机', avatar: 'mock-avatar-2', sign: '深夜听歌指南，收录华语与独立音乐现场。', fans: 215_000, likes: 1_580_000, videos: 94, level: 6, officialDesc: '优质音乐区创作者', isLive: false },
+  { mid: '10003', name: '深夜放映室', avatar: 'mock-avatar-3', sign: '原声配乐、木吉他翻唱与不插电弹唱。', fans: 129_000, likes: 890_000, videos: 62, level: 5, officialDesc: null, isLive: false },
+]
+
+const EXTRA_SEARCH_USERS = [
+  { mid: '10004', name: '原声吉他社', avatar: 'mock-avatar-1', sign: '指弹改编、木吉他教学与编曲分享。', fans: 96_400, videos: 140, level: 6, officialDesc: '音乐区知名 UP 主', isLive: false },
+  { mid: '10005', name: '黑胶唱片馆', avatar: 'mock-avatar-2', sign: '老歌修复、无损黑胶转录与港乐电台。', fans: 74_200, videos: 83, level: 5, officialDesc: null, isLive: false },
+  { mid: '10006', name: '不插电乐队', avatar: 'mock-avatar-3', sign: '每月一期 Livehouse 不插电专场录影。', fans: 158_000, videos: 51, level: 6, officialDesc: '认证乐队官方账号', isLive: true },
+  { mid: '10007', name: '钢琴练琴房', avatar: 'mock-avatar-1', sign: '流行钢琴独奏与和弦编配演示。', fans: 43_100, videos: 112, level: 5, officialDesc: null, isLive: false },
+  { mid: '10008', name: '人声实验室', avatar: 'mock-avatar-2', sign: '混音、人声分离与翻唱后期技巧。', fans: 61_800, videos: 77, level: 5, officialDesc: '音乐制作人', isLive: false },
 ]
 
 const VIDEO_FIXTURES: VideoSummaryDto[] = Array.from({ length: 12 }, (_, index) => {
@@ -61,6 +72,19 @@ const HOT_SEARCH_FIXTURES: HotSearchItemDto[] = [
   { keyword: '经典粤语', showName: '经典粤语', iconResourceId: null, position: 6 },
 ]
 
+interface MockCloudFolderState {
+  id: number
+  fid: number
+  mid: string
+  title: string
+  coverResourceId: string | null
+  attr: number
+  isPrivate: boolean
+  isDefault: boolean
+  videoIds: string[]
+  includeInvalid?: boolean
+}
+
 function clone<T>(value: T): T {
   return structuredClone(value)
 }
@@ -85,6 +109,19 @@ function removeNode(root: FavoriteNodeDto, nodeId: string): boolean {
     return true
   }
   return root.children.some((node) => removeNode(node, nodeId))
+}
+
+function normalizeDanmakuColor(color?: string | number): string {
+  if (typeof color === 'number' && Number.isFinite(color)) {
+    const clamped = Math.max(0, Math.min(0xffffff, Math.floor(color)))
+    return `#${clamped.toString(16).padStart(6, '0')}`
+  }
+  if (typeof color === 'string') {
+    const trimmed = color.trim()
+    if (/^#[\da-f]{6}$/i.test(trimmed)) return trimmed.toLowerCase()
+    if (/^[\da-f]{6}$/i.test(trimmed)) return `#${trimmed.toLowerCase()}`
+  }
+  return '#ffffff'
 }
 
 function defaultCommentsForAid(aid: number): CommentItemDto[] {
@@ -179,11 +216,49 @@ export class MockNativeTransport implements NativeTransport {
   #revision = 1
   #folderSequence = 0
   #commentSequence = 9_000_000
+  #danmakuSequence = 80_000
   #snapshot: CoreSnapshotDto & { storage: StorageUsageDto }
   readonly #relations = new Map<string, VideoRelationDto>()
   readonly #stats = new Map<string, VideoStatsDto>()
   readonly #followingMids = new Set<string>()
   readonly #comments = new Map<number, CommentItemDto[]>()
+  readonly #sentDanmaku = new Map<number, DanmakuItemDto[]>()
+  readonly #cloudFolders: MockCloudFolderState[] = [
+    {
+      id: 3_709_891_227,
+      fid: 37_098_912,
+      mid: 'user-1',
+      title: '默认收藏夹',
+      coverResourceId: 'mock-cover-1',
+      attr: 0,
+      isPrivate: false,
+      isDefault: true,
+      videoIds: ['video-1', 'video-2', 'video-3'],
+      includeInvalid: true,
+    },
+    {
+      id: 3_709_891_228,
+      fid: 37_098_913,
+      mid: 'user-1',
+      title: '现场音乐精选',
+      coverResourceId: 'mock-cover-4',
+      attr: 2,
+      isPrivate: false,
+      isDefault: false,
+      videoIds: ['video-1', 'video-4', 'video-5', 'video-6'],
+    },
+    {
+      id: 3_709_891_229,
+      fid: 37_098_914,
+      mid: 'user-1',
+      title: '私密练唱歌单',
+      coverResourceId: 'mock-cover-2',
+      attr: 3,
+      isPrivate: true,
+      isDefault: false,
+      videoIds: ['video-2', 'video-7'],
+    },
+  ]
   #searchHistory: string[] = ['晴天 现场', '乐队纯享']
   #watchHistory: WatchHistoryItemDto[] = [
     {
@@ -273,6 +348,8 @@ export class MockNativeTransport implements NativeTransport {
         return this.#snapshot.auth as NativeMethodMap[M]['response']
       case 'search.videos':
         return this.#search(payload as NativeMethodMap['search.videos']['request']) as NativeMethodMap[M]['response']
+      case 'search.users':
+        return this.#searchUsers(payload as NativeMethodMap['search.users']['request']) as NativeMethodMap[M]['response']
       case 'video.getDetail':
         return this.#videoDetail((payload as NativeMethodMap['video.getDetail']['request']).videoId) as NativeMethodMap[M]['response']
       case 'favorite.createFolder':
@@ -285,6 +362,12 @@ export class MockNativeTransport implements NativeTransport {
         return this.#renameFolder(payload as NativeMethodMap['favorite.renameNode']['request']) as NativeMethodMap[M]['response']
       case 'favorite.deleteNode':
         return this.#deleteFolder((payload as NativeMethodMap['favorite.deleteNode']['request']).nodeId) as NativeMethodMap[M]['response']
+      case 'cloudFavorites.folders':
+        return this.#cloudFavoritesFolders(payload as NativeMethodMap['cloudFavorites.folders']['request']) as NativeMethodMap[M]['response']
+      case 'cloudFavorites.resources':
+        return this.#cloudFavoritesResources(payload as NativeMethodMap['cloudFavorites.resources']['request']) as NativeMethodMap[M]['response']
+      case 'cloudFavorites.deal':
+        return this.#cloudFavoritesDeal(payload as NativeMethodMap['cloudFavorites.deal']['request']) as NativeMethodMap[M]['response']
       case 'settings.update':
         return this.#updateSettings(payload as SettingsPatchDto) as NativeMethodMap[M]['response']
       case 'cache.clear':
@@ -312,6 +395,8 @@ export class MockNativeTransport implements NativeTransport {
         return this.#spaceVideos(payload as NativeMethodMap['space.videos']['request']) as NativeMethodMap[M]['response']
       case 'danmaku.list':
         return this.#danmakuList(payload as NativeMethodMap['danmaku.list']['request']) as NativeMethodMap[M]['response']
+      case 'danmaku.send':
+        return this.#danmakuSend(payload as NativeMethodMap['danmaku.send']['request']) as NativeMethodMap[M]['response']
       case 'search.hot':
         return { items: HOT_SEARCH_FIXTURES } as NativeMethodMap[M]['response']
       case 'search.suggest':
@@ -363,13 +448,111 @@ export class MockNativeTransport implements NativeTransport {
     if (!query) throw hybridError('QUERY_REQUIRED', 'validation', false)
     if (query.toLowerCase() === 'error') throw hybridError('SOURCE_TEMPORARY', 'source', true)
     if (query.toLowerCase() === 'empty') return { items: [], nextCursor: '', total: 0 }
-    const page = payload.cursor === 'page-2' ? 1 : 0
-    const items = VIDEO_FIXTURES.slice(page * 6, page * 6 + 6)
-    return { items, nextCursor: page === 0 ? 'page-2' : '', total: VIDEO_FIXTURES.length }
+
+    const duration = payload.duration ?? 0
+    let list: VideoSummaryDto[]
+    if (duration === 1) {
+      list = VIDEO_FIXTURES.slice(0, 8)
+    } else if (duration === 2) {
+      list = VIDEO_FIXTURES.slice(0, 4).map((item, idx) => ({ ...item, durationMs: 780_000 + idx * 180_000 }))
+    } else if (duration === 3) {
+      list = VIDEO_FIXTURES.slice(4, 7).map((item, idx) => ({ ...item, durationMs: 2_100_000 + idx * 360_000 }))
+    } else if (duration === 4) {
+      list = VIDEO_FIXTURES.slice(8, 10).map((item, idx) => ({ ...item, durationMs: 4_500_000 + idx * 900_000 }))
+    } else {
+      list = [...VIDEO_FIXTURES]
+    }
+
+    const order = payload.order ?? 'totalrank'
+    if (order === 'click') {
+      list = [...list].sort((a, b) => b.playCount - a.playCount)
+    } else if (order === 'pubdate') {
+      list = [...list].sort((a, b) => (b.pubdate ?? 0) - (a.pubdate ?? 0))
+    } else if (order === 'dm') {
+      list = [...list].sort((a, b) => (b.danmakuCount ?? 0) - (a.danmakuCount ?? 0))
+    } else if (order === 'stow') {
+      list = [...list].sort((a, b) => ((b.danmakuCount ?? 0) * 3 + b.playCount) - ((a.danmakuCount ?? 0) * 3 + a.playCount))
+    }
+
+    const parsed = payload.cursor && payload.cursor.startsWith('page-')
+      ? Math.max(1, Number.parseInt(payload.cursor.slice(5), 10) || 1)
+      : 1
+    const pageIndex = parsed - 1
+    const start = pageIndex * 6
+    const items = list.slice(start, start + 6)
+    const hasMore = start + items.length < list.length
+    return { items, nextCursor: hasMore ? `page-${parsed + 1}` : '', total: list.length }
+  }
+
+  #searchUsers(payload: NativeMethodMap['search.users']['request']): NativeMethodMap['search.users']['response'] {
+    const query = payload.query.trim()
+    if (!query) throw hybridError('QUERY_REQUIRED', 'validation', false)
+    if (query.toLowerCase() === 'error') throw hybridError('SOURCE_TEMPORARY', 'source', true)
+    if (query.toLowerCase() === 'empty' || query.includes('不存在')) {
+      return { items: [], page: 1, total: 0, nextCursor: '', hasMore: false }
+    }
+
+    const pool: SearchUserItemDto[] = [
+      ...CREATORS.map((c) => ({
+        mid: c.mid,
+        name: c.name,
+        avatarResourceId: c.avatar,
+        sign: c.sign,
+        fans: c.fans + (this.#followingMids.has(c.mid) ? 1 : 0),
+        videos: c.videos,
+        level: c.level,
+        officialDesc: c.officialDesc,
+        isLive: c.isLive,
+        isFollowing: this.#followingMids.has(c.mid),
+      })),
+      ...EXTRA_SEARCH_USERS.map((u) => ({
+        mid: u.mid,
+        name: u.name,
+        avatarResourceId: u.avatar,
+        sign: u.sign,
+        fans: u.fans + (this.#followingMids.has(u.mid) ? 1 : 0),
+        videos: u.videos,
+        level: u.level,
+        officialDesc: u.officialDesc,
+        isLive: u.isLive,
+        isFollowing: this.#followingMids.has(u.mid),
+      })),
+    ]
+
+    const lower = query.toLowerCase()
+    const matched = pool.filter((u) => u.name.toLowerCase().includes(lower) || u.sign.toLowerCase().includes(lower))
+    const list = matched.length > 0 ? matched : pool
+
+    const cursorPage = payload.cursor && payload.cursor.startsWith('page-')
+      ? Math.max(1, Number.parseInt(payload.cursor.slice(5), 10) || 1)
+      : undefined
+    const page = Math.max(1, payload.page ?? cursorPage ?? 1)
+    const pageSize = 6
+    const start = (page - 1) * pageSize
+    const items = list.slice(start, start + pageSize)
+    const hasMore = start + items.length < list.length
+    return {
+      items,
+      page,
+      total: list.length,
+      nextCursor: hasMore ? `page-${page + 1}` : '',
+      hasMore,
+    }
   }
 
   #findVideo(videoId: string): VideoSummaryDto | undefined {
     return VIDEO_FIXTURES.find((item) => item.id === videoId || item.bvid === videoId)
+  }
+
+  #findVideoByAidOrId(payload: { videoId?: string; aid?: number }): VideoSummaryDto | undefined {
+    if (payload.videoId) {
+      const byId = this.#findVideo(payload.videoId)
+      if (byId) return byId
+    }
+    if (typeof payload.aid === 'number' && payload.aid > 0) {
+      return VIDEO_FIXTURES.find((item) => item.aid === payload.aid)
+    }
+    return undefined
   }
 
   #getOrCreateStats(video: VideoSummaryDto): VideoStatsDto {
@@ -392,7 +575,8 @@ export class MockNativeTransport implements NativeTransport {
   #getOrCreateRelation(video: VideoSummaryDto): VideoRelationDto {
     let rel = this.#relations.get(video.id)
     if (!rel) {
-      rel = { liked: false, coined: 0, favorited: false, following: video.authorId ? this.#followingMids.has(video.authorId) : false }
+      const favorited = this.#cloudFolders.some((folder) => folder.videoIds.includes(video.id))
+      rel = { liked: false, coined: 0, favorited, following: video.authorId ? this.#followingMids.has(video.authorId) : false }
       this.#relations.set(video.id, rel)
     } else if (video.authorId) {
       rel.following = this.#followingMids.has(video.authorId)
@@ -477,6 +661,115 @@ export class MockNativeTransport implements NativeTransport {
       return { action: 'triple', liked: true, coined: rel.coined, favorited: true, following: rel.following, message: null }
     }
     throw hybridError('INVALID_ACTION', 'validation', false)
+  }
+
+  #cloudFavoritesFolders(payload: NativeMethodMap['cloudFavorites.folders']['request']): NativeMethodMap['cloudFavorites.folders']['response'] {
+    if (!payload.mid && this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const targetVideo = this.#findVideoByAidOrId(payload)
+    const mid = payload.mid ?? this.#snapshot.auth.user?.id ?? 'user-1'
+    const folders: CloudFavoriteFolderDto[] = this.#cloudFolders.map((folder) => ({
+      id: folder.id,
+      fid: folder.fid,
+      mid,
+      title: folder.title,
+      coverResourceId: folder.coverResourceId,
+      mediaCount: folder.videoIds.length + (folder.includeInvalid ? 1 : 0),
+      attr: folder.attr,
+      isPrivate: folder.isPrivate,
+      isDefault: folder.isDefault,
+      favState: targetVideo ? folder.videoIds.includes(targetVideo.id) : false,
+    }))
+    return { mid, folders }
+  }
+
+  #cloudFavoritesResources(payload: NativeMethodMap['cloudFavorites.resources']['request']): NativeMethodMap['cloudFavorites.resources']['response'] {
+    const folder = this.#cloudFolders.find((item) => item.id === payload.folderId)
+    if (!folder) throw hybridError('FOLDER_NOT_FOUND', 'source', false)
+    const page = Math.max(1, payload.page ?? 1)
+    const pageSize = Math.min(20, Math.max(1, payload.pageSize ?? 20))
+    const keyword = payload.keyword?.trim().toLowerCase() ?? ''
+
+    const all: CloudFavoriteVideoDto[] = folder.videoIds.flatMap((id, idx) => {
+      const video = this.#findVideo(id)
+      if (!video) return []
+      return [{ ...video, invalid: false, favTime: 1_710_200_000 - idx * 3_600 }]
+    })
+    if (folder.includeInvalid) {
+      all.push({
+        id: `invalid-${folder.id}`,
+        bvid: '',
+        aid: 999_001,
+        title: '已失效视频',
+        creator: '未知 UP 主',
+        authorId: null,
+        authorAvatar: null,
+        durationMs: 0,
+        playCount: 0,
+        danmakuCount: 0,
+        pubdate: 1_700_000_000,
+        rcmdReason: null,
+        coverResourceId: '',
+        tone: 'gray',
+        invalid: true,
+        favTime: 1_700_000_000,
+      })
+    }
+
+    const filtered = keyword
+      ? all.filter((item) => item.title.toLowerCase().includes(keyword) || item.creator.toLowerCase().includes(keyword))
+      : all
+    const start = (page - 1) * pageSize
+    const items = filtered.slice(start, start + pageSize)
+    return {
+      folderId: folder.id,
+      title: folder.title,
+      coverResourceId: folder.coverResourceId,
+      mediaCount: all.length,
+      items,
+      page,
+      pageSize,
+      hasMore: start + items.length < filtered.length,
+    }
+  }
+
+  #cloudFavoritesDeal(payload: NativeMethodMap['cloudFavorites.deal']['request']): NativeMethodMap['cloudFavorites.deal']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const video = this.#findVideoByAidOrId(payload)
+    const videoKey = video?.id ?? payload.videoId ?? (payload.aid ? `aid-${payload.aid}` : '')
+    if (!videoKey) throw hybridError('INVALID_PAYLOAD', 'validation', false)
+    const aid = video?.aid ?? payload.aid ?? 100_001
+    const addedFolderIds: number[] = []
+    const removedFolderIds: number[] = []
+
+    for (const folderId of payload.addFolderIds ?? []) {
+      const folder = this.#cloudFolders.find((item) => item.id === folderId)
+      if (!folder) continue
+      if (!folder.videoIds.includes(videoKey)) {
+        folder.videoIds.unshift(videoKey)
+      }
+      addedFolderIds.push(folderId)
+    }
+    for (const folderId of payload.delFolderIds ?? []) {
+      const folder = this.#cloudFolders.find((item) => item.id === folderId)
+      if (!folder) continue
+      folder.videoIds = folder.videoIds.filter((id) => id !== videoKey)
+      removedFolderIds.push(folderId)
+    }
+
+    const favorited = this.#cloudFolders.some((folder) => folder.videoIds.includes(videoKey))
+    if (video) {
+      const rel = this.#getOrCreateRelation(video)
+      const stats = this.#getOrCreateStats(video)
+      if (rel.favorited !== favorited) {
+        stats.favorite = Math.max(0, stats.favorite + (favorited ? 1 : -1))
+        rel.favorited = favorited
+      }
+    }
+    return { aid, addedFolderIds, removedFolderIds, favorited, prompt: false }
   }
 
   #resolveAid(payload: { videoId?: string; aid?: number }): number {
@@ -605,7 +898,7 @@ export class MockNativeTransport implements NativeTransport {
       name: creator.name,
       avatarResourceId: creator.avatar,
       sign: creator.sign,
-      level: 6,
+      level: creator.level,
       fans: creator.fans + (this.#followingMids.has(creator.mid) ? 1 : 0),
       followingCount: 42,
       archiveCount,
@@ -638,16 +931,47 @@ export class MockNativeTransport implements NativeTransport {
     }
   }
 
-  #danmakuList(payload: NativeMethodMap['danmaku.list']['request']): NativeMethodMap['danmaku.list']['response'] {
+  #resolveCid(payload: { cid?: number | string; partId?: string }): number {
     const raw = payload.cid ?? payload.partId ?? 1001
-    const numeric = typeof raw === 'number' ? raw : Number.parseInt(String(raw).replace(/\D+/g, ''), 10) || 1001
-    const items: DanmakuItemDto[] = [
+    return typeof raw === 'number' ? raw : Number.parseInt(String(raw).replace(/\D+/g, ''), 10) || 1001
+  }
+
+  #danmakuList(payload: NativeMethodMap['danmaku.list']['request']): NativeMethodMap['danmaku.list']['response'] {
+    const numeric = this.#resolveCid(payload)
+    const base: DanmakuItemDto[] = [
       { id: `${numeric}-1`, timeMs: 1_500, mode: 1, fontSize: 25, color: '#ffffff', timestamp: 1_710_000_100, text: '前排听歌打卡' },
       { id: `${numeric}-2`, timeMs: 4_200, mode: 5, fontSize: 25, color: '#ffd966', timestamp: 1_710_000_200, text: '高能预警！' },
       { id: `${numeric}-3`, timeMs: 8_800, mode: 1, fontSize: 25, color: '#ffffff', timestamp: 1_710_000_300, text: '这个现场音质太通透了' },
       { id: `${numeric}-4`, timeMs: 14_000, mode: 4, fontSize: 22, color: '#e6e6e6', timestamp: 1_710_000_400, text: '吉他 solo 封神' },
     ]
+    const extra = this.#sentDanmaku.get(numeric) ?? []
+    const items = [...base, ...extra].sort((a, b) => a.timeMs - b.timeMs)
     return { cid: numeric, items }
+  }
+
+  #danmakuSend(payload: NativeMethodMap['danmaku.send']['request']): NativeMethodMap['danmaku.send']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const text = payload.text.trim()
+    if (!text || text.length > 100) {
+      throw hybridError('INVALID_PAYLOAD', 'validation', false)
+    }
+    const cid = this.#resolveCid(payload)
+    const dmid = `dm-${++this.#danmakuSequence}`
+    const item: DanmakuItemDto = {
+      id: dmid,
+      timeMs: Math.max(0, Math.round(payload.timeMs)),
+      mode: payload.mode ?? 1,
+      fontSize: payload.fontSize ?? 25,
+      color: normalizeDanmakuColor(payload.color),
+      timestamp: Math.floor(Date.now() / 1000),
+      text,
+    }
+    const list = this.#sentDanmaku.get(cid) ?? []
+    list.push(item)
+    this.#sentDanmaku.set(cid, list)
+    return { cid, dmid, item }
   }
 
   #searchSuggest(payload: NativeMethodMap['search.suggest']['request']): NativeMethodMap['search.suggest']['response'] {
@@ -712,7 +1036,7 @@ export class MockNativeTransport implements NativeTransport {
       ? Array.from(new Set([...folder.videoIds, payload.videoId]))
       : folder.videoIds.filter((id) => id !== payload.videoId)
     if (add && !this.#snapshot.favoriteVideos.some((video) => video.id === payload.videoId)) {
-      const source = VIDEO_FIXTURES.find((video) => video.id === payload.videoId)
+      const source = VIDEO_FIXTURES.find((video) => video.id === payload.videoId || video.bvid === payload.videoId)
       if (source) this.#snapshot.favoriteVideos.push({ id: source.id, bvid: source.bvid, title: source.title, creator: source.creator, durationMs: source.durationMs, coverResourceId: source.coverResourceId })
     }
     return { revision: this.#bump('favorite.treeChanged', this.#snapshot.favorites) }

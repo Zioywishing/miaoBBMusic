@@ -1,16 +1,33 @@
 import { mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { defineComponent } from 'vue'
-import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
+import { computed, defineComponent, ref } from 'vue'
+import { createMemoryHistory, createRouter, RouterView, useRoute, useRouter } from 'vue-router'
 import { mockWebPipeline } from '@test/mockWebPipeline'
 import { MockNativeTransport } from '@test/MockNativeTransport'
 import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
 import MediaPlayer from '@/components/media/MediaPlayer.vue'
+import MiniPlayerBar from '@/components/media/MiniPlayerBar.vue'
 import VideoDetailPage from '@/pages/video-detail/index.vue'
 import { SERVICES_KEY } from '@/services/context'
 import { NativeServices } from '@/services/NativeServices'
+import { useMediaStore } from '@/stores/media'
 import { usePlayerStore } from '@/stores/player'
+import { useQueueStore } from '@/stores/queue'
+import { useSettingsStore } from '@/stores/settings'
+
+if (typeof HTMLDialogElement !== 'undefined') {
+  if (!HTMLDialogElement.prototype.showModal) {
+    HTMLDialogElement.prototype.showModal = function showModal() {
+      this.setAttribute('open', '')
+    }
+  }
+  if (!HTMLDialogElement.prototype.close) {
+    HTMLDialogElement.prototype.close = function close() {
+      this.removeAttribute('open')
+    }
+  }
+}
 
 function makeSnapshot(overrides: Record<string, unknown> = {}) {
   return {
@@ -18,12 +35,12 @@ function makeSnapshot(overrides: Record<string, unknown> = {}) {
     outputGeneration: 1,
     state: 'playing',
     desired: 'playing',
-    positionMs: 0,
+    positionMs: 12_000,
     durationMs: 180_000,
     volume: 1,
     rate: 1,
-    bufferedMs: 15_000,
-    readyRanges: [[0, 15_000_000], [0, 15_000_000]],
+    bufferedMs: 30_000,
+    readyRanges: [[0, 30_000_000], [0, 30_000_000]],
     videoWidth: 1280,
     videoHeight: 720,
     renderedFrames: 1,
@@ -35,26 +52,37 @@ function makeSnapshot(overrides: Record<string, unknown> = {}) {
   }
 }
 
-async function mountVideoDetail(initialUrl: string) {
+async function mountAppHost(initialUrl: string) {
   const pinia = createPinia()
   setActivePinia(pinia)
   const services = new NativeServices(new MockNativeTransport({ jobTickMs: 1 }), mockWebPipeline)
   await useAppBootstrap(services).start()
 
-  const snap = makeSnapshot()
+  let currentSnap = makeSnapshot()
   vi.spyOn(services.player, 'attachVideo').mockResolvedValue({ attached: true })
   vi.spyOn(services.player, 'detachVideo').mockResolvedValue({ attached: false })
   vi.spyOn(services.player, 'graph').mockResolvedValue({ nodes: [], edges: null, graphRevision: 0, source: null, resolvedGraph: null } as never)
-  vi.spyOn(services.player, 'open').mockResolvedValue(snap as never)
-  vi.spyOn(services.player, 'snapshot').mockResolvedValue(snap as never)
-  vi.spyOn(services.player, 'play').mockResolvedValue(snap as never)
-  vi.spyOn(services.player, 'pause').mockResolvedValue({ ...snap, state: 'paused', desired: 'paused' } as never)
-  vi.spyOn(services.player, 'stop').mockResolvedValue({ ...snap, state: 'idle', desired: 'paused' } as never)
+  const openSpy = vi.spyOn(services.player, 'open').mockImplementation(async () => currentSnap as never)
+  vi.spyOn(services.player, 'snapshot').mockImplementation(async () => currentSnap as never)
+  vi.spyOn(services.player, 'play').mockImplementation(async () => {
+    currentSnap = makeSnapshot({ ...currentSnap, state: 'playing', desired: 'playing' })
+    return currentSnap as never
+  })
+  vi.spyOn(services.player, 'pause').mockImplementation(async () => {
+    currentSnap = makeSnapshot({ ...currentSnap, state: 'paused', desired: 'paused' })
+    return currentSnap as never
+  })
+  const stopSpy = vi.spyOn(services.player, 'stop').mockImplementation(async () => {
+    currentSnap = makeSnapshot({ ...currentSnap, state: 'idle', desired: 'paused' })
+    return currentSnap as never
+  })
+  const visibilitySpy = vi.spyOn(services.player, 'visibility').mockImplementation(async (visible: boolean) => ({ visible }))
 
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [
-      { path: '/home', component: { template: '<div />' } },
+      { path: '/home', component: { template: '<div data-page="home">Home</div>' } },
+      { path: '/login', component: { template: '<div data-page="login">Login</div>' } },
       {
         path: '/video/:videoId',
         component: VideoDetailPage,
@@ -68,8 +96,87 @@ async function mountVideoDetail(initialUrl: string) {
   await router.isReady()
 
   const Host = defineComponent({
-    components: { RouterView },
-    template: '<RouterView />',
+    components: { RouterView, MediaPlayer, MiniPlayerBar },
+    setup() {
+      const player = usePlayerStore()
+      const mediaStore = useMediaStore()
+      const queueStore = useQueueStore()
+      const settings = useSettingsStore()
+      const route = useRoute()
+      const r = useRouter()
+      const mediaPlayerRef = ref<InstanceType<typeof MediaPlayer> | null>(null)
+      const showMiniPlayer = computed(
+        () =>
+          !!player.session &&
+          !player.expanded &&
+          route.path !== '/login' &&
+          !(route.meta.mediaEntry === true && route.params.videoId === player.session.videoId),
+      )
+      const miniPosterUrl = computed(() => {
+        const session = player.session
+        if (!session) return ''
+        if (player.videoContext?.videoId === session.videoId && player.videoContext.posterUrl) {
+          return player.videoContext.posterUrl
+        }
+        return mediaStore.previews[session.videoId]?.coverUrl ?? ''
+      })
+      const miniParts = computed(() => {
+        const session = player.session
+        if (!session || player.videoContext?.videoId !== session.videoId) return []
+        return player.videoContext.parts
+      })
+      function openMiniPlayerVideo() {
+        if (!player.session) return
+        void r.push(`/video/${encodeURIComponent(player.session.videoId)}`)
+      }
+      function closeMiniPlayer() {
+        player.replace(null)
+      }
+      return {
+        player,
+        queueStore,
+        settings,
+        mediaPlayerRef,
+        showMiniPlayer,
+        miniPosterUrl,
+        miniParts,
+        openMiniPlayerVideo,
+        closeMiniPlayer,
+      }
+    },
+    template: `
+      <div>
+        <RouterView />
+        <MiniPlayerBar
+          v-if="showMiniPlayer && player.session"
+          :session="player.session"
+          :poster-url="miniPosterUrl"
+          :buffering="player.buffering"
+          :playback-error="player.playbackError"
+          :loop-active="player.loopActive"
+          :eq-enabled="settings.settings.audioEffects.enabled"
+          :parts="miniParts"
+          :queue-items="queueStore.items"
+          :current-queue-index="queueStore.currentIndex"
+          :play-mode="queueStore.playMode"
+          :auto-next="queueStore.autoNext"
+          :can-next="player.canNext"
+          @open="openMiniPlayerVideo"
+          @toggle="mediaPlayerRef?.togglePlayback()"
+          @next="mediaPlayerRef?.playNext()"
+          @close="closeMiniPlayer"
+          @select-part="mediaPlayerRef?.selectPart($event)"
+          @select-queue-item="mediaPlayerRef?.selectQueueItem($event)"
+          @remove-queue-item="mediaPlayerRef?.removeQueueItem($event)"
+          @cycle-play-mode="mediaPlayerRef?.cyclePlayMode()"
+          @toggle-auto-next="mediaPlayerRef?.toggleAutoNext($event)"
+          @clear-queue="mediaPlayerRef?.clearQueue()"
+        />
+        <div class="player-background-dock" inert>
+          <MediaPlayer v-if="player.session" ref="mediaPlayerRef" />
+        </div>
+      </div>
+    `,
   })
 
   const wrapper = mount(Host, {
@@ -86,7 +193,7 @@ async function mountVideoDetail(initialUrl: string) {
     attachTo: document.body,
   })
 
-  return { wrapper, services, router, pinia }
+  return { wrapper, services, router, pinia, openSpy, stopSpy, visibilitySpy }
 }
 
 afterEach(() => {
@@ -94,17 +201,22 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('VideoDetailPage <-> MediaPlayer integration', () => {
-  it('passes parts to MediaPlayer and switches parts once via actions.play without extra getVideo fetches', async () => {
-    const { wrapper, services, pinia } = await mountVideoDetail('/video/video-1')
+describe('VideoDetailPage <-> Persistent Global MediaPlayer integration', () => {
+  it('docks MediaPlayer into .media-stage-host and switches parts once without extra getVideo calls', async () => {
+    const { wrapper, services, pinia } = await mountAppHost('/video/video-1')
     try {
+      const playerStore = usePlayerStore(pinia)
       await vi.waitFor(() => {
         expect(wrapper.findComponent(MediaPlayer).exists()).toBe(true)
+        expect(playerStore.dockHost).not.toBeNull()
+        expect(playerStore.videoContext?.parts.length).toBeGreaterThan(1)
       })
-      const mediaPlayer = wrapper.findComponent(MediaPlayer)
-      const parts = mediaPlayer.props('parts')
-      expect(parts?.length).toBeGreaterThan(1)
-      const secondPartId = parts![1]!.partId
+      const parts = playerStore.videoContext!.parts
+      const secondPartId = parts[1]!.partId
+
+      // Player stage must be teleported into .media-stage-host
+      const stageHost = wrapper.get('.media-stage-host').element
+      expect(stageHost.querySelector('.media-player-stage')).not.toBeNull()
 
       const createSpy = vi.spyOn(services.playback, 'create')
       const getVideoSpy = vi.spyOn(services.catalog, 'getVideo')
@@ -112,11 +224,11 @@ describe('VideoDetailPage <-> MediaPlayer integration', () => {
       // Open the player's queue/parts sidebar and click P2
       await wrapper.get('[aria-label="播放队列"]').trigger('click')
       const partOptions = wrapper.findAll('[aria-label="分P列表"] [role="option"]')
-      expect(partOptions).toHaveLength(parts!.length)
+      expect(partOptions).toHaveLength(parts.length)
       await partOptions[1]!.trigger('click')
 
       await vi.waitFor(() => {
-        expect(usePlayerStore(pinia).session?.partId).toBe(secondPartId)
+        expect(playerStore.session?.partId).toBe(secondPartId)
       })
       expect(createSpy).toHaveBeenCalledTimes(1)
       expect(getVideoSpy).not.toHaveBeenCalled()
@@ -126,7 +238,7 @@ describe('VideoDetailPage <-> MediaPlayer integration', () => {
   })
 
   it('honors ?part= on initial load and on same-video query change', async () => {
-    const { wrapper, router, pinia } = await mountVideoDetail('/video/video-1?part=video-1-part-2')
+    const { wrapper, router, pinia } = await mountAppHost('/video/video-1?part=video-1-part-2')
     try {
       await vi.waitFor(() => {
         expect(usePlayerStore(pinia).session?.partId).toBe('video-1-part-2')
@@ -142,7 +254,7 @@ describe('VideoDetailPage <-> MediaPlayer integration', () => {
   })
 
   it('honors ?fs=1 by expanding MediaPlayer cleanly and removing fs from the route query', async () => {
-    const { wrapper, services, router, pinia } = await mountVideoDetail('/video/video-1?play=1&fs=1')
+    const { wrapper, services, router, pinia } = await mountAppHost('/video/video-1?play=1&fs=1')
     const fullscreenSpy = vi.spyOn(services.player, 'fullscreen')
     try {
       await vi.waitFor(() => {
@@ -154,6 +266,136 @@ describe('VideoDetailPage <-> MediaPlayer integration', () => {
       })
       expect(router.currentRoute.value.query.play).toBe('1')
       expect(fullscreenSpy).toHaveBeenCalledWith(true, false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('keeps audio playing via MiniPlayerBar across routes with visibility(false/true) and 0 extra open() on return', async () => {
+    const { wrapper, router, pinia, openSpy, stopSpy, visibilitySpy } = await mountAppHost('/video/video-1')
+    try {
+      const playerStore = usePlayerStore(pinia)
+      await vi.waitFor(() => {
+        expect(playerStore.dockHost).not.toBeNull()
+        expect(openSpy).toHaveBeenCalledTimes(1)
+      })
+      expect(visibilitySpy).toHaveBeenLastCalledWith(true)
+
+      // Navigate away to /home -> MiniPlayerBar appears, audio keeps playing, video decoding pauses cleanly
+      await router.push('/home')
+      await vi.waitFor(() => {
+        expect(wrapper.findComponent(MiniPlayerBar).exists()).toBe(true)
+      })
+      expect(stopSpy).not.toHaveBeenCalled()
+      expect(visibilitySpy).toHaveBeenLastCalledWith(false)
+      expect(playerStore.attached).toBe(true)
+
+      // Pause from MiniPlayerBar
+      await wrapper.get('.mini-player-bar [aria-label="暂停"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(playerStore.playbackIntent).toBe(false)
+      })
+
+      // Click MiniPlayerBar main area to return to /video/video-1
+      await wrapper.get('.mini-main').trigger('click')
+      await vi.waitFor(() => {
+        expect(router.currentRoute.value.path).toBe('/video/video-1')
+        expect(wrapper.findComponent(MiniPlayerBar).exists()).toBe(false)
+        expect(playerStore.dockHost).not.toBeNull()
+      })
+      expect(visibilitySpy).toHaveBeenLastCalledWith(true)
+      // Zero extra open() calls and preserves paused playbackIntent!
+      expect(openSpy).toHaveBeenCalledTimes(1)
+      expect(playerStore.playbackIntent).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('stops playback and clears session when closing MiniPlayerBar', async () => {
+    const { wrapper, router, pinia, stopSpy } = await mountAppHost('/video/video-1')
+    try {
+      await vi.waitFor(() => {
+        expect(usePlayerStore(pinia).session?.videoId).toBe('video-1')
+      })
+      await router.push('/home')
+      await vi.waitFor(() => {
+        expect(wrapper.findComponent(MiniPlayerBar).exists()).toBe(true)
+      })
+
+      await wrapper.get('[aria-label="关闭迷你播放器"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(usePlayerStore(pinia).session).toBeNull()
+        expect(wrapper.findComponent(MiniPlayerBar).exists()).toBe(false)
+        expect(stopSpy).toHaveBeenCalled()
+      })
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('switches to next queue track in background via MiniPlayerBar without hijacking current route', async () => {
+    const { wrapper, router, pinia } = await mountAppHost('/video/video-1')
+    try {
+      const playerStore = usePlayerStore(pinia)
+      const queueStore = useQueueStore(pinia)
+      await vi.waitFor(() => {
+        expect(playerStore.session?.videoId).toBe('video-1')
+      })
+      // Switch to last part of video-1 so Next advances to queue item video-2
+      const parts = playerStore.videoContext!.parts
+      const lastPart = parts[parts.length - 1]!
+      playerStore.replace({ ...playerStore.session!, partId: lastPart.partId })
+      queueStore.setQueue(
+        [
+          { videoId: 'video-1', partId: lastPart.partId, title: 'Video 1', authorName: 'A', durationMs: 60_000 },
+          { videoId: 'video-2', partId: 'video-2-part-1', title: 'Video 2', authorName: 'B', durationMs: 60_000 },
+        ],
+        0,
+      )
+
+      await router.push('/home')
+      await vi.waitFor(() => {
+        expect(wrapper.findComponent(MiniPlayerBar).exists()).toBe(true)
+      })
+
+      await wrapper.get('.mini-player-bar [aria-label="下一首"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(playerStore.session?.videoId).toBe('video-2')
+      })
+      // Route stays on /home (zero route hijacking!)
+      expect(router.currentRoute.value.path).toBe('/home')
+      expect(wrapper.findComponent(MiniPlayerBar).exists()).toBe(true)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('opens unified FavoritePickerDialog on VideoDetailPage and saves local folder selection', async () => {
+    const { wrapper, services } = await mountAppHost('/video/video-1')
+    try {
+      await vi.waitFor(() => {
+        expect(wrapper.find('[aria-label="收藏"]').exists()).toBe(true)
+      })
+      const addVideoSpy = vi.spyOn(services.favorites, 'addVideo')
+
+      await wrapper.get('[aria-label="收藏"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(document.body.querySelector('dialog[open]')).not.toBeNull()
+      })
+      const dialog = document.body.querySelector('dialog[open]')!
+      const checkbox = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!
+      checkbox.checked = true
+      checkbox.dispatchEvent(new Event('change', { bubbles: true }))
+      await wrapper.vm.$nextTick()
+
+      const confirmBtn = Array.from(dialog.querySelectorAll('button')).find((b) => b.textContent?.includes('完成'))
+      expect(confirmBtn).toBeDefined()
+      confirmBtn!.click()
+
+      await vi.waitFor(() => {
+        expect(addVideoSpy).toHaveBeenCalledTimes(1)
+      })
     } finally {
       wrapper.unmount()
     }

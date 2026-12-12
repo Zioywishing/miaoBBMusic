@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import { computed, onActivated, onDeactivated, toRef, watch } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, ref, toRef, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { navigateBack } from '@/app/navigation/back'
 import PageFrame from '@/components/app-shell/PageFrame.vue'
-import MediaPlayer from '@/components/media/MediaPlayer.vue'
 import VideoDetailView from '@/pages/video-detail/components/VideoDetailView.vue'
 import { useVideoDetailPage } from '@/pages/video-detail/hooks/useVideoDetailPage'
 import { useServices } from '@/services/context'
@@ -21,12 +20,16 @@ const player = usePlayerStore()
 const queueStore = useQueueStore()
 const mediaStore = useMediaStore()
 const videoId = toRef(props, 'videoId')
+const stageHost = ref<HTMLElement | null>(null)
+const routeActive = ref(true)
+
 const preferredPartId = computed(() =>
   typeof route.query.part === 'string' && route.query.part.trim() ? route.query.part : null,
 )
 const wantFullscreen = computed(
   () => route.params.videoId === props.videoId && route.query.fs === '1',
 )
+
 const { vm, actions } = useVideoDetailPage(
   useServices(),
   videoId,
@@ -34,6 +37,61 @@ const { vm, actions } = useVideoDetailPage(
     void router.push(path)
   },
   preferredPartId,
+)
+
+const isDocked = computed(
+  () =>
+    routeActive.value &&
+    route.meta.mediaEntry === true &&
+    route.params.videoId === props.videoId &&
+    player.session?.videoId === props.videoId &&
+    !!stageHost.value,
+)
+
+function handleStageHostChange(el: HTMLElement | null) {
+  if (stageHost.value && stageHost.value !== el) {
+    player.clearDockTarget(props.videoId, stageHost.value)
+  }
+  stageHost.value = el
+}
+
+watch(
+  [isDocked, stageHost, () => props.videoId] as const,
+  ([docked, host, id], prev) => {
+    if (prev && prev[2] && (prev[2] !== id || prev[1] !== host)) {
+      player.clearDockTarget(prev[2], prev[1])
+    }
+    if (docked && host) {
+      player.setDockTarget(id, host)
+    } else {
+      player.clearDockTarget(id, host)
+    }
+  },
+  { immediate: true },
+)
+
+watch(
+  () =>
+    [
+      player.session?.videoId,
+      props.videoId,
+      vm.value.detail?.coverUrl,
+      vm.value.preview?.coverUrl,
+      vm.value.parts,
+      vm.value.nextRelated,
+      vm.value.rawDetail,
+    ] as const,
+  ([sessionVideoId, id, detailCover, previewCover, parts, nextRelated, rawDetail]) => {
+    if (sessionVideoId !== id) return
+    player.setVideoContext({
+      videoId: id,
+      posterUrl: detailCover ?? previewCover ?? '',
+      parts,
+      nextRelated,
+      detail: rawDetail,
+    })
+  },
+  { immediate: true },
 )
 
 watch(
@@ -44,15 +102,31 @@ watch(
   { immediate: true },
 )
 
-onDeactivated(actions.deactivate)
-onBeforeRouteLeave(actions.deactivate)
+function leavePage() {
+  routeActive.value = false
+  player.clearDockTarget(props.videoId, stageHost.value)
+  actions.deactivate()
+}
+
+onDeactivated(leavePage)
+onBeforeRouteLeave((to) => {
+  if (to.meta.mediaEntry === true && to.params.videoId === props.videoId) return
+  leavePage()
+})
+onBeforeUnmount(() => {
+  routeActive.value = false
+  player.clearDockTarget(props.videoId, stageHost.value)
+})
 
 function autoplay() {
   if (route.meta.mediaEntry && route.params.videoId === props.videoId) void actions.autoplay()
 }
 
 watch(() => [vm.value.status, route.params.videoId], autoplay, { immediate: true })
-onActivated(autoplay)
+onActivated(() => {
+  routeActive.value = true
+  autoplay()
+})
 
 watch(preferredPartId, (nextPartId) => {
   if (!nextPartId || route.params.videoId !== props.videoId || vm.value.status !== 'ready') return
@@ -67,6 +141,26 @@ function clearFullscreenQuery() {
   delete nextQuery.fs
   void router.replace({ path: route.path, query: nextQuery })
 }
+
+watch(
+  () => [wantFullscreen.value, player.session?.videoId === props.videoId] as const,
+  ([want, matching]) => {
+    if (want && matching) {
+      player.requestAutoExpand()
+    }
+  },
+  { immediate: true },
+)
+
+watch(
+  () => [player.expanded, wantFullscreen.value] as const,
+  ([expanded, want]) => {
+    if (expanded && want) {
+      clearFullscreenQuery()
+    }
+  },
+  { immediate: true },
+)
 
 function openRelatedVideo(video: VideoCardModel) {
   void router.push(`/video/${encodeURIComponent(video.videoId)}`)
@@ -112,9 +206,11 @@ function openSpace(mid: string) {
       :favorite-pending="vm.favoritePending"
       :message="vm.message"
       :expanded="player.expanded"
+      :docked="isDocked"
       :detail="vm.detail"
       :favorite-dialog-open="vm.favoriteDialogOpen"
       :favorite-folders="vm.favoriteFolders"
+      :local-checked-ids="vm.localCheckedIds"
       :selected-favorite-node-id="vm.selectedFavoriteNodeId"
       :already-favorite="vm.alreadyFavorite"
       :related="vm.related"
@@ -129,8 +225,9 @@ function openSpace(mid: string) {
       @play="actions.play"
       @open-favorite="actions.openFavorite"
       @close-favorite="actions.closeFavorite"
-      @select-favorite-folder="actions.selectFavoriteFolder"
-      @add-favorite="actions.addFavorite"
+      @save-local-favorites="actions.saveLocalFavorites"
+      @cloud-favorite-changed="actions.handleCloudFavoriteChanged"
+      @stage-host-change="handleStageHostChange"
       @seek="actions.seekTo"
       @resume-watch="actions.resumeFromHistory"
       @dismiss-resume="actions.dismissResume"
@@ -138,19 +235,6 @@ function openSpace(mid: string) {
       @open-queue-item="openQueueItem"
       @open-space="openSpace"
       @relation-change="actions.syncRelation"
-    >
-      <template v-if="vm.playbackStarted && player.session?.videoId === props.videoId" #player>
-        <MediaPlayer
-          :video-id="props.videoId"
-          :poster-url="vm.detail?.coverUrl ?? vm.preview?.coverUrl"
-          :parts="vm.parts"
-          :next-related="vm.nextRelated"
-          :auto-expand="wantFullscreen"
-          @close="navigateBack(router)"
-          @select-part="actions.play"
-          @auto-expanded="clearFullscreenQuery"
-        />
-      </template>
-    </VideoDetailView>
+    />
   </PageFrame>
 </template>

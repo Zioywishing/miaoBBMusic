@@ -1,20 +1,64 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, watchEffect } from 'vue'
-import { RouterView } from 'vue-router'
+import { computed, onBeforeUnmount, ref, watchEffect } from 'vue'
+import { RouterView, useRoute, useRouter } from 'vue-router'
 import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
+import { useMobileNavigation } from '@/app/navigation/useMobileNavigation'
 import AppShell from '@/components/app-shell/AppShell.vue'
 import PageTransition from '@/components/app-shell/PageTransition.vue'
+import MediaPlayer from '@/components/media/MediaPlayer.vue'
+import MiniPlayerBar from '@/components/media/MiniPlayerBar.vue'
+import { UiSpinner } from '@/components/ui'
 import { useServices } from '@/services/context'
 import { useAppStore } from '@/stores/app'
+import { useMediaStore } from '@/stores/media'
 import { usePlayerStore } from '@/stores/player'
+import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
-import { UiSpinner } from '@/components/ui'
-import { useMobileNavigation } from '@/app/navigation/useMobileNavigation'
+
 const app = useAppStore()
 const player = usePlayerStore()
+const mediaStore = useMediaStore()
+const queueStore = useQueueStore()
 const settings = useSettingsStore()
+const route = useRoute()
+const router = useRouter()
 const bootstrap = useAppBootstrap(useServices())
+
+const mediaPlayerRef = ref<InstanceType<typeof MediaPlayer> | null>(null)
 const immersive = computed(() => player.expanded)
+
+const showMiniPlayer = computed(
+  () =>
+    !!player.session &&
+    !player.expanded &&
+    route.path !== '/login' &&
+    !(route.meta.mediaEntry === true && route.params.videoId === player.session.videoId),
+)
+
+const miniPosterUrl = computed(() => {
+  const session = player.session
+  if (!session) return ''
+  if (player.videoContext?.videoId === session.videoId && player.videoContext.posterUrl) {
+    return player.videoContext.posterUrl
+  }
+  return mediaStore.previews[session.videoId]?.coverUrl ?? ''
+})
+
+const miniParts = computed(() => {
+  const session = player.session
+  if (!session || player.videoContext?.videoId !== session.videoId) return []
+  return player.videoContext.parts
+})
+
+function openMiniPlayerVideo() {
+  if (!player.session) return
+  void router.push(`/video/${encodeURIComponent(player.session.videoId)}`)
+}
+
+function closeMiniPlayer() {
+  player.replace(null)
+}
+
 useMobileNavigation()
 watchEffect(() => {
   document.documentElement.dataset.appearance = settings.settings.themeMode ?? (settings.settings.followSystem ? 'system' : 'light')
@@ -22,11 +66,72 @@ watchEffect(() => {
 void bootstrap.start().catch(() => undefined)
 onBeforeUnmount(bootstrap.stop)
 </script>
+
 <template>
-  <div v-if="!app.ready && bootstrap.error.value" class="launch-state" role="alert"><h1>暂时无法启动</h1><p>请重试，或重新打开应用。</p><button @click="bootstrap.refresh">重试</button></div>
+  <div v-if="!app.ready && bootstrap.error.value" class="launch-state" role="alert">
+    <h1>暂时无法启动</h1>
+    <p>请重试，或重新打开应用。</p>
+    <button @click="bootstrap.refresh">重试</button>
+  </div>
   <div v-else-if="!app.ready" class="launch-state"><UiSpinner /></div>
-  <AppShell v-else :has-player="!!player.session" :immersive="immersive"><RouterView v-slot="{ Component, route: pageRoute }"><PageTransition><KeepAlive :include="['HomePage', 'SearchPage', 'HistoryPage', 'FavoritesPage', 'VideoDetailPage', 'SpacePage', 'SettingsPage']" :max="14"><component :is="Component" :key="pageRoute.meta.mediaEntry ? `/video/${pageRoute.params.videoId}` : pageRoute.meta.player ? 'player' : pageRoute.path" /></KeepAlive></PageTransition></RouterView></AppShell>
+  <template v-else>
+    <AppShell :has-player="!!player.session && !(route.meta.mediaEntry === true && route.params.videoId === player.session.videoId)" :mini-player-visible="showMiniPlayer" :immersive="immersive">
+      <RouterView v-slot="{ Component, route: pageRoute }">
+        <PageTransition>
+          <KeepAlive
+            :include="['HomePage', 'SearchPage', 'HistoryPage', 'FavoritesPage', 'VideoDetailPage', 'SpacePage', 'SettingsPage']"
+            :max="14"
+          >
+            <component
+              :is="Component"
+              :key="pageRoute.meta.mediaEntry ? `/video/${pageRoute.params.videoId}` : pageRoute.meta.player ? 'player' : pageRoute.path"
+            />
+          </KeepAlive>
+        </PageTransition>
+      </RouterView>
+
+      <template #overlay>
+        <Transition name="mini-player-motion">
+          <MiniPlayerBar
+            v-if="showMiniPlayer && player.session"
+            :session="player.session"
+            :poster-url="miniPosterUrl"
+            :buffering="player.buffering"
+            :playback-error="player.playbackError"
+            :loop-active="player.loopActive"
+            :eq-enabled="settings.settings.audioEffects.enabled"
+            :parts="miniParts"
+            :queue-items="queueStore.items"
+            :current-queue-index="queueStore.currentIndex"
+            :play-mode="queueStore.playMode"
+            :auto-next="queueStore.autoNext"
+            :can-next="player.canNext"
+            @open="openMiniPlayerVideo"
+            @toggle="mediaPlayerRef?.togglePlayback()"
+            @next="mediaPlayerRef?.playNext()"
+            @close="closeMiniPlayer"
+            @select-part="mediaPlayerRef?.selectPart($event)"
+            @select-queue-item="mediaPlayerRef?.selectQueueItem($event)"
+            @remove-queue-item="mediaPlayerRef?.removeQueueItem($event)"
+            @cycle-play-mode="mediaPlayerRef?.cyclePlayMode()"
+            @toggle-auto-next="mediaPlayerRef?.toggleAutoNext($event)"
+            @clear-queue="mediaPlayerRef?.clearQueue()"
+          />
+        </Transition>
+      </template>
+    </AppShell>
+
+    <div
+      v-if="player.session"
+      class="player-background-dock"
+      inert
+      aria-hidden="true"
+    >
+      <MediaPlayer ref="mediaPlayerRef" />
+    </div>
+  </template>
 </template>
+
 <style>
 :root { font-family: "Inter", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif; font-synthesis: none; line-height: 1.5; color: var(--ink); background: var(--surface); color-scheme: light; }
 :root:has(.shell.immersive) { background: #000; }
@@ -47,6 +152,10 @@ h1, h2, h3, p { margin: 0; }h1 { font-size: 1.3rem; line-height: 1.5; font-weigh
 .message { margin-top: 1rem; color: var(--muted); font-size: .8rem; }.error { color: #b44137; }
 .launch-state { display: grid; justify-items: center; align-content: center; gap: 1rem; min-height: 100dvh; font-size: .85rem; }.launch-state p { color: var(--muted); }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+.player-background-dock { position: fixed; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; pointer-events: none; visibility: hidden; overflow: hidden; }
+.mini-player-motion-enter-active, .mini-player-motion-leave-active { transition: opacity var(--motion-duration) var(--motion-easing), transform var(--motion-duration) var(--motion-easing); }
+.mini-player-motion-enter-from, .mini-player-motion-leave-to { opacity: 0; transform: translate(-50%, 1rem); }
+@media (max-width: 600px) { .mini-player-motion-enter-from, .mini-player-motion-leave-to { transform: translateY(1rem); } }
 .fade-enter-active, .fade-leave-active { transition: opacity var(--motion-duration) var(--motion-easing); }
 .fade-enter-from, .fade-leave-to { opacity: 0; }
 .panel-enter-active, .panel-leave-active { transition: transform var(--motion-duration) var(--motion-easing); }

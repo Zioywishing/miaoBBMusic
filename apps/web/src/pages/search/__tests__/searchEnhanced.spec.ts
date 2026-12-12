@@ -5,8 +5,10 @@ import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
 import SearchPageView from '@/pages/search/components/SearchPageView.vue'
+import SearchUserCard from '@/pages/search/components/SearchUserCard.vue'
 import { useSearchPage } from '@/pages/search/hooks/useSearchPage'
 import { NativeServices } from '@/services/NativeServices'
+import { AppError, type SearchResultModel } from '@/types/app'
 
 async function setup() {
   const services = new NativeServices(new MockNativeTransport({ jobTickMs: 1 }), mockWebPipeline)
@@ -66,12 +68,25 @@ describe('Enhanced Search', () => {
         loadMoreTrigger: () => undefined,
         model: {
           query: '周杰伦',
+          activeTab: 'video',
+          order: 'totalrank',
+          duration: 0,
+          hasActiveFilters: false,
           status: 'idle',
           videos: [],
           totalLabel: '',
           hasMore: false,
           errorCode: null,
           canRetry: false,
+          userStatus: 'idle',
+          users: [],
+          userTotalLabel: '',
+          userHasMore: false,
+          userErrorCode: null,
+          userCanRetry: false,
+          followPendingMid: '',
+          followError: '',
+          followRequiresLogin: false,
           searchHistory: ['夜曲', '晴天'],
           hotSearch: [{ keyword: '周杰伦现场', showName: '周杰伦演唱会现场', iconId: null, position: 1 }],
           suggestions: ['周杰伦 现场版', '周杰伦 Live'],
@@ -90,5 +105,100 @@ describe('Enhanced Search', () => {
 
     await wrapper.get('.chip-main').trigger('click')
     expect(wrapper.emitted('selectKeyword')?.[0]).toEqual(['夜曲'])
+  })
+
+  it('guards against stale out-of-order responses during rapid filter switches and supports resetFilters', async () => {
+    const services = await setup()
+    const page = useSearchPage(services, vi.fn())
+    page.actions.setQuery('现场')
+    await page.actions.search()
+
+    let resolveClick!: (value: SearchResultModel) => void
+    let resolvePubdate!: (value: SearchResultModel) => void
+    const searchSpy = vi.spyOn(services.catalog, 'search')
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveClick = resolve }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolvePubdate = resolve }))
+
+    const req1 = page.actions.setOrder('click')
+    const req2 = page.actions.setOrder('pubdate')
+    expect(page.vm.value.order).toBe('pubdate')
+    expect(page.vm.value.hasActiveFilters).toBe(true)
+
+    // Latest request finishes first
+    resolvePubdate({
+      videos: [{ videoId: 'v-latest', bvid: 'BVNEW', title: '最新发布现场', authorName: 'UP', durationMs: 180_000, plays: 500, coverId: 'c', tone: 'blue' }],
+      nextCursor: '',
+      total: 1,
+    })
+    await req2
+    expect(page.vm.value.videos[0]!.videoId).toBe('v-latest')
+
+    // Stale first request arrives late -> must be ignored!
+    resolveClick({
+      videos: [{ videoId: 'v-stale', bvid: 'BVOLD', title: '过期的最多播放', authorName: 'UP', durationMs: 180_000, plays: 99999, coverId: 'c', tone: 'pink' }],
+      nextCursor: '',
+      total: 1,
+    })
+    await req1
+    expect(page.vm.value.videos[0]!.videoId).toBe('v-latest')
+
+    // Duration filter & reset
+    await page.actions.setDuration(2)
+    expect(searchSpy).toHaveBeenLastCalledWith(expect.objectContaining({ keyword: '现场', order: 'pubdate', duration: 2 }))
+    expect(page.vm.value.hasActiveFilters).toBe(true)
+
+    await page.actions.resetFilters()
+    expect(page.vm.value.order).toBe('totalrank')
+    expect(page.vm.value.duration).toBe(0)
+    expect(page.vm.value.hasActiveFilters).toBe(false)
+  })
+
+  it('searches UP users, paginates, toggles follow optimistically with rollback, and stops click propagation on follow button', async () => {
+    const services = await setup()
+    const visited: string[] = []
+    const page = useSearchPage(services, (path) => visited.push(path))
+    page.actions.setQuery('现场')
+
+    await page.actions.setActiveTab('user')
+    expect(page.vm.value.activeTab).toBe('user')
+    expect(page.vm.value.userStatus).toBe('ready')
+    expect(page.vm.value.users.length).toBeGreaterThan(0)
+
+    const target = page.vm.value.users[0]!
+    expect(target.isFollowing).toBe(false)
+
+    // Optimistic follow succeeds
+    await page.actions.toggleFollowUser(target.mid)
+    expect(page.vm.value.users[0]!.isFollowing).toBe(true)
+
+    // Rollback + login prompt on AUTH_REQUIRED
+    vi.spyOn(services.catalog, 'interact').mockRejectedValueOnce(new AppError('AUTH_REQUIRED', false))
+    await page.actions.toggleFollowUser(target.mid)
+    expect(page.vm.value.users[0]!.isFollowing).toBe(true)
+    expect(page.vm.value.followRequiresLogin).toBe(true)
+    expect(page.vm.value.followError).toContain('请先登录')
+
+    // SearchUserCard stops propagation on follow button click
+    const card = mount(SearchUserCard, {
+      props: { user: page.vm.value.users[0]! },
+    })
+    await card.get('.follow-btn').trigger('click')
+    expect(card.emitted('toggleFollow')).toEqual([[target.mid]])
+    expect(card.emitted('openSpace')).toBeUndefined()
+
+    await card.get('[data-testid="search-user-card"]').trigger('click')
+    expect(card.emitted('openSpace')).toEqual([[target.mid]])
+    card.unmount()
+
+    page.actions.openSpace(target.mid)
+    expect(visited).toEqual([`/space/${target.mid}`])
+
+    // Pagination loads more UP users when querying general term
+    page.actions.setQuery('周杰伦')
+    await page.actions.search()
+    const firstCount = page.vm.value.users.length
+    expect(page.vm.value.userHasMore).toBe(true)
+    await page.actions.loadMore()
+    expect(page.vm.value.users.length).toBeGreaterThan(firstCount)
   })
 })

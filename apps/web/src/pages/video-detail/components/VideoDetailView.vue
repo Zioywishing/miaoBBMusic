@@ -3,16 +3,15 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ArrowLeft, Clock, X } from '@lucide/vue'
 import CommentSection from '@/components/comments/CommentSection.vue'
 import MediaCover from '@/components/media/MediaCover.vue'
-import ModalDialog from '@/components/ModalDialog.vue'
 import {
   UiAccordion,
   UiButton,
   UiIconButton,
-  UiRadio,
   UiSegmented,
   UiSkeleton,
   type UiOption,
 } from '@/components/ui'
+import FavoritePickerDialog from '@/components/video/FavoritePickerDialog.vue'
 import RelatedVideosList from '@/components/video/RelatedVideosList.vue'
 import VideoInteractBar from '@/components/video/VideoInteractBar.vue'
 import WatchQueuePanel from '@/components/video/WatchQueuePanel.vue'
@@ -32,10 +31,12 @@ const props = withDefaults(
     playError?: boolean
     favoritePending?: boolean
     expanded?: boolean
+    docked?: boolean
     message?: string
     favoriteDialogOpen: boolean
     favoriteFolders: FavoriteFolderOption[]
-    selectedFavoriteNodeId: string
+    localCheckedIds?: string[]
+    selectedFavoriteNodeId?: string
     alreadyFavorite: boolean
     related: VideoCardModel[]
     relatedStatus: 'loading' | 'ready' | 'error'
@@ -49,7 +50,10 @@ const props = withDefaults(
     playError: false,
     favoritePending: false,
     expanded: false,
+    docked: false,
     message: '',
+    localCheckedIds: () => [],
+    selectedFavoriteNodeId: '',
     resumePositionMs: null,
     resumeLabel: '',
     activePartId: '',
@@ -64,8 +68,9 @@ const emit = defineEmits<{
   play: [partId: string]
   openFavorite: []
   closeFavorite: []
-  selectFavoriteFolder: [nodeId: string]
-  addFavorite: []
+  saveLocalFavorites: [payload: { addNodeIds: string[]; removeNodeIds: string[] }]
+  cloudFavoriteChanged: [payload: { favorited: boolean; delta: number }]
+  stageHostChange: [el: HTMLElement | null]
   seek: [ms: number]
   resumeWatch: []
   dismissResume: []
@@ -77,6 +82,7 @@ const emit = defineEmits<{
 
 const commentsStore = useCommentsStore()
 const mediaEntryRef = ref<HTMLElement | null>(null)
+const stageHostRef = ref<HTMLElement | null>(null)
 const mobileTab = ref<'info' | 'comments' | 'queue'>('info')
 
 const mediaQuery =
@@ -95,15 +101,23 @@ function onMediaChange(event: MediaQueryListEvent) {
   isDesktop.value = event.matches
 }
 
+watch(stageHostRef, (el) => {
+  emit('stageHostChange', el)
+})
+
 onMounted(() => {
   if (mediaQuery) {
     isDesktop.value = mediaQuery.matches
     mediaQuery.addEventListener('change', onMediaChange)
   }
+  if (stageHostRef.value) {
+    emit('stageHostChange', stageHostRef.value)
+  }
 })
 
 onBeforeUnmount(() => {
   mediaQuery?.removeEventListener('change', onMediaChange)
+  emit('stageHostChange', null)
 })
 
 watch(
@@ -169,18 +183,21 @@ function handleTimestampSeek(ms: number) {
           :data-media-key="presentation?.videoId"
           data-media-kind="detail"
         >
-          <slot name="player">
-            <MediaCover
-              v-if="presentation"
-              class="cover"
-              presentation="detail"
-              :media-key="presentation.videoId"
-              :src="presentation.coverUrl"
-              :alt="presentation.title"
-              :aria-busy="!!playPending"
-            />
-            <UiSkeleton v-else cover />
-          </slot>
+          <MediaCover
+            v-if="presentation"
+            class="cover"
+            presentation="detail"
+            :media-key="presentation.videoId"
+            :src="presentation.coverUrl"
+            :alt="presentation.title"
+            :aria-busy="!!playPending"
+          />
+          <UiSkeleton v-else cover />
+          <div
+            ref="stageHostRef"
+            class="media-stage-host"
+            :class="{ 'is-docked': docked }"
+          />
         </div>
 
         <h1 v-if="presentation" class="video-title">{{ presentation.title }}</h1>
@@ -317,32 +334,18 @@ function handleTimestampSeek(ms: number) {
       </aside>
     </div>
 
-    <Transition name="dialog-motion">
-      <ModalDialog v-if="favoriteDialogOpen" title="收藏到" @close="emit('closeFavorite')">
-        <form @submit.prevent="emit('addFavorite')">
-          <p v-if="message" class="message error" role="alert">{{ message }}</p>
-          <div class="folder-options">
-            <label
-              v-for="folder in favoriteFolders"
-              :key="folder.nodeId"
-              :style="{ paddingLeft: `${folder.depth}rem` }"
-            >
-              <UiRadio
-                name="favorite-folder"
-                :model-value="selectedFavoriteNodeId"
-                :value="folder.nodeId"
-                @change="emit('selectFavoriteFolder', folder.nodeId)"
-              />
-              {{ folder.label }}
-            </label>
-          </div>
-          <div class="dialog-actions">
-            <UiButton type="button" @click="emit('closeFavorite')">取消</UiButton>
-            <UiButton type="submit" class="primary" :loading="favoritePending">确认收藏</UiButton>
-          </div>
-        </form>
-      </ModalDialog>
-    </Transition>
+    <FavoritePickerDialog
+      :open="favoriteDialogOpen"
+      :video-id="videoId"
+      :aid="detail?.aid ?? null"
+      :favorite-folders="favoriteFolders"
+      :local-checked-ids="localCheckedIds"
+      :local-pending="favoritePending"
+      :local-message="message"
+      @close="emit('closeFavorite')"
+      @save-local="emit('saveLocalFavorites', $event)"
+      @cloud-changed="emit('cloudFavoriteChanged', $event)"
+    />
   </section>
 </template>
 
@@ -396,12 +399,31 @@ function handleTimestampSeek(ms: number) {
   background: var(--soft);
 }
 
-.media-entry > :deep(.media-player-slot),
 .media-entry > :deep(.ui-skeleton) {
   position: absolute;
   inset: 0;
   height: 100%;
   aspect-ratio: auto;
+}
+
+.media-stage-host {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.media-stage-host.is-docked {
+  pointer-events: auto;
+}
+
+.media-stage-host > :deep(.media-player-stage) {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
 }
 
 .cover {
@@ -526,29 +548,19 @@ function handleTimestampSeek(ms: number) {
   min-width: 0;
 }
 
-.folder-options {
-  display: grid;
-  gap: .85rem;
-  max-height: 50vh;
-  overflow: auto;
-  margin-bottom: 1.5rem;
-}
-
-.folder-options label {
-  display: flex;
-  gap: .6rem;
-  font-size: .9rem;
-}
-
-.dialog-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: .5rem;
-}
-
 .detail-topbar:not(.is-desktop) {
   max-width: 48rem;
   margin: 0 auto .75rem;
+}
+
+@media (max-height: 760px) and (min-width: 751px) {
+  .detail-topbar {
+    margin-bottom: .35rem;
+  }
+
+  .video-title {
+    margin-top: .8rem;
+  }
 }
 
 @media (max-width: 600px) {

@@ -2,9 +2,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use miaobb_native_core::domain::catalog::{
-    CommentEmote, CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, FeedPage,
-    HotSearchItem, InteractResult, SearchPage, SpaceProfile, SpaceVideosPage, VideoDetail,
-    VideoPart, VideoRelation, VideoStats, VideoSummary,
+    CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CommentEmote,
+    CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest,
+    DanmakuSendResult, FeedPage, HotSearchItem, InteractResult, SearchPage, SearchUsersPage,
+    SpaceProfile, SpaceVideosPage, VideoDetail, VideoPart, VideoRelation, VideoStats, VideoSummary,
 };
 use miaobb_native_core::infrastructure::bilibili::QrLogin;
 use miaobb_native_core::infrastructure::storage::sqlite::SqliteUserDataStore;
@@ -320,6 +321,77 @@ impl SourceAdapter for MockSource {
 
     async fn search_suggest(&self, term: &str) -> Result<Vec<String>, SourceError> {
         Ok(vec![format!("{term} 现场")])
+    }
+
+    async fn search_users(&self, _query: &str, page: u32) -> Result<SearchUsersPage, SourceError> {
+        Ok(SearchUsersPage {
+            items: Vec::new(),
+            page,
+            total: 0,
+            has_more: false,
+        })
+    }
+
+    async fn cloud_favorite_folders(
+        &self,
+        _up_mid: &str,
+        _rid: Option<u64>,
+    ) -> Result<Vec<CloudFavoriteFolder>, SourceError> {
+        Ok(Vec::new())
+    }
+
+    async fn cloud_favorite_resources(
+        &self,
+        folder_id: u64,
+        page: u32,
+        page_size: u32,
+        _keyword: Option<&str>,
+    ) -> Result<CloudFavoriteResourcesPage, SourceError> {
+        Ok(CloudFavoriteResourcesPage {
+            folder_id,
+            title: String::new(),
+            cover_url: None,
+            media_count: 0,
+            items: Vec::new(),
+            page,
+            page_size,
+            has_more: false,
+        })
+    }
+
+    async fn cloud_favorite_deal(
+        &self,
+        aid: u64,
+        add_folder_ids: &[u64],
+        del_folder_ids: &[u64],
+    ) -> Result<CloudFavoriteDealResult, SourceError> {
+        Ok(CloudFavoriteDealResult {
+            aid,
+            added_folder_ids: add_folder_ids.to_vec(),
+            removed_folder_ids: del_folder_ids.to_vec(),
+            favorited: !add_folder_ids.is_empty(),
+            prompt: false,
+        })
+    }
+
+    async fn send_danmaku(
+        &self,
+        request: &DanmakuSendRequest,
+    ) -> Result<DanmakuSendResult, SourceError> {
+        let dmid = format!("mock-{}", request.cid);
+        Ok(DanmakuSendResult {
+            cid: request.cid,
+            dmid: dmid.clone(),
+            item: DanmakuItem {
+                id: dmid,
+                time_ms: request.time_ms,
+                mode: request.mode,
+                font_size: request.font_size,
+                color: format!("#{:06x}", request.color & 0x00FF_FFFF),
+                timestamp: 1_700_000_000,
+                text: request.text.clone(),
+            },
+        })
     }
 
     fn session(&self) -> Option<String> {

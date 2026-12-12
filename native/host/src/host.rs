@@ -2,7 +2,7 @@ use std::collections::{HashMap,HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc,Mutex};
 use miaobb_contracts::generated::{HybridErrorDto,HybridRequestEnvelope,HybridResponseEnvelope};
-use miaobb_native_core::domain::catalog::{CommentItem,VideoDetail,VideoSummary};
+use miaobb_native_core::domain::catalog::{CommentItem,DanmakuSendRequest,VideoDetail,VideoSummary};
 use miaobb_native_core::infrastructure::{bilibili::{BilibiliError,normalize_image_url},cache::NativeFileCache,media_gateway::NativeMediaGateway,storage::sqlite::{AppSettings,SqliteUserDataStore,StoredFavoriteVideo,StoredWatchHistoryItem}};
 use qrcode::{QrCode,render::svg};
 use serde::Deserialize;
@@ -51,7 +51,7 @@ pub enum HostError {
     #[error("invalid payload")]InvalidPayload,
 }
 struct NativeSource {urls:Vec<String>}
-struct HostState {auth:Option<SourceUser>,qr_key:Option<String>,revision:u64,videos:HashMap<String,VideoDetail>,video_aids:HashMap<String,u64>,cover_urls:HashMap<String,String>,conditions:Value}
+struct HostState {auth:Option<SourceUser>,qr_key:Option<String>,revision:u64,videos:HashMap<String,VideoDetail>,video_summaries:HashMap<String,VideoSummary>,video_aids:HashMap<String,u64>,cover_urls:HashMap<String,String>,conditions:Value}
 pub struct NativeHost {
     events:Arc<crate::events::Events>,
     native_sources:Mutex<HashMap<String,NativeSource>>,pub(crate) plugins:crate::plugin_service::PluginService,
@@ -77,7 +77,7 @@ impl NativeHost {
         let server=gateway.clone();tokio::spawn(async move {let _=server.serve().await;});
         let auth=source.current_user().await.unwrap_or(None).map(|mut user| {user.avatar_url=gateway.register_remote(&user.avatar_url,"image/jpeg",source.session().as_deref()).unwrap_or_default();user});
         let host=Arc::new(Self {events:Arc::new(crate::events::Events::default()),native_sources:Mutex::new(HashMap::new()),plugins:crate::plugin_service::PluginService::new(&config.data_dir)?,config,source,store:Mutex::new(store),cache,gateway,
-            state:Arc::new(Mutex::new(HostState {auth,qr_key:None,revision:1,videos:HashMap::new(),video_aids:HashMap::new(),cover_urls:HashMap::new(),conditions:json!({"charging":false,"unmetered":false,"idle":false})})),_directory_lock:directory_lock});
+            state:Arc::new(Mutex::new(HostState {auth,qr_key:None,revision:1,videos:HashMap::new(),video_summaries:HashMap::new(),video_aids:HashMap::new(),cover_urls:HashMap::new(),conditions:json!({"charging":false,"unmetered":false,"idle":false})})),_directory_lock:directory_lock});
         Ok(host)
     }
     pub fn update_platform_state(&self,value:Value) {if value.is_object() {let mut state=self.state.lock().unwrap();if state.conditions==value {return;}state.conditions=value;drop(state);self.events.publish("system.conditions");}}
@@ -205,7 +205,8 @@ impl NativeHost {
                 "platform": self.config.platform,
                 "capabilities": [
                     "auth", "search", "favorites", "settings", "plugins",
-                    "web-media-pipeline", "feed", "comments", "danmaku", "space", "history"
+                    "web-media-pipeline", "feed", "comments", "danmaku", "space", "history",
+                    "cloud-favorites", "danmaku-send", "search-users"
                 ],
             })),
             "app.getBootstrapSnapshot" => self.bootstrap(),
@@ -215,6 +216,7 @@ impl NativeHost {
             "auth.pollQrLogin" => self.poll_login().await,
             "auth.logout" => self.logout(),
             "search.videos" => self.search(&payload).await,
+            "search.users" => self.search_users(&payload).await,
             "search.hot" => self.search_hot().await,
             "search.suggest" => self.search_suggest(&payload).await,
             "search.history.list" => self.search_history_list(),
@@ -232,6 +234,10 @@ impl NativeHost {
             "space.profile" => self.space_profile(&payload).await,
             "space.videos" => self.space_videos(&payload).await,
             "danmaku.list" => self.danmaku_list(&payload).await,
+            "danmaku.send" | "danmaku.post" => self.danmaku_send(&payload).await,
+            "cloudFavorites.folders" | "fav.cloud.folders" => self.cloud_favorites_folders(&payload).await,
+            "cloudFavorites.resources" | "fav.cloud.resources" => self.cloud_favorites_resources(&payload).await,
+            "cloudFavorites.deal" | "fav.cloud.deal" => self.cloud_favorites_deal(&payload).await,
             "history.list" => self.history_list(),
             "history.upsert" => self.history_upsert(&payload),
             "history.remove" => self.history_remove(&payload),
@@ -348,6 +354,9 @@ impl NativeHost {
 
     fn remember_summaries(&self, items: &[VideoSummary]) {
         let mut state = self.state.lock().expect("state lock poisoned");
+        if state.video_summaries.len() > 2048 {
+            state.video_summaries.clear();
+        }
         if state.video_aids.len() > 2048 {
             state.video_aids.clear();
         }
@@ -355,6 +364,11 @@ impl NativeHost {
             state.cover_urls.clear();
         }
         for item in items {
+            if !item.bvid.is_empty() {
+                state
+                    .video_summaries
+                    .insert(item.bvid.clone(), item.clone());
+            }
             if let Some(aid) = item.aid {
                 state.video_aids.insert(item.bvid.clone(), aid);
             }
@@ -368,6 +382,17 @@ impl NativeHost {
 
     fn remember_detail(&self, video_id: &str, detail: VideoDetail) {
         let mut state = self.state.lock().expect("state lock poisoned");
+        if state.video_summaries.len() > 2048 {
+            state.video_summaries.clear();
+        }
+        state
+            .video_summaries
+            .insert(video_id.to_owned(), detail.summary.clone());
+        if !detail.summary.bvid.is_empty() {
+            state
+                .video_summaries
+                .insert(detail.summary.bvid.clone(), detail.summary.clone());
+        }
         if let Some(aid) = detail.aid.or(detail.summary.aid) {
             state.video_aids.insert(video_id.to_owned(), aid);
             state.video_aids.insert(detail.summary.bvid.clone(), aid);
@@ -418,8 +443,24 @@ impl NativeHost {
         if query.trim().is_empty() {
             return Err(HostError::InvalidPayload);
         }
-        let page = cursor_page(payload.get("cursor").and_then(Value::as_str).unwrap_or(""));
-        let result = self.source.search(query, page).await?;
+        let cursor = payload.get("cursor").and_then(Value::as_str).unwrap_or("");
+        let page = if !cursor.is_empty() {
+            cursor_page(cursor)
+        } else {
+            optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32
+        };
+        let order = payload
+            .get("order")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let duration = optional_u64_field(payload, "duration")
+            .filter(|&value| value <= 4)
+            .map(|value| value as u8);
+        let result = self
+            .source
+            .search_filtered(query, page, order, duration)
+            .await?;
         self.remember_summaries(&result.items);
         let items = result
             .items
@@ -432,6 +473,259 @@ impl NativeHost {
             String::new()
         };
         Ok(json!({ "items": items, "nextCursor": next, "total": result.total }))
+    }
+
+    async fn search_users(&self, payload: &Value) -> Result<Value, HostError> {
+        let query = string_field(payload, "query")?;
+        if query.trim().is_empty() {
+            return Err(HostError::InvalidPayload);
+        }
+        let cursor = payload.get("cursor").and_then(Value::as_str).unwrap_or("");
+        let page = if !cursor.is_empty() {
+            cursor_page(cursor)
+        } else {
+            optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32
+        };
+        let result = self.source.search_users(query, page).await?;
+        let items: Vec<Value> = result
+            .items
+            .into_iter()
+            .map(|user| {
+                let avatar = self.proxy_image(&user.avatar_url);
+                json!({
+                    "mid": user.mid,
+                    "name": user.name,
+                    "avatarResourceId": avatar,
+                    "sign": user.sign,
+                    "fans": user.fans,
+                    "videos": user.videos,
+                    "level": user.level,
+                    "officialDesc": user.official_desc,
+                    "isLive": user.is_live,
+                    "isFollowing": user.is_following,
+                })
+            })
+            .collect();
+        let next_cursor = if result.has_more {
+            format!("page-{}", result.page + 1)
+        } else {
+            String::new()
+        };
+        Ok(json!({
+            "items": items,
+            "page": result.page,
+            "total": result.total,
+            "nextCursor": next_cursor,
+            "hasMore": result.has_more,
+        }))
+    }
+
+    async fn resolve_cloud_mid(&self, payload: &Value) -> Result<String, HostError> {
+        if let Some(mid) = optional_string_or_u64(payload, "mid") {
+            return Ok(mid);
+        }
+        if let Some(auth_mid) = self
+            .state
+            .lock()
+            .expect("state lock poisoned")
+            .auth
+            .as_ref()
+            .map(|user| user.id.clone())
+            .filter(|id| !id.trim().is_empty())
+        {
+            return Ok(auth_mid);
+        }
+        if self.source.session().is_some() {
+            if let Some(mut user) = self.source.current_user().await? {
+                let mid = user.id.clone();
+                user.avatar_url = self.proxy_image(&user.avatar_url);
+                self.state.lock().expect("state lock poisoned").auth = Some(user);
+                if !mid.trim().is_empty() {
+                    return Ok(mid);
+                }
+            }
+        }
+        Err(HostError::Source(SourceError::NotAuthenticated))
+    }
+
+    async fn cloud_favorites_folders(&self, payload: &Value) -> Result<Value, HostError> {
+        let mid = self.resolve_cloud_mid(payload).await?;
+        let rid = if let Some(explicit) = optional_u64_field(payload, "rid")
+            .or_else(|| optional_u64_field(payload, "aid"))
+            .filter(|&value| value > 0)
+        {
+            Some(explicit)
+        } else if payload
+            .get("videoId")
+            .or_else(|| payload.get("bvid"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|id| !id.is_empty())
+        {
+            Some(self.resolve_aid(payload).await?)
+        } else {
+            None
+        };
+        let folders = self.source.cloud_favorite_folders(&mid, rid).await?;
+        let dtos: Vec<Value> = folders
+            .into_iter()
+            .map(|folder| {
+                let cover = self.proxy_opt_image(folder.cover_url.as_deref());
+                json!({
+                    "id": folder.id,
+                    "fid": folder.fid,
+                    "mid": folder.mid,
+                    "title": folder.title,
+                    "intro": folder.intro,
+                    "coverResourceId": cover,
+                    "mediaCount": folder.media_count,
+                    "attr": folder.attr,
+                    "isPrivate": folder.is_private,
+                    "isDefault": folder.is_default,
+                    "favState": folder.fav_state,
+                })
+            })
+            .collect();
+        Ok(json!({ "mid": mid, "folders": dtos }))
+    }
+
+    async fn cloud_favorites_resources(&self, payload: &Value) -> Result<Value, HostError> {
+        let folder_id = optional_u64_field(payload, "folderId")
+            .or_else(|| optional_u64_field(payload, "mediaId"))
+            .filter(|&value| value > 0)
+            .ok_or(HostError::InvalidPayload)?;
+        let page = optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32;
+        let page_size = optional_u64_field(payload, "pageSize")
+            .unwrap_or(20)
+            .clamp(1, 20) as u32;
+        let keyword = payload.get("keyword").and_then(Value::as_str);
+        let result = self
+            .source
+            .cloud_favorite_resources(folder_id, page, page_size, keyword)
+            .await?;
+        let valid_summaries: Vec<VideoSummary> = result
+            .items
+            .iter()
+            .filter(|item| !item.invalid && !item.summary.bvid.is_empty())
+            .map(|item| item.summary.clone())
+            .collect();
+        self.remember_summaries(&valid_summaries);
+        let cover = self.proxy_opt_image(result.cover_url.as_deref());
+        let items = result
+            .items
+            .iter()
+            .map(|item| {
+                let mut dto = self.video_summary_dto(&item.summary)?;
+                let obj = dto.as_object_mut().expect("summary is an object");
+                obj.insert("invalid".into(), json!(item.invalid));
+                obj.insert("favTime".into(), json!(item.fav_time));
+                Ok(dto)
+            })
+            .collect::<Result<Vec<Value>, HostError>>()?;
+        Ok(json!({
+            "folderId": result.folder_id,
+            "title": result.title,
+            "coverResourceId": cover,
+            "mediaCount": result.media_count,
+            "items": items,
+            "page": result.page,
+            "pageSize": result.page_size,
+            "hasMore": result.has_more,
+        }))
+    }
+
+    async fn cloud_favorites_deal(&self, payload: &Value) -> Result<Value, HostError> {
+        let aid = if let Some(rid) = optional_u64_field(payload, "rid").filter(|&v| v > 0) {
+            rid
+        } else {
+            self.resolve_aid(payload).await?
+        };
+        let add_ids = parse_u64_array(payload, "addFolderIds");
+        let del_ids = parse_u64_array(payload, "delFolderIds");
+        let result = self
+            .source
+            .cloud_favorite_deal(aid, &add_ids, &del_ids)
+            .await?;
+        if let Some(vid) = payload
+            .get("videoId")
+            .or_else(|| payload.get("bvid"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            let mut state = self.state.lock().expect("state lock poisoned");
+            if let Some(detail) = state.videos.get_mut(vid) {
+                let relation = detail.relation.get_or_insert_with(Default::default);
+                if result.favorited {
+                    relation.favorited = true;
+                }
+            }
+        }
+        Ok(json!({
+            "aid": result.aid,
+            "addedFolderIds": result.added_folder_ids,
+            "removedFolderIds": result.removed_folder_ids,
+            "favorited": result.favorited,
+            "prompt": result.prompt,
+        }))
+    }
+
+    async fn danmaku_send(&self, payload: &Value) -> Result<Value, HostError> {
+        let cid = optional_u64_field(payload, "cid")
+            .or_else(|| optional_u64_field(payload, "partId"))
+            .filter(|&value| value > 0)
+            .ok_or(HostError::InvalidPayload)?;
+        let raw_text = string_field(payload, "text")?;
+        let trimmed = raw_text.trim();
+        let char_len = trimmed.chars().count();
+        if char_len == 0 || char_len > 100 {
+            return Err(HostError::Source(SourceError::Bilibili(
+                BilibiliError::Api {
+                    code: 36701,
+                    message: "弹幕长度必须在 1 到 100 字之间".into(),
+                },
+            )));
+        }
+        let time_ms = optional_u64_or_f64_field(payload, "timeMs").unwrap_or(0);
+        let color = parse_danmaku_color(payload.get("color"));
+        let mode = optional_u64_field(payload, "mode")
+            .map(|value| value as u8)
+            .filter(|mode| matches!(mode, 1 | 4 | 5))
+            .unwrap_or(1);
+        let font_size = optional_u64_field(payload, "fontSize")
+            .filter(|&value| value > 0)
+            .map(|value| value as u16)
+            .unwrap_or(25);
+        let bvid = payload
+            .get("bvid")
+            .or_else(|| payload.get("videoId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let request = DanmakuSendRequest {
+            cid,
+            bvid,
+            text: trimmed.to_owned(),
+            time_ms,
+            color,
+            mode,
+            font_size,
+        };
+        let result = self.source.send_danmaku(&request).await?;
+        Ok(json!({
+            "cid": result.cid,
+            "dmid": result.dmid,
+            "item": {
+                "id": result.item.id,
+                "timeMs": result.item.time_ms,
+                "mode": result.item.mode,
+                "fontSize": result.item.font_size,
+                "color": result.item.color,
+                "timestamp": result.item.timestamp,
+                "text": result.item.text,
+            }
+        }))
     }
 
     async fn search_hot(&self) -> Result<Value, HostError> {
@@ -1109,28 +1403,63 @@ impl NativeHost {
     async fn favorite_video(&self, payload: &Value, add: bool) -> Result<Value, HostError> {
         let folder = string_field(payload, "folderId")?;
         let video = string_field(payload, "videoId")?;
-        let detail = if add {
-            let cached = self
-                .state
-                .lock()
-                .expect("state lock poisoned")
-                .videos
-                .get(video)
-                .cloned();
-            Some(match cached {
-                Some(detail) => detail,
-                None => self.source.detail(video).await?,
-            })
+        let summary = if add {
+            let cached_summary = {
+                let state = self.state.lock().expect("state lock poisoned");
+                state
+                    .videos
+                    .get(video)
+                    .map(|detail| detail.summary.clone())
+                    .or_else(|| state.video_summaries.get(video).cloned())
+            };
+            let resolved = match cached_summary {
+                Some(summary) => summary,
+                None => {
+                    let payload_title = payload
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|title| !title.is_empty());
+                    if let Some(title) = payload_title {
+                        let cover_url = payload
+                            .get("coverUrl")
+                            .or_else(|| payload.get("coverResourceId"))
+                            .and_then(Value::as_str)
+                            .and_then(|candidate| self.resolve_raw_cover_url(candidate))
+                            .unwrap_or_default();
+                        let creator = payload
+                            .get("creator")
+                            .or_else(|| payload.get("authorName"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .to_owned();
+                        VideoSummary {
+                            bvid: video.to_owned(),
+                            title: title.to_owned(),
+                            creator,
+                            duration_ms: optional_u64_field(payload, "durationMs").unwrap_or(0),
+                            play_count: optional_u64_field(payload, "playCount").unwrap_or(0),
+                            cover_url,
+                            aid: optional_u64_field(payload, "aid"),
+                            author_id: optional_string_or_u64(payload, "authorId"),
+                            author_avatar: None,
+                            danmaku_count: None,
+                            pubdate: None,
+                            rcmd_reason: None,
+                        }
+                    } else {
+                        let detail = self.source.detail(video).await?;
+                        let summary = detail.summary.clone();
+                        self.remember_detail(video, detail);
+                        summary
+                    }
+                }
+            };
+            Some(resolved)
         } else {
             None
         };
-        if let Some(detail) = detail.as_ref() {
-            self.state
-                .lock()
-                .expect("state lock poisoned")
-                .videos
-                .insert(video.into(), detail.clone());
-        }
         let mut store = self.store.lock().expect("storage lock poisoned");
         let mut tree = store
             .load_favorites()
@@ -1144,15 +1473,15 @@ impl NativeHost {
             tree.remove_video(folder, video)
         };
         result.map_err(|error| HostError::Favorite(error.to_string()))?;
-        if let Some(detail) = detail {
+        if let Some(summary) = summary {
             videos.retain(|item| item.id != video);
             videos.push(StoredFavoriteVideo {
                 id: video.into(),
-                bvid: detail.summary.bvid.clone(),
-                title: detail.summary.title.clone(),
-                creator: detail.summary.creator.clone(),
-                duration_ms: detail.summary.duration_ms,
-                cover_url: detail.summary.cover_url.clone(),
+                bvid: summary.bvid.clone(),
+                title: summary.title.clone(),
+                creator: summary.creator.clone(),
+                duration_ms: summary.duration_ms,
+                cover_url: summary.cover_url.clone(),
             });
         } else {
             retain_referenced_videos(&tree, &mut videos);
@@ -1302,6 +1631,9 @@ fn error_dto(error:&HostError)->HybridErrorDto {
     let (code,category,retryable,action)=match error {
         HostError::InvalidRequest(_)|HostError::InvalidPayload=>("INVALID_REQUEST","validation",false,None),
         HostError::Source(SourceError::NotAuthenticated)|HostError::Source(SourceError::Bilibili(BilibiliError::NotAuthenticated))=>("AUTH_REQUIRED","auth",false,Some("login")),
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36703, .. }))=>("RATE_LIMITED","rate_limit",true,Some("retry")),
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36704, .. }))=>("DANMAKU_DISABLED","validation",false,None),
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36701 | 36702, .. }))=>("INVALID_REQUEST","validation",false,None),
         HostError::Source(_)=>("SOURCE_ERROR","source",true,Some("retry")),
         HostError::Storage(_)|HostError::Favorite(_)=>("STORAGE_ERROR","storage",false,None),
         HostError::Media(_)=>("MEDIA_ERROR","media",true,Some("retry")),
@@ -1346,6 +1678,64 @@ fn optional_string_or_u64(payload: &Value, name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or_else(|| value.as_u64().map(|n| n.to_string()))
+}
+
+fn optional_u64_or_f64_field(payload: &Value, name: &str) -> Option<u64> {
+    let value = payload.get(name)?;
+    value
+        .as_u64()
+        .or_else(|| {
+            value
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| v.round() as u64)
+        })
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+fn parse_u64_array(payload: &Value, name: &str) -> Vec<u64> {
+    payload
+        .get(name)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    item.as_u64()
+                        .or_else(|| item.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                })
+                .filter(|&id| id > 0)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_danmaku_color(value: Option<&Value>) -> u32 {
+    let Some(value) = value else {
+        return 0x00FF_FFFF;
+    };
+    if let Some(num) = value.as_u64() {
+        return (num as u32) & 0x00FF_FFFF;
+    }
+    if let Some(raw) = value.as_str() {
+        let trimmed = raw.trim();
+        if let Some(hex) = trimmed
+            .strip_prefix('#')
+            .or_else(|| trimmed.strip_prefix("0x"))
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
+            if let Ok(parsed) = u32::from_str_radix(hex, 16) {
+                return parsed & 0x00FF_FFFF;
+            }
+        } else if trimmed.len() == 6 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+            if let Ok(parsed) = u32::from_str_radix(trimmed, 16) {
+                return parsed & 0x00FF_FFFF;
+            }
+        } else if let Ok(parsed) = trimmed.parse::<u32>() {
+            return parsed & 0x00FF_FFFF;
+        }
+    }
+    0x00FF_FFFF
 }
 
 fn now_ms()->u64 {std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64}

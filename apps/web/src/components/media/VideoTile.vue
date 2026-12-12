@@ -98,14 +98,14 @@ function openAuthor() {
   </article>
 </template>
 <style scoped>
-.video-tile { position: relative; min-width: 0; display: flex; flex-direction: column; cursor: pointer; }
+.video-tile { position: relative; min-width: 0; display: flex; flex-direction: column; cursor: pointer; contain: layout style; content-visibility: auto; contain-intrinsic-size: auto 16rem; overflow-clip-margin: 6px; }
 .video-cover-btn { display: block; width: 100%; min-height: 0; padding: 0; border: 0; background: transparent; border-radius: 0; }
 .video-cover-btn:hover { background: transparent; }
-.cover { position: relative; display: block; width: 100%; aspect-ratio: 16/9; overflow: hidden; border-radius: .25rem; background: var(--soft); }
+.cover { position: relative; display: block; width: 100%; aspect-ratio: 16/9; overflow: hidden; border-radius: .25rem; background: var(--soft); contain: layout paint; }
 .duration-badge { position: absolute; bottom: .35rem; right: .35rem; padding: .05rem .25rem; border-radius: .15rem; color: #fff; background: #000a; font-size: .65rem; font-variant-numeric: tabular-nums; line-height: 1.4; }
-.duration-badge.above-progress { bottom: .48rem; }
-.cover-progress { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: rgba(255, 255, 255, .28); }
-.cover-progress-fill { display: block; height: 100%; background: #fff; }
+.duration-badge.above-progress { bottom: .55rem; }
+.cover-progress { position: absolute; left: 0; right: 0; bottom: 0; height: 4px; background: rgba(0, 0, 0, .45); }
+.cover-progress-fill { display: block; height: 100%; background: #fff; box-shadow: 0 0 1px rgba(0, 0, 0, .35); }
 .caption { display: grid; gap: .3rem; padding: .6rem 0 0; min-width: 0; }
 .title-btn { display: block; width: 100%; min-height: 0; padding: 0; border: 0; border-radius: 0; background: transparent; text-align: left; justify-content: flex-start; }
 .title-btn:hover { background: transparent; }
@@ -119,12 +119,15 @@ function openAuthor() {
 .tile-meta { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; font-size: .72rem; color: var(--muted); }
 .tile-actions { position: absolute; right: .25rem; top: .25rem; }
 @media (max-width: 600px) {
-  .video-tile { display: grid; grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; align-items: start; }
+  .video-tile { display: grid; grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; align-items: start; contain-intrinsic-size: auto 5.5rem; }
   .caption { padding-top: .05rem; gap: .25rem; }
   .title-btn strong { font-size: .8rem; }
   .meta-row, .author-link, .author-name { font-size: .7rem; }
   .meta-stat { font-size: .68rem; }
-  .has-actions .caption { padding-right: 2rem; }
+  .has-actions .caption { padding-right: 2.75rem; }
   .tile-actions { top: auto; bottom: 0; right: 0; }
+}
+@media (max-width: 360px) {
+  .video-tile { grid-template-columns: 6.5rem minmax(0, 1fr); gap: .6rem; }
 }
 </style>

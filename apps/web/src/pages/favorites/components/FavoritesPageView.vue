@@ -106,7 +106,7 @@ const folders = computed(() => flatten(props.tree))
             :aria-label="`从收藏夹移除 ${video.title}`"
             @click="emit('removeVideo', video.videoId)"
           >
-            <Trash2 />
+            <Trash2 v-if="pending !== `remove:${video.videoId}`" />
           </UiButton>
         </template>
       </VideoTile>
@@ -227,23 +227,39 @@ const folders = computed(() => flatten(props.tree))
 }
 
 .remove-video {
-  width: 1.8rem;
-  min-height: 1.8rem;
-  padding: .3rem;
-  background: #ffffffde;
-  color: #444;
-  border: 0;
+  width: 2.5rem;
+  min-width: 2.5rem;
+  min-height: 2.5rem;
+  padding: .5rem;
+  background: var(--surface);
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  color: var(--ink);
+  border: 1px solid var(--line);
   opacity: 0;
+  transition: opacity var(--motion-duration) var(--motion-easing), background var(--motion-duration) var(--motion-easing);
 }
 
-.video-tile:hover .remove-video,
+:deep(.video-tile:hover) .remove-video,
+:deep(.video-tile:focus-within) .remove-video,
 .remove-video:focus-visible {
   opacity: 1;
 }
 
 .remove-video svg {
-  width: .9rem;
-  height: .9rem;
+  width: 1rem;
+  height: 1rem;
+}
+
+@media (hover: none), (pointer: coarse), (max-width: 600px) {
+  .remove-video {
+    opacity: .78;
+  }
+
+  .remove-video:hover,
+  .remove-video:focus-visible,
+  .remove-video:active {
+    opacity: 1;
+  }
 }
 
 .name-field {
@@ -271,9 +287,8 @@ const folders = computed(() => flatten(props.tree))
   }
 
   .remove-video {
-    opacity: 1;
     background: var(--surface);
-    color: var(--muted);
+    color: var(--ink);
   }
 
   .folder-toolbar {

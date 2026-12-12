@@ -795,3 +795,435 @@ async fn fetches_hot_search_and_suggestions() {
     let suggestions = client.search_suggest("周杰伦").await.unwrap();
     assert_eq!(suggestions, vec!["周杰伦 晴天", "周杰伦 夜曲"]);
 }
+
+#[tokio::test]
+async fn search_videos_filtered_sends_order_and_duration_params() {
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/wbi/search/type"))
+        .and(query_param("search_type", "video"))
+        .and(query_param("order", "click"))
+        .and(query_param("duration", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "numResults": 1,
+                "result": [{
+                    "bvid": "BV1FILT01",
+                    "aid": 888,
+                    "title": "<em class=\"keyword\">现场</em> 精选",
+                    "author": "音乐台",
+                    "mid": 99,
+                    "duration": "15:30",
+                    "play": 42000,
+                    "video_review": 321,
+                    "pubdate": 1700000000,
+                    "pic": "//i0.hdslb.com/filt.jpg"
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    let signer = WbiSigner::new(
+        "7cd084941338484aae1ad9425b84077c",
+        "4932caff0ff746eab6f01bf08b70ac45",
+    );
+    let page = client
+        .search_videos_filtered("现场", 1, Some("click"), Some(2), &signer)
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].bvid, "BV1FILT01");
+    assert_eq!(page.items[0].title, "现场 精选");
+    assert_eq!(page.items[0].duration_ms, 930_000);
+}
+
+#[tokio::test]
+async fn search_users_strips_html_normalizes_avatars_and_handles_null_result() {
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/wbi/search/type"))
+        .and(query_param("search_type", "bili_user"))
+        .and(query_param("keyword", "音乐"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "numResults": 25,
+                "numPages": 2,
+                "result": [{
+                    "mid": 123456,
+                    "uname": "<em class=\"keyword\">音乐</em>现场官号",
+                    "upic": "//i1.hdslb.com/bfs/face/up.jpg",
+                    "usign": "每周更新现场",
+                    "fans": 987654,
+                    "videos": 120,
+                    "level": 6,
+                    "is_live": 1,
+                    "official_verify": { "type": 0, "desc": "bilibili 知名音乐UP主" }
+                }, {
+                    "mid": 654321,
+                    "uname": "普通翻唱",
+                    "upic": "http://i1.hdslb.com/bfs/face/u2.jpg",
+                    "usign": "",
+                    "fans": 500,
+                    "videos": 5,
+                    "level": 4,
+                    "is_live": 0,
+                    "official_verify": { "type": -1, "desc": "" }
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/wbi/search/type"))
+        .and(query_param("search_type", "bili_user"))
+        .and(query_param("keyword", "empty"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "numResults": 0, "numPages": 0, "result": null }
+        })))
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    let signer = WbiSigner::new(
+        "7cd084941338484aae1ad9425b84077c",
+        "4932caff0ff746eab6f01bf08b70ac45",
+    );
+    let page = client.search_users("音乐", 1, &signer).await.unwrap();
+    assert_eq!(page.total, 25);
+    assert!(page.has_more);
+    assert_eq!(page.items.len(), 2);
+    assert_eq!(page.items[0].mid, "123456");
+    assert_eq!(page.items[0].name, "音乐现场官号");
+    assert_eq!(page.items[0].avatar_url, "https://i1.hdslb.com/bfs/face/up.jpg");
+    assert_eq!(
+        page.items[0].official_desc.as_deref(),
+        Some("bilibili 知名音乐UP主")
+    );
+    assert!(page.items[0].is_live);
+    assert!(!page.items[0].is_following);
+    assert_eq!(page.items[1].official_desc, None);
+    assert_eq!(page.items[1].avatar_url, "https://i1.hdslb.com/bfs/face/u2.jpg");
+
+    let empty = client.search_users("empty", 1, &signer).await.unwrap();
+    assert!(empty.items.is_empty());
+    assert!(!empty.has_more);
+}
+
+#[tokio::test]
+async fn cloud_favorite_folders_routes_list_and_list_all_and_handles_null() {
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/v3/fav/folder/created/list"))
+        .and(query_param("up_mid", "42"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "list": [
+                    {
+                        "id": 3709891227_u64,
+                        "fid": 37098912_u64,
+                        "mid": 42,
+                        "attr": 0,
+                        "title": "默认收藏夹",
+                        "cover": "http://i0.hdslb.com/fav1.jpg",
+                        "intro": "我的歌单",
+                        "media_count": 18,
+                        "fav_state": 0
+                    },
+                    {
+                        "id": 3709891228_u64,
+                        "fid": 37098913_u64,
+                        "mid": 42,
+                        "attr": 3,
+                        "title": "私密歌单",
+                        "cover": "",
+                        "intro": "",
+                        "media_count": 5,
+                        "fav_state": 0
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/v3/fav/folder/created/list-all"))
+        .and(query_param("up_mid", "42"))
+        .and(query_param("type", "2"))
+        .and(query_param("rid", "555"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "list": [{
+                    "id": 3709891227_u64,
+                    "fid": 37098912_u64,
+                    "mid": 42,
+                    "attr": 0,
+                    "title": "默认收藏夹",
+                    "media_count": 18,
+                    "fav_state": 1
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/v3/fav/folder/created/list"))
+        .and(query_param("up_mid", "99"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": null
+        })))
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    let folders = client.cloud_favorite_folders("42", None).await.unwrap();
+    assert_eq!(folders.len(), 2);
+    assert!(folders[0].is_default);
+    assert!(!folders[0].is_private);
+    assert_eq!(
+        folders[0].cover_url.as_deref(),
+        Some("https://i0.hdslb.com/fav1.jpg")
+    );
+    assert_eq!(folders[0].intro.as_deref(), Some("我的歌单"));
+    assert!(folders[1].is_private);
+    assert!(!folders[1].is_default);
+    assert_eq!(folders[1].cover_url, None);
+
+    let with_rid = client.cloud_favorite_folders("42", Some(555)).await.unwrap();
+    assert_eq!(with_rid.len(), 1);
+    assert!(with_rid[0].fav_state);
+    assert_eq!(with_rid[0].cover_url, None);
+
+    let empty = client.cloud_favorite_folders("99", None).await.unwrap();
+    assert!(empty.is_empty());
+}
+
+#[tokio::test]
+async fn cloud_favorite_resources_clamps_ps_handles_null_and_marks_invalid() {
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/v3/fav/resource/list"))
+        .and(query_param("media_id", "3709891227"))
+        .and(query_param("ps", "20"))
+        .and(query_param("platform", "web"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "has_more": true,
+                "info": {
+                    "id": 3709891227_u64,
+                    "title": "默认收藏夹",
+                    "cover": "http://i0.hdslb.com/folder.jpg",
+                    "media_count": 30
+                },
+                "medias": [
+                    {
+                        "id": 10001,
+                        "bvid": "BV1VALID01",
+                        "title": "有效音乐",
+                        "cover": "http://i0.hdslb.com/v1.jpg",
+                        "duration": 210,
+                        "upper": { "mid": 77, "name": "音乐UP", "face": "//i0.hdslb.com/f.jpg" },
+                        "cnt_info": { "play": 5000, "danmaku": 45 },
+                        "pubtime": 1700000000,
+                        "fav_time": 1700000500,
+                        "attr": 0
+                    },
+                    {
+                        "id": 10002,
+                        "bvid": "BV1DEAD002",
+                        "title": "已失效视频",
+                        "cover": "",
+                        "duration": 0,
+                        "upper": { "mid": 0, "name": "" },
+                        "cnt_info": { "play": 0, "danmaku": 0 },
+                        "attr": 9
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/v3/fav/resource/list"))
+        .and(query_param("media_id", "123"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "has_more": false, "info": { "id": 123, "title": "空夹", "media_count": 0 }, "medias": null }
+        })))
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    // Pass ps=50 to verify clamping to 20!
+    let page = client
+        .cloud_favorite_resources(3_709_891_227, 1, 50, None)
+        .await
+        .unwrap();
+    assert_eq!(page.page_size, 20);
+    assert!(page.has_more);
+    assert_eq!(page.title, "默认收藏夹");
+    assert_eq!(page.items.len(), 2);
+    assert!(!page.items[0].invalid);
+    assert_eq!(page.items[0].summary.bvid, "BV1VALID01");
+    assert_eq!(page.items[0].summary.duration_ms, 210_000);
+    assert_eq!(page.items[0].fav_time, Some(1_700_000_500));
+    assert!(page.items[1].invalid);
+
+    let empty = client.cloud_favorite_resources(123, 1, 20, None).await.unwrap();
+    assert!(empty.items.is_empty());
+    assert!(!empty.has_more);
+}
+
+#[tokio::test]
+async fn cloud_favorite_deal_and_send_danmaku_enforce_csrf_validation_and_errors() {
+    use miaobb_native_core::domain::catalog::DanmakuSendRequest;
+    use miaobb_native_core::infrastructure::bilibili::BilibiliError;
+    use wiremock::matchers::body_string_contains;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/x/v3/fav/resource/deal"))
+        .and(body_string_contains("rid=555"))
+        .and(body_string_contains("type=2"))
+        .and(body_string_contains("add_media_ids=101%2C102"))
+        .and(body_string_contains("del_media_ids=201"))
+        .and(body_string_contains("csrf=csrf-s2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "prompt": false }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/x/v2/dm/post"))
+        .and(body_string_contains("oid=777001"))
+        .and(body_string_contains("progress=12500"))
+        .and(body_string_contains("color=6737151"))
+        .and(body_string_contains("mode=5"))
+        .and(body_string_contains("csrf=csrf-s2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "dmid": 99887766_u64, "dmid_str": "99887766", "visible": true }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/x/v2/dm/post"))
+        .and(body_string_contains("oid=777002"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 36703,
+            "message": "您的频率过快"
+        })))
+        .mount(&server)
+        .await;
+
+    let anon = BilibiliClient::for_test(server.uri()).unwrap();
+    assert!(matches!(
+        anon.cloud_favorite_deal(555, &[101], &[]).await,
+        Err(BilibiliError::NotAuthenticated)
+    ));
+    assert!(matches!(
+        anon.send_danmaku(&DanmakuSendRequest {
+            cid: 777001,
+            bvid: Some("BV1TEST".into()),
+            text: "hello".into(),
+            time_ms: 12_500,
+            color: 0x66CCFF,
+            mode: 5,
+            font_size: 25,
+        })
+        .await,
+        Err(BilibiliError::NotAuthenticated)
+    ));
+
+    let authed =
+        BilibiliClient::for_test_with_session(server.uri(), Some("SESSDATA=s; bili_jct=csrf-s2"))
+            .unwrap();
+    let dealt = authed
+        .cloud_favorite_deal(555, &[101, 102], &[201])
+        .await
+        .unwrap();
+    assert_eq!(dealt.aid, 555);
+    assert_eq!(dealt.added_folder_ids, vec![101, 102]);
+    assert_eq!(dealt.removed_folder_ids, vec![201]);
+    assert!(dealt.favorited);
+
+    // Length validation (0 or >100 chars)
+    assert!(matches!(
+        authed
+            .send_danmaku(&DanmakuSendRequest {
+                cid: 777001,
+                bvid: None,
+                text: "   ".into(),
+                time_ms: 0,
+                color: 0xFFFFFF,
+                mode: 1,
+                font_size: 25,
+            })
+            .await,
+        Err(BilibiliError::Api { code: 36701, .. })
+    ));
+    assert!(matches!(
+        authed
+            .send_danmaku(&DanmakuSendRequest {
+                cid: 777001,
+                bvid: None,
+                text: "喵".repeat(101),
+                time_ms: 0,
+                color: 0xFFFFFF,
+                mode: 1,
+                font_size: 25,
+            })
+            .await,
+        Err(BilibiliError::Api { code: 36701, .. })
+    ));
+
+    let sent = authed
+        .send_danmaku(&DanmakuSendRequest {
+            cid: 777001,
+            bvid: Some("BV1TEST".into()),
+            text: "绝了！".into(),
+            time_ms: 12_500,
+            color: 0x66CCFF,
+            mode: 5,
+            font_size: 25,
+        })
+        .await
+        .unwrap();
+    assert_eq!(sent.cid, 777001);
+    assert_eq!(sent.dmid, "99887766");
+    assert_eq!(sent.item.color, "#66ccff");
+    assert_eq!(sent.item.mode, 5);
+    assert_eq!(sent.item.text, "绝了！");
+
+    assert!(matches!(
+        authed
+            .send_danmaku(&DanmakuSendRequest {
+                cid: 777002,
+                bvid: None,
+                text: "too fast".into(),
+                time_ms: 500,
+                color: 0xFFFFFF,
+                mode: 1,
+                font_size: 25,
+            })
+            .await,
+        Err(BilibiliError::Api { code: 36703, .. })
+    ));
+}

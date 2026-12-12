@@ -346,4 +346,177 @@ describe('WebPipeline audioEffects integration and ended guard', () => {
     expect(updated.bands).toEqual([...AUDIO_EFFECT_PRESETS.vocal.bands])
     expect(transportRequest).not.toHaveBeenCalled()
   })
+
+  it('pauses and resumes video via player.visibility with 0ms audio dropout, no epoch bump, and videoCatchingUp horizon guard', async () => {
+    const mocks = installWebMediaMocks()
+    const host = createHostStub()
+    const pipeline = new WebPipeline(host)
+
+    const opened = await pipeline.request('player.open', { videoId: 'v1', partId: 'p1', quality: 80 })
+    const worker = mocks.createdWorkers[0]!
+    const worklet = mocks.createdWorklets[0]!
+    const ctx = mocks.createdContexts[0]!
+    const initialEpoch = opened.epoch
+    const openMsg = worker.posted.find((m) => m.type === 'open')
+    expect(openMsg.visible).toBe(true)
+    const initialVideoGen = openMsg.videoGeneration
+
+    const makeFrame = (duration = 33333) => ({
+      duration,
+      displayWidth: 1280,
+      displayHeight: 720,
+      colorSpace: { transfer: 'bt709' },
+      close: vi.fn(),
+    })
+
+    // Queue 2 video frames while visible and advance audio clock to 12.5s
+    const frame1 = makeFrame()
+    const frame2 = makeFrame()
+    worker.onmessage?.({ data: { type: 'video', epoch: initialEpoch, id: 101, videoGeneration: initialVideoGen, timestamp: 12.5, frame: frame1 } })
+    worker.onmessage?.({ data: { type: 'video', epoch: initialEpoch, id: 102, videoGeneration: initialVideoGen, timestamp: 12.533, frame: frame2 } })
+    ctx.currentTime = 5.0
+    worklet.port.onmessage?.({
+      data: {
+        type: 'position',
+        epoch: initialEpoch,
+        state: 'playing',
+        startPosition: 12.5,
+        position: 12.6,
+        contextTime: 5.0,
+        produced: 4800,
+        sampleRate: 48000,
+        rate: 1,
+      },
+    })
+
+    const openCallsBefore = worker.posted.filter((m) => m.type === 'open').length
+    const resolveCallsBefore = host.calls.filter((c) => c.method === 'media.resolve').length
+
+    // 1. Transition visibility -> false: closes queued frames, returns credits, sends video-pause, sets horizon = Infinity
+    const hiddenSnap = await pipeline.request('player.visibility', { visible: false })
+    expect(hiddenSnap.epoch).toBe(initialEpoch)
+    expect(frame1.close).toHaveBeenCalledTimes(1)
+    expect(frame2.close).toHaveBeenCalledTimes(1)
+    expect(worker.posted).toContainEqual({ type: 'credit', id: 101, epoch: initialEpoch })
+    expect(worker.posted).toContainEqual({ type: 'credit', id: 102, epoch: initialEpoch })
+    expect(worker.posted).toContainEqual({ type: 'video-pause', epoch: initialEpoch })
+
+    const controlAfterHide = worklet.portMessages.filter((m) => m.type === 'control').at(-1)
+    expect(controlAfterHide.horizon).toBe(Infinity)
+    expect(controlAfterHide.playing).toBe(true)
+
+    // In-flight stray VideoFrame arriving while hidden is immediately closed & credited
+    const strayFrame = makeFrame()
+    worker.onmessage?.({ data: { type: 'video', epoch: initialEpoch, id: 103, videoGeneration: initialVideoGen, timestamp: 12.566, frame: strayFrame } })
+    expect(strayFrame.close).toHaveBeenCalledTimes(1)
+    expect(worker.posted).toContainEqual({ type: 'credit', id: 103, epoch: initialEpoch })
+
+    // Audio advances smoothly to 25.0s while in background
+    ctx.currentTime = 17.5
+    worklet.port.onmessage?.({
+      data: {
+        type: 'position',
+        epoch: initialEpoch,
+        state: 'playing',
+        startPosition: 25.0,
+        position: 25.1,
+        contextTime: 17.5,
+        produced: 4800,
+        sampleRate: 48000,
+        rate: 1,
+      },
+    })
+    expect(pipeline.snapshot().positionMs).toBeCloseTo(25_000, -1)
+
+    // 2. Transition visibility -> true: sends video-resume (NO open/restart/seek, NO epoch bump), keeps horizon = Infinity while catching up
+    const shownSnap = await pipeline.request('player.visibility', { visible: true })
+    expect(shownSnap.epoch).toBe(initialEpoch)
+    expect(worker.posted.filter((m) => m.type === 'open')).toHaveLength(openCallsBefore)
+    expect(host.calls.filter((c) => c.method === 'media.resolve')).toHaveLength(resolveCallsBefore)
+
+    const resumeMsg = worker.posted.filter((m) => m.type === 'video-resume').at(-1)
+    expect(resumeMsg).toBeDefined()
+    expect(resumeMsg.epoch).toBe(initialEpoch)
+    expect(resumeMsg.position).toBeCloseTo(25.0, 1)
+
+    const controlCatchingUp = worklet.portMessages.filter((m) => m.type === 'control').at(-1)
+    expect(controlCatchingUp.horizon).toBe(Infinity)
+
+    // Stale frame from old videoGeneration is rejected and closed without exiting videoCatchingUp
+    const staleGenFrame = makeFrame()
+    worker.onmessage?.({ data: { type: 'video', epoch: initialEpoch, id: 104, videoGeneration: initialVideoGen, timestamp: 25.0, frame: staleGenFrame } })
+    expect(staleGenFrame.close).toHaveBeenCalledTimes(1)
+    expect(worklet.portMessages.filter((m) => m.type === 'control').at(-1).horizon).toBe(Infinity)
+
+    // Behind-clock frame from new generation keeps horizon = Infinity so audio never stutters
+    const behindFrame = makeFrame()
+    worker.onmessage?.({ data: { type: 'video', epoch: initialEpoch, id: 105, videoGeneration: resumeMsg.videoGeneration, timestamp: 24.5, frame: behindFrame } })
+    expect(worklet.portMessages.filter((m) => m.type === 'control').at(-1).horizon).toBe(Infinity)
+
+    // Caught-up frame exits videoCatchingUp and restores finite video horizon sync
+    const caughtUpFrame = makeFrame()
+    worker.onmessage?.({ data: { type: 'video', epoch: initialEpoch, id: 106, videoGeneration: resumeMsg.videoGeneration, timestamp: 25.02, frame: caughtUpFrame } })
+    const controlSynced = worklet.portMessages.filter((m) => m.type === 'control').at(-1)
+    expect(Number.isFinite(controlSynced.horizon)).toBe(true)
+    expect(controlSynced.horizon).toBeGreaterThanOrEqual(25.0)
+  })
+
+  it('handles rapid visibility toggling, document.visibilitychange composition, and background open without leaked frames or deadlocks', async () => {
+    const mocks = installWebMediaMocks()
+    const host = createHostStub()
+    const pipeline = new WebPipeline(host)
+
+    // Open while stage is already hidden (simulates background Auto-Next)
+    await pipeline.request('player.visibility', { visible: false })
+    const opened = await pipeline.request('player.open', { videoId: 'v2', partId: 'p1', quality: 80 })
+    const worker = mocks.createdWorkers[0]!
+    const worklet = mocks.createdWorklets[0]!
+    expect(worker.posted.find((m) => m.type === 'open').visible).toBe(false)
+    expect(worklet.portMessages.filter((m) => m.type === 'control').at(-1).horizon).toBe(Infinity)
+
+    // Browser tab visibilitychange while stageVisible === false MUST NOT emit video-resume
+    const resumeCountBefore = worker.posted.filter((m) => m.type === 'video-resume').length
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true })
+    document.dispatchEvent(new Event('visibilitychange'))
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false })
+    document.dispatchEvent(new Event('visibilitychange'))
+    expect(worker.posted.filter((m) => m.type === 'video-resume')).toHaveLength(resumeCountBefore)
+
+    // Rapid true -> frame -> false -> true -> false toggling closes every frame with zero epoch bump
+    const closedFrames: ReturnType<typeof vi.fn>[] = []
+    for (let cycle = 0; cycle < 3; cycle++) {
+      await pipeline.request('player.visibility', { visible: true })
+      const resume = worker.posted.filter((m) => m.type === 'video-resume').at(-1)
+      const close = vi.fn()
+      closedFrames.push(close)
+      worker.onmessage?.({
+        data: {
+          type: 'video',
+          epoch: opened.epoch,
+          id: 200 + cycle,
+          videoGeneration: resume.videoGeneration,
+          timestamp: cycle + 1,
+          frame: { duration: 33333, displayWidth: 640, displayHeight: 360, colorSpace: { transfer: 'bt709' }, close },
+        },
+      })
+      await pipeline.request('player.visibility', { visible: false })
+    }
+
+    for (const close of closedFrames) {
+      expect(close).toHaveBeenCalledTimes(1)
+    }
+    expect(pipeline.snapshot().epoch).toBe(opened.epoch)
+    expect(worker.posted.filter((m) => m.type === 'open')).toHaveLength(1)
+  })
+
+  it('tracks visibility state locally in mockWebPipeline without hitting native transport', async () => {
+    const transportRequest = vi.fn(async () => ({ ok: true }))
+    const mockPipe = mockWebPipeline({ request: transportRequest, subscribe: () => () => {} } as any)
+
+    const hidden = await mockPipe.request('player.visibility', { visible: false })
+    expect(hidden.diagnostics?.visible).toBe(false)
+    const shown = await mockPipe.request('player.visibility', { visible: true })
+    expect(shown.diagnostics?.visible).toBe(true)
+    expect(transportRequest).not.toHaveBeenCalled()
+  })
 })

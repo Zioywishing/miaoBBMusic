@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   ArrowLeft,
   Check,
+  ChevronRight,
   CircleHelp,
   ListMusic,
   Maximize2,
@@ -13,6 +14,7 @@ import {
   Pause,
   Play,
   Repeat,
+  Settings,
   SkipBack,
   SkipForward,
   SlidersHorizontal,
@@ -22,17 +24,24 @@ import {
 } from '@lucide/vue'
 import { registerBackHandler } from '@/app/navigation/back'
 import WebVideoSurface from '@/components/media/WebVideoSurface.vue'
+import DanmakuComposer from '@/components/player/DanmakuComposer.vue'
 import DanmakuOverlay from '@/components/player/DanmakuOverlay.vue'
 import DanmakuPanel from '@/components/player/DanmakuPanel.vue'
 import EqPanel from '@/components/player/EqPanel.vue'
 import LoopPanel from '@/components/player/LoopPanel.vue'
 import PlayerQueuePanel from '@/components/player/PlayerQueuePanel.vue'
 import ShortcutHelpDialog from '@/components/player/ShortcutHelpDialog.vue'
+import { UiSlider } from '@/components/ui'
 import { usePlayerShortcuts } from '@/pages/player/hooks/usePlayerShortcuts'
 import type { AutoNextTarget, PlayerSessionView } from '@/pages/player/types'
 import { DEFAULT_AUDIO_EFFECTS } from '@/playback/AudioEffectsChain'
 import type { VideoPartModel } from '@/types/app'
-import { DEFAULT_DANMAKU_SETTINGS, type DanmakuOverlayItem, type DanmakuSettings } from '@/types/danmaku'
+import {
+  DEFAULT_DANMAKU_SETTINGS,
+  type DanmakuMode,
+  type DanmakuOverlayItem,
+  type DanmakuSettings,
+} from '@/types/danmaku'
 import type { PlayMode, QueueItem } from '@/types/queue'
 import type { AudioEffectsConfig } from '@contracts/player'
 
@@ -52,6 +61,7 @@ const props = withDefaults(
     playbackError?: string
     playbackFailed?: boolean
     covered?: boolean
+    backgroundHidden?: boolean
     pluginDetail?: boolean
     fullscreen?: boolean
     posterUrl?: string
@@ -64,7 +74,13 @@ const props = withDefaults(
     playbackRateLabel: string
     bufferedMs?: number
     danmakuItems?: DanmakuOverlayItem[]
+    danmakuCount?: number
     danmakuSettings?: DanmakuSettings
+    latestSentDanmaku?: DanmakuOverlayItem | null
+    danmakuSending?: boolean
+    danmakuError?: string
+    danmakuRestoreDraft?: { token: number; text: string } | null
+    authenticated?: boolean
     audioEffects?: AudioEffectsConfig
     loopA?: number | null
     loopB?: number | null
@@ -82,10 +98,17 @@ const props = withDefaults(
   }>(),
   {
     desiredPlaying: false,
+    backgroundHidden: false,
     rate: 1,
     playbackRates: () => [0.5, 0.75, 1, 1.25, 1.5, 2],
     bufferedMs: 0,
     danmakuItems: () => [],
+    danmakuCount: undefined,
+    latestSentDanmaku: null,
+    danmakuSending: false,
+    danmakuError: '',
+    danmakuRestoreDraft: null,
+    authenticated: true,
     loopA: null,
     loopB: null,
     loopCount: 0,
@@ -120,6 +143,8 @@ const emit = defineEmits<{
   error: [error: unknown]
   toggleDanmaku: []
   updateDanmaku: [patch: Partial<DanmakuSettings>]
+  sendDanmaku: [payload: { text: string; color: string; mode: DanmakuMode }]
+  login: []
   updateAudioEffects: [patch: Partial<AudioEffectsConfig>]
   setLoopA: []
   setLoopB: []
@@ -138,7 +163,7 @@ const emit = defineEmits<{
   cancelAutoNext: []
 }>()
 
-type Panel = 'plugins' | 'quality' | 'audio' | 'speed' | 'danmaku' | 'eq' | 'loop' | 'queue'
+type Panel = 'hub' | 'plugins' | 'quality' | 'audio' | 'speed' | 'danmaku' | 'eq' | 'loop' | 'queue'
 
 const root = ref<HTMLElement>()
 const stageSurface = ref<HTMLElement>()
@@ -147,27 +172,42 @@ const pluginButton = ref<HTMLButtonElement>()
 const pluginList = ref<HTMLElement>()
 
 const sidebar = ref<Panel | null>(props.pluginDetail ? 'plugins' : null)
+const sidebarFromHub = ref(false)
 const helpOpen = ref(false)
 const visible = ref(true)
 const loadingVisible = ref(false)
 const localToast = ref<string | null>(null)
+const containerWidth = ref(0)
+const composerFocused = ref(false)
 
+let widthObserver: ResizeObserver | null = null
 let trigger: HTMLElement | undefined
 let sidebarFocus: HTMLElement | undefined
 let pluginScroll = 0
 let hideTimer: ReturnType<typeof setTimeout> | undefined
 let tapTimer: ReturnType<typeof setTimeout> | undefined
 let localToastTimer: ReturnType<typeof setTimeout> | undefined
+let seekPendingTimer: ReturnType<typeof setTimeout> | undefined
+let dragReleaseTimer: ReturnType<typeof setTimeout> | undefined
 
 let touchStart: { x: number; y: number; wasVisible: boolean } | null = null
 let lastTouchTapTime = 0
 let lastTouchTime = 0
 
 const playing = computed(() => props.desiredPlaying)
+const isWidePlayer = computed(() => Boolean(props.fullscreen) || containerWidth.value >= 760)
+const showTopHeader = computed(() => !props.embedded || Boolean(props.fullscreen))
 const showControls = computed(
-  () => visible.value || !playing.value || props.playbackBuffering || !!props.playbackError || !!sidebar.value,
+  () =>
+    visible.value ||
+    !playing.value ||
+    props.playbackBuffering ||
+    !!props.playbackError ||
+    !!sidebar.value ||
+    composerFocused.value,
 )
 const activeHudToast = computed(() => props.hudToast || localToast.value)
+const effectiveDanmakuCount = computed(() => props.danmakuCount ?? props.danmakuItems.length)
 
 const seekDraft = ref<number>()
 const seekPhase = ref<'idle' | 'dragging' | 'pending'>('idle')
@@ -199,10 +239,14 @@ const loopBPercent = computed(() =>
 const resolvedAudioEffects = computed<AudioEffectsConfig>(() => props.audioEffects ?? { ...DEFAULT_AUDIO_EFFECTS, bands: [...DEFAULT_AUDIO_EFFECTS.bands] })
 const resolvedDanmakuSettings = computed<DanmakuSettings>(() => props.danmakuSettings ?? { ...DEFAULT_DANMAKU_SETTINGS })
 const loopActive = computed(() => props.loopA !== null || props.loopB !== null)
+const activeAudioQualityLabel = computed(
+  () => props.audioQualities?.find((item) => item.value === props.audioQuality)?.label.split(' · ')[0] ?? '音质',
+)
 
 const title = computed(
   () =>
     ({
+      hub: '播放器设置',
       plugins: '插件',
       quality: '画质',
       audio: '音质',
@@ -223,27 +267,79 @@ function showLocalToast(text: string) {
   }, 1400)
 }
 
+function onComposerFocusChange(focused: boolean) {
+  composerFocused.value = focused
+  if (focused) {
+    visible.value = true
+    clearTimeout(hideTimer)
+  } else {
+    reveal()
+  }
+}
+
+function removeDragWindowListeners() {
+  window.removeEventListener('pointerup', onWindowPointerUp)
+  window.removeEventListener('blur', cancelSeek)
+  clearTimeout(dragReleaseTimer)
+  dragReleaseTimer = undefined
+}
+
+function onWindowPointerUp() {
+  clearTimeout(dragReleaseTimer)
+  dragReleaseTimer = setTimeout(() => {
+    dragReleaseTimer = undefined
+    if (seekPhase.value === 'dragging') cancelSeek()
+  }, 50)
+}
+
+function startDragSeek(event: Event) {
+  previewSeek(event)
+  window.addEventListener('pointerup', onWindowPointerUp, { once: true })
+  window.addEventListener('blur', cancelSeek, { once: true })
+}
+
 function previewSeek(event: Event) {
+  clearTimeout(seekPendingTimer)
+  seekPendingTimer = undefined
   seekPhase.value = 'dragging'
   seekDraft.value = Number((event.currentTarget as HTMLInputElement).value)
 }
 
 function commitSeek(event: Event) {
+  removeDragWindowListeners()
   const target = seekDraft.value ?? Number((event.currentTarget as HTMLInputElement).value)
   seekDraft.value = target
   seekPhase.value = 'pending'
+  clearTimeout(seekPendingTimer)
+  seekPendingTimer = setTimeout(() => {
+    seekPendingTimer = undefined
+    if (seekPhase.value === 'pending') cancelSeek()
+  }, 1200)
   emit('seek', target)
 }
 
 function cancelSeek() {
+  removeDragWindowListeners()
+  clearTimeout(seekPendingTimer)
+  seekPendingTimer = undefined
   seekDraft.value = undefined
   seekPhase.value = 'idle'
 }
 
+// Any pipeline epoch transition (own seek settling OR external comment-timestamp jump) clears draft immediately
 watch(
-  () => [props.epoch, props.session.positionMs],
-  () => {
-    if (seekPhase.value === 'pending' && seekDraft.value !== undefined && Math.abs(props.session.positionMs - seekDraft.value) <= 1000) {
+  () => props.epoch,
+  (nextEpoch, prevEpoch) => {
+    if (nextEpoch !== prevEpoch && seekPhase.value !== 'idle') {
+      cancelSeek()
+    }
+  },
+)
+
+watch(
+  () => props.session.positionMs,
+  (pos) => {
+    if (seekPhase.value === 'pending' && seekDraft.value !== undefined && Math.abs(pos - seekDraft.value) <= 1000) {
       cancelSeek()
     }
   },
@@ -259,9 +355,9 @@ watch(
 function reveal() {
   visible.value = true
   clearTimeout(hideTimer)
-  if (playing.value && !sidebar.value) {
+  if (playing.value && !sidebar.value && !composerFocused.value) {
     hideTimer = setTimeout(() => {
-      if (!root.value?.querySelector('.overlay-controls:focus-within')) visible.value = false
+      if (!composerFocused.value && !root.value?.querySelector('.overlay-controls:focus-within')) visible.value = false
     }, 2400)
   }
 }
@@ -329,7 +425,7 @@ function onStagePointerUp(event: PointerEvent) {
   clearTimeout(tapTimer)
   tapTimer = setTimeout(() => {
     tapTimer = undefined
-    if (playing.value && !sidebar.value) {
+    if (playing.value && !sidebar.value && !composerFocused.value) {
       visible.value = false
       clearTimeout(hideTimer)
     }
@@ -356,16 +452,24 @@ function focusSidebar() {
   sidebarFocus = undefined
 }
 
-async function openSidebar(kind: Panel = 'plugins', event?: Event) {
+async function openSidebar(kind: Panel = 'plugins', event?: Event, fromHub = false) {
   if (event?.currentTarget instanceof HTMLElement) trigger = event.currentTarget
+  sidebarFromHub.value = fromHub
   sidebar.value = kind
   reveal()
   await nextTick()
   if (sidebar.value && !props.covered) focusSidebar()
 }
 
+function backToHub() {
+  sidebarFromHub.value = false
+  sidebar.value = 'hub'
+  void nextTick(() => { if (sidebar.value && !props.covered) focusSidebar() })
+}
+
 function closeSidebar() {
   sidebar.value = null
+  sidebarFromHub.value = false
   sidebarFocus = undefined
   if (props.pluginDetail) emit('closePlugin')
   reveal()
@@ -404,8 +508,13 @@ function keydown(event: KeyboardEvent) {
   }
 }
 
+// Keep A/B/X/Space shortcuts working while LoopPanel or EqPanel is open!
 usePlayerShortcuts({
-  active: () => !props.covered && !sidebar.value && !helpOpen.value,
+  active: () =>
+    !props.covered &&
+    !helpOpen.value &&
+    !composerFocused.value &&
+    (!sidebar.value || sidebar.value === 'loop' || sidebar.value === 'eq'),
   togglePlay: () => {
     reveal()
     emit('toggle')
@@ -433,6 +542,10 @@ usePlayerShortcuts({
     emit('fullscreen')
   },
   onEscape: () => {
+    if (sidebar.value) {
+      if (!props.pluginDetail) closeSidebar()
+      return
+    }
     if (props.fullscreen) emit('fullscreen')
   },
   stepSpeed: (delta) => {
@@ -480,6 +593,7 @@ watch(
   () => props.covered,
   async (covered) => {
     if (covered) {
+      composerFocused.value = false
       const active = document.activeElement
       sidebarFocus = active instanceof HTMLElement && panel.value?.contains(active) ? active : undefined
     } else if (sidebar.value) {
@@ -516,25 +630,40 @@ watch(
 
 onMounted(() => {
   document.addEventListener('keydown', documentKeydown)
-  root.value?.focus({ preventScroll: true })
+  if (root.value) {
+    containerWidth.value = Math.round(root.value.getBoundingClientRect().width)
+    if (typeof ResizeObserver !== 'undefined') {
+      widthObserver = new ResizeObserver((entries) => {
+        const entry = entries[0]
+        if (entry) containerWidth.value = Math.round(entry.contentRect.width)
+      })
+      widthObserver.observe(root.value)
+    }
+  }
+  if (!props.covered) root.value?.focus({ preventScroll: true })
   reveal()
 })
 
 const removeBack = registerBackHandler(() => {
+  if (props.covered) return false
   if (helpOpen.value) {
     helpOpen.value = false
     return true
   }
-  if (props.covered || props.pluginDetail || !sidebar.value) return false
+  if (props.pluginDetail || !sidebar.value) return false
   closeSidebar()
   return true
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener('keydown', documentKeydown)
+  removeDragWindowListeners()
+  widthObserver?.disconnect()
+  widthObserver = null
   clearTimeout(hideTimer)
   clearTimeout(tapTimer)
   clearTimeout(localToastTimer)
+  clearTimeout(seekPendingTimer)
   removeBack()
 })
 </script>
@@ -546,7 +675,7 @@ onBeforeUnmount(() => {
     :data-media-key="session.videoId"
     data-media-kind="player"
     :inert="covered"
-    :class="{ 'controls-hidden': !showControls, 'sidebar-open': !!sidebar, embedded }"
+    :class="{ 'controls-hidden': !showControls, embedded }"
     tabindex="0"
     aria-label="视频播放器"
     @pointermove="onRootPointerMove"
@@ -569,6 +698,7 @@ onBeforeUnmount(() => {
         :output-generation="outputGeneration"
         :width="videoWidth"
         :height="videoHeight"
+        :session-key="`${session.videoId}:${session.partId}`"
         @error="emit('error', $event)"
       />
       <DanmakuOverlay
@@ -578,14 +708,23 @@ onBeforeUnmount(() => {
         :playing="playing && !playbackBuffering"
         :rate="rate"
         :settings="danmakuSettings"
+        :background-hidden="backgroundHidden"
+        :latest-sent="latestSentDanmaku"
       />
     </div>
 
-    <div class="overlay-top" :inert="!showControls || !!sidebar" @pointerdown.stop="reveal">
-      <button class="player-button" aria-label="返回" @click="emit('back')"><ArrowLeft /></button>
-      <span class="top-title">{{ session.title }}</span>
+    <div
+      class="overlay-top"
+      :class="{ 'is-minimal': !showTopHeader }"
+      :inert="!showControls || !!sidebar"
+      @pointerdown.stop="reveal"
+    >
+      <template v-if="showTopHeader">
+        <button class="player-button" aria-label="返回" @click="emit('back')"><ArrowLeft /></button>
+        <span class="top-title">{{ session.title }}</span>
+      </template>
       <div class="spacer"></div>
-      <button class="player-button shortcut-help-btn" aria-label="快捷键" @click="helpOpen = true"><CircleHelp /></button>
+      <button class="player-button" aria-label="快捷键" @click="helpOpen = true"><CircleHelp /></button>
     </div>
 
     <Transition name="fade">
@@ -625,7 +764,20 @@ onBeforeUnmount(() => {
       </div>
     </Transition>
 
-    <div class="overlay-controls" :inert="!showControls || !!sidebar" @pointerdown.stop="reveal">
+    <div class="overlay-controls" :inert="!showControls" @pointerdown.stop="reveal">
+      <div v-if="isWidePlayer" class="composer-inline-row">
+        <DanmakuComposer
+          variant="inline"
+          :authenticated="authenticated"
+          :sending="danmakuSending"
+          :error="danmakuError"
+          :restore-draft="danmakuRestoreDraft"
+          @send="emit('sendDanmaku', $event)"
+          @focus-change="onComposerFocusChange"
+          @login="emit('login')"
+        />
+      </div>
+
       <div class="timeline" :style="{ '--played': `${progress}%`, '--buffered': `${bufferedPercent}%` }">
         <div class="timeline-track" aria-hidden="true">
           <div v-if="bufferedPercent > 0" class="timeline-buffered"></div>
@@ -654,7 +806,7 @@ onBeforeUnmount(() => {
           step="1000"
           aria-label="播放进度"
           :aria-valuetext="`${positionLabel} / ${session.durationLabel}`"
-          @pointerdown="previewSeek"
+          @pointerdown="startDragSeek"
           @input="previewSeek"
           @change="commitSeek"
           @pointercancel="cancelSeek"
@@ -723,7 +875,7 @@ onBeforeUnmount(() => {
           弹幕
         </button>
         <button
-          class="player-button studio-btn"
+          class="player-button studio-eq-btn"
           :class="{ 'is-active': resolvedAudioEffects.enabled }"
           aria-label="均衡器"
           :aria-expanded="sidebar === 'eq'"
@@ -732,7 +884,7 @@ onBeforeUnmount(() => {
           <SlidersHorizontal />
         </button>
         <button
-          class="player-button studio-btn"
+          class="player-button studio-loop-btn"
           :class="{ 'is-active': loopActive }"
           aria-label="区间循环"
           :aria-expanded="sidebar === 'loop'"
@@ -762,7 +914,7 @@ onBeforeUnmount(() => {
           :disabled="qualityPending || !audioQualities?.length"
           @click="openSidebar('audio', $event)"
         >
-          {{ audioQualities?.find(item => item.value === audioQuality)?.label.split(' · ')[0] ?? '音质' }}
+          {{ activeAudioQualityLabel }}
         </button>
         <button
           class="player-button speed"
@@ -770,6 +922,14 @@ onBeforeUnmount(() => {
           @click="openSidebar('speed', $event)"
         >
           {{ playbackRateLabel }}
+        </button>
+        <button
+          class="player-button hub-btn"
+          aria-label="播放器设置"
+          :aria-expanded="sidebar === 'hub'"
+          @click="openSidebar('hub', $event)"
+        >
+          <Settings />
         </button>
         <button
           ref="pluginButton"
@@ -815,14 +975,93 @@ onBeforeUnmount(() => {
         :aria-label="sidebar === 'plugins' ? '播放器插件' : title"
       >
         <header v-if="!pluginDetail || sidebar !== 'plugins'">
-          <h2>{{ title }}</h2>
+          <div class="sidebar-title-group">
+            <button
+              v-if="sidebarFromHub && sidebar !== 'hub'"
+              type="button"
+              class="player-button hub-back-btn"
+              aria-label="返回设置列表"
+              @click="backToHub"
+            >
+              <ArrowLeft />
+            </button>
+            <h2>{{ title }}</h2>
+          </div>
           <button class="player-button" aria-label="关闭插件" @click="closeSidebar"><X /></button>
         </header>
         <button v-else class="player-button detail-close" aria-label="关闭插件" @click="closeSidebar">
           <X />
         </button>
 
-        <div v-if="sidebar === 'plugins'" class="plugin-content" :class="{ 'is-detail': pluginDetail }">
+        <div v-if="sidebar === 'hub'" class="hub-list">
+          <div class="hub-volume">
+            <div class="hub-volume-header">
+              <span>音量</span>
+              <span class="hub-meta">{{ volumeLabel }}</span>
+            </div>
+            <UiSlider
+              :model-value="volume"
+              :min="0"
+              :max="1"
+              :step="0.05"
+              aria-label="侧栏音量"
+              @update:model-value="emit('volume', $event)"
+            />
+          </div>
+
+          <button type="button" class="hub-row" @click="openSidebar('danmaku', undefined, true)">
+            <span>弹幕设置与发送</span>
+            <span class="hub-meta">{{ resolvedDanmakuSettings.enabled ? `已开 · ${effectiveDanmakuCount}` : '已关' }}</span>
+            <ChevronRight />
+          </button>
+          <button type="button" class="hub-row" @click="openSidebar('eq', undefined, true)">
+            <span>均衡器与音效</span>
+            <span class="hub-meta">{{ resolvedAudioEffects.enabled ? '已开启' : '未开启' }}</span>
+            <ChevronRight />
+          </button>
+          <button type="button" class="hub-row" @click="openSidebar('loop', undefined, true)">
+            <span>A-B 区间循环</span>
+            <span class="hub-meta">{{ loopActive ? `已循环 ${loopCount} 次` : '未设置' }}</span>
+            <ChevronRight />
+          </button>
+          <button type="button" class="hub-row" @click="openSidebar('queue', undefined, true)">
+            <span>播放队列与分 P</span>
+            <span class="hub-meta">{{ queueItems.length ? `${queueItems.length} 首` : `${parts.length} P` }}</span>
+            <ChevronRight />
+          </button>
+          <button
+            type="button"
+            class="hub-row"
+            :disabled="qualityPending || !videoQualities?.length"
+            @click="openSidebar('quality', undefined, true)"
+          >
+            <span>分辨率</span>
+            <span class="hub-meta">{{ session.qualityLabel }}</span>
+            <ChevronRight />
+          </button>
+          <button
+            type="button"
+            class="hub-row"
+            :disabled="qualityPending || !audioQualities?.length"
+            @click="openSidebar('audio', undefined, true)"
+          >
+            <span>音轨质量</span>
+            <span class="hub-meta">{{ activeAudioQualityLabel }}</span>
+            <ChevronRight />
+          </button>
+          <button type="button" class="hub-row" @click="openSidebar('speed', undefined, true)">
+            <span>播放速度</span>
+            <span class="hub-meta">{{ playbackRateLabel }}</span>
+            <ChevronRight />
+          </button>
+          <button type="button" class="hub-row" @click="openSidebar('plugins', undefined, true)">
+            <span>播放器插件</span>
+            <span class="hub-meta">人声分离等</span>
+            <ChevronRight />
+          </button>
+        </div>
+
+        <div v-else-if="sidebar === 'plugins'" class="plugin-content" :class="{ 'is-detail': pluginDetail }">
           <Transition name="content-motion">
             <div v-show="!pluginDetail" ref="pluginList" :inert="pluginDetail" :aria-hidden="pluginDetail">
               <slot name="plugins" />
@@ -844,8 +1083,16 @@ onBeforeUnmount(() => {
         <DanmakuPanel
           v-else-if="sidebar === 'danmaku'"
           :model-value="resolvedDanmakuSettings"
-          :count="danmakuItems.length"
+          :count="effectiveDanmakuCount"
+          :show-composer="!isWidePlayer"
+          :authenticated="authenticated"
+          :sending="danmakuSending"
+          :error="danmakuError"
+          :restore-draft="danmakuRestoreDraft"
           @update:model-value="emit('updateDanmaku', $event)"
+          @send-danmaku="emit('sendDanmaku', $event)"
+          @composer-focus-change="onComposerFocusChange"
+          @login="emit('login')"
         />
 
         <LoopPanel
@@ -931,17 +1178,20 @@ onBeforeUnmount(() => {
 .player-page.embedded { position: absolute; height: 100%; }
 .stage-surface { position: absolute; inset: 0; width: 100%; height: 100%; }
 .overlay-top { position: absolute; z-index: 2; top: 0; left: 0; right: 0; display: flex; align-items: center; gap: 0.75rem; padding: max(0.75rem, env(safe-area-inset-top)) max(1rem, env(safe-area-inset-right)) 3rem max(1rem, env(safe-area-inset-left)); background: linear-gradient(to bottom, #000c, transparent); }
+.overlay-top.is-minimal { background: transparent; padding-bottom: 0.5rem; pointer-events: none; }
+.overlay-top.is-minimal .player-button { pointer-events: auto; }
 .top-title { max-width: 72%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.8rem; opacity: 0.85; }
-.player-button { position: relative; display: inline-flex; align-items: center; justify-content: center; min-width: 2.5rem; min-height: 2.75rem; padding: 0.45rem; border: 0; border-radius: 0.25rem; color: inherit; background: transparent; font: inherit; font-size: 0.75rem; cursor: pointer; transition: background var(--motion-duration) var(--motion-easing); }
+.player-button { position: relative; display: inline-flex; align-items: center; justify-content: center; min-width: 2.5rem; min-height: 2.5rem; padding: 0.4rem; border: 0; border-radius: 0.25rem; color: inherit; background: transparent; font: inherit; font-size: 0.75rem; cursor: pointer; flex-shrink: 0; transition: background var(--motion-duration) var(--motion-easing); }
 .player-button:hover { background: #ffffff18; }
 .player-button:disabled { opacity: 0.45; cursor: default; }
 .player-button svg { width: 1.15rem; height: 1.15rem; }
-.player-button.is-active::after { content: ''; position: absolute; bottom: 0.35rem; left: 50%; width: 0.28rem; height: 0.28rem; transform: translateX(-50%); border-radius: 50%; background: #fff; }
-.player-button:focus-visible, .player-option:focus-visible, .pill-btn:focus-visible { outline: 2px solid #fffa; outline-offset: 2px; }
-.overlay-controls { pointer-events: none; position: absolute; z-index: 2; bottom: 0; left: 0; right: 0; padding: 4.5rem max(1.5rem, env(safe-area-inset-right)) max(0.75rem, env(safe-area-inset-bottom)) max(1.5rem, env(safe-area-inset-left)); background: linear-gradient(to bottom, transparent, #000d); }
-.overlay-controls > .timeline, .overlay-controls > .control-row, .overlay-controls > .quality-pending { pointer-events: auto; }
-.controls-hidden .overlay-controls > .timeline, .controls-hidden .overlay-controls > .control-row, .controls-hidden .overlay-controls > .quality-pending { pointer-events: none; }
-.timeline { position: relative; height: 1.5rem; width: 100%; margin-bottom: 0.15rem; }
+.player-button.is-active::after { content: ''; position: absolute; bottom: 0.3rem; left: 50%; width: 0.28rem; height: 0.28rem; transform: translateX(-50%); border-radius: 50%; background: #fff; }
+.player-button:focus-visible, .player-option:focus-visible, .pill-btn:focus-visible, .hub-row:focus-visible { outline: 2px solid #fffa; outline-offset: 2px; }
+.overlay-controls { pointer-events: none; position: absolute; z-index: 6; bottom: 0; left: 0; right: 0; padding: 3.75rem max(1.25rem, env(safe-area-inset-right)) max(0.5rem, env(safe-area-inset-bottom)) max(1.25rem, env(safe-area-inset-left)); background: linear-gradient(to bottom, transparent, #000d); }
+.overlay-controls > .composer-inline-row, .overlay-controls > .timeline, .overlay-controls > .control-row, .overlay-controls > .quality-pending { pointer-events: auto; }
+.controls-hidden .overlay-controls > .composer-inline-row, .controls-hidden .overlay-controls > .timeline, .controls-hidden .overlay-controls > .control-row, .controls-hidden .overlay-controls > .quality-pending { pointer-events: none; }
+.composer-inline-row { display: flex; justify-content: center; margin-bottom: 0.3rem; }
+.timeline { position: relative; height: 2.5rem; width: 100%; margin-bottom: -0.25rem; }
 .timeline-track { position: absolute; inset: calc(50% - 0.1rem) 0 auto; height: 0.2rem; border-radius: 1rem; overflow: visible; background: #ffffff38; }
 .timeline-buffered { position: absolute; inset: 0 auto 0 0; width: var(--buffered, 0%); border-radius: 1rem; background: #ffffff4a; }
 .timeline-fill { position: relative; width: 100%; height: 100%; border-radius: 1rem; background: linear-gradient(to right, #24cfd0 0%, #34d481 100%); clip-path: inset(0 calc(100% - var(--played)) 0 0); }
@@ -949,15 +1199,16 @@ onBeforeUnmount(() => {
 .timeline-pin { position: absolute; top: 50%; width: 0.15rem; height: 0.7rem; transform: translate(-50%, -50%); border-radius: 1px; background: #fff; pointer-events: none; }
 .timeline input { -webkit-appearance: none; appearance: none; position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; background: transparent; }
 .timeline input::-webkit-slider-runnable-track { height: 0.2rem; background: transparent; }
-.timeline input::-webkit-slider-thumb { -webkit-appearance: none; width: 0.75rem; height: 0.75rem; margin-top: -0.275rem; border: 0; border-radius: 50%; background: #fff; opacity: 0; transition: opacity var(--motion-duration) var(--motion-easing); }
+.timeline input::-webkit-slider-thumb { -webkit-appearance: none; width: 0.85rem; height: 0.85rem; margin-top: -0.325rem; border: 0; border-radius: 50%; background: #fff; opacity: 0; transition: opacity var(--motion-duration) var(--motion-easing); }
 .timeline:hover input::-webkit-slider-thumb, .timeline input:focus-visible::-webkit-slider-thumb { opacity: 1; }
 .timeline input::-moz-range-track { height: 0.2rem; background: transparent; }
-.timeline input::-moz-range-thumb { width: 0.75rem; height: 0.75rem; border: 0; border-radius: 50%; background: #fff; }
-.control-row { display: flex; align-items: center; gap: 0.25rem; }
-.time { display: inline-block; width: 6.75rem; font-size: 0.75rem; white-space: nowrap; font-variant-numeric: tabular-nums; color: #eee; }
+.timeline input::-moz-range-thumb { width: 0.85rem; height: 0.85rem; border: 0; border-radius: 50%; background: #fff; }
+.control-row { display: flex; align-items: center; gap: 0.2rem; min-width: 0; overflow: hidden; }
+.time { display: inline-block; width: 6.5rem; font-size: 0.75rem; white-space: nowrap; font-variant-numeric: tabular-nums; color: #eee; flex-shrink: 0; }
 .spacer { flex: 1; min-width: 0.25rem; }
-.volume { display: flex; align-items: center; }
-.volume input { width: 4.25rem; accent-color: #fff; }
+.volume { display: flex; align-items: center; flex-shrink: 0; }
+.volume input { width: 4rem; accent-color: #fff; }
+.hub-btn { display: none; }
 .center-play { position: absolute; z-index: 2; inset: 50% auto auto 50%; transform: translate(-50%, -50%); width: 4rem; height: 4rem; padding: 0; display: grid; place-items: center; color: #fff; background: #0005; border: 0; border-radius: 50%; cursor: pointer; }
 .center-play svg { width: 1.8rem; height: 1.8rem; }
 .buffering { position: absolute; z-index: 3; inset: 0; display: grid; place-items: center; pointer-events: none; }
@@ -966,7 +1217,7 @@ onBeforeUnmount(() => {
 .quality-pending .player-spinner { width: 1rem; height: 1rem; }
 .playback-error { position: absolute; z-index: 4; top: 5rem; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 1rem; width: max-content; max-width: 85%; padding: 0.5rem 1rem; background: #191919eb; color: #eee; border-radius: 0.25rem; font-size: 0.8rem; }
 .hud-toast { position: absolute; z-index: 4; top: 50%; left: 50%; transform: translate(-50%, -50%); padding: 0.45rem 0.9rem; border: 1px solid #ffffff24; border-radius: 0.25rem; background: #000000cc; color: #f5f5f5; font-size: 0.82rem; font-variant-numeric: tabular-nums; pointer-events: none; white-space: nowrap; }
-.auto-next-pill { position: absolute; z-index: 4; right: max(1.25rem, env(safe-area-inset-right)); bottom: 5.25rem; display: flex; align-items: center; gap: 0.55rem; max-width: calc(100% - 2.5rem); padding: 0.5rem 0.75rem; border: 1px solid #ffffff28; border-radius: 0.25rem; background: #111111e6; color: #f5f5f5; font-size: 0.78rem; }
+.auto-next-pill { position: absolute; z-index: 7; right: max(1.25rem, env(safe-area-inset-right)); bottom: 5.5rem; display: flex; align-items: center; gap: 0.55rem; max-width: calc(100% - 2.5rem); padding: 0.5rem 0.75rem; border: 1px solid #ffffff28; border-radius: 0.25rem; background: #111111e6; color: #f5f5f5; font-size: 0.78rem; }
 .auto-next-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 15rem; font-variant-numeric: tabular-nums; }
 .pill-btn { min-height: 2rem; padding: 0.2rem 0.6rem; border: 1px solid #ffffff38; border-radius: 0.25rem; background: transparent; color: #f5f5f5; font: inherit; font-size: 0.74rem; cursor: pointer; white-space: nowrap; }
 .pill-btn.primary { background: #f5f5f5; border-color: #f5f5f5; color: #111; }
@@ -977,14 +1228,23 @@ onBeforeUnmount(() => {
 .controls-hidden .overlay-top, .controls-hidden .overlay-controls { opacity: 0; pointer-events: none; }
 .sidebar-dismiss { position: absolute; z-index: 5; inset: 0; width: 100%; border: 0; border-radius: 0; background: #0002; cursor: default; }
 .sidebar-dismiss:hover { background: #0002; }
-.sidebar-open .shortcut-help-btn { opacity: 0; pointer-events: none; }
-.sidebar-open .overlay-top, .sidebar-open .overlay-controls { mask-image: linear-gradient(to right, #000 0, #000 calc(100% - min(22rem, 90%) - 1rem), transparent calc(100% - min(22rem, 90%))); -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - min(22rem, 90%) - 1rem), transparent calc(100% - min(22rem, 90%))); }
-.plugin-panel { --ink: #f5f5f5; --muted: #b4b4b4; --line: #ffffff20; --surface: #191919; --soft: #ffffff12; --focus: #ddd; position: absolute; z-index: 6; top: 0; bottom: 0; right: 0; width: min(22rem, 90%); overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding: max(1.5rem, env(safe-area-inset-top)) 1.5rem max(1.5rem, env(safe-area-inset-bottom)); background: rgba(14, 14, 14, 0.94); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); border-left: 1px solid #ffffff1a; color: var(--ink); color-scheme: dark; }
-.plugin-panel > header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 1.5rem; }
+.plugin-panel { --ink: #f5f5f5; --muted: #b4b4b4; --line: #ffffff20; --surface: #191919; --soft: #ffffff12; --focus: #ddd; position: absolute; z-index: 7; top: 0; bottom: 0; right: 0; width: min(22rem, 90%); overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding: max(1.5rem, env(safe-area-inset-top)) 1.5rem max(1.5rem, env(safe-area-inset-bottom)); background: #000d; color: var(--ink); color-scheme: dark; }
+.plugin-panel > header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 1.25rem; }
+.sidebar-title-group { display: flex; align-items: center; gap: 0.35rem; min-width: 0; }
+.hub-back-btn { margin-left: -0.5rem; }
 .plugin-panel h2 { font-size: 0.95rem; margin: 0; }
-.plugin-panel > header button { margin-right: -0.5rem; }
+.plugin-panel > header button:last-child { margin-right: -0.5rem; }
 .detail-close { position: absolute; z-index: 2; right: 1rem; top: max(1.25rem, env(safe-area-inset-top)); }
 .plugin-detail { min-width: 0; }
+.hub-list { display: grid; gap: 0.25rem; }
+.hub-volume { display: grid; gap: 0.2rem; padding-bottom: 0.75rem; border-bottom: 1px solid var(--line); }
+.hub-volume-header { display: flex; align-items: center; justify-content: space-between; font-size: 0.82rem; }
+.hub-row { display: flex; align-items: center; gap: 0.65rem; width: 100%; min-height: 3.1rem; padding: 0.5rem 0.25rem; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--ink); font: inherit; font-size: 0.85rem; text-align: left; cursor: pointer; }
+.hub-row:hover { background: var(--soft); }
+.hub-row:disabled { opacity: 0.45; cursor: default; }
+.hub-row > span:first-child { flex: 1; }
+.hub-row svg { width: 1rem; height: 1rem; color: var(--muted); flex-shrink: 0; }
+.hub-meta { color: var(--muted); font-size: 0.75rem; font-variant-numeric: tabular-nums; }
 .player-option { display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 3.5rem; padding: 0.75rem 0; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: inherit; text-align: left; font: inherit; font-size: 0.85rem; cursor: pointer; }
 .player-option:hover { background: var(--soft); }
 .player-option svg { width: 1rem; height: 1rem; }
@@ -995,20 +1255,31 @@ onBeforeUnmount(() => {
 .plugin-content:not(.is-detail) .content-motion-leave-to { transform: translateX(0.75rem); }
 @media (prefers-reduced-motion: reduce) { .player-spinner { animation: none; } }
 @media (pointer: coarse) { .timeline input::-webkit-slider-thumb { opacity: 1; } }
-@container player (max-width: 680px) {
-  .overlay-controls { padding: 4rem 0.75rem max(0.5rem, env(safe-area-inset-bottom)); }
-  .control-row { gap: 0.05rem; }
-  .player-button { min-width: 2.25rem; padding: 0.35rem; }
-  .time { width: 5.2rem; font-size: 0.65rem; }
-  .volume input, .danmaku-settings-btn { display: none; }
-  .quality, .audio-quality { font-size: 0.65rem; }
+
+/* Inline Pad & Laptop Medium (<= 860px): <= 8 crisp controls, ZERO overflow even with prev/next; secondary controls via Settings Hub */
+@container player (max-width: 860px) {
+  .overlay-controls { padding: 3.25rem 0.75rem max(0.45rem, env(safe-area-inset-bottom)); }
+  .control-row { gap: 0.1rem; }
+  .time { width: 5.4rem; font-size: 0.7rem; }
+  .volume input,
+  .danmaku-settings-btn,
+  .studio-loop-btn,
+  .queue-btn,
+  .quality,
+  .audio-quality,
+  .speed,
+  .track-nav { display: none; }
+  .hub-btn { display: inline-flex; }
   .plugin-panel { padding: 1.25rem; }
   .top-title { font-size: 0.75rem; }
 }
-@container player (max-width: 440px) {
-  .time { width: 2.5rem; }
-  .total-time, .speed, .track-nav { display: none; }
-  .player-button { min-width: 2rem; }
-  .audio-quality { max-width: 3.5rem; overflow: hidden; white-space: nowrap; }
+
+/* Phone (<= 520px): <= 6 crisp controls, ZERO horizontal overflow even at 320px */
+@container player (max-width: 520px) {
+  .overlay-controls { padding: 2.75rem 0.5rem max(0.35rem, env(safe-area-inset-bottom)); }
+  .time { width: 2.6rem; }
+  .total-time,
+  .volume,
+  .studio-eq-btn { display: none; }
 }
 </style>
