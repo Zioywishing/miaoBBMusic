@@ -42,6 +42,8 @@ export interface CommandContext {
   playing: boolean
   canNext: boolean
   audioFocusMode: boolean
+  showDanmaku?: boolean
+  showSubtitles?: boolean
   danmakuEnabled: boolean
   subtitleEnabled: boolean
   sleepTimerMode: SleepTimerMode
@@ -160,19 +162,20 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
       })
     }
 
-    items.push(
-      {
-        id: 'playback:audio-focus',
-        group: 'playback',
-        groupLabel: '播放与唱练',
-        title: ctx.audioFocusMode ? '退出纯听模式' : '切换纯听模式',
-        keywords: ['audio', 'focus', '纯听', '纯音频', '省电'],
-        icon: 'headphones',
-        hint: ctx.audioFocusMode ? '已开启' : undefined,
-        active: ctx.audioFocusMode,
-        run: () => ctx.toggleAudioFocus(),
-      },
-      {
+    items.push({
+      id: 'playback:audio-focus',
+      group: 'playback',
+      groupLabel: '播放与唱练',
+      title: ctx.audioFocusMode ? '退出纯听模式' : '切换纯听模式',
+      keywords: ['audio', 'focus', '纯听', '纯音频', '省电'],
+      icon: 'headphones',
+      hint: ctx.audioFocusMode ? '已开启' : undefined,
+      active: ctx.audioFocusMode,
+      run: () => ctx.toggleAudioFocus(),
+    })
+
+    if (ctx.showDanmaku !== false) {
+      items.push({
         id: 'playback:danmaku',
         group: 'playback',
         groupLabel: '播放与唱练',
@@ -181,8 +184,11 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
         icon: 'message',
         hint: ctx.danmakuEnabled ? '已开启' : '已关闭',
         run: () => ctx.toggleDanmaku(),
-      },
-      {
+      })
+    }
+
+    if (ctx.showSubtitles !== false) {
+      items.push({
         id: 'playback:subtitles',
         group: 'playback',
         groupLabel: '播放与唱练',
@@ -191,7 +197,10 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
         icon: 'captions',
         hint: ctx.subtitleEnabled ? '已开启' : '已关闭',
         run: () => ctx.toggleSubtitles(),
-      },
+      })
+    }
+
+    items.push(
       {
         id: 'playback:plugins',
         group: 'playback',

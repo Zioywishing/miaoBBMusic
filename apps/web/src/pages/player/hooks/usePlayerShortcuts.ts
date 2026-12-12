@@ -27,8 +27,8 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
       { keys: ['↑', '↓'], label: '增大 / 减小音量' },
       { keys: ['M'], label: '静音 / 取消静音' },
       { keys: ['F'], label: '切换全屏' },
-      { keys: ['D'], label: '开关弹幕' },
-      { keys: ['C'], label: '开关字幕' },
+      { keys: ['D'], label: '开关弹幕（开启弹幕后可用）' },
+      { keys: ['C'], label: '开关字幕（开启字幕后可用）' },
       { keys: ['Esc'], label: '关闭面板 / 退出全屏' },
     ],
   },
@@ -39,13 +39,14 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
       { keys: ['B'], label: '设定 A-B 循环终点' },
       { keys: ['X'], label: '清除 A-B 循环' },
       { keys: ['N', 'P'], label: '下一首 / 上一首' },
-      { keys: ['?'], label: '快捷键说明' },
     ],
   },
 ]
 
 export interface PlayerShortcutOptions {
   active: () => boolean
+  allowDanmaku?: () => boolean
+  allowSubtitles?: () => boolean
   togglePlay?: () => void
   seekBy?: (deltaMs: number) => void
   seekPercent?: (ratio: number) => void
@@ -112,9 +113,9 @@ function resolveAction(event: KeyboardEvent, options: PlayerShortcutOptions): ((
     case '>':
       return bindArg(options.stepSpeed, 1)
     case 'd':
-      return options.toggleDanmaku
+      return options.allowDanmaku && !options.allowDanmaku() ? undefined : options.toggleDanmaku
     case 'c':
-      return options.toggleSubtitles
+      return options.allowSubtitles && !options.allowSubtitles() ? undefined : options.toggleSubtitles
     case 'a':
       return options.setLoopA
     case 'b':

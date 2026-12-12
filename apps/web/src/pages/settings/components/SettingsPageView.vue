@@ -1,14 +1,25 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { ChevronRight } from '@lucide/vue'
 import { RouterLink } from 'vue-router'
-import { UiButton, UiSegmented, UiSkeleton, UiSwitch } from '@/components/ui'
+import { UiAccordion, UiButton, UiSkeleton, UiSwitch } from '@/components/ui'
 import type { StorageRowView } from '@/pages/settings/types'
-import type { ThemeMode } from '@/types/app'
+import type { FeatureSwitchKey, ThemeMode } from '@/types/app'
 
-const THEME_OPTIONS = [
+const THEME_OPTIONS: ReadonlyArray<{ value: ThemeMode; label: string }> = [
   { value: 'system', label: '跟随系统' },
   { value: 'light', label: '浅色' },
   { value: 'dark', label: '深色' },
+]
+
+const SHORTCUTS: ReadonlyArray<{ key: string; desc: string }> = [
+  { key: 'Space', desc: '播放 / 暂停' },
+  { key: '← / →', desc: '快退 / 快进 5 秒' },
+  { key: '↑ / ↓', desc: '调节音量' },
+  { key: 'F', desc: '全屏 / 退出全屏' },
+  { key: 'R', desc: '刷新首页内容' },
+  { key: 'Ctrl / Cmd + K', desc: '打开快捷命令' },
+  { key: 'A / B / X', desc: '设定或清除 A-B 循环' },
 ]
 
 const props = withDefaults(defineProps<{
@@ -18,6 +29,7 @@ const props = withDefaults(defineProps<{
   autoNextPending?: boolean
   resumePending?: boolean
   logoutPending?: boolean
+  pendingKeys?: Record<string, boolean>
   userName: string
   loggedIn: boolean
   message: string
@@ -26,11 +38,32 @@ const props = withDefaults(defineProps<{
   followSystem?: boolean
   themeMode?: ThemeMode
   autoNext?: boolean
+  autoPlayNext?: boolean
   resumePlayback?: boolean
+  showHomeCategories?: boolean
+  showSearchDiscovery?: boolean
+  showDanmaku?: boolean
+  showSubtitles?: boolean
+  enableMiniPlayer?: boolean
+  showComments?: boolean
+  showRelated?: boolean
+  showCommentBadges?: boolean
+  showResumePrompt?: boolean
   busy?: boolean
 }>(), {
-  autoNext: true,
+  pendingKeys: () => ({}),
+  autoNext: false,
+  autoPlayNext: false,
   resumePlayback: true,
+  showHomeCategories: false,
+  showSearchDiscovery: false,
+  showDanmaku: false,
+  showSubtitles: false,
+  enableMiniPlayer: true,
+  showComments: true,
+  showRelated: true,
+  showCommentBadges: false,
+  showResumePrompt: false,
 })
 
 const emit = defineEmits<{
@@ -39,100 +72,307 @@ const emit = defineEmits<{
   login: []
   appearance: [followSystem: boolean]
   themeMode: [themeMode: ThemeMode]
+  featureSwitch: [key: FeatureSwitchKey, value: boolean]
   autoNext: [autoNext: boolean]
   resumePlayback: [resumePlayback: boolean]
   reload: []
 }>()
 
 const activeThemeMode = computed<ThemeMode>(() => props.themeMode ?? (props.followSystem ? 'system' : 'light'))
+const resolvedAutoPlayNext = computed(() => props.autoPlayNext ?? props.autoNext)
 
-function onThemeChange(value: string | number) {
-  const mode: ThemeMode = value === 'dark' || value === 'system' ? value : 'light'
+function onThemeSelect(mode: ThemeMode) {
+  if (props.appearancePending || mode === activeThemeMode.value) return
   emit('themeMode', mode)
   emit('appearance', mode === 'system')
+}
+
+function toggleSwitch(key: FeatureSwitchKey, value: boolean) {
+  emit('featureSwitch', key, value)
+  if (key === 'autoPlayNext') emit('autoNext', value)
+}
+
+function isSwitchPending(key: FeatureSwitchKey): boolean {
+  if (key === 'autoPlayNext') return Boolean(props.autoNextPending || props.pendingKeys[key])
+  return Boolean(props.pendingKeys[key])
 }
 </script>
 <template>
   <section class="settings-page" aria-label="设置">
-    <div class="setting-row">
-      <span>账号</span>
-      <div class="row-control">
-        <span class="value">{{ loggedIn ? userName : '未登录' }}</span>
-        <UiButton class="text-button" :loading="logoutPending" @click="loggedIn ? emit('logout') : emit('login')">{{ loggedIn ? '退出' : '登录' }}</UiButton>
+    <!-- 1. 账号与外观 -->
+    <section class="settings-group" aria-label="账号与外观">
+      <h2 class="settings-group-title">账号与外观</h2>
+
+      <div class="setting-row">
+        <span>账号</span>
+        <div class="row-control">
+          <span class="value">{{ loggedIn ? userName : '未登录' }}</span>
+          <UiButton class="text-button" :loading="logoutPending" @click="loggedIn ? emit('logout') : emit('login')">
+            {{ loggedIn ? '退出' : '登录' }}
+          </UiButton>
+        </div>
       </div>
-    </div>
-    <div class="setting-row setting-row-appearance">
-      <span>外观</span>
-      <UiSegmented
-        class="theme-segmented"
-        aria-label="外观模式"
-        :disabled="appearancePending"
-        :aria-busy="appearancePending"
-        :model-value="activeThemeMode"
-        :items="THEME_OPTIONS"
-        @change="onThemeChange"
-      />
-    </div>
-    <label class="setting-row">
-      <span class="setting-label">
-        <span>自动连播</span>
-        <small class="setting-hint">当前视频结束后自动播放下一首</small>
-      </span>
-      <UiSwitch
-        aria-label="自动连播"
-        :model-value="autoNext"
-        :disabled="autoNextPending"
-        :aria-busy="autoNextPending"
-        @change="value => emit('autoNext', value)"
-      />
-    </label>
-    <label class="setting-row">
-      <span class="setting-label">
-        <span>断点续播</span>
-        <small class="setting-hint">打开已看视频时从上次进度继续</small>
-      </span>
-      <UiSwitch
-        aria-label="断点续播"
-        :model-value="resumePlayback"
-        :disabled="resumePending"
-        :aria-busy="resumePending"
-        @change="value => emit('resumePlayback', value)"
-      />
-    </label>
-    <div class="setting-row">
-      <span>缓存</span>
-      <UiSkeleton v-if="loading" width="5rem" height=".85rem" label="正在读取存储用量" />
-      <span v-else-if="storageLoaded" class="value">{{ mediaStorage.sizeLabel }}</span>
-      <UiButton v-else class="text-button" @click="emit('reload')">重新读取</UiButton>
-    </div>
-    <div class="setting-row">
-      <span>插件</span>
-      <RouterLink to="/plugins" class="row-link">管理插件与插件数据</RouterLink>
-    </div>
-    <div class="storage-action">
-      <UiButton :loading="busy" :disabled="!storageLoaded" @click="emit('clear')">{{ busy ? '清理中…' : '清理缓存' }}</UiButton>
-    </div>
+
+      <div class="setting-row setting-row-appearance">
+        <span>外观</span>
+        <div class="appearance-options" role="radiogroup" aria-label="外观模式">
+          <button
+            v-for="item in THEME_OPTIONS"
+            :key="item.value"
+            type="button"
+            role="radio"
+            class="appearance-option"
+            :class="{ 'is-active': activeThemeMode === item.value }"
+            :aria-checked="activeThemeMode === item.value"
+            :disabled="appearancePending"
+            @click="onThemeSelect(item.value)"
+          >
+            {{ item.label }}
+          </button>
+        </div>
+      </div>
+
+      <div class="setting-accordion-row">
+        <UiAccordion label="快捷键说明">
+          <dl class="shortcut-list">
+            <div v-for="item in SHORTCUTS" :key="item.key" class="shortcut-item">
+              <dt><kbd class="shortcut-key">{{ item.key }}</kbd></dt>
+              <dd>{{ item.desc }}</dd>
+            </div>
+          </dl>
+        </UiAccordion>
+      </div>
+    </section>
+
+    <!-- 2. 界面精简 -->
+    <section class="settings-group" aria-label="界面精简">
+      <h2 class="settings-group-title">界面精简</h2>
+
+      <label class="setting-row is-toggle">
+        <span class="setting-label">
+          <span>首页分类栏</span>
+          <small class="setting-hint">在首页顶部显示分区切换</small>
+        </span>
+        <UiSwitch
+          aria-label="首页分类栏"
+          :model-value="showHomeCategories"
+          :disabled="isSwitchPending('showHomeCategories')"
+          :aria-busy="isSwitchPending('showHomeCategories')"
+          @change="value => toggleSwitch('showHomeCategories', value)"
+        />
+      </label>
+
+      <label class="setting-row is-toggle">
+        <span class="setting-label">
+          <span>搜索热榜与历史</span>
+          <small class="setting-hint">搜索页空白时展示搜索历史与热门词</small>
+        </span>
+        <UiSwitch
+          aria-label="搜索热榜与历史"
+          :model-value="showSearchDiscovery"
+          :disabled="isSwitchPending('showSearchDiscovery')"
+          :aria-busy="isSwitchPending('showSearchDiscovery')"
+          @change="value => toggleSwitch('showSearchDiscovery', value)"
+        />
+      </label>
+
+      <label class="setting-row is-toggle">
+        <span class="setting-label">
+          <span>显示评论区</span>
+          <small class="setting-hint">在播放页下方展示评论与回复</small>
+        </span>
+        <UiSwitch
+          aria-label="显示评论区"
+          :model-value="showComments"
+          :disabled="isSwitchPending('showComments')"
+          :aria-busy="isSwitchPending('showComments')"
+          @change="value => toggleSwitch('showComments', value)"
+        />
+      </label>
+
+      <label class="setting-row is-toggle">
+        <span class="setting-label">
+          <span>评论等级与属地</span>
+          <small class="setting-hint">在评论中显示用户等级与 IP 属地</small>
+        </span>
+        <UiSwitch
+          aria-label="评论等级与属地"
+          :model-value="showCommentBadges"
+          :disabled="isSwitchPending('showCommentBadges')"
+          :aria-busy="isSwitchPending('showCommentBadges')"
+          @change="value => toggleSwitch('showCommentBadges', value)"
+        />
+      </label>
+
+      <label class="setting-row is-toggle">
+        <span class="setting-label">
+          <span>显示相关推荐</span>
+          <small class="setting-hint">在播放页展示相关视频推荐</small>
+        </span>
+        <UiSwitch
+          aria-label="显示相关推荐"
+          :model-value="showRelated"
+          :disabled="isSwitchPending('showRelated')"
+          :aria-busy="isSwitchPending('showRelated')"
+          @change="value => toggleSwitch('showRelated', value)"
+        />
+      </label>
+
+      <label class="setting-row is-toggle">
+        <span class="setting-label">
+          <span>观看进度继续提示</span>
+          <small class="setting-hint">打开已看视频时提示从上次位置继续</small>
+        </span>
+        <UiSwitch
+          aria-label="观看进度继续提示"
+          :model-value="showResumePrompt"
+          :disabled="isSwitchPending('showResumePrompt')"
+          :aria-busy="isSwitchPending('showResumePrompt')"
+          @change="value => toggleSwitch('showResumePrompt', value)"
+        />
+      </label>
+    </section>
+
+    <!-- 3. 播放体验 -->
+    <section class="settings-group" aria-label="播放体验">
+      <h2 class="settings-group-title">播放体验</h2>
+
+      <label class="setting-row is-toggle">
+        <span class="setting-label">
+          <span>弹幕显示</span>
+          <small class="setting-hint">在视频画面上显示弹幕及快捷开关</small>
+        </span>
+        <UiSwitch
+          aria-label="弹幕显示"
+          :model-value="showDanmaku"
+          :disabled="isSwitchPending('showDanmaku')"
+          :aria-busy="isSwitchPending('showDanmaku')"
+          @change="value => toggleSwitch('showDanmaku', value)"
+        />
+      </label>
+
+      <label class="setting-row is-toggle">
+        <span class="setting-label">
+          <span>字幕与互动歌词</span>
+          <small class="setting-hint">显示视频字幕浮层与互动歌词面板</small>
+        </span>
+        <UiSwitch
+          aria-label="字幕与互动歌词"
+          :model-value="showSubtitles"
+          :disabled="isSwitchPending('showSubtitles')"
+          :aria-busy="isSwitchPending('showSubtitles')"
+          @change="value => toggleSwitch('showSubtitles', value)"
+        />
+      </label>
+
+      <label class="setting-row is-toggle">
+        <span class="setting-label">
+          <span>自动连播下一首</span>
+          <small class="setting-hint">当前视频结束后自动播放下一首</small>
+        </span>
+        <UiSwitch
+          aria-label="自动连播下一首"
+          :model-value="resolvedAutoPlayNext"
+          :disabled="isSwitchPending('autoPlayNext')"
+          :aria-busy="isSwitchPending('autoPlayNext')"
+          @change="value => toggleSwitch('autoPlayNext', value)"
+        />
+      </label>
+
+      <label class="setting-row is-toggle">
+        <span class="setting-label">
+          <span>后台迷你播放条</span>
+          <small class="setting-hint">离开播放页时在底部保持迷你播放条</small>
+        </span>
+        <UiSwitch
+          aria-label="后台迷你播放条"
+          :model-value="enableMiniPlayer"
+          :disabled="isSwitchPending('enableMiniPlayer')"
+          :aria-busy="isSwitchPending('enableMiniPlayer')"
+          @change="value => toggleSwitch('enableMiniPlayer', value)"
+        />
+      </label>
+
+      <label class="setting-row is-toggle">
+        <span class="setting-label">
+          <span>断点续播</span>
+          <small class="setting-hint">自动记录并从上次播放位置继续</small>
+        </span>
+        <UiSwitch
+          aria-label="断点续播"
+          :model-value="resumePlayback"
+          :disabled="resumePending"
+          :aria-busy="resumePending"
+          @change="value => emit('resumePlayback', value)"
+        />
+      </label>
+    </section>
+
+    <!-- 4. 插件管理与存储 -->
+    <section class="settings-group" aria-label="插件管理">
+      <h2 class="settings-group-title">插件管理</h2>
+
+      <div class="setting-row">
+        <span>扩展插件</span>
+        <RouterLink to="/plugins" class="row-link">
+          <span>管理插件与插件数据</span>
+          <ChevronRight class="link-chevron" aria-hidden="true" />
+        </RouterLink>
+      </div>
+
+      <div class="setting-row">
+        <span>本地缓存</span>
+        <div class="row-control">
+          <UiSkeleton v-if="loading" width="4.5rem" height=".85rem" label="正在读取存储用量" />
+          <span v-else-if="storageLoaded" class="value">{{ mediaStorage.sizeLabel }}</span>
+          <UiButton v-else class="text-button" @click="emit('reload')">重新读取</UiButton>
+          <UiButton class="cache-btn" :loading="busy" :disabled="!storageLoaded" @click="emit('clear')">
+            {{ busy ? '清理中…' : '清理缓存' }}
+          </UiButton>
+        </div>
+      </div>
+    </section>
+
     <p v-if="message" class="message" role="status">{{ message }}</p>
   </section>
 </template>
 <style scoped>
-.settings-page { width: min(100%, 34rem); margin: clamp(1.5rem, 8vh, 5rem) auto 0; }
-.setting-row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 4.75rem; padding: .75rem 0; border-bottom: 1px solid var(--line); font-size: .9rem; }
-.row-control { display: flex; gap: 1rem; align-items: center; }
+.settings-page { width: min(100%, 34rem); margin: clamp(1rem, 5vh, 3.5rem) auto 0; display: grid; gap: 2.25rem; }
+.settings-group { display: grid; min-width: 0; }
+.settings-group-title { font-size: .74rem; font-weight: 550; color: var(--muted); letter-spacing: .04em; padding-bottom: .5rem; border-bottom: 1px solid var(--line); }
+.setting-row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 4.25rem; padding: .7rem 0; border-bottom: 1px solid var(--line); font-size: .88rem; }
+.setting-row.is-toggle { cursor: pointer; transition: opacity var(--motion-duration) var(--motion-easing); }
+.setting-row.is-toggle:active { opacity: .78; }
+.row-control { display: flex; gap: .85rem; align-items: center; flex-shrink: 0; }
 .setting-label { display: grid; gap: .15rem; min-width: 0; }
-.setting-hint { color: var(--muted); font-size: .75rem; font-weight: 400; }
-.value, .text-button { color: var(--muted); font-size: .85rem; }
-.row-link { display: inline-flex; align-items: center; min-height: 2.5rem; color: var(--muted); font-size: .85rem; text-decoration: none; }
+.setting-hint { color: var(--muted); font-size: .74rem; font-weight: 400; line-height: 1.45; }
+.value, .text-button { color: var(--muted); font-size: .84rem; font-variant-numeric: tabular-nums; }
+.appearance-options { display: inline-flex; align-items: center; gap: 1.15rem; flex-shrink: 0; }
+.appearance-option { position: relative; min-height: 2.5rem; padding: .35rem .15rem; border: 0; border-radius: 0; background: transparent; color: var(--muted); font-size: .84rem; font-weight: 450; white-space: nowrap; transition: color var(--motion-duration) var(--motion-easing), background var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing); }
+.appearance-option::after { content: ''; position: absolute; left: 0; right: 0; bottom: .25rem; height: 1.5px; background: var(--ink); transform: scaleX(0); transition: transform var(--motion-duration) var(--motion-easing); }
+.appearance-option:hover:not(:disabled) { background: transparent; color: var(--ink); }
+.appearance-option:active:not(:disabled) { background: var(--soft); opacity: .78; }
+.appearance-option.is-active { color: var(--ink); font-weight: 600; }
+.appearance-option.is-active::after { transform: scaleX(1); }
+.setting-accordion-row { border-bottom: 1px solid var(--line); padding: .35rem 0; font-size: .88rem; }
+.setting-accordion-row :deep(.ui-accordion-trigger) { color: var(--ink); font-size: .88rem; min-height: 3.25rem; }
+.shortcut-list { display: grid; gap: .1rem; margin: 0; }
+.shortcut-item { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 2.4rem; padding: .3rem 0; border-top: 1px solid var(--line); font-size: .8rem; }
+.shortcut-item:first-child { border-top: 0; }
+.shortcut-item dt { flex-shrink: 0; }
+.shortcut-item dd { margin: 0; color: var(--muted); text-align: right; }
+.shortcut-key { font-family: inherit; font-size: .75rem; color: var(--ink); font-variant-numeric: tabular-nums; }
+.row-link { display: inline-flex; align-items: center; gap: .25rem; min-height: 2.5rem; color: var(--muted); font-size: .84rem; text-decoration: none; white-space: nowrap; }
 .row-link:hover { color: var(--ink); text-decoration: underline; }
 .row-link:active { opacity: .78; }
-.theme-segmented { flex-shrink: 0; font-size: .8rem; }
-.storage-action { display: flex; justify-content: flex-end; margin-top: 1.5rem; }
-.storage-action button { font-size: .8rem; }
+.link-chevron { width: .95rem; height: .95rem; flex-shrink: 0; }
+.cache-btn { font-size: .8rem; min-height: 2.5rem; padding: .35rem .75rem; }
 @media (max-width: 600px) {
-  .settings-page { margin-top: 1.5rem; }
-  .setting-row { min-height: 4.25rem; font-size: .85rem; }
-  .setting-row-appearance { flex-wrap: wrap; }
-  .row-link { min-height: 2.75rem; }
-  .theme-segmented { width: 100%; }
+  .settings-page { margin-top: 1rem; gap: 2rem; }
+  .setting-row { min-height: 4.5rem; font-size: .86rem; }
+  .setting-row-appearance { flex-wrap: wrap; gap: .35rem 1rem; }
+  .appearance-options { gap: 1rem; }
+  .appearance-option, .row-link, .cache-btn { min-height: 2.75rem; }
+  .text-button { min-height: 2.75rem; }
 }
 </style>

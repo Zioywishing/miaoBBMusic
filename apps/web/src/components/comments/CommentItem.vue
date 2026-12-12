@@ -25,6 +25,7 @@ const props = withDefaults(
     replyPosting?: boolean
     replyError?: string | null
     likingRpids?: ReadonlySet<number>
+    showBadges?: boolean
   }>(),
   {
     isSubReply: false,
@@ -34,6 +35,7 @@ const props = withDefaults(
     replyDraft: '',
     replyPosting: false,
     replyError: null,
+    showBadges: false,
   },
 )
 
@@ -180,7 +182,7 @@ function formatRelativeTime(ctime: number): string {
         </button>
         <span v-if="comment.isUp" class="tag-up">UP</span>
         <span v-if="comment.isPinned" class="tag-pin">置顶</span>
-        <span v-if="comment.memberLevel > 0" class="tag-lv">LV{{ comment.memberLevel }}</span>
+        <span v-if="showBadges && comment.memberLevel > 0" class="tag-lv">LV{{ comment.memberLevel }}</span>
       </header>
 
       <p class="comment-message">
@@ -223,7 +225,7 @@ function formatRelativeTime(ctime: number): string {
 
       <footer class="comment-meta">
         <span v-if="relativeTimeLabel" class="meta-text">{{ relativeTimeLabel }}</span>
-        <span v-if="locationLabel" class="meta-text">{{ locationLabel }}</span>
+        <span v-if="showBadges && locationLabel" class="meta-text">{{ locationLabel }}</span>
         <button
           type="button"
           class="action-btn"
@@ -290,6 +292,7 @@ function formatRelativeTime(ctime: number): string {
           :reply-posting="replyPosting"
           :reply-error="replyError"
           :liking-rpids="likingRpids"
+          :show-badges="showBadges"
           @seek="emit('seek', $event)"
           @like="emit('like', $event)"
           @reply="emit('reply', $event)"

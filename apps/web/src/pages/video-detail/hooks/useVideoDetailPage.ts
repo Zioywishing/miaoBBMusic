@@ -1,4 +1,4 @@
-import { computed, getCurrentScope, onScopeDispose, ref, toValue, type MaybeRefOrGetter } from 'vue'
+import { computed, getCurrentScope, onScopeDispose, ref, toValue, watch, type MaybeRefOrGetter } from 'vue'
 import type { NativeServices } from '@/services/NativeServices'
 import type {
   FavoriteTreeNode,
@@ -61,10 +61,54 @@ export function useVideoDetailPage(
     })
   }
 
+  watch(
+    () => settingsStore.showRelated,
+    (enabled) => {
+      if (disposed) return
+      if (enabled) {
+        if (related.value.length === 0 && toValue(videoId) && status.value === 'ready') {
+          void loadRelated()
+        }
+      } else {
+        relatedIntent++
+        related.value = []
+        relatedStatus.value = 'ready'
+      }
+    },
+  )
+
+  watch(
+    () => settingsStore.showSubtitles,
+    (enabled) => {
+      if (disposed) return
+      if (enabled) {
+        if (detail.value) {
+          const id = toValue(videoId)
+          const partId =
+            playerStore.session?.videoId === id
+              ? playerStore.session.partId
+              : detail.value.parts[0]?.partId
+          void loadSubtitles(detail.value, partId)
+        }
+      } else {
+        subtitlesIntent++
+        subtitlesStore.reset()
+      }
+    },
+  )
+
+  watch(
+    () => settingsStore.showResumePrompt,
+    (enabled) => {
+      if (disposed || !enabled) return
+      hydrateHistoryIfNeeded()
+    },
+  )
+
   async function loadRelated() {
     const intent = ++relatedIntent
     const id = toValue(videoId)
-    if (!id || typeof services.catalog?.related !== 'function') {
+    if (!id || !settingsStore.showRelated || typeof services.catalog?.related !== 'function') {
       related.value = []
       relatedStatus.value = 'ready'
       return
@@ -83,6 +127,10 @@ export function useVideoDetailPage(
   }
 
   async function loadSubtitles(video: VideoDetailModel, partId?: string) {
+    if (!settingsStore.showSubtitles) {
+      subtitlesStore.reset()
+      return
+    }
     if (typeof services.subtitles?.list !== 'function') return
     const cidKey = (partId || video.parts[0]?.partId || video.videoId).trim()
     if (!cidKey) return
@@ -124,7 +172,7 @@ export function useVideoDetailPage(
   }
 
   function hydrateHistoryIfNeeded() {
-    if (historyStore.loaded || typeof services.history?.list !== 'function') return
+    if (!settingsStore.showResumePrompt || historyStore.loaded || typeof services.history?.list !== 'function') return
     void services.history
       .list()
       .then((items) => {
@@ -344,7 +392,10 @@ export function useVideoDetailPage(
       const id = toValue(videoId)
       const progress = historyStore.getProgress(id)
       const resumePositionMs =
-        progress && progress.positionMs > 5_000 && dismissedResumeVideoId.value !== id
+        settingsStore.showResumePrompt &&
+        progress &&
+        progress.positionMs > 5_000 &&
+        dismissedResumeVideoId.value !== id
           ? progress.positionMs
           : null
       const parts: VideoPartModel[] = detail.value?.parts ?? []

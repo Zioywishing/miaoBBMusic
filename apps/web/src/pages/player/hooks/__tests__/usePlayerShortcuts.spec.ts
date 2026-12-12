@@ -197,4 +197,33 @@ describe('usePlayerShortcuts', () => {
     container.remove()
     wrapper.unmount()
   })
+
+  it('gates D and C shortcuts cleanly when allowDanmaku / allowSubtitles return false and no-ops ? without toggleHelp (UXO #6)', () => {
+    let danmakuAllowed = false
+    let subtitlesAllowed = false
+    const toggleDanmaku = vi.fn()
+    const toggleSubtitles = vi.fn()
+    const { wrapper } = mountShortcuts({
+      active: () => true,
+      allowDanmaku: () => danmakuAllowed,
+      allowSubtitles: () => subtitlesAllowed,
+      toggleDanmaku,
+      toggleSubtitles,
+    })
+
+    expect(dispatchKey(window, 'd').defaultPrevented).toBe(false)
+    expect(dispatchKey(window, 'c').defaultPrevented).toBe(false)
+    expect(dispatchKey(window, '?', { shiftKey: true }).defaultPrevented).toBe(false)
+    expect(toggleDanmaku).not.toHaveBeenCalled()
+    expect(toggleSubtitles).not.toHaveBeenCalled()
+
+    danmakuAllowed = true
+    subtitlesAllowed = true
+    expect(dispatchKey(window, 'd').defaultPrevented).toBe(true)
+    expect(dispatchKey(window, 'c').defaultPrevented).toBe(true)
+    expect(toggleDanmaku).toHaveBeenCalledTimes(1)
+    expect(toggleSubtitles).toHaveBeenCalledTimes(1)
+
+    wrapper.unmount()
+  })
 })

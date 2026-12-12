@@ -15,6 +15,7 @@ import { NativeServices } from '@/services/NativeServices'
 import { usePlayerStore } from '@/stores/player'
 import { useSettingsStore } from '@/stores/settings'
 import { useSleepTimerStore } from '@/stores/sleepTimer'
+import { useSubtitlesStore } from '@/stores/subtitles'
 
 async function setup() {
   const services = new NativeServices(new MockNativeTransport({ jobTickMs: 1 }), mockWebPipeline)
@@ -57,8 +58,10 @@ describe('CommandPalette, EditorialTabs & MiniPlayerBar v2', () => {
       playing: false,
       canNext: false,
       audioFocusMode: false,
-      danmakuEnabled: true,
-      subtitleEnabled: true,
+      showDanmaku: false,
+      showSubtitles: false,
+      danmakuEnabled: false,
+      subtitleEnabled: false,
       sleepTimerMode: 'off' as const,
       sleepTimerFormatted: '',
       navigate: vi.fn(),
@@ -90,6 +93,12 @@ describe('CommandPalette, EditorialTabs & MiniPlayerBar v2', () => {
     expect(activeItems.at(-1)!.id).toBe('search:user')
     expect(activeItems.some((item) => item.id === 'playback:toggle' && item.title === '暂停播放')).toBe(true)
     expect(activeItems.some((item) => item.id === 'playback:sleep-off')).toBe(true)
+    // UXO #6: danmaku/subtitle commands hidden when showDanmaku/showSubtitles are false
+    expect(activeItems.some((item) => item.id === 'playback:danmaku')).toBe(false)
+    expect(activeItems.some((item) => item.id === 'playback:subtitles')).toBe(false)
+    const optedInItems = buildCommandItems({ ...baseCtx, hasSession: true, showDanmaku: true, showSubtitles: true })
+    expect(optedInItems.some((item) => item.id === 'playback:danmaku')).toBe(true)
+    expect(optedInItems.some((item) => item.id === 'playback:subtitles')).toBe(true)
 
     // S3-UXO-3: exact built-in command matches ALWAYS rank at index 0 above generic search fallbacks
     const darkItems = buildCommandItems({ ...baseCtx, query: '深色' })
@@ -187,8 +196,17 @@ describe('CommandPalette, EditorialTabs & MiniPlayerBar v2', () => {
     await wrapper.findAll('button.command-row').find((btn) => btn.text().includes('定时关闭：15 分钟'))!.trigger('click')
     expect(onSelectSleepTimer).toHaveBeenCalledWith(15)
 
+    // Architect Minor #1: live subtitlesStore.enabled reflects in-player CC state when showSubtitles is true
+    settingsStore.setSwitch('showSubtitles', true)
+    const subtitlesStore = useSubtitlesStore(pinia)
+    subtitlesStore.setPreference(false)
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, cancelable: true }))
     await nextTick()
+    expect(wrapper.text()).toContain('开启 CC 字幕')
+    subtitlesStore.setPreference(true)
+    await nextTick()
+    expect(wrapper.text()).toContain('关闭 CC 字幕')
+
     await wrapper.get('input.command-input').trigger('keydown', { key: 'Escape' })
     await nextTick()
     expect(playerStore.commandPaletteOpen).toBe(false)

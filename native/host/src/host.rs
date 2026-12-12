@@ -1720,12 +1720,80 @@ impl NativeHost {
             settings.follow_system = value;
         }
 
-        for key in ["themeMode", "autoNext", "playMode", "danmaku", "subtitleEnabled", "subtitlePreferredLan"] {
+        for &key in SETTINGS_EXTRA_KEYS {
             if let Some(value) = payload.get(key) {
                 if value.is_null() {
                     settings.extra.remove(key);
+                } else if is_bool_settings_key(key) {
+                    if let Some(flag) = value.as_bool() {
+                        settings.extra.insert(key.to_owned(), json!(flag));
+                    }
                 } else {
                     settings.extra.insert(key.to_owned(), value.clone());
+                }
+            }
+        }
+
+        // Bidirectional alias sync: autoPlayNext <-> autoNext
+        match payload.get("autoPlayNext") {
+            Some(Value::Null) => {
+                if payload.get("autoNext").and_then(Value::as_bool).is_none() {
+                    settings.extra.remove("autoNext");
+                }
+            }
+            Some(value) if value.is_boolean() => {
+                settings.extra.insert("autoNext".into(), value.clone());
+            }
+            _ => match payload.get("autoNext") {
+                Some(Value::Null) => {
+                    settings.extra.remove("autoPlayNext");
+                }
+                Some(value) if value.is_boolean() => {
+                    settings.extra.insert("autoPlayNext".into(), value.clone());
+                }
+                _ => {}
+            },
+        }
+
+        // Bidirectional alias sync: showSubtitles <-> subtitleEnabled
+        match payload.get("showSubtitles") {
+            Some(Value::Null) => {
+                if payload
+                    .get("subtitleEnabled")
+                    .and_then(Value::as_bool)
+                    .is_none()
+                {
+                    settings.extra.remove("subtitleEnabled");
+                }
+            }
+            Some(value) if value.is_boolean() => {
+                settings
+                    .extra
+                    .insert("subtitleEnabled".into(), value.clone());
+            }
+            _ => match payload.get("subtitleEnabled") {
+                Some(Value::Null) => {
+                    settings.extra.remove("showSubtitles");
+                }
+                Some(value) if value.is_boolean() => {
+                    settings.extra.insert("showSubtitles".into(), value.clone());
+                }
+                _ => {}
+            },
+        }
+
+        // Parent -> child sync: showDanmaku governs whether danmaku feature is active,
+        // while danmaku.enabled is the in-player display toggle when showDanmaku == true.
+        if let Some(flag) = payload.get("showDanmaku").and_then(Value::as_bool) {
+            if let Some(Value::Object(danmaku)) = settings.extra.get_mut("danmaku") {
+                if !flag
+                    || payload
+                        .get("danmaku")
+                        .and_then(|d| d.get("enabled"))
+                        .and_then(Value::as_bool)
+                        .is_none()
+                {
+                    danmaku.insert("enabled".into(), json!(flag));
                 }
             }
         }
@@ -1775,16 +1843,83 @@ fn favorite_dto(node: &miaobb_native_core::domain::favorites::FavoriteNode) -> V
     })
 }
 
+const SETTINGS_FEATURE_DEFAULTS: &[(&str, bool)] = &[
+    ("showHomeCategories", false),
+    ("showSearchDiscovery", false),
+    ("showDanmaku", false),
+    ("showSubtitles", false),
+    ("autoPlayNext", false),
+    ("enableMiniPlayer", true),
+    ("showComments", true),
+    ("showRelated", true),
+    ("showCommentBadges", false),
+    ("showResumePrompt", false),
+];
+
+const SETTINGS_EXTRA_KEYS: &[&str] = &[
+    "themeMode",
+    "autoNext",
+    "playMode",
+    "danmaku",
+    "subtitleEnabled",
+    "subtitlePreferredLan",
+    "showHomeCategories",
+    "showSearchDiscovery",
+    "showDanmaku",
+    "showSubtitles",
+    "autoPlayNext",
+    "enableMiniPlayer",
+    "showComments",
+    "showRelated",
+    "showCommentBadges",
+    "showResumePrompt",
+];
+
+fn is_bool_settings_key(key: &str) -> bool {
+    matches!(key, "autoNext" | "subtitleEnabled")
+        || SETTINGS_FEATURE_DEFAULTS
+            .iter()
+            .any(|(feature_key, _)| *feature_key == key)
+}
+
 fn settings_dto(settings: &AppSettings) -> Value {
     let mut object = serde_json::Map::new();
     object.insert("resumePlayback".into(), json!(settings.resume_playback));
     object.insert("followSystem".into(), json!(settings.follow_system));
-    for key in ["themeMode", "autoNext", "playMode", "danmaku", "subtitleEnabled", "subtitlePreferredLan"] {
+    for &key in SETTINGS_EXTRA_KEYS {
         if let Some(value) = settings.extra.get(key)
             && !value.is_null()
         {
-            object.insert(key.to_owned(), value.clone());
+            if is_bool_settings_key(key) {
+                if let Some(flag) = value.as_bool() {
+                    object.insert(key.to_owned(), json!(flag));
+                }
+            } else {
+                object.insert(key.to_owned(), value.clone());
+            }
         }
+    }
+    // Resolve canonical defaults + legacy aliases for SQLite records predating Sprint 3.5.
+    if !object.contains_key("autoPlayNext") {
+        let resolved = settings
+            .extra
+            .get("autoNext")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        object.insert("autoPlayNext".into(), json!(resolved));
+    }
+    if !object.contains_key("showSubtitles") {
+        let resolved = settings
+            .extra
+            .get("subtitleEnabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        object.insert("showSubtitles".into(), json!(resolved));
+    }
+    for &(key, default_value) in SETTINGS_FEATURE_DEFAULTS {
+        object
+            .entry(key.to_owned())
+            .or_insert_with(|| json!(default_value));
     }
     Value::Object(object)
 }

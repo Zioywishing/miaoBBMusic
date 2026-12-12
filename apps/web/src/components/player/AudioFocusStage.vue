@@ -25,6 +25,10 @@ const props = withDefaults(
   },
 )
 
+const emit = defineEmits<{
+  exit: []
+}>()
+
 const metaLine = computed(() => {
   const parts: string[] = []
   if (props.authorName) parts.push(props.authorName)
@@ -60,6 +64,16 @@ const metaLine = computed(() => {
           <div class="focus-meta">
             <h2 class="focus-title">{{ title }}</h2>
             <p class="focus-sub">{{ metaLine }}</p>
+            <button
+              type="button"
+              class="focus-exit-btn"
+              aria-label="返回视频"
+              @pointerdown.stop
+              @pointerup.stop
+              @click.stop="emit('exit')"
+            >
+              返回视频
+            </button>
           </div>
         </div>
 
@@ -105,17 +119,17 @@ const metaLine = computed(() => {
   display: grid;
   justify-items: center;
   align-content: center;
-  gap: 1.05rem;
+  gap: 0.85rem;
   width: 100%;
   max-width: 40rem;
-  padding: 3.25rem 1.5rem 5.25rem;
+  padding: 2.5rem 1.5rem 4.75rem;
   text-align: center;
 }
 
 .focus-header {
   display: grid;
   justify-items: center;
-  gap: 0.9rem;
+  gap: 0.85rem;
   width: 100%;
 }
 
@@ -144,7 +158,8 @@ const metaLine = computed(() => {
 
 .focus-meta {
   display: grid;
-  gap: 0.35rem;
+  justify-items: center;
+  gap: 0.3rem;
   min-width: 0;
   max-width: 34rem;
 }
@@ -171,9 +186,45 @@ const metaLine = computed(() => {
   white-space: nowrap;
 }
 
+/* UXO Amendment #1: Explicitly clickable exit action over pointer-events: none stage */
+.focus-exit-btn {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.5rem;
+  padding: 0.3rem 0.75rem;
+  margin-top: 0.15rem;
+  border: 0;
+  border-radius: 0.25rem;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.82);
+  font: inherit;
+  font-size: 0.78rem;
+  text-decoration: underline;
+  text-decoration-color: rgba(255, 255, 255, 0.35);
+  text-underline-offset: 0.32em;
+  cursor: pointer;
+}
+
+.focus-exit-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+  text-decoration-color: rgba(255, 255, 255, 0.85);
+}
+
+.focus-exit-btn:active {
+  opacity: 0.72;
+}
+
+.focus-exit-btn:focus-visible {
+  outline: 2px solid rgba(255, 255, 255, 0.8);
+  outline-offset: 2px;
+}
+
 .focus-lyric-wrap {
   width: min(36rem, 90%);
-  min-height: 2.2rem;
+  min-height: 2rem;
   display: grid;
   place-items: center;
 }
@@ -191,10 +242,16 @@ const metaLine = computed(() => {
   overflow: hidden;
 }
 
+@media (pointer: coarse), (max-width: 600px) {
+  .focus-exit-btn {
+    min-height: 2.75rem;
+  }
+}
+
 @container player (max-height: 460px) {
   .focus-body {
-    gap: 0.65rem;
-    padding: 2.75rem 1.25rem 4.25rem;
+    gap: 0.55rem;
+    padding: 2rem 1.25rem 4rem;
   }
 
   .focus-cover {
@@ -213,8 +270,8 @@ const metaLine = computed(() => {
 
 @container player (max-width: 520px) {
   .focus-body {
-    gap: 0.55rem;
-    padding: 2.5rem 1rem 3.85rem;
+    gap: 0.45rem;
+    padding: 1.75rem 1rem 3.85rem;
   }
 
   .focus-header {
@@ -231,7 +288,13 @@ const metaLine = computed(() => {
   }
 
   .focus-meta {
+    justify-items: start;
     text-align: left;
+  }
+
+  .focus-exit-btn {
+    padding-left: 0;
+    margin-top: 0;
   }
 
   .focus-title {
@@ -244,7 +307,7 @@ const metaLine = computed(() => {
   }
 
   .focus-lyric-wrap {
-    min-height: 1.5rem;
+    min-height: 1.4rem;
   }
 
   .focus-lyric {

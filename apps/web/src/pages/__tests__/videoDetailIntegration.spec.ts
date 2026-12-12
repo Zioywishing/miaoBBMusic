@@ -52,11 +52,17 @@ function makeSnapshot(overrides: Record<string, unknown> = {}) {
   }
 }
 
-async function mountAppHost(initialUrl: string) {
+async function mountAppHost(
+  initialUrl: string,
+  options?: { beforeMount?: (pinia: ReturnType<typeof createPinia>, services: NativeServices) => void },
+) {
   const pinia = createPinia()
   setActivePinia(pinia)
   const services = new NativeServices(new MockNativeTransport({ jobTickMs: 1 }), mockWebPipeline)
   await useAppBootstrap(services).start()
+  const relatedSpy = vi.spyOn(services.catalog, 'related')
+  const subtitlesSpy = vi.spyOn(services.subtitles, 'list')
+  options?.beforeMount?.(pinia, services)
 
   let currentSnap = makeSnapshot()
   vi.spyOn(services.player, 'attachVideo').mockResolvedValue({ attached: true })
@@ -107,6 +113,7 @@ async function mountAppHost(initialUrl: string) {
       const mediaPlayerRef = ref<InstanceType<typeof MediaPlayer> | null>(null)
       const showMiniPlayer = computed(
         () =>
+          settings.settings.enableMiniPlayer &&
           !!player.session &&
           !player.expanded &&
           route.path !== '/login' &&
@@ -193,7 +200,7 @@ async function mountAppHost(initialUrl: string) {
     attachTo: document.body,
   })
 
-  return { wrapper, services, router, pinia, openSpy, stopSpy, visibilitySpy }
+  return { wrapper, services, router, pinia, openSpy, stopSpy, visibilitySpy, relatedSpy, subtitlesSpy }
 }
 
 afterEach(() => {
@@ -411,7 +418,8 @@ describe('VideoDetailPage <-> Persistent Global MediaPlayer integration', () => 
       })
       expect(visibilitySpy).toHaveBeenLastCalledWith(true)
 
-      await wrapper.get('[aria-label="纯听模式"]').trigger('click')
+      await wrapper.get('[aria-label="播放器设置"]').trigger('click')
+      await wrapper.get('input[aria-label="纯听省电模式"]').setValue(true)
       await vi.waitFor(() => {
         expect(playerStore.audioFocusMode).toBe(true)
         expect(wrapper.find('.audio-focus-stage').exists()).toBe(true)
@@ -419,11 +427,56 @@ describe('VideoDetailPage <-> Persistent Global MediaPlayer integration', () => 
       expect(visibilitySpy).toHaveBeenLastCalledWith(false)
       expect(stopSpy).not.toHaveBeenCalled()
 
-      await wrapper.get('[aria-label="纯听模式"]').trigger('click')
+      await wrapper.get('[aria-label="返回视频"]').trigger('click')
       await vi.waitFor(() => {
         expect(playerStore.audioFocusMode).toBe(false)
       })
       expect(visibilitySpy).toHaveBeenLastCalledWith(true)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('stops playback immediately when leaving Watch Page with enableMiniPlayer disabled', async () => {
+    const { wrapper, router, pinia, stopSpy } = await mountAppHost('/video/video-1', {
+      beforeMount: (activePinia) => {
+        useSettingsStore(activePinia).setSwitch('enableMiniPlayer', false)
+      },
+    })
+    try {
+      const playerStore = usePlayerStore(pinia)
+      await vi.waitFor(() => {
+        expect(playerStore.session?.videoId).toBe('video-1')
+        expect(playerStore.dockHost).not.toBeNull()
+      })
+
+      await router.push('/home')
+      await vi.waitFor(() => {
+        expect(playerStore.session).toBeNull()
+        expect(stopSpy).toHaveBeenCalled()
+        expect(wrapper.findComponent(MiniPlayerBar).exists()).toBe(false)
+      })
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('skips upstream related and subtitle network requests when showRelated and showSubtitles are disabled', async () => {
+    const { wrapper, pinia, relatedSpy, subtitlesSpy } = await mountAppHost('/video/video-1', {
+      beforeMount: (activePinia) => {
+        const settingsStore = useSettingsStore(activePinia)
+        settingsStore.setSwitch('showRelated', false)
+        settingsStore.setSwitch('showSubtitles', false)
+      },
+    })
+    try {
+      await vi.waitFor(() => {
+        expect(usePlayerStore(pinia).session?.videoId).toBe('video-1')
+      })
+      expect(relatedSpy).not.toHaveBeenCalled()
+      expect(subtitlesSpy).not.toHaveBeenCalled()
+      expect(wrapper.find('.related-list').exists()).toBe(false)
+      expect(wrapper.find('.resume-banner').exists()).toBe(false)
     } finally {
       wrapper.unmount()
     }

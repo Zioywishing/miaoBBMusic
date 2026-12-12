@@ -1,7 +1,8 @@
-import { computed, getCurrentInstance, onActivated, onBeforeUnmount, onDeactivated, ref, type ComponentPublicInstance } from 'vue'
+import { computed, getCurrentInstance, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
 import type { NativeServices } from '@/services/NativeServices'
 import { useCatalogStore } from '@/stores/catalog'
 import { useHistoryStore } from '@/stores/history'
+import { useSettingsStore } from '@/stores/settings'
 import { AppError, type SearchDuration, type SearchOrder, type SearchTab } from '@/types/app'
 import type { SearchPageViewModel } from '@/pages/search/types'
 
@@ -10,6 +11,7 @@ const SUGGEST_DEBOUNCE_MS = 200
 export function useSearchPage(services: NativeServices, navigate: (path: string) => void) {
   const store = useCatalogStore()
   const historyStore = useHistoryStore()
+  const settingsStore = useSettingsStore()
   const query = ref(store.keyword)
   const suggestions = ref<string[]>([])
   const suggestOpen = ref(false)
@@ -18,12 +20,9 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
   const followError = ref('')
   const followRequiresLogin = ref(false)
 
-  let observer: IntersectionObserver | null = null
-  let visibilityCheck = 0
   let suggestTimer = 0
   let suggestToken = 0
   let suggestDismissed = false
-  let trigger: Element | null = null
   let active = true
 
   let videoRequestVersion = 0
@@ -37,9 +36,6 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
   }
 
   function disconnect() {
-    observer?.disconnect()
-    observer = null
-    window.clearTimeout(visibilityCheck)
     clearSuggestTimer()
   }
 
@@ -165,15 +161,9 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
     }, SUGGEST_DEBOUNCE_MS)
   }
 
-  function canTriggerAutoLoadMore(): boolean {
-    if (store.activeTab === 'user') {
-      return Boolean(store.userNextCursor) && store.userStatus === 'ready'
-    }
-    return Boolean(store.nextCursor) && store.status === 'ready'
-  }
-
   const actions = {
-    async loadMeta() {
+    async loadMeta(force = false) {
+      if (!force && !settingsStore.settings.showSearchDiscovery) return
       await Promise.all([
         services.searchMeta.history()
           .then((items) => { historyStore.setSearchHistory(items) })
@@ -192,6 +182,22 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
       query.value = ''
       suggestions.value = []
       dismissSuggestions()
+      store.$patch({
+        keyword: '',
+        status: 'idle',
+        videos: [],
+        nextCursor: '',
+        total: 0,
+        errorCode: null,
+        canRetry: false,
+        userStatus: 'idle',
+        users: [],
+        userNextCursor: '',
+        userTotal: 0,
+        userErrorCode: null,
+        userCanRetry: false,
+        userKeyword: '',
+      })
     },
     focusInput() {
       suggestDismissed = false
@@ -334,29 +340,16 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
       navigate('/login')
     },
     retry: () => runActive(false),
-    setLoadMoreTrigger(element: Element | ComponentPublicInstance | null) {
-      observer?.disconnect()
-      observer = null
-      window.clearTimeout(visibilityCheck)
-      trigger = element instanceof Element ? element : null
-      if (!trigger || !active || typeof IntersectionObserver === 'undefined') return
-      observer = new IntersectionObserver((entries) => {
-        if (active && entries.some((entry) => entry.isIntersecting) && canTriggerAutoLoadMore()) {
-          void runActive(true)
-        }
-      }, { rootMargin: '360px 0px' })
-      observer.observe(trigger)
-      visibilityCheck = window.setTimeout(() => {
-        const bounds = trigger?.getBoundingClientRect()
-        if (active && bounds && bounds.top <= window.innerHeight + 360 && bounds.bottom >= -360 && canTriggerAutoLoadMore()) {
-          void runActive(true)
-        }
-      })
-    },
   }
 
   if (getCurrentInstance()) {
-    onActivated(() => { active = true; actions.setLoadMoreTrigger(trigger) })
+    watch(
+      () => settingsStore.settings.showSearchDiscovery,
+      (enabled) => {
+        if (enabled && active) void actions.loadMeta(true)
+      },
+    )
+    onActivated(() => { active = true })
     onDeactivated(() => { active = false; disconnect(); dismissSuggestions() })
     onBeforeUnmount(disconnect)
   }
@@ -367,6 +360,7 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
     order: store.order,
     duration: store.duration,
     hasActiveFilters: store.order !== 'totalrank' || store.duration !== 0,
+    showSearchDiscovery: settingsStore.settings.showSearchDiscovery,
     status: store.status,
     videos: store.videos.map((video) => ({
       videoId: video.videoId,

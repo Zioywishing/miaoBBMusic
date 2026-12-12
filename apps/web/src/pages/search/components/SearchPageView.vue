@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, type ComponentPublicInstance } from 'vue'
+import { computed } from 'vue'
 import { ArrowRight, Clock, Flame, RotateCcw, Search, X } from '@lucide/vue'
 import VideoTile from '@/components/media/VideoTile.vue'
-import { EditorialTabs, UiButton, UiIconButton, UiSkeleton, UiTextField } from '@/components/ui'
+import { EditorialTabs, UiButton, UiIconButton, UiSkeleton, UiSpinner, UiTextField } from '@/components/ui'
+import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
 import SearchUserCard from '@/pages/search/components/SearchUserCard.vue'
 import type { SearchPageViewModel } from '@/pages/search/types'
 import type { SearchDuration, SearchOrder, SearchTab } from '@/types/app'
@@ -28,7 +29,11 @@ const DURATION_OPTIONS: ReadonlyArray<{ value: SearchDuration; label: string }> 
   { value: 4, label: '60分钟以上' },
 ]
 
-const props = defineProps<{ model: SearchPageViewModel; loadMoreTrigger: (element: Element | ComponentPublicInstance | null) => void }>()
+const props = defineProps<{
+  model: SearchPageViewModel
+  loadMoreHandler?: () => Promise<void> | void
+}>()
+
 const emit = defineEmits<{
   queryChange: [value: string]
   clearQuery: []
@@ -53,8 +58,26 @@ const emit = defineEmits<{
 
 const activeStatus = computed(() => (props.model.activeTab === 'user' ? props.model.userStatus : props.model.status))
 const isIdle = computed(() => activeStatus.value === 'idle')
+const showDiscovery = computed(() => Boolean(props.model.showSearchDiscovery))
+const showTypeTabs = computed(() => !isIdle.value || props.model.query.trim().length > 0)
+const activeHasMore = computed(() => (props.model.activeTab === 'user' ? props.model.userHasMore : props.model.hasMore))
+
+const infinite = useInfiniteScroll({
+  hasMore: () => activeHasMore.value && activeStatus.value !== 'error',
+  loading: () => activeStatus.value === 'loading',
+  async onLoadMore() {
+    if (props.loadMoreHandler) {
+      await props.loadMoreHandler()
+    } else {
+      emit('loadMore')
+    }
+  },
+})
+
+
 
 function onTabChange(value: string | number) {
+  infinite.resetAutoFills()
   emit('tabChange', value === 'user' ? 'user' : 'video')
 }
 
@@ -71,7 +94,7 @@ function onKeydown(event: KeyboardEvent) {
 }
 </script>
 <template>
-  <section :class="['search-page', { idle: isIdle }]" aria-label="搜索视频与 UP 主">
+  <section :class="['search-page', { idle: isIdle, 'idle-zen': isIdle && !showDiscovery }]" aria-label="搜索视频与 UP 主">
     <div class="search-position">
       <form class="search-field" role="search" @submit.prevent="emit('submit')">
         <Search aria-hidden="true" />
@@ -131,7 +154,7 @@ function onKeydown(event: KeyboardEvent) {
         </button>
       </div>
 
-      <div class="search-type-row">
+      <div v-if="showTypeTabs" class="search-type-row">
         <EditorialTabs
           class="search-type-tabs"
           aria-label="搜索类型"
@@ -142,7 +165,7 @@ function onKeydown(event: KeyboardEvent) {
       </div>
     </div>
 
-    <div v-if="isIdle" class="idle-discovery" data-testid="search-idle">
+    <div v-if="isIdle && showDiscovery" class="idle-discovery" data-testid="search-idle">
       <section v-if="model.searchHistory.length" class="discovery-block" aria-label="搜索历史">
         <div class="block-head">
           <h2><Clock class="head-icon" aria-hidden="true" /><span>搜索历史</span></h2>
@@ -177,7 +200,7 @@ function onKeydown(event: KeyboardEvent) {
       </section>
     </div>
 
-    <div v-else-if="model.activeTab === 'video'" class="search-content">
+    <div v-else-if="!isIdle && model.activeTab === 'video'" class="search-content">
       <div class="filter-panel" aria-label="视频筛选">
         <div class="filter-row">
           <span class="filter-label">排序</span>
@@ -237,11 +260,18 @@ function onKeydown(event: KeyboardEvent) {
           <UiSkeleton :lines="2" />
         </article>
       </div>
-      <UiButton v-if="model.status === 'error' && model.videos.length && model.canRetry" class="text-button" @click="emit('retry')">重试</UiButton>
-      <div v-if="model.hasMore" :ref="loadMoreTrigger" class="load-more" role="status" data-testid="load-more-trigger">继续下滑，加载更多</div>
+      <div v-if="model.status === 'error' && model.videos.length && model.canRetry" class="load-error" role="alert">
+        <span>加载失败 ·</span>
+        <button type="button" class="retry-inline" @click="emit('retry')">点击重试</button>
+      </div>
+      <div v-else-if="model.hasMore && model.status === 'loading' && model.videos.length" class="load-loading" role="status" aria-label="正在加载更多">
+        <UiSpinner class="load-spinner" />
+      </div>
+      <div v-if="model.hasMore" :ref="infinite.setSentinel" class="infinite-sentinel" aria-hidden="true" data-testid="load-more-trigger" />
+      <p v-else-if="model.videos.length" class="load-end">已浏览全部内容</p>
     </div>
 
-    <div v-else class="search-content">
+    <div v-else-if="!isIdle" class="search-content">
       <div v-if="model.followError" class="inline-banner" role="alert">
         <span>{{ model.followError }}</span>
         <UiButton v-if="model.followRequiresLogin" class="text-button" @click="emit('goLogin')">去登录</UiButton>
@@ -271,17 +301,24 @@ function onKeydown(event: KeyboardEvent) {
         </article>
       </div>
 
-      <UiButton v-if="model.userStatus === 'error' && model.users.length && model.userCanRetry" class="text-button" @click="emit('retry')">重试</UiButton>
-      <div v-if="model.userHasMore" :ref="loadMoreTrigger" class="load-more" role="status" data-testid="load-more-trigger">
-        <UiButton class="text-button" :loading="model.userStatus === 'loading'" @click="emit('loadMore')">加载更多</UiButton>
+      <div v-if="model.userStatus === 'error' && model.users.length && model.userCanRetry" class="load-error" role="alert">
+        <span>加载失败 ·</span>
+        <button type="button" class="retry-inline" @click="emit('retry')">点击重试</button>
       </div>
+      <div v-else-if="model.userHasMore && model.userStatus === 'loading' && model.users.length" class="load-loading" role="status" aria-label="正在加载更多">
+        <UiSpinner class="load-spinner" />
+      </div>
+      <div v-if="model.userHasMore" :ref="infinite.setSentinel" class="infinite-sentinel" aria-hidden="true" data-testid="load-more-trigger" />
+      <p v-else-if="model.users.length" class="load-end">已浏览全部内容</p>
     </div>
   </section>
 </template>
 <style scoped>
 .search-page { position: relative; min-height: var(--page-height, calc(100svh - 10rem)); padding-top: 0; transition: padding-top var(--motion-duration) var(--motion-easing); }
 .search-page.idle { padding-top: clamp(.5rem, 6vh, 3rem); }
+.search-page.idle-zen { padding-top: clamp(4.5rem, 22vh, 10rem); }
 .search-position { position: relative; z-index: 10; width: 100%; max-width: 38rem; margin: 0 auto; display: grid; gap: .65rem; }
+.search-page.idle-zen .search-position { max-width: 34rem; }
 .search-field { display: flex; align-items: center; gap: .6rem; width: 100%; margin: 0; border-bottom: 1px solid var(--line); transition: border-color var(--motion-duration) var(--motion-easing); }
 .search-field > svg { color: var(--muted); }
 .search-field input { flex: 1; width: 100%; padding: .75rem 0; border: 0; outline: none; background: transparent; font-size: .92rem; }
@@ -343,12 +380,20 @@ function onKeydown(event: KeyboardEvent) {
 .user-skeleton { display: flex; align-items: center; gap: .85rem; padding: .9rem .25rem; border-bottom: 1px solid var(--line); }
 .user-avatar-skeleton { border-radius: 50%; overflow: hidden; flex-shrink: 0; }
 .user-skeleton-lines { flex: 1; min-width: 0; }
-.load-more { padding: 1.75rem 0; color: var(--muted); font-size: .75rem; text-align: center; }
+.infinite-sentinel { height: 1px; width: 100%; pointer-events: none; }
+.load-loading { display: flex; align-items: center; justify-content: center; height: 2rem; padding: .5rem 0; }
+.load-spinner { width: .875rem; height: .875rem; border-width: 1.5px; color: var(--muted); opacity: .7; }
+.load-error { display: flex; align-items: center; justify-content: center; gap: .35rem; min-height: 2.75rem; font-size: .78rem; color: var(--muted); }
+.retry-inline { min-height: 2.75rem; padding: 0 .35rem; border: 0; background: transparent; color: var(--ink); font-size: .78rem; text-decoration: underline; text-underline-offset: .25em; }
+.retry-inline:hover { background: transparent; opacity: .78; }
+.retry-inline:active { background: var(--soft); opacity: .72; }
+.load-end { padding: 1.5rem 0 .5rem; color: var(--muted); font-size: .74rem; text-align: center; }
 @media (max-width: 719px) {
   .users-grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 600px) {
   .search-page.idle { padding-top: .5rem; }
+  .search-page.idle-zen { padding-top: clamp(3rem, 18vh, 7rem); }
   .search-type-tabs { width: 100%; }
   .clear-history-btn { min-height: 2.75rem; }
   .chip-remove { min-width: 2.75rem; width: 2.75rem; min-height: 2.75rem; }

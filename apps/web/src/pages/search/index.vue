@@ -53,7 +53,7 @@ onActivated(() => {
   <PageFrame wide>
     <SearchPageView
       :model="vm"
-      :load-more-trigger="actions.setLoadMoreTrigger"
+      :load-more-handler="actions.loadMore"
       @query-change="actions.setQuery"
       @clear-query="actions.clearQuery"
       @submit="actions.submitForm"

@@ -37,6 +37,16 @@ export interface SettingsDto extends BaseSettingsDto {
   danmaku?: DanmakuSettingsDto
   subtitleEnabled?: boolean
   subtitlePreferredLan?: string
+  showHomeCategories?: boolean
+  showSearchDiscovery?: boolean
+  showDanmaku?: boolean
+  showSubtitles?: boolean
+  autoPlayNext?: boolean
+  enableMiniPlayer?: boolean
+  showComments?: boolean
+  showRelated?: boolean
+  showCommentBadges?: boolean
+  showResumePrompt?: boolean
 }
 
 export interface SettingsPatchDto extends BaseSettingsPatchDto {
@@ -46,6 +56,16 @@ export interface SettingsPatchDto extends BaseSettingsPatchDto {
   danmaku?: DanmakuSettingsDto | null
   subtitleEnabled?: boolean | null
   subtitlePreferredLan?: string | null
+  showHomeCategories?: boolean | null
+  showSearchDiscovery?: boolean | null
+  showDanmaku?: boolean | null
+  showSubtitles?: boolean | null
+  autoPlayNext?: boolean | null
+  enableMiniPlayer?: boolean | null
+  showComments?: boolean | null
+  showRelated?: boolean | null
+  showCommentBadges?: boolean | null
+  showResumePrompt?: boolean | null
 }
 
 export interface VideoStatsDto {

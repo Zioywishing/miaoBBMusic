@@ -180,4 +180,27 @@ describe('MockNativeTransport', () => {
     const guestSubs = await transport.request('subtitles.list', { cid: 2048 })
     expect(guestSubs).toEqual({ cid: 2048, needLogin: true, tracks: [] })
   })
+
+  it('mirrors Sprint 3.5 feature-switch defaults, bidirectional alias sync, and null reset', async () => {
+    const transport = new MockNativeTransport()
+    const snap = await transport.request('app.getCoreSnapshot', {})
+    expect(snap.settings).toMatchObject({
+      showHomeCategories: false,
+      showSearchDiscovery: false,
+      showDanmaku: false,
+      showSubtitles: false,
+      autoPlayNext: false,
+      enableMiniPlayer: true,
+      showComments: true,
+      showRelated: true,
+      showCommentBadges: false,
+      showResumePrompt: false,
+    })
+
+    const enabled = await transport.request('settings.update', { autoPlayNext: true, showSubtitles: true, showDanmaku: true })
+    expect(enabled).toMatchObject({ autoPlayNext: true, autoNext: true, showSubtitles: true, subtitleEnabled: true, showDanmaku: true })
+
+    const reset = await transport.request('settings.update', { autoPlayNext: null, showSubtitles: null, enableMiniPlayer: null })
+    expect(reset).toMatchObject({ autoPlayNext: false, autoNext: false, showSubtitles: false, subtitleEnabled: false, enableMiniPlayer: true })
+  })
 })

@@ -1,18 +1,26 @@
 <script setup lang="ts">
 import { Settings, Play } from '@lucide/vue'
-import { RouterLink } from 'vue-router'
+import { RouterLink, useRoute } from 'vue-router'
 
 defineProps<{
   hasPlayer?: boolean
   miniPlayerVisible?: boolean
   immersive?: boolean
 }>()
+
+const route = useRoute()
+
+function onHomeClick() {
+  if (route.path === '/home') {
+    window.dispatchEvent(new CustomEvent('miaomusic:home-reclick'))
+  }
+}
 </script>
 <template>
   <div class="shell" :class="{ immersive, 'has-mini-player': miniPlayerVisible }" data-testid="app-ready">
     <header class="topbar" :inert="immersive" :aria-hidden="immersive">
       <nav aria-label="主导航">
-        <RouterLink to="/home">首页</RouterLink>
+        <RouterLink to="/home" @click="onHomeClick">首页</RouterLink>
         <RouterLink to="/search">搜索</RouterLink>
         <RouterLink to="/history">历史</RouterLink>
         <RouterLink to="/favorites">收藏</RouterLink>

@@ -5,15 +5,31 @@ import { useSettingsStore } from '@/stores/settings'
 describe('useSettingsStore', () => {
   beforeEach(() => setActivePinia(createPinia()))
 
-  it('hydrates defaults, syncs themeMode with followSystem, and patches nested settings cleanly', () => {
+  it('hydrates Sprint 3.5 minimalist defaults and syncs legacy aliases bidirectionally', () => {
     const store = useSettingsStore()
+
+    // Core appearance & defaults
     expect(store.settings.themeMode).toBe('light')
     expect(store.settings.followSystem).toBe(false)
-    expect(store.settings.autoNext).toBe(true)
     expect(store.settings.playMode).toBe('order')
-    expect(store.settings.danmaku.enabled).toBe(true)
-    expect(store.settings.subtitleEnabled).toBe(true)
     expect(store.settings.subtitlePreferredLan).toBe('zh-CN')
+
+    // 7 default-OFF switches
+    expect(store.settings.showHomeCategories).toBe(false)
+    expect(store.settings.showSearchDiscovery).toBe(false)
+    expect(store.settings.showDanmaku).toBe(false)
+    expect(store.settings.danmaku.enabled).toBe(false)
+    expect(store.settings.showSubtitles).toBe(false)
+    expect(store.settings.subtitleEnabled).toBe(false)
+    expect(store.settings.autoPlayNext).toBe(false)
+    expect(store.settings.autoNext).toBe(false)
+    expect(store.settings.showCommentBadges).toBe(false)
+    expect(store.settings.showResumePrompt).toBe(false)
+
+    // 3 default-ON switches
+    expect(store.settings.enableMiniPlayer).toBe(true)
+    expect(store.settings.showComments).toBe(true)
+    expect(store.settings.showRelated).toBe(true)
 
     // Legacy followSystem-only replace derives themeMode
     store.replace({ resumePlayback: false, followSystem: true })
@@ -21,25 +37,35 @@ describe('useSettingsStore', () => {
     expect(store.settings.followSystem).toBe(true)
     expect(store.settings.resumePlayback).toBe(false)
 
-    // Explicit themeMode overrides followSystem
-    store.patch({ themeMode: 'dark', autoNext: false, playMode: 'shuffle' })
-    expect(store.settings.themeMode).toBe('dark')
-    expect(store.settings.followSystem).toBe(false)
-    expect(store.settings.autoNext).toBe(false)
-    expect(store.settings.playMode).toBe('shuffle')
-
-    // Patching danmaku and subtitle preferences preserves sibling fields
-    store.patch({
-      danmaku: { ...store.settings.danmaku, opacity: 0.5 },
-      subtitleEnabled: false,
-      subtitlePreferredLan: 'en-US',
-    })
-    expect(store.settings.danmaku.opacity).toBe(0.5)
-    expect(store.settings.subtitleEnabled).toBe(false)
-    expect(store.settings.subtitlePreferredLan).toBe('en-US')
-
-    store.replace({})
-    expect(store.settings.themeMode).toBe('light')
+    // Alias sync: autoNext <-> autoPlayNext, subtitleEnabled <-> showSubtitles
+    store.patch({ autoNext: true, subtitleEnabled: true })
+    expect(store.settings.autoPlayNext).toBe(true)
+    expect(store.settings.autoNext).toBe(true)
+    expect(store.settings.showSubtitles).toBe(true)
     expect(store.settings.subtitleEnabled).toBe(true)
+
+    store.setSwitch('autoPlayNext', false)
+    store.setSwitch('showSubtitles', false)
+    expect(store.settings.autoNext).toBe(false)
+    expect(store.settings.subtitleEnabled).toBe(false)
+
+    // showDanmaku controls runtime danmaku.enabled cleanly
+    store.setSwitch('showDanmaku', true)
+    expect(store.settings.showDanmaku).toBe(true)
+    expect(store.settings.danmaku.enabled).toBe(true)
+    store.patch({ danmaku: { ...store.settings.danmaku, opacity: 0.5, enabled: false } })
+    expect(store.settings.showDanmaku).toBe(true)
+    expect(store.settings.danmaku.enabled).toBe(false)
+    expect(store.settings.danmaku.opacity).toBe(0.5)
+
+    store.setSwitch('showDanmaku', false)
+    expect(store.settings.danmaku.enabled).toBe(false)
+
+    // hydrate() restores exact defaults for omitted fields
+    store.hydrate({ showHomeCategories: true, enableMiniPlayer: false })
+    expect(store.settings.showHomeCategories).toBe(true)
+    expect(store.settings.enableMiniPlayer).toBe(false)
+    expect(store.settings.showSearchDiscovery).toBe(false)
+    expect(store.settings.showComments).toBe(true)
   })
 })

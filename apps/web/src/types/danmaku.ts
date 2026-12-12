@@ -46,7 +46,7 @@ export interface DanmakuSendResult {
 }
 
 export const DEFAULT_DANMAKU_SETTINGS: Readonly<DanmakuSettings> = Object.freeze({
-  enabled: true,
+  enabled: false,
   opacity: 0.85,
   area: 0.5,
   fontSize: 20,

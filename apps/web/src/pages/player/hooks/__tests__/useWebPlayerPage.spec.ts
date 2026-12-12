@@ -156,6 +156,7 @@ it('supports full playback speeds, mute volume memory, immediate EQ with debounc
   const queueStore = useQueueStore()
   const settingsStore = useSettingsStore()
   const historyStore = useHistoryStore()
+  settingsStore.patch({ showDanmaku: true, autoPlayNext: true })
   store.replace({ sessionId: 'studio', videoId: 'v1', partId: 'p1', title: 'Live', authorName: 'Artist', durationMs: 60000, positionMs: 5000, playing: true, quality: 80 })
   queueStore.setQueue([
     { videoId: 'v1', partId: 'p1', title: 'Live', authorName: 'Artist', durationMs: 60000 },
@@ -251,8 +252,8 @@ it('handles live danmaku send (optimistic + auto-enable + error restore), visibi
   const queueStore = useQueueStore()
   const settingsStore = useSettingsStore()
 
-  // Start with danmaku disabled to verify auto-enable on send
-  settingsStore.patch({ danmaku: { ...settingsStore.settings.danmaku, enabled: false } })
+  // Start with showDanmaku enabled but overlay toggled off to verify auto-enable on send
+  settingsStore.patch({ showDanmaku: true, danmaku: { ...settingsStore.settings.danmaku, enabled: false } })
   store.replace({ sessionId: 'bg-1', videoId: 'v1', partId: 'p1', title: 'Track 1', authorName: 'Artist', durationMs: 60000, positionMs: 12000, playing: true, quality: 80 })
   queueStore.setQueue([
     { videoId: 'v1', partId: 'p1', title: 'Track 1', authorName: 'Artist', durationMs: 60000 },
@@ -335,10 +336,12 @@ it('runs Sprint 3 sleep timer 5s fade + exact volume restore, subtitles load + p
   const { useSleepTimerStore } = await import('@/stores/sleepTimer')
   const { useQueueStore } = await import('@/stores/queue')
 
+  const { useSettingsStore } = await import('@/stores/settings')
   const store = usePlayerStore()
   const subtitlesStore = useSubtitlesStore()
   const sleepStore = useSleepTimerStore()
   const queueStore = useQueueStore()
+  useSettingsStore().patch({ showSubtitles: true })
 
   store.replace({ sessionId: 's3-1', videoId: 'v1', partId: 'p1', title: 'Song', authorName: 'Singer', durationMs: 120_000, positionMs: 10_000, playing: true, quality: 80 })
   queueStore.setQueue([
@@ -453,6 +456,103 @@ it('runs Sprint 3 sleep timer 5s fade + exact volume restore, subtitles load + p
   } finally {
     view.unmount()
     expect(vi.getTimerCount()).toBe(0)
+    vi.useRealTimers()
+  }
+})
+
+it('skips danmaku and subtitle RPC calls by default and loads reactively when feature switches turn ON (Sprint 3.5)', async () => {
+  vi.useFakeTimers()
+  setActivePinia(createPinia())
+  const { useSettingsStore } = await import('@/stores/settings')
+  const { useQueueStore } = await import('@/stores/queue')
+  const store = usePlayerStore()
+  const settingsStore = useSettingsStore()
+  const queueStore = useQueueStore()
+
+  // Fresh-install defaults: all optional surfaces OFF
+  expect(settingsStore.showDanmaku).toBe(false)
+  expect(settingsStore.showSubtitles).toBe(false)
+  expect(settingsStore.autoPlayNext).toBe(false)
+
+  store.replace({ sessionId: 'min-1', videoId: 'v1', partId: 'p1', title: 'Pure', authorName: 'Artist', durationMs: 60000, positionMs: 5000, playing: true, quality: 80 })
+  const snap = { state: 'playing', desired: 'playing', epoch: 1, graphRevision: 0, positionMs: 5000, durationMs: 60000, volume: 1, rate: 1, nodes: [], edges: null, error: null }
+  const player = {
+    fullscreen: vi.fn(async (fullscreen: boolean) => ({ fullscreen })),
+    graph: async () => ({ nodes: [], edges: null }),
+    attachVideo: async () => {},
+    detachVideo: async () => {},
+    pause: async () => ({ ...snap, state: 'paused', desired: 'paused' }),
+    open: async () => ({ ...snap, state: 'paused', desired: 'paused' }),
+    play: async () => snap,
+    snapshot: vi.fn(async () => snap),
+    stop: async () => ({ ...snap, state: 'idle', desired: 'paused' }),
+  }
+  const danmaku = {
+    list: vi.fn(async () => ({ cid: 1, items: [{ id: 'd1', timeMs: 1000, mode: 1, fontSize: 25, color: '#fff', text: '弹幕' }] })),
+  }
+  const subtitles = {
+    list: vi.fn(async () => ({
+      cid: 1,
+      needLogin: false,
+      tracks: [{ id: 't1', lan: 'zh-CN', lanDoc: '中文', isAi: false, subtitleUrl: 'https://aisubtitle.hdslb.com/1.json' }],
+    })),
+    load: vi.fn(async () => ({
+      url: 'https://aisubtitle.hdslb.com/1.json',
+      cues: [{ index: 0, fromMs: 1000, toMs: 10000, text: '你好世界' }],
+    })),
+  }
+
+  let page!: ReturnType<typeof useWebPlayerPage>
+  const view = mount(defineComponent({
+    setup() {
+      page = useWebPlayerPage({ player, danmaku, subtitles } as unknown as NativeServices)
+      return () => h('div')
+    },
+  }))
+
+  try {
+    await vi.advanceTimersByTimeAsync(10)
+    // ZERO upstream RPC calls when disabled
+    expect(danmaku.list).not.toHaveBeenCalled()
+    expect(subtitles.list).not.toHaveBeenCalled()
+    expect(subtitles.load).not.toHaveBeenCalled()
+    expect(queueStore.autoNext).toBe(false)
+    expect(page.vm.value.showDanmaku).toBe(false)
+    expect(page.vm.value.showSubtitles).toBe(false)
+
+    // Safe no-ops while feature switches are OFF
+    page.actions.toggleDanmaku()
+    page.actions.toggleSubtitles()
+    expect(page.vm.value.showDanmaku).toBe(false)
+    expect(page.vm.value.showSubtitles).toBe(false)
+
+    // Turning showDanmaku ON reactively loads danmaku
+    settingsStore.setSwitch('showDanmaku', true)
+    await vi.advanceTimersByTimeAsync(10)
+    expect(danmaku.list).toHaveBeenCalledTimes(1)
+    expect(page.vm.value.danmakuItems).toHaveLength(1)
+
+    // Turning showSubtitles ON reactively loads tracks & cues
+    settingsStore.setSwitch('showSubtitles', true)
+    await vi.advanceTimersByTimeAsync(10)
+    expect(subtitles.list).toHaveBeenCalledTimes(1)
+    expect(subtitles.load).toHaveBeenCalledTimes(1)
+    expect(page.vm.value.activeSubtitleText).toBe('你好世界')
+
+    // Toggling captions off via CC button preserves showSubtitles=true
+    page.actions.toggleSubtitles()
+    expect(settingsStore.showSubtitles).toBe(true)
+    expect(page.vm.value.subtitleEnabled).toBe(false)
+    expect(page.vm.value.activeSubtitleText).toBe('')
+
+    // Turning feature switches OFF clears state cleanly
+    settingsStore.setSwitch('showDanmaku', false)
+    settingsStore.setSwitch('showSubtitles', false)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(page.vm.value.danmakuItems).toHaveLength(0)
+    expect(page.vm.value.activeSubtitleText).toBe('')
+  } finally {
+    view.unmount()
     vi.useRealTimers()
   }
 })

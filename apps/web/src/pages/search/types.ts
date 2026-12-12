@@ -34,6 +34,7 @@ export interface SearchPageViewModel {
   order: SearchOrder
   duration: SearchDuration
   hasActiveFilters: boolean
+  showSearchDiscovery?: boolean
   status: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
   videos: SearchVideoView[]
   totalLabel: string

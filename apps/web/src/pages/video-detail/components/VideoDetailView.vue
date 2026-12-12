@@ -18,6 +18,7 @@ import type { FavoriteFolderOption, VideoDetailViewModel } from '@/pages/video-d
 import { useCommentsStore } from '@/stores/comments'
 import type { MediaPreview } from '@/stores/media'
 import { useQueueStore } from '@/stores/queue'
+import { useSettingsStore } from '@/stores/settings'
 import { useSubtitlesStore, type SubtitleLoopRange } from '@/stores/subtitles'
 import type { VideoCardModel, VideoRelationModel, VideoStatsModel } from '@/types/app'
 import type { QueueItem } from '@/types/queue'
@@ -88,6 +89,7 @@ const emit = defineEmits<{
 
 const commentsStore = useCommentsStore()
 const queueStore = useQueueStore()
+const settingsStore = useSettingsStore()
 const subtitlesStore = useSubtitlesStore()
 
 const mediaEntryRef = ref<HTMLElement | null>(null)
@@ -144,30 +146,74 @@ const presentation = computed(
     (props.preview ? { ...props.preview, videoId: props.preview.mediaKey, parts: [] } : null),
 )
 
+const showComments = computed(() => settingsStore.showComments)
+const showRelated = computed(() => settingsStore.showRelated)
+const showSubtitles = computed(() => settingsStore.showSubtitles)
+const showResumePrompt = computed(() => settingsStore.showResumePrompt)
+
+const isMultipart = computed(() => (props.detail?.parts.length ?? 0) > 1)
+const hasPartsOrQueue = computed(() => isMultipart.value || queueStore.items.length > 0)
+const hasDesktopBrowseContent = computed(() => showRelated.value || hasPartsOrQueue.value)
+const hasDesktopSide = computed(() => showSubtitles.value || hasDesktopBrowseContent.value)
+const isZenDesktop = computed(() => isDesktop.value && !hasDesktopSide.value)
+const showDesktopSideTabs = computed(() => showSubtitles.value && hasDesktopBrowseContent.value)
+
 const commentTotal = computed(
   () => commentsStore.byVideo[props.videoId]?.total ?? props.detail?.stats?.reply ?? 0,
 )
 
 const queueTabLabel = computed(() => {
-  const multipart = (props.detail?.parts.length ?? 0) > 1
-  if (!multipart && queueStore.items.length > 0) return '队列'
+  if (!isMultipart.value && queueStore.items.length > 0) return '队列'
   return '选集'
 })
 
-const hasSubtitleTracks = computed(() => subtitlesStore.hasTracks)
+const hasSubtitleTracks = computed(() => showSubtitles.value && subtitlesStore.hasTracks)
 
 const mobileTabs = computed<
   Array<{ value: MobileTabId; label: string; countLabel?: string; dot?: boolean }>
->(() => [
-  { value: 'info', label: '简介' },
-  {
-    value: 'comments',
-    label: '评论',
-    countLabel: commentTotal.value > 0 ? formatCompactTabCount(commentTotal.value) : '',
+>(() => {
+  const tabs: Array<{ value: MobileTabId; label: string; countLabel?: string; dot?: boolean }> = [
+    { value: 'info', label: '简介' },
+  ]
+  if (showComments.value) {
+    tabs.push({
+      value: 'comments',
+      label: '评论',
+      countLabel: commentTotal.value > 0 ? formatCompactTabCount(commentTotal.value) : '',
+    })
+  }
+  if (hasPartsOrQueue.value) {
+    tabs.push({ value: 'queue', label: queueTabLabel.value })
+  }
+  if (showSubtitles.value) {
+    tabs.push({ value: 'subtitles', label: '字幕', dot: hasSubtitleTracks.value })
+  }
+  return tabs
+})
+
+const showMobileTabBar = computed(() => mobileTabs.value.length > 1)
+
+watch(
+  mobileTabs,
+  (tabs) => {
+    if (!tabs.some((tab) => tab.value === mobileTab.value)) {
+      mobileTab.value = 'info'
+    }
   },
-  { value: 'queue', label: queueTabLabel.value },
-  { value: 'subtitles', label: '字幕', dot: hasSubtitleTracks.value },
-])
+  { immediate: true },
+)
+
+watch(
+  [showSubtitles, hasDesktopBrowseContent] as const,
+  ([subtitles, browse]) => {
+    if (!subtitles) {
+      desktopSideTab.value = 'browse'
+    } else if (!browse) {
+      desktopSideTab.value = 'subtitles'
+    }
+  },
+  { immediate: true },
+)
 
 function formatCompactTabCount(count: number): string {
   if (count >= 10_000) return `${(count / 10_000).toFixed(1).replace(/\.0$/, '')}万`
@@ -188,7 +234,10 @@ function handleTimestampSeek(ms: number) {
 
 <template>
   <section class="detail-page" :inert="expanded" :aria-busy="status === 'loading'">
-    <div class="detail-topbar" :class="{ 'is-desktop': isDesktop }">
+    <div
+      class="detail-topbar"
+      :class="{ 'is-desktop': isDesktop && hasDesktopSide, 'is-zen': isZenDesktop }"
+    >
       <UiButton class="text-button back" aria-label="返回上一页" @click="emit('back')">
         <ArrowLeft />返回
       </UiButton>
@@ -199,7 +248,11 @@ function handleTimestampSeek(ms: number) {
       <UiButton @click="emit('retry')">重试</UiButton>
     </div>
 
-    <div v-else class="watch-grid" :class="{ 'is-desktop': isDesktop }">
+    <div
+      v-else
+      class="watch-grid"
+      :class="{ 'is-desktop': isDesktop && hasDesktopSide, 'is-zen': isZenDesktop }"
+    >
       <div class="watch-main">
         <div
           ref="mediaEntryRef"
@@ -251,7 +304,11 @@ function handleTimestampSeek(ms: number) {
             @relation-change="(rel, stats) => emit('relationChange', rel, stats)"
           />
 
-          <div v-if="resumePositionMs !== null && resumeLabel" class="resume-banner" role="status">
+          <div
+            v-if="showResumePrompt && resumePositionMs !== null && resumeLabel"
+            class="resume-banner"
+            role="status"
+          >
             <span class="resume-info">
               <Clock aria-hidden="true" />
               <span>上次看到 {{ resumeLabel }}</span>
@@ -286,6 +343,7 @@ function handleTimestampSeek(ms: number) {
           </UiAccordion>
 
           <CommentSection
+            v-if="showComments"
             :video-id="videoId"
             :aid="detail?.aid ?? null"
             @seek="handleTimestampSeek"
@@ -293,7 +351,12 @@ function handleTimestampSeek(ms: number) {
         </template>
 
         <div v-else class="mobile-tabs">
-          <div class="mobile-tab-bar" role="tablist" aria-label="视频详情分页">
+          <div
+            v-if="showMobileTabBar"
+            class="mobile-tab-bar"
+            role="tablist"
+            aria-label="视频详情分页"
+          >
             <button
               v-for="tab in mobileTabs"
               :key="tab.value"
@@ -317,6 +380,7 @@ function handleTimestampSeek(ms: number) {
             </UiAccordion>
 
             <RelatedVideosList
+              v-if="showRelated"
               :items="related"
               :status="relatedStatus"
               @retry="emit('retryRelated')"
@@ -325,7 +389,7 @@ function handleTimestampSeek(ms: number) {
             />
           </div>
 
-          <div v-else-if="mobileTab === 'comments'" class="mobile-tab-panel">
+          <div v-else-if="mobileTab === 'comments' && showComments" class="mobile-tab-panel">
             <CommentSection
               :video-id="videoId"
               :aid="detail?.aid ?? null"
@@ -333,7 +397,7 @@ function handleTimestampSeek(ms: number) {
             />
           </div>
 
-          <div v-else-if="mobileTab === 'queue'" class="mobile-tab-panel">
+          <div v-else-if="mobileTab === 'queue' && hasPartsOrQueue" class="mobile-tab-panel">
             <WatchQueuePanel
               :video-id="videoId"
               :parts="detail?.parts ?? []"
@@ -345,7 +409,7 @@ function handleTimestampSeek(ms: number) {
             />
           </div>
 
-          <div v-else class="mobile-tab-panel">
+          <div v-else-if="mobileTab === 'subtitles' && showSubtitles" class="mobile-tab-panel">
             <SubtitleLyricsPanel
               :video-id="videoId"
               :bvid="detail?.bvid"
@@ -358,8 +422,17 @@ function handleTimestampSeek(ms: number) {
         </div>
       </div>
 
-      <aside v-if="isDesktop" class="watch-side" aria-label="播放列表、相关推荐与字幕">
-        <div class="side-tab-bar" role="tablist" aria-label="右侧栏切换">
+      <aside
+        v-if="isDesktop && hasDesktopSide"
+        class="watch-side"
+        aria-label="播放列表、相关推荐与字幕"
+      >
+        <div
+          v-if="showDesktopSideTabs"
+          class="side-tab-bar"
+          role="tablist"
+          aria-label="右侧栏切换"
+        >
           <button
             type="button"
             role="tab"
@@ -383,9 +456,9 @@ function handleTimestampSeek(ms: number) {
           </button>
         </div>
 
-        <template v-if="desktopSideTab === 'browse'">
+        <template v-if="desktopSideTab === 'browse' && hasDesktopBrowseContent">
           <WatchQueuePanel
-            v-if="detail"
+            v-if="detail && hasPartsOrQueue"
             :video-id="videoId"
             :parts="detail.parts"
             :active-part-id="activePartId"
@@ -395,6 +468,7 @@ function handleTimestampSeek(ms: number) {
           />
 
           <RelatedVideosList
+            v-if="showRelated"
             :items="related"
             :status="relatedStatus"
             @retry="emit('retryRelated')"
@@ -404,7 +478,7 @@ function handleTimestampSeek(ms: number) {
         </template>
 
         <SubtitleLyricsPanel
-          v-else
+          v-else-if="showSubtitles"
           :video-id="videoId"
           :bvid="detail?.bvid"
           :aid="detail?.aid ?? null"
@@ -439,6 +513,11 @@ function handleTimestampSeek(ms: number) {
   margin-bottom: .75rem;
 }
 
+.detail-topbar.is-zen {
+  max-width: 58rem;
+  margin: 0 auto .75rem;
+}
+
 .back {
   margin: -.75rem 0 0;
   font-size: .8rem;
@@ -455,7 +534,14 @@ function handleTimestampSeek(ms: number) {
   align-items: start;
 }
 
-.watch-grid:not(.is-desktop) {
+.watch-grid.is-zen {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  max-width: 58rem;
+  margin: 0 auto;
+}
+
+.watch-grid:not(.is-desktop):not(.is-zen) {
   max-width: 48rem;
   margin: 0 auto;
 }
@@ -777,7 +863,7 @@ function handleTimestampSeek(ms: number) {
   min-width: 0;
 }
 
-.detail-topbar:not(.is-desktop) {
+.detail-topbar:not(.is-desktop):not(.is-zen) {
   max-width: 48rem;
   margin: 0 auto .75rem;
 }

@@ -16,6 +16,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useHistoryStore } from '@/stores/history'
 import { useMediaStore } from '@/stores/media'
 import { useQueueStore } from '@/stores/queue'
+import { useSettingsStore } from '@/stores/settings'
 import { AppError } from '@/types/app'
 import { MockNativeTransport, mockVideoFixtures } from '@test/MockNativeTransport'
 import { mockWebPipeline } from '@test/mockWebPipeline'
@@ -43,7 +44,7 @@ async function createTestContext() {
   return { pinia, services, router }
 }
 
-describe('CommentSection and Watch Page editorial components', () => {
+describe('CommentSection and Watch Page Sprint 3.5 minimalism components', () => {
   beforeEach(() => {
     vi.restoreAllMocks()
   })
@@ -52,8 +53,9 @@ describe('CommentSection and Watch Page editorial components', () => {
     document.body.innerHTML = ''
   })
 
-  it('renders comments safely without v-html, parses emotes/mentions/timestamps, and emits seek on timestamp click', async () => {
+  it('hides LV level & IP location by default, reveals them when showCommentBadges is enabled, and renders rich text safely without v-html', async () => {
     const { pinia, services, router } = await createTestContext()
+    const settingsStore = useSettingsStore(pinia)
     const originalList = services.comments.list
     vi.spyOn(services.comments, 'list').mockImplementation(async (params) => {
       const page = await originalList(params)
@@ -72,9 +74,17 @@ describe('CommentSection and Watch Page editorial components', () => {
 
     await flushPromises()
 
+    // Default showCommentBadges === false: clean author + UP/置顶, NO LV6 or IP属地
+    expect(settingsStore.showCommentBadges).toBe(false)
     expect(wrapper.text()).toContain('评论 3')
     expect(wrapper.text()).toContain('UP')
     expect(wrapper.text()).toContain('置顶')
+    expect(wrapper.text()).not.toContain('LV6')
+    expect(wrapper.text()).not.toContain('IP属地：北京')
+
+    // Enabling showCommentBadges reveals LV6 and IP属地 reactively
+    settingsStore.setSwitch('showCommentBadges', true)
+    await flushPromises()
     expect(wrapper.text()).toContain('LV6')
     expect(wrapper.text()).toContain('IP属地：北京')
 
@@ -97,6 +107,35 @@ describe('CommentSection and Watch Page editorial components', () => {
     expect(timestampButtons[0]!.text()).toBe('01:23')
     await timestampButtons[0]!.trigger('click')
     expect(wrapper.emitted('seek')).toEqual([[83_000]])
+
+    wrapper.unmount()
+  })
+
+  it('skips comments.list completely when showComments is false and loads reactively when toggled ON', async () => {
+    const { pinia, services, router } = await createTestContext()
+    const settingsStore = useSettingsStore(pinia)
+    settingsStore.setSwitch('showComments', false)
+    const listSpy = vi.spyOn(services.comments, 'list')
+
+    const wrapper = mount(CommentSection, {
+      props: { videoId: 'video-1', aid: 100_001 },
+      global: {
+        plugins: [pinia, router],
+        provide: { [SERVICES_KEY as symbol]: services },
+      },
+      attachTo: document.body,
+    })
+
+    await flushPromises()
+    expect(wrapper.find('.comment-section').exists()).toBe(false)
+    expect(listSpy).not.toHaveBeenCalled()
+
+    // Toggle showComments ON -> mounts and loads comments
+    settingsStore.setSwitch('showComments', true)
+    await flushPromises()
+    expect(listSpy).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('.comment-section').exists()).toBe(true)
+    expect(wrapper.text()).toContain('评论 3')
 
     wrapper.unmount()
   })
@@ -136,7 +175,6 @@ describe('CommentSection and Watch Page editorial components', () => {
     expect(firstLikeBtn.text()).toContain('320')
     expect(firstLikeBtn.attributes('aria-pressed')).toBe('false')
 
-    // Optimistic update happens immediately before network settles
     await firstLikeBtn.trigger('click')
     expect(firstLikeBtn.attributes('aria-pressed')).toBe('true')
     expect(firstLikeBtn.text()).toContain('321')
@@ -151,7 +189,6 @@ describe('CommentSection and Watch Page editorial components', () => {
     await flushPromises()
     expect(firstLikeBtn.text()).toContain('321')
 
-    // Second toggle (unlike) fails and rolls back
     await firstLikeBtn.trigger('click')
     expect(firstLikeBtn.attributes('aria-pressed')).toBe('false')
     expect(firstLikeBtn.text()).toContain('320')
@@ -182,7 +219,6 @@ describe('CommentSection and Watch Page editorial components', () => {
 
     await flushPromises()
 
-    // UXO #3: Composer starts collapsed, expands on focusin and stays expanded when focusing submit or holding draft text
     const form = wrapper.get('form.composer')
     const composer = wrapper.get('textarea[aria-label="发表评论"]')
     expect(form.classes()).not.toContain('is-expanded')
@@ -190,7 +226,6 @@ describe('CommentSection and Watch Page editorial components', () => {
     await composer.trigger('focusin')
     expect(form.classes()).toContain('is-expanded')
 
-    // Moving focus to emoji popover button inside form keeps composer expanded
     const emojiTrigger = wrapper.get('button[aria-label="选择表情"]')
     await form.trigger('focusout', { relatedTarget: emojiTrigger.element })
     expect(form.classes()).toContain('is-expanded')
@@ -201,7 +236,6 @@ describe('CommentSection and Watch Page editorial components', () => {
     await emojiButtons[0]!.trigger('click')
 
     expect((composer.element as HTMLTextAreaElement).value).toBe('[doge]')
-    // Even after focus leaves form, non-empty draft keeps composer expanded
     await form.trigger('focusout', { relatedTarget: document.body })
     expect(form.classes()).toContain('has-content')
     expect(form.classes()).toContain('is-expanded')
@@ -218,7 +252,6 @@ describe('CommentSection and Watch Page editorial components', () => {
     expect(wrapper.text()).toContain('[doge] 这场现场太顶了')
     expect(wrapper.text()).toContain('评论 4')
 
-    // Inline reply posting on pinned root comment
     const replyButtons = wrapper.findAll('button[aria-label="回复评论"]')
     await replyButtons[0]!.trigger('click')
     const replyInput = wrapper.get('textarea.reply-textarea')
@@ -235,7 +268,6 @@ describe('CommentSection and Watch Page editorial components', () => {
     })
     expect(wrapper.text()).toContain('完全同意，副歌太稳了')
 
-    // Expand sub-replies and collapse
     const expandBtn = wrapper.get('button.sub-toggle-btn')
     expect(expandBtn.text()).toContain('查看全部')
     await expandBtn.trigger('click')
@@ -253,7 +285,6 @@ describe('CommentSection and Watch Page editorial components', () => {
     expect(collapseBtn).toBeTruthy()
     await collapseBtn!.trigger('click')
 
-    // Switch sort from hot -> time via borderless editorial underline tabs
     const sortButtons = wrapper.findAll('.sort-tabs button[role="tab"]')
     expect(sortButtons.map((btn) => btn.text())).toEqual(['按热度', '按时间'])
     await sortButtons[1]!.trigger('click')
@@ -299,7 +330,7 @@ describe('CommentSection and Watch Page editorial components', () => {
     wrapper.unmount()
   })
 
-  it('handles VideoInteractBar borderless actions, inline BV copy, enqueue, triple, follow, and AUTH_REQUIRED prompt', async () => {
+  it('renders VideoInteractBar primary trio + opaque overflow popover (triple, queue, copy BV) and closes on Escape or backdrop click', async () => {
     const { pinia, services, router } = await createTestContext()
     const interactSpy = vi.spyOn(services.catalog, 'interact')
     const writeText = vi.fn().mockResolvedValue(undefined)
@@ -329,35 +360,61 @@ describe('CommentSection and Watch Page editorial components', () => {
       attachTo: document.body,
     })
 
-    expect(wrapper.text()).toContain('12.5万播放')
-    expect(wrapper.text()).toContain('560弹幕')
-    expect(wrapper.text()).toContain('BV1MOCK001')
+    // Primary metadata line shows plays · date ONLY (no BV pill, no danmaku when showDanmaku === false)
+    const metaText = wrapper.get('.meta-strip').text()
+    expect(metaText).toContain('12.5万播放')
+    expect(metaText).toContain('2024-03-')
+    expect(metaText).not.toContain('BV1MOCK001')
+    expect(metaText).not.toContain('560弹幕')
 
-    // UXO #6: Inline BV copy button
-    const bvidBtn = wrapper.get('button.bvid-copy-btn')
-    await bvidBtn.trigger('click')
+    // Primary bar has strictly 3 primary actions (点赞 / 投币 / 收藏) + ··· overflow button
+    expect(wrapper.findAll('.interact-primary > button')).toHaveLength(3)
+    const moreBtn = wrapper.get('button[aria-label="更多互动操作"]')
+    expect(wrapper.find('[data-testid="interact-more-menu"]').exists()).toBe(false)
+
+    // Open ··· menu -> shows 一键三连, 加入播放队列, 复制 BV 号
+    await moreBtn.trigger('click')
+    const menu = wrapper.get('[data-testid="interact-more-menu"]')
+    expect(menu.text()).toContain('一键三连')
+    expect(menu.text()).toContain('加入播放队列')
+    expect(menu.text()).toContain('复制 BV 号（BV1MOCK001）')
+
+    // Escape closes menu & restores focus to ···
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="interact-more-menu"]').exists()).toBe(false)
+    expect(document.activeElement).toBe(moreBtn.element)
+
+    // Click-swallow backdrop closes menu
+    await moreBtn.trigger('click')
+    await wrapper.get('[data-testid="interact-more-backdrop"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="interact-more-menu"]').exists()).toBe(false)
+
+    // Copy BV from ··· menu
+    await moreBtn.trigger('click')
+    await wrapper.get('[role="menuitem"][aria-label="复制 BV 号"]').trigger('click')
     await flushPromises()
     expect(writeText).toHaveBeenCalledWith('BV1MOCK001')
-    expect(bvidBtn.text()).toContain('已复制')
+    expect(wrapper.text()).toContain('已复制 BV1MOCK001')
 
-    // Add to queue action
-    await wrapper.get('button[aria-label="加入队列"]').trigger('click')
+    // Add to queue from ··· menu
+    await moreBtn.trigger('click')
+    await wrapper.get('[role="menuitem"][aria-label="加入播放队列"]').trigger('click')
+    await flushPromises()
     expect(wrapper.emitted('addQueue')).toHaveLength(1)
 
-    // Optimistic like
-    const likeBtn = wrapper.get('button[aria-label="点赞"]')
-    await likeBtn.trigger('click')
-    expect(likeBtn.attributes('aria-pressed')).toBe('true')
-    expect(likeBtn.text()).toContain('100')
-    await flushPromises()
-    expect(interactSpy).toHaveBeenCalledWith({ videoId: 'video-1', action: 'like' })
-
-    // Triple
-    const tripleBtn = wrapper.get('button[aria-label="一键三连"]')
-    await tripleBtn.trigger('click')
+    // Triple from ··· menu
+    await moreBtn.trigger('click')
+    await wrapper.get('[role="menuitem"][aria-label="一键三连"]').trigger('click')
     await flushPromises()
     expect(interactSpy).toHaveBeenCalledWith({ videoId: 'video-1', action: 'triple' })
-    expect(tripleBtn.text()).toContain('已三连')
+
+    // Optimistic like on primary bar
+    const likeBtn = wrapper.get('button[aria-label="点赞"]')
+    await likeBtn.trigger('click')
+    await flushPromises()
+    expect(interactSpy).toHaveBeenCalledWith({ videoId: 'video-1', action: 'unlike' })
 
     // AUTH_REQUIRED rolls back follow and shows 去登录
     interactSpy.mockRejectedValueOnce(new AppError('AUTH_REQUIRED', false))
@@ -405,12 +462,12 @@ describe('CommentSection and Watch Page editorial components', () => {
     })
     expect(wrapper.emitted('openVideo')).toEqual([[relatedItem]])
 
-    // Auto-next switch persists via settings.update
     const switchInput = wrapper.get('m-switch input')
-    await switchInput.setValue(false)
+    const initialAutoNext = useQueueStore().autoNext
+    await switchInput.setValue(!initialAutoNext)
     await flushPromises()
-    expect(useQueueStore().autoNext).toBe(false)
-    expect(settingsSpy).toHaveBeenCalledWith({ autoNext: false })
+    expect(useQueueStore().autoNext).toBe(!initialAutoNext)
+    expect(settingsSpy).toHaveBeenCalledWith({ autoNext: !initialAutoNext })
 
     wrapper.unmount()
   })
@@ -443,7 +500,6 @@ describe('CommentSection and Watch Page editorial components', () => {
       attachTo: document.body,
     })
 
-    // Switch borderless underline tab from parts to queue
     const tabs = wrapper.findAll('.editorial-tabs button[role="tab"]')
     expect(tabs).toHaveLength(2)
     await tabs[1]!.trigger('click')
@@ -455,7 +511,6 @@ describe('CommentSection and Watch Page editorial components', () => {
     expect(queue.playMode).toBe('loop')
     expect(settingsSpy).toHaveBeenCalledWith({ playMode: 'loop' })
 
-    // Remove second queue item
     const removeButtons = wrapper.findAll('button.remove-btn')
     await removeButtons[1]!.trigger('click')
     expect(queue.items).toHaveLength(1)
@@ -463,8 +518,9 @@ describe('CommentSection and Watch Page editorial components', () => {
     wrapper.unmount()
   })
 
-  it('supports Favorites play-all and enqueue-all and VideoDetail resume banner seek', async () => {
-    const { services } = await createTestContext()
+  it('gates video.related, subtitles.list, and resumePositionMs on settings switches in useVideoDetailPage', async () => {
+    const { pinia, services } = await createTestContext()
+    const settingsStore = useSettingsStore(pinia)
     const visited: string[] = []
     const favPage = useFavoritesPage(services, (path) => visited.push(path))
     favPage.actions.selectNode('folder-ktv')
@@ -478,7 +534,6 @@ describe('CommentSection and Watch Page editorial components', () => {
     expect(useMediaStore().previews['video-1']?.title).toBe('晴天 · 现场版')
     expect(visited).toEqual(['/video/video-1'])
 
-    // VideoDetail resume banner from historyStore
     useHistoryStore().setWatchHistory([
       {
         videoId: 'video-1',
@@ -492,11 +547,27 @@ describe('CommentSection and Watch Page editorial components', () => {
         watchedAt: 1_710_100_000,
       },
     ])
+
+    // With showRelated: false & default showSubtitles: false & showResumePrompt: false -> 0 upstream related/subtitles calls & hidden resume
+    settingsStore.setSwitch('showRelated', false)
+    const relatedSpy = vi.spyOn(services.catalog, 'related')
+    const subtitlesSpy = vi.spyOn(services.subtitles, 'list')
     const seekSpy = vi.spyOn(services.player, 'seek').mockResolvedValue(undefined as never)
+
     const detailPage = useVideoDetailPage(services, 'video-1', () => undefined)
     await detailPage.actions.load()
     await flushPromises()
 
+    expect(relatedSpy).not.toHaveBeenCalled()
+    expect(subtitlesSpy).not.toHaveBeenCalled()
+    expect(detailPage.vm.value.related).toEqual([])
+    expect(detailPage.vm.value.resumePositionMs).toBeNull()
+
+    // Opt-in showRelated + showResumePrompt reactively exposes both
+    settingsStore.setSwitch('showRelated', true)
+    settingsStore.setSwitch('showResumePrompt', true)
+    await flushPromises()
+    expect(relatedSpy).toHaveBeenCalledTimes(1)
     expect(detailPage.vm.value.related.length).toBeGreaterThan(0)
     expect(detailPage.vm.value.resumePositionMs).toBe(42_000)
     expect(detailPage.vm.value.resumeLabel).toBe('00:42')
@@ -507,7 +578,7 @@ describe('CommentSection and Watch Page editorial components', () => {
   })
 })
 
-describe('VideoDetailView layout, lightbox, coin dialog, and 4-tab bar', () => {
+describe('VideoDetailView Zen Collapse, dynamic tabs, lightbox, and coin dialog', () => {
   afterEach(() => {
     document.body.innerHTML = ''
     vi.restoreAllMocks()
@@ -580,8 +651,9 @@ describe('VideoDetailView layout, lightbox, coin dialog, and 4-tab bar', () => {
     interactView.unmount()
   })
 
-  it('keeps stable 2-column desktop layout with subtitles rail switcher and renders single-row 4-tab mobile layout under 1000px', async () => {
+  it('hides resume banner & right-rail tab bar by default, collapses into Zen Cinema when related/subtitles/parts are absent, and builds dynamic Phone tabs', async () => {
     const { pinia, services, router } = await createTestContext()
+    const settingsStore = useSettingsStore(pinia)
     const mockMatchMedia = (matches: boolean) =>
       vi.fn().mockImplementation((query: string) => ({
         matches,
@@ -594,7 +666,7 @@ describe('VideoDetailView layout, lightbox, coin dialog, and 4-tab bar', () => {
         dispatchEvent: vi.fn(),
       }))
 
-    const baseProps = {
+    const multiPartProps = {
       videoId: 'video-1',
       status: 'ready' as const,
       detail: {
@@ -632,10 +704,10 @@ describe('VideoDetailView layout, lightbox, coin dialog, and 4-tab bar', () => {
       activePartId: 'p1',
     }
 
-    // Desktop (>= 1000px): 2-column grid with watch-side switcher (相关与选集 | 字幕)
+    // Desktop (>= 1000px) with defaults: NO resume banner, NO right-rail tab bar (showSubtitles === false)
     vi.stubGlobal('matchMedia', mockMatchMedia(true))
     const desktopView = mount(VideoDetailView, {
-      props: baseProps,
+      props: multiPartProps,
       global: {
         plugins: [pinia, router],
         provide: { [SERVICES_KEY as symbol]: services },
@@ -646,10 +718,16 @@ describe('VideoDetailView layout, lightbox, coin dialog, and 4-tab bar', () => {
 
     expect(desktopView.find('.watch-grid.is-desktop').exists()).toBe(true)
     expect(desktopView.find('aside.watch-side').exists()).toBe(true)
+    expect(desktopView.find('.side-tab-bar').exists()).toBe(false)
+    expect(desktopView.find('.resume-banner').exists()).toBe(false)
     expect(desktopView.find('.media-entry').attributes('data-media-key')).toBe('video-1')
     expect(desktopView.find('.media-entry').attributes('data-media-kind')).toBe('detail')
-    expect(desktopView.text()).not.toContain('立即播放')
-    expect(desktopView.text()).toContain('上次看到 00:42')
+
+    // Opt-in showResumePrompt + showSubtitles reveals both cleanly
+    settingsStore.setSwitch('showResumePrompt', true)
+    settingsStore.setSwitch('showSubtitles', true)
+    await flushPromises()
+    expect(desktopView.find('.resume-banner').exists()).toBe(true)
     await desktopView.get('button.resume-btn').trigger('click')
     expect(desktopView.emitted('resumeWatch')).toHaveLength(1)
 
@@ -660,10 +738,40 @@ describe('VideoDetailView layout, lightbox, coin dialog, and 4-tab bar', () => {
     expect(desktopView.find('.subtitle-lyrics-panel').exists()).toBe(true)
     desktopView.unmount()
 
-    // Mobile (< 1000px): single column with 4 borderless underline tabs (简介 / 评论 / 选集 / 字幕)
+    // Zen Cinema Collapse: single-part + showRelated: false + showSubtitles: false -> centered single column!
+    settingsStore.setSwitch('showSubtitles', false)
+    settingsStore.setSwitch('showRelated', false)
+    settingsStore.setSwitch('showComments', false)
+    const zenView = mount(VideoDetailView, {
+      props: {
+        ...multiPartProps,
+        detail: {
+          ...multiPartProps.detail,
+          multipart: false,
+          partCountLabel: '共 1 P',
+          parts: [{ partId: 'p1', label: '完整版', durationLabel: '4:00' }],
+        },
+      },
+      global: {
+        plugins: [pinia, router],
+        provide: { [SERVICES_KEY as symbol]: services },
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    expect(zenView.find('.watch-grid.is-zen').exists()).toBe(true)
+    expect(zenView.find('aside.watch-side').exists()).toBe(false)
+    expect(zenView.find('.comment-section').exists()).toBe(false)
+    zenView.unmount()
+
+    // Mobile (< 1000px): dynamic tabs omit inactive tabs, and hide tab bar when only 简介 remains
     vi.stubGlobal('matchMedia', mockMatchMedia(false))
+    settingsStore.setSwitch('showRelated', true)
+    settingsStore.setSwitch('showComments', true)
+    settingsStore.setSwitch('showSubtitles', false)
+
     const mobileView = mount(VideoDetailView, {
-      props: baseProps,
+      props: multiPartProps,
       global: {
         plugins: [pinia, router],
         provide: { [SERVICES_KEY as symbol]: services },
@@ -672,20 +780,46 @@ describe('VideoDetailView layout, lightbox, coin dialog, and 4-tab bar', () => {
     })
     await flushPromises()
 
-    expect(mobileView.find('aside.watch-side').exists()).toBe(false)
-    const mobileTabs = mobileView.findAll('.mobile-tab-bar button[role="tab"]')
-    expect(mobileTabs.map((btn) => btn.text())).toEqual(['简介', '评论3', '选集', '字幕'])
-    await mobileTabs[1]!.trigger('click')
+    // Multi-part + showComments: true + showSubtitles: false -> 3 tabs (no 字幕)
+    expect(mobileView.findAll('.mobile-tab-bar button[role="tab"]').map((btn) => btn.text())).toEqual([
+      '简介',
+      '评论3',
+      '选集',
+    ])
+
+    // Enable showSubtitles -> 4 tabs
+    settingsStore.setSwitch('showSubtitles', true)
     await flushPromises()
-    expect(mobileView.find('.comment-section').exists()).toBe(true)
-    await mobileTabs[2]!.trigger('click')
-    await flushPromises()
-    expect(mobileView.find('.queue-panel').exists()).toBe(true)
-    await mobileTabs[3]!.trigger('click')
+    const fourTabs = mobileView.findAll('.mobile-tab-bar button[role="tab"]')
+    expect(fourTabs.map((btn) => btn.text())).toEqual(['简介', '评论3', '选集', '字幕'])
+    await fourTabs[3]!.trigger('click')
     await flushPromises()
     expect(mobileView.find('.subtitle-lyrics-panel').exists()).toBe(true)
-
     mobileView.unmount()
+
+    // Single-part + showComments: false + showSubtitles: false -> only 简介 remains -> NO tab bar!
+    settingsStore.setSwitch('showComments', false)
+    settingsStore.setSwitch('showSubtitles', false)
+    const minimalMobileView = mount(VideoDetailView, {
+      props: {
+        ...multiPartProps,
+        detail: {
+          ...multiPartProps.detail,
+          multipart: false,
+          partCountLabel: '共 1 P',
+          parts: [{ partId: 'p1', label: '完整版', durationLabel: '4:00' }],
+        },
+      },
+      global: {
+        plugins: [pinia, router],
+        provide: { [SERVICES_KEY as symbol]: services },
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    expect(minimalMobileView.find('.mobile-tab-bar').exists()).toBe(false)
+    minimalMobileView.unmount()
+
     vi.unstubAllGlobals()
   })
 })

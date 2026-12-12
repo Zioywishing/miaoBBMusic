@@ -15,10 +15,12 @@ export interface HomeVideoView {
 export interface HomePageViewModel {
   activeCategory: FeedCategory
   categories: readonly FeedCategoryOption[]
+  showHomeCategories?: boolean
   status: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
   videos: HomeVideoView[]
   hasMore: boolean
   refreshing: boolean
   loadingMore: boolean
   errorMessage: string | null
+  loadMoreError?: string | null
 }

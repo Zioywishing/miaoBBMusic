@@ -1,7 +1,20 @@
 import { defineStore } from 'pinia'
-import type { AppSettings, ThemeMode } from '@/types/app'
+import type { AppSettings, FeatureSwitchKey, ThemeMode } from '@/types/app'
 import { DEFAULT_DANMAKU_SETTINGS, type DanmakuSettings } from '@/types/danmaku'
 import type { PlayMode } from '@/types/queue'
+
+export const DEFAULT_FEATURE_SWITCHES: Readonly<Record<FeatureSwitchKey, boolean>> = Object.freeze({
+  showHomeCategories: false,
+  showSearchDiscovery: false,
+  showDanmaku: false,
+  showSubtitles: false,
+  autoPlayNext: false,
+  enableMiniPlayer: true,
+  showComments: true,
+  showRelated: true,
+  showCommentBadges: false,
+  showResumePrompt: false,
+})
 
 function cloneDanmaku(source?: Partial<DanmakuSettings>): DanmakuSettings {
   return {
@@ -10,16 +23,26 @@ function cloneDanmaku(source?: Partial<DanmakuSettings>): DanmakuSettings {
   }
 }
 
-function createDefaultSettings(): AppSettings {
+export function createDefaultSettings(): AppSettings {
   return {
     resumePlayback: true,
     followSystem: false,
     themeMode: 'light',
-    autoNext: true,
+    autoNext: DEFAULT_FEATURE_SWITCHES.autoPlayNext,
+    autoPlayNext: DEFAULT_FEATURE_SWITCHES.autoPlayNext,
     playMode: 'order',
-    danmaku: cloneDanmaku(),
-    subtitleEnabled: true,
+    danmaku: cloneDanmaku({ enabled: DEFAULT_FEATURE_SWITCHES.showDanmaku }),
+    subtitleEnabled: DEFAULT_FEATURE_SWITCHES.showSubtitles,
+    showSubtitles: DEFAULT_FEATURE_SWITCHES.showSubtitles,
     subtitlePreferredLan: 'zh-CN',
+    showHomeCategories: DEFAULT_FEATURE_SWITCHES.showHomeCategories,
+    showSearchDiscovery: DEFAULT_FEATURE_SWITCHES.showSearchDiscovery,
+    showDanmaku: DEFAULT_FEATURE_SWITCHES.showDanmaku,
+    enableMiniPlayer: DEFAULT_FEATURE_SWITCHES.enableMiniPlayer,
+    showComments: DEFAULT_FEATURE_SWITCHES.showComments,
+    showRelated: DEFAULT_FEATURE_SWITCHES.showRelated,
+    showCommentBadges: DEFAULT_FEATURE_SWITCHES.showCommentBadges,
+    showResumePrompt: DEFAULT_FEATURE_SWITCHES.showResumePrompt,
   }
 }
 
@@ -65,35 +88,111 @@ function resolveAppearance(
   }
 }
 
-function normalizeSettings(input: Partial<AppSettings>, base: AppSettings, current: AppSettings): AppSettings {
+function resolveSyncedBool(
+  primary: boolean | undefined,
+  alias: boolean | undefined,
+  baseVal: boolean,
+  currentPrimary: boolean,
+  currentAlias: boolean,
+): boolean {
+  const hasPrimary = typeof primary === 'boolean'
+  const hasAlias = typeof alias === 'boolean'
+  if (hasPrimary && hasAlias) {
+    if (primary === currentPrimary && alias !== currentAlias) return alias
+    return primary
+  }
+  if (hasPrimary) return primary
+  if (hasAlias) return alias
+  return baseVal
+}
+
+export function normalizeSettings(
+  input: Partial<AppSettings>,
+  base: AppSettings,
+  current: AppSettings,
+): AppSettings {
   const { themeMode, followSystem } = resolveAppearance(input, base, current)
   const playMode: PlayMode =
     input.playMode === 'order' || input.playMode === 'single' || input.playMode === 'loop' || input.playMode === 'shuffle'
       ? input.playMode
       : base.playMode
 
+  const autoPlayNext = resolveSyncedBool(
+    input.autoPlayNext,
+    input.autoNext,
+    base.autoPlayNext,
+    current.autoPlayNext,
+    current.autoNext,
+  )
+  const showSubtitles = resolveSyncedBool(
+    input.showSubtitles,
+    input.subtitleEnabled,
+    base.showSubtitles,
+    current.showSubtitles,
+    current.subtitleEnabled,
+  )
+  const showDanmaku = typeof input.showDanmaku === 'boolean' ? input.showDanmaku : base.showDanmaku
+
+  const mergedDanmaku = input.danmaku
+    ? cloneDanmaku({ ...base.danmaku, ...input.danmaku })
+    : cloneDanmaku(base.danmaku)
+
+  if (!showDanmaku) {
+    mergedDanmaku.enabled = false
+  } else if (input.showDanmaku === true && !base.showDanmaku && input.danmaku?.enabled === undefined) {
+    mergedDanmaku.enabled = true
+  }
+
   return {
     resumePlayback: typeof input.resumePlayback === 'boolean' ? input.resumePlayback : base.resumePlayback,
     followSystem,
     themeMode,
-    autoNext: typeof input.autoNext === 'boolean' ? input.autoNext : base.autoNext,
+    autoNext: autoPlayNext,
+    autoPlayNext,
     playMode,
-    danmaku: input.danmaku ? cloneDanmaku({ ...base.danmaku, ...input.danmaku }) : cloneDanmaku(base.danmaku),
-    subtitleEnabled: typeof input.subtitleEnabled === 'boolean' ? input.subtitleEnabled : base.subtitleEnabled,
+    danmaku: mergedDanmaku,
+    subtitleEnabled: showSubtitles,
+    showSubtitles,
     subtitlePreferredLan: typeof input.subtitlePreferredLan === 'string' && input.subtitlePreferredLan.trim()
       ? input.subtitlePreferredLan.trim()
       : base.subtitlePreferredLan,
+    showHomeCategories: typeof input.showHomeCategories === 'boolean' ? input.showHomeCategories : base.showHomeCategories,
+    showSearchDiscovery: typeof input.showSearchDiscovery === 'boolean' ? input.showSearchDiscovery : base.showSearchDiscovery,
+    showDanmaku,
+    enableMiniPlayer: typeof input.enableMiniPlayer === 'boolean' ? input.enableMiniPlayer : base.enableMiniPlayer,
+    showComments: typeof input.showComments === 'boolean' ? input.showComments : base.showComments,
+    showRelated: typeof input.showRelated === 'boolean' ? input.showRelated : base.showRelated,
+    showCommentBadges: typeof input.showCommentBadges === 'boolean' ? input.showCommentBadges : base.showCommentBadges,
+    showResumePrompt: typeof input.showResumePrompt === 'boolean' ? input.showResumePrompt : base.showResumePrompt,
   }
 }
 
 export const useSettingsStore = defineStore('settings', {
   state: (): { settings: AppSettings } => ({ settings: createDefaultSettings() }),
+  getters: {
+    showHomeCategories: (state): boolean => state.settings.showHomeCategories,
+    showSearchDiscovery: (state): boolean => state.settings.showSearchDiscovery,
+    showDanmaku: (state): boolean => state.settings.showDanmaku,
+    showSubtitles: (state): boolean => state.settings.showSubtitles,
+    autoPlayNext: (state): boolean => state.settings.autoPlayNext,
+    enableMiniPlayer: (state): boolean => state.settings.enableMiniPlayer,
+    showComments: (state): boolean => state.settings.showComments,
+    showRelated: (state): boolean => state.settings.showRelated,
+    showCommentBadges: (state): boolean => state.settings.showCommentBadges,
+    showResumePrompt: (state): boolean => state.settings.showResumePrompt,
+  },
   actions: {
+    hydrate(settings: Partial<AppSettings>) {
+      this.settings = normalizeSettings(settings, createDefaultSettings(), this.settings)
+    },
     replace(settings: Partial<AppSettings>) {
       this.settings = normalizeSettings(settings, createDefaultSettings(), this.settings)
     },
     patch(partial: Partial<AppSettings>) {
       this.settings = normalizeSettings(partial, this.settings, this.settings)
+    },
+    setSwitch(key: FeatureSwitchKey, value: boolean) {
+      this.patch({ [key]: value } as Partial<AppSettings>)
     },
   },
 })

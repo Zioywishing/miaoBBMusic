@@ -29,8 +29,8 @@ export function useAppBootstrap(services: NativeServices) {
       favoriteStore.replace(snapshot.favoriteTree, snapshot.revision, snapshot.favoriteVideos)
       settingsStore.replace(snapshot.settings)
       queueStore.setPlayMode(snapshot.settings.playMode)
-      queueStore.setAutoNext(snapshot.settings.autoNext)
-      subtitlesStore.setPreference(snapshot.settings.subtitleEnabled, snapshot.settings.subtitlePreferredLan)
+      queueStore.setAutoNext(snapshot.settings.autoPlayNext)
+      subtitlesStore.setPreference(snapshot.settings.showSubtitles, snapshot.settings.subtitlePreferredLan)
       if (!hydrated) {
         if (!playerStore.session) playerStore.replace(snapshot.player)
       }

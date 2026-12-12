@@ -21,11 +21,14 @@ function createTestRouter() {
   })
 }
 
-async function createContext() {
+async function createContext(enableSubtitles = true) {
   const pinia = createPinia()
   setActivePinia(pinia)
   const services = new NativeServices(new MockNativeTransport({ jobTickMs: 1 }), mockWebPipeline)
   await useAppBootstrap(services).start()
+  if (enableSubtitles) {
+    useSubtitlesStore().setPreference(true, 'zh-CN')
+  }
   const router = createTestRouter()
   await router.push('/video/video-1')
   await router.isReady()

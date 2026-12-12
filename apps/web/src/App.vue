@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watchEffect } from 'vue'
+import { computed, onBeforeUnmount, ref, watch, watchEffect } from 'vue'
 import { RouterView, useRoute, useRouter } from 'vue-router'
 import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
 import { useMobileNavigation } from '@/app/navigation/useMobileNavigation'
@@ -24,6 +24,8 @@ type MediaPlayerBridge = Partial<MediaPlayerExposed> & {
   cyclePlayMode?: () => void
   toggleAutoNext?: (enabled: boolean) => void
   clearQueue?: () => void
+  selectSleepTimer?: (preset: SleepTimerPreset) => void
+  selectSleepPreset?: (preset: SleepTimerPreset) => void
   openPlugins?: () => void
 }
 
@@ -45,12 +47,17 @@ const playerBridge = computed<MediaPlayerBridge | null>(
 )
 const immersive = computed(() => player.expanded)
 
+const onActiveWatchPage = computed(
+  () => Boolean(player.session) && route.meta.mediaEntry === true && route.params.videoId === player.session?.videoId,
+)
+
 const showMiniPlayer = computed(
   () =>
+    settings.settings.enableMiniPlayer &&
     !!player.session &&
     !player.expanded &&
     route.path !== '/login' &&
-    !(route.meta.mediaEntry === true && route.params.videoId === player.session.videoId),
+    !onActiveWatchPage.value,
 )
 
 const miniPosterUrl = computed(() => {
@@ -74,10 +81,8 @@ function openMiniPlayerVideo() {
 }
 
 function closeMiniPlayer() {
-  if (playerBridge.value?.selectSleepPreset) {
-    playerBridge.value.selectSleepPreset(0)
-  } else {
-    sleepTimer.cancel()
+  if (sleepTimer.mode !== 'off') {
+    handleSelectSleepTimer(0)
   }
   player.replace(null)
 }
@@ -91,6 +96,7 @@ function handleToggleAudioFocus() {
 }
 
 function handleToggleDanmaku() {
+  if (!settings.settings.showDanmaku) return
   if (playerBridge.value?.toggleDanmaku) {
     playerBridge.value.toggleDanmaku()
     return
@@ -105,16 +111,17 @@ function handleToggleDanmaku() {
 }
 
 function handleToggleSubtitles() {
+  if (!settings.settings.showSubtitles) return
   if (playerBridge.value?.toggleSubtitles) {
     playerBridge.value.toggleSubtitles()
     return
   }
   const previous = settings.settings
   const nextEnabled = !previous.subtitleEnabled
-  settings.replace({ ...previous, subtitleEnabled: nextEnabled })
+  settings.replace({ ...previous, subtitleEnabled: nextEnabled, showSubtitles: nextEnabled })
   subtitles.setPreference(nextEnabled)
   void services.settings
-    .update({ subtitleEnabled: nextEnabled })
+    .update({ subtitleEnabled: nextEnabled, showSubtitles: nextEnabled })
     .then((next) => settings.replace(next))
     .catch(() => {
       settings.replace(previous)
@@ -123,8 +130,9 @@ function handleToggleSubtitles() {
 }
 
 function handleSelectSleepTimer(preset: SleepTimerPreset) {
-  if (playerBridge.value?.selectSleepPreset) {
-    playerBridge.value.selectSleepPreset(preset)
+  const selectFn = playerBridge.value?.selectSleepTimer ?? playerBridge.value?.selectSleepPreset
+  if (selectFn) {
+    selectFn(preset)
     return
   }
   if (preset === 0) {
@@ -144,6 +152,20 @@ function handleOpenPlugins() {
   void router.push('/plugins')
 }
 
+// UXO #2: Disabling enableMiniPlayer while off the active Watch Page immediately stops background playback & cancels any fading sleep timer (0 zombie audio).
+watch(
+  () => settings.settings.enableMiniPlayer,
+  (enabled) => {
+    if (enabled || !player.session) return
+    if (!onActiveWatchPage.value && !player.expanded) {
+      if (sleepTimer.mode !== 'off') {
+        handleSelectSleepTimer(0)
+      }
+      player.replace(null)
+    }
+  },
+)
+
 useMobileNavigation()
 watchEffect(() => {
   document.documentElement.dataset.appearance = settings.settings.themeMode ?? (settings.settings.followSystem ? 'system' : 'light')
@@ -160,7 +182,7 @@ onBeforeUnmount(bootstrap.stop)
   </div>
   <div v-else-if="!app.ready" class="launch-state"><UiSpinner /></div>
   <template v-else>
-    <AppShell :has-player="!!player.session && !(route.meta.mediaEntry === true && route.params.videoId === player.session.videoId)" :mini-player-visible="showMiniPlayer" :immersive="immersive">
+    <AppShell :has-player="settings.settings.enableMiniPlayer && !!player.session && !onActiveWatchPage" :mini-player-visible="showMiniPlayer" :immersive="immersive">
       <RouterView v-slot="{ Component, route: pageRoute }">
         <PageTransition>
           <KeepAlive

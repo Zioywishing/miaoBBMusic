@@ -98,7 +98,8 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   const bookmarkError = ref('')
   let bookmarkRequestId = 0
 
-  // Subtitles request guards
+  // Subtitles local display toggle & request guards
+  const subtitlesActive = ref(true)
   let subtitleListToken = 0
   let subtitleCuesToken = 0
 
@@ -258,7 +259,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     latestSentDanmaku.value = null
     sentDanmakuCount.value = 0
     danmakuError.value = ''
-    if (!partId || !services.danmaku?.list) {
+    if (!settingsStore.showDanmaku || !partId || !services.danmaku?.list) {
       danmakuItems.value = []
       return
     }
@@ -300,14 +301,16 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
 
   async function loadSubtitles() {
     const session = store.session
-    if (!session || typeof services.subtitles?.list !== 'function') {
+    if (!settingsStore.showSubtitles || !session || typeof services.subtitles?.list !== 'function') {
+      subtitleListToken++
+      subtitleCuesToken++
       subtitlesStore.reset()
       return
     }
     const token = ++subtitleListToken
     subtitleCuesToken++
     subtitlesStore.setPreference(
-      settingsStore.settings.subtitleEnabled,
+      subtitlesActive.value,
       settingsStore.settings.subtitlePreferredLan,
     )
     subtitlesStore.beginTracks(session.partId)
@@ -764,6 +767,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       return Promise.resolve(undefined)
     },
     toggleDanmaku() {
+      if (!settingsStore.showDanmaku) return
       const nextEnabled = !settingsStore.settings.danmaku.enabled
       actions.updateDanmaku({ enabled: nextEnabled })
       showHudToast(nextEnabled ? '弹幕已开' : '弹幕已关')
@@ -969,17 +973,14 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       }
     },
     toggleSubtitles() {
-      const currentlyEnabled = settingsStore.settings.subtitleEnabled
-      if (!currentlyEnabled) {
+      if (!settingsStore.showSubtitles) return
+      if (!subtitlesActive.value) {
         if (!subtitlesStore.tracks.length) {
           showHudToast(subtitlesStore.needLogin ? '登录后可查看字幕' : '当前视频暂无字幕')
           return
         }
-        settingsStore.patch({ subtitleEnabled: true })
+        subtitlesActive.value = true
         subtitlesStore.setPreference(true, settingsStore.settings.subtitlePreferredLan)
-        if (services.settings?.update) {
-          void services.settings.update({ subtitleEnabled: true }).catch(() => {})
-        }
         if (!subtitlesStore.activeTrackId) {
           const picked = pickPreferredTrack(subtitlesStore.tracks, settingsStore.settings.subtitlePreferredLan)
           if (picked) {
@@ -989,29 +990,25 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
         }
         showHudToast('字幕已开')
       } else {
-        settingsStore.patch({ subtitleEnabled: false })
+        subtitlesActive.value = false
         subtitlesStore.setPreference(false)
-        if (services.settings?.update) {
-          void services.settings.update({ subtitleEnabled: false }).catch(() => {})
-        }
         showHudToast('字幕已关')
       }
     },
     selectSubtitleTrack(trackId: string | null) {
+      if (!settingsStore.showSubtitles) return
       if (!trackId) {
+        subtitlesActive.value = false
         subtitlesStore.setPreference(false)
-        settingsStore.patch({ subtitleEnabled: false })
-        if (services.settings?.update) {
-          void services.settings.update({ subtitleEnabled: false }).catch(() => {})
-        }
         showHudToast('字幕已关')
         return
       }
       const track = subtitlesStore.selectTrack(trackId)
       if (!track) return
-      settingsStore.patch({ subtitleEnabled: true, subtitlePreferredLan: track.lan })
+      subtitlesActive.value = true
+      settingsStore.patch({ subtitlePreferredLan: track.lan })
       if (services.settings?.update) {
-        void services.settings.update({ subtitleEnabled: true, subtitlePreferredLan: track.lan }).catch(() => {})
+        void services.settings.update({ subtitlePreferredLan: track.lan }).catch(() => {})
       }
       void loadSubtitleCues(track)
       showHudToast(`字幕：${track.lanDoc}`)
@@ -1081,9 +1078,9 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     },
     toggleAutoNext(enabled: boolean) {
       queueStore.setAutoNext(enabled)
-      settingsStore.patch({ autoNext: enabled })
+      settingsStore.patch({ autoPlayNext: enabled, autoNext: enabled })
       if (services.settings?.update) {
-        void services.settings.update({ autoNext: enabled }).catch(() => {})
+        void services.settings.update({ autoPlayNext: enabled, autoNext: enabled }).catch(() => {})
       }
     },
     playNext() {
@@ -1220,6 +1217,45 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   )
 
   watch(
+    () => settingsStore.showDanmaku,
+    (enabled) => {
+      if (!enabled) {
+        danmakuRequestId++
+        danmakuItems.value = []
+        latestSentDanmaku.value = null
+        sentDanmakuCount.value = 0
+        danmakuError.value = ''
+      } else if (mounted && store.session?.partId) {
+        void loadDanmaku(store.session.partId)
+      }
+    },
+  )
+
+  watch(
+    () => settingsStore.showSubtitles,
+    (enabled) => {
+      if (!enabled) {
+        subtitleListToken++
+        subtitleCuesToken++
+        subtitlesStore.reset()
+      } else {
+        subtitlesActive.value = true
+        if (mounted && store.session) {
+          void loadSubtitles()
+        }
+      }
+    },
+  )
+
+  watch(
+    () => settingsStore.autoPlayNext,
+    (enabled) => {
+      queueStore.setAutoNext(enabled)
+    },
+    { immediate: true },
+  )
+
+  watch(
     () => subtitlesStore.pendingLoopRequest,
     (req) => {
       if (!req) return
@@ -1261,7 +1297,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   )
 
   const activeCueIndex = computed(() => {
-    if (!settingsStore.settings.subtitleEnabled || !subtitlesStore.activeTrackId || !subtitlesStore.cues.length) {
+    if (!settingsStore.showSubtitles || !subtitlesActive.value || !subtitlesStore.activeTrackId || !subtitlesStore.cues.length) {
       return -1
     }
     return findActiveCueIndex(subtitlesStore.cues, currentPositionMs())
@@ -1373,7 +1409,9 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       subtitleStatus: subtitlesStore.status,
       subtitleCuesStatus: subtitlesStore.cuesStatus,
       subtitleNeedLogin: subtitlesStore.needLogin,
-      subtitleEnabled: settingsStore.settings.subtitleEnabled,
+      showDanmaku: settingsStore.showDanmaku,
+      showSubtitles: settingsStore.showSubtitles,
+      subtitleEnabled: settingsStore.showSubtitles && subtitlesActive.value,
       subtitleError: subtitlesStore.error ?? '',
       activeCueIndex: activeCueIndex.value,
       activeSubtitleText: activeSubtitleText.value,

@@ -5,9 +5,7 @@ import {
   Captions,
   Check,
   ChevronRight,
-  CircleHelp,
   Clock,
-  Headphones,
   Maximize2,
   MessageSquare,
   MessageSquareOff,
@@ -25,12 +23,10 @@ import {
 import { registerBackHandler } from '@/app/navigation/back'
 import WebVideoSurface from '@/components/media/WebVideoSurface.vue'
 import AudioFocusStage from '@/components/player/AudioFocusStage.vue'
-import DanmakuComposer from '@/components/player/DanmakuComposer.vue'
 import DanmakuOverlay from '@/components/player/DanmakuOverlay.vue'
 import DanmakuPanel from '@/components/player/DanmakuPanel.vue'
 import LoopPanel from '@/components/player/LoopPanel.vue'
 import PlayerQueuePanel from '@/components/player/PlayerQueuePanel.vue'
-import ShortcutHelpDialog from '@/components/player/ShortcutHelpDialog.vue'
 import SleepTimerPanel from '@/components/player/SleepTimerPanel.vue'
 import SubtitleOverlay from '@/components/player/SubtitleOverlay.vue'
 import { UiSkeleton, UiSlider, UiSwitch } from '@/components/ui'
@@ -81,6 +77,8 @@ const props = withDefaults(
     activePluginCount?: number
     vocalActive?: boolean
     audioFocusMode?: boolean
+    showDanmaku?: boolean
+    showSubtitles?: boolean
     danmakuItems?: DanmakuOverlayItem[]
     danmakuCount?: number
     danmakuSettings?: DanmakuSettings
@@ -131,6 +129,8 @@ const props = withDefaults(
     activePluginCount: 0,
     vocalActive: false,
     audioFocusMode: false,
+    showDanmaku: false,
+    showSubtitles: false,
     danmakuItems: () => [],
     danmakuCount: undefined,
     latestSentDanmaku: null,
@@ -241,9 +241,7 @@ const sidebar = ref<Panel | null>(null)
 const sidebarFromHub = ref(false)
 const sidebarTrigger = ref<HTMLElement | null>(null)
 const visible = ref(true)
-const helpOpen = ref(false)
 const composerFocused = ref(false)
-const containerWidth = ref(0)
 const containerHeight = ref(0)
 const seekDraft = ref<number | null>(null)
 const seekPhase = ref<'idle' | 'dragging' | 'pending'>('idle')
@@ -262,16 +260,15 @@ let lastTouchTapTime = 0
 let lastTouchTime = 0
 
 const playing = computed(() => props.desiredPlaying)
-const isWidePlayer = computed(() => Boolean(props.fullscreen) || containerWidth.value >= 780)
 const useBottomSheet = computed(
   () => !props.covered && !props.fullscreen && containerHeight.value > 0 && containerHeight.value < 300,
 )
 const showTopHeader = computed(() => !props.embedded || Boolean(props.fullscreen))
+const showTopOverlay = computed(
+  () => showTopHeader.value || props.loopA !== null || Boolean(props.sleepFormattedRemaining),
+)
 const resolvedDanmakuSettings = computed<DanmakuSettings>(
   () => props.danmakuSettings ?? DEFAULT_DANMAKU_SETTINGS,
-)
-const showInlineComposer = computed(
-  () => isWidePlayer.value && resolvedDanmakuSettings.value.enabled && !props.audioFocusMode,
 )
 const showControls = computed(
   () =>
@@ -597,10 +594,6 @@ function onStageDoubleClick() {
 }
 
 function handleEscape() {
-  if (helpOpen.value) {
-    helpOpen.value = false
-    return
-  }
   if (sidebar.value) {
     closeSidebar()
     return
@@ -611,7 +604,9 @@ function handleEscape() {
 }
 
 usePlayerShortcuts({
-  active: () => !props.covered && !helpOpen.value && !composerFocused.value && !props.commandPaletteOpen,
+  active: () => !props.covered && !composerFocused.value && !props.commandPaletteOpen,
+  allowDanmaku: () => props.showDanmaku,
+  allowSubtitles: () => props.showSubtitles,
   togglePlay: () => {
     emit('toggle')
     reveal()
@@ -672,19 +667,10 @@ usePlayerShortcuts({
   prevTrack: () => {
     if (props.canPrev) emit('prevTrack')
   },
-  toggleHelp: () => {
-    helpOpen.value = !helpOpen.value
-  },
 })
 
 function onKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape') {
-    if (helpOpen.value) {
-      event.preventDefault()
-      event.stopPropagation()
-      helpOpen.value = false
-      return
-    }
     if (sidebar.value) {
       event.preventDefault()
       event.stopPropagation()
@@ -702,10 +688,6 @@ function onKeydown(event: KeyboardEvent) {
 }
 
 const removeBack = registerBackHandler(() => {
-  if (helpOpen.value) {
-    helpOpen.value = false
-    return true
-  }
   if (!sidebar.value) return false
   if (sidebar.value === 'plugins' && props.pluginDetail) {
     emit('closePlugin')
@@ -763,9 +745,16 @@ watch(
   (isCovered) => {
     if (isCovered) {
       composerFocused.value = false
-      if (helpOpen.value) helpOpen.value = false
       if (sidebar.value) closeSidebar(false)
     }
+  },
+)
+
+watch(
+  () => [props.showDanmaku, props.showSubtitles] as const,
+  ([dm, sub]) => {
+    if (!dm && sidebar.value === 'danmaku') sidebar.value = 'hub'
+    if (!sub && sidebar.value === 'subtitles') sidebar.value = 'hub'
   },
 )
 
@@ -773,13 +762,11 @@ let resizeObserver: ResizeObserver | undefined
 onMounted(() => {
   if (root.value) {
     const rect = root.value.getBoundingClientRect()
-    containerWidth.value = rect.width
     containerHeight.value = rect.height
     if (typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver((entries) => {
         const entry = entries[0]
         if (entry) {
-          containerWidth.value = entry.contentRect.width
           containerHeight.value = entry.contentRect.height
         }
       })
@@ -837,7 +824,7 @@ onBeforeUnmount(() => {
         @error="emit('error', $event)"
       />
       <DanmakuOverlay
-        v-if="danmakuSettings && !audioFocusMode"
+        v-if="showDanmaku && danmakuSettings && !audioFocusMode"
         :items="danmakuItems"
         :latest-sent="latestSentDanmaku"
         :position-ms="position"
@@ -853,20 +840,23 @@ onBeforeUnmount(() => {
         :title="session.title"
         :author-name="session.authorName"
         :poster-url="posterUrl"
-        :active-cue-text="activeSubtitleText"
+        :active-cue-text="showSubtitles ? activeSubtitleText : ''"
         :loop-active="loopActive"
         :sleep-label="sleepFormattedRemaining || null"
         :vocal-active="vocalActive"
+        @exit="emit('setAudioFocus', false)"
       />
       <SubtitleOverlay
+        v-if="showSubtitles"
         :text="activeSubtitleText"
         :visible="!audioFocusMode"
         :show-controls="showControls"
-        :composer-inline-visible="showInlineComposer"
+        :composer-inline-visible="false"
       />
     </div>
 
     <div
+      v-if="showTopOverlay"
       class="overlay-top"
       :class="{ 'is-minimal': !showTopHeader }"
       :inert="!showControls"
@@ -880,7 +870,7 @@ onBeforeUnmount(() => {
       </template>
       <div v-else class="spacer" />
 
-      <div class="top-actions">
+      <div v-if="loopA !== null || sleepFormattedRemaining" class="top-actions">
         <button
           v-if="loopA !== null"
           type="button"
@@ -902,27 +892,6 @@ onBeforeUnmount(() => {
           <Clock class="pill-icon" aria-hidden="true" />
           <span class="pill-full">{{ sleepFormattedRemaining }}</span>
           <span class="pill-short">{{ sleepMode === 'end-of-track' ? '终' : sleepFormattedRemaining }}</span>
-        </button>
-
-        <button
-          type="button"
-          class="player-button audio-focus-btn"
-          :class="{ 'is-active': audioFocusMode }"
-          aria-label="纯听模式"
-          :aria-pressed="audioFocusMode"
-          @click="emit('toggleAudioFocus')"
-        >
-          <Headphones />
-          <span class="focus-label">纯听</span>
-        </button>
-
-        <button
-          type="button"
-          class="player-button shortcut-help-btn"
-          aria-label="快捷键"
-          @click="helpOpen = true"
-        >
-          <CircleHelp />
         </button>
       </div>
     </div>
@@ -973,19 +942,6 @@ onBeforeUnmount(() => {
     </Transition>
 
     <div class="overlay-controls" :inert="!showControls" @pointerdown.stop="reveal">
-      <div v-if="showInlineComposer" class="composer-inline-row">
-        <DanmakuComposer
-          variant="inline"
-          :authenticated="authenticated"
-          :sending="danmakuSending"
-          :error="danmakuError"
-          :restore-draft="danmakuRestoreDraft"
-          @send="emit('sendDanmaku', $event)"
-          @focus-change="onComposerFocusChange"
-          @login="emit('login')"
-        />
-      </div>
-
       <div
         class="timeline"
         :style="{ '--played': `${progress}%`, '--buffered': `${bufferedPercent}%` }"
@@ -1085,6 +1041,7 @@ onBeforeUnmount(() => {
         </div>
 
         <button
+          v-if="showDanmaku"
           type="button"
           class="player-button danmaku-toggle"
           :class="{ 'is-off': !resolvedDanmakuSettings.enabled }"
@@ -1097,6 +1054,7 @@ onBeforeUnmount(() => {
         </button>
 
         <button
+          v-if="showSubtitles"
           type="button"
           class="player-button cc-btn"
           :class="{ 'is-active': ccButtonActive }"
@@ -1203,6 +1161,7 @@ onBeforeUnmount(() => {
               />
             </div>
             <button
+              v-if="showSubtitles"
               type="button"
               class="hub-row"
               aria-label="字幕与歌词"
@@ -1252,6 +1211,7 @@ onBeforeUnmount(() => {
               />
             </div>
             <button
+              v-if="showDanmaku"
               type="button"
               class="hub-row"
               aria-label="弹幕设置"
@@ -1322,7 +1282,7 @@ onBeforeUnmount(() => {
             </Transition>
           </div>
 
-          <div v-else-if="sidebar === 'subtitles'" class="subtitles-panel">
+          <div v-else-if="sidebar === 'subtitles' && showSubtitles" class="subtitles-panel">
             <slot name="subtitles">
               <div v-if="subtitleTracks.length" class="subtitle-track-strip" role="group" aria-label="选择字幕语言">
                 <button
@@ -1399,10 +1359,10 @@ onBeforeUnmount(() => {
           />
 
           <DanmakuPanel
-            v-else-if="sidebar === 'danmaku'"
+            v-else-if="sidebar === 'danmaku' && showDanmaku"
             :model-value="resolvedDanmakuSettings"
             :count="effectiveDanmakuCount"
-            :show-composer="!isWidePlayer"
+            :show-composer="true"
             :authenticated="authenticated"
             :sending="danmakuSending"
             :error="danmakuError"
@@ -1493,9 +1453,6 @@ onBeforeUnmount(() => {
       </Transition>
     </Teleport>
 
-    <Transition name="dialog-motion">
-      <ShortcutHelpDialog v-if="helpOpen" @close="helpOpen = false" />
-    </Transition>
   </section>
 </template>
 
@@ -1608,44 +1565,10 @@ onBeforeUnmount(() => {
   display: none;
 }
 
-.audio-focus-btn {
-  width: auto;
-  padding: 0 0.55rem;
-  gap: 0.3rem;
-}
-
-.audio-focus-btn.is-active {
-  min-height: 2.15rem;
-  padding: 0.2rem 0.6rem;
-  background: #f5f5f5;
-  color: #111111;
-}
-
-@media (pointer: coarse), (max-width: 600px) {
-  .audio-focus-btn.is-active {
-    min-height: 2.5rem;
-  }
-}
-
-.audio-focus-btn.is-active:hover {
-  background: #ffffff;
-}
-
-.focus-label {
-  font-size: 0.74rem;
-  font-weight: 550;
-}
-
 .overlay-controls {
   bottom: 0;
   padding: 2.75rem 1.25rem max(0.6rem, env(safe-area-inset-bottom));
   background: linear-gradient(to top, rgba(0, 0, 0, 0.78) 0%, rgba(0, 0, 0, 0.32) 55%, transparent 100%);
-}
-
-.composer-inline-row {
-  display: flex;
-  justify-content: center;
-  margin-bottom: 0.35rem;
 }
 
 .timeline {
@@ -2367,13 +2290,6 @@ onBeforeUnmount(() => {
   }
 }
 
-/* Hide desktop shortcut '?' on pure touch phones */
-@media (hover: none) and (max-width: 600px) {
-  .shortcut-help-btn {
-    display: none;
-  }
-}
-
 /* Medium / Pad Inline (<= 860px): 5-6 serene controls, 0px overflow */
 @container player (max-width: 860px) {
   .overlay-controls {
@@ -2404,21 +2320,29 @@ onBeforeUnmount(() => {
   }
 }
 
-/* Phone (<= 520px): 4 serene buttons + time (~220px total, 0px overflow even at 320px!) */
+/* Phone (<= 520px): 4 serene controls (~210px total, 44x44px touch targets, 0px overflow down to 320px!) */
 @container player (max-width: 520px) {
   .overlay-controls {
     padding: 2.1rem 0.5rem max(0.35rem, env(safe-area-inset-bottom));
   }
 
-  .total-time,
-  .volume,
-  .focus-label,
-  .shortcut-help-btn {
-    display: none;
+  .player-button {
+    min-width: 2.75rem;
+    min-height: 2.75rem;
   }
 
-  .audio-focus-btn {
-    padding: 0 0.45rem;
+  .total-time,
+  .volume {
+    display: none;
+  }
+}
+
+/* Short paused phone stage (<= 240px tall): lift center play cleanly above lifted subtitles */
+@container player (max-height: 240px) {
+  .center-play {
+    width: 3rem;
+    height: 3rem;
+    transform: translateY(-0.55rem);
   }
 }
 

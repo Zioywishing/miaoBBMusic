@@ -16,7 +16,8 @@ onMounted(() => { void actions.ensureLoaded() })
   <PageFrame wide :ready="vm.status !== 'loading' || vm.videos.length > 0">
     <HomePageView
       :model="vm"
-      :load-more-trigger="actions.setLoadMoreTrigger"
+      :refresh-handler="actions.refresh"
+      :load-more-handler="actions.loadMore"
       @select-category="actions.selectCategory"
       @refresh="actions.refresh"
       @load-more="actions.loadMore"

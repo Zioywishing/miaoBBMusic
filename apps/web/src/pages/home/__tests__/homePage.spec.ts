@@ -9,6 +9,7 @@ import VideoTile from '@/components/media/VideoTile.vue'
 import HomePageView from '@/pages/home/components/HomePageView.vue'
 import { useHomePage } from '@/pages/home/hooks/useHomePage'
 import { NativeServices } from '@/services/NativeServices'
+import { useSettingsStore } from '@/stores/settings'
 
 async function setup() {
   const services = new NativeServices(new MockNativeTransport({ jobTickMs: 1 }), mockWebPipeline)
@@ -21,18 +22,21 @@ describe('HomePage', () => {
     setActivePinia(createPinia())
   })
 
-  it('loads categories, keeps per-category buckets, refreshes with freshIdx, and paginates', async () => {
+  it('loads default rcmd feed, switches categories when enabled, refreshes with freshIdx, and paginates', async () => {
     const services = await setup()
     const spy = vi.spyOn(services.feed, 'recommended')
     const visited: string[] = []
     const page = useHomePage(services, (path) => visited.push(path))
 
     await page.actions.ensureLoaded()
+    expect(page.vm.value.showHomeCategories).toBe(false)
     expect(page.vm.value.activeCategory).toBe('rcmd')
     expect(page.vm.value.status).toBe('ready')
     expect(page.vm.value.videos).toHaveLength(6)
     expect(spy).toHaveBeenLastCalledWith('rcmd', 1, 1)
 
+    // Enable categories via settings store
+    useSettingsStore().setSwitch('showHomeCategories', true)
     await page.actions.selectCategory('music')
     expect(page.vm.value.activeCategory).toBe('music')
     expect(page.vm.value.videos).toHaveLength(6)
@@ -67,7 +71,7 @@ describe('HomePage', () => {
     expect(page.vm.value.videos.length).toBeGreaterThan(0)
   })
 
-  it('renders editorial underline tabs, quiet VideoTile metadata without badge soup, and navigates to UP space', async () => {
+  it('hides category bar by default, permanently deletes retro buttons, and reveals tabs only when showHomeCategories is true', async () => {
     const pinia = createPinia()
     const router = createRouter({
       history: createMemoryHistory(),
@@ -79,42 +83,49 @@ describe('HomePage', () => {
     await router.push('/home')
     await router.isReady()
 
+    const baseModel = {
+      activeCategory: 'rcmd' as const,
+      categories: [
+        { id: 'rcmd' as const, label: '推荐' },
+        { id: 'music' as const, label: '音乐' },
+      ],
+      showHomeCategories: false,
+      status: 'ready' as const,
+      videos: [{
+        videoId: 'video-1',
+        title: '测试现场',
+        authorName: '音乐现场',
+        authorId: '10001',
+        coverUrl: 'mock-cover-1',
+        durationLabel: '04:12',
+        playCountLabel: '12.3万',
+        rcmdReason: '编辑精选',
+      }],
+      hasMore: true,
+      refreshing: false,
+      loadingMore: false,
+      errorMessage: null,
+    }
+
     const wrapper = mount(HomePageView, {
       global: { plugins: [pinia, router] },
-      props: {
-        loadMoreTrigger: () => undefined,
-        model: {
-          activeCategory: 'rcmd',
-          categories: [
-            { id: 'rcmd', label: '推荐' },
-            { id: 'music', label: '音乐' },
-          ],
-          status: 'ready',
-          videos: [{
-            videoId: 'video-1',
-            title: '测试现场',
-            authorName: '音乐现场',
-            authorId: '10001',
-            coverUrl: 'mock-cover-1',
-            durationLabel: '04:12',
-            playCountLabel: '12.3万',
-            rcmdReason: '编辑精选',
-          }],
-          hasMore: false,
-          refreshing: false,
-          loadingMore: false,
-          errorMessage: null,
-        },
-      },
+      props: { model: baseModel },
     })
 
+    // Minimalist default: zero category strip, zero 换一换, zero manual 加载更多
     expect(wrapper.findComponent(VideoTile).exists()).toBe(true)
+    expect(wrapper.findAll('[role="tab"]')).toHaveLength(0)
+    expect(wrapper.text()).not.toContain('换一换')
+    expect(wrapper.text()).not.toContain('加载更多')
     expect(wrapper.find('.rcmd-pill').exists()).toBe(false)
     expect(wrapper.text()).toContain('音乐现场')
     expect(wrapper.text()).toContain('12.3万播放')
 
+    // Opt-in category bar renders cleanly without retro buttons
+    await wrapper.setProps({ model: { ...baseModel, showHomeCategories: true } })
     const tabs = wrapper.findAll('[role="tab"]')
     expect(tabs).toHaveLength(2)
+    expect(wrapper.text()).not.toContain('换一换')
     await tabs[1]!.trigger('click')
     expect(wrapper.emitted('selectCategory')?.[0]).toEqual(['music'])
 

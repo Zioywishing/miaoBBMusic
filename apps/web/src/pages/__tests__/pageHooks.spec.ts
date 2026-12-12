@@ -6,6 +6,7 @@ import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
 import { MockNativeTransport } from '@test/MockNativeTransport'
 import { useFavoritesPage } from '@/pages/favorites/hooks/useFavoritesPage'
 import { useLoginPage } from '@/pages/login/hooks/useLoginPage'
+import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
 import { useSearchPage } from '@/pages/search/hooks/useSearchPage'
 import { useSettingsPage } from '@/pages/settings/hooks/useSettingsPage'
 import { useVideoDetailPage } from '@/pages/video-detail/hooks/useVideoDetailPage'
@@ -158,27 +159,34 @@ describe('page hooks', () => {
       unobserve = vi.fn()
       takeRecords = () => []
       root = null
-      rootMargin = '360px 0px'
+      rootMargin = '420px 0px'
       thresholds = [0]
     }
     vi.stubGlobal('IntersectionObserver', TestIntersectionObserver)
     const page = useSearchPage(services, () => undefined)
-    page.actions.setLoadMoreTrigger(null)
+    const infinite = useInfiniteScroll({
+      hasMore: () => page.vm.value.hasMore,
+      loading: () => page.vm.value.status === 'loading',
+      onLoadMore: () => page.actions.loadMore(),
+    })
+    infinite.setSentinel(null)
     page.actions.setQuery('自动翻页')
     await page.actions.search()
     const sentinel = document.createElement('div')
+    document.body.appendChild(sentinel)
     vi.spyOn(sentinel, 'getBoundingClientRect').mockReturnValue({
       x: 0, y: 5_000, width: 100, height: 20, top: 5_000, right: 100, bottom: 5_020, left: 0,
       toJSON: () => ({}),
     })
-    page.actions.setLoadMoreTrigger(sentinel)
+    infinite.setSentinel(sentinel)
     expect(observe).toHaveBeenCalledWith(sentinel)
     const invoke = callback as unknown as IntersectionObserverCallback
     invoke([{ isIntersecting: false } as IntersectionObserverEntry], {} as IntersectionObserver)
     invoke([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver)
     await vi.waitFor(() => expect(page.vm.value.videos).toHaveLength(12))
-    page.actions.setLoadMoreTrigger(null)
+    infinite.setSentinel(null)
     expect(disconnect).toHaveBeenCalled()
+    sentinel.remove()
     vi.unstubAllGlobals()
   })
 
@@ -190,21 +198,28 @@ describe('page hooks', () => {
       unobserve = vi.fn()
       takeRecords = () => []
       root = null
-      rootMargin = '360px 0px'
+      rootMargin = '420px 0px'
       thresholds = [0]
     }
     vi.stubGlobal('IntersectionObserver', TestIntersectionObserver)
     const page = useSearchPage(services, () => undefined)
+    const infinite = useInfiniteScroll({
+      hasMore: () => page.vm.value.hasMore,
+      loading: () => page.vm.value.status === 'loading',
+      onLoadMore: () => page.actions.loadMore(),
+    })
     page.actions.setQuery('自动补满')
     await page.actions.search()
     const sentinel = document.createElement('div')
+    document.body.appendChild(sentinel)
     vi.spyOn(sentinel, 'getBoundingClientRect').mockReturnValue({
       x: 0, y: 100, width: 100, height: 20, top: 100, right: 100, bottom: 120, left: 0,
       toJSON: () => ({}),
     })
-    page.actions.setLoadMoreTrigger(sentinel)
+    infinite.setSentinel(sentinel)
     await vi.waitFor(() => expect(page.vm.value.videos).toHaveLength(12))
-    page.actions.setLoadMoreTrigger(null)
+    infinite.setSentinel(null)
+    sentinel.remove()
     vi.unstubAllGlobals()
   })
 

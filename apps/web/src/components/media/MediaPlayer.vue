@@ -350,6 +350,8 @@ defineExpose({
           :active-plugin-count="vm.activePluginCount"
           :vocal-active="vm.vocalActive"
           :audio-focus-mode="vm.audioFocusMode"
+          :show-danmaku="vm.showDanmaku"
+          :show-subtitles="vm.showSubtitles"
           :subtitle-tracks="vm.subtitleTracks"
           :subtitle-cues="vm.subtitleCues"
           :subtitle-active-track-id="vm.subtitleActiveTrackId"

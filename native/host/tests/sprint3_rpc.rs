@@ -624,3 +624,210 @@ async fn live_sprint3_subtitle_tracks_deserialize_cleanly() {
     );
     assert_eq!(page.cid, 137_649_199);
 }
+
+#[tokio::test]
+async fn sprint3_5_feature_switches_defaults_roundtrip_alias_sync_and_unknown_key_stripping() {
+    let temp = tempfile::tempdir().unwrap();
+    let db_path = temp.path().join("user-data.sqlite3");
+    let config = HostConfig {
+        platform: "desktop".into(),
+        data_dir: temp.path().to_path_buf(),
+        source_mode: None,
+    };
+
+    let host = NativeHost::with_parts(
+        config.clone(),
+        SqliteUserDataStore::open(&db_path).unwrap(),
+        Arc::new(Sprint3MockSource::new(false)),
+    )
+    .await
+    .unwrap();
+
+    // 1. Fresh DB exposes exact Sprint 3.5 minimalist defaults for all 10 switches
+    let initial_snapshot =
+        unwrap_result(&envelope_call(&host, "app.getCoreSnapshot", json!({})).await);
+    let initial = &initial_snapshot["settings"];
+    assert_eq!(initial["showHomeCategories"], false);
+    assert_eq!(initial["showSearchDiscovery"], false);
+    assert_eq!(initial["showDanmaku"], false);
+    assert_eq!(initial["showSubtitles"], false);
+    assert_eq!(initial["autoPlayNext"], false);
+    assert_eq!(initial["showCommentBadges"], false);
+    assert_eq!(initial["showResumePrompt"], false);
+    assert_eq!(initial["enableMiniPlayer"], true);
+    assert_eq!(initial["showComments"], true);
+    assert_eq!(initial["showRelated"], true);
+
+    // 2. Unknown keys and invalid non-bool types are stripped/ignored without failing
+    let sanitized = unwrap_result(
+        &envelope_call(
+            &host,
+            "settings.update",
+            json!({
+                "unknownExtraFlag": true,
+                "audioEffects": { "preset": "bass" },
+                "showHomeCategories": "not-a-bool",
+                "enableMiniPlayer": 123,
+            }),
+        )
+        .await,
+    );
+    assert!(sanitized.get("unknownExtraFlag").is_none());
+    assert!(sanitized.get("audioEffects").is_none());
+    assert_eq!(sanitized["showHomeCategories"], false);
+    assert_eq!(sanitized["enableMiniPlayer"], true);
+
+    // 3. Invert ALL 10 switches + verify alias mirrors (autoPlayNext -> autoNext, showSubtitles -> subtitleEnabled)
+    let flipped = unwrap_result(
+        &envelope_call(
+            &host,
+            "settings.update",
+            json!({
+                "showHomeCategories": true,
+                "showSearchDiscovery": true,
+                "showDanmaku": true,
+                "showSubtitles": true,
+                "autoPlayNext": true,
+                "enableMiniPlayer": false,
+                "showComments": false,
+                "showRelated": false,
+                "showCommentBadges": true,
+                "showResumePrompt": true,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(flipped["showHomeCategories"], true);
+    assert_eq!(flipped["showSearchDiscovery"], true);
+    assert_eq!(flipped["showDanmaku"], true);
+    assert_eq!(flipped["showSubtitles"], true);
+    assert_eq!(flipped["subtitleEnabled"], true);
+    assert_eq!(flipped["autoPlayNext"], true);
+    assert_eq!(flipped["autoNext"], true);
+    assert_eq!(flipped["enableMiniPlayer"], false);
+    assert_eq!(flipped["showComments"], false);
+    assert_eq!(flipped["showRelated"], false);
+    assert_eq!(flipped["showCommentBadges"], true);
+    assert_eq!(flipped["showResumePrompt"], true);
+    drop(host);
+
+    // 4. Restart with a fresh NativeHost to verify SQLite round-trip durability
+    let restarted = NativeHost::with_parts(
+        config.clone(),
+        SqliteUserDataStore::open(&db_path).unwrap(),
+        Arc::new(Sprint3MockSource::new(false)),
+    )
+    .await
+    .unwrap();
+    let persisted = unwrap_result(&envelope_call(&restarted, "app.getCoreSnapshot", json!({})).await);
+    let ps = &persisted["settings"];
+    assert_eq!(ps["showHomeCategories"], true);
+    assert_eq!(ps["showSearchDiscovery"], true);
+    assert_eq!(ps["showDanmaku"], true);
+    assert_eq!(ps["showSubtitles"], true);
+    assert_eq!(ps["subtitleEnabled"], true);
+    assert_eq!(ps["autoPlayNext"], true);
+    assert_eq!(ps["autoNext"], true);
+    assert_eq!(ps["enableMiniPlayer"], false);
+    assert_eq!(ps["showComments"], false);
+    assert_eq!(ps["showRelated"], false);
+    assert_eq!(ps["showCommentBadges"], true);
+    assert_eq!(ps["showResumePrompt"], true);
+
+    // 5. Alias sync (autoNext <-> autoPlayNext, subtitleEnabled <-> showSubtitles)
+    //    AND strict parent -> child hierarchy (showDanmaku -> danmaku.enabled, never reverse!)
+    let rev = unwrap_result(
+        &envelope_call(
+            &restarted,
+            "settings.update",
+            json!({
+                "autoNext": false,
+                "subtitleEnabled": false,
+                "danmaku": { "enabled": false, "opacity": 0.7 },
+            }),
+        )
+        .await,
+    );
+    assert_eq!(rev["autoNext"], false);
+    assert_eq!(rev["autoPlayNext"], false);
+    assert_eq!(rev["subtitleEnabled"], false);
+    assert_eq!(rev["showSubtitles"], false);
+    // In-player danmaku.enabled = false MUST NOT overwrite global showDanmaku = true!
+    assert_eq!(rev["showDanmaku"], true);
+    assert_eq!(rev["danmaku"]["enabled"], false);
+
+    // Turning off parent showDanmaku = false forces child danmaku.enabled = false
+    let dm_off = unwrap_result(
+        &envelope_call(&restarted, "settings.update", json!({ "showDanmaku": false })).await,
+    );
+    assert_eq!(dm_off["showDanmaku"], false);
+    assert_eq!(dm_off["danmaku"]["enabled"], false);
+
+    // Turning on parent showDanmaku = true (without explicit danmaku.enabled) restores danmaku.enabled = true
+    let dm_on = unwrap_result(
+        &envelope_call(&restarted, "settings.update", json!({ "showDanmaku": true })).await,
+    );
+    assert_eq!(dm_on["showDanmaku"], true);
+    assert_eq!(dm_on["danmaku"]["enabled"], true);
+
+    // Explicit showDanmaku = true + danmaku.enabled = false respects the explicit child toggle
+    let dm_explicit = unwrap_result(
+        &envelope_call(
+            &restarted,
+            "settings.update",
+            json!({ "showDanmaku": true, "danmaku": { "enabled": false, "opacity": 0.7 } }),
+        )
+        .await,
+    );
+    assert_eq!(dm_explicit["showDanmaku"], true);
+    assert_eq!(dm_explicit["danmaku"]["enabled"], false);
+
+    // Passing null restores default values (enableMiniPlayer -> true, showComments -> true)
+    let reset = unwrap_result(
+        &envelope_call(
+            &restarted,
+            "settings.update",
+            json!({ "enableMiniPlayer": null, "showComments": null, "autoPlayNext": null }),
+        )
+        .await,
+    );
+    assert_eq!(reset["enableMiniPlayer"], true);
+    assert_eq!(reset["showComments"], true);
+    assert_eq!(reset["autoPlayNext"], false);
+    assert!(reset.get("autoNext").is_none());
+    drop(restarted);
+
+    // 6. Legacy pre-3.5 SQLite database compatibility (only legacy keys stored, no 3.5 keys)
+    let legacy_temp = tempfile::tempdir().unwrap();
+    let legacy_db = legacy_temp.path().join("legacy.sqlite3");
+    {
+        let store = SqliteUserDataStore::open(&legacy_db).unwrap();
+        let mut s = store.load_settings().unwrap();
+        s.extra.insert("autoNext".into(), json!(true));
+        s.extra.insert("subtitleEnabled".into(), json!(true));
+        s.extra
+            .insert("danmaku".into(), json!({ "enabled": true, "opacity": 0.9 }));
+        s.extra
+            .insert("unknownLegacyBlob".into(), json!({ "foo": "bar" }));
+        store.save_settings(&s).unwrap();
+    }
+    let legacy_host = NativeHost::with_parts(
+        HostConfig {
+            platform: "desktop".into(),
+            data_dir: legacy_temp.path().to_path_buf(),
+            source_mode: None,
+        },
+        SqliteUserDataStore::open(&legacy_db).unwrap(),
+        Arc::new(Sprint3MockSource::new(false)),
+    )
+    .await
+    .unwrap();
+    let legacy_snap =
+        unwrap_result(&envelope_call(&legacy_host, "app.getCoreSnapshot", json!({})).await);
+    let ls = &legacy_snap["settings"];
+    assert_eq!(ls["autoPlayNext"], true);
+    assert_eq!(ls["showSubtitles"], true);
+    // Legacy danmaku.enabled without showDanmaku still defaults showDanmaku to minimalist false
+    assert_eq!(ls["showDanmaku"], false);
+    assert!(ls.get("unknownLegacyBlob").is_none());
+}

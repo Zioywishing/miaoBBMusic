@@ -210,15 +210,43 @@ function mapSettings(dto: SettingsDto): AppSettings {
       : 'light'
   const followSystem = hasValidTheme ? themeMode === 'system' : Boolean(dto.followSystem)
   const playMode: PlayMode = dto.playMode !== undefined && VALID_PLAY_MODES.has(dto.playMode) ? dto.playMode : 'order'
+  const autoPlayNext = typeof dto.autoPlayNext === 'boolean'
+    ? dto.autoPlayNext
+    : typeof dto.autoNext === 'boolean'
+      ? dto.autoNext
+      : false
+  const showSubtitles = typeof dto.showSubtitles === 'boolean'
+    ? dto.showSubtitles
+    : typeof dto.subtitleEnabled === 'boolean'
+      ? dto.subtitleEnabled
+      : false
+  const showDanmaku = typeof dto.showDanmaku === 'boolean' ? dto.showDanmaku : false
+  const danmaku = mapDanmakuSettings(dto.danmaku)
+  if (!showDanmaku) {
+    danmaku.enabled = false
+  } else if (dto.danmaku === undefined || dto.danmaku === null) {
+    danmaku.enabled = true
+  }
+
   return {
     resumePlayback: typeof dto.resumePlayback === 'boolean' ? dto.resumePlayback : true,
     followSystem,
     themeMode,
-    autoNext: typeof dto.autoNext === 'boolean' ? dto.autoNext : true,
+    autoNext: autoPlayNext,
+    autoPlayNext,
     playMode,
-    danmaku: mapDanmakuSettings(dto.danmaku),
-    subtitleEnabled: typeof dto.subtitleEnabled === 'boolean' ? dto.subtitleEnabled : true,
+    danmaku,
+    subtitleEnabled: showSubtitles,
+    showSubtitles,
     subtitlePreferredLan: typeof dto.subtitlePreferredLan === 'string' && dto.subtitlePreferredLan.trim() ? dto.subtitlePreferredLan.trim() : 'zh-CN',
+    showHomeCategories: typeof dto.showHomeCategories === 'boolean' ? dto.showHomeCategories : false,
+    showSearchDiscovery: typeof dto.showSearchDiscovery === 'boolean' ? dto.showSearchDiscovery : false,
+    showDanmaku,
+    enableMiniPlayer: typeof dto.enableMiniPlayer === 'boolean' ? dto.enableMiniPlayer : true,
+    showComments: typeof dto.showComments === 'boolean' ? dto.showComments : true,
+    showRelated: typeof dto.showRelated === 'boolean' ? dto.showRelated : true,
+    showCommentBadges: typeof dto.showCommentBadges === 'boolean' ? dto.showCommentBadges : false,
+    showResumePrompt: typeof dto.showResumePrompt === 'boolean' ? dto.showResumePrompt : false,
   }
 }
 
@@ -721,6 +749,16 @@ export class NativeServices {
           wirePatch.followSystem = patch.themeMode === 'system'
         } else if (patch.followSystem !== undefined && patch.themeMode === undefined) {
           wirePatch.themeMode = patch.followSystem ? 'system' : 'light'
+        }
+        if (patch.autoPlayNext !== undefined && patch.autoNext === undefined) {
+          wirePatch.autoNext = patch.autoPlayNext
+        } else if (patch.autoNext !== undefined && patch.autoPlayNext === undefined) {
+          wirePatch.autoPlayNext = patch.autoNext
+        }
+        if (patch.showSubtitles !== undefined && patch.subtitleEnabled === undefined) {
+          wirePatch.subtitleEnabled = patch.showSubtitles
+        } else if (patch.subtitleEnabled !== undefined && patch.showSubtitles === undefined) {
+          wirePatch.showSubtitles = patch.subtitleEnabled
         }
         return mapSettings(await this.#transport.request('settings.update', wirePatch))
       }),

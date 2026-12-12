@@ -9,6 +9,7 @@ import { useServices } from '@/services/context'
 import { useMediaStore } from '@/stores/media'
 import { usePlayerStore } from '@/stores/player'
 import { useQueueStore } from '@/stores/queue'
+import { useSettingsStore } from '@/stores/settings'
 import type { VideoCardModel } from '@/types/app'
 import type { QueueItem } from '@/types/queue'
 
@@ -19,6 +20,7 @@ const route = useRoute()
 const player = usePlayerStore()
 const queueStore = useQueueStore()
 const mediaStore = useMediaStore()
+const settingsStore = useSettingsStore()
 const videoId = toRef(props, 'videoId')
 const stageHost = ref<HTMLElement | null>(null)
 const routeActive = ref(true)
@@ -106,6 +108,9 @@ function leavePage() {
   routeActive.value = false
   player.clearDockTarget(props.videoId, stageHost.value)
   actions.deactivate()
+  if (!settingsStore.enableMiniPlayer && player.session?.videoId === props.videoId) {
+    player.replace(null)
+  }
 }
 
 onDeactivated(leavePage)
@@ -116,6 +121,9 @@ onBeforeRouteLeave((to) => {
 onBeforeUnmount(() => {
   routeActive.value = false
   player.clearDockTarget(props.videoId, stageHost.value)
+  if (!settingsStore.enableMiniPlayer && player.session?.videoId === props.videoId) {
+    player.replace(null)
+  }
 })
 
 function autoplay() {

@@ -6,6 +6,7 @@ import {
   Coins,
   Copy,
   ListPlus,
+  MoreHorizontal,
   Sparkles,
   Star,
   ThumbsUp,
@@ -15,6 +16,7 @@ import {
 import ModalDialog from '@/components/ModalDialog.vue'
 import { UiButton, UiCheckbox } from '@/components/ui'
 import { useServices } from '@/services/context'
+import { useSettingsStore } from '@/stores/settings'
 import { AppError, type VideoRelationModel, type VideoStatsModel } from '@/types/app'
 
 const props = withDefaults(
@@ -53,8 +55,11 @@ const emit = defineEmits<{
 }>()
 
 const services = useServices()
+const settingsStore = useSettingsStore()
 const router = inject(routerKey, undefined)
 
+const moreBtnRef = ref<HTMLButtonElement | null>(null)
+const moreMenuOpen = ref(false)
 const avatarBroken = ref(false)
 const liked = ref(false)
 const coined = ref(0)
@@ -77,6 +82,7 @@ const copied = ref(false)
 const queuedFlash = ref(false)
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
 let queuedTimer: ReturnType<typeof setTimeout> | null = null
+let statusTimer: ReturnType<typeof setTimeout> | null = null
 
 function syncFromProps() {
   avatarBroken.value = false
@@ -105,10 +111,28 @@ watch(
     feedbackNeedsLogin.value = false
     feedbackError.value = false
     coinDialogOpen.value = false
+    moreMenuOpen.value = false
     copied.value = false
     queuedFlash.value = false
   },
 )
+
+function onGlobalKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape' && moreMenuOpen.value) {
+    event.preventDefault()
+    event.stopPropagation()
+    closeMoreMenu(true)
+  }
+}
+
+watch(moreMenuOpen, (open) => {
+  if (typeof document === 'undefined') return
+  if (open) {
+    document.addEventListener('keydown', onGlobalKeydown, true)
+  } else {
+    document.removeEventListener('keydown', onGlobalKeydown, true)
+  }
+})
 
 const displayBvid = computed(() => props.bvid || props.videoId)
 const isFavorited = computed(() => favorited.value || props.alreadyFavorite)
@@ -125,7 +149,9 @@ const pubdateLabel = computed(() => (props.pubdate ? formatDate(props.pubdate) :
 const metaParts = computed(() => {
   const parts: string[] = []
   if (viewCount.value > 0) parts.push(`${formatCompactCount(viewCount.value)}播放`)
-  if (danmakuTotal.value !== null) parts.push(`${formatCompactCount(danmakuTotal.value)}弹幕`)
+  if (settingsStore.showDanmaku && danmakuTotal.value !== null) {
+    parts.push(`${formatCompactCount(danmakuTotal.value)}弹幕`)
+  }
   if (pubdateLabel.value) parts.push(pubdateLabel.value)
   return parts
 })
@@ -143,6 +169,31 @@ const favoriteLabel = computed(() =>
       ? '已收藏'
       : '收藏',
 )
+
+function toggleMoreMenu() {
+  if (props.disabled) return
+  moreMenuOpen.value = !moreMenuOpen.value
+}
+
+function closeMoreMenu(restoreFocus = false) {
+  moreMenuOpen.value = false
+  if (restoreFocus) {
+    moreBtnRef.value?.focus({ preventScroll: true })
+  }
+}
+
+function showTransientStatus(text: string) {
+  feedback.value = text
+  feedbackNeedsLogin.value = false
+  feedbackError.value = false
+  if (statusTimer) clearTimeout(statusTimer)
+  statusTimer = setTimeout(() => {
+    if (feedback.value === text) {
+      feedback.value = ''
+    }
+    statusTimer = null
+  }, 1_800)
+}
 
 function emitUpdatedState() {
   const nextRelation: VideoRelationModel = {
@@ -163,6 +214,10 @@ function emitUpdatedState() {
 }
 
 function handleError(caught: unknown, fallbackMessage: string) {
+  if (statusTimer) {
+    clearTimeout(statusTimer)
+    statusTimer = null
+  }
   if (caught instanceof AppError && caught.code === 'AUTH_REQUIRED') {
     feedback.value = '登录后即可进行点赞、投币、关注等互动操作'
     feedbackNeedsLogin.value = true
@@ -178,6 +233,10 @@ function handleError(caught: unknown, fallbackMessage: string) {
 }
 
 function clearFeedback() {
+  if (statusTimer) {
+    clearTimeout(statusTimer)
+    statusTimer = null
+  }
   feedback.value = ''
   feedbackNeedsLogin.value = false
   feedbackError.value = false
@@ -192,15 +251,27 @@ function goToLogin() {
   void router?.push('/login')
 }
 
-function handleAddQueue() {
+function handleMenuAddQueue() {
   if (props.disabled) return
   emit('addQueue')
   queuedFlash.value = true
+  closeMoreMenu(true)
+  showTransientStatus('已加入播放队列')
   if (queuedTimer) clearTimeout(queuedTimer)
   queuedTimer = setTimeout(() => {
     queuedFlash.value = false
     queuedTimer = null
   }, 1_600)
+}
+
+async function handleMenuTriple() {
+  closeMoreMenu(true)
+  await triggerTriple()
+}
+
+async function handleMenuCopyBvid() {
+  await copyBvid()
+  closeMoreMenu(true)
 }
 
 async function toggleFollow() {
@@ -332,6 +403,7 @@ async function triggerTriple() {
     if (typeof result.coined === 'number') coined.value = result.coined
     if (typeof result.favorited === 'boolean') favorited.value = result.favorited
     emitUpdatedState()
+    showTransientStatus('已完成一键三连')
   } catch (caught) {
     liked.value = prevLiked
     coined.value = prevCoined
@@ -374,6 +446,7 @@ async function copyBvid() {
   }
   if (ok) {
     copied.value = true
+    showTransientStatus(`已复制 ${value}`)
     if (copiedTimer) clearTimeout(copiedTimer)
     copiedTimer = setTimeout(() => {
       copied.value = false
@@ -403,28 +476,19 @@ function formatDate(timestamp: number): string {
 }
 
 onBeforeUnmount(() => {
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('keydown', onGlobalKeydown, true)
+  }
   if (copiedTimer) clearTimeout(copiedTimer)
   if (queuedTimer) clearTimeout(queuedTimer)
+  if (statusTimer) clearTimeout(statusTimer)
 })
 </script>
 
 <template>
   <div class="interact-bar">
-    <div class="meta-strip">
-      <span v-if="metaParts.length > 0" class="meta-stats">{{ metaParts.join(' · ') }}</span>
-      <button
-        v-if="displayBvid"
-        type="button"
-        class="bvid-copy-btn"
-        :class="{ 'is-copied': copied }"
-        :disabled="disabled"
-        aria-label="复制 BV 号"
-        @click="copyBvid"
-      >
-        <span>{{ copied ? '已复制' : displayBvid }}</span>
-        <Check v-if="copied" class="copy-icon" aria-hidden="true" />
-        <Copy v-else class="copy-icon" aria-hidden="true" />
-      </button>
+    <div v-if="metaParts.length > 0" class="meta-strip">
+      <span class="meta-stats">{{ metaParts.join(' · ') }}</span>
     </div>
 
     <div class="up-card">
@@ -465,68 +529,123 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="interact-actions" role="group" aria-label="视频互动">
-      <UiButton
-        class="interact-btn"
-        :class="{ 'is-active': liked }"
-        :loading="pendingAction === 'like'"
-        :disabled="disabled || (!!pendingAction && pendingAction !== 'like')"
-        :aria-pressed="liked"
-        aria-label="点赞"
-        @click="toggleLike"
-      >
-        <ThumbsUp :fill="liked ? 'currentColor' : 'none'" />
-        <span>{{ likeLabel }}</span>
-      </UiButton>
+      <div class="interact-primary">
+        <UiButton
+          class="interact-btn"
+          :class="{ 'is-active': liked }"
+          :loading="pendingAction === 'like'"
+          :disabled="disabled || (!!pendingAction && pendingAction !== 'like')"
+          :aria-pressed="liked"
+          aria-label="点赞"
+          @click="toggleLike"
+        >
+          <ThumbsUp :fill="liked ? 'currentColor' : 'none'" />
+          <span>{{ likeLabel }}</span>
+        </UiButton>
 
-      <UiButton
-        class="interact-btn"
-        :class="{ 'is-active': coined > 0 }"
-        :loading="pendingAction === 'coin'"
-        :disabled="disabled || (!!pendingAction && pendingAction !== 'coin')"
-        :aria-pressed="coined > 0"
-        aria-label="投币"
-        @click="openCoinDialog"
-      >
-        <Coins />
-        <span>{{ coinLabel }}</span>
-      </UiButton>
+        <UiButton
+          class="interact-btn"
+          :class="{ 'is-active': coined > 0 }"
+          :loading="pendingAction === 'coin'"
+          :disabled="disabled || (!!pendingAction && pendingAction !== 'coin')"
+          :aria-pressed="coined > 0"
+          aria-label="投币"
+          @click="openCoinDialog"
+        >
+          <Coins />
+          <span>{{ coinLabel }}</span>
+        </UiButton>
 
-      <UiButton
-        class="interact-btn"
-        :class="{ 'is-active': isTripled }"
-        :loading="pendingAction === 'triple'"
-        :disabled="disabled || (!!pendingAction && pendingAction !== 'triple')"
-        :aria-pressed="isTripled"
-        aria-label="一键三连"
-        @click="triggerTriple"
-      >
-        <Sparkles :fill="isTripled ? 'currentColor' : 'none'" />
-        <span>{{ isTripled ? '已三连' : '三连' }}</span>
-      </UiButton>
+        <UiButton
+          class="interact-btn"
+          :class="{ 'is-active': isFavorited }"
+          :disabled="disabled"
+          :aria-pressed="isFavorited"
+          aria-label="收藏"
+          @click="emit('openFavorite')"
+        >
+          <Star :fill="isFavorited ? 'currentColor' : 'none'" />
+          <span>{{ favoriteLabel }}</span>
+        </UiButton>
+      </div>
 
-      <UiButton
-        class="interact-btn"
-        :class="{ 'is-active': isFavorited }"
-        :disabled="disabled"
-        :aria-pressed="isFavorited"
-        aria-label="收藏"
-        @click="emit('openFavorite')"
-      >
-        <Star :fill="isFavorited ? 'currentColor' : 'none'" />
-        <span>{{ favoriteLabel }}</span>
-      </UiButton>
+      <div class="more-menu-wrap">
+        <button
+          ref="moreBtnRef"
+          type="button"
+          class="interact-btn more-btn"
+          :class="{ 'is-active': moreMenuOpen }"
+          :disabled="disabled"
+          aria-label="更多互动操作"
+          aria-haspopup="menu"
+          :aria-expanded="moreMenuOpen"
+          @click="toggleMoreMenu"
+        >
+          <MoreHorizontal />
+        </button>
 
-      <UiButton
-        class="interact-btn"
-        :class="{ 'is-active': queuedFlash }"
-        :disabled="disabled"
-        aria-label="加入队列"
-        @click="handleAddQueue"
-      >
-        <Check v-if="queuedFlash" />
-        <ListPlus v-else />
-        <span>{{ queuedFlash ? '已加队列' : '队列' }}</span>
-      </UiButton>
+        <div
+          v-if="moreMenuOpen"
+          class="more-backdrop"
+          data-testid="interact-more-backdrop"
+          aria-hidden="true"
+          @click.stop.prevent="closeMoreMenu(true)"
+          @pointerdown.stop
+        />
+
+        <Transition name="popover-motion">
+          <div
+            v-if="moreMenuOpen"
+            class="more-popover"
+            role="menu"
+            aria-label="更多互动操作"
+            data-testid="interact-more-menu"
+            @keydown.esc.stop.prevent="closeMoreMenu(true)"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              class="more-item"
+              :class="{ 'is-active': isTripled }"
+              :disabled="disabled || (!!pendingAction && pendingAction !== 'triple')"
+              aria-label="一键三连"
+              @click="handleMenuTriple"
+            >
+              <Sparkles :fill="isTripled ? 'currentColor' : 'none'" />
+              <span>{{ isTripled ? '已三连' : '一键三连' }}</span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              class="more-item"
+              :class="{ 'is-active': queuedFlash }"
+              :disabled="disabled"
+              aria-label="加入播放队列"
+              @click="handleMenuAddQueue"
+            >
+              <Check v-if="queuedFlash" />
+              <ListPlus v-else />
+              <span>{{ queuedFlash ? '已加入播放队列' : '加入播放队列' }}</span>
+            </button>
+
+            <button
+              v-if="displayBvid"
+              type="button"
+              role="menuitem"
+              class="more-item"
+              :class="{ 'is-active': copied }"
+              :disabled="disabled"
+              aria-label="复制 BV 号"
+              @click="handleMenuCopyBvid"
+            >
+              <Check v-if="copied" />
+              <Copy v-else />
+              <span>{{ copied ? '已复制 BV 号' : `复制 BV 号（${displayBvid}）` }}</span>
+            </button>
+          </div>
+        </Transition>
+      </div>
     </div>
 
     <div
@@ -602,7 +721,6 @@ onBeforeUnmount(() => {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: .15rem .75rem;
   font-size: .76rem;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
@@ -613,49 +731,12 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
-.bvid-copy-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: .3rem;
-  min-height: 2.5rem;
-  margin: -.45rem 0;
-  padding: .2rem .25rem .2rem 0;
-  border: 0;
-  border-radius: var(--ui-radius, .25rem);
-  background: transparent;
-  color: var(--muted);
-  font-size: .76rem;
-  font-variant-numeric: tabular-nums;
-  transition: color var(--motion-duration) var(--motion-easing), background var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
-}
-
-.bvid-copy-btn:hover:not(:disabled) {
-  background: var(--soft);
-  color: var(--ink);
-}
-
-.bvid-copy-btn:active:not(:disabled) {
-  background: var(--soft);
-  opacity: .78;
-}
-
-.bvid-copy-btn.is-copied {
-  color: var(--ink);
-  font-weight: 550;
-}
-
-.copy-icon {
-  width: .75rem;
-  height: .75rem;
-  flex-shrink: 0;
-}
-
 .up-card {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: .75rem;
-  padding-top: .25rem;
+  padding-top: .2rem;
 }
 
 .up-identity {
@@ -742,16 +823,25 @@ onBeforeUnmount(() => {
 
 .interact-actions {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: .25rem .75rem;
-  padding: .25rem 0 .65rem;
+  justify-content: space-between;
+  gap: .25rem;
+  padding: .2rem 0 .65rem;
   border-bottom: 1px solid var(--line);
+}
+
+.interact-primary {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: .65rem;
+  min-width: 0;
 }
 
 .interact-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: .4rem;
   min-height: 2.5rem;
   padding: .35rem .55rem;
@@ -765,7 +855,7 @@ onBeforeUnmount(() => {
   transition: background var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
 }
 
-.interact-btn:first-child {
+.interact-primary > .interact-btn:first-child {
   margin-left: -.55rem;
 }
 
@@ -787,6 +877,91 @@ onBeforeUnmount(() => {
 .interact-btn svg {
   width: 1rem;
   height: 1rem;
+}
+
+.more-menu-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.more-btn {
+  width: 2.5rem;
+  min-width: 2.5rem;
+  padding: .45rem;
+  margin-right: -.45rem;
+}
+
+.more-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 49;
+  background: transparent;
+}
+
+.more-popover {
+  position: absolute;
+  top: calc(100% + .25rem);
+  right: 0;
+  z-index: 50;
+  display: grid;
+  width: max-content;
+  min-width: 13.5rem;
+  max-width: calc(100vw - 16px);
+  padding: .3rem;
+  border: 1px solid var(--line);
+  border-radius: var(--ui-radius, .25rem);
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.more-item {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: .55rem;
+  width: 100%;
+  min-width: 0;
+  min-height: 2.5rem;
+  padding: .45rem .65rem;
+  border: 0;
+  border-radius: var(--ui-radius, .25rem);
+  background: transparent;
+  color: var(--ink);
+  font-size: .82rem;
+  text-align: left;
+  white-space: nowrap;
+  transition: background var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
+}
+
+.more-item span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.more-item:hover:not(:disabled) {
+  background: var(--soft);
+}
+
+.more-item:active:not(:disabled) {
+  background: var(--soft);
+  opacity: .78;
+}
+
+.more-item.is-active {
+  font-weight: 600;
+}
+
+.more-item svg {
+  width: .95rem;
+  height: .95rem;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.more-item.is-active svg {
+  color: var(--ink);
 }
 
 .feedback-bar {
@@ -864,40 +1039,40 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 600px) {
-  .interact-actions {
-    gap: .15rem .35rem;
+  .interact-primary {
+    gap: .35rem;
   }
 
   .interact-btn,
   .follow-btn,
-  .bvid-copy-btn {
+  .more-item {
     min-height: 2.75rem;
   }
 
-  .bvid-copy-btn {
-    margin: -.55rem 0;
+  .more-btn {
+    width: 2.75rem;
+    min-width: 2.75rem;
   }
 }
 
 @media (max-width: 480px) {
-  .interact-actions {
-    gap: .1rem .2rem;
+  .interact-primary {
+    gap: .15rem;
   }
 
   .interact-btn {
-    padding: .35rem .36rem;
-    gap: .25rem;
-    font-size: .78rem;
-    min-height: 2.75rem;
+    padding: .35rem .4rem;
+    gap: .28rem;
+    font-size: .8rem;
   }
 
-  .interact-btn:first-child {
-    margin-left: -.36rem;
+  .interact-primary > .interact-btn:first-child {
+    margin-left: -.4rem;
   }
 
   .interact-btn svg {
-    width: .92rem;
-    height: .92rem;
+    width: .95rem;
+    height: .95rem;
   }
 }
 </style>

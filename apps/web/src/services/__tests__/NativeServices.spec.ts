@@ -211,7 +211,52 @@ describe('NativeServices', () => {
     expect(removed.removedId).toBe(saved.item.id)
     expect(removed.items).toEqual([])
 
-    const updatedSettings = await services.settings.update({ subtitleEnabled: false, subtitlePreferredLan: 'ai-zh' })
-    expect(updatedSettings).toMatchObject({ subtitleEnabled: false, subtitlePreferredLan: 'ai-zh' })
+    const updatedSettings = await services.settings.update({ subtitleEnabled: true, subtitlePreferredLan: 'ai-zh' })
+    expect(updatedSettings).toMatchObject({ subtitleEnabled: true, showSubtitles: true, subtitlePreferredLan: 'ai-zh' })
+  })
+
+  it('supports Sprint 3.5 feature switch defaults and alias-synced persistence', async () => {
+    const snapshot = await services.app.getBootstrapSnapshot()
+    expect(snapshot.settings).toMatchObject({
+      showHomeCategories: false,
+      showSearchDiscovery: false,
+      showDanmaku: false,
+      showSubtitles: false,
+      subtitleEnabled: false,
+      autoPlayNext: false,
+      autoNext: false,
+      enableMiniPlayer: true,
+      showComments: true,
+      showRelated: true,
+      showCommentBadges: false,
+      showResumePrompt: false,
+    })
+
+    const patched = await services.settings.update({
+      showHomeCategories: true,
+      showSearchDiscovery: true,
+      showDanmaku: true,
+      showSubtitles: true,
+      autoPlayNext: true,
+      enableMiniPlayer: false,
+      showComments: false,
+      showRelated: false,
+      showCommentBadges: true,
+      showResumePrompt: true,
+    })
+    expect(patched).toMatchObject({
+      showHomeCategories: true,
+      showSearchDiscovery: true,
+      showDanmaku: true,
+      showSubtitles: true,
+      subtitleEnabled: true,
+      autoPlayNext: true,
+      autoNext: true,
+      enableMiniPlayer: false,
+      showComments: false,
+      showRelated: false,
+      showCommentBadges: true,
+      showResumePrompt: true,
+    })
   })
 })

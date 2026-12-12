@@ -184,6 +184,8 @@ it('drills into Danmaku, Loop+Bookmarks, SleepTimer, Subtitles, Queue, and 6-spe
     props: {
       ...props,
       rate: 1,
+      showDanmaku: true,
+      showSubtitles: true,
       danmakuSettings: {
         enabled: true,
         opacity: 0.85,
@@ -305,10 +307,11 @@ it('drills into Danmaku, Loop+Bookmarks, SleepTimer, Subtitles, Queue, and 6-spe
   view.unmount()
 })
 
-it('switches cleanly between SubtitleOverlay and AudioFocusStage with zero duplicate captions', async () => {
+it('switches cleanly between SubtitleOverlay and AudioFocusStage with clickable 返回视频 exit (UXO #1)', async () => {
   const view = mount(PlayerView, {
     props: {
       ...props,
+      showSubtitles: true,
       audioFocusMode: false,
       activeSubtitleText: '副歌高潮部分',
       posterUrl: 'mock-cover-1',
@@ -318,14 +321,22 @@ it('switches cleanly between SubtitleOverlay and AudioFocusStage with zero dupli
   })
   expect(view.find('.subtitle-overlay').text()).toBe('副歌高潮部分')
   expect(view.find('.audio-focus-stage').exists()).toBe(false)
+  // No floating 纯听 button on video canvas
+  expect(view.find('[aria-label="纯听模式"]').exists()).toBe(false)
 
-  await view.get('[aria-label="纯听模式"]').trigger('click')
-  expect(view.emitted('toggleAudioFocus')).toHaveLength(1)
-
+  // Enable via 1-tap switch inside ··· Hub
+  await view.get('[aria-label="播放器设置"]').trigger('click')
+  await view.get('[aria-label="纯听省电模式"]').trigger('click')
   await view.setProps({ audioFocusMode: true })
   expect(view.find('.subtitle-overlay').exists()).toBe(false)
   expect(view.find('.audio-focus-stage').exists()).toBe(true)
   expect(view.find('.audio-focus-stage .focus-lyric').text()).toBe('副歌高潮部分')
+
+  // Clicking 返回视频 inside AudioFocusStage emits setAudioFocus(false) without toggling playback
+  const exitBtn = view.get('.audio-focus-stage [aria-label="返回视频"]')
+  await exitBtn.trigger('click')
+  expect(view.emitted('setAudioFocus')?.at(-1)).toEqual([false])
+  expect(view.emitted('toggle')).toBeUndefined()
   view.unmount()
 })
 
@@ -483,18 +494,26 @@ it('hides duplicate back button and title when embedded inline, showing them in 
   view.unmount()
 })
 
-it('supports inline DanmakuComposer in fullscreen with shortcut isolation, auto-hide lock, and error draft restore', async () => {
+it('hosts DanmakuComposer inside DanmakuPanel (never floating over video) with shortcut isolation and draft restore', async () => {
   vi.useFakeTimers()
   const view = mount(PlayerView, {
     props: {
       ...props,
       fullscreen: true,
+      showDanmaku: true,
       authenticated: true,
       danmakuRestoreDraft: null,
     },
     global: { stubs: { WebVideoSurface: true } },
     attachTo: document.body,
   })
+
+  // Zero floating composer over video canvas
+  expect(view.find('.overlay-controls .danmaku-composer').exists()).toBe(false)
+
+  // Open Danmaku panel via ··· Hub
+  await view.get('[aria-label="播放器设置"]').trigger('click')
+  await view.get('[aria-label="弹幕设置"]').trigger('click')
 
   const input = view.get('.danmaku-composer .composer-input')
   await input.trigger('focusin')
@@ -514,6 +533,50 @@ it('supports inline DanmakuComposer in fullscreen with shortcut isolation, auto-
 
   view.unmount()
   expect(vi.getTimerCount()).toBe(0)
+})
+
+it('renders pure Frame-05 minimalism by default: zero floating ?/纯听, zero danmaku/CC buttons, gated D/C/? shortcuts', async () => {
+  const view = mount(PlayerView, {
+    props: { ...props, embedded: true, fullscreen: false },
+    global: { stubs: { WebVideoSurface: true } },
+    attachTo: document.body,
+  })
+
+  // 0 floating top icons on default embedded canvas
+  expect(view.find('.overlay-top').exists()).toBe(false)
+  expect(view.find('[aria-label="快捷键"]').exists()).toBe(false)
+  expect(view.find('[aria-label="纯听模式"]').exists()).toBe(false)
+  expect(view.find('.danmaku-composer').exists()).toBe(false)
+
+  // 0 danmaku/CC buttons by default -> only 5 serene Frame-05 controls
+  expect(view.find('[aria-label="开关弹幕"]').exists()).toBe(false)
+  expect(view.find('[aria-label="开关字幕"]').exists()).toBe(false)
+  expect(view.find('[aria-label="暂停"]').exists()).toBe(true)
+  expect(view.find('[aria-label="静音"]').exists()).toBe(true)
+  expect(view.find('[aria-label="播放器设置"]').exists()).toBe(true)
+  expect(view.find('[aria-label="全屏"]').exists()).toBe(true)
+
+  // D, C, ? safely no-op when disabled / removed
+  await view.trigger('keydown', { key: 'd' })
+  await view.trigger('keydown', { key: 'c' })
+  await view.trigger('keydown', { key: '?', shiftKey: true })
+  expect(view.emitted('toggleDanmaku')).toBeUndefined()
+  expect(view.emitted('toggleSubtitles')).toBeUndefined()
+
+  // Hub hides danmaku & subtitle rows by default while keeping 纯听省电模式 1-tap accessible
+  await view.get('[aria-label="播放器设置"]').trigger('click')
+  expect(view.find('[aria-label="弹幕设置"]').exists()).toBe(false)
+  expect(view.find('[aria-label="字幕与歌词"]').exists()).toBe(false)
+  expect(view.find('[aria-label="纯听省电模式"]').exists()).toBe(true)
+
+  // Toggling showDanmaku & showSubtitles ON dynamically restores controls and Hub rows
+  await view.setProps({ showDanmaku: true, showSubtitles: true })
+  expect(view.find('[aria-label="开关弹幕"]').exists()).toBe(true)
+  expect(view.find('[aria-label="开关字幕"]').exists()).toBe(true)
+  expect(view.find('[aria-label="弹幕设置"]').exists()).toBe(true)
+  expect(view.find('[aria-label="字幕与歌词"]').exists()).toBe(true)
+
+  view.unmount()
 })
 
 it('closes open sidebar and never teleports bottom sheet when covered inside 1x1 background dock (Blocker #3)', async () => {

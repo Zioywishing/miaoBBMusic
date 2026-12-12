@@ -4,11 +4,13 @@ import { useAuthStore } from '@/stores/auth'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { useStorageStore } from '@/stores/storage'
-import type { ThemeMode } from '@/types/app'
+import { useSubtitlesStore } from '@/stores/subtitles'
+import type { FeatureSwitchKey, ThemeMode } from '@/types/app'
 
 export function useSettingsPage(services: NativeServices, navigate: (path: string) => void = () => undefined) {
   const settingsStore = useSettingsStore()
   const queueStore = useQueueStore()
+  const subtitlesStore = useSubtitlesStore()
   const busy = ref(false)
   const authStore = useAuthStore()
   const storageStore = useStorageStore()
@@ -19,6 +21,17 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
   const autoNextPending = ref(false)
   const resumePending = ref(false)
   const logoutPending = ref(false)
+  const pendingKeys = ref<Record<string, boolean>>({})
+
+  function setPending(key: string, value: boolean) {
+    if (value) {
+      pendingKeys.value = { ...pendingKeys.value, [key]: true }
+    } else {
+      const next = { ...pendingKeys.value }
+      delete next[key]
+      pendingKeys.value = next
+    }
+  }
 
   async function setThemeMode(themeMode: ThemeMode) {
     if (appearancePending.value) return
@@ -36,6 +49,33 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
     }
   }
 
+  async function setFeatureSwitch(key: FeatureSwitchKey, value: boolean) {
+    if (pendingKeys.value[key]) return
+    const previous = { ...settingsStore.settings }
+    setPending(key, true)
+    if (key === 'autoPlayNext') autoNextPending.value = true
+    message.value = ''
+
+    settingsStore.setSwitch(key, value)
+    if (key === 'autoPlayNext') queueStore.setAutoNext(value)
+    if (key === 'showSubtitles') subtitlesStore.setPreference(value, settingsStore.settings.subtitlePreferredLan)
+
+    try {
+      const updated = await services.settings.update({ [key]: value })
+      settingsStore.replace(updated)
+      queueStore.setAutoNext(updated.autoPlayNext)
+      subtitlesStore.setPreference(updated.showSubtitles, updated.subtitlePreferredLan)
+    } catch {
+      settingsStore.replace(previous)
+      queueStore.setAutoNext(previous.autoPlayNext)
+      subtitlesStore.setPreference(previous.showSubtitles, previous.subtitlePreferredLan)
+      message.value = '设置保存失败，请重试。'
+    } finally {
+      setPending(key, false)
+      if (key === 'autoPlayNext') autoNextPending.value = false
+    }
+  }
+
   const actions = {
     async load() {
       if (loading.value) return
@@ -49,23 +89,26 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
       const themeMode: ThemeMode = typeof value === 'boolean' ? (value ? 'system' : 'light') : value
       return setThemeMode(themeMode)
     },
+    setFeatureSwitch,
     async setAutoNext(autoNext: boolean) {
-      if (autoNextPending.value) return
+      if (autoNextPending.value || pendingKeys.value.autoPlayNext) return
       const previous = { ...settingsStore.settings }
       autoNextPending.value = true
+      setPending('autoPlayNext', true)
       message.value = ''
-      settingsStore.patch({ autoNext })
+      settingsStore.patch({ autoNext, autoPlayNext: autoNext })
       queueStore.setAutoNext(autoNext)
       try {
-        const updated = await services.settings.update({ autoNext })
+        const updated = await services.settings.update({ autoNext, autoPlayNext: autoNext })
         settingsStore.replace(updated)
-        queueStore.setAutoNext(updated.autoNext)
+        queueStore.setAutoNext(updated.autoPlayNext)
       } catch {
         settingsStore.replace(previous)
-        queueStore.setAutoNext(previous.autoNext)
+        queueStore.setAutoNext(previous.autoPlayNext)
         message.value = '播放设置保存失败，请重试。'
       } finally {
         autoNextPending.value = false
+        setPending('autoPlayNext', false)
       }
     },
     async setResumePlayback(resumePlayback: boolean) {
@@ -106,32 +149,48 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
       navigate('/login')
     },
   }
-  return { vm: computed(() => {
-    const usage = storageStore.usage
-    const mediaBytes = usage.mediaCacheBytes
-    return {
-      userName: authStore.user?.displayName ?? '未登录',
-      loggedIn: authStore.status === 'authenticated',
-      message: message.value,
-      mediaStorage: {
-        label: '播放缓存',
-        sizeLabel: formatSize(mediaBytes),
-        widthStyle: ratio(mediaBytes, usage.totalBytes),
-      },
-      totalStorageLabel: loaded.value ? formatSize(usage.totalBytes) : '未读取',
-      loaded: loaded.value,
-      loading: loading.value,
-      appearancePending: appearancePending.value,
-      autoNextPending: autoNextPending.value,
-      resumePending: resumePending.value,
-      logoutPending: logoutPending.value,
-      followSystem: settingsStore.settings.followSystem,
-      themeMode: settingsStore.settings.themeMode,
-      autoNext: settingsStore.settings.autoNext,
-      resumePlayback: settingsStore.settings.resumePlayback,
-      busy: busy.value,
-    }
-  }), actions }
+
+  return {
+    vm: computed(() => {
+      const usage = storageStore.usage
+      const mediaBytes = usage.mediaCacheBytes
+      const s = settingsStore.settings
+      return {
+        userName: authStore.user?.displayName ?? '未登录',
+        loggedIn: authStore.status === 'authenticated',
+        message: message.value,
+        mediaStorage: {
+          label: '播放缓存',
+          sizeLabel: formatSize(mediaBytes),
+          widthStyle: ratio(mediaBytes, usage.totalBytes),
+        },
+        totalStorageLabel: loaded.value ? formatSize(usage.totalBytes) : '未读取',
+        loaded: loaded.value,
+        loading: loading.value,
+        appearancePending: appearancePending.value,
+        autoNextPending: autoNextPending.value,
+        resumePending: resumePending.value,
+        logoutPending: logoutPending.value,
+        pendingKeys: pendingKeys.value,
+        followSystem: s.followSystem,
+        themeMode: s.themeMode,
+        autoNext: s.autoPlayNext,
+        autoPlayNext: s.autoPlayNext,
+        resumePlayback: s.resumePlayback,
+        showHomeCategories: s.showHomeCategories,
+        showSearchDiscovery: s.showSearchDiscovery,
+        showDanmaku: s.showDanmaku,
+        showSubtitles: s.showSubtitles,
+        enableMiniPlayer: s.enableMiniPlayer,
+        showComments: s.showComments,
+        showRelated: s.showRelated,
+        showCommentBadges: s.showCommentBadges,
+        showResumePrompt: s.showResumePrompt,
+        busy: busy.value,
+      }
+    }),
+    actions,
+  }
 }
 
 function formatSize(bytes: number): string {

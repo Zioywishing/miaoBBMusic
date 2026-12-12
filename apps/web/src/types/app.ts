@@ -138,15 +138,37 @@ export interface FavoriteVideoModel {
   coverId: string
 }
 
+export type FeatureSwitchKey =
+  | 'showHomeCategories'
+  | 'showSearchDiscovery'
+  | 'showDanmaku'
+  | 'showSubtitles'
+  | 'autoPlayNext'
+  | 'enableMiniPlayer'
+  | 'showComments'
+  | 'showRelated'
+  | 'showCommentBadges'
+  | 'showResumePrompt'
+
 export interface AppSettings {
   resumePlayback: boolean
   followSystem: boolean
   themeMode: ThemeMode
   autoNext: boolean
+  autoPlayNext: boolean
   playMode: PlayMode
   danmaku: DanmakuSettings
   subtitleEnabled: boolean
+  showSubtitles: boolean
   subtitlePreferredLan: string
+  showHomeCategories: boolean
+  showSearchDiscovery: boolean
+  showDanmaku: boolean
+  enableMiniPlayer: boolean
+  showComments: boolean
+  showRelated: boolean
+  showCommentBadges: boolean
+  showResumePrompt: boolean
 }
 
 export type SettingsState = AppSettings

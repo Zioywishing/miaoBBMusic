@@ -8,6 +8,7 @@ import SearchPageView from '@/pages/search/components/SearchPageView.vue'
 import SearchUserCard from '@/pages/search/components/SearchUserCard.vue'
 import { useSearchPage } from '@/pages/search/hooks/useSearchPage'
 import { NativeServices } from '@/services/NativeServices'
+import { useSettingsStore } from '@/stores/settings'
 import { AppError, type SearchResultModel } from '@/types/app'
 
 async function setup() {
@@ -24,13 +25,23 @@ describe('Enhanced Search', () => {
     vi.useRealTimers()
   })
 
-  it('loads search history and hot search, debounces suggestions, and persists submitted keywords', async () => {
+  it('skips search.hot and search.history by default when showSearchDiscovery is false, and loads when enabled', async () => {
     const services = await setup()
+    const hotSpy = vi.spyOn(services.searchMeta, 'hot')
+    const histSpy = vi.spyOn(services.searchMeta, 'history')
     const addHistorySpy = vi.spyOn(services.searchMeta, 'addHistory')
     const suggestSpy = vi.spyOn(services.searchMeta, 'suggest')
     const page = useSearchPage(services, vi.fn())
 
+    // Default OFF: zero upstream discovery requests!
     await page.actions.loadMeta()
+    expect(hotSpy).not.toHaveBeenCalled()
+    expect(histSpy).not.toHaveBeenCalled()
+
+    // Opt-in ON: loads hot search & history
+    useSettingsStore().setSwitch('showSearchDiscovery', true)
+    await page.actions.loadMeta()
+    expect(hotSpy).toHaveBeenCalledTimes(1)
     expect(page.vm.value.hotSearch.length).toBeGreaterThan(0)
     expect(page.vm.value.searchHistory.length).toBeGreaterThan(0)
 
@@ -60,42 +71,53 @@ describe('Enhanced Search', () => {
     expect(page.vm.value.searchHistory).toEqual([])
   })
 
-  it('renders search history chips, hot search chips, and suggestion dropdown in SearchPageView', async () => {
+  it('renders pure centered search bar by default when idle, and reveals discovery when showSearchDiscovery is true', async () => {
     const pinia = createPinia()
+    const baseModel = {
+      query: '',
+      activeTab: 'video' as const,
+      order: 'totalrank' as const,
+      duration: 0 as const,
+      hasActiveFilters: false,
+      showSearchDiscovery: false,
+      status: 'idle' as const,
+      videos: [],
+      totalLabel: '',
+      hasMore: false,
+      errorCode: null,
+      canRetry: false,
+      userStatus: 'idle' as const,
+      users: [],
+      userTotalLabel: '',
+      userHasMore: false,
+      userErrorCode: null,
+      userCanRetry: false,
+      followPendingMid: '',
+      followError: '',
+      followRequiresLogin: false,
+      searchHistory: ['夜曲', '晴天'],
+      hotSearch: [{ keyword: '周杰伦现场', showName: '周杰伦演唱会现场', iconId: null, position: 1 }],
+      suggestions: ['周杰伦 现场版', '周杰伦 Live'],
+      suggestOpen: false,
+      activeSuggestionIndex: 0,
+    }
+
     const wrapper = mount(SearchPageView, {
       global: { plugins: [pinia] },
-      props: {
-        loadMoreTrigger: () => undefined,
-        model: {
-          query: '周杰伦',
-          activeTab: 'video',
-          order: 'totalrank',
-          duration: 0,
-          hasActiveFilters: false,
-          status: 'idle',
-          videos: [],
-          totalLabel: '',
-          hasMore: false,
-          errorCode: null,
-          canRetry: false,
-          userStatus: 'idle',
-          users: [],
-          userTotalLabel: '',
-          userHasMore: false,
-          userErrorCode: null,
-          userCanRetry: false,
-          followPendingMid: '',
-          followError: '',
-          followRequiresLogin: false,
-          searchHistory: ['夜曲', '晴天'],
-          hotSearch: [{ keyword: '周杰伦现场', showName: '周杰伦演唱会现场', iconId: null, position: 1 }],
-          suggestions: ['周杰伦 现场版', '周杰伦 Live'],
-          suggestOpen: true,
-          activeSuggestionIndex: 0,
-        },
-      },
+      props: { model: baseModel },
     })
 
+    // Default serene Frame 02: zero tabs, zero history, zero hot search
+    expect(wrapper.find('[role="tab"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="search-idle"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('搜索历史')
+    expect(wrapper.text()).not.toContain('热门搜索')
+
+    // Opt-in discovery + active typing
+    await wrapper.setProps({
+      model: { ...baseModel, query: '周杰伦', showSearchDiscovery: true, suggestOpen: true },
+    })
+    expect(wrapper.findAll('[role="tab"]')).toHaveLength(2)
     expect(wrapper.find('[data-testid="search-idle"]').exists()).toBe(true)
     expect(wrapper.text()).toContain('搜索历史')
     expect(wrapper.text()).toContain('夜曲')
@@ -124,7 +146,6 @@ describe('Enhanced Search', () => {
     expect(page.vm.value.order).toBe('pubdate')
     expect(page.vm.value.hasActiveFilters).toBe(true)
 
-    // Latest request finishes first
     resolvePubdate({
       videos: [{ videoId: 'v-latest', bvid: 'BVNEW', title: '最新发布现场', authorName: 'UP', durationMs: 180_000, plays: 500, coverId: 'c', tone: 'blue' }],
       nextCursor: '',
@@ -133,7 +154,6 @@ describe('Enhanced Search', () => {
     await req2
     expect(page.vm.value.videos[0]!.videoId).toBe('v-latest')
 
-    // Stale first request arrives late -> must be ignored!
     resolveClick({
       videos: [{ videoId: 'v-stale', bvid: 'BVOLD', title: '过期的最多播放', authorName: 'UP', durationMs: 180_000, plays: 99999, coverId: 'c', tone: 'pink' }],
       nextCursor: '',
@@ -142,7 +162,6 @@ describe('Enhanced Search', () => {
     await req1
     expect(page.vm.value.videos[0]!.videoId).toBe('v-latest')
 
-    // Duration filter & reset
     await page.actions.setDuration(2)
     expect(searchSpy).toHaveBeenLastCalledWith(expect.objectContaining({ keyword: '现场', order: 'pubdate', duration: 2 }))
     expect(page.vm.value.hasActiveFilters).toBe(true)
@@ -167,18 +186,15 @@ describe('Enhanced Search', () => {
     const target = page.vm.value.users[0]!
     expect(target.isFollowing).toBe(false)
 
-    // Optimistic follow succeeds
     await page.actions.toggleFollowUser(target.mid)
     expect(page.vm.value.users[0]!.isFollowing).toBe(true)
 
-    // Rollback + login prompt on AUTH_REQUIRED
     vi.spyOn(services.catalog, 'interact').mockRejectedValueOnce(new AppError('AUTH_REQUIRED', false))
     await page.actions.toggleFollowUser(target.mid)
     expect(page.vm.value.users[0]!.isFollowing).toBe(true)
     expect(page.vm.value.followRequiresLogin).toBe(true)
     expect(page.vm.value.followError).toContain('请先登录')
 
-    // SearchUserCard stops propagation on follow button click
     const card = mount(SearchUserCard, {
       props: { user: page.vm.value.users[0]! },
     })
@@ -193,7 +209,6 @@ describe('Enhanced Search', () => {
     page.actions.openSpace(target.mid)
     expect(visited).toEqual([`/space/${target.mid}`])
 
-    // Pagination loads more UP users when querying general term
     page.actions.setQuery('周杰伦')
     await page.actions.search()
     const firstCount = page.vm.value.users.length

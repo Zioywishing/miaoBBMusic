@@ -33,6 +33,7 @@ import { useServices } from '@/services/context'
 import { usePlayerStore } from '@/stores/player'
 import { useSettingsStore } from '@/stores/settings'
 import { useSleepTimerStore, type SleepTimerPreset } from '@/stores/sleepTimer'
+import { useSubtitlesStore } from '@/stores/subtitles'
 import type { ThemeMode } from '@/types/app'
 
 const ICONS: Record<CommandIconKey, Component> = {
@@ -74,6 +75,7 @@ const services = useServices()
 const playerStore = usePlayerStore()
 const settingsStore = useSettingsStore()
 const sleepTimerStore = useSleepTimerStore()
+const subtitlesStore = useSubtitlesStore()
 
 const query = ref('')
 const selectedIndex = ref(0)
@@ -104,8 +106,10 @@ const allItems = computed(() =>
     playing: Boolean(playerStore.session?.playing),
     canNext: playerStore.canNext,
     audioFocusMode: playerStore.audioFocusMode,
+    showDanmaku: settingsStore.settings.showDanmaku,
+    showSubtitles: settingsStore.settings.showSubtitles,
     danmakuEnabled: settingsStore.settings.danmaku.enabled,
-    subtitleEnabled: settingsStore.settings.subtitleEnabled,
+    subtitleEnabled: subtitlesStore.enabled,
     sleepTimerMode: sleepTimerStore.mode,
     sleepTimerFormatted: sleepTimerStore.formattedRemaining,
     navigate: (to) => { void router.push(to) },

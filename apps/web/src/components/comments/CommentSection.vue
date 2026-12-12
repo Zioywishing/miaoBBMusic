@@ -14,6 +14,7 @@ import {
 import { useServices } from '@/services/context'
 import { useAuthStore } from '@/stores/auth'
 import { useCommentsStore } from '@/stores/comments'
+import { useSettingsStore } from '@/stores/settings'
 import { AppError } from '@/types/app'
 import type { CommentModel, CommentSort } from '@/types/comments'
 
@@ -49,6 +50,7 @@ const emit = defineEmits<{
 const services = useServices()
 const commentsStore = useCommentsStore()
 const authStore = useAuthStore()
+const settingsStore = useSettingsStore()
 const router = inject(routerKey, undefined)
 
 const composerFormRef = ref<HTMLFormElement | null>(null)
@@ -76,6 +78,8 @@ let observer: IntersectionObserver | null = null
 let active = true
 
 const isAuthenticated = computed(() => authStore.status === 'authenticated')
+const showComments = computed(() => settingsStore.showComments)
+const showCommentBadges = computed(() => settingsStore.showCommentBadges)
 const hasDraftContent = computed(() => draft.value.trim().length > 0)
 const isComposerExpanded = computed(() => composerFocused.value || hasDraftContent.value)
 const commentsState = computed(() => commentsStore.byVideo[props.videoId] ?? null)
@@ -172,7 +176,7 @@ function insertEmoji(token: string) {
 
 async function loadComments(sort: CommentSort = currentSort.value, append = false) {
   const id = props.videoId
-  if (!id) return
+  if (!id || !settingsStore.showComments) return
   const state = commentsStore.ensure(id)
   if (append && (loadingMore.value || state.isEnd)) return
 
@@ -435,19 +439,25 @@ watch(loadMoreSentinel, () => {
 })
 
 watch(
-  () => props.videoId,
-  (id) => {
-    draft.value = ''
-    composerFocused.value = false
-    postError.value = ''
-    actionNotice.value = ''
-    actionNoticeNeedsLogin.value = false
-    replyTarget.value = null
-    replyDraft.value = ''
-    replyError.value = ''
-    expandedRoots.value = {}
-    lightboxImage.value = null
-    if (!id) return
+  [() => props.videoId, showComments] as const,
+  ([id, enabled], prev) => {
+    const videoChanged = !prev || prev[0] !== id
+    if (videoChanged) {
+      draft.value = ''
+      composerFocused.value = false
+      postError.value = ''
+      actionNotice.value = ''
+      actionNoticeNeedsLogin.value = false
+      replyTarget.value = null
+      replyDraft.value = ''
+      replyError.value = ''
+      expandedRoots.value = {}
+      lightboxImage.value = null
+    }
+    if (!id || !enabled) {
+      disconnectObserver()
+      return
+    }
     const existing = commentsStore.byVideo[id]
     if (!existing || existing.status === 'idle' || existing.status === 'error') {
       void loadComments(existing?.sort ?? 'hot', false)
@@ -475,7 +485,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="comment-section" aria-label="评论区">
+  <section v-if="showComments" class="comment-section" aria-label="评论区">
     <header class="section-header">
       <h2>评论 <span class="count">{{ totalCount }}</span></h2>
       <div class="sort-tabs" role="tablist" aria-label="评论排序">
@@ -587,6 +597,7 @@ onBeforeUnmount(() => {
         :reply-posting="replyPosting"
         :reply-error="replyError"
         :liking-rpids="likingRpids"
+        :show-badges="showCommentBadges"
         @seek="emit('seek', $event)"
         @like="handleLike"
         @reply="handleOpenReply"

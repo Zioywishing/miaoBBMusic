@@ -1,5 +1,10 @@
+<script lang="ts">
+import type { InjectionKey, Ref } from 'vue'
+
+export const PAGE_SCROLLER_KEY: InjectionKey<Ref<HTMLElement | undefined>> = Symbol('page-scroller')
+</script>
 <script setup lang="ts">
-import { onActivated, ref, watch } from 'vue'
+import { onActivated, provide, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 
 withDefaults(defineProps<{ immersive?: boolean; wide?: boolean; ready?: boolean }>(), { ready: true })
@@ -8,6 +13,8 @@ const path = route.path
 const depth = route.meta.motionDepth ?? 0
 const order = route.meta.motionOrder ?? 0
 const scroller = ref<HTMLElement>()
+provide(PAGE_SCROLLER_KEY, scroller)
+
 let scrollTop = 0
 watch(() => route.path, (_next, previous) => {
   if (previous === path) scrollTop = scroller.value?.scrollTop ?? 0
@@ -16,7 +23,7 @@ onActivated(() => { if (scroller.value) scroller.value.scrollTop = scrollTop })
 </script>
 <template><div ref="scroller" class="page-frame" :class="{ 'is-immersive': immersive, 'is-wide': wide }" :data-page-ready="ready" :data-page-path="path" :data-page-depth="depth" :data-page-order="order"><div class="page-body"><slot /></div></div></template>
 <style scoped>
-.page-frame { position: absolute; inset: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable both-edges; padding: 1.5rem 2.5rem calc(3.5rem + var(--mini-player-offset, 0px)); background: var(--surface); --page-height: calc(100svh - var(--bar-height) - 5rem); }
+.page-frame { position: absolute; inset: 0; overflow: auto; overscroll-behavior: contain; overscroll-behavior-y: contain; scrollbar-gutter: stable both-edges; padding: 1.5rem 2.5rem calc(3.5rem + var(--mini-player-offset, 0px)); background: var(--surface); --page-height: calc(100svh - var(--bar-height) - 5rem); }
 .page-body { width: min(100%, 61rem); min-height: var(--page-height); margin: 0 auto; }
 .is-wide > .page-body { width: min(100%, 78rem); }
 .page-frame.is-immersive { position: fixed; inset: 0; padding: 0; overflow: hidden; scrollbar-gutter: auto; background: transparent; }

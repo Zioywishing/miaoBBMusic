@@ -305,11 +305,21 @@ export class MockNativeTransport implements NativeTransport {
         resumePlayback: true,
         followSystem: true,
         themeMode: 'system',
-        autoNext: true,
+        autoNext: false,
+        autoPlayNext: false,
         playMode: 'order',
         danmaku: { ...DEFAULT_DANMAKU_SETTINGS },
-        subtitleEnabled: true,
+        subtitleEnabled: false,
+        showSubtitles: false,
         subtitlePreferredLan: 'zh-CN',
+        showHomeCategories: false,
+        showSearchDiscovery: false,
+        showDanmaku: false,
+        enableMiniPlayer: true,
+        showComments: true,
+        showRelated: true,
+        showCommentBadges: false,
+        showResumePrompt: false,
       },
       player: null,
       revision: '1',
@@ -448,11 +458,57 @@ export class MockNativeTransport implements NativeTransport {
     } else if (typeof patch.followSystem === 'boolean') {
       next.themeMode = patch.followSystem ? 'system' : 'light'
     }
-    if (typeof patch.autoNext === 'boolean') next.autoNext = patch.autoNext
+    if (typeof patch.autoPlayNext === 'boolean') {
+      next.autoPlayNext = patch.autoPlayNext
+      next.autoNext = patch.autoPlayNext
+    } else if (patch.autoPlayNext === null) {
+      next.autoPlayNext = false
+      next.autoNext = false
+    } else if (typeof patch.autoNext === 'boolean') {
+      next.autoNext = patch.autoNext
+      next.autoPlayNext = patch.autoNext
+    } else if (patch.autoNext === null) {
+      next.autoNext = false
+      next.autoPlayNext = false
+    }
     if (patch.playMode !== undefined && patch.playMode !== null) next.playMode = patch.playMode
     if (patch.danmaku !== undefined && patch.danmaku !== null) next.danmaku = clone(patch.danmaku)
-    if (typeof patch.subtitleEnabled === 'boolean') next.subtitleEnabled = patch.subtitleEnabled
+    if (typeof patch.showSubtitles === 'boolean') {
+      next.showSubtitles = patch.showSubtitles
+      next.subtitleEnabled = patch.showSubtitles
+    } else if (patch.showSubtitles === null) {
+      next.showSubtitles = false
+      next.subtitleEnabled = false
+    } else if (typeof patch.subtitleEnabled === 'boolean') {
+      next.subtitleEnabled = patch.subtitleEnabled
+      next.showSubtitles = patch.subtitleEnabled
+    } else if (patch.subtitleEnabled === null) {
+      next.subtitleEnabled = false
+      next.showSubtitles = false
+    }
     if (typeof patch.subtitlePreferredLan === 'string' && patch.subtitlePreferredLan.trim()) next.subtitlePreferredLan = patch.subtitlePreferredLan.trim()
+    if (typeof patch.showHomeCategories === 'boolean') next.showHomeCategories = patch.showHomeCategories
+    else if (patch.showHomeCategories === null) next.showHomeCategories = false
+    if (typeof patch.showSearchDiscovery === 'boolean') next.showSearchDiscovery = patch.showSearchDiscovery
+    else if (patch.showSearchDiscovery === null) next.showSearchDiscovery = false
+    if (typeof patch.showDanmaku === 'boolean') {
+      next.showDanmaku = patch.showDanmaku
+      if (!patch.showDanmaku && next.danmaku) next.danmaku = { ...next.danmaku, enabled: false }
+      else if (patch.showDanmaku && patch.danmaku === undefined && next.danmaku) next.danmaku = { ...next.danmaku, enabled: true }
+    } else if (patch.showDanmaku === null) {
+      next.showDanmaku = false
+      if (next.danmaku) next.danmaku = { ...next.danmaku, enabled: false }
+    }
+    if (typeof patch.enableMiniPlayer === 'boolean') next.enableMiniPlayer = patch.enableMiniPlayer
+    else if (patch.enableMiniPlayer === null) next.enableMiniPlayer = true
+    if (typeof patch.showComments === 'boolean') next.showComments = patch.showComments
+    else if (patch.showComments === null) next.showComments = true
+    if (typeof patch.showRelated === 'boolean') next.showRelated = patch.showRelated
+    else if (patch.showRelated === null) next.showRelated = true
+    if (typeof patch.showCommentBadges === 'boolean') next.showCommentBadges = patch.showCommentBadges
+    else if (patch.showCommentBadges === null) next.showCommentBadges = false
+    if (typeof patch.showResumePrompt === 'boolean') next.showResumePrompt = patch.showResumePrompt
+    else if (patch.showResumePrompt === null) next.showResumePrompt = false
     this.#snapshot.settings = next
     this.#bump('settings.changed', this.#snapshot.settings)
     return this.#snapshot.settings
