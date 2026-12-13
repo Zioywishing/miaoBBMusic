@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::{Arc,Mutex};
 use miaobb_contracts::generated::{HybridErrorDto,HybridRequestEnvelope,HybridResponseEnvelope};
 use miaobb_native_core::domain::catalog::{CommentItem,DanmakuSendRequest,SubtitleCue,VideoDetail,VideoSummary};
-use miaobb_native_core::infrastructure::{bilibili::{BilibiliError,normalize_image_url,normalize_subtitle_fetch_url},cache::NativeFileCache,media_gateway::NativeMediaGateway,storage::sqlite::{AppSettings,LibraryImportMode,SqliteUserDataStore,StorageError,StoredFavoriteVideo,StoredLoopBookmark,StoredWatchHistoryItem}};
+use miaobb_native_core::infrastructure::{bilibili::{BilibiliError,normalize_image_url,normalize_subtitle_fetch_url},cache::NativeFileCache,media_gateway::NativeMediaGateway,storage::sqlite::{AppSettings,LibraryImportMode,SavedQueueState,SqliteUserDataStore,StorageError,StoredFavoriteVideo,StoredLoopBookmark,StoredWatchHistoryItem}};
 use qrcode::{QrCode,render::svg};
 use serde::Deserialize;
 use serde_json::{Value,json};
@@ -132,7 +132,8 @@ impl NativeHost {
         let part_id=payload["partId"].as_str().ok_or(HostError::InvalidPayload)?;
         let quality=payload["quality"].as_u64().unwrap_or(80) as u32;
         let audio_quality=payload["audioQuality"].as_u64().map(|v|v as u32);
-        let streams=self.source.playback_sources(video_id,part_id,quality,audio_quality).await?;
+        let allow_flac=payload["allowFlac"].as_bool().unwrap_or(true);
+        let streams=self.source.playback_sources_with_options(video_id,part_id,quality,audio_quality,allow_flac).await?;
         let cached=self.state.lock().expect("state lock poisoned").videos.get(video_id).cloned();
         let detail=match cached {Some(detail)=>detail,None=>self.source.detail(video_id).await?};
         let duration=detail.parts.iter().find(|p|p.cid.to_string()==part_id).map(|p|p.duration_ms).unwrap_or(detail.summary.duration_ms);
@@ -147,7 +148,7 @@ impl NativeHost {
         let audio=match streams.audio {Some(stream)=>match register(stream) {Ok(url)=>url,Err(error)=>{self.gateway.unregister(&video);return Err(error);}},None=>video.clone()};
         let id=uuid::Uuid::new_v4().to_string();
         self.native_sources.lock().expect("sources lock poisoned").insert(id.clone(),NativeSource {urls:if audio==video {vec![video.clone()]} else {vec![video.clone(),audio.clone()]}});
-        Ok(json!({"sourceId":id,"videoUrl":video,"audioUrl":audio,"durationMs":duration,"contentIdentity":{"upstream":upstream,"provider":self.config.source_mode.as_deref().unwrap_or("bilibili"),"videoId":video_id,"partId":part_id,"selection":streams.selection},"selection":streams.selection}))
+        Ok(json!({"sourceId":id,"videoUrl":video,"audioUrl":audio,"durationMs":duration,"contentIdentity":{"upstream":upstream,"provider":self.config.source_mode.as_deref().unwrap_or("bilibili"),"videoId":video_id,"partId":part_id,"selection":streams.selection},"selection":streams.selection,"streamInfo":streams.stream_info}))
     }
 
     fn register_plugin_source(&self,_id:&str,method:&str,request:&Value)->Result<Value,HostError> {
@@ -223,7 +224,7 @@ impl NativeHost {
                 "capabilities": [
                     "auth", "search", "favorites", "settings", "plugins",
                     "web-media-pipeline", "feed", "comments", "danmaku", "space", "history",
-                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability"
+                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence"
                 ],
             })),
             "app.getBootstrapSnapshot" => self.bootstrap(),
@@ -281,6 +282,9 @@ impl NativeHost {
             "library.exportJson" => self.library_export_json(),
             "library.exportM3u8" => self.library_export_m3u8(&payload),
             "library.importJson" => self.library_import_json(&payload),
+            "queue.getSaved" => self.queue_get_saved(),
+            "queue.save" => self.queue_save(&payload),
+            "queue.clearSaved" => self.queue_clear_saved(),
             "settings.update" => self.update_settings(&payload),
             "cache.clear" => self.clear_cache(),
             _ => Err(HostError::MethodNotFound),
@@ -2051,6 +2055,86 @@ impl NativeHost {
         }))
     }
 
+    fn queue_get_saved(&self) -> Result<Value, HostError> {
+        let mut saved = self
+            .store
+            .lock()
+            .expect("storage lock poisoned")
+            .load_saved_queue()
+            .map_err(|error| HostError::Storage(error.to_string()))?;
+        for item in &mut saved.items {
+            if let Some(cover) = item.cover_id.as_deref()
+                && (cover.starts_with("https://")
+                    || cover.starts_with("http://")
+                    || cover.starts_with("//"))
+            {
+                let proxied = self.proxy_image(cover);
+                item.cover_id = (!proxied.is_empty()).then_some(proxied);
+            }
+        }
+        serde_json::to_value(saved).map_err(HostError::InvalidRequest)
+    }
+
+    fn queue_save(&self, payload: &Value) -> Result<Value, HostError> {
+        let restore_enabled = {
+            let store = self.store.lock().expect("storage lock poisoned");
+            store
+                .load_settings()
+                .map_err(|error| HostError::Storage(error.to_string()))?
+                .extra
+                .get("restoreQueueOnLaunch")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        };
+        // Law 5 strict zero-persistence invariant: when restoreQueueOnLaunch is OFF (default),
+        // refuse / no-op cleanly so zero queue state is written to disk.
+        if !restore_enabled {
+            return Ok(json!({ "savedCount": 0 }));
+        }
+        let mut state: SavedQueueState =
+            serde_json::from_value(payload.clone()).map_err(|_| HostError::InvalidPayload)?;
+        for item in &mut state.items {
+            let resolved_cover = item
+                .cover_id
+                .as_deref()
+                .and_then(|c| self.resolve_raw_cover_url(c))
+                .or_else(|| {
+                    let guard = self.state.lock().expect("state lock poisoned");
+                    guard.cover_urls.get(&item.video_id).cloned()
+                })
+                .or_else(|| {
+                    item.cover_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|c| {
+                            !c.is_empty()
+                                && !c.starts_with(self.gateway.origin())
+                                && !c.starts_with("http://127.0.0.1:")
+                                && !c.starts_with("http://localhost:")
+                        })
+                        .map(str::to_owned)
+                });
+            item.cover_id = resolved_cover;
+        }
+        let saved_count = self
+            .store
+            .lock()
+            .expect("storage lock poisoned")
+            .save_saved_queue(&state)
+            .map_err(|error| HostError::Storage(error.to_string()))?;
+        Ok(json!({ "savedCount": saved_count }))
+    }
+
+    fn queue_clear_saved(&self) -> Result<Value, HostError> {
+        let cleared = self
+            .store
+            .lock()
+            .expect("storage lock poisoned")
+            .clear_saved_queue()
+            .map_err(|error| HostError::Storage(error.to_string()))?;
+        Ok(json!({ "cleared": cleared }))
+    }
+
     fn update_settings(&self, payload: &Value) -> Result<Value, HostError> {
         let store = self.store.lock().expect("storage lock poisoned");
         let mut settings = store
@@ -2080,6 +2164,14 @@ impl NativeHost {
                 } else if key == "mobileNavPosition" {
                     if let Some(pos) = value.as_str().filter(|v| is_valid_mobile_nav_position(v)) {
                         settings.extra.insert(key.to_owned(), json!(pos));
+                    }
+                } else if key == "preferredVideoQuality" {
+                    if let Some(pref) = value.as_str().filter(|v| is_valid_video_quality_pref(v)) {
+                        settings.extra.insert(key.to_owned(), json!(pref));
+                    }
+                } else if key == "preferredAudioQuality" {
+                    if let Some(pref) = value.as_str().filter(|v| is_valid_audio_quality_pref(v)) {
+                        settings.extra.insert(key.to_owned(), json!(pref));
                     }
                 } else {
                     settings.extra.insert(key.to_owned(), value.clone());
@@ -2162,6 +2254,14 @@ impl NativeHost {
         store
             .save_settings(&settings)
             .map_err(|error| HostError::Storage(error.to_string()))?;
+        if matches!(
+            payload.get("restoreQueueOnLaunch"),
+            Some(Value::Bool(false)) | Some(Value::Null)
+        ) {
+            store
+                .clear_saved_queue()
+                .map_err(|error| HostError::Storage(error.to_string()))?;
+        }
         self.next_revision();
         Ok(settings_dto(&settings))
     }
@@ -2208,6 +2308,7 @@ const SETTINGS_FEATURE_DEFAULTS: &[(&str, bool)] = &[
     ("showCommentBadges", false),
     ("showResumePrompt", false),
     ("showFollowingNav", false),
+    ("restoreQueueOnLaunch", false),
 ];
 
 const SETTINGS_EXTRA_KEYS: &[&str] = &[
@@ -2219,6 +2320,9 @@ const SETTINGS_EXTRA_KEYS: &[&str] = &[
     "subtitlePreferredLan",
     "lastFeedCategory",
     "mobileNavPosition",
+    "preferredVideoQuality",
+    "preferredAudioQuality",
+    "restoreQueueOnLaunch",
     "showHomeCategories",
     "showSearchDiscovery",
     "showDanmaku",
@@ -2251,6 +2355,14 @@ fn is_valid_mobile_nav_position(value: &str) -> bool {
     matches!(value, "auto" | "bottom" | "top")
 }
 
+fn is_valid_video_quality_pref(value: &str) -> bool {
+    matches!(value, "auto" | "2160p" | "1080p60" | "1080p" | "720p" | "480p")
+}
+
+fn is_valid_audio_quality_pref(value: &str) -> bool {
+    matches!(value, "auto" | "flac" | "high" | "standard")
+}
+
 fn is_bool_settings_key(key: &str) -> bool {
     matches!(key, "autoNext" | "subtitleEnabled")
         || SETTINGS_FEATURE_DEFAULTS
@@ -2278,6 +2390,14 @@ fn settings_dto(settings: &AppSettings) -> Value {
                 if let Some(pos) = value.as_str().filter(|v| is_valid_mobile_nav_position(v)) {
                     object.insert(key.to_owned(), json!(pos));
                 }
+            } else if key == "preferredVideoQuality" {
+                if let Some(pref) = value.as_str().filter(|v| is_valid_video_quality_pref(v)) {
+                    object.insert(key.to_owned(), json!(pref));
+                }
+            } else if key == "preferredAudioQuality" {
+                if let Some(pref) = value.as_str().filter(|v| is_valid_audio_quality_pref(v)) {
+                    object.insert(key.to_owned(), json!(pref));
+                }
             } else {
                 object.insert(key.to_owned(), value.clone());
             }
@@ -2285,6 +2405,12 @@ fn settings_dto(settings: &AppSettings) -> Value {
     }
     object
         .entry("mobileNavPosition".to_owned())
+        .or_insert_with(|| json!("auto"));
+    object
+        .entry("preferredVideoQuality".to_owned())
+        .or_insert_with(|| json!("auto"));
+    object
+        .entry("preferredAudioQuality".to_owned())
         .or_insert_with(|| json!("auto"));
     // Resolve canonical defaults + legacy aliases for SQLite records predating Sprint 3.5.
     if !object.contains_key("autoPlayNext") {

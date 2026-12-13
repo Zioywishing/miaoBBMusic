@@ -13,6 +13,7 @@ use miaobb_native_core::infrastructure::http::webpki_client_builder;
 use miaobb_native_core::infrastructure::media_gateway::{
     permits_bilibili_cookie, permits_secure_media_url,
 };
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
 use thiserror::Error;
@@ -44,12 +45,67 @@ pub struct PlayableStream {
     pub quality: u32,
 }
 
+pub const AUDIO_QUALITY_FLAC: u32 = 30251;
+pub const AUDIO_QUALITY_HIGH_AAC: u32 = 30280;
+pub const AUDIO_QUALITY_MED_AAC: u32 = 30232;
+pub const AUDIO_QUALITY_STD_AAC: u32 = 30216;
+
+/// Canonical audio fidelity rank.
+/// Bilibili Hi-Res lossless FLAC carries quality ID `30251`, which is numerically lower than
+/// 192K AAC (`30280`). Mapping `30251` above all standard AAC IDs guarantees FLAC outranks AAC
+/// while preserving monotonic ordering for intermediate/legacy IDs (e.g. `30250`).
+pub fn audio_quality_rank(quality: u32) -> u32 {
+    match quality {
+        AUDIO_QUALITY_FLAC => 40_000,
+        other => other,
+    }
+}
+
+pub fn parse_frame_rate(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = if let Some((num_s, den_s)) = trimmed.split_once('/') {
+        let num: f64 = num_s.trim().parse().ok()?;
+        let den: f64 = den_s.trim().parse().ok()?;
+        if !num.is_finite() || !den.is_finite() || num <= 0.0 || den <= 0.0 {
+            return None;
+        }
+        num / den
+    } else {
+        let val: f64 = trimmed.parse().ok()?;
+        if !val.is_finite() || val <= 0.0 {
+            return None;
+        }
+        val
+    };
+    Some((parsed * 100.0).round() / 100.0)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaStreamInfo {
+    pub video_quality: u32,
+    pub video_codec: String,
+    pub video_codec_label: String,
+    pub video_width: u32,
+    pub video_height: u32,
+    pub fps: Option<f64>,
+    pub video_bitrate_kbps: u32,
+    pub audio_quality: u32,
+    pub audio_codec: String,
+    pub audio_codec_label: String,
+    pub audio_bitrate_kbps: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct PlaybackSources {
     pub video: PlayableStream,
     /// None means a progressive source containing both tracks.
     pub audio: Option<PlayableStream>,
     pub selection: miaobb_contracts::generated::MediaQualitySelection,
+    pub stream_info: Option<MediaStreamInfo>,
 }
 
 #[derive(Debug, Error)]
@@ -102,7 +158,20 @@ pub trait SourceAdapter: Send + Sync {
             },
             video,
             audio: None,
+            stream_info: None,
         })
+    }
+    async fn playback_sources_with_options(
+        &self,
+        video_id: &str,
+        part_id: &str,
+        quality: u32,
+        audio_quality: Option<u32>,
+        allow_flac: bool,
+    ) -> Result<PlaybackSources, SourceError> {
+        let _ = allow_flac;
+        self.playback_sources(video_id, part_id, quality, audio_quality)
+            .await
     }
     async fn download_audio(
         &self,
@@ -272,8 +341,12 @@ fn media_download_request(
 
 impl BilibiliSource {
     pub fn new(session: Option<&str>) -> Result<Self, SourceError> {
+        Self::with_client(BilibiliClient::with_session(session)?)
+    }
+
+    pub fn with_client(client: BilibiliClient) -> Result<Self, SourceError> {
         Ok(Self {
-            client: BilibiliClient::with_session(session)?,
+            client,
             download_client: webpki_client_builder()
                 .user_agent("Mozilla/5.0 miaoBBMusic/0.1")
                 .connect_timeout(std::time::Duration::from_secs(10))
@@ -378,6 +451,18 @@ impl SourceAdapter for BilibiliSource {
         quality: u32,
         audio_quality: Option<u32>,
     ) -> Result<PlaybackSources, SourceError> {
+        self.playback_sources_with_options(video_id, part_id, quality, audio_quality, true)
+            .await
+    }
+
+    async fn playback_sources_with_options(
+        &self,
+        video_id: &str,
+        part_id: &str,
+        quality: u32,
+        audio_quality: Option<u32>,
+        allow_flac: bool,
+    ) -> Result<PlaybackSources, SourceError> {
         let cid = part_id
             .parse::<u64>()
             .map_err(|_| SourceError::PartNotFound)?;
@@ -396,27 +481,36 @@ impl SourceAdapter for BilibiliSource {
             audio_qualities: streams
                 .audio
                 .iter()
-                .filter(|s| s.codecs == "mp4a.40.2")
+                .filter(|s| supported_audio_codec(&s.codecs, s.quality, allow_flac))
                 .map(|s| s.quality)
                 .collect(),
             ..Default::default()
         };
         selection.video_qualities.sort_unstable();
         selection.video_qualities.dedup();
-        selection.audio_qualities.sort_unstable();
+        selection
+            .audio_qualities
+            .sort_unstable_by_key(|&q| audio_quality_rank(q));
         selection.audio_qualities.dedup();
-        let (video, audio) = select_playback_tracks(streams, quality, audio_quality)?;
+        let (video, audio) =
+            select_playback_tracks_with_options(streams, quality, audio_quality, allow_flac)?;
         selection.video_quality = video.quality;
         selection.audio_quality = audio.quality;
+        let stream_info = Some(build_stream_info(&video, &audio));
         let wrap = |stream: miaobb_native_core::domain::catalog::MediaStream,
-                    content_type: &str| {
+                    default_content_type: &str| {
             let cookie_header = reqwest::Url::parse(&stream.url)
                 .ok()
                 .filter(permits_bilibili_cookie)
                 .and_then(|_| self.session());
+            let content_type = if stream.mime_type.trim().is_empty() {
+                default_content_type.to_owned()
+            } else {
+                stream.mime_type
+            };
             PlayableStream {
                 url: stream.url,
-                content_type: content_type.into(),
+                content_type,
                 cookie_header,
                 bytes: None,
                 quality: stream.quality,
@@ -426,6 +520,7 @@ impl SourceAdapter for BilibiliSource {
             video: wrap(video, "video/mp4"),
             audio: Some(wrap(audio, "audio/mp4")),
             selection,
+            stream_info,
         })
     }
 
@@ -443,10 +538,12 @@ impl SourceAdapter for BilibiliSource {
             .client
             .get_play_streams(video_id, cid, 80, &signer)
             .await?;
+        // Prefer compact stereo AAC tracks for offline vocal separation downloads.
         let stream = streams
             .audio
             .into_iter()
-            .max_by_key(|stream| stream.quality)
+            .filter(|stream| supported_audio_codec(&stream.codecs, stream.quality, false))
+            .max_by_key(|stream| (audio_quality_rank(stream.quality), u8::from(stream.codecs == "mp4a.40.2")))
             .ok_or(SourceError::PartNotFound)?;
         let session = self.session();
         let mut response =
@@ -486,8 +583,8 @@ impl SourceAdapter for BilibiliSource {
         let stream = streams
             .audio
             .into_iter()
-            .filter(|stream| stream.codecs == "mp4a.40.2")
-            .max_by_key(|stream| stream.quality)
+            .filter(|stream| supported_audio_codec(&stream.codecs, stream.quality, false))
+            .max_by_key(|stream| (audio_quality_rank(stream.quality), u8::from(stream.codecs == "mp4a.40.2")))
             .ok_or(SourceError::UnsupportedCodec)?;
         let session = self.session();
         let urls: Vec<_> = std::iter::once(stream.url)
@@ -814,11 +911,93 @@ async fn download_response_to(
     result
 }
 
-fn supported_video_codec(codec:&str)->bool {codec.starts_with("avc1.") || codec.starts_with("hev1.") || codec.starts_with("hvc1.")}
+fn supported_video_codec(codec: &str) -> bool {
+    codec.starts_with("avc1.") || codec.starts_with("hev1.") || codec.starts_with("hvc1.")
+}
+
+fn is_flac_codec(codec: &str) -> bool {
+    codec.eq_ignore_ascii_case("flac")
+}
+
+fn is_dolby_or_multichannel_codec(codec: &str) -> bool {
+    let lower = codec.to_ascii_lowercase();
+    lower.starts_with("ec-3")
+        || lower.starts_with("ac-3")
+        || lower.contains("atmos")
+        || lower.contains("dolby")
+}
+
+fn supported_audio_codec(codec: &str, quality: u32, allow_flac: bool) -> bool {
+    if codec == "mp4a.40.2" || codec == "mp4a.40.5" {
+        return true;
+    }
+    if allow_flac && (quality == AUDIO_QUALITY_FLAC || is_flac_codec(codec)) {
+        return !is_dolby_or_multichannel_codec(codec);
+    }
+    false
+}
+
+fn video_codec_label(codec: &str) -> String {
+    if codec.starts_with("avc1.") {
+        "H.264 (AVC)".into()
+    } else if codec.starts_with("hev1.") || codec.starts_with("hvc1.") {
+        "H.265 (HEVC)".into()
+    } else {
+        codec.to_owned()
+    }
+}
+
+fn audio_codec_label(codec: &str, quality: u32) -> String {
+    if quality == AUDIO_QUALITY_FLAC || is_flac_codec(codec) {
+        "Hi-Res FLAC".into()
+    } else if codec == "mp4a.40.2" {
+        "AAC-LC".into()
+    } else if codec == "mp4a.40.5" {
+        "HE-AAC".into()
+    } else {
+        codec.to_owned()
+    }
+}
+
+fn build_stream_info(
+    video: &miaobb_native_core::domain::catalog::MediaStream,
+    audio: &miaobb_native_core::domain::catalog::MediaStream,
+) -> MediaStreamInfo {
+    MediaStreamInfo {
+        video_quality: video.quality,
+        video_codec: video.codecs.clone(),
+        video_codec_label: video_codec_label(&video.codecs),
+        video_width: video.width,
+        video_height: video.height,
+        fps: parse_frame_rate(&video.frame_rate),
+        video_bitrate_kbps: (video.bandwidth / 1_000).min(u64::from(u32::MAX)) as u32,
+        audio_quality: audio.quality,
+        audio_codec: audio.codecs.clone(),
+        audio_codec_label: audio_codec_label(&audio.codecs, audio.quality),
+        audio_bitrate_kbps: (audio.bandwidth / 1_000).min(u64::from(u32::MAX)) as u32,
+    }
+}
+
+#[cfg(test)]
 fn select_playback_tracks(
     streams: miaobb_native_core::domain::catalog::PlayStreams,
     quality: u32,
     audio_quality: Option<u32>,
+) -> Result<
+    (
+        miaobb_native_core::domain::catalog::MediaStream,
+        miaobb_native_core::domain::catalog::MediaStream,
+    ),
+    SourceError,
+> {
+    select_playback_tracks_with_options(streams, quality, audio_quality, true)
+}
+
+fn select_playback_tracks_with_options(
+    streams: miaobb_native_core::domain::catalog::PlayStreams,
+    quality: u32,
+    audio_quality: Option<u32>,
+    allow_flac: bool,
 ) -> Result<
     (
         miaobb_native_core::domain::catalog::MediaStream,
@@ -831,28 +1010,38 @@ fn select_playback_tracks(
         .into_iter()
         .filter(|s| supported_video_codec(&s.codecs))
         .collect();
-    video.sort_by_key(|s| (s.quality,u8::from(s.codecs.starts_with("avc1."))));
+    video.sort_by_key(|s| (s.quality, u8::from(s.codecs.starts_with("avc1.")), s.bandwidth));
+    if video.is_empty() {
+        return Err(SourceError::UnsupportedCodec);
+    }
     let selected = video
         .iter()
         .rposition(|s| s.quality <= quality)
         .unwrap_or(0);
-    if video.is_empty() {
-        return Err(SourceError::UnsupportedCodec);
-    }
     let video = video.remove(selected);
+
     let mut audio: Vec<_> = streams
         .audio
         .into_iter()
-        .filter(|s| s.codecs == "mp4a.40.2")
+        .filter(|s| supported_audio_codec(&s.codecs, s.quality, allow_flac))
         .collect();
-    audio.sort_by_key(|s| s.quality);
+    audio.sort_by_key(|s| {
+        (
+            audio_quality_rank(s.quality),
+            u8::from(s.codecs == "mp4a.40.2"),
+            s.bandwidth,
+        )
+    });
     if audio.is_empty() {
         return Err(SourceError::UnsupportedCodec);
     }
-    let requested = audio_quality.filter(|q| *q != 0).unwrap_or(u32::MAX);
+    let requested_rank = audio_quality
+        .filter(|q| *q != 0)
+        .map(audio_quality_rank)
+        .unwrap_or(u32::MAX);
     let selected = audio
         .iter()
-        .rposition(|s| s.quality <= requested)
+        .rposition(|s| audio_quality_rank(s.quality) <= requested_rank)
         .unwrap_or(0);
     let audio = audio.remove(selected);
     Ok((video, audio))
@@ -870,6 +1059,7 @@ mod tests {
             codecs: codecs.into(),
             url: "https://example.com/track".into(),
             backup_urls: vec![],
+            ..Default::default()
         };
         let (video, audio) = super::select_playback_tracks(
             PlayStreams {
@@ -904,6 +1094,7 @@ mod tests {
             codecs: codecs.into(),
             url: "https://example.com/track".into(),
             backup_urls: vec![],
+            ..Default::default()
         };
         for (requested, expected) in [
             (None, 30280),
@@ -1102,5 +1293,106 @@ mod tests {
         server.abort();
         assert!(matches!(result, Ok(Err(super::SourceError::Cancelled))));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn flac_30251_outranks_aac_30280_and_respects_allow_flac_flag() {
+        use miaobb_native_core::domain::catalog::{MediaStream, PlayStreams};
+
+        assert!(
+            super::audio_quality_rank(super::AUDIO_QUALITY_STD_AAC)
+                < super::audio_quality_rank(super::AUDIO_QUALITY_MED_AAC)
+        );
+        assert!(
+            super::audio_quality_rank(super::AUDIO_QUALITY_MED_AAC)
+                < super::audio_quality_rank(super::AUDIO_QUALITY_HIGH_AAC)
+        );
+        assert!(
+            super::audio_quality_rank(super::AUDIO_QUALITY_HIGH_AAC)
+                < super::audio_quality_rank(super::AUDIO_QUALITY_FLAC)
+        );
+
+        let stream = |quality, codecs: &str, bw: u64| MediaStream {
+            quality,
+            codecs: codecs.into(),
+            url: format!("https://example.com/audio/{quality}"),
+            bandwidth: bw,
+            ..Default::default()
+        };
+        let make_streams = || PlayStreams {
+            video: vec![MediaStream {
+                quality: 120,
+                codecs: "hev1.1.6.L150".into(),
+                url: "https://example.com/video/4k".into(),
+                width: 3840,
+                height: 2160,
+                bandwidth: 12_500_000,
+                frame_rate: "60000/1001".into(),
+                ..Default::default()
+            }],
+            audio: vec![
+                stream(30216, "mp4a.40.2", 64_000),
+                stream(30232, "mp4a.40.2", 132_000),
+                stream(30280, "mp4a.40.2", 192_000),
+                stream(30251, "fLaC", 1_650_000),
+                stream(30255, "ec-3", 768_000),
+                stream(30256, "ac-3", 384_000),
+            ],
+        };
+
+        // Auto (None) + allow_flac=true selects 30251 Hi-Res FLAC over 30280 AAC!
+        let (v_auto, a_auto) =
+            super::select_playback_tracks_with_options(make_streams(), 120, None, true).unwrap();
+        assert_eq!(v_auto.quality, 120);
+        assert_eq!(a_auto.quality, 30251);
+        let info = super::build_stream_info(&v_auto, &a_auto);
+        assert_eq!(info.video_codec_label, "H.265 (HEVC)");
+        assert_eq!(info.video_width, 3840);
+        assert_eq!(info.video_height, 2160);
+        assert_eq!(info.fps, Some(59.94));
+        assert_eq!(info.video_bitrate_kbps, 12_500);
+        assert_eq!(info.audio_quality, 30251);
+        assert_eq!(info.audio_codec_label, "Hi-Res FLAC");
+        assert_eq!(info.audio_bitrate_kbps, 1_650);
+
+        // Requesting 30280 explicitly does NOT overshoot to 30251 FLAC
+        let (_, a_192) =
+            super::select_playback_tracks_with_options(make_streams(), 120, Some(30280), true)
+                .unwrap();
+        assert_eq!(a_192.quality, 30280);
+
+        // allow_flac=false excludes 30251 even when auto or 30251 is requested, falling back to 30280 AAC
+        let (_, a_no_flac_auto) =
+            super::select_playback_tracks_with_options(make_streams(), 120, None, false).unwrap();
+        assert_eq!(a_no_flac_auto.quality, 30280);
+        let (_, a_no_flac_explicit) =
+            super::select_playback_tracks_with_options(make_streams(), 120, Some(30251), false)
+                .unwrap();
+        assert_eq!(a_no_flac_explicit.quality, 30280);
+
+        // Dolby E-AC-3 / AC-3 are strictly excluded even when they are the only streams
+        let dolby_only = PlayStreams {
+            video: vec![stream(80, "avc1.640028", 3_000_000)],
+            audio: vec![
+                stream(30255, "ec-3", 768_000),
+                stream(30251, "ec-3", 768_000),
+                stream(30256, "ac-3", 384_000),
+            ],
+        };
+        assert!(matches!(
+            super::select_playback_tracks_with_options(dolby_only, 80, None, true),
+            Err(super::SourceError::UnsupportedCodec)
+        ));
+    }
+
+    #[test]
+    fn parse_frame_rate_handles_decimal_rational_and_invalid_strings() {
+        assert_eq!(super::parse_frame_rate("60"), Some(60.0));
+        assert_eq!(super::parse_frame_rate("29.97"), Some(29.97));
+        assert_eq!(super::parse_frame_rate("30000/1001"), Some(29.97));
+        assert_eq!(super::parse_frame_rate("60000/1001"), Some(59.94));
+        assert_eq!(super::parse_frame_rate("0"), None);
+        assert_eq!(super::parse_frame_rate("30/0"), None);
+        assert_eq!(super::parse_frame_rate(""), None);
     }
 }

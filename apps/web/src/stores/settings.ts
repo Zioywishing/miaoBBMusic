@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import type { AppSettings, FeatureSwitchKey, MobileNavPosition, ThemeMode } from '@/types/app'
+import type { AppSettings, FeatureSwitchKey, MobileNavPosition, PreferredAudioQuality, PreferredVideoQuality, ThemeMode } from '@/types/app'
 import type { FeedCategory } from '@/types/feed'
 import { DEFAULT_DANMAKU_SETTINGS, type DanmakuSettings } from '@/types/danmaku'
 import type { PlayMode } from '@/types/queue'
@@ -16,6 +16,7 @@ export const DEFAULT_FEATURE_SWITCHES: Readonly<Record<FeatureSwitchKey, boolean
   showCommentBadges: false,
   showResumePrompt: false,
   showFollowingNav: false,
+  restoreQueueOnLaunch: false,
 })
 
 function cloneDanmaku(source?: Partial<DanmakuSettings>): DanmakuSettings {
@@ -48,6 +49,9 @@ export function createDefaultSettings(): AppSettings {
     showFollowingNav: DEFAULT_FEATURE_SWITCHES.showFollowingNav,
     lastFeedCategory: 'rcmd',
     mobileNavPosition: 'auto',
+    preferredVideoQuality: 'auto',
+    preferredAudioQuality: 'auto',
+    restoreQueueOnLaunch: DEFAULT_FEATURE_SWITCHES.restoreQueueOnLaunch,
   }
 }
 
@@ -71,6 +75,27 @@ function normalizeFeedCategory(value: unknown, fallback: FeedCategory): FeedCate
 
 function normalizeMobileNavPosition(value: unknown, fallback: MobileNavPosition): MobileNavPosition {
   if (value === 'auto' || value === 'bottom' || value === 'top') return value
+  return fallback
+}
+
+function normalizePreferredVideoQuality(value: unknown, fallback: PreferredVideoQuality): PreferredVideoQuality {
+  if (
+    value === 'auto'
+    || value === '2160p'
+    || value === '1080p60'
+    || value === '1080p'
+    || value === '720p'
+    || value === '480p'
+  ) {
+    return value
+  }
+  return fallback
+}
+
+function normalizePreferredAudioQuality(value: unknown, fallback: PreferredAudioQuality): PreferredAudioQuality {
+  if (value === 'auto' || value === 'flac' || value === 'high' || value === 'standard') {
+    return value
+  }
   return fallback
 }
 
@@ -195,6 +220,9 @@ export function normalizeSettings(
     showFollowingNav: typeof input.showFollowingNav === 'boolean' ? input.showFollowingNav : base.showFollowingNav,
     lastFeedCategory: normalizeFeedCategory(input.lastFeedCategory, base.lastFeedCategory),
     mobileNavPosition: normalizeMobileNavPosition(input.mobileNavPosition, base.mobileNavPosition),
+    preferredVideoQuality: normalizePreferredVideoQuality(input.preferredVideoQuality, base.preferredVideoQuality),
+    preferredAudioQuality: normalizePreferredAudioQuality(input.preferredAudioQuality, base.preferredAudioQuality),
+    restoreQueueOnLaunch: typeof input.restoreQueueOnLaunch === 'boolean' ? input.restoreQueueOnLaunch : base.restoreQueueOnLaunch,
   }
 }
 
@@ -214,6 +242,9 @@ export const useSettingsStore = defineStore('settings', {
     showFollowingNav: (state): boolean => state.settings.showFollowingNav,
     lastFeedCategory: (state): FeedCategory => state.settings.lastFeedCategory,
     mobileNavPosition: (state): MobileNavPosition => state.settings.mobileNavPosition,
+    preferredVideoQuality: (state): PreferredVideoQuality => state.settings.preferredVideoQuality,
+    preferredAudioQuality: (state): PreferredAudioQuality => state.settings.preferredAudioQuality,
+    restoreQueueOnLaunch: (state): boolean => state.settings.restoreQueueOnLaunch,
   },
   actions: {
     hydrate(settings: Partial<AppSettings>) {

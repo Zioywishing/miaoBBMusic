@@ -12,7 +12,11 @@ use miaobb_native_core::domain::catalog::{
 };
 use miaobb_native_core::infrastructure::bilibili::QrLogin;
 
-use crate::source::{LoginState, PlayableStream, SourceAdapter, SourceError, SourceUser};
+use crate::source::{
+    AUDIO_QUALITY_FLAC, AUDIO_QUALITY_HIGH_AAC, AUDIO_QUALITY_MED_AAC, AUDIO_QUALITY_STD_AAC,
+    LoginState, MediaStreamInfo, PlayableStream, PlaybackSources, SourceAdapter, SourceError,
+    SourceUser, audio_quality_rank,
+};
 
 pub struct FixtureSource {
     media: Option<std::path::PathBuf>,
@@ -157,6 +161,88 @@ impl SourceAdapter for FixtureSource {
             cookie_header: None,
             bytes: Some(fixture_wav()),
             quality: 64,
+        })
+    }
+
+    async fn playback_sources(
+        &self,
+        video_id: &str,
+        part_id: &str,
+        quality: u32,
+        audio_quality: Option<u32>,
+    ) -> Result<PlaybackSources, SourceError> {
+        self.playback_sources_with_options(video_id, part_id, quality, audio_quality, true)
+            .await
+    }
+
+    async fn playback_sources_with_options(
+        &self,
+        video_id: &str,
+        part_id: &str,
+        quality: u32,
+        audio_quality: Option<u32>,
+        allow_flac: bool,
+    ) -> Result<PlaybackSources, SourceError> {
+        let video = self.playable(video_id, part_id, quality).await?;
+        let video_qualities = vec![32, 64, 80, 116, 120];
+        let selected_video_q = video_qualities
+            .iter()
+            .copied()
+            .rfind(|&q| q <= quality)
+            .unwrap_or(64);
+        let mut audio_qualities = vec![
+            AUDIO_QUALITY_STD_AAC,
+            AUDIO_QUALITY_MED_AAC,
+            AUDIO_QUALITY_HIGH_AAC,
+        ];
+        if allow_flac {
+            audio_qualities.push(AUDIO_QUALITY_FLAC);
+        }
+        audio_qualities.sort_unstable_by_key(|&q| audio_quality_rank(q));
+        let requested_audio_rank = audio_quality
+            .filter(|q| *q != 0)
+            .map(audio_quality_rank)
+            .unwrap_or(u32::MAX);
+        let selected_audio_q = audio_qualities
+            .iter()
+            .copied()
+            .rfind(|&q| audio_quality_rank(q) <= requested_audio_rank)
+            .unwrap_or(AUDIO_QUALITY_HIGH_AAC);
+        let (video_width, video_height, fps, video_bitrate_kbps) = match selected_video_q {
+            120 => (3840, 2160, Some(60.0), 12_000),
+            116 => (1920, 1080, Some(60.0), 6_000),
+            80 => (1920, 1080, Some(30.0), 3_500),
+            64 => (1280, 720, Some(30.0), 1_800),
+            _ => (854, 480, Some(30.0), 900),
+        };
+        let (audio_codec, audio_codec_label, audio_bitrate_kbps) = match selected_audio_q {
+            AUDIO_QUALITY_FLAC => ("fLaC", "Hi-Res FLAC", 1_536),
+            AUDIO_QUALITY_HIGH_AAC => ("mp4a.40.2", "AAC-LC", 192),
+            AUDIO_QUALITY_MED_AAC => ("mp4a.40.2", "AAC-LC", 132),
+            _ => ("mp4a.40.2", "AAC-LC", 64),
+        };
+        Ok(PlaybackSources {
+            selection: miaobb_contracts::generated::MediaQualitySelection {
+                video_quality: selected_video_q,
+                audio_quality: selected_audio_q,
+                video_qualities,
+                audio_qualities,
+            },
+            video,
+            audio: None,
+            stream_info: Some(MediaStreamInfo {
+                video_quality: selected_video_q,
+                video_codec: "avc1.640028".into(),
+                video_codec_label: "H.264 (AVC)".into(),
+                video_width,
+                video_height,
+                fps,
+                video_bitrate_kbps,
+                audio_quality: selected_audio_q,
+                audio_codec: audio_codec.into(),
+                audio_codec_label: audio_codec_label.into(),
+                audio_bitrate_kbps,
+            }),
         })
     }
 

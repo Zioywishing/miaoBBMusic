@@ -8,6 +8,8 @@ export type JobStatus = 'queued' | 'running' | 'completed' | 'cancelled' | 'fail
 export type ThemeMode = 'system' | 'light' | 'dark'
 export type MobileNavPosition = 'auto' | 'bottom' | 'top'
 export type PracticeStudioTab = 'plugins' | 'loop' | 'lyrics' | 'sleep'
+export type PreferredVideoQuality = 'auto' | '2160p' | '1080p60' | '1080p' | '720p' | '480p'
+export type PreferredAudioQuality = 'auto' | 'flac' | 'high' | 'standard'
 export type SearchTab = 'video' | 'user'
 export type SearchOrder = 'totalrank' | 'click' | 'pubdate' | 'dm' | 'stow'
 export type SearchVideoOrder = SearchOrder
@@ -182,6 +184,7 @@ export type FeatureSwitchKey =
   | 'showCommentBadges'
   | 'showResumePrompt'
   | 'showFollowingNav'
+  | 'restoreQueueOnLaunch'
 
 export interface AppSettings {
   resumePlayback: boolean
@@ -205,6 +208,9 @@ export interface AppSettings {
   showFollowingNav: boolean
   lastFeedCategory: FeedCategory
   mobileNavPosition: MobileNavPosition
+  preferredVideoQuality: PreferredVideoQuality
+  preferredAudioQuality: PreferredAudioQuality
+  restoreQueueOnLaunch: boolean
 }
 
 export type SettingsState = AppSettings
@@ -269,4 +275,5 @@ export interface MediaPlayerExposed {
   toggleMiniMode?: () => Promise<void>
   startSimilarRadio?: () => void | Promise<void>
   stopSimilarRadio?: () => void
+  moveQueueItem?: (fromIndex: number, toIndex: number) => void
 }

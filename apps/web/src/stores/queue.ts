@@ -1,7 +1,11 @@
 import { defineStore } from 'pinia'
-import type { PlayMode, QueueItem } from '@/types/queue'
+import { MAX_SAVED_QUEUE_ITEMS, type PlayMode, type QueueItem, type SavedQueueState } from '@/types/queue'
+
+export { MAX_SAVED_QUEUE_ITEMS }
+export type { SavedQueueState }
 
 const PLAY_MODE_ORDER: readonly PlayMode[] = ['order', 'loop', 'single', 'shuffle']
+const VALID_PLAY_MODES = new Set<PlayMode>(PLAY_MODE_ORDER)
 const MAX_RADIO_SEEN_IDS = 120
 const MAX_RADIO_APPEND = 10
 const RADIO_TRIM_INDEX_THRESHOLD = 30
@@ -26,17 +30,21 @@ function pickShuffleIndex(length: number, currentIndex: number, random: () => nu
   return candidate >= currentIndex ? candidate + 1 : candidate
 }
 
-function appendBoundedIds(existing: string[], additions: string[]): string[] {
+function appendBoundedIds(existing: string[], additions: string[], max = MAX_RADIO_SEEN_IDS): string[] {
   const seen = new Set(existing)
-  const merged = [...existing]
+  const next = [...existing]
   for (const id of additions) {
     if (!id || seen.has(id)) continue
     seen.add(id)
-    merged.push(id)
+    next.push(id)
   }
-  return merged.length > MAX_RADIO_SEEN_IDS
-    ? merged.slice(merged.length - MAX_RADIO_SEEN_IDS)
-    : merged
+  return next.length > max ? next.slice(next.length - max) : next
+}
+
+function normalizePlayMode(mode: unknown): PlayMode {
+  return typeof mode === 'string' && VALID_PLAY_MODES.has(mode as PlayMode)
+    ? (mode as PlayMode)
+    : 'order'
 }
 
 export const useQueueStore = defineStore('queue', {
@@ -49,6 +57,7 @@ export const useQueueStore = defineStore('queue', {
     radioSeedVideoId: string | null
     radioSeedTitle: string
     radioSeenIds: string[]
+    revision: number
   } => ({
     items: [],
     currentIndex: -1,
@@ -58,6 +67,7 @@ export const useQueueStore = defineStore('queue', {
     radioSeedVideoId: null,
     radioSeedTitle: '',
     radioSeenIds: [],
+    revision: 0,
   }),
   getters: {
     currentItem: (state): QueueItem | null =>
@@ -92,6 +102,7 @@ export const useQueueStore = defineStore('queue', {
       this.radioSeedVideoId = seedItem.videoId
       this.radioSeedTitle = seedItem.title
       this.radioSeenIds = appendBoundedIds([], this.items.map((item) => item.videoId))
+      this.revision += 1
     },
     appendRadioItems(incoming: QueueItem[]): number {
       if (!this.radioActive) return 0
@@ -106,31 +117,90 @@ export const useQueueStore = defineStore('queue', {
         fresh.push({ ...item })
         if (fresh.length >= MAX_RADIO_APPEND) break
       }
+      let mutated = false
       if (fresh.length > 0) {
         this.items.push(...fresh)
         this.radioSeenIds = appendBoundedIds(
           this.radioSeenIds,
           fresh.map((item) => item.videoId),
         )
+        mutated = true
       }
       if (this.currentIndex > RADIO_TRIM_INDEX_THRESHOLD) {
         const dropCount = this.currentIndex - RADIO_KEEP_BEHIND_COUNT
         this.items.splice(0, dropCount)
         this.currentIndex -= dropCount
+        mutated = true
+      }
+      if (mutated) {
+        this.revision += 1
       }
       return fresh.length
     },
     appendRadioTracks(incoming: QueueItem[]): number {
       return this.appendRadioItems(incoming)
     },
+    hydrateSaved(
+      savedOrItems: SavedQueueState | QueueItem[],
+      currentIndexArg?: number,
+      playModeArg?: PlayMode,
+    ) {
+      const rawItems = Array.isArray(savedOrItems) ? savedOrItems : savedOrItems.items
+      const rawIndex = Array.isArray(savedOrItems)
+        ? (currentIndexArg ?? -1)
+        : savedOrItems.currentIndex
+      const rawMode = Array.isArray(savedOrItems) ? playModeArg : savedOrItems.playMode
+
+      const sanitized = (rawItems ?? [])
+        .filter((item) => Boolean(item && typeof item.videoId === 'string' && item.videoId.trim()))
+        .slice(0, MAX_SAVED_QUEUE_ITEMS)
+        .map((item) => ({
+          videoId: item.videoId.trim(),
+          partId: typeof item.partId === 'string' ? item.partId : '',
+          title: typeof item.title === 'string' ? item.title : item.videoId.trim(),
+          authorName: typeof item.authorName === 'string' ? item.authorName : '',
+          authorId: item.authorId ?? null,
+          coverId: item.coverId,
+          durationMs:
+            typeof item.durationMs === 'number' && Number.isFinite(item.durationMs)
+              ? Math.max(0, Math.floor(item.durationMs))
+              : 0,
+        }))
+
+      this.stopRadio()
+      this.items = sanitized
+      if (!sanitized.length) {
+        this.currentIndex = -1
+      } else {
+        const parsedIndex = Number.isInteger(rawIndex) ? rawIndex : -1
+        this.currentIndex = Math.max(-1, Math.min(parsedIndex, sanitized.length - 1))
+      }
+      if (rawMode !== undefined) {
+        this.playMode = normalizePlayMode(rawMode)
+      }
+      // Intentionally does NOT bump revision to avoid echo-writing hydrated state back to SQLite.
+    },
+    toSavedState(): SavedQueueState {
+      const items = this.items.slice(0, MAX_SAVED_QUEUE_ITEMS).map((item) => ({ ...item }))
+      const currentIndex = items.length
+        ? Math.max(-1, Math.min(this.currentIndex, items.length - 1))
+        : -1
+      return {
+        items,
+        currentIndex,
+        playMode: this.playMode,
+      }
+    },
     setQueue(items: QueueItem[], startIndex = 0) {
       this.stopRadio()
       this.items = items.map((item) => ({ ...item }))
       if (!this.items.length) {
         this.currentIndex = -1
+        this.revision += 1
         return
       }
       this.currentIndex = Math.max(0, Math.min(startIndex, this.items.length - 1))
+      this.revision += 1
     },
     replaceQueue(items: QueueItem[], startIndex = 0) {
       this.setQueue(items, startIndex)
@@ -146,6 +216,7 @@ export const useQueueStore = defineStore('queue', {
       if (this.currentIndex === -1) {
         this.currentIndex = 0
       }
+      this.revision += 1
     },
     enqueueAll(items: QueueItem[]) {
       for (const item of items) {
@@ -156,6 +227,7 @@ export const useQueueStore = defineStore('queue', {
       const nextItem: QueueItem = { ...item }
       if (!this.items.length) {
         this.items.push(nextItem)
+        this.revision += 1
         // Keep currentIndex = -1 so hasNext === true and nextItem() returns this item immediately
         return
       }
@@ -168,6 +240,7 @@ export const useQueueStore = defineStore('queue', {
             ...nextItem,
             partId: nextItem.partId || current.partId,
           }
+          this.revision += 1
           return
         }
         const [existing] = this.items.splice(existingIndex, 1)
@@ -180,6 +253,7 @@ export const useQueueStore = defineStore('queue', {
       }
       const insertIndex = Math.max(0, Math.min(this.currentIndex + 1, this.items.length))
       this.items.splice(insertIndex, 0, nextItem)
+      this.revision += 1
     },
     removeAt(index: number) {
       if (index < 0 || index >= this.items.length) return
@@ -191,12 +265,24 @@ export const useQueueStore = defineStore('queue', {
       } else if (this.currentIndex >= this.items.length) {
         this.currentIndex = this.items.length - 1
       }
+      this.revision += 1
     },
-    moveItem(fromIndex: number, toIndex: number) {
+    moveItem(fromIndex: number, toIndex: number): boolean {
       const len = this.items.length
-      if (fromIndex < 0 || fromIndex >= len || toIndex < 0 || toIndex >= len || fromIndex === toIndex) return
+      if (
+        !Number.isInteger(fromIndex) ||
+        !Number.isInteger(toIndex) ||
+        fromIndex === toIndex ||
+        fromIndex < 0 ||
+        toIndex < 0 ||
+        fromIndex >= len ||
+        toIndex >= len
+      ) {
+        return false
+      }
       const [moved] = this.items.splice(fromIndex, 1)
-      this.items.splice(toIndex, 0, moved!)
+      if (!moved) return false
+      this.items.splice(toIndex, 0, moved)
       if (this.currentIndex === fromIndex) {
         this.currentIndex = toIndex
       } else if (fromIndex < this.currentIndex && toIndex >= this.currentIndex) {
@@ -204,22 +290,37 @@ export const useQueueStore = defineStore('queue', {
       } else if (fromIndex > this.currentIndex && toIndex <= this.currentIndex) {
         this.currentIndex += 1
       }
+      this.revision += 1
+      return true
     },
     clear() {
       this.stopRadio()
       this.items = []
       this.currentIndex = -1
+      this.revision += 1
+    },
+    setCurrentIndex(index: number) {
+      if (!Number.isInteger(index) || index < -1 || index >= this.items.length) return
+      if (this.currentIndex === index) return
+      this.currentIndex = index
+      this.revision += 1
     },
     setCurrentByVideo(videoId: string, partId?: string): boolean {
       const index = this.items.findIndex((item) =>
         partId !== undefined ? item.videoId === videoId && item.partId === partId : item.videoId === videoId,
       )
       if (index < 0) return false
-      this.currentIndex = index
+      if (this.currentIndex !== index) {
+        this.currentIndex = index
+        this.revision += 1
+      }
       return true
     },
     setPlayMode(mode: PlayMode) {
-      this.playMode = mode
+      const normalized = normalizePlayMode(mode)
+      if (this.playMode === normalized) return
+      this.playMode = normalized
+      this.revision += 1
     },
     setAutoNext(enabled: boolean) {
       this.autoNext = enabled
@@ -227,41 +328,51 @@ export const useQueueStore = defineStore('queue', {
     cyclePlayMode(): PlayMode {
       const nextIndex = (PLAY_MODE_ORDER.indexOf(this.playMode) + 1) % PLAY_MODE_ORDER.length
       this.playMode = PLAY_MODE_ORDER[nextIndex]!
+      this.revision += 1
       return this.playMode
     },
     nextItem(options: { manual?: boolean; random?: () => number } = {}): QueueItem | null {
       const len = this.items.length
       if (!len) return null
+      const prev = this.currentIndex
       if (this.playMode === 'single' && !options.manual) {
         const index = this.currentIndex >= 0 ? this.currentIndex : 0
         this.currentIndex = index
+        if (this.currentIndex !== prev) this.revision += 1
         return this.items[index]!
       }
       if (this.playMode === 'shuffle') {
         this.currentIndex = pickShuffleIndex(len, this.currentIndex, options.random ?? Math.random)
+        if (this.currentIndex !== prev) this.revision += 1
         return this.items[this.currentIndex]!
       }
       if (this.playMode === 'loop' || this.playMode === 'single') {
         this.currentIndex = (this.currentIndex + 1) % len
+        if (this.currentIndex !== prev) this.revision += 1
         return this.items[this.currentIndex]!
       }
       if (this.currentIndex + 1 >= len) return null
       this.currentIndex += 1
+      this.revision += 1
       return this.items[this.currentIndex]!
     },
     prevItem(options: { random?: () => number } = {}): QueueItem | null {
       const len = this.items.length
       if (!len) return null
+      const prev = this.currentIndex
       if (this.playMode === 'shuffle') {
         this.currentIndex = pickShuffleIndex(len, this.currentIndex, options.random ?? Math.random)
+        if (this.currentIndex !== prev) this.revision += 1
         return this.items[this.currentIndex]!
       }
       if (this.playMode === 'loop' || this.playMode === 'single') {
         this.currentIndex = this.currentIndex <= 0 ? len - 1 : this.currentIndex - 1
+        if (this.currentIndex !== prev) this.revision += 1
         return this.items[this.currentIndex]!
       }
       if (this.currentIndex <= 0) return null
       this.currentIndex -= 1
+      this.revision += 1
       return this.items[this.currentIndex]!
     },
   },

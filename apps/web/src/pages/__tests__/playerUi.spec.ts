@@ -1,7 +1,10 @@
 import { mount } from '@vue/test-utils'
-import { defineComponent, onMounted, onUnmounted } from 'vue'
+import { defineComponent, nextTick, onMounted, onUnmounted } from 'vue'
 import { afterEach, expect, it, vi } from 'vitest'
 import MiniPlayerBar from '@/components/media/MiniPlayerBar.vue'
+import LoopPanel from '@/components/player/LoopPanel.vue'
+import PlayerQueuePanel from '@/components/player/PlayerQueuePanel.vue'
+import PracticeStudioPanel from '@/components/player/PracticeStudioPanel.vue'
 import PlayerView from '@/pages/player/components/PlayerView.vue'
 import type { PlayerSessionView } from '@/pages/player/types'
 
@@ -800,4 +803,259 @@ it('renders Similar Radio controls inside PlayerQueuePanel and inline · 电台 
   expect(mini.find('.mini-radio-meta').text()).toBe('· 电台')
   expect(mini.find('.mini-sleep-meta').text()).toContain('14:52')
   mini.unmount()
+})
+
+it('supports ±0.05× micro-speed stepper, 1.00× reset readout, and 2×4 speed grid in LoopPanel (Sprint 7 UXO #3)', async () => {
+  const panel = mount(LoopPanel, {
+    props: {
+      loopA: null,
+      loopB: null,
+      loopCount: 0,
+      positionMs: 12_000,
+      durationMs: 180_000,
+      rate: 0.85,
+    },
+  })
+
+  expect(panel.findAll('.speed-tab').map((b) => b.text())).toEqual([
+    '0.5×',
+    '0.6×',
+    '0.75×',
+    '0.8×',
+    '0.9×',
+    '1.0×',
+    '1.25×',
+    '1.5×',
+  ])
+  expect(panel.get('[data-testid="speed-readout-reset"]').text()).toBe('0.85×')
+
+  await panel.get('[data-testid="speed-step-down"]').trigger('click')
+  await panel.get('[data-testid="speed-step-up"]').trigger('click')
+  await panel.get('[data-testid="speed-readout-reset"]').trigger('click')
+  await panel.findAll('.speed-tab')[1]!.trigger('click')
+
+  expect(panel.emitted('rate')).toEqual([[0.8], [0.9], [1], [0.6]])
+
+  await panel.setProps({ rate: 0.25 })
+  expect((panel.get('[data-testid="speed-step-down"]').element as HTMLButtonElement).disabled).toBe(true)
+
+  await panel.setProps({ rate: 2 })
+  expect((panel.get('[data-testid="speed-step-up"]').element as HTMLButtonElement).disabled).toBe(true)
+
+  panel.unmount()
+})
+
+it('gates HTML5 drag behind fine-pointer matchMedia, toggles 排序/完成 reorder controls, and supports Alt+Arrow moves (Sprint 7 UXO #5)', async () => {
+  const originalMatchMedia = window.matchMedia
+  const mockMatchMedia = (finePointer: boolean) =>
+    vi.fn().mockImplementation((query: string) => ({
+      matches: query.includes('pointer: fine') ? finePointer : false,
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }))
+
+  const queueItems = [
+    { videoId: 'BV1a', partId: 'p1', title: '曲目一', authorName: 'UP 1', durationMs: 120_000 },
+    { videoId: 'BV1b', partId: 'p2', title: '曲目二', authorName: 'UP 2', durationMs: 150_000 },
+    { videoId: 'BV1c', partId: 'p3', title: '曲目三', authorName: 'UP 3', durationMs: 180_000 },
+  ]
+
+  try {
+    // 1. Touch / coarse pointer: draggable MUST be false so scroll/swipe never collide
+    window.matchMedia = mockMatchMedia(false)
+    const touchPanel = mount(PlayerQueuePanel, {
+      props: {
+        queueItems,
+        currentQueueIndex: 0,
+        playMode: 'order',
+        autoNext: true,
+      },
+    })
+
+    expect(touchPanel.findAll('.queue-row')[0]!.attributes('draggable')).toBe('false')
+    expect(touchPanel.find('.clear-link').exists()).toBe(true)
+    expect(touchPanel.find('[aria-label="进入队列排序模式"]').text()).toBe('排序')
+
+    // Enter 排序 mode -> hides 清空 & 移出队列, reveals ↑ / ↓ buttons
+    await touchPanel.get('[aria-label="进入队列排序模式"]').trigger('click')
+    expect(touchPanel.get('[aria-label="完成队列排序"]').text()).toBe('完成')
+    expect(touchPanel.find('.clear-link').exists()).toBe(false)
+    expect(touchPanel.find('[aria-label="移出队列"]').exists()).toBe(false)
+    expect((touchPanel.get('[aria-label="上移 曲目一"]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((touchPanel.get('[aria-label="下移 曲目三"]').element as HTMLButtonElement).disabled).toBe(true)
+
+    await touchPanel.get('[aria-label="下移 曲目一"]').trigger('click')
+    await nextTick()
+    expect(touchPanel.emitted('moveQueueItem')).toEqual([[0, 1]])
+    expect(touchPanel.get('[aria-live="polite"]').text()).toBe('已移至第 2 位')
+    touchPanel.unmount()
+
+    // 2. Desktop fine pointer: draggable is true at rest and Alt+ArrowDown moves focused row
+    window.matchMedia = mockMatchMedia(true)
+    const desktopPanel = mount(PlayerQueuePanel, {
+      props: {
+        queueItems,
+        currentQueueIndex: 0,
+        playMode: 'order',
+        autoNext: true,
+      },
+    })
+
+    expect(desktopPanel.findAll('.queue-row')[0]!.attributes('draggable')).toBe('true')
+    await desktopPanel.findAll('.queue-select')[0]!.trigger('keydown', { key: 'ArrowDown', altKey: true })
+    expect(desktopPanel.emitted('moveQueueItem')).toEqual([[0, 1]])
+    desktopPanel.unmount()
+  } finally {
+    window.matchMedia = originalMatchMedia
+  }
+})
+
+it('renders dormant restored MiniPlayerBar without sleep button and forwards @move-queue-item from drawer (Sprint 7 UXO #5)', async () => {
+  const proto = HTMLDialogElement.prototype as HTMLDialogElement & {
+    showModal?: () => void
+    close?: () => void
+  }
+  const origShowModal = proto.showModal
+  const origClose = proto.close
+  proto.showModal = function () {
+    this.setAttribute('open', '')
+  }
+  proto.close = function () {
+    this.removeAttribute('open')
+  }
+
+  const mini = mount(MiniPlayerBar, {
+    props: {
+      dormant: true,
+      posterUrl: 'http://127.0.0.1:4100/cover/restored-1',
+      session: {
+        sessionId: 'dormant-queue',
+        videoId: 'BV1a',
+        partId: 'p1',
+        title: '上次曲目一',
+        authorName: '木吉他现场',
+        durationMs: 180_000,
+        positionMs: 0,
+        playing: false,
+        quality: 80,
+      },
+      queueItems: [
+        { videoId: 'BV1a', partId: 'p1', title: '上次曲目一', authorName: '木吉他现场', durationMs: 180_000 },
+        { videoId: 'BV1b', partId: 'p2', title: '上次曲目二', authorName: '钢琴现场', durationMs: 210_000 },
+      ],
+      currentQueueIndex: 0,
+      playMode: 'order',
+      autoNext: true,
+      canNext: true,
+    },
+  })
+
+  expect(mini.find('[data-dormant="true"]').exists()).toBe(true)
+  const coverImg = mini.find('.mini-cover img')
+  expect(coverImg.exists()).toBe(true)
+  expect(coverImg.attributes('src')).toBe('http://127.0.0.1:4100/cover/restored-1')
+  expect(coverImg.attributes('loading')).toBe('lazy')
+  expect(mini.find('.mini-dormant-meta').text()).toBe('· 上次队列')
+  expect(mini.find('[aria-label="播放"]').exists()).toBe(true)
+  expect(mini.find('.mini-sleep-btn').exists()).toBe(false)
+
+  // Open restored queue drawer directly and reorder item 0 -> 1
+  await mini.get('[aria-label="播放队列"]').trigger('click')
+  await mini.get('[aria-label="进入队列排序模式"]').trigger('click')
+  await mini.get('[aria-label="下移 上次曲目一"]').trigger('click')
+  expect(mini.emitted('moveQueueItem')).toEqual([[0, 1]])
+
+  await mini.get('[aria-label="关闭迷你播放器"]').trigger('click')
+  expect(mini.emitted('close')).toHaveLength(1)
+  mini.unmount()
+  proto.showModal = origShowModal
+  proto.close = origClose
+})
+
+it('renders SubtitleLyricsPanel quick-search inside PracticeStudioPanel and PlayerView subtitles drawer with 2-stage Escape (Sprint 7 S7-UXO-1 & Blocker #1)', async () => {
+  const cues20 = Array.from({ length: 20 }, (_, i) => ({
+    index: i,
+    fromMs: (i + 1) * 3_000,
+    toMs: (i + 1) * 3_000 + 2_500,
+    text: i % 5 === 0 ? `星光照亮第 ${i + 1} 句` : `普通歌词行 ${i + 1}`,
+  }))
+  const tracks = [
+    { id: 'tr-zh', lan: 'zh-CN', lanDoc: '中文', isAi: false, subtitleUrl: 'https://mock/zh.json' },
+  ]
+
+  // 1. PracticeStudioPanel lyrics tab: 0 DOM when cues < 15; live search when >= 15
+  const studio = mount(PracticeStudioPanel, {
+    props: {
+      modelValue: 'lyrics',
+      showSubtitles: true,
+      loopA: null,
+      loopB: null,
+      loopCount: 0,
+      positionMs: 3_500,
+      durationMs: 120_000,
+      rate: 1,
+      subtitleTracks: tracks,
+      subtitleCues: cues20.slice(0, 14),
+      subtitleActiveTrackId: 'tr-zh',
+      subtitleStatus: 'ready',
+      subtitleCuesStatus: 'ready',
+      subtitleEnabled: true,
+      activeCueIndex: 0,
+    },
+  })
+  expect(studio.find('[data-testid="lyrics-search-row"]').exists()).toBe(false)
+
+  await studio.setProps({ subtitleCues: cues20 })
+  expect(studio.find('[data-testid="lyrics-search-row"]').exists()).toBe(true)
+  await studio.get('[data-testid="lyrics-search-input"]').setValue('星光')
+  expect(studio.get('[data-testid="lyrics-match-count"]').text()).toBe('4/20')
+  expect(studio.findAll('.is-match')).toHaveLength(4)
+  await studio.get('.cue-seek-btn').trigger('click')
+  expect(studio.emitted('seek')?.[0]).toEqual([3_000])
+  await studio.get('.cue-loop-btn').trigger('click')
+  expect(studio.emitted('toggleCueLoop')?.[0]?.[0]).toMatchObject({ index: 0 })
+  studio.unmount()
+
+  // 2. PlayerView sidebar === subtitles: 1st Escape clears query without closing drawer; 2nd Escape closes drawer
+  const view = mount(PlayerView, {
+    props: {
+      ...props,
+      embedded: true,
+      showSubtitles: true,
+      subtitleTracks: tracks,
+      subtitleCues: cues20,
+      subtitleActiveTrackId: 'tr-zh',
+      subtitleStatus: 'ready',
+      subtitleCuesStatus: 'ready',
+      subtitleEnabled: true,
+      activeCueIndex: 0,
+    },
+    global: { stubs: { WebVideoSurface: true } },
+    attachTo: document.body,
+  })
+
+  await view.get('[aria-label="播放器设置"]').trigger('click')
+  await view.get('[aria-label="字幕与歌词"]').trigger('click')
+  expect(view.find('aside.plugin-panel').exists()).toBe(true)
+  expect(view.find('[data-testid="lyrics-search-row"]').exists()).toBe(true)
+
+  const searchInput = view.get('[data-testid="lyrics-search-input"]')
+  await searchInput.setValue('星光')
+  expect(view.get('[data-testid="lyrics-match-count"]').text()).toBe('4/20')
+
+  // 1st Escape: clears searchQuery and keeps aside.plugin-panel OPEN
+  await searchInput.trigger('keydown', { key: 'Escape' })
+  expect((searchInput.element as HTMLInputElement).value).toBe('')
+  expect(view.find('aside.plugin-panel').exists()).toBe(true)
+
+  // 2nd Escape (with empty query): bubbles cleanly to onPanelKeydown and closes drawer
+  await searchInput.trigger('keydown', { key: 'Escape' })
+  expect(view.find('aside.plugin-panel').exists()).toBe(false)
+
+  view.unmount()
 })

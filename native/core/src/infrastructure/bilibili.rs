@@ -618,7 +618,8 @@ impl BilibiliClient {
             &[
                 id_param,
                 ("cid", &cid_value),
-                ("fnval", "16"),
+                ("fnval", "4048"),
+                ("fourk", "1"),
                 ("qn", &quality_value),
             ],
             unix_timestamp()?,
@@ -636,9 +637,28 @@ impl BilibiliClient {
             code: -1,
             message: "DASH streams are missing".into(),
         })?;
+        let mut audio: Vec<MediaStream> = dash.audio.into_iter().map(MediaStream::from).collect();
+        // Ingest Hi-Res lossless stereo FLAC (30251) when present; intentionally ignore `dash.dolby`
+        // so multi-channel E-AC-3/AC-3 never leaks into WebCodecs stereo decoding.
+        if let Some(flac) = dash.flac
+            && let Some(mut flac_audio) = flac.audio
+            && !flac_audio.resolved_base_url().trim().is_empty()
+        {
+            if flac_audio.id == 0 {
+                flac_audio.id = 30251;
+            }
+            if flac_audio.codecs.trim().is_empty() {
+                flac_audio.codecs = "fLaC".into();
+            }
+            if flac_audio.mime_type.trim().is_empty() && flac_audio.mime_type_snake.trim().is_empty()
+            {
+                flac_audio.mime_type = "audio/mp4".into();
+            }
+            audio.push(MediaStream::from(flac_audio));
+        }
         Ok(PlayStreams {
             video: dash.video.into_iter().map(MediaStream::from).collect(),
-            audio: dash.audio.into_iter().map(MediaStream::from).collect(),
+            audio,
         })
     }
 
@@ -689,6 +709,7 @@ impl BilibiliClient {
             url: stream.url,
             backup_urls: stream.backup_url,
             codecs: String::new(),
+            ..Default::default()
         })
     }
 
@@ -2857,17 +2878,61 @@ struct DashData {
     video: Vec<DashStream>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     audio: Vec<DashStream>,
+    #[serde(default)]
+    flac: Option<DashFlac>,
+    // Intentionally do NOT ingest `dolby`: multi-channel E-AC-3/AC-3 breaks decode.ts stereo invariant.
+}
+
+#[derive(Deserialize)]
+struct DashFlac {
+    #[serde(default)]
+    #[allow(dead_code)]
+    display: bool,
+    #[serde(default)]
+    audio: Option<DashStream>,
 }
 
 #[derive(Deserialize)]
 struct DashStream {
+    #[serde(default)]
     id: u32,
-    #[serde(rename = "baseUrl")]
+    // Live Bilibili sends BOTH camelCase (`baseUrl`, `backupUrl`, `frameRate`, `mimeType`) AND
+    // snake_case (`base_url`, `backup_url`, `frame_rate`, `mime_type`) keys in the SAME JSON
+    // object. Separate fields avoid serde's "duplicate field" error while supporting either form.
+    #[serde(rename = "baseUrl", default, deserialize_with = "deserialize_null_default")]
     base_url: String,
+    #[serde(rename = "base_url", default, deserialize_with = "deserialize_null_default")]
+    base_url_snake: String,
     #[serde(rename = "backupUrl", default, deserialize_with = "deserialize_null_default")]
     backup_url: Vec<String>,
+    #[serde(rename = "backup_url", default, deserialize_with = "deserialize_null_default")]
+    backup_url_snake: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     codecs: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    width: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    height: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    bandwidth: u64,
+    #[serde(rename = "frameRate", default, deserialize_with = "deserialize_null_default")]
+    frame_rate: String,
+    #[serde(rename = "frame_rate", default, deserialize_with = "deserialize_null_default")]
+    frame_rate_snake: String,
+    #[serde(rename = "mimeType", default, deserialize_with = "deserialize_null_default")]
+    mime_type: String,
+    #[serde(rename = "mime_type", default, deserialize_with = "deserialize_null_default")]
+    mime_type_snake: String,
+}
+
+impl DashStream {
+    fn resolved_base_url(&self) -> &str {
+        if !self.base_url.trim().is_empty() {
+            &self.base_url
+        } else {
+            &self.base_url_snake
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -3537,11 +3602,36 @@ fn map_raw_reply(reply: RawReply, upper_mid: Option<&str>, is_pinned: bool) -> C
 
 impl From<DashStream> for MediaStream {
     fn from(value: DashStream) -> Self {
+        let url = if !value.base_url.trim().is_empty() {
+            value.base_url
+        } else {
+            value.base_url_snake
+        };
+        let backup_urls = if !value.backup_url.is_empty() {
+            value.backup_url
+        } else {
+            value.backup_url_snake
+        };
+        let frame_rate = if !value.frame_rate.trim().is_empty() {
+            value.frame_rate
+        } else {
+            value.frame_rate_snake
+        };
+        let mime_type = if !value.mime_type.trim().is_empty() {
+            value.mime_type
+        } else {
+            value.mime_type_snake
+        };
         Self {
             quality: value.id,
-            url: value.base_url,
-            backup_urls: value.backup_url,
+            url,
+            backup_urls,
             codecs: value.codecs,
+            width: value.width.min(u64::from(u32::MAX)) as u32,
+            height: value.height.min(u64::from(u32::MAX)) as u32,
+            bandwidth: value.bandwidth,
+            frame_rate,
+            mime_type,
         }
     }
 }

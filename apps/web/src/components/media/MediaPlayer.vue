@@ -321,6 +321,7 @@ defineExpose({
   enqueueSeason: actions.enqueueSeason,
   selectQueueItem: actions.selectQueueItem,
   removeQueueItem: actions.removeQueueItem,
+  moveQueueItem: actions.moveQueueItem,
   cyclePlayMode: actions.cyclePlayMode,
   toggleAutoNext: actions.toggleAutoNext,
   clearQueue: actions.clearQueue,
@@ -400,6 +401,8 @@ defineExpose({
           :can-next="vm.canNext"
           :hud-toast="vm.hudToast"
           :active-plugin-count="vm.activePluginCount"
+          :stream-info="vm.streamInfo"
+          :active-plugin-names="vm.activePluginNames"
           :vocal-active="vm.vocalActive"
           :audio-focus-mode="vm.audioFocusMode"
           :show-danmaku="vm.showDanmaku"
@@ -452,6 +455,7 @@ defineExpose({
           @enqueue-season="actions.enqueueSeason"
           @select-queue-item="actions.selectQueueItem"
           @remove-queue-item="actions.removeQueueItem"
+          @move-queue-item="actions.moveQueueItem"
           @cycle-play-mode="actions.cyclePlayMode"
           @toggle-auto-next="actions.toggleAutoNext"
           @clear-queue="actions.clearQueue"

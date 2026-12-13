@@ -7,12 +7,14 @@ import type {
   VideoSummaryDto as BaseVideoSummaryDto,
 } from './generated/hybrid'
 import type { PluginMethodMap } from './plugin-methods'
-import type { WebPlayerMethods } from './player'
+import type { MediaStreamInfo, WebPlayerMethods } from './player'
 
 export type ThemeModeDto = 'system' | 'light' | 'dark'
 export type PlayModeDto = 'order' | 'single' | 'loop' | 'shuffle'
 export type FeedCategoryDto = 'rcmd' | 'popular' | 'weekly' | 'rank_music' | 'rank_cover' | 'music' | 'cover' | 'performance' | 'live'
 export type MobileNavPositionDto = 'auto' | 'bottom' | 'top'
+export type PreferredVideoQualityDto = 'auto' | '2160p' | '1080p60' | '1080p' | '720p' | '480p'
+export type PreferredAudioQualityDto = 'auto' | 'flac' | 'high' | 'standard'
 export type CommentSortDto = 'hot' | 'time'
 export type SpaceVideoOrderDto = 'pubdate' | 'click' | 'stow'
 export type VideoInteractActionDto = 'like' | 'unlike' | 'coin' | 'triple' | 'follow' | 'unfollow'
@@ -51,6 +53,9 @@ export interface SettingsDto extends BaseSettingsDto {
   showFollowingNav?: boolean
   lastFeedCategory?: FeedCategoryDto
   mobileNavPosition?: MobileNavPositionDto
+  preferredVideoQuality?: PreferredVideoQualityDto
+  preferredAudioQuality?: PreferredAudioQualityDto
+  restoreQueueOnLaunch?: boolean
 }
 
 export interface SettingsPatchDto extends BaseSettingsPatchDto {
@@ -73,6 +78,9 @@ export interface SettingsPatchDto extends BaseSettingsPatchDto {
   showFollowingNav?: boolean | null
   lastFeedCategory?: FeedCategoryDto | null
   mobileNavPosition?: MobileNavPositionDto | null
+  preferredVideoQuality?: PreferredVideoQualityDto | null
+  preferredAudioQuality?: PreferredAudioQualityDto | null
+  restoreQueueOnLaunch?: boolean | null
 }
 
 export interface VideoStatsDto {
@@ -425,6 +433,22 @@ export interface FeedPageDto {
   chartLabel?: string
 }
 
+export interface SavedQueueItemDto {
+  videoId: string
+  partId: string
+  title: string
+  authorName: string
+  authorId?: string | null
+  coverId?: string | null
+  durationMs: number
+}
+
+export interface SavedQueueStateDto {
+  items: SavedQueueItemDto[]
+  currentIndex: number
+  playMode: PlayModeDto
+}
+
 export interface StorageUsageDto {
   mediaCacheBytes: number
   totalBytes: number
@@ -472,7 +496,10 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'library.exportJson': { request: Record<string, never>; response: LibraryExportJsonResultDto }
   'library.exportM3u8': { request: { nodeId: string }; response: LibraryExportM3u8ResultDto }
   'library.importJson': { request: { content: string; mode?: LibraryImportModeDto }; response: LibraryImportJsonResultDto }
-  'media.resolve': { request: { videoId: string; partId: string; quality?: number; audioQuality?: number }; response: { sourceId: string; videoUrl: string; audioUrl: string; durationMs: number; contentIdentity: unknown } }
+  'queue.getSaved': { request: Record<string, never>; response: SavedQueueStateDto }
+  'queue.save': { request: SavedQueueStateDto; response: { savedCount: number } }
+  'queue.clearSaved': { request: Record<string, never>; response: { cleared: boolean } }
+  'media.resolve': { request: { videoId: string; partId: string; quality?: number; audioQuality?: number; allowFlac?: boolean }; response: { sourceId: string; videoUrl: string; audioUrl: string; durationMs: number; contentIdentity: unknown; selection?: { videoQuality: number; audioQuality: number; videoQualities: number[]; audioQualities: number[] }; streamInfo?: MediaStreamInfo | null } }
   'media.release': { request: { sourceId: string }; response: { released: boolean } }
   'app.getBootstrapSnapshot': { request: Record<string, never>; response: CoreSnapshotDto & { storage: StorageUsageDto } }
   'app.getCoreSnapshot': { request: Record<string, never>; response: CoreSnapshotDto }

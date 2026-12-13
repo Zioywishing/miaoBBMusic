@@ -545,4 +545,133 @@ describe('WebPipeline pure playback core, visibility, and ended guard', () => {
     expect(resumesAfterPlay).toHaveLength(resumesBefore + 1)
     expect(resumesAfterPlay.at(-1).singleFrame).toBeUndefined()
   })
+
+  it('memoizes AudioDecoder FLAC capability probe, passes allowFlac to media.resolve, and surfaces streamInfo on snapshot', async () => {
+    installWebMediaMocks()
+    const isConfigSupported = vi.fn().mockResolvedValue({ supported: true })
+    vi.stubGlobal('AudioDecoder', { isConfigSupported })
+
+    const resolvedPayloads: Record<string, unknown>[] = []
+    const host = {
+      request: vi.fn(async (method: string, payload?: Record<string, unknown>) => {
+        if (method === 'media.resolve') {
+          resolvedPayloads.push(payload ?? {})
+          return {
+            sourceId: `src-${resolvedPayloads.length}`,
+            videoUrl: 'https://example.invalid/v.m4s',
+            audioUrl: 'https://example.invalid/a.m4s',
+            durationMs: 120_000,
+            contentIdentity: { videoId: payload?.videoId },
+            selection: { videoQuality: 80, audioQuality: 30251, videoQualities: [80], audioQualities: [30280, 30251] },
+            streamInfo: {
+              videoQuality: 80,
+              videoCodec: 'avc1.640028',
+              videoCodecLabel: 'H.264',
+              videoWidth: 1920,
+              videoHeight: 1080,
+              fps: 60,
+              videoBitrateKbps: 4200,
+              audioQuality: 30251,
+              audioCodec: 'fLaC',
+              audioCodecLabel: 'FLAC',
+              audioBitrateKbps: 1500,
+            },
+          }
+        }
+        if (method === 'media.release') return { released: true }
+        return {}
+      }),
+    }
+
+    const pipeline = new WebPipeline(host)
+    const opened1 = await pipeline.request('player.open', { videoId: 'v1', partId: 'p1', quality: 80, autoplay: false })
+    await pipeline.request('player.open', { videoId: 'v2', partId: 'p1', quality: 80, autoplay: false })
+
+    // Memoized: AudioDecoder.isConfigSupported probed ONLY once across multiple opens
+    expect(isConfigSupported).toHaveBeenCalledTimes(1)
+    expect(isConfigSupported).toHaveBeenCalledWith({ codec: 'flac', sampleRate: 48000, numberOfChannels: 2 })
+    expect(resolvedPayloads[0]?.allowFlac).toBe(true)
+    expect(resolvedPayloads[1]?.allowFlac).toBe(true)
+    expect(opened1.streamInfo).toMatchObject({
+      videoCodecLabel: 'H.264',
+      audioCodecLabel: 'FLAC',
+      audioQuality: 30251,
+    })
+  })
+
+  it('auto-retries once to 30280 AAC with flac-to-aac fallback reason when a 30251 FLAC stream fails before first audio frame', async () => {
+    const mocks = installWebMediaMocks()
+    vi.stubGlobal('AudioDecoder', {
+      isConfigSupported: vi.fn().mockResolvedValue({ supported: true }),
+    })
+
+    const released: string[] = []
+    const resolveCalls: Record<string, unknown>[] = []
+    const host = {
+      request: vi.fn(async (method: string, payload?: Record<string, unknown>) => {
+        if (method === 'media.resolve') {
+          resolveCalls.push(payload ?? {})
+          const isFallback = payload?.allowFlac === false
+          return {
+            sourceId: isFallback ? 'src-aac' : 'src-flac',
+            videoUrl: 'https://example.invalid/v.m4s',
+            audioUrl: isFallback ? 'https://example.invalid/aac.m4s' : 'https://example.invalid/flac.m4s',
+            durationMs: 120_000,
+            contentIdentity: { videoId: 'v-flac' },
+            selection: {
+              videoQuality: 80,
+              audioQuality: isFallback ? 30280 : 30251,
+              videoQualities: [80],
+              audioQualities: isFallback ? [30280] : [30280, 30251],
+            },
+            streamInfo: {
+              videoQuality: 80,
+              videoCodec: 'avc1.640028',
+              videoCodecLabel: 'H.264',
+              videoWidth: 1920,
+              videoHeight: 1080,
+              fps: 60,
+              videoBitrateKbps: 4000,
+              audioQuality: isFallback ? 30280 : 30251,
+              audioCodec: isFallback ? 'mp4a.40.2' : 'fLaC',
+              audioCodecLabel: isFallback ? 'AAC' : 'FLAC',
+              audioBitrateKbps: isFallback ? 192 : 1500,
+            },
+          }
+        }
+        if (method === 'media.release') {
+          released.push(String(payload?.sourceId ?? ''))
+          return { released: true }
+        }
+        return {}
+      }),
+    }
+
+    const pipeline = new WebPipeline(host)
+    const opened = await pipeline.request('player.open', {
+      videoId: 'v-flac',
+      partId: 'p1',
+      quality: 80,
+      audioQuality: 30251,
+      autoplay: true,
+    })
+    const worker = mocks.createdWorkers[0]!
+
+    // Worker reports FLAC decode error before any audio frames were submitted
+    worker.onmessage?.({
+      data: {
+        type: 'failure',
+        epoch: opened.epoch,
+        error: 'UNSUPPORTED_AUDIO_LAYOUT_CHANGE: flac decoder error',
+      },
+    })
+
+    await vi.waitFor(() => expect(resolveCalls).toHaveLength(2))
+    expect(resolveCalls[1]).toMatchObject({ allowFlac: false, audioQuality: 30280 })
+    await vi.waitFor(() => expect(released).toContain('src-flac'))
+    const snap = pipeline.snapshot()
+    expect(snap.state).not.toBe('error')
+    expect(snap.streamInfo?.audioQuality).toBe(30280)
+    expect(snap.streamInfo?.audioFallbackReason).toBe('flac-to-aac')
+  })
 })

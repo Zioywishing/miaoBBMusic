@@ -12,6 +12,7 @@ import type {
   FollowingVideoItemDto,
   HotSearchItemDto,
   PracticeBookmarkDto,
+  SavedQueueStateDto,
   SearchUserItemDto,
   SettingsDto,
   SettingsPatchDto,
@@ -45,6 +46,8 @@ import {
   type FavoriteTreeNode,
   type FavoriteVideoModel,
   type MobileNavPosition,
+  type PreferredAudioQuality,
+  type PreferredVideoQuality,
   type PlayerSession,
   type SearchDuration,
   type SearchOrder,
@@ -99,7 +102,7 @@ import type {
   SystemSaveTextFileResult,
 } from '@/types/library'
 import type { WatchLaterItem, WatchLaterListModel } from '@/types/watchLater'
-import type { PlayMode } from '@/types/queue'
+import type { PlayMode, SavedQueueState } from '@/types/queue'
 import type { PracticeBookmark, PracticeBookmarkSaveInput } from '@/types/bookmarks'
 import type { SpaceProfileModel, SpaceVideoOrder, SpaceVideosPageModel } from '@/types/space'
 import type { SubtitleFetchModel, SubtitleTracksModel } from '@/types/subtitles'
@@ -108,6 +111,8 @@ const VALID_THEME_MODES = new Set<ThemeMode>(['system', 'light', 'dark'])
 const VALID_PLAY_MODES = new Set<PlayMode>(['order', 'single', 'loop', 'shuffle'])
 const VALID_FEED_CATEGORIES = new Set<FeedCategory>(['rcmd', 'popular', 'weekly', 'rank_music', 'rank_cover', 'music', 'cover', 'performance', 'live'])
 const VALID_MOBILE_NAV_POSITIONS = new Set<MobileNavPosition>(['auto', 'bottom', 'top'])
+const VALID_VIDEO_QUALITY_PREFS = new Set<PreferredVideoQuality>(['auto', '2160p', '1080p60', '1080p', '720p', '480p'])
+const VALID_AUDIO_QUALITY_PREFS = new Set<PreferredAudioQuality>(['auto', 'flac', 'high', 'standard'])
 
 function mapVideo(dto: VideoSummaryDto): VideoCardModel {
   const video: VideoCardModel = {
@@ -350,6 +355,13 @@ function mapSettings(dto: SettingsDto): AppSettings {
     mobileNavPosition: dto.mobileNavPosition !== undefined && VALID_MOBILE_NAV_POSITIONS.has(dto.mobileNavPosition)
       ? dto.mobileNavPosition
       : 'auto',
+    preferredVideoQuality: dto.preferredVideoQuality !== undefined && VALID_VIDEO_QUALITY_PREFS.has(dto.preferredVideoQuality)
+      ? dto.preferredVideoQuality
+      : 'auto',
+    preferredAudioQuality: dto.preferredAudioQuality !== undefined && VALID_AUDIO_QUALITY_PREFS.has(dto.preferredAudioQuality)
+      ? dto.preferredAudioQuality
+      : 'auto',
+    restoreQueueOnLaunch: typeof dto.restoreQueueOnLaunch === 'boolean' ? dto.restoreQueueOnLaunch : false,
   }
 }
 
@@ -942,6 +954,46 @@ export class NativeServices {
     setMediaKeysActive: (active: boolean): Promise<{ active: boolean; registered?: string[] }> =>
       this.#call(() => this.#transport.request('window.mediaKeysActive', { active }))
         .catch(() => ({ active: false })),
+  }
+
+  readonly queue = {
+    getSaved: (): Promise<SavedQueueState> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('queue.getSaved', {})
+        const playMode: PlayMode = VALID_PLAY_MODES.has(dto.playMode) ? dto.playMode : 'order'
+        return {
+          items: (dto.items ?? []).map((item) => ({
+            videoId: item.videoId,
+            partId: item.partId ?? '',
+            title: item.title,
+            authorName: item.authorName ?? '',
+            authorId: item.authorId ?? null,
+            coverId: item.coverId ?? undefined,
+            durationMs: item.durationMs ?? 0,
+          })),
+          currentIndex: typeof dto.currentIndex === 'number' ? dto.currentIndex : -1,
+          playMode,
+        }
+      }),
+    save: (state: SavedQueueState): Promise<{ savedCount: number }> =>
+      this.#call(() => {
+        const payload: SavedQueueStateDto = {
+          items: state.items.slice(0, 100).map((item) => ({
+            videoId: item.videoId,
+            partId: item.partId ?? '',
+            title: item.title,
+            authorName: item.authorName ?? '',
+            authorId: item.authorId ?? null,
+            coverId: item.coverId ?? null,
+            durationMs: Math.max(0, Math.round(item.durationMs || 0)),
+          })),
+          currentIndex: state.currentIndex,
+          playMode: VALID_PLAY_MODES.has(state.playMode) ? state.playMode : 'order',
+        }
+        return this.#transport.request('queue.save', payload)
+      }),
+    clearSaved: (): Promise<{ cleared: boolean }> =>
+      this.#call(() => this.#transport.request('queue.clearSaved', {})),
   }
 
   readonly library = {

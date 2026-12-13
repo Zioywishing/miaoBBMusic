@@ -40,6 +40,9 @@ describe('Enhanced Settings (Sprint 3.5 4-Group User-Control Hub)', () => {
     expect(page.vm.value.showResumePrompt).toBe(false)
     expect(page.vm.value.showFollowingNav).toBe(false)
     expect(page.vm.value.mobileNavPosition).toBe('auto')
+    expect(page.vm.value.preferredVideoQuality).toBe('auto')
+    expect(page.vm.value.preferredAudioQuality).toBe('auto')
+    expect(page.vm.value.restoreQueueOnLaunch).toBe(false)
 
     await page.actions.setThemeMode('dark')
     expect(updateSpy).toHaveBeenCalledWith({ themeMode: 'dark' })
@@ -107,7 +110,7 @@ describe('Enhanced Settings (Sprint 3.5 4-Group User-Control Hub)', () => {
     expect(wrapper.text()).toContain('账号与外观')
     expect(wrapper.text()).toContain('界面精简')
     expect(wrapper.text()).toContain('播放体验')
-    expect(wrapper.text()).toContain('插件管理')
+    expect(wrapper.text()).toContain('插件与存储')
     expect(wrapper.text()).toContain('顶栏显示「动态」')
     expect(wrapper.text()).toContain('首页分类栏')
     expect(wrapper.text()).toContain('搜索热榜与历史')
@@ -119,7 +122,12 @@ describe('Enhanced Settings (Sprint 3.5 4-Group User-Control Hub)', () => {
     expect(themeRadios).toHaveLength(3)
     expect(navRadios).toHaveLength(3)
     expect(wrapper.find('m-accordion').exists()).toBe(true)
-    expect(wrapper.findAll('m-switch')).toHaveLength(12)
+    expect(wrapper.text()).toContain('首选画质')
+    expect(wrapper.text()).toContain('首选音质')
+    expect(wrapper.text()).toContain('启动时恢复上次播放队列')
+    expect(wrapper.find('[data-testid="settings-video-quality"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="settings-audio-quality"]').exists()).toBe(true)
+    expect(wrapper.findAll('m-switch')).toHaveLength(13)
 
     await themeRadios[1]!.trigger('click')
     expect(wrapper.emitted('themeMode')?.[0]).toEqual(['light'])
@@ -174,5 +182,28 @@ describe('Enhanced Settings (Sprint 3.5 4-Group User-Control Hub)', () => {
     expect(wrapper.find('[data-testid="settings-import-backup"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="backup-status"]').classes()).toContain('is-error')
     wrapper.unmount()
+  })
+
+  it('persists preferredVideoQuality, preferredAudioQuality, and restoreQueueOnLaunch with rollback on failure', async () => {
+    const services = await setup()
+    const updateSpy = vi.spyOn(services.settings, 'update')
+    const page = useSettingsPage(services)
+
+    await page.actions.setPreferredVideoQuality('1080p60')
+    expect(updateSpy).toHaveBeenCalledWith({ preferredVideoQuality: '1080p60' })
+    expect(page.vm.value.preferredVideoQuality).toBe('1080p60')
+
+    await page.actions.setPreferredAudioQuality('flac')
+    expect(updateSpy).toHaveBeenCalledWith({ preferredAudioQuality: 'flac' })
+    expect(page.vm.value.preferredAudioQuality).toBe('flac')
+
+    await page.actions.setFeatureSwitch('restoreQueueOnLaunch', true)
+    expect(updateSpy).toHaveBeenCalledWith({ restoreQueueOnLaunch: true })
+    expect(page.vm.value.restoreQueueOnLaunch).toBe(true)
+
+    updateSpy.mockRejectedValueOnce(new Error('offline'))
+    await page.actions.setPreferredAudioQuality('standard')
+    expect(page.vm.value.preferredAudioQuality).toBe('flac')
+    expect(page.vm.value.message).toContain('保存失败')
   })
 })

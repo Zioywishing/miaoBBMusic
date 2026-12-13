@@ -6,6 +6,8 @@ import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
 import { NativeServices } from '@/services/NativeServices'
 import { useAuthStore } from '@/stores/auth'
 import { useFavoriteStore } from '@/stores/favorites'
+import { usePlayerStore } from '@/stores/player'
+import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 
 describe('useAppBootstrap', () => {
@@ -61,6 +63,42 @@ describe('useAppBootstrap', () => {
     await expect(services.watchLater.list()).rejects.toMatchObject({ code: 'AUTH_REQUIRED' })
     await Promise.resolve()
     expect(authStore.sessionExpired).toBe(false)
+    bootstrap.stop()
+  })
+
+  it('hydrates saved queue ONLY when restoreQueueOnLaunch is true and never auto-plays (Sprint 7 Law 5)', async () => {
+    const transport = new MockNativeTransport()
+    const services = new NativeServices(transport, mockWebPipeline)
+
+    // Pre-seed saved queue and enable opt-in setting before cold start
+    await services.settings.update({ restoreQueueOnLaunch: true })
+    await services.queue.save({
+      items: [
+        { videoId: 'BV1restored01', partId: 'p1', title: '恢复曲目 A', authorName: 'UP A', durationMs: 210_000 },
+        { videoId: 'BV1restored02', partId: 'p2', title: '恢复曲目 B', authorName: 'UP B', durationMs: 185_000 },
+      ],
+      currentIndex: 1,
+      playMode: 'loop',
+    })
+
+    // Fresh Pinia simulates a cold launch
+    setActivePinia(createPinia())
+    const request = vi.spyOn(transport, 'request')
+    const bootstrap = useAppBootstrap(services)
+    await bootstrap.start()
+
+    const methods = request.mock.calls.map(([method]) => method)
+    expect(methods).toContain('queue.getSaved')
+    expect(useQueueStore().items.map((item) => item.videoId)).toEqual(['BV1restored01', 'BV1restored02'])
+    expect(useQueueStore().currentIndex).toBe(1)
+    expect(useQueueStore().playMode).toBe('loop')
+    // Strict zero auto-play invariant
+    expect(usePlayerStore().session).toBeNull()
+
+    // Subsequent hydrate refresh does NOT call queue.getSaved again
+    request.mockClear()
+    await bootstrap.refresh()
+    expect(request.mock.calls.map(([method]) => method)).not.toContain('queue.getSaved')
     bootstrap.stop()
   })
 })

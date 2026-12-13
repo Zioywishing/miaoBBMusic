@@ -12,6 +12,7 @@ import type {
   NativeMethod,
   NativeMethodMap,
   PracticeBookmarkDto,
+  SavedQueueStateDto,
   RequestOf,
   ResponseOf,
   SearchUserItemDto,
@@ -319,6 +320,7 @@ export class MockNativeTransport implements NativeTransport {
   #miniMode = false
   #mediaKeysActive = false
   #lastSavedFile: { filename: string; content: string } | null = null
+  #savedQueue: SavedQueueStateDto = { items: [], currentIndex: -1, playMode: 'order' }
   #watchLater: WatchLaterItemDto[] = [
     {
       ...VIDEO_FIXTURES[0]!,
@@ -475,6 +477,9 @@ export class MockNativeTransport implements NativeTransport {
         showFollowingNav: false,
         lastFeedCategory: 'rcmd',
         mobileNavPosition: 'auto',
+        preferredVideoQuality: 'auto',
+        preferredAudioQuality: 'auto',
+        restoreQueueOnLaunch: false,
       },
       player: null,
       revision: '1',
@@ -543,6 +548,15 @@ export class MockNativeTransport implements NativeTransport {
         const input = payload as NativeMethodMap['window.miniMode']['request']
         this.#miniMode = Boolean(input?.enabled)
         return { enabled: this.#miniMode, supported: true } as NativeMethodMap[M]['response']
+      }
+      case 'queue.getSaved':
+        return clone(this.#savedQueue) as NativeMethodMap[M]['response']
+      case 'queue.save':
+        return this.#queueSave(payload as NativeMethodMap['queue.save']['request']) as NativeMethodMap[M]['response']
+      case 'queue.clearSaved': {
+        const hadItems = this.#savedQueue.items.length > 0
+        this.#savedQueue = { items: [], currentIndex: -1, playMode: 'order' }
+        return { cleared: hadItems } as NativeMethodMap[M]['response']
       }
       case 'library.exportJson':
         return this.#libraryExportJson() as NativeMethodMap[M]['response']
@@ -732,6 +746,37 @@ export class MockNativeTransport implements NativeTransport {
       next.mobileNavPosition = patch.mobileNavPosition
     } else if (patch.mobileNavPosition === null) {
       next.mobileNavPosition = 'auto'
+    }
+    if (
+      patch.preferredVideoQuality === 'auto'
+      || patch.preferredVideoQuality === '2160p'
+      || patch.preferredVideoQuality === '1080p60'
+      || patch.preferredVideoQuality === '1080p'
+      || patch.preferredVideoQuality === '720p'
+      || patch.preferredVideoQuality === '480p'
+    ) {
+      next.preferredVideoQuality = patch.preferredVideoQuality
+    } else if (patch.preferredVideoQuality === null) {
+      next.preferredVideoQuality = 'auto'
+    }
+    if (
+      patch.preferredAudioQuality === 'auto'
+      || patch.preferredAudioQuality === 'flac'
+      || patch.preferredAudioQuality === 'high'
+      || patch.preferredAudioQuality === 'standard'
+    ) {
+      next.preferredAudioQuality = patch.preferredAudioQuality
+    } else if (patch.preferredAudioQuality === null) {
+      next.preferredAudioQuality = 'auto'
+    }
+    if (typeof patch.restoreQueueOnLaunch === 'boolean') {
+      next.restoreQueueOnLaunch = patch.restoreQueueOnLaunch
+      if (!patch.restoreQueueOnLaunch) {
+        this.#savedQueue = { items: [], currentIndex: -1, playMode: 'order' }
+      }
+    } else if (patch.restoreQueueOnLaunch === null) {
+      next.restoreQueueOnLaunch = false
+      this.#savedQueue = { items: [], currentIndex: -1, playMode: 'order' }
     }
     this.#snapshot.settings = next
     this.#bump('settings.changed', this.#snapshot.settings)
@@ -1652,6 +1697,29 @@ export class MockNativeTransport implements NativeTransport {
   #deleteFolder(nodeId: string): { revision: string } {
     if (!removeNode(this.#snapshot.favorites, nodeId)) throw hybridError('FOLDER_NOT_FOUND', 'storage', false)
     return { revision: this.#bump('favorite.treeChanged', this.#snapshot.favorites) }
+  }
+
+  #queueSave(payload: NativeMethodMap['queue.save']['request']): NativeMethodMap['queue.save']['response'] {
+    const valid = (payload.items ?? [])
+      .filter((item) => typeof item?.videoId === 'string' && item.videoId.trim().length > 0)
+      .slice(0, 100)
+      .map((item) => ({
+        videoId: item.videoId.trim(),
+        partId: typeof item.partId === 'string' ? item.partId : '',
+        title: typeof item.title === 'string' ? item.title : item.videoId.trim(),
+        authorName: typeof item.authorName === 'string' ? item.authorName : '',
+        authorId: item.authorId ?? null,
+        coverId: item.coverId ?? null,
+        durationMs: typeof item.durationMs === 'number' && Number.isFinite(item.durationMs) ? Math.max(0, Math.round(item.durationMs)) : 0,
+      }))
+    const clampedIndex = valid.length === 0
+      ? -1
+      : Math.max(-1, Math.min(valid.length - 1, Math.trunc(payload.currentIndex ?? -1)))
+    const playMode = payload.playMode === 'single' || payload.playMode === 'loop' || payload.playMode === 'shuffle'
+      ? payload.playMode
+      : 'order'
+    this.#savedQueue = { items: valid, currentIndex: clampedIndex, playMode }
+    return { savedCount: valid.length }
   }
 
   #libraryExportJson(): NativeMethodMap['library.exportJson']['response'] {

@@ -22,6 +22,56 @@ pub const MAX_BACKUP_BOOKMARKS: usize = 2000;
 pub const MIN_BACKUP_BOOKMARK_SPAN_MS: u64 = 100;
 const MAX_BACKUP_FOLDER_VIDEO_REFS: usize = 50_000;
 
+pub const MAX_SAVED_QUEUE_ITEMS: usize = 100;
+const SAVED_QUEUE_STATE_KEY: &str = "saved_queue_v1";
+
+fn default_saved_queue_index() -> i32 {
+    -1
+}
+
+fn default_saved_queue_play_mode() -> String {
+    "order".into()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedQueueItem {
+    pub video_id: String,
+    #[serde(default)]
+    pub part_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub author_name: String,
+    #[serde(default)]
+    pub author_id: Option<String>,
+    #[serde(default)]
+    pub cover_id: Option<String>,
+    #[serde(default)]
+    pub duration_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedQueueState {
+    #[serde(default)]
+    pub items: Vec<SavedQueueItem>,
+    #[serde(default = "default_saved_queue_index")]
+    pub current_index: i32,
+    #[serde(default = "default_saved_queue_play_mode")]
+    pub play_mode: String,
+}
+
+impl Default for SavedQueueState {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            current_index: -1,
+            play_mode: "order".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MiaoBackupFolderNode {
@@ -836,6 +886,39 @@ impl SqliteUserDataStore {
         Ok(summary)
     }
 
+    pub fn load_saved_queue(&self) -> Result<SavedQueueState, StorageError> {
+        let raw: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT state_json FROM app_state WHERE state_key = ?1",
+                params![SAVED_QUEUE_STATE_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(json) = raw else {
+            return Ok(SavedQueueState::default());
+        };
+        match serde_json::from_str::<SavedQueueState>(&json) {
+            Ok(parsed) => Ok(normalize_saved_queue_state(&parsed)),
+            Err(_) => Ok(SavedQueueState::default()),
+        }
+    }
+
+    pub fn save_saved_queue(&self, state: &SavedQueueState) -> Result<usize, StorageError> {
+        let normalized = normalize_saved_queue_state(state);
+        let count = normalized.items.len();
+        self.save_json(SAVED_QUEUE_STATE_KEY, &normalized)?;
+        Ok(count)
+    }
+
+    pub fn clear_saved_queue(&self) -> Result<bool, StorageError> {
+        let deleted = self.connection.execute(
+            "DELETE FROM app_state WHERE state_key = ?1",
+            params![SAVED_QUEUE_STATE_KEY],
+        )?;
+        Ok(deleted > 0)
+    }
+
     fn load_json<T: for<'de> Deserialize<'de>>(
         &self,
         key: &str,
@@ -869,6 +952,56 @@ impl SqliteUserDataStore {
 
 fn sort_loop_bookmarks(items: &mut [StoredLoopBookmark]) {
     items.sort_by_key(|item| (item.start_ms, item.end_ms, item.created_at));
+}
+
+fn normalize_saved_queue_play_mode(raw: &str) -> String {
+    match raw.trim() {
+        "order" => "order".into(),
+        "single" => "single".into(),
+        "loop" => "loop".into(),
+        "shuffle" => "shuffle".into(),
+        _ => "order".into(),
+    }
+}
+
+fn normalize_saved_queue_state(state: &SavedQueueState) -> SavedQueueState {
+    let mut items = Vec::with_capacity(state.items.len().min(MAX_SAVED_QUEUE_ITEMS));
+    for item in &state.items {
+        let video_id = sanitize_plain_text(&item.video_id);
+        if video_id.is_empty() {
+            continue;
+        }
+        items.push(SavedQueueItem {
+            video_id,
+            part_id: sanitize_plain_text(&item.part_id),
+            title: sanitize_plain_text(&item.title),
+            author_name: sanitize_plain_text(&item.author_name),
+            author_id: item
+                .author_id
+                .as_deref()
+                .map(sanitize_plain_text)
+                .filter(|s| !s.is_empty()),
+            cover_id: item
+                .cover_id
+                .as_deref()
+                .map(sanitize_plain_text)
+                .filter(|s| !s.is_empty()),
+            duration_ms: item.duration_ms,
+        });
+        if items.len() >= MAX_SAVED_QUEUE_ITEMS {
+            break;
+        }
+    }
+    let current_index = if items.is_empty() {
+        -1
+    } else {
+        state.current_index.clamp(-1, items.len() as i32 - 1)
+    };
+    SavedQueueState {
+        items,
+        current_index,
+        play_mode: normalize_saved_queue_play_mode(&state.play_mode),
+    }
 }
 
 fn node_to_backup(node: &FavoriteNode) -> MiaoBackupFolderNode {

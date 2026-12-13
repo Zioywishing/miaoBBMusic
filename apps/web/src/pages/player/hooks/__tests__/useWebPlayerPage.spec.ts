@@ -1,9 +1,14 @@
 import {mount} from '@vue/test-utils'
 import {createPinia,setActivePinia} from 'pinia'
-import {defineComponent,h,ref} from 'vue'
+import {defineComponent,h,nextTick,ref} from 'vue'
+import {createMemoryHistory,createRouter} from 'vue-router'
 import {expect,it,vi} from 'vitest'
-import {findAdjacentSeasonEpisode,useWebPlayerPage} from '@/pages/player/hooks/useWebPlayerPage'
+import MediaInfoPanel from '@/components/player/MediaInfoPanel.vue'
+import PlayerPluginList from '@/components/PlayerPluginList.vue'
+import {audioQualityRank,findAdjacentSeasonEpisode,useWebPlayerPage} from '@/pages/player/hooks/useWebPlayerPage'
+import {SERVICES_KEY} from '@/services/context'
 import {usePlayerStore} from '@/stores/player'
+import {useSettingsStore} from '@/stores/settings'
 import type {NativeServices} from '@/services/NativeServices'
 
 it('clears a runtime failure after a plugin change restores playback',async()=>{
@@ -54,7 +59,6 @@ it('keeps inline player expansion independent from Android always-fullscreen sys
 })
 
 import { useQueueStore } from '@/stores/queue'
-import { useSettingsStore } from '@/stores/settings'
 import { useHistoryStore } from '@/stores/history'
 import { PLAYBACK_RATES } from '@/pages/player/hooks/useWebPlayerPage'
 
@@ -150,7 +154,7 @@ it('enforces A-B loop epoch guard, swap/nudge constraints, 45ms polling, and ove
 it('supports full playback speeds, mute volume memory, immediate EQ with debounced persistence, danmaku, and auto-next countdown', async () => {
   vi.useFakeTimers()
   setActivePinia(createPinia())
-  expect(PLAYBACK_RATES).toEqual([0.5, 0.75, 1, 1.25, 1.5, 2])
+  expect(PLAYBACK_RATES).toEqual([0.5, 0.6, 0.75, 0.8, 0.9, 1, 1.25, 1.5, 2])
 
   const store = usePlayerStore()
   const queueStore = useQueueStore()
@@ -210,9 +214,15 @@ it('supports full playback speeds, mute volume memory, immediate EQ with debounc
     await page.actions.toggleMute()
     expect(page.vm.value.volume).toBe(0.65)
 
-    // Speed stepping covers 0.75x and 0.5x
+    // Speed stepping covers 0.9x, 0.8x, 0.75x, 0.6x and 0.5x
+    await page.actions.stepPlaybackRate(-1)
+    expect(page.vm.value.rate).toBe(0.9)
+    await page.actions.stepPlaybackRate(-1)
+    expect(page.vm.value.rate).toBe(0.8)
     await page.actions.stepPlaybackRate(-1)
     expect(page.vm.value.rate).toBe(0.75)
+    await page.actions.stepPlaybackRate(-1)
+    expect(page.vm.value.rate).toBe(0.6)
     await page.actions.stepPlaybackRate(-1)
     expect(page.vm.value.rate).toBe(0.5)
 
@@ -831,6 +841,210 @@ it('seeds Similar Radio, silently auto-refills when remaining <= 2 tracks, and s
     queueStore.currentIndex = queueStore.items.length - 1
     await vi.advanceTimersByTimeAsync(20)
     expect(relatedMock).toHaveBeenCalledTimes(2)
+  } finally {
+    view.unmount()
+    vi.useRealTimers()
+  }
+})
+
+
+it('applies Sprint 7 quality prefs, ranks 30251 FLAC above 30280 AAC, rounds 0.05x rates, triggers one-time FLAC fallback toast, and renders MediaInfoPanel & plugin chain', async () => {
+  vi.useFakeTimers()
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  const settingsStore = useSettingsStore(pinia)
+  settingsStore.patch({
+    preferredVideoQuality: '1080p60',
+    preferredAudioQuality: 'flac',
+  })
+  const playerStore = usePlayerStore(pinia)
+  const queueStore = useQueueStore(pinia)
+  queueStore.setQueue([
+    { videoId: 'v-a', partId: 'p1', title: 'Track A', authorName: 'Band', durationMs: 120_000 },
+    { videoId: 'v-b', partId: 'p1', title: 'Track B', authorName: 'Band', durationMs: 120_000 },
+  ], 0)
+  playerStore.replace({
+    sessionId: 's-hires',
+    videoId: 'v-a',
+    partId: 'p1',
+    title: 'Track A',
+    authorName: 'Band',
+    durationMs: 120_000,
+    positionMs: 0,
+    playing: true,
+    quality: 80,
+  })
+
+  expect(PLAYBACK_RATES).toContain(0.6)
+  expect(PLAYBACK_RATES).toContain(0.8)
+  expect(PLAYBACK_RATES).toContain(0.9)
+  expect(audioQualityRank(30251)).toBeGreaterThan(audioQualityRank(30280))
+
+  const openMock = vi.fn(async () => ({
+    epoch: 1,
+    state: 'playing',
+    desired: 'playing',
+    positionMs: 0,
+    durationMs: 120_000,
+    volume: 1,
+    rate: 1,
+    renderedFrames: 1,
+    droppedFrames: 0,
+    audioFramesSubmitted: 4096,
+    backend: 'webcodecs-webaudio',
+    selection: {
+      videoQuality: 116,
+      audioQuality: 30251,
+      videoQualities: [64, 80, 116],
+      audioQualities: [30216, 30232, 30280, 30251],
+    },
+    streamInfo: {
+      videoQuality: 116,
+      videoCodec: 'avc1.64002a',
+      videoCodecLabel: 'H.264',
+      videoWidth: 1920,
+      videoHeight: 1080,
+      fps: 60,
+      videoBitrateKbps: 5600,
+      audioQuality: 30251,
+      audioCodec: 'fLaC',
+      audioCodecLabel: 'FLAC',
+      audioBitrateKbps: 1500,
+      audioFallbackReason: null as string | null,
+    },
+  }))
+  const rateMock = vi.fn(async (rate: number) => ({
+    ...(await openMock()),
+    rate,
+  }))
+  let fallbackTriggered = false
+  const snapshotMock = vi.fn(async () => ({
+    ...(await openMock()),
+    streamInfo: {
+      videoQuality: 116,
+      videoCodec: 'avc1.64002a',
+      videoCodecLabel: 'H.264',
+      videoWidth: 1920,
+      videoHeight: 1080,
+      fps: 60,
+      videoBitrateKbps: 5600,
+      audioQuality: fallbackTriggered ? 30280 : 30251,
+      audioCodec: fallbackTriggered ? 'mp4a.40.2' : 'fLaC',
+      audioCodecLabel: fallbackTriggered ? 'AAC' : 'FLAC',
+      audioBitrateKbps: fallbackTriggered ? 192 : 1500,
+      audioFallbackReason: fallbackTriggered ? 'flac-to-aac' : null,
+    },
+  }))
+
+  const services = {
+    player: {
+      attachVideo: vi.fn(async () => ({ attached: true })),
+      detachVideo: vi.fn(async () => ({ attached: false })),
+      stop: vi.fn(async () => ({ state: 'idle', desired: 'paused', positionMs: 0, durationMs: 120_000, volume: 1, rate: 1 })),
+      pause: vi.fn(async () => ({ state: 'paused', desired: 'paused', positionMs: 0, durationMs: 120_000, volume: 1, rate: 1 })),
+      play: vi.fn(async () => ({ state: 'playing', desired: 'playing', positionMs: 0, durationMs: 120_000, volume: 1, rate: 1 })),
+      open: openMock,
+      rate: rateMock,
+      snapshot: snapshotMock,
+      graph: vi.fn(async () => ({
+        nodes: [
+          { pluginId: 'org.miaobb.separation', nodeId: 'blend', instanceId: 'n1' },
+          { pluginId: 'org.miaobb.reverb', nodeId: 'reverb', instanceId: 'n2' },
+        ],
+        edges: null,
+        graphRevision: 1,
+      })),
+    },
+    plugins: {
+      list: vi.fn(async () => ({
+        items: [
+          { enabled: true, manifest: { id: 'org.miaobb.separation', name: '人声分离' } },
+          { enabled: true, manifest: { id: 'org.miaobb.reverb', name: '空间混响' } },
+        ],
+      })),
+    },
+    danmaku: { list: vi.fn(async () => ({ items: [] })) },
+    subtitles: { list: vi.fn(async () => ({ tracks: [], needLogin: false })) },
+    bookmarks: { list: vi.fn(async () => []) },
+    history: { upsert: vi.fn(async () => ({ items: [] })) },
+    settings: { update: vi.fn(async (patch: Record<string, unknown>) => patch) },
+    events: { subscribe: () => () => {} },
+  } as any
+
+  let page!: ReturnType<typeof useWebPlayerPage>
+  const Host = defineComponent({
+    setup() {
+      page = useWebPlayerPage(services)
+      return () => null
+    },
+  })
+  const view = mount(Host, { global: { plugins: [pinia] } })
+  try {
+    await vi.advanceTimersByTimeAsync(20)
+    // Auto-applied preferredVideoQuality (1080p60 -> 116) & preferredAudioQuality (flac -> 30251)
+    expect(openMock).toHaveBeenCalledWith(expect.objectContaining({ quality: 116, audioQuality: 30251 }))
+    // Canonical 30251 Hi-Res FLAC ranked strictly ABOVE 30280 AAC!
+    expect(page.vm.value.audioQualities.map((q) => q.value)).toEqual([30251, 30280, 30232, 30216])
+    expect(page.vm.value.audioQualities[0]!.label).toBe('Hi-Res 无损 · FLAC')
+
+    // 0.05 precision rate rounding (eliminates IEEE-754 noise)
+    await page.actions.setPlaybackRate(0.8 + 0.050000000000000044)
+    expect(rateMock).toHaveBeenLastCalledWith(0.85)
+    expect(page.vm.value.playbackRateLabel).toBe('0.85×')
+
+    // moveQueueItem forwards cleanly without dropping playback
+    page.actions.moveQueueItem(1, 0)
+    expect(queueStore.items.map((item) => item.videoId)).toEqual(['v-b', 'v-a'])
+    expect(queueStore.currentIndex).toBe(1)
+
+    // Observe triggers snapshot with flac-to-aac fallback -> calm one-time HUD toast
+    fallbackTriggered = true
+    await vi.advanceTimersByTimeAsync(250)
+    await nextTick()
+    expect(page.vm.value.hudToast).toContain('已自动回落高品质 AAC')
+
+    // MediaInfoPanel renders read-only specs + dynamic plugin chain + fallback notice
+    const infoWrapper = mount(MediaInfoPanel, {
+      props: {
+        streamInfo: page.vm.value.streamInfo,
+        audioFocusMode: false,
+        activePluginNames: ['人声分离', '空间混响'],
+        showBack: true,
+      },
+    })
+    expect(infoWrapper.get('[data-testid="media-info-video-spec"]').text()).toBe('1920 × 1080 · 60fps')
+    expect(infoWrapper.get('[data-testid="media-info-video-codec"]').text()).toBe('H.264 · 5.6 Mbps')
+    expect(infoWrapper.get('[data-testid="media-info-plugin-chain"]').text()).toBe('人声分离 → 空间混响')
+    expect(infoWrapper.get('[data-testid="media-info-fallback"]').text()).toContain('自动回落')
+    await infoWrapper.get('button[aria-label="返回更多菜单"]').trigger('click')
+    expect(infoWrapper.emitted('back')).toHaveLength(1)
+    infoWrapper.unmount()
+
+    // PlayerPluginList renders quiet dynamic active chain footer
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/player', component: { template: '<div />' } },
+        { path: '/player/plugins/:id', component: { template: '<div />' } },
+        { path: '/plugins', component: { template: '<div />' } },
+      ],
+    })
+    await router.push('/player')
+    await router.isReady()
+    const listWrapper = mount(PlayerPluginList, {
+      global: {
+        plugins: [router],
+        provide: { [SERVICES_KEY as symbol]: services },
+      },
+      props: {
+        nodes: page.vm.value.nodes,
+        applyNodes: vi.fn(async () => {}),
+      },
+    })
+    await vi.advanceTimersByTimeAsync(10)
+    await nextTick()
+    expect(listWrapper.get('[data-testid="plugin-chain-footer"]').text()).toBe('当前处理链：人声分离 → 空间混响')
+    listWrapper.unmount()
   } finally {
     view.unmount()
     vi.useRealTimers()

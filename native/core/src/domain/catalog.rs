@@ -63,12 +63,17 @@ pub struct VideoDetail {
     pub season: Option<VideoSeason>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MediaStream {
     pub quality: u32,
     pub url: String,
     pub backup_urls: Vec<String>,
     pub codecs: String,
+    pub width: u32,
+    pub height: u32,
+    pub bandwidth: u64,
+    pub frame_rate: String,
+    pub mime_type: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

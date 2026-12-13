@@ -1,5 +1,19 @@
 export interface ProcessingNodeSelection { pluginId: string; nodeId: string; instanceId?: string; parameters?: Record<string, number>; configuration?: Record<string, unknown> }
 export interface ProcessingGraphEdge { from: { node: string; port: number }; to: { node: string; port: number } }
+export interface MediaStreamInfo {
+  videoQuality: number
+  videoCodec: string
+  videoCodecLabel: string
+  videoWidth: number
+  videoHeight: number
+  fps: number | null
+  videoBitrateKbps: number
+  audioQuality: number
+  audioCodec: string
+  audioCodecLabel: string
+  audioBitrateKbps: number
+  audioFallbackReason?: string | null
+}
 export interface WebPlayerSnapshot {
   contentIdentity?: unknown
   epoch: number
@@ -26,11 +40,12 @@ export interface WebPlayerSnapshot {
   waitReason?: string | null
   videoWidth?: number
   videoHeight?: number
+  streamInfo?: MediaStreamInfo | null
   nodes?: ProcessingNodeSelection[]
   edges?: ProcessingGraphEdge[] | null
 }
 export interface WebPlayerOpen {
-  videoId: string; partId: string; quality: number; audioQuality?: number
+  videoId: string; partId: string; quality: number; audioQuality?: number; allowFlac?: boolean
   positionMs?: number; autoplay?: boolean; nodes?: ProcessingNodeSelection[]; edges?: ProcessingGraphEdge[] | null
 }
 export interface WebPlayerMethods {

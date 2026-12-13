@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, getCurrentInstance, onBeforeUnmount, ref } from 'vue'
+import { computed, getCurrentInstance, onBeforeUnmount, ref, watch } from 'vue'
 import type { Pinia } from 'pinia'
 import { Clock, ListMusic, Music2, Pause, Play, SkipForward, X } from '@lucide/vue'
 import { registerBackHandler } from '@/app/navigation/back'
@@ -35,6 +35,7 @@ const props = withDefaults(
     sleepTimerFormatted?: string
     sleepTimerFading?: boolean
     radioActive?: boolean
+    dormant?: boolean
   }>(),
   {
     posterUrl: '',
@@ -53,6 +54,7 @@ const props = withDefaults(
     sleepTimerFormatted: '',
     sleepTimerFading: false,
     radioActive: undefined,
+    dormant: false,
   },
 )
 
@@ -65,6 +67,7 @@ const emit = defineEmits<{
   selectPart: [partId: string]
   selectQueueItem: [index: number]
   removeQueueItem: [index: number]
+  moveQueueItem: [fromIndex: number, toIndex: number]
   cyclePlayMode: []
   toggleAutoNext: [enabled: boolean]
   clearQueue: []
@@ -92,17 +95,34 @@ const sleepInlineText = computed(() => {
   return props.sleepTimerFormatted || ''
 })
 
+watch(
+  () => props.dormant,
+  (isDormant) => {
+    if (isDormant) {
+      drawerTab.value = 'queue'
+    }
+  },
+)
+
 function openDrawer(tab: 'queue' | 'sleep') {
-  if (drawerOpen.value && drawerTab.value === tab) {
+  const effectiveTab = props.dormant ? 'queue' : tab
+  if (drawerOpen.value && drawerTab.value === effectiveTab) {
     drawerOpen.value = false
     return
   }
-  drawerTab.value = tab
+  drawerTab.value = effectiveTab
   drawerOpen.value = true
 }
 
 function onDrawerTabChange(value: string | number) {
-  drawerTab.value = value === 'sleep' ? 'sleep' : 'queue'
+  drawerTab.value = !props.dormant && value === 'sleep' ? 'sleep' : 'queue'
+}
+
+function handleSelectQueueItem(index: number) {
+  if (props.dormant) {
+    drawerOpen.value = false
+  }
+  emit('selectQueueItem', index)
 }
 
 function triggerDrawerNext() {
@@ -140,6 +160,7 @@ function resetSwipe() {
 }
 
 function onMainPointerDown(event: PointerEvent) {
+  if (props.dormant) return
   if (event.pointerType === 'mouse' && event.button !== 0) return
   const viewportW = typeof window !== 'undefined' ? window.innerWidth : 0
   if (viewportW > 0 && (event.clientX < EDGE_GUARD_PX || event.clientX > viewportW - EDGE_GUARD_PX)) {
@@ -211,7 +232,13 @@ onBeforeUnmount(removeBack)
 </script>
 
 <template>
-  <aside class="mini-player-bar" role="region" aria-label="迷你播放器">
+  <aside
+    class="mini-player-bar"
+    :class="{ 'is-dormant': dormant }"
+    :data-dormant="dormant ? 'true' : undefined"
+    role="region"
+    aria-label="迷你播放器"
+  >
     <div class="mini-progress-track" aria-hidden="true">
       <div
         class="mini-progress-fill"
@@ -224,7 +251,7 @@ onBeforeUnmount(removeBack)
       <button
         type="button"
         class="mini-main"
-        aria-label="返回视频播放"
+        :aria-label="dormant ? '打开已恢复的队列视频' : '返回视频播放'"
         @pointerdown="onMainPointerDown"
         @pointermove="onMainPointerMove"
         @pointerup="onMainPointerUp"
@@ -232,18 +259,19 @@ onBeforeUnmount(removeBack)
         @click="onMainClick"
       >
         <span class="mini-cover">
-          <img v-if="posterUrl" :src="posterUrl" alt="" aria-hidden="true" />
+          <img v-if="posterUrl" :src="posterUrl" loading="lazy" decoding="async" alt="" aria-hidden="true" />
           <Music2 v-else aria-hidden="true" />
         </span>
         <span class="mini-meta" :style="metaSwipeStyle">
           <span class="mini-title">{{ session.title }}</span>
           <span class="mini-sub">
             <span class="mini-author">{{ session.authorName }}</span>
-            <span v-if="isRadioActive" class="mini-radio-meta" aria-label="相似电台已开启">· 电台</span>
-            <span v-if="sleepInlineText" class="mini-sleep-meta" aria-label="定时关闭状态">
+            <span v-if="dormant" class="mini-dormant-meta">· 上次队列</span>
+            <span v-else-if="isRadioActive" class="mini-radio-meta" aria-label="相似电台已开启">· 电台</span>
+            <span v-if="!dormant && sleepInlineText" class="mini-sleep-meta" aria-label="定时关闭状态">
               · {{ sleepInlineText }}
             </span>
-            <span v-if="playbackError" class="mini-error-dot" aria-label="播放异常" title="播放异常" />
+            <span v-if="!dormant && playbackError" class="mini-error-dot" aria-label="播放异常" title="播放异常" />
           </span>
         </span>
       </button>
@@ -266,6 +294,7 @@ onBeforeUnmount(removeBack)
           <SkipForward />
         </UiIconButton>
         <UiIconButton
+          v-if="!dormant"
           class="mini-btn mini-sleep-btn"
           :class="{ 'is-active': sleepActive }"
           :aria-label="sleepInlineText ? `定时关闭 (${sleepInlineText})` : '定时关闭'"
@@ -300,6 +329,7 @@ onBeforeUnmount(removeBack)
       >
         <div class="mini-drawer-content">
           <EditorialTabs
+            v-if="!dormant"
             stretch
             compact
             aria-label="迷你播放器面板"
@@ -308,7 +338,7 @@ onBeforeUnmount(removeBack)
             @change="onDrawerTabChange"
           />
 
-          <div v-if="drawerTab === 'queue'" class="mini-drawer-body">
+          <div v-if="dormant || drawerTab === 'queue'" class="mini-drawer-body">
             <button
               v-if="canNext"
               type="button"
@@ -328,8 +358,9 @@ onBeforeUnmount(removeBack)
               :active-video-id="session.videoId"
               :radio-active="isRadioActive"
               @select-part="emit('selectPart', $event)"
-              @select-queue-item="emit('selectQueueItem', $event)"
+              @select-queue-item="handleSelectQueueItem"
               @remove-queue-item="emit('removeQueueItem', $event)"
+              @move-queue-item="(from, to) => emit('moveQueueItem', from, to)"
               @cycle-play-mode="emit('cyclePlayMode')"
               @toggle-auto-next="emit('toggleAutoNext', $event)"
               @clear-queue="emit('clearQueue')"
@@ -484,7 +515,8 @@ onBeforeUnmount(removeBack)
   min-width: 0;
 }
 
-.mini-radio-meta {
+.mini-radio-meta,
+.mini-dormant-meta {
   flex-shrink: 0;
   white-space: nowrap;
   color: var(--muted);

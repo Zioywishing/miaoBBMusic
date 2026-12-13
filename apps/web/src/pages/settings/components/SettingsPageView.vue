@@ -2,9 +2,9 @@
 import { computed } from 'vue'
 import { ChevronRight } from '@lucide/vue'
 import { RouterLink } from 'vue-router'
-import { UiAccordion, UiButton, UiSkeleton, UiSwitch } from '@/components/ui'
+import { UiAccordion, UiButton, UiSelect, UiSkeleton, UiSwitch } from '@/components/ui'
 import type { StorageRowView } from '@/pages/settings/types'
-import type { FeatureSwitchKey, MobileNavPosition, ThemeMode } from '@/types/app'
+import type { FeatureSwitchKey, MobileNavPosition, PreferredAudioQuality, PreferredVideoQuality, ThemeMode } from '@/types/app'
 
 const THEME_OPTIONS: ReadonlyArray<{ value: ThemeMode; label: string }> = [
   { value: 'system', label: '跟随系统' },
@@ -16,6 +16,22 @@ const MOBILE_NAV_OPTIONS: ReadonlyArray<{ value: MobileNavPosition; label: strin
   { value: 'auto', label: '自动' },
   { value: 'bottom', label: '底部' },
   { value: 'top', label: '顶部' },
+]
+
+const VIDEO_QUALITY_OPTIONS: Array<{ value: PreferredVideoQuality; label: string }> = [
+  { value: 'auto', label: '自动' },
+  { value: '2160p', label: '4K' },
+  { value: '1080p60', label: '1080P60' },
+  { value: '1080p', label: '1080P' },
+  { value: '720p', label: '720P' },
+  { value: '480p', label: '480P' },
+]
+
+const AUDIO_QUALITY_OPTIONS: Array<{ value: PreferredAudioQuality; label: string }> = [
+  { value: 'auto', label: '自动最高' },
+  { value: 'flac', label: 'Hi-Res 无损' },
+  { value: 'high', label: '高品质' },
+  { value: 'standard', label: '标准' },
 ]
 
 const SHORTCUTS: ReadonlyArray<{ key: string; desc: string }> = [
@@ -33,6 +49,7 @@ const props = withDefaults(defineProps<{
   loading?: boolean
   appearancePending?: boolean
   mobileNavPending?: boolean
+  qualityPrefPending?: boolean
   autoNextPending?: boolean
   resumePending?: boolean
   logoutPending?: boolean
@@ -58,6 +75,9 @@ const props = withDefaults(defineProps<{
   showResumePrompt?: boolean
   showFollowingNav?: boolean
   mobileNavPosition?: MobileNavPosition
+  preferredVideoQuality?: PreferredVideoQuality
+  preferredAudioQuality?: PreferredAudioQuality
+  restoreQueueOnLaunch?: boolean
   busy?: boolean
   backupBusy?: 'export' | 'import' | ''
   backupMessage?: string
@@ -78,6 +98,9 @@ const props = withDefaults(defineProps<{
   showResumePrompt: false,
   showFollowingNav: false,
   mobileNavPosition: 'auto',
+  preferredVideoQuality: 'auto',
+  preferredAudioQuality: 'auto',
+  restoreQueueOnLaunch: false,
   backupBusy: '',
   backupMessage: '',
   backupError: false,
@@ -92,6 +115,8 @@ const emit = defineEmits<{
   appearance: [followSystem: boolean]
   themeMode: [themeMode: ThemeMode]
   mobileNavPosition: [position: MobileNavPosition]
+  preferredVideoQuality: [quality: PreferredVideoQuality]
+  preferredAudioQuality: [quality: PreferredAudioQuality]
   featureSwitch: [key: FeatureSwitchKey, value: boolean]
   autoNext: [autoNext: boolean]
   resumePlayback: [resumePlayback: boolean]
@@ -298,6 +323,52 @@ function isSwitchPending(key: FeatureSwitchKey): boolean {
     <section class="settings-group" aria-label="播放体验">
       <h2 class="settings-group-title">播放体验</h2>
 
+      <div class="setting-row">
+        <span class="setting-label">
+          <span>首选画质</span>
+          <small class="setting-hint">新视频自动匹配不高于此档位的清晰度</small>
+        </span>
+        <UiSelect
+          class="pref-select"
+          aria-label="首选画质"
+          data-testid="settings-video-quality"
+          :model-value="preferredVideoQuality"
+          :items="VIDEO_QUALITY_OPTIONS"
+          :disabled="qualityPrefPending"
+          @change="value => emit('preferredVideoQuality', String(value) as PreferredVideoQuality)"
+        />
+      </div>
+
+      <div class="setting-row">
+        <span class="setting-label">
+          <span>首选音质</span>
+          <small class="setting-hint">支持设备将优先匹配 Hi-Res 无损 FLAC 音轨</small>
+        </span>
+        <UiSelect
+          class="pref-select"
+          aria-label="首选音质"
+          data-testid="settings-audio-quality"
+          :model-value="preferredAudioQuality"
+          :items="AUDIO_QUALITY_OPTIONS"
+          :disabled="qualityPrefPending"
+          @change="value => emit('preferredAudioQuality', String(value) as PreferredAudioQuality)"
+        />
+      </div>
+
+      <label class="setting-row is-toggle">
+        <span class="setting-label">
+          <span>启动时恢复上次播放队列</span>
+          <small class="setting-hint">仅恢复列表与位置，不会自动播放声音；关闭后立即清除本地记录</small>
+        </span>
+        <UiSwitch
+          aria-label="启动时恢复上次播放队列"
+          :model-value="restoreQueueOnLaunch"
+          :disabled="isSwitchPending('restoreQueueOnLaunch')"
+          :aria-busy="isSwitchPending('restoreQueueOnLaunch')"
+          @change="value => toggleSwitch('restoreQueueOnLaunch', value)"
+        />
+      </label>
+
       <label class="setting-row is-toggle">
         <span class="setting-label">
           <span>弹幕显示</span>
@@ -369,9 +440,9 @@ function isSwitchPending(key: FeatureSwitchKey): boolean {
       </label>
     </section>
 
-    <!-- 4. 插件管理与存储 -->
-    <section class="settings-group" aria-label="插件管理">
-      <h2 class="settings-group-title">插件管理</h2>
+    <!-- 4. 插件与存储 -->
+    <section class="settings-group" aria-label="插件与存储">
+      <h2 class="settings-group-title">插件与存储</h2>
 
       <div class="setting-row">
         <span>扩展插件</span>
@@ -464,6 +535,7 @@ function isSwitchPending(key: FeatureSwitchKey): boolean {
 .row-link:hover { color: var(--ink); text-decoration: underline; }
 .row-link:active { opacity: .78; }
 .link-chevron { width: .95rem; height: .95rem; flex-shrink: 0; }
+.pref-select { flex-shrink: 0; font-size: .84rem; color: var(--ink); min-height: 2.5rem; }
 .cache-btn { font-size: .8rem; min-height: 2.5rem; padding: .35rem .75rem; }
 .backup-status { margin: 0; padding: .55rem 0; border-bottom: 1px solid var(--line); font-size: .78rem; color: var(--muted); line-height: 1.5; }
 .backup-status.is-error { color: var(--error, #b44137); }
@@ -472,7 +544,7 @@ function isSwitchPending(key: FeatureSwitchKey): boolean {
   .setting-row { min-height: 4.5rem; font-size: .86rem; }
   .setting-row-appearance, .setting-row-backup { flex-wrap: wrap; gap: .5rem 1rem; }
   .appearance-options { gap: 1rem; }
-  .appearance-option, .row-link, .cache-btn { min-height: 2.75rem; }
+  .appearance-option, .row-link, .cache-btn, .pref-select { min-height: 2.75rem; }
   .text-button { min-height: 2.75rem; }
 }
 </style>

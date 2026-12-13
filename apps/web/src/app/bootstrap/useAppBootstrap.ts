@@ -36,6 +36,16 @@ export function useAppBootstrap(services: NativeServices) {
       if (!hydrated) {
         feedStore.setCategory(snapshot.settings.showHomeCategories ? snapshot.settings.lastFeedCategory : 'rcmd')
         if (!playerStore.session) playerStore.replace(snapshot.player)
+        if (snapshot.settings.restoreQueueOnLaunch && queueStore.items.length === 0) {
+          try {
+            const saved = await services.queue.getSaved()
+            if (queueStore.items.length === 0 && saved.items.length > 0) {
+              queueStore.hydrateSaved(saved)
+            }
+          } catch {
+            // Non-fatal: unavailable saved queue must never block launch.
+          }
+        }
       }
       hydrated = true
       appStore.replace(snapshot.platform, snapshot.revision)

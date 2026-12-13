@@ -2129,3 +2129,152 @@ async fn live_smoke_sprint6_charts_and_av() {
     let detail = client.get_video_detail("av170001", &signer).await.unwrap();
     assert!(detail.summary.bvid.starts_with("BV"), "av170001 should resolve to BV...");
 }
+
+#[tokio::test]
+async fn get_play_streams_requests_fnval_4048_parses_flac_metadata_and_ignores_dolby() {
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/player/wbi/playurl"))
+        .and(query_param("fnval", "4048"))
+        .and(query_param("fourk", "1"))
+        .and(query_param("bvid", "BV1HIRES001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "dash": {
+                    "video": [
+                        {
+                            "id": 120,
+                            "baseUrl": "https://upos.bilivideo.com/4k.m4s",
+                            "base_url": "https://upos.bilivideo.com/4k.m4s",
+                            "backupUrl": ["https://backup.bilivideo.com/4k.m4s"],
+                            "backup_url": ["https://backup.bilivideo.com/4k.m4s"],
+                            "codecs": "hev1.1.6.L150",
+                            "width": 3840,
+                            "height": 2160,
+                            "bandwidth": 11_800_000,
+                            "frameRate": "60.000",
+                            "frame_rate": "60.000",
+                            "mimeType": "video/mp4",
+                            "mime_type": "video/mp4"
+                        },
+                        {
+                            "id": 80,
+                            "base_url": "https://upos.bilivideo.com/1080.m4s",
+                            "backup_url": null,
+                            "codecs": "avc1.640028",
+                            "width": 1920,
+                            "height": 1080,
+                            "bandwidth": 3_400_000,
+                            "frame_rate": "30000/1001",
+                            "mime_type": "video/mp4"
+                        }
+                    ],
+                    "audio": [
+                        {
+                            "id": 30280,
+                            "baseUrl": "https://upos.bilivideo.com/aac192.m4s",
+                            "codecs": "mp4a.40.2",
+                            "bandwidth": 192_000,
+                            "mimeType": "audio/mp4"
+                        }
+                    ],
+                    "flac": {
+                        "display": true,
+                        "audio": {
+                            "id": 30251,
+                            "baseUrl": "https://upos.bilivideo.com/hires.m4s",
+                            "backupUrl": ["https://backup.bilivideo.com/hires.m4s"],
+                            "codecs": "fLaC",
+                            "bandwidth": 1_580_000,
+                            "mimeType": "audio/mp4"
+                        }
+                    },
+                    "dolby": {
+                        "type": 2,
+                        "audio": [
+                            {
+                                "id": 30255,
+                                "baseUrl": "https://upos.bilivideo.com/dolby.m4s",
+                                "codecs": "ec-3",
+                                "bandwidth": 768_000,
+                                "mimeType": "audio/mp4"
+                            }
+                        ]
+                    }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/player/wbi/playurl"))
+        .and(query_param("fnval", "4048"))
+        .and(query_param("fourk", "1"))
+        .and(query_param("bvid", "BV1NOFLAC01"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "dash": {
+                    "video": [
+                        {
+                            "id": 80,
+                            "baseUrl": "https://upos.bilivideo.com/v80.m4s",
+                            "codecs": "avc1.640028",
+                            "width": 1920,
+                            "height": 1080,
+                            "bandwidth": 2_500_000,
+                            "frameRate": "30"
+                        }
+                    ],
+                    "audio": [
+                        {
+                            "id": 30280,
+                            "baseUrl": "https://upos.bilivideo.com/a192.m4s",
+                            "codecs": "mp4a.40.2",
+                            "bandwidth": 192_000
+                        }
+                    ],
+                    "flac": null,
+                    "dolby": { "type": 1, "audio": null }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let signer = WbiSigner::new(
+        "7cd084941338484aae1ad9425b84077c",
+        "4932caff0ff746eab6f01bf08b70ac45",
+    );
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+
+    let streams = client
+        .get_play_streams("BV1HIRES001", 1001, 120, &signer)
+        .await
+        .unwrap();
+    assert_eq!(streams.video.len(), 2);
+    assert_eq!(streams.video[0].width, 3840);
+    assert_eq!(streams.video[0].height, 2160);
+    assert_eq!(streams.video[0].bandwidth, 11_800_000);
+    assert_eq!(streams.video[0].frame_rate, "60.000");
+    assert_eq!(streams.video[1].url, "https://upos.bilivideo.com/1080.m4s");
+    assert_eq!(streams.video[1].frame_rate, "30000/1001");
+
+    // Audio includes 30280 AAC + 30251 Hi-Res FLAC, and NEVER includes Dolby 30255 ec-3!
+    assert_eq!(streams.audio.len(), 2);
+    assert!(streams.audio.iter().any(|s| s.quality == 30251 && s.codecs == "fLaC" && s.bandwidth == 1_580_000));
+    assert!(streams.audio.iter().any(|s| s.quality == 30280 && s.codecs == "mp4a.40.2"));
+    assert!(!streams.audio.iter().any(|s| s.quality == 30255 || s.codecs == "ec-3"));
+
+    // Handles dash.flac: null gracefully
+    let no_flac = client
+        .get_play_streams("BV1NOFLAC01", 1002, 80, &signer)
+        .await
+        .unwrap();
+    assert_eq!(no_flac.audio.len(), 1);
+    assert_eq!(no_flac.audio[0].quality, 30280);
+}

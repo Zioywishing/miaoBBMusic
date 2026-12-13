@@ -474,3 +474,81 @@ fn exports_and_imports_library_backup_atomically_with_hard_bounds_and_m3u8_sanit
     let after_state = target.read_all_state().unwrap();
     assert_eq!(before_state, after_state);
 }
+
+#[test]
+fn persists_caps_sanitizes_recovers_and_clears_saved_queue_in_sqlite() {
+    use miaobb_native_core::infrastructure::storage::sqlite::{
+        MAX_SAVED_QUEUE_ITEMS, SavedQueueItem, SavedQueueState,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp.path().join("queue-data.sqlite3");
+    let store = SqliteUserDataStore::open(&database).unwrap();
+
+    // Default empty state before any save
+    let initial = store.load_saved_queue().unwrap();
+    assert!(initial.items.is_empty());
+    assert_eq!(initial.current_index, -1);
+    assert_eq!(initial.play_mode, "order");
+
+    // Save 120 items (+ blank item) with out-of-bounds index & invalid play_mode -> capped at 100
+    let mut items = vec![SavedQueueItem {
+        video_id: "   ".into(),
+        part_id: "1".into(),
+        title: "ignored".into(),
+        author_name: "none".into(),
+        author_id: None,
+        cover_id: None,
+        duration_ms: 0,
+    }];
+    for i in 0..120_u64 {
+        items.push(SavedQueueItem {
+            video_id: format!("BV1Q{i:03}"),
+            part_id: format!("{}", 1000 + i),
+            title: format!("  曲目 {i}\0 "),
+            author_name: "歌手".into(),
+            author_id: Some("42".into()),
+            cover_id: Some(format!("https://i0.hdslb.com/{i}.jpg")),
+            duration_ms: 180_000,
+        });
+    }
+    let saved_count = store
+        .save_saved_queue(&SavedQueueState {
+            items,
+            current_index: 500,
+            play_mode: "bogus-mode".into(),
+        })
+        .unwrap();
+    assert_eq!(saved_count, MAX_SAVED_QUEUE_ITEMS);
+    drop(store);
+
+    // Reopen SQLite and confirm persistence, truncation, clamping, sanitization
+    let reopened = SqliteUserDataStore::open(&database).unwrap();
+    let loaded = reopened.load_saved_queue().unwrap();
+    assert_eq!(loaded.items.len(), MAX_SAVED_QUEUE_ITEMS);
+    assert_eq!(loaded.items[0].video_id, "BV1Q000");
+    assert_eq!(loaded.items[0].title, "曲目 0");
+    assert_eq!(loaded.current_index, 99);
+    assert_eq!(loaded.play_mode, "order");
+
+    // Corrupt JSON in saved_queue_v1 degrades safely to empty default without blocking boot
+    {
+        let raw_conn = rusqlite::Connection::open(&database).unwrap();
+        raw_conn
+            .execute(
+                "INSERT INTO app_state(state_key, state_json, updated_at) VALUES ('saved_queue_v1', '{corrupt', unixepoch())
+                 ON CONFLICT(state_key) DO UPDATE SET state_json = excluded.state_json",
+                [],
+            )
+            .unwrap();
+    }
+    let recovered = reopened.load_saved_queue().unwrap();
+    assert!(recovered.items.is_empty());
+    assert_eq!(recovered.current_index, -1);
+    assert_eq!(recovered.play_mode, "order");
+
+    // Clear removes the row cleanly
+    assert!(reopened.clear_saved_queue().unwrap());
+    assert!(!reopened.clear_saved_queue().unwrap());
+    assert!(reopened.load_saved_queue().unwrap().items.is_empty());
+}

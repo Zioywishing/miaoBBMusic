@@ -1,6 +1,6 @@
 import { deletePluginStorage } from '@/playback/storage'
 import { PresentationClock } from '@/playback/PresentationClock'
-import type { WebPlayerSnapshot, WebPlayerOpen, ProcessingNodeSelection, ProcessingGraphEdge } from '@contracts/player'
+import type { MediaStreamInfo, WebPlayerSnapshot, WebPlayerOpen, ProcessingNodeSelection, ProcessingGraphEdge } from '@contracts/player'
 import workletUrl from '@/playback/pcm.worklet.js?url'
 type VideoEntry = { frame: VideoFrame; id: number; timestamp: number; epoch: number }
 const nodeTopology=(nodes:ProcessingNodeSelection[])=>JSON.stringify(nodes.map(({parameters,...node})=>node))
@@ -13,6 +13,10 @@ export class WebPipeline {
   private requestedDesired: 'playing' | 'paused' = 'paused'
   private refreshingEpoch: number | undefined
   private refreshBudget = 1
+  private flacSupport?: Promise<boolean>
+  private flacFallbackTried = false
+  private flacFallbackInFlight = false
+  private streamInfo: MediaStreamInfo | null = null
   private timeline = new PresentationClock()
   private outputState = 'paused'
   private docVisible = !document.hidden
@@ -40,7 +44,14 @@ export class WebPipeline {
     const presented=this.timeline.sample(this.presentedContextTime())
     const state=['idle','error','ended'].includes(this.value.state)?this.value.state:this.value.desired==='paused'?'paused':presented.state==='playing'?'playing':presented.state==='ended'?'ended':'buffering'
     if(state==='ended'&&this.value.state!=='ended'){this.value.state='ended';this.value.desired='paused';this.clock.position=presented.position;this.sendControl();void this.activate('player.changed')}
-    const v = { ...this.value, state, positionMs: this.position() * 1000, waitReason:state==='buffering'?'正在缓冲':null } as WebPlayerSnapshot
+    const mergedStreamInfo = this.streamInfo
+      ? {
+          ...this.streamInfo,
+          videoWidth: this.value.videoWidth || this.streamInfo.videoWidth,
+          videoHeight: this.value.videoHeight || this.streamInfo.videoHeight,
+        }
+      : null
+    const v = { ...this.value, state, positionMs: this.position() * 1000, waitReason:state==='buffering'?'正在缓冲':null, streamInfo: mergedStreamInfo } as WebPlayerSnapshot
     if (this.diagnostics) v.diagnostics = { videoQueue: this.video.length, audioContext: this.audio?.state, currentTime: this.audio?.currentTime, outputTimestamp:this.audio?.getOutputTimestamp(), baseLatency:this.audio?.baseLatency, outputLatency:this.audio?.outputLatency, submittedFrames: this.submitted }
     return v
   }
@@ -94,6 +105,57 @@ export class WebPipeline {
     const position=this.value.desired==='paused'||['idle','error','ended'].includes(this.value.state)?this.clock.position:this.timeline.sample(this.presentedContextTime()).position
     return Math.max(0,Math.min(this.value.durationMs/1000||Infinity,this.effectiveHorizon(),position))
   }
+  private supportsFlacAudio(): Promise<boolean> {
+    return (this.flacSupport ??= (async () => {
+      if (typeof AudioDecoder === 'undefined' || typeof AudioDecoder.isConfigSupported !== 'function') return false
+      try {
+        const result = await AudioDecoder.isConfigSupported({
+          codec: 'flac',
+          sampleRate: 48000,
+          numberOfChannels: 2,
+        })
+        return Boolean(result?.supported)
+      } catch {
+        return false
+      }
+    })())
+  }
+  private async fallbackFromFlac(position: number, expectedEpoch?: number) {
+    if (!this.opening || !this.source) return
+    this.flacFallbackTried = true
+    const previous = this.source
+    const fallbackOpen: WebPlayerOpen = { ...this.opening, audioQuality: 30280, allowFlac: false }
+    const fallbackSource = await this.host('media.resolve', fallbackOpen as unknown as Record<string, unknown>)
+    if (expectedEpoch !== undefined && this.value.epoch !== expectedEpoch) {
+      await this.host('media.release', { sourceId: fallbackSource.sourceId }).catch(() => {})
+      return
+    }
+    this.opening = fallbackOpen
+    this.source = fallbackSource
+    this.value.contentIdentity = fallbackSource.contentIdentity
+    this.value.durationMs = fallbackSource.durationMs
+    const baseInfo: MediaStreamInfo = fallbackSource.streamInfo
+      ? { ...fallbackSource.streamInfo }
+      : {
+          videoQuality: fallbackSource.selection?.videoQuality ?? previous.selection?.videoQuality ?? 0,
+          videoCodec: this.streamInfo?.videoCodec ?? '',
+          videoCodecLabel: this.streamInfo?.videoCodecLabel ?? '',
+          videoWidth: this.value.videoWidth ?? this.streamInfo?.videoWidth ?? 0,
+          videoHeight: this.value.videoHeight ?? this.streamInfo?.videoHeight ?? 0,
+          fps: this.streamInfo?.fps ?? null,
+          videoBitrateKbps: this.streamInfo?.videoBitrateKbps ?? 0,
+          audioQuality: fallbackSource.selection?.audioQuality ?? 30280,
+          audioCodec: 'mp4a.40.2',
+          audioCodecLabel: 'AAC',
+          audioBitrateKbps: 192,
+        }
+    this.streamInfo = { ...baseInfo, audioFallbackReason: 'flac-to-aac' }
+    this.value.streamInfo = this.streamInfo
+    await this.restart(position)
+    if (previous?.sourceId) {
+      await this.host('media.release', { sourceId: previous.sourceId }).catch(() => {})
+    }
+  }
   private async initialize() {
     if (!this.worker) {
       this.worker = new Worker(new URL('./pipeline.worker.ts', import.meta.url), { type: 'module' })
@@ -102,7 +164,34 @@ export class WebPipeline {
         if (d.type === 'host') { const operation=d.method==='plugins.call'&&(d.payload.method.startsWith('player.')||['plugin.exportBlob','plugin.exportStream'].includes(d.payload.method))?this.pluginCall(d.payload.id,d.payload.method,d.payload.payload):this.host(d.method,d.payload);void operation.then(value => this.worker?.postMessage({ type: 'host-result', id: d.id, value }), error => this.worker?.postMessage({ type: 'host-result', id: d.id, error: String(error) })); return }
         if (d.type === 'plugin-event') { window.dispatchEvent(new CustomEvent('miaobb:plugin-event', { detail: d })); return }
         if (d.epoch !== this.value.epoch) { d.frame?.close(); return }
-        if (d.type === 'failure') { if(this.refreshingEpoch===d.epoch)return; if(this.source&&this.opening&&this.refreshBudget>0&&/\b(?:403|410)\b/.test(d.error)){this.refreshBudget--;this.refreshingEpoch=d.epoch;void this.refreshSource(d.epoch).catch(error=>{if(this.value.epoch===d.epoch)this.fail(String(error))}).finally(()=>{if(this.refreshingEpoch===d.epoch)this.refreshingEpoch=undefined})}else this.fail(d.error); return }
+        if (d.type === 'failure') {
+          if (this.refreshingEpoch === d.epoch || this.flacFallbackInFlight) return
+          if (
+            this.source?.selection?.audioQuality === 30251
+            && this.submitted === 0
+            && this.opening
+            && !this.flacFallbackTried
+            && /UNSUPPORTED_AUDIO|flac|AudioDecoder|AUDIO_TRACK/i.test(String(d.error))
+          ) {
+            this.flacFallbackTried = true
+            this.flacFallbackInFlight = true
+            const targetEpoch = d.epoch
+            void this.fallbackFromFlac(this.position(), targetEpoch)
+              .catch((error) => { if (this.value.epoch === targetEpoch) this.fail(String(error)) })
+              .finally(() => { this.flacFallbackInFlight = false })
+            return
+          }
+          if (this.source && this.opening && this.refreshBudget > 0 && /\b(?:403|410)\b/.test(d.error)) {
+            this.refreshBudget--
+            this.refreshingEpoch = d.epoch
+            void this.refreshSource(d.epoch)
+              .catch((error) => { if (this.value.epoch === d.epoch) this.fail(String(error)) })
+              .finally(() => { if (this.refreshingEpoch === d.epoch) this.refreshingEpoch = undefined })
+          } else {
+            this.fail(d.error)
+          }
+          return
+        }
         if (d.type === 'audio') { this.submitted += d.frames; this.value.audioFramesSubmitted += d.frames; this.output?.port.postMessage(d, [d.data.buffer]); return }
         if (d.type === 'video') {
           if (!this.visible || (d.videoGeneration !== undefined && d.videoGeneration !== this.videoGeneration)) { d.frame.close(); this.credit(d.id, d.epoch); return }
@@ -213,13 +302,41 @@ export class WebPipeline {
     if(['player.open','player.seek','player.setNodes','player.setGraph'].includes(method))this.refreshBudget=1
     if (method === 'player.open') {
       await this.initializeAudio()
+      this.flacFallbackTried = false
+      this.flacFallbackInFlight = false
+      const allowFlac = p.allowFlac === false ? false : await this.supportsFlacAudio()
+      const resolvePayload = { ...p, allowFlac }
       const nodes: ProcessingNodeSelection[] = (p.nodes ?? this.value.nodes ?? []).map((n: ProcessingNodeSelection) => ({ ...n, instanceId: n.instanceId ?? crypto.randomUUID() }))
-      const preference=nodeTopology(nodes); const prepared = await this.rpc('prepare', { nodes, edges: p.edges ?? null, source:p }); this.preferredTopology=preference; this.resolvedGraph=prepared.resolvedGraph; nodes.splice(0,nodes.length,...prepared.nodes)
-      const source = await this.host('media.resolve', p), previous = this.source
-      const {_intentRevision,...opened}=p;this.opening = opened; this.source = source; this.value.contentIdentity = source.contentIdentity; this.value.durationMs = source.durationMs; this.value.nodes = nodes; this.value.edges = p.edges ?? null; this.value.graphRevision!++; this.value.desired = p._intentRevision===this.intentRevision?(p.autoplay === false ? 'paused' : 'playing'):this.requestedDesired
-      await this.restart(Math.max(0, Math.min((p.positionMs ?? 0) / 1000, source.durationMs / 1000)))
+      const preference = nodeTopology(nodes); const prepared = await this.rpc('prepare', { nodes, edges: p.edges ?? null, source: resolvePayload }); this.preferredTopology = preference; this.resolvedGraph = prepared.resolvedGraph; nodes.splice(0, nodes.length, ...prepared.nodes)
+      const source = await this.host('media.resolve', resolvePayload), previous = this.source
+      const { _intentRevision, ...opened } = resolvePayload
+      this.opening = opened
+      this.source = source
+      this.submitted = 0
+      this.streamInfo = source.streamInfo ?? null
+      this.value.streamInfo = this.streamInfo
+      this.value.contentIdentity = source.contentIdentity
+      this.value.durationMs = source.durationMs
+      this.value.nodes = nodes
+      this.value.edges = p.edges ?? null
+      this.value.graphRevision!++
+      this.value.desired = p._intentRevision === this.intentRevision ? (p.autoplay === false ? 'paused' : 'playing') : this.requestedDesired
+      const startSec = Math.max(0, Math.min((p.positionMs ?? 0) / 1000, source.durationMs / 1000))
+      try {
+        await this.restart(startSec)
+      } catch (error) {
+        if (
+          this.source?.selection?.audioQuality === 30251
+          && !this.flacFallbackTried
+          && /UNSUPPORTED_AUDIO|flac|AudioDecoder|AUDIO_TRACK/i.test(String(error))
+        ) {
+          await this.fallbackFromFlac(startSec)
+        } else {
+          throw error
+        }
+      }
       if (previous) await this.host('media.release', { sourceId: previous.sourceId })
-      return { ...this.snapshot(), selection: source.selection, contentIdentity: source.contentIdentity }
+      return { ...this.snapshot(), selection: this.source.selection, contentIdentity: this.source.contentIdentity }
     }
     if (method === 'player.pause') { this.clock.position = this.position(); this.clock.time = this.audio?.currentTime ?? 0; this.clock.playing = false; this.value.desired = 'paused'; if (this.value.state !== 'idle' && this.value.state !== 'error') this.value.state = 'paused'; this.sendControl() }
     if (method === 'player.play') { if(this.value.state==='error')throw Error(this.value.error??'PLAYER_ERROR'); if (!this.source) throw Error('PLAYER_NOT_OPEN'); await this.initializeAudio();const ended=this.snapshot().state==='ended'; this.value.desired = 'playing'; this.value.state = 'buffering'; if(ended){this.refreshBudget=1;await this.restart(0)} else if (this.videoPendingResume && this.visible) { this.videoPendingResume = false; this.videoCatchingUp = true; this.videoGeneration++; this.worker?.postMessage({ type: 'video-resume', position: this.position(), epoch: this.value.epoch, videoGeneration: this.videoGeneration }) } this.sendControl(); this.draw() }
@@ -235,7 +352,7 @@ export class WebPipeline {
       else { const prepared=await this.rpc('prepare', { nodes, edges, source:this.opening }); this.resolvedGraph=prepared.resolvedGraph; nodes.splice(0,nodes.length,...prepared.nodes); if (this.source) await this.restart(this.position()) }
       this.preferredTopology=preference; this.value.nodes = nodes; this.value.edges = edges; this.value.graphRevision!++; this.value.graphState = 'ready'
     }
-    if (method === 'player.stop') { this.clock.position=this.position();this.clock.time=this.audio?.currentTime??0;this.value.epoch++;this.timeline.reset(this.clock.position);this.output?.port.postMessage({type:'reset',epoch:this.value.epoch,position:this.clock.position});this.videoPendingResume = false; this.videoCatchingUp = false; this.value.desired = 'paused'; this.value.state = 'idle'; this.clock.playing = false; this.sendControl(); this.clearVideo(); if (this.worker) await this.rpc('stop'); if (this.source) await this.host('media.release', { sourceId: this.source.sourceId }); this.source = undefined; this.opening = undefined }
+    if (method === 'player.stop') { this.clock.position=this.position();this.clock.time=this.audio?.currentTime??0;this.value.epoch++;this.timeline.reset(this.clock.position);this.output?.port.postMessage({type:'reset',epoch:this.value.epoch,position:this.clock.position});this.videoPendingResume = false; this.videoCatchingUp = false; this.value.desired = 'paused'; this.value.state = 'idle'; this.clock.playing = false; this.sendControl(); this.clearVideo(); if (this.worker) await this.rpc('stop'); if (this.source) await this.host('media.release', { sourceId: this.source.sourceId }); this.source = undefined; this.opening = undefined; this.streamInfo = null; this.value.streamInfo = null; this.flacFallbackTried = false; this.flacFallbackInFlight = false }
     if (method === 'player.reportOutputFailure') this.fail(p.error)
     return this.snapshot()
   }

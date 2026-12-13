@@ -395,4 +395,40 @@ describe('NativeServices', () => {
       supported: false,
     })
   })
+
+  it('supports Sprint 7 queue persistence RPCs (cap 100), auto-clear when restoreQueueOnLaunch turns false, and quality preferences', async () => {
+    const transport = new MockNativeTransport()
+    const services = new NativeServices(transport)
+
+    const initial = await services.queue.getSaved()
+    expect(initial).toEqual({ items: [], currentIndex: -1, playMode: 'order' })
+
+    const bigList = Array.from({ length: 120 }, (_, i) => ({
+      videoId: `video-${i + 1}`,
+      partId: `p-${i + 1}`,
+      title: `Track ${i + 1}`,
+      authorName: 'Band',
+      durationMs: 180_000,
+    }))
+    const saved = await services.queue.save({ items: bigList, currentIndex: 5, playMode: 'loop' })
+    expect(saved.savedCount).toBe(100)
+
+    const loaded = await services.queue.getSaved()
+    expect(loaded.items).toHaveLength(100)
+    expect(loaded.currentIndex).toBe(5)
+    expect(loaded.playMode).toBe('loop')
+
+    // Quality preferences + restoreQueueOnLaunch toggle OFF clears saved queue automatically (Law 5)
+    const updated = await services.settings.update({
+      preferredVideoQuality: '2160p',
+      preferredAudioQuality: 'flac',
+      restoreQueueOnLaunch: true,
+    })
+    expect(updated.preferredVideoQuality).toBe('2160p')
+    expect(updated.preferredAudioQuality).toBe('flac')
+    expect(updated.restoreQueueOnLaunch).toBe(true)
+
+    await services.settings.update({ restoreQueueOnLaunch: false })
+    expect((await services.queue.getSaved()).items).toEqual([])
+  })
 })

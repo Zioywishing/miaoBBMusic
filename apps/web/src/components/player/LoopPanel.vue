@@ -36,10 +36,31 @@ const emit = defineEmits<{
   removeBookmark: [id: string]
 }>()
 
-const PRACTICE_RATES = [0.5, 0.75, 0.85, 1, 1.25, 1.5] as const
+const PRACTICE_RATES = [0.5, 0.6, 0.75, 0.8, 0.9, 1, 1.25, 1.5] as const
+const MIN_RATE = 0.5
+const MAX_RATE = 2.0
+const RATE_STEP = 0.05
+
+function roundRate(value: number): number {
+  const safe = Number.isFinite(value) ? value : 1
+  return Math.round(Math.max(MIN_RATE, Math.min(MAX_RATE, safe)) * 100) / 100
+}
 const bookmarkDraft = ref('')
 
 const activeLoop = computed(() => props.loopA !== null && props.loopB !== null && props.loopB > props.loopA)
+const normalizedRate = computed(() => roundRate(props.rate))
+const formattedRate = computed(() => `${normalizedRate.value.toFixed(2)}×`)
+const isDefaultRate = computed(() => Math.abs(normalizedRate.value - 1) < 0.005)
+
+function stepRate(delta: number) {
+  const next = roundRate(normalizedRate.value + delta)
+  if (Math.abs(next - normalizedRate.value) < 0.001) return
+  emit('rate', next)
+}
+
+function formatPresetRate(speed: number): string {
+  return `${speed === 1 ? '1.0' : speed}×`
+}
 
 const sortedBookmarks = computed(() =>
   [...props.bookmarks].sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs || a.createdAt - b.createdAt),
@@ -146,18 +167,54 @@ function submitBookmark() {
     </div>
 
     <div class="speed-section">
-      <span class="section-label">练唱倍速</span>
-      <div class="speed-strip" role="group" aria-label="快捷倍速">
+      <div class="speed-stepper-row">
+        <span class="section-label">练唱倍速</span>
+        <div class="speed-stepper" role="group" aria-label="倍速微调">
+          <button
+            type="button"
+            class="stepper-btn"
+            aria-label="减速 0.05 倍"
+            data-testid="speed-step-down"
+            :disabled="normalizedRate <= MIN_RATE + 0.001"
+            @click="stepRate(-RATE_STEP)"
+          >
+            -0.05
+          </button>
+          <button
+            type="button"
+            class="speed-readout-btn"
+            :class="{ 'is-modified': !isDefaultRate }"
+            :aria-label="`当前倍速 ${formattedRate}，点击重置为 1.00 倍`"
+            data-testid="speed-readout-reset"
+            :disabled="isDefaultRate"
+            @click="emit('rate', 1)"
+          >
+            {{ formattedRate }}
+          </button>
+          <button
+            type="button"
+            class="stepper-btn"
+            aria-label="加速 0.05 倍"
+            data-testid="speed-step-up"
+            :disabled="normalizedRate >= MAX_RATE - 0.001"
+            @click="stepRate(RATE_STEP)"
+          >
+            +0.05
+          </button>
+        </div>
+      </div>
+
+      <div class="speed-grid" role="group" aria-label="快捷倍速">
         <button
           v-for="speed in PRACTICE_RATES"
           :key="speed"
           type="button"
           class="speed-tab"
-          :class="{ active: Math.abs(rate - speed) < 0.01 }"
-          :aria-pressed="Math.abs(rate - speed) < 0.01"
+          :class="{ active: Math.abs(normalizedRate - speed) < 0.005 }"
+          :aria-pressed="Math.abs(normalizedRate - speed) < 0.005"
           @click="emit('rate', speed)"
         >
-          {{ speed }}×
+          {{ formatPresetRate(speed) }}
         </button>
       </div>
     </div>
@@ -334,6 +391,92 @@ function submitBookmark() {
   gap: 0.35rem;
 }
 
+.speed-stepper-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  padding-bottom: 0.25rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.speed-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.15rem;
+  flex-shrink: 0;
+}
+
+.stepper-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 2.75rem;
+  min-height: 2.5rem;
+  padding: 0.2rem 0.35rem;
+  border: 0;
+  border-radius: var(--ui-radius, 0.25rem);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.74rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.stepper-btn:hover:not(:disabled) {
+  background: var(--soft);
+  color: var(--ink);
+}
+
+.stepper-btn:active:not(:disabled) {
+  background: var(--soft);
+  opacity: 0.72;
+}
+
+.stepper-btn:disabled {
+  opacity: 0.32;
+  cursor: default;
+}
+
+.speed-readout-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 3.4rem;
+  min-height: 2.5rem;
+  padding: 0.2rem 0.35rem;
+  border: 0;
+  border-radius: var(--ui-radius, 0.25rem);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.84rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.speed-readout-btn.is-modified {
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.speed-readout-btn:hover:not(:disabled) {
+  background: var(--soft);
+}
+
+.speed-readout-btn:active:not(:disabled) {
+  background: var(--soft);
+  opacity: 0.72;
+}
+
+.speed-readout-btn:disabled {
+  cursor: default;
+}
+
 .section-head {
   display: flex;
   align-items: center;
@@ -344,17 +487,19 @@ function submitBookmark() {
 .section-label {
   font-size: 0.76rem;
   color: var(--muted);
+  white-space: nowrap;
 }
 
-.speed-strip {
-  display: flex;
-  align-items: center;
+.speed-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.15rem 0.25rem;
+  padding-bottom: 0.25rem;
   border-bottom: 1px solid var(--line);
 }
 
 .speed-tab {
   position: relative;
-  flex: 1;
   min-height: 2.5rem;
   padding: 0.25rem 0.15rem;
   border: 0;
@@ -362,13 +507,19 @@ function submitBookmark() {
   background: transparent;
   color: var(--muted);
   font: inherit;
-  font-size: 0.76rem;
+  font-size: 0.8rem;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   cursor: pointer;
 }
 
 .speed-tab:hover {
   color: var(--ink);
+}
+
+.speed-tab:active:not(:disabled) {
+  background: var(--soft);
+  opacity: 0.72;
 }
 
 .speed-tab.active {
@@ -379,9 +530,9 @@ function submitBookmark() {
 .speed-tab.active::after {
   content: '';
   position: absolute;
-  left: 12%;
-  right: 12%;
-  bottom: -1px;
+  left: 18%;
+  right: 18%;
+  bottom: 0;
   height: 1.5px;
   background: var(--ink);
 }
@@ -455,7 +606,7 @@ function submitBookmark() {
 .bookmark-error {
   margin: 0;
   font-size: 0.76rem;
-  color: #f08a80;
+  color: var(--error, #e07a70);
 }
 
 .bookmark-list {
@@ -536,11 +687,21 @@ function submitBookmark() {
 
 .ghost-link:focus-visible,
 .ghost-btn:focus-visible,
+.stepper-btn:focus-visible,
+.speed-readout-btn:focus-visible,
 .speed-tab:focus-visible,
 .bookmark-save-btn:focus-visible,
 .bookmark-apply:focus-visible,
 .bookmark-delete:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
+}
+
+@media (max-width: 600px), (pointer: coarse) {
+  .stepper-btn,
+  .speed-readout-btn,
+  .speed-tab {
+    min-height: 2.75rem;
+  }
 }
 </style>

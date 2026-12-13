@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
-import { ListPlus, Radio, Repeat, Repeat1, Shuffle, Trash2 } from '@lucide/vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { ArrowDown, ArrowUp, GripVertical, ListPlus, Radio, Repeat, Repeat1, Shuffle, Trash2 } from '@lucide/vue'
 import { UiButton, UiIconButton, UiSelect, UiSwitch, type UiOption } from '@/components/ui'
 import type { VideoPartModel, VideoSeason, VideoSeasonEpisode } from '@/types/app'
 import type { PlayMode, QueueItem } from '@/types/queue'
@@ -31,6 +31,7 @@ const emit = defineEmits<{
   selectPart: [partId: string]
   selectQueueItem: [index: number]
   removeQueueItem: [index: number]
+  moveQueueItem: [fromIndex: number, toIndex: number]
   cyclePlayMode: []
   toggleAutoNext: [enabled: boolean]
   clearQueue: []
@@ -235,6 +236,171 @@ function formatDuration(ms: number): string {
 function formatEpisodeNumber(index: number): string {
   return String(index + 1).padStart(2, '0')
 }
+
+const FINE_POINTER_QUERY = '(hover: hover) and (pointer: fine)'
+const queueListRef = ref<HTMLElement>()
+const canPointerDrag = ref(false)
+const reordering = ref(false)
+const draggingIndex = ref<number | null>(null)
+const dropTarget = ref<{ index: number; position: 'before' | 'after' } | null>(null)
+const liveAnnouncement = ref('')
+let finePointerMedia: MediaQueryList | null = null
+let announcementTimer: ReturnType<typeof setTimeout> | null = null
+
+function updatePointerDragCapability() {
+  canPointerDrag.value = Boolean(finePointerMedia?.matches)
+}
+
+if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+  finePointerMedia = window.matchMedia(FINE_POINTER_QUERY)
+  updatePointerDragCapability()
+  if (typeof finePointerMedia.addEventListener === 'function') {
+    finePointerMedia.addEventListener('change', updatePointerDragCapability)
+  }
+}
+
+const canReorderQueue = computed(() => props.queueItems.length > 1)
+const rowDraggable = computed(() => canPointerDrag.value && !reordering.value && canReorderQueue.value)
+
+function resetDragState() {
+  draggingIndex.value = null
+  dropTarget.value = null
+}
+
+function announceMove(toIndex: number) {
+  if (announcementTimer) {
+    clearTimeout(announcementTimer)
+    announcementTimer = null
+  }
+  liveAnnouncement.value = ''
+  void nextTick(() => {
+    liveAnnouncement.value = `已移至第 ${toIndex + 1} 位`
+    announcementTimer = setTimeout(() => {
+      liveAnnouncement.value = ''
+      announcementTimer = null
+    }, 1500)
+  })
+}
+
+function focusQueueRow(index: number) {
+  void nextTick(() => {
+    const buttons = queueListRef.value?.querySelectorAll<HTMLButtonElement>('.queue-select')
+    buttons?.[index]?.focus()
+  })
+}
+
+function requestQueueMove(fromIndex: number, toIndex: number, keepRowFocus = false) {
+  const len = props.queueItems.length
+  if (fromIndex < 0 || fromIndex >= len || toIndex < 0 || toIndex >= len || fromIndex === toIndex) {
+    return
+  }
+  emit('moveQueueItem', fromIndex, toIndex)
+  announceMove(toIndex)
+  if (keepRowFocus) {
+    focusQueueRow(toIndex)
+  }
+}
+
+function toggleReorderMode() {
+  if (!canReorderQueue.value) {
+    reordering.value = false
+    return
+  }
+  reordering.value = !reordering.value
+  resetDragState()
+}
+
+function onQueueDragStart(index: number, event: DragEvent) {
+  if (!rowDraggable.value) {
+    event.preventDefault()
+    return
+  }
+  const target = event.target as HTMLElement | null
+  if (target?.closest('button.remove-btn, button.reorder-step-btn')) {
+    event.preventDefault()
+    return
+  }
+  draggingIndex.value = index
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('text/plain', String(index))
+  }
+}
+
+function onQueueDragOver(index: number, event: DragEvent) {
+  if (!rowDraggable.value || draggingIndex.value === null) return
+  event.preventDefault()
+  if (event.dataTransfer) {
+    event.dataTransfer.dropEffect = 'move'
+  }
+  const rowEl = event.currentTarget as HTMLElement | null
+  if (!rowEl) return
+  const rect = rowEl.getBoundingClientRect()
+  const position = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
+  dropTarget.value = { index, position }
+}
+
+function onQueueDrop(event: DragEvent) {
+  if (!rowDraggable.value || draggingIndex.value === null) return
+  event.preventDefault()
+  const from = draggingIndex.value
+  const target = dropTarget.value
+  resetDragState()
+  if (!target) return
+  let to = target.position === 'before' ? target.index : target.index + 1
+  if (from < to) to -= 1
+  to = Math.max(0, Math.min(to, props.queueItems.length - 1))
+  if (from !== to) {
+    requestQueueMove(from, to)
+  }
+}
+
+function onQueueDragEnd() {
+  resetDragState()
+}
+
+function onQueueRowKeydown(index: number, event: KeyboardEvent) {
+  if (!event.altKey || !canReorderQueue.value) return
+  if (event.key === 'ArrowUp') {
+    event.preventDefault()
+    event.stopPropagation()
+    if (index > 0) requestQueueMove(index, index - 1, true)
+  } else if (event.key === 'ArrowDown') {
+    event.preventDefault()
+    event.stopPropagation()
+    if (index < props.queueItems.length - 1) requestQueueMove(index, index + 1, true)
+  }
+}
+
+watch(
+  () => props.queueItems.length,
+  (len) => {
+    if (len <= 1) {
+      reordering.value = false
+      resetDragState()
+    }
+  },
+)
+
+watch(
+  () => showQueueSection.value,
+  (visible) => {
+    if (!visible) {
+      reordering.value = false
+      resetDragState()
+    }
+  },
+)
+
+onBeforeUnmount(() => {
+  if (finePointerMedia && typeof finePointerMedia.removeEventListener === 'function') {
+    finePointerMedia.removeEventListener('change', updatePointerDragCapability)
+  }
+  if (announcementTimer) {
+    clearTimeout(announcementTimer)
+    announcementTimer = null
+  }
+})
 </script>
 
 <template>
@@ -368,37 +534,91 @@ function formatEpisodeNumber(index: number): string {
     <div v-show="showQueueSection" class="section-block">
       <div class="section-header">
         <h3 class="section-title">播放队列 ({{ queueItems.length }})</h3>
-        <button
-          v-if="queueItems.length > 0"
-          type="button"
-          class="clear-link"
-          @click="emit('clearQueue')"
-        >
-          清空
-        </button>
+        <div v-if="queueItems.length > 0" class="section-actions">
+          <button
+            v-if="canReorderQueue"
+            type="button"
+            class="reorder-toggle-btn"
+            :class="{ 'is-active': reordering }"
+            :aria-pressed="reordering"
+            :aria-label="reordering ? '完成队列排序' : '进入队列排序模式'"
+            @click="toggleReorderMode"
+          >
+            {{ reordering ? '完成' : '排序' }}
+          </button>
+          <button
+            v-if="!reordering"
+            type="button"
+            class="clear-link"
+            @click="emit('clearQueue')"
+          >
+            清空
+          </button>
+        </div>
       </div>
 
+      <span class="sr-only" aria-live="polite" role="status">{{ liveAnnouncement }}</span>
+
       <p v-if="!queueItems.length" class="empty-tip">队列为空，可从视频详情或收藏添加。</p>
-      <div v-else class="item-list" role="listbox" aria-label="播放队列列表">
+      <div v-else ref="queueListRef" class="item-list" role="listbox" aria-label="播放队列列表">
         <div
           v-for="(item, index) in queueItems"
           :key="`${item.videoId}-${item.partId}`"
           class="queue-row"
-          :class="{ active: index === currentQueueIndex }"
+          :class="{
+            active: index === currentQueueIndex,
+            'is-reordering': reordering,
+            'is-dragging': draggingIndex === index,
+            'is-drop-before': dropTarget?.index === index && dropTarget.position === 'before',
+            'is-drop-after': dropTarget?.index === index && dropTarget.position === 'after',
+          }"
+          :draggable="rowDraggable"
+          @dragstart="onQueueDragStart(index, $event)"
+          @dragover="onQueueDragOver(index, $event)"
+          @drop="onQueueDrop($event)"
+          @dragend="onQueueDragEnd"
         >
+          <span
+            v-if="rowDraggable"
+            class="drag-handle"
+            aria-hidden="true"
+            title="拖拽调整顺序"
+          >
+            <GripVertical />
+          </span>
           <button
             type="button"
             class="queue-select"
             role="option"
             :aria-selected="index === currentQueueIndex"
             @click="emit('selectQueueItem', index)"
+            @keydown="onQueueRowKeydown(index, $event)"
           >
             <span class="queue-meta">
               <span class="row-title">{{ item.title }}</span>
               <span class="row-sub">{{ item.authorName }} · {{ formatDuration(item.durationMs) }}</span>
             </span>
           </button>
+          <div v-if="reordering" class="reorder-controls">
+            <UiIconButton
+              class="reorder-step-btn"
+              :aria-label="`上移 ${item.title}`"
+              :disabled="index === 0"
+              @click="requestQueueMove(index, index - 1)"
+            >
+              <ArrowUp />
+            </UiIconButton>
+            <UiIconButton
+              class="reorder-step-btn"
+              :aria-label="`下移 ${item.title}`"
+              :disabled="index === queueItems.length - 1"
+              @click="requestQueueMove(index, index + 1)"
+            >
+              <ArrowDown />
+            </UiIconButton>
+          </div>
           <UiIconButton
+            v-else
             class="remove-btn"
             aria-label="移出队列"
             @click="emit('removeQueueItem', index)"
@@ -750,6 +970,113 @@ function formatEpisodeNumber(index: number): string {
   height: 0.95rem;
 }
 
+.section-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.reorder-toggle-btn {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.76rem;
+  cursor: pointer;
+  min-height: 2.5rem;
+  padding: 0 0.35rem;
+  white-space: nowrap;
+}
+
+.reorder-toggle-btn:hover {
+  color: var(--ink);
+}
+
+.reorder-toggle-btn.is-active {
+  color: var(--ink);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.reorder-toggle-btn:active {
+  opacity: 0.72;
+}
+
+.queue-row.is-dragging {
+  opacity: 0.45;
+}
+
+.queue-row.is-drop-before {
+  box-shadow: inset 0 2px 0 0 var(--ink);
+}
+
+.queue-row.is-drop-after {
+  box-shadow: inset 0 -2px 0 0 var(--ink);
+}
+
+.drag-handle {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 1.25rem;
+  flex-shrink: 0;
+  color: var(--muted);
+  cursor: grab;
+  opacity: 0;
+  transition: opacity var(--motion-duration, 150ms) var(--motion-easing, ease);
+}
+
+.drag-handle svg {
+  width: 0.9rem;
+  height: 0.9rem;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .drag-handle {
+    display: inline-flex;
+  }
+
+  .queue-row:hover .drag-handle,
+  .queue-row:focus-within .drag-handle,
+  .queue-row.is-dragging .drag-handle {
+    opacity: 0.65;
+  }
+
+  .queue-row.is-dragging .drag-handle {
+    cursor: grabbing;
+    opacity: 1;
+  }
+}
+
+.reorder-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.1rem;
+  flex-shrink: 0;
+}
+
+.reorder-step-btn {
+  width: 2.5rem;
+  min-width: 2.5rem;
+  min-height: 2.5rem;
+  color: var(--ink);
+}
+
+.reorder-step-btn:active:not(:disabled) {
+  background: var(--soft);
+  opacity: 0.72;
+}
+
+.reorder-step-btn:disabled {
+  opacity: 0.28;
+}
+
+.reorder-step-btn svg {
+  width: 0.95rem;
+  height: 0.95rem;
+}
+
 .radio-banner {
   display: flex;
   align-items: center;
@@ -849,7 +1176,16 @@ function formatEpisodeNumber(index: number): string {
 @media (max-width: 600px) {
   .sub-tab,
   .radio-stop-btn,
-  .radio-trigger-btn {
+  .radio-trigger-btn,
+  .reorder-toggle-btn,
+  .clear-link {
+    min-height: 2.75rem;
+  }
+
+  .reorder-step-btn,
+  .remove-btn {
+    width: 2.75rem;
+    min-width: 2.75rem;
     min-height: 2.75rem;
   }
 

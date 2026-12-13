@@ -14,7 +14,6 @@ import {
   Pause,
   PictureInPicture2,
   Play,
-  Repeat,
   SkipBack,
   SkipForward,
   Volume2,
@@ -27,15 +26,18 @@ import AudioFocusStage from '@/components/player/AudioFocusStage.vue'
 import DanmakuOverlay from '@/components/player/DanmakuOverlay.vue'
 import DanmakuPanel from '@/components/player/DanmakuPanel.vue'
 import LoopPanel from '@/components/player/LoopPanel.vue'
+import MediaInfoPanel from '@/components/player/MediaInfoPanel.vue'
 import PlayerQueuePanel from '@/components/player/PlayerQueuePanel.vue'
 import PracticeStudioPanel from '@/components/player/PracticeStudioPanel.vue'
 import SleepTimerPanel from '@/components/player/SleepTimerPanel.vue'
 import SubtitleOverlay from '@/components/player/SubtitleOverlay.vue'
-import { UiSkeleton, UiSlider, UiSwitch } from '@/components/ui'
+import SubtitleLyricsPanel from '@/components/subtitles/SubtitleLyricsPanel.vue'
+import { UiSlider, UiSwitch } from '@/components/ui'
 import { usePlayerShortcuts } from '@/pages/player/hooks/usePlayerShortcuts'
 import type { AutoNextTarget, PlayerSessionView } from '@/pages/player/types'
 import type { SleepTimerMode, SleepTimerPreset } from '@/stores/sleepTimer'
 import type { SubtitleLoadStatus } from '@/stores/subtitles'
+import type { MediaStreamInfo } from '@contracts/player'
 import type { PracticeStudioTab, VideoPartModel, VideoSeason, VideoSeasonEpisode } from '@/types/app'
 import type { PracticeBookmark } from '@/types/bookmarks'
 import {
@@ -57,6 +59,8 @@ const props = withDefaults(
     videoQualities?: { value: number; label: string }[]
     audioQualities?: { value: number; label: string }[]
     audioQuality?: number
+    streamInfo?: MediaStreamInfo | null
+    activePluginNames?: string[]
     qualityPending?: boolean
     playbackBuffering: boolean
     waitReason?: string
@@ -137,6 +141,8 @@ const props = withDefaults(
     playbackRates: () => [0.5, 0.75, 1, 1.25, 1.5, 2],
     bufferedMs: 0,
     activePluginCount: 0,
+    streamInfo: null,
+    activePluginNames: () => [],
     vocalActive: false,
     audioFocusMode: false,
     showDanmaku: false,
@@ -226,6 +232,7 @@ const emit = defineEmits<{
   enqueueSeason: [season: VideoSeason]
   selectQueueItem: [index: number]
   removeQueueItem: [index: number]
+  moveQueueItem: [fromIndex: number, toIndex: number]
   cyclePlayMode: []
   toggleAutoNext: [enabled: boolean]
   clearQueue: []
@@ -249,6 +256,7 @@ type Panel =
   | 'quality'
   | 'audio'
   | 'speed'
+  | 'info'
 
 const root = ref<HTMLElement>()
 const stageSurface = ref<HTMLElement>()
@@ -402,6 +410,8 @@ const title = computed(() => {
       return '定时关闭'
     case 'danmaku':
       return '弹幕设置'
+    case 'info':
+      return '媒体信息'
     case 'queue':
       return props.season ? '合集与队列' : '播放队列'
     case 'quality':
@@ -549,15 +559,6 @@ function onComposerFocusChange(focused: boolean) {
   } else {
     scheduleHide()
   }
-}
-
-function isCueLooping(cue: SubtitleCue): boolean {
-  if (props.loopA === null || props.loopB === null) return false
-  const startMs = Math.max(0, Math.round(cue.fromMs - 200))
-  const dur = props.session.durationMs
-  const rawEnd = Math.max(Math.round(cue.toMs + 200), startMs + 600)
-  const endMs = dur > 0 ? Math.min(dur, rawEnd) : rawEnd
-  return Math.abs(props.loopA - startMs) <= 50 && Math.abs(props.loopB - endMs) <= 50
 }
 
 function clearSeekTimers() {
@@ -779,6 +780,7 @@ usePlayerShortcuts({
 })
 
 function onPanelKeydown(event: KeyboardEvent) {
+  if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) return
   // UXO Amendment #6: Intercept ONLY Escape inside .plugin-panel so A/B/X/Arrow/Space reach usePlayerShortcuts!
   if (event.key === 'Escape') {
     event.preventDefault()
@@ -792,6 +794,7 @@ function onPanelKeydown(event: KeyboardEvent) {
 }
 
 function onKeydown(event: KeyboardEvent) {
+  if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) return
   if (event.key === 'Escape') {
     if (props.desktopMini) {
       event.preventDefault()
@@ -1476,7 +1479,7 @@ onBeforeUnmount(() => {
             >
               <span>音效与音频插件</span>
               <span class="hub-meta">
-                {{ activePluginCount > 0 ? `已启用 ${activePluginCount} 项` : '人声分离 · 均衡器' }}
+                {{ activePluginCount > 0 ? `已启用 ${activePluginCount} 项` : '未启用' }}
               </span>
               <ChevronRight />
             </button>
@@ -1597,6 +1600,17 @@ onBeforeUnmount(() => {
               <span class="hub-meta">{{ playbackRateLabel }}</span>
               <ChevronRight />
             </button>
+            <button
+              type="button"
+              class="hub-row"
+              aria-label="媒体信息"
+              data-testid="hub-media-info"
+              @click="openSidebar('info', undefined, true)"
+            >
+              <span>媒体信息</span>
+              <span class="hub-meta">{{ streamInfo?.audioQuality === 30251 ? 'Hi-Res FLAC' : session.qualityLabel }}</span>
+              <ChevronRight />
+            </button>
           </div>
 
           <PracticeStudioPanel
@@ -1668,68 +1682,31 @@ onBeforeUnmount(() => {
 
           <div v-else-if="sidebar === 'subtitles' && showSubtitles" class="subtitles-panel">
             <slot name="subtitles">
-              <div v-if="subtitleTracks.length" class="subtitle-track-strip" role="group" aria-label="选择字幕语言">
-                <button
-                  type="button"
-                  class="track-chip"
-                  :class="{ active: !subtitleEnabled || !subtitleActiveTrackId }"
-                  @click="emit('selectSubtitleTrack', null)"
-                >
-                  关闭
-                </button>
-                <button
-                  v-for="track in subtitleTracks"
-                  :key="track.id"
-                  type="button"
-                  class="track-chip"
-                  :class="{ active: subtitleEnabled && subtitleActiveTrackId === track.id }"
-                  @click="emit('selectSubtitleTrack', track.id)"
-                >
-                  <span>{{ track.lanDoc }}</span>
-                  <span v-if="track.isAi" class="track-ai">AI</span>
-                </button>
-              </div>
-
-              <div v-if="subtitleStatus === 'loading' || subtitleCuesStatus === 'loading'" class="subtitle-skeleton">
-                <UiSkeleton :lines="5" />
-              </div>
-              <div v-else-if="subtitleNeedLogin && !subtitleTracks.length" class="subtitle-empty">
-                <p>该视频的官方或 AI 字幕需登录 B 站账号后获取</p>
-                <button type="button" class="pill-btn primary" @click="emit('login')">去登录</button>
-              </div>
-              <div v-else-if="subtitleStatus === 'error' || subtitleCuesStatus === 'error'" class="subtitle-empty">
-                <p>{{ subtitleError || '字幕加载失败，请稍后重试' }}</p>
-                <button type="button" class="pill-btn" @click="emit('retrySubtitles')">重试</button>
-              </div>
-              <p v-else-if="!subtitleTracks.length" class="subtitle-empty-line">当前视频暂无字幕</p>
-              <p v-else-if="!subtitleEnabled || !subtitleActiveTrackId" class="subtitle-empty-line">字幕已关闭，选择上方轨道即可开启</p>
-              <div v-else class="subtitle-cue-list" role="list" aria-label="歌词与字幕列表">
-                <div
-                  v-for="(cue, idx) in subtitleCues"
-                  :key="cue.index"
-                  class="subtitle-cue-row"
-                  :class="{ 'is-active': idx === activeCueIndex, 'is-looping': isCueLooping(cue) }"
-                  role="listitem"
-                >
-                  <button
-                    type="button"
-                    class="cue-seek-btn"
-                    @click="emit('seek', cue.fromMs)"
-                  >
-                    <span class="cue-time">{{ formatTime(cue.fromMs) }}</span>
-                    <span class="cue-text">{{ cue.text }}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="cue-loop-btn"
-                    :aria-label="isCueLooping(cue) ? '取消循环此句' : '循环此句'"
-                    :aria-pressed="isCueLooping(cue)"
-                    @click.stop="emit('toggleCueLoop', cue)"
-                  >
-                    <Repeat aria-hidden="true" />
-                  </button>
-                </div>
-              </div>
+              <SubtitleLyricsPanel
+                compact
+                controlled
+                :video-id="session.videoId"
+                :part-id="session.partId"
+                :show-subtitles="showSubtitles"
+                :position-ms="position"
+                :duration-ms="session.durationMs"
+                :loop-a="loopA"
+                :loop-b="loopB"
+                :subtitle-tracks="subtitleTracks"
+                :subtitle-cues="subtitleCues"
+                :subtitle-active-track-id="subtitleActiveTrackId"
+                :subtitle-status="subtitleStatus"
+                :subtitle-cues-status="subtitleCuesStatus"
+                :subtitle-need-login="subtitleNeedLogin"
+                :subtitle-enabled="subtitleEnabled"
+                :subtitle-error="subtitleError"
+                :active-cue-index-prop="activeCueIndex"
+                @select-track="emit('selectSubtitleTrack', $event)"
+                @retry="emit('retrySubtitles')"
+                @go-login="emit('login')"
+                @seek="emit('seek', $event)"
+                @toggle-cue-loop="emit('toggleCueLoop', $event)"
+              />
             </slot>
           </div>
 
@@ -1799,8 +1776,18 @@ onBeforeUnmount(() => {
             @cycle-play-mode="emit('cyclePlayMode')"
             @toggle-auto-next="emit('toggleAutoNext', $event)"
             @clear-queue="emit('clearQueue')"
+            @move-queue-item="(from: number, to: number) => emit('moveQueueItem', from, to)"
             @start-radio="emit('startRadio')"
             @stop-radio="emit('stopRadio')"
+          />
+
+          <MediaInfoPanel
+            v-else-if="sidebar === 'info'"
+            :stream-info="streamInfo"
+            :audio-focus-mode="audioFocusMode"
+            :active-plugin-names="activePluginNames"
+            :quality-label="session.qualityLabel"
+            :audio-quality-label="activeAudioQualityLabel"
           />
 
           <div v-else class="player-options" role="listbox" :aria-label="title">

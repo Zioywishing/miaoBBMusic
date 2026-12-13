@@ -6,7 +6,7 @@ import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { useStorageStore } from '@/stores/storage'
 import { useSubtitlesStore } from '@/stores/subtitles'
-import { AppError, type FeatureSwitchKey, type MobileNavPosition, type ThemeMode } from '@/types/app'
+import { AppError, type FeatureSwitchKey, type MobileNavPosition, type PreferredAudioQuality, type PreferredVideoQuality, type ThemeMode } from '@/types/app'
 
 export function useSettingsPage(services: NativeServices, navigate: (path: string) => void = () => undefined) {
   const settingsStore = useSettingsStore()
@@ -20,6 +20,7 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
   const loading = ref(false)
   const appearancePending = ref(false)
   const mobileNavPending = ref(false)
+  const qualityPrefPending = ref(false)
   const autoNextPending = ref(false)
   const resumePending = ref(false)
   const logoutPending = ref(false)
@@ -70,6 +71,38 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
     }
   }
 
+  async function setPreferredVideoQuality(preferredVideoQuality: PreferredVideoQuality) {
+    if (qualityPrefPending.value) return
+    const previous = { ...settingsStore.settings }
+    qualityPrefPending.value = true
+    message.value = ''
+    settingsStore.patch({ preferredVideoQuality })
+    try {
+      settingsStore.replace(await services.settings.update({ preferredVideoQuality }))
+    } catch {
+      settingsStore.replace(previous)
+      message.value = '默认画质设置保存失败，请重试。'
+    } finally {
+      qualityPrefPending.value = false
+    }
+  }
+
+  async function setPreferredAudioQuality(preferredAudioQuality: PreferredAudioQuality) {
+    if (qualityPrefPending.value) return
+    const previous = { ...settingsStore.settings }
+    qualityPrefPending.value = true
+    message.value = ''
+    settingsStore.patch({ preferredAudioQuality })
+    try {
+      settingsStore.replace(await services.settings.update({ preferredAudioQuality }))
+    } catch {
+      settingsStore.replace(previous)
+      message.value = '默认音质设置保存失败，请重试。'
+    } finally {
+      qualityPrefPending.value = false
+    }
+  }
+
   async function setFeatureSwitch(key: FeatureSwitchKey, value: boolean) {
     if (pendingKeys.value[key]) return
     const previous = { ...settingsStore.settings }
@@ -107,6 +140,8 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
     },
     setThemeMode,
     setMobileNavPosition,
+    setPreferredVideoQuality,
+    setPreferredAudioQuality,
     setAppearance(value: boolean | ThemeMode) {
       const themeMode: ThemeMode = typeof value === 'boolean' ? (value ? 'system' : 'light') : value
       return setThemeMode(themeMode)
@@ -243,6 +278,7 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
         loading: loading.value,
         appearancePending: appearancePending.value,
         mobileNavPending: mobileNavPending.value,
+        qualityPrefPending: qualityPrefPending.value,
         autoNextPending: autoNextPending.value,
         resumePending: resumePending.value,
         logoutPending: logoutPending.value,
@@ -263,6 +299,9 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
         showResumePrompt: s.showResumePrompt,
         showFollowingNav: s.showFollowingNav,
         mobileNavPosition: s.mobileNavPosition,
+        preferredVideoQuality: s.preferredVideoQuality,
+        preferredAudioQuality: s.preferredAudioQuality,
+        restoreQueueOnLaunch: s.restoreQueueOnLaunch,
         busy: busy.value,
         backupBusy: backupBusy.value,
         backupMessage: backupMessage.value,

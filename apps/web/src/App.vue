@@ -10,6 +10,7 @@ import MediaPlayer from '@/components/media/MediaPlayer.vue'
 import MiniPlayerBar from '@/components/media/MiniPlayerBar.vue'
 import VideoTileContextMenu from '@/components/media/VideoTileContextMenu.vue'
 import { UiSpinner } from '@/components/ui'
+import { useQueuePersistence } from '@/composables/useQueuePersistence'
 import { useServices } from '@/services/context'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
@@ -19,10 +20,12 @@ import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { useSleepTimerStore, type SleepTimerPreset } from '@/stores/sleepTimer'
 import { useSubtitlesStore } from '@/stores/subtitles'
-import type { MediaPlayerExposed } from '@/types/app'
+import type { MediaPlayerExposed, PlayerSession } from '@/types/app'
+import type { QueueItem } from '@/types/queue'
 
 type MediaPlayerBridge = Partial<MediaPlayerExposed> & {
   removeQueueItem?: (index: number) => void
+  moveQueueItem?: (fromIndex: number, toIndex: number) => void
   cyclePlayMode?: () => void
   toggleAutoNext?: (enabled: boolean) => void
   clearQueue?: () => void
@@ -43,12 +46,28 @@ const subtitles = useSubtitlesStore()
 const route = useRoute()
 const router = useRouter()
 const bootstrap = useAppBootstrap(services)
+useQueuePersistence(services)
 
 const mediaPlayerRef = ref<InstanceType<typeof MediaPlayer> | null>(null)
 const playerBridge = computed<MediaPlayerBridge | null>(
   () => mediaPlayerRef.value as unknown as MediaPlayerBridge | null,
 )
 const immersive = computed(() => player.expanded || player.desktopMiniMode)
+const dormantDismissed = ref(false)
+
+watch(
+  () => Boolean(player.session),
+  (hasSession) => {
+    if (hasSession) dormantDismissed.value = false
+  },
+)
+
+watch(
+  () => settings.settings.restoreQueueOnLaunch,
+  (enabled) => {
+    if (!enabled) dormantDismissed.value = false
+  },
+)
 
 const onActiveWatchPage = computed(
   () => Boolean(player.session) && route.meta.mediaEntry === true && route.params.videoId === player.session?.videoId,
@@ -64,13 +83,54 @@ const showMiniPlayer = computed(
     !onActiveWatchPage.value,
 )
 
+const dormantQueueItem = computed<QueueItem | null>(() => {
+  if (!queueStore.items.length) return null
+  return queueStore.currentItem ?? queueStore.items[0] ?? null
+})
+
+const showDormantMiniPlayer = computed(
+  () =>
+    settings.settings.enableMiniPlayer &&
+    settings.settings.restoreQueueOnLaunch &&
+    !player.session &&
+    !player.expanded &&
+    !player.desktopMiniMode &&
+    !dormantDismissed.value &&
+    route.path !== '/login' &&
+    route.meta.mediaEntry !== true &&
+    Boolean(dormantQueueItem.value),
+)
+
+const miniPlayerVisible = computed(() => showMiniPlayer.value || showDormantMiniPlayer.value)
+
+const activeMiniSession = computed<PlayerSession | null>(() => {
+  if (showMiniPlayer.value && player.session) return player.session
+  if (!showDormantMiniPlayer.value || !dormantQueueItem.value) return null
+  const item = dormantQueueItem.value
+  return {
+    sessionId: 'dormant-queue',
+    videoId: item.videoId,
+    partId: item.partId,
+    title: item.title,
+    authorName: item.authorName,
+    durationMs: item.durationMs,
+    positionMs: 0,
+    playing: false,
+    quality: 80,
+  }
+})
+
 const miniPosterUrl = computed(() => {
-  const session = player.session
+  const session = activeMiniSession.value
   if (!session) return ''
-  if (player.videoContext?.videoId === session.videoId && player.videoContext.posterUrl) {
+  if (player.session && player.videoContext?.videoId === session.videoId && player.videoContext.posterUrl) {
     return player.videoContext.posterUrl
   }
-  return mediaStore.previews[session.videoId]?.coverUrl ?? ''
+  return (
+    mediaStore.previews[session.videoId]?.coverUrl ??
+    (!player.session ? dormantQueueItem.value?.coverId : undefined) ??
+    ''
+  )
 })
 
 const miniParts = computed(() => {
@@ -79,16 +139,148 @@ const miniParts = computed(() => {
   return player.videoContext.parts
 })
 
+const miniCanPrev = computed(() => (player.session ? player.canPrev : queueStore.hasPrev))
+const miniCanNext = computed(() => (player.session ? player.canNext : queueStore.hasNext))
+
+function openQueueVideo(item: QueueItem) {
+  const preview = mediaStore.previews[item.videoId]
+  if (preview || item.coverId) {
+    mediaStore.remember({
+      mediaKey: item.videoId,
+      title: item.title,
+      authorName: item.authorName,
+      coverUrl: preview?.coverUrl ?? item.coverId ?? '',
+    })
+  }
+  const path = `/video/${encodeURIComponent(item.videoId)}`
+  void router.push(item.partId ? { path, query: { part: item.partId } } : path)
+}
+
 function openMiniPlayerVideo() {
-  if (!player.session) return
-  void router.push(`/video/${encodeURIComponent(player.session.videoId)}`)
+  if (player.session) {
+    void router.push(`/video/${encodeURIComponent(player.session.videoId)}`)
+    return
+  }
+  const item = dormantQueueItem.value
+  if (!item) return
+  if (queueStore.currentIndex < 0) queueStore.setCurrentIndex(0)
+  openQueueVideo(item)
+}
+
+function handleMiniToggle() {
+  if (player.session) {
+    playerBridge.value?.togglePlayback?.()
+    return
+  }
+  openMiniPlayerVideo()
+}
+
+function handleMiniPrev() {
+  if (player.session) {
+    playerBridge.value?.playPrev?.()
+    return
+  }
+  const prev = queueStore.prevItem()
+  if (prev) openQueueVideo(prev)
+}
+
+function handleMiniNext() {
+  if (player.session) {
+    playerBridge.value?.playNext?.()
+    return
+  }
+  const next = queueStore.nextItem({ manual: true })
+  if (next) openQueueVideo(next)
 }
 
 function closeMiniPlayer() {
+  if (!player.session) {
+    dormantDismissed.value = true
+    return
+  }
   if (sleepTimer.mode !== 'off') {
     handleSelectSleepTimer(0)
   }
   player.replace(null)
+}
+
+function handleMiniSelectQueueItem(index: number) {
+  if (player.session && playerBridge.value?.selectQueueItem) {
+    playerBridge.value.selectQueueItem(index)
+    return
+  }
+  const item = queueStore.items[index]
+  if (!item) return
+  queueStore.setCurrentIndex(index)
+  openQueueVideo(item)
+}
+
+function handleMiniRemoveQueueItem(index: number) {
+  if (player.session && playerBridge.value?.removeQueueItem) {
+    playerBridge.value.removeQueueItem(index)
+    return
+  }
+  queueStore.removeAt(index)
+}
+
+function handleMiniMoveQueueItem(fromIndex: number, toIndex: number) {
+  if (player.session && playerBridge.value?.moveQueueItem) {
+    playerBridge.value.moveQueueItem(fromIndex, toIndex)
+    return
+  }
+  queueStore.moveItem(fromIndex, toIndex)
+}
+
+function handleMiniCyclePlayMode() {
+  if (player.session && playerBridge.value?.cyclePlayMode) {
+    playerBridge.value.cyclePlayMode()
+    return
+  }
+  const previous = queueStore.playMode
+  const next = queueStore.cyclePlayMode()
+  settings.patch({ playMode: next })
+  void services.settings.update({ playMode: next }).catch(() => {
+    queueStore.setPlayMode(previous)
+    settings.patch({ playMode: previous })
+  })
+}
+
+function handleMiniToggleAutoNext(enabled: boolean) {
+  if (player.session && playerBridge.value?.toggleAutoNext) {
+    playerBridge.value.toggleAutoNext(enabled)
+    return
+  }
+  const previous = queueStore.autoNext
+  queueStore.setAutoNext(enabled)
+  settings.patch({ autoPlayNext: enabled })
+  void services.settings.update({ autoPlayNext: enabled }).catch(() => {
+    queueStore.setAutoNext(previous)
+    settings.patch({ autoPlayNext: previous })
+  })
+}
+
+function handleMiniClearQueue() {
+  if (player.session && playerBridge.value?.clearQueue) {
+    playerBridge.value.clearQueue()
+    return
+  }
+  queueStore.clear()
+}
+
+function handleMiniStartRadio() {
+  if (player.session) {
+    playerBridge.value?.startSimilarRadio?.()
+    return
+  }
+  openMiniPlayerVideo()
+}
+
+function handleMiniStopRadio() {
+  if (player.session && playerBridge.value?.stopSimilarRadio) {
+    playerBridge.value.stopSimilarRadio()
+    return
+  }
+  queueStore.stopRadio()
 }
 
 function handleToggleAudioFocus() {
@@ -208,8 +400,8 @@ onBeforeUnmount(bootstrap.stop)
   <div v-else-if="!app.ready" class="launch-state"><UiSpinner /></div>
   <template v-else>
     <AppShell
-      :has-player="settings.settings.enableMiniPlayer && !!player.session && !onActiveWatchPage"
-      :mini-player-visible="showMiniPlayer"
+      :has-player="(settings.settings.enableMiniPlayer && !!player.session && !onActiveWatchPage) || showDormantMiniPlayer"
+      :mini-player-visible="miniPlayerVisible"
       :immersive="immersive"
       :authenticated="auth.status === 'authenticated'"
       :user-name="auth.user?.displayName ?? ''"
@@ -236,37 +428,39 @@ onBeforeUnmount(bootstrap.stop)
       <template #overlay>
         <Transition name="mini-player-motion">
           <MiniPlayerBar
-            v-if="showMiniPlayer && player.session"
-            :session="player.session"
+            v-if="activeMiniSession"
+            :session="activeMiniSession"
+            :dormant="!player.session"
             :poster-url="miniPosterUrl"
-            :buffering="player.buffering"
-            :playback-error="player.playbackError"
-            :loop-active="player.loopActive"
+            :buffering="player.session ? player.buffering : false"
+            :playback-error="player.session ? player.playbackError : ''"
+            :loop-active="player.session ? player.loopActive : false"
             :parts="miniParts"
             :queue-items="queueStore.items"
             :current-queue-index="queueStore.currentIndex"
             :play-mode="queueStore.playMode"
             :auto-next="queueStore.autoNext"
-            :can-prev="player.canPrev"
-            :can-next="player.canNext"
-            :sleep-timer-mode="sleepTimer.mode"
-            :sleep-timer-preset="sleepTimer.preset"
-            :sleep-timer-formatted="sleepTimer.formattedRemaining"
-            :sleep-timer-fading="sleepTimer.fading"
+            :can-prev="miniCanPrev"
+            :can-next="miniCanNext"
+            :sleep-timer-mode="player.session ? sleepTimer.mode : 'off'"
+            :sleep-timer-preset="player.session ? sleepTimer.preset : 0"
+            :sleep-timer-formatted="player.session ? sleepTimer.formattedRemaining : ''"
+            :sleep-timer-fading="player.session ? sleepTimer.fading : false"
             @open="openMiniPlayerVideo"
-            @toggle="playerBridge?.togglePlayback?.()"
-            @prev="playerBridge?.playPrev?.()"
-            @next="playerBridge?.playNext?.()"
+            @toggle="handleMiniToggle"
+            @prev="handleMiniPrev"
+            @next="handleMiniNext"
             @close="closeMiniPlayer"
             @select-part="playerBridge?.selectPart?.($event)"
-            @select-queue-item="playerBridge?.selectQueueItem?.($event)"
-            @remove-queue-item="playerBridge?.removeQueueItem?.($event)"
-            @cycle-play-mode="playerBridge?.cyclePlayMode?.()"
-            @toggle-auto-next="playerBridge?.toggleAutoNext?.($event)"
-            @clear-queue="playerBridge?.clearQueue?.()"
+            @select-queue-item="handleMiniSelectQueueItem"
+            @remove-queue-item="handleMiniRemoveQueueItem"
+            @move-queue-item="handleMiniMoveQueueItem"
+            @cycle-play-mode="handleMiniCyclePlayMode"
+            @toggle-auto-next="handleMiniToggleAutoNext"
+            @clear-queue="handleMiniClearQueue"
             @select-sleep-timer="handleSelectSleepTimer"
-            @start-radio="() => playerBridge?.startSimilarRadio?.()"
-            @stop-radio="() => playerBridge?.stopSimilarRadio?.()"
+            @start-radio="handleMiniStartRadio"
+            @stop-radio="handleMiniStopRadio"
           />
         </Transition>
       </template>

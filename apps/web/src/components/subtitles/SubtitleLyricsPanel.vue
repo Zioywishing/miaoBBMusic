@@ -1,15 +1,17 @@
 <script setup lang="ts">
-import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, getCurrentInstance, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import type { Pinia } from 'pinia'
 import { routerKey } from 'vue-router'
-import { ArrowDown, Repeat, RotateCcw } from '@lucide/vue'
+import { ArrowDown, Repeat, RotateCcw, Search, X } from '@lucide/vue'
 import { UiButton, UiSkeleton } from '@/components/ui'
-import { useServices } from '@/services/context'
+import { SERVICES_KEY } from '@/services/context'
 import { usePlayerStore } from '@/stores/player'
 import { useSettingsStore } from '@/stores/settings'
 import {
   findActiveCueIndex,
   pickPreferredTrack,
   useSubtitlesStore,
+  type SubtitleLoadStatus,
   type SubtitleLoopRange,
 } from '@/stores/subtitles'
 import type { SubtitleCue, SubtitleTrack } from '@/types/subtitles'
@@ -19,13 +21,14 @@ const VIRTUAL_THRESHOLD = 200
 const VIRTUAL_OVERSCAN = 60
 const VIRTUAL_SCROLL_STEP = 12
 const ESTIMATED_ROW_PX = 46
+const LYRICS_SEARCH_MIN_CUES = 15
 const LOOP_PAD_MS = 200
 const LOOP_MIN_SPAN_MS = 600
 const LOOP_MATCH_TOLERANCE_MS = 250
 
 const props = withDefaults(
   defineProps<{
-    videoId: string
+    videoId?: string
     bvid?: string
     aid?: number | null
     cid?: string | number | null
@@ -33,9 +36,23 @@ const props = withDefaults(
     positionMs?: number
     durationMs?: number
     activeLoop?: SubtitleLoopRange | null
+    loopA?: number | null
+    loopB?: number | null
     compact?: boolean
+    controlled?: boolean
+    showSubtitles?: boolean
+    subtitleTracks?: SubtitleTrack[]
+    subtitleCues?: SubtitleCue[]
+    subtitleActiveTrackId?: string | null
+    subtitleStatus?: SubtitleLoadStatus
+    subtitleCuesStatus?: SubtitleLoadStatus
+    subtitleNeedLogin?: boolean
+    subtitleEnabled?: boolean
+    subtitleError?: string
+    activeCueIndexProp?: number
   }>(),
   {
+    videoId: '',
     bvid: '',
     aid: null,
     cid: null,
@@ -43,36 +60,77 @@ const props = withDefaults(
     positionMs: undefined,
     durationMs: undefined,
     activeLoop: undefined,
+    loopA: undefined,
+    loopB: undefined,
     compact: false,
+    controlled: false,
+    showSubtitles: undefined,
+    subtitleTracks: () => [],
+    subtitleCues: () => [],
+    subtitleActiveTrackId: null,
+    subtitleStatus: 'idle',
+    subtitleCuesStatus: 'idle',
+    subtitleNeedLogin: false,
+    subtitleEnabled: false,
+    subtitleError: '',
+    activeCueIndexProp: undefined,
   },
 )
 
 const emit = defineEmits<{
   seek: [ms: number]
   loopLine: [range: SubtitleLoopRange | null]
+  toggleCueLoop: [cue: SubtitleCue]
+  selectTrack: [trackId: string | null]
+  retry: []
   goLogin: []
 }>()
 
-const services = useServices()
-const subtitlesStore = useSubtitlesStore()
-const playerStore = usePlayerStore()
-const settingsStore = useSettingsStore()
+const services = inject(SERVICES_KEY, null)
+const activePinia =
+  (getCurrentInstance()?.appContext.config.globalProperties.$pinia as Pinia | undefined) ?? null
+const subtitlesStore = activePinia ? useSubtitlesStore(activePinia) : null
+const playerStore = activePinia ? usePlayerStore(activePinia) : null
+const settingsStore = activePinia ? useSettingsStore(activePinia) : null
 const router = inject(routerKey, undefined)
 
 const listRef = ref<HTMLElement | null>(null)
 const manualScrollPaused = ref(false)
 const scrollAnchorIndex = ref(0)
+const searchQuery = ref('')
 let pauseTimer: ReturnType<typeof setTimeout> | null = null
 let tracksIntent = 0
 let cuesIntent = 0
 let disposed = false
+
+const effectiveTracks = computed<SubtitleTrack[]>(() =>
+  props.controlled ? props.subtitleTracks : (subtitlesStore?.tracks ?? []),
+)
+const effectiveEnabled = computed<boolean>(() =>
+  props.controlled ? props.subtitleEnabled : Boolean(subtitlesStore?.enabled),
+)
+const effectiveActiveTrackId = computed<string | null>(() =>
+  props.controlled ? props.subtitleActiveTrackId : (subtitlesStore?.activeTrackId ?? null),
+)
+const effectiveTrackStatus = computed<SubtitleLoadStatus>(() =>
+  props.controlled ? props.subtitleStatus : (subtitlesStore?.status ?? 'idle'),
+)
+const effectiveCuesStatus = computed<SubtitleLoadStatus>(() =>
+  props.controlled ? props.subtitleCuesStatus : (subtitlesStore?.cuesStatus ?? 'idle'),
+)
+const effectiveNeedLogin = computed<boolean>(() =>
+  props.controlled ? props.subtitleNeedLogin : Boolean(subtitlesStore?.needLogin),
+)
+const effectiveError = computed<string>(() =>
+  props.controlled ? props.subtitleError : (subtitlesStore?.error ?? ''),
+)
 
 const effectiveCidKey = computed(() => {
   const rawCid = props.cid !== null && props.cid !== undefined ? String(props.cid).trim() : ''
   if (rawCid) return rawCid
   const rawPart = props.partId ? props.partId.trim() : ''
   if (rawPart) return rawPart
-  if (playerStore.session?.videoId === props.videoId && playerStore.session.partId) {
+  if (playerStore?.session?.videoId === props.videoId && playerStore.session.partId) {
     return playerStore.session.partId
   }
   return props.videoId
@@ -82,7 +140,7 @@ const effectivePositionMs = computed(() => {
   if (typeof props.positionMs === 'number' && Number.isFinite(props.positionMs)) {
     return props.positionMs
   }
-  if (playerStore.session?.videoId === props.videoId) {
+  if (playerStore?.session?.videoId === props.videoId) {
     return playerStore.session.positionMs
   }
   return 0
@@ -92,7 +150,7 @@ const effectiveDurationMs = computed(() => {
   if (typeof props.durationMs === 'number' && Number.isFinite(props.durationMs) && props.durationMs > 0) {
     return props.durationMs
   }
-  if (playerStore.session?.videoId === props.videoId && playerStore.session.durationMs > 0) {
+  if (playerStore?.session?.videoId === props.videoId && playerStore.session.durationMs > 0) {
     return playerStore.session.durationMs
   }
   return 0
@@ -100,61 +158,106 @@ const effectiveDurationMs = computed(() => {
 
 const effectiveLoopRange = computed<SubtitleLoopRange | null>(() => {
   if (props.activeLoop !== undefined) return props.activeLoop
-  return subtitlesStore.activeLoopRange
+  if (props.loopA !== undefined || props.loopB !== undefined) {
+    if (
+      props.loopA !== null &&
+      props.loopA !== undefined &&
+      props.loopB !== null &&
+      props.loopB !== undefined &&
+      props.loopB > props.loopA
+    ) {
+      return { startMs: props.loopA, endMs: props.loopB }
+    }
+    return null
+  }
+  return subtitlesStore?.activeLoopRange ?? null
 })
 
-const isTrackLoading = computed(() => subtitlesStore.status === 'loading')
-const isCuesLoading = computed(() => subtitlesStore.cuesStatus === 'loading')
+const isTrackLoading = computed(() => effectiveTrackStatus.value === 'loading')
+const isCuesLoading = computed(() => effectiveCuesStatus.value === 'loading')
 const isLoading = computed(() => isTrackLoading.value || isCuesLoading.value)
 
 const showLoginCta = computed(
   () =>
-    subtitlesStore.status !== 'loading' &&
-    subtitlesStore.needLogin &&
-    subtitlesStore.tracks.length === 0,
+    effectiveTrackStatus.value !== 'loading' &&
+    effectiveNeedLogin.value &&
+    effectiveTracks.value.length === 0,
 )
 
 const showEmptyState = computed(
   () =>
     !isTrackLoading.value &&
     !showLoginCta.value &&
-    subtitlesStore.status !== 'error' &&
-    subtitlesStore.tracks.length === 0 &&
-    subtitlesStore.status !== 'idle',
+    effectiveTrackStatus.value !== 'error' &&
+    effectiveTracks.value.length === 0 &&
+    (props.controlled || effectiveTrackStatus.value !== 'idle'),
 )
 
 const showDisabledState = computed(
   () =>
     !isLoading.value &&
-    subtitlesStore.tracks.length > 0 &&
-    (!subtitlesStore.enabled || !subtitlesStore.activeTrackId),
+    effectiveTracks.value.length > 0 &&
+    (!effectiveEnabled.value || !effectiveActiveTrackId.value),
 )
 
 const showErrorState = computed(
   () =>
-    subtitlesStore.status === 'error' ||
-    (subtitlesStore.tracks.length > 0 && subtitlesStore.cuesStatus === 'error'),
+    effectiveTrackStatus.value === 'error' ||
+    (effectiveTracks.value.length > 0 && effectiveCuesStatus.value === 'error'),
 )
 
 const cues = computed(() =>
-  subtitlesStore.enabled && subtitlesStore.activeTrackId ? subtitlesStore.cues : [],
+  effectiveEnabled.value && effectiveActiveTrackId.value
+    ? (props.controlled ? props.subtitleCues : (subtitlesStore?.cues ?? []))
+    : [],
 )
 
 const activeCueIndex = computed(() => {
-  if (!subtitlesStore.enabled || !subtitlesStore.activeTrackId) return -1
+  if (!effectiveEnabled.value || !effectiveActiveTrackId.value) return -1
+  if (props.controlled && typeof props.activeCueIndexProp === 'number') {
+    return props.activeCueIndexProp
+  }
   return findActiveCueIndex(cues.value, effectivePositionMs.value)
 })
 
-const isVirtualized = computed(() => cues.value.length > VIRTUAL_THRESHOLD)
+const showSubtitlesFlag = computed(() =>
+  props.showSubtitles !== undefined ? props.showSubtitles : (settingsStore?.showSubtitles ?? true),
+)
+
+const showLyricsSearch = computed(
+  () => showSubtitlesFlag.value && cues.value.length >= LYRICS_SEARCH_MIN_CUES,
+)
+const normalizedSearchQuery = computed(() => searchQuery.value.trim().toLowerCase())
+const isSearchFiltering = computed(
+  () => showLyricsSearch.value && normalizedSearchQuery.value.length > 0,
+)
+
+const displayedCues = computed<Array<{ cue: SubtitleCue; idx: number }>>(() => {
+  const list = cues.value
+  if (!isSearchFiltering.value) {
+    return list.map((cue, idx) => ({ cue, idx }))
+  }
+  const needle = normalizedSearchQuery.value
+  const matched: Array<{ cue: SubtitleCue; idx: number }> = []
+  for (let idx = 0; idx < list.length; idx++) {
+    const cue = list[idx]!
+    if (cue.text.toLowerCase().includes(needle)) {
+      matched.push({ cue, idx })
+    }
+  }
+  return matched
+})
+
+const isVirtualized = computed(() => displayedCues.value.length > VIRTUAL_THRESHOLD)
 
 const virtualWindow = computed(() => {
-  const total = cues.value.length
+  const total = displayedCues.value.length
   if (total <= VIRTUAL_THRESHOLD) {
     return { start: 0, end: total, topPadPx: 0, bottomPadPx: 0 }
   }
   const center = manualScrollPaused.value
     ? scrollAnchorIndex.value
-    : activeCueIndex.value >= 0
+    : !isSearchFiltering.value && activeCueIndex.value >= 0
       ? activeCueIndex.value
       : scrollAnchorIndex.value
   const clampedCenter = Math.max(0, Math.min(total - 1, center))
@@ -170,11 +273,53 @@ const virtualWindow = computed(() => {
 
 const visibleCues = computed(() => {
   const { start, end } = virtualWindow.value
-  return cues.value.slice(start, end).map((cue, offset) => ({
-    cue,
-    idx: start + offset,
-  }))
+  return displayedCues.value.slice(start, end)
 })
+
+function splitHighlightSegments(text: string): Array<{ text: string; hit: boolean }> {
+  const q = searchQuery.value.trim()
+  if (!isSearchFiltering.value || !q) return [{ text, hit: false }]
+  const lowerText = text.toLowerCase()
+  const lowerQ = q.toLowerCase()
+  const segments: Array<{ text: string; hit: boolean }> = []
+  let cursor = 0
+  while (cursor < text.length) {
+    const hitIdx = lowerText.indexOf(lowerQ, cursor)
+    if (hitIdx === -1) {
+      segments.push({ text: text.slice(cursor), hit: false })
+      break
+    }
+    if (hitIdx > cursor) {
+      segments.push({ text: text.slice(cursor, hitIdx), hit: false })
+    }
+    segments.push({ text: text.slice(hitIdx, hitIdx + q.length), hit: true })
+    cursor = hitIdx + q.length
+  }
+  return segments
+}
+
+function clearSearch() {
+  searchQuery.value = ''
+}
+
+function handleSearchKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') {
+    if (searchQuery.value.length > 0) {
+      event.preventDefault()
+      event.stopPropagation()
+      searchQuery.value = ''
+    }
+    return
+  }
+  event.stopPropagation()
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    const first = displayedCues.value[0]
+    if (first) {
+      handleSeekCue(first.cue)
+    }
+  }
+}
 
 const progressCounter = computed(() => {
   if (!cues.value.length) return ''
@@ -227,7 +372,7 @@ function isCueLooping(cue: SubtitleCue): boolean {
 }
 
 async function loadTrackCues(track: SubtitleTrack, cidValue?: number | string) {
-  if (!track.subtitleUrl || typeof services.subtitles?.load !== 'function') return
+  if (props.controlled || !subtitlesStore || !track.subtitleUrl || typeof services?.subtitles?.load !== 'function') return
   const intent = ++cuesIntent
   subtitlesStore.beginCues()
   try {
@@ -245,9 +390,10 @@ async function loadTrackCues(track: SubtitleTrack, cidValue?: number | string) {
 }
 
 async function loadTracks(force = false) {
+  if (props.controlled || !subtitlesStore) return
   const id = props.videoId
   const cidKey = effectiveCidKey.value
-  if (!id || !cidKey || typeof services.subtitles?.list !== 'function') return
+  if (!id || !cidKey || typeof services?.subtitles?.list !== 'function') return
   if (!force && subtitlesStore.cid === cidKey && subtitlesStore.status !== 'idle' && subtitlesStore.status !== 'error') {
     const active = subtitlesStore.activeTrack
     if (active && subtitlesStore.enabled && subtitlesStore.cuesStatus === 'idle') {
@@ -279,21 +425,27 @@ async function loadTracks(force = false) {
 }
 
 function handleSelectOff() {
+  searchQuery.value = ''
+  emit('selectTrack', null)
+  if (props.controlled || !subtitlesStore) return
   subtitlesStore.setPreference(false)
-  settingsStore.patch({ subtitleEnabled: false })
-  if (typeof services.settings?.update === 'function') {
+  settingsStore?.patch({ subtitleEnabled: false })
+  if (typeof services?.settings?.update === 'function') {
     void services.settings.update({ subtitleEnabled: false }).catch(() => undefined)
   }
 }
 
 function handleSelectTrack(track: SubtitleTrack) {
+  searchQuery.value = ''
+  emit('selectTrack', track.id)
+  if (props.controlled || !subtitlesStore) return
   const selected = subtitlesStore.selectTrack(track.id)
   if (!selected) return
-  settingsStore.patch({
+  settingsStore?.patch({
     subtitleEnabled: true,
     subtitlePreferredLan: selected.lan,
   })
-  if (typeof services.settings?.update === 'function') {
+  if (typeof services?.settings?.update === 'function') {
     void services.settings
       .update({
         subtitleEnabled: true,
@@ -307,13 +459,15 @@ function handleSelectTrack(track: SubtitleTrack) {
 }
 
 function handleEnableDefault() {
-  const chosen = pickPreferredTrack(subtitlesStore.tracks, subtitlesStore.preferredLan)
+  const chosen = pickPreferredTrack(effectiveTracks.value, subtitlesStore?.preferredLan ?? 'zh-CN')
   if (chosen) {
     handleSelectTrack(chosen)
   }
 }
 
 function retryLoad() {
+  emit('retry')
+  if (props.controlled || !subtitlesStore) return
   if (subtitlesStore.status === 'error') {
     void loadTracks(true)
     return
@@ -328,7 +482,7 @@ function retryLoad() {
 
 function handleGoLogin() {
   emit('goLogin')
-  if (router) {
+  if (!props.controlled && router) {
     void router.push('/login')
   }
 }
@@ -338,13 +492,15 @@ function handleSeekCue(cue: SubtitleCue) {
 }
 
 function handleToggleLoopLine(cue: SubtitleCue) {
+  emit('toggleCueLoop', cue)
+  if (props.controlled) return
   if (isCueLooping(cue)) {
-    subtitlesStore.requestLoopRange(null)
+    subtitlesStore?.requestLoopRange(null)
     emit('loopLine', null)
     return
   }
   const range = computeCueLoopRange(cue)
-  subtitlesStore.requestLoopRange(range)
+  subtitlesStore?.requestLoopRange(range)
   emit('loopLine', range)
 }
 
@@ -419,13 +575,20 @@ watch(
     }
     manualScrollPaused.value = false
     scrollAnchorIndex.value = 0
-    void loadTracks(false)
+    searchQuery.value = ''
+    if (!props.controlled) {
+      void loadTracks(false)
+    }
   },
   { immediate: true },
 )
 
+watch(effectiveActiveTrackId, () => {
+  searchQuery.value = ''
+})
+
 watch(activeCueIndex, (index) => {
-  if (index < 0 || manualScrollPaused.value) return
+  if (index < 0 || manualScrollPaused.value || isSearchFiltering.value) return
   scrollAnchorIndex.value = index
   void nextTick(() => {
     scrollToActiveCue(true)
@@ -449,26 +612,26 @@ onBeforeUnmount(() => {
     :class="{ 'is-compact': compact }"
     aria-label="字幕与歌词"
   >
-    <header v-if="subtitlesStore.tracks.length > 0" class="lyrics-header">
+    <header v-if="effectiveTracks.length > 0" class="lyrics-header">
       <div class="track-tabs" role="tablist" aria-label="选择字幕轨道">
         <button
           type="button"
           role="tab"
           class="track-tab"
-          :class="{ 'is-active': !subtitlesStore.enabled || !subtitlesStore.activeTrackId }"
-          :aria-selected="!subtitlesStore.enabled || !subtitlesStore.activeTrackId"
+          :class="{ 'is-active': !effectiveEnabled || !effectiveActiveTrackId }"
+          :aria-selected="!effectiveEnabled || !effectiveActiveTrackId"
           @click="handleSelectOff"
         >
           关闭
         </button>
         <button
-          v-for="track in subtitlesStore.tracks"
+          v-for="track in effectiveTracks"
           :key="track.id"
           type="button"
           role="tab"
           class="track-tab"
-          :class="{ 'is-active': subtitlesStore.enabled && subtitlesStore.activeTrackId === track.id }"
-          :aria-selected="subtitlesStore.enabled && subtitlesStore.activeTrackId === track.id"
+          :class="{ 'is-active': effectiveEnabled && effectiveActiveTrackId === track.id }"
+          :aria-selected="effectiveEnabled && effectiveActiveTrackId === track.id"
           @click="handleSelectTrack(track)"
         >
           {{ formatTrackLabel(track) }}
@@ -487,7 +650,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-else-if="showErrorState" class="lyrics-state" role="alert">
-      <p class="state-copy">{{ subtitlesStore.error || '字幕加载失败，请稍后重试' }}</p>
+      <p class="state-copy">{{ effectiveError || '字幕加载失败，请稍后重试' }}</p>
       <UiButton @click="retryLoad">
         <RotateCcw />
         <span>重试</span>
@@ -509,6 +672,49 @@ onBeforeUnmount(() => {
 
     <div v-else class="lyrics-stage">
       <div
+        v-if="showLyricsSearch"
+        class="lyrics-search-row"
+        data-testid="lyrics-search-row"
+      >
+        <Search class="lyrics-search-icon" aria-hidden="true" />
+        <input
+          v-model="searchQuery"
+          type="text"
+          class="lyrics-search-input"
+          placeholder="搜歌词…"
+          aria-label="搜歌词"
+          data-testid="lyrics-search-input"
+          @keydown="handleSearchKeydown"
+        />
+        <span
+          v-if="isSearchFiltering"
+          class="lyrics-match-count"
+          data-testid="lyrics-match-count"
+        >
+          {{ displayedCues.length }}/{{ cues.length }}
+        </span>
+        <button
+          v-if="searchQuery.length > 0"
+          type="button"
+          class="lyrics-search-clear"
+          aria-label="清空歌词搜索"
+          data-testid="lyrics-search-clear"
+          @click="clearSearch"
+        >
+          <X />
+        </button>
+      </div>
+
+      <div
+        v-if="isSearchFiltering && displayedCues.length === 0"
+        class="lyrics-no-match"
+        data-testid="lyrics-no-match"
+      >
+        未找到包含「{{ searchQuery.trim() }}」的歌词
+      </div>
+
+      <div
+        v-else
         ref="listRef"
         class="lyrics-list"
         role="list"
@@ -537,20 +743,20 @@ onBeforeUnmount(() => {
         >
           <button
             type="button"
-            class="lyric-line-btn"
+            class="lyric-line-btn cue-seek-btn"
             :aria-current="idx === activeCueIndex ? 'true' : undefined"
             @click="handleSeekCue(cue)"
           >
             <span class="cue-time">{{ formatCueTime(cue.fromMs) }}</span>
             <span class="cue-content">
-              <span class="cue-text">{{ cue.text }}</span>
+              <span class="cue-text"><span v-for="(seg, sIdx) in splitHighlightSegments(cue.text)" :key="sIdx" :class="{ 'is-match': seg.hit }">{{ seg.text }}</span></span>
               <span v-if="isCueLooping(cue)" class="loop-tag">循环中</span>
             </span>
           </button>
 
           <button
             type="button"
-            class="loop-line-btn"
+            class="loop-line-btn cue-loop-btn"
             :class="{ 'is-looping': isCueLooping(cue) }"
             :aria-label="isCueLooping(cue) ? '取消循环此句' : '循环此句'"
             :aria-pressed="isCueLooping(cue)"
@@ -703,6 +909,102 @@ onBeforeUnmount(() => {
 .lyrics-stage {
   position: relative;
   min-width: 0;
+}
+
+.lyrics-search-row {
+  display: flex;
+  align-items: center;
+  gap: .4rem;
+  min-width: 0;
+  padding: .1rem 0;
+  margin-bottom: .35rem;
+  border-bottom: 1px solid var(--line);
+  transition: border-color var(--motion-duration) var(--motion-easing);
+}
+
+.lyrics-search-row:focus-within {
+  border-bottom-color: var(--ink);
+}
+
+.lyrics-search-icon {
+  width: .9rem;
+  height: .9rem;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.lyrics-search-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 2.5rem;
+  padding: .35rem 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: .82rem;
+}
+
+.lyrics-search-input:focus {
+  outline: none;
+}
+
+.lyrics-search-input::placeholder {
+  color: var(--muted);
+}
+
+.lyrics-match-count {
+  flex-shrink: 0;
+  font-size: .72rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.lyrics-search-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.5rem;
+  min-width: 2.5rem;
+  min-height: 2.5rem;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ui-radius, .25rem);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.lyrics-search-clear:hover {
+  background: var(--soft);
+  color: var(--ink);
+}
+
+.lyrics-search-clear:active {
+  background: var(--soft);
+  opacity: .72;
+}
+
+.lyrics-search-clear svg {
+  width: .88rem;
+  height: .88rem;
+}
+
+.lyrics-no-match {
+  padding: 1.5rem .5rem;
+  text-align: center;
+  font-size: .8rem;
+  color: var(--muted);
+}
+
+.is-match {
+  color: var(--ink);
+  font-weight: 650;
+  text-decoration: underline;
+  text-underline-offset: .2em;
 }
 
 .lyrics-list {
@@ -903,8 +1205,15 @@ onBeforeUnmount(() => {
 @media (max-width: 600px) {
   .track-tab,
   .lyric-line-btn,
-  .return-current-btn {
+  .return-current-btn,
+  .lyrics-search-input,
+  .lyrics-search-clear {
     min-height: 2.75rem;
+  }
+
+  .lyrics-search-clear {
+    width: 2.75rem;
+    min-width: 2.75rem;
   }
 
   .lyrics-list {

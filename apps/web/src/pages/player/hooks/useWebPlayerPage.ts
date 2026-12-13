@@ -18,6 +18,8 @@ import { findActiveCueIndex, pickPreferredTrack, useSubtitlesStore } from '@/sto
 import {
   AppError,
   type PracticeStudioTab,
+  type PreferredAudioQuality,
+  type PreferredVideoQuality,
   type VideoCardModel,
   type VideoPartModel,
   type VideoSeason,
@@ -28,7 +30,33 @@ import type { DanmakuMode, DanmakuOverlayItem, DanmakuSettings } from '@/types/d
 import type { PlayMode, QueueItem } from '@/types/queue'
 import type { SubtitleCue, SubtitleTrack } from '@/types/subtitles'
 
-export const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2] as const
+export const PLAYBACK_RATES = [0.5, 0.6, 0.75, 0.8, 0.9, 1, 1.25, 1.5, 2] as const
+
+export function audioQualityRank(quality: number): number {
+  switch (quality) {
+    case 30216: return 10
+    case 30232: return 20
+    case 30280: return 30
+    case 30251: return 40
+    default: return quality
+  }
+}
+
+const PREFERRED_VIDEO_QN: Record<PreferredVideoQuality, number> = {
+  auto: 80,
+  '2160p': 120,
+  '1080p60': 116,
+  '1080p': 80,
+  '720p': 64,
+  '480p': 32,
+}
+
+const PREFERRED_AUDIO_ID: Record<PreferredAudioQuality, number | undefined> = {
+  auto: undefined,
+  flac: 30251,
+  high: 30280,
+  standard: 30232,
+}
 
 const LOOP_MIN_SPAN_MS = 500
 const AUTO_NEXT_SECONDS = 3
@@ -100,6 +128,8 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   const selection = ref<{ videoQualities: number[]; audioQualities: number[]; audioQuality: number }>()
   const nodes = ref<ProcessingNodeSelection[]>([])
   const edges = ref<ProcessingGraphEdge[] | null>(null)
+  const pluginNamesById = ref<Record<string, string>>({})
+  let flacFallbackNotified = false
 
   // Danmaku state
   const danmakuItems = ref<DanmakuOverlayItem[]>([])
@@ -774,9 +804,12 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     }
   }
 
-  async function bind(positionMs = store.session?.positionMs ?? 0, quality = store.session?.quality ?? 80, audioQuality = selection.value?.audioQuality) {
+  async function bind(positionMs = store.session?.positionMs ?? 0, quality?: number, audioQuality?: number) {
     const session = store.session
     if (!session) return
+    const prefVideo = settingsStore.settings.preferredVideoQuality
+    const resolvedQuality = quality ?? (prefVideo !== 'auto' ? PREFERRED_VIDEO_QN[prefVideo] : (session.quality || 80))
+    const resolvedAudioQuality = audioQuality ?? selection.value?.audioQuality ?? PREFERRED_AUDIO_ID[settingsStore.settings.preferredAudioQuality]
     const current = ++generation
     pendingSeek = positionMs
     handledEndedEpoch = -1
@@ -797,9 +830,14 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       if (!mounted || current !== generation) return
       await services.player.pause()
       if (!mounted || current !== generation) return
-      const result = await services.player.open({ videoId: session.videoId, partId: session.partId, quality, audioQuality, positionMs, autoplay: false, nodes: nodes.value, edges: edges.value })
+      const result = await services.player.open({ videoId: session.videoId, partId: session.partId, quality: resolvedQuality, audioQuality: resolvedAudioQuality, positionMs, autoplay: false, nodes: nodes.value, edges: edges.value })
       if (!mounted || current !== generation) return
-      if (result.selection) selection.value = result.selection
+      if (result.selection) {
+        selection.value = result.selection
+        if (store.session && result.selection.videoQuality) {
+          store.session.quality = result.selection.videoQuality
+        }
+      }
       accept(result)
       let acknowledged = result
       let appliedPosition = positionMs
@@ -935,9 +973,10 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       return actions.setPlaybackRate(PLAYBACK_RATES[nextIndex]!)
     },
     setPlaybackRate(value: number) {
-      rate.value = value
-      showHudToast(`倍速 ${value}×`)
-      return action(() => services.player.rate(value))
+      const clamped = Math.round(Math.max(0.5, Math.min(2, value)) * 100) / 100
+      rate.value = clamped
+      showHudToast(`倍速 ${Number(clamped.toFixed(2))}×`)
+      return action(() => services.player.rate(clamped))
     },
     setVisibility(visible: boolean) {
       if (typeof services.player?.visibility === 'function') {
@@ -1244,6 +1283,9 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     removeQueueItem(index: number) {
       queueStore.removeAt(index)
     },
+    moveQueueItem(fromIndex: number, toIndex: number) {
+      queueStore.moveItem(fromIndex, toIndex)
+    },
     clearQueue() {
       queueStore.clear()
     },
@@ -1503,6 +1545,17 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     void loadDanmaku(store.session?.partId)
     void loadSubtitles()
     void loadBookmarks()
+    if (typeof services.plugins?.list === 'function') {
+      void services.plugins.list()
+        .then((res) => {
+          const map: Record<string, string> = {}
+          for (const item of res.items ?? []) {
+            if (item?.manifest?.id) map[item.manifest.id] = item.manifest.name
+          }
+          pluginNamesById.value = map
+        })
+        .catch(() => {})
+    }
     void services.player.graph()
       .then(value => { nodes.value = value.nodes; edges.value = value.edges ?? null })
       .then(() => bind())
@@ -1510,6 +1563,8 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   })
 
   watch(() => store.session?.sessionId, () => {
+    selection.value = undefined
+    flacFallbackNotified = false
     clearLoopState(false)
     cancelAutoNext()
     if (mounted) {
@@ -1584,6 +1639,27 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       subtitlesStore.clearPendingLoopRequest()
     },
   )
+
+  watch(
+    () => snapshot.value?.streamInfo?.audioFallbackReason,
+    (reason) => {
+      if (reason === 'flac-to-aac' && !flacFallbackNotified) {
+        flacFallbackNotified = true
+        showHudToast('当前设备不支持无损 FLAC，已自动回落高品质 AAC')
+      }
+    },
+  )
+
+  const activePluginNames = computed<string[]>(() => {
+    const seen = new Set<string>()
+    const names: string[] = []
+    for (const node of nodes.value) {
+      if (seen.has(node.pluginId)) continue
+      seen.add(node.pluginId)
+      names.push(pluginNamesById.value[node.pluginId] ?? node.pluginId)
+    }
+    return names
+  })
 
   const bufferedMs = computed(() => {
     const ranges = snapshot.value?.readyRanges
@@ -1711,7 +1787,11 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       videoWidth: snapshot.value?.videoWidth,
       videoHeight: snapshot.value?.videoHeight,
       videoQualities: (selection.value?.videoQualities ?? []).map(value => ({ value, label: videoQuality(value) })).reverse(),
-      audioQualities: (selection.value?.audioQualities ?? []).map(value => ({ value, label: audioQuality(value) })).reverse(),
+      audioQualities: [...(selection.value?.audioQualities ?? [])]
+        .sort((a, b) => audioQualityRank(b) - audioQualityRank(a))
+        .map(value => ({ value, label: audioQuality(value) })),
+      streamInfo: snapshot.value?.streamInfo ?? null,
+      activePluginNames: activePluginNames.value,
       audioQuality: selection.value?.audioQuality ?? 0,
       fullscreen: store.expanded,
       desktopMiniMode: store.desktopMiniMode,
@@ -1727,7 +1807,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       volumeLabel: `${Math.round(volume.value * 100)}%`,
       rate: rate.value,
       playbackRates: PLAYBACK_RATES,
-      playbackRateLabel: `${rate.value}×`,
+      playbackRateLabel: `${Number(rate.value.toFixed(2))}×`,
       bufferedMs: bufferedMs.value,
       nodes: nodes.value,
       edges: edges.value,
@@ -1805,8 +1885,9 @@ function videoQuality(value: number) {
 
 function audioQuality(value: number) {
   return ({
-    30216: '标准 · AAC',
-    30232: '较高 · AAC',
-    30280: '高品质 · AAC',
+    30216: '标准 · 64K AAC',
+    30232: '清晰 · 132K AAC',
+    30280: '高品质 · 192K AAC',
+    30251: 'Hi-Res 无损 · FLAC',
   } as Record<number, string>)[value] ?? `音轨 ${value}`
 }

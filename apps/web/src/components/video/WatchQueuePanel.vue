@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { ListOrdered, ListPlus, Radio, Repeat, Repeat1, Shuffle, X } from '@lucide/vue'
+import { ArrowDown, ArrowUp, GripVertical, ListOrdered, ListPlus, Radio, Repeat, Repeat1, Shuffle, X } from '@lucide/vue'
 import { UiButton, UiEmptyState, UiIconButton, UiSelect, type UiOption } from '@/components/ui'
 import { useServices } from '@/services/context'
 import { useMediaStore } from '@/stores/media'
@@ -322,6 +322,167 @@ function formatDuration(ms: number): string {
   }
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
 }
+
+const FINE_POINTER_QUERY = '(hover: hover) and (pointer: fine)'
+const queueListRef = ref<HTMLElement | null>(null)
+const canPointerDrag = ref(false)
+const reordering = ref(false)
+const draggingIndex = ref<number | null>(null)
+const dropTarget = ref<{ index: number; position: 'before' | 'after' } | null>(null)
+const liveAnnouncement = ref('')
+let finePointerMedia: MediaQueryList | null = null
+let announcementTimer: ReturnType<typeof setTimeout> | null = null
+
+function updatePointerDragCapability() {
+  canPointerDrag.value = Boolean(finePointerMedia?.matches)
+}
+
+if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+  finePointerMedia = window.matchMedia(FINE_POINTER_QUERY)
+  updatePointerDragCapability()
+  if (typeof finePointerMedia.addEventListener === 'function') {
+    finePointerMedia.addEventListener('change', updatePointerDragCapability)
+  }
+}
+
+const canReorderQueue = computed(() => queueStore.items.length > 1)
+const rowDraggable = computed(() => canPointerDrag.value && !reordering.value && canReorderQueue.value)
+
+function resetDragState() {
+  draggingIndex.value = null
+  dropTarget.value = null
+}
+
+function announceMove(toIndex: number) {
+  if (announcementTimer) {
+    clearTimeout(announcementTimer)
+    announcementTimer = null
+  }
+  liveAnnouncement.value = ''
+  void nextTick(() => {
+    liveAnnouncement.value = `已移至第 ${toIndex + 1} 位`
+    announcementTimer = setTimeout(() => {
+      liveAnnouncement.value = ''
+      announcementTimer = null
+    }, 1500)
+  })
+}
+
+function focusQueueRow(index: number) {
+  void nextTick(() => {
+    const buttons = queueListRef.value?.querySelectorAll<HTMLButtonElement>('.queue-select')
+    buttons?.[index]?.focus()
+  })
+}
+
+function moveQueueItem(fromIndex: number, toIndex: number, keepRowFocus = false) {
+  if (!queueStore.moveItem(fromIndex, toIndex)) return
+  announceMove(toIndex)
+  if (keepRowFocus) {
+    focusQueueRow(toIndex)
+  }
+}
+
+function toggleReorderMode() {
+  if (!canReorderQueue.value) {
+    reordering.value = false
+    return
+  }
+  reordering.value = !reordering.value
+  resetDragState()
+}
+
+function onQueueDragStart(index: number, event: DragEvent) {
+  if (!rowDraggable.value) {
+    event.preventDefault()
+    return
+  }
+  const target = event.target as HTMLElement | null
+  if (target?.closest('button.remove-btn, button.reorder-step-btn')) {
+    event.preventDefault()
+    return
+  }
+  draggingIndex.value = index
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('text/plain', String(index))
+  }
+}
+
+function onQueueDragOver(index: number, event: DragEvent) {
+  if (!rowDraggable.value || draggingIndex.value === null) return
+  event.preventDefault()
+  if (event.dataTransfer) {
+    event.dataTransfer.dropEffect = 'move'
+  }
+  const rowEl = event.currentTarget as HTMLElement | null
+  if (!rowEl) return
+  const rect = rowEl.getBoundingClientRect()
+  const position = event.clientY < rect.top + rect.height / 2 ? 'before' : 'after'
+  dropTarget.value = { index, position }
+}
+
+function onQueueDrop(event: DragEvent) {
+  if (!rowDraggable.value || draggingIndex.value === null) return
+  event.preventDefault()
+  const from = draggingIndex.value
+  const target = dropTarget.value
+  resetDragState()
+  if (!target) return
+  let to = target.position === 'before' ? target.index : target.index + 1
+  if (from < to) to -= 1
+  to = Math.max(0, Math.min(to, queueStore.items.length - 1))
+  if (from !== to) {
+    moveQueueItem(from, to)
+  }
+}
+
+function onQueueDragEnd() {
+  resetDragState()
+}
+
+function onQueueRowKeydown(index: number, event: KeyboardEvent) {
+  if (!event.altKey || !canReorderQueue.value) return
+  if (event.key === 'ArrowUp') {
+    event.preventDefault()
+    event.stopPropagation()
+    if (index > 0) moveQueueItem(index, index - 1, true)
+  } else if (event.key === 'ArrowDown') {
+    event.preventDefault()
+    event.stopPropagation()
+    if (index < queueStore.items.length - 1) moveQueueItem(index, index + 1, true)
+  }
+}
+
+watch(
+  () => queueStore.items.length,
+  (len) => {
+    if (len <= 1) {
+      reordering.value = false
+      resetDragState()
+    }
+  },
+)
+
+watch(
+  effectiveTab,
+  (tab) => {
+    if (tab !== 'queue') {
+      reordering.value = false
+      resetDragState()
+    }
+  },
+)
+
+onBeforeUnmount(() => {
+  if (finePointerMedia && typeof finePointerMedia.removeEventListener === 'function') {
+    finePointerMedia.removeEventListener('change', updatePointerDragCapability)
+  }
+  if (announcementTimer) {
+    clearTimeout(announcementTimer)
+    announcementTimer = null
+  }
+})
 </script>
 
 <template>
@@ -467,7 +628,7 @@ function formatDuration(ms: number): string {
             <span>{{ playModeLabel }}</span>
           </UiButton>
           <UiButton
-            v-if="!queueStore.radioActive"
+            v-if="!queueStore.radioActive && !reordering"
             class="text-button radio-btn"
             :disabled="radioPending"
             aria-label="开启相似电台"
@@ -476,7 +637,19 @@ function formatDuration(ms: number): string {
             <Radio />
             <span>电台</span>
           </UiButton>
+          <button
+            v-if="canReorderQueue"
+            type="button"
+            class="reorder-toggle-btn"
+            :class="{ 'is-active': reordering }"
+            :aria-pressed="reordering"
+            :aria-label="reordering ? '完成队列排序' : '进入队列排序模式'"
+            @click="toggleReorderMode"
+          >
+            {{ reordering ? '完成' : '排序' }}
+          </button>
           <UiButton
+            v-if="!reordering"
             class="text-button clear-btn"
             aria-label="清空播放队列"
             @click="queueStore.clear()"
@@ -486,20 +659,42 @@ function formatDuration(ms: number): string {
         </div>
       </div>
 
+      <span class="sr-only" aria-live="polite" role="status">{{ liveAnnouncement }}</span>
+
       <p v-if="modeError" class="mode-error" role="alert">{{ modeError }}</p>
 
-      <ul v-if="hasQueue" class="queue-list">
+      <ul v-if="hasQueue" ref="queueListRef" class="queue-list">
         <li
           v-for="(item, index) in queueStore.items"
           :key="`${item.videoId}-${item.partId}-${index}`"
           class="queue-row"
-          :class="{ active: isQueueItemActive(item, index) }"
+          :class="{
+            active: isQueueItemActive(item, index),
+            'is-reordering': reordering,
+            'is-dragging': draggingIndex === index,
+            'is-drop-before': dropTarget?.index === index && dropTarget.position === 'before',
+            'is-drop-after': dropTarget?.index === index && dropTarget.position === 'after',
+          }"
+          :draggable="rowDraggable"
+          @dragstart="onQueueDragStart(index, $event)"
+          @dragover="onQueueDragOver(index, $event)"
+          @drop="onQueueDrop($event)"
+          @dragend="onQueueDragEnd"
         >
+          <span
+            v-if="rowDraggable"
+            class="drag-handle"
+            aria-hidden="true"
+            title="拖拽调整顺序"
+          >
+            <GripVertical />
+          </span>
           <button
             type="button"
             class="queue-select"
             :aria-current="isQueueItemActive(item, index) ? 'true' : undefined"
             @click="emit('openQueueItem', item, index)"
+            @keydown="onQueueRowKeydown(index, $event)"
           >
             <span class="row-index">{{ index + 1 }}</span>
             <span class="queue-text">
@@ -508,7 +703,26 @@ function formatDuration(ms: number): string {
             </span>
             <span v-if="item.durationMs > 0" class="row-time">{{ formatDuration(item.durationMs) }}</span>
           </button>
+          <div v-if="reordering" class="reorder-controls">
+            <UiIconButton
+              class="reorder-step-btn"
+              :aria-label="`上移 ${item.title}`"
+              :disabled="index === 0"
+              @click="moveQueueItem(index, index - 1)"
+            >
+              <ArrowUp />
+            </UiIconButton>
+            <UiIconButton
+              class="reorder-step-btn"
+              :aria-label="`下移 ${item.title}`"
+              :disabled="index === queueStore.items.length - 1"
+              @click="moveQueueItem(index, index + 1)"
+            >
+              <ArrowDown />
+            </UiIconButton>
+          </div>
           <UiIconButton
+            v-else
             class="remove-btn"
             :aria-label="`从队列移除 ${item.title}`"
             @click="queueStore.removeAt(index)"
@@ -870,8 +1084,7 @@ function formatDuration(ms: number): string {
 }
 
 .queue-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  display: flex;
   align-items: center;
   border-left: 2px solid transparent;
   border-bottom: 1px solid var(--line);
@@ -882,12 +1095,59 @@ function formatDuration(ms: number): string {
   background: var(--soft);
 }
 
+.queue-row.is-dragging {
+  opacity: .45;
+}
+
+.queue-row.is-drop-before {
+  box-shadow: inset 0 2px 0 0 var(--ink);
+}
+
+.queue-row.is-drop-after {
+  box-shadow: inset 0 -2px 0 0 var(--ink);
+}
+
+.drag-handle {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 1.2rem;
+  flex-shrink: 0;
+  color: var(--muted);
+  cursor: grab;
+  opacity: 0;
+  transition: opacity var(--motion-duration) var(--motion-easing);
+}
+
+.drag-handle svg {
+  width: .88rem;
+  height: .88rem;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .drag-handle {
+    display: inline-flex;
+  }
+
+  .queue-row:hover .drag-handle,
+  .queue-row:focus-within .drag-handle,
+  .queue-row.is-dragging .drag-handle {
+    opacity: .65;
+  }
+
+  .queue-row.is-dragging .drag-handle {
+    cursor: grabbing;
+    opacity: 1;
+  }
+}
+
 .queue-select {
+  flex: 1;
+  min-width: 0;
   display: grid;
   grid-template-columns: 1.4rem minmax(0, 1fr) auto;
   align-items: center;
   gap: .5rem;
-  width: 100%;
   min-height: 3rem;
   padding: .45rem .5rem;
   border: 0;
@@ -947,6 +1207,63 @@ function formatDuration(ms: number): string {
 }
 
 .remove-btn svg {
+  width: .9rem;
+  height: .9rem;
+}
+
+.reorder-toggle-btn {
+  min-height: 2.5rem;
+  padding: .35rem .45rem;
+  border: 0;
+  border-radius: var(--ui-radius, .25rem);
+  background: transparent;
+  color: var(--muted);
+  font-size: .78rem;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.reorder-toggle-btn:hover {
+  background: var(--soft);
+  color: var(--ink);
+}
+
+.reorder-toggle-btn.is-active {
+  color: var(--ink);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: .2em;
+}
+
+.reorder-toggle-btn:active {
+  background: var(--soft);
+  opacity: .78;
+}
+
+.reorder-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: .1rem;
+  flex-shrink: 0;
+}
+
+.reorder-step-btn {
+  width: 2.5rem;
+  min-width: 2.5rem;
+  min-height: 2.5rem;
+  color: var(--ink);
+}
+
+.reorder-step-btn:active:not(:disabled) {
+  background: var(--soft);
+  opacity: .78;
+}
+
+.reorder-step-btn:disabled {
+  opacity: .28;
+}
+
+.reorder-step-btn svg {
   width: .9rem;
   height: .9rem;
 }
@@ -1034,6 +1351,9 @@ function formatDuration(ms: number): string {
 @media (max-width: 600px) {
   .editorial-tab,
   .remove-btn,
+  .reorder-toggle-btn,
+  .reorder-step-btn,
+  .clear-btn,
   .season-enqueue-btn,
   .radio-stop-btn,
   .radio-btn {
@@ -1048,7 +1368,8 @@ function formatDuration(ms: number): string {
     max-height: none;
   }
 
-  .remove-btn {
+  .remove-btn,
+  .reorder-step-btn {
     width: 2.75rem;
     min-width: 2.75rem;
   }
