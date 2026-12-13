@@ -196,8 +196,7 @@ function onAreaSelect(areaId: number) {
               >
                 <strong>{{ room.title }}</strong>
               </button>
-              <div class="live-meta-row">
-                <span class="live-dot" aria-hidden="true" />
+              <div class="live-anchor-row">
                 <button
                   v-if="room.uid"
                   type="button"
@@ -207,7 +206,9 @@ function onAreaSelect(areaId: number) {
                   {{ room.uname }}
                 </button>
                 <span v-else class="anchor-name">{{ room.uname }}</span>
-                <span class="meta-sep" aria-hidden="true">·</span>
+              </div>
+              <div class="live-meta-row">
+                <span class="live-dot" aria-hidden="true" />
                 <span class="live-online">{{ room.onlineLabel }}</span>
                 <template v-if="room.areaName">
                   <span class="meta-sep" aria-hidden="true">·</span>
@@ -527,6 +528,16 @@ function onAreaSelect(areaId: number) {
   color: var(--ink);
 }
 
+.live-anchor-row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  font-size: var(--text-meta, 0.8125rem);
+  color: var(--muted);
+  line-height: 1.4;
+}
+
 .live-meta-row {
   display: flex;
   flex-wrap: wrap;
@@ -685,7 +696,7 @@ function onAreaSelect(areaId: number) {
 
   .live-card,
   .live-skeleton {
-    grid-template-columns: 8.5rem minmax(0, 1fr);
+    grid-template-columns: 7.5rem minmax(0, 1fr);
     gap: 0.75rem;
     align-items: start;
   }
@@ -695,6 +706,7 @@ function onAreaSelect(areaId: number) {
     border-radius: 8px;
   }
 
+  .live-anchor-row,
   .live-meta-row {
     font-size: var(--text-micro, 0.75rem);
   }
@@ -711,9 +723,13 @@ function onAreaSelect(areaId: number) {
     max-width: 100%;
     overflow: hidden;
   }
+}
 
-  .anchor-link {
-    flex: 0 1 auto;
+@media (max-width: 360px) {
+  .live-card,
+  .live-skeleton {
+    grid-template-columns: 6.5rem minmax(0, 1fr);
+    gap: 0.625rem;
   }
 }
 
