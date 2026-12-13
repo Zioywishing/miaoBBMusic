@@ -45,8 +45,10 @@ export type CloudFavoriteVideoModel = CloudFavoriteResourceItem
 export interface CloudFavoriteResourcesPageModel {
   folderId: number
   title: string
+  intro?: string | null
   coverId: string | null
   mediaCount: number
+  isSubscribed?: boolean
   items: CloudFavoriteResourceItem[]
   page: number
   pageSize: number

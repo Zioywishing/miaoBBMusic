@@ -47,6 +47,7 @@ pub enum HostError {
     #[error("favorite operation failed: {0}")]Favorite(String),
     #[error("a QR login has not been started")]LoginNotStarted,
     #[error("video not loaded")]VideoNotLoaded,
+    #[error("comment not found")]CommentNotFound,
     #[error("method not found")]MethodNotFound,
     #[error("task still running")]TaskRunning,
     #[error("invalid payload")]InvalidPayload,
@@ -289,7 +290,11 @@ impl NativeHost {
                     | "cloudFavorites.delete"
                     | "fav.cloud.delete"
                     | "cloudFavorites.deal"
-                    | "fav.cloud.deal" => Some("favorites"),
+                    | "fav.cloud.deal"
+                    | "cloudFavorites.subscribe"
+                    | "fav.cloud.subscribe"
+                    | "cloudFavorites.unsubscribe"
+                    | "fav.cloud.unsubscribe" => Some("favorites"),
                     method if method.starts_with("plugins.") && !matches!(method,"plugins.call"|"plugins.list"|"plugins.panel"|"plugins.requireEnabled"|"plugins.checkUpdate"|"plugins.resolveNodes"|"plugins.resolveTask") => Some("plugins"),
                     _ => None,
                 };
@@ -342,7 +347,7 @@ impl NativeHost {
                 "capabilities": [
                     "auth", "search", "favorites", "settings", "plugins",
                     "web-media-pipeline", "feed", "comments", "danmaku", "space", "history",
-                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist", "rankings-14", "live-rooms", "cloud-heartbeat", "offline-downloads", "pgc-playback", "cloud-favorites-crud", "player-gestures", "pgc-search", "short-link-resolve", "pgc-follow-list", "dynamic-comments", "cloud-history-full", "live-search", "live-areas", "space-relations"
+                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist", "rankings-14", "live-rooms", "cloud-heartbeat", "offline-downloads", "pgc-playback", "cloud-favorites-crud", "player-gestures", "pgc-search", "short-link-resolve", "pgc-follow-list", "dynamic-comments", "cloud-history-full", "live-search", "live-areas", "space-relations", "message-focus", "space-favorites", "cloud-favorites-subscribe", "search-tids", "weekly-issues"
                 ],
             })),
             "app.getBootstrapSnapshot" => self.bootstrap(),
@@ -364,6 +369,7 @@ impl NativeHost {
             "search.history.clear" => self.search_history_clear(),
             "feed.recommended" | "feed.home" => self.feed_recommended(&payload).await,
             "feed.ranking" => self.feed_ranking(&payload).await,
+            "feed.weeklyIssues" => self.feed_weekly_issues().await,
             "live.areas" => self.live_areas().await,
             "live.popular" => self.live_popular(&payload).await,
             "live.followed" => self.live_followed(&payload).await,
@@ -399,6 +405,7 @@ impl NativeHost {
             "space.followings" | "space.searchFollowings" => self.space_followings(&payload).await,
             "space.followers" => self.space_followers(&payload).await,
             "space.relations" => self.space_relations(&payload).await,
+            "space.favorites" => self.space_favorites(&payload).await,
             "danmaku.list" => self.danmaku_list(&payload).await,
             "danmaku.send" | "danmaku.post" => self.danmaku_send(&payload).await,
             "pgc.follow" => self.pgc_follow(&payload).await,
@@ -409,6 +416,8 @@ impl NativeHost {
             "cloudFavorites.create" | "fav.cloud.create" => self.cloud_favorites_create(&payload).await,
             "cloudFavorites.edit" | "fav.cloud.edit" => self.cloud_favorites_edit(&payload).await,
             "cloudFavorites.delete" | "fav.cloud.delete" => self.cloud_favorites_delete(&payload).await,
+            "cloudFavorites.subscribe" | "fav.cloud.subscribe" => self.cloud_favorites_subscribe(&payload).await,
+            "cloudFavorites.unsubscribe" | "fav.cloud.unsubscribe" => self.cloud_favorites_unsubscribe(&payload).await,
             "subtitles.list" | "subtitle.tracks" => self.subtitles_list(&payload).await,
             "subtitles.fetch" | "subtitle.fetch" => self.subtitles_fetch(&payload).await,
             "subtitles.local.get" => self.subtitles_local_get(&payload),
@@ -689,9 +698,11 @@ impl NativeHost {
         let duration = optional_u64_field(payload, "duration")
             .filter(|&value| value <= 4)
             .map(|value| value as u8);
+        let tid = optional_u64_field(payload, "tid")
+            .and_then(|value| u32::try_from(value).ok());
         let result = self
             .source
-            .search_filtered(query, page, order, duration)
+            .search_filtered_with_tid(query, page, order, duration, tid)
             .await?;
         self.remember_summaries(&result.items);
         let items = result
@@ -1132,12 +1143,61 @@ impl NativeHost {
         Ok(json!({
             "folderId": result.folder_id,
             "title": result.title,
+            "intro": result.intro,
             "coverResourceId": cover,
             "mediaCount": result.media_count,
+            "isSubscribed": result.is_subscribed,
             "items": items,
             "page": result.page,
             "pageSize": result.page_size,
             "hasMore": result.has_more,
+        }))
+    }
+
+    async fn cloud_favorites_subscribe(&self, payload: &Value) -> Result<Value, HostError> {
+        let folder_id = optional_u64_field(payload, "folderId")
+            .or_else(|| optional_u64_field(payload, "mediaId"))
+            .filter(|&value| value > 0)
+            .ok_or(HostError::InvalidPayload)?;
+        self.source.cloud_favorite_subscribe(folder_id).await?;
+        Ok(json!({ "subscribed": true }))
+    }
+
+    async fn cloud_favorites_unsubscribe(&self, payload: &Value) -> Result<Value, HostError> {
+        let folder_id = optional_u64_field(payload, "folderId")
+            .or_else(|| optional_u64_field(payload, "mediaId"))
+            .filter(|&value| value > 0)
+            .ok_or(HostError::InvalidPayload)?;
+        self.source.cloud_favorite_unsubscribe(folder_id).await?;
+        {
+            let mut state = self.state.lock().expect("state lock poisoned");
+            state.cloud_folder_meta.remove(&folder_id);
+        }
+        Ok(json!({ "unsubscribed": true }))
+    }
+
+    async fn space_favorites(&self, payload: &Value) -> Result<Value, HostError> {
+        let mid = optional_string_or_u64(payload, "mid")
+            .ok_or(HostError::InvalidPayload)?;
+        let page = optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32;
+        let page_size = optional_u64_field(payload, "pageSize")
+            .unwrap_or(20)
+            .clamp(1, 20) as u32;
+        let result = self
+            .source
+            .space_favorite_folders(&mid, page, page_size)
+            .await?;
+        let items: Vec<Value> = result
+            .items
+            .into_iter()
+            .map(|folder| self.cloud_folder_dto(folder))
+            .collect();
+        Ok(json!({
+            "items": items,
+            "page": result.page,
+            "total": result.total,
+            "hasMore": result.has_more,
+            "privacyHidden": result.privacy_hidden,
         }))
     }
 
@@ -1780,6 +1840,8 @@ impl NativeHost {
                 "kind": t.kind,
                 "bvid": t.bvid,
                 "aid": t.aid,
+                "oidStr": t.oid_str,
+                "replyType": t.reply_type,
                 "rpid": t.rpid,
                 "rootRpid": t.root_rpid,
                 "title": t.title,
@@ -2456,7 +2518,14 @@ impl NativeHost {
         let result = self
             .source
             .comments_replies_typed(oid, reply_type, root, page, page_size)
-            .await?;
+            .await
+            .map_err(|err| match err {
+                SourceError::Bilibili(BilibiliError::Api {
+                    code: -404 | 12006 | 12022,
+                    ..
+                }) => HostError::CommentNotFound,
+                other => HostError::Source(other),
+            })?;
         Ok(json!({
             "aid": result.aid,
             "oidStr": oid.to_string(),
@@ -3185,7 +3254,14 @@ impl NativeHost {
             .filter(|v| !v.is_empty())
             .unwrap_or("popular");
         let page = optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32;
-        let feed = self.source.ranking_board(board, page).await?;
+        let weekly_number = optional_u64_field(payload, "weeklyNumber")
+            .or_else(|| optional_u64_field(payload, "weekly_number"))
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0);
+        let feed = self
+            .source
+            .ranking_board_with_issue(board, page, weekly_number)
+            .await?;
         self.remember_summaries(&feed.items);
         let items = feed
             .items
@@ -3200,6 +3276,22 @@ impl NativeHost {
             "hasMore": feed.has_more,
             "chartLabel": feed.chart_label,
         }))
+    }
+
+    async fn feed_weekly_issues(&self) -> Result<Value, HostError> {
+        let issues = self.source.weekly_series_list().await?;
+        let items: Vec<Value> = issues
+            .into_iter()
+            .map(|issue| {
+                json!({
+                    "number": issue.number,
+                    "subject": issue.subject,
+                    "name": issue.name,
+                    "label": issue.label,
+                })
+            })
+            .collect();
+        Ok(json!({ "items": items }))
     }
 
     fn live_room_summary_dto(&self, room: &LiveRoomSummary) -> Value {
@@ -4549,6 +4641,7 @@ fn error_dto(error:&HostError)->HybridErrorDto {
     let (code,category,retryable,action)=match error {
         HostError::InvalidRequest(_)|HostError::InvalidPayload|HostError::InvalidInput(_)=> ("INVALID_REQUEST","validation",false,None),
         HostError::Source(SourceError::NotAuthenticated)|HostError::Source(SourceError::Bilibili(BilibiliError::NotAuthenticated))=>("AUTH_REQUIRED","auth",false,Some("login")),
+        HostError::CommentNotFound|HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 12006 | 12022, .. }))=>("COMMENT_NOT_FOUND","not_found",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 22115, .. }))=>("RELATION_PRIVACY_RESTRICTED","permission",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36703, .. }))=>("RATE_LIMITED","rate_limit",true,Some("retry")),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36704, .. }))=>("DANMAKU_DISABLED","validation",false,None),

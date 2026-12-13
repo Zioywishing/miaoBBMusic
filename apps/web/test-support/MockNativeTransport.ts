@@ -45,6 +45,7 @@ import type {
   VideoSummaryDto,
   WatchHistoryItemDto,
   WatchLaterItemDto,
+  WeeklySeriesIssueDto,
 } from '@contracts/app-methods'
 import type { NativeEventListener, NativeTransport } from '@/hybrid/NativeTransport'
 import { DEFAULT_DANMAKU_SETTINGS } from '@/types/danmaku'
@@ -372,6 +373,37 @@ export class MockNativeTransport implements NativeTransport {
   readonly #pgcFollowing = new Set<number>()
   readonly #pgcUnfollowed = new Set<number>()
   #nextCloudFolderId = 3_709_891_300
+  readonly #subscribedFolderIds = new Set<number>([3_900_000_001])
+  readonly #spacePublicFolders: MockCloudFolderState[] = [
+    {
+      id: 4_078_704_583,
+      fid: 40_787_045,
+      mid: '10001',
+      title: '精选现场与原声歌单',
+      intro: 'UP 主公开整理的高品质音乐现场与编曲解析。',
+      coverResourceId: 'mock-cover-1',
+      attr: 22,
+      isPrivate: false,
+      isDefault: false,
+      videoIds: ['video-1', 'video-2', 'video-3', 'video-4', 'video-5', 'video-6'],
+      ownership: 'created',
+      ownerName: '音乐现场',
+    },
+    {
+      id: 4_078_704_585,
+      fid: 40_787_047,
+      mid: '10001',
+      title: '深夜不插电合集',
+      intro: '适合深夜循环的木吉他与钢琴独奏。',
+      coverResourceId: 'mock-cover-2',
+      attr: 0,
+      isPrivate: false,
+      isDefault: true,
+      videoIds: ['video-7', 'video-8', 'video-9', 'video-10'],
+      ownership: 'created',
+      ownerName: '音乐现场',
+    },
+  ]
   readonly #comments = new Map<string, CommentItemDto[]>()
   readonly #sentDanmaku = new Map<number, DanmakuItemDto[]>()
   readonly #cloudFolders: MockCloudFolderState[] = [
@@ -715,7 +747,7 @@ export class MockNativeTransport implements NativeTransport {
   async #dispatch<M extends NativeMethod>(method: M, payload: NativeMethodMap[M]['request']): Promise<NativeMethodMap[M]['response']> {
     switch (method) {
       case 'system.handshake':
-        return { selectedProtocolVersion: 1, platform: this.#snapshot.platform, capabilities: ['auth', 'search', 'favorites', 'native-media-pipeline', 'plugins', 'settings', 'pgc-playback', 'cloud-favorites-crud', 'player-gestures', 'pgc-search', 'short-link-resolve', 'pgc-follow-list', 'dynamic-comments', 'cloud-history-full', 'live-search', 'live-areas', 'space-relations'] } as NativeMethodMap[M]['response']
+        return { selectedProtocolVersion: 1, platform: this.#snapshot.platform, capabilities: ['auth', 'search', 'favorites', 'native-media-pipeline', 'plugins', 'settings', 'pgc-playback', 'cloud-favorites-crud', 'player-gestures', 'pgc-search', 'short-link-resolve', 'pgc-follow-list', 'dynamic-comments', 'cloud-history-full', 'live-search', 'live-areas', 'space-relations', 'message-focus', 'space-favorites', 'cloud-favorites-subscribe', 'search-tids', 'weekly-issues'] } as NativeMethodMap[M]['response']
       case 'app.getCoreSnapshot':
         return this.#snapshot as NativeMethodMap[M]['response']
       case 'storage.getUsage':
@@ -762,6 +794,12 @@ export class MockNativeTransport implements NativeTransport {
         return this.#cloudFavoritesEdit(payload as NativeMethodMap['cloudFavorites.edit']['request']) as NativeMethodMap[M]['response']
       case 'cloudFavorites.delete':
         return this.#cloudFavoritesDelete(payload as NativeMethodMap['cloudFavorites.delete']['request']) as NativeMethodMap[M]['response']
+      case 'cloudFavorites.subscribe':
+      case 'fav.cloud.subscribe':
+        return this.#cloudFavoritesSubscribe(payload as NativeMethodMap['cloudFavorites.subscribe']['request']) as NativeMethodMap[M]['response']
+      case 'cloudFavorites.unsubscribe':
+      case 'fav.cloud.unsubscribe':
+        return this.#cloudFavoritesUnsubscribe(payload as NativeMethodMap['cloudFavorites.unsubscribe']['request']) as NativeMethodMap[M]['response']
       case 'pgc.follow':
         return this.#pgcFollow(payload as NativeMethodMap['pgc.follow']['request']) as NativeMethodMap[M]['response']
       case 'pgc.followList':
@@ -821,6 +859,8 @@ export class MockNativeTransport implements NativeTransport {
         return this.#feedRecommended(payload as NativeMethodMap['feed.recommended']['request']) as NativeMethodMap[M]['response']
       case 'feed.ranking':
         return this.#feedRanking(payload as NativeMethodMap['feed.ranking']['request']) as NativeMethodMap[M]['response']
+      case 'feed.weeklyIssues':
+        return this.#feedWeeklyIssues() as NativeMethodMap[M]['response']
       case 'video.related':
         return this.#videoRelated(payload as NativeMethodMap['video.related']['request']) as NativeMethodMap[M]['response']
       case 'video.interact':
@@ -863,6 +903,8 @@ export class MockNativeTransport implements NativeTransport {
         return this.#spaceFollowings(payload as NativeMethodMap['space.followings']['request']) as NativeMethodMap[M]['response']
       case 'space.followers':
         return this.#spaceFollowers(payload as NativeMethodMap['space.followers']['request']) as NativeMethodMap[M]['response']
+      case 'space.favorites':
+        return this.#spaceFavorites(payload as NativeMethodMap['space.favorites']['request']) as NativeMethodMap[M]['response']
       case 'messages.unread':
         return this.#messagesUnreadQuery() as NativeMethodMap[M]['response']
       case 'messages.reply':
@@ -1177,6 +1219,15 @@ export class MockNativeTransport implements NativeTransport {
       list = VIDEO_FIXTURES.slice(8, 10).map((item, idx) => ({ ...item, durationMs: 4_500_000 + idx * 900_000 }))
     } else {
       list = [...VIDEO_FIXTURES]
+    }
+
+    const tid = Number(payload.tid ?? 0) || 0
+    if (tid > 0) {
+      const mod = tid % 3
+      const scoped = list.filter((_, idx) => idx % 2 === (mod === 0 ? 0 : 1))
+      if (scoped.length > 0) {
+        list = scoped
+      }
     }
 
     const order = payload.order ?? 'totalrank'
@@ -1935,8 +1986,66 @@ export class MockNativeTransport implements NativeTransport {
     return { deleted: true, folderId: payload.folderId }
   }
 
+  #cloudFavoritesSubscribe(payload: NativeMethodMap['cloudFavorites.subscribe']['request']): NativeMethodMap['cloudFavorites.subscribe']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const folderId = Number(payload.folderId) || 0
+    if (folderId <= 0) throw hybridError('INVALID_REQUEST', 'validation', false)
+    this.#subscribedFolderIds.add(folderId)
+    const pub = this.#spacePublicFolders.find((item) => item.id === folderId)
+    if (pub && !this.#cloudFolders.some((item) => item.id === folderId)) {
+      this.#cloudFolders.push({
+        ...pub,
+        ownership: 'collected',
+        videoIds: [...pub.videoIds],
+      })
+    }
+    return { subscribed: true }
+  }
+
+  #cloudFavoritesUnsubscribe(payload: NativeMethodMap['cloudFavorites.unsubscribe']['request']): NativeMethodMap['cloudFavorites.unsubscribe']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const folderId = Number(payload.folderId) || 0
+    if (folderId <= 0) throw hybridError('INVALID_REQUEST', 'validation', false)
+    this.#subscribedFolderIds.delete(folderId)
+    const idx = this.#cloudFolders.findIndex((item) => item.id === folderId && item.ownership === 'collected')
+    if (idx >= 0) {
+      this.#cloudFolders.splice(idx, 1)
+    }
+    return { unsubscribed: true }
+  }
+
+  #spaceFavorites(payload: NativeMethodMap['space.favorites']['request']): NativeMethodMap['space.favorites']['response'] {
+    const mid = String(payload.mid ?? '').trim()
+    if (!/^[0-9]+$/.test(mid)) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    const page = Math.max(1, payload.page ?? 1)
+    const pageSize = Math.max(1, Math.min(20, payload.pageSize ?? 20))
+    if (mid === '999999') {
+      return { items: [], page, total: 0, hasMore: false, privacyHidden: true }
+    }
+    const publicPool = this.#spacePublicFolders.map((folder) => ({
+      ...this.#mapMockCloudFolder(folder, mid, this.#subscribedFolderIds.has(folder.id)),
+      mid,
+    }))
+    const start = (page - 1) * pageSize
+    const items = publicPool.slice(start, start + pageSize)
+    return {
+      items,
+      page,
+      total: publicPool.length,
+      hasMore: start + items.length < publicPool.length,
+      privacyHidden: false,
+    }
+  }
+
   #cloudFavoritesResources(payload: NativeMethodMap['cloudFavorites.resources']['request']): NativeMethodMap['cloudFavorites.resources']['response'] {
     const folder = this.#cloudFolders.find((item) => item.id === payload.folderId)
+      ?? this.#spacePublicFolders.find((item) => item.id === payload.folderId)
     if (!folder) throw hybridError('FOLDER_NOT_FOUND', 'source', false)
     const page = Math.max(1, payload.page ?? 1)
     const pageSize = Math.min(20, Math.max(1, payload.pageSize ?? 20))
@@ -1976,8 +2085,10 @@ export class MockNativeTransport implements NativeTransport {
     return {
       folderId: folder.id,
       title: folder.title,
+      intro: folder.intro ?? null,
       coverResourceId: folder.coverResourceId,
       mediaCount: keyword ? filtered.length : all.length,
+      isSubscribed: this.#subscribedFolderIds.has(folder.id) || folder.ownership === 'collected',
       items,
       page,
       pageSize,
@@ -2132,6 +2243,9 @@ export class MockNativeTransport implements NativeTransport {
   }
 
   #commentsReplies(payload: NativeMethodMap['comments.replies']['request']): NativeMethodMap['comments.replies']['response'] {
+    if (payload.root === 999_999_999 || payload.root === 12006) {
+      throw hybridError('COMMENT_NOT_FOUND', 'not_found', false)
+    }
     const target = this.#resolveCommentTarget(payload)
     const all = this.#ensureComments(target)
     const root = all.find((item) => item.rpid === payload.root) ?? null
@@ -2930,6 +3044,8 @@ export class MockNativeTransport implements NativeTransport {
             kind: 'video',
             bvid: VIDEO_FIXTURES[0]!.id,
             aid: VIDEO_FIXTURES[0]!.aid ?? 100_001,
+            oidStr: String(VIDEO_FIXTURES[0]!.aid ?? 100_001),
+            replyType: 1,
             rpid: 1001,
             rootRpid: 1001,
             title: VIDEO_FIXTURES[0]!.title,
@@ -2952,11 +3068,37 @@ export class MockNativeTransport implements NativeTransport {
             kind: 'video',
             bvid: VIDEO_FIXTURES[1]!.id,
             aid: VIDEO_FIXTURES[1]!.aid ?? 100_002,
+            oidStr: String(VIDEO_FIXTURES[1]!.aid ?? 100_002),
+            replyType: 1,
             rpid: 1002,
             rootRpid: 1002,
             title: VIDEO_FIXTURES[1]!.title,
             coverUrl: VIDEO_FIXTURES[1]!.coverResourceId,
             uri: `https://www.bilibili.com/video/${VIDEO_FIXTURES[1]!.bvid}`,
+          },
+        },
+        {
+          id: 9003,
+          kind: 'reply',
+          actorMid: '10002',
+          actorName: '城市留声机',
+          actorAvatarUrl: 'mock-avatar-2',
+          extraActorsCount: 0,
+          title: null,
+          content: '动态里的不插电试音段落超治愈！',
+          sourceExcerpt: '今晚排练室试音片段上线',
+          time: nowSec - 10_800,
+          target: {
+            kind: 'dynamic',
+            bvid: null,
+            aid: null,
+            oidStr: '9876543210123456789',
+            replyType: 17,
+            rpid: 2002,
+            rootRpid: 2001,
+            title: '今晚排练室试音片段上线',
+            coverUrl: null,
+            uri: 'https://t.bilibili.com/9876543210123456789',
           },
         },
       ],
@@ -3843,12 +3985,28 @@ export class MockNativeTransport implements NativeTransport {
     }
   }
 
+  #feedWeeklyIssues(): NativeMethodMap['feed.weeklyIssues']['response'] {
+    const items: WeeklySeriesIssueDto[] = [
+      { number: 371, subject: '春季现场好歌精选', name: '2026第371期 05.01 - 05.07', label: '2026第371期 05.01 - 05.07' },
+      { number: 370, subject: '深夜不插电合辑', name: '2026第370期 04.24 - 04.30', label: '2026第370期 04.24 - 04.30' },
+      { number: 369, subject: '乐队排练室特辑', name: '2026第369期 04.17 - 04.23', label: '2026第369期 04.17 - 04.23' },
+    ]
+    return { items }
+  }
+
   #feedRanking(payload: NativeMethodMap['feed.ranking']['request']): NativeMethodMap['feed.ranking']['response'] {
     const board = payload.board || 'popular'
     const page = Math.max(1, payload.page ?? 1)
+    const weeklyNumber = board === 'weekly' && typeof payload.weeklyNumber === 'number' && payload.weeklyNumber > 0
+      ? payload.weeklyNumber
+      : undefined
+    if (weeklyNumber === 99_999) {
+      throw hybridError('SOURCE_ERROR', 'source', true)
+    }
     const meta = RANKING_BOARDS.find((b) => b.id === board) ?? RANKING_BOARDS[0]!
     const pool = [...VIDEO_FIXTURES, ...EXTRA_CLOUD_VIDEO_FIXTURES]
-    const shift = Math.max(0, RANKING_BOARDS.findIndex((b) => b.id === board))
+    const baseShift = Math.max(0, RANKING_BOARDS.findIndex((b) => b.id === board))
+    const shift = weeklyNumber ? baseShift + (weeklyNumber % pool.length) : baseShift
     const rotated = pool.map((_, idx) => {
       const item = pool[(idx + shift) % pool.length]!
       if (board === 'precious') {
@@ -3862,13 +4020,19 @@ export class MockNativeTransport implements NativeTransport {
     const pageSize = 12
     const start = (page - 1) * pageSize
     const items = rotated.slice(start, start + pageSize)
+    const matchedIssue = weeklyNumber
+      ? this.#feedWeeklyIssues().items.find((i) => i.number === weeklyNumber)
+      : undefined
+    const chartLabel = board === 'weekly'
+      ? (matchedIssue?.label ?? (weeklyNumber ? `第 ${weeklyNumber} 期` : '第 371 期'))
+      : meta.label
     return {
       category: meta.id,
       items,
       page,
       freshIdx: 1,
       hasMore: start + items.length < rotated.length,
-      chartLabel: board === 'weekly' ? '第 280 期' : meta.label,
+      chartLabel,
     }
   }
 

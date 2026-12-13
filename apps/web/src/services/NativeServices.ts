@@ -53,6 +53,7 @@ import type {
   VideoSeasonDto,
   VideoSummaryDto,
   WatchHistoryItemDto,
+  WeeklySeriesIssueDto,
   WatchLaterItemDto,
 } from '@contracts/app-methods'
 import type {
@@ -88,6 +89,7 @@ import {
   type PlayerSession,
   type ResolvedShortLink,
   type SearchDuration,
+  type SearchTid,
   type SearchLiveRoomItem,
   type SearchLiveRoomsPage,
   type SearchPgcItem,
@@ -166,7 +168,7 @@ import type {
 import type { WatchLaterItem, WatchLaterListModel } from '@/types/watchLater'
 import type { PlayMode, SavedQueueState } from '@/types/queue'
 import type { PracticeBookmark, PracticeBookmarkSaveInput } from '@/types/bookmarks'
-import type { SpaceProfileModel, SpaceRelationsPage, SpaceRelationUser, SpaceVideoOrder, SpaceVideosPageModel } from '@/types/space'
+import type { SpaceFavoriteFoldersPage, SpaceProfileModel, SpaceRelationsPage, SpaceRelationUser, SpaceVideoOrder, SpaceVideosPageModel } from '@/types/space'
 import type { LocalLyricsEntry, LocalLyricsSaveInput, SubtitleFetchModel, SubtitleTracksModel, VideoChapter, VideoChaptersModel } from '@/types/subtitles'
 import type { ContentBlocklist } from '@/types/blocklist'
 import type {
@@ -204,7 +206,7 @@ import type {
   LiveRoomSummary,
   LiveStreamKind,
 } from '@/types/live'
-import { RANKING_BOARD_IDS, type RankingBoardId, type RankingFeedPageModel } from '@/types/ranking'
+import { RANKING_BOARD_IDS, type RankingBoardId, type RankingFeedPageModel, type WeeklySeriesIssue } from '@/types/ranking'
 
 const VALID_THEME_MODES = new Set<ThemeMode>(['system', 'light', 'dark'])
 const VALID_PLAY_MODES = new Set<PlayMode>(['order', 'single', 'loop', 'shuffle'])
@@ -702,12 +704,35 @@ function mapMessagesUnread(dto: MessagesUnreadDto | null | undefined): MessagesU
   return { reply, at, like, system, total }
 }
 
+function mapWeeklySeriesIssue(dto: WeeklySeriesIssueDto): WeeklySeriesIssue {
+  const num = Math.max(0, Number(dto.number) || 0)
+  const name = dto.name ?? ''
+  const subject = dto.subject ?? ''
+  const label = dto.label && dto.label.trim().length > 0
+    ? dto.label
+    : (name.trim().length > 0 ? name : `第 ${num} 期`)
+  return {
+    number: num,
+    subject,
+    name,
+    label,
+  }
+}
+
 function mapMessageTarget(dto: MessageTargetDto): MessageTarget {
   const kind: MessageTargetKind = dto.kind === 'video' || dto.kind === 'dynamic' ? dto.kind : 'other'
+  const oidStr = typeof dto.oidStr === 'string' && dto.oidStr.trim().length > 0
+    ? dto.oidStr.trim()
+    : (typeof dto.aid === 'number' && Number.isFinite(dto.aid) && dto.aid > 0 ? String(dto.aid) : null)
+  const replyType = typeof dto.replyType === 'number' && Number.isFinite(dto.replyType) && dto.replyType > 0
+    ? dto.replyType
+    : null
   return {
     kind,
     bvid: dto.bvid ?? null,
     aid: typeof dto.aid === 'number' && Number.isFinite(dto.aid) ? dto.aid : null,
+    oidStr,
+    replyType,
     rpid: typeof dto.rpid === 'number' && Number.isFinite(dto.rpid) ? dto.rpid : null,
     rootRpid: typeof dto.rootRpid === 'number' && Number.isFinite(dto.rootRpid) ? dto.rootRpid : null,
     title: dto.title ?? '',
@@ -1349,9 +1374,25 @@ export class NativeServices {
           ...(typeof dto.chartLabel === 'string' && dto.chartLabel ? { chartLabel: dto.chartLabel } : {}),
         }
       }),
-    ranking: (board: RankingBoardId, page = 1): Promise<RankingFeedPageModel> =>
+    weeklyIssues: (): Promise<WeeklySeriesIssue[]> =>
       this.#call(async () => {
-        const dto = await this.#transport.request('feed.ranking', { board, page })
+        const dto = await this.#transport.request('feed.weeklyIssues', {})
+        return (dto.items ?? []).map(mapWeeklySeriesIssue)
+      }),
+    ranking: (
+      boardOrInput: RankingBoardId | { board: RankingBoardId; page?: number; weeklyNumber?: number },
+      pageArg = 1,
+      weeklyNumberArg?: number,
+    ): Promise<RankingFeedPageModel> => {
+      const board = typeof boardOrInput === 'string' ? boardOrInput : boardOrInput.board
+      const page = typeof boardOrInput === 'string' ? pageArg : (boardOrInput.page ?? 1)
+      const weeklyNumber = typeof boardOrInput === 'string' ? weeklyNumberArg : boardOrInput.weeklyNumber
+      return this.#call(async () => {
+        const dto = await this.#transport.request('feed.ranking', {
+          board,
+          page,
+          ...(weeklyNumber !== undefined && weeklyNumber > 0 ? { weeklyNumber } : {}),
+        })
         const normalizedBoard: RankingBoardId = RANKING_BOARD_IDS.has(dto.category as RankingBoardId)
           ? (dto.category as RankingBoardId)
           : board
@@ -1362,7 +1403,8 @@ export class NativeServices {
           hasMore: Boolean(dto.hasMore),
           ...(typeof dto.chartLabel === 'string' && dto.chartLabel ? { chartLabel: dto.chartLabel } : {}),
         }
-      }),
+      })
+    },
   }
 
   readonly live = {
@@ -1453,12 +1495,13 @@ export class NativeServices {
   }
 
   readonly catalog = {
-    search: (input: { keyword: string; cursor: string; order?: SearchOrder; duration?: SearchDuration }): Promise<SearchResultModel> =>
+    search: (input: { keyword: string; cursor: string; order?: SearchOrder; duration?: SearchDuration; tid?: SearchTid }): Promise<SearchResultModel> =>
       this.#call(async () => mapSearch(await this.#transport.request('search.videos', {
         query: input.keyword,
         cursor: input.cursor,
         ...(input.order !== undefined ? { order: input.order } : {}),
         ...(input.duration !== undefined ? { duration: input.duration } : {}),
+        ...(input.tid !== undefined && input.tid > 0 ? { tid: input.tid } : {}),
       }))),
     searchUsers: (input: { keyword: string; cursor?: string; page?: number }): Promise<SearchUsersPageModel> =>
       this.#call(async () => {
@@ -1540,8 +1583,10 @@ export class NativeServices {
         return {
           folderId: dto.folderId,
           title: dto.title,
+          intro: dto.intro ?? null,
           coverId: dto.coverResourceId ?? null,
           mediaCount: dto.mediaCount,
+          isSubscribed: Boolean(dto.isSubscribed),
           items: dto.items.map(mapCloudFavoriteVideo),
           page: dto.page,
           pageSize: dto.pageSize,
@@ -1556,6 +1601,14 @@ export class NativeServices {
       this.#call(async () => mapCloudFavoriteFolder((await this.#transport.request('cloudFavorites.edit', input)).folder)),
     delete: (input: { folderId: number; ownership?: CloudFavoriteOwnership; isDefault?: boolean }): Promise<{ deleted: boolean; folderId: number }> =>
       this.#call(() => this.#transport.request('cloudFavorites.delete', input)),
+    subscribe: (input: number | { folderId: number }): Promise<{ subscribed: boolean }> => {
+      const folderId = typeof input === 'number' ? input : input.folderId
+      return this.#call(() => this.#transport.request('cloudFavorites.subscribe', { folderId }))
+    },
+    unsubscribe: (input: number | { folderId: number }): Promise<{ unsubscribed: boolean }> => {
+      const folderId = typeof input === 'number' ? input : input.folderId
+      return this.#call(() => this.#transport.request('cloudFavorites.unsubscribe', { folderId }))
+    },
   }
 
   readonly pgc = {
@@ -1743,6 +1796,17 @@ export class NativeServices {
           hasMore: Boolean(dto.hasMore),
           privacyHidden: Boolean(dto.privacyHidden),
           limitedByPrivacy: Boolean(dto.limitedByPrivacy),
+        }
+      }),
+    favorites: (params: { mid: string; page?: number; pageSize?: number }): Promise<SpaceFavoriteFoldersPage> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('space.favorites', params)
+        return {
+          items: (dto.items ?? []).map(mapCloudFavoriteFolder),
+          page: dto.page ?? (params.page ?? 1),
+          total: dto.total ?? 0,
+          hasMore: Boolean(dto.hasMore),
+          privacyHidden: Boolean(dto.privacyHidden),
         }
       }),
   }

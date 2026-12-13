@@ -49,3 +49,10 @@ export interface RankingFeedPageModel {
   hasMore: boolean
   chartLabel?: string
 }
+
+export interface WeeklySeriesIssue {
+  number: number
+  subject: string
+  name: string
+  label: string
+}

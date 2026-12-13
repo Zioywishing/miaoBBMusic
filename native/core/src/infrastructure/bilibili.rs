@@ -27,11 +27,11 @@ use crate::domain::catalog::{
     MessagesPage, MessagesUnread, PgcFollowItem, PgcFollowPage, PgcMeta, PlayStreams,
     ResolvedShortLink, SearchLiveRoomItem, SearchLiveRoomsPage, SearchPage, SearchPgcItem,
     SearchPgcPage, SearchUserItem, SearchUsersPage, SpaceCollectionArchivesPage,
-    SpaceCollectionSummary, SpaceCollectionsPage, SpaceProfile, SpaceRelationUser,
-    SpaceRelationsPage, SpaceVideosPage, SubtitleCue, SubtitleTrack, SubtitleTracksPage, VideoChapter,
-    VideoChaptersPage, VideoDetail, VideoPart, VideoRelation, VideoSeason, VideoSeasonEpisode,
-    VideoSeasonSection, VideoShotData, VideoStats, VideoSummary, VideoTag, WatchLaterItem,
-    WatchLaterPage,
+    SpaceCollectionSummary, SpaceCollectionsPage, SpaceFavoriteFoldersPage, SpaceProfile,
+    SpaceRelationUser, SpaceRelationsPage, SpaceVideosPage, SubtitleCue, SubtitleTrack,
+    SubtitleTracksPage, VideoChapter, VideoChaptersPage, VideoDetail, VideoPart, VideoRelation,
+    VideoSeason, VideoSeasonEpisode, VideoSeasonSection, VideoShotData, VideoStats, VideoSummary,
+    VideoTag, WatchLaterItem, WatchLaterPage, WeeklySeriesIssue,
 };
 use crate::infrastructure::http::webpki_client_builder;
 
@@ -47,6 +47,8 @@ const VIDEOSHOT_CACHE_TTL: Duration = Duration::from_secs(1800);
 const VIDEOSHOT_CACHE_MAX_ENTRIES: usize = 16;
 const VIDEO_TAGS_CACHE_TTL: Duration = Duration::from_secs(1800);
 const LIVE_AREAS_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const WEEKLY_SERIES_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const ALLOWED_SEARCH_TIDS: &[u32] = &[0, 1, 4, 36, 188, 3, 160, 211, 181, 177, 119, 129, 234, 223];
 const VIDEO_TAGS_CACHE_MAX_ENTRIES: usize = 32;
 const MAX_VIDEO_TAGS: usize = 12;
 const PLAYBACK_HINTS_MAX_ENTRIES: usize = 64;
@@ -163,6 +165,7 @@ pub struct BilibiliClient {
     playback_hints: Mutex<PlaybackHintsCache>,
     pgc_ep_map: Mutex<PgcEpMapCache>,
     live_areas_cache: Mutex<Option<(Instant, Vec<LiveParentArea>)>>,
+    weekly_series_cache: Mutex<Option<(Instant, Vec<WeeklySeriesIssue>)>>,
     buvid_seeded: AtomicBool,
 }
 
@@ -290,6 +293,7 @@ impl BilibiliClient {
             playback_hints: Mutex::new(PlaybackHintsCache::default()),
             pgc_ep_map: Mutex::new(PgcEpMapCache::default()),
             live_areas_cache: Mutex::new(None),
+            weekly_series_cache: Mutex::new(None),
             buvid_seeded: AtomicBool::new(false),
         })
     }
@@ -436,13 +440,26 @@ impl BilibiliClient {
         path: &str,
         params: &[(&str, String)],
     ) -> Result<ApiResponse<T>, BilibiliError> {
+        self.post_form_with_referer(path, params, None).await
+    }
+
+    async fn post_form_with_referer<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        params: &[(&str, String)],
+        referer: Option<&str>,
+    ) -> Result<ApiResponse<T>, BilibiliError> {
         let body = url::form_urlencoded::Serializer::new(String::new())
             .extend_pairs(params.iter().map(|(key, value)| (*key, value.as_str())))
             .finish();
-        let response: ApiResponse<T> = self
+        let mut req = self
             .client
             .post(self.api_url(path))
-            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if let Some(ref_val) = referer {
+            req = req.header(REFERER, ref_val);
+        }
+        let response: ApiResponse<T> = req
             .body(body)
             .send()
             .await?
@@ -535,6 +552,19 @@ impl BilibiliClient {
         duration: Option<u8>,
         signer: &WbiSigner,
     ) -> Result<SearchPage, BilibiliError> {
+        self.search_videos_with_tid(keyword, page, order, duration, None, signer)
+            .await
+    }
+
+    pub async fn search_videos_with_tid(
+        &self,
+        keyword: &str,
+        page: u32,
+        order: Option<&str>,
+        duration: Option<u8>,
+        tid: Option<u32>,
+        signer: &WbiSigner,
+    ) -> Result<SearchPage, BilibiliError> {
         let timestamp = unix_timestamp()?;
         let page = page.max(1);
         let page_value = page.to_string();
@@ -546,6 +576,10 @@ impl BilibiliClient {
             _ => "totalrank",
         };
         let duration_value = duration.filter(|&d| d <= 4).unwrap_or(0).to_string();
+        let tid_value = tid
+            .filter(|v| ALLOWED_SEARCH_TIDS.contains(v))
+            .unwrap_or(0)
+            .to_string();
         let signed = signer.sign_at(
             &[
                 ("keyword", keyword),
@@ -553,20 +587,71 @@ impl BilibiliClient {
                 ("search_type", "video"),
                 ("order", normalized_order),
                 ("duration", &duration_value),
-                ("tids", "0"),
+                ("tids", &tid_value),
             ],
             timestamp,
         );
-        let response: ApiResponse<SearchData> = self
-            .client
-            .get(self.api_url("/x/web-interface/wbi/search/type"))
-            .query(&parse_signed_query(&signed))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        let data = response.data()?;
+        let wbi_attempt: Result<SearchData, BilibiliError> = async {
+            let response: ApiResponse<SearchData> = self
+                .client
+                .get(self.api_url("/x/web-interface/wbi/search/type"))
+                .header(REFERER, "https://search.bilibili.com/")
+                .query(&parse_signed_query(&signed))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            response.data()
+        }
+        .await;
+
+        let needs_fallback = match &wbi_attempt {
+            Ok(data) => data
+                .v_voucher
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|v| !v.is_empty()),
+            Err(BilibiliError::Api {
+                code: -412 | -352, ..
+            }) => true,
+            Err(_) => false,
+        };
+
+        let data = if needs_fallback {
+            self.ensure_buvid3().await;
+            let fallback_res: Result<SearchData, BilibiliError> = async {
+                let response: ApiResponse<SearchData> = self
+                    .client
+                    .get(self.api_url("/x/web-interface/search/type"))
+                    .header(REFERER, "https://search.bilibili.com/")
+                    .query(&[
+                        ("keyword", keyword),
+                        ("page", &page_value),
+                        ("search_type", "video"),
+                        ("order", normalized_order),
+                        ("duration", &duration_value),
+                        ("tids", &tid_value),
+                    ])
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                response.data()
+            }
+            .await;
+            match fallback_res {
+                Ok(fb) => fb,
+                Err(fb_err) => match wbi_attempt {
+                    Ok(orig) => orig,
+                    Err(_) => return Err(fb_err),
+                },
+            }
+        } else {
+            wbi_attempt?
+        };
+
         Ok(SearchPage {
             items: data
                 .result
@@ -1975,9 +2060,58 @@ impl BilibiliClient {
         })
     }
 
+    pub async fn weekly_series_list(&self) -> Result<Vec<WeeklySeriesIssue>, BilibiliError> {
+        if let Ok(cache) = self.weekly_series_cache.lock()
+            && let Some((fetched_at, issues)) = cache.as_ref()
+            && fetched_at.elapsed() < WEEKLY_SERIES_CACHE_TTL
+        {
+            return Ok(issues.clone());
+        }
+        self.ensure_buvid3().await;
+        let list_resp: ApiResponse<WeeklySeriesListData> = self
+            .client
+            .get(self.api_url("/x/web-interface/popular/series/list"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let list_data = list_resp.data()?;
+        let issues: Vec<WeeklySeriesIssue> = list_data
+            .list
+            .into_iter()
+            .filter_map(|entry| {
+                let number = u32::try_from(entry.number).ok().filter(|&n| n > 0)?;
+                let name = entry.name.trim().to_owned();
+                let subject = entry.subject.trim().to_owned();
+                let label = if !name.is_empty() {
+                    name.clone()
+                } else {
+                    format!("第 {number} 期")
+                };
+                Some(WeeklySeriesIssue {
+                    number,
+                    subject,
+                    name,
+                    label,
+                })
+            })
+            .collect();
+        if !issues.is_empty()
+            && let Ok(mut cache) = self.weekly_series_cache.lock()
+        {
+            *cache = Some((Instant::now(), issues.clone()));
+        }
+        Ok(issues)
+    }
+
     async fn fetch_weekly_feed(&self, page: u32) -> Result<FeedPage, BilibiliError> {
         self.ensure_buvid3().await;
-        if let Ok(feed) = self.fetch_weekly_feed_inner(page).await
+        if let Ok(issues) = self.weekly_series_list().await
+            && let Some(latest) = issues.first()
+            && let Ok(feed) = self
+                .fetch_weekly_issue_feed(latest.number, Some(&latest.name), page)
+                .await
             && !feed.items.is_empty()
         {
             return Ok(feed);
@@ -1990,53 +2124,42 @@ impl BilibiliClient {
         Ok(fallback)
     }
 
-    async fn fetch_weekly_feed_inner(&self, page: u32) -> Result<FeedPage, BilibiliError> {
-        let list_resp: ApiResponse<WeeklySeriesListData> = self
-            .client
-            .get(self.api_url("/x/web-interface/popular/series/list"))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        let list_data = list_resp.data()?;
-        let latest = list_data
-            .list
-            .into_iter()
-            .find(|entry| entry.number > 0)
-            .ok_or_else(|| BilibiliError::Api {
-                code: -404,
-                message: "weekly series list is empty".into(),
-            })?;
-
+    async fn fetch_weekly_issue_feed(
+        &self,
+        number: u32,
+        fallback_name: Option<&str>,
+        page: u32,
+    ) -> Result<FeedPage, BilibiliError> {
+        self.ensure_buvid3().await;
         let one_resp: ApiResponse<WeeklySeriesOneData> = self
             .client
             .get(self.api_url("/x/web-interface/popular/series/one"))
-            .query(&[("number", latest.number.to_string())])
+            .query(&[("number", number.to_string())])
             .send()
             .await?
             .error_for_status()?
             .json()
             .await?;
         let one_data = one_resp.data()?;
+        let fallback_trimmed = fallback_name.map(str::trim).filter(|s| !s.is_empty());
         let chart_label = one_data
             .config
             .as_ref()
             .and_then(|cfg| {
                 if !cfg.name.trim().is_empty() {
                     Some(cfg.name.trim().to_owned())
-                } else if !latest.name.trim().is_empty() {
-                    Some(latest.name.trim().to_owned())
+                } else if let Some(fb) = fallback_trimmed {
+                    Some(fb.to_owned())
                 } else if !cfg.label.trim().is_empty() {
                     Some(cfg.label.trim().to_owned())
+                } else if !cfg.subject.trim().is_empty() {
+                    Some(cfg.subject.trim().to_owned())
                 } else {
                     None
                 }
             })
-            .or_else(|| {
-                (!latest.name.trim().is_empty()).then(|| latest.name.trim().to_owned())
-            })
-            .unwrap_or_else(|| format!("第 {} 期", latest.number));
+            .or_else(|| fallback_trimmed.map(str::to_owned))
+            .unwrap_or_else(|| format!("第 {number} 期"));
 
         let all_items: Vec<VideoSummary> = one_data
             .list
@@ -2063,10 +2186,26 @@ impl BilibiliClient {
     }
 
     pub async fn ranking_board(&self, board: &str, page: u32) -> Result<FeedPage, BilibiliError> {
+        self.ranking_board_with_issue(board, page, None).await
+    }
+
+    pub async fn ranking_board_with_issue(
+        &self,
+        board: &str,
+        page: u32,
+        weekly_number: Option<u32>,
+    ) -> Result<FeedPage, BilibiliError> {
         let page = page.max(1);
         match board {
             "popular" => self.fetch_popular_feed(page).await,
-            "weekly" => self.fetch_weekly_feed(page).await,
+            "weekly" => {
+                if let Some(num) = weekly_number.filter(|&n| n > 0) {
+                    // Explicit historical issue: NEVER silently fall back to popular feed on error/empty.
+                    self.fetch_weekly_issue_feed(num, None, page).await
+                } else {
+                    self.fetch_weekly_feed(page).await
+                }
+            }
             "precious" => self.fetch_precious_feed(page).await,
             "rank_all" => self.fetch_ranking_v2_board("rank_all", 0, "全站排行榜", page).await,
             "rank_anime" => self.fetch_ranking_v2_board("rank_anime", 1, "动画排行榜", page).await,
@@ -3393,17 +3532,18 @@ impl BilibiliClient {
             .json()
             .await?;
         let data = response.optional_data()?.unwrap_or_default();
-        let (resolved_folder_id, title, cover_url, media_count) = match data.info {
-            Some(info) => (
-                if info.id > 0 { info.id } else { folder_id },
-                info.title,
-                info.cover
-                    .map(normalize_image_url)
-                    .filter(|url| !url.is_empty()),
-                info.media_count,
-            ),
-            None => (folder_id, String::new(), None, 0),
-        };
+        let (resolved_folder_id, title, intro, cover_url, media_count, is_subscribed) =
+            match data.info {
+                Some(info) => (
+                    if info.id > 0 { info.id } else { folder_id },
+                    info.title,
+                    non_empty_trimmed(&info.intro),
+                    non_empty_image(info.cover),
+                    info.media_count,
+                    info.fav_state == 1,
+                ),
+                None => (folder_id, String::new(), None, None, 0, false),
+            };
         let items: Vec<CloudFavoriteVideo> = data
             .medias
             .into_iter()
@@ -3412,13 +3552,131 @@ impl BilibiliClient {
         Ok(CloudFavoriteResourcesPage {
             folder_id: resolved_folder_id,
             title,
+            intro,
             cover_url,
             media_count,
+            is_subscribed,
             items,
             page,
             page_size,
             has_more: data.has_more,
         })
+    }
+
+    pub async fn space_favorite_folders(
+        &self,
+        mid: &str,
+        page: u32,
+        page_size: u32,
+    ) -> Result<SpaceFavoriteFoldersPage, BilibiliError> {
+        let mid = mid.trim();
+        if mid.is_empty() || !mid.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(BilibiliError::InvalidInput("UP 主 UID 格式无效".into()));
+        }
+        let pn = page.max(1);
+        let ps = page_size.clamp(1, 20);
+        let response: ApiResponse<RawSpaceFavListData> = self
+            .client
+            .get(self.api_url("/x/v3/fav/folder/created/list"))
+            .header(REFERER, format!("https://space.bilibili.com/{mid}/favlist"))
+            .query(&[
+                ("up_mid", mid.to_owned()),
+                ("pn", pn.to_string()),
+                ("ps", ps.to_string()),
+                ("platform", "web".to_owned()),
+            ])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        if matches!(response.code, 22115 | 11202 | 11203) {
+            return Ok(SpaceFavoriteFoldersPage {
+                items: Vec::new(),
+                page: pn,
+                total: 0,
+                has_more: false,
+                privacy_hidden: true,
+            });
+        }
+        if response.code == -101 {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        if response.code != 0 {
+            return Err(BilibiliError::Api {
+                code: response.code,
+                message: response.message,
+            });
+        }
+
+        let data = response.data.unwrap_or_default();
+        let items: Vec<CloudFavoriteFolder> = data
+            .list
+            .into_iter()
+            .filter(|raw| raw.id > 0 && (raw.attr & 1) == 0)
+            .map(|raw| map_created_cloud_folder(raw, mid))
+            .collect();
+        let has_more = data.has_more && !items.is_empty();
+        Ok(SpaceFavoriteFoldersPage {
+            items,
+            page: pn,
+            total: data.count,
+            has_more,
+            privacy_hidden: false,
+        })
+    }
+
+    pub async fn cloud_favorite_subscribe(&self, folder_id: u64) -> Result<(), BilibiliError> {
+        if folder_id == 0 {
+            return Err(BilibiliError::InvalidInput("收藏夹 ID 无效".into()));
+        }
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let params = vec![
+            ("media_id", folder_id.to_string()),
+            ("csrf", csrf),
+        ];
+        let response: ApiResponse<Value> = self
+            .post_form_with_referer(
+                "/x/v3/fav/folder/fav",
+                &params,
+                Some("https://space.bilibili.com/"),
+            )
+            .await?;
+        match response.code {
+            0 | 11201 => Ok(()),
+            -101 => Err(BilibiliError::NotAuthenticated),
+            code => Err(BilibiliError::Api {
+                code,
+                message: response.message,
+            }),
+        }
+    }
+
+    pub async fn cloud_favorite_unsubscribe(&self, folder_id: u64) -> Result<(), BilibiliError> {
+        if folder_id == 0 {
+            return Err(BilibiliError::InvalidInput("收藏夹 ID 无效".into()));
+        }
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let params = vec![
+            ("media_id", folder_id.to_string()),
+            ("csrf", csrf),
+        ];
+        let response: ApiResponse<Value> = self
+            .post_form_with_referer(
+                "/x/v3/fav/folder/unfav",
+                &params,
+                Some("https://space.bilibili.com/"),
+            )
+            .await?;
+        match response.code {
+            0 | 11202 => Ok(()),
+            -101 => Err(BilibiliError::NotAuthenticated),
+            code => Err(BilibiliError::Api {
+                code,
+                message: response.message,
+            }),
+        }
     }
 
     pub async fn cloud_favorite_deal(
@@ -5777,6 +6035,16 @@ where
     Ok(value_to_u64(value).unwrap_or(0))
 }
 
+fn deserialize_u32_lenient<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value_to_u64(value)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0))
+}
+
 fn deserialize_opt_u64_lenient<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
 where
     D: Deserializer<'de>,
@@ -5910,12 +6178,14 @@ struct QrPollData {
     url: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct SearchData {
     #[serde(rename = "numResults", default, deserialize_with = "deserialize_u64_lenient")]
     num_results: u64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     result: Vec<SearchVideo>,
+    #[serde(default)]
+    v_voucher: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -6207,7 +6477,9 @@ struct WeeklySeriesListData {
 struct WeeklySeriesEntry {
     #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     number: u64,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    subject: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     name: String,
 }
 
@@ -6221,10 +6493,12 @@ struct WeeklySeriesOneData {
 
 #[derive(Deserialize)]
 struct WeeklySeriesConfig {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     label: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     name: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    subject: String,
 }
 
 #[derive(Deserialize)]
@@ -7080,6 +7354,16 @@ struct CloudFavFoldersData {
     list: Vec<CloudFavFolderRaw>,
 }
 
+#[derive(Default, Deserialize)]
+struct RawSpaceFavListData {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    count: u64,
+    #[serde(default, deserialize_with = "deserialize_bool_lenient")]
+    has_more: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    list: Vec<CloudFavFolderRaw>,
+}
+
 #[derive(Deserialize)]
 struct CloudFavFolderRaw {
     #[serde(default, deserialize_with = "deserialize_u64_lenient")]
@@ -7088,17 +7372,17 @@ struct CloudFavFolderRaw {
     fid: u64,
     #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     mid: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_u32_lenient")]
     attr: u32,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     title: String,
-    #[serde(default)]
-    cover: Option<String>,
-    #[serde(default)]
-    intro: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    cover: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    intro: String,
     #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     media_count: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_i32_lenient")]
     fav_state: i32,
 }
 
@@ -7108,7 +7392,7 @@ struct CloudFavResourcesData {
     info: Option<CloudFavInfoRaw>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     medias: Vec<CloudFavMediaRaw>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bool_lenient")]
     has_more: bool,
 }
 
@@ -7116,12 +7400,16 @@ struct CloudFavResourcesData {
 struct CloudFavInfoRaw {
     #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     id: u64,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     title: String,
-    #[serde(default)]
-    cover: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    intro: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    cover: String,
     #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     media_count: u64,
+    #[serde(default, deserialize_with = "deserialize_i32_lenient")]
+    fav_state: i32,
 }
 
 #[derive(Deserialize)]
@@ -8433,18 +8721,27 @@ struct RawMsgFeedTarget {
     #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     source_id: u64,
     #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    item_id: u64,
+    #[allow(dead_code)]
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    target_id: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     business_id: u64,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, rename = "type", deserialize_with = "deserialize_string_or_u64")]
+    item_type: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    business: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     title: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     image: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     uri: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     native_uri: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     source_content: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     target_reply_content: String,
 }
 
@@ -8754,40 +9051,132 @@ fn extract_bvid_from_str(raw: &str) -> Option<String> {
     None
 }
 
+fn extract_pgc_id_from_str(raw: &str) -> Option<String> {
+    let marker = "/bangumi/play/";
+    let pos = raw.find(marker)?;
+    let tail = &raw[pos + marker.len()..];
+    let prefix = if tail.starts_with("ep") || tail.starts_with("EP") {
+        "ep"
+    } else if tail.starts_with("ss") || tail.starts_with("SS") {
+        "ss"
+    } else {
+        return None;
+    };
+    let digits: String = tail[2..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    (!digits.is_empty()).then(|| format!("{prefix}{digits}"))
+}
+
+fn extract_dynamic_id_from_str(raw: &str) -> Option<String> {
+    for marker in ["t.bilibili.com/", "/opus/"] {
+        if let Some(pos) = raw.find(marker) {
+            let tail = &raw[pos + marker.len()..];
+            let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.len() >= 6 {
+                return Some(digits);
+            }
+        }
+    }
+    None
+}
+
+fn extract_reply_hash_rpid(raw: &str) -> Option<u64> {
+    let marker = "#reply";
+    let pos = raw.find(marker)?;
+    let tail = &raw[pos + marker.len()..];
+    let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok().filter(|&v| v > 0)
+}
+
 fn extract_message_target(item: &RawMsgFeedTarget) -> Option<MessageTarget> {
-    let bvid_from_uri =
-        extract_bvid_from_str(&item.uri).or_else(|| extract_bvid_from_str(&item.native_uri));
-    let (kind, bvid, aid) = if let Some(bvid) = bvid_from_uri {
-        ("video", Some(bvid), (item.subject_id > 0).then_some(item.subject_id))
-    } else if item.business_id == 1 && item.subject_id > 0 {
+    let video_id = extract_bvid_from_str(&item.uri)
+        .or_else(|| extract_bvid_from_str(&item.native_uri))
+        .or_else(|| extract_pgc_id_from_str(&item.uri))
+        .or_else(|| extract_pgc_id_from_str(&item.native_uri))
+        .or_else(|| (item.business_id == 1 && item.subject_id > 0).then(|| format!("av{}", item.subject_id)));
+
+    let is_dynamic = video_id.is_none()
+        && (matches!(item.business_id, 11 | 17)
+            || item.uri.contains("t.bilibili.com")
+            || item.native_uri.contains("t.bilibili.com")
+            || item.uri.contains("/opus/")
+            || item.native_uri.contains("/opus/")
+            || item.business.trim().eq_ignore_ascii_case("dynamic"));
+
+    let (kind, bvid, aid, oid_str, reply_type) = if let Some(vid) = video_id {
+        let oid_str = (item.subject_id > 0).then(|| item.subject_id.to_string());
+        let reply_type = Some(
+            u32::try_from(item.business_id)
+                .ok()
+                .filter(|&v| v > 0)
+                .unwrap_or(1),
+        );
         (
             "video",
-            Some(format!("av{}", item.subject_id)),
-            Some(item.subject_id),
+            Some(vid),
+            (item.subject_id > 0).then_some(item.subject_id),
+            oid_str,
+            reply_type,
         )
-    } else if matches!(item.business_id, 11 | 17)
-        || item.uri.contains("t.bilibili.com")
-        || item.uri.contains("/opus/")
-    {
-        ("dynamic", None, (item.subject_id > 0).then_some(item.subject_id))
+    } else if is_dynamic {
+        let oid_str = if item.subject_id > 0 {
+            Some(item.subject_id.to_string())
+        } else if item.item_type.trim().eq_ignore_ascii_case("dynamic") && item.item_id > 0 {
+            Some(item.item_id.to_string())
+        } else {
+            extract_dynamic_id_from_str(&item.uri)
+                .or_else(|| extract_dynamic_id_from_str(&item.native_uri))
+        };
+        let reply_type = if matches!(item.business_id, 11 | 17) {
+            Some(item.business_id as u32)
+        } else if oid_str.as_ref().is_some_and(|s| s.len() >= 17) {
+            Some(17)
+        } else {
+            None
+        };
+        ("dynamic", None, None, oid_str, reply_type)
     } else {
-        ("other", None, (item.subject_id > 0).then_some(item.subject_id))
+        let oid_str = (item.subject_id > 0).then(|| item.subject_id.to_string());
+        let reply_type = u32::try_from(item.business_id).ok().filter(|&v| v > 0);
+        (
+            "other",
+            None,
+            (item.subject_id > 0).then_some(item.subject_id),
+            oid_str,
+            reply_type,
+        )
     };
+
+    let rpid = if item.source_id > 0 {
+        Some(item.source_id)
+    } else if item.item_type.trim().eq_ignore_ascii_case("reply") && item.item_id > 0 {
+        Some(item.item_id)
+    } else {
+        extract_reply_hash_rpid(&item.uri).or_else(|| extract_reply_hash_rpid(&item.native_uri))
+    };
+    let root_rpid = (item.root_id > 0).then_some(item.root_id);
+
     let title = strip_html(item.title.trim());
     let cover_url = non_empty_image(item.image.clone());
     let uri = {
         let trimmed = item.uri.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_owned())
     };
-    if bvid.is_none() && title.is_empty() && cover_url.is_none() && uri.is_none() {
+    if bvid.is_none()
+        && oid_str.is_none()
+        && title.is_empty()
+        && cover_url.is_none()
+        && uri.is_none()
+    {
         return None;
     }
     Some(MessageTarget {
         kind: kind.into(),
         bvid,
         aid,
-        rpid: (item.source_id > 0).then_some(item.source_id),
-        root_rpid: (item.root_id > 0).then_some(item.root_id),
+        oid_str,
+        reply_type,
+        rpid,
+        root_rpid,
         title,
         cover_url,
         uri,
@@ -9227,14 +9616,8 @@ fn map_created_cloud_folder(raw: CloudFavFolderRaw, fallback_mid: &str) -> Cloud
     } else {
         raw.mid
     };
-    let cover_url = raw
-        .cover
-        .map(normalize_image_url)
-        .filter(|url| !url.is_empty());
-    let intro = raw
-        .intro
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty());
+    let cover_url = non_empty_image(raw.cover);
+    let intro = non_empty_trimmed(&raw.intro);
     CloudFavoriteFolder {
         id: raw.id,
         fid: raw.fid,

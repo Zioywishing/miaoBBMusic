@@ -15,9 +15,10 @@ use miaobb_native_core::domain::catalog::{
     MessagesUnread, PgcFollowItem, PgcFollowPage, PgcMeta, ResolvedShortLink, SearchPage,
     SearchLiveRoomItem, SearchLiveRoomsPage, SearchPgcItem, SearchPgcPage, SearchUserItem,
     SearchUsersPage, SpaceCollectionArchivesPage, SpaceCollectionSummary, SpaceCollectionsPage,
-    SpaceProfile, SpaceRelationUser, SpaceRelationsPage, SpaceVideosPage, SubtitleCue, SubtitleTrack, SubtitleTracksPage, VideoChapter, VideoDetail,
-    VideoPart, VideoRelation, VideoSeason, VideoSeasonEpisode, VideoSeasonSection, VideoShotData,
-    VideoStats, VideoSummary, VideoTag, WatchLaterItem, WatchLaterPage,
+    SpaceFavoriteFoldersPage, SpaceProfile, SpaceRelationUser, SpaceRelationsPage, SpaceVideosPage,
+    SubtitleCue, SubtitleTrack, SubtitleTracksPage, VideoChapter, VideoDetail, VideoPart,
+    VideoRelation, VideoSeason, VideoSeasonEpisode, VideoSeasonSection, VideoShotData, VideoStats,
+    VideoSummary, VideoTag, WatchLaterItem, WatchLaterPage, WeeklySeriesIssue,
 };
 use miaobb_native_core::infrastructure::bilibili::{
     BilibiliError, QrLogin, classify_bilibili_url, normalize_history_kid, parse_pgc_ep_id,
@@ -38,6 +39,7 @@ pub struct FixtureSource {
     next_cloud_folder_id: Mutex<u64>,
     cloud_history: Mutex<Vec<CloudHistoryItem>>,
     cloud_history_paused: Mutex<bool>,
+    subscribed_folders: Mutex<HashSet<u64>>,
 }
 
 impl FixtureSource {
@@ -98,6 +100,7 @@ impl FixtureSource {
             next_cloud_folder_id: Mutex::new(3_709_891_300),
             cloud_history: Mutex::new(initial_fixture_cloud_history()),
             cloud_history_paused: Mutex::new(false),
+            subscribed_folders: Mutex::new(HashSet::from([3_900_000_001])),
         }
     }
 }
@@ -1099,6 +1102,12 @@ impl SourceAdapter for FixtureSource {
         page: u32,
         page_size: u32,
     ) -> Result<CommentRepliesPage, SourceError> {
+        if root == 999_999_999 {
+            return Err(SourceError::Bilibili(BilibiliError::Api {
+                code: 12006,
+                message: "没有该评论".into(),
+            }));
+        }
         Ok(CommentRepliesPage {
             aid,
             root: Some(fixture_comment(root, 0, "这段吉他独奏太好听了！", false)),
@@ -1306,6 +1315,25 @@ impl SourceAdapter for FixtureSource {
         ])
     }
 
+    async fn search_filtered_with_tid(
+        &self,
+        query: &str,
+        page: u32,
+        order: Option<&str>,
+        duration: Option<u8>,
+        tid: Option<u32>,
+    ) -> Result<SearchPage, SourceError> {
+        let mut res = self.search_filtered(query, page, order, duration).await?;
+        if let Some(t) = tid.filter(|&v| v > 0) {
+            if t == 36 {
+                res.items.truncate(2);
+                res.total = res.items.len() as u64;
+                res.has_more = false;
+            }
+        }
+        Ok(res)
+    }
+
     async fn search_filtered(
         &self,
         _query: &str,
@@ -1439,11 +1467,18 @@ impl SourceAdapter for FixtureSource {
             .collect();
         let has_more =
             u64::from(page) * u64::from(page_size) < matched_count && !page_items.is_empty();
+        let is_subscribed = self
+            .subscribed_folders
+            .lock()
+            .expect("subscribed_folders lock poisoned")
+            .contains(&folder_id);
         Ok(CloudFavoriteResourcesPage {
             folder_id,
             title: folder_title.into(),
+            intro: Some("精选公开歌单与现场演出合集".into()),
             cover_url: Some("https://i0.hdslb.com/bfs/archive/fixture.jpg".into()),
             media_count: total_folder_count,
+            is_subscribed,
             items: page_items,
             page,
             page_size,
@@ -1538,6 +1573,107 @@ impl SourceAdapter for FixtureSource {
             }));
         }
         Ok(())
+    }
+
+    async fn cloud_favorite_subscribe(&self, folder_id: u64) -> Result<(), SourceError> {
+        if folder_id == 0 {
+            return Err(SourceError::Bilibili(BilibiliError::InvalidInput(
+                "收藏夹 ID 无效".into(),
+            )));
+        }
+        self.subscribed_folders
+            .lock()
+            .expect("subscribed_folders lock poisoned")
+            .insert(folder_id);
+        Ok(())
+    }
+
+    async fn cloud_favorite_unsubscribe(&self, folder_id: u64) -> Result<(), SourceError> {
+        if folder_id == 0 {
+            return Err(SourceError::Bilibili(BilibiliError::InvalidInput(
+                "收藏夹 ID 无效".into(),
+            )));
+        }
+        self.subscribed_folders
+            .lock()
+            .expect("subscribed_folders lock poisoned")
+            .remove(&folder_id);
+        let mut folders = self.cloud_folders.lock().unwrap();
+        folders.retain(|folder| !(folder.id == folder_id && folder.ownership == "collected"));
+        Ok(())
+    }
+
+    async fn space_favorite_folders(
+        &self,
+        mid: &str,
+        page: u32,
+        page_size: u32,
+    ) -> Result<SpaceFavoriteFoldersPage, SourceError> {
+        let mid = mid.trim();
+        if mid.is_empty() || !mid.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(SourceError::Bilibili(BilibiliError::InvalidInput(
+                "UP 主 UID 格式无效".into(),
+            )));
+        }
+        let pn = page.max(1);
+        let ps = page_size.clamp(1, 20);
+        if mid == "999999" {
+            return Ok(SpaceFavoriteFoldersPage {
+                items: Vec::new(),
+                page: pn,
+                total: 0,
+                has_more: false,
+                privacy_hidden: true,
+            });
+        }
+        let sub_set = self
+            .subscribed_folders
+            .lock()
+            .expect("subscribed_folders lock poisoned")
+            .clone();
+        let all = vec![
+            CloudFavoriteFolder {
+                id: 4_078_704_583,
+                fid: 40_787_045,
+                mid: mid.to_owned(),
+                title: "精选原声与现场".into(),
+                intro: Some("UP 主公开整理的高品质现场演出".into()),
+                cover_url: Some("https://i0.hdslb.com/bfs/archive/fixture.jpg".into()),
+                media_count: 15,
+                attr: 22,
+                is_private: false,
+                is_default: false,
+                fav_state: sub_set.contains(&4_078_704_583),
+                ownership: "created".into(),
+                owner_name: Some("音乐现场".into()),
+            },
+            CloudFavoriteFolder {
+                id: 3_900_000_001,
+                fid: 39_000_000,
+                mid: mid.to_owned(),
+                title: "公开古典音乐收藏".into(),
+                intro: Some("古典乐与器乐精选".into()),
+                cover_url: Some("https://i0.hdslb.com/bfs/archive/fixture.jpg".into()),
+                media_count: 6,
+                attr: 0,
+                is_private: false,
+                is_default: true,
+                fav_state: sub_set.contains(&3_900_000_001),
+                ownership: "created".into(),
+                owner_name: Some("音乐现场".into()),
+            },
+        ];
+        let total = all.len() as u64;
+        let start = ((pn - 1) * ps) as usize;
+        let items: Vec<_> = all.into_iter().skip(start).take(ps as usize).collect();
+        let has_more = u64::from(pn) * u64::from(ps) < total && !items.is_empty();
+        Ok(SpaceFavoriteFoldersPage {
+            items,
+            page: pn,
+            total,
+            has_more,
+            privacy_hidden: false,
+        })
     }
 
     async fn send_danmaku(
@@ -1859,6 +1995,8 @@ impl SourceAdapter for FixtureSource {
                     kind: "video".into(),
                     bvid: Some("BV1FIXTURE001".into()),
                     aid: Some(100_001),
+                    oid_str: Some("100001".into()),
+                    reply_type: Some(1),
                     rpid: Some(900_003),
                     root_rpid: Some(900_002),
                     title: "晴天 · 现场版".into(),
@@ -1893,6 +2031,8 @@ impl SourceAdapter for FixtureSource {
                     kind: "video".into(),
                     bvid: Some("BV1FIXTURE002".into()),
                     aid: Some(100_002),
+                    oid_str: Some("100002".into()),
+                    reply_type: Some(1),
                     rpid: Some(900_010),
                     root_rpid: None,
                     title: "一路向北 · Live".into(),
@@ -1927,11 +2067,37 @@ impl SourceAdapter for FixtureSource {
                     kind: "video".into(),
                     bvid: Some("BV1FIXTURE001".into()),
                     aid: Some(100_001),
+                    oid_str: Some("100001".into()),
+                    reply_type: Some(1),
                     rpid: Some(900_002),
                     root_rpid: None,
                     title: "晴天 · 现场版".into(),
                     cover_url: Some("https://i0.hdslb.com/bfs/archive/fixture.jpg".into()),
                     uri: Some("https://www.bilibili.com/video/BV1FIXTURE001".into()),
+                }),
+            },
+            MessageItem {
+                id: 7009,
+                kind: "like".into(),
+                actor_mid: Some("10003".into()),
+                actor_name: "城市留声机".into(),
+                actor_avatar_url: Some("https://i0.hdslb.com/fixture-avatar.jpg".into()),
+                extra_actors_count: 1,
+                title: None,
+                content: "动态评论精准定位测试".into(),
+                source_excerpt: Some("今晚新歌排练完成".into()),
+                time: 1_700_179_000,
+                target: Some(MessageTarget {
+                    kind: "dynamic".into(),
+                    bvid: None,
+                    aid: None,
+                    oid_str: Some("9876543210123456789".into()),
+                    reply_type: Some(17),
+                    rpid: Some(900_088),
+                    root_rpid: None,
+                    title: "今晚新歌排练完成".into(),
+                    cover_url: None,
+                    uri: Some("https://t.bilibili.com/9876543210123456789".into()),
                 }),
             }],
             cursor_id: None,
@@ -1962,6 +2128,51 @@ impl SourceAdapter for FixtureSource {
             cursor_time: None,
             has_more: false,
         })
+    }
+
+    async fn weekly_series_list(&self) -> Result<Vec<WeeklySeriesIssue>, SourceError> {
+        Ok(vec![
+            WeeklySeriesIssue {
+                number: 371,
+                subject: "春季现场好歌精选".into(),
+                name: "2026第371期 05.01 - 05.07".into(),
+                label: "2026第371期 05.01 - 05.07".into(),
+            },
+            WeeklySeriesIssue {
+                number: 370,
+                subject: "深夜不插电合辑".into(),
+                name: "2026第370期 04.24 - 04.30".into(),
+                label: "2026第370期 04.24 - 04.30".into(),
+            },
+            WeeklySeriesIssue {
+                number: 369,
+                subject: "乐队排练室特辑".into(),
+                name: "2026第369期 04.17 - 04.23".into(),
+                label: "2026第369期 04.17 - 04.23".into(),
+            },
+        ])
+    }
+
+    async fn ranking_board_with_issue(
+        &self,
+        board: &str,
+        page: u32,
+        weekly_number: Option<u32>,
+    ) -> Result<FeedPage, SourceError> {
+        if board == "weekly"
+            && let Some(num) = weekly_number.filter(|&n| n > 0)
+        {
+            if num == 99_999 {
+                return Err(SourceError::Bilibili(BilibiliError::Api {
+                    code: -404,
+                    message: "weekly issue not found".into(),
+                }));
+            }
+            let mut feed = self.ranking_board(board, page).await?;
+            feed.chart_label = Some(format!("第 {num} 期 往期精选"));
+            return Ok(feed);
+        }
+        self.ranking_board(board, page).await
     }
 
     async fn ranking_board(&self, board: &str, page: u32) -> Result<FeedPage, SourceError> {

@@ -5770,3 +5770,553 @@ async fn live_smoke_sprint17_live_search_areas_and_relations_readonly() {
         "unexpected space_followings error: {rel_res:?}"
     );
 }
+
+
+#[tokio::test]
+async fn sprint18_message_targets_preserve_64bit_snowflake_like_item_id_and_comment_not_found() {
+    use miaobb_native_core::infrastructure::bilibili::BilibiliError;
+    use serde_json::json;
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/msgfeed/reply"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "data": {
+                "cursor": { "is_end": true, "id": 0, "time": 0 },
+                "items": [
+                    {
+                        "id": 9101,
+                        "reply_time": 1730001000,
+                        "user": { "mid": 2001, "nickname": "动态好友", "avatar": "//i0.hdslb.com/u1.jpg" },
+                        "item": {
+                            "subject_id": "9876543210123456789",
+                            "root_id": 88001,
+                            "source_id": 88002,
+                            "business_id": 17,
+                            "type": "reply",
+                            "business": "dynamic",
+                            "title": "今晚排练动态",
+                            "uri": "https://t.bilibili.com/9876543210123456789",
+                            "source_content": "雪花动态楼中楼回复"
+                        }
+                    },
+                    {
+                        "id": 9102,
+                        "reply_time": 1730000900,
+                        "user": { "mid": 2002, "nickname": "追番同好", "avatar": "" },
+                        "item": {
+                            "subject_id": 216794,
+                            "root_id": 0,
+                            "source_id": 0,
+                            "business_id": 1,
+                            "type": "reply",
+                            "title": "人生一串",
+                            "uri": "https://www.bilibili.com/bangumi/play/ep216794#reply77001",
+                            "source_content": "纪录片剧集回复"
+                        }
+                    },
+                    {
+                        "id": 9103,
+                        "reply_time": 1730000800,
+                        "user": { "mid": 2003, "nickname": "专栏读者", "avatar": "" },
+                        "item": {
+                            "subject_id": 556677,
+                            "root_id": 0,
+                            "source_id": 77009,
+                            "business_id": 12,
+                            "type": "reply",
+                            "business": "article",
+                            "title": "乐理专栏",
+                            "uri": "https://www.bilibili.com/read/cv556677",
+                            "source_content": "专栏评论"
+                        }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/msgfeed/like"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "data": {
+                "latest": { "items": [] },
+                "total": {
+                    "cursor": { "is_end": true, "id": 0, "time": 0 },
+                    "items": [
+                        {
+                            "id": 9201,
+                            "like_time": 1730001200,
+                            "counts": 2,
+                            "users": [{ "mid": 3001, "nickname": "点赞同学", "avatar": "" }],
+                            "item": {
+                                "item_id": 66554433,
+                                "subject_id": 114514,
+                                "root_id": 0,
+                                "source_id": 0,
+                                "business_id": 1,
+                                "type": "reply",
+                                "business": "archive",
+                                "title": "点赞了我的视频评论",
+                                "uri": "https://www.bilibili.com/video/BV1LikeTest1"
+                            }
+                        }
+                    ]
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/v2/reply/reply"))
+        .and(query_param("root", "999999999"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 12006,
+            "message": "没有该评论",
+            "data": null
+        })))
+        .mount(&server)
+        .await;
+
+    let authed = BilibiliClient::for_test_with_session(
+        server.uri(),
+        Some("SESSDATA=demo; bili_jct=csrf_tok; DedeUserID=40870994"),
+    )
+    .unwrap();
+
+    let replies = authed.messages_reply(None, None).await.unwrap();
+    assert_eq!(replies.items.len(), 3);
+
+    // 1. Dynamic type=17 with lossless 19-digit snowflake oid_str
+    let dyn_t = replies.items[0].target.as_ref().unwrap();
+    assert_eq!(dyn_t.kind, "dynamic");
+    assert_eq!(dyn_t.oid_str.as_deref(), Some("9876543210123456789"));
+    assert_eq!(dyn_t.reply_type, Some(17));
+    assert_eq!(dyn_t.rpid, Some(88002));
+    assert_eq!(dyn_t.root_rpid, Some(88001));
+    assert_eq!(dyn_t.bvid, None);
+
+    // 2. PGC ep target + #reply hash rpid fallback
+    let pgc_t = replies.items[1].target.as_ref().unwrap();
+    assert_eq!(pgc_t.kind, "video");
+    assert_eq!(pgc_t.bvid.as_deref(), Some("ep216794"));
+    assert_eq!(pgc_t.rpid, Some(77001));
+    assert_eq!(pgc_t.reply_type, Some(1));
+
+    // 3. Article business_id=12 cleanly stays kind="other"
+    let other_t = replies.items[2].target.as_ref().unwrap();
+    assert_eq!(other_t.kind, "other");
+    assert_eq!(other_t.reply_type, Some(12));
+    assert_eq!(other_t.oid_str.as_deref(), Some("556677"));
+
+    // 4. Like feed comment recovers rpid from item_id when source_id == 0
+    let likes = authed.messages_like(None, None).await.unwrap();
+    assert_eq!(likes.items.len(), 1);
+    let like_t = likes.items[0].target.as_ref().unwrap();
+    assert_eq!(like_t.kind, "video");
+    assert_eq!(like_t.bvid.as_deref(), Some("BV1LikeTest1"));
+    assert_eq!(like_t.rpid, Some(66554433));
+
+    // 5. Deleted/missing root comment returns Api { code: 12006 }
+    let missing_err = authed
+        .comments_replies_typed(114514, 1, 999_999_999, 1, 10)
+        .await
+        .unwrap_err();
+    assert!(matches!(missing_err, BilibiliError::Api { code: 12006, .. }));
+}
+
+#[tokio::test]
+async fn sprint18_space_public_favorites_privacy_and_media_id_subscribe_unsubscribe() {
+    use miaobb_native_core::infrastructure::bilibili::BilibiliError;
+    use serde_json::json;
+    use wiremock::matchers::{body_string_contains, header, query_param};
+
+    let server = MockServer::start().await;
+
+    // Public space favorites: filters private (attr & 1 == 1), normalizes http:// cover
+    Mock::given(method("GET"))
+        .and(path("/x/v3/fav/folder/created/list"))
+        .and(query_param("up_mid", "12515683"))
+        .and(query_param("pn", "1"))
+        .and(query_param("ps", "20"))
+        .and(header("referer", "https://space.bilibili.com/12515683/favlist"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "data": {
+                "count": 2,
+                "has_more": false,
+                "list": [
+                    {
+                        "id": 4078704583u64,
+                        "fid": 40787045u64,
+                        "mid": 12515683u64,
+                        "attr": 22,
+                        "title": "公开精选夹",
+                        "cover": "http://i2.hdslb.com/bfs/archive/pub.jpg",
+                        "intro": "音乐精选",
+                        "media_count": 28,
+                        "fav_state": 0
+                    },
+                    {
+                        "id": 4078704584u64,
+                        "fid": 40787046u64,
+                        "mid": 12515683u64,
+                        "attr": 23,
+                        "title": "私密夹不应返回",
+                        "cover": null,
+                        "intro": null,
+                        "media_count": 3,
+                        "fav_state": 0
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // Privacy-hidden space favorites (code 22115)
+    Mock::given(method("GET"))
+        .and(path("/x/v3/fav/folder/created/list"))
+        .and(query_param("up_mid", "999999"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 22115,
+            "message": "用户已设置隐私，无法查看",
+            "data": null
+        })))
+        .mount(&server)
+        .await;
+
+    // Empty list: null space favorites
+    Mock::given(method("GET"))
+        .and(path("/x/v3/fav/folder/created/list"))
+        .and(query_param("up_mid", "208259"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "data": { "count": 0, "has_more": false, "list": null }
+        })))
+        .mount(&server)
+        .await;
+
+    // Cloud fav resource/list with fav_state=1 & intro
+    Mock::given(method("GET"))
+        .and(path("/x/v3/fav/resource/list"))
+        .and(query_param("media_id", "4078704583"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "data": {
+                "info": {
+                    "id": 4078704583u64,
+                    "title": "公开精选夹",
+                    "intro": "精选歌单简介",
+                    "cover": "http://i2.hdslb.com/bfs/archive/pub.jpg",
+                    "media_count": 28,
+                    "fav_state": 1
+                },
+                "medias": [],
+                "has_more": false
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // Subscribe POST strictly uses media_id + csrf (NOT rid!)
+    Mock::given(method("POST"))
+        .and(path("/x/v3/fav/folder/fav"))
+        .and(header("referer", "https://space.bilibili.com/"))
+        .and(body_string_contains("media_id=4078704583"))
+        .and(body_string_contains("csrf=csrf_tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "message": "0"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Unsubscribe POST strictly uses media_id + csrf + idempotent 11202
+    Mock::given(method("POST"))
+        .and(path("/x/v3/fav/folder/unfav"))
+        .and(header("referer", "https://space.bilibili.com/"))
+        .and(body_string_contains("media_id=4078704583"))
+        .and(body_string_contains("csrf=csrf_tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 11202,
+            "message": "already unsubscribed"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let guest = BilibiliClient::for_test(server.uri()).unwrap();
+    let authed = BilibiliClient::for_test_with_session(
+        server.uri(),
+        Some("SESSDATA=demo; bili_jct=csrf_tok; DedeUserID=40870994"),
+    )
+    .unwrap();
+
+    let pub_page = guest.space_favorite_folders("12515683", 1, 20).await.unwrap();
+    assert!(!pub_page.privacy_hidden);
+    assert_eq!(pub_page.items.len(), 1);
+    assert_eq!(pub_page.items[0].id, 4_078_704_583);
+    assert_eq!(
+        pub_page.items[0].cover_url.as_deref(),
+        Some("https://i2.hdslb.com/bfs/archive/pub.jpg")
+    );
+    assert!(!pub_page.items[0].is_private);
+
+    let priv_page = guest.space_favorite_folders("999999", 1, 20).await.unwrap();
+    assert!(priv_page.privacy_hidden);
+    assert!(priv_page.items.is_empty());
+
+    let empty_page = guest.space_favorite_folders("208259", 1, 20).await.unwrap();
+    assert!(!empty_page.privacy_hidden);
+    assert!(empty_page.items.is_empty());
+
+    let res_page = authed
+        .cloud_favorite_resources(4_078_704_583, 1, 20, None)
+        .await
+        .unwrap();
+    assert!(res_page.is_subscribed);
+    assert_eq!(res_page.intro.as_deref(), Some("精选歌单简介"));
+
+    assert!(matches!(
+        guest.cloud_favorite_subscribe(4_078_704_583).await,
+        Err(BilibiliError::NotAuthenticated)
+    ));
+    authed.cloud_favorite_subscribe(4_078_704_583).await.unwrap();
+    authed.cloud_favorite_unsubscribe(4_078_704_583).await.unwrap();
+}
+
+#[tokio::test]
+async fn sprint18_search_tids_voucher_fallback_and_weekly_series_cache_honesty() {
+    use miaobb_native_core::infrastructure::bilibili::BilibiliError;
+    use serde_json::json;
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+
+    // 1. WBI search returns v_voucher -> must fall back to /x/web-interface/search/type preserving tids=36
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/wbi/search/type"))
+        .and(query_param("tids", "36"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "data": { "v_voucher": "voucher_demo_123", "numResults": 0, "result": [] }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/search/type"))
+        .and(query_param("search_type", "video"))
+        .and(query_param("tids", "36"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "data": {
+                "numResults": 1,
+                "result": [{
+                    "bvid": "BV1KnowTid36A",
+                    "aid": 36001,
+                    "title": "知识区<em class=\"keyword\">教程</em>",
+                    "author": "知识UP",
+                    "duration": "10:00",
+                    "play": 5000,
+                    "pic": "//i0.hdslb.com/k.jpg"
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // Invalid tid coerces to tids=0
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/wbi/search/type"))
+        .and(query_param("tids", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "data": {
+                "numResults": 1,
+                "result": [{
+                    "bvid": "BV1AllTid000A",
+                    "aid": 10001,
+                    "title": "全站视频",
+                    "author": "UP",
+                    "duration": "03:00",
+                    "play": 1000,
+                    "pic": "//i0.hdslb.com/a.jpg"
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // 2. Weekly series list cached for 30m (strictly 1 HTTP call across 2 calls)
+    Mock::given(method("GET"))
+        .and(path("/x/frontend/finger/spi"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "data": { "b_3": "buvid3_sprint18_test" }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/popular/series/list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "data": {
+                "list": [
+                    { "number": 371, "subject": "本期主题", "name": "2026第371期" },
+                    { "number": 370, "subject": "往期主题", "name": "" }
+                ]
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Direct historical issue fetch (number=300)
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/popular/series/one"))
+        .and(query_param("number", "300"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "data": {
+                "config": { "name": "2024第300期", "label": "第300期", "subject": "经典300期" },
+                "list": [{
+                    "bvid": "BV1Week300001",
+                    "aid": 30001,
+                    "title": "第300期精选",
+                    "owner": { "mid": 1001, "name": "UP300" },
+                    "duration": 180,
+                    "stat": { "view": 88888 },
+                    "pic": "https://i0.hdslb.com/w300.jpg"
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // Explicit invalid historical issue (number=99999) MUST error honestly and NEVER hit /popular
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/popular/series/one"))
+        .and(query_param("number", "99999"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": -404,
+            "message": "期数不存在"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/popular"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "code": 0, "data": { "list": [] } })))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    let signer = WbiSigner::new(
+        "7cd084941338484aae1ad9425b84077c",
+        "4932caff0ff746eab6f01bf08b70ac45",
+    );
+
+    let tid36 = client
+        .search_videos_with_tid("教程", 1, None, None, Some(36), &signer)
+        .await
+        .unwrap();
+    assert_eq!(tid36.items.len(), 1);
+    assert_eq!(tid36.items[0].bvid, "BV1KnowTid36A");
+
+    let coerced = client
+        .search_videos_with_tid("教程", 1, None, None, Some(99_999), &signer)
+        .await
+        .unwrap();
+    assert_eq!(coerced.items[0].bvid, "BV1AllTid000A");
+
+    let issues1 = client.weekly_series_list().await.unwrap();
+    let issues2 = client.weekly_series_list().await.unwrap();
+    assert_eq!(issues1.len(), 2);
+    assert_eq!(issues1, issues2);
+    assert_eq!(issues1[0].label, "2026第371期");
+    assert_eq!(issues1[1].label, "第 370 期");
+
+    let issue300 = client
+        .ranking_board_with_issue("weekly", 1, Some(300))
+        .await
+        .unwrap();
+    assert_eq!(issue300.items.len(), 1);
+    assert_eq!(issue300.items[0].bvid, "BV1Week300001");
+    assert_eq!(issue300.chart_label.as_deref(), Some("2024第300期"));
+
+    let missing_issue = client
+        .ranking_board_with_issue("weekly", 1, Some(99_999))
+        .await;
+    assert!(matches!(
+        missing_issue,
+        Err(BilibiliError::Api { code: -404, .. })
+    ));
+}
+
+#[tokio::test]
+#[ignore = "hits live read-only public Bilibili endpoints for Sprint 18 verification"]
+async fn live_smoke_sprint18_space_favorites_tids_and_weekly_readonly() {
+    use miaobb_native_core::infrastructure::bilibili::BilibiliError;
+    let client = BilibiliClient::new().unwrap();
+    let signer = client.get_wbi_signer().await.unwrap();
+
+    // 1. Public space favorite folders (uid 12515683)
+    let favs = client.space_favorite_folders("12515683", 1, 20).await.unwrap();
+    assert!(!favs.privacy_hidden);
+    assert!(!favs.items.is_empty(), "expected public favorite folders for 12515683");
+    for f in &favs.items {
+        assert!(!f.is_private, "private folder leaked: {}", f.id);
+        if let Some(cover) = f.cover_url.as_deref() {
+            assert!(cover.starts_with("https://"), "non-https cover: {cover}");
+        }
+    }
+
+    // 2. Search videos with official tid=36 (知识)
+    let searched = client
+        .search_videos_with_tid("教程", 1, None, None, Some(36), &signer)
+        .await
+        .unwrap();
+    assert!(
+        !searched.items.is_empty(),
+        "expected real videos for search_videos_with_tid(tid=36)"
+    );
+
+    // 3. Weekly series list + specific historical issue
+    let issues = client.weekly_series_list().await.unwrap();
+    assert!(issues.len() >= 10, "expected >= 10 weekly issues, got {}", issues.len());
+    let sample_issue = &issues[issues.len().min(3) - 1];
+    assert!(!sample_issue.label.is_empty());
+    let weekly_feed = client
+        .ranking_board_with_issue("weekly", 1, Some(sample_issue.number))
+        .await
+        .unwrap();
+    assert!(!weekly_feed.items.is_empty(), "expected items for weekly issue {}", sample_issue.number);
+    assert!(weekly_feed.chart_label.is_some());
+
+    // 4. Non-existent root comment returns 12006 / 12022 / -404
+    let reply_err = client
+        .comments_replies_typed(117_773_673_960_863, 1, 999_999_999_999_999, 1, 5)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            reply_err,
+            BilibiliError::Api {
+                code: 12006 | 12022 | -404,
+                ..
+            }
+        ),
+        "unexpected deleted comment error: {reply_err:?}"
+    );
+}

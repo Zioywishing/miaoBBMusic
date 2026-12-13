@@ -7,9 +7,9 @@ use miaobb_native_core::domain::catalog::{
     HotSearchItem, InteractResult, LiveDanmuInfo, LivePlayInfo, LiveParentArea, LiveRoomDetail, LiveRoomsPage,
     MessagesPage, MessagesUnread, PgcFollowPage, ResolvedShortLink, SearchLiveRoomsPage, SearchPage, SearchPgcPage,
     SearchUsersPage,
-    SpaceCollectionArchivesPage, SpaceCollectionsPage, SpaceProfile, SpaceRelationsPage, SpaceVideosPage, SubtitleCue,
-    SubtitleTracksPage, VideoChaptersPage, VideoDetail, VideoShotData, VideoSummary, VideoTag,
-    WatchLaterPage,
+    SpaceCollectionArchivesPage, SpaceCollectionsPage, SpaceFavoriteFoldersPage, SpaceProfile,
+    SpaceRelationsPage, SpaceVideosPage, SubtitleCue, SubtitleTracksPage, VideoChaptersPage,
+    VideoDetail, VideoShotData, VideoSummary, VideoTag, WatchLaterPage, WeeklySeriesIssue,
 };
 use miaobb_native_core::infrastructure::bilibili::{
     BilibiliClient, BilibiliError, LoginPollState, QrLogin, ResolvedPlayUrl, parse_pgc_season_id,
@@ -428,6 +428,16 @@ pub trait SourceAdapter: Send + Sync {
     ) -> Result<SearchPage, SourceError> {
         self.search(query, page).await
     }
+    async fn search_filtered_with_tid(
+        &self,
+        query: &str,
+        page: u32,
+        order: Option<&str>,
+        duration: Option<u8>,
+        _tid: Option<u32>,
+    ) -> Result<SearchPage, SourceError> {
+        self.search_filtered(query, page, order, duration).await
+    }
     async fn search_users(&self, query: &str, page: u32) -> Result<SearchUsersPage, SourceError>;
     async fn cloud_favorite_folders(
         &self,
@@ -465,6 +475,12 @@ pub trait SourceAdapter: Send + Sync {
         Err(SourceError::NotAuthenticated)
     }
     async fn cloud_favorite_delete(&self, _folder_id: u64) -> Result<(), SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn cloud_favorite_subscribe(&self, _folder_id: u64) -> Result<(), SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn cloud_favorite_unsubscribe(&self, _folder_id: u64) -> Result<(), SourceError> {
         Err(SourceError::NotAuthenticated)
     }
     async fn send_danmaku(
@@ -626,6 +642,17 @@ pub trait SourceAdapter: Send + Sync {
     async fn ranking_board(&self, board: &str, page: u32) -> Result<FeedPage, SourceError> {
         self.recommended_feed(board, page, page).await
     }
+    async fn ranking_board_with_issue(
+        &self,
+        board: &str,
+        page: u32,
+        _weekly_number: Option<u32>,
+    ) -> Result<FeedPage, SourceError> {
+        self.ranking_board(board, page).await
+    }
+    async fn weekly_series_list(&self) -> Result<Vec<WeeklySeriesIssue>, SourceError> {
+        Ok(Vec::new())
+    }
     async fn live_areas(&self) -> Result<Vec<LiveParentArea>, SourceError> {
         Ok(Vec::new())
     }
@@ -767,6 +794,20 @@ pub trait SourceAdapter: Send + Sync {
             has_more: false,
             privacy_hidden: false,
             limited_by_privacy: false,
+        })
+    }
+    async fn space_favorite_folders(
+        &self,
+        _mid: &str,
+        page: u32,
+        _page_size: u32,
+    ) -> Result<SpaceFavoriteFoldersPage, SourceError> {
+        Ok(SpaceFavoriteFoldersPage {
+            items: Vec::new(),
+            page,
+            total: 0,
+            has_more: false,
+            privacy_hidden: false,
         })
     }
     fn session(&self) -> Option<String>;
@@ -1377,10 +1418,22 @@ impl SourceAdapter for BilibiliSource {
         order: Option<&str>,
         duration: Option<u8>,
     ) -> Result<SearchPage, SourceError> {
+        self.search_filtered_with_tid(query, page, order, duration, None)
+            .await
+    }
+
+    async fn search_filtered_with_tid(
+        &self,
+        query: &str,
+        page: u32,
+        order: Option<&str>,
+        duration: Option<u8>,
+        tid: Option<u32>,
+    ) -> Result<SearchPage, SourceError> {
         let signer = self.client.get_wbi_signer().await?;
         Ok(self
             .client
-            .search_videos_filtered(query, page, order, duration, &signer)
+            .search_videos_with_tid(query, page, order, duration, tid, &signer)
             .await?)
     }
 
@@ -1449,6 +1502,14 @@ impl SourceAdapter for BilibiliSource {
 
     async fn cloud_favorite_delete(&self, folder_id: u64) -> Result<(), SourceError> {
         Ok(self.client.cloud_favorite_delete(folder_id).await?)
+    }
+
+    async fn cloud_favorite_subscribe(&self, folder_id: u64) -> Result<(), SourceError> {
+        Ok(self.client.cloud_favorite_subscribe(folder_id).await?)
+    }
+
+    async fn cloud_favorite_unsubscribe(&self, folder_id: u64) -> Result<(), SourceError> {
+        Ok(self.client.cloud_favorite_unsubscribe(folder_id).await?)
     }
 
     async fn send_danmaku(
@@ -1594,6 +1655,22 @@ impl SourceAdapter for BilibiliSource {
 
     async fn ranking_board(&self, board: &str, page: u32) -> Result<FeedPage, SourceError> {
         Ok(self.client.ranking_board(board, page).await?)
+    }
+
+    async fn ranking_board_with_issue(
+        &self,
+        board: &str,
+        page: u32,
+        weekly_number: Option<u32>,
+    ) -> Result<FeedPage, SourceError> {
+        Ok(self
+            .client
+            .ranking_board_with_issue(board, page, weekly_number)
+            .await?)
+    }
+
+    async fn weekly_series_list(&self) -> Result<Vec<WeeklySeriesIssue>, SourceError> {
+        Ok(self.client.weekly_series_list().await?)
     }
 
     async fn live_areas(&self) -> Result<Vec<LiveParentArea>, SourceError> {
@@ -1758,6 +1835,18 @@ impl SourceAdapter for BilibiliSource {
         page_size: u32,
     ) -> Result<SpaceRelationsPage, SourceError> {
         Ok(self.client.space_followers(mid, page, page_size).await?)
+    }
+
+    async fn space_favorite_folders(
+        &self,
+        mid: &str,
+        page: u32,
+        page_size: u32,
+    ) -> Result<SpaceFavoriteFoldersPage, SourceError> {
+        Ok(self
+            .client
+            .space_favorite_folders(mid, page, page_size)
+            .await?)
     }
 
     fn session(&self) -> Option<String> {
