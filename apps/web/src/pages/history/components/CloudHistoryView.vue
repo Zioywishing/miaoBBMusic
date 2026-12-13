@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { Search, X } from '@lucide/vue'
 import VideoTile from '@/components/media/VideoTile.vue'
-import { UiButton, UiIconButton, UiSkeleton, UiSpinner, UiTextField } from '@/components/ui'
+import { UiButton, UiSkeleton, UiSpinner } from '@/components/ui'
 import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
 import { usePullToRefresh } from '@/composables/usePullToRefresh'
 import type { CloudHistoryViewModel } from '@/pages/history/types'
@@ -14,8 +13,6 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  keywordChange: [value: string]
-  clearKeyword: []
   openVideo: [videoId: string]
   remove: [videoId: string]
   retry: []
@@ -92,41 +89,12 @@ const pullFillStyle = computed(() => ({
             <UiButton class="text-button retry-inline" @click="emit('retry')">点击重试</UiButton>
           </div>
 
-          <div class="cloud-filter-bar">
-            <div class="filter-field">
-              <Search class="filter-icon" aria-hidden="true" />
-              <UiTextField
-                class="filter-input"
-                type="search"
-                aria-label="筛选云端历史记录"
-                placeholder="搜索历史记录"
-                data-testid="cloud-history-search"
-                :model-value="model.keyword ?? ''"
-                @update:model-value="emit('keywordChange', $event)"
-              />
-              <UiIconButton
-                v-if="model.keyword"
-                class="clear-filter-btn"
-                aria-label="清除云端筛选关键词"
-                @click="emit('clearKeyword')"
-              >
-                <X />
-              </UiIconButton>
-            </div>
-          </div>
-
-          <div
-            v-if="typeof model.filteredCount === 'number' && model.filteredCount === 0 && model.keyword"
-            class="empty-state"
-            data-testid="cloud-history-filter-empty"
-          >
-            <p>没有找到匹配的云端观看记录</p>
-            <UiButton class="text-button" @click="emit('clearKeyword')">清除筛选</UiButton>
-          </div>
-
-          <div v-else class="history-groups">
+          <div class="history-groups">
             <section v-for="group in model.groups" :key="group.key" class="history-group" :aria-label="group.label">
-              <h2 class="group-heading">{{ group.label }}</h2>
+              <h2 class="group-heading">
+                <span>{{ group.label }}</span>
+                <span class="group-count">{{ group.items.length }}</span>
+              </h2>
               <div class="cloud-history-grid">
                 <VideoTile
                   v-for="item in group.items"
@@ -162,51 +130,235 @@ const pullFillStyle = computed(() => ({
 </template>
 
 <style scoped>
-.cloud-history-page { position: relative; display: grid; align-content: start; min-width: 0; }
-.pull-indicator { position: absolute; top: 0; left: 0; right: 0; height: 2.5rem; display: flex; align-items: center; justify-content: center; gap: .5rem; pointer-events: none; opacity: 0; transition: opacity var(--motion-duration) var(--motion-easing); }
-.pull-indicator.is-visible { opacity: 1; }
-.pull-track { display: block; width: 3rem; height: 1.5px; background: var(--line); overflow: hidden; }
-.pull-fill { display: block; width: 100%; height: 100%; background: var(--ink); transform-origin: center; }
-.pull-spinner { width: .875rem; height: .875rem; border-width: 1.5px; color: var(--muted); }
-.pull-label { font-size: .72rem; color: var(--muted); }
-.pull-indicator.is-armed .pull-label { color: var(--ink); }
-.cloud-history-content { display: grid; gap: 1.5rem; align-content: start; min-width: 0; }
-.login-gate { display: grid; justify-items: center; gap: 1rem; padding: 3rem 1rem; }
-.login-cta, .retry-btn { min-height: 2.5rem; padding: .45rem 1.25rem; }
-.inline-banner { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .45rem 0; border-bottom: 1px solid var(--line); font-size: .8rem; color: var(--muted); }
-.retry-inline { min-height: 2.5rem; padding: 0 .35rem; border: 0; background: transparent; color: var(--ink); font-size: .8rem; text-decoration: underline; text-underline-offset: .25em; }
-.retry-inline:hover { background: transparent; opacity: .78; }
-.retry-inline:active { background: var(--soft); opacity: .72; }
-.history-groups { display: grid; gap: 2rem; }
-.history-group { display: grid; gap: 1rem; }
-.cloud-filter-bar { display: flex; align-items: center; justify-content: flex-end; min-width: 0; }
-.filter-field { position: relative; display: flex; align-items: center; gap: .45rem; width: min(100%, 16rem); border-bottom: 1px solid var(--line); min-width: 0; }
-.filter-icon { width: .9rem; height: .9rem; color: var(--muted); flex-shrink: 0; }
-.filter-input { flex: 1 1 0; min-width: 0; }
-.filter-input :deep(input) { min-height: 2.5rem; padding: .35rem 0; border: 0; border-radius: 0; background: transparent; font-size: .84rem; }
-.clear-filter-btn { width: 2.5rem; min-width: 2.5rem; min-height: 2.5rem; color: var(--muted); flex-shrink: 0; }
-.group-heading { font-size: .74rem; font-weight: 550; color: var(--muted); letter-spacing: .04em; padding-bottom: .45rem; border-bottom: 1px solid var(--line); }
-.cloud-history-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(13.5rem, 1fr)); gap: 1.75rem 1.25rem; contain: layout style; }
-.cloud-history-grid > :deep(.video-tile) { content-visibility: auto; contain-intrinsic-size: auto 16rem; }
-.history-skeleton { display: grid; gap: .6rem; min-width: 0; align-content: start; }
-.position-meta, .watched-time, .meta-dot { font-size: .72rem; color: var(--muted); font-variant-numeric: tabular-nums; }
-.cloud-history-grid > :deep(.video-tile.is-removing) { opacity: .42; pointer-events: none; }
-.infinite-sentinel { height: 1px; width: 100%; pointer-events: none; }
-.feed-loading { display: flex; align-items: center; justify-content: center; height: 2rem; padding: .5rem 0; }
-.feed-spinner { width: .875rem; height: .875rem; border-width: 1.5px; color: var(--muted); opacity: .7; }
-.feed-end { text-align: center; padding: 1.25rem 0 .5rem; font-size: .74rem; color: var(--muted); }
-@media (max-width: 600px) {
-  .cloud-history-content { gap: 1.15rem; }
-  .filter-field { width: 100%; }
-  .filter-input :deep(input), .clear-filter-btn { min-height: 2.75rem; }
-  .clear-filter-btn { width: 2.75rem; min-width: 2.75rem; }
-  .login-cta, .retry-btn, .retry-inline { min-height: 2.75rem; }
-  .cloud-history-grid { grid-template-columns: 1fr; gap: 1.25rem; }
-  .cloud-history-grid > :deep(.video-tile) { contain-intrinsic-size: auto 5.5rem; }
-  .history-skeleton { grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; align-items: start; }
+.cloud-history-page {
+  position: relative;
+  display: grid;
+  align-content: start;
+  min-width: 0;
 }
+
+.pull-indicator {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2.5rem;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--motion-duration) var(--motion-easing);
+}
+
+.pull-indicator.is-visible {
+  opacity: 1;
+}
+
+.pull-track {
+  display: block;
+  width: 3rem;
+  height: 2px;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--border-strong);
+  overflow: hidden;
+}
+
+.pull-fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: var(--ink);
+  transform-origin: center;
+}
+
+.pull-spinner {
+  width: 0.875rem;
+  height: 0.875rem;
+  border-width: 1.5px;
+  color: var(--muted);
+}
+
+.pull-label {
+  font-size: var(--text-micro, 0.75rem);
+  color: var(--muted);
+}
+
+.pull-indicator.is-armed .pull-label {
+  color: var(--ink);
+}
+
+.cloud-history-content {
+  display: grid;
+  gap: 1.35rem;
+  align-content: start;
+  min-width: 0;
+}
+
+.empty-state {
+  display: grid;
+  justify-items: center;
+  gap: 0.85rem;
+  padding: 3rem 1.25rem;
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg, 16px);
+  box-shadow: var(--shadow-sm);
+  text-align: center;
+  color: var(--muted);
+  font-size: var(--text-body, 0.875rem);
+}
+
+.login-gate {
+  width: min(100%, 28rem);
+  margin: 2rem auto;
+  padding: 2.5rem 1.75rem;
+}
+
+.login-cta,
+.retry-btn {
+  min-height: var(--ui-control-height, 2.25rem);
+  padding: 0.45rem 1.25rem;
+}
+
+.inline-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.65rem 1rem;
+  border-radius: var(--radius-md, 12px);
+  background: var(--danger-soft);
+  font-size: var(--text-meta, 0.8125rem);
+  color: var(--danger);
+}
+
+.retry-inline {
+  min-height: 2.25rem;
+  padding: 0 0.75rem;
+  font-size: var(--text-micro, 0.75rem);
+}
+
+.history-groups {
+  display: grid;
+  gap: 1.85rem;
+}
+
+.history-group {
+  display: grid;
+  gap: 0.9rem;
+}
+
+.group-heading {
+  margin: 0;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.45rem;
+  font-size: var(--text-meta, 0.8125rem);
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.01em;
+}
+
+.group-count {
+  font-size: var(--text-micro, 0.75rem);
+  font-weight: 450;
+  color: var(--ink-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.cloud-history-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(13.5rem, 1fr));
+  gap: 1.75rem 1.25rem;
+  contain: layout style;
+}
+
+.cloud-history-grid > :deep(.video-tile) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 16rem;
+}
+
+.history-skeleton {
+  display: grid;
+  gap: 0.6rem;
+  min-width: 0;
+  align-content: start;
+}
+
+.position-meta,
+.watched-time,
+.meta-dot {
+  font-size: var(--text-micro, 0.75rem);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.cloud-history-grid > :deep(.video-tile.is-removing) {
+  opacity: 0.42;
+  pointer-events: none;
+}
+
+.infinite-sentinel {
+  height: 1px;
+  width: 100%;
+  pointer-events: none;
+}
+
+.feed-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 2rem;
+  padding: 0.5rem 0;
+}
+
+.feed-spinner {
+  width: 0.875rem;
+  height: 0.875rem;
+  border-width: 1.5px;
+  color: var(--muted);
+  opacity: 0.75;
+}
+
+.feed-end {
+  text-align: center;
+  padding: 1.25rem 0 0.5rem;
+  font-size: var(--text-micro, 0.75rem);
+  color: var(--muted);
+}
+
+@media (max-width: 600px) {
+  .cloud-history-content {
+    gap: 1rem;
+  }
+  .login-cta,
+  .retry-btn,
+  .retry-inline {
+    min-height: 2.65rem;
+  }
+  .cloud-history-grid {
+    grid-template-columns: 1fr;
+    gap: 1.15rem;
+  }
+  .cloud-history-grid > :deep(.video-tile) {
+    contain-intrinsic-size: auto 5.5rem;
+  }
+  .history-skeleton {
+    grid-template-columns: 7.5rem minmax(0, 1fr);
+    gap: 0.75rem;
+    align-items: start;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .pull-indicator { position: static; height: auto; }
-  .pull-indicator.is-visible { padding-bottom: .5rem; }
+  .pull-indicator {
+    position: static;
+    height: auto;
+  }
+  .pull-indicator.is-visible {
+    padding-bottom: 0.5rem;
+  }
 }
 </style>

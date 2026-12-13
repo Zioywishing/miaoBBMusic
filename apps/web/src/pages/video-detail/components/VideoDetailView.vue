@@ -2,6 +2,7 @@
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { routeLocationKey } from 'vue-router'
 import { ArrowLeft, Clock, X } from '@lucide/vue'
+import { PAGE_SCROLLER_KEY } from '@/components/app-shell/PageFrame.vue'
 import CommentSection from '@/components/comments/CommentSection.vue'
 import { parseCommentRichText } from '@/components/comments/richText'
 import MediaCover from '@/components/media/MediaCover.vue'
@@ -24,6 +25,7 @@ import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { useSubtitlesStore, type SubtitleLoopRange } from '@/stores/subtitles'
 import type { VideoCardModel, VideoRelationModel, VideoSeasonEpisodeModel, VideoStatsModel, VideoTag } from '@/types/app'
+import type { CommentSort } from '@/types/comments'
 import { usePlayerStore } from '@/stores/player'
 import type { QueueItem } from '@/types/queue'
 import type { VideoChapter } from '@/types/subtitles'
@@ -101,14 +103,17 @@ const emit = defineEmits<{
 const blocklistStore = useBlocklistStore()
 const commentsStore = useCommentsStore()
 const route = inject(routeLocationKey, null)
+const pageScroller = inject(PAGE_SCROLLER_KEY, undefined)
 const queueStore = useQueueStore()
 const settingsStore = useSettingsStore()
 const subtitlesStore = useSubtitlesStore()
 const playerStore = usePlayerStore()
 
 const mediaEntryRef = ref<HTMLElement | null>(null)
+const desktopCommentSectionRef = ref<{ setSort: (sort: CommentSort) => void } | null>(null)
 const stageHostRef = ref<HTMLElement | null>(null)
 const mobileTab = ref<MobileTabId>('info')
+const mobileTabScrollTop = ref<Partial<Record<MobileTabId, number>>>({})
 const desktopSideTab = ref<DesktopSideTabId>('comments')
 const descriptionOpen = ref(false)
 const tagsRequestedForVideo = ref(false)
@@ -230,6 +235,18 @@ const visibleTags = computed<VideoTag[]>(() => {
 })
 
 const hasDescriptionAccordion = computed(() => Boolean(props.detail))
+const descriptionSummaryLabel = computed(() => {
+  if (descriptionOpen.value) return '简介'
+  const raw = props.detail?.description?.replace(/\s+/g, ' ').trim() ?? ''
+  if (!raw) return '简介'
+  return raw.length > 56 ? `${raw.slice(0, 56)}…` : raw
+})
+const activeCommentSort = computed<CommentSort>(
+  () => commentsStore.byVideo[props.videoId]?.sort ?? 'hot',
+)
+function selectDesktopCommentSort(sort: CommentSort) {
+  desktopCommentSectionRef.value?.setSort(sort)
+}
 
 function handleDescriptionToggle(open: boolean) {
   descriptionOpen.value = Boolean(open)
@@ -301,6 +318,33 @@ const mobileTabs = computed<
 
 const showMobileTabBar = computed(() => mobileTabs.value.length > 1)
 
+function getWatchScrollContainer(): HTMLElement | null {
+  return (
+    pageScroller?.value ??
+    mediaEntryRef.value?.closest<HTMLElement>('.page-frame') ??
+    null
+  )
+}
+
+function selectMobileTab(nextTab: MobileTabId) {
+  if (nextTab === mobileTab.value) return
+  const prevTab = mobileTab.value
+  const scroller = getWatchScrollContainer()
+  if (!isDesktop.value && scroller) {
+    mobileTabScrollTop.value[prevTab] = scroller.scrollTop
+  }
+  mobileTab.value = nextTab
+  if (!isDesktop.value && scroller) {
+    const saved = mobileTabScrollTop.value[nextTab] ?? 0
+    void nextTick(() => {
+      const target = getWatchScrollContainer()
+      if (!target) return
+      const maxScroll = Math.max(0, target.scrollHeight - target.clientHeight)
+      target.scrollTop = Math.max(0, Math.min(saved, maxScroll))
+    })
+  }
+}
+
 watch(
   mobileTabs,
   (tabs) => {
@@ -325,7 +369,11 @@ const desktopSideTabs = computed<
   if (hasDesktopBrowseContent.value) {
     tabs.push({
       value: 'browse',
-      label: hasPartsOrQueue.value ? '相关与选集' : '相关',
+      label: !showRelated.value
+        ? '选集'
+        : hasPartsOrQueue.value
+          ? '相关与选集'
+          : '相关',
     })
   }
   if (showSubtitles.value) {
@@ -374,6 +422,7 @@ watch(
   () => {
     const rawTab = route?.query?.tab
     const wantComments = (Array.isArray(rawTab) ? rawTab[0] : rawTab) === 'comments' && showComments.value
+    mobileTabScrollTop.value = {}
     mobileTab.value = wantComments ? 'comments' : 'info'
     desktopSideTab.value = wantComments ? 'comments' : resolveDefaultDesktopTab()
     descriptionOpen.value = false
@@ -429,6 +478,7 @@ function handleTimestampSeek(ms: number) {
       :class="{ 'is-desktop': isDesktop && hasDesktopSide, 'is-zen': isZenDesktop }"
     >
       <div class="watch-main">
+        <div class="media-sticky-shell">
         <div
           ref="mediaEntryRef"
           class="media-entry"
@@ -450,6 +500,7 @@ function handleTimestampSeek(ms: number) {
             class="media-stage-host"
             :class="{ 'is-docked': docked }"
           />
+        </div>
         </div>
 
         <h1 v-if="presentation" class="video-title">{{ presentation.title }}</h1>
@@ -520,7 +571,7 @@ function handleTimestampSeek(ms: number) {
           <UiAccordion
             v-else-if="hasDescriptionAccordion"
             class="description"
-            label="简介"
+            :label="descriptionSummaryLabel"
             :open="descriptionOpen"
             @toggle="handleDescriptionToggle"
           >
@@ -588,7 +639,7 @@ function handleTimestampSeek(ms: number) {
               class="mobile-tab"
               :class="{ 'is-active': mobileTab === tab.value }"
               :aria-selected="mobileTab === tab.value"
-              @click="mobileTab = tab.value"
+              @click="selectMobileTab(tab.value)"
             >
               <span>{{ tab.label }}</span>
               <span v-if="tab.countLabel" class="tab-count">{{ tab.countLabel }}</span>
@@ -601,7 +652,7 @@ function handleTimestampSeek(ms: number) {
             <UiAccordion
               v-else-if="hasDescriptionAccordion"
               class="description"
-              label="简介"
+              :label="descriptionSummaryLabel"
               :open="descriptionOpen"
               @toggle="handleDescriptionToggle"
             >
@@ -668,6 +719,7 @@ function handleTimestampSeek(ms: number) {
               :video-id="videoId"
               :aid="detail?.aid ?? null"
               :author-mid="detail?.authorId ?? null"
+              :hide-heading="showMobileTabBar"
               @seek="handleTimestampSeek"
             />
           </div>
@@ -716,34 +768,65 @@ function handleTimestampSeek(ms: number) {
         class="watch-side"
         aria-label="评论、播放列表、相关推荐与字幕"
       >
-        <div
-          v-if="showDesktopSideTabs"
-          class="side-tab-bar"
-          role="tablist"
-          aria-label="右侧栏切换"
-        >
-          <button
-            v-for="tab in desktopSideTabs"
-            :key="tab.value"
-            type="button"
-            role="tab"
-            class="side-tab"
-            :class="{ 'is-active': desktopSideTab === tab.value }"
-            :aria-selected="desktopSideTab === tab.value"
-            @click="desktopSideTab = tab.value"
+        <div v-if="showDesktopSideTabs" class="watch-side-header">
+          <div
+            class="side-tab-bar"
+            role="tablist"
+            aria-label="右侧栏切换"
           >
-            <span>{{ tab.label }}</span>
-            <span v-if="tab.countLabel" class="tab-count">{{ tab.countLabel }}</span>
-            <span v-if="tab.dot" class="tab-dot" aria-hidden="true" />
-          </button>
+            <button
+              v-for="tab in desktopSideTabs"
+              :key="tab.value"
+              type="button"
+              role="tab"
+              class="side-tab"
+              :class="{ 'is-active': desktopSideTab === tab.value }"
+              :aria-selected="desktopSideTab === tab.value"
+              @click="desktopSideTab = tab.value"
+            >
+              <span>{{ tab.label }}</span>
+              <span v-if="tab.countLabel" class="tab-count">{{ tab.countLabel }}</span>
+              <span v-if="tab.dot" class="tab-dot" aria-hidden="true" />
+            </button>
+          </div>
+
+          <div
+            v-if="desktopSideTab === 'comments' && showComments"
+            class="rail-comment-sort"
+            role="group"
+            aria-label="评论排序"
+          >
+            <button
+              type="button"
+              class="rail-sort-btn"
+              :class="{ 'is-active': activeCommentSort === 'hot' }"
+              :aria-pressed="activeCommentSort === 'hot'"
+              @click="selectDesktopCommentSort('hot')"
+            >
+              按热度
+            </button>
+            <span class="rail-sort-sep" aria-hidden="true">/</span>
+            <button
+              type="button"
+              class="rail-sort-btn"
+              :class="{ 'is-active': activeCommentSort === 'time' }"
+              :aria-pressed="activeCommentSort === 'time'"
+              @click="selectDesktopCommentSort('time')"
+            >
+              按时间
+            </button>
+          </div>
         </div>
 
         <div class="watch-side-scroll" data-testid="watch-side-scroll">
           <CommentSection
             v-if="desktopSideTab === 'comments' && showComments"
+            ref="desktopCommentSectionRef"
             :video-id="videoId"
             :aid="detail?.aid ?? null"
             :author-mid="detail?.authorId ?? null"
+            :hide-heading="showDesktopSideTabs"
+            :hide-sort="showDesktopSideTabs"
             @seek="handleTimestampSeek"
           />
 
@@ -815,18 +898,37 @@ function handleTimestampSeek(ms: number) {
   width: 100%;
 }
 
+/* ── Compact Top Back Bar (Eliminates 56px dead chasm) ────────────── */
 .detail-topbar {
-  margin-bottom: .75rem;
+  display: flex;
+  align-items: center;
+  min-height: 2rem;
+  margin-bottom: .625rem;
 }
 
 .detail-topbar.is-zen {
   max-width: 58rem;
-  margin: 0 auto .75rem;
+  margin: 0 auto .625rem;
 }
 
 .back {
-  margin: -.75rem 0 0;
-  font-size: .8rem;
+  min-height: 2rem;
+  padding: .25rem .65rem .25rem .4rem;
+  margin: 0 0 0 -.4rem;
+  border-radius: var(--radius-pill, 999px);
+  color: var(--muted);
+  font-size: var(--text-meta, .8125rem);
+  font-weight: 450;
+}
+
+.back:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.back svg {
+  width: .95rem;
+  height: .95rem;
 }
 
 .watch-grid {
@@ -835,9 +937,15 @@ function handleTimestampSeek(ms: number) {
 
 .watch-grid.is-desktop {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) clamp(20rem, 30vw, 24rem);
-  gap: clamp(1.25rem, 2vw, 2rem);
+  grid-template-columns: minmax(0, 1fr) 23.5rem;
+  gap: 1.5rem;
   align-items: start;
+}
+
+@media (min-width: 1360px) {
+  .watch-grid.is-desktop {
+    grid-template-columns: minmax(0, 1fr) 25rem;
+  }
 }
 
 .watch-grid.is-zen {
@@ -856,40 +964,46 @@ function handleTimestampSeek(ms: number) {
   min-width: 0;
 }
 
+/* ── Elevated Surface-1 Right Rail Panel (Zero backdrop-filter) ────── */
 .watch-side {
   position: sticky;
-  top: 0;
+  top: .75rem;
   align-self: start;
   min-width: 0;
-  max-height: calc(100svh - var(--bar-height, 3.25rem) - 2.5rem);
+  min-height: min(30rem, calc(100svh - var(--bar-height, 3.75rem) - 5.25rem));
+  max-height: calc(100svh - var(--bar-height, 3.75rem) - 5.25rem);
   display: flex;
   flex-direction: column;
-  gap: .75rem;
   overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg, 16px);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-sm);
 }
 
-.watch-side-scroll {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  padding-right: .25rem;
+.watch-side-header {
   display: flex;
-  flex-direction: column;
-  gap: 1.25rem;
-}
-
-.watch-side-scroll > :deep(.comment-section),
-.mobile-tab-panel > :deep(.comment-section) {
-  margin-top: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  min-height: 3.125rem;
+  padding: .45rem .875rem;
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
 }
 
 .side-tab-bar {
   display: flex;
   align-items: center;
-  flex-shrink: 0;
-  gap: 1.35rem;
-  border-bottom: 1px solid var(--line);
+  gap: .25rem;
+  min-width: 0;
+  flex-shrink: 1;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.side-tab-bar::-webkit-scrollbar {
+  display: none;
 }
 
 .side-tab {
@@ -897,60 +1011,124 @@ function handleTimestampSeek(ms: number) {
   display: inline-flex;
   align-items: center;
   gap: .3rem;
-  min-height: 2.5rem;
-  padding: .45rem 0;
+  min-height: 2rem;
+  padding: .32rem .75rem;
   border: 0;
-  border-radius: 0;
+  border-radius: var(--radius-pill, 999px);
   background: transparent;
   color: var(--muted);
-  font-size: .86rem;
-  font-weight: 450;
+  font-size: var(--text-meta, .8125rem);
+  font-weight: 500;
   white-space: nowrap;
-  transition: color var(--motion-duration) var(--motion-easing);
+  cursor: pointer;
+  transition:
+    color var(--motion-duration) var(--motion-easing),
+    background var(--motion-duration) var(--motion-easing);
 }
 
 .side-tab:hover {
-  background: transparent;
+  background: var(--surface-2);
   color: var(--ink);
 }
 
 .side-tab:active:not(:disabled) {
-  background: var(--soft);
-  opacity: .78;
+  opacity: .76;
 }
 
 .side-tab.is-active {
+  background: var(--surface-2);
   color: var(--ink);
-  font-weight: 550;
+  font-weight: 600;
 }
 
-.side-tab::after {
+.rail-comment-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: .15rem;
+  flex-shrink: 0;
+}
+
+.rail-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  min-height: 1.875rem;
+  padding: .2rem .32rem;
+  border: 0;
+  border-radius: var(--radius-xs, 6px);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: .78rem;
+  font-weight: 450;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color var(--motion-duration) var(--motion-easing),
+    background var(--motion-duration) var(--motion-easing);
+}
+
+.rail-sort-btn:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.rail-sort-btn.is-active {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.rail-sort-sep {
+  font-size: .74rem;
+  color: var(--ink-tertiary);
+  user-select: none;
+}
+
+.watch-side-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: .85rem .875rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.watch-side-scroll > :deep(.comment-section),
+.mobile-tab-panel > :deep(.comment-section) {
+  margin-top: 0;
+}
+
+/* ── Pinned Sticky Player Stage (PRESERVED for mediaTransition.ts) ── */
+.media-sticky-shell {
+  position: sticky;
+  top: .75rem;
+  z-index: 20;
+  width: 100%;
+}
+
+/* SQ2-10: Opaque top curtain masks scrolled-past avatars/pills above sticky video */
+.media-sticky-shell::before {
   content: '';
   position: absolute;
-  left: 0;
-  right: 0;
-  bottom: -1px;
-  height: 1.5px;
-  background: var(--ink);
-  transform: scaleX(0);
-  transform-origin: center;
-  transition: transform var(--motion-duration) var(--motion-easing);
-}
-
-.side-tab.is-active::after {
-  transform: scaleX(1);
+  left: -2px;
+  right: -2px;
+  top: -1.75rem;
+  height: 2.5rem;
+  background: var(--bg-canvas, var(--surface));
+  pointer-events: none;
+  z-index: -1;
 }
 
 .media-entry {
-  position: sticky;
-  top: 0;
-  z-index: 20;
+  position: relative;
   display: flow-root;
   width: 100%;
   aspect-ratio: 16 / 9;
   overflow: clip;
-  border-radius: .25rem;
-  background: var(--surface);
+  border-radius: var(--radius-md, 12px);
+  background: #000;
+  box-shadow: 0 0 0 1px var(--border-inner);
 }
 
 .media-entry > :deep(.ui-skeleton) {
@@ -991,20 +1169,22 @@ function handleTimestampSeek(ms: number) {
   padding: 0;
   overflow: hidden;
   border: 0;
-  border-radius: .25rem;
-  background: var(--soft);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-2);
 }
 
 .video-title {
-  margin: 1.1rem 0 .45rem;
-  font-size: 1.22rem;
-  line-height: 1.42;
-  letter-spacing: -.01em;
+  margin: .9rem 0 .35rem;
+  font-size: var(--text-title, 1.25rem);
+  font-weight: 600;
+  line-height: 1.38;
+  letter-spacing: -.015em;
+  color: var(--ink);
   overflow-wrap: anywhere;
 }
 
 .detail-title-skeleton {
-  margin-top: 1.1rem;
+  margin-top: .9rem;
 }
 
 .detail-loading-meta {
@@ -1014,7 +1194,7 @@ function handleTimestampSeek(ms: number) {
 }
 
 .uploader-preview {
-  font-size: .82rem;
+  font-size: var(--text-meta, .8125rem);
   color: var(--muted);
 }
 
@@ -1023,26 +1203,30 @@ function handleTimestampSeek(ms: number) {
 }
 
 .detail-content-skeleton {
-  margin: 1.25rem 0;
+  margin: 1rem 0;
 }
 
+/* ── Elevated Compact Resume Prompt ───────────────────────────────── */
 .resume-banner {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: .5rem;
-  padding: .45rem 0;
-  border-bottom: 1px solid var(--line);
-  background: transparent;
-  font-size: .8rem;
+  margin-top: .75rem;
+  padding: .45rem .5rem .45rem .85rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-sm);
+  font-size: var(--text-meta, .8125rem);
 }
 
 .resume-info {
   display: inline-flex;
   align-items: center;
   gap: .4rem;
-  color: var(--muted);
+  color: var(--ink-secondary);
   font-variant-numeric: tabular-nums;
 }
 
@@ -1059,85 +1243,113 @@ function handleTimestampSeek(ms: number) {
 }
 
 .resume-btn {
-  min-height: 2.5rem;
-  padding: .35rem .5rem;
+  min-height: 2rem;
+  padding: .25rem .75rem;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
   color: var(--ink);
   font-weight: 550;
-  font-size: .8rem;
-  text-decoration: underline;
-  text-decoration-color: var(--line);
-  text-underline-offset: .25em;
+  font-size: var(--text-meta, .8125rem);
 }
 
-.resume-btn:hover {
-  background: var(--soft);
-  text-decoration-color: var(--ink);
-}
-
-.resume-btn:active:not(:disabled) {
-  background: var(--soft);
-  opacity: .78;
+.resume-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
 }
 
 .resume-dismiss {
-  width: 2.5rem;
-  min-width: 2.5rem;
-  min-height: 2.5rem;
-  padding: .45rem;
+  width: 2rem;
+  min-width: 2rem;
+  min-height: 2rem;
+  padding: .35rem;
   color: var(--muted);
-}
-
-.resume-dismiss:active:not(:disabled) {
-  background: var(--soft);
-  opacity: .78;
 }
 
 .retry-play-btn {
   margin-top: .5rem;
 }
 
+/* ── Elevated Surface-1 Description Card ──────────────────────────── */
 .description {
-  margin: 1rem 0 .25rem;
-  font-size: .85rem;
+  display: block;
+  margin: .875rem 0 0;
+  padding: .2rem 1rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-sm);
+  font-size: var(--text-body, .875rem);
+  transition: border-color var(--motion-duration) var(--motion-easing);
+}
+
+.description:hover {
+  border-color: var(--border-strong);
+}
+
+.description :deep(.ui-accordion-trigger) {
+  align-items: center;
+  min-height: 2.75rem;
+  padding: .55rem 0;
+  gap: .85rem;
+  color: var(--ink-secondary);
+  font-size: .84rem;
+  font-weight: 450;
+  line-height: 1.5;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.description :deep(.ui-accordion-trigger::after) {
+  content: '展开';
+  font-size: var(--text-meta, .8125rem);
+  font-weight: 500;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.description :deep(.ui-accordion-trigger[aria-expanded="true"]::after) {
+  content: '收起';
+}
+
+.description-panel {
+  padding-bottom: .75rem;
 }
 
 .description p,
 .description-body {
-  margin-top: .75rem;
-  color: var(--muted);
+  margin: .2rem 0 0;
+  color: var(--ink-secondary);
+  font-size: .84375rem;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  line-height: 1.75;
+  line-height: 1.65;
 }
 
 .rich-inline-btn {
-  display: inline;
-  padding: .1rem .25rem;
+  display: inline-flex;
+  align-items: center;
+  padding: .05rem .38rem;
+  margin: 0 .1rem;
   border: 0;
-  border-radius: .2rem;
-  background: transparent;
+  border-radius: var(--radius-xs, 6px);
+  background: var(--surface-2);
   color: var(--ink);
   font: inherit;
   line-height: 1.45;
-  text-decoration: underline;
-  text-decoration-thickness: 1px;
-  text-decoration-color: var(--line);
-  text-underline-offset: .22em;
   cursor: pointer;
-  transition: background var(--motion-duration) var(--motion-easing),
-    text-decoration-color var(--motion-duration) var(--motion-easing),
+  transition:
+    background var(--motion-duration) var(--motion-easing),
     opacity var(--motion-duration) var(--motion-easing);
 }
 
 .rich-inline-btn.is-timestamp {
-  font-size: .92em;
+  font-size: .88em;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
 
 .rich-inline-btn.is-video-ref {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: .88em;
+  font-family: var(--font-mono);
+  font-size: .86em;
   font-variant-numeric: tabular-nums;
 }
 
@@ -1146,13 +1358,13 @@ function handleTimestampSeek(ms: number) {
   color: var(--ink);
   text-decoration: underline;
   text-decoration-thickness: 1px;
-  text-decoration-color: var(--line);
+  text-decoration-color: var(--border-strong);
   text-underline-offset: .22em;
   overflow-wrap: anywhere;
-  border-radius: .15rem;
-  transition: background var(--motion-duration) var(--motion-easing),
-    text-decoration-color var(--motion-duration) var(--motion-easing),
-    opacity var(--motion-duration) var(--motion-easing);
+  border-radius: 4px;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    text-decoration-color var(--motion-duration) var(--motion-easing);
 }
 
 .rich-inline-link::after {
@@ -1165,14 +1377,13 @@ function handleTimestampSeek(ms: number) {
 
 .rich-inline-btn:hover,
 .rich-inline-link:hover {
-  background: var(--soft);
+  background: var(--surface-hover);
   text-decoration-color: var(--ink);
 }
 
 .rich-inline-btn:active,
 .rich-inline-link:active {
-  background: var(--soft);
-  opacity: .72;
+  opacity: .74;
 }
 
 .rich-inline-btn:focus-visible,
@@ -1181,24 +1392,19 @@ function handleTimestampSeek(ms: number) {
   outline-offset: 2px;
 }
 
-.description-panel {
-  display: block;
-  min-width: 0;
-}
-
+/* ── Rounded Surface-2 #Tag Pill Chips ────────────────────────────── */
 .video-tags {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: .15rem .9rem;
-  margin-top: .85rem;
-  padding-top: .55rem;
-  border-top: 1px solid var(--line);
-  min-width: 0;
+  gap: .45rem;
+  margin-top: .75rem;
+  padding-top: .75rem;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .video-tags.is-solo {
-  margin-top: .4rem;
+  margin-top: .25rem;
   padding-top: 0;
   border-top: 0;
 }
@@ -1208,25 +1414,27 @@ function handleTimestampSeek(ms: number) {
   align-items: center;
   gap: .15rem;
   max-width: 100%;
-  min-height: 2.5rem;
-  padding: .25rem .15rem;
-  border: 0;
-  border-radius: .18rem;
-  background: transparent;
-  color: var(--muted);
+  min-height: 1.875rem;
+  padding: .22rem .72rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
+  color: var(--ink-secondary);
   font: inherit;
-  font-size: .78rem;
+  font-size: var(--text-micro, .75rem);
   font-weight: 450;
-  line-height: 1.4;
+  line-height: 1.35;
   text-align: left;
   cursor: pointer;
-  transition: color var(--motion-duration) var(--motion-easing),
+  transition:
+    color var(--motion-duration) var(--motion-easing),
     background var(--motion-duration) var(--motion-easing),
+    border-color var(--motion-duration) var(--motion-easing),
     opacity var(--motion-duration) var(--motion-easing);
 }
 
 .video-tag-hash {
-  opacity: .65;
+  color: var(--muted);
   flex-shrink: 0;
 }
 
@@ -1238,19 +1446,12 @@ function handleTimestampSeek(ms: number) {
 }
 
 .video-tag-link:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
   color: var(--ink);
-  background: transparent;
-}
-
-.video-tag-link:hover .video-tag-text {
-  text-decoration: underline;
-  text-decoration-color: var(--ink);
-  text-underline-offset: .22em;
 }
 
 .video-tag-link:active {
-  background: var(--soft);
-  color: var(--ink);
   opacity: .76;
 }
 
@@ -1259,52 +1460,99 @@ function handleTimestampSeek(ms: number) {
   outline-offset: 2px;
 }
 
+/* ── Mobile & Portrait Watch Layout (<= 999px) ────────────────────── */
 @media (max-width: 999px) {
   .detail-topbar {
-    padding-top: .35rem;
+    min-height: 2.25rem;
+    padding-top: .2rem;
     margin-bottom: .35rem;
   }
 
   .back {
-    margin: 0;
+    margin: 0 0 0 -.35rem;
+  }
+
+  .media-sticky-shell {
+    top: 0;
+  }
+
+  .media-sticky-shell::before {
+    display: none;
   }
 
   .media-entry {
     max-height: 44svh;
     border-radius: 0;
-    border-bottom: 1px solid var(--line);
+    box-shadow: none;
+    border-bottom: 1px solid var(--border-subtle);
   }
 
   .cover {
     border-radius: 0;
   }
+
+  .mobile-tabs {
+    margin-top: .75rem;
+  }
+}
+
+@media (max-width: 750px) {
+  .media-sticky-shell {
+    width: calc(100% + 2.5rem);
+    margin-inline: -1.25rem;
+  }
+}
+
+@media (max-width: 480px) {
+  .media-sticky-shell {
+    width: calc(100% + 1.75rem);
+    margin-inline: -0.875rem;
+  }
 }
 
 @media (max-width: 600px), (pointer: coarse) {
   .description .description-body {
-    line-height: 2.05;
+    line-height: 1.95;
   }
 
   .rich-inline-btn {
-    padding: .24rem .35rem;
-    margin: 0 .06rem;
+    padding: .18rem .42rem;
+    margin: 0 .08rem;
+  }
+
+  .video-tag-link {
+    min-height: 2.25rem;
+    padding: .3rem .8rem;
+  }
+
+  .resume-btn,
+  .resume-dismiss {
+    min-height: 2.5rem;
+  }
+
+  .resume-dismiss {
+    width: 2.5rem;
+    min-width: 2.5rem;
   }
 }
 
 .mobile-tabs {
   display: grid;
   gap: .85rem;
-  margin-top: .75rem;
+  margin-top: .85rem;
 }
 
 .mobile-tab-bar {
   display: flex;
   align-items: center;
   flex-wrap: nowrap;
-  gap: 0;
+  gap: .25rem;
   width: 100%;
   min-width: 0;
-  border-bottom: 1px solid var(--line);
+  padding: .25rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-1);
 }
 
 .mobile-tab {
@@ -1315,48 +1563,33 @@ function handleTimestampSeek(ms: number) {
   justify-content: center;
   gap: .22rem;
   min-width: 0;
-  min-height: 2.75rem;
-  padding: .5rem .2rem;
+  min-height: 2.5rem;
+  padding: .4rem .3rem;
   border: 0;
-  border-radius: 0;
+  border-radius: 9px;
   background: transparent;
   color: var(--muted);
-  font-size: .84rem;
-  font-weight: 450;
+  font-size: var(--text-meta, .8125rem);
+  font-weight: 500;
   white-space: nowrap;
-  transition: color var(--motion-duration) var(--motion-easing);
+  cursor: pointer;
+  transition:
+    color var(--motion-duration) var(--motion-easing),
+    background var(--motion-duration) var(--motion-easing);
 }
 
 .mobile-tab:hover {
-  background: transparent;
   color: var(--ink);
 }
 
 .mobile-tab:active:not(:disabled) {
-  background: var(--soft);
   opacity: .78;
 }
 
 .mobile-tab.is-active {
+  background: var(--surface-2);
   color: var(--ink);
-  font-weight: 550;
-}
-
-.mobile-tab::after {
-  content: '';
-  position: absolute;
-  left: .2rem;
-  right: .2rem;
-  bottom: -1px;
-  height: 1.5px;
-  background: var(--ink);
-  transform: scaleX(0);
-  transform-origin: center;
-  transition: transform var(--motion-duration) var(--motion-easing);
-}
-
-.mobile-tab.is-active::after {
-  transform: scaleX(1);
+  font-weight: 600;
 }
 
 .tab-count {
@@ -1366,10 +1599,10 @@ function handleTimestampSeek(ms: number) {
 }
 
 .tab-dot {
-  width: 4px;
-  height: 4px;
+  width: 5px;
+  height: 5px;
   border-radius: 50%;
-  background: var(--ink);
+  background: var(--accent);
   flex-shrink: 0;
 }
 
@@ -1379,7 +1612,7 @@ function handleTimestampSeek(ms: number) {
 
 .detail-topbar:not(.is-desktop):not(.is-zen) {
   max-width: 48rem;
-  margin: 0 auto .75rem;
+  margin: 0 auto .45rem;
 }
 
 @media (max-height: 760px) and (min-width: 751px) {
@@ -1388,32 +1621,17 @@ function handleTimestampSeek(ms: number) {
   }
 
   .video-title {
-    margin-top: .8rem;
+    margin-top: .75rem;
   }
 }
 
 @media (max-width: 600px) {
   .video-title {
-    font-size: 1.05rem;
+    font-size: 1.0625rem;
   }
 
-  .video-tags {
-    gap: .1rem .75rem;
-  }
-
-  .video-tag-link {
+  .mobile-tab {
     min-height: 2.75rem;
-    padding: .3rem .2rem;
-  }
-
-  .resume-btn,
-  .resume-dismiss {
-    min-height: 2.75rem;
-  }
-
-  .resume-dismiss {
-    width: 2.75rem;
-    min-width: 2.75rem;
   }
 }
 </style>

@@ -2,11 +2,9 @@ import { computed, getCurrentInstance, onBeforeUnmount, onDeactivated, ref, toRa
 import type { NativeServices } from '@/services/NativeServices'
 import { useBlocklistStore } from '@/stores/blocklist'
 import { useFeedStore } from '@/stores/feed'
-import { useMediaStore } from '@/stores/media'
-import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { AppError, type VideoCardModel } from '@/types/app'
-import { CHART_SUBCATEGORIES, FEED_CATEGORIES, type ChartFeedCategory, type FeedCategory, type FeedPageModel } from '@/types/feed'
+import { FEED_CATEGORIES, type FeedCategory, type FeedPageModel } from '@/types/feed'
 import type { HomePageViewModel, HomeVideoView } from '@/pages/home/types'
 
 const APPEND_CHUNK_SIZE = 2
@@ -18,8 +16,6 @@ export function useHomePage(services: NativeServices, navigate: (path: string) =
   const store = useFeedStore()
   const blocklistStore = useBlocklistStore()
   const settingsStore = useSettingsStore()
-  const queueStore = useQueueStore()
-  const mediaStore = useMediaStore()
   const queryCategory = ref<FeedCategory | null>(null)
   const refreshingCategory = ref<FeedCategory | null>(null)
   const loadingMoreCategory = ref<FeedCategory | null>(null)
@@ -125,21 +121,16 @@ export function useHomePage(services: NativeServices, navigate: (path: string) =
   const ALL_CATEGORIES = new Set<FeedCategory>([
     'rcmd',
     'popular',
-    'weekly',
-    'rank_music',
-    'rank_cover',
+    'rank_anime',
+    'rank_game',
+    'rank_knowledge',
+    'rank_tech',
     'music',
-    'cover',
-    'performance',
-    'live',
+    'rank_life',
   ])
 
   function isValidFeedCategory(value: unknown): value is FeedCategory {
     return typeof value === 'string' && ALL_CATEGORIES.has(value as FeedCategory)
-  }
-
-  function isChartCategory(value: FeedCategory): value is ChartFeedCategory {
-    return value === 'popular' || value === 'weekly' || value === 'rank_music' || value === 'rank_cover'
   }
 
   function preferredSavedCategory(): FeedCategory {
@@ -238,13 +229,6 @@ export function useHomePage(services: NativeServices, navigate: (path: string) =
         await actions.ensureLoaded(fallback)
       }
     },
-    async exitChartView() {
-      queryCategory.value = null
-      store.setCategory('rcmd')
-      inlineError.value = null
-      loadMoreError.value = null
-      await actions.ensureLoaded('rcmd')
-    },
     async selectCategory(category: FeedCategory) {
       cancelPendingAppend(true)
       const keepCategoriesVisible = settingsStore.settings.showHomeCategories
@@ -270,29 +254,6 @@ export function useHomePage(services: NativeServices, navigate: (path: string) =
       loadMoreError.value = null
       await actions.ensureLoaded(category)
       if (persist) await persist
-    },
-    playChart() {
-      const category = resolveActiveCategory()
-      const items = store.bucket(category).items.slice(0, 20)
-      if (!items.length) return
-      const queueItems = items.map((video) => ({
-        videoId: video.videoId,
-        partId: '',
-        title: video.title,
-        authorName: video.authorName,
-        authorId: video.authorId ?? undefined,
-        coverId: video.coverId,
-        durationMs: video.durationMs,
-      }))
-      queueStore.setQueue(queueItems, 0)
-      const first = items[0]!
-      mediaStore.remember({
-        mediaKey: first.videoId,
-        title: first.title,
-        authorName: first.authorName,
-        coverUrl: first.coverId,
-      })
-      navigate(`/video/${encodeURIComponent(first.videoId)}`)
     },
     async refresh() {
       cancelPendingAppend(true)
@@ -386,14 +347,9 @@ export function useHomePage(services: NativeServices, navigate: (path: string) =
     const videos: HomeVideoView[] = bucket.items
       .filter((item) => !blocklistStore.isVideoBlocked(item))
       .map(mapVideoView)
-    const chartMode = isChartCategory(category)
     return {
       activeCategory: category,
-      activePrimaryCategory: chartMode ? 'popular' : category,
       categories: FEED_CATEGORIES,
-      chartMode,
-      chartSubcategories: CHART_SUBCATEGORIES,
-      chartLabel: bucket.chartLabel,
       showHomeCategories: settingsStore.settings.showHomeCategories,
       status: bucket.status,
       videos,

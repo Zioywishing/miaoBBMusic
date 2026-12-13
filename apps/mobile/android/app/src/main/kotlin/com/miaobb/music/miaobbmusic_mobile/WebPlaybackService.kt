@@ -40,6 +40,71 @@ class WebPlaybackService : Service() {
         private const val ACTION_CMD_PLAY = "com.miaobb.music.miaobbmusic_mobile.action.PLAY"
         private const val ACTION_CMD_PAUSE = "com.miaobb.music.miaobbmusic_mobile.action.PAUSE"
         private const val ACTION_CMD_NEXT = "com.miaobb.music.miaobbmusic_mobile.action.NEXT"
+
+        @Volatile
+        private var activeService: WebPlaybackService? = null
+
+        @Volatile
+        private var foregroundActive = false
+
+        @Volatile
+        private var startDispatched = false
+
+        @Volatile
+        private var pendingDetach = false
+
+        @Volatile
+        private var latestState: Map<String, Any?>? = null
+
+        fun isAlreadyStarted(): Boolean = foregroundActive || startDispatched
+
+        fun requestDetach() {
+            latestState = null
+            val svc = activeService
+            if (svc != null && foregroundActive && !startDispatched) {
+                pendingDetach = false
+                svc.detachAndStop()
+            } else if (startDispatched) {
+                // Never call Context.stopService() while a startForegroundService() is in flight!
+                // Let onStartCommand() satisfy Android 12+ startForeground() first, then stop cleanly.
+                pendingDetach = true
+            } else if (svc != null) {
+                pendingDetach = true
+                svc.detachAndStop()
+            }
+        }
+
+        fun syncAttachedState(appContext: Context, raw: Map<*, *>) {
+            val snapshot = HashMap<String, Any?>(raw.size)
+            for ((k, v) in raw) {
+                if (k is String) snapshot[k] = v
+            }
+            if (snapshot["attached"] != true) {
+                requestDetach()
+                return
+            }
+            pendingDetach = false
+            latestState = snapshot
+
+            val svc = activeService
+            if (svc != null && foregroundActive) {
+                svc.applyStateSnapshot(snapshot, promoteForeground = false)
+                return
+            }
+            if (startDispatched) {
+                // Pending onStartCommand will pick up latestState automatically.
+                return
+            }
+            val update = Intent(appContext, WebPlaybackService::class.java).apply {
+                putExtra("attached", true)
+            }
+            startDispatched = true
+            try {
+                appContext.startForegroundService(update)
+            } catch (_: Throwable) {
+                startDispatched = false
+            }
+        }
     }
 
     private lateinit var session: MediaSession
@@ -65,8 +130,8 @@ class WebPlaybackService : Service() {
     private var currentAttached = false
     private var currentPlaying = false
     private var currentBuffering = false
-    private var currentTitle = "MiaoMusic"
-    private var currentArtist = "MiaoMusic"
+    private var currentTitle = "MiaoBili"
+    private var currentArtist = "MiaoBili"
     private var currentPositionMs = 0L
     private var currentDurationMs = 0L
     private var currentPlaybackRate = 1f
@@ -78,13 +143,14 @@ class WebPlaybackService : Service() {
     override fun onCreate() {
         super.onCreate()
         destroyed = false
+        activeService = this
         notificationManager = getSystemService(NotificationManager::class.java)
         notificationManager?.createNotificationChannel(
             NotificationChannel(CHANNEL_ID, "媒体播放", NotificationManager.IMPORTANCE_LOW).apply {
                 setShowBadge(false)
             },
         )
-        session = MediaSession(this, "MiaoMusic Web").apply {
+        session = MediaSession(this, "MiaoBili Web").apply {
             setCallback(object : MediaSession.Callback() {
                 override fun onPlay() {
                     NativeTools.command("play")
@@ -134,28 +200,51 @@ class WebPlaybackService : Service() {
             }
         }
 
-        if (intent?.getBooleanExtra("attached", false) != true) {
-            currentAttached = false
-            currentPlaying = false
-            setNoisyListening(false)
-            releaseWakeLock()
-            stopSelf()
+        val state = latestState
+        val shouldDetach = pendingDetach || state == null || intent?.getBooleanExtra("attached", false) != true
+        if (shouldDetach) {
+            // Always satisfy Android 12+ startForegroundService() contract before stopping.
+            if (startDispatched || !foregroundActive) {
+                runCatching { startForeground(NOTIFICATION_ID, buildNotification()) }
+                foregroundActive = true
+            }
+            startDispatched = false
+            pendingDetach = false
+            detachAndStop()
             return START_NOT_STICKY
         }
 
-        currentAttached = true
-        currentPlaying = intent.getBooleanExtra("playing", false)
-        currentBuffering = intent.getBooleanExtra("buffering", false)
-        currentTitle = intent.getStringExtra("title")?.trim().orEmpty().ifEmpty { "MiaoMusic" }
-        currentArtist = intent.getStringExtra("artist")?.trim().orEmpty().ifEmpty { "MiaoMusic" }
-        currentPositionMs = intent.getLongExtra("positionMs", 0L).coerceAtLeast(0L)
-        currentDurationMs = intent.getLongExtra("durationMs", 0L).coerceAtLeast(0L)
-        val rawRate = intent.getFloatExtra("playbackRate", 1f)
-        currentPlaybackRate = if (rawRate.isFinite()) rawRate.coerceIn(0.25f, 4.0f) else 1f
-        currentCanPrev = intent.getBooleanExtra("canPrev", false)
-        currentCanNext = intent.getBooleanExtra("canNext", false)
+        applyStateSnapshot(state, promoteForeground = true)
+        return START_NOT_STICKY
+    }
 
-        val nextCoverUrl = intent.getStringExtra("coverUrl")?.trim().orEmpty()
+    private fun detachAndStop() {
+        currentAttached = false
+        currentPlaying = false
+        setNoisyListening(false)
+        releaseWakeLock()
+        if (foregroundActive) {
+            foregroundActive = false
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        }
+        stopSelf()
+    }
+
+    private fun applyStateSnapshot(state: Map<String, Any?>, promoteForeground: Boolean) {
+        if (destroyed) return
+        currentAttached = true
+        currentPlaying = state["playing"] == true
+        currentBuffering = state["buffering"] == true
+        currentTitle = (state["title"] as? String)?.trim().orEmpty().ifEmpty { "MiaoBili" }
+        currentArtist = (state["artist"] as? String)?.trim().orEmpty().ifEmpty { "MiaoBili" }
+        currentPositionMs = ((state["positionMs"] as? Number)?.toLong() ?: 0L).coerceAtLeast(0L)
+        currentDurationMs = ((state["durationMs"] as? Number)?.toLong() ?: 0L).coerceAtLeast(0L)
+        val rawRate = (state["playbackRate"] as? Number)?.toFloat() ?: 1f
+        currentPlaybackRate = if (rawRate.isFinite()) rawRate.coerceIn(0.25f, 4.0f) else 1f
+        currentCanPrev = state["canPrev"] == true
+        currentCanNext = state["canNext"] == true
+
+        val nextCoverUrl = (state["coverUrl"] as? String)?.trim().orEmpty()
         if (nextCoverUrl != currentCoverUrl) {
             currentCoverUrl = nextCoverUrl
             cachedCoverBitmap = null
@@ -176,8 +265,14 @@ class WebPlaybackService : Service() {
             releaseWakeLock()
         }
 
-        startForeground(NOTIFICATION_ID, buildNotification())
-        return START_NOT_STICKY
+        val notification = buildNotification()
+        if (promoteForeground || !foregroundActive || startDispatched) {
+            startForeground(NOTIFICATION_ID, notification)
+            foregroundActive = true
+            startDispatched = false
+        } else {
+            notificationManager?.notify(NOTIFICATION_ID, notification)
+        }
     }
 
     private fun applyMediaSessionMetadata() {
@@ -341,7 +436,7 @@ class WebPlaybackService : Service() {
                 connectTimeout = COVER_TIMEOUT_MS
                 readTimeout = COVER_TIMEOUT_MS
                 instanceFollowRedirects = false
-                setRequestProperty("User-Agent", "MiaoMusic/1.0")
+                setRequestProperty("User-Agent", "MiaoBili/1.0")
             }
             if (connection.responseCode !in 200..299) return null
             if (connection.contentLength > MAX_COVER_BYTES) return null
@@ -452,6 +547,12 @@ class WebPlaybackService : Service() {
 
     override fun onDestroy() {
         destroyed = true
+        if (activeService === this) {
+            activeService = null
+        }
+        foregroundActive = false
+        startDispatched = false
+        pendingDetach = false
         currentAttached = false
         currentPlaying = false
         coverGeneration.incrementAndGet()

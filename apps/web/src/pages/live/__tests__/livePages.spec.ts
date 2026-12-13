@@ -5,6 +5,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { defineComponent } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
+import { buildCommandItems } from '@/components/command/commandRegistry'
 import { encodeLivePacket, LIVE_WS_OP_NOTIFICATION, type LiveDanmakuClientOptions } from '@/playback/LiveDanmakuClient'
 import LivePageView from '@/pages/live/components/LivePageView.vue'
 import LiveRoomView from '@/pages/live/components/LiveRoomView.vue'
@@ -213,5 +214,81 @@ describe('Sprint 13 Bilibili Live Hub (/live) & Live Room (/live/:roomId)', () =
     search.actions.setQuery('https://live.bilibili.com/21452505?from=share')
     await search.actions.submitForm()
     expect(visited).toEqual(['/live/21452505'])
+  })
+
+  it('syncs playerStore.liveActive/liveFullscreen on room lifecycle and hides VOD playback:toggle in CommandPalette on /live/:roomId (UX1-01, UX1-02)', async () => {
+    const { services } = await setup()
+    const playerStore = usePlayerStore()
+    let roomApi!: ReturnType<typeof useLiveRoomPage>
+    const Host = defineComponent({
+      setup() {
+        roomApi = useLiveRoomPage(services, 21452505, () => undefined, {
+          webSocketCtor: FakeLiveSocket as unknown as LiveDanmakuClientOptions['webSocketCtor'],
+          heartbeatIntervalMs: 5_000,
+        })
+        return () => null
+      },
+    })
+    const hostWrapper = mount(Host)
+    await roomApi.actions.load()
+
+    expect(playerStore.liveActive).toBe(true)
+    expect(playerStore.liveFullscreen).toBe(false)
+    await roomApi.actions.toggleFullscreen()
+    expect(playerStore.liveFullscreen).toBe(true)
+
+    const liveCmds = buildCommandItems({
+      query: '',
+      currentPath: '/live/21452505',
+      themeMode: 'dark',
+      hasSession: true,
+      playing: false,
+      canNext: true,
+      audioFocusMode: false,
+      danmakuEnabled: true,
+      subtitleEnabled: true,
+      sleepTimerMode: 'off',
+      sleepTimerFormatted: '',
+      navigate: () => undefined,
+      setThemeMode: () => undefined,
+      togglePlayback: () => undefined,
+      playNext: () => undefined,
+      toggleAudioFocus: () => undefined,
+      toggleDanmaku: () => undefined,
+      toggleSubtitles: () => undefined,
+      selectSleepTimer: () => undefined,
+      openPlugins: () => undefined,
+    })
+    expect(liveCmds.some((c) => c.id === 'playback:toggle')).toBe(false)
+    expect(liveCmds.some((c) => c.id === 'playback:next')).toBe(false)
+
+    // Live plaza (/live) still allows controlling background VOD
+    const plazaCmds = buildCommandItems({
+      query: '',
+      currentPath: '/live',
+      themeMode: 'dark',
+      hasSession: true,
+      playing: false,
+      canNext: true,
+      audioFocusMode: false,
+      danmakuEnabled: true,
+      subtitleEnabled: true,
+      sleepTimerMode: 'off',
+      sleepTimerFormatted: '',
+      navigate: () => undefined,
+      setThemeMode: () => undefined,
+      togglePlayback: () => undefined,
+      playNext: () => undefined,
+      toggleAudioFocus: () => undefined,
+      toggleDanmaku: () => undefined,
+      toggleSubtitles: () => undefined,
+      selectSleepTimer: () => undefined,
+      openPlugins: () => undefined,
+    })
+    expect(plazaCmds.some((c) => c.id === 'playback:toggle')).toBe(true)
+
+    hostWrapper.unmount()
+    expect(playerStore.liveActive).toBe(false)
+    expect(playerStore.liveFullscreen).toBe(false)
   })
 })

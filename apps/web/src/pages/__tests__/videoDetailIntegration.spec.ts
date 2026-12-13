@@ -369,7 +369,7 @@ describe('VideoDetailPage <-> Persistent Global MediaPlayer integration', () => 
         expect(wrapper.findComponent(MiniPlayerBar).exists()).toBe(true)
       })
 
-      await wrapper.get('.mini-player-bar [aria-label="下一首"]').trigger('click')
+      await wrapper.get('.mini-player-bar [aria-label="下一个"]').trigger('click')
       await vi.waitFor(() => {
         expect(playerStore.session?.videoId).toBe('video-2')
       })
@@ -529,37 +529,19 @@ describe('VideoDetailPage <-> Persistent Global MediaPlayer integration', () => 
       wrapper.unmount()
     }
   })
-  it('starts and stops Similar Radio through MediaPlayer -> PlayerQueuePanel with strictly ONE video.related RPC call (Sprint 6)', async () => {
-    const { wrapper, pinia, relatedSpy } = await mountAppHost('/video/video-1')
+  it('omits Similar Radio entry in PlayerQueuePanel (CUT-12)', async () => {
+    const { wrapper, pinia } = await mountAppHost('/video/video-1')
     try {
       const playerStore = usePlayerStore(pinia)
-      const queueStore = useQueueStore(pinia)
       await vi.waitFor(() => {
         expect(playerStore.dockHost).not.toBeNull()
         expect(playerStore.session?.videoId).toBe('video-1')
       })
 
-      // Clear initial VideoDetailPage related load so we strictly count the Radio start call
-      relatedSpy.mockClear()
-
       await wrapper.get('[aria-label="播放器设置"]').trigger('click')
       await wrapper.get('[aria-label="播放队列"]').trigger('click')
-      await wrapper.get('.plugin-panel [aria-label="开启相似电台"]').trigger('click')
-
-      await vi.waitFor(() => {
-        expect(queueStore.radioActive).toBe(true)
-        expect(queueStore.items.length).toBeGreaterThan(1)
-        expect(wrapper.find('[data-testid="player-radio-banner"]').exists()).toBe(true)
-      })
-      // Strictly 1 video.related call (no duplicate call from PlayerQueuePanel!)
-      expect(relatedSpy).toHaveBeenCalledTimes(1)
-      expect(relatedSpy).toHaveBeenCalledWith('video-1')
-
-      await wrapper.get('[data-testid="player-radio-banner"] [aria-label="退出电台"]').trigger('click')
-      await vi.waitFor(() => {
-        expect(queueStore.radioActive).toBe(false)
-        expect(wrapper.find('[data-testid="player-radio-banner"]').exists()).toBe(false)
-      })
+      expect(wrapper.find('.plugin-panel [aria-label="开启相似电台"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="player-radio-banner"]').exists()).toBe(false)
     } finally {
       wrapper.unmount()
     }

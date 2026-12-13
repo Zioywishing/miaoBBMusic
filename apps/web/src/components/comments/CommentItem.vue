@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ChevronDown, ChevronUp, Heart, MessageSquare, ThumbsUp } from '@lucide/vue'
 import { parseCommentRichText } from '@/components/comments/richText'
 import { copyTextToClipboard } from '@/utils/clipboard'
@@ -148,6 +148,24 @@ watch(
 )
 
 const isReplyOpen = computed(() => props.activeReplyParent === props.comment.rpid)
+const replyFormRef = ref<HTMLFormElement | null>(null)
+
+watch(isReplyOpen, (open) => {
+  if (!open) return
+  void nextTick(() => {
+    const form = replyFormRef.value
+    if (!form) return
+    if (typeof form.scrollIntoView === 'function') {
+      try {
+        form.scrollIntoView({ block: 'center', behavior: 'instant' as ScrollBehavior })
+      } catch {
+        form.scrollIntoView({ block: 'center' })
+      }
+    }
+    const textarea = form.querySelector<HTMLTextAreaElement>('textarea.reply-textarea')
+    textarea?.focus({ preventScroll: true })
+  })
+})
 
 const visibleReplies = computed<CommentModel[]>(() => {
   if (props.isSubReply) return []
@@ -192,6 +210,25 @@ function handleOpenUser() {
 
 function onReplyInput(event: Event) {
   emit('update:replyDraft', (event.target as HTMLTextAreaElement).value)
+}
+
+function onReplyFocus(event: FocusEvent) {
+  if (typeof window === "undefined" || window.innerWidth > 999) return
+  const target = event.target as HTMLElement | null
+  if (!target || typeof target.getBoundingClientRect !== "function") return
+  const sticky = document.querySelector<HTMLElement>(".media-sticky-shell, .media-entry")
+  const stickyBottom = sticky ? sticky.getBoundingClientRect().bottom : 0
+  const rect = target.getBoundingClientRect()
+  if (rect.top < stickyBottom + 12 || rect.bottom > window.innerHeight - 16) {
+    const scrollTarget = replyFormRef.value ?? target
+    if (typeof scrollTarget.scrollIntoView === "function") {
+      try {
+        scrollTarget.scrollIntoView({ block: "center", behavior: "instant" as ScrollBehavior })
+      } catch {
+        scrollTarget.scrollIntoView({ block: "center" })
+      }
+    }
+  }
 }
 
 function formatCompactCount(count: number): string {
@@ -320,11 +357,15 @@ function formatRelativeTime(ctime: number): string {
       </p>
 
       <footer class="comment-meta">
-        <span v-if="relativeTimeLabel" class="meta-text">{{ relativeTimeLabel }}</span>
-        <span v-if="showBadges && locationLabel" class="meta-text">{{ locationLabel }}</span>
+        <span v-if="relativeTimeLabel || (showBadges && locationLabel)" class="meta-stamp">
+          <span v-if="relativeTimeLabel" class="meta-text">{{ relativeTimeLabel }}</span>
+          <span v-if="relativeTimeLabel && showBadges && locationLabel" class="meta-dot" aria-hidden="true">·</span>
+          <span v-if="showBadges && locationLabel" class="meta-text">{{ locationLabel }}</span>
+        </span>
+        <div class="meta-actions">
         <button
           type="button"
-          class="action-btn"
+          class="action-btn like-btn"
           :class="{ active: comment.liked }"
           :aria-pressed="comment.liked"
           :aria-label="comment.liked ? '取消点赞评论' : '点赞评论'"
@@ -336,7 +377,7 @@ function formatRelativeTime(ctime: number): string {
         </button>
         <button
           type="button"
-          class="action-btn"
+          class="action-btn reply-btn"
           :class="{ active: isReplyOpen }"
           :aria-expanded="isReplyOpen"
           aria-label="回复评论"
@@ -388,10 +429,12 @@ function formatRelativeTime(ctime: number): string {
             </button>
           </span>
         </template>
+        </div>
       </footer>
 
       <form
         v-if="isReplyOpen"
+        ref="replyFormRef"
         class="reply-composer"
         @submit.prevent="emit('submitReply')"
       >
@@ -404,6 +447,7 @@ function formatRelativeTime(ctime: number): string {
           :aria-label="`回复 ${comment.memberName}`"
           :disabled="replyPosting"
           @input="onReplyInput"
+          @focus="onReplyFocus"
           @keydown.escape.stop.prevent="emit('cancelReply')"
           @keydown.ctrl.enter.stop.prevent="emit('submitReply')"
           @keydown.meta.enter.stop.prevent="emit('submitReply')"
@@ -501,19 +545,39 @@ function formatRelativeTime(ctime: number): string {
 <style scoped>
 .comment-item {
   display: grid;
-  grid-template-columns: 2.25rem minmax(0, 1fr);
-  gap: .75rem;
-  padding: 1rem 0;
-  border-bottom: 1px solid var(--line);
-  contain: layout style;
-  overflow-clip-margin: 6px;
+  grid-template-columns: 2rem minmax(0, 1fr);
+  gap: .65rem;
+  padding: .85rem .15rem;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .comment-item.is-sub {
   grid-template-columns: 1.65rem minmax(0, 1fr);
-  gap: .55rem;
+  gap: .5rem;
   padding: .55rem 0;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.comment-item.is-sub .reply-btn svg {
+  display: none;
+}
+
+.comment-item.is-sub .comment-meta {
+  gap: .15rem .3rem;
+  font-size: .72rem;
+}
+
+.comment-item.is-sub .meta-actions {
+  gap: .2rem;
+}
+
+.comment-item.is-sub .action-btn {
+  padding: .2rem .22rem;
+}
+
+.comment-item.is-sub .action-btn {
+  gap: .2rem;
+  padding: .2rem .25rem;
 }
 
 .comment-item.is-sub:last-of-type {
@@ -521,16 +585,19 @@ function formatRelativeTime(ctime: number): string {
 }
 
 .avatar-btn {
-  width: 2.25rem;
-  height: 2.25rem;
-  min-height: 2.25rem;
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  min-height: 2rem;
   padding: 0;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border-inner);
   border-radius: 50%;
   overflow: hidden;
-  background: var(--soft);
+  background: var(--surface-2);
   color: var(--muted);
   flex-shrink: 0;
+  cursor: pointer;
 }
 
 .avatar-btn.is-sub {
@@ -547,7 +614,7 @@ function formatRelativeTime(ctime: number): string {
 }
 
 .avatar-fallback {
-  font-size: .78rem;
+  font-size: .74rem;
   font-weight: 600;
   line-height: 1;
 }
@@ -555,82 +622,100 @@ function formatRelativeTime(ctime: number): string {
 .comment-body {
   min-width: 0;
   display: grid;
-  gap: .35rem;
+  gap: .3rem;
 }
 
 .comment-header {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
-  gap: .4rem;
+  align-items: center;
+  gap: .35rem;
 }
 
 .author-name {
-  min-height: 1.5rem;
+  min-height: 1.35rem;
   padding: 0;
   border: 0;
   border-radius: 0;
   background: transparent;
   color: var(--ink);
-  font-size: .84rem;
-  font-weight: 550;
+  font-size: var(--text-meta, .8125rem);
+  font-weight: 600;
   text-align: left;
+  cursor: pointer;
 }
 
 .author-name:hover:not(:disabled) {
   background: transparent;
   text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: .2em;
 }
 
 .tag-up {
-  font-size: .68rem;
+  display: inline-flex;
+  align-items: center;
+  padding: .06rem .38rem;
+  border-radius: var(--radius-xs, 6px);
+  background: var(--surface-2);
+  color: var(--ink-secondary);
+  font-size: .6875rem;
   font-weight: 600;
-  color: var(--ink);
-  letter-spacing: .04em;
-  background: var(--soft);
-  padding: .04rem .3rem;
-  border-radius: .2rem;
-  line-height: 1.4;
+  letter-spacing: .02em;
+  line-height: 1.35;
 }
 
 .tag-pin {
-  font-size: .7rem;
+  display: inline-flex;
+  align-items: center;
+  padding: .06rem .38rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs, 6px);
+  background: var(--surface-2);
+  color: var(--ink-secondary);
+  font-size: .6875rem;
   font-weight: 550;
-  color: var(--ink);
-  letter-spacing: .02em;
+  line-height: 1.35;
 }
 
 .tag-lv {
-  font-size: .7rem;
+  display: inline-flex;
+  align-items: center;
+  padding: .05rem .32rem;
+  border-radius: var(--radius-xs, 6px);
+  background: var(--surface-2);
   color: var(--muted);
+  font-size: .6875rem;
   font-variant-numeric: tabular-nums;
+  line-height: 1.35;
 }
 
 .comment-message {
-  font-size: .88rem;
-  line-height: 1.65;
+  margin: 0;
+  font-size: .84375rem;
+  line-height: 1.58;
   color: var(--ink);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
-.seg-text {
-  white-space: pre-wrap;
+.comment-item.is-sub .comment-message {
+  font-size: var(--text-meta, .8125rem);
+  color: var(--ink-secondary);
 }
 
 .seg-emote {
   display: inline-block;
   width: auto;
   height: 1.35em;
-  max-width: 3.5rem;
-  max-height: 2.25rem;
-  object-fit: contain;
-  vertical-align: -0.22em;
-  margin: 0 .1em;
+  vertical-align: -.25em;
+  margin: 0 .08em;
 }
 
 .seg-emote.is-large {
-  height: 2.15rem;
+  height: 2.35em;
+  vertical-align: -.45em;
+  margin: .12em .14em;
 }
 
 .seg-emote-fallback {
@@ -643,94 +728,65 @@ function formatRelativeTime(ctime: number): string {
   font-weight: 550;
 }
 
-.timestamp-jump {
+.timestamp-jump,
+.video-ref-jump {
   display: inline-flex;
   align-items: center;
-  min-height: 0;
-  padding: 0 .15rem;
-  margin: 0 .05rem;
+  min-height: 1.4rem;
+  padding: .04rem .38rem;
+  margin: 0 .1em;
   border: 0;
-  border-radius: .15rem;
-  background: transparent;
+  border-radius: var(--radius-xs, 6px);
+  background: var(--surface-2);
   color: var(--ink);
-  font-size: .85em;
+  font-size: .82em;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
-  line-height: 1.45;
-  text-decoration: underline;
-  text-decoration-color: var(--line);
-  text-underline-offset: .22em;
+  line-height: 1.35;
   vertical-align: baseline;
-  transition: text-decoration-color var(--motion-duration) var(--motion-easing), background var(--motion-duration) var(--motion-easing);
-}
-
-.timestamp-jump:hover {
-  background: var(--soft);
-  text-decoration-color: var(--ink);
-}
-
-.timestamp-jump:active:not(:disabled) {
-  background: var(--soft);
-  opacity: .78;
+  cursor: pointer;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing);
 }
 
 .video-ref-jump {
-  display: inline;
-  padding: .08rem .22rem;
-  border: 0;
-  border-radius: .2rem;
-  background: transparent;
-  color: var(--ink);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: .88em;
-  font-variant-numeric: tabular-nums;
-  line-height: 1.45;
-  text-decoration: underline;
-  text-decoration-thickness: 1px;
-  text-decoration-color: var(--line);
-  text-underline-offset: .22em;
-  cursor: pointer;
+  font-family: var(--font-mono);
 }
 
+.timestamp-jump:hover,
 .video-ref-jump:hover {
-  background: var(--soft);
-  text-decoration-color: var(--ink);
+  background: var(--surface-hover);
 }
 
-.video-ref-jump:active:not(:disabled) {
-  background: var(--soft);
-  opacity: .72;
+.timestamp-jump:active,
+.video-ref-jump:active {
+  opacity: .76;
 }
 
-.copy-btn {
-  min-width: 4.5em;
-  justify-content: center;
-}
-
-.copy-btn.is-copied {
-  color: var(--ink);
-  font-weight: 550;
-}
-
-.copy-btn.is-copy-failed {
-  color: var(--error, #b44137);
+.timestamp-jump:focus-visible,
+.video-ref-jump:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }
 
 .comment-pictures {
   display: flex;
   flex-wrap: wrap;
-  gap: .5rem;
+  gap: .45rem;
   margin-top: .15rem;
 }
 
 .picture-thumb {
-  width: 5.5rem;
-  height: 5.5rem;
-  min-height: 5.5rem;
+  width: 5.25rem;
+  height: 5.25rem;
+  min-height: 5.25rem;
   padding: 0;
-  border: 1px solid var(--line);
-  border-radius: var(--ui-radius, .25rem);
+  border: 1px solid var(--border-inner);
+  border-radius: 8px;
   overflow: hidden;
-  background: var(--soft);
+  background: var(--surface-2);
+  cursor: pointer;
 }
 
 .picture-thumb img {
@@ -743,57 +799,94 @@ function formatRelativeTime(ctime: number): string {
 .up-liked-note {
   display: inline-flex;
   align-items: center;
-  gap: .25rem;
-  margin-top: -.05rem;
+  gap: .28rem;
+  width: fit-content;
+  margin: .05rem 0 0;
+  padding: .12rem .5rem;
+  border: 0;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
   color: var(--muted);
   font-size: .72rem;
   font-weight: 500;
-  line-height: 1.4;
+  line-height: 1.35;
 }
 
 .up-liked-icon {
   width: .72rem;
   height: .72rem;
+  color: var(--accent);
   flex-shrink: 0;
-  opacity: .85;
 }
 
+/* ── Single-Row Comment Footer (No orphan wraps at 320px) ─────────── */
 .comment-meta {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: .15rem .75rem;
-  font-size: .75rem;
+  flex-wrap: wrap;
+  gap: .15rem .35rem;
+  min-width: 0;
+  margin-top: .1rem;
+  font-size: var(--text-micro, .75rem);
   color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.meta-stamp {
+  display: inline-flex;
+  align-items: center;
+  gap: .25rem;
+  min-width: 0;
+  white-space: nowrap;
+  flex: 0 0 auto;
 }
 
 .meta-text {
+  flex-shrink: 0;
+  white-space: nowrap;
   font-variant-numeric: tabular-nums;
+}
+
+.meta-dot {
+  color: var(--ink-tertiary);
+  flex-shrink: 0;
+}
+
+.meta-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: .15rem;
+  flex-shrink: 0;
 }
 
 .action-btn {
   display: inline-flex;
   align-items: center;
-  gap: .3rem;
-  min-height: 2.5rem;
-  padding: .25rem .45rem;
-  margin: -.35rem 0 -.35rem -.35rem;
+  gap: .25rem;
+  min-height: 2rem;
+  padding: .2rem .4rem;
   border: 0;
-  border-radius: var(--ui-radius, .25rem);
+  border-radius: var(--radius-xs, 6px);
   background: transparent;
   color: var(--muted);
-  font-size: .76rem;
+  font-size: var(--text-micro, .75rem);
   font-variant-numeric: tabular-nums;
-  transition: background var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    color var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing);
 }
 
 .action-btn:hover:not(:disabled) {
-  background: var(--soft);
+  background: var(--surface-2);
   color: var(--ink);
 }
 
 .action-btn:active:not(:disabled) {
-  background: var(--soft);
+  background: var(--surface-hover);
   opacity: .78;
 }
 
@@ -802,21 +895,82 @@ function formatRelativeTime(ctime: number): string {
   font-weight: 600;
 }
 
-.action-btn svg {
-  width: .9rem;
-  height: .9rem;
+.like-btn.active {
+  color: var(--accent-ink);
 }
 
+.like-btn.active svg {
+  color: var(--accent);
+}
+
+.action-btn svg {
+  width: .82rem;
+  height: .82rem;
+  flex-shrink: 0;
+}
+
+.copy-btn {
+  min-width: 2.6em;
+  justify-content: center;
+}
+
+.copy-btn.is-copied {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.copy-btn.is-copy-failed {
+  color: var(--danger);
+}
+
+.delete-btn:hover:not(:disabled),
+.delete-confirm-btn {
+  color: var(--danger);
+}
+
+.delete-confirm-btn:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.delete-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: .15rem;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ── Rounded Surface-2 Sub-Reply Composer ─────────────────────────── */
 .reply-composer {
   display: grid;
   gap: .45rem;
   margin-top: .35rem;
-  padding: .25rem 0;
+  padding: .6rem .75rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-2);
   min-width: 0;
+  transition: border-color var(--motion-duration) var(--motion-easing);
+}
+
+.reply-composer:focus-within {
+  border-color: var(--border-strong);
 }
 
 .reply-context-hint {
-  font-size: .74rem;
+  margin: 0;
+  font-size: var(--text-micro, .75rem);
   color: var(--muted);
   line-height: 1.4;
   overflow: hidden;
@@ -828,41 +982,47 @@ function formatRelativeTime(ctime: number): string {
   display: block;
   width: 100%;
   min-width: 0;
-  min-height: 3.25rem;
-  padding: .45rem 0;
+  min-height: 3rem;
+  padding: .2rem 0;
   border: 0;
-  border-bottom: 1px solid var(--line);
   border-radius: 0;
   background: transparent;
   color: var(--ink);
   font: inherit;
-  font-size: .84rem;
-  line-height: 1.55;
+  font-size: var(--text-body, .875rem);
+  line-height: 1.5;
   resize: vertical;
-  transition: border-color var(--motion-duration) var(--motion-easing);
+}
+
+.reply-textarea::placeholder {
+  color: var(--ink-tertiary);
 }
 
 .reply-textarea:focus {
   outline: none;
-  border-bottom-color: var(--ink);
 }
 
 .reply-composer-actions {
   display: flex;
   justify-content: flex-end;
   align-items: center;
-  gap: .5rem;
+  gap: .4rem;
+  padding-top: .35rem;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .reply-submit {
-  font-size: .82rem;
+  min-height: 2rem;
+  padding: .25rem .85rem;
+  font-size: var(--text-meta, .8125rem);
 }
 
+/* ── Sub-Replies Thread Guide ─────────────────────────────────────── */
 .sub-replies {
-  margin-top: .4rem;
-  margin-left: .2rem;
-  padding: .1rem 0 .15rem .9rem;
-  border-left: 1px solid var(--line);
+  margin-top: .45rem;
+  margin-left: .1rem;
+  padding: .1rem 0 .15rem .75rem;
+  border-left: 2px solid var(--border-strong);
   background: transparent;
 }
 
@@ -881,7 +1041,7 @@ function formatRelativeTime(ctime: number): string {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: .75rem;
+  gap: .6rem;
   padding-top: .15rem;
 }
 
@@ -889,92 +1049,68 @@ function formatRelativeTime(ctime: number): string {
   display: inline-flex;
   align-items: center;
   gap: .25rem;
-  min-height: 2.5rem;
-  padding: .2rem .3rem;
-  margin-left: -.3rem;
+  min-height: 2.125rem;
+  padding: .2rem .5rem;
+  margin-left: -.5rem;
   border: 0;
-  border-radius: var(--ui-radius, .25rem);
+  border-radius: var(--radius-pill, 999px);
   background: transparent;
   color: var(--muted);
-  font-size: .76rem;
+  font-size: var(--text-micro, .75rem);
+  font-weight: 500;
+  cursor: pointer;
 }
 
-.sub-toggle-btn:hover {
-  background: var(--soft);
+.sub-toggle-btn:hover:not(:disabled) {
+  background: var(--surface-2);
   color: var(--ink);
 }
 
 .sub-toggle-btn:active:not(:disabled) {
-  background: var(--soft);
-  opacity: .78;
+  opacity: .76;
 }
 
-.sub-toggle-btn svg {
-  width: .85rem;
-  height: .85rem;
+@media (max-width: 999px) {
+  .reply-composer,
+  .reply-textarea {
+    scroll-margin-top: 16rem;
+    scroll-margin-bottom: 5rem;
+  }
 }
 
-.sub-action-btn {
-  min-height: 2.5rem;
-  font-size: .76rem;
-}
-
-.delete-btn {
-  color: var(--error);
-  opacity: .84;
-}
-
-.delete-btn:hover:not(:disabled),
-.delete-btn:active:not(:disabled) {
-  background: var(--soft);
-  color: var(--error);
-  opacity: 1;
-}
-
-.delete-confirm {
-  display: inline-flex;
-  align-items: center;
-  gap: .35rem;
-}
-
-.delete-confirm-btn {
-  color: var(--error);
-  font-weight: 600;
-}
-
-.delete-confirm-btn:hover:not(:disabled),
-.delete-confirm-btn:active:not(:disabled) {
-  background: var(--soft);
-  color: var(--error);
-  opacity: .82;
-}
-
-.delete-cancel-btn {
-  color: var(--muted);
-}
-
-.delete-cancel-btn:hover:not(:disabled),
-.delete-cancel-btn:active:not(:disabled) {
-  background: var(--soft);
-  color: var(--ink);
-}
-
-@media (max-width: 600px) {
-  .comment-item {
-    grid-template-columns: 2rem minmax(0, 1fr);
-    gap: .6rem;
+@media (max-width: 600px), (pointer: coarse) {
+  .action-btn {
+    min-height: 2.5rem;
+    padding: .25rem .32rem;
   }
 
-  .avatar-btn {
-    width: 2rem;
-    height: 2rem;
-    min-height: 2rem;
+  .sub-toggle-btn {
+    min-height: 2.5rem;
+  }
+}
+
+@media (max-width: 420px) {
+  .comment-meta {
+    gap: .25rem;
   }
 
-  .avatar-btn.is-sub {
-    width: 1.625rem;
-    height: 1.625rem;
-    min-height: 1.625rem;
+  .meta-actions {
+    gap: .1rem;
+  }
+
+  .reply-btn svg {
+    display: none;
+  }
+
+  .action-btn {
+    gap: .2rem;
+    padding: .2rem .25rem;
+    font-size: .72rem;
+  }
+
+  .action-btn svg {
+    width: .78rem;
+    height: .78rem;
   }
 
   .sub-replies {
@@ -982,19 +1118,15 @@ function formatRelativeTime(ctime: number): string {
     padding-left: .65rem;
   }
 
-  .action-btn,
-  .sub-toggle-btn,
-  .sub-action-btn {
-    min-height: 2.75rem;
+  .comment-item.is-sub {
+    grid-template-columns: 1.5rem minmax(0, 1fr);
+    gap: .45rem;
   }
 
-  .reply-composer-actions {
-    flex-wrap: wrap;
-    gap: .4rem;
-  }
-
-  .reply-composer-actions :deep(button) {
-    min-height: 2.75rem;
+  .avatar-btn.is-sub {
+    width: 1.5rem;
+    height: 1.5rem;
+    min-height: 1.5rem;
   }
 }
 </style>

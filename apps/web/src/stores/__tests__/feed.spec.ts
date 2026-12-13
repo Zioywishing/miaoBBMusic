@@ -52,17 +52,17 @@ describe('useFeedStore', () => {
     expect(store.current.hasMore).toBe(false)
 
     // Switch category independently
-    store.setCategory('live')
-    store.complete('live', { category: 'live', items: [], page: 1, freshIdx: 1, hasMore: false })
+    store.setCategory('rank_anime')
+    store.complete('rank_anime', { category: 'rank_anime', items: [], page: 1, freshIdx: 1, hasMore: false })
     expect(store.current.status).toBe('empty')
     expect(store.bucket('rcmd').items).toHaveLength(3)
 
-    store.fail('live', 'NETWORK_ERROR')
+    store.fail('rank_anime', 'NETWORK_ERROR')
     expect(store.current.status).toBe('error')
     expect(store.current.error).toBe('NETWORK_ERROR')
 
-    store.reset('live')
-    expect(store.bucket('live').status).toBe('idle')
+    store.reset('rank_anime')
+    expect(store.bucket('rank_anime').status).toBe('idle')
     expect(store.bucket('rcmd').items).toHaveLength(3)
 
     store.reset()

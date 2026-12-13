@@ -231,7 +231,7 @@ function submitBookmark() {
           type="text"
           class="bookmark-input"
           maxlength="40"
-          placeholder="片段名，如 副歌（留空自动命名）"
+          placeholder="片段名称（选填，留空自动命名）"
           aria-label="片段书签名称"
           :disabled="bookmarkSaving"
           @keydown.stop
@@ -283,7 +283,7 @@ function submitBookmark() {
 <style scoped>
 .loop-panel {
   display: grid;
-  gap: 0.9rem;
+  gap: 0.875rem;
   color: var(--ink);
 }
 
@@ -292,45 +292,61 @@ function submitBookmark() {
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
-  min-height: 2.25rem;
-  padding-bottom: 0.45rem;
-  border-bottom: 1px solid var(--line);
+  min-height: 2rem;
+  padding: 0 0.15rem;
 }
 
 .loop-meta {
-  font-size: 0.78rem;
+  font-size: var(--text-meta, 0.8125rem);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
 
 .ghost-link {
-  min-height: 2.5rem;
-  padding: 0.25rem 0.45rem;
-  border: 0;
-  border-radius: var(--ui-radius, 0.25rem);
-  background: transparent;
+  min-height: 2rem;
+  padding: 0.2rem 0.7rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
   color: var(--ink);
   font: inherit;
-  font-size: 0.76rem;
+  font-size: var(--text-micro, 0.75rem);
+  font-weight: 500;
   cursor: pointer;
+  transition: background var(--motion-duration) var(--motion-easing), border-color var(--motion-duration) var(--motion-easing);
 }
 
 .ghost-link:hover {
-  background: var(--soft);
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
 }
 
 .point-list {
   display: grid;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-2);
+  overflow: hidden;
 }
 
 .point-row {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
-  min-height: 3.1rem;
-  padding: 0.35rem 0;
-  border-bottom: 1px solid var(--line);
+  min-height: 3.25rem;
+  padding: 0.5rem 0.75rem;
+}
+
+.point-row + .point-row::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0.75rem;
+  right: 0;
+  height: 1px;
+  background: var(--border-subtle);
 }
 
 .point-info {
@@ -340,45 +356,53 @@ function submitBookmark() {
 }
 
 .point-label {
-  font-size: 0.72rem;
+  font-size: var(--text-micro, 0.75rem);
   color: var(--muted);
 }
 
 .point-time {
-  font-size: 0.9rem;
-  font-weight: 550;
+  font-size: var(--text-body, 0.875rem);
+  font-weight: 600;
+  color: var(--ink);
   font-variant-numeric: tabular-nums;
 }
 
 .point-actions {
   display: flex;
   align-items: center;
-  gap: 0.15rem;
+  gap: 0.25rem;
   flex-shrink: 0;
 }
 
 .ghost-btn {
-  min-height: 2.5rem;
-  min-width: 2.5rem;
-  padding: 0.2rem 0.45rem;
-  border: 0;
-  border-radius: var(--ui-radius, 0.25rem);
+  min-height: 2.125rem;
+  min-width: 2.25rem;
+  padding: 0.2rem 0.55rem;
+  border: 1px solid transparent;
+  border-radius: 8px;
   background: transparent;
   color: var(--muted);
   font: inherit;
-  font-size: 0.74rem;
+  font-size: var(--text-micro, 0.75rem);
   font-variant-numeric: tabular-nums;
   cursor: pointer;
+  transition: background var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing), border-color var(--motion-duration) var(--motion-easing);
 }
 
 .ghost-btn:hover:not(:disabled) {
-  background: var(--soft);
+  background: var(--surface-hover);
   color: var(--ink);
 }
 
 .ghost-btn.accent {
+  background: var(--surface-3);
+  border-color: var(--border-subtle);
   color: var(--ink);
   font-weight: 550;
+}
+
+.ghost-btn.accent:hover:not(:disabled) {
+  border-color: var(--border-strong);
 }
 
 .ghost-btn:disabled {
@@ -388,22 +412,28 @@ function submitBookmark() {
 
 .speed-section {
   display: grid;
-  gap: 0.35rem;
+  gap: 0.625rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-2);
 }
 
 .speed-stepper-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.4rem;
-  padding-bottom: 0.25rem;
-  border-bottom: 1px solid var(--line);
+  gap: 0.5rem;
 }
 
 .speed-stepper {
   display: inline-flex;
   align-items: center;
   gap: 0.15rem;
+  padding: 0.15rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-1);
   flex-shrink: 0;
 }
 
@@ -411,28 +441,28 @@ function submitBookmark() {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 2.75rem;
-  min-height: 2.5rem;
-  padding: 0.2rem 0.35rem;
+  min-width: 2.5rem;
+  min-height: 2rem;
+  padding: 0.15rem 0.45rem;
   border: 0;
-  border-radius: var(--ui-radius, 0.25rem);
+  border-radius: var(--radius-pill, 999px);
   background: transparent;
   color: var(--muted);
   font: inherit;
-  font-size: 0.74rem;
+  font-size: var(--text-micro, 0.75rem);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   cursor: pointer;
+  transition: background var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing);
 }
 
 .stepper-btn:hover:not(:disabled) {
-  background: var(--soft);
+  background: var(--surface-hover);
   color: var(--ink);
 }
 
 .stepper-btn:active:not(:disabled) {
-  background: var(--soft);
-  opacity: 0.72;
+  opacity: 0.74;
 }
 
 .stepper-btn:disabled {
@@ -445,14 +475,14 @@ function submitBookmark() {
   align-items: center;
   justify-content: center;
   min-width: 3.4rem;
-  min-height: 2.5rem;
-  padding: 0.2rem 0.35rem;
+  min-height: 2rem;
+  padding: 0.15rem 0.45rem;
   border: 0;
-  border-radius: var(--ui-radius, 0.25rem);
+  border-radius: var(--radius-pill, 999px);
   background: transparent;
   color: var(--ink);
   font: inherit;
-  font-size: 0.84rem;
+  font-size: var(--text-meta, 0.8125rem);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -460,17 +490,15 @@ function submitBookmark() {
 }
 
 .speed-readout-btn.is-modified {
-  text-decoration: underline;
-  text-underline-offset: 0.2em;
+  background: var(--surface-3);
 }
 
 .speed-readout-btn:hover:not(:disabled) {
-  background: var(--soft);
+  background: var(--surface-hover);
 }
 
 .speed-readout-btn:active:not(:disabled) {
-  background: var(--soft);
-  opacity: 0.72;
+  opacity: 0.74;
 }
 
 .speed-readout-btn:disabled {
@@ -482,10 +510,12 @@ function submitBookmark() {
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
+  padding: 0 0.15rem;
 }
 
 .section-label {
-  font-size: 0.76rem;
+  font-size: var(--text-meta, 0.8125rem);
+  font-weight: 500;
   color: var(--muted);
   white-space: nowrap;
 }
@@ -493,58 +523,49 @@ function submitBookmark() {
 .speed-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 0.15rem 0.25rem;
-  padding-bottom: 0.25rem;
-  border-bottom: 1px solid var(--line);
+  gap: 0.35rem;
 }
 
 .speed-tab {
   position: relative;
-  min-height: 2.5rem;
-  padding: 0.25rem 0.15rem;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
+  min-height: 2.125rem;
+  padding: 0.25rem 0.2rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--surface-1);
   color: var(--muted);
   font: inherit;
-  font-size: 0.8rem;
+  font-size: var(--text-micro, 0.75rem);
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   cursor: pointer;
+  transition: background var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing), border-color var(--motion-duration) var(--motion-easing);
 }
 
 .speed-tab:hover {
+  background: var(--surface-hover);
   color: var(--ink);
 }
 
 .speed-tab:active:not(:disabled) {
-  background: var(--soft);
-  opacity: 0.72;
+  opacity: 0.76;
 }
 
 .speed-tab.active {
-  color: var(--ink);
+  background: var(--cta-bg);
+  border-color: transparent;
+  color: var(--cta-ink);
   font-weight: 600;
-}
-
-.speed-tab.active::after {
-  content: '';
-  position: absolute;
-  left: 18%;
-  right: 18%;
-  bottom: 0;
-  height: 1.5px;
-  background: var(--ink);
 }
 
 .bookmark-section {
   display: grid;
-  gap: 0.6rem;
-  padding-top: 0.35rem;
+  gap: 0.625rem;
 }
 
 .bookmark-count {
-  font-size: 0.72rem;
+  font-size: var(--text-micro, 0.75rem);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
@@ -552,44 +573,55 @@ function submitBookmark() {
 .bookmark-form {
   display: flex;
   align-items: center;
-  gap: 0.5rem;
+  gap: 0.35rem;
+  padding: 0.2rem 0.25rem 0.2rem 0.875rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
+  transition: border-color var(--motion-duration) var(--motion-easing);
+}
+
+.bookmark-form:focus-within {
+  border-color: var(--border-strong);
 }
 
 .bookmark-input {
   flex: 1;
   min-width: 0;
-  min-height: 2.5rem;
-  padding: 0.35rem 0.1rem;
+  min-height: 2.125rem;
+  padding: 0.2rem 0;
   border: 0;
-  border-bottom: 1px solid var(--line);
-  border-radius: 0;
   background: transparent;
   color: var(--ink);
   font: inherit;
-  font-size: 0.8rem;
+  font-size: var(--text-meta, 0.8125rem);
 }
 
 .bookmark-input:focus {
   outline: none;
-  border-bottom-color: var(--ink);
 }
 
 .bookmark-input::placeholder {
-  color: var(--muted);
+  color: var(--ink-tertiary, var(--muted));
 }
 
 .bookmark-save-btn {
-  min-height: 2.5rem;
-  padding: 0.25rem 0.75rem;
-  border: 1px solid var(--ink);
-  border-radius: var(--ui-radius, 0.25rem);
-  background: var(--ink);
-  color: var(--surface);
+  min-height: 2rem;
+  padding: 0 0.875rem;
+  border: 0;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--cta-bg);
+  color: var(--cta-ink);
   font: inherit;
-  font-size: 0.78rem;
+  font-size: var(--text-micro, 0.75rem);
   font-weight: 550;
   cursor: pointer;
   flex-shrink: 0;
+  transition: background var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
+}
+
+.bookmark-save-btn:hover:not(:disabled) {
+  background: var(--cta-hover);
 }
 
 .bookmark-save-btn:disabled {
@@ -599,18 +631,24 @@ function submitBookmark() {
 
 .bookmark-hint {
   margin: 0;
-  font-size: 0.76rem;
+  padding: 0.65rem 0.85rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm, 10px);
+  background: var(--surface-2);
+  font-size: var(--text-micro, 0.75rem);
   color: var(--muted);
 }
 
 .bookmark-error {
   margin: 0;
-  font-size: 0.76rem;
-  color: var(--error, #e07a70);
+  padding: 0 0.25rem;
+  font-size: var(--text-micro, 0.75rem);
+  color: var(--danger);
 }
 
 .bookmark-list {
   display: grid;
+  gap: 0.25rem;
 }
 
 .bookmark-row {
@@ -618,14 +656,20 @@ function submitBookmark() {
   align-items: center;
   gap: 0.25rem;
   min-height: 3rem;
-  padding: 0.25rem 0 0.25rem 0.6rem;
-  border-bottom: 1px solid var(--line);
-  border-left: 2px solid transparent;
+  padding: 0.25rem 0.25rem 0.25rem 0.75rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm, 10px);
+  background: var(--surface-2);
+  transition: background var(--motion-duration) var(--motion-easing), border-color var(--motion-duration) var(--motion-easing);
+}
+
+.bookmark-row:hover {
+  background: var(--surface-hover);
 }
 
 .bookmark-row.is-active {
-  border-left-color: var(--ink);
-  background: var(--soft);
+  background: var(--surface-3);
+  border-color: var(--border-strong);
 }
 
 .bookmark-apply {
@@ -633,8 +677,8 @@ function submitBookmark() {
   min-width: 0;
   min-height: 2.5rem;
   display: grid;
-  gap: 0.1rem;
-  padding: 0.25rem 0;
+  gap: 0.125rem;
+  padding: 0.2rem 0;
   border: 0;
   background: transparent;
   color: inherit;
@@ -644,7 +688,7 @@ function submitBookmark() {
 }
 
 .bookmark-label {
-  font-size: 0.82rem;
+  font-size: var(--text-meta, 0.8125rem);
   font-weight: 500;
   color: var(--ink);
   overflow: hidden;
@@ -653,7 +697,7 @@ function submitBookmark() {
 }
 
 .bookmark-range {
-  font-size: 0.72rem;
+  font-size: var(--text-micro, 0.75rem);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
@@ -662,22 +706,23 @@ function submitBookmark() {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 2.5rem;
-  height: 2.5rem;
-  min-width: 2.5rem;
-  min-height: 2.5rem;
+  width: 2.25rem;
+  height: 2.25rem;
+  min-width: 2.25rem;
+  min-height: 2.25rem;
   padding: 0;
   border: 0;
-  border-radius: var(--ui-radius, 0.25rem);
+  border-radius: var(--radius-pill, 999px);
   background: transparent;
   color: var(--muted);
   cursor: pointer;
   flex-shrink: 0;
+  transition: background var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing);
 }
 
 .bookmark-delete:hover {
-  background: var(--soft);
-  color: var(--ink);
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 .bookmark-delete svg {
@@ -698,9 +743,18 @@ function submitBookmark() {
 }
 
 @media (max-width: 600px), (pointer: coarse) {
+  .ghost-btn,
   .stepper-btn,
   .speed-readout-btn,
-  .speed-tab {
+  .speed-tab,
+  .bookmark-save-btn {
+    min-height: 2.75rem;
+  }
+
+  .bookmark-delete {
+    width: 2.75rem;
+    height: 2.75rem;
+    min-width: 2.75rem;
     min-height: 2.75rem;
   }
 }

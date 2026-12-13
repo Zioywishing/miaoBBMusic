@@ -1,4 +1,4 @@
-import type { ChartFeedCategory, FeedCategory, FeedCategoryOption } from '@/types/feed'
+import type { FeedCategory, FeedCategoryOption } from '@/types/feed'
 
 export interface HomeVideoView {
   videoId: string
@@ -14,11 +14,7 @@ export interface HomeVideoView {
 
 export interface HomePageViewModel {
   activeCategory: FeedCategory
-  activePrimaryCategory?: FeedCategory
   categories: readonly FeedCategoryOption[]
-  chartMode?: boolean
-  chartSubcategories?: readonly { readonly id: ChartFeedCategory; readonly label: string }[]
-  chartLabel?: string
   showHomeCategories?: boolean
   status: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
   videos: HomeVideoView[]

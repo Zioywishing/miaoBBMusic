@@ -62,6 +62,7 @@ export interface CloudFavoritesViewModel {
   mobileDetailOpen: boolean
   resourcesStatus: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
   resourcesError: string | null
+  loadMoreError?: string | null
   videos: CloudVideoView[]
   validCount: number
   hasMore: boolean

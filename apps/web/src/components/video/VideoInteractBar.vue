@@ -6,11 +6,9 @@ import {
   Check,
   Clock,
   Coins,
-  Copy,
   Link2,
   ListPlus,
   MoreHorizontal,
-  Radio,
   Sparkles,
   Star,
   ThumbsUp,
@@ -23,7 +21,6 @@ import { useServices } from '@/services/context'
 import { useAuthStore } from '@/stores/auth'
 import { useSettingsStore } from '@/stores/settings'
 import { usePlayerStore } from '@/stores/player'
-import { useQueueStore } from '@/stores/queue'
 import { useWatchLaterStore } from '@/stores/watchLater'
 import { AppError, type VideoRelationModel, type VideoStatsModel } from '@/types/app'
 import { buildBilibiliShareUrl, formatTimestampClock } from '@/utils/bilibiliUrl'
@@ -78,10 +75,10 @@ const settingsStore = useSettingsStore()
 const watchLaterStore = useWatchLaterStore()
 const activePinia = (getCurrentInstance()?.appContext.config.globalProperties.$pinia as Pinia | undefined) ?? null
 const playerStore = activePinia ? usePlayerStore(activePinia) : null
-const queueStore = activePinia ? useQueueStore(activePinia) : null
 const router = inject(routerKey, undefined)
 
 const moreBtnRef = ref<HTMLButtonElement | null>(null)
+const morePopoverRef = ref<HTMLElement | null>(null)
 const moreMenuOpen = ref(false)
 const moreMenuAbove = ref(false)
 const avatarBroken = ref(false)
@@ -94,9 +91,8 @@ const likeCount = ref(0)
 const coinCount = ref(0)
 const favoriteCount = ref(0)
 
-const pendingAction = ref<'' | 'like' | 'coin' | 'triple' | 'follow' | 'watchLater' | 'radio'>('')
+const pendingAction = ref<'' | 'like' | 'coin' | 'triple' | 'follow' | 'watchLater'>('')
 const inWatchLater = computed(() => watchLaterStore.hasVideo(props.videoId))
-const isRadioActive = computed(() => Boolean(queueStore?.radioActive))
 const currentSeconds = computed(() => {
   const session = playerStore?.session
   if (!session || session.videoId !== props.videoId) return 0
@@ -110,9 +106,7 @@ const feedbackError = ref(false)
 const coinDialogOpen = ref(false)
 const coinAmount = ref<1 | 2>(1)
 const coinSelectLike = ref(true)
-const copied = ref(false)
 const queuedFlash = ref(false)
-let copiedTimer: ReturnType<typeof setTimeout> | null = null
 let queuedTimer: ReturnType<typeof setTimeout> | null = null
 let statusTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -144,7 +138,6 @@ watch(
     feedbackError.value = false
     coinDialogOpen.value = false
     moreMenuOpen.value = false
-    copied.value = false
     queuedFlash.value = false
   },
 )
@@ -157,12 +150,29 @@ function onGlobalKeydown(event: KeyboardEvent) {
   }
 }
 
+function onGlobalViewportChange(event: Event) {
+  if (!moreMenuOpen.value) return
+  if (event.type === 'scroll') {
+    const target = event.target
+    if (target instanceof Node && morePopoverRef.value?.contains(target)) return
+  }
+  closeMoreMenu(false)
+}
+
 watch(moreMenuOpen, (open) => {
   if (typeof document === 'undefined') return
   if (open) {
     document.addEventListener('keydown', onGlobalKeydown, true)
+    document.addEventListener('scroll', onGlobalViewportChange, true)
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', onGlobalViewportChange)
+    }
   } else {
     document.removeEventListener('keydown', onGlobalKeydown, true)
+    document.removeEventListener('scroll', onGlobalViewportChange, true)
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('resize', onGlobalViewportChange)
+    }
   }
 })
 
@@ -340,11 +350,6 @@ async function copyTextValue(value: string): Promise<boolean> {
   return ok
 }
 
-async function handleMenuCopyBvid() {
-  await copyBvid()
-  closeMoreMenu(true)
-}
-
 async function handleMenuCopyShareLink(withTimestamp: boolean) {
   const value = displayBvid.value
   if (!value) return
@@ -365,54 +370,6 @@ async function handleMenuCopyShareLink(withTimestamp: boolean) {
   }
 }
 
-async function handleMenuToggleRadio() {
-  closeMoreMenu(true)
-  if (props.disabled || pendingAction.value || !queueStore) return
-  clearFeedback()
-  if (queueStore.radioActive) {
-    queueStore.stopRadio()
-    showTransientStatus('已退出相似电台')
-    return
-  }
-
-  pendingAction.value = 'radio'
-  try {
-    const related =
-      typeof services.catalog?.related === 'function'
-        ? await services.catalog.related(props.videoId)
-        : []
-    const session = playerStore?.session
-    const seedPartId = session?.videoId === props.videoId ? session.partId : ''
-    const seedDurationMs = session?.videoId === props.videoId ? session.durationMs : 0
-    queueStore.startRadio(
-      {
-        videoId: props.videoId,
-        partId: seedPartId,
-        title: props.title || session?.title || props.videoId,
-        authorName: props.authorName,
-        authorId: props.authorId ?? null,
-        coverId: props.coverUrl || undefined,
-        durationMs: seedDurationMs,
-      },
-      related.map((card) => ({
-        videoId: card.videoId,
-        partId: '',
-        title: card.title,
-        authorName: card.authorName,
-        authorId: card.authorId ?? null,
-        coverId: card.coverId,
-        durationMs: card.durationMs,
-      })),
-    )
-    showTransientStatus('相似电台已开启')
-  } catch {
-    feedback.value = '开启相似电台失败，请重试。'
-    feedbackNeedsLogin.value = false
-    feedbackError.value = true
-  } finally {
-    pendingAction.value = ''
-  }
-}
 
 async function handleMenuWatchLater() {
   closeMoreMenu(true)
@@ -478,9 +435,18 @@ async function handleMenuWatchLater() {
   }
 }
 
+function requireAuth(message = '登录后即可进行点赞、投币、关注等互动操作'): boolean {
+  if (authStore.status === 'authenticated') return true
+  feedback.value = message
+  feedbackNeedsLogin.value = true
+  feedbackError.value = false
+  return false
+}
+
 async function toggleFollow() {
   if (!props.authorId || props.disabled || pendingAction.value) return
   clearFeedback()
+  if (!requireAuth()) return
   const prev = following.value
   const next = !prev
   following.value = next
@@ -504,6 +470,7 @@ async function toggleFollow() {
 async function toggleLike() {
   if (props.disabled || pendingAction.value) return
   clearFeedback()
+  if (!requireAuth()) return
   const prevLiked = liked.value
   const prevCount = likeCount.value
   const nextLiked = !prevLiked
@@ -529,6 +496,7 @@ async function toggleLike() {
 function openCoinDialog() {
   if (props.disabled || pendingAction.value) return
   clearFeedback()
+  if (!requireAuth()) return
   coinAmount.value = coined.value >= 1 ? 1 : 2
   coinSelectLike.value = !liked.value
   coinDialogOpen.value = true
@@ -537,6 +505,7 @@ function openCoinDialog() {
 async function submitCoin() {
   if (props.disabled || pendingAction.value) return
   clearFeedback()
+  if (!requireAuth()) return
   const prevCoined = coined.value
   const prevCoinCount = coinCount.value
   const prevLiked = liked.value
@@ -577,6 +546,7 @@ async function submitCoin() {
 async function triggerTriple() {
   if (props.disabled || pendingAction.value) return
   clearFeedback()
+  if (!requireAuth()) return
   const prevLiked = liked.value
   const prevCoined = coined.value
   const prevFavorited = favorited.value
@@ -621,25 +591,6 @@ async function triggerTriple() {
   }
 }
 
-async function copyBvid() {
-  const value = displayBvid.value
-  if (!value) return
-  const ok = await copyTextValue(value)
-  if (ok) {
-    copied.value = true
-    showTransientStatus(`已复制 ${value}`)
-    if (copiedTimer) clearTimeout(copiedTimer)
-    copiedTimer = setTimeout(() => {
-      copied.value = false
-      copiedTimer = null
-    }, 1_800)
-  } else {
-    feedback.value = `无法自动复制，BV 号：${value}`
-    feedbackNeedsLogin.value = false
-    feedbackError.value = false
-  }
-}
-
 function formatCompactCount(count: number): string {
   if (count >= 100_000_000) return `${(count / 100_000_000).toFixed(1).replace(/\.0$/, '')}亿`
   if (count >= 10_000) return `${(count / 10_000).toFixed(1).replace(/\.0$/, '')}万`
@@ -659,8 +610,11 @@ function formatDate(timestamp: number): string {
 onBeforeUnmount(() => {
   if (typeof document !== 'undefined') {
     document.removeEventListener('keydown', onGlobalKeydown, true)
+    document.removeEventListener('scroll', onGlobalViewportChange, true)
   }
-  if (copiedTimer) clearTimeout(copiedTimer)
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('resize', onGlobalViewportChange)
+  }
   if (queuedTimer) clearTimeout(queuedTimer)
   if (statusTimer) clearTimeout(statusTimer)
 })
@@ -672,7 +626,8 @@ onBeforeUnmount(() => {
       <span class="meta-stats">{{ metaParts.join(' · ') }}</span>
     </div>
 
-    <div class="up-card">
+    <div class="creator-action-strip">
+      <div class="up-card">
       <button
         type="button"
         class="up-identity"
@@ -707,9 +662,9 @@ onBeforeUnmount(() => {
         <UserPlus v-else />
         <span>{{ following ? '已关注' : '关注' }}</span>
       </UiButton>
-    </div>
+      </div>
 
-    <div class="interact-actions" role="group" aria-label="视频互动">
+      <div class="interact-actions" role="group" aria-label="视频互动">
       <div class="interact-primary">
         <UiButton
           class="interact-btn"
@@ -777,6 +732,7 @@ onBeforeUnmount(() => {
         <Transition name="popover-motion">
           <div
             v-if="moreMenuOpen"
+            ref="morePopoverRef"
             class="more-popover"
             :class="{ 'is-above': moreMenuAbove }"
             role="menu"
@@ -826,21 +782,6 @@ onBeforeUnmount(() => {
               <span>{{ inWatchLater ? '移出稍后再看' : '加入稍后再看' }}</span>
             </button>
 
-            <button
-              v-if="queueStore"
-              type="button"
-              role="menuitem"
-              class="more-item"
-              :class="{ 'is-active': isRadioActive }"
-              :disabled="disabled || (!!pendingAction && pendingAction !== 'radio')"
-              :aria-label="isRadioActive ? '退出相似电台' : '开启相似电台'"
-              data-testid="interact-radio-toggle"
-              @click="handleMenuToggleRadio"
-            >
-              <Radio />
-              <span>{{ isRadioActive ? '退出相似电台' : '开启相似电台' }}</span>
-            </button>
-
             <template v-if="displayBvid">
               <div class="more-divider" role="separator" />
 
@@ -871,23 +812,10 @@ onBeforeUnmount(() => {
                 <span>复制当前进度链接（{{ currentTimestampLabel }}）</span>
               </button>
 
-              <button
-                type="button"
-                role="menuitem"
-                class="more-item"
-                :class="{ 'is-active': copied }"
-                :disabled="disabled"
-                aria-label="复制 BV 号"
-                data-testid="interact-copy-bvid"
-                @click="handleMenuCopyBvid"
-              >
-                <Check v-if="copied" />
-                <Copy v-else />
-                <span>{{ copied ? '已复制 BV 号' : `仅复制 BV 号（${displayBvid}）` }}</span>
-              </button>
             </template>
           </div>
         </Transition>
+      </div>
       </div>
     </div>
 
@@ -957,43 +885,54 @@ onBeforeUnmount(() => {
 <style scoped>
 .interact-bar {
   display: grid;
-  gap: .55rem;
+  gap: .625rem;
 }
 
 .meta-strip {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  font-size: .76rem;
+  font-size: var(--text-meta, .8125rem);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
-  line-height: 1.5;
+  line-height: 1.45;
 }
 
 .meta-stats {
   min-width: 0;
 }
 
-.up-card {
+.creator-action-strip {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .75rem 1rem;
+  padding-top: .15rem;
+}
+
+.up-card {
+  display: inline-flex;
+  align-items: center;
   gap: .75rem;
-  padding-top: .2rem;
+  min-width: 0;
+  flex: 1 1 auto;
 }
 
 .up-identity {
   display: inline-flex;
   align-items: center;
-  gap: .65rem;
+  gap: .625rem;
   min-width: 0;
-  min-height: 2.5rem;
-  padding: .15rem 0;
+  min-height: 2.375rem;
+  padding: .15rem .35rem .15rem 0;
   border: 0;
-  border-radius: var(--ui-radius, .25rem);
+  border-radius: var(--radius-pill, 999px);
   background: transparent;
   color: var(--ink);
   text-align: left;
+  cursor: pointer;
+  transition: opacity var(--motion-duration) var(--motion-easing);
 }
 
 .up-identity:hover:not(:disabled) {
@@ -1002,11 +941,12 @@ onBeforeUnmount(() => {
 
 .up-identity:hover:not(:disabled) .up-name {
   text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-underline-offset: .22em;
 }
 
 .up-identity:active:not(:disabled) {
-  background: var(--soft);
-  opacity: .78;
+  opacity: .76;
 }
 
 .up-avatar {
@@ -1015,8 +955,8 @@ onBeforeUnmount(() => {
   width: 2.25rem;
   height: 2.25rem;
   border-radius: 50%;
-  border: 1px solid var(--line);
-  background: var(--soft);
+  border: 1px solid var(--border-inner);
+  background: var(--surface-2);
   color: var(--muted);
   overflow: hidden;
   flex-shrink: 0;
@@ -1030,13 +970,14 @@ onBeforeUnmount(() => {
 }
 
 .up-avatar-initial {
-  font-size: .85rem;
+  font-size: .84rem;
   font-weight: 600;
 }
 
 .up-name {
-  font-size: .88rem;
-  font-weight: 550;
+  font-size: var(--text-body, .875rem);
+  font-weight: 600;
+  color: var(--ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1044,19 +985,29 @@ onBeforeUnmount(() => {
 
 .follow-btn {
   flex-shrink: 0;
-  min-height: 2.5rem;
-  padding: .35rem .85rem;
-  font-size: .8rem;
+  min-height: 2.125rem;
+  padding: .35rem 1rem;
+  border-radius: var(--radius-pill, 999px);
+  font-size: var(--text-meta, .8125rem);
+  font-weight: 550;
+  gap: .35rem;
+}
+
+.follow-btn svg {
+  width: .9rem;
+  height: .9rem;
 }
 
 .follow-btn.is-following {
-  border: 0;
-  background: transparent;
-  color: var(--muted);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-2);
+  color: var(--ink-secondary);
+  padding: .35rem .875rem;
 }
 
 .follow-btn.is-following:hover:not(:disabled) {
-  background: var(--soft);
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
   color: var(--ink);
 }
 
@@ -1067,17 +1018,16 @@ onBeforeUnmount(() => {
 .interact-actions {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: .25rem;
-  padding: .2rem 0 .65rem;
-  border-bottom: 1px solid var(--line);
+  justify-content: flex-end;
+  gap: .5rem;
+  flex-shrink: 0;
 }
 
 .interact-primary {
   display: flex;
   align-items: center;
   flex-wrap: nowrap;
-  gap: .65rem;
+  gap: .5rem;
   min-width: 0;
 }
 
@@ -1086,40 +1036,50 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   gap: .4rem;
-  min-height: 2.5rem;
-  padding: .35rem .55rem;
-  border: 0;
-  border-radius: var(--ui-radius, .25rem);
-  background: transparent;
-  color: var(--muted);
-  font-size: .82rem;
+  min-height: 2.25rem;
+  padding: .35rem .875rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
+  color: var(--ink-secondary);
+  font-size: var(--text-meta, .8125rem);
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  transition: background var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
-}
-
-.interact-primary > .interact-btn:first-child {
-  margin-left: -.55rem;
+  cursor: pointer;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    border-color var(--motion-duration) var(--motion-easing),
+    color var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing);
 }
 
 .interact-btn:hover:not(:disabled) {
-  background: var(--soft);
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
   color: var(--ink);
 }
 
 .interact-btn:active:not(:disabled) {
-  background: var(--soft);
+  background: var(--surface-hover);
   opacity: .78;
 }
 
 .interact-btn.is-active {
+  background: var(--accent-soft);
+  border-color: transparent;
   color: var(--ink);
   font-weight: 600;
 }
 
+.interact-btn.is-active svg {
+  color: var(--accent);
+}
+
 .interact-btn svg {
-  width: 1rem;
-  height: 1rem;
+  width: .95rem;
+  height: .95rem;
+  flex-shrink: 0;
 }
 
 .more-menu-wrap {
@@ -1128,10 +1088,21 @@ onBeforeUnmount(() => {
 }
 
 .more-btn {
-  width: 2.5rem;
-  min-width: 2.5rem;
-  padding: .45rem;
-  margin-right: -.45rem;
+  width: 2.25rem;
+  min-width: 2.25rem;
+  min-height: 2.25rem;
+  padding: 0;
+  border-radius: var(--radius-pill, 999px);
+}
+
+.more-btn.is-active {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+
+.more-btn.is-active svg {
+  color: var(--ink);
 }
 
 .more-backdrop {
@@ -1143,31 +1114,33 @@ onBeforeUnmount(() => {
 
 .more-popover {
   position: absolute;
-  top: calc(100% + .25rem);
+  top: calc(100% + .35rem);
   right: 0;
   z-index: 50;
   display: grid;
+  gap: .125rem;
   width: max-content;
   min-width: 13.5rem;
   max-width: calc(100vw - 16px);
   max-height: min(24rem, calc(100dvh - 24px));
   overflow-y: auto;
   padding: .3rem;
-  border: 1px solid var(--line);
-  border-radius: var(--ui-radius, .25rem);
-  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-3);
   color: var(--ink);
+  box-shadow: var(--shadow-md);
 }
 
 .more-popover.is-above {
   top: auto;
-  bottom: calc(100% + .25rem);
+  bottom: calc(100% + .35rem);
 }
 
 .more-divider {
   height: 1px;
-  margin: .2rem .35rem;
-  background: var(--line);
+  margin: .2rem .4rem;
+  background: var(--border-subtle);
 }
 
 .more-item {
@@ -1177,16 +1150,20 @@ onBeforeUnmount(() => {
   gap: .55rem;
   width: 100%;
   min-width: 0;
-  min-height: 2.5rem;
-  padding: .45rem .65rem;
+  min-height: 2.375rem;
+  padding: .45rem .75rem;
   border: 0;
-  border-radius: var(--ui-radius, .25rem);
+  border-radius: 8px;
   background: transparent;
-  color: var(--ink);
-  font-size: .82rem;
+  color: var(--ink-secondary);
+  font-size: var(--text-meta, .8125rem);
   text-align: left;
   white-space: nowrap;
-  transition: background var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
+  cursor: pointer;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    color var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing);
 }
 
 .more-item span {
@@ -1197,15 +1174,17 @@ onBeforeUnmount(() => {
 }
 
 .more-item:hover:not(:disabled) {
-  background: var(--soft);
+  background: var(--surface-hover);
+  color: var(--ink);
 }
 
 .more-item:active:not(:disabled) {
-  background: var(--soft);
+  background: var(--surface-hover);
   opacity: .78;
 }
 
 .more-item.is-active {
+  color: var(--accent-ink);
   font-weight: 600;
 }
 
@@ -1217,7 +1196,7 @@ onBeforeUnmount(() => {
 }
 
 .more-item.is-active svg {
-  color: var(--ink);
+  color: var(--accent);
 }
 
 .feedback-bar {
@@ -1226,23 +1205,26 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: .5rem;
-  padding: .45rem 0;
-  border-bottom: 1px solid var(--line);
-  background: transparent;
-  color: var(--muted);
-  font-size: .8rem;
+  padding: .5rem .85rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm, 10px);
+  background: var(--surface-2);
+  color: var(--ink-secondary);
+  font-size: var(--text-meta, .8125rem);
 }
 
 .feedback-bar.is-error {
-  color: var(--error);
+  border-color: var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 .feedback-login-btn {
-  min-height: 2.5rem;
-  padding: .25rem .45rem;
+  min-height: 2.25rem;
+  padding: .25rem .65rem;
   color: var(--ink);
   font-weight: 550;
-  font-size: .8rem;
+  font-size: var(--text-meta, .8125rem);
 }
 
 .coin-dialog {
@@ -1251,7 +1233,7 @@ onBeforeUnmount(() => {
 }
 
 .coin-hint {
-  font-size: .84rem;
+  font-size: var(--text-body, .875rem);
   color: var(--muted);
 }
 
@@ -1264,27 +1246,43 @@ onBeforeUnmount(() => {
 .coin-choice {
   display: grid;
   justify-items: center;
+  align-content: center;
   gap: .4rem;
-  min-height: 5rem;
+  min-height: 5.25rem;
   padding: .85rem;
-  border: 1px solid var(--line);
-  border-radius: var(--ui-radius, .25rem);
-  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-2);
   color: var(--ink);
-  font-size: .85rem;
+  font-size: var(--text-body, .875rem);
+  cursor: pointer;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    border-color var(--motion-duration) var(--motion-easing),
+    color var(--motion-duration) var(--motion-easing);
+}
+
+.coin-choice:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
 }
 
 .coin-choice.active {
-  background: var(--ink);
-  color: var(--surface);
-  border-color: var(--ink);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-ink);
+}
+
+.coin-choice.active svg {
+  color: var(--accent);
 }
 
 .coin-like-option {
   display: inline-flex;
   align-items: center;
   gap: .5rem;
-  font-size: .85rem;
+  font-size: var(--text-body, .875rem);
+  color: var(--ink-secondary);
   cursor: pointer;
 }
 
@@ -1294,11 +1292,25 @@ onBeforeUnmount(() => {
   gap: .5rem;
 }
 
-@media (max-width: 600px) {
-  .interact-primary {
-    gap: .35rem;
+@media (max-width: 640px) {
+  .creator-action-strip {
+    flex-direction: column;
+    align-items: stretch;
+    gap: .625rem;
   }
 
+  .up-card {
+    justify-content: space-between;
+    width: 100%;
+  }
+
+  .interact-actions {
+    justify-content: space-between;
+    width: 100%;
+  }
+}
+
+@media (max-width: 600px), (pointer: coarse) {
   .interact-btn,
   .follow-btn,
   .more-item {
@@ -1308,31 +1320,51 @@ onBeforeUnmount(() => {
   .more-btn {
     width: 2.75rem;
     min-width: 2.75rem;
+    min-height: 2.75rem;
   }
 }
 
 @media (max-width: 480px) {
+  .interact-actions {
+    gap: .35rem;
+  }
+
   .interact-primary {
-    gap: .15rem;
+    gap: .35rem;
+    flex: 1 1 auto;
   }
 
   .interact-btn {
-    padding: .35rem .4rem;
+    padding: .35rem .625rem;
     gap: .28rem;
-    font-size: .8rem;
-  }
-
-  .interact-primary > .interact-btn:first-child {
-    margin-left: -.4rem;
+    font-size: .78rem;
   }
 
   .more-btn {
-    margin-right: 0;
+    padding: 0;
   }
 
   .interact-btn svg {
-    width: .95rem;
-    height: .95rem;
+    width: .9rem;
+    height: .9rem;
+  }
+}
+
+@media (max-width: 360px) {
+  .interact-primary {
+    gap: .25rem;
+  }
+
+  .interact-btn {
+    padding: .35rem .5rem;
+    gap: .22rem;
+    font-size: .75rem;
+  }
+
+  .more-btn {
+    width: 2.5rem;
+    min-width: 2.5rem;
+    padding: 0;
   }
 }
 </style>

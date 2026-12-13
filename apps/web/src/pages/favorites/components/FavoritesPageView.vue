@@ -53,7 +53,6 @@ const emit = defineEmits<{
   removeVideo: [videoId: string]
   playAll: []
   enqueueAll: []
-  exportM3u8: []
   exportJson: []
   importJson: []
   localQueryChange: [value: string]
@@ -117,7 +116,6 @@ function onSearchEscape(event: KeyboardEvent) {
           <template #trigger><MoreHorizontal /></template>
           <UiButton v-if="selectedNodeId !== tree.nodeId" aria-label="重命名收藏夹" @click="emit('openRename')">重命名</UiButton>
           <UiButton v-if="selectedNodeId !== tree.nodeId" aria-label="删除收藏夹" @click="emit('openDelete')">删除</UiButton>
-          <UiButton aria-label="导出当前歌单" :disabled="!!pending || rawCount === 0" @click="emit('exportM3u8')">导出当前歌单 (.m3u8)</UiButton>
           <UiButton aria-label="导出全部备份" :disabled="!!pending" @click="emit('exportJson')">导出全部备份 (.json)</UiButton>
           <UiButton aria-label="导入备份" :disabled="!!pending" @click="emit('importJson')">导入备份 (.json)</UiButton>
         </UiPopover>
@@ -129,25 +127,27 @@ function onSearchEscape(event: KeyboardEvent) {
     </header>
 
     <div v-if="controlsVisible" class="local-filter-row" data-testid="local-fav-controls">
-      <Search class="filter-icon" aria-hidden="true" />
-      <input
-        type="search"
-        class="filter-input"
-        aria-label="筛选当前收藏夹"
-        placeholder="搜收藏夹…"
-        :value="localQuery"
-        @input="emit('localQueryChange', ($event.target as HTMLInputElement).value)"
-        @keydown.escape="onSearchEscape"
-      />
-      <button
-        v-if="localQuery"
-        type="button"
-        class="filter-clear-btn"
-        aria-label="清除筛选"
-        @click="emit('clearLocalQuery')"
-      >
-        <X aria-hidden="true" />
-      </button>
+      <div class="filter-pill">
+        <Search class="filter-icon" aria-hidden="true" />
+        <input
+          type="search"
+          class="filter-input"
+          aria-label="筛选当前收藏夹"
+          placeholder="搜收藏夹…"
+          :value="localQuery"
+          @input="emit('localQueryChange', ($event.target as HTMLInputElement).value)"
+          @keydown.escape="onSearchEscape"
+        />
+        <button
+          v-if="localQuery"
+          type="button"
+          class="filter-clear-btn"
+          aria-label="清除筛选"
+          @click="emit('clearLocalQuery')"
+        >
+          <X aria-hidden="true" />
+        </button>
+      </div>
       <UiSelect
         class="local-sort-select"
         aria-label="排序方式"
@@ -236,10 +236,22 @@ function onSearchEscape(event: KeyboardEvent) {
 <style scoped>
 .notice {
   margin: 0 0 1rem;
-  padding: .45rem 0;
-  border-bottom: 1px solid var(--line);
-  font-size: .8rem;
+  padding: 0.65rem 1rem;
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-sm);
+  font-size: var(--text-meta, 0.8125rem);
   color: var(--ink);
+}
+
+.message.error {
+  margin: 0 0 1rem;
+  padding: 0.65rem 1rem;
+  border-radius: var(--radius-md, 12px);
+  background: var(--danger-soft);
+  font-size: var(--text-meta, 0.8125rem);
+  color: var(--danger);
 }
 
 .folder-toolbar {
@@ -247,16 +259,18 @@ function onSearchEscape(event: KeyboardEvent) {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: .75rem 1rem;
-  padding-bottom: .75rem;
-  margin-bottom: 1.5rem;
-  border-bottom: 1px solid var(--line);
+  gap: 0.75rem 1rem;
+  padding: 0.65rem 0.9rem;
+  margin-bottom: 1.25rem;
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg, 16px);
+  box-shadow: var(--shadow-sm);
 }
 
 .folder-toolbar > :deep(m-select) {
   max-width: 100%;
-  padding-left: 0;
-  font-size: .88rem;
+  font-size: var(--text-body, 0.875rem);
   font-weight: 550;
 }
 
@@ -264,152 +278,148 @@ function onSearchEscape(event: KeyboardEvent) {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: .4rem;
+  gap: 0.45rem;
 }
 
 .queue-action {
-  min-height: 2.5rem;
-  font-size: .8rem;
-  padding: .35rem .8rem;
+  min-height: var(--ui-control-height, 2.25rem);
+  font-size: var(--text-meta, 0.8125rem);
+  padding: 0.35rem 0.95rem;
 }
 
 .ghost-action {
-  min-height: 2.5rem;
-  font-size: .8rem;
-  padding: .35rem .6rem;
-  color: var(--muted);
-}
-
-.ghost-action:hover:not(:disabled) {
-  color: var(--ink);
-  background: var(--soft);
+  min-height: var(--ui-control-height, 2.25rem);
+  font-size: var(--text-meta, 0.8125rem);
+  padding: 0.35rem 0.75rem;
+  color: var(--ink-secondary);
 }
 
 .queue-action svg,
 .ghost-action svg {
-  width: .95rem;
-  height: .95rem;
+  width: 0.92rem;
+  height: 0.92rem;
 }
 
 .local-filter-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: .35rem;
-  margin-bottom: 1.5rem;
-  border-bottom: 1px solid var(--line);
+  justify-content: space-between;
+  gap: 0.65rem;
+  margin-bottom: 1.25rem;
   min-width: 0;
-  transition: border-color var(--motion-duration) var(--motion-easing);
 }
 
-.local-filter-row:focus-within {
-  border-bottom-color: var(--ink);
+.filter-pill {
+  flex: 1 1 14rem;
+  max-width: 24rem;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 2.35rem;
+  padding: 0 0.35rem 0 0.85rem;
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill, 999px);
+  min-width: 0;
+  transition:
+    border-color var(--motion-duration) var(--motion-easing),
+    background var(--motion-duration) var(--motion-easing);
+}
+
+.filter-pill:focus-within {
+  border-color: var(--focus);
+  background: var(--surface-1);
 }
 
 .filter-icon {
-  width: .95rem;
-  height: .95rem;
+  width: 0.92rem;
+  height: 0.92rem;
   color: var(--muted);
   flex-shrink: 0;
 }
 
 .filter-input {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
-  min-height: 2.5rem;
-  padding: .35rem 0;
+  min-height: 2.25rem;
+  padding: 0.25rem 0;
   border: 0;
   background: transparent;
   color: var(--ink);
   font: inherit;
-  font-size: .84rem;
+  font-size: var(--text-meta, 0.8125rem);
   outline: none;
 }
 
 .filter-input::placeholder {
-  color: var(--muted);
-}
-
-.filter-input::-webkit-search-cancel-button {
-  -webkit-appearance: none;
-  appearance: none;
+  color: var(--ink-tertiary);
 }
 
 .filter-clear-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 2.5rem;
-  min-width: 2.5rem;
-  min-height: 2.5rem;
+  display: grid;
+  place-items: center;
+  width: 1.85rem;
+  height: 1.85rem;
   padding: 0;
   border: 0;
-  border-radius: .25rem;
+  border-radius: var(--radius-pill, 999px);
   background: transparent;
   color: var(--muted);
   cursor: pointer;
   flex-shrink: 0;
+  transition: background var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing);
 }
 
 .filter-clear-btn:hover {
+  background: var(--surface-hover);
   color: var(--ink);
-  background: var(--soft);
-}
-
-.filter-clear-btn:active:not(:disabled) {
-  background: var(--soft);
-  opacity: .78;
-}
-
-.filter-clear-btn:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
 }
 
 .filter-clear-btn svg {
-  width: .9rem;
-  height: .9rem;
+  width: 0.88rem;
+  height: 0.88rem;
 }
 
 .local-sort-select {
   flex-shrink: 0;
-  font-size: .8rem;
-  color: var(--muted);
-}
-
-.clear-filter-link {
-  margin-top: .5rem;
-  min-height: 2.5rem;
-  font-size: .82rem;
-  color: var(--ink);
-  text-decoration: underline;
-  text-underline-offset: .25rem;
+  font-size: var(--text-meta, 0.8125rem);
 }
 
 .child-folders {
   display: flex;
   flex-wrap: wrap;
-  gap: .25rem 1.25rem;
-  margin-bottom: 1.75rem;
+  gap: 0.5rem;
+  margin-bottom: 1.25rem;
 }
 
 .child-folder-btn {
-  padding: .45rem .25rem;
-  font-size: .84rem;
+  min-height: 2.25rem;
+  padding: 0.35rem 0.85rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-1);
+  color: var(--ink-secondary);
+  box-shadow: var(--shadow-sm);
+  font-size: var(--text-meta, 0.8125rem);
+}
+
+.child-folder-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
   color: var(--ink);
 }
 
-.child-folder-btn:hover {
-  background: var(--soft);
-}
-
 .child-folder-btn svg {
+  width: 0.92rem;
+  height: 0.92rem;
   color: var(--muted);
 }
 
 .favorites-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(15.5rem, 1fr));
-  gap: 2rem 1.25rem;
+  grid-template-columns: repeat(auto-fill, minmax(13.5rem, 1fr));
+  gap: 1.35rem 1rem;
   contain: layout style;
 }
 
@@ -419,53 +429,78 @@ function onSearchEscape(event: KeyboardEvent) {
   overflow-clip-margin: 6px;
 }
 
+.empty-state {
+  display: grid;
+  justify-items: center;
+  gap: 0.65rem;
+  padding: 3rem 1.25rem;
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg, 16px);
+  box-shadow: var(--shadow-sm);
+  text-align: center;
+  color: var(--muted);
+  font-size: var(--text-body, 0.875rem);
+}
+
+.clear-filter-link {
+  font-size: var(--text-meta, 0.8125rem);
+}
+
 .name-field {
   display: grid;
-  gap: .5rem;
-  font-size: .85rem;
+  gap: 0.5rem;
+  font-size: var(--text-body, 0.875rem);
+  color: var(--ink-secondary);
 }
 
 .dialog-actions {
   display: flex;
   justify-content: flex-end;
-  gap: .5rem;
+  gap: 0.5rem;
   margin-top: 1.5rem;
 }
 
 .delete-message {
-  font-size: .9rem;
+  font-size: var(--text-body, 0.875rem);
   color: var(--muted);
+  line-height: 1.55;
 }
 
 @media (max-width: 600px) {
+  .folder-toolbar {
+    padding: 0.65rem 0.75rem;
+    margin-bottom: 1rem;
+  }
+
+  .filter-pill {
+    max-width: none;
+    min-height: 2.65rem;
+  }
+
   .queue-action,
   .ghost-action,
   .filter-input,
-  .filter-clear-btn,
   .clear-filter-link {
-    min-height: 2.75rem;
+    min-height: 2.65rem;
   }
 
   .filter-clear-btn {
-    width: 2.75rem;
-    min-width: 2.75rem;
+    width: 2.25rem;
+    height: 2.25rem;
   }
 
   .favorites-grid {
     grid-template-columns: 1fr;
-    gap: 1.25rem;
+    gap: 1.15rem;
   }
 
   .favorites-grid > :deep(.video-tile) {
     contain-intrinsic-size: auto 5.5rem;
   }
 
-  .folder-toolbar {
-    margin-bottom: 1.15rem;
-  }
-
   .local-filter-row {
-    margin-bottom: 1.15rem;
+    margin-bottom: 1rem;
   }
 }
 </style>

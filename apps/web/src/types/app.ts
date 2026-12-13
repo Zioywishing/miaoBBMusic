@@ -185,6 +185,7 @@ export type FeatureSwitchKey =
   | 'showCommentBadges'
   | 'showResumePrompt'
   | 'showFollowingNav'
+  | 'showRankingNav'
   | 'restoreQueueOnLaunch'
   | 'showVideoChapters'
   | 'showMessagesNav'
@@ -212,6 +213,7 @@ export interface AppSettings {
   showCommentBadges: boolean
   showResumePrompt: boolean
   showFollowingNav: boolean
+  showRankingNav: boolean
   lastFeedCategory: FeedCategory
   mobileNavPosition: MobileNavPosition
   preferredVideoQuality: PreferredVideoQuality

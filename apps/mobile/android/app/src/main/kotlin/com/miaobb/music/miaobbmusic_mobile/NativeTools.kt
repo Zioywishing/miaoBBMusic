@@ -1,7 +1,6 @@
 package com.miaobb.music.miaobbmusic_mobile
 
 import android.content.Context
-import android.content.Intent
 import android.os.Handler
 import android.os.Looper
 import io.flutter.plugin.common.BinaryMessenger
@@ -63,25 +62,18 @@ object NativeTools {
                         }
                     }
                     if (data["attached"] != true) {
-                        context.stopService(Intent(context, WebPlaybackService::class.java))
+                        WebPlaybackService.requestDetach()
                         result.success(true)
                     } else {
-                        val update = Intent(context, WebPlaybackService::class.java)
-                        for ((key, value) in data) {
-                            val name = key as? String ?: continue
-                            when (value) {
-                                is Boolean -> update.putExtra(name, value)
-                                is String -> update.putExtra(name, value)
-                                is Float -> update.putExtra(name, value)
-                                is Double -> update.putExtra(name, value.toFloat())
-                                is Number -> update.putExtra(name, value.toLong())
-                            }
-                        }
-                        val start = {
-                            context.startForegroundService(update)
+                        val apply = {
+                            WebPlaybackService.syncAttachedState(context.applicationContext, data)
                             result.success(true)
                         }
-                        if (context is MainActivity) context.withMediaNotifications(start) else start()
+                        if (context is MainActivity && !WebPlaybackService.isAlreadyStarted()) {
+                            context.withMediaNotifications(apply)
+                        } else {
+                            apply()
+                        }
                     }
                 }
                 "backgroundApp" -> {

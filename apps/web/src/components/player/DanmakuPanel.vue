@@ -70,6 +70,7 @@ function update(patch: Partial<DanmakuSettings>) {
     </div>
 
     <div class="panel-body" :class="{ 'is-disabled': !modelValue.enabled }">
+      <div class="control-card">
       <div class="control-block">
         <div class="control-header">
           <span>透明度</span>
@@ -127,6 +128,8 @@ function update(patch: Partial<DanmakuSettings>) {
         />
       </div>
 
+      </div>
+
       <div class="block-list">
         <label class="toggle-row">
           <span>屏蔽顶部</span>
@@ -168,7 +171,7 @@ function update(patch: Partial<DanmakuSettings>) {
 <style scoped>
 .danmaku-panel {
   display: grid;
-  gap: 1rem;
+  gap: 0.875rem;
   color: var(--ink);
 }
 
@@ -177,8 +180,10 @@ function update(patch: Partial<DanmakuSettings>) {
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
-  padding-bottom: 0.75rem;
-  border-bottom: 1px solid var(--line);
+  padding: 0.5rem 0.875rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-2);
 }
 
 .title-group {
@@ -191,65 +196,86 @@ function update(patch: Partial<DanmakuSettings>) {
 
 .panel-title {
   margin: 0;
-  font-size: 0.9rem;
+  font-size: var(--text-body, 0.875rem);
   font-weight: 600;
+  color: var(--ink);
 }
 
 .count-badge {
   color: var(--muted);
-  font-size: 0.74rem;
+  font-size: var(--text-micro, 0.75rem);
   font-variant-numeric: tabular-nums;
 }
 
 .composer-slot {
-  padding-bottom: 0.75rem;
-  border-bottom: 1px solid var(--line);
+  display: grid;
 }
 
 .panel-body {
   display: grid;
-  gap: 0.9rem;
-  transition: opacity var(--motion-duration, 0.15s) var(--motion-easing, ease);
+  gap: 0.875rem;
+  transition: opacity var(--motion-duration) var(--motion-easing);
 }
 
 .panel-body.is-disabled {
-  opacity: 0.58;
+  opacity: 0.52;
+}
+
+.control-card {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0.875rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-2);
 }
 
 .control-block {
   display: grid;
-  gap: 0.25rem;
+  gap: 0.35rem;
 }
 
 .control-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 0.8rem;
+  font-size: var(--text-meta, 0.8125rem);
+  color: var(--ink-secondary);
 }
 
 .readout {
   color: var(--muted);
-  font-size: 0.75rem;
+  font-size: var(--text-micro, 0.75rem);
   font-variant-numeric: tabular-nums;
 }
 
 .block-list {
   display: grid;
-  border-top: 1px solid var(--line);
-  padding-top: 0.35rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-2);
+  overflow: hidden;
 }
 
 .toggle-row {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
   min-height: 3rem;
-  border-bottom: 1px solid var(--line);
-  font-size: 0.82rem;
+  padding: 0.35rem 0.875rem;
+  font-size: var(--text-meta, 0.8125rem);
+  color: var(--ink);
+  cursor: pointer;
 }
 
-.toggle-row:last-child {
-  border-bottom: 0;
+.toggle-row + .toggle-row::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0.875rem;
+  right: 0;
+  height: 1px;
+  background: var(--border-subtle);
 }
 </style>

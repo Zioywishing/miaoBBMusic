@@ -7,7 +7,6 @@ import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
 import CommentItem from '@/components/comments/CommentItem.vue'
 import CommentSection from '@/components/comments/CommentSection.vue'
 import LoopPanel from '@/components/player/LoopPanel.vue'
-import PracticeStudioPanel from '@/components/player/PracticeStudioPanel.vue'
 import { useWebPlayerPage } from '@/pages/player/hooks/useWebPlayerPage'
 import VideoDetailView from '@/pages/video-detail/components/VideoDetailView.vue'
 import type { VideoDetailViewModel } from '@/pages/video-detail/types'
@@ -395,13 +394,13 @@ describe('Sprint 10 general-purpose features (rich-text, copy, mobile media comm
     }
   })
 
-  it('uses neutral general-purpose copy across LoopPanel and PracticeStudioPanel (Law 6)', () => {
+  it('uses neutral general-purpose copy across LoopPanel (Law 6 & REF-04)', () => {
     const loopWrapper = mount(LoopPanel, {
       props: {
-        loopA: null,
-        loopB: null,
+        loopA: 5_000,
+        loopB: 15_000,
         loopCount: 0,
-        positionMs: 0,
+        positionMs: 6_000,
         durationMs: 120_000,
         rate: 1,
         bookmarks: [],
@@ -409,44 +408,10 @@ describe('Sprint 10 general-purpose features (rich-text, copy, mobile media comm
     })
     expect(loopWrapper.text()).toContain('播放倍速')
     expect(loopWrapper.text()).toContain('片段书签')
-    expect(loopWrapper.text()).toContain('设定 A-B 区间后可保存常用片段')
     expect(loopWrapper.text()).not.toContain('练唱')
     expect(loopWrapper.text()).not.toContain('唱练')
-
-    const studioWrapper = mount(PracticeStudioPanel, {
-      props: {
-        modelValue: 'loop',
-        showSubtitles: false,
-        loopA: null,
-        loopB: null,
-        loopCount: 0,
-        positionMs: 0,
-        durationMs: 120_000,
-        rate: 1,
-        bookmarks: [],
-        nodes: [],
-        activePluginCount: 0,
-        subtitleTracks: [],
-        subtitleCues: [],
-        subtitleActiveTrackId: null,
-        subtitleStatus: 'idle',
-        subtitleCuesStatus: 'idle',
-        subtitleNeedLogin: false,
-        subtitleError: '',
-        sleepMode: 'off',
-        sleepRemainingSec: 0,
-        sleepFormattedRemaining: '',
-      },
-      global: {
-        stubs: {
-          LoopPanel: true,
-          PlayerPluginList: true,
-          SubtitleLyricsPanel: true,
-          SleepTimerPanel: true,
-        },
-      },
-    })
-    expect(studioWrapper.get('section').attributes('aria-label')).toBe('扩展与工具')
-    expect(studioWrapper.get('[role="tablist"]').attributes('aria-label')).toBe('工具切换')
+    const input = loopWrapper.get('.bookmark-input')
+    expect(input.attributes('placeholder')).toBe('片段名称（选填，留空自动命名）')
+    expect(input.attributes('placeholder')).not.toContain('副歌')
   })
 })

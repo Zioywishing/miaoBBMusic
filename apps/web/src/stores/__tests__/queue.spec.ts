@@ -179,47 +179,4 @@ describe('useQueueStore', () => {
     expect(store.items[1]!.title).toBe('Track 2 Updated')
   })
 
-  it('manages Similar Radio lifecycle, deduplication, head trimming > 30, and clean stop on setQueue / clear', () => {
-    const store = useQueueStore()
-    store.startRadio(makeItem(1), [makeItem(2), makeItem(1), makeItem(3), makeItem(2)])
-    expect(store.radioActive).toBe(true)
-    expect(store.radioSeedVideoId).toBe('video-1')
-    expect(store.radioSeedTitle).toBe('Track 1')
-    expect(store.playMode).toBe('order')
-    expect(store.autoNext).toBe(true)
-    expect(store.items.map((item) => item.videoId)).toEqual(['video-1', 'video-2', 'video-3'])
-    expect(store.currentIndex).toBe(0)
-
-    const added = store.appendRadioItems([makeItem(2), makeItem(4), makeItem(5)])
-    expect(added).toBe(2)
-    expect(store.items.map((item) => item.videoId)).toEqual(['video-1', 'video-2', 'video-3', 'video-4', 'video-5'])
-
-    const batchA = Array.from({ length: 10 }, (_, idx) => makeItem(100 + idx))
-    const batchB = Array.from({ length: 10 }, (_, idx) => makeItem(200 + idx))
-    const batchC = Array.from({ length: 10 }, (_, idx) => makeItem(300 + idx))
-    store.appendRadioItems(batchA)
-    store.appendRadioItems(batchB)
-    store.appendRadioItems(batchC)
-    store.currentIndex = 32
-    const playingBefore = store.currentItem!.videoId
-    store.appendRadioItems([makeItem(401), makeItem(402)])
-    expect(store.currentItem!.videoId).toBe(playingBefore)
-    expect(store.currentIndex).toBe(10)
-
-    const countBeforeStop = store.items.length
-    store.stopRadio()
-    expect(store.radioActive).toBe(false)
-    expect(store.radioSeedTitle).toBe('')
-    expect(store.items).toHaveLength(countBeforeStop)
-
-    store.startRadio(makeItem(1), [makeItem(2)])
-    expect(store.radioActive).toBe(true)
-    store.setQueue([makeItem(9)], 0)
-    expect(store.radioActive).toBe(false)
-
-    store.startRadio(makeItem(1), [makeItem(2)])
-    store.clear()
-    expect(store.radioActive).toBe(false)
-    expect(store.items).toEqual([])
-  })
 })

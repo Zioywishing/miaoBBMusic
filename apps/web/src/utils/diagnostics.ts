@@ -32,7 +32,7 @@ export function formatInstalledPluginsLine(plugins: readonly DiagnosticPluginEnt
 
 export function formatLocalDataOverview(summary: DiagnosticsSummary): string {
   const { counts, storageBytes } = summary
-  return `收藏夹 ${counts.folders} · 书签 ${counts.bookmarks} · 场景 ${counts.audioScenes} · 缓存 ${formatDiagnosticBytes(storageBytes)}`
+  return `收藏夹 ${counts.folders} · 书签 ${counts.bookmarks} · 缓存 ${formatDiagnosticBytes(storageBytes)}`
 }
 
 export function redactDiagnosticText(raw: string): string {
@@ -76,7 +76,7 @@ export function formatDiagnosticSummary(
   }
   lines.push(
     `已安装插件 (${summary.plugins.length}): ${formatInstalledPluginsLine(summary.plugins)}`,
-    `本地数据: 收藏夹 ${summary.counts.folders} · 视频 ${summary.counts.favoriteVideos} · 历史 ${summary.counts.watchHistory} · 书签 ${summary.counts.bookmarks} · 场景 ${summary.counts.audioScenes} · 本地歌词 ${summary.counts.localLyrics} · 缓存 ${formatDiagnosticBytes(summary.storageBytes)}`,
+    `本地数据: 收藏夹 ${summary.counts.folders} · 视频 ${summary.counts.favoriteVideos} · 历史 ${summary.counts.watchHistory} · 书签 ${summary.counts.bookmarks} · 本地字幕 ${summary.counts.localLyrics} · 缓存 ${formatDiagnosticBytes(summary.storageBytes)}`,
   )
   return redactDiagnosticText(lines.join('\n'))
 }

@@ -173,13 +173,15 @@ function formatPlayCount(count: number): string {
   align-items: center;
   justify-content: space-between;
   gap: .75rem;
-  min-height: 2.5rem;
-  border-bottom: 1px solid var(--line);
+  min-height: 2.25rem;
+  padding-bottom: .35rem;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .related-header h2 {
-  font-size: .88rem;
-  font-weight: 550;
+  margin: 0;
+  font-size: var(--text-body, .875rem);
+  font-weight: 600;
   color: var(--ink);
 }
 
@@ -187,27 +189,27 @@ function formatPlayCount(count: number): string {
   display: inline-flex;
   align-items: center;
   gap: .45rem;
-  font-size: .76rem;
+  font-size: var(--text-micro, .75rem);
   color: var(--muted);
   cursor: pointer;
 }
 
 .toggle-error {
-  font-size: .76rem;
-  color: #b44137;
+  font-size: var(--text-micro, .75rem);
+  color: var(--danger);
 }
 
 .related-skeletons {
   display: grid;
+  gap: .25rem;
 }
 
 .related-skeleton-row {
   display: grid;
-  grid-template-columns: 7.75rem minmax(0, 1fr);
+  grid-template-columns: 7.5rem minmax(0, 1fr);
   gap: .65rem;
   align-items: start;
-  padding: .65rem 0;
-  border-bottom: 1px solid var(--line);
+  padding: .5rem;
 }
 
 .related-error {
@@ -216,41 +218,38 @@ function formatPlayCount(count: number): string {
   gap: .65rem;
   padding: 1.5rem .75rem;
   color: var(--muted);
-  font-size: .82rem;
+  font-size: var(--text-meta, .8125rem);
   text-align: center;
 }
 
 .related-empty {
   padding: 1.25rem 0;
   color: var(--muted);
-  font-size: .82rem;
+  font-size: var(--text-meta, .8125rem);
   text-align: center;
 }
 
 .related-list {
   display: grid;
-  margin: 0;
+  gap: .25rem;
+  margin: 0 -.5rem;
   padding: 0;
   list-style: none;
 }
 
 .related-card {
   display: grid;
-  grid-template-columns: 7.75rem minmax(0, 1fr);
-  gap: .7rem;
+  grid-template-columns: 7.5rem minmax(0, 1fr);
+  gap: .65rem;
   align-items: start;
-  padding: .65rem .25rem;
-  border-bottom: 1px solid var(--line);
-  border-radius: var(--ui-radius, .25rem);
+  padding: .5rem;
+  border: 0;
+  border-radius: var(--radius-sm, 10px);
   transition: background var(--motion-duration) var(--motion-easing);
 }
 
 .related-card:hover {
-  background: var(--soft);
-}
-
-.related-card:last-child {
-  border-bottom: 0;
+  background: var(--surface-2);
 }
 
 .cover-trigger {
@@ -259,8 +258,9 @@ function formatPlayCount(count: number): string {
   min-height: 0;
   padding: 0;
   border: 0;
-  border-radius: var(--ui-radius, .25rem);
+  border-radius: 8px;
   background: transparent;
+  cursor: pointer;
 }
 
 .cover-trigger:hover {
@@ -273,8 +273,9 @@ function formatPlayCount(count: number): string {
   width: 100%;
   aspect-ratio: 16 / 9;
   overflow: hidden;
-  border-radius: var(--ui-radius, .25rem);
-  background: var(--soft);
+  border-radius: 8px;
+  background: var(--surface-2);
+  box-shadow: 0 0 0 1px var(--border-inner);
   contain: layout paint;
 }
 
@@ -282,19 +283,20 @@ function formatPlayCount(count: number): string {
   position: absolute;
   right: .3rem;
   bottom: .3rem;
-  padding: .05rem .28rem;
-  border-radius: .15rem;
-  background: #000a;
+  padding: .08rem .35rem;
+  border-radius: 5px;
+  background: var(--media-badge-bg, rgba(14, 15, 18, 0.78));
   color: #fff;
-  font-size: .65rem;
+  font-size: .6875rem;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
-  line-height: 1.35;
+  line-height: 1.3;
 }
 
 .related-info {
   min-width: 0;
   display: grid;
-  gap: .3rem;
+  gap: .28rem;
   align-content: start;
 }
 
@@ -310,10 +312,11 @@ function formatPlayCount(count: number): string {
   border-radius: 0;
   background: transparent;
   color: var(--ink);
-  font-size: .83rem;
+  font-size: var(--text-meta, .8125rem);
   font-weight: 500;
   line-height: 1.42;
   text-align: left;
+  cursor: pointer;
 }
 
 .title-clamp {
@@ -326,11 +329,11 @@ function formatPlayCount(count: number): string {
 
 .title-trigger:hover {
   background: transparent;
-  text-decoration: underline;
+  color: var(--ink);
 }
 
 .title-trigger:active:not(:disabled) {
-  opacity: .78;
+  opacity: .76;
 }
 
 .related-meta {
@@ -341,14 +344,14 @@ function formatPlayCount(count: number): string {
   align-items: center;
   gap: .15rem .35rem;
   min-width: 0;
-  font-size: .73rem;
+  font-size: var(--text-micro, .75rem);
   color: var(--muted);
   line-height: 1.4;
 }
 
 .author-trigger,
 .author-plain {
-  font-size: .73rem;
+  font-size: var(--text-micro, .75rem);
   color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -367,6 +370,7 @@ function formatPlayCount(count: number): string {
   background: transparent;
   text-align: left;
   justify-content: flex-start;
+  cursor: pointer;
 }
 
 .author-trigger:hover {
@@ -380,6 +384,10 @@ function formatPlayCount(count: number): string {
 }
 
 @media (max-width: 600px), (pointer: coarse) {
+  .related-list {
+    margin: 0;
+  }
+
   .title-trigger {
     min-height: 2.75rem;
     margin: -.25rem 0;
@@ -393,11 +401,11 @@ function formatPlayCount(count: number): string {
 }
 
 .meta-dot {
-  opacity: .55;
+  color: var(--ink-tertiary);
 }
 
 .play-meta {
-  font-size: .72rem;
+  font-size: var(--text-micro, .75rem);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { Music2 } from '@lucide/vue'
+import { Headphones } from '@lucide/vue'
 
 const props = withDefaults(
   defineProps<{
@@ -35,7 +35,7 @@ const metaLine = computed(() => {
   const parts: string[] = []
   if (props.authorName) parts.push(props.authorName)
   parts.push(props.playing ? '纯听模式' : '纯听 · 已暂停')
-  if (props.vocalActive) parts.push('人声处理')
+  if (props.vocalActive) parts.push('已启用音效插件')
   if (props.sleepLabel) parts.push(`定时 ${props.sleepLabel}`)
   if (props.loopActive) parts.push('A-B 循环')
   return parts.join(' · ')
@@ -60,7 +60,7 @@ const metaLine = computed(() => {
         <div class="focus-header">
           <div class="focus-cover">
             <img v-if="posterUrl" :src="posterUrl" alt="" aria-hidden="true" />
-            <Music2 v-else class="focus-cover-icon" aria-hidden="true" />
+            <Headphones v-else class="focus-cover-icon" aria-hidden="true" />
           </div>
 
           <div class="focus-meta">
@@ -106,19 +106,19 @@ const metaLine = computed(() => {
   display: grid;
   place-items: center;
   overflow: hidden;
-  background: #0e0e0e;
-  color: #f5f5f5;
+  background: #0E0F12;
+  color: #F2F3F5;
   pointer-events: none;
 }
 
-/* UXO #7: Mobile GPU-safe static blurred backdrop (zero rAF, strict containment) */
+/* Mobile GPU-safe static blurred backdrop (zero rAF, strict containment) */
 .focus-backdrop {
   position: absolute;
   inset: -12%;
   background-size: cover;
   background-position: center;
-  filter: blur(28px) saturate(0.14) brightness(0.24);
-  opacity: 0.85;
+  filter: blur(28px) saturate(0.18) brightness(0.24);
+  opacity: 0.86;
   transform: scale(1.06);
   contain: strict;
   pointer-events: none;
@@ -130,7 +130,7 @@ const metaLine = computed(() => {
   display: grid;
   justify-items: center;
   align-content: center;
-  gap: 0.85rem;
+  gap: 1rem;
   width: 100%;
   max-width: 40rem;
   padding: 2.5rem 1.5rem 4.75rem;
@@ -140,7 +140,7 @@ const metaLine = computed(() => {
 .focus-header {
   display: grid;
   justify-items: center;
-  gap: 0.85rem;
+  gap: 1rem;
   width: 100%;
 }
 
@@ -151,8 +151,9 @@ const metaLine = computed(() => {
   aspect-ratio: 16 / 9;
   overflow: hidden;
   border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: 0.25rem;
+  border-radius: var(--radius-lg, 16px);
   background: rgba(255, 255, 255, 0.06);
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.56);
 }
 
 .focus-cover img {
@@ -164,23 +165,24 @@ const metaLine = computed(() => {
 .focus-cover-icon {
   width: 2rem;
   height: 2rem;
-  color: rgba(255, 255, 255, 0.45);
+  color: rgba(242, 243, 245, 0.48);
 }
 
 .focus-meta {
   display: grid;
   justify-items: center;
-  gap: 0.3rem;
+  gap: 0.375rem;
   min-width: 0;
   max-width: 34rem;
 }
 
 .focus-title {
   margin: 0;
-  font-size: 1rem;
-  font-weight: 550;
-  line-height: 1.4;
-  color: #f5f5f5;
+  font-size: 1.0625rem;
+  font-weight: 600;
+  line-height: 1.38;
+  letter-spacing: -0.015em;
+  color: #F2F3F5;
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
@@ -189,43 +191,46 @@ const metaLine = computed(() => {
 
 .focus-sub {
   margin: 0;
-  font-size: 0.76rem;
-  color: rgba(255, 255, 255, 0.64);
+  font-size: var(--text-meta, 0.8125rem);
+  color: rgba(242, 243, 245, 0.66);
   font-variant-numeric: tabular-nums;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  max-width: 100%;
 }
 
-/* UXO Amendment #1: Explicitly clickable exit action over pointer-events: none stage */
+/* Explicitly clickable pill exit action over pointer-events: none stage */
 .focus-exit-btn {
   pointer-events: auto;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 2.5rem;
-  padding: 0.3rem 0.75rem;
-  margin-top: 0.15rem;
-  border: 0;
-  border-radius: 0.25rem;
-  background: transparent;
-  color: rgba(255, 255, 255, 0.82);
+  min-height: 2.25rem;
+  padding: 0.35rem 1rem;
+  margin-top: 0.35rem;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: var(--radius-pill, 999px);
+  background: rgba(255, 255, 255, 0.1);
+  color: rgba(242, 243, 245, 0.92);
   font: inherit;
-  font-size: 0.78rem;
-  text-decoration: underline;
-  text-decoration-color: rgba(255, 255, 255, 0.35);
-  text-underline-offset: 0.32em;
+  font-size: var(--text-meta, 0.8125rem);
+  font-weight: 500;
   cursor: pointer;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    border-color var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing);
 }
 
 .focus-exit-btn:hover {
-  background: rgba(255, 255, 255, 0.1);
-  color: #ffffff;
-  text-decoration-color: rgba(255, 255, 255, 0.85);
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.28);
+  color: #FFFFFF;
 }
 
 .focus-exit-btn:active {
-  opacity: 0.72;
+  opacity: 0.78;
 }
 
 .focus-exit-btn:focus-visible {
@@ -243,15 +248,15 @@ const metaLine = computed(() => {
 .focus-lyric-group {
   display: grid;
   justify-items: center;
-  gap: 0.28rem;
+  gap: 0.3rem;
 }
 
 .focus-lyric {
   margin: 0;
-  font-size: 1.05rem;
+  font-size: 1.0625rem;
   font-weight: 500;
   line-height: 1.5;
-  color: #ffffff;
+  color: #F2F3F5;
   text-wrap: balance;
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -261,10 +266,10 @@ const metaLine = computed(() => {
 
 .focus-lyric-secondary {
   margin: 0;
-  font-size: 0.88rem;
+  font-size: 0.875rem;
   font-weight: 400;
-  line-height: 1.45;
-  color: rgba(255, 255, 255, 0.68);
+  line-height: 1.48;
+  color: rgba(242, 243, 245, 0.68);
   text-wrap: balance;
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -280,27 +285,28 @@ const metaLine = computed(() => {
 
 @container player (max-height: 460px) {
   .focus-body {
-    gap: 0.55rem;
+    gap: 0.6rem;
     padding: 2rem 1.25rem 4rem;
   }
 
   .focus-cover {
     width: min(11.5rem, 36vw);
+    border-radius: var(--radius-md, 12px);
   }
 
   .focus-title {
-    font-size: 0.9rem;
+    font-size: 0.9375rem;
     -webkit-line-clamp: 1;
   }
 
   .focus-lyric {
-    font-size: 0.92rem;
+    font-size: 0.9375rem;
   }
 }
 
 @container player (max-width: 520px) {
   .focus-body {
-    gap: 0.45rem;
+    gap: 0.5rem;
     padding: 1.75rem 1rem 3.85rem;
   }
 
@@ -313,7 +319,8 @@ const metaLine = computed(() => {
   }
 
   .focus-cover {
-    width: 5.25rem;
+    width: 5.5rem;
+    border-radius: var(--radius-sm, 10px);
     flex-shrink: 0;
   }
 
@@ -323,17 +330,19 @@ const metaLine = computed(() => {
   }
 
   .focus-exit-btn {
-    padding-left: 0;
-    margin-top: 0;
+    min-height: 2rem;
+    padding: 0.25rem 0.75rem;
+    margin-top: 0.15rem;
+    font-size: var(--text-micro, 0.75rem);
   }
 
   .focus-title {
-    font-size: 0.84rem;
+    font-size: 0.875rem;
     -webkit-line-clamp: 1;
   }
 
   .focus-sub {
-    font-size: 0.72rem;
+    font-size: var(--text-micro, 0.75rem);
   }
 
   .focus-lyric-wrap {
@@ -341,12 +350,12 @@ const metaLine = computed(() => {
   }
 
   .focus-lyric {
-    font-size: 0.82rem;
+    font-size: 0.875rem;
     -webkit-line-clamp: 1;
   }
 
   .focus-lyric-secondary {
-    font-size: 0.74rem;
+    font-size: var(--text-micro, 0.75rem);
     -webkit-line-clamp: 1;
   }
 }

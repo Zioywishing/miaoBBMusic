@@ -113,6 +113,55 @@ function focusMenuItem(index: number) {
   items[clamped]?.focus({ preventScroll: true })
 }
 
+function readTopChromeClearance(): number {
+  if (typeof document === 'undefined' || typeof getComputedStyle !== 'function') return VIEWPORT_MARGIN_PX
+  const topbar = document.querySelector<HTMLElement>('.shell:not(.immersive) > .topbar')
+  if (!topbar) return VIEWPORT_MARGIN_PX
+  const style = getComputedStyle(topbar)
+  if (style.display === 'none' || style.visibility === 'hidden') return VIEWPORT_MARGIN_PX
+  const rect = topbar.getBoundingClientRect()
+  if (rect.height > 0 && rect.bottom > 0) {
+    return Math.max(56, Math.round(rect.bottom) + VIEWPORT_MARGIN_PX)
+  }
+  return VIEWPORT_MARGIN_PX
+}
+
+function readBottomChromeClearance(vh: number): number {
+  if (typeof document === 'undefined' || typeof getComputedStyle !== 'function') return 0
+  let clearance = 0
+  for (const selector of [
+    '[data-testid="mini-player-bar"]',
+    '.mini-player-bar',
+    '[data-testid="phone-bottom-nav"]:not(.is-hidden)',
+  ]) {
+    const el = document.querySelector<HTMLElement>(selector)
+    if (!el) continue
+    const style = getComputedStyle(el)
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue
+    const rect = el.getBoundingClientRect()
+    if (rect.height > 0 && rect.top < vh) {
+      clearance = Math.max(clearance, Math.max(0, vh - rect.top))
+    }
+  }
+  const host = document.querySelector<HTMLElement>('.shell') ?? document.documentElement
+  const raw = getComputedStyle(host).getPropertyValue('--bottom-chrome-offset').trim()
+  if (raw && raw !== '0' && raw !== '0px') {
+    if (/^-?\d+(\.\d+)?px$/i.test(raw)) {
+      const direct = Number.parseFloat(raw)
+      if (Number.isFinite(direct) && direct > 0) clearance = Math.max(clearance, direct)
+    } else if (document.body) {
+      const probe = document.createElement('div')
+      probe.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;height:var(--bottom-chrome-offset,0px);top:-9999px;'
+      const mountHost = host === document.documentElement ? document.body : host
+      mountHost.appendChild(probe)
+      const px = Number.parseFloat(getComputedStyle(probe).height) || 0
+      probe.remove()
+      if (Number.isFinite(px) && px > 0) clearance = Math.max(clearance, px)
+    }
+  }
+  return Math.min(clearance, Math.max(0, vh - 120))
+}
+
 function updatePosition() {
   const current = tileMenu.active
   if (!current || typeof window === 'undefined') return
@@ -128,14 +177,18 @@ function updatePosition() {
   const maxLeft = Math.max(VIEWPORT_MARGIN_PX, vw - menuWidth - VIEWPORT_MARGIN_PX)
   left = Math.min(Math.max(VIEWPORT_MARGIN_PX, left), maxLeft)
 
-  const spaceBelow = vh - rect.bottom - VIEWPORT_MARGIN_PX
-  const spaceAbove = rect.top - VIEWPORT_MARGIN_PX
+  const topMin = readTopChromeClearance()
+  const bottomClearance = readBottomChromeClearance(vh)
+  const usableBottom = Math.max(topMin + 40, vh - bottomClearance - VIEWPORT_MARGIN_PX)
+
+  const spaceBelow = usableBottom - rect.bottom
+  const spaceAbove = rect.top - topMin
   let top = rect.bottom + ANCHOR_GAP_PX
   if (spaceBelow < menuHeight + ANCHOR_GAP_PX && spaceAbove > spaceBelow) {
     top = rect.top - menuHeight - ANCHOR_GAP_PX
   }
-  const maxTop = Math.max(VIEWPORT_MARGIN_PX, vh - menuHeight - VIEWPORT_MARGIN_PX)
-  top = Math.min(Math.max(VIEWPORT_MARGIN_PX, top), maxTop)
+  const maxTop = Math.max(topMin, usableBottom - menuHeight)
+  top = Math.min(Math.max(topMin, top), maxTop)
 
   menuLeft.value = left
   menuTop.value = top
@@ -283,7 +336,7 @@ function handlePlayNext() {
   if (!current) return
   queueStore.insertNext(toQueueItem(current))
   closeMenu(false)
-  showTimedToast('已设为下一首播放')
+  showTimedToast('已设为下一个播放')
 }
 
 function handleAddQueue() {
@@ -470,7 +523,7 @@ function goToLogin() {
         @click="handlePlayNext"
       >
         <ListStart />
-        <span>下一首播放</span>
+        <span>下一个播放</span>
       </button>
 
       <button
@@ -578,76 +631,79 @@ function goToLogin() {
   position: fixed;
   z-index: 60;
   display: grid;
-  gap: .1rem;
-  min-width: 11.5rem;
-  max-width: min(15.5rem, calc(100vw - 16px));
-  padding: .3rem;
-  border: 1px solid var(--line);
-  border-radius: var(--ui-radius, .25rem);
-  background: var(--surface);
+  gap: 0.125rem;
+  min-width: 12rem;
+  max-width: min(16rem, calc(100vw - 16px));
+  padding: 0.25rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-3);
   color: var(--ink);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, .08);
-}
-
-:global(:root[data-appearance="dark"]) .tile-context-menu {
-  box-shadow: 0 8px 24px rgba(0, 0, 0, .48);
+  box-shadow: var(--shadow-md);
 }
 
 .tile-menu-divider {
   height: 1px;
-  margin: .2rem .35rem;
-  background: var(--line);
+  margin: 0.25rem 0.5rem;
+  background: var(--border-subtle);
 }
 
 .tile-menu-item {
   display: flex;
   align-items: center;
   justify-content: flex-start;
-  gap: .6rem;
+  gap: 0.625rem;
   width: 100%;
   min-width: 0;
-  min-height: 2.5rem;
-  padding: .4rem .65rem;
+  min-height: 2.375rem;
+  padding: 0.45rem 0.7rem;
   border: 0;
-  border-radius: var(--ui-radius, .25rem);
+  border-radius: 8px;
   background: transparent;
   color: var(--ink);
-  font-size: .84rem;
+  font: inherit;
+  font-size: var(--text-meta, 0.8125rem);
+  font-weight: 450;
   text-align: left;
   cursor: pointer;
-  transition: background var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
+  transition: background var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
 }
 
 .tile-menu-item:hover:not(:disabled),
 .tile-menu-item:focus-visible {
-  background: var(--soft);
+  background: var(--surface-hover);
   outline: none;
 }
 
 .tile-menu-item:focus-visible {
-  box-shadow: inset 0 0 0 1px var(--focus);
+  box-shadow: inset 0 0 0 1.5px var(--focus);
 }
 
 .tile-menu-item:active:not(:disabled) {
-  background: var(--soft);
-  opacity: .72;
+  background: var(--surface-hover);
+  opacity: 0.76;
 }
 
 .tile-menu-item.is-active {
-  font-weight: 550;
+  font-weight: 600;
 }
 
 .tile-menu-item.is-danger {
-  color: var(--error);
+  color: var(--danger);
+}
+
+.tile-menu-item.is-danger:hover:not(:disabled),
+.tile-menu-item.is-danger:focus-visible {
+  background: var(--danger-soft);
 }
 
 .tile-menu-item.is-danger svg {
-  color: var(--error);
+  color: var(--danger);
 }
 
 .tile-menu-item svg {
-  width: .95rem;
-  height: .95rem;
+  width: 1rem;
+  height: 1rem;
   color: var(--muted);
   flex-shrink: 0;
 }
@@ -671,21 +727,24 @@ function goToLogin() {
   z-index: 65;
   display: inline-flex;
   align-items: center;
-  gap: .65rem;
+  gap: 0.625rem;
   max-width: calc(100vw - 2rem);
-  padding: .5rem .9rem;
-  border-radius: var(--ui-radius, .25rem);
-  background: var(--ink);
-  color: var(--surface);
-  font-size: .8rem;
+  padding: 0.5rem 1rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-3);
+  color: var(--ink);
+  font-size: var(--text-meta, 0.8125rem);
+  font-weight: 500;
   line-height: 1.4;
   white-space: nowrap;
   pointer-events: none;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, .14);
+  box-shadow: var(--shadow-md);
 }
 
 .tile-menu-toast.has-action {
   pointer-events: auto;
+  padding-right: 0.5rem;
 }
 
 .toast-message {
@@ -698,24 +757,29 @@ function goToLogin() {
 .toast-action-btn {
   display: inline-flex;
   align-items: center;
-  min-height: 2.5rem;
-  margin: -.45rem -.25rem -.45rem 0;
-  padding: .25rem .45rem;
+  min-height: 2rem;
+  margin: -0.25rem 0;
+  padding: 0 0.7rem;
   border: 0;
-  border-radius: .2rem;
-  background: transparent;
-  color: var(--surface);
-  font-size: .8rem;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--text-micro, 0.75rem);
   font-weight: 600;
-  text-decoration: underline;
-  text-underline-offset: .2em;
   flex-shrink: 0;
   cursor: pointer;
+  transition: background var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
+}
+
+.toast-login-btn:hover,
+.toast-action-btn:hover {
+  background: var(--surface-hover);
 }
 
 .toast-login-btn:active,
 .toast-action-btn:active {
-  opacity: .75;
+  opacity: 0.78;
 }
 
 @media (max-width: 600px), (pointer: coarse) {
@@ -725,8 +789,8 @@ function goToLogin() {
 
   .toast-login-btn,
   .toast-action-btn {
-    min-height: 2.75rem;
-    margin: -.55rem -.25rem -.55rem 0;
+    min-height: 2.5rem;
+    margin: -0.35rem 0;
   }
 }
 </style>

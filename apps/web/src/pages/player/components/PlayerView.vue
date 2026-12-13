@@ -28,7 +28,6 @@ import DanmakuPanel from '@/components/player/DanmakuPanel.vue'
 import LoopPanel from '@/components/player/LoopPanel.vue'
 import MediaInfoPanel from '@/components/player/MediaInfoPanel.vue'
 import PlayerQueuePanel from '@/components/player/PlayerQueuePanel.vue'
-import PracticeStudioPanel from '@/components/player/PracticeStudioPanel.vue'
 import SleepTimerPanel from '@/components/player/SleepTimerPanel.vue'
 import SubtitleOverlay from '@/components/player/SubtitleOverlay.vue'
 import SubtitleLyricsPanel from '@/components/subtitles/SubtitleLyricsPanel.vue'
@@ -38,7 +37,7 @@ import type { AutoNextTarget, PlayerSessionView } from '@/pages/player/types'
 import type { SleepTimerMode, SleepTimerPreset } from '@/stores/sleepTimer'
 import { findActiveChapterIndex, type SubtitleLoadStatus } from '@/stores/subtitles'
 import type { MediaStreamInfo } from '@contracts/player'
-import type { PracticeStudioTab, VideoPartModel, VideoSeason, VideoSeasonEpisode, VideoShotData } from '@/types/app'
+import type { VideoPartModel, VideoSeason, VideoSeasonEpisode, VideoShotData } from '@/types/app'
 import type { OfflineDownloadMode } from '@/types/downloads'
 import { resolveVideoshotTile, type VideoshotSpriteTile } from '@/utils/videoshot'
 import type { PracticeBookmark } from '@/types/bookmarks'
@@ -75,7 +74,6 @@ const props = withDefaults(
     fullscreen?: boolean
     desktopMini?: boolean
     desktopMiniSupported?: boolean
-    studioTab?: PracticeStudioTab
     posterUrl?: string
     embedded?: boolean
     desiredPlaying?: boolean
@@ -136,7 +134,6 @@ const props = withDefaults(
     currentQueueIndex?: number
     playMode?: PlayMode
     autoNext?: boolean
-    radioActive?: boolean
     autoNextTarget?: AutoNextTarget | null
     autoNextSeconds?: number
     canPrev?: boolean
@@ -153,7 +150,6 @@ const props = withDefaults(
     commandPaletteOpen: false,
     desktopMini: false,
     desktopMiniSupported: false,
-    studioTab: 'plugins',
     rate: 1,
     boostActive: false,
     videoshot: null,
@@ -213,7 +209,6 @@ const props = withDefaults(
     currentQueueIndex: -1,
     playMode: 'order',
     autoNext: false,
-    radioActive: undefined,
     autoNextTarget: null,
     autoNextSeconds: 0,
     canPrev: false,
@@ -237,7 +232,6 @@ const emit = defineEmits<{
   stepRate: [delta: -1 | 1]
   fullscreen: []
   toggleMiniMode: []
-  updateStudioTab: [tab: PracticeStudioTab]
   closePlugin: []
   error: [error: unknown]
   toggleAudioFocus: []
@@ -275,8 +269,6 @@ const emit = defineEmits<{
   cyclePlayMode: []
   toggleAutoNext: [enabled: boolean]
   clearQueue: []
-  startRadio: []
-  stopRadio: []
   nextTrack: []
   prevTrack: []
   confirmAutoNext: []
@@ -291,7 +283,6 @@ const emit = defineEmits<{
 
 type Panel =
   | 'hub'
-  | 'studio'
   | 'plugins'
   | 'subtitles'
   | 'loop'
@@ -320,7 +311,6 @@ const pipHovered = ref(false)
 const pipFocused = ref(false)
 const containerHeight = ref(0)
 const containerWidth = ref(0)
-const activeStudioTab = ref<PracticeStudioTab>(props.studioTab)
 const seekDraft = ref<number | null>(null)
 const seekPhase = ref<'idle' | 'dragging' | 'pending'>('idle')
 const seekEpoch = ref(0)
@@ -456,12 +446,10 @@ const title = computed(() => {
   switch (sidebar.value) {
     case 'hub':
       return '播放器设置'
-    case 'studio':
-      return '扩展与工具'
     case 'plugins':
       return '音效与插件'
     case 'subtitles':
-      return '字幕与歌词'
+      return '字幕'
     case 'loop':
       return '区间循环与书签'
     case 'sleep':
@@ -536,24 +524,6 @@ const queueHubMeta = computed(() => {
   return `${props.parts.length} P`
 })
 
-const STUDIO_TAB_LABELS: Record<PracticeStudioTab, string> = {
-  plugins: '插件',
-  loop: '循环',
-  lyrics: '歌词',
-  sleep: '定时',
-}
-
-const studioHubMeta = computed(() => {
-  const partsList: string[] = []
-  if (props.activePluginCount > 0) partsList.push(`${props.activePluginCount} 项插件`)
-  if (loopActive.value) partsList.push('A-B')
-  if (props.sleepFormattedRemaining) partsList.push(props.sleepFormattedRemaining)
-  if (partsList.length) return partsList.join(' · ')
-  const fallbackTab =
-    activeStudioTab.value === 'lyrics' && !props.showSubtitles ? 'plugins' : activeStudioTab.value
-  return STUDIO_TAB_LABELS[fallbackTab]
-})
-
 function formatTime(ms: number) {
   const s = Math.max(0, Math.floor(ms / 1000))
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
@@ -597,27 +567,6 @@ function reveal() {
   scheduleHide()
 }
 
-function setStudioTab(tab: PracticeStudioTab) {
-  const resolved: PracticeStudioTab = tab === 'lyrics' && !props.showSubtitles ? 'plugins' : tab
-  activeStudioTab.value = resolved
-  emit('updateStudioTab', resolved)
-}
-
-function openStudio(tab?: PracticeStudioTab, trigger?: HTMLElement | null, fromHub = false) {
-  const targetTab = tab ?? activeStudioTab.value
-  const resolved: PracticeStudioTab = targetTab === 'lyrics' && !props.showSubtitles ? 'plugins' : targetTab
-  if (sidebar.value === 'studio' && activeStudioTab.value === resolved && !fromHub) {
-    closeSidebar()
-    return
-  }
-  setStudioTab(resolved)
-  if (!fromHub && sidebar.value === null) {
-    sidebarTrigger.value = trigger ?? pluginButton.value ?? null
-  }
-  sidebarFromHub.value = fromHub
-  sidebar.value = 'studio'
-}
-
 function openSidebar(next: Panel, trigger?: HTMLElement | null, fromHub = false) {
   if (sidebar.value === next && !fromHub) {
     closeSidebar()
@@ -640,7 +589,7 @@ function returnToHub() {
 }
 
 function closeSidebar(restore = true) {
-  const hadPluginHost = sidebar.value === 'plugins' || sidebar.value === 'studio'
+  const hadPluginHost = sidebar.value === 'plugins'
   const trigger = sidebarTrigger.value ?? pluginButton.value
   sidebar.value = null
   sidebarFromHub.value = false
@@ -1168,15 +1117,29 @@ usePlayerShortcuts({
     }
     emit('boost', active)
   },
+  toggleHelp: () => {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('miaomusic:open-shortcuts'))
+    }
+  },
   captureScreenshot: () => {
     if (props.desktopMini) return
     emit('captureScreenshot')
   },
 })
 
+function isInteractiveOrPanelTarget(target: HTMLElement | null): boolean {
+  if (!target) return false
+  if (['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'A'].includes(target.tagName)) return true
+  return Boolean(
+    target.closest(
+      'button, a[href], [role="switch"], [role="menuitem"], [role="menuitemradio"], [role="option"], [role="radio"], [role="tab"], [contenteditable]:not([contenteditable="false"]), aside.plugin-panel, dialog[open]',
+    ),
+  )
+}
+
 function onPanelKeydown(event: KeyboardEvent) {
   if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) return
-  // UXO Amendment #6: Intercept ONLY Escape inside .plugin-panel so A/B/X/Arrow/Space reach usePlayerShortcuts!
   if (event.key === 'Escape') {
     event.preventDefault()
     event.stopPropagation()
@@ -1185,11 +1148,17 @@ function onPanelKeydown(event: KeyboardEvent) {
     } else {
       closeSidebar()
     }
+    return
+  }
+  // UX1-06: Let Space activate focused Hub/panel controls without hijacking VOD pause
+  if (event.key === ' ' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    event.stopPropagation()
   }
 }
 
 function onKeydown(event: KeyboardEvent) {
   if (event.altKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) return
+  if (typeof document !== 'undefined' && document.querySelector('dialog[open]')) return
   if (event.key === 'Escape') {
     if (props.desktopMini) {
       event.preventDefault()
@@ -1209,7 +1178,12 @@ function onKeydown(event: KeyboardEvent) {
     return
   }
   const target = event.target as HTMLElement | null
-  if (target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA' || target?.tagName === 'SELECT') return
+  if (isInteractiveOrPanelTarget(target)) {
+    if (event.key === ' ' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      event.stopPropagation()
+    }
+    return
+  }
   if (event.key === ' ' && !event.metaKey && !event.ctrlKey && !event.altKey) {
     event.preventDefault()
     emit('toggle')
@@ -1254,7 +1228,7 @@ function onPipFocusOut(event: FocusEvent) {
 
 const removeBack = registerBackHandler(() => {
   if (!sidebar.value) return false
-  if ((sidebar.value === 'plugins' || sidebar.value === 'studio') && props.pluginDetail) {
+  if (sidebar.value === 'plugins' && props.pluginDetail) {
     emit('closePlugin')
     return true
   }
@@ -1313,13 +1287,6 @@ watch(
 )
 
 watch(
-  () => props.studioTab,
-  (nextTab) => {
-    activeStudioTab.value = nextTab === 'lyrics' && !props.showSubtitles ? 'plugins' : nextTab
-  },
-)
-
-watch(
   () => props.desktopMini,
   (mini) => {
     if (mini) {
@@ -1336,13 +1303,9 @@ watch(
   () => props.pluginDetail,
   (detail, was) => {
     if (detail) {
-      if (sidebar.value === 'studio') {
-        activeStudioTab.value = 'plugins'
-      } else {
-        sidebar.value = 'plugins'
-      }
+      sidebar.value = 'plugins'
       pluginScroll = panel.value?.scrollTop ?? 0
-    } else if (was && (sidebar.value === 'plugins' || sidebar.value === 'studio')) {
+    } else if (was && sidebar.value === 'plugins') {
       void nextTick(() => {
         if (panel.value) panel.value.scrollTop = pluginScroll
       })
@@ -1417,6 +1380,7 @@ onBeforeUnmount(() => {
       embedded,
       'is-fullscreen': fullscreen,
       'is-desktop-mini': desktopMini,
+      'has-sidebar': !!sidebar && !desktopMini && !useBottomSheet,
       'has-split-panel': fullscreen && !!sidebar && !desktopMini && !useBottomSheet,
       'controls-hidden': !showControls,
       'is-boosting': boostActive,
@@ -1537,7 +1501,7 @@ onBeforeUnmount(() => {
             type="button"
             class="ab-pill-main"
             aria-label="管理区间循环"
-            @click="openStudio('loop', $event.currentTarget as HTMLElement)"
+            @click="openSidebar('loop', $event.currentTarget as HTMLElement)"
           >
             <span class="pill-full">
               {{
@@ -1565,7 +1529,7 @@ onBeforeUnmount(() => {
           type="button"
           class="top-pill"
           aria-label="管理定时关闭"
-          @click="openStudio('sleep', $event.currentTarget as HTMLElement)"
+          @click="openSidebar('sleep', $event.currentTarget as HTMLElement)"
         >
           <Clock class="pill-icon" aria-hidden="true" />
           <span class="pill-full">{{ sleepFormattedRemaining }}</span>
@@ -1686,7 +1650,7 @@ onBeforeUnmount(() => {
           v-if="canNext"
           type="button"
           class="pip-button"
-          aria-label="下一首"
+          aria-label="下一个"
           @click="emit('nextTrack')"
         >
           <SkipForward />
@@ -1705,11 +1669,12 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div v-else class="overlay-controls" :inert="!showControls" @pointerdown.stop="reveal">
+    <div v-else class="overlay-controls" :inert="!showControls">
       <div
         ref="timelineRef"
         class="timeline"
         :style="{ '--played': `${progress}%`, '--buffered': `${bufferedPercent}%` }"
+        @pointerdown.stop="reveal"
         @pointermove="onTimelinePointerMove"
         @pointerleave="onTimelinePointerLeave"
       >
@@ -1785,12 +1750,12 @@ onBeforeUnmount(() => {
         />
       </div>
 
-      <div class="control-row">
+      <div class="control-row" @pointerdown.stop="reveal">
         <button
           v-if="canPrev"
           type="button"
           class="player-button track-nav"
-          aria-label="上一首"
+          aria-label="上一个"
           @click="emit('prevTrack')"
         >
           <SkipBack />
@@ -1810,7 +1775,7 @@ onBeforeUnmount(() => {
           v-if="canNext"
           type="button"
           class="player-button track-nav"
-          aria-label="下一首"
+          aria-label="下一个"
           @click="emit('nextTrack')"
         >
           <SkipForward />
@@ -1838,6 +1803,7 @@ onBeforeUnmount(() => {
             max="1"
             step="0.05"
             :value="volume"
+            :style="{ '--vol': `${Math.round(volume * 100)}%` }"
             aria-label="音量"
             @input="emit('volume', Number(($event.target as HTMLInputElement).value))"
             @keydown.stop
@@ -1921,7 +1887,7 @@ onBeforeUnmount(() => {
           <header class="plugin-header">
             <div class="plugin-header-left">
               <button
-                v-if="sidebar !== 'hub' && (sidebarFromHub || ((sidebar === 'plugins' || sidebar === 'studio') && pluginDetail))"
+                v-if="sidebar !== 'hub' && (sidebarFromHub || (sidebar === 'plugins' && pluginDetail))"
                 type="button"
                 class="player-button hub-back-btn"
                 aria-label="返回设置列表"
@@ -1942,297 +1908,194 @@ onBeforeUnmount(() => {
           </header>
 
           <div v-if="sidebar === 'hub'" class="hub-list">
-            <p class="hub-group-label">工具</p>
-            <button
-              type="button"
-              class="hub-row"
-              aria-label="扩展与工具"
-              @click="openStudio(activeStudioTab, undefined, true)"
-            >
-              <span>扩展与工具</span>
-              <span class="hub-meta">{{ studioHubMeta }}</span>
-              <ChevronRight />
-            </button>
-
-            <p class="hub-group-label">音效与插件</p>
-            <button
-              type="button"
-              class="hub-row"
-              aria-label="插件列表"
-              @click="openSidebar('plugins', undefined, true)"
-            >
-              <span>音效与音频插件</span>
-              <span class="hub-meta">
-                {{ activePluginCount > 0 ? `已启用 ${activePluginCount} 项` : '未启用' }}
-              </span>
-              <ChevronRight />
-            </button>
-
-            <p class="hub-group-label">扩展与工具</p>
-            <div class="hub-row hub-switch-row">
-              <span>纯听省电模式</span>
-              <UiSwitch
-                :model-value="audioFocusMode"
-                aria-label="纯听省电模式"
-                @update:model-value="emit('setAudioFocus', $event)"
-              />
-            </div>
-            <button
-              v-if="showSubtitles"
-              type="button"
-              class="hub-row"
-              aria-label="字幕与歌词"
-              @click="openSidebar('subtitles', undefined, true)"
-            >
-              <span>字幕与歌词</span>
-              <span class="hub-meta">{{ subtitleHubMeta }}</span>
-              <ChevronRight />
-            </button>
-            <button
-              type="button"
-              class="hub-row"
-              aria-label="区间循环"
-              @click="openSidebar('loop', undefined, true)"
-            >
-              <span>区间循环与书签</span>
-              <span class="hub-meta">
-                {{ loopActive ? loopRangeLabel : bookmarks.length ? `${bookmarks.length} 个书签` : '未设置' }}
-              </span>
-              <ChevronRight />
-            </button>
-            <button
-              type="button"
-              class="hub-row"
-              aria-label="定时关闭"
-              @click="openSidebar('sleep', undefined, true)"
-            >
-              <span>定时关闭</span>
-              <span class="hub-meta">{{ sleepFormattedRemaining || '关闭' }}</span>
-              <ChevronRight />
-            </button>
-
-            <p class="hub-group-label">播放与弹幕</p>
-            <div class="hub-volume">
-              <div class="hub-volume-header">
-                <span>音量</span>
-                <span class="hub-meta">{{ volumeLabel }}</span>
+            <div class="hub-group">
+              <p class="hub-group-label">音效与插件</p>
+              <div class="hub-card">
+                <button
+                  type="button"
+                  class="hub-row"
+                  aria-label="插件列表"
+                  @click="openSidebar('plugins', undefined, true)"
+                >
+                  <span>音效与音频插件</span>
+                  <span class="hub-meta">
+                    {{ activePluginCount > 0 ? `已启用 ${activePluginCount} 项` : '未启用' }}
+                  </span>
+                  <ChevronRight />
+                </button>
               </div>
-              <UiSlider
-                :model-value="volume"
-                :min="0"
-                :max="1"
-                :step="0.05"
-                aria-label="音量调节"
-                @input="emit('volume', $event)"
-                @change="emit('volume', $event)"
-              />
             </div>
-            <button
-              v-if="showDanmaku"
-              type="button"
-              class="hub-row"
-              aria-label="弹幕设置"
-              @click="openSidebar('danmaku', undefined, true)"
-            >
-              <span>弹幕设置与发送</span>
-              <span class="hub-meta">
-                {{ resolvedDanmakuSettings.enabled ? `已开 · ${effectiveDanmakuCount}` : '已关' }}
-              </span>
-              <ChevronRight />
-            </button>
-            <button
-              type="button"
-              class="hub-row"
-              aria-label="播放队列"
-              @click="openSidebar('queue', undefined, true)"
-            >
-              <span>{{ showVideoChapters && chapters.length > 0 && !season ? '章节与队列' : season ? '合集与队列' : '播放队列与分 P' }}</span>
-              <span class="hub-meta">
-                {{ queueHubMeta }}
-              </span>
-              <ChevronRight />
-            </button>
-            <button
-              type="button"
-              class="hub-row"
-              aria-label="分辨率"
-              :disabled="qualityPending || !videoQualities?.length"
-              @click="openSidebar('quality', undefined, true)"
-            >
-              <span>画质</span>
-              <span class="hub-meta">{{ session.qualityLabel }}</span>
-              <ChevronRight />
-            </button>
-            <button
-              type="button"
-              class="hub-row"
-              aria-label="音轨质量"
-              :disabled="qualityPending || !audioQualities?.length"
-              @click="openSidebar('audio', undefined, true)"
-            >
-              <span>音质</span>
-              <span class="hub-meta">{{ activeAudioQualityLabel }}</span>
-              <ChevronRight />
-            </button>
-            <button
-              type="button"
-              class="hub-row"
-              aria-label="播放速度"
-              @click="openSidebar('speed', undefined, true)"
-            >
-              <span>倍速</span>
-              <span class="hub-meta">{{ playbackRateLabel }}</span>
-              <ChevronRight />
-            </button>
-            <button
-              type="button"
-              class="hub-row"
-              aria-label="截取当前画面"
-              data-testid="hub-screenshot-btn"
-              @click="triggerHubScreenshot"
-            >
-              <span>截取当前画面</span>
-              <span class="hub-meta hub-key-hint">S</span>
-              <ChevronRight />
-            </button>
-            <button
-              type="button"
-              class="hub-row"
-              aria-label="画面设置"
-              data-testid="hub-display-btn"
-              @click="openSidebar('display', undefined, true)"
-            >
-              <span>画面设置</span>
-              <span class="hub-meta">{{ displayHubMeta }}</span>
-              <ChevronRight />
-            </button>
-            <button
-              type="button"
-              class="hub-row"
-              aria-label="缓存到本地"
-              data-testid="hub-download-btn"
-              :disabled="downloadPending"
-              @click="openSidebar('download', undefined, true)"
-            >
-              <span>缓存到本地</span>
-              <span class="hub-meta">{{ downloadPending ? '添加中' : '视频 / 音频' }}</span>
-              <ChevronRight />
-            </button>
-            <button
-              type="button"
-              class="hub-row"
-              aria-label="媒体信息"
-              data-testid="hub-media-info"
-              @click="openSidebar('info', undefined, true)"
-            >
-              <span>媒体信息</span>
-              <span class="hub-meta">{{ streamInfo?.offline ? '本地缓存' : streamInfo?.audioQuality === 30251 ? 'Hi-Res FLAC' : session.qualityLabel }}</span>
-              <ChevronRight />
-            </button>
-          </div>
 
-          <PracticeStudioPanel
-            v-else-if="sidebar === 'studio'"
-            :model-value="activeStudioTab"
-            :show-subtitles="showSubtitles"
-            :active-plugin-count="activePluginCount"
-            :plugin-detail="pluginDetail"
-            :loop-a="loopA"
-            :loop-b="loopB"
-            :loop-count="loopCount"
-            :position-ms="position"
-            :duration-ms="session.durationMs"
-            :rate="rate"
-            :bookmarks="bookmarks"
-            :bookmarks-loading="bookmarksLoading"
-            :bookmark-saving="bookmarkSaving"
-            :bookmark-error="bookmarkError"
-            :subtitle-tracks="subtitleTracks"
-            :subtitle-cues="subtitleCues"
-            :subtitle-active-track-id="subtitleActiveTrackId"
-            :subtitle-status="subtitleStatus"
-            :subtitle-cues-status="subtitleCuesStatus"
-            :subtitle-need-login="subtitleNeedLogin"
-            :subtitle-enabled="subtitleEnabled"
-            :subtitle-error="subtitleError"
-            :active-cue-index="activeCueIndex"
-            :subtitle-secondary-track-id="subtitleSecondaryTrackId"
-            :subtitle-secondary-cues="subtitleSecondaryCues"
-            :subtitle-secondary-cues-status="subtitleSecondaryCuesStatus"
-            :subtitle-offset-ms="subtitleOffsetMs"
-            :sleep-mode="sleepMode"
-            :sleep-preset="sleepPreset"
-            :sleep-formatted-remaining="sleepFormattedRemaining"
-            :sleep-fading="sleepFading"
-            :queue-length="queueItems.length"
-            @update:model-value="setStudioTab"
-            @set-a="emit('setLoopA')"
-            @set-b="emit('setLoopB')"
-            @clear-loop="emit('clearLoop')"
-            @nudge-a="emit('nudgeLoopA', $event)"
-            @nudge-b="emit('nudgeLoopB', $event)"
-            @rate="emit('rate', $event)"
-            @save-bookmark="emit('saveBookmark', $event)"
-            @apply-bookmark="emit('applyBookmark', $event)"
-            @remove-bookmark="emit('removeBookmark', $event)"
-            @select-subtitle-track="emit('selectSubtitleTrack', $event)"
-            @select-secondary-subtitle-track="emit('selectSecondarySubtitleTrack', $event)"
-            @step-subtitle-offset="emit('stepSubtitleOffset', $event)"
-            @reset-subtitle-offset="emit('resetSubtitleOffset')"
-            @retry-subtitles="emit('retrySubtitles')"
-            @login="emit('login')"
-            @seek="emit('seek', $event)"
-            @toggle-cue-loop="emit('toggleCueLoop', $event)"
-            @select-sleep-preset="emit('selectSleepPreset', $event)"
-          >
-            <template #plugins>
-              <slot name="plugins" />
-            </template>
-            <template #plugin-detail>
-              <slot name="plugin-detail" />
-            </template>
-            <template #lyrics>
-              <SubtitleLyricsPanel
-                compact
-                controlled
-                :video-id="session.videoId"
-                :part-id="session.partId"
-                :video-title="session.title"
-                :author-name="session.authorName"
-                :show-subtitles="showSubtitles"
-                :position-ms="position"
-                :duration-ms="session.durationMs"
-                :loop-a="loopA"
-                :loop-b="loopB"
-                :subtitle-tracks="subtitleTracks"
-                :subtitle-cues="subtitleCues"
-                :subtitle-active-track-id="subtitleActiveTrackId"
-                :subtitle-status="subtitleStatus"
-                :subtitle-cues-status="subtitleCuesStatus"
-                :subtitle-need-login="subtitleNeedLogin"
-                :subtitle-enabled="subtitleEnabled"
-                :subtitle-error="subtitleError"
-                :active-cue-index-prop="activeCueIndex"
-                :subtitle-secondary-track-id="subtitleSecondaryTrackId"
-                :subtitle-secondary-cues="subtitleSecondaryCues"
-                :subtitle-secondary-cues-status="subtitleSecondaryCuesStatus"
-                :subtitle-offset-ms="subtitleOffsetMs"
-                :has-local-lyrics="hasLocalLyrics"
-                :local-lyrics-error="localLyricsError"
-                @select-track="emit('selectSubtitleTrack', $event)"
-                @select-secondary-track="emit('selectSecondarySubtitleTrack', $event)"
-                @step-offset="emit('stepSubtitleOffset', $event)"
-                @reset-offset="emit('resetSubtitleOffset')"
-                @import-local-lyrics="emit('importLocalLyrics')"
-                @export-lrc="emit('exportLrc')"
-                @remove-local-lyrics="emit('removeLocalLyrics')"
-                @retry="emit('retrySubtitles')"
-                @go-login="emit('login')"
-                @seek="emit('seek', $event)"
-                @toggle-cue-loop="emit('toggleCueLoop', $event)"
-              />
-            </template>
-          </PracticeStudioPanel>
+            <div class="hub-group">
+              <p class="hub-group-label">扩展与工具</p>
+              <div class="hub-card">
+                <div class="hub-row hub-switch-row">
+                  <span>纯听省电模式</span>
+                  <UiSwitch
+                    :model-value="audioFocusMode"
+                    aria-label="纯听省电模式"
+                    @update:model-value="emit('setAudioFocus', $event)"
+                  />
+                </div>
+                <button
+                  v-if="showSubtitles"
+                  type="button"
+                  class="hub-row"
+                  aria-label="字幕"
+                  @click="openSidebar('subtitles', undefined, true)"
+                >
+                  <span>字幕</span>
+                  <span class="hub-meta">{{ subtitleHubMeta }}</span>
+                  <ChevronRight />
+                </button>
+                <button
+                  type="button"
+                  class="hub-row"
+                  aria-label="区间循环"
+                  @click="openSidebar('loop', undefined, true)"
+                >
+                  <span>区间循环与书签</span>
+                  <span class="hub-meta">
+                    {{ loopActive ? loopRangeLabel : bookmarks.length ? `${bookmarks.length} 个书签` : '未设置' }}
+                  </span>
+                  <ChevronRight />
+                </button>
+                <button
+                  type="button"
+                  class="hub-row"
+                  aria-label="定时关闭"
+                  @click="openSidebar('sleep', undefined, true)"
+                >
+                  <span>定时关闭</span>
+                  <span class="hub-meta">{{ sleepFormattedRemaining || '关闭' }}</span>
+                  <ChevronRight />
+                </button>
+              </div>
+            </div>
+
+            <div class="hub-group">
+              <p class="hub-group-label">播放与弹幕</p>
+              <div class="hub-card">
+                <div class="hub-volume">
+                  <div class="hub-volume-header">
+                    <span>音量</span>
+                    <span class="hub-meta">{{ volumeLabel }}</span>
+                  </div>
+                  <UiSlider
+                    :model-value="volume"
+                    :min="0"
+                    :max="1"
+                    :step="0.05"
+                    aria-label="音量调节"
+                    @input="emit('volume', $event)"
+                    @change="emit('volume', $event)"
+                  />
+                </div>
+                <button
+                  v-if="showDanmaku"
+                  type="button"
+                  class="hub-row"
+                  aria-label="弹幕设置"
+                  @click="openSidebar('danmaku', undefined, true)"
+                >
+                  <span>弹幕设置与发送</span>
+                  <span class="hub-meta">
+                    {{ resolvedDanmakuSettings.enabled ? `已开 · ${effectiveDanmakuCount}` : '已关' }}
+                  </span>
+                  <ChevronRight />
+                </button>
+                <button
+                  type="button"
+                  class="hub-row"
+                  aria-label="播放队列"
+                  @click="openSidebar('queue', undefined, true)"
+                >
+                  <span>{{ showVideoChapters && chapters.length > 0 && !season ? '章节与队列' : season ? '合集与队列' : '播放队列与分 P' }}</span>
+                  <span class="hub-meta">
+                    {{ queueHubMeta }}
+                  </span>
+                  <ChevronRight />
+                </button>
+                <button
+                  type="button"
+                  class="hub-row"
+                  aria-label="分辨率"
+                  :disabled="qualityPending || !videoQualities?.length"
+                  @click="openSidebar('quality', undefined, true)"
+                >
+                  <span>画质</span>
+                  <span class="hub-meta">{{ session.qualityLabel }}</span>
+                  <ChevronRight />
+                </button>
+                <button
+                  type="button"
+                  class="hub-row"
+                  aria-label="音轨质量"
+                  :disabled="qualityPending || !audioQualities?.length"
+                  @click="openSidebar('audio', undefined, true)"
+                >
+                  <span>音质</span>
+                  <span class="hub-meta">{{ activeAudioQualityLabel }}</span>
+                  <ChevronRight />
+                </button>
+                <button
+                  type="button"
+                  class="hub-row"
+                  aria-label="播放速度"
+                  @click="openSidebar('speed', undefined, true)"
+                >
+                  <span>倍速</span>
+                  <span class="hub-meta">{{ playbackRateLabel }}</span>
+                  <ChevronRight />
+                </button>
+                <button
+                  type="button"
+                  class="hub-row"
+                  aria-label="截取当前画面"
+                  data-testid="hub-screenshot-btn"
+                  @click="triggerHubScreenshot"
+                >
+                  <span>截取当前画面</span>
+                  <span class="hub-meta hub-key-hint">S</span>
+                  <ChevronRight />
+                </button>
+                <button
+                  type="button"
+                  class="hub-row"
+                  aria-label="画面设置"
+                  data-testid="hub-display-btn"
+                  @click="openSidebar('display', undefined, true)"
+                >
+                  <span>画面设置</span>
+                  <span class="hub-meta">{{ displayHubMeta }}</span>
+                  <ChevronRight />
+                </button>
+                <button
+                  type="button"
+                  class="hub-row"
+                  aria-label="缓存到本地"
+                  data-testid="hub-download-btn"
+                  :disabled="downloadPending"
+                  @click="openSidebar('download', undefined, true)"
+                >
+                  <span>缓存到本地</span>
+                  <span class="hub-meta">{{ downloadPending ? '添加中' : '视频 / 音频' }}</span>
+                  <ChevronRight />
+                </button>
+                <button
+                  type="button"
+                  class="hub-row"
+                  aria-label="媒体信息"
+                  data-testid="hub-media-info"
+                  @click="openSidebar('info', undefined, true)"
+                >
+                  <span>媒体信息</span>
+                  <span class="hub-meta">{{ streamInfo?.offline ? '本地缓存' : streamInfo?.audioQuality === 30251 ? 'Hi-Res FLAC' : session.qualityLabel }}</span>
+                  <ChevronRight />
+                </button>
+              </div>
+            </div>
+          </div>
 
           <div v-else-if="sidebar === 'plugins'" class="plugin-content" :class="{ 'is-detail': pluginDetail }">
             <Transition name="content-motion">
@@ -2349,7 +2212,6 @@ onBeforeUnmount(() => {
             :current-queue-index="currentQueueIndex"
             :play-mode="playMode"
             :auto-next="autoNext"
-            :radio-active="radioActive"
             :show-video-chapters="showVideoChapters"
             :chapters="chapters"
             :position-ms="position"
@@ -2367,8 +2229,6 @@ onBeforeUnmount(() => {
             @move-queue-item="(from: number, to: number) => emit('moveQueueItem', from, to)"
             @seek="emit('seek', $event)"
             @toggle-chapter-loop="emit('toggleChapterLoop', $event)"
-            @start-radio="emit('startRadio')"
-            @stop-radio="emit('stopRadio')"
           />
 
           <MediaInfoPanel
@@ -2515,8 +2375,8 @@ onBeforeUnmount(() => {
   height: 100dvh;
   overflow: clip;
   outline: none;
-  color: #fff;
-  background: #000;
+  color: #F2F3F5;
+  background: #0B0C0F;
 }
 
 .player-page.embedded {
@@ -2557,7 +2417,9 @@ onBeforeUnmount(() => {
 }
 
 .controls-hidden .overlay-top,
-.controls-hidden .overlay-controls {
+.controls-hidden .overlay-controls,
+.controls-hidden .overlay-controls > .timeline,
+.controls-hidden .overlay-controls > .control-row {
   opacity: 0;
   pointer-events: none;
 }
@@ -2566,22 +2428,28 @@ onBeforeUnmount(() => {
   top: 0;
   display: flex;
   align-items: center;
-  gap: 0.4rem;
-  padding: 0.75rem 1rem 2.25rem;
-  background: linear-gradient(#000a, transparent);
+  gap: 0.5rem;
+  padding: 0.75rem 1rem 2rem;
+  background: linear-gradient(to bottom, rgba(10, 11, 14, 0.78) 0%, rgba(10, 11, 14, 0.24) 65%, transparent 100%);
 }
 
+/* Embedded stage without title header: zero rectangular gray corner gradient! */
 .overlay-top.is-minimal {
-  padding: 0.45rem 0.65rem 1.25rem;
-  background: linear-gradient(#0006, transparent);
+  padding: 0.65rem 0.75rem;
+  background: none;
+  pointer-events: none;
+}
+
+.overlay-top.is-minimal .top-actions {
+  pointer-events: auto;
 }
 
 .top-title {
   flex: 1;
   min-width: 0;
-  font-size: 0.85rem;
+  font-size: var(--text-body, 0.875rem);
   font-weight: 500;
-  opacity: 0.88;
+  color: rgba(242, 243, 245, 0.92);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2597,22 +2465,25 @@ onBeforeUnmount(() => {
 .top-pill {
   display: inline-flex;
   align-items: center;
-  gap: 0.3rem;
-  min-height: 2.5rem;
-  padding: 0.25rem 0.55rem;
-  border: 1px solid rgba(255, 255, 255, 0.2);
-  border-radius: 0.25rem;
-  background: rgba(14, 14, 14, 0.64);
-  color: #f5f5f5;
+  gap: 0.35rem;
+  min-height: 2.25rem;
+  padding: 0.25rem 0.75rem;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: var(--radius-pill, 999px);
+  background: rgba(14, 15, 18, 0.66);
+  color: #F2F3F5;
   font: inherit;
-  font-size: 0.72rem;
+  font-size: var(--text-micro, 0.75rem);
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   cursor: pointer;
+  transition: background var(--motion-duration) var(--motion-easing), border-color var(--motion-duration) var(--motion-easing);
 }
 
 .top-pill:hover {
-  background: rgba(255, 255, 255, 0.16);
+  background: rgba(14, 15, 18, 0.84);
+  border-color: rgba(255, 255, 255, 0.26);
 }
 
 .pill-icon {
@@ -2627,35 +2498,42 @@ onBeforeUnmount(() => {
 
 .overlay-controls {
   bottom: 0;
-  padding: 2.75rem 1.25rem max(0.6rem, env(safe-area-inset-bottom));
-  background: linear-gradient(to top, rgba(0, 0, 0, 0.78) 0%, rgba(0, 0, 0, 0.32) 55%, transparent 100%);
+  padding: 2.75rem 1.125rem max(0.625rem, env(safe-area-inset-bottom));
+  background: linear-gradient(to top, rgba(10, 11, 14, 0.84) 0%, rgba(10, 11, 14, 0.38) 55%, transparent 100%);
+  pointer-events: none;
+}
+
+.overlay-controls > .timeline,
+.overlay-controls > .control-row {
+  pointer-events: auto;
 }
 
 .timeline {
   position: relative;
   display: grid;
   align-items: center;
-  height: 2.5rem;
-  margin-bottom: -0.35rem;
+  height: 2.25rem;
+  margin-bottom: -0.25rem;
 }
 
 .timeline-track {
   position: relative;
-  height: 2px;
-  border-radius: 1rem;
-  background: rgba(255, 255, 255, 0.2);
-  transition: height 0.14s ease;
+  height: 3px;
+  border-radius: var(--radius-pill, 999px);
+  background: rgba(255, 255, 255, 0.22);
+  transition: height 0.14s var(--motion-easing);
 }
 
-.timeline:hover .timeline-track {
-  height: 3px;
+.timeline:hover .timeline-track,
+.timeline:focus-within .timeline-track {
+  height: 5px;
 }
 
 .timeline-buffered {
   position: absolute;
   inset: 0 auto 0 0;
   width: var(--buffered);
-  border-radius: 1rem;
+  border-radius: var(--radius-pill, 999px);
   background: rgba(255, 255, 255, 0.34);
 }
 
@@ -2663,36 +2541,39 @@ onBeforeUnmount(() => {
   position: relative;
   width: var(--played);
   height: 100%;
-  border-radius: 1rem;
-  background: #ffffff;
+  border-radius: var(--radius-pill, 999px);
+  background: #F2F3F5;
 }
 
 .timeline-chapter-tick {
   position: absolute;
   top: 50%;
-  width: 1px;
-  height: 0.375rem;
+  width: 1.5px;
+  height: 0.45rem;
+  border-radius: 1px;
   transform: translate(-50%, -50%);
-  background: rgba(255, 255, 255, 0.55);
+  background: rgba(14, 15, 18, 0.72);
   pointer-events: none;
 }
 
 .timeline-scrub-preview {
   position: absolute;
-  bottom: calc(100% + 0.4rem);
+  bottom: calc(100% + 0.5rem);
   z-index: 4;
   display: grid;
   justify-items: center;
-  gap: 0.28rem;
+  gap: 0.3rem;
   max-width: min(14rem, 78%);
-  padding: 0.2rem 0.55rem;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: 0.25rem;
-  background: rgba(14, 14, 14, 0.88);
-  color: #f5f5f5;
-  font-size: 0.74rem;
+  padding: 0.25rem 0.65rem;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: var(--radius-sm, 10px);
+  background: rgba(18, 19, 24, 0.94);
+  color: #F2F3F5;
+  font-size: var(--text-micro, 0.75rem);
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
   line-height: 1.35;
+  box-shadow: var(--shadow-lg);
   pointer-events: none;
 }
 
@@ -2714,8 +2595,8 @@ onBeforeUnmount(() => {
   width: 160px;
   height: 90px;
   overflow: hidden;
-  border-radius: 0.2rem;
-  background: #0a0a0a;
+  border-radius: 7px;
+  background: #0B0C0F;
 }
 
 .scrub-thumb-sprite {
@@ -2730,7 +2611,7 @@ onBeforeUnmount(() => {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  padding: 0 0.25rem;
+  padding: 0 0.25rem 0.1rem;
 }
 
 @media (max-width: 600px) {
@@ -2748,21 +2629,21 @@ onBeforeUnmount(() => {
   position: absolute;
   top: -1px;
   bottom: -1px;
-  border-radius: 1rem;
-  background: rgba(255, 255, 255, 0.65);
+  border-radius: var(--radius-pill, 999px);
+  background: rgba(237, 238, 240, 0.68);
 }
 
 .timeline-marker {
   position: absolute;
-  top: -1.15rem;
+  top: -1.2rem;
   transform: translateX(-50%);
-  padding: 0 0.24rem;
-  border-radius: 0.18rem;
-  background: #ffffff;
-  color: #111111;
-  font-size: 0.62rem;
+  padding: 0 0.3rem;
+  border-radius: 4px;
+  background: #EDEEF0;
+  color: #0E0F12;
+  font-size: 0.65rem;
   font-weight: 700;
-  line-height: 1.3;
+  line-height: 1.35;
   pointer-events: none;
 }
 
@@ -2778,37 +2659,42 @@ onBeforeUnmount(() => {
 }
 
 .timeline input::-webkit-slider-runnable-track {
-  height: 3px;
+  height: 4px;
   background: transparent;
 }
 
 .timeline input::-webkit-slider-thumb {
   appearance: none;
-  width: 0.7rem;
-  height: 0.7rem;
+  width: 0.75rem;
+  height: 0.75rem;
   margin-top: -0.25rem;
+  border: 0;
   border-radius: 50%;
-  background: #ffffff;
+  background: #FFFFFF;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.48);
   opacity: 0;
-  transition: opacity 0.15s;
+  transform: scale(0.85);
+  transition: opacity 0.14s var(--motion-easing), transform 0.14s var(--motion-easing);
 }
 
 .timeline:hover input::-webkit-slider-thumb,
 .timeline input:focus-visible::-webkit-slider-thumb {
   opacity: 1;
+  transform: scale(1);
 }
 
 .timeline input::-moz-range-track {
-  height: 3px;
+  height: 4px;
   background: transparent;
 }
 
 .timeline input::-moz-range-thumb {
-  width: 0.7rem;
-  height: 0.7rem;
+  width: 0.75rem;
+  height: 0.75rem;
   border: 0;
   border-radius: 50%;
-  background: #ffffff;
+  background: #FFFFFF;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.48);
 }
 
 .control-row {
@@ -2825,25 +2711,75 @@ onBeforeUnmount(() => {
 
 .time {
   flex-shrink: 0;
-  margin: 0 0.35rem;
-  font-size: 0.74rem;
-  color: rgba(255, 255, 255, 0.85);
+  margin: 0 0.4rem;
+  font-size: var(--text-micro, 0.75rem);
+  font-weight: 500;
+  color: rgba(242, 243, 245, 0.88);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.total-time {
+  color: rgba(242, 243, 245, 0.62);
 }
 
 .volume {
   display: flex;
   align-items: center;
-  gap: 0.2rem;
+  gap: 0.25rem;
+  padding-right: 0.35rem;
 }
 
 .volume input {
+  -webkit-appearance: none;
+  appearance: none;
   width: 4.5rem;
   height: 1.5rem;
   margin: 0;
-  accent-color: #ffffff;
+  background: transparent;
   cursor: pointer;
+}
+
+.volume input::-webkit-slider-runnable-track {
+  height: 3px;
+  border-radius: var(--radius-pill, 999px);
+  background: linear-gradient(
+    to right,
+    #F2F3F5 var(--vol, 100%),
+    rgba(255, 255, 255, 0.24) var(--vol, 100%)
+  );
+}
+
+.volume input::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 0.6875rem;
+  height: 0.6875rem;
+  margin-top: -0.25rem;
+  border: 0;
+  border-radius: 50%;
+  background: #F2F3F5;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+
+.volume input::-moz-range-track {
+  height: 3px;
+  border-radius: var(--radius-pill, 999px);
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.volume input::-moz-range-progress {
+  height: 3px;
+  border-radius: var(--radius-pill, 999px);
+  background: #F2F3F5;
+}
+
+.volume input::-moz-range-thumb {
+  width: 0.6875rem;
+  height: 0.6875rem;
+  border: 0;
+  border-radius: 50%;
+  background: #F2F3F5;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
 }
 
 .player-button {
@@ -2852,33 +2788,42 @@ onBeforeUnmount(() => {
   justify-content: center;
   align-items: center;
   flex-shrink: 0;
-  min-width: 2.5rem;
-  min-height: 2.5rem;
+  min-width: 2.375rem;
+  min-height: 2.375rem;
   padding: 0 0.45rem;
   border: 0;
-  border-radius: 0.25rem;
+  border-radius: var(--radius-pill, 999px);
   background: transparent;
-  color: #ffffff;
+  color: #F2F3F5;
   font: inherit;
   cursor: pointer;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing),
+    transform var(--motion-duration) var(--motion-easing);
 }
 
 .player-button:hover {
   background: rgba(255, 255, 255, 0.14);
 }
 
+.player-button:active:not(:disabled) {
+  transform: scale(0.94);
+  opacity: 0.84;
+}
+
 .player-button:disabled {
-  opacity: 0.45;
+  opacity: 0.42;
   cursor: default;
 }
 
 .player-button svg {
-  width: 1.15rem;
-  height: 1.15rem;
+  width: 1.125rem;
+  height: 1.125rem;
 }
 
 .danmaku-toggle.is-off {
-  opacity: 0.62;
+  opacity: 0.58;
 }
 
 .cc-btn {
@@ -2892,22 +2837,23 @@ onBeforeUnmount(() => {
 .cc-btn.is-active::after {
   content: '';
   position: absolute;
-  left: 30%;
-  right: 30%;
-  bottom: 0.35rem;
-  height: 1.5px;
-  background: #ffffff;
+  left: 32%;
+  right: 32%;
+  bottom: 0.3rem;
+  height: 2px;
+  border-radius: var(--radius-pill, 999px);
+  background: #F2F3F5;
 }
 
 .hub-trigger.is-active::after {
   content: '';
   position: absolute;
-  top: 0.5rem;
+  top: 0.45rem;
   right: 0.45rem;
-  width: 4px;
-  height: 4px;
+  width: 5px;
+  height: 5px;
   border-radius: 50%;
-  background: #ffffff;
+  background: var(--accent, #FB7299);
 }
 
 .player-button:focus-visible,
@@ -2917,8 +2863,11 @@ onBeforeUnmount(() => {
 .hub-row:focus-visible,
 .track-chip:focus-visible,
 .cue-seek-btn:focus-visible,
-.cue-loop-btn:focus-visible {
-  outline: 2px solid rgba(255, 255, 255, 0.75);
+.cue-loop-btn:focus-visible,
+.aspect-ratio-option:focus-visible,
+.download-quality-option:focus-visible,
+.download-action-btn:focus-visible {
+  outline: 2px solid rgba(255, 255, 255, 0.78);
   outline-offset: 2px;
 }
 
@@ -2931,11 +2880,22 @@ onBeforeUnmount(() => {
   height: 3.75rem;
   display: grid;
   place-items: center;
-  border: 1px solid rgba(255, 255, 255, 0.22);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   border-radius: 50%;
-  background: rgba(14, 14, 14, 0.65);
-  color: #ffffff;
+  background: rgba(14, 15, 18, 0.68);
+  color: #F2F3F5;
+  box-shadow: var(--shadow-md);
   cursor: pointer;
+  transition: background var(--motion-duration) var(--motion-easing), transform var(--motion-duration) var(--motion-easing);
+}
+
+.center-play:hover {
+  background: rgba(14, 15, 18, 0.86);
+  transform: scale(1.04);
+}
+
+.center-play:active {
+  transform: scale(0.96);
 }
 
 .center-play svg {
@@ -2959,15 +2919,16 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 0.35rem;
   transform: translateX(-50%);
-  padding: 0.32rem 0.75rem;
+  padding: 0.35rem 0.85rem;
   border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: 999px;
-  background: rgba(14, 14, 14, 0.84);
-  color: #f5f5f5;
-  font-size: 0.78rem;
-  font-weight: 500;
+  border-radius: var(--radius-pill, 999px);
+  background: rgba(18, 19, 24, 0.88);
+  color: #F2F3F5;
+  font-size: var(--text-meta, 0.8125rem);
+  font-weight: 550;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  box-shadow: var(--shadow-md);
   pointer-events: none;
 }
 
@@ -2994,15 +2955,25 @@ onBeforeUnmount(() => {
   left: 50%;
   z-index: 4;
   transform: translateX(-50%);
-  padding: 0.35rem 0.8rem;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  border-radius: 0.25rem;
-  background: rgba(14, 14, 14, 0.8);
-  color: #ffffff;
-  font-size: 0.78rem;
+  max-width: calc(100% - 2rem);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 0.35rem 0.9rem;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: var(--radius-pill, 999px);
+  background: rgba(18, 19, 24, 0.88);
+  color: #F2F3F5;
+  font-size: var(--text-meta, 0.8125rem);
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  box-shadow: var(--shadow-md);
   pointer-events: none;
+}
+
+.player-page.has-sidebar .hud-toast {
+  left: calc((100% - min(22rem, 88%)) / 2);
+  max-width: calc(100% - min(22rem, 88%) - 1rem);
 }
 
 .playback-wait,
@@ -3015,29 +2986,44 @@ onBeforeUnmount(() => {
   justify-items: center;
   gap: 0.85rem;
   text-align: center;
-  font-size: 0.85rem;
+  font-size: var(--text-body, 0.875rem);
 }
 
 .playback-wait {
-  color: rgba(255, 255, 255, 0.8);
+  color: rgba(242, 243, 245, 0.84);
   pointer-events: none;
 }
 
 .playback-error {
   padding: 1.5rem;
-  background: rgba(0, 0, 0, 0.72);
+  background: rgba(14, 15, 18, 0.84);
+}
+
+.playback-error p {
+  margin: 0;
 }
 
 .playback-error button {
-  border-color: rgba(255, 255, 255, 0.35);
-  background: transparent;
-  color: #ffffff;
+  min-height: 2.375rem;
+  padding: 0 1.125rem;
+  border: 0;
+  border-radius: var(--radius-pill, 999px);
+  background: #EDEEF0;
+  color: #0E0F12;
+  font: inherit;
+  font-size: var(--text-meta, 0.8125rem);
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.playback-error button:hover {
+  background: #DCDFE4;
 }
 
 .player-spinner {
   width: 1.5rem;
   height: 1.5rem;
-  border: 2px solid rgba(255, 255, 255, 0.8);
+  border: 2px solid rgba(242, 243, 245, 0.82);
   border-right-color: transparent;
   border-radius: 50%;
   animation: player-spin var(--motion-loading-duration, 0.9s) linear infinite;
@@ -3045,19 +3031,20 @@ onBeforeUnmount(() => {
 
 .auto-next-pill {
   position: absolute;
-  right: 1.25rem;
+  right: 1.125rem;
   bottom: 5.5rem;
   z-index: 6;
   display: flex;
   align-items: center;
   gap: 0.5rem;
-  max-width: calc(100% - 2.5rem);
-  padding: 0.45rem 0.65rem;
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  border-radius: 0.25rem;
-  background: rgba(14, 14, 14, 0.9);
-  color: #ffffff;
-  font-size: 0.78rem;
+  max-width: calc(100% - 2.25rem);
+  padding: 0.5rem 0.65rem 0.5rem 0.9rem;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: var(--radius-md, 12px);
+  background: rgba(22, 23, 28, 0.95);
+  color: #F2F3F5;
+  font-size: var(--text-meta, 0.8125rem);
+  box-shadow: var(--shadow-lg);
 }
 
 .auto-next-label {
@@ -3069,21 +3056,32 @@ onBeforeUnmount(() => {
 
 .pill-btn {
   flex-shrink: 0;
-  min-height: 2.25rem;
-  padding: 0.25rem 0.65rem;
-  border: 1px solid rgba(255, 255, 255, 0.24);
-  border-radius: 0.25rem;
-  background: transparent;
-  color: #ffffff;
+  min-height: 2.125rem;
+  padding: 0 0.8rem;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: var(--radius-pill, 999px);
+  background: rgba(255, 255, 255, 0.08);
+  color: #F2F3F5;
   font: inherit;
-  font-size: 0.74rem;
+  font-size: var(--text-micro, 0.75rem);
+  font-weight: 500;
   cursor: pointer;
+  transition: background var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
+}
+
+.pill-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
 }
 
 .pill-btn.primary {
-  background: #ffffff;
-  border-color: #ffffff;
-  color: #111111;
+  background: #EDEEF0;
+  border-color: transparent;
+  color: #0E0F12;
+  font-weight: 550;
+}
+
+.pill-btn.primary:hover {
+  background: #DCDFE4;
 }
 
 .sidebar-dismiss {
@@ -3096,33 +3094,56 @@ onBeforeUnmount(() => {
 .sidebar-dismiss.is-sheet-backdrop {
   position: fixed;
   z-index: 1199;
-  background: rgba(0, 0, 0, 0.48);
+  background: rgba(7, 8, 10, 0.62);
 }
 
+/* Obsidian Dark Player Sidebar — complete v3 dark token ladder isolated from app Light mode */
 .plugin-panel {
   position: absolute;
   top: 0;
   right: 0;
   bottom: 0;
   z-index: 7;
-  width: min(21.5rem, 88%);
+  width: min(22rem, 88%);
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 1.25rem 1.35rem;
-  border-left: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(16, 16, 16, 0.96);
+  padding: 1rem 1.125rem 1.25rem;
+  border-left: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(22, 23, 28, 0.96);
   color-scheme: dark;
-  color: #f5f5f5;
-  --ink: #f5f5f5;
-  --muted: #a8a8a8;
-  --line: rgba(255, 255, 255, 0.12);
-  --surface: #161616;
-  --soft: rgba(255, 255, 255, 0.08);
-  --focus: rgba(255, 255, 255, 0.75);
-  --error: #e07a70;
+  color: #F2F3F5;
+  --bg-canvas: #0E0F12;
+  --surface-1: #16171C;
+  --surface-2: #1F2128;
+  --surface-3: #272932;
+  --surface-hover: #242630;
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --border-inner: rgba(255, 255, 255, 0.08);
+  --ink: #F2F3F5;
+  --ink-secondary: #B4B8C2;
+  --muted: #9498A3;
+  --ink-tertiary: #878C99;
+  --cta-bg: #EDEEF0;
+  --cta-hover: #DCDFE4;
+  --cta-ink: #0E0F12;
+  --focus: #A5ACB8;
+  --accent: #FB7299;
+  --accent-ink: #FB7299;
+  --accent-soft: rgba(251, 114, 153, 0.13);
+  --accent-border: rgba(251, 114, 153, 0.28);
+  --danger: #F07A74;
+  --danger-soft: rgba(240, 122, 116, 0.13);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.44);
+  --shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.58);
+  --surface: #16171C;
+  --soft: #1F2128;
+  --line: rgba(255, 255, 255, 0.07);
+  --error: #F07A74;
 }
 
-/* UXO #1: Phone Inline Bottom Sheet via Teleport to body */
+/* Phone Inline Bottom Sheet via Teleport to body */
 .plugin-panel.is-sheet {
   position: fixed;
   top: auto;
@@ -3132,19 +3153,20 @@ onBeforeUnmount(() => {
   z-index: 1200;
   width: 100%;
   max-width: 100%;
-  max-height: 72dvh;
+  max-height: 74dvh;
   border-left: 0;
-  border-top: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: 0.5rem 0.5rem 0 0;
-  padding: 0.65rem 1.15rem max(1.25rem, env(safe-area-inset-bottom));
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: var(--radius-lg, 16px) var(--radius-lg, 16px) 0 0;
+  padding: 0.65rem 1rem max(1.25rem, env(safe-area-inset-bottom));
+  box-shadow: var(--shadow-lg);
 }
 
 .sheet-handle {
   width: 2.25rem;
-  height: 3px;
+  height: 4px;
   margin: 0 auto 0.65rem;
-  border-radius: 1rem;
-  background: rgba(255, 255, 255, 0.25);
+  border-radius: var(--radius-pill, 999px);
+  background: rgba(255, 255, 255, 0.24);
 }
 
 .plugin-header {
@@ -3152,7 +3174,7 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   align-items: center;
   gap: 0.5rem;
-  margin-bottom: 1rem;
+  margin-bottom: 0.875rem;
 }
 
 .plugin-header-left {
@@ -3163,72 +3185,93 @@ onBeforeUnmount(() => {
 }
 
 .plugin-header h2 {
-  font-size: 0.92rem;
+  font-size: var(--text-section, 0.9375rem);
   font-weight: 600;
   margin: 0;
+  color: var(--ink);
 }
 
 .hub-back-btn {
-  margin-left: -0.5rem;
+  margin-left: -0.4rem;
 }
 
 .plugin-header .player-button {
-  margin-right: -0.5rem;
+  margin-right: -0.4rem;
 }
 
 .hub-list {
   display: grid;
+  gap: 0.875rem;
+}
+
+.hub-group {
+  display: grid;
+  gap: 0.375rem;
 }
 
 .hub-group-label {
-  margin: 0.75rem 0 0.25rem;
-  font-size: 0.7rem;
-  letter-spacing: 0.04em;
+  margin: 0;
+  padding: 0 0.25rem;
+  font-size: var(--text-micro, 0.75rem);
+  font-weight: 500;
+  letter-spacing: 0.02em;
   color: var(--muted);
 }
 
-.hub-group-label:first-child {
-  margin-top: 0;
-}
-
-.hub-row:has(+ .hub-group-label),
-.hub-volume:has(+ .hub-group-label) {
-  border-bottom: 0;
+.hub-card {
+  display: grid;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-2);
+  overflow: hidden;
 }
 
 .hub-volume {
+  position: relative;
   display: grid;
   gap: 0.15rem;
-  padding: 0.55rem 0 0.65rem;
-  border-bottom: 1px solid var(--line);
+  padding: 0.625rem 0.875rem 0.5rem;
 }
 
 .hub-volume-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  font-size: 0.82rem;
+  font-size: var(--text-meta, 0.8125rem);
+  color: var(--ink);
 }
 
 .hub-row {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 0.6rem;
+  gap: 0.55rem;
   width: 100%;
-  min-height: 3rem;
-  padding: 0.45rem 0.2rem;
+  min-height: 2.875rem;
+  padding: 0.45rem 0.75rem 0.45rem 0.875rem;
   border: 0;
-  border-bottom: 1px solid var(--line);
   background: transparent;
   color: var(--ink);
   font: inherit;
-  font-size: 0.84rem;
+  font-size: var(--text-meta, 0.8125rem);
   text-align: left;
   cursor: pointer;
+  transition: background var(--motion-duration) var(--motion-easing);
 }
 
-.hub-row:hover {
-  background: var(--soft);
+.hub-card > * + *::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0.875rem;
+  right: 0;
+  height: 1px;
+  background: var(--border-subtle);
+  pointer-events: none;
+}
+
+.hub-row:hover:not(:disabled) {
+  background: var(--surface-hover);
 }
 
 .hub-switch-row {
@@ -3247,18 +3290,19 @@ onBeforeUnmount(() => {
 
 .hub-row > span:first-child {
   flex: 1;
+  min-width: 0;
 }
 
 .hub-row svg {
-  width: 1rem;
-  height: 1rem;
+  width: 0.95rem;
+  height: 0.95rem;
   color: var(--muted);
   flex-shrink: 0;
 }
 
 .hub-meta {
   color: var(--muted);
-  font-size: 0.74rem;
+  font-size: var(--text-micro, 0.75rem);
   font-variant-numeric: tabular-nums;
 }
 
@@ -3272,34 +3316,34 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   gap: 0.35rem;
   padding-bottom: 0.75rem;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .track-chip {
   display: inline-flex;
   align-items: center;
   gap: 0.3rem;
-  min-height: 2.25rem;
-  padding: 0.25rem 0.65rem;
-  border: 1px solid var(--line);
-  border-radius: 0.25rem;
-  background: transparent;
+  min-height: 2.125rem;
+  padding: 0.25rem 0.75rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
   color: var(--muted);
   font: inherit;
-  font-size: 0.76rem;
+  font-size: var(--text-micro, 0.75rem);
   cursor: pointer;
 }
 
 .track-chip.active {
-  background: var(--ink);
-  border-color: var(--ink);
-  color: var(--surface);
-  font-weight: 550;
+  background: var(--cta-bg);
+  border-color: transparent;
+  color: var(--cta-ink);
+  font-weight: 600;
 }
 
 .track-ai {
-  font-size: 0.66rem;
-  opacity: 0.72;
+  font-size: 0.6875rem;
+  opacity: 0.75;
 }
 
 .subtitle-empty {
@@ -3308,19 +3352,20 @@ onBeforeUnmount(() => {
   gap: 0.85rem;
   padding: 2rem 0.5rem;
   text-align: center;
-  font-size: 0.82rem;
+  font-size: var(--text-meta, 0.8125rem);
   color: var(--muted);
 }
 
 .subtitle-empty-line {
   padding: 1.5rem 0;
   text-align: center;
-  font-size: 0.82rem;
+  font-size: var(--text-meta, 0.8125rem);
   color: var(--muted);
 }
 
 .subtitle-cue-list {
   display: grid;
+  gap: 0.2rem;
 }
 
 .subtitle-cue-row {
@@ -3328,25 +3373,22 @@ onBeforeUnmount(() => {
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 0.35rem;
-  padding: 0.2rem 0 0.2rem 0.6rem;
-  border-left: 2px solid transparent;
-  border-bottom: 1px solid var(--line);
+  padding: 0.25rem 0.35rem 0.25rem 0.75rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm, 10px);
 }
 
-.subtitle-cue-row.is-active {
-  border-left-color: var(--ink);
-  background: var(--soft);
-}
-
+.subtitle-cue-row.is-active,
 .subtitle-cue-row.is-looping {
-  border-left-color: var(--ink);
+  background: var(--surface-2);
+  border-color: var(--border-strong);
 }
 
 .cue-seek-btn {
   display: grid;
   gap: 0.15rem;
   min-height: 2.5rem;
-  padding: 0.35rem 0;
+  padding: 0.3rem 0;
   border: 0;
   background: transparent;
   color: inherit;
@@ -3356,14 +3398,14 @@ onBeforeUnmount(() => {
 }
 
 .cue-time {
-  font-size: 0.68rem;
+  font-size: var(--text-micro, 0.75rem);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
 
 .cue-text {
-  font-size: 0.82rem;
-  line-height: 1.45;
+  font-size: var(--text-meta, 0.8125rem);
+  line-height: 1.48;
   color: var(--ink);
 }
 
@@ -3375,15 +3417,15 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 2.5rem;
-  height: 2.5rem;
+  width: 2.25rem;
+  height: 2.25rem;
   padding: 0;
   border: 0;
-  border-radius: 0.25rem;
+  border-radius: var(--radius-pill, 999px);
   background: transparent;
   color: var(--muted);
   cursor: pointer;
-  opacity: 0.45;
+  opacity: 0.48;
 }
 
 .subtitle-cue-row:hover .cue-loop-btn,
@@ -3399,30 +3441,46 @@ onBeforeUnmount(() => {
   height: 0.95rem;
 }
 
+.player-options {
+  display: grid;
+  gap: 0.25rem;
+}
+
 .player-option {
   display: flex;
   align-items: center;
   justify-content: space-between;
   width: 100%;
-  min-height: 3.1rem;
-  padding: 0.55rem 0;
-  border: 0;
-  border-bottom: 1px solid var(--line);
+  min-height: 2.875rem;
+  padding: 0.55rem 0.875rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm, 10px);
   background: transparent;
-  color: inherit;
+  color: var(--ink-secondary);
   text-align: left;
   font: inherit;
-  font-size: 0.85rem;
+  font-size: var(--text-body, 0.875rem);
+  font-variant-numeric: tabular-nums;
   cursor: pointer;
+  transition: background var(--motion-duration) var(--motion-easing), border-color var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing);
 }
 
 .player-option:hover {
-  background: var(--soft);
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.player-option[aria-selected="true"] {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+  color: var(--ink);
+  font-weight: 600;
 }
 
 .player-option svg {
   width: 1rem;
   height: 1rem;
+  color: var(--ink);
 }
 
 .plugin-content {
@@ -3469,13 +3527,14 @@ onBeforeUnmount(() => {
 @media (pointer: coarse) {
   .timeline input::-webkit-slider-thumb {
     opacity: 1;
+    transform: scale(1);
   }
 }
 
 /* Medium / Pad Inline (<= 860px): 5-6 serene controls, 0px overflow */
 @container player (max-width: 860px) {
   .overlay-controls {
-    padding: 2.5rem 0.75rem max(0.45rem, env(safe-area-inset-bottom));
+    padding: 2.5rem 0.75rem max(0.5rem, env(safe-area-inset-bottom));
   }
 
   .control-row {
@@ -3483,7 +3542,7 @@ onBeforeUnmount(() => {
   }
 
   .time {
-    font-size: 0.72rem;
+    font-size: 0.75rem;
   }
 
   .volume input,
@@ -3492,7 +3551,7 @@ onBeforeUnmount(() => {
   }
 
   .top-title {
-    font-size: 0.78rem;
+    font-size: var(--text-meta, 0.8125rem);
   }
 }
 
@@ -3502,10 +3561,10 @@ onBeforeUnmount(() => {
   }
 }
 
-/* Phone (<= 520px): 4 serene controls (~210px total, 44x44px touch targets, 0px overflow down to 320px!) */
+/* Phone (<= 520px): 4 serene controls, 44x44px touch targets, 0px overflow down to 320px */
 @container player (max-width: 520px) {
   .overlay-controls {
-    padding: 2.1rem 0.5rem max(0.35rem, env(safe-area-inset-bottom));
+    padding: 0.5rem 0.5rem max(0.35rem, env(safe-area-inset-bottom));
   }
 
   .player-button {
@@ -3528,7 +3587,7 @@ onBeforeUnmount(() => {
   }
 }
 
-/* UXO #4: 320px-480px top overlay pill abbreviation */
+/* 320px-480px top overlay pill abbreviation */
 @container player (max-width: 480px) {
   .pill-full {
     display: none;
@@ -3539,25 +3598,26 @@ onBeforeUnmount(() => {
   }
 }
 
-/* UXO Amendment #7: Always Dark-Anchored Stage A-B Capsule (40px embedded, 44px fullscreen) */
+/* Always Dark-Anchored Stage A-B Capsule */
 .ab-stage-pill {
   display: inline-flex;
   align-items: stretch;
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  border-radius: var(--ui-radius, 0.25rem);
-  background: rgba(14, 14, 14, 0.74);
-  color: #f5f5f5;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: var(--radius-pill, 999px);
+  background: rgba(14, 15, 18, 0.72);
+  color: #F2F3F5;
   overflow: hidden;
-  font-size: 0.74rem;
+  font-size: var(--text-micro, 0.75rem);
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
 
 .ab-pill-main {
   display: inline-flex;
   align-items: center;
-  min-height: 2.5rem;
-  height: 2.5rem;
-  padding: 0 0.55rem;
+  min-height: 2.25rem;
+  height: 2.25rem;
+  padding: 0 0.65rem 0 0.75rem;
   border: 0;
   background: transparent;
   color: inherit;
@@ -3570,14 +3630,14 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 2.5rem;
-  min-height: 2.5rem;
-  height: 2.5rem;
+  min-width: 2.25rem;
+  min-height: 2.25rem;
+  height: 2.25rem;
   padding: 0;
   border: 0;
-  border-left: 1px solid rgba(255, 255, 255, 0.14);
+  border-left: 1px solid rgba(255, 255, 255, 0.12);
   background: transparent;
-  color: rgba(255, 255, 255, 0.74);
+  color: rgba(242, 243, 245, 0.74);
   cursor: pointer;
 }
 
@@ -3588,36 +3648,49 @@ onBeforeUnmount(() => {
 
 .ab-stage-pill.is-fullscreen-pill .ab-pill-main,
 .ab-stage-pill.is-fullscreen-pill .ab-pill-clear {
-  min-height: 2.75rem;
-  height: 2.75rem;
+  min-height: 2.5rem;
+  height: 2.5rem;
 }
 
 .ab-stage-pill.is-fullscreen-pill .ab-pill-clear {
-  min-width: 2.75rem;
+  min-width: 2.5rem;
 }
 
 .ab-pill-main:hover,
 .ab-pill-clear:hover {
-  background: rgba(255, 255, 255, 0.12);
-  color: #ffffff;
+  background: rgba(255, 255, 255, 0.14);
+  color: #FFFFFF;
 }
 
 .ab-pill-main:active,
 .ab-pill-clear:active {
-  opacity: 0.7;
+  opacity: 0.74;
 }
 
+/* Crisp Circular Floating PiP Trigger (Zero ugly corner gradient) */
 .pip-trigger-btn {
-  min-width: 2.5rem;
-  min-height: 2.5rem;
-  color: rgba(255, 255, 255, 0.86);
+  width: 2.25rem;
+  height: 2.25rem;
+  min-width: 2.25rem;
+  min-height: 2.25rem;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: var(--radius-pill, 999px);
+  background: rgba(14, 15, 18, 0.58);
+  color: rgba(242, 243, 245, 0.92);
+}
+
+.pip-trigger-btn:hover {
+  background: rgba(14, 15, 18, 0.84);
+  border-color: rgba(255, 255, 255, 0.26);
+  color: #FFFFFF;
 }
 
 .pip-trigger-btn:active {
   transform: scale(0.94);
 }
 
-/* Desktop Electron Compact PiP (420x276 / min 360x240) — UXO #5 hover + :focus-within reveal */
+/* Desktop Electron Compact PiP (420x276 / min 360x240) */
 .pip-top,
 .pip-controls {
   position: absolute;
@@ -3632,16 +3705,16 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 0.35rem;
-  padding: 0.4rem 0.5rem 1.25rem;
-  background: linear-gradient(to bottom, rgba(0, 0, 0, 0.74), transparent);
+  padding: 0.45rem 0.55rem 1.25rem;
+  background: linear-gradient(to bottom, rgba(10, 11, 14, 0.76), transparent);
 }
 
 .pip-title {
   flex: 1;
   min-width: 0;
-  font-size: 0.74rem;
+  font-size: var(--text-micro, 0.75rem);
   font-weight: 500;
-  color: rgba(255, 255, 255, 0.88);
+  color: rgba(242, 243, 245, 0.9);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3651,8 +3724,8 @@ onBeforeUnmount(() => {
   bottom: 0;
   display: grid;
   gap: 0.1rem;
-  padding: 1.35rem 0.5rem 0.4rem;
-  background: linear-gradient(to top, rgba(0, 0, 0, 0.8), transparent);
+  padding: 1.35rem 0.55rem 0.45rem;
+  background: linear-gradient(to top, rgba(10, 11, 14, 0.84), transparent);
 }
 
 .pip-timeline {
@@ -3677,11 +3750,12 @@ onBeforeUnmount(() => {
   min-height: 2.25rem;
   padding: 0;
   border: 0;
-  border-radius: 0.25rem;
+  border-radius: var(--radius-pill, 999px);
   background: transparent;
-  color: #f5f5f5;
+  color: #F2F3F5;
   cursor: pointer;
   flex-shrink: 0;
+  transition: background var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
 }
 
 .pip-button:hover {
@@ -3689,7 +3763,7 @@ onBeforeUnmount(() => {
 }
 
 .pip-button:active {
-  opacity: 0.72;
+  opacity: 0.74;
 }
 
 .pip-button svg {
@@ -3698,8 +3772,8 @@ onBeforeUnmount(() => {
 }
 
 .pip-time {
-  font-size: 0.7rem;
-  color: rgba(255, 255, 255, 0.88);
+  font-size: var(--text-micro, 0.75rem);
+  color: rgba(242, 243, 245, 0.88);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   padding: 0 0.25rem;
@@ -3719,11 +3793,16 @@ onBeforeUnmount(() => {
   pointer-events: auto;
 }
 
-/* Pad Landscape (1138x710) & Desktop Fullscreen Split-View (>= 960px) — Matte #141414, opaque matte surface */
+/* Pad Landscape & Desktop Fullscreen Split-View (>= 960px) — Matte Obsidian Surface-1 */
 @media (min-width: 960px) {
   .player-page.is-fullscreen.has-split-panel {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 22rem;
+    grid-template-columns: minmax(0, 1fr) 22.5rem;
+  }
+
+  .player-page.is-fullscreen.has-split-panel .hud-toast {
+    left: 50%;
+    max-width: calc(100% - 2rem);
   }
 
   .player-page.is-fullscreen.has-split-panel .sidebar-dismiss {
@@ -3735,51 +3814,70 @@ onBeforeUnmount(() => {
     top: auto;
     right: auto;
     bottom: auto;
-    width: 22rem;
-    background: #141414;
-    border-left: 1px solid rgba(255, 255, 255, 0.12);
-    --surface: #141414;
+    width: 22.5rem;
+    background: #16171C;
+    border-left: 1px solid rgba(255, 255, 255, 0.08);
+    --surface: #16171C;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .pip-top,
-  .pip-controls {
+  .pip-controls,
+  .overlay-top,
+  .overlay-controls {
     transition: none;
   }
 }
 
 .hub-key-hint {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.45rem;
+  padding: 0.08rem 0.35rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs, 6px);
+  background: var(--surface-3);
+  color: var(--ink-secondary);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  line-height: 1.3;
 }
 
 .display-settings-panel,
 .download-panel {
   display: grid;
-  gap: 1.15rem;
+  gap: 1rem;
   min-width: 0;
 }
 
 .display-block {
   display: grid;
-  gap: 0.45rem;
+  gap: 0.5rem;
   min-width: 0;
 }
 
 .display-section-label {
-  font-size: 0.74rem;
-  font-weight: 550;
+  margin: 0;
+  padding: 0 0.25rem;
+  font-size: var(--text-micro, 0.75rem);
+  font-weight: 500;
   color: var(--muted);
-  letter-spacing: 0.04em;
+  letter-spacing: 0.02em;
 }
 
 .aspect-ratio-bar {
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
+  gap: 0.2rem;
   width: 100%;
   min-width: 0;
-  border-bottom: 1px solid var(--line);
+  padding: 0.2rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm, 10px);
+  background: var(--surface-2);
 }
 
 .aspect-ratio-option {
@@ -3789,17 +3887,18 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   min-width: 0;
-  min-height: 2.5rem;
-  padding: 0.4rem 0.2rem;
-  border: 0;
-  border-radius: 0;
+  min-height: 2.25rem;
+  padding: 0.3rem 0.25rem;
+  border: 1px solid transparent;
+  border-radius: 7px;
   background: transparent;
   color: var(--muted);
-  font-size: 0.8rem;
-  font-weight: 450;
+  font: inherit;
+  font-size: var(--text-micro, 0.75rem);
+  font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
-  transition: color var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
+  transition: background var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing), border-color var(--motion-duration) var(--motion-easing);
 }
 
 .aspect-ratio-option:hover {
@@ -3807,29 +3906,14 @@ onBeforeUnmount(() => {
 }
 
 .aspect-ratio-option:active {
-  background: var(--soft);
-  opacity: 0.72;
+  opacity: 0.76;
 }
 
 .aspect-ratio-option.is-active {
+  background: var(--surface-3);
+  border-color: var(--border-strong);
   color: var(--ink);
-  font-weight: 550;
-}
-
-.aspect-ratio-option::after {
-  content: '';
-  position: absolute;
-  left: 0.15rem;
-  right: 0.15rem;
-  bottom: -1px;
-  height: 1.5px;
-  background: var(--ink);
-  transform: scaleX(0);
-  transition: transform var(--motion-duration) var(--motion-easing);
-}
-
-.aspect-ratio-option.is-active::after {
-  transform: scaleX(1);
+  font-weight: 600;
 }
 
 .display-switch-row {
@@ -3837,10 +3921,12 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
-  min-height: 3rem;
-  padding: 0.45rem 0;
-  border-bottom: 1px solid var(--line);
-  font-size: 0.84rem;
+  min-height: 3.25rem;
+  padding: 0.7rem 0.875rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-2);
+  font-size: var(--text-meta, 0.8125rem);
   cursor: pointer;
 }
 
@@ -3851,45 +3937,42 @@ onBeforeUnmount(() => {
 }
 
 .display-hint {
-  font-size: 0.72rem;
+  font-size: var(--text-micro, 0.75rem);
   color: var(--muted);
-  line-height: 1.4;
+  line-height: 1.45;
 }
 
 .download-quality-list {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.35rem 0.85rem;
-  border-bottom: 1px solid var(--line);
-  padding-bottom: 0.25rem;
+  gap: 0.375rem;
 }
 
 .download-quality-option {
-  position: relative;
-  min-height: 2.5rem;
-  padding: 0.35rem 0.15rem;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
+  min-height: 2.125rem;
+  padding: 0.25rem 0.75rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
   color: var(--muted);
-  font-size: 0.8rem;
+  font: inherit;
+  font-size: var(--text-micro, 0.75rem);
+  font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
+  transition: background var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing), border-color var(--motion-duration) var(--motion-easing);
+}
+
+.download-quality-option:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
 }
 
 .download-quality-option.is-active {
+  background: var(--surface-3);
+  border-color: var(--border-strong);
   color: var(--ink);
-  font-weight: 550;
-}
-
-.download-quality-option.is-active::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: -0.25rem;
-  height: 1.5px;
-  background: var(--ink);
+  font-weight: 600;
 }
 
 .download-actions {
@@ -3903,25 +3986,70 @@ onBeforeUnmount(() => {
   justify-content: center;
   width: 100%;
   min-height: 2.5rem;
-  padding: 0.5rem 0.9rem;
-  border: 1px solid var(--line);
-  border-radius: var(--ui-radius, 0.25rem);
-  background: transparent;
+  padding: 0.5rem 1rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
   color: var(--ink);
-  font-size: 0.84rem;
+  font: inherit;
+  font-size: var(--text-body, 0.875rem);
   font-weight: 500;
   cursor: pointer;
-  transition: background var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
+  transition: background var(--motion-duration) var(--motion-easing), border-color var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
+}
+
+.download-action-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
 }
 
 .download-action-btn.is-primary {
-  border-color: var(--ink);
-  background: var(--ink);
-  color: var(--surface);
+  border-color: transparent;
+  background: var(--cta-bg);
+  color: var(--cta-ink);
+  font-weight: 550;
+}
+
+.download-action-btn.is-primary:hover:not(:disabled) {
+  background: var(--cta-hover);
+}
+
+.download-action-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .download-action-btn:active:not(:disabled) {
-  opacity: 0.74;
+  opacity: 0.78;
+}
+
+@media (max-width: 600px) {
+  .overlay-controls {
+    padding-top: 0.5rem;
+  }
+}
+
+@media (max-width: 380px) {
+  .overlay-controls {
+    padding: 0.125rem 0.5rem 0.2rem;
+    gap: 0.05rem;
+  }
+
+  .overlay-controls .timeline {
+    height: 1.35rem;
+    min-height: 1.35rem;
+  }
+
+  .overlay-controls .control-row {
+    min-height: 2.25rem;
+  }
+
+  .overlay-controls .control-row .player-button {
+    width: 2.25rem;
+    height: 2.25rem;
+    min-width: 2.25rem;
+    min-height: 2.25rem;
+  }
 }
 
 @media (hover: none), (max-width: 600px) {

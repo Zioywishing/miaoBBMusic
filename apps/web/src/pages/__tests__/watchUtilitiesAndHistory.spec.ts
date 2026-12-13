@@ -522,11 +522,7 @@ describe('Sprint 13 — Watch Power Utilities, Offline UX, 4-Tier History Groupi
     const cloudHistory = useCloudHistoryPage(services, vi.fn())
     expect(cloudHistory.vm.value.groups.map((g) => g.label)).toEqual(['今天', '昨天', '本周', '更早'])
 
-    cloudHistory.actions.setKeyword('吉他')
-    expect(cloudHistory.vm.value.filteredCount).toBe(1)
-    expect(cloudHistory.vm.value.groups.map((g) => g.label)).toEqual(['今天'])
-
-    cloudHistory.actions.setKeyword('不存在的词')
+    // CUT-03: Cloud History is cursor-paginated and MUST NOT render fake client-side keyword filtering
     const cloudView = mount(CloudHistoryView, {
       props: {
         model: cloudHistory.vm.value,
@@ -535,11 +531,11 @@ describe('Sprint 13 — Watch Power Utilities, Offline UX, 4-Tier History Groupi
       },
       global: { plugins: [pinia, router], provide: { [SERVICES_KEY as symbol]: services } },
     })
-    expect(cloudView.find('[data-testid="cloud-history-search"]').exists()).toBe(true)
-    expect(cloudView.find('[data-testid="cloud-history-filter-empty"]').exists()).toBe(true)
+    expect(cloudView.find('[data-testid="cloud-history-search"]').exists()).toBe(false)
+    expect(cloudView.find('[data-testid="cloud-history-filter-empty"]').exists()).toBe(false)
     cloudView.unmount()
 
-    // Settings Sprint 13 switches
+    // Settings nav accordion + syncCloudHistory switches (REF-02)
     const settingsView = mount(SettingsPageView, {
       props: {
         userName: '听众',
@@ -547,6 +543,7 @@ describe('Sprint 13 — Watch Power Utilities, Offline UX, 4-Tier History Groupi
         message: '',
         mediaStorage: { label: '播放缓存', sizeLabel: '1 MB', widthStyle: '10%' },
         totalStorageLabel: '1 MB',
+        showRankingNav: false,
         showLiveNav: false,
         showDownloadsNav: false,
         syncCloudHistory: true,
@@ -554,10 +551,12 @@ describe('Sprint 13 — Watch Power Utilities, Offline UX, 4-Tier History Groupi
       global: { plugins: [pinia, router], provide: { [SERVICES_KEY as symbol]: services } },
       attachTo: document.body,
     })
+    await settingsView.get('m-switch[aria-label="显示排行榜入口"]').trigger('click')
     await settingsView.get('m-switch[aria-label="显示直播入口"]').trigger('click')
     await settingsView.get('m-switch[aria-label="显示离线缓存入口"]').trigger('click')
     await settingsView.get('m-switch[aria-label="同步 B 站云端播放进度"]').trigger('click')
     expect(settingsView.emitted('featureSwitch')).toEqual([
+      ['showRankingNav', true],
       ['showLiveNav', true],
       ['showDownloadsNav', true],
       ['syncCloudHistory', false],

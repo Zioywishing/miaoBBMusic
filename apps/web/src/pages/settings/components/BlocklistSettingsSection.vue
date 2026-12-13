@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, inject, onMounted, ref } from 'vue'
+import { X } from '@lucide/vue'
 import { UiButton, UiInlineMessage, UiSwitch } from '@/components/ui'
 import { SERVICES_KEY } from '@/services/context'
 import { useBlocklistStore } from '@/stores/blocklist'
@@ -169,7 +170,8 @@ async function handleRemoveUp(mid: string) {
           </label>
           <UiButton
             type="submit"
-            class="cache-btn add-rule-btn"
+            class="add-rule-btn"
+            :class="{ primary: draftPattern.trim().length > 0 }"
             :loading="addingKeyword"
             :disabled="addingKeyword || atKeywordLimit"
             data-testid="blocklist-add-btn"
@@ -189,27 +191,25 @@ async function handleRemoveUp(mid: string) {
 
       <ul
         v-if="visibleKeywords.length > 0"
-        class="rule-list"
+        class="rule-pills"
         data-testid="blocklist-keyword-list"
       >
         <li
           v-for="rule in visibleKeywords"
           :key="rule.id"
-          class="rule-row"
+          class="rule-pill"
         >
-          <span class="rule-main">
-            <span class="rule-pattern">{{ rule.pattern }}</span>
-            <span v-if="rule.isRegex" class="rule-regex-tag">正则</span>
-          </span>
+          <span class="rule-pill-text">{{ rule.pattern }}</span>
+          <span v-if="rule.isRegex" class="rule-regex-tag">正则</span>
           <button
             type="button"
-            class="rule-remove-btn"
+            class="pill-remove-btn"
             :disabled="removingKeywordId === rule.id"
             :aria-label="`移除屏蔽词 ${rule.pattern}`"
             data-testid="remove-keyword-btn"
             @click="handleRemoveKeyword(rule.id)"
           >
-            移除
+            <X aria-hidden="true" />
           </button>
         </li>
       </ul>
@@ -279,37 +279,36 @@ async function handleRemoveUp(mid: string) {
 <style scoped>
 .blocklist-section {
   display: grid;
-  gap: 1.25rem;
-  padding: .65rem 0 .25rem;
+  gap: 1.15rem;
   min-width: 0;
 }
 
 .blocklist-group {
   display: grid;
-  gap: .55rem;
+  gap: 0.65rem;
   min-width: 0;
 }
 
 .blocklist-group.is-up-group {
-  padding-top: .85rem;
-  border-top: 1px solid var(--line);
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .blocklist-header {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
-  gap: .75rem;
+  gap: 0.5rem;
 }
 
 .blocklist-title {
-  font-size: .8rem;
-  font-weight: 550;
-  color: var(--ink);
+  font-size: var(--text-meta, 0.8125rem);
+  font-weight: 500;
+  color: var(--ink-secondary);
 }
 
 .blocklist-count {
-  font-size: .74rem;
+  font-size: var(--text-micro, 0.75rem);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
@@ -317,135 +316,225 @@ async function handleRemoveUp(mid: string) {
 .keyword-form {
   display: flex;
   align-items: center;
-  gap: .75rem;
+  gap: 0.5rem;
   min-width: 0;
 }
 
 .blocklist-input {
   flex: 1 1 0;
   min-width: 0;
-  min-height: 2.5rem;
-  padding: .35rem 0;
-  border: 0;
-  border-bottom: 1px solid var(--line);
-  border-radius: 0;
-  background: transparent;
+  min-height: 2.35rem;
+  padding: 0.45rem 0.95rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
   color: var(--ink);
   font: inherit;
-  font-size: .84rem;
-  transition: border-color var(--motion-duration) var(--motion-easing);
+  font-size: var(--text-meta, 0.8125rem);
+  outline: none;
+  transition:
+    border-color var(--motion-duration) var(--motion-easing),
+    background var(--motion-duration) var(--motion-easing);
 }
 
 .blocklist-input::placeholder {
-  color: var(--muted);
+  color: var(--ink-tertiary);
+}
+
+.blocklist-input:hover:not(:disabled) {
+  border-color: var(--border-strong);
 }
 
 .blocklist-input:focus {
-  outline: none;
-  border-bottom-color: var(--ink);
+  border-color: var(--focus);
+  background: var(--surface-1);
 }
 
 .keyword-form-controls {
   display: inline-flex;
   align-items: center;
-  gap: .65rem;
+  gap: 0.5rem;
   flex-shrink: 0;
 }
 
 .regex-toggle {
   display: inline-flex;
   align-items: center;
-  gap: .35rem;
-  min-height: 2.5rem;
-  font-size: .78rem;
+  gap: 0.35rem;
+  min-height: 2.35rem;
+  padding: 0 0.55rem 0 0.7rem;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  font-size: var(--text-micro, 0.75rem);
   color: var(--muted);
   cursor: pointer;
   white-space: nowrap;
 }
 
-.add-rule-btn {
-  min-height: 2.5rem;
-  padding: .3rem .8rem;
-  font-size: .82rem;
-  white-space: nowrap;
+.regex-toggle :deep(m-switch) {
+  min-height: auto;
 }
 
-.rule-list {
-  display: grid;
+.add-rule-btn {
+  min-height: 2.35rem;
+  padding: 0.35rem 0.95rem;
+  font-size: var(--text-meta, 0.8125rem);
+  flex-shrink: 0;
+}
+
+.rule-pills {
+  list-style: none;
   margin: 0;
   padding: 0;
-  list-style: none;
-}
-
-.rule-row {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: .75rem;
-  min-height: 2.5rem;
-  padding: .15rem 0;
-  border-top: 1px solid var(--line);
-  min-width: 0;
+  flex-wrap: wrap;
+  gap: 0.45rem;
 }
 
-.rule-row:first-child {
-  border-top: 0;
-}
-
-.rule-main {
+.rule-pill {
   display: inline-flex;
-  align-items: baseline;
-  gap: .45rem;
-  min-width: 0;
-  flex: 1 1 auto;
+  align-items: center;
+  gap: 0.3rem;
+  max-width: 100%;
+  min-height: 2rem;
+  padding: 0.2rem 0.35rem 0.2rem 0.7rem;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  font-size: 0.8rem;
+  line-height: 1.25;
+  color: var(--ink);
 }
 
-.rule-pattern {
-  font-size: .83rem;
-  color: var(--ink);
+.rule-pill-text {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
 }
 
-.rule-regex-tag,
-.rule-uid {
-  font-size: .72rem;
+.rule-regex-tag {
+  padding: 0.08rem 0.4rem;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  font-size: 0.68rem;
   color: var(--muted);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-variant-numeric: tabular-nums;
+  font-family: var(--font-mono);
   flex-shrink: 0;
+}
+
+.pill-remove-btn {
+  display: grid;
+  place-items: center;
+  width: 1.65rem;
+  height: 1.65rem;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill, 999px);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    color var(--motion-duration) var(--motion-easing),
+    background var(--motion-duration) var(--motion-easing);
+}
+
+.pill-remove-btn svg {
+  width: 0.85rem;
+  height: 0.85rem;
+}
+
+.pill-remove-btn:hover:not(:disabled) {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.pill-remove-btn:active:not(:disabled) {
+  opacity: 0.72;
+}
+
+.pill-remove-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.rule-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.4rem;
+}
+
+.rule-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  min-height: 2.75rem;
+  padding: 0.35rem 0.5rem 0.35rem 0.85rem;
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.rule-main {
+  display: grid;
+  gap: 0.15rem;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.rule-pattern {
+  font-size: 0.85rem;
+  color: var(--ink);
+  font-weight: 500;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.rule-uid {
+  font-size: 0.72rem;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.25;
 }
 
 .rule-remove-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 2.5rem;
-  padding: .25rem .35rem;
-  margin-right: -.35rem;
+  min-height: 2rem;
+  padding: 0.25rem 0.65rem;
   border: 0;
-  border-radius: var(--ui-radius, .25rem);
+  border-radius: var(--radius-pill, 999px);
   background: transparent;
   color: var(--muted);
   font: inherit;
-  font-size: .78rem;
+  font-size: var(--text-micro, 0.75rem);
   cursor: pointer;
   flex-shrink: 0;
-  transition: color var(--motion-duration) var(--motion-easing),
+  transition:
+    color var(--motion-duration) var(--motion-easing),
     background var(--motion-duration) var(--motion-easing),
     opacity var(--motion-duration) var(--motion-easing);
 }
 
 .rule-remove-btn:hover:not(:disabled) {
-  color: var(--error);
-  background: var(--soft);
+  color: var(--danger);
+  background: var(--danger-soft);
 }
 
 .rule-remove-btn:active:not(:disabled) {
-  background: var(--soft);
-  opacity: .72;
+  opacity: 0.72;
 }
 
 .rule-remove-btn:focus-visible {
@@ -454,26 +543,28 @@ async function handleRemoveUp(mid: string) {
 }
 
 .blocklist-empty {
-  font-size: .76rem;
+  margin: 0;
+  font-size: var(--text-micro, 0.75rem);
   color: var(--muted);
   line-height: 1.5;
 }
 
 .expand-list-btn {
   justify-self: start;
-  min-height: 2.5rem;
-  padding: .2rem 0;
+  min-height: 2.25rem;
+  padding: 0.25rem 0.7rem;
   border: 0;
-  background: transparent;
-  color: var(--muted);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
+  color: var(--ink-secondary);
   font: inherit;
-  font-size: .78rem;
-  text-decoration: underline;
-  text-underline-offset: .22em;
+  font-size: var(--text-micro, 0.75rem);
   cursor: pointer;
+  transition: background var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing);
 }
 
 .expand-list-btn:hover {
+  background: var(--surface-hover);
   color: var(--ink);
 }
 
@@ -483,7 +574,17 @@ async function handleRemoveUp(mid: string) {
   .add-rule-btn,
   .rule-remove-btn,
   .expand-list-btn {
-    min-height: 2.75rem;
+    min-height: 2.65rem;
+  }
+
+  .rule-pill {
+    min-height: 2rem;
+    padding: 0.2rem 0.35rem 0.2rem 0.7rem;
+  }
+
+  .pill-remove-btn {
+    width: 1.65rem;
+    height: 1.65rem;
   }
 }
 
@@ -491,7 +592,7 @@ async function handleRemoveUp(mid: string) {
   .keyword-form {
     flex-direction: column;
     align-items: stretch;
-    gap: .5rem;
+    gap: 0.5rem;
   }
 
   .keyword-form-controls {

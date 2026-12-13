@@ -38,7 +38,6 @@ import {
   type CommandItem,
 } from '@/components/command/commandRegistry'
 import { useServices } from '@/services/context'
-import { useAudioScenesStore } from '@/stores/audioScenes'
 import { usePlayerStore } from '@/stores/player'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
@@ -94,7 +93,6 @@ const props = withDefaults(
 const router = useRouter()
 const route = useRoute()
 const services = useServices()
-const audioScenesStore = useAudioScenesStore()
 const playerStore = usePlayerStore()
 const queueStore = useQueueStore()
 const settingsStore = useSettingsStore()
@@ -125,6 +123,7 @@ const allItems = computed(() =>
   buildCommandItems({
     query: query.value,
     currentPath: route.path,
+    isLiveRoute: playerStore.liveActive || route.path.startsWith('/live/'),
     themeMode: settingsStore.settings.themeMode ?? (settingsStore.settings.followSystem ? 'system' : 'light'),
     hasSession: Boolean(playerStore.session),
     playing: Boolean(playerStore.session?.playing),
@@ -155,9 +154,7 @@ const allItems = computed(() =>
     openShortcuts: () => {
       props.onOpenShortcuts?.()
     },
-    audioScenes: audioScenesStore.items,
     activeAudioNodeCount: open.value ? (props.onGetActiveNodes?.().length ?? 0) : 0,
-    applyAudioScene: props.onApplyAudioScene,
     bypassAudioChain: props.onBypassAudioChain,
   }),
 )
@@ -245,13 +242,6 @@ watch(open, (isOpen) => {
   if (!isOpen) return
   query.value = ''
   selectedIndex.value = 0
-  if (playerStore.session && !audioScenesStore.loaded && !audioScenesStore.loading) {
-    audioScenesStore.setLoading(true)
-    void services.audioScenes
-      .list()
-      .then((scenes) => audioScenesStore.setItems(scenes))
-      .catch(() => audioScenesStore.setLoading(false))
-  }
   void nextTick(() => {
     inputRef.value?.focus({ preventScroll: true })
   })
@@ -290,19 +280,21 @@ onBeforeUnmount(() => {
     >
       <div class="command-palette" data-testid="command-palette">
         <div class="command-search">
-          <Search class="command-search-icon" aria-hidden="true" />
-          <input
-            ref="inputRef"
-            v-model="query"
-            type="text"
-            class="command-input"
-            aria-label="快捷命令搜索"
-            placeholder="跳转页面、搜索视频或控制播放…"
-            autocomplete="off"
-            spellcheck="false"
-            @keydown="onInputKeydown"
-          />
-          <kbd class="command-kbd">Esc</kbd>
+          <div class="command-search-field">
+            <Search class="command-search-icon" aria-hidden="true" />
+            <input
+              ref="inputRef"
+              v-model="query"
+              type="text"
+              class="command-input"
+              aria-label="快捷命令搜索"
+              placeholder="跳转页面、搜索视频或控制播放…"
+              autocomplete="off"
+              spellcheck="false"
+              @keydown="onInputKeydown"
+            />
+            <kbd class="command-kbd">Esc</kbd>
+          </div>
         </div>
 
         <div ref="listRef" class="command-list" role="listbox" aria-label="可用命令">
@@ -343,22 +335,14 @@ onBeforeUnmount(() => {
 
 <style>
 dialog.command-dialog {
-  width: min(34rem, calc(100% - 2rem));
-  max-height: min(35rem, 82dvh);
+  width: min(35rem, calc(100% - 2rem));
+  max-height: min(36rem, 82dvh);
   padding: 0;
   overflow: hidden;
-  border-radius: 0.35rem;
-  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.14);
-}
-
-:root[data-appearance="dark"] dialog.command-dialog {
-  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.55);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root[data-appearance="system"] dialog.command-dialog {
-    box-shadow: 0 16px 48px rgba(0, 0, 0, 0.55);
-  }
+  background: var(--surface-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg, 16px);
+  box-shadow: var(--shadow-lg);
 }
 
 dialog.command-dialog > .dialog-body {
@@ -374,15 +358,31 @@ dialog.command-dialog > .dialog-body > header {
 .command-palette {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
-  max-height: min(35rem, 82dvh);
+  max-height: min(36rem, 82dvh);
 }
 
 .command-search {
+  padding: 0.75rem 0.85rem;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.command-search-field {
   display: flex;
   align-items: center;
-  gap: 0.65rem;
-  padding: 0.75rem 1.15rem;
-  border-bottom: 1px solid var(--line);
+  gap: 0.6rem;
+  width: 100%;
+  min-height: 2.5rem;
+  padding: 0.2rem 0.55rem 0.2rem 0.9rem;
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill, 999px);
+  transition:
+    border-color var(--motion-duration) var(--motion-easing),
+    background var(--motion-duration) var(--motion-easing);
+}
+
+.command-search-field:focus-within {
+  border-color: var(--border-strong);
 }
 
 .command-search-icon {
@@ -395,52 +395,55 @@ dialog.command-dialog > .dialog-body > header {
 .command-input {
   flex: 1;
   min-width: 0;
-  min-height: 2.25rem;
-  padding: 0.25rem 0;
+  min-height: 2.1rem;
+  padding: 0.2rem 0;
   border: 0;
   border-radius: 0;
   background: transparent;
   color: var(--ink);
-  font-size: 0.92rem;
+  font-size: var(--text-body, 0.875rem);
   outline: none;
 }
 
 .command-input::placeholder {
-  color: var(--muted);
+  color: var(--ink-tertiary);
 }
 
 .command-kbd {
   flex-shrink: 0;
-  font-family: inherit;
-  font-size: 0.72rem;
+  font-family: var(--font-mono);
+  font-size: var(--text-micro, 0.75rem);
   color: var(--muted);
-  padding: 0.1rem 0.35rem;
-  border: 1px solid var(--line);
-  border-radius: 0.2rem;
+  padding: 0.14rem 0.45rem;
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs, 6px);
 }
 
 .command-list {
   overflow-y: auto;
   overscroll-behavior: contain;
-  max-height: min(30.5rem, calc(82dvh - 4rem));
-  padding: 0.4rem 0 0.5rem;
+  max-height: min(30.5rem, calc(82dvh - 4.5rem));
+  padding: 0.45rem 0.5rem 0.6rem;
   scroll-padding-bottom: 0.5rem;
 }
 
 .command-group {
   display: grid;
+  gap: 0.125rem;
 }
 
 .command-group + .command-group {
-  margin-top: 0.25rem;
+  margin-top: 0.4rem;
 }
 
 .command-group-label {
-  padding: 0.5rem 1.15rem 0.25rem;
-  font-size: 0.72rem;
+  margin: 0;
+  padding: 0.4rem 0.65rem 0.25rem;
+  font-size: var(--text-micro, 0.75rem);
   font-weight: 500;
   color: var(--muted);
-  letter-spacing: 0.02em;
+  letter-spacing: 0.01em;
 }
 
 .command-row {
@@ -449,29 +452,31 @@ dialog.command-dialog > .dialog-body > header {
   justify-content: flex-start;
   gap: 0.7rem;
   width: 100%;
-  min-height: 2.75rem;
-  padding: 0.45rem 1.15rem;
+  min-height: 2.5rem;
+  padding: 0.45rem 0.7rem;
   border: 0;
-  border-left: 2px solid transparent;
-  border-radius: 0;
+  border-radius: 8px;
   background: transparent;
   color: var(--ink);
-  font-size: 0.86rem;
+  font-size: var(--text-body, 0.875rem);
   text-align: left;
-  transition: background var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
+  cursor: pointer;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    color var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing);
 }
 
 .command-row:hover {
-  background: var(--soft);
+  background: var(--surface-2);
 }
 
 .command-row.is-selected {
-  background: var(--soft);
-  border-left-color: var(--ink);
+  background: var(--surface-hover);
 }
 
 .command-row:active:not(:disabled) {
-  background: var(--soft);
+  background: var(--surface-hover);
   opacity: 0.78;
 }
 
@@ -492,11 +497,16 @@ dialog.command-dialog > .dialog-body > header {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-weight: 450;
+}
+
+.command-row.is-selected .command-row-title {
+  font-weight: 550;
 }
 
 .command-row-hint {
   flex-shrink: 0;
-  font-size: 0.74rem;
+  font-size: var(--text-micro, 0.75rem);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
@@ -507,9 +517,15 @@ dialog.command-dialog > .dialog-body > header {
 }
 
 .command-empty {
-  padding: 2rem 1.15rem;
+  padding: 2.25rem 1rem;
   text-align: center;
-  font-size: 0.84rem;
+  font-size: var(--text-body, 0.875rem);
   color: var(--muted);
+}
+
+@media (max-width: 600px), (pointer: coarse) {
+  .command-row {
+    min-height: 2.75rem;
+  }
 }
 </style>

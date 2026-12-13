@@ -47,7 +47,9 @@ describe('diagnostics formatting & adversarial redaction (UXO #4)', () => {
     expect(text).toContain('缓存 12.6 MB')
 
     expect(formatInstalledPluginsLine([])).toBe('未安装扩展插件')
-    expect(formatLocalDataOverview(summary)).toBe('收藏夹 3 · 书签 5 · 场景 2 · 缓存 12.6 MB')
+    expect(formatLocalDataOverview(summary)).toBe('收藏夹 3 · 书签 5 · 缓存 12.6 MB')
+    expect(text).toContain('本地字幕 1')
+    expect(text).not.toContain('场景 2')
   })
 
   it('scrubs adversarial credentials, cookies, Bearer tokens, User-Agent, and filesystem paths with zero leaks', () => {

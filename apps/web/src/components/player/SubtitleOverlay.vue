@@ -49,7 +49,7 @@ withDefaults(
 .subtitle-overlay {
   position: absolute;
   left: 50%;
-  bottom: 1.1rem;
+  bottom: 1.125rem;
   z-index: 2;
   display: flex;
   justify-content: center;
@@ -75,16 +75,17 @@ withDefaults(
   align-items: center;
   max-width: 100%;
   overflow: hidden;
-  padding: 0.35rem 0.75rem;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: 0.25rem;
-  background: rgba(12, 12, 12, 0.76);
-  color: #ffffff;
+  padding: 0.4rem 0.875rem;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: var(--radius-sm, 10px);
+  background: rgba(14, 15, 18, 0.82);
+  color: #F2F3F5;
   font-size: clamp(0.84rem, 1.8cqi, 1.04rem);
   font-weight: 500;
-  line-height: 1.4;
+  line-height: 1.45;
   text-align: center;
   text-wrap: balance;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.34);
 }
 
 .subtitle-primary {
@@ -101,14 +102,14 @@ withDefaults(
   -webkit-line-clamp: 1;
   overflow: hidden;
   max-width: 100%;
-  margin-top: 0.16rem;
+  margin-top: 0.18rem;
   font-size: 0.85em;
   font-weight: 400;
-  line-height: 1.35;
-  color: rgba(255, 255, 255, 0.78);
+  line-height: 1.4;
+  color: rgba(242, 243, 245, 0.76);
 }
 
-/* UXO #2 & #5: Desktop Compact PiP (420x276 / 360x240) — strict single-line primary ellipsis, zero secondary collision */
+/* Desktop Compact PiP (420x276 / 360x240) — strict single-line primary ellipsis, zero secondary collision */
 .subtitle-overlay.is-compact {
   bottom: 0.65rem;
   width: min(92%, 24rem);
@@ -120,9 +121,10 @@ withDefaults(
 
 .subtitle-overlay.is-compact .subtitle-pill {
   display: block;
-  padding: 0.2rem 0.55rem;
+  padding: 0.22rem 0.65rem;
+  border-radius: 8px;
   font-size: 0.76rem;
-  line-height: 1.35;
+  line-height: 1.38;
 }
 
 .subtitle-overlay.is-compact .subtitle-primary {
@@ -137,7 +139,7 @@ withDefaults(
   display: none;
 }
 
-/* UXO #2 & #5: Short Phone Inline Stage (158-260px tall) — hide secondary line to guarantee >= 12px clearance */
+/* Short Phone Inline Stage (158-260px tall) — hide secondary line to guarantee >= 12px clearance */
 @container player (max-height: 260px) {
   .subtitle-overlay {
     bottom: 0.7rem;
@@ -154,9 +156,10 @@ withDefaults(
 
   .subtitle-overlay.is-lifted .subtitle-pill {
     display: block;
-    padding: 0.22rem 0.6rem;
+    padding: 0.24rem 0.65rem;
+    border-radius: 8px;
     font-size: 0.78rem;
-    line-height: 1.35;
+    line-height: 1.38;
   }
 
   .subtitle-overlay.is-lifted .subtitle-primary {

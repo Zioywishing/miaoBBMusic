@@ -8,7 +8,10 @@ import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
 import SettingsPageView from '@/pages/settings/components/SettingsPageView.vue'
 import { useSettingsPage } from '@/pages/settings/hooks/useSettingsPage'
 import { NativeServices } from '@/services/NativeServices'
+import { useVideoDetailPage } from '@/pages/video-detail/hooks/useVideoDetailPage'
+import { usePlayerStore } from '@/stores/player'
 import { useQueueStore } from '@/stores/queue'
+import { useSettingsStore } from '@/stores/settings'
 import { useSubtitlesStore } from '@/stores/subtitles'
 
 async function setup() {
@@ -39,6 +42,7 @@ describe('Enhanced Settings (Sprint 3.5 4-Group User-Control Hub)', () => {
     expect(page.vm.value.showCommentBadges).toBe(false)
     expect(page.vm.value.showResumePrompt).toBe(false)
     expect(page.vm.value.showFollowingNav).toBe(false)
+    expect(page.vm.value.showRankingNav).toBe(false)
     expect(page.vm.value.showVideoChapters).toBe(false)
     expect(page.vm.value.mobileNavPosition).toBe('auto')
     expect(page.vm.value.preferredVideoQuality).toBe('auto')
@@ -53,6 +57,10 @@ describe('Enhanced Settings (Sprint 3.5 4-Group User-Control Hub)', () => {
     await page.actions.setFeatureSwitch('showFollowingNav', true)
     expect(updateSpy).toHaveBeenCalledWith({ showFollowingNav: true })
     expect(page.vm.value.showFollowingNav).toBe(true)
+
+    await page.actions.setFeatureSwitch('showRankingNav', true)
+    expect(updateSpy).toHaveBeenCalledWith({ showRankingNav: true })
+    expect(page.vm.value.showRankingNav).toBe(true)
 
     await page.actions.setFeatureSwitch('showVideoChapters', true)
     expect(updateSpy).toHaveBeenCalledWith({ showVideoChapters: true })
@@ -116,10 +124,23 @@ describe('Enhanced Settings (Sprint 3.5 4-Group User-Control Hub)', () => {
     expect(wrapper.text()).toContain('界面精简')
     expect(wrapper.text()).toContain('播放体验')
     expect(wrapper.text()).toContain('插件与存储')
+    // REF-02: 5 optional nav entries collapsed into 导航栏入口定制 accordion
+    expect(wrapper.find('[data-testid="settings-nav-accordion"]').exists()).toBe(true)
     expect(wrapper.text()).toContain('顶栏显示「动态」')
+    expect(wrapper.text()).toContain('显示排行榜入口')
     expect(wrapper.text()).toContain('首页分类栏')
     expect(wrapper.text()).toContain('搜索热榜与历史')
     expect(wrapper.text()).toContain('后台迷你播放条')
+    // CUT-07: redundant nested shortcut dialog trigger removed
+    expect(wrapper.text()).not.toContain('在弹窗中查看快捷键一览')
+    // CUT-08: duplicate showResumePrompt row removed, single honest 断点续播 kept
+    expect(wrapper.text()).not.toContain('观看进度继续提示')
+    expect(wrapper.text()).toContain('断点续播')
+    // REF-04: neutral MiaoBili copy
+    expect(wrapper.text()).toContain('视频字幕')
+    expect(wrapper.text()).toContain('自动连播')
+    expect(wrapper.text()).not.toContain('字幕与互动歌词')
+    expect(wrapper.text()).not.toContain('自动连播下一首')
     expect(wrapper.find('m-segmented').exists()).toBe(false)
     expect(wrapper.text()).toContain('手机端导航位置')
     const themeRadios = wrapper.findAll('[aria-label="外观模式"] [role="radio"]')
@@ -133,6 +154,11 @@ describe('Enhanced Settings (Sprint 3.5 4-Group User-Control Hub)', () => {
     expect(wrapper.find('[data-testid="settings-video-quality"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="settings-audio-quality"]').exists()).toBe(true)
     expect(wrapper.findAll('m-switch')).toHaveLength(18)
+
+    // REF-02: disabling showComments dims & disables showCommentBadges child row
+    await wrapper.setProps({ showComments: false })
+    expect(wrapper.get('[data-testid="setting-comment-badges-row"]').classes()).toContain('is-disabled')
+    expect(wrapper.get('m-switch[aria-label="评论等级与属地"]').attributes('disabled')).toBeDefined()
 
     await themeRadios[1]!.trigger('click')
     expect(wrapper.emitted('themeMode')?.[0]).toEqual(['light'])
@@ -253,5 +279,26 @@ describe('Enhanced Settings (Sprint 3.5 4-Group User-Control Hub)', () => {
     expect(wrapper.text()).toContain('MiaoBili v1.0.0')
     expect(wrapper.text()).toContain('已复制脱敏摘要')
     wrapper.unmount()
+  })
+
+  it('truthfully resumes playback from watch history when resumePlayback is enabled and starts from 0 when disabled (CUT-08)', async () => {
+    const services = await setup()
+    const settingsStore = useSettingsStore()
+    const playerStore = usePlayerStore()
+
+    // MockNativeTransport seeds video-1 in watch history at 42_000ms
+    expect(settingsStore.settings.resumePlayback).toBe(true)
+    const detailOn = useVideoDetailPage(services, 'video-1', vi.fn())
+    await detailOn.actions.load()
+    await detailOn.actions.autoplay()
+    expect(playerStore.session?.positionMs).toBe(42_000)
+
+    // Turn resumePlayback OFF -> opening starts cleanly from 0
+    playerStore.replace(null)
+    settingsStore.patch({ resumePlayback: false })
+    const detailOff = useVideoDetailPage(services, 'video-1', vi.fn())
+    await detailOff.actions.load()
+    await detailOff.actions.autoplay()
+    expect(playerStore.session?.positionMs).toBe(0)
   })
 })

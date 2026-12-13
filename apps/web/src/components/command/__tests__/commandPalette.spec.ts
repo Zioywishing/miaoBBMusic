@@ -209,10 +209,10 @@ describe('CommandPalette, EditorialTabs & MiniPlayerBar v2', () => {
     subtitlesStore.setPreference(false)
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, cancelable: true }))
     await nextTick()
-    expect(wrapper.text()).toContain('开启 CC 字幕')
+    expect(wrapper.text()).toContain('开启视频字幕')
     subtitlesStore.setPreference(true)
     await nextTick()
-    expect(wrapper.text()).toContain('关闭 CC 字幕')
+    expect(wrapper.text()).toContain('关闭视频字幕')
 
     await wrapper.get('input.command-input').trigger('keydown', { key: 'Escape' })
     await nextTick()
@@ -312,10 +312,13 @@ describe('CommandPalette, EditorialTabs & MiniPlayerBar v2', () => {
     urlItems[0]!.run()
     expect(navigated[0]).toEqual({ path: '/video/BV1xx411c7mD', query: { p: '2', t: '83' } })
 
-    const chartItems = filterCommands(buildCommandItems({ ...baseCtx, query: '音乐榜' }), '音乐榜')
-    expect(chartItems[0]!.id).toBe('nav:chart-music')
-    chartItems[0]!.run()
-    expect(navigated[1]).toEqual({ path: '/home', query: { category: 'rank_music' } })
+    // CUT-09: legacy /home?category=* music chart commands purged; unified under /ranking
+    const allNav = buildCommandItems({ ...baseCtx, query: '' })
+    expect(allNav.some((item) => item.id.startsWith('nav:chart-'))).toBe(false)
+    const rankItems = filterCommands(buildCommandItems({ ...baseCtx, query: '排行榜' }), '排行榜')
+    expect(rankItems[0]!.id).toBe('nav:ranking')
+    rankItems[0]!.run()
+    expect(navigated[1]).toBe('/ranking')
   })
 
   it('exposes truthful ShortcutHelpDialog via CommandPalette and closes cleanly on Escape (UXO #4)', async () => {
@@ -387,7 +390,7 @@ describe('CommandPalette, EditorialTabs & MiniPlayerBar v2', () => {
       ],
     })
 
-    // 1. No active nodes & no saved scenes -> 0 DOM scene section!
+    // 1. No active nodes -> 0 DOM bypass/scene section (CUT-14)!
     const idleWrapper = mount(PlayerPluginList, {
       global: {
         plugins: [pinia, router],
@@ -397,9 +400,10 @@ describe('CommandPalette, EditorialTabs & MiniPlayerBar v2', () => {
     })
     await vi.waitFor(() => expect(idleWrapper.find('.plugin-link').exists()).toBe(true))
     expect(idleWrapper.find('[data-testid="audio-scene-section"]').exists()).toBe(false)
+    expect(idleWrapper.find('[data-testid="plugin-bypass-section"]').exists()).toBe(false)
     idleWrapper.unmount()
 
-    // 2. Active nodes -> scene strip appears at TOP above plugin links
+    // 2. Active nodes -> neutral one-click bypass bar appears with zero audio-scene CRUD
     const activeNodes = [
       { pluginId: 'vendor.eq', nodeId: 'eq-node', instanceId: 'runtime-1', parameters: { bass: 2 } },
     ]
@@ -410,67 +414,10 @@ describe('CommandPalette, EditorialTabs & MiniPlayerBar v2', () => {
       },
       props: { nodes: activeNodes, applyNodes },
     })
-    await vi.waitFor(() => expect(wrapper.find('[data-testid="audio-scene-section"]').exists()).toBe(true))
-
-    // Verify zero delete icons in default browse mode
-    expect(wrapper.find('[data-testid="scene-manage-list"]').exists()).toBe(false)
-
-    // Open inline save form; Escape cancels ONLY the inline form without bubbling
-    await wrapper.get('[data-testid="scene-add-btn"]').trigger('click')
-    expect(wrapper.find('[data-testid="scene-save-form"]').exists()).toBe(true)
-    await wrapper.get('[data-testid="scene-save-form"] input').trigger('keydown', { key: 'Escape' })
-    expect(wrapper.find('[data-testid="scene-save-form"]').exists()).toBe(false)
-
-    // Reopen & save scene
-    await wrapper.get('[data-testid="scene-add-btn"]').trigger('click')
-    await wrapper.get('[data-testid="scene-save-form"] input').setValue('夜间预设')
-    await wrapper.get('[data-testid="scene-save-form"]').trigger('submit')
-    await vi.waitFor(() => expect(wrapper.text()).toContain('夜间预设'))
-
-    const store = useAudioScenesStore(pinia)
-    expect(store.items).toHaveLength(1)
-    const savedId = store.items[0]!.id
-    // Active highlight matches structurally ignoring transient instanceId
-    expect(wrapper.get(`[data-testid="scene-item-${savedId}"]`).classes()).toContain('is-active')
-
-    // 全部直通 calls applyNodes([])
-    await wrapper.get('[data-testid="scene-bypass-btn"]').trigger('click')
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="plugin-bypass-section"]').exists()).toBe(true))
+    expect(wrapper.find('[data-testid="audio-scene-section"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="plugin-bypass-btn"]').trigger('click')
     expect(applyNodes).toHaveBeenCalledWith([])
-    applyNodes.mockClear()
-
-    // Seed a scene whose ONLY plugin is disabled -> MUST NOT call applyNodes([])!
-    const disabledOnly = await services.audioScenes.save({
-      name: '仅停用插件',
-      nodes: [{ pluginId: 'vendor.space', nodeId: 'space-node' }],
-    })
-    store.setItems(disabledOnly.items)
-    await nextTick()
-    await wrapper.get(`[data-testid="scene-item-${disabledOnly.item.id}"]`).trigger('click')
-    expect(applyNodes).not.toHaveBeenCalled()
-    expect(wrapper.get('[data-testid="scene-status"]').text()).toContain('当前播放未更改')
-
-    // Seed a mixed scene (1 enabled + 1 disabled) -> applies enabled node & notes 1 skipped
-    const mixed = await services.audioScenes.save({
-      name: '混合场景',
-      nodes: [
-        { pluginId: 'vendor.eq', nodeId: 'eq-node', parameters: { bass: 4 } },
-        { pluginId: 'vendor.space', nodeId: 'space-node' },
-      ],
-    })
-    store.setItems(mixed.items)
-    await nextTick()
-    await wrapper.get(`[data-testid="scene-item-${mixed.item.id}"]`).trigger('click')
-    await vi.waitFor(() => expect(applyNodes).toHaveBeenCalledTimes(1))
-    const appliedArg = applyNodes.mock.calls[0]![0]
-    expect(appliedArg).toHaveLength(1)
-    expect(appliedArg[0]!.pluginId).toBe('vendor.eq')
-    expect(wrapper.get('[data-testid="scene-status"]').text()).toContain('已跳过 1 个')
-
-    // Accident-proof delete via 管理 / 完成 toggle
-    await wrapper.get('[data-testid="scene-manage-toggle"]').trigger('click')
-    expect(wrapper.find('[data-testid="scene-manage-list"]').exists()).toBe(true)
-    await wrapper.get(`[data-testid="scene-delete-${savedId}"]`).trigger('click')
-    await vi.waitFor(() => expect(store.items.some((s) => s.id === savedId)).toBe(false))
     wrapper.unmount()
   })
 

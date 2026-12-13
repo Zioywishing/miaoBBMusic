@@ -124,8 +124,6 @@ onActivated(() => {
         :model="cloud.vm.value"
         :refresh-handler="cloud.actions.refresh"
         :load-more-handler="cloud.actions.loadMore"
-        @keyword-change="cloud.actions.setKeyword"
-        @clear-keyword="cloud.actions.clearKeyword"
         @open-video="cloud.actions.openVideo"
         @remove="cloud.actions.remove"
         @retry="cloud.actions.retry"
@@ -136,7 +134,19 @@ onActivated(() => {
 </template>
 
 <style scoped>
-.history-shell { display: grid; gap: 1.5rem; align-content: start; }
-.history-tabs-bar { min-width: 0; }
-.history-tabs { width: 100%; }
+.history-shell {
+  display: grid;
+  gap: 1.25rem;
+  align-content: start;
+}
+
+.history-tabs-bar {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.history-tabs {
+  max-width: 100%;
+}
 </style>

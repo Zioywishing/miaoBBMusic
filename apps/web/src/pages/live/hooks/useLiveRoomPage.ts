@@ -96,7 +96,8 @@ export function useLiveRoomPage(
   let selfMsgSeq = 0
 
   function pauseActiveVodPlayback() {
-    // UXO #2 Dual-Audio Guard: VOD playback MUST pause when entering a live room
+    // UXO #2 + UX1-01 Dual-Audio Guard: VOD playback MUST pause & stay suppressed while live room is active
+    playerStore.setLiveActive(true)
     playerStore.playbackIntent = false
     if (playerStore.session?.playing) {
       playerStore.session = { ...playerStore.session, playing: false }
@@ -140,6 +141,8 @@ export function useLiveRoomPage(
       fullscreen.value = false
       void services.player.fullscreen(false, true).catch(() => undefined)
     }
+    playerStore.setLiveFullscreen(false)
+    playerStore.setLiveActive(false)
   }
 
   function pushChatMessage(msg: LiveChatMessage) {
@@ -234,6 +237,7 @@ export function useLiveRoomPage(
     pauseActiveVodPlayback()
 
     if (!roomId) {
+      playerStore.setLiveActive(false)
       status.value = 'error'
       errorMessage.value = '无效的直播间号'
       return
@@ -340,6 +344,7 @@ export function useLiveRoomPage(
       try {
         const res = await services.player.fullscreen(next)
         fullscreen.value = Boolean(res.fullscreen)
+        playerStore.setLiveFullscreen(fullscreen.value)
       } catch {
         // Ignore host fullscreen rejection
       }
@@ -409,6 +414,10 @@ export function useLiveRoomPage(
     },
     cleanup,
   }
+
+  watch(fullscreen, (next) => {
+    playerStore.setLiveFullscreen(next)
+  })
 
   watch(numericRoomId, (next, prev) => {
     if (next !== prev && next > 0) {

@@ -40,7 +40,7 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
       { keys: ['A'], label: '设定 A-B 循环起点' },
       { keys: ['B'], label: '设定 A-B 循环终点' },
       { keys: ['X'], label: '清除 A-B 循环' },
-      { keys: ['N', 'P'], label: '下一首 / 上一首' },
+      { keys: ['N', 'P'], label: '下一个 / 上一个' },
       { keys: ['Alt + ↑', '↓'], label: '调整队列顺序（聚焦队列时）' },
     ],
   },
@@ -86,6 +86,16 @@ function isEditableOrDialogTarget(target: EventTarget | null): boolean {
   const editable = target.closest('[contenteditable]')
   if (editable && editable.getAttribute('contenteditable') !== 'false') return true
   return Boolean(target.closest('dialog[open]'))
+}
+
+function isInteractiveSpaceTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  if (['BUTTON', 'A', 'SUMMARY'].includes(target.tagName)) return true
+  return Boolean(
+    target.closest(
+      'button, a[href], summary, [role="button"], [role="switch"], [role="menuitem"], [role="menuitemradio"], [role="option"], [role="radio"], [role="tab"], [role="checkbox"], aside.plugin-panel',
+    ),
+  )
 }
 
 function bindArg<T>(handler: ((arg: T) => void) | undefined, arg: T): (() => void) | undefined {
@@ -161,7 +171,9 @@ export function usePlayerShortcuts(options: PlayerShortcutOptions): () => void {
   const onKeyDown = (event: KeyboardEvent) => {
     if (!options.active() || event.defaultPrevented) return
     if (event.metaKey || event.ctrlKey || event.altKey) return
+    if (typeof document !== 'undefined' && document.querySelector('dialog[open]')) return
     if (isEditableOrDialogTarget(event.target)) return
+    if (event.key === ' ' && isInteractiveSpaceTarget(event.target)) return
     if (event.key === 'ArrowRight' && event.repeat && options.setBoost) {
       event.preventDefault()
       if (!arrowRightBoosting) {

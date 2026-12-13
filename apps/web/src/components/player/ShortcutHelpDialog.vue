@@ -60,68 +60,70 @@ onBeforeUnmount(() => {
 
 <style scoped>
 :global(dialog.shortcut-help-dialog) {
-  width: min(38rem, calc(100% - 2rem));
+  width: min(40rem, calc(100% - 2rem));
   max-height: 82dvh;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.14);
-}
-
-:global(:root[data-appearance="dark"] dialog.shortcut-help-dialog) {
-  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.55);
-}
-
-@media (prefers-color-scheme: dark) {
-  :global(:root[data-appearance="system"] dialog.shortcut-help-dialog) {
-    box-shadow: 0 16px 48px rgba(0, 0, 0, 0.55);
-  }
+  background: var(--surface-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg, 16px);
+  box-shadow: var(--shadow-lg);
 }
 
 .shortcut-groups {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1.5rem 2.25rem;
+  gap: 1.25rem 1.5rem;
   align-items: start;
 }
 
 .shortcut-group {
   display: grid;
-  gap: 0.4rem;
+  gap: 0.5rem;
   min-width: 0;
 }
 
 .group-title {
   margin: 0;
+  padding: 0 0.25rem;
   color: var(--muted);
-  font-size: 0.74rem;
+  font-size: var(--text-micro, 0.75rem);
   font-weight: 500;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.02em;
 }
 
 .shortcut-list {
   margin: 0;
   display: grid;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-2);
+  overflow: hidden;
 }
 
 .shortcut-row {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 0.65rem;
-  min-height: 2.35rem;
-  padding: 0.35rem 0;
-  border-bottom: 1px solid var(--line);
+  min-height: 2.625rem;
+  padding: 0.45rem 0.75rem;
   min-width: 0;
 }
 
-.shortcut-row:last-child {
-  border-bottom: 0;
+.shortcut-row + .shortcut-row::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0.75rem;
+  right: 0;
+  height: 1px;
+  background: var(--border-subtle);
 }
 
 .shortcut-label {
   margin: 0;
   color: var(--ink);
-  font-size: 0.82rem;
+  font-size: var(--text-meta, 0.8125rem);
   line-height: 1.4;
   min-width: 0;
 }
@@ -140,20 +142,32 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 1.55rem;
-  padding: 0.14rem 0.4rem;
-  border-radius: var(--ui-radius, 0.25rem);
-  background: var(--soft);
-  color: var(--muted);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 0.72rem;
+  min-width: 1.6rem;
+  padding: 0.15rem 0.45rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs, 6px);
+  background: var(--surface-1);
+  color: var(--ink-secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro, 0.75rem);
+  font-weight: 500;
   line-height: 1.3;
   white-space: nowrap;
 }
 
+:global(:root[data-appearance="dark"]) .keycap {
+  background: var(--surface-3);
+}
+
+@media (prefers-color-scheme: dark) {
+  :global(:root[data-appearance="system"]) .keycap {
+    background: var(--surface-3);
+  }
+}
+
 .key-sep {
-  color: var(--muted);
-  font-size: 0.68rem;
+  color: var(--ink-tertiary);
+  font-size: var(--text-micro, 0.75rem);
 }
 
 @media (max-width: 639px) {
@@ -163,7 +177,7 @@ onBeforeUnmount(() => {
 
   .shortcut-groups {
     grid-template-columns: 1fr;
-    gap: 1.25rem;
+    gap: 1rem;
   }
 
   .shortcut-keys {

@@ -16,6 +16,7 @@ export const DEFAULT_FEATURE_SWITCHES: Readonly<Record<FeatureSwitchKey, boolean
   showCommentBadges: false,
   showResumePrompt: false,
   showFollowingNav: false,
+  showRankingNav: false,
   restoreQueueOnLaunch: false,
   showVideoChapters: false,
   showMessagesNav: false,
@@ -52,6 +53,7 @@ export function createDefaultSettings(): AppSettings {
     showCommentBadges: DEFAULT_FEATURE_SWITCHES.showCommentBadges,
     showResumePrompt: DEFAULT_FEATURE_SWITCHES.showResumePrompt,
     showFollowingNav: DEFAULT_FEATURE_SWITCHES.showFollowingNav,
+    showRankingNav: DEFAULT_FEATURE_SWITCHES.showRankingNav,
     lastFeedCategory: 'rcmd',
     mobileNavPosition: 'auto',
     preferredVideoQuality: 'auto',
@@ -70,13 +72,12 @@ function normalizeFeedCategory(value: unknown, fallback: FeedCategory): FeedCate
   if (
     value === 'rcmd'
     || value === 'popular'
-    || value === 'weekly'
-    || value === 'rank_music'
-    || value === 'rank_cover'
+    || value === 'rank_anime'
+    || value === 'rank_game'
+    || value === 'rank_knowledge'
+    || value === 'rank_tech'
     || value === 'music'
-    || value === 'cover'
-    || value === 'performance'
-    || value === 'live'
+    || value === 'rank_life'
   ) {
     return value
   }
@@ -228,6 +229,7 @@ export function normalizeSettings(
     showCommentBadges: typeof input.showCommentBadges === 'boolean' ? input.showCommentBadges : base.showCommentBadges,
     showResumePrompt: typeof input.showResumePrompt === 'boolean' ? input.showResumePrompt : base.showResumePrompt,
     showFollowingNav: typeof input.showFollowingNav === 'boolean' ? input.showFollowingNav : base.showFollowingNav,
+    showRankingNav: typeof input.showRankingNav === 'boolean' ? input.showRankingNav : base.showRankingNav,
     lastFeedCategory: normalizeFeedCategory(input.lastFeedCategory, base.lastFeedCategory),
     mobileNavPosition: normalizeMobileNavPosition(input.mobileNavPosition, base.mobileNavPosition),
     preferredVideoQuality: normalizePreferredVideoQuality(input.preferredVideoQuality, base.preferredVideoQuality),
@@ -255,6 +257,7 @@ export const useSettingsStore = defineStore('settings', {
     showCommentBadges: (state): boolean => state.settings.showCommentBadges,
     showResumePrompt: (state): boolean => state.settings.showResumePrompt,
     showFollowingNav: (state): boolean => state.settings.showFollowingNav,
+    showRankingNav: (state): boolean => state.settings.showRankingNav,
     lastFeedCategory: (state): FeedCategory => state.settings.lastFeedCategory,
     mobileNavPosition: (state): MobileNavPosition => state.settings.mobileNavPosition,
     preferredVideoQuality: (state): PreferredVideoQuality => state.settings.preferredVideoQuality,

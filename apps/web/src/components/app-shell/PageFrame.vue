@@ -30,26 +30,93 @@ onActivated(() => {
   }
 })
 </script>
-<template><div ref="scroller" class="page-frame" :class="{ 'is-immersive': immersive, 'is-wide': wide, 'is-watch-page': watchPage }" :data-page-ready="ready" :data-page-path="path" :data-page-depth="depth" :data-page-order="order" @scroll.passive="rememberScroll"><div class="page-body"><slot /></div></div></template>
+<template>
+  <div
+    ref="scroller"
+    class="page-frame"
+    :class="{ 'is-immersive': immersive, 'is-wide': wide, 'is-watch-page': watchPage }"
+    :data-page-ready="ready"
+    :data-page-path="path"
+    :data-page-depth="depth"
+    :data-page-order="order"
+    @scroll.passive="rememberScroll"
+  >
+    <div class="page-body">
+      <slot />
+    </div>
+  </div>
+</template>
 <style scoped>
-.page-frame { position: absolute; inset: 0; overflow: auto; overscroll-behavior: contain; overscroll-behavior-y: contain; scrollbar-gutter: stable both-edges; padding: 1.5rem 2.5rem calc(3.5rem + var(--bottom-chrome-offset, var(--mini-player-offset, 0px))); background: var(--surface); --page-height: calc(100svh - var(--bar-height) - 5rem); }
-.page-body { width: min(100%, 61rem); min-height: var(--page-height); margin: 0 auto; }
-.is-wide > .page-body { width: min(100%, 78rem); }
-.page-frame.is-immersive { position: fixed; inset: 0; padding: 0; overflow: hidden; scrollbar-gutter: auto; background: transparent; }
-.is-immersive .page-body { width: 100%; height: 100%; min-height: 0; margin: 0; }
+.page-frame {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overscroll-behavior-y: contain;
+  scrollbar-gutter: stable both-edges;
+  padding: 1.25rem 2rem calc(3.5rem + var(--bottom-chrome-offset, var(--mini-player-offset, 0px)));
+  background: var(--bg-canvas, var(--surface));
+  --page-height: calc(100svh - var(--bar-height) - 4.75rem);
+}
+
+.page-body {
+  width: min(100%, 61rem);
+  min-height: var(--page-height);
+  margin: 0 auto;
+}
+
+.is-wide > .page-body {
+  width: min(100%, 78rem);
+}
+
+.page-frame.is-immersive {
+  position: fixed;
+  inset: 0;
+  padding: 0;
+  overflow: hidden;
+  scrollbar-gutter: auto;
+  background: transparent;
+}
+
+.is-immersive .page-body {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  margin: 0;
+}
+
 @media (max-height: 760px) and (min-width: 751px) {
-  .page-frame { padding-top: 1rem; --page-height: calc(100svh - var(--bar-height) - 4.25rem); }
-  .page-frame.is-immersive { padding: 0; }
+  .page-frame {
+    padding-top: 1rem;
+    --page-height: calc(100svh - var(--bar-height) - 4.25rem);
+  }
+  .page-frame.is-immersive {
+    padding: 0;
+  }
 }
+
 @media (max-width: 750px) {
-  .page-frame { padding: 1.25rem 1.25rem calc(2rem + var(--bottom-chrome-offset, var(--mini-player-offset, 0px))); --page-height: calc(100svh - var(--bar-height) - 3.25rem); }
-  .page-frame.is-immersive { padding: 0; }
+  .page-frame {
+    padding: 1rem 1.25rem calc(2rem + var(--bottom-chrome-offset, var(--mini-player-offset, 0px)));
+    --page-height: calc(100svh - var(--bar-height) - 3rem);
+  }
+  .page-frame.is-immersive {
+    padding: 0;
+  }
 }
-@media (max-width: 420px) {
-  .page-frame { padding: 1rem .85rem calc(2rem + var(--bottom-chrome-offset, var(--mini-player-offset, 0px))); }
-  .page-frame.is-immersive { padding: 0; }
+
+@media (max-width: 480px) {
+  .page-frame {
+    padding: 0.75rem 0.875rem calc(2rem + var(--bottom-chrome-offset, var(--mini-player-offset, 0px)));
+  }
+  .page-frame.is-immersive {
+    padding: 0;
+  }
 }
+
 @media (max-width: 999px) {
-  .page-frame.is-watch-page { padding-top: 0; }
+  .page-frame.is-watch-page {
+    padding-top: 0;
+  }
 }
 </style>

@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DESKTOP_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPOSITORY_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
-APPIMAGE_PATH="${1:-${DESKTOP_ROOT}/release/MiaoMusic-0.1.0.AppImage}"
+APPIMAGE_PATH="${1:-${DESKTOP_ROOT}/release/MiaoBili-0.1.0.AppImage}"
 
 if [[ ! -f "${APPIMAGE_PATH}" ]]; then
   echo "release AppImage does not exist: ${APPIMAGE_PATH}" >&2

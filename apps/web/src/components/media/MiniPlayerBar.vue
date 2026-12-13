@@ -1,12 +1,10 @@
 <script setup lang="ts">
-import { computed, getCurrentInstance, onBeforeUnmount, ref, watch } from 'vue'
-import type { Pinia } from 'pinia'
-import { Clock, ListMusic, Music2, Pause, Play, SkipForward, X } from '@lucide/vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { Clock, ListVideo, Pause, Play, SkipForward, X } from '@lucide/vue'
 import { registerBackHandler } from '@/app/navigation/back'
 import PlayerQueuePanel from '@/components/player/PlayerQueuePanel.vue'
 import SleepTimerPanel from '@/components/player/SleepTimerPanel.vue'
 import { EditorialTabs, UiDrawer, UiIconButton } from '@/components/ui'
-import { useQueueStore } from '@/stores/queue'
 import type { SleepTimerMode, SleepTimerPreset } from '@/stores/sleepTimer'
 import type { PlayerSession, VideoPartModel } from '@/types/app'
 import type { PlayMode, QueueItem } from '@/types/queue'
@@ -34,7 +32,6 @@ const props = withDefaults(
     sleepTimerPreset?: SleepTimerPreset
     sleepTimerFormatted?: string
     sleepTimerFading?: boolean
-    radioActive?: boolean
     dormant?: boolean
   }>(),
   {
@@ -53,7 +50,6 @@ const props = withDefaults(
     sleepTimerPreset: 0,
     sleepTimerFormatted: '',
     sleepTimerFading: false,
-    radioActive: undefined,
     dormant: false,
   },
 )
@@ -71,8 +67,6 @@ const emit = defineEmits<{
   cyclePlayMode: []
   toggleAutoNext: [enabled: boolean]
   clearQueue: []
-  startRadio: []
-  stopRadio: []
   selectSleepTimer: [preset: SleepTimerPreset]
 }>()
 
@@ -85,9 +79,6 @@ const progressPercent = computed(() =>
     : 0,
 )
 
-const activePinia = (getCurrentInstance()?.appContext.config.globalProperties.$pinia as Pinia | undefined) ?? null
-const queueStore = activePinia ? useQueueStore(activePinia) : null
-const isRadioActive = computed(() => props.radioActive ?? queueStore?.radioActive ?? false)
 const sleepActive = computed(() => props.sleepTimerMode !== 'off')
 const sleepInlineText = computed(() => {
   if (!sleepActive.value) return ''
@@ -260,14 +251,13 @@ onBeforeUnmount(removeBack)
       >
         <span class="mini-cover">
           <img v-if="posterUrl" :src="posterUrl" loading="lazy" decoding="async" alt="" aria-hidden="true" />
-          <Music2 v-else aria-hidden="true" />
+          <Play v-else aria-hidden="true" />
         </span>
         <span class="mini-meta" :style="metaSwipeStyle">
           <span class="mini-title">{{ session.title }}</span>
           <span class="mini-sub">
             <span class="mini-author">{{ session.authorName }}</span>
             <span v-if="dormant" class="mini-dormant-meta">· 上次队列</span>
-            <span v-else-if="isRadioActive" class="mini-radio-meta" aria-label="相似电台已开启">· 电台</span>
             <span v-if="!dormant && sleepInlineText" class="mini-sleep-meta" aria-label="定时关闭状态">
               · {{ sleepInlineText }}
             </span>
@@ -278,7 +268,7 @@ onBeforeUnmount(removeBack)
 
       <div class="mini-controls">
         <UiIconButton
-          class="mini-btn"
+          class="mini-btn mini-play-btn"
           :aria-label="session.playing ? '暂停' : '播放'"
           @click="emit('toggle')"
         >
@@ -287,7 +277,7 @@ onBeforeUnmount(removeBack)
         </UiIconButton>
         <UiIconButton
           class="mini-btn mini-next-btn"
-          aria-label="下一首"
+          aria-label="下一个"
           :disabled="!canNext"
           @click="emit('next')"
         >
@@ -309,7 +299,7 @@ onBeforeUnmount(removeBack)
           :aria-expanded="drawerOpen && drawerTab === 'queue'"
           @click="openDrawer('queue')"
         >
-          <ListMusic />
+          <ListVideo />
         </UiIconButton>
         <UiIconButton
           class="mini-btn"
@@ -346,7 +336,7 @@ onBeforeUnmount(removeBack)
               @click="triggerDrawerNext"
             >
               <SkipForward aria-hidden="true" />
-              <span>播放下一首</span>
+              <span>播放下一个</span>
             </button>
             <PlayerQueuePanel
               :parts="parts"
@@ -356,7 +346,6 @@ onBeforeUnmount(removeBack)
               :play-mode="playMode"
               :auto-next="autoNext"
               :active-video-id="session.videoId"
-              :radio-active="isRadioActive"
               @select-part="emit('selectPart', $event)"
               @select-queue-item="handleSelectQueueItem"
               @remove-queue-item="emit('removeQueueItem', $event)"
@@ -364,8 +353,6 @@ onBeforeUnmount(removeBack)
               @cycle-play-mode="emit('cyclePlayMode')"
               @toggle-auto-next="emit('toggleAutoNext', $event)"
               @clear-queue="emit('clearQueue')"
-              @start-radio="emit('startRadio')"
-              @stop-radio="emit('stopRadio')"
             />
           </div>
 
@@ -389,45 +376,46 @@ onBeforeUnmount(removeBack)
 .mini-player-bar {
   position: fixed;
   z-index: 36;
-  left: 0;
-  right: 0;
-  bottom: var(--bottom-nav-offset, 0px);
-  width: 100%;
-  background: var(--surface);
+  left: 1rem;
+  right: 1rem;
+  bottom: calc(var(--bottom-nav-offset, 0px) + 0.75rem);
+  width: min(74rem, calc(100% - 2rem));
+  margin: 0 auto;
+  background: var(--surface-3);
   color: var(--ink);
-  border-top: 1px solid var(--line);
-  padding-bottom: var(--mini-player-safe-bottom, env(safe-area-inset-bottom, 0px));
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg, 16px);
+  box-shadow: var(--shadow-md);
+  overflow: hidden;
 }
 
 .mini-progress-track {
   position: absolute;
-  top: -1px;
+  top: 0;
   left: 0;
   right: 0;
-  height: 1.5px;
-  background: transparent;
+  height: 2px;
+  background: var(--border-subtle);
   pointer-events: none;
 }
 
 .mini-progress-fill {
   height: 100%;
-  background: var(--ink);
+  background: var(--cta-bg);
   transition: width 120ms linear;
 }
 
 .mini-progress-fill.is-buffering {
-  animation: mini-pulse calc(var(--motion-duration, 0.15s) * 6) var(--motion-easing, ease) infinite alternate;
+  animation: mini-pulse calc(var(--motion-duration, 0.16s) * 6) var(--motion-easing, ease) infinite alternate;
 }
 
 .mini-player-inner {
-  max-width: 78rem;
-  margin: 0 auto;
   height: 3.5rem;
-  padding: 0 2.5rem;
+  padding: 0 0.75rem 0 0.625rem;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 1rem;
+  gap: 0.875rem;
 }
 
 .mini-main {
@@ -437,9 +425,9 @@ onBeforeUnmount(removeBack)
   align-items: center;
   gap: 0.75rem;
   min-height: 2.75rem;
-  padding: 0.2rem 0.25rem;
+  padding: 0.25rem 0.4rem 0.25rem 0.25rem;
   border: 0;
-  border-radius: var(--ui-radius, 0.25rem);
+  border-radius: var(--radius-sm, 10px);
   background: transparent;
   color: inherit;
   text-align: left;
@@ -449,26 +437,34 @@ onBeforeUnmount(removeBack)
 }
 
 .mini-main:hover {
-  background: var(--soft);
+  background: var(--surface-2);
 }
 
 .mini-main:active:not(:disabled) {
-  background: var(--soft);
-  opacity: 0.78;
+  background: var(--surface-hover);
+  opacity: 0.82;
 }
 
 .mini-cover {
   position: relative;
   display: grid;
   place-items: center;
-  width: 4rem;
+  width: 3.75rem;
   height: 2.25rem;
   flex-shrink: 0;
-  border-radius: 0.2rem;
-  border: 1px solid var(--line);
-  background: var(--soft);
+  border-radius: var(--radius-sm, 10px);
+  background: var(--surface-2);
   color: var(--muted);
   overflow: hidden;
+}
+
+.mini-cover::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--border-inner);
+  pointer-events: none;
 }
 
 .mini-cover img {
@@ -485,14 +481,15 @@ onBeforeUnmount(removeBack)
 
 .mini-meta {
   display: grid;
-  gap: 0.1rem;
+  gap: 0.125rem;
   min-width: 0;
   flex: 1;
 }
 
 .mini-title {
-  font-size: 0.85rem;
+  font-size: var(--text-body, 0.875rem);
   font-weight: 550;
+  line-height: 1.35;
   color: var(--ink);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -505,7 +502,7 @@ onBeforeUnmount(removeBack)
   gap: 0.25rem;
   min-width: 0;
   overflow: hidden;
-  font-size: 0.73rem;
+  font-size: var(--text-micro, 0.75rem);
   color: var(--muted);
 }
 
@@ -516,7 +513,6 @@ onBeforeUnmount(removeBack)
   min-width: 0;
 }
 
-.mini-radio-meta,
 .mini-dormant-meta {
   flex-shrink: 0;
   white-space: nowrap;
@@ -527,33 +523,44 @@ onBeforeUnmount(removeBack)
   flex-shrink: 0;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
-  color: var(--ink);
+  color: var(--ink-secondary);
 }
 
 .mini-error-dot {
   width: 0.4rem;
   height: 0.4rem;
   border-radius: 50%;
-  background: var(--error, #b44137);
+  background: var(--danger);
   flex-shrink: 0;
 }
 
 .mini-controls {
   display: flex;
   align-items: center;
-  gap: 0.15rem;
+  gap: 0.25rem;
   flex-shrink: 0;
 }
 
 .mini-btn {
-  width: 2.5rem;
-  min-width: 2.5rem;
-  min-height: 2.5rem;
+  width: 2.25rem;
+  min-width: 2.25rem;
+  min-height: 2.25rem;
+  border-radius: var(--radius-pill, 999px);
   color: var(--ink);
 }
 
+.mini-play-btn {
+  background: var(--surface-2);
+  border-color: var(--border-subtle);
+}
+
+.mini-play-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+
 .mini-btn:active:not(:disabled) {
-  background: var(--soft);
+  background: var(--surface-hover);
   opacity: 0.78;
 }
 
@@ -563,6 +570,7 @@ onBeforeUnmount(removeBack)
 
 .mini-sleep-btn.is-active {
   color: var(--ink);
+  background: var(--surface-2);
 }
 
 .mini-drawer-content {
@@ -582,21 +590,23 @@ onBeforeUnmount(removeBack)
   gap: 0.5rem;
   width: 100%;
   min-height: 2.75rem;
-  padding: 0.45rem 0.25rem;
-  border: 0;
-  border-bottom: 1px solid var(--line);
-  border-radius: 0;
-  background: transparent;
+  padding: 0.5rem 0.85rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm, 10px);
+  background: var(--surface-2);
   color: var(--ink);
-  font-size: 0.84rem;
+  font: inherit;
+  font-size: var(--text-body, 0.875rem);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
 }
 
 .drawer-next-btn:hover {
-  background: var(--soft);
+  background: var(--surface-hover);
 }
 
 .drawer-next-btn:active:not(:disabled) {
-  background: var(--soft);
   opacity: 0.78;
 }
 
@@ -610,9 +620,21 @@ onBeforeUnmount(removeBack)
 }
 
 @media (max-width: 750px) {
+  .mini-player-bar {
+    left: 0;
+    right: 0;
+    bottom: var(--bottom-nav-offset, 0px);
+    width: 100%;
+    margin: 0;
+    border: 0;
+    border-top: 1px solid var(--border-strong);
+    border-radius: 0;
+    padding-bottom: var(--mini-player-safe-bottom, env(safe-area-inset-bottom, 0px));
+  }
+
   .mini-player-inner {
-    padding: 0 1.25rem;
-    gap: 0.6rem;
+    padding: 0 0.75rem;
+    gap: 0.5rem;
   }
 
   .mini-btn {
@@ -630,22 +652,23 @@ onBeforeUnmount(removeBack)
 
 @media (max-width: 420px) {
   .mini-player-inner {
-    padding: 0 0.6rem;
+    padding: 0 0.5rem;
     gap: 0.35rem;
   }
 
   .mini-main {
-    gap: 0.55rem;
-    padding: 0.2rem 0.1rem;
+    gap: 0.5rem;
+    padding: 0.2rem 0.15rem;
   }
 
   .mini-cover {
     width: 3rem;
     height: 1.875rem;
+    border-radius: 8px;
   }
 
   .mini-controls {
-    gap: 0.1rem;
+    gap: 0.125rem;
   }
 
   .mini-next-btn {
@@ -659,7 +682,7 @@ onBeforeUnmount(removeBack)
 
 @media (max-width: 340px) {
   .mini-player-inner {
-    padding: 0 0.5rem;
+    padding: 0 0.4rem;
     gap: 0.25rem;
   }
 
