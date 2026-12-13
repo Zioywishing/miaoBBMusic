@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { routeLocationKey } from 'vue-router'
-import { ArrowLeft, Clock, X } from '@lucide/vue'
+import { ArrowLeft, BookOpen, Clock, GlobeLock, Info, Lock, X } from '@lucide/vue'
 import { PAGE_SCROLLER_KEY } from '@/components/app-shell/PageFrame.vue'
 import CommentSection from '@/components/comments/CommentSection.vue'
 import { parseCommentRichText } from '@/components/comments/richText'
@@ -17,7 +17,7 @@ import FavoritePickerDialog from '@/components/video/FavoritePickerDialog.vue'
 import RelatedVideosList from '@/components/video/RelatedVideosList.vue'
 import VideoInteractBar from '@/components/video/VideoInteractBar.vue'
 import WatchQueuePanel from '@/components/video/WatchQueuePanel.vue'
-import type { FavoriteFolderOption, VideoDetailViewModel } from '@/pages/video-detail/types'
+import type { FavoriteFolderOption, VideoDetailErrorKind, VideoDetailViewModel } from '@/pages/video-detail/types'
 import { useBlocklistStore } from '@/stores/blocklist'
 import { useCommentsStore } from '@/stores/comments'
 import type { MediaPreview } from '@/stores/media'
@@ -41,6 +41,9 @@ const props = withDefaults(
     preview?: MediaPreview | null
     playPending?: string
     playError?: boolean
+    playErrorKind?: VideoDetailErrorKind
+    playErrorRetryable?: boolean
+    loadErrorKind?: VideoDetailErrorKind
     favoritePending?: boolean
     expanded?: boolean
     docked?: boolean
@@ -61,6 +64,9 @@ const props = withDefaults(
     preview: null,
     playPending: '',
     playError: false,
+    playErrorKind: 'network',
+    playErrorRetryable: true,
+    loadErrorKind: 'network',
     favoritePending: false,
     expanded: false,
     docked: false,
@@ -98,6 +104,7 @@ const emit = defineEmits<{
   requestTags: []
   searchTag: [tagName: string]
   relationChange: [relation: VideoRelationModel, stats: VideoStatsModel | null]
+  pgcFollowChange: [following: boolean]
 }>()
 
 const blocklistStore = useBlocklistStore()
@@ -163,6 +170,107 @@ const presentation = computed(
     (props.preview ? { ...props.preview, videoId: props.preview.mediaKey, parts: [] } : null),
 )
 
+const isPgcPreview = computed(() => Boolean(props.detail?.pgc?.isPreview))
+const commentsDisabled = computed(() => Boolean(props.detail?.pgc && !props.detail.pgc.canInteract))
+const commentsDeferLoad = computed(() => /^(?:ep|ss)[1-9]\d*$/i.test(props.videoId.trim()) && !props.detail && props.status === 'loading')
+
+const detailErrorCard = computed(() => {
+  switch (props.loadErrorKind) {
+    case 'cheese':
+      return {
+        kind: 'cheese' as const,
+        title: 'B 站课堂内容暂不支持站内播放',
+        hint: '请在官方客户端查看该课程内容。',
+        retryable: false,
+      }
+    case 'region':
+      return {
+        kind: 'region' as const,
+        title: '当前地区暂无播放版权',
+        hint: '当前网络地区暂不支持播放该剧集，可返回浏览其他内容。',
+        retryable: false,
+      }
+    case 'vip':
+      return {
+        kind: 'vip' as const,
+        title: '该剧集为大会员专享，暂无法播放',
+        hint: '可在官方客户端查看，或返回浏览其他内容。',
+        retryable: false,
+      }
+    default:
+      return {
+        kind: 'network' as const,
+        title: '视频信息加载失败',
+        hint: '请检查网络连接后重试。',
+        retryable: true,
+      }
+  }
+})
+
+const streamBlockNotice = computed<{
+  kind: VideoDetailErrorKind
+  title: string
+  hint: string
+} | null>(() => {
+  if (props.playError && !props.playErrorRetryable) {
+    if (props.playErrorKind === 'cheese') {
+      return {
+        kind: 'cheese',
+        title: 'B 站课堂内容暂不支持站内播放',
+        hint: '请在官方客户端查看该课程内容。',
+      }
+    }
+    if (props.playErrorKind === 'region') {
+      return {
+        kind: 'region',
+        title: '当前地区暂无播放版权',
+        hint: '可切换其他免费分集，或在官方客户端查看。',
+      }
+    }
+    if (props.playErrorKind === 'vip') {
+      return {
+        kind: 'vip',
+        title: '该剧集为大会员专享，暂无法播放',
+        hint: '可切换其他免费分集，或在官方客户端查看。',
+      }
+    }
+  }
+  const rawPlayerErr =
+    playerStore.session?.videoId === props.videoId ? (playerStore.playbackError || '').trim() : ''
+  if (!rawPlayerErr) return null
+  if (rawPlayerErr.includes('PLAYBACK_CHEESE_UNSUPPORTED') || rawPlayerErr.includes('课堂')) {
+    return {
+      kind: 'cheese',
+      title: 'B 站课堂内容暂不支持站内播放',
+      hint: '请在官方客户端查看该课程内容。',
+    }
+  }
+  if (
+    rawPlayerErr.includes('PLAYBACK_REGION_RESTRICTED') ||
+    rawPlayerErr.includes('PLAYBACK_PGC_GEO_BLOCKED') ||
+    rawPlayerErr.includes('地区') ||
+    rawPlayerErr.includes('-10403')
+  ) {
+    return {
+      kind: 'region',
+      title: '当前地区暂无播放版权',
+      hint: '可切换其他免费分集，或在官方客户端查看。',
+    }
+  }
+  if (
+    rawPlayerErr.includes('PLAYBACK_PGC_VIP_ONLY') ||
+    rawPlayerErr.includes('PLAYBACK_VIP_OR_CHARGING_REQUIRED') ||
+    rawPlayerErr.includes('大会员')
+  ) {
+    return {
+      kind: 'vip',
+      title: '该剧集为大会员专享，暂无法播放',
+      hint: '可切换其他免费分集，或在官方客户端查看。',
+    }
+  }
+  return null
+})
+
 const showComments = computed(() => settingsStore.showComments)
 const showRelated = computed(() => settingsStore.showRelated)
 const showSubtitles = computed(() => settingsStore.showSubtitles)
@@ -216,6 +324,7 @@ function handleDescriptionVideoRef(targetVideoId: string) {
   if (!id) return
   if (id.toLowerCase() === props.videoId.toLowerCase()) return
   if (props.detail?.bvid && id.toLowerCase() === props.detail.bvid.toLowerCase()) return
+  if (props.detail?.pgc?.epId && id.toLowerCase() === `ep${props.detail.pgc.epId}`) return
   emit('openVideoRef', id)
 }
 
@@ -287,7 +396,7 @@ function resolveDefaultDesktopTab(): DesktopSideTabId {
 
 const queueTabLabel = computed(() => {
   if (hasChapters.value && !hasSeason.value && !isMultipart.value) return '章节'
-  if (hasSeason.value && !isMultipart.value) return '合集'
+  if (hasSeason.value && !isMultipart.value) return props.detail?.pgc ? '选集' : '合集'
   if (!hasChapters.value && !hasSeason.value && !isMultipart.value && queueStore.items.length > 0) return '队列'
   return '选集'
 })
@@ -467,9 +576,19 @@ function handleTimestampSeek(ms: number) {
       </UiButton>
     </div>
 
-    <div v-if="status === 'error'" class="empty-state">
-      <p>视频信息加载失败</p>
-      <UiButton @click="emit('retry')">重试</UiButton>
+    <div v-if="status === 'error'" class="detail-error-card" role="alert" data-testid="detail-error-card">
+      <div class="detail-error-icon" aria-hidden="true">
+        <BookOpen v-if="detailErrorCard.kind === 'cheese'" />
+        <GlobeLock v-else-if="detailErrorCard.kind === 'region'" />
+        <Lock v-else-if="detailErrorCard.kind === 'vip'" />
+        <Info v-else />
+      </div>
+      <p class="detail-error-title">{{ detailErrorCard.title }}</p>
+      <p class="detail-error-hint">{{ detailErrorCard.hint }}</p>
+      <div class="detail-error-actions">
+        <UiButton v-if="detailErrorCard.retryable" class="detail-error-btn" @click="emit('retry')">重试</UiButton>
+        <UiButton v-else class="detail-error-btn" @click="emit('back')">返回上一页</UiButton>
+      </div>
     </div>
 
     <div
@@ -482,7 +601,7 @@ function handleTimestampSeek(ms: number) {
         <div
           ref="mediaEntryRef"
           class="media-entry"
-          :data-media-key="presentation?.videoId"
+          :data-media-key="props.videoId"
           data-media-kind="detail"
         >
           <MediaCover
@@ -500,6 +619,22 @@ function handleTimestampSeek(ms: number) {
             class="media-stage-host"
             :class="{ 'is-docked': docked }"
           />
+          <div
+            v-if="streamBlockNotice"
+            class="stage-error-overlay"
+            role="alert"
+            data-testid="pgc-stream-error"
+          >
+            <div class="stage-error-card">
+              <span class="stage-error-icon" aria-hidden="true">
+                <BookOpen v-if="streamBlockNotice.kind === 'cheese'" />
+                <GlobeLock v-else-if="streamBlockNotice.kind === 'region'" />
+                <Lock v-else />
+              </span>
+              <p class="stage-error-title">{{ streamBlockNotice.title }}</p>
+              <p class="stage-error-hint">{{ streamBlockNotice.hint }}</p>
+            </div>
+          </div>
         </div>
         </div>
 
@@ -527,12 +662,26 @@ function handleTimestampSeek(ms: number) {
             :pubdate="detail.pubdate"
             :stats="detail.stats"
             :relation="detail.relation"
+            :pgc="detail.pgc ?? null"
             :already-favorite="alreadyFavorite"
             @open-favorite="emit('openFavorite')"
             @add-queue="emit('addQueue')"
             @open-space="emit('openSpace', $event)"
             @relation-change="(rel, stats) => emit('relationChange', rel, stats)"
+            @pgc-follow-change="emit('pgcFollowChange', $event)"
           />
+
+          <div
+            v-if="isPgcPreview"
+            class="pgc-trial-banner"
+            role="status"
+            data-testid="pgc-trial-banner"
+          >
+            <span class="pgc-trial-info">
+              <Info aria-hidden="true" />
+              <span>大会员专享，当前试看前段</span>
+            </span>
+          </div>
 
           <div
             v-if="showResumePrompt && resumePositionMs !== null && resumeLabel"
@@ -556,15 +705,17 @@ function handleTimestampSeek(ms: number) {
           </div>
         </template>
 
-        <p v-if="message" class="message error" role="alert">{{ message }}</p>
-        <UiButton
-          v-if="playError"
-          class="text-button retry-play-btn"
-          :loading="!!playPending"
-          @click="emit('retryPlay')"
-        >
-          重试播放
-        </UiButton>
+        <template v-if="!streamBlockNotice">
+          <p v-if="message" class="message error" role="alert">{{ message }}</p>
+          <UiButton
+            v-if="playError && playErrorRetryable"
+            class="text-button retry-play-btn"
+            :loading="!!playPending"
+            @click="emit('retryPlay')"
+          >
+            重试播放
+          </UiButton>
+        </template>
 
         <template v-if="isDesktop">
           <UiSkeleton v-if="status === 'loading'" class="detail-content-skeleton" :lines="4" />
@@ -720,6 +871,8 @@ function handleTimestampSeek(ms: number) {
               :aid="detail?.aid ?? null"
               :author-mid="detail?.authorId ?? null"
               :hide-heading="showMobileTabBar"
+              :comments-disabled="commentsDisabled"
+              :defer-load="commentsDeferLoad"
               @seek="handleTimestampSeek"
             />
           </div>
@@ -729,6 +882,8 @@ function handleTimestampSeek(ms: number) {
               :video-id="videoId"
               :parts="detail?.parts ?? []"
               :season="detail?.season ?? null"
+              :active-pgc-ep-id="detail?.pgc?.epId ?? null"
+              :is-pgc="Boolean(detail?.pgc)"
               :chapters="activeChapters"
               :show-video-chapters="showVideoChapters"
               :position-ms="activeWatchPositionMs"
@@ -791,7 +946,7 @@ function handleTimestampSeek(ms: number) {
           </div>
 
           <div
-            v-if="desktopSideTab === 'comments' && showComments"
+            v-if="desktopSideTab === 'comments' && showComments && !commentsDisabled"
             class="rail-comment-sort"
             role="group"
             aria-label="评论排序"
@@ -827,6 +982,8 @@ function handleTimestampSeek(ms: number) {
             :author-mid="detail?.authorId ?? null"
             :hide-heading="showDesktopSideTabs"
             :hide-sort="showDesktopSideTabs"
+            :comments-disabled="commentsDisabled"
+              :defer-load="commentsDeferLoad"
             @seek="handleTimestampSeek"
           />
 
@@ -836,6 +993,8 @@ function handleTimestampSeek(ms: number) {
               :video-id="videoId"
               :parts="detail.parts"
               :season="detail.season ?? null"
+              :active-pgc-ep-id="detail.pgc?.epId ?? null"
+              :is-pgc="Boolean(detail.pgc)"
               :chapters="activeChapters"
               :show-video-chapters="showVideoChapters"
               :position-ms="activeWatchPositionMs"
@@ -1204,6 +1363,153 @@ function handleTimestampSeek(ms: number) {
 
 .detail-content-skeleton {
   margin: 1rem 0;
+}
+
+/* ── PGC Restrained Trial Banner & Honest Error States (v3.0) ─────── */
+.pgc-trial-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+  margin-top: .65rem;
+  padding: .55rem .9rem;
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-sm);
+  font-size: var(--text-meta, .8125rem);
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
+.pgc-trial-info {
+  display: inline-flex;
+  align-items: center;
+  gap: .5rem;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.pgc-trial-info svg {
+  width: .95rem;
+  height: .95rem;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.stage-error-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: grid;
+  place-items: center;
+  padding: 1.25rem;
+  background: rgba(14, 15, 18, 0.88);
+  text-align: center;
+}
+
+.stage-error-card {
+  display: grid;
+  justify-items: center;
+  gap: .38rem;
+  max-width: 24rem;
+}
+
+.stage-error-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: rgba(242, 243, 245, 0.68);
+  margin-bottom: .15rem;
+}
+
+.stage-error-icon svg {
+  width: 1.85rem;
+  height: 1.85rem;
+}
+
+.stage-error-title {
+  margin: 0;
+  font-size: .9375rem;
+  font-weight: 600;
+  color: #F2F3F5;
+  line-height: 1.4;
+}
+
+.stage-error-hint {
+  margin: 0;
+  font-size: var(--text-meta, .8125rem);
+  color: rgba(242, 243, 245, 0.68);
+  line-height: 1.5;
+}
+
+@media (max-width: 480px) {
+  .stage-error-overlay {
+    padding: .75rem;
+  }
+
+  .stage-error-icon svg {
+    width: 1.5rem;
+    height: 1.5rem;
+  }
+
+  .stage-error-title {
+    font-size: var(--text-body, .875rem);
+  }
+
+  .stage-error-hint {
+    font-size: var(--text-micro, .75rem);
+  }
+}
+
+.detail-error-card {
+  display: grid;
+  justify-items: center;
+  text-align: center;
+  gap: .5rem;
+  max-width: 28rem;
+  margin: 2.5rem auto;
+  padding: 2rem 1.5rem;
+  border-radius: var(--radius-lg, 16px);
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-sm);
+}
+
+.detail-error-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  margin-bottom: .25rem;
+}
+
+.detail-error-icon svg {
+  width: 2rem;
+  height: 2rem;
+}
+
+.detail-error-title {
+  margin: 0;
+  font-size: .9375rem;
+  font-weight: 600;
+  color: var(--ink);
+  line-height: 1.45;
+}
+
+.detail-error-hint {
+  margin: 0;
+  font-size: var(--text-meta, .8125rem);
+  color: var(--muted);
+  line-height: 1.55;
+}
+
+.detail-error-actions {
+  margin-top: .5rem;
+}
+
+.detail-error-btn {
+  border-radius: var(--radius-pill, 999px);
 }
 
 /* ── Elevated Compact Resume Prompt ───────────────────────────────── */

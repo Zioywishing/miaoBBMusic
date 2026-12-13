@@ -85,8 +85,10 @@ async function loadCloudFolders() {
       ...(props.aid ? { aid: props.aid } : {}),
     })
     if (token !== loadToken) return
-    cloudFolders.value = result.folders
-    const checked = new Set(result.folders.filter((folder) => folder.favState).map((folder) => folder.id))
+    // Defensive ownership guard: never allow picking read-only subscribed folders
+    const writableFolders = result.folders.filter((folder) => folder.ownership !== 'collected')
+    cloudFolders.value = writableFolders
+    const checked = new Set(writableFolders.filter((folder) => folder.favState).map((folder) => folder.id))
     cloudInitial.value = checked
     cloudDraft.value = new Set(checked)
     cloudStatus.value = 'ready'

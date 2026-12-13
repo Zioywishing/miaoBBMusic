@@ -245,4 +245,52 @@ describe('Enhanced Search', () => {
     expect(searchSpy).not.toHaveBeenCalled()
     expect(visited).toEqual(['/video/BV1xx411c7mD?p=2&t=83'])
   })
+
+  it('suppresses .suggest-panel whenever quickJump (ep/ss/BV) or live URL matches so the quick-jump row is never occluded (S15-SQ2-01)', async () => {
+    const services = await setup()
+    const page = useSearchPage(services, vi.fn())
+    page.actions.setQuery('ep216794')
+    expect(page.vm.value.quickJump).toMatchObject({ videoId: 'ep216794' })
+
+    const withSuggestions = {
+      ...page.vm.value,
+      suggestOpen: true,
+      suggestions: ['ep216794 推荐词', 'ep216794 番剧'],
+    }
+    const epWrapper = mount(SearchPageView, { props: { model: withSuggestions } })
+    expect(epWrapper.find('[data-testid="search-quick-jump"]').exists()).toBe(true)
+    expect(epWrapper.find('#search-suggest-list').exists()).toBe(false)
+    expect(epWrapper.get('input[aria-label="搜索关键词"]').attributes('aria-expanded')).toBe('false')
+    epWrapper.unmount()
+
+    // Live room URL also suppresses suggest-panel
+    const liveWrapper = mount(SearchPageView, {
+      props: {
+        model: {
+          ...page.vm.value,
+          query: 'https://live.bilibili.com/7777',
+          quickJump: null,
+          suggestOpen: true,
+          suggestions: ['live 7777'],
+        },
+      },
+    })
+    expect(liveWrapper.find('#search-suggest-list').exists()).toBe(false)
+    liveWrapper.unmount()
+
+    // Normal keyword still shows suggest-panel normally
+    const normalWrapper = mount(SearchPageView, {
+      props: {
+        model: {
+          ...page.vm.value,
+          query: '林俊杰',
+          quickJump: null,
+          suggestOpen: true,
+          suggestions: ['林俊杰 现场'],
+        },
+      },
+    })
+    expect(normalWrapper.find('#search-suggest-list').exists()).toBe(true)
+    normalWrapper.unmount()
+  })
 })

@@ -92,6 +92,7 @@ impl SourceAdapter for MockSource {
                 title: "P1".into(),
                 duration_ms: 245_000,
             }],
+            pgc: None,
         })
     }
 
@@ -108,6 +109,7 @@ impl SourceAdapter for MockSource {
             cookie_header: None,
             bytes: Some(vec![0; 64]),
             quality: 64,
+            referer: None,
         })
     }
 

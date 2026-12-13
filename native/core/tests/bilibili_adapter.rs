@@ -2807,7 +2807,7 @@ async fn get_play_url_passes_try_look_falls_back_to_durl_and_classifies_errors()
         .mount(&server)
         .await;
 
-    // 3. PGC video discovered via get_video_detail redirect_url -> playurl error surfaces PLAYBACK_PGC_UNSUPPORTED
+    // 3. Cheese course video discovered via get_video_detail redirect_url -> playurl error surfaces PLAYBACK_CHEESE_UNSUPPORTED
     Mock::given(method("GET"))
         .and(path("/x/web-interface/wbi/view"))
         .and(query_param("bvid", "BV1PGC00001"))
@@ -2816,13 +2816,13 @@ async fn get_play_url_passes_try_look_falls_back_to_durl_and_classifies_errors()
             "data": {
                 "bvid": "BV1PGC00001",
                 "aid": 555001,
-                "title": "番剧正片",
-                "pic": "https://i0.hdslb.com/pgc.jpg",
+                "title": "B站课堂课程",
+                "pic": "https://i0.hdslb.com/cheese.jpg",
                 "duration": 1440,
-                "redirect_url": "https://www.bilibili.com/bangumi/play/ep123456",
+                "redirect_url": "https://www.bilibili.com/cheese/play/ep123456",
                 "stat": { "view": 1000 },
-                "owner": { "name": "哔哩哔哩番剧" },
-                "pages": [{ "cid": 777001, "page": 1, "part": "第1话", "duration": 1440 }]
+                "owner": { "name": "哔哩哔哩课堂" },
+                "pages": [{ "cid": 777001, "page": 1, "part": "第1课", "duration": 1440 }]
             }
         })))
         .mount(&server)
@@ -2899,17 +2899,17 @@ async fn get_play_url_passes_try_look_falls_back_to_durl_and_classifies_errors()
         other => panic!("unexpected err: {other:?}"),
     }
 
-    // PGC hint enriches -404 -> PLAYBACK_PGC_UNSUPPORTED
+    // Cheese hint enriches -404 -> PLAYBACK_CHEESE_UNSUPPORTED (distinct from playable PGC!)
     client.get_video_detail("BV1PGC00001", &signer).await.unwrap();
-    let pgc_err = client
+    let cheese_err = client
         .get_play_url("BV1PGC00001", 777001, 80, &signer)
         .await
         .unwrap_err();
-    match pgc_err {
+    match cheese_err {
         BilibiliError::Api { message, .. } => {
-            assert!(message.starts_with("PLAYBACK_PGC_UNSUPPORTED"), "got: {message}");
+            assert!(message.starts_with("PLAYBACK_CHEESE_UNSUPPORTED"), "got: {message}");
         }
-        other => panic!("unexpected pgc err: {other:?}"),
+        other => panic!("unexpected cheese err: {other:?}"),
     }
 
     // Upower/charging hint enriches missing streams -> PLAYBACK_VIP_OR_CHARGING_REQUIRED
@@ -3936,3 +3936,614 @@ async fn live_smoke_sprint13_rankings_and_live_public_endpoints() {
     assert!(!danmu.hosts.is_empty());
 }
 
+
+
+#[tokio::test]
+async fn pgc_detail_handles_ep_ss_bv_redirect_duration_ms_and_old_anime_aid_zero() {
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+
+    let doc_season_payload = serde_json::json!({
+        "code": 0,
+        "message": "success",
+        "result": {
+            "season_id": 24439,
+            "media_id": 102392,
+            "type": 3,
+            "season_title": "人生一串",
+            "title": "人生一串",
+            "evaluate": "市井烟火气，最抚凡人心。",
+            "cover": "http://i0.hdslb.com/bfs/bangumi/doc-cover.jpg",
+            "horizontal_cover_169": "http://i0.hdslb.com/bfs/bangumi/doc-169.jpg",
+            "total": 6,
+            "new_ep": { "desc": "已完结, 全6集" },
+            "rating": { "score": 9.8, "count": 50000 },
+            "stat": {
+                "views": 142000000,
+                "likes": 2300000,
+                "coins": 850000,
+                "favorites": 4100000,
+                "reply": 98000,
+                "danmakus": 580000,
+                "share": 310000
+            },
+            "up_info": {
+                "mid": 7584632,
+                "uname": "哔哩哔哩纪录片",
+                "avatar": "http://i0.hdslb.com/bfs/face/doc.jpg"
+            },
+            "user_status": {
+                "follow": 1,
+                "progress": { "last_ep_id": 216795 }
+            },
+            "episodes": [
+                {
+                    "id": 216794,
+                    "aid": 25241484,
+                    "bvid": "BV16s411j727",
+                    "cid": 44308001,
+                    "title": "1",
+                    "long_title": "无肉不欢",
+                    "cover": "http://i0.hdslb.com/bfs/archive/ep1.jpg",
+                    "duration": 1869000,
+                    "pub_time": 1529492400,
+                    "badge": ""
+                },
+                {
+                    "id": 216795,
+                    "aid": 25241485,
+                    "bvid": "BV16s411j728",
+                    "cid": 44308002,
+                    "title": "2",
+                    "long_title": "暗黑料理",
+                    "cover": "http://i0.hdslb.com/bfs/archive/ep2.jpg",
+                    "duration": 1845000,
+                    "pub_time": 1530097200,
+                    "badge": "限免"
+                }
+            ],
+            "section": [
+                {
+                    "id": 301,
+                    "title": "预告与花絮",
+                    "episodes": [
+                        {
+                            "id": 216799,
+                            "aid": 25241499,
+                            "bvid": "BV16s411j799",
+                            "cid": 44308099,
+                            "title": "PV1",
+                            "long_title": "终极预告",
+                            "cover": "http://i0.hdslb.com/bfs/archive/pv1.jpg",
+                            "duration": 95000,
+                            "badge": "预告"
+                        }
+                    ]
+                }
+            ]
+        }
+    });
+
+    Mock::given(method("GET"))
+        .and(path("/pgc/view/web/season"))
+        .and(query_param("ep_id", "216794"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(doc_season_payload.clone()))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/pgc/view/web/season"))
+        .and(query_param("season_id", "24439"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(doc_season_payload))
+        .mount(&server)
+        .await;
+
+    // BV redirect -> seamless PGC while preserving original summary.bvid!
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/wbi/view"))
+        .and(query_param("bvid", "BV1ORIGCARD1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "bvid": "BV1ORIGCARD1",
+                "aid": 25241484,
+                "title": "人生一串 第1集",
+                "pic": "https://i0.hdslb.com/bfs/archive/ep1.jpg",
+                "duration": 1869,
+                "redirect_url": "https://www.bilibili.com/bangumi/play/ep216794",
+                "stat": { "view": 1000 },
+                "owner": { "name": "哔哩哔哩纪录片" },
+                "pages": [{ "cid": 44308001, "page": 1, "part": "第1集", "duration": 1869 }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // Old anime with aid == 0 & single-episode movie title dedup
+    Mock::given(method("GET"))
+        .and(path("/pgc/view/web/season"))
+        .and(query_param("ep_id", "999001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "result": {
+                "season_id": 99900,
+                "media_id": 99900,
+                "type": 2,
+                "season_title": "天空之城",
+                "evaluate": "单集电影测试",
+                "episodes": [{
+                    "id": 999001,
+                    "aid": 0,
+                    "bvid": "",
+                    "cid": 99900001,
+                    "title": "正片",
+                    "long_title": "",
+                    "cover": "https://i0.hdslb.com/movie.jpg",
+                    "duration": 7440000,
+                    "badge": "会员"
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let signer = WbiSigner::new(
+        "7cd084941338484aae1ad9425b84077c",
+        "4932caff0ff746eab6f01bf8b70ac45",
+    );
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+
+    // 1. Direct ep216794
+    let ep_detail = client.get_video_detail("ep216794", &signer).await.unwrap();
+    assert_eq!(ep_detail.summary.duration_ms, 1_869_000, "duration is already ms; must NOT multiply by 1000");
+    assert_eq!(ep_detail.parts[0].duration_ms, 1_869_000);
+    assert_eq!(ep_detail.summary.title, "《人生一串》第1集 无肉不欢");
+    let pgc = ep_detail.pgc.as_ref().expect("pgc meta");
+    assert_eq!(pgc.season_id, 24439);
+    assert_eq!(pgc.ep_id, 216794);
+    assert_eq!(pgc.season_type, 3);
+    assert_eq!(pgc.rating_score.as_deref(), Some("9.8"));
+    assert_eq!(pgc.publish_status, "已完结, 全6集");
+    assert!(pgc.following);
+    assert!(pgc.can_interact);
+    let season = ep_detail.season.as_ref().expect("season sections");
+    assert_eq!(season.sections.len(), 2);
+    assert_eq!(season.sections[0].title, "正片");
+    assert_eq!(season.sections[0].episodes[1].badge.as_deref(), Some("限免"));
+    assert!(season.sections[0].episodes[0].is_pgc);
+    assert_eq!(season.sections[1].title, "预告与花絮");
+    assert_eq!(season.sections[1].episodes[0].badge.as_deref(), Some("预告"));
+
+    // 2. ss24439 resumes at user_status.progress.last_ep_id (216795)
+    let ss_detail = client.get_video_detail("ss24439", &signer).await.unwrap();
+    assert_eq!(ss_detail.pgc.as_ref().unwrap().ep_id, 216795);
+    assert_eq!(ss_detail.parts[0].cid, 44308002);
+    assert_eq!(ss_detail.summary.duration_ms, 1_845_000);
+
+    // 3. BV redirect preserves original summary.bvid & populates pgc_ep_map
+    let bv_redirect_detail = client.get_video_detail("BV1ORIGCARD1", &signer).await.unwrap();
+    assert_eq!(bv_redirect_detail.summary.bvid, "BV1ORIGCARD1");
+    assert_eq!(bv_redirect_detail.pgc.as_ref().unwrap().ep_id, 216794);
+    assert_eq!(client.lookup_pgc_ep_id("BV1ORIGCARD1", 44308001), Some(216794));
+
+    // 4. Old anime / single-episode movie: aid == 0 -> can_interact == false, non-duplicated title
+    let old_detail = client.get_video_detail("ep999001", &signer).await.unwrap();
+    assert_eq!(old_detail.aid, None);
+    assert_eq!(old_detail.summary.title, "天空之城");
+    let old_pgc = old_detail.pgc.unwrap();
+    assert!(!old_pgc.can_interact);
+    assert_eq!(old_pgc.badge.as_deref(), Some("会员"));
+}
+
+#[tokio::test]
+async fn pgc_play_url_handles_dash_flac_vip_preview_durl_region_and_follow_401() {
+    use miaobb_native_core::infrastructure::bilibili::{BilibiliError, ResolvedPlayUrl};
+    use wiremock::matchers::{body_string_contains, header, query_param};
+    let server = MockServer::start().await;
+
+    // Free ep DASH + FLAC + Dolby (Dolby MUST be ignored!)
+    Mock::given(method("GET"))
+        .and(path("/pgc/player/web/playurl"))
+        .and(query_param("ep_id", "216794"))
+        .and(query_param("fnval", "4048"))
+        .and(query_param("try_look", "1"))
+        .and(header("referer", "https://www.bilibili.com/bangumi/play/ep216794"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "result": {
+                "quality": 80,
+                "is_preview": 0,
+                "dash": {
+                    "video": [{
+                        "id": 80,
+                        "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/pgc-v.m4s",
+                        "codecs": "avc1.640028",
+                        "mimeType": "video/mp4"
+                    }],
+                    "audio": [{
+                        "id": 30280,
+                        "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/pgc-a.m4s",
+                        "codecs": "mp4a.40.2",
+                        "mimeType": "audio/mp4"
+                    }],
+                    "flac": {
+                        "display": true,
+                        "audio": {
+                            "id": 30251,
+                            "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/pgc-flac.m4s",
+                            "codecs": "fLaC",
+                            "mimeType": "audio/mp4"
+                        }
+                    },
+                    "dolby": {
+                        "type": 2,
+                        "audio": [{
+                            "id": 30250,
+                            "baseUrl": "https://upos-sz-mirrorcos.bilivideo.com/pgc-dolby.m4s",
+                            "codecs": "ec-3",
+                            "mimeType": "audio/mp4"
+                        }]
+                    }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // VIP preview ep -> is_preview == 1 + durl progressive stream
+    Mock::given(method("GET"))
+        .and(path("/pgc/player/web/playurl"))
+        .and(query_param("ep_id", "199612"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "result": {
+                "quality": 64,
+                "is_preview": 1,
+                "dash": null,
+                "durl": [{
+                    "url": "https://upos-sz-mirrorcos.bilivideo.com/vip-preview.mp4",
+                    "backup_url": ["https://upos-sz-mirrorhw.bilivideo.com/vip-preview-bk.mp4"]
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // Region restricted (-10403)
+    Mock::given(method("GET"))
+        .and(path("/pgc/player/web/playurl"))
+        .and(query_param("ep_id", "777777"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": -10403,
+            "message": "抱歉您所在地区不可观看"
+        })))
+        .mount(&server)
+        .await;
+
+    // Follow add (-401 when guest cookie invalid / 0 when authed)
+    Mock::given(method("POST"))
+        .and(path("/pgc/web/follow/add"))
+        .and(body_string_contains("season_id=24439"))
+        .and(body_string_contains("csrf=valid_csrf"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "message": "success",
+            "result": { "status": 2 }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/pgc/web/follow/del"))
+        .and(body_string_contains("season_id=24439"))
+        .and(body_string_contains("csrf=expired_csrf"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": -401,
+            "message": "账号未登录"
+        })))
+        .mount(&server)
+        .await;
+
+    let guest = BilibiliClient::for_test(server.uri()).unwrap();
+    let free = guest.get_pgc_play_url(216794, 44308001, 80).await.unwrap();
+    assert!(!free.is_preview);
+    match free.resolved {
+        ResolvedPlayUrl::Dash(streams) => {
+            assert_eq!(streams.video.len(), 1);
+            assert!(streams.audio.iter().any(|s| s.quality == 30251));
+            assert!(!streams.audio.iter().any(|s| s.quality == 30250), "dolby must be ignored");
+        }
+        other => panic!("expected Dash, got {other:?}"),
+    }
+
+    let preview = guest.get_pgc_play_url(199612, 40199612, 80).await.unwrap();
+    assert!(preview.is_preview);
+    match preview.resolved {
+        ResolvedPlayUrl::Progressive(stream) => {
+            assert_eq!(stream.quality, 64);
+            assert_eq!(stream.url, "https://upos-sz-mirrorcos.bilivideo.com/vip-preview.mp4");
+        }
+        other => panic!("expected Progressive preview, got {other:?}"),
+    }
+
+    let region_err = guest.get_pgc_play_url(777777, 1, 80).await.unwrap_err();
+    assert!(matches!(region_err, BilibiliError::Api { code: -10403, ref message } if message.starts_with("PLAYBACK_REGION_RESTRICTED")));
+
+    // Guest follow -> NotAuthenticated without hitting network
+    assert!(matches!(guest.pgc_follow(24439, true).await, Err(BilibiliError::NotAuthenticated)));
+
+    // Expired cookie returning -401 -> NotAuthenticated!
+    let expired = BilibiliClient::for_test_with_session(
+        server.uri(),
+        Some("SESSDATA=expired; bili_jct=expired_csrf"),
+    )
+    .unwrap();
+    assert!(matches!(
+        expired.pgc_follow(24439, false).await,
+        Err(BilibiliError::NotAuthenticated)
+    ));
+
+    // Authed follow -> Ok(true)
+    let authed = BilibiliClient::for_test_with_session(
+        server.uri(),
+        Some("SESSDATA=ok; bili_jct=valid_csrf"),
+    )
+    .unwrap();
+    assert!(authed.pgc_follow(24439, true).await.unwrap());
+}
+
+#[tokio::test]
+async fn cloud_favorites_filters_collected_type_11_degrades_gracefully_and_supports_crud() {
+    use wiremock::matchers::{body_string_contains, query_param};
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/v3/fav/folder/created/list"))
+        .and(query_param("up_mid", "10001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "list": [{
+                    "id": 1001,
+                    "fid": 10,
+                    "mid": 10001,
+                    "attr": 0,
+                    "title": "默认收藏夹",
+                    "intro": "自建默认",
+                    "media_count": 5
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/v3/fav/folder/collected/list"))
+        .and(query_param("up_mid", "10001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "list": [
+                    {
+                        "id": 2001,
+                        "fid": 20,
+                        "mid": 88888,
+                        "attr": 0,
+                        "title": "真实订阅收藏夹",
+                        "type": 11,
+                        "state": 0,
+                        "media_count": 18,
+                        "upper": { "name": "音乐策展人" }
+                    },
+                    {
+                        "id": 2002,
+                        "fid": 21,
+                        "mid": 99999,
+                        "attr": 0,
+                        "title": "UGC合集空壳必须剔除",
+                        "type": 21,
+                        "state": 0,
+                        "media_count": 30,
+                        "upper": { "name": "合集作者" }
+                    },
+                    {
+                        "id": 2003,
+                        "fid": 22,
+                        "mid": 77777,
+                        "attr": 0,
+                        "title": "已失效收藏夹",
+                        "type": 11,
+                        "state": 1,
+                        "media_count": 0
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // When rid != None, ONLY created/list-all is called
+    Mock::given(method("GET"))
+        .and(path("/x/v3/fav/folder/created/list-all"))
+        .and(query_param("up_mid", "10001"))
+        .and(query_param("rid", "55555"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "list": [{
+                    "id": 1001,
+                    "fid": 10,
+                    "mid": 10001,
+                    "attr": 0,
+                    "title": "默认收藏夹",
+                    "media_count": 5,
+                    "fav_state": 1
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // Degraded collected/list (HTTP 500) must NOT block created/list for mid=10002
+    Mock::given(method("GET"))
+        .and(path("/x/v3/fav/folder/created/list"))
+        .and(query_param("up_mid", "10002"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "list": [{
+                    "id": 1002,
+                    "fid": 11,
+                    "mid": 10002,
+                    "attr": 0,
+                    "title": "自建收藏夹",
+                    "media_count": 3
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/v3/fav/folder/collected/list"))
+        .and(query_param("up_mid", "10002"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    // CRUD: create / edit / delete
+    Mock::given(method("POST"))
+        .and(path("/x/v3/fav/folder/add"))
+        .and(body_string_contains("privacy=1"))
+        .and(body_string_contains("csrf=csrf_ok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "id": 3001,
+                "fid": 30,
+                "mid": 10001,
+                "attr": 3,
+                "title": "新建私密歌单",
+                "intro": "深夜独听",
+                "media_count": 0
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/x/v3/fav/folder/edit"))
+        .and(body_string_contains("media_id=3001"))
+        .and(body_string_contains("privacy=0"))
+        .and(body_string_contains("csrf=csrf_ok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "id": 3001,
+                "fid": 30,
+                "mid": 10001,
+                "attr": 2,
+                "title": "更新后公开歌单",
+                "intro": "已公开",
+                "media_count": 0
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/x/v3/fav/folder/del"))
+        .and(body_string_contains("media_ids=3001"))
+        .and(body_string_contains("csrf=csrf_ok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": null
+        })))
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test_with_session(
+        server.uri(),
+        Some("SESSDATA=ok; bili_jct=csrf_ok"),
+    )
+    .unwrap();
+
+    // Library list: created + ONLY type==11 collected (type==21 & state==1 filtered!)
+    let folders = client.cloud_favorite_folders("10001", None).await.unwrap();
+    assert_eq!(folders.len(), 2);
+    assert_eq!(folders[0].ownership, "created");
+    assert_eq!(folders[1].id, 2001);
+    assert_eq!(folders[1].ownership, "collected");
+    assert_eq!(folders[1].owner_name.as_deref(), Some("音乐策展人"));
+    assert!(!folders[1].is_default);
+
+    // Picker list (rid != None): strictly created only
+    let picker = client.cloud_favorite_folders("10001", Some(55555)).await.unwrap();
+    assert_eq!(picker.len(), 1);
+    assert_eq!(picker[0].ownership, "created");
+    assert!(picker[0].fav_state);
+
+    // Graceful degradation on collected/list 500
+    let degraded = client.cloud_favorite_folders("10002", None).await.unwrap();
+    assert_eq!(degraded.len(), 1);
+    assert_eq!(degraded[0].id, 1002);
+
+    // CRUD + validation
+    let created = client
+        .cloud_favorite_create("新建私密歌单", Some("深夜独听"), true)
+        .await
+        .unwrap();
+    assert_eq!(created.id, 3001);
+    assert!(created.is_private);
+    assert!(!created.is_default);
+    assert_eq!(created.ownership, "created");
+
+    let edited = client
+        .cloud_favorite_edit(3001, "更新后公开歌单", Some("已公开"), false)
+        .await
+        .unwrap();
+    assert_eq!(edited.title, "更新后公开歌单");
+    assert!(!edited.is_private);
+
+    client.cloud_favorite_delete(3001).await.unwrap();
+
+    // Validation bounds: empty title / >20 chars / >200 intro rejected client-side
+    assert!(client.cloud_favorite_create("   ", None, false).await.is_err());
+    assert!(client.cloud_favorite_create(&"名".repeat(21), None, false).await.is_err());
+    assert!(client.cloud_favorite_create("合规标题", Some(&"简".repeat(201)), false).await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "hits live read-only public Bilibili PGC endpoints for Sprint 15 verification"]
+async fn live_smoke_sprint15_pgc_real_bilibili_readonly() {
+    let client = BilibiliClient::new().unwrap();
+    let signer = client.get_wbi_signer().await.unwrap();
+
+    // 1. Free documentary season ss24439 & ep216794 (《人生一串》)
+    let ss_detail = client.get_video_detail("ss24439", &signer).await.unwrap();
+    let ss_pgc = ss_detail.pgc.as_ref().expect("ss24439 should return PgcMeta");
+    assert_eq!(ss_pgc.season_id, 24439);
+    assert!(
+        (600_000..=7_200_000).contains(&ss_detail.summary.duration_ms),
+        "duration_ms must be in milliseconds (not *1000), got {}",
+        ss_detail.summary.duration_ms
+    );
+
+    let ep_detail = client.get_video_detail("ep216794", &signer).await.unwrap();
+    let ep_pgc = ep_detail.pgc.as_ref().expect("ep216794 should return PgcMeta");
+    assert_eq!(ep_pgc.ep_id, 216794);
+    assert_eq!(ep_pgc.season_id, 24439);
+    let ep_cid = ep_detail.parts[0].cid;
+    let free_play = client.get_pgc_play_url(216794, ep_cid, 80).await.unwrap();
+    assert!(!free_play.is_preview, "ep216794 is a free documentary episode");
+
+    // 2. BV redirect preserves original bvid for cover transition animation!
+    let bv_detail = client.get_video_detail("BV16s411j727", &signer).await.unwrap();
+    assert_eq!(bv_detail.summary.bvid, "BV16s411j727");
+    assert_eq!(bv_detail.pgc.as_ref().unwrap().ep_id, 216794);
+
+    // 3. VIP episode ep199612 returns is_preview == true without login
+    let vip_detail = client.get_video_detail("ep199612", &signer).await.unwrap();
+    let vip_cid = vip_detail.parts[0].cid;
+    let vip_play = client.get_pgc_play_url(199612, vip_cid, 80).await.unwrap();
+    assert!(vip_play.is_preview, "unauthenticated ep199612 should be VIP preview");
+}

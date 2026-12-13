@@ -62,6 +62,8 @@ const props = defineProps<{
   authorMid?: string | null
   hideHeading?: boolean
   hideSort?: boolean
+  commentsDisabled?: boolean
+  deferLoad?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -167,7 +169,7 @@ const filteredComments = computed<CommentModel[]>(() =>
 )
 
 const hasComments = computed(() => displayComments.value.length > 0)
-const isInitialLoading = computed(() => status.value === 'loading' && !hasComments.value)
+const isInitialLoading = computed(() => Boolean(props.deferLoad) || (status.value === 'loading' && !hasComments.value))
 const isInitialError = computed(() => status.value === 'error' && !hasComments.value)
 const isEmpty = computed(
   () => (status.value === 'empty' || status.value === 'ready') && !hasComments.value,
@@ -261,7 +263,7 @@ function insertEmoji(token: string) {
 
 async function loadComments(sort: CommentSort = currentSort.value, append = false) {
   const id = props.videoId
-  if (!id || !settingsStore.showComments) return
+  if (!id || !settingsStore.showComments || props.commentsDisabled || props.deferLoad) return
   const state = commentsStore.ensure(id)
   if (append && (loadingMore.value || state.isEnd)) return
 
@@ -313,6 +315,7 @@ function handleSortChange(nextSort: CommentSort) {
 }
 
 async function submitComment() {
+  if (props.commentsDisabled) return
   const message = draft.value.trim()
   if (!message || posting.value) return
   if (!isAuthenticated.value) {
@@ -350,6 +353,7 @@ async function submitComment() {
 }
 
 async function handleLike(comment: CommentModel) {
+  if (props.commentsDisabled) return
   if (!isAuthenticated.value) {
     actionNotice.value = '登录后即可发表评论、点赞和回复'
     actionNoticeNeedsLogin.value = true
@@ -388,6 +392,7 @@ async function handleLike(comment: CommentModel) {
 }
 
 async function handleDelete(comment: CommentModel) {
+  if (props.commentsDisabled) return
   if (!isAuthenticated.value || !currentUserId.value) {
     actionNotice.value = '登录后即可发表评论、点赞和回复'
     actionNoticeNeedsLogin.value = true
@@ -432,6 +437,7 @@ async function handleDelete(comment: CommentModel) {
 }
 
 function handleOpenReply(target: CommentReplyRequest) {
+  if (props.commentsDisabled) return
   if (!isAuthenticated.value) {
     actionNotice.value = '登录后即可发表评论、点赞和回复'
     actionNoticeNeedsLogin.value = true
@@ -569,8 +575,8 @@ watch(loadMoreSentinel, () => {
 })
 
 watch(
-  [() => props.videoId, showComments] as const,
-  ([id, enabled], prev) => {
+  [() => props.videoId, showComments, () => Boolean(props.commentsDisabled), () => Boolean(props.deferLoad)] as const,
+  ([id, enabled, disabled, deferred], prev) => {
     const videoChanged = !prev || prev[0] !== id
     if (videoChanged) {
       draft.value = ''
@@ -584,7 +590,7 @@ watch(
       expandedRoots.value = {}
       closeLightbox(false)
     }
-    if (!id || !enabled) {
+    if (!id || !enabled || disabled || deferred) {
       disconnectObserver()
       if (commentsStore.activeVideoId === id) {
         commentsStore.setActiveVideo(null)
@@ -659,12 +665,12 @@ onBeforeUnmount(() => {
     aria-label="评论区"
   >
     <header
-      v-if="!hideHeading || !hideSort"
+      v-if="!hideHeading || (!hideSort && !commentsDisabled)"
       class="section-header"
       :class="{ 'is-compact': hideHeading }"
     >
-      <h2 v-if="!hideHeading">评论 <span class="count">{{ totalCountLabel }}</span></h2>
-      <div v-if="!hideSort" class="header-controls">
+      <h2 v-if="!hideHeading">评论 <span v-if="!commentsDisabled" class="count">{{ totalCountLabel }}</span></h2>
+      <div v-if="!hideSort && !commentsDisabled" class="header-controls">
         <div class="sort-tabs" role="tablist" aria-label="评论排序">
           <template v-for="(option, idx) in SORT_OPTIONS" :key="option.value">
             <span v-if="idx > 0" class="sort-sep" aria-hidden="true">/</span>
@@ -683,6 +689,11 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
+    <UiEmptyState v-if="commentsDisabled" data-testid="comments-unavailable">
+      该剧集暂未开放评论
+    </UiEmptyState>
+
+    <template v-else>
     <form
       v-if="isAuthenticated"
       ref="composerFormRef"
@@ -822,6 +833,7 @@ onBeforeUnmount(() => {
       </div>
       <p v-else-if="hasComments && commentsState?.isEnd" class="list-end">没有更多评论了</p>
     </div>
+    </template>
 
     <ImageGalleryLightbox
       :open="lightboxOpen"

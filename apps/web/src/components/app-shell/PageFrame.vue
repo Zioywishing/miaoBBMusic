@@ -55,6 +55,7 @@ onActivated(() => {
   overscroll-behavior-y: contain;
   scrollbar-gutter: stable both-edges;
   padding: 1.25rem 2rem calc(3.5rem + var(--bottom-chrome-offset, var(--mini-player-offset, 0px)));
+  scroll-padding-bottom: calc(1rem + var(--bottom-chrome-offset, var(--mini-player-offset, 0px)));
   background: var(--bg-canvas, var(--surface));
   --page-height: calc(100svh - var(--bar-height) - 4.75rem);
 }
@@ -73,6 +74,7 @@ onActivated(() => {
   position: fixed;
   inset: 0;
   padding: 0;
+  scroll-padding-bottom: 0;
   overflow: hidden;
   scrollbar-gutter: auto;
   background: transparent;

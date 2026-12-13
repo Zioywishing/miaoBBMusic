@@ -97,6 +97,8 @@ export interface VideoSeasonEpisode {
   title: string
   durationMs: number
   coverId: string
+  badge?: string | null
+  isPgc?: boolean
 }
 
 export interface VideoSeasonSection {
@@ -117,12 +119,28 @@ export type VideoSeasonEpisodeModel = VideoSeasonEpisode
 export type VideoSeasonSectionModel = VideoSeasonSection
 export type VideoSeasonModel = VideoSeason
 
+export interface PgcMeta {
+  seasonId: number
+  epId: number
+  mediaId: number
+  seasonType: number
+  seasonTitle: string
+  epTitle: string
+  badge: string | null
+  publishStatus: string
+  ratingScore: string | null
+  following: boolean
+  isPreview: boolean
+  canInteract: boolean
+}
+
 export interface VideoDetailModel extends VideoCardModel {
   description: string
   parts: VideoPartModel[]
   stats?: VideoStatsModel | null
   relation?: VideoRelationModel | null
   season?: VideoSeason | null
+  pgc?: PgcMeta | null
 }
 
 export type VideoSummary = VideoCardModel
@@ -192,6 +210,7 @@ export type FeatureSwitchKey =
   | 'showLiveNav'
   | 'showDownloadsNav'
   | 'syncCloudHistory'
+  | 'enablePlayerGestures'
 
 export interface AppSettings {
   resumePlayback: boolean
@@ -224,6 +243,7 @@ export interface AppSettings {
   showLiveNav: boolean
   showDownloadsNav: boolean
   syncCloudHistory: boolean
+  enablePlayerGestures?: boolean
 }
 
 export type SettingsState = AppSettings

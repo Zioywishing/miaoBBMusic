@@ -63,6 +63,7 @@ export interface SettingsDto extends BaseSettingsDto {
   showLiveNav?: boolean
   showDownloadsNav?: boolean
   syncCloudHistory?: boolean
+  enablePlayerGestures?: boolean
 }
 
 export interface SettingsPatchDto extends BaseSettingsPatchDto {
@@ -94,6 +95,7 @@ export interface SettingsPatchDto extends BaseSettingsPatchDto {
   showLiveNav?: boolean | null
   showDownloadsNav?: boolean | null
   syncCloudHistory?: boolean | null
+  enablePlayerGestures?: boolean | null
 }
 
 export interface VideoStatsDto {
@@ -131,6 +133,8 @@ export interface VideoSeasonEpisodeDto {
   title: string
   durationMs: number
   coverResourceId: string
+  badge?: string | null
+  isPgc?: boolean
 }
 
 export interface VideoSeasonSectionDto {
@@ -184,6 +188,21 @@ export interface CloudHistoryItemDto {
   watchedAt: number
 }
 
+export interface PgcMetaDto {
+  seasonId: number
+  epId: number
+  mediaId: number
+  seasonType: number
+  seasonTitle: string
+  epTitle: string
+  badge?: string | null
+  publishStatus: string
+  ratingScore?: string | null
+  following: boolean
+  isPreview: boolean
+  canInteract: boolean
+}
+
 export interface VideoDetailDto extends BaseVideoDetailDto {
   aid?: number | null
   authorId?: string | null
@@ -194,6 +213,7 @@ export interface VideoDetailDto extends BaseVideoDetailDto {
   stats?: VideoStatsDto | null
   relation?: VideoRelationDto | null
   season?: VideoSeasonDto | null
+  pgc?: PgcMetaDto | null
 }
 
 export interface EnrichedSearchPageDto {
@@ -228,12 +248,15 @@ export interface CloudFavoriteFolderDto {
   fid: number
   mid: string
   title: string
+  intro?: string | null
   coverResourceId: string | null
   mediaCount: number
   attr: number
   isPrivate: boolean
   isDefault: boolean
   favState: boolean
+  ownership?: 'created' | 'collected'
+  ownerName?: string | null
 }
 
 export interface CloudFavoriteVideoDto extends VideoSummaryDto {
@@ -885,7 +908,7 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'queue.getSaved': { request: Record<string, never>; response: SavedQueueStateDto }
   'queue.save': { request: SavedQueueStateDto; response: { savedCount: number } }
   'queue.clearSaved': { request: Record<string, never>; response: { cleared: boolean } }
-  'media.resolve': { request: { videoId: string; partId: string; quality?: number; audioQuality?: number; allowFlac?: boolean; allowHevc?: boolean }; response: { sourceId: string; videoUrl: string; audioUrl: string; durationMs: number; contentIdentity: unknown; selection?: { videoQuality: number; audioQuality: number; videoQualities: number[]; audioQualities: number[] }; streamInfo?: MediaStreamInfo | null; offline?: boolean; audioOnly?: boolean } }
+  'media.resolve': { request: { videoId: string; partId: string; quality?: number; audioQuality?: number; allowFlac?: boolean; allowHevc?: boolean; epId?: number }; response: { sourceId: string; videoUrl: string; audioUrl: string; durationMs: number; contentIdentity: unknown; selection?: { videoQuality: number; audioQuality: number; videoQualities: number[]; audioQualities: number[] }; streamInfo?: MediaStreamInfo | null; offline?: boolean; audioOnly?: boolean; isPreview?: boolean } }
   'media.release': { request: { sourceId: string }; response: { released: boolean } }
   'app.getBootstrapSnapshot': { request: Record<string, never>; response: CoreSnapshotDto & { storage: StorageUsageDto } }
   'app.getCoreSnapshot': { request: Record<string, never>; response: CoreSnapshotDto }
@@ -924,6 +947,24 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'cloudFavorites.deal': {
     request: { videoId?: string; aid?: number; addFolderIds?: number[]; delFolderIds?: number[] }
     response: CloudFavoriteDealResponseDto
+  }
+  'cloudFavorites.create': {
+    request: { title: string; intro?: string; isPrivate?: boolean }
+    response: { folder: CloudFavoriteFolderDto }
+  }
+  'cloudFavorites.edit': {
+    request: { folderId: number; title: string; intro?: string; isPrivate?: boolean; ownership?: 'created' | 'collected'; isDefault?: boolean }
+    response: { folder: CloudFavoriteFolderDto }
+  }
+  'cloudFavorites.delete': {
+    request: { folderId: number; ownership?: 'created' | 'collected'; isDefault?: boolean }
+    response: { deleted: boolean; folderId: number }
+  }
+
+  // PGC (Bangumi / Documentary / Movie / Drama)
+  'pgc.follow': {
+    request: { seasonId: number; follow: boolean }
+    response: { seasonId: number; following: boolean }
   }
 
   // Comments

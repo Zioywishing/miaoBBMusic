@@ -11,8 +11,11 @@ import { useCloudFavoritesPage } from '@/pages/favorites/hooks/useCloudFavorites
 import { useFavoritesPage } from '@/pages/favorites/hooks/useFavoritesPage'
 import { useWatchLaterPage } from '@/pages/favorites/hooks/useWatchLaterPage'
 import { NativeServices } from '@/services/NativeServices'
+import { nextTick } from 'vue'
 import { useAuthStore } from '@/stores/auth'
+import { useCloudFavoriteStore } from '@/stores/cloudFavorites'
 import { useFavoriteStore } from '@/stores/favorites'
+import { AppError } from '@/types/app'
 import { useQueueStore } from '@/stores/queue'
 import { useWatchLaterStore } from '@/stores/watchLater'
 
@@ -531,5 +534,332 @@ describe('Sprint 8 Large Favorites Search, Sort & 100% Pure Covers (UXO #5)', ()
     expect(largeView.find('[data-testid="local-fav-controls"]').exists()).toBe(true)
     expect(largeView.find('.remove-video').exists()).toBe(false)
     largeView.unmount()
+  })
+})
+
+
+describe('Sprint 15 Pillar 3: Cloud Favorites Full CRUD, Ownership Isolation & Subtraction UI', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    if (typeof HTMLDialogElement !== 'undefined') {
+      HTMLDialogElement.prototype.showModal ??= function () { this.setAttribute('open', '') }
+      HTMLDialogElement.prototype.close ??= function () { this.removeAttribute('open') }
+    }
+  })
+
+  it('supports pure store upsertFolder, removeFolder, removeResourceOptimistic and atomic restoreResource', () => {
+    const store = useCloudFavoriteStore()
+    store.setFolders('user-1', [
+      { id: 10, fid: 1, mid: 'user-1', title: '默认收藏夹', intro: '', coverId: 'c-default', mediaCount: 5, attr: 0, isPrivate: false, isDefault: true, favState: false, ownership: 'created' },
+      { id: 20, fid: 2, mid: 'user-1', title: '音乐现场', intro: '旧简介', coverId: 'c-music', mediaCount: 2, attr: 2, isPrivate: false, isDefault: false, favState: false, ownership: 'created' },
+      { id: 90, fid: 9, mid: 'other-1', title: '他人歌单', intro: null, coverId: 'c-other', mediaCount: 8, attr: 0, isPrivate: false, isDefault: false, favState: false, ownership: 'collected', ownerName: '策展人' },
+    ])
+
+    // Insert new created folder BEFORE collected folders
+    store.upsertFolder({
+      id: 30,
+      fid: 3,
+      mid: 'user-1',
+      title: '新建收藏夹',
+      intro: '新简介',
+      coverId: null,
+      mediaCount: 0,
+      attr: 3,
+      isPrivate: true,
+      isDefault: false,
+      favState: false,
+      ownership: 'created',
+    })
+    expect(store.folders.map((f) => f.id)).toEqual([10, 20, 30, 90])
+
+    // Partial edit response on default folder preserves isDefault, mediaCount and coverId
+    store.upsertFolder({
+      id: 10,
+      fid: 0,
+      mid: '',
+      title: '默认收藏夹',
+      intro: '更新后的简介',
+      coverId: null,
+      mediaCount: 0,
+      attr: 1,
+      isPrivate: true,
+      isDefault: false,
+      favState: false,
+      ownership: 'created',
+    })
+    expect(store.folders[0]).toMatchObject({
+      id: 10,
+      isDefault: true,
+      mediaCount: 5,
+      coverId: 'c-default',
+      isPrivate: true,
+      intro: '更新后的简介',
+    })
+
+    // Optimistic resource removal + atomic rollback
+    store.completeResources({
+      folderId: 20,
+      title: '音乐现场',
+      coverId: 'c-music',
+      mediaCount: 2,
+      page: 1,
+      pageSize: 20,
+      hasMore: false,
+      items: [
+        { videoId: 'v1', bvid: 'BV1A', aid: 101, title: 'Song 1', authorName: 'A', durationMs: 1000, plays: 10, coverId: 'c1', tone: 'blue', invalid: false },
+        { videoId: 'invalid-20', bvid: '', aid: 999_001, title: '已失效视频', authorName: '未知', durationMs: 0, plays: 0, coverId: '', tone: 'gray', invalid: true },
+      ],
+    }, false)
+
+    const snap = store.removeResourceOptimistic(20, { aid: 999_001, videoId: 'invalid-20' })
+    expect(snap).not.toBeNull()
+    expect(store.bucket(20)?.items).toHaveLength(1)
+    expect(store.bucket(20)?.mediaCount).toBe(1)
+    expect(store.folders.find((f) => f.id === 20)?.mediaCount).toBe(1)
+
+    store.restoreResource(20, snap!)
+    expect(store.bucket(20)?.items).toHaveLength(2)
+    expect(store.bucket(20)?.items[1]?.aid).toBe(999_001)
+    expect(store.bucket(20)?.mediaCount).toBe(2)
+    expect(store.folders.find((f) => f.id === 20)?.mediaCount).toBe(2)
+
+    // Remove selected folder -> falls back to default folder
+    store.selectFolder(30)
+    store.removeFolder(30)
+    expect(store.folders.map((f) => f.id)).toEqual([10, 20, 90])
+    expect(store.selectedFolderId).toBe(10)
+  })
+
+  it('creates, edits (with isDefault readonly guard), and deletes created cloud folders with validation and failure preservation', async () => {
+    const services = await setup()
+    const page = useCloudFavoritesPage(services, vi.fn())
+    await page.actions.loadFolders()
+    expect(page.vm.value.createdFolders).toHaveLength(3)
+    expect(page.vm.value.collectedFolders).toHaveLength(0)
+
+    // Default folder: ⋯ popover shows Edit, hides Delete; zero collected header DOM
+    const defaultView = mount(CloudFavoritesView, {
+      props: { model: page.vm.value, loadMoreTrigger: () => undefined },
+    })
+    expect(defaultView.find('[data-testid="cloud-fav-collected-header"]').exists()).toBe(false)
+    expect(defaultView.find('[data-testid="cloud-fav-create-btn"]').exists()).toBe(true)
+    await defaultView.get('[data-testid="cloud-fav-more-popover"] button').trigger('click')
+    expect(defaultView.find('[data-testid="cloud-fav-edit-btn"]').exists()).toBe(true)
+    expect(defaultView.find('[data-testid="cloud-fav-delete-btn"]').exists()).toBe(false)
+    // Created folder passes menuRemoveLabel="移出此收藏夹" to VideoTile and renders invalid remove btn
+    const createdTiles = defaultView.findAllComponents({ name: 'VideoTile' })
+    expect(createdTiles.length).toBe(3)
+    for (const tile of createdTiles) {
+      expect(tile.props('menuRemoveLabel')).toBe('移出此收藏夹')
+    }
+    const invalidRemoveBtn = defaultView.get('[data-testid="invalid-cloud-remove-btn"]')
+    // S15-SQ2-03: remove button must NOT inherit aria-disabled="true" from any ancestor
+    expect(invalidRemoveBtn.element.closest('[aria-disabled="true"]')).toBeNull()
+    expect(invalidRemoveBtn.attributes('disabled')).toBeUndefined()
+    await invalidRemoveBtn.trigger('click')
+    expect(defaultView.emitted('removeVideo')?.[0]?.[0]).toMatchObject({ invalid: true, aid: 999_001 })
+    defaultView.unmount()
+
+    // Editing default folder marks name readonly and shows hint
+    page.actions.openEditDialog()
+    expect(page.vm.value.folderDialog.open).toBe(true)
+    expect(page.vm.value.folderDialog.isDefault).toBe(true)
+    const editDefaultView = mount(CloudFavoritesView, {
+      props: { model: page.vm.value, loadMoreTrigger: () => undefined },
+    })
+    const titleField = editDefaultView.get('[data-testid="cloud-folder-title-input"]')
+    expect(titleField.classes()).toContain('ui-field')
+    expect(titleField.attributes('readonly')).toBeDefined()
+    expect(editDefaultView.get('[data-testid="cloud-folder-intro-input"]').classes()).toContain('ui-field')
+    expect(editDefaultView.get('[data-testid="cloud-folder-title-count"]').text()).toBe('5 / 20')
+    expect(editDefaultView.find('[data-testid="default-folder-readonly-hint"]').text()).toContain('默认收藏夹名称不可修改')
+    editDefaultView.unmount()
+
+    // Attempting to change default folder title is ignored, intro & privacy save cleanly
+    page.actions.setFolderDialogTitle('试图改名')
+    expect(page.vm.value.folderDialog.title).toBe('默认收藏夹')
+    page.actions.setFolderDialogIntro('我的默认简介')
+    page.actions.setFolderDialogPrivate(true)
+    await page.actions.submitFolderDialog()
+    expect(page.vm.value.folderDialog.open).toBe(false)
+    expect(page.vm.value.selectedFolder?.title).toBe('默认收藏夹')
+    expect(page.vm.value.selectedFolder?.intro).toBe('我的默认简介')
+    expect(page.vm.value.selectedFolder?.isPrivate).toBe(true)
+
+    // Attempting to open delete dialog on default folder is blocked
+    page.actions.openDeleteDialog()
+    expect(page.vm.value.deleteDialog.open).toBe(false)
+
+    // Create folder: validates empty & >20 title & >200 intro
+    page.actions.openCreateDialog()
+    await page.actions.submitFolderDialog()
+    expect(page.vm.value.folderDialog.open).toBe(true)
+    expect(page.vm.value.folderDialog.error).toContain('请输入收藏夹名称')
+
+    page.actions.setFolderDialogTitle('一二三四五六七八九十一二三四五六七八九十一')
+    await page.actions.submitFolderDialog()
+    expect(page.vm.value.folderDialog.error).toContain('不能超过 20 个字符')
+
+    page.actions.setFolderDialogTitle('深夜歌单')
+    page.actions.setFolderDialogIntro('a'.repeat(201))
+    await page.actions.submitFolderDialog()
+    expect(page.vm.value.folderDialog.error).toContain('不能超过 200 个字符')
+
+    // Server failure preserves dialog open and drafted inputs
+    page.actions.setFolderDialogIntro('安静听歌专用')
+    page.actions.setFolderDialogPrivate(true)
+    const createSpy = vi.spyOn(services.cloudFavorites, 'create').mockRejectedValueOnce(new AppError('SOURCE_ERROR', true, '服务端限流'))
+    await page.actions.submitFolderDialog()
+    expect(page.vm.value.folderDialog.open).toBe(true)
+    expect(page.vm.value.folderDialog.title).toBe('深夜歌单')
+    expect(page.vm.value.folderDialog.intro).toBe('安静听歌专用')
+    expect(page.vm.value.folderDialog.error).toContain('服务端限流')
+
+    // Retry create succeeds and auto-selects newly created folder
+    createSpy.mockRestore()
+    await page.actions.submitFolderDialog()
+    expect(page.vm.value.folderDialog.open).toBe(false)
+    expect(page.vm.value.createdFolders).toHaveLength(4)
+    expect(page.vm.value.selectedFolder?.title).toBe('深夜歌单')
+    expect(page.vm.value.selectedFolder?.isPrivate).toBe(true)
+    expect(page.vm.value.selectedFolder?.intro).toBe('安静听歌专用')
+    expect(page.vm.value.notice).toContain('已创建收藏夹「深夜歌单」')
+
+    // Non-default created folder shows BOTH Edit and Delete inside ⋯ popover
+    const createdView = mount(CloudFavoritesView, {
+      props: { model: page.vm.value, loadMoreTrigger: () => undefined },
+    })
+    await createdView.get('[data-testid="cloud-fav-more-popover"] button').trigger('click')
+    expect(createdView.find('[data-testid="cloud-fav-edit-btn"]').exists()).toBe(true)
+    expect(createdView.find('[data-testid="cloud-fav-delete-btn"]').exists()).toBe(true)
+    createdView.unmount()
+
+    // Delete failure keeps confirmation dialog open with inline error
+    const createdId = page.vm.value.selectedFolder!.id
+    page.actions.openDeleteDialog()
+    expect(page.vm.value.deleteDialog.open).toBe(true)
+    const delSpy = vi.spyOn(services.cloudFavorites, 'delete').mockRejectedValueOnce(new AppError('SOURCE_ERROR', true, '网络中断'))
+    await page.actions.confirmDeleteFolder()
+    expect(page.vm.value.deleteDialog.open).toBe(true)
+    expect(page.vm.value.deleteDialog.error).toContain('网络中断')
+
+    // Retry delete removes folder and switches cleanly back to default folder
+    delSpy.mockRestore()
+    await page.actions.confirmDeleteFolder()
+    expect(page.vm.value.deleteDialog.open).toBe(false)
+    expect(page.vm.value.createdFolders).toHaveLength(3)
+    expect(page.vm.value.createdFolders.some((f) => f.id === createdId)).toBe(false)
+    expect(page.vm.value.selectedFolder?.isDefault).toBe(true)
+    expect(page.vm.value.notice).toContain('已删除收藏夹「深夜歌单」')
+  })
+
+  it('removes valid and invalid videos optimistically via aid and rolls back atomically on failure', async () => {
+    const services = await setup()
+    const page = useCloudFavoritesPage(services, vi.fn())
+    await page.actions.loadFolders()
+
+    const defaultFolder = page.vm.value.selectedFolder!
+    const initialCount = defaultFolder.mediaCount
+    expect(page.vm.value.videos).toHaveLength(4)
+    const invalidVideo = page.vm.value.videos.find((v) => v.invalid)!
+    expect(invalidVideo.aid).toBe(999_001)
+
+    // Rollback on failure restores exact item, order and folder mediaCount
+    const dealSpy = vi.spyOn(services.cloudFavorites, 'deal').mockRejectedValueOnce(new AppError('SOURCE_ERROR', true, '移出超时'))
+    await page.actions.removeVideoFromFolder(invalidVideo)
+    expect(dealSpy).toHaveBeenCalledWith(expect.objectContaining({ aid: 999_001, addFolderIds: [], delFolderIds: [defaultFolder.id] }))
+    expect(page.vm.value.videos).toHaveLength(4)
+    expect(page.vm.value.videos.some((v) => v.invalid)).toBe(true)
+    expect(page.vm.value.selectedFolder?.mediaCount).toBe(initialCount)
+    expect(page.vm.value.noticeIsError).toBe(true)
+    expect(page.vm.value.notice).toContain('移出超时')
+
+    // Successful removal of invalid video and normal video
+    dealSpy.mockRestore()
+    const successSpy = vi.spyOn(services.cloudFavorites, 'deal')
+    await page.actions.removeVideoFromFolder(invalidVideo)
+    expect(successSpy).toHaveBeenCalledWith(expect.objectContaining({ aid: 999_001, addFolderIds: [], delFolderIds: [defaultFolder.id] }))
+    expect(page.vm.value.videos).toHaveLength(3)
+    expect(page.vm.value.videos.some((v) => v.invalid)).toBe(false)
+    expect(page.vm.value.selectedFolder?.mediaCount).toBe(initialCount - 1)
+    expect(page.vm.value.noticeIsError).toBe(false)
+
+    const validVideo = page.vm.value.videos[0]!
+    await page.actions.removeVideoFromFolder(validVideo)
+    expect(page.vm.value.videos).toHaveLength(2)
+    expect(page.vm.value.selectedFolder?.mediaCount).toBe(initialCount - 2)
+  })
+
+  it('separates collected folders in the left rail and strictly enforces read-only gating across UI and actions', async () => {
+    const transport = new MockNativeTransport({ jobTickMs: 1, includeCollectedCloudFolders: true })
+    const services = new NativeServices(transport, mockWebPipeline)
+    await useAppBootstrap(services).start()
+
+    const page = useCloudFavoritesPage(services, vi.fn())
+    await page.actions.loadFolders()
+
+    expect(page.vm.value.createdFolders).toHaveLength(3)
+    expect(page.vm.value.collectedFolders).toHaveLength(1)
+    const collected = page.vm.value.collectedFolders[0]!
+    expect(collected.ownership).toBe('collected')
+    expect(collected.title).toBe('公开古典音乐收藏')
+
+    vi.spyOn(services.cloudFavorites, 'resources').mockResolvedValueOnce({
+      folderId: collected.id,
+      title: collected.title,
+      coverId: collected.coverUrl,
+      mediaCount: 2,
+      page: 1,
+      pageSize: 20,
+      hasMore: false,
+      items: [
+        { videoId: 'video-1', bvid: 'BV1MOCK001', aid: 100_001, title: '古典演奏会', authorName: '交响乐团', durationMs: 240_000, plays: 8000, coverId: 'c1', tone: 'blue', invalid: false },
+        { videoId: 'invalid-collected-1', bvid: '', aid: 999_002, title: '已失效视频', authorName: '未知 UP 主', durationMs: 0, plays: 0, coverId: '', tone: 'gray', invalid: true },
+      ],
+    })
+
+    await page.actions.selectFolder(collected.id)
+    await nextTick()
+
+    const wrapper = mount(CloudFavoritesView, {
+      props: { model: page.vm.value, loadMoreTrigger: () => undefined },
+    })
+
+    // Left rail displays both sections cleanly
+    expect(wrapper.get('[data-testid="cloud-fav-collected-header"]').text()).toContain('订阅的收藏夹 (1)')
+    expect(wrapper.find('[data-testid="cloud-fav-collected-list"]').text()).toContain('公开古典音乐收藏')
+    expect(wrapper.find('.detail-subtitle').text()).toContain('订阅')
+
+    // ⋯ popover has Import & Refresh ONLY — ZERO Edit / Delete buttons
+    await wrapper.get('[data-testid="cloud-fav-more-popover"] button').trigger('click')
+    expect(wrapper.find('[aria-label="导入到本地"]').exists()).toBe(true)
+    expect(wrapper.find('[aria-label="刷新收藏夹"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="cloud-fav-edit-btn"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="cloud-fav-delete-btn"]').exists()).toBe(false)
+
+    // Normal VideoTile has empty menuRemoveLabel (read-only), zero invalid remove buttons
+    const tiles = wrapper.findAllComponents({ name: 'VideoTile' })
+    expect(tiles.length).toBeGreaterThan(0)
+    for (const tile of tiles) {
+      expect(tile.props('menuRemoveLabel')).toBe('')
+    }
+    // Even with an invalid video present in a collected folder, ZERO remove buttons render
+    expect(wrapper.find('[data-testid="invalid-cloud-video"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="invalid-cloud-remove-btn"]').exists()).toBe(false)
+    wrapper.unmount()
+
+    // Direct action guards block edit, delete, and video removal with zero RPC calls
+    const editSpy = vi.spyOn(services.cloudFavorites, 'edit')
+    const delSpy = vi.spyOn(services.cloudFavorites, 'delete')
+    const dealSpy = vi.spyOn(services.cloudFavorites, 'deal')
+
+    page.actions.openEditDialog(collected.id)
+    page.actions.openDeleteDialog(collected.id)
+    await page.actions.removeVideoFromFolder(page.vm.value.videos[0]!)
+    expect(page.vm.value.folderDialog.open).toBe(false)
+    expect(page.vm.value.deleteDialog.open).toBe(false)
+    expect(editSpy).not.toHaveBeenCalled()
+    expect(delSpy).not.toHaveBeenCalled()
+    expect(dealSpy).not.toHaveBeenCalled()
   })
 })

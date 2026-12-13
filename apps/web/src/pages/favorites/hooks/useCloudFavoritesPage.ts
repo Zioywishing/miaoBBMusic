@@ -6,15 +6,96 @@ import { useFavoriteStore } from '@/stores/favorites'
 import { useMediaStore } from '@/stores/media'
 import { useQueueStore } from '@/stores/queue'
 import { AppError, type FavoriteTreeNode } from '@/types/app'
-import type { CloudFavoriteResourceItem } from '@/types/cloudFavorites'
+import type { CloudFavoriteOwnership, CloudFavoriteResourceItem } from '@/types/cloudFavorites'
 import type { QueueItem } from '@/types/queue'
-import type {
-  CloudFavoritesViewModel,
-  CloudFolderView,
-  CloudImportProgress,
-  CloudVideoView,
-  LocalFolderOption,
-} from '@/pages/favorites/types'
+import type { CloudImportProgress, LocalFolderOption } from '@/pages/favorites/types'
+
+export const CLOUD_FOLDER_TITLE_MAX = 20
+export const CLOUD_FOLDER_INTRO_MAX = 200
+
+export interface CloudFolderView {
+  id: number
+  title: string
+  intro: string
+  coverUrl: string | null
+  mediaCount: number
+  isPrivate: boolean
+  isDefault: boolean
+  ownership: CloudFavoriteOwnership
+  ownerName: string | null
+}
+
+export interface CloudVideoView {
+  videoId: string
+  bvid: string
+  aid: number | null
+  title: string
+  authorName: string
+  authorId?: string
+  coverUrl: string
+  durationLabel: string
+  playCountLabel: string
+  danmakuLabel?: string
+  invalid: boolean
+}
+
+export interface CloudFolderDialogState {
+  open: boolean
+  mode: 'create' | 'edit'
+  folderId: number | null
+  isDefault: boolean
+  title: string
+  intro: string
+  isPrivate: boolean
+  pending: boolean
+  error: string
+}
+
+export interface CloudDeleteDialogState {
+  open: boolean
+  folderId: number | null
+  title: string
+  pending: boolean
+  error: string
+}
+
+export interface CloudFavoritesViewModel {
+  loggedIn: boolean
+  foldersStatus: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
+  foldersError: string | null
+  foldersAuthExpired: boolean
+  folders: CloudFolderView[]
+  createdFolders: CloudFolderView[]
+  collectedFolders: CloudFolderView[]
+  selectedFolderId: number | null
+  selectedFolder: CloudFolderView | null
+  mobileDetailOpen: boolean
+  resourcesStatus: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
+  resourcesError: string | null
+  loadMoreError?: string | null
+  videos: CloudVideoView[]
+  validCount: number
+  hasMore: boolean
+  loadingMore: boolean
+  refreshing: boolean
+  removingVideoKey: string
+  searchQuery: string
+  activeKeyword: string
+  showSearch: boolean
+  searching: boolean
+  notice: string
+  noticeIsError: boolean
+  folderDialog: CloudFolderDialogState
+  deleteDialog: CloudDeleteDialogState
+  importDialogOpen: boolean
+  importMode: 'new' | 'existing'
+  importFolderName: string
+  importParentNodeId: string
+  importTargetNodeId: string
+  localFolderOptions: LocalFolderOption[]
+  importProgress: CloudImportProgress
+  importError: string
+}
 
 const PAGE_SIZE = 20
 const MAX_IMPORT_PAGES = 50
@@ -23,9 +104,56 @@ function isInvalidItem(item: CloudFavoriteResourceItem): boolean {
   return item.invalid || !item.bvid || item.title === '已失效视频'
 }
 
+function charCount(value: string): number {
+  return Array.from(value).length
+}
+
+function resolveVideoKey(video: { videoId: string; bvid: string; aid?: number | null }): string {
+  return video.bvid || video.videoId || (video.aid && video.aid > 0 ? `aid-${video.aid}` : '')
+}
+
+function formatMutationError(error: unknown, fallback: string): string {
+  if (error instanceof AppError) {
+    if (error.code === 'AUTH_REQUIRED') return '登录状态已失效，请重新登录'
+    if (error.message && error.message !== error.code && error.message !== 'UNEXPECTED_ERROR') {
+      return error.message
+    }
+    if (error.code === 'INVALID_REQUEST') return '请求参数无效，请检查后重试'
+    return fallback
+  }
+  if (error instanceof Error && error.message.trim()) {
+    return error.message.trim()
+  }
+  return fallback
+}
+
 function flattenLocalFolders(node: FavoriteTreeNode, path = ''): LocalFolderOption[] {
   const label = path ? `${path} / ${node.label}` : node.label
   return [{ nodeId: node.nodeId, label }, ...node.nodes.flatMap((child) => flattenLocalFolders(child, label))]
+}
+
+function createInitialFolderDialog(): CloudFolderDialogState {
+  return {
+    open: false,
+    mode: 'create',
+    folderId: null,
+    isDefault: false,
+    title: '',
+    intro: '',
+    isPrivate: false,
+    pending: false,
+    error: '',
+  }
+}
+
+function createInitialDeleteDialog(): CloudDeleteDialogState {
+  return {
+    open: false,
+    folderId: null,
+    title: '',
+    pending: false,
+    error: '',
+  }
 }
 
 export function useCloudFavoritesPage(services: NativeServices, navigate: (path: string) => void) {
@@ -40,9 +168,14 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
   const loadingMoreFolderId = ref<number | null>(null)
   const refreshingFolderId = ref<number | null>(null)
   const searchingFolderId = ref<number | null>(null)
+  const removingVideoKey = ref('')
   const loadMoreError = ref<string | null>(null)
   const searchQuery = ref('')
   const notice = ref('')
+  const noticeIsError = ref(false)
+
+  const folderDialog = ref<CloudFolderDialogState>(createInitialFolderDialog())
+  const deleteDialog = ref<CloudDeleteDialogState>(createInitialDeleteDialog())
 
   const importDialogOpen = ref(false)
   const importMode = ref<'new' | 'existing'>('new')
@@ -66,6 +199,11 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
   let observer: IntersectionObserver | null = null
   let trigger: Element | null = null
   let active = true
+
+  function setNotice(message: string, isError = false) {
+    notice.value = message
+    noticeIsError.value = isError
+  }
 
   function clearSearchTimer() {
     if (searchTimer !== undefined) {
@@ -199,7 +337,7 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
       searchQuery.value = ''
       cloudStore.selectFolder(folderId)
       mobileDetailOpen.value = true
-      notice.value = ''
+      setNotice('')
       const bucket = cloudStore.bucket(folderId)
       if (!bucket || bucket.status === 'idle' || bucket.status === 'error' || bucket.keyword !== '') {
         await loadFolderResources(folderId, 'initial', '')
@@ -235,7 +373,7 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
     async refreshFolder() {
       const folder = cloudStore.selectedFolder
       if (!folder) return
-      notice.value = ''
+      setNotice('')
       await loadFolderResources(folder.id, 'refresh', searchQuery.value)
     },
     async loadMore() {
@@ -248,7 +386,7 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
     playAll() {
       const items = validQueueItemsForSelected()
       if (!items.length) {
-        notice.value = '当前收藏夹没有可播放的有效视频'
+        setNotice('当前收藏夹没有可播放的有效视频')
         return
       }
       queueStore.setQueue(items, 0)
@@ -259,17 +397,17 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
         authorName: first.authorName,
         coverUrl: first.coverId ?? '',
       })
-      notice.value = ''
+      setNotice('')
       navigate(`/video/${encodeURIComponent(first.videoId)}`)
     },
     enqueueAll() {
       const items = validQueueItemsForSelected()
       if (!items.length) {
-        notice.value = '当前收藏夹没有可加入队列的有效视频'
+        setNotice('当前收藏夹没有可加入队列的有效视频')
         return
       }
       queueStore.enqueueAll(items)
-      notice.value = `已加入 ${items.length} 个视频到播放队列`
+      setNotice(`已加入 ${items.length} 个视频到播放队列`)
     },
     openVideo(videoId: string) {
       const bucket = cloudStore.selectedBucket
@@ -290,6 +428,228 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
     },
     goLogin() {
       navigate('/login')
+    },
+    openCreateDialog() {
+      if (authStore.status !== 'authenticated' || folderDialog.value.pending) return
+      folderDialog.value = {
+        open: true,
+        mode: 'create',
+        folderId: null,
+        isDefault: false,
+        title: '',
+        intro: '',
+        isPrivate: false,
+        pending: false,
+        error: '',
+      }
+    },
+    openEditDialog(folderId?: number) {
+      if (authStore.status !== 'authenticated' || folderDialog.value.pending) return
+      const target = folderId !== undefined
+        ? cloudStore.folders.find((item) => item.id === folderId) ?? null
+        : cloudStore.selectedFolder
+      if (!target || (target.ownership ?? 'created') === 'collected') return
+      folderDialog.value = {
+        open: true,
+        mode: 'edit',
+        folderId: target.id,
+        isDefault: target.isDefault,
+        title: target.title,
+        intro: target.intro ?? '',
+        isPrivate: target.isPrivate,
+        pending: false,
+        error: '',
+      }
+    },
+    closeFolderDialog() {
+      if (folderDialog.value.pending) return
+      folderDialog.value = { ...folderDialog.value, open: false, error: '' }
+    },
+    setFolderDialogTitle(value: string) {
+      if (folderDialog.value.isDefault && folderDialog.value.mode === 'edit') return
+      folderDialog.value = { ...folderDialog.value, title: value, error: '' }
+    },
+    setFolderDialogIntro(value: string) {
+      folderDialog.value = { ...folderDialog.value, intro: value, error: '' }
+    },
+    setFolderDialogPrivate(value: boolean) {
+      folderDialog.value = { ...folderDialog.value, isPrivate: value, error: '' }
+    },
+    async submitFolderDialog() {
+      const dialog = folderDialog.value
+      if (!dialog.open || dialog.pending) return
+
+      const existingTarget = dialog.mode === 'edit' && dialog.folderId !== null
+        ? cloudStore.folders.find((item) => item.id === dialog.folderId) ?? null
+        : null
+      if (dialog.mode === 'edit') {
+        if (!existingTarget || (existingTarget.ownership ?? 'created') === 'collected') {
+          folderDialog.value = { ...dialog, error: '订阅的他人收藏夹仅支持只读浏览' }
+          return
+        }
+      }
+
+      const effectiveTitle = (
+        dialog.mode === 'edit' && existingTarget?.isDefault
+          ? existingTarget.title
+          : dialog.title
+      ).trim()
+      const trimmedIntro = dialog.intro.trim()
+      const titleLength = charCount(effectiveTitle)
+      const introLength = charCount(trimmedIntro)
+
+      if (titleLength < 1) {
+        folderDialog.value = { ...dialog, error: '请输入收藏夹名称' }
+        return
+      }
+      if (titleLength > CLOUD_FOLDER_TITLE_MAX) {
+        folderDialog.value = { ...dialog, error: `收藏夹名称不能超过 ${CLOUD_FOLDER_TITLE_MAX} 个字符` }
+        return
+      }
+      if (introLength > CLOUD_FOLDER_INTRO_MAX) {
+        folderDialog.value = { ...dialog, error: `收藏夹简介不能超过 ${CLOUD_FOLDER_INTRO_MAX} 个字符` }
+        return
+      }
+
+      folderDialog.value = { ...dialog, pending: true, error: '' }
+      try {
+        if (dialog.mode === 'create') {
+          const created = await services.cloudFavorites.create({
+            title: effectiveTitle,
+            intro: trimmedIntro || undefined,
+            isPrivate: dialog.isPrivate,
+          })
+          cloudStore.upsertFolder({
+            ...created,
+            intro: trimmedIntro || created.intro || null,
+            ownership: 'created',
+            isDefault: false,
+          })
+          clearSearchTimer()
+          searchQuery.value = ''
+          cloudStore.selectFolder(created.id)
+          folderDialog.value = createInitialFolderDialog()
+          setNotice(`已创建收藏夹「${created.title}」`)
+          await loadFolderResources(created.id, 'initial', '')
+        } else if (existingTarget) {
+          const updated = await services.cloudFavorites.edit({
+            folderId: existingTarget.id,
+            title: effectiveTitle,
+            intro: trimmedIntro,
+            isPrivate: dialog.isPrivate,
+            ownership: 'created',
+            isDefault: existingTarget.isDefault,
+          })
+          cloudStore.upsertFolder({
+            ...updated,
+            title: effectiveTitle,
+            intro: trimmedIntro || null,
+            isPrivate: dialog.isPrivate,
+            isDefault: existingTarget.isDefault,
+            ownership: 'created',
+          })
+          folderDialog.value = createInitialFolderDialog()
+          setNotice(`已更新收藏夹「${effectiveTitle}」`)
+        }
+      } catch (error) {
+        const message = formatMutationError(
+          error,
+          dialog.mode === 'create' ? '创建收藏夹失败，请重试' : '保存收藏夹失败，请重试',
+        )
+        folderDialog.value = { ...folderDialog.value, pending: false, error: message }
+      }
+    },
+    openDeleteDialog(folderId?: number) {
+      if (authStore.status !== 'authenticated' || deleteDialog.value.pending) return
+      const target = folderId !== undefined
+        ? cloudStore.folders.find((item) => item.id === folderId) ?? null
+        : cloudStore.selectedFolder
+      if (!target || (target.ownership ?? 'created') === 'collected' || target.isDefault) return
+      deleteDialog.value = {
+        open: true,
+        folderId: target.id,
+        title: target.title,
+        pending: false,
+        error: '',
+      }
+    },
+    closeDeleteDialog() {
+      if (deleteDialog.value.pending) return
+      deleteDialog.value = { ...deleteDialog.value, open: false, error: '' }
+    },
+    async confirmDeleteFolder() {
+      const dialog = deleteDialog.value
+      if (!dialog.open || dialog.pending || dialog.folderId === null) return
+      const target = cloudStore.folders.find((item) => item.id === dialog.folderId) ?? null
+      if (!target || (target.ownership ?? 'created') === 'collected' || target.isDefault) {
+        deleteDialog.value = { ...dialog, error: '该收藏夹不支持删除' }
+        return
+      }
+
+      deleteDialog.value = { ...dialog, pending: true, error: '' }
+      try {
+        await services.cloudFavorites.delete({
+          folderId: target.id,
+          ownership: 'created',
+          isDefault: false,
+        })
+        const deletedTitle = target.title
+        clearSearchTimer()
+        searchQuery.value = ''
+        cloudStore.removeFolder(target.id)
+        deleteDialog.value = createInitialDeleteDialog()
+        setNotice(`已删除收藏夹「${deletedTitle}」`)
+        const nextSelected = cloudStore.selectedFolder
+        if (nextSelected) {
+          const nextBucket = cloudStore.bucket(nextSelected.id)
+          if (!nextBucket || nextBucket.status === 'idle' || nextBucket.status === 'error') {
+            await loadFolderResources(nextSelected.id, 'initial', '')
+          }
+        } else {
+          mobileDetailOpen.value = false
+        }
+      } catch (error) {
+        const message = formatMutationError(error, '删除收藏夹失败，请重试')
+        deleteDialog.value = { ...deleteDialog.value, pending: false, error: message }
+      }
+    },
+    async removeVideoFromFolder(video: CloudVideoView) {
+      const folder = cloudStore.selectedFolder
+      if (!folder || (folder.ownership ?? 'created') === 'collected') return
+      if (removingVideoKey.value) return
+      const targetKey = resolveVideoKey(video)
+      if (!targetKey) return
+
+      const snapshot = cloudStore.removeResourceOptimistic(folder.id, {
+        aid: video.aid,
+        videoId: video.bvid || video.videoId,
+      })
+      if (!snapshot) return
+
+      removingVideoKey.value = targetKey
+      setNotice('')
+      try {
+        await services.cloudFavorites.deal({
+          ...(video.aid && video.aid > 0 ? { aid: video.aid } : {}),
+          ...(video.bvid || video.videoId ? { videoId: video.bvid || video.videoId } : {}),
+          addFolderIds: [],
+          delFolderIds: [folder.id],
+        })
+        setNotice(video.invalid ? '已移出失效视频' : `已从「${folder.title}」移出`)
+      } catch (error) {
+        cloudStore.restoreResource(folder.id, snapshot)
+        setNotice(formatMutationError(error, '移出视频失败，请重试'), true)
+      } finally {
+        removingVideoKey.value = ''
+      }
+    },
+    closeDialogs() {
+      if (!folderDialog.value.pending) {
+        folderDialog.value = { ...folderDialog.value, open: false, error: '' }
+      }
+      if (!deleteDialog.value.pending) {
+        deleteDialog.value = { ...deleteDialog.value, open: false, error: '' }
+      }
     },
     openImportDialog() {
       const folder = cloudStore.selectedFolder
@@ -390,7 +750,7 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
         }
 
         if (importCancelled) {
-          notice.value = '已取消导入'
+          setNotice('已取消导入')
           importDialogOpen.value = false
           return
         }
@@ -398,9 +758,11 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
         const validItems = collected.filter((item) => !isInvalidItem(item))
         const skippedCount = collected.length - validItems.length
         if (!validItems.length) {
-          notice.value = skippedCount > 0
-            ? `没有可导入的有效视频，已跳过 ${skippedCount} 个已失效`
-            : '该收藏夹暂无可导入的视频'
+          setNotice(
+            skippedCount > 0
+              ? `没有可导入的有效视频，已跳过 ${skippedCount} 个已失效`
+              : '该收藏夹暂无可导入的视频',
+          )
           importDialogOpen.value = false
           return
         }
@@ -444,11 +806,13 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
         }
 
         if (importCancelled) {
-          notice.value = `已取消导入（已导入 ${imported} 个视频到本地「${targetLabel}」）`
+          setNotice(`已取消导入（已导入 ${imported} 个视频到本地「${targetLabel}」）`)
         } else {
-          notice.value = skippedCount > 0
-            ? `已导入 ${imported} 个视频到本地「${targetLabel}」，跳过 ${skippedCount} 个已失效`
-            : `已导入 ${imported} 个视频到本地「${targetLabel}」`
+          setNotice(
+            skippedCount > 0
+              ? `已导入 ${imported} 个视频到本地「${targetLabel}」，跳过 ${skippedCount} 个已失效`
+              : `已导入 ${imported} 个视频到本地「${targetLabel}」`,
+          )
         }
         importDialogOpen.value = false
       } catch {
@@ -458,7 +822,7 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
       }
     },
     clearNotice() {
-      notice.value = ''
+      setNotice('')
     },
     setLoadMoreTrigger(element: Element | ComponentPublicInstance | null) {
       disconnect()
@@ -492,6 +856,9 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
         cloudStore.reset()
         mobileDetailOpen.value = false
         foldersAuthExpired.value = false
+        folderDialog.value = createInitialFolderDialog()
+        deleteDialog.value = createInitialDeleteDialog()
+        removingVideoKey.value = ''
       }
     },
   )
@@ -516,18 +883,25 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
     const folders: CloudFolderView[] = cloudStore.folders.map((folder) => ({
       id: folder.id,
       title: folder.title,
+      intro: folder.intro?.trim() ?? '',
       coverUrl: folder.coverId,
       mediaCount: folder.mediaCount,
       isPrivate: folder.isPrivate,
       isDefault: folder.isDefault,
+      ownership: folder.ownership ?? 'created',
+      ownerName: folder.ownerName?.trim() || null,
     }))
+    const createdFolders = folders.filter((folder) => folder.ownership === 'created')
+    const collectedFolders = folders.filter((folder) => folder.ownership === 'collected')
     const selectedFolder = folders.find((f) => f.id === cloudStore.selectedFolder?.id) ?? null
     const bucket = cloudStore.selectedBucket
     const videos: CloudVideoView[] = (bucket?.items ?? []).map((item) => {
       const invalid = isInvalidItem(item)
+      const aid = typeof item.aid === 'number' && item.aid > 0 ? item.aid : null
       return {
-        videoId: item.bvid || item.videoId,
+        videoId: item.bvid || item.videoId || (aid ? `aid-${aid}` : ''),
         bvid: item.bvid,
+        aid,
         title: invalid ? (item.title || '已失效视频') : item.title,
         authorName: item.authorName || '未知 UP 主',
         authorId: invalid ? undefined : (item.authorId ?? undefined),
@@ -546,6 +920,8 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
       foldersError: cloudStore.foldersError,
       foldersAuthExpired: foldersAuthExpired.value,
       folders,
+      createdFolders,
+      collectedFolders,
       selectedFolderId: selectedFolder?.id ?? null,
       selectedFolder,
       mobileDetailOpen: mobileDetailOpen.value,
@@ -557,11 +933,15 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
       hasMore: bucket?.hasMore ?? false,
       loadingMore: selectedFolder !== null && loadingMoreFolderId.value === selectedFolder.id,
       refreshing: selectedFolder !== null && refreshingFolderId.value === selectedFolder.id,
+      removingVideoKey: removingVideoKey.value,
       searchQuery: searchQuery.value,
       activeKeyword: bucket?.keyword ?? '',
       showSearch: (selectedFolder?.mediaCount ?? 0) >= 12 || searchQuery.value.trim().length > 0,
       searching: selectedFolder !== null && searchingFolderId.value === selectedFolder.id,
       notice: notice.value,
+      noticeIsError: noticeIsError.value,
+      folderDialog: folderDialog.value,
+      deleteDialog: deleteDialog.value,
       importDialogOpen: importDialogOpen.value,
       importMode: importMode.value,
       importFolderName: importFolderName.value,

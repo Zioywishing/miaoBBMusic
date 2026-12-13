@@ -51,6 +51,7 @@ onActivated(() => {
       :show-danmaku="vm.showDanmaku"
       :show-subtitles="vm.showSubtitles"
       :enable-mini-player="vm.enableMiniPlayer"
+    :enable-player-gestures="vm.enablePlayerGestures"
       :show-comments="vm.showComments"
       :show-related="vm.showRelated"
       :show-comment-badges="vm.showCommentBadges"

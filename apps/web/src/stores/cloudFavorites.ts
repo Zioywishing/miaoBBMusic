@@ -20,6 +20,24 @@ export interface CloudFolderResourcesBucket {
   error: string | null
 }
 
+export interface CloudResourceRemovalSnapshot {
+  folderId: number
+  removedItem: CloudFavoriteResourceItem
+  index: number
+  prevBucketMediaCount: number
+  prevBucketStatus: CloudFavoriteStatus
+  prevFolderMediaCount: number | null
+}
+
+function normalizeFolder(folder: CloudFavoriteFolder): CloudFavoriteFolder {
+  return {
+    ...folder,
+    intro: folder.intro ?? null,
+    ownership: folder.ownership ?? 'created',
+    ownerName: folder.ownerName ?? null,
+  }
+}
+
 function createEmptyBucket(
   folderId: number,
   title = '',
@@ -75,13 +93,13 @@ export const useCloudFavoriteStore = defineStore('cloudFavorites', {
     },
     setFolders(mid: string, folders: CloudFavoriteFolder[]) {
       this.mid = mid
-      this.folders = [...folders]
+      this.folders = folders.map(normalizeFolder)
       this.foldersError = null
-      this.foldersStatus = folders.length > 0 ? 'ready' : 'empty'
-      if (folders.length === 0) {
+      this.foldersStatus = this.folders.length > 0 ? 'ready' : 'empty'
+      if (this.folders.length === 0) {
         this.selectedFolderId = null
-      } else if (this.selectedFolderId === null || !folders.some((folder) => folder.id === this.selectedFolderId)) {
-        this.selectedFolderId = folders[0]!.id
+      } else if (this.selectedFolderId === null || !this.folders.some((folder) => folder.id === this.selectedFolderId)) {
+        this.selectedFolderId = this.folders[0]!.id
       }
     },
     failFolders(error: string) {
@@ -90,6 +108,65 @@ export const useCloudFavoriteStore = defineStore('cloudFavorites', {
     },
     selectFolder(folderId: number | null) {
       this.selectedFolderId = folderId
+    },
+    upsertFolder(incoming: CloudFavoriteFolder) {
+      const normalized = normalizeFolder(incoming)
+      const existingIdx = this.folders.findIndex((item) => item.id === normalized.id)
+      if (existingIdx >= 0) {
+        const existing = this.folders[existingIdx]!
+        const merged: CloudFavoriteFolder = {
+          ...existing,
+          ...normalized,
+          fid: normalized.fid || existing.fid,
+          mid: normalized.mid || existing.mid,
+          intro: incoming.intro !== undefined ? (incoming.intro ?? null) : (existing.intro ?? null),
+          coverId: normalized.coverId ?? existing.coverId,
+          mediaCount: normalized.mediaCount > 0 ? normalized.mediaCount : existing.mediaCount,
+          isDefault: existing.isDefault || normalized.isDefault,
+          favState: existing.favState,
+          ownership: existing.ownership ?? normalized.ownership ?? 'created',
+          ownerName: normalized.ownerName ?? existing.ownerName ?? null,
+        }
+        this.folders.splice(existingIdx, 1, merged)
+        const bucket = this.buckets[merged.id]
+        if (bucket) {
+          bucket.title = merged.title
+          if (merged.coverId) bucket.coverId = merged.coverId
+        }
+      } else if (normalized.ownership === 'collected') {
+        this.folders.push(normalized)
+      } else {
+        // Insert new created folders at the end of the created section (before collected folders)
+        const firstCollectedIdx = this.folders.findIndex((item) => item.ownership === 'collected')
+        if (firstCollectedIdx >= 0) {
+          this.folders.splice(firstCollectedIdx, 0, normalized)
+        } else {
+          this.folders.push(normalized)
+        }
+      }
+      this.foldersError = null
+      this.foldersStatus = this.folders.length > 0 ? 'ready' : 'empty'
+      if (this.selectedFolderId === null && this.folders.length > 0) {
+        this.selectedFolderId = normalized.id
+      }
+    },
+    removeFolder(folderId: number) {
+      this.folders = this.folders.filter((item) => item.id !== folderId)
+      if (this.buckets[folderId]) {
+        delete this.buckets[folderId]
+      }
+      this.foldersStatus = this.folders.length > 0 ? 'ready' : 'empty'
+      if (this.folders.length === 0) {
+        this.selectedFolderId = null
+        return
+      }
+      if (this.selectedFolderId === folderId || !this.folders.some((item) => item.id === this.selectedFolderId)) {
+        const fallback =
+          this.folders.find((item) => item.isDefault && item.ownership !== 'collected')
+          ?? this.folders.find((item) => item.ownership !== 'collected')
+          ?? this.folders[0]!
+        this.selectedFolderId = fallback.id
+      }
     },
     beginResources(folderId: number, append = false, keyword?: string) {
       const folder = this.folders.find((item) => item.id === folderId)
@@ -165,6 +242,72 @@ export const useCloudFavoriteStore = defineStore('cloudFavorites', {
       existing.status = 'error'
       existing.error = error
       this.buckets[folderId] = existing
+    },
+    removeResourceOptimistic(
+      folderId: number,
+      match: { aid?: number | null; videoId: string },
+    ): CloudResourceRemovalSnapshot | null {
+      const bucket = this.buckets[folderId]
+      if (!bucket) return null
+      const trimmedId = match.videoId.trim()
+      const index = bucket.items.findIndex((item) => {
+        if (trimmedId && (item.bvid === trimmedId || item.videoId === trimmedId)) return true
+        if (typeof match.aid === 'number' && match.aid > 0 && item.aid === match.aid) return true
+        return false
+      })
+      if (index < 0) return null
+
+      const removedItem = bucket.items[index]!
+      const folder = this.folders.find((item) => item.id === folderId) ?? null
+      const snapshot: CloudResourceRemovalSnapshot = {
+        folderId,
+        removedItem,
+        index,
+        prevBucketMediaCount: bucket.mediaCount,
+        prevBucketStatus: bucket.status,
+        prevFolderMediaCount: folder ? folder.mediaCount : null,
+      }
+
+      bucket.items = bucket.items.filter((_, idx) => idx !== index)
+      bucket.mediaCount = Math.max(0, bucket.mediaCount - 1)
+      if (bucket.status === 'ready' && bucket.items.length === 0 && !bucket.hasMore) {
+        bucket.status = 'empty'
+      }
+      if (folder) {
+        folder.mediaCount = Math.max(0, folder.mediaCount - 1)
+      }
+      return snapshot
+    },
+    restoreResource(folderId: number, snapshot: CloudResourceRemovalSnapshot) {
+      const bucket = this.buckets[folderId]
+      if (bucket) {
+        const alreadyPresent = bucket.items.some((item) => {
+          if (snapshot.removedItem.videoId && item.videoId === snapshot.removedItem.videoId) return true
+          if (snapshot.removedItem.bvid && item.bvid === snapshot.removedItem.bvid) return true
+          if (
+            typeof snapshot.removedItem.aid === 'number'
+            && snapshot.removedItem.aid > 0
+            && item.aid === snapshot.removedItem.aid
+          ) {
+            return true
+          }
+          return false
+        })
+        if (!alreadyPresent) {
+          const next = [...bucket.items]
+          const insertAt = Math.min(Math.max(0, snapshot.index), next.length)
+          next.splice(insertAt, 0, snapshot.removedItem)
+          bucket.items = next
+        }
+        bucket.mediaCount = snapshot.prevBucketMediaCount
+        bucket.status = snapshot.prevBucketStatus
+      }
+      if (snapshot.prevFolderMediaCount !== null) {
+        const folder = this.folders.find((item) => item.id === folderId)
+        if (folder) {
+          folder.mediaCount = snapshot.prevFolderMediaCount
+        }
+      }
     },
     applyDeal(videoId: string, addedFolderIds: number[], removedFolderIds: number[]) {
       const added = new Set(addedFolderIds)

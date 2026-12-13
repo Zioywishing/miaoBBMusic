@@ -1,4 +1,6 @@
-import type { VideoRelationModel, VideoSeasonModel, VideoStatsModel } from '@/types/app'
+import type { PgcMeta, VideoRelationModel, VideoSeasonModel, VideoStatsModel } from '@/types/app'
+
+export type VideoDetailErrorKind = 'network' | 'cheese' | 'region' | 'vip'
 
 export interface VideoDetailViewModel {
   videoId: string
@@ -21,6 +23,7 @@ export interface VideoDetailViewModel {
   stats?: VideoStatsModel | null
   relation?: VideoRelationModel | null
   season?: VideoSeasonModel | null
+  pgc?: PgcMeta | null
 }
 
 export interface FavoriteFolderOption {

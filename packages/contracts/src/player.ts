@@ -42,11 +42,12 @@ export interface WebPlayerSnapshot {
   videoWidth?: number
   videoHeight?: number
   streamInfo?: MediaStreamInfo | null
+  isPreview?: boolean
   nodes?: ProcessingNodeSelection[]
   edges?: ProcessingGraphEdge[] | null
 }
 export interface WebPlayerOpen {
-  videoId: string; partId: string; quality: number; audioQuality?: number; allowFlac?: boolean
+  videoId: string; partId: string; quality: number; audioQuality?: number; allowFlac?: boolean; epId?: number
   positionMs?: number; autoplay?: boolean; nodes?: ProcessingNodeSelection[]; edges?: ProcessingGraphEdge[] | null
 }
 export interface WebPlayerMethods {

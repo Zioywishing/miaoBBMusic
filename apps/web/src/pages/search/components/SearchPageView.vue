@@ -7,6 +7,7 @@ import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
 import SearchUserCard from '@/pages/search/components/SearchUserCard.vue'
 import type { SearchPageViewModel } from '@/pages/search/types'
 import type { SearchDuration, SearchOrder, SearchTab } from '@/types/app'
+import { parseBilibiliLiveInput } from '@/utils/bilibiliUrl'
 
 const SEARCH_TABS = [
   { value: 'video', label: '视频' },
@@ -62,6 +63,14 @@ const isIdle = computed(() => activeStatus.value === 'idle')
 const showDiscovery = computed(() => Boolean(props.model.showSearchDiscovery))
 const showTypeTabs = computed(() => !isIdle.value || props.model.query.trim().length > 0)
 const activeHasMore = computed(() => (props.model.activeTab === 'user' ? props.model.userHasMore : props.model.hasMore))
+const showSuggestions = computed(
+  () => Boolean(
+    props.model.suggestOpen
+    && props.model.suggestions.length
+    && !props.model.quickJump
+    && !parseBilibiliLiveInput(props.model.query),
+  ),
+)
 
 const infinite = useInfiniteScroll({
   hasMore: () => activeHasMore.value && activeStatus.value !== 'error',
@@ -82,9 +91,11 @@ function onTabChange(value: string | number) {
 
 function onKeydown(event: KeyboardEvent) {
   if (event.key === 'ArrowDown') {
+    if (!showSuggestions.value) return
     event.preventDefault()
     emit('moveSuggestion', 1)
   } else if (event.key === 'ArrowUp') {
+    if (!showSuggestions.value) return
     event.preventDefault()
     emit('moveSuggestion', -1)
   } else if (event.key === 'Escape') {
@@ -105,7 +116,7 @@ function onKeydown(event: KeyboardEvent) {
           placeholder="搜索视频或 UP 主"
           autocomplete="off"
           role="combobox"
-          :aria-expanded="model.suggestOpen"
+          :aria-expanded="showSuggestions"
           aria-controls="search-suggest-list"
           @update:model-value="emit('queryChange', $event)"
           @focus="emit('focusInput')"
@@ -145,7 +156,7 @@ function onKeydown(event: KeyboardEvent) {
       </button>
 
       <div
-        v-if="model.suggestOpen && model.suggestions.length"
+        v-if="showSuggestions"
         id="search-suggest-list"
         class="suggest-panel"
         role="listbox"
@@ -394,6 +405,13 @@ function onKeydown(event: KeyboardEvent) {
   outline: none;
   box-shadow: none;
   background: transparent;
+}
+.search-input::-webkit-search-cancel-button,
+.search-input::-webkit-search-decoration,
+.search-field :deep(input::-webkit-search-cancel-button),
+.search-field :deep(input::-webkit-search-decoration) {
+  -webkit-appearance: none;
+  appearance: none;
 }
 
 .clear-query-btn {

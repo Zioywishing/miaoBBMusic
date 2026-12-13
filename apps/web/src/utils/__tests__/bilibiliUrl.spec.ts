@@ -6,6 +6,7 @@ import {
   parseBilibiliLiveInput,
   formatTimestampClock,
   parseBilibiliVideoInput,
+  parsePgcEpId,
   parseTimestampSeconds,
 } from '@/utils/bilibiliUrl'
 
@@ -110,5 +111,71 @@ describe('bilibiliUrl', () => {
     expect(parseBilibiliLiveInput('https://live.bilibili.com/p/eden/area-tags')).toBeNull()
     expect(parseBilibiliLiveInput('https://www.bilibili.com/video/BV1xx411c7mD')).toBeNull()
     expect(parseBilibiliLiveInput('https://example.com/21452505')).toBeNull()
+  })
+
+  it('parses bare ep/ss ids and bangumi/play URLs with optional t timestamp (Sprint 15 PGC)', () => {
+    expect(parseBilibiliVideoInput('ep216794')).toEqual({
+      videoId: 'ep216794',
+      idKind: 'ep',
+      partNumber: null,
+      startSeconds: null,
+      label: '打开剧集 ep216794',
+      isUrl: false,
+    })
+
+    expect(parseBilibiliVideoInput('  SS24439  ')).toEqual({
+      videoId: 'ss24439',
+      idKind: 'ss',
+      partNumber: null,
+      startSeconds: null,
+      label: '打开剧集 ss24439',
+      isUrl: false,
+    })
+
+    const epUrl = parseBilibiliVideoInput('https://www.bilibili.com/bangumi/play/ep216794?from_spmid=666.25&t=1m23s')
+    expect(epUrl).toEqual({
+      videoId: 'ep216794',
+      idKind: 'ep',
+      partNumber: null,
+      startSeconds: 83,
+      label: '打开剧集 ep216794（跳至 01:23）',
+      isUrl: true,
+    })
+    expect(buildVideoJumpRoute(epUrl!)).toEqual({
+      path: '/video/ep216794',
+      query: { t: '83' },
+    })
+
+    const ssUrl = parseBilibiliVideoInput('必看纪录片 https://m.bilibili.com/bangumi/play/ss24439/?t=45')
+    expect(ssUrl).toMatchObject({
+      videoId: 'ss24439',
+      idKind: 'ss',
+      partNumber: null,
+      startSeconds: 45,
+      isUrl: true,
+    })
+
+    expect(parseBilibiliVideoInput('bilibili.com/bangumi/play/ep199612')).toMatchObject({
+      videoId: 'ep199612',
+      idKind: 'ep',
+      isUrl: true,
+    })
+
+    expect(parsePgcEpId('EP216794')).toBe(216794)
+    expect(parsePgcEpId('ss24439')).toBeNull()
+    expect(parsePgcEpId('BV16s411j727')).toBeNull()
+
+    expect(parseBilibiliVideoInput('ep0')).toBeNull()
+    expect(parseBilibiliVideoInput('ss0')).toBeNull()
+    expect(parseBilibiliVideoInput('https://www.bilibili.com/cheese/play/ep12345')).toBeNull()
+    expect(parseBilibiliVideoInput('https://example.com/bangumi/play/ep216794')).toBeNull()
+  })
+
+  it('builds canonical /bangumi/play/ep... share URLs for PGC episodes without ?p= (Sprint 15)', () => {
+    expect(buildBilibiliShareUrl('ep216794')).toBe('https://www.bilibili.com/bangumi/play/ep216794')
+    expect(buildBilibiliShareUrl('ep216794', 2, 83.9)).toBe('https://www.bilibili.com/bangumi/play/ep216794?t=83')
+    expect(buildBilibiliShareUrl('ss24439', 1, 0)).toBe('https://www.bilibili.com/bangumi/play/ss24439')
+    expect(buildBilibiliShareUrl('BV16s411j727', 2, 0, 216794)).toBe('https://www.bilibili.com/bangumi/play/ep216794')
+    expect(buildBilibiliShareUrl('BV16s411j727', 2, 95, 216794)).toBe('https://www.bilibili.com/bangumi/play/ep216794?t=95')
   })
 })

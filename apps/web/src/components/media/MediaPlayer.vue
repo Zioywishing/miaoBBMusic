@@ -438,6 +438,8 @@ defineExpose({
           :bookmarks-loading="vm.bookmarksLoading"
           :bookmark-saving="vm.bookmarkSaving"
           :bookmark-error="vm.bookmarkError"
+          :enable-player-gestures="vm.enablePlayerGestures"
+          :is-preview="vm.isPreview"
           @back="back"
           @retry="actions.retryPlayback"
           @toggle="actions.togglePlayback"

@@ -108,6 +108,7 @@ impl SourceAdapter for Sprint13MockSource {
             stats: Some(VideoStats::default()),
             relation: Some(VideoRelation::default()),
             season: None,
+            pgc: None,
         })
     }
 
@@ -127,6 +128,7 @@ impl SourceAdapter for Sprint13MockSource {
             cookie_header: None,
             bytes: Some(b"OFFLINE_VIDEO_BYTES".to_vec()),
             quality,
+            referer: None,
         })
     }
 
@@ -150,6 +152,7 @@ impl SourceAdapter for Sprint13MockSource {
                 cookie_header: None,
                 bytes: Some(b"OFFLINE_VIDEO_BYTES".to_vec()),
                 quality,
+                referer: None,
             },
             audio: Some(PlayableStream {
                 url: String::new(),
@@ -158,6 +161,7 @@ impl SourceAdapter for Sprint13MockSource {
                 cookie_header: None,
                 bytes: Some(b"OFFLINE_AUDIO_BYTES".to_vec()),
                 quality: 30280,
+                referer: None,
             }),
             selection: miaobb_contracts::generated::MediaQualitySelection {
                 video_quality: quality,
@@ -166,6 +170,7 @@ impl SourceAdapter for Sprint13MockSource {
                 audio_qualities: vec![30280],
             },
             stream_info: None,
+            is_preview: false,
         })
     }
 

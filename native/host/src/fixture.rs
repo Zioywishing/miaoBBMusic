@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use miaobb_native_core::domain::catalog::{
@@ -9,13 +10,15 @@ use miaobb_native_core::domain::catalog::{
     FollowingVideoItem, HotSearchItem, InteractResult, LiveDanmuHost, LiveDanmuInfo, LivePlayInfo,
     LiveQualityOption, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MessageItem, MessageTarget,
     MessagesPage,
-    MessagesUnread, SearchPage, SearchUserItem, SearchUsersPage, SpaceCollectionArchivesPage,
-    SpaceCollectionSummary, SpaceCollectionsPage, SpaceProfile, SpaceVideosPage, SubtitleCue,
-    SubtitleTrack, SubtitleTracksPage, VideoChapter, VideoDetail, VideoPart, VideoRelation,
-    VideoSeason, VideoSeasonEpisode, VideoSeasonSection, VideoShotData, VideoStats, VideoSummary,
-    VideoTag, WatchLaterItem, WatchLaterPage,
+    MessagesUnread, PgcMeta, SearchPage, SearchUserItem, SearchUsersPage,
+    SpaceCollectionArchivesPage, SpaceCollectionSummary, SpaceCollectionsPage, SpaceProfile,
+    SpaceVideosPage, SubtitleCue, SubtitleTrack, SubtitleTracksPage, VideoChapter, VideoDetail,
+    VideoPart, VideoRelation, VideoSeason, VideoSeasonEpisode, VideoSeasonSection, VideoShotData,
+    VideoStats, VideoSummary, VideoTag, WatchLaterItem, WatchLaterPage,
 };
-use miaobb_native_core::infrastructure::bilibili::QrLogin;
+use miaobb_native_core::infrastructure::bilibili::{
+    BilibiliError, QrLogin, parse_pgc_ep_id, parse_pgc_season_id,
+};
 
 use crate::source::{
     AUDIO_QUALITY_FLAC, AUDIO_QUALITY_HIGH_AAC, AUDIO_QUALITY_MED_AAC, AUDIO_QUALITY_STD_AAC,
@@ -25,6 +28,68 @@ use crate::source::{
 
 pub struct FixtureSource {
     media: Option<std::path::PathBuf>,
+    pgc_following: Mutex<HashSet<u64>>,
+    cloud_folders: Mutex<Vec<CloudFavoriteFolder>>,
+    next_cloud_folder_id: Mutex<u64>,
+}
+
+impl FixtureSource {
+    fn new(media: Option<std::path::PathBuf>) -> Self {
+        let (_, default_items) = fixture_cloud_folder_items(3_709_891_227);
+        let (_, private_items) = fixture_cloud_folder_items(3_709_891_228);
+        Self {
+            media,
+            pgc_following: Mutex::new(HashSet::new()),
+            cloud_folders: Mutex::new(vec![
+                CloudFavoriteFolder {
+                    id: 3_709_891_227,
+                    fid: 37_098_912,
+                    mid: "10001".into(),
+                    title: "默认收藏夹".into(),
+                    intro: Some("常用现场歌单".into()),
+                    cover_url: Some("https://i0.hdslb.com/bfs/archive/fixture.jpg".into()),
+                    media_count: default_items.len() as u64,
+                    attr: 0,
+                    is_private: false,
+                    is_default: true,
+                    fav_state: false,
+                    ownership: "created".into(),
+                    owner_name: None,
+                },
+                CloudFavoriteFolder {
+                    id: 3_709_891_228,
+                    fid: 37_098_913,
+                    mid: "10001".into(),
+                    title: "深夜不插电".into(),
+                    intro: Some("私密歌单".into()),
+                    cover_url: Some("https://i0.hdslb.com/bfs/archive/fixture.jpg".into()),
+                    media_count: private_items.len() as u64,
+                    attr: 3,
+                    is_private: true,
+                    is_default: false,
+                    fav_state: false,
+                    ownership: "created".into(),
+                    owner_name: None,
+                },
+                CloudFavoriteFolder {
+                    id: 3_900_000_001,
+                    fid: 39_000_000,
+                    mid: "20088".into(),
+                    title: "公开古典音乐收藏".into(),
+                    intro: Some("订阅的他人的公开收藏夹".into()),
+                    cover_url: Some("https://i0.hdslb.com/bfs/archive/fixture.jpg".into()),
+                    media_count: 6,
+                    attr: 0,
+                    is_private: false,
+                    is_default: false,
+                    fav_state: false,
+                    ownership: "collected".into(),
+                    owner_name: Some("古典乐策展人".into()),
+                },
+            ]),
+            next_cloud_folder_id: Mutex::new(3_709_891_300),
+        }
+    }
 }
 
 fn videos() -> Vec<VideoSummary> {
@@ -101,6 +166,290 @@ impl SourceAdapter for FixtureSource {
 
     async fn detail(&self, video_id: &str) -> Result<VideoDetail, SourceError> {
         let trimmed = video_id.trim();
+        let is_pgc_doc = trimmed.eq_ignore_ascii_case("ep216794")
+            || trimmed.eq_ignore_ascii_case("ep216795")
+            || trimmed.eq_ignore_ascii_case("ss24439")
+            || trimmed == "BV16s411j727";
+        let is_pgc_vip = trimmed.eq_ignore_ascii_case("ep199612")
+            || trimmed.eq_ignore_ascii_case("ss23850");
+        let is_pgc_old_anime = trimmed.eq_ignore_ascii_case("ep999001");
+
+        if is_pgc_doc || is_pgc_vip || is_pgc_old_anime {
+            let following_set = self.pgc_following.lock().unwrap();
+            if is_pgc_doc {
+                let ep_id = if trimmed.eq_ignore_ascii_case("ep216795") {
+                    216_795
+                } else {
+                    216_794
+                };
+                let cid = if ep_id == 216_795 { 44_308_002 } else { 44_308_001 };
+                let ep_title = if ep_id == 216_795 {
+                    "第2集 暗黑料理"
+                } else {
+                    "第1集 无肉不欢"
+                };
+                let following = following_set.contains(&24_439);
+                let bvid = if trimmed == "BV16s411j727" {
+                    "BV16s411j727".to_owned()
+                } else if ep_id == 216_795 {
+                    "BV16s411j728".to_owned()
+                } else {
+                    "BV16s411j727".to_owned()
+                };
+                return Ok(VideoDetail {
+                    summary: VideoSummary {
+                        bvid,
+                        title: format!("《人生一串》{ep_title}"),
+                        creator: "哔哩哔哩纪录片".into(),
+                        duration_ms: 1_869_000,
+                        play_count: 142_000_000,
+                        cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                        aid: Some(25_241_484),
+                        author_id: Some("7584632".into()),
+                        author_avatar: Some("https://i0.hdslb.com/fixture-avatar.jpg".into()),
+                        danmaku_count: Some(580_000),
+                        pubdate: Some(1_529_492_400),
+                        rcmd_reason: None,
+                        editorial_note: None,
+                    },
+                    description: "市井烟火气，最抚凡人心。".into(),
+                    parts: vec![VideoPart {
+                        cid,
+                        page: 1,
+                        title: ep_title.into(),
+                        duration_ms: 1_869_000,
+                    }],
+                    aid: Some(25_241_484),
+                    author_id: Some("7584632".into()),
+                    author_avatar: Some("https://i0.hdslb.com/fixture-avatar.jpg".into()),
+                    pubdate: Some(1_529_492_400),
+                    stats: Some(VideoStats {
+                        view: 142_000_000,
+                        like: 2_300_000,
+                        coin: 850_000,
+                        favorite: 4_100_000,
+                        reply: 98_000,
+                        danmaku: 580_000,
+                        share: 310_000,
+                    }),
+                    relation: Some(VideoRelation {
+                        liked: false,
+                        coined: 0,
+                        favorited: false,
+                        following,
+                    }),
+                    season: Some(VideoSeason {
+                        season_id: 24_439,
+                        title: "人生一串".into(),
+                        cover_url: Some("https://i0.hdslb.com/bfs/archive/fixture.jpg".into()),
+                        ep_count: 3,
+                        sections: vec![
+                            VideoSeasonSection {
+                                section_id: 0,
+                                title: "正片".into(),
+                                episodes: vec![
+                                    VideoSeasonEpisode {
+                                        ep_id: 216_794,
+                                        aid: 25_241_484,
+                                        bvid: "BV16s411j727".into(),
+                                        cid: 44_308_001,
+                                        title: "第1集 无肉不欢".into(),
+                                        duration_ms: 1_869_000,
+                                        cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg"
+                                            .into(),
+                                        badge: None,
+                                        is_pgc: true,
+                                    },
+                                    VideoSeasonEpisode {
+                                        ep_id: 216_795,
+                                        aid: 25_241_485,
+                                        bvid: "BV16s411j728".into(),
+                                        cid: 44_308_002,
+                                        title: "第2集 暗黑料理".into(),
+                                        duration_ms: 1_845_000,
+                                        cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg"
+                                            .into(),
+                                        badge: Some("限免".into()),
+                                        is_pgc: true,
+                                    },
+                                ],
+                            },
+                            VideoSeasonSection {
+                                section_id: 301,
+                                title: "预告与花絮".into(),
+                                episodes: vec![VideoSeasonEpisode {
+                                    ep_id: 216_799,
+                                    aid: 25_241_499,
+                                    bvid: "BV16s411j799".into(),
+                                    cid: 44_308_099,
+                                    title: "终极预告".into(),
+                                    duration_ms: 95_000,
+                                    cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                                    badge: Some("预告".into()),
+                                    is_pgc: true,
+                                }],
+                            },
+                        ],
+                    }),
+                    pgc: Some(PgcMeta {
+                        season_id: 24_439,
+                        ep_id,
+                        media_id: 102_392,
+                        season_type: 3,
+                        season_title: "人生一串".into(),
+                        ep_title: ep_title.into(),
+                        badge: None,
+                        publish_status: "已完结, 全6集".into(),
+                        rating_score: Some("9.8".into()),
+                        following,
+                        is_preview: false,
+                        can_interact: true,
+                    }),
+                });
+            }
+            if is_pgc_vip {
+                let following = following_set.contains(&23_850);
+                return Ok(VideoDetail {
+                    summary: VideoSummary {
+                        bvid: "BV1VIP199612".into(),
+                        title: "《经典番剧》第1话 序章".into(),
+                        creator: "哔哩哔哩番剧".into(),
+                        duration_ms: 1_440_000,
+                        play_count: 8_800_000,
+                        cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                        aid: Some(25_000_001),
+                        author_id: Some("928123".into()),
+                        author_avatar: Some("https://i0.hdslb.com/fixture-avatar.jpg".into()),
+                        danmaku_count: Some(92_000),
+                        pubdate: Some(1_520_000_000),
+                        rcmd_reason: None,
+                        editorial_note: None,
+                    },
+                    description: "大会员专享番剧，支持试看前段。".into(),
+                    parts: vec![VideoPart {
+                        cid: 40_199_612,
+                        page: 1,
+                        title: "第1话 序章".into(),
+                        duration_ms: 1_440_000,
+                    }],
+                    aid: Some(25_000_001),
+                    author_id: Some("928123".into()),
+                    author_avatar: Some("https://i0.hdslb.com/fixture-avatar.jpg".into()),
+                    pubdate: Some(1_520_000_000),
+                    stats: Some(VideoStats {
+                        view: 8_800_000,
+                        like: 320_000,
+                        coin: 110_000,
+                        favorite: 620_000,
+                        reply: 12_000,
+                        danmaku: 92_000,
+                        share: 24_000,
+                    }),
+                    relation: Some(VideoRelation {
+                        liked: false,
+                        coined: 0,
+                        favorited: false,
+                        following,
+                    }),
+                    season: Some(VideoSeason {
+                        season_id: 23_850,
+                        title: "经典番剧".into(),
+                        cover_url: Some("https://i0.hdslb.com/bfs/archive/fixture.jpg".into()),
+                        ep_count: 1,
+                        sections: vec![VideoSeasonSection {
+                            section_id: 0,
+                            title: "正片".into(),
+                            episodes: vec![VideoSeasonEpisode {
+                                ep_id: 199_612,
+                                aid: 25_000_001,
+                                bvid: "BV1VIP199612".into(),
+                                cid: 40_199_612,
+                                title: "第1话 序章".into(),
+                                duration_ms: 1_440_000,
+                                cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                                badge: Some("会员".into()),
+                                is_pgc: true,
+                            }],
+                        }],
+                    }),
+                    pgc: Some(PgcMeta {
+                        season_id: 23_850,
+                        ep_id: 199_612,
+                        media_id: 100_850,
+                        season_type: 1,
+                        season_title: "经典番剧".into(),
+                        ep_title: "第1话 序章".into(),
+                        badge: Some("会员".into()),
+                        publish_status: "已完结, 全12话".into(),
+                        rating_score: Some("9.5".into()),
+                        following,
+                        is_preview: true,
+                        can_interact: true,
+                    }),
+                });
+            }
+            // Old anime with aid == 0 (can_interact = false)
+            let following = following_set.contains(&99_900);
+            return Ok(VideoDetail {
+                summary: VideoSummary {
+                    bvid: "ep999001".into(),
+                    title: "《怀旧经典老番》第1话".into(),
+                    creator: "哔哩哔哩番剧".into(),
+                    duration_ms: 1_400_000,
+                    play_count: 500_000,
+                    cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                    aid: None,
+                    author_id: None,
+                    author_avatar: None,
+                    danmaku_count: Some(12_000),
+                    pubdate: Some(1_300_000_000),
+                    rcmd_reason: None,
+                    editorial_note: None,
+                },
+                description: "无独立 aid 的经典番剧。".into(),
+                parts: vec![VideoPart {
+                    cid: 99_900_001,
+                    page: 1,
+                    title: "第1话".into(),
+                    duration_ms: 1_400_000,
+                }],
+                aid: None,
+                author_id: None,
+                author_avatar: None,
+                pubdate: Some(1_300_000_000),
+                stats: Some(VideoStats {
+                    view: 500_000,
+                    like: 0,
+                    coin: 0,
+                    favorite: 45_000,
+                    reply: 0,
+                    danmaku: 12_000,
+                    share: 1_200,
+                }),
+                relation: Some(VideoRelation {
+                    liked: false,
+                    coined: 0,
+                    favorited: false,
+                    following,
+                }),
+                season: None,
+                pgc: Some(PgcMeta {
+                    season_id: 99_900,
+                    ep_id: 999_001,
+                    media_id: 99_900,
+                    season_type: 1,
+                    season_title: "怀旧经典老番".into(),
+                    ep_title: "第1话".into(),
+                    badge: None,
+                    publish_status: "已完结".into(),
+                    rating_score: None,
+                    following,
+                    is_preview: false,
+                    can_interact: false,
+                }),
+            });
+        }
+
         let parsed_aid = if trimmed.len() > 2 && trimmed.as_bytes()[..2].eq_ignore_ascii_case(b"av")
         {
             trimmed[2..].parse::<u64>().ok()
@@ -129,6 +478,7 @@ impl SourceAdapter for FixtureSource {
             }),
             relation: Some(VideoRelation::default()),
             season: Some(fixture_season()),
+            pgc: None,
             summary,
             description: "通过生产 Native Host Fixture Source 返回的详情。".into(),
             parts: (0_usize..4)
@@ -159,6 +509,7 @@ impl SourceAdapter for FixtureSource {
                 backup_urls: Vec::new(),
                 content_type: "video/mp4".into(),
                 cookie_header: None,
+                referer: None,
                 bytes: Some(std::fs::read(path)?),
                 quality: 64,
             });
@@ -168,6 +519,7 @@ impl SourceAdapter for FixtureSource {
             backup_urls: Vec::new(),
             content_type: "audio/wav".into(),
             cookie_header: None,
+            referer: None,
             bytes: Some(fixture_wav()),
             quality: 64,
         })
@@ -252,7 +604,67 @@ impl SourceAdapter for FixtureSource {
                 audio_codec_label: audio_codec_label.into(),
                 audio_bitrate_kbps,
             }),
+            is_preview: false,
         })
+    }
+
+    async fn playback_sources_for_request(
+        &self,
+        video_id: &str,
+        part_id: &str,
+        quality: u32,
+        audio_quality: Option<u32>,
+        allow_flac: bool,
+        allow_hevc: bool,
+        ep_id: Option<u64>,
+    ) -> Result<PlaybackSources, SourceError> {
+        let trimmed = video_id.trim();
+        if trimmed == "BV1CHEESE001" {
+            return Err(SourceError::Bilibili(BilibiliError::Api {
+                code: -404,
+                message: "PLAYBACK_CHEESE_UNSUPPORTED: B 站课堂内容暂不支持站内播放".into(),
+            }));
+        }
+        let mut sources = self
+            .playback_sources_with_codecs(
+                video_id,
+                part_id,
+                quality,
+                audio_quality,
+                allow_flac,
+                allow_hevc,
+            )
+            .await?;
+        let resolved_ep = ep_id
+            .filter(|&v| v > 0)
+            .or_else(|| parse_pgc_ep_id(trimmed))
+            .or_else(|| match parse_pgc_season_id(trimmed) {
+                Some(24_439) => Some(216_794),
+                Some(23_850) => Some(199_612),
+                _ => None,
+            })
+            .or_else(|| (trimmed == "BV16s411j727").then_some(216_794));
+        if let Some(ep) = resolved_ep {
+            let referer = format!("https://www.bilibili.com/bangumi/play/ep{ep}");
+            sources.video.referer = Some(referer.clone());
+            if let Some(audio) = sources.audio.as_mut() {
+                audio.referer = Some(referer);
+            }
+            if ep == 199_612 {
+                sources.is_preview = true;
+            }
+        }
+        Ok(sources)
+    }
+
+    async fn pgc_follow(&self, season_id: u64, follow: bool) -> Result<bool, SourceError> {
+        let mut set = self.pgc_following.lock().unwrap();
+        if follow {
+            set.insert(season_id);
+        } else {
+            set.remove(&season_id);
+        }
+        Ok(follow)
     }
 
     async fn download_audio(
@@ -624,37 +1036,23 @@ impl SourceAdapter for FixtureSource {
         up_mid: &str,
         rid: Option<u64>,
     ) -> Result<Vec<CloudFavoriteFolder>, SourceError> {
-        let cover = rid.is_none().then(|| "https://i0.hdslb.com/bfs/archive/fixture.jpg".into());
-        let (_, default_items) = fixture_cloud_folder_items(3_709_891_227);
-        let (_, private_items) = fixture_cloud_folder_items(3_709_891_228);
-        Ok(vec![
-            CloudFavoriteFolder {
-                id: 3_709_891_227,
-                fid: 37_098_912,
-                mid: up_mid.to_owned(),
-                title: "默认收藏夹".into(),
-                intro: Some("常用现场歌单".into()),
-                cover_url: cover.clone(),
-                media_count: default_items.len() as u64,
-                attr: 0,
-                is_private: false,
-                is_default: true,
-                fav_state: rid.is_some(),
-            },
-            CloudFavoriteFolder {
-                id: 3_709_891_228,
-                fid: 37_098_913,
-                mid: up_mid.to_owned(),
-                title: "深夜不插电".into(),
-                intro: Some("私密歌单".into()),
-                cover_url: cover,
-                media_count: private_items.len() as u64,
-                attr: 3,
-                is_private: true,
-                is_default: false,
-                fav_state: false,
-            },
-        ])
+        let folders = self.cloud_folders.lock().unwrap();
+        let is_picker = rid.filter(|&v| v > 0).is_some();
+        Ok(folders
+            .iter()
+            .filter(|folder| !is_picker || folder.ownership == "created")
+            .cloned()
+            .map(|mut folder| {
+                if folder.ownership == "created" {
+                    folder.mid = up_mid.to_owned();
+                }
+                if is_picker {
+                    folder.cover_url = None;
+                    folder.fav_state = folder.is_default;
+                }
+                folder
+            })
+            .collect())
     }
 
     async fn cloud_favorite_resources(
@@ -715,6 +1113,80 @@ impl SourceAdapter for FixtureSource {
             favorited: !add_folder_ids.is_empty(),
             prompt: false,
         })
+    }
+
+    async fn cloud_favorite_create(
+        &self,
+        title: &str,
+        intro: Option<&str>,
+        is_private: bool,
+    ) -> Result<CloudFavoriteFolder, SourceError> {
+        let mut id_guard = self.next_cloud_folder_id.lock().unwrap();
+        let id = *id_guard;
+        *id_guard += 1;
+        let folder = CloudFavoriteFolder {
+            id,
+            fid: id / 100,
+            mid: "10001".into(),
+            title: title.trim().to_owned(),
+            intro: intro
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            cover_url: Some("https://i0.hdslb.com/bfs/archive/fixture.jpg".into()),
+            media_count: 0,
+            attr: if is_private { 3 } else { 2 },
+            is_private,
+            is_default: false,
+            fav_state: false,
+            ownership: "created".into(),
+            owner_name: None,
+        };
+        self.cloud_folders.lock().unwrap().push(folder.clone());
+        Ok(folder)
+    }
+
+    async fn cloud_favorite_edit(
+        &self,
+        folder_id: u64,
+        title: &str,
+        intro: Option<&str>,
+        is_private: bool,
+    ) -> Result<CloudFavoriteFolder, SourceError> {
+        let mut folders = self.cloud_folders.lock().unwrap();
+        let Some(folder) = folders.iter_mut().find(|f| f.id == folder_id) else {
+            return Err(SourceError::Bilibili(BilibiliError::Api {
+                code: -404,
+                message: "收藏夹不存在".into(),
+            }));
+        };
+        folder.title = title.trim().to_owned();
+        folder.intro = intro
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        folder.is_private = is_private;
+        folder.attr = if folder.is_default {
+            if is_private { 1 } else { 0 }
+        } else if is_private {
+            3
+        } else {
+            2
+        };
+        Ok(folder.clone())
+    }
+
+    async fn cloud_favorite_delete(&self, folder_id: u64) -> Result<(), SourceError> {
+        let mut folders = self.cloud_folders.lock().unwrap();
+        let before = folders.len();
+        folders.retain(|f| f.id != folder_id);
+        if folders.len() == before {
+            return Err(SourceError::Bilibili(BilibiliError::Api {
+                code: -404,
+                message: "收藏夹不存在".into(),
+            }));
+        }
+        Ok(())
     }
 
     async fn send_danmaku(
@@ -1454,13 +1926,11 @@ fn fixture_user() -> SourceUser {
 }
 
 pub fn source() -> Arc<dyn SourceAdapter> {
-    Arc::new(FixtureSource { media: None })
+    Arc::new(FixtureSource::new(None))
 }
 
 pub fn source_at(directory: &std::path::Path) -> Arc<dyn SourceAdapter> {
-    Arc::new(FixtureSource {
-        media: Some(directory.join("fixture-media.mp4")),
-    })
+    Arc::new(FixtureSource::new(Some(directory.join("fixture-media.mp4"))))
 }
 
 fn fixture_season() -> VideoSeason {
@@ -1483,6 +1953,8 @@ fn fixture_season() -> VideoSeason {
                         title: all[0].title.clone(),
                         duration_ms: all[0].duration_ms,
                         cover_url: all[0].cover_url.clone(),
+                        badge: None,
+                        is_pgc: false,
                     },
                     VideoSeasonEpisode {
                         ep_id: 2,
@@ -1492,6 +1964,8 @@ fn fixture_season() -> VideoSeason {
                         title: all[1].title.clone(),
                         duration_ms: all[1].duration_ms,
                         cover_url: all[1].cover_url.clone(),
+                        badge: None,
+                        is_pgc: false,
                     },
                 ],
             },
@@ -1507,6 +1981,8 @@ fn fixture_season() -> VideoSeason {
                         title: all[2].title.clone(),
                         duration_ms: all[2].duration_ms,
                         cover_url: all[2].cover_url.clone(),
+                        badge: None,
+                        is_pgc: false,
                     },
                     VideoSeasonEpisode {
                         ep_id: 4,
@@ -1516,6 +1992,8 @@ fn fixture_season() -> VideoSeason {
                         title: all[3].title.clone(),
                         duration_ms: all[3].duration_ms,
                         cover_url: all[3].cover_url.clone(),
+                        badge: None,
+                        is_pgc: false,
                     },
                 ],
             },

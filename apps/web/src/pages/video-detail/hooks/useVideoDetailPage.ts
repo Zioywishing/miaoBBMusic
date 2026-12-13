@@ -1,15 +1,21 @@
 import { computed, getCurrentInstance, getCurrentScope, onBeforeUnmount, onDeactivated, onScopeDispose, ref, toValue, watch, type MaybeRefOrGetter } from 'vue'
 import type { NativeServices } from '@/services/NativeServices'
-import type {
-  FavoriteTreeNode,
-  VideoCardModel,
-  VideoDetailModel,
-  VideoPartModel,
-  VideoRelationModel,
-  VideoStatsModel,
-  VideoTag,
+import {
+  AppError,
+  type FavoriteTreeNode,
+  type PgcMeta,
+  type VideoCardModel,
+  type VideoDetailModel,
+  type VideoPartModel,
+  type VideoRelationModel,
+  type VideoStatsModel,
+  type VideoTag,
 } from '@/types/app'
-import type { FavoriteFolderOption, VideoDetailViewModel } from '@/pages/video-detail/types'
+import type {
+  FavoriteFolderOption,
+  VideoDetailErrorKind,
+  VideoDetailViewModel,
+} from '@/pages/video-detail/types'
 import { useFavoriteStore } from '@/stores/favorites'
 import { useHistoryStore } from '@/stores/history'
 import { useMediaStore } from '@/stores/media'
@@ -44,6 +50,9 @@ export function useVideoDetailPage(
   const favoritePending = ref(false)
   const message = ref('')
   const playError = ref(false)
+  const playErrorKind = ref<VideoDetailErrorKind>('network')
+  const playErrorRetryable = ref(true)
+  const loadErrorKind = ref<VideoDetailErrorKind>('network')
   const detail = ref<VideoDetailModel | null>(null)
   const status = ref<'loading' | 'ready' | 'error'>('loading')
   const related = ref<VideoCardModel[]>([])
@@ -222,6 +231,7 @@ export function useVideoDetailPage(
     if (subtitlesStore.cid === cidKey && (subtitlesStore.status === 'ready' || subtitlesStore.status === 'empty')) {
       return
     }
+    const requestedId = toValue(videoId)
     const intent = ++subtitlesIntent
     subtitlesStore.beginTracks(cidKey)
     try {
@@ -231,7 +241,7 @@ export function useVideoDetailPage(
         aid: video.aid ?? undefined,
         partId: partId || video.parts[0]?.partId || undefined,
       })
-      if (disposed || intent !== subtitlesIntent || video.videoId !== toValue(videoId)) return
+      if (disposed || intent !== subtitlesIntent || requestedId !== toValue(videoId)) return
       const chosen = subtitlesStore.setTracks(cidKey, result.tracks, result.needLogin)
       if (chosen && subtitlesStore.cuesStatus === 'idle' && typeof services.subtitles.load === 'function') {
         subtitlesStore.beginCues()
@@ -241,7 +251,7 @@ export function useVideoDetailPage(
             cid: result.cid || cidKey,
             trackId: chosen.id,
           })
-          if (disposed || intent !== subtitlesIntent || video.videoId !== toValue(videoId)) return
+          if (disposed || intent !== subtitlesIntent || requestedId !== toValue(videoId)) return
           subtitlesStore.setCues(chosen.subtitleUrl, loaded.cues)
         } catch {
           if (!disposed && intent === subtitlesIntent) {
@@ -250,7 +260,7 @@ export function useVideoDetailPage(
         }
       }
     } catch {
-      if (!disposed && intent === subtitlesIntent && video.videoId === toValue(videoId)) {
+      if (!disposed && intent === subtitlesIntent && requestedId === toValue(videoId)) {
         subtitlesStore.failTracks('字幕加载失败，请稍后重试')
       }
     }
@@ -289,6 +299,12 @@ export function useVideoDetailPage(
     autoplayAttempted = false
     playbackStarted.value = false
     playPending.value = ''
+    playError.value = false
+    playErrorKind.value = 'network'
+    playErrorRetryable.value = true
+    loadErrorKind.value = 'network'
+    message.value = ''
+    detail.value = null
     status.value = 'loading'
     tagsIntent++
     tags.value = tagsByVideo.get(id) ?? []
@@ -311,8 +327,11 @@ export function useVideoDetailPage(
           ? playerStore.session.partId
           : (requestedPartId || result.parts[0]?.partId)
       void loadSubtitles(result, initialPartId)
-    } catch {
-      if (!disposed && intent === loadIntent && id === toValue(videoId)) status.value = 'error'
+    } catch (caught) {
+      if (!disposed && intent === loadIntent && id === toValue(videoId)) {
+        loadErrorKind.value = classifyPlaybackError(caught).kind
+        status.value = 'error'
+      }
     }
   }
 
@@ -359,10 +378,13 @@ export function useVideoDetailPage(
       if (detail.value) {
         void loadSubtitles(detail.value, partId)
       }
-    } catch {
+    } catch (caught) {
       if (!disposed && intent === playIntent) {
+        const classified = classifyPlaybackError(caught)
         playError.value = true
-        message.value = '暂时无法开始播放，请重试。'
+        playErrorKind.value = classified.kind
+        playErrorRetryable.value = classified.retryable
+        message.value = classified.message
       }
     } finally {
       if (intent === playIntent) playPending.value = ''
@@ -512,9 +534,9 @@ export function useVideoDetailPage(
         : (current.parts[0]?.partId ?? '')
     const matchedPart = current.parts.find((part) => part.partId === partId)
     queueStore.enqueue({
-      videoId: current.videoId,
+      videoId: current.pgc?.epId ? `ep${current.pgc.epId}` : current.videoId,
       partId,
-      title: current.title,
+      title: dedupePgcTitle(current.title, current.pgc),
       authorName: current.authorName,
       authorId: current.authorId ?? null,
       coverId: current.coverId,
@@ -553,6 +575,20 @@ export function useVideoDetailPage(
     }
   }
 
+  function syncPgcFollow(following: boolean) {
+    if (!detail.value?.pgc) return
+    detail.value = {
+      ...detail.value,
+      pgc: {
+        ...detail.value.pgc,
+        following,
+      },
+      relation: detail.value.relation
+        ? { ...detail.value.relation, following }
+        : { liked: false, coined: 0, favorited: false, following },
+    }
+  }
+
   return {
     vm: computed(() => {
       const id = toValue(videoId)
@@ -587,6 +623,9 @@ export function useVideoDetailPage(
         playbackStarted: playbackStarted.value,
         playPending: playPending.value,
         playError: playError.value,
+        playErrorKind: playErrorKind.value,
+        playErrorRetryable: playErrorRetryable.value,
+        loadErrorKind: loadErrorKind.value,
         favoritePending: favoritePending.value,
         message: message.value,
         favoriteDialogOpen: favoriteDialogOpen.value,
@@ -638,8 +677,54 @@ export function useVideoDetailPage(
       resumeFromHistory,
       dismissResume,
       syncRelation,
+      syncPgcFollow,
     },
   }
+}
+
+function classifyPlaybackError(caught: unknown): {
+  kind: VideoDetailErrorKind
+  message: string
+  retryable: boolean
+} {
+  const raw =
+    caught instanceof AppError
+      ? `${caught.code} ${caught.message}`
+      : caught instanceof Error
+        ? caught.message
+        : String(caught ?? '')
+  if (raw.includes('PLAYBACK_CHEESE_UNSUPPORTED') || raw.includes('课堂')) {
+    return { kind: 'cheese', message: 'B 站课堂内容暂不支持站内播放', retryable: false }
+  }
+  if (
+    raw.includes('PLAYBACK_REGION_RESTRICTED') ||
+    raw.includes('PLAYBACK_PGC_GEO_BLOCKED') ||
+    raw.includes('-10403')
+  ) {
+    return { kind: 'region', message: '当前地区暂无播放版权', retryable: false }
+  }
+  if (
+    raw.includes('PLAYBACK_PGC_VIP_ONLY') ||
+    raw.includes('PLAYBACK_VIP_OR_CHARGING_REQUIRED')
+  ) {
+    return { kind: 'vip', message: '该剧集为大会员专享，暂无法播放', retryable: false }
+  }
+  return { kind: 'network', message: '暂时无法开始播放，请重试。', retryable: true }
+}
+
+function dedupePgcTitle(title: string, pgc?: PgcMeta | null): string {
+  const trimmed = title.trim()
+  if (!pgc) return trimmed
+  const season = pgc.seasonTitle?.trim() ?? ''
+  if (!season) return trimmed
+  const wrapped = `《${season}》`
+  if (trimmed.startsWith(`${wrapped}${wrapped}`)) {
+    return trimmed.slice(wrapped.length)
+  }
+  if (trimmed.startsWith(`${wrapped} ${wrapped}`)) {
+    return trimmed.slice(wrapped.length + 1)
+  }
+  return trimmed
 }
 
 function mapDetail(detail: VideoDetailModel): VideoDetailViewModel {
@@ -647,7 +732,7 @@ function mapDetail(detail: VideoDetailModel): VideoDetailViewModel {
     videoId: detail.videoId,
     bvid: detail.bvid,
     aid: detail.aid ?? null,
-    title: detail.title,
+    title: dedupePgcTitle(detail.title, detail.pgc),
     coverUrl: detail.coverId,
     authorId: detail.authorId ?? null,
     authorName: detail.authorName,
@@ -668,6 +753,7 @@ function mapDetail(detail: VideoDetailModel): VideoDetailViewModel {
     stats: detail.stats ?? null,
     relation: detail.relation ?? null,
     season: detail.season ?? null,
+    pgc: detail.pgc ?? null,
   }
 }
 

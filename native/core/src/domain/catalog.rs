@@ -52,6 +52,34 @@ pub struct VideoPart {
     pub duration_ms: u64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PgcMeta {
+    pub season_id: u64,
+    pub ep_id: u64,
+    #[serde(default)]
+    pub media_id: u64,
+    /// 1=番剧, 2=电影, 3=纪录片, 4=国创, 5=电视剧, 7=综艺
+    #[serde(default)]
+    pub season_type: u32,
+    #[serde(default)]
+    pub season_title: String,
+    #[serde(default)]
+    pub ep_title: String,
+    #[serde(default)]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub publish_status: String,
+    #[serde(default)]
+    pub rating_score: Option<String>,
+    #[serde(default)]
+    pub following: bool,
+    #[serde(default)]
+    pub is_preview: bool,
+    #[serde(default)]
+    pub can_interact: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VideoDetail {
     pub summary: VideoSummary,
@@ -64,6 +92,7 @@ pub struct VideoDetail {
     pub stats: Option<VideoStats>,
     pub relation: Option<VideoRelation>,
     pub season: Option<VideoSeason>,
+    pub pgc: Option<PgcMeta>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -207,19 +236,34 @@ pub struct HotSearchItem {
     pub position: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+fn default_cloud_folder_ownership() -> String {
+    "created".into()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudFavoriteFolder {
     pub id: u64,
     pub fid: u64,
     pub mid: String,
     pub title: String,
+    #[serde(default)]
     pub intro: Option<String>,
+    #[serde(default)]
     pub cover_url: Option<String>,
+    #[serde(default)]
     pub media_count: u64,
+    #[serde(default)]
     pub attr: u32,
+    #[serde(default)]
     pub is_private: bool,
+    #[serde(default)]
     pub is_default: bool,
+    #[serde(default)]
     pub fav_state: bool,
+    #[serde(default = "default_cloud_folder_ownership")]
+    pub ownership: String,
+    #[serde(default)]
+    pub owner_name: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -345,6 +389,8 @@ pub struct VideoSeasonEpisode {
     pub title: String,
     pub duration_ms: u64,
     pub cover_url: String,
+    pub badge: Option<String>,
+    pub is_pgc: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -154,10 +154,12 @@ html, body {
   border-color: var(--border-strong);
 }
 
-.ui-field:focus {
+.ui-field:focus,
+.ui-field:focus-visible {
   outline: none;
   border-color: var(--focus);
   background: var(--surface-1);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus) 25%, transparent);
 }
 
 .ui-field:disabled {
@@ -171,7 +173,6 @@ html, body {
 /* ── Focus Visible Rings ──────────────────────────────────────────────── */
 .ui-button:focus-visible,
 .ui-icon-button:focus-visible,
-.ui-field:focus-visible,
 .ui-select-trigger:focus-visible,
 .ui-segment:focus-visible,
 .ui-accordion-trigger:focus-visible,

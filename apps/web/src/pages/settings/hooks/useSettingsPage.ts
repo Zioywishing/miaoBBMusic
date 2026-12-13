@@ -368,6 +368,7 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
         showLiveNav: s.showLiveNav,
         showDownloadsNav: s.showDownloadsNav,
         syncCloudHistory: s.syncCloudHistory,
+        enablePlayerGestures: s.enablePlayerGestures ?? true,
         mobileNavPosition: s.mobileNavPosition,
         preferredVideoQuality: s.preferredVideoQuality,
         preferredAudioQuality: s.preferredAudioQuality,

@@ -6,6 +6,7 @@ import {
   Check,
   Clock,
   Coins,
+  Heart,
   Link2,
   ListPlus,
   MoreHorizontal,
@@ -22,7 +23,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useSettingsStore } from '@/stores/settings'
 import { usePlayerStore } from '@/stores/player'
 import { useWatchLaterStore } from '@/stores/watchLater'
-import { AppError, type VideoRelationModel, type VideoStatsModel } from '@/types/app'
+import { AppError, type PgcMeta, type VideoRelationModel, type VideoStatsModel } from '@/types/app'
 import { buildBilibiliShareUrl, formatTimestampClock } from '@/utils/bilibiliUrl'
 import type { WatchLaterItem } from '@/types/watchLater'
 
@@ -42,6 +43,7 @@ const props = withDefaults(
     pubdate?: number | null
     stats?: VideoStatsModel | null
     relation?: VideoRelationModel | null
+    pgc?: PgcMeta | null
     alreadyFavorite: boolean
     disabled?: boolean
   }>(),
@@ -58,6 +60,7 @@ const props = withDefaults(
     pubdate: null,
     stats: null,
     relation: null,
+    pgc: null,
     disabled: false,
   },
 )
@@ -67,6 +70,7 @@ const emit = defineEmits<{
   addQueue: []
   openSpace: [mid: string]
   relationChange: [relation: VideoRelationModel, stats: VideoStatsModel | null]
+  pgcFollowChange: [following: boolean]
 }>()
 
 const services = useServices()
@@ -115,14 +119,14 @@ function syncFromProps() {
   liked.value = Boolean(props.relation?.liked)
   coined.value = props.relation?.coined ?? 0
   favorited.value = Boolean(props.relation?.favorited)
-  following.value = Boolean(props.relation?.following)
+  following.value = props.pgc ? Boolean(props.pgc.following) : Boolean(props.relation?.following)
   likeCount.value = props.stats?.like ?? 0
   coinCount.value = props.stats?.coin ?? 0
   favoriteCount.value = props.stats?.favorite ?? 0
 }
 
 watch(
-  () => [props.videoId, props.relation, props.stats] as const,
+  () => [props.videoId, props.relation, props.stats, props.pgc?.seasonId, props.pgc?.following] as const,
   () => {
     syncFromProps()
   },
@@ -176,11 +180,61 @@ watch(moreMenuOpen, (open) => {
   }
 })
 
+const isPgc = computed(() => Boolean(props.pgc))
+const canAidInteract = computed(() => !props.pgc || props.pgc.canInteract)
+const pgcFollowVerb = computed(() =>
+  props.pgc && (props.pgc.seasonType === 1 || props.pgc.seasonType === 4) ? '追番' : '追剧',
+)
+const pgcTypeLabel = computed(() => {
+  switch (props.pgc?.seasonType) {
+    case 1:
+      return '番剧'
+    case 2:
+      return '电影'
+    case 3:
+      return '纪录片'
+    case 4:
+      return '国创'
+    case 5:
+      return '电视剧'
+    case 7:
+      return '综艺'
+    default:
+      return ''
+  }
+})
+const displayCreatorName = computed(
+  () => props.authorName.trim() || props.pgc?.seasonTitle?.trim() || '',
+)
+function formatPublishStatus(raw?: string | null): string {
+  const trimmed = raw?.trim() ?? ''
+  if (!trimmed) return ''
+  return trimmed
+    .replace(/\s*[,，]+\s*/g, ' · ')
+    .replace(/(?:\s*·\s*){2,}/g, ' · ')
+    .replace(/^(?:\s*·\s*)|(?:\s*·\s*)$/g, '')
+}
+
+const normalizedPublishStatus = computed(() => formatPublishStatus(props.pgc?.publishStatus))
+
+const pgcSubtitle = computed(() => {
+  if (!props.pgc) return ''
+  const parts: string[] = []
+  if (pgcTypeLabel.value) parts.push(pgcTypeLabel.value)
+  if (normalizedPublishStatus.value) {
+    parts.push(normalizedPublishStatus.value)
+  } else if (props.pgc.ratingScore?.trim()) {
+    parts.push(`${props.pgc.ratingScore.trim()}分`)
+  }
+  return parts.join(' · ')
+})
+const displayAvatarUrl = computed(() => props.authorAvatar || (props.pgc ? props.coverUrl : null) || null)
 const displayBvid = computed(() => props.bvid || props.videoId)
+const canShareLink = computed(() => Boolean(props.pgc?.epId || displayBvid.value))
 const isFavorited = computed(() => favorited.value || props.alreadyFavorite)
 const isTripled = computed(() => liked.value && coined.value > 0 && isFavorited.value)
 const avatarInitial = computed(() => {
-  const trimmed = props.authorName.trim()
+  const trimmed = displayCreatorName.value.trim()
   return trimmed ? trimmed.slice(0, 1).toUpperCase() : 'U'
 })
 
@@ -194,7 +248,14 @@ const metaParts = computed(() => {
   if (settingsStore.showDanmaku && danmakuTotal.value !== null) {
     parts.push(`${formatCompactCount(danmakuTotal.value)}弹幕`)
   }
-  if (pubdateLabel.value) parts.push(pubdateLabel.value)
+  if (pubdateLabel.value) {
+    parts.push(pubdateLabel.value)
+  } else if (normalizedPublishStatus.value) {
+    parts.push(normalizedPublishStatus.value)
+  }
+  if (props.pgc?.ratingScore?.trim() && normalizedPublishStatus.value) {
+    parts.push(`${props.pgc.ratingScore.trim()}分`)
+  }
   return parts
 })
 
@@ -352,9 +413,14 @@ async function copyTextValue(value: string): Promise<boolean> {
 
 async function handleMenuCopyShareLink(withTimestamp: boolean) {
   const value = displayBvid.value
-  if (!value) return
+  if (!value && !props.pgc?.epId) return
   const seconds = withTimestamp ? currentSeconds.value : 0
-  const url = buildBilibiliShareUrl(value, props.partNumber ?? 1, seconds > 0 ? seconds : null)
+  const url = buildBilibiliShareUrl(
+    value,
+    props.partNumber ?? 1,
+    seconds > 0 ? seconds : null,
+    props.pgc?.epId ?? null,
+  )
   const ok = await copyTextValue(url)
   closeMoreMenu(true)
   if (ok) {
@@ -373,7 +439,7 @@ async function handleMenuCopyShareLink(withTimestamp: boolean) {
 
 async function handleMenuWatchLater() {
   closeMoreMenu(true)
-  if (props.disabled || pendingAction.value) return
+  if (props.disabled || !canAidInteract.value || pendingAction.value) return
   clearFeedback()
   if (authStore.status !== 'authenticated') {
     feedback.value = '登录后可使用稍后再看'
@@ -444,7 +510,33 @@ function requireAuth(message = '登录后即可进行点赞、投币、关注等
 }
 
 async function toggleFollow() {
-  if (!props.authorId || props.disabled || pendingAction.value) return
+  if (props.disabled || pendingAction.value) return
+  if (props.pgc) {
+    const verb = pgcFollowVerb.value
+    clearFeedback()
+    if (!requireAuth(`登录后即可${verb}`)) return
+    const prev = following.value
+    const next = !prev
+    following.value = next
+    pendingAction.value = 'follow'
+    try {
+      const result = await services.pgc.follow({
+        seasonId: props.pgc.seasonId,
+        follow: next,
+      })
+      if (typeof result.following === 'boolean') following.value = result.following
+      emit('pgcFollowChange', following.value)
+      emitUpdatedState()
+    } catch (caught) {
+      following.value = prev
+      handleError(caught, next ? `${verb}失败，请重试。` : `取消${verb}失败，请重试。`)
+    } finally {
+      pendingAction.value = ''
+    }
+    return
+  }
+
+  if (!props.authorId) return
   clearFeedback()
   if (!requireAuth()) return
   const prev = following.value
@@ -468,7 +560,7 @@ async function toggleFollow() {
 }
 
 async function toggleLike() {
-  if (props.disabled || pendingAction.value) return
+  if (props.disabled || !canAidInteract.value || pendingAction.value) return
   clearFeedback()
   if (!requireAuth()) return
   const prevLiked = liked.value
@@ -494,7 +586,7 @@ async function toggleLike() {
 }
 
 function openCoinDialog() {
-  if (props.disabled || pendingAction.value) return
+  if (props.disabled || !canAidInteract.value || pendingAction.value) return
   clearFeedback()
   if (!requireAuth()) return
   coinAmount.value = coined.value >= 1 ? 1 : 2
@@ -503,7 +595,7 @@ function openCoinDialog() {
 }
 
 async function submitCoin() {
-  if (props.disabled || pendingAction.value) return
+  if (props.disabled || !canAidInteract.value || pendingAction.value) return
   clearFeedback()
   if (!requireAuth()) return
   const prevCoined = coined.value
@@ -544,7 +636,7 @@ async function submitCoin() {
 }
 
 async function triggerTriple() {
-  if (props.disabled || pendingAction.value) return
+  if (props.disabled || !canAidInteract.value || pendingAction.value) return
   clearFeedback()
   if (!requireAuth()) return
   const prevLiked = liked.value
@@ -632,35 +724,46 @@ onBeforeUnmount(() => {
         type="button"
         class="up-identity"
         :disabled="!authorId"
-        :aria-label="`前往 ${authorName} 的空间`"
+        :aria-label="authorId ? `前往 ${displayCreatorName} 的空间` : displayCreatorName"
         @click="openAuthor"
       >
         <span class="up-avatar">
           <img
-            v-if="authorAvatar && !avatarBroken"
-            :src="authorAvatar"
-            :alt="authorName"
+            v-if="displayAvatarUrl && !avatarBroken"
+            :src="displayAvatarUrl"
+            :alt="displayCreatorName"
             loading="lazy"
             decoding="async"
             @error="avatarBroken = true"
           />
           <span v-else class="up-avatar-initial" aria-hidden="true">{{ avatarInitial }}</span>
         </span>
-        <span class="up-name">{{ authorName }}</span>
+        <span class="up-text">
+          <span class="up-name">{{ displayCreatorName }}</span>
+          <span v-if="pgcSubtitle" class="up-sub">{{ pgcSubtitle }}</span>
+        </span>
       </button>
 
       <UiButton
-        v-if="authorId"
+        v-if="isPgc || authorId"
         class="follow-btn"
         :class="following ? 'is-following' : 'primary'"
         :loading="pendingAction === 'follow'"
         :disabled="disabled || (!!pendingAction && pendingAction !== 'follow')"
         :aria-pressed="following"
+        :data-testid="isPgc ? 'pgc-follow-btn' : undefined"
         @click="toggleFollow"
       >
-        <UserCheck v-if="following" />
-        <UserPlus v-else />
-        <span>{{ following ? '已关注' : '关注' }}</span>
+        <template v-if="isPgc">
+          <Check v-if="following" />
+          <Heart v-else />
+          <span>{{ following ? `已${pgcFollowVerb}` : pgcFollowVerb }}</span>
+        </template>
+        <template v-else>
+          <UserCheck v-if="following" />
+          <UserPlus v-else />
+          <span>{{ following ? '已关注' : '关注' }}</span>
+        </template>
       </UiButton>
       </div>
 
@@ -670,7 +773,7 @@ onBeforeUnmount(() => {
           class="interact-btn"
           :class="{ 'is-active': liked }"
           :loading="pendingAction === 'like'"
-          :disabled="disabled || (!!pendingAction && pendingAction !== 'like')"
+          :disabled="disabled || !canAidInteract || (!!pendingAction && pendingAction !== 'like')"
           :aria-pressed="liked"
           aria-label="点赞"
           @click="toggleLike"
@@ -683,7 +786,7 @@ onBeforeUnmount(() => {
           class="interact-btn"
           :class="{ 'is-active': coined > 0 }"
           :loading="pendingAction === 'coin'"
-          :disabled="disabled || (!!pendingAction && pendingAction !== 'coin')"
+          :disabled="disabled || !canAidInteract || (!!pendingAction && pendingAction !== 'coin')"
           :aria-pressed="coined > 0"
           aria-label="投币"
           @click="openCoinDialog"
@@ -695,10 +798,10 @@ onBeforeUnmount(() => {
         <UiButton
           class="interact-btn"
           :class="{ 'is-active': isFavorited }"
-          :disabled="disabled"
+          :disabled="disabled || !canAidInteract"
           :aria-pressed="isFavorited"
           aria-label="收藏"
-          @click="emit('openFavorite')"
+          @click="canAidInteract && emit('openFavorite')"
         >
           <Star :fill="isFavorited ? 'currentColor' : 'none'" />
           <span>{{ favoriteLabel }}</span>
@@ -745,7 +848,7 @@ onBeforeUnmount(() => {
               role="menuitem"
               class="more-item"
               :class="{ 'is-active': isTripled }"
-              :disabled="disabled || (!!pendingAction && pendingAction !== 'triple')"
+              :disabled="disabled || !canAidInteract || (!!pendingAction && pendingAction !== 'triple')"
               aria-label="一键三连"
               @click="handleMenuTriple"
             >
@@ -772,7 +875,7 @@ onBeforeUnmount(() => {
               role="menuitem"
               class="more-item"
               :class="{ 'is-active': inWatchLater }"
-              :disabled="disabled || (!!pendingAction && pendingAction !== 'watchLater')"
+              :disabled="disabled || !canAidInteract || (!!pendingAction && pendingAction !== 'watchLater')"
               :aria-label="inWatchLater ? '移出稍后再看' : '稍后再看'"
               data-testid="interact-watch-later"
               @click="handleMenuWatchLater"
@@ -782,7 +885,7 @@ onBeforeUnmount(() => {
               <span>{{ inWatchLater ? '移出稍后再看' : '加入稍后再看' }}</span>
             </button>
 
-            <template v-if="displayBvid">
+            <template v-if="canShareLink">
               <div class="more-divider" role="separator" />
 
               <button
@@ -945,6 +1048,10 @@ onBeforeUnmount(() => {
   text-underline-offset: .22em;
 }
 
+.up-identity:disabled {
+  cursor: default;
+}
+
 .up-identity:active:not(:disabled) {
   opacity: .76;
 }
@@ -974,10 +1081,28 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 
+.up-text {
+  display: grid;
+  gap: .08rem;
+  min-width: 0;
+}
+
 .up-name {
+  max-width: 14rem;
   font-size: var(--text-body, .875rem);
   font-weight: 600;
   color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.up-sub {
+  max-width: 14rem;
+  font-size: var(--text-micro, .75rem);
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1351,6 +1476,11 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 360px) {
+  .follow-btn,
+  .follow-btn.is-following {
+    padding: 0 .78rem;
+  }
+
   .interact-primary {
     gap: .25rem;
   }

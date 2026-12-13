@@ -88,6 +88,7 @@ impl SourceAdapter for Sprint11MockSource {
             stats: Some(VideoStats::default()),
             relation: Some(VideoRelation::default()),
             season: None,
+            pgc: None,
         })
     }
 
@@ -104,6 +105,7 @@ impl SourceAdapter for Sprint11MockSource {
             cookie_header: None,
             bytes: None,
             quality,
+            referer: None,
         })
     }
 
@@ -144,6 +146,7 @@ impl SourceAdapter for Sprint11MockSource {
                 cookie_header: None,
                 bytes: None,
                 quality,
+                referer: None,
             },
             audio: Some(PlayableStream {
                 url: "https://upos-sz-mirrorcos.bilivideo.com/audio.m4s".into(),
@@ -152,6 +155,7 @@ impl SourceAdapter for Sprint11MockSource {
                 cookie_header: None,
                 bytes: None,
                 quality: 30280,
+                referer: None,
             }),
             selection: miaobb_contracts::generated::MediaQualitySelection {
                 video_quality: quality,
@@ -172,6 +176,7 @@ impl SourceAdapter for Sprint11MockSource {
                 audio_codec_label: "AAC-LC".into(),
                 audio_bitrate_kbps: 192,
             }),
+            is_preview: false,
         })
     }
 

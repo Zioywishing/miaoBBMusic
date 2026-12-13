@@ -29,6 +29,7 @@ import type {
   MessagesPageDto,
   MessagesUnreadDto,
   MessageTargetDto,
+  PgcMetaDto,
   PracticeBookmarkDto,
   SavedQueueStateDto,
   SearchUserItemDto,
@@ -75,6 +76,7 @@ import {
   type MobileNavPosition,
   type PreferredAudioQuality,
   type PreferredVideoQuality,
+  type PgcMeta,
   type PlayerSession,
   type SearchDuration,
   type SearchOrder,
@@ -95,8 +97,11 @@ import {
   type VideoTag,
 } from '@/types/app'
 import type {
+  CloudFavoriteCreateInput,
   CloudFavoriteDealResult,
+  CloudFavoriteEditInput,
   CloudFavoriteFolder,
+  CloudFavoriteOwnership,
   CloudFavoriteResourceItem,
   CloudFavoriteResourcesPageModel,
 } from '@/types/cloudFavorites'
@@ -221,8 +226,27 @@ function mapSeason(dto: VideoSeasonDto): VideoSeason {
         title: ep.title,
         durationMs: ep.durationMs,
         coverId: ep.coverResourceId,
+        badge: ep.badge ?? null,
+        isPgc: Boolean(ep.isPgc),
       })),
     })),
+  }
+}
+
+function mapPgcMeta(dto: PgcMetaDto): PgcMeta {
+  return {
+    seasonId: dto.seasonId,
+    epId: dto.epId,
+    mediaId: dto.mediaId ?? 0,
+    seasonType: dto.seasonType ?? 1,
+    seasonTitle: dto.seasonTitle ?? '',
+    epTitle: dto.epTitle ?? '',
+    badge: dto.badge ?? null,
+    publishStatus: dto.publishStatus ?? '',
+    ratingScore: dto.ratingScore ?? null,
+    following: Boolean(dto.following),
+    isPreview: Boolean(dto.isPreview),
+    canInteract: Boolean(dto.canInteract),
   }
 }
 
@@ -235,6 +259,7 @@ function mapDetail(dto: VideoDetailDto): VideoDetailModel {
   if (dto.stats !== undefined) detail.stats = dto.stats ? { ...dto.stats } : null
   if (dto.relation !== undefined) detail.relation = dto.relation ? { ...dto.relation } : null
   if (dto.season !== undefined) detail.season = dto.season ? mapSeason(dto.season) : null
+  if (dto.pgc !== undefined) detail.pgc = dto.pgc ? mapPgcMeta(dto.pgc) : null
   return detail
 }
 
@@ -305,17 +330,21 @@ function mapSearchUser(dto: SearchUserItemDto): SearchUserItem {
 }
 
 function mapCloudFavoriteFolder(dto: CloudFavoriteFolderDto): CloudFavoriteFolder {
+  const ownership: CloudFavoriteOwnership = dto.ownership === 'collected' ? 'collected' : 'created'
   return {
     id: dto.id,
     fid: dto.fid,
     mid: dto.mid,
     title: dto.title,
+    intro: dto.intro ?? null,
     coverId: dto.coverResourceId ?? null,
     mediaCount: dto.mediaCount,
     attr: dto.attr,
     isPrivate: Boolean(dto.isPrivate),
     isDefault: Boolean(dto.isDefault),
     favState: Boolean(dto.favState),
+    ownership,
+    ownerName: dto.ownerName ?? null,
   }
 }
 
@@ -439,6 +468,7 @@ function mapSettings(dto: SettingsDto): AppSettings {
     showLiveNav: typeof dto.showLiveNav === 'boolean' ? dto.showLiveNav : false,
     showDownloadsNav: typeof dto.showDownloadsNav === 'boolean' ? dto.showDownloadsNav : false,
     syncCloudHistory: typeof dto.syncCloudHistory === 'boolean' ? dto.syncCloudHistory : true,
+    enablePlayerGestures: typeof dto.enablePlayerGestures === 'boolean' ? dto.enablePlayerGestures : true,
   }
 }
 
@@ -993,9 +1023,80 @@ async function call<T>(operation: () => Promise<T>): Promise<T> {
 }
 
 export class NativeServices {
+  static readonly #PLUGINS_LIST_CACHE_TTL_MS = 2_000
   readonly #pipelineFactory: (transport: NativeTransport) => WebPipeline
   #web: WebPipeline | undefined
-  get webPipeline() { return this.#web ??= this.#pipelineFactory(this.#transport) }
+  #pluginsListInFlight: Promise<{ items: import('@contracts/plugin-methods').InstalledPlugin[] }> | null = null
+  #pluginsListCache: {
+    value: { items: import('@contracts/plugin-methods').InstalledPlugin[] }
+    expiresAt: number
+  } | null = null
+
+  get webPipeline() { return this.#web ??= this.#pipelineFactory(this.#createPipelineTransport()) }
+
+  #createPipelineTransport(): NativeTransport {
+    const base = this.#transport
+    const listPluginsCached = () => this.#listPluginsCached()
+    return new Proxy(base, {
+      get(target, prop, receiver) {
+        if (prop === 'request') {
+          return (method: string, payload?: unknown) => {
+            if (method === 'plugins.list') return listPluginsCached()
+            return (target.request as (m: string, p?: unknown) => Promise<unknown>)(method, payload)
+          }
+        }
+        const value = Reflect.get(target, prop, receiver)
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    })
+  }
+
+  #invalidatePluginsListCache(): void {
+    this.#pluginsListCache = null
+    this.#pluginsListInFlight = null
+    if (this.#web && typeof this.#web.invalidatePluginsListCache === 'function') {
+      this.#web.invalidatePluginsListCache()
+    }
+  }
+
+  #listPluginsCached(): Promise<{ items: import('@contracts/plugin-methods').InstalledPlugin[] }> {
+    const now = Date.now()
+    if (this.#pluginsListCache && now < this.#pluginsListCache.expiresAt) {
+      return Promise.resolve({ items: [...this.#pluginsListCache.value.items] })
+    }
+    if (this.#pluginsListInFlight) {
+      return this.#pluginsListInFlight.then((res) => ({ items: [...res.items] }))
+    }
+    const request = this.#transport.request('plugins.list', {}).then(
+      (res) => {
+        if (this.#pluginsListInFlight === request) {
+          this.#pluginsListInFlight = null
+          this.#pluginsListCache = {
+            value: { items: [...res.items] },
+            expiresAt: Date.now() + NativeServices.#PLUGINS_LIST_CACHE_TTL_MS,
+          }
+        }
+        return res
+      },
+      (err) => {
+        if (this.#pluginsListInFlight === request) {
+          this.#pluginsListInFlight = null
+        }
+        throw err
+      },
+    )
+    this.#pluginsListInFlight = request
+    return request.then((res) => ({ items: [...res.items] }))
+  }
+
+  async #mutatePlugins<T>(operation: () => Promise<T>): Promise<T> {
+    this.#invalidatePluginsListCache()
+    try {
+      return await operation()
+    } finally {
+      this.#invalidatePluginsListCache()
+    }
+  }
   #videoReady: Promise<unknown> | undefined
   readonly player = {
     reportOutputFailure: (error: string) => this.webPipeline.request('player.reportOutputFailure', { error }),
@@ -1061,19 +1162,19 @@ export class NativeServices {
 
   readonly plugins = {
     call: (id: string, method: string, payload: Record<string, unknown> = {}) => this.webPipeline.pluginCall(id, method, payload),
-    addRepository: (owner: string, repository: string) => this.#transport.request('plugins.addRepository', { source: { owner, repository, includePrerelease: false } }),
-    checkUpdate: (id: string, force = false) => this.#transport.request('plugins.checkUpdate', { id, force }),
-    pinVersion: (plugin: import('@contracts/plugin-methods').InstalledPlugin, version: string | null) => this.#transport.request('plugins.subscribe', { id: plugin.manifest.id, source: { ...plugin.source!, pinnedVersion: version } }),
-    downloadUpdate: (id: string) => this.#transport.request('plugins.downloadUpdate', { id }),
-    list: () => this.#transport.request('plugins.list', {}),
+    addRepository: (owner: string, repository: string) => this.#mutatePlugins(() => this.#transport.request('plugins.addRepository', { source: { owner, repository, includePrerelease: false } })),
+    checkUpdate: (id: string, force = false) => this.#mutatePlugins(() => this.#transport.request('plugins.checkUpdate', { id, force })),
+    pinVersion: (plugin: import('@contracts/plugin-methods').InstalledPlugin, version: string | null) => this.#mutatePlugins(() => this.#transport.request('plugins.subscribe', { id: plugin.manifest.id, source: { ...plugin.source!, pinnedVersion: version } })),
+    downloadUpdate: (id: string) => this.#mutatePlugins(() => this.#transport.request('plugins.downloadUpdate', { id })),
+    list: () => this.#listPluginsCached(),
     importLocal: async () => {
       const { path } = await this.#transport.request('plugins.pickImport', {})
-      return path ? this.#transport.request('plugins.import', { path }) : null
+      return path ? this.#mutatePlugins(() => this.#transport.request('plugins.import', { path })) : null
     },
-    setEnabled: (id: string, enabled: boolean) => this.webPipeline.mutatePlugin('plugins.setEnabled', { id, enabled }),
-    activatePending: (id: string) => this.webPipeline.mutatePlugin('plugins.activatePending', { id }),
+    setEnabled: (id: string, enabled: boolean) => this.#mutatePlugins(() => this.webPipeline.mutatePlugin('plugins.setEnabled', { id, enabled })),
+    activatePending: (id: string) => this.#mutatePlugins(() => this.webPipeline.mutatePlugin('plugins.activatePending', { id })),
     panel: (id: string) => this.#transport.request('plugins.panel', { id }),
-    uninstall: (id: string, deleteData = false) => this.webPipeline.mutatePlugin('plugins.uninstall', { id, deleteData }),
+    uninstall: (id: string, deleteData = false) => this.#mutatePlugins(() => this.webPipeline.mutatePlugin('plugins.uninstall', { id, deleteData })),
   }
 
   readonly storage = {
@@ -1271,6 +1372,17 @@ export class NativeServices {
       }),
     deal: (input: { videoId?: string; aid?: number; addFolderIds?: number[]; delFolderIds?: number[] }): Promise<CloudFavoriteDealResult> =>
       this.#call(() => this.#transport.request('cloudFavorites.deal', input)),
+    create: (input: CloudFavoriteCreateInput): Promise<CloudFavoriteFolder> =>
+      this.#call(async () => mapCloudFavoriteFolder((await this.#transport.request('cloudFavorites.create', input)).folder)),
+    edit: (input: CloudFavoriteEditInput): Promise<CloudFavoriteFolder> =>
+      this.#call(async () => mapCloudFavoriteFolder((await this.#transport.request('cloudFavorites.edit', input)).folder)),
+    delete: (input: { folderId: number; ownership?: CloudFavoriteOwnership; isDefault?: boolean }): Promise<{ deleted: boolean; folderId: number }> =>
+      this.#call(() => this.#transport.request('cloudFavorites.delete', input)),
+  }
+
+  readonly pgc = {
+    follow: (input: { seasonId: number; follow: boolean }): Promise<{ seasonId: number; following: boolean }> =>
+      this.#call(() => this.#transport.request('pgc.follow', input)),
   }
 
   readonly comments = {
@@ -1782,6 +1894,9 @@ export class NativeServices {
   }
 
   async #emit(event: AppEvent): Promise<void> {
+    if (event.topic === 'plugins' || event.topic.startsWith('plugins.')) {
+      this.#invalidatePluginsListCache()
+    }
     if (this.#web) void this.#web.activate(event.topic)
     await Promise.all(Array.from(this.#listeners, (listener) => listener(event)))
   }

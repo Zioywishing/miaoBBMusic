@@ -10,7 +10,7 @@ use miaobb_native_core::domain::catalog::{
     WatchLaterPage,
 };
 use miaobb_native_core::infrastructure::bilibili::{
-    BilibiliClient, BilibiliError, LoginPollState, QrLogin, ResolvedPlayUrl,
+    BilibiliClient, BilibiliError, LoginPollState, QrLogin, ResolvedPlayUrl, parse_pgc_season_id,
 };
 use miaobb_native_core::infrastructure::http::webpki_client_builder;
 use miaobb_native_core::infrastructure::media_gateway::{
@@ -45,6 +45,7 @@ pub struct PlayableStream {
     pub backup_urls: Vec<String>,
     pub content_type: String,
     pub cookie_header: Option<String>,
+    pub referer: Option<String>,
     pub bytes: Option<Vec<u8>>,
     pub quality: u32,
 }
@@ -145,6 +146,7 @@ pub struct PlaybackSources {
     pub audio: Option<PlayableStream>,
     pub selection: miaobb_contracts::generated::MediaQualitySelection,
     pub stream_info: Option<MediaStreamInfo>,
+    pub is_preview: bool,
 }
 
 #[derive(Debug, Error)]
@@ -198,6 +200,7 @@ pub trait SourceAdapter: Send + Sync {
             video,
             audio: None,
             stream_info: None,
+            is_preview: false,
         })
     }
     async fn playback_sources_with_options(
@@ -224,6 +227,31 @@ pub trait SourceAdapter: Send + Sync {
         let _ = allow_hevc;
         self.playback_sources_with_options(video_id, part_id, quality, audio_quality, allow_flac)
             .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn playback_sources_for_request(
+        &self,
+        video_id: &str,
+        part_id: &str,
+        quality: u32,
+        audio_quality: Option<u32>,
+        allow_flac: bool,
+        allow_hevc: bool,
+        ep_id: Option<u64>,
+    ) -> Result<PlaybackSources, SourceError> {
+        let _ = ep_id;
+        self.playback_sources_with_codecs(
+            video_id,
+            part_id,
+            quality,
+            audio_quality,
+            allow_flac,
+            allow_hevc,
+        )
+        .await
+    }
+    async fn pgc_follow(&self, _season_id: u64, _follow: bool) -> Result<bool, SourceError> {
+        Err(SourceError::NotAuthenticated)
     }
     async fn download_audio(
         &self,
@@ -326,6 +354,26 @@ pub trait SourceAdapter: Send + Sync {
         add_folder_ids: &[u64],
         del_folder_ids: &[u64],
     ) -> Result<CloudFavoriteDealResult, SourceError>;
+    async fn cloud_favorite_create(
+        &self,
+        _title: &str,
+        _intro: Option<&str>,
+        _is_private: bool,
+    ) -> Result<CloudFavoriteFolder, SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn cloud_favorite_edit(
+        &self,
+        _folder_id: u64,
+        _title: &str,
+        _intro: Option<&str>,
+        _is_private: bool,
+    ) -> Result<CloudFavoriteFolder, SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn cloud_favorite_delete(&self, _folder_id: u64) -> Result<(), SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
     async fn send_danmaku(
         &self,
         request: &DanmakuSendRequest,
@@ -626,6 +674,7 @@ impl BilibiliSource {
             backup_urls,
             content_type: "video/mp4".into(),
             cookie_header,
+            referer: None,
             bytes: None,
             quality: stream.quality,
         })
@@ -718,10 +767,51 @@ impl SourceAdapter for BilibiliSource {
         allow_flac: bool,
         allow_hevc: bool,
     ) -> Result<PlaybackSources, SourceError> {
+        self.playback_sources_for_request(
+            video_id,
+            part_id,
+            quality,
+            audio_quality,
+            allow_flac,
+            allow_hevc,
+            None,
+        )
+        .await
+    }
+
+    async fn playback_sources_for_request(
+        &self,
+        video_id: &str,
+        part_id: &str,
+        quality: u32,
+        audio_quality: Option<u32>,
+        allow_flac: bool,
+        allow_hevc: bool,
+        ep_id: Option<u64>,
+    ) -> Result<PlaybackSources, SourceError> {
         let cid = part_id
             .parse::<u64>()
             .map_err(|_| SourceError::PartNotFound)?;
-        let signer = self.client.get_wbi_signer().await?;
+        let mut resolved_ep_id = ep_id
+            .filter(|&v| v > 0)
+            .or_else(|| self.client.lookup_pgc_ep_id(video_id, cid));
+        if resolved_ep_id.is_none() && parse_pgc_season_id(video_id).is_some() {
+            let detail = self.detail(video_id).await?;
+            resolved_ep_id = detail.pgc.map(|meta| meta.ep_id).filter(|&v| v > 0);
+        }
+        let custom_referer = resolved_ep_id
+            .map(|ep| format!("https://www.bilibili.com/bangumi/play/ep{ep}"));
+        let (resolved_play_url, is_preview, signer_opt) = if let Some(ep) = resolved_ep_id {
+            let pgc = self.client.get_pgc_play_url(ep, cid, quality).await?;
+            (pgc.resolved, pgc.is_preview, None)
+        } else {
+            let signer = self.client.get_wbi_signer().await?;
+            let resolved = self
+                .client
+                .get_play_url(video_id, cid, quality, &signer)
+                .await?;
+            (resolved, false, Some(signer))
+        };
         let wrap = |stream: miaobb_native_core::domain::catalog::MediaStream,
                     default_content_type: &str| {
             let ordered = prioritize_cdn_urls(&stream.url, &stream.backup_urls);
@@ -746,6 +836,7 @@ impl SourceAdapter for BilibiliSource {
                 backup_urls,
                 content_type,
                 cookie_header,
+                referer: custom_referer.clone(),
                 bytes: None,
                 quality: stream.quality,
             }
@@ -761,13 +852,10 @@ impl SourceAdapter for BilibiliSource {
                     ..Default::default()
                 },
                 stream_info: None,
+                is_preview,
             }
         };
-        match self
-            .client
-            .get_play_url(video_id, cid, quality, &signer)
-            .await?
-        {
+        match resolved_play_url {
             ResolvedPlayUrl::Progressive(stream) => Ok(wrap_progressive(stream)),
             ResolvedPlayUrl::Dash(streams) => {
                 let mut selection = miaobb_contracts::generated::MediaQualitySelection {
@@ -807,22 +895,31 @@ impl SourceAdapter for BilibiliSource {
                             audio: Some(wrap(audio, "audio/mp4")),
                             selection,
                             stream_info,
+                            is_preview,
                         })
                     }
                     Err(SourceError::UnsupportedCodec) => {
-                        match self
-                            .client
-                            .get_progressive_stream(video_id, cid, quality, &signer)
-                            .await
-                        {
-                            Ok(progressive) => Ok(wrap_progressive(progressive)),
-                            Err(_) => Err(SourceError::UnsupportedCodec),
+                        if let Some(signer) = signer_opt {
+                            match self
+                                .client
+                                .get_progressive_stream(video_id, cid, quality, &signer)
+                                .await
+                            {
+                                Ok(progressive) => Ok(wrap_progressive(progressive)),
+                                Err(_) => Err(SourceError::UnsupportedCodec),
+                            }
+                        } else {
+                            Err(SourceError::UnsupportedCodec)
                         }
                     }
                     Err(err) => Err(err),
                 }
             }
         }
+    }
+
+    async fn pgc_follow(&self, season_id: u64, follow: bool) -> Result<bool, SourceError> {
+        Ok(self.client.pgc_follow(season_id, follow).await?)
     }
 
     async fn download_audio(
@@ -1039,6 +1136,35 @@ impl SourceAdapter for BilibiliSource {
             .client
             .cloud_favorite_deal(aid, add_folder_ids, del_folder_ids)
             .await?)
+    }
+
+    async fn cloud_favorite_create(
+        &self,
+        title: &str,
+        intro: Option<&str>,
+        is_private: bool,
+    ) -> Result<CloudFavoriteFolder, SourceError> {
+        Ok(self
+            .client
+            .cloud_favorite_create(title, intro, is_private)
+            .await?)
+    }
+
+    async fn cloud_favorite_edit(
+        &self,
+        folder_id: u64,
+        title: &str,
+        intro: Option<&str>,
+        is_private: bool,
+    ) -> Result<CloudFavoriteFolder, SourceError> {
+        Ok(self
+            .client
+            .cloud_favorite_edit(folder_id, title, intro, is_private)
+            .await?)
+    }
+
+    async fn cloud_favorite_delete(&self, folder_id: u64) -> Result<(), SourceError> {
+        Ok(self.client.cloud_favorite_delete(folder_id).await?)
     }
 
     async fn send_danmaku(
