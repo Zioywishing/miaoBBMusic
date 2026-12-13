@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import type {
   SearchDuration,
+  SearchLiveRoomItem,
   SearchOrder,
   SearchPgcItem,
   SearchTab,
@@ -22,7 +23,31 @@ export interface SearchPgcBucket {
   canRetry: boolean
 }
 
+export interface SearchLiveBucket {
+  items: SearchLiveRoomItem[]
+  page: number
+  total: number
+  hasMore: boolean
+  status: SearchStatus
+  keyword: string
+  errorCode: string | null
+  canRetry: boolean
+}
+
 function createEmptyPgcBucket(): SearchPgcBucket {
+  return {
+    items: [],
+    page: 0,
+    total: 0,
+    hasMore: false,
+    status: 'idle',
+    keyword: '',
+    errorCode: null,
+    canRetry: false,
+  }
+}
+
+function createEmptyLiveBucket(): SearchLiveBucket {
   return {
     items: [],
     page: 0,
@@ -56,6 +81,7 @@ export const useCatalogStore = defineStore('catalog', {
     userCanRetry: boolean
     userKeyword: string
     pgcBuckets: Record<SearchPgcTab, SearchPgcBucket>
+    liveSearch: SearchLiveBucket
   } => ({
     keyword: '',
     activeTab: 'video',
@@ -79,6 +105,7 @@ export const useCatalogStore = defineStore('catalog', {
       bangumi: createEmptyPgcBucket(),
       ft: createEmptyPgcBucket(),
     },
+    liveSearch: createEmptyLiveBucket(),
   }),
   actions: {
     setActiveTab(tab: SearchTab) {
@@ -196,6 +223,53 @@ export const useCatalogStore = defineStore('catalog', {
     resetPgcBuckets() {
       this.pgcBuckets.bangumi = createEmptyPgcBucket()
       this.pgcBuckets.ft = createEmptyPgcBucket()
+    },
+    beginLiveSearch(keyword: string, append: boolean) {
+      this.keyword = keyword
+      this.liveSearch.keyword = keyword
+      this.liveSearch.status = 'loading'
+      this.liveSearch.errorCode = null
+      this.liveSearch.canRetry = false
+      if (!append) {
+        this.liveSearch.items = []
+        this.liveSearch.page = 0
+        this.liveSearch.total = 0
+        this.liveSearch.hasMore = false
+      }
+    },
+    completeLiveSearch(
+      items: SearchLiveRoomItem[],
+      page: number,
+      total: number,
+      hasMore: boolean,
+      append: boolean,
+    ) {
+      if (append) {
+        const seen = new Set(this.liveSearch.items.map((entry) => entry.roomId))
+        this.liveSearch.items = [
+          ...this.liveSearch.items,
+          ...items.filter((entry) => !seen.has(entry.roomId)),
+        ]
+      } else {
+        const seen = new Set<number>()
+        this.liveSearch.items = items.filter((entry) => {
+          if (seen.has(entry.roomId)) return false
+          seen.add(entry.roomId)
+          return true
+        })
+      }
+      this.liveSearch.page = page
+      this.liveSearch.total = Math.max(total, this.liveSearch.items.length)
+      this.liveSearch.hasMore = Boolean(hasMore)
+      this.liveSearch.status = this.liveSearch.items.length ? 'ready' : 'empty'
+    },
+    failLiveSearch(code: string, canRetry: boolean) {
+      this.liveSearch.status = 'error'
+      this.liveSearch.errorCode = code
+      this.liveSearch.canRetry = canRetry
+    },
+    clearLiveSearch() {
+      this.liveSearch = createEmptyLiveBucket()
     },
   },
 })

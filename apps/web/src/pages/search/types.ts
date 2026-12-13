@@ -44,6 +44,18 @@ export interface SearchPgcCardView {
   badge: string | null
 }
 
+export interface SearchLiveCardView {
+  roomId: number
+  uid: string
+  title: string
+  uname: string
+  avatarUrl: string
+  coverUrl: string
+  onlineLabel: string
+  cateName: string
+  liveStatus: number
+}
+
 export interface SearchPageViewModel {
   query: string
   quickJump?: ParsedBilibiliVideoInput | null
@@ -75,6 +87,12 @@ export interface SearchPageViewModel {
   ftHasMore: boolean
   ftErrorCode: string | null
   ftCanRetry: boolean
+  liveStatus: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
+  liveItems: SearchLiveCardView[]
+  liveTotalLabel: string
+  liveHasMore: boolean
+  liveErrorCode: string | null
+  liveCanRetry: boolean
   userStatus: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
   users: SearchUserView[]
   userTotalLabel: string

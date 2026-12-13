@@ -10,7 +10,7 @@ export type MobileNavPosition = 'auto' | 'bottom' | 'top'
 export type PracticeStudioTab = 'plugins' | 'loop' | 'lyrics' | 'sleep'
 export type PreferredVideoQuality = 'auto' | '2160p' | '1080p60' | '1080p' | '720p' | '480p'
 export type PreferredAudioQuality = 'auto' | 'flac' | 'high' | 'standard'
-export type SearchTab = 'video' | 'bangumi' | 'ft' | 'user'
+export type SearchTab = 'video' | 'bangumi' | 'ft' | 'live' | 'user'
 export type SearchPgcType = 'media_bangumi' | 'media_ft'
 export type SearchOrder = 'totalrank' | 'click' | 'pubdate' | 'dm' | 'stow'
 export type SearchVideoOrder = SearchOrder
@@ -198,6 +198,25 @@ export interface SearchPgcItem {
 export interface SearchPgcPage {
   searchType: SearchPgcType
   items: SearchPgcItem[]
+  page: number
+  total: number
+  hasMore: boolean
+}
+
+export interface SearchLiveRoomItem {
+  roomId: number
+  uid: string
+  title: string
+  uname: string
+  avatarUrl: string
+  coverUrl: string
+  online: number
+  cateName: string
+  liveStatus: number
+}
+
+export interface SearchLiveRoomsPage {
+  items: SearchLiveRoomItem[]
   page: number
   total: number
   hasMore: boolean

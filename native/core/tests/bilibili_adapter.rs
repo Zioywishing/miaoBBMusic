@@ -5065,3 +5065,708 @@ async fn live_smoke_sprint16_search_pgc_real_bilibili_readonly() {
         assert!(!item.title.contains("</em>"), "HTML tag leaked in title: {}", item.title);
     }
 }
+
+
+#[tokio::test]
+async fn cloud_history_full_types_cursor_backfill_search_kid_clear_and_shadow() {
+    use miaobb_native_core::infrastructure::bilibili::BilibiliError;
+    use wiremock::matchers::{body_string_contains, query_param, query_param_is_missing};
+
+    let server = MockServer::start().await;
+
+    // 1. Full-type `all` with archive + pgc + live + unsupported article/cheese
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/history/cursor"))
+        .and(query_param("type", "all"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "cursor": { "max": 77001, "view_at": 1700000100, "business": "live" },
+                "list": [
+                    {
+                        "title": "专栏文章跳过",
+                        "history": { "oid": 11, "business": "article" }
+                    },
+                    {
+                        "title": "B站课堂跳过",
+                        "history": { "oid": 12, "business": "cheese" }
+                    },
+                    {
+                        "title": "普通视频历史",
+                        "cover": "//i0.hdslb.com/a.jpg",
+                        "author_name": "UP主A",
+                        "author_mid": 1001,
+                        "duration": 120,
+                        "progress": 60,
+                        "view_at": 1700000300,
+                        "kid": "archive_55001",
+                        "history": { "oid": 55001, "bvid": "BV1S17ARCH1", "cid": 8801, "business": "archive" }
+                    },
+                    {
+                        "title": "人生一串",
+                        "covers": ["//i0.hdslb.com/pgc.jpg"],
+                        "author_name": "哔哩哔哩纪录片",
+                        "duration": 1869,
+                        "progress": 300,
+                        "view_at": 1700000200,
+                        "badge": "纪录片",
+                        "show_title": "第1集 无肉不欢",
+                        "kid": "pgc_24439",
+                        "history": { "oid": 24439, "epid": 216794, "cid": 44308001, "business": "pgc" }
+                    },
+                    {
+                        "title": "深夜钢琴直播",
+                        "cover": "//i0.hdslb.com/live.jpg",
+                        "author_name": "钢琴主播",
+                        "author_mid": 2002,
+                        "view_at": 1700000150,
+                        "live_status": 1,
+                        "kid": "live_22637261",
+                        "history": { "oid": 22637261, "business": "live" }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // 2. Auto-backfill for `pgc`: page 1 returns only archive, page 2 (via cursor) returns pgc!
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/history/cursor"))
+        .and(query_param("type", "archive"))
+        .and(query_param("business", "pgc"))
+        .and(query_param_is_missing("max"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "cursor": { "max": 9001, "view_at": 1700001000, "business": "archive" },
+                "list": [{
+                    "title": "被过滤的视频",
+                    "history": { "oid": 9001, "bvid": "BV1FILTERED", "business": "archive" }
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/history/cursor"))
+        .and(query_param("type", "archive"))
+        .and(query_param("max", "9001"))
+        .and(query_param("view_at", "1700001000"))
+        .and(query_param("business", "archive"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "cursor": { "max": 9002, "view_at": 1700000900, "business": "pgc" },
+                "list": [{
+                    "title": "人生一串",
+                    "cover": "https://i0.hdslb.com/pgc2.jpg",
+                    "duration": 1800,
+                    "progress": 600,
+                    "view_at": 1700000900,
+                    "history": { "oid": 24439, "epid": 216794, "cid": 44308001, "business": "pgc" }
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // 3. Server-side cloud history search with <em> tags
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/history/search"))
+        .and(query_param("keyword", "人生"))
+        .and(query_param("pn", "1"))
+        .and(query_param("business", "pgc"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "has_more": false,
+                "list": [{
+                    "title": "<em class=\"keyword\">人生</em>一串 &amp; 烧烤",
+                    "cover": "//i0.hdslb.com/pgc-s.jpg",
+                    "duration": 1869,
+                    "progress": 100,
+                    "view_at": 1700000800,
+                    "history": { "oid": 24439, "epid": 216794, "business": "pgc" }
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // 4. kid delete + clear + shadow get/set
+    Mock::given(method("POST"))
+        .and(path("/x/v2/history/delete"))
+        .and(body_string_contains("kid=live_22637261"))
+        .and(body_string_contains("csrf=jct-s17"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "code": 0 })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/x/v2/history/clear"))
+        .and(body_string_contains("csrf=jct-s17"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "code": 0 })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/v2/history/shadow"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "code": 0, "data": true })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/x/v2/history/shadow/set"))
+        .and(body_string_contains("switch=true"))
+        .and(body_string_contains("csrf=jct-s17"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "code": 0 })))
+        .mount(&server)
+        .await;
+
+    let authed = BilibiliClient::for_test_with_session(
+        server.uri(),
+        Some("SESSDATA=s17; bili_jct=jct-s17"),
+    )
+    .unwrap();
+
+    // Full-type list preserves cursor_business & drops article/cheese
+    let all_page = authed
+        .cloud_history_list_filtered("all", None, None, None, 20)
+        .await
+        .unwrap();
+    assert_eq!(all_page.items.len(), 3);
+    assert_eq!(all_page.cursor_business, "live");
+    assert_eq!(all_page.max, 77001);
+    assert!(all_page.has_more);
+    assert_eq!(all_page.items[0].business, "archive");
+    assert_eq!(all_page.items[0].kid, "archive_55001");
+    assert_eq!(all_page.items[1].business, "pgc");
+    assert_eq!(all_page.items[1].video_id, "ep216794");
+    assert_eq!(all_page.items[1].ep_id, Some(216794));
+    assert_eq!(all_page.items[1].season_id, Some(24439));
+    assert_eq!(all_page.items[1].show_title.as_deref(), Some("第1集 无肉不欢"));
+    assert_eq!(all_page.items[1].cover_url, "https://i0.hdslb.com/pgc.jpg");
+    assert_eq!(all_page.items[2].business, "live");
+    assert_eq!(all_page.items[2].room_id, Some(22637261));
+    assert_eq!(all_page.items[2].live_status, Some(1));
+    assert_eq!(all_page.items[2].kid, "live_22637261");
+
+    // Auto-backfill skipped archive-only page 1 and fetched pgc on page 2
+    let pgc_page = authed
+        .cloud_history_list_filtered("pgc", None, None, None, 20)
+        .await
+        .unwrap();
+    assert_eq!(pgc_page.items.len(), 1);
+    assert_eq!(pgc_page.items[0].ep_id, Some(216794));
+    assert_eq!(pgc_page.max, 9002);
+    assert_eq!(pgc_page.cursor_business, "pgc");
+
+    // Search cleans HTML tags & entities
+    let search_res = authed.cloud_history_search("人生", "pgc", 1, 20).await.unwrap();
+    assert_eq!(search_res.items.len(), 1);
+    assert_eq!(search_res.items[0].title, "人生一串 & 烧烤");
+    assert!(!search_res.items[0].title.contains("<em"));
+
+    // kid remove validates format
+    assert!(matches!(
+        authed.cloud_history_remove_kid("article_123").await,
+        Err(BilibiliError::InvalidInput(_))
+    ));
+    authed.cloud_history_remove_kid("live_22637261").await.unwrap();
+    authed.cloud_history_clear().await.unwrap();
+    assert!(authed.cloud_history_shadow_get().await.unwrap());
+    assert!(authed.cloud_history_shadow_set(true).await.unwrap());
+}
+
+#[tokio::test]
+async fn search_live_rooms_v_voucher_fallback_array_and_object_html_clean_and_live_areas_honesty() {
+    use wiremock::matchers::{header, query_param};
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/frontend/finger/spi"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "b_3": "MOCK-BUVID3-S17", "b_4": "MOCK-BUVID4-S17" }
+        })))
+        .mount(&server)
+        .await;
+
+    // 1. WBI returns v_voucher -> auto fallback to non-WBI Array result
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/wbi/search/type"))
+        .and(query_param("search_type", "live_room"))
+        .and(query_param("keyword", "虚拟"))
+        .and(header("referer", "https://search.bilibili.com/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "v_voucher": "voucher_live_001", "numResults": 0, "result": [] }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/search/type"))
+        .and(query_param("search_type", "live_room"))
+        .and(query_param("keyword", "虚拟"))
+        .and(header("referer", "https://search.bilibili.com/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "numResults": 42,
+                "numPages": 3,
+                "result": [{
+                    "roomid": 22637261,
+                    "uid": 946974,
+                    "title": "<em class=\"keyword\">虚拟</em>夜谈 &amp; 歌回",
+                    "uname": "<em>星夜</em>主播",
+                    "uface": "//i0.hdslb.com/bfs/face/live.jpg",
+                    "user_cover": "//i0.hdslb.com/bfs/live/cover.jpg",
+                    "online": 18500,
+                    "cate_name": "<em class=\"keyword\">虚拟</em>日常",
+                    "live_status": 1
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // 2. Object `{ live_room: [...] }` result compatibility
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/wbi/search/type"))
+        .and(query_param("search_type", "live_room"))
+        .and(query_param("keyword", "obj"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "numResults": 1,
+                "numPages": 1,
+                "result": {
+                    "live_room": [{
+                        "roomid": 888999,
+                        "uid": 10086,
+                        "title": "对象格式<em>直播</em>",
+                        "uname": "测试主播",
+                        "uface": "//i0.hdslb.com/face2.jpg",
+                        "cover": "//i0.hdslb.com/cover2.jpg",
+                        "online": 1200,
+                        "cate_name": "音乐",
+                        "live_status": 0
+                    }]
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // 3. Official parent areas (expect 1 call due to 30m cache!)
+    Mock::given(method("GET"))
+        .and(path("/xlive/web-interface/v1/index/getWebAreaList"))
+        .and(query_param("source_id", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "data": [
+                    { "id": 1, "name": "娱乐" },
+                    { "id": 2, "name": "网游" },
+                    { "id": 9, "name": "虚拟主播" }
+                ]
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // 4. Area 9 succeeds with `has_more: null`; Area 2 fails 500 and MUST NOT fall back to getMoreRecList!
+    Mock::given(method("GET"))
+        .and(path("/room/v3/area/getRoomList"))
+        .and(query_param("parent_area_id", "9"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "has_more": null,
+                "list": [{
+                    "roomid": 90001,
+                    "uid": 777,
+                    "title": "虚拟分区直播间",
+                    "uname": "虚拟主播A",
+                    "face": "//i0.hdslb.com/v-face.jpg",
+                    "cover": "//i0.hdslb.com/v-cover.jpg",
+                    "online": 9900,
+                    "area_name": "虚拟日常",
+                    "parent_name": "虚拟主播"
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/room/v3/area/getRoomList"))
+        .and(query_param("parent_area_id", "2"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xlive/web-interface/v1/webMain/getMoreRecList"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "recommend_room_list": [{ "roomid": 111, "title": "不应混入的全站推荐" }] }
+        })))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let signer = WbiSigner::new(
+        "7cd084941338484aae1ad9425b84077c",
+        "4932caff0ff746eab6f01bf8b70ac45",
+    );
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+
+    let live_res = client.search_live_rooms("虚拟", 1, &signer).await.unwrap();
+    assert_eq!(live_res.total, 42);
+    assert!(live_res.has_more);
+    assert_eq!(live_res.items.len(), 1);
+    assert_eq!(live_res.items[0].title, "虚拟夜谈 & 歌回");
+    assert_eq!(live_res.items[0].uname, "星夜主播");
+    assert_eq!(live_res.items[0].cate_name, "虚拟日常");
+    assert_eq!(live_res.items[0].avatar_url, "https://i0.hdslb.com/bfs/face/live.jpg");
+    assert_eq!(live_res.items[0].cover_url, "https://i0.hdslb.com/bfs/live/cover.jpg");
+
+    let obj_res = client.search_live_rooms("obj", 1, &signer).await.unwrap();
+    assert_eq!(obj_res.items.len(), 1);
+    assert_eq!(obj_res.items[0].room_id, 888999);
+    assert_eq!(obj_res.items[0].title, "对象格式直播");
+    assert_eq!(obj_res.items[0].live_status, 0);
+
+    // live_areas caches across 2 calls
+    let areas1 = client.live_areas().await.unwrap();
+    let areas2 = client.live_areas().await.unwrap();
+    assert_eq!(areas1.len(), 3);
+    assert_eq!(areas1, areas2);
+
+    // Area 9 handles has_more: null cleanly
+    let area9 = client.live_popular_by_area(1, 9).await.unwrap();
+    assert_eq!(area9.items.len(), 1);
+    assert_eq!(area9.items[0].parent_area_name, "虚拟主播");
+    assert!(!area9.has_more);
+
+    // Area 2 error MUST NOT silently fallback to getMoreRecList (expect(0) enforces this!)
+    assert!(client.live_popular_by_area(1, 2).await.is_err());
+}
+
+#[tokio::test]
+async fn space_relations_followings_followers_search_name_and_privacy_codes() {
+    use miaobb_native_core::infrastructure::bilibili::BilibiliError;
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/relation/followings"))
+        .and(query_param("vmid", "10001"))
+        .and(query_param("pn", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "total": 2,
+                "list": [
+                    { "mid": 2001, "uname": "互关好友", "face": "//i0.hdslb.com/f1.jpg", "sign": "hi", "attribute": 6, "mtime": 1700000010 },
+                    { "mid": 2002, "uname": "单向关注", "face": "//i0.hdslb.com/f2.jpg", "sign": "yo", "attribute": 2, "mtime": 1700000005 }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/relation/followings/search"))
+        .and(query_param("vmid", "10001"))
+        .and(query_param("name", "好友"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "total": 1,
+                "list": [
+                    { "mid": 2001, "uname": "互关好友", "face": "https://i0.hdslb.com/f1.jpg", "sign": "hi", "attribute": 6, "mtime": 1700000010 }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // 22115 privacy hidden
+    Mock::given(method("GET"))
+        .and(path("/x/relation/followings"))
+        .and(query_param("vmid", "999999"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 22115,
+            "message": "用户已设置隐私，无法查看"
+        })))
+        .mount(&server)
+        .await;
+
+    // 22007 limited to 5 pages
+    Mock::given(method("GET"))
+        .and(path("/x/relation/followers"))
+        .and(query_param("vmid", "888888"))
+        .and(query_param("pn", "6"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 22007,
+            "message": "只支持查看前5页"
+        })))
+        .mount(&server)
+        .await;
+
+    // Guest -352 -> NotAuthenticated
+    Mock::given(method("GET"))
+        .and(path("/x/relation/followers"))
+        .and(query_param("vmid", "777777"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": -352,
+            "message": "风控校验失败"
+        })))
+        .mount(&server)
+        .await;
+
+    let authed = BilibiliClient::for_test_with_session(
+        server.uri(),
+        Some("SESSDATA=s17; bili_jct=jct-s17"),
+    )
+    .unwrap();
+    let guest = BilibiliClient::for_test(server.uri()).unwrap();
+
+    let followings = authed.space_followings("10001", 1, 20, None).await.unwrap();
+    assert_eq!(followings.items.len(), 2);
+    assert!(followings.items[0].following && followings.items[0].mutual);
+    assert!(followings.items[1].following && !followings.items[1].mutual);
+    assert_eq!(followings.items[0].avatar_url, "https://i0.hdslb.com/f1.jpg");
+
+    let searched = authed
+        .space_followings("10001", 1, 20, Some("好友"))
+        .await
+        .unwrap();
+    assert_eq!(searched.items.len(), 1);
+    assert_eq!(searched.items[0].mid, "2001");
+
+    let hidden = authed.space_followings("999999", 1, 20, None).await.unwrap();
+    assert!(hidden.privacy_hidden);
+    assert!(!hidden.has_more);
+
+    let limited = authed.space_followers("888888", 6, 20).await.unwrap();
+    assert!(limited.limited_by_privacy);
+    assert!(!limited.has_more);
+
+    assert!(matches!(
+        guest.space_followers("777777", 1, 20).await,
+        Err(BilibiliError::NotAuthenticated)
+    ));
+}
+
+#[tokio::test]
+async fn cloud_history_real_integer_kid_null_covers_and_numeric_has_more_deserialize_cleanly() {
+    use serde_json::json;
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/history/cursor"))
+        .and(query_param("type", "all"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "message": "0",
+            "data": {
+                "cursor": {
+                    "max": 21452505,
+                    "view_at": 1730000100,
+                    "business": "live",
+                    "ps": 20
+                },
+                "list": [
+                    {
+                        "title": "真机实测投稿视频",
+                        "cover": null,
+                        "covers": [null, "//i0.hdslb.com/a.jpg"],
+                        "author_name": "今春杪",
+                        "author_mid": 40870994,
+                        "duration": 240,
+                        "progress": 60,
+                        "view_at": 1730000300,
+                        "badge": null,
+                        "show_title": null,
+                        "live_status": null,
+                        "kid": 1145141919,
+                        "history": {
+                            "oid": 1145141919,
+                            "epid": 0,
+                            "bvid": "BV1RealKid001",
+                            "cid": 555001,
+                            "business": "archive"
+                        }
+                    },
+                    {
+                        "title": "人生一串",
+                        "cover": null,
+                        "covers": ["//i0.hdslb.com/pgc.jpg"],
+                        "author_name": null,
+                        "author_mid": 0,
+                        "duration": 1800,
+                        "progress": -1,
+                        "view_at": 1730000200,
+                        "badge": "纪录片",
+                        "show_title": "第1集",
+                        "live_status": 0,
+                        "kid": 24439,
+                        "history": {
+                            "oid": 24439,
+                            "epid": 216794,
+                            "bvid": "",
+                            "cid": 99001,
+                            "business": "pgc"
+                        }
+                    },
+                    {
+                        "title": "深夜音乐直播间",
+                        "cover": "//i0.hdslb.com/live.jpg",
+                        "covers": null,
+                        "author_name": "现场主播",
+                        "author_mid": 10001,
+                        "duration": 0,
+                        "progress": 0,
+                        "view_at": 1730000100,
+                        "badge": "直播",
+                        "show_title": "",
+                        "live_status": 1,
+                        "kid": 21452505,
+                        "history": {
+                            "oid": 21452505,
+                            "epid": 0,
+                            "bvid": "",
+                            "cid": 0,
+                            "business": "live"
+                        }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/history/search"))
+        .and(query_param("keyword", "音乐"))
+        .and(query_param("pn", "1"))
+        .and(query_param("business", "all"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "message": "0",
+            "data": {
+                "has_more": 1,
+                "page": { "pn": 1, "ps": 20, "total": 42 },
+                "list": [
+                    {
+                        "title": "深夜<em class=\"keyword\">音乐</em>现场 &amp; 不插电",
+                        "cover": null,
+                        "covers": [null, "//i0.hdslb.com/search_hit.jpg"],
+                        "author_name": "音乐现场",
+                        "author_mid": 10001,
+                        "duration": 300,
+                        "progress": 120,
+                        "view_at": 1730000400,
+                        "badge": null,
+                        "show_title": null,
+                        "live_status": 0,
+                        "kid": 1145141919,
+                        "history": {
+                            "oid": 1145141919,
+                            "epid": 0,
+                            "bvid": "BV1RealKid001",
+                            "cid": 555001,
+                            "business": "archive"
+                        }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let authed = BilibiliClient::for_test_with_session(
+        server.uri(),
+        Some("SESSDATA=demo; bili_jct=csrf_tok; DedeUserID=40870994"),
+    )
+    .unwrap();
+
+    let cursor_page = authed
+        .cloud_history_list_filtered("all", None, None, None, 20)
+        .await
+        .unwrap();
+    assert_eq!(cursor_page.items.len(), 3);
+    assert_eq!(cursor_page.items[0].business, "archive");
+    assert_eq!(cursor_page.items[0].kid, "archive_1145141919");
+    assert_eq!(cursor_page.items[0].cover_url, "https://i0.hdslb.com/a.jpg");
+    assert_eq!(cursor_page.items[1].business, "pgc");
+    assert_eq!(cursor_page.items[1].kid, "pgc_24439");
+    assert_eq!(cursor_page.items[1].video_id, "ep216794");
+    assert!(cursor_page.items[1].finished);
+    assert_eq!(cursor_page.items[2].business, "live");
+    assert_eq!(cursor_page.items[2].kid, "live_21452505");
+    assert_eq!(cursor_page.items[2].room_id, Some(21452505));
+
+    let search_page = authed
+        .cloud_history_search("音乐", "all", 1, 20)
+        .await
+        .unwrap();
+    assert!(search_page.has_more);
+    assert_eq!(search_page.items.len(), 1);
+    assert_eq!(search_page.items[0].kid, "archive_1145141919");
+    assert_eq!(search_page.items[0].title, "深夜音乐现场 & 不插电");
+    assert!(!search_page.items[0].title.contains("<em"));
+    assert_eq!(search_page.items[0].cover_url, "https://i0.hdslb.com/search_hit.jpg");
+}
+
+#[tokio::test]
+#[ignore = "hits live read-only public Bilibili endpoints for Sprint 17 verification"]
+async fn live_smoke_sprint17_live_search_areas_and_relations_readonly() {
+    let client = BilibiliClient::new().unwrap();
+    let signer = client.get_wbi_signer().await.unwrap();
+
+    // 1. Live room search: real items, zero <em> HTML tag leaks, normalized https URLs
+    let live_search = client
+        .search_live_rooms("英雄联盟", 1, &signer)
+        .await
+        .unwrap();
+    assert!(
+        !live_search.items.is_empty(),
+        "live search_live_rooms(英雄联盟) should return real rooms"
+    );
+    for item in &live_search.items {
+        assert!(!item.title.contains("<em"), "HTML leaked in title: {}", item.title);
+        assert!(!item.cate_name.contains("<em"), "HTML leaked in cate_name: {}", item.cate_name);
+        if !item.cover_url.is_empty() {
+            assert!(item.cover_url.starts_with("https://"), "non-https cover: {}", item.cover_url);
+        }
+    }
+
+    // 2. Live parent areas: >= 8 official parent areas
+    let areas = client.live_areas().await.unwrap();
+    assert!(
+        areas.len() >= 8,
+        "expected >= 8 official live parent areas, got {}",
+        areas.len()
+    );
+
+    // 3. Area 9 (虚拟主播) real live list
+    let area9 = client.live_popular_by_area(1, 9).await.unwrap();
+    assert!(
+        !area9.items.is_empty(),
+        "live_popular_by_area(1, 9) should return real rooms"
+    );
+
+    // 4. Space relations probe (either real deserialized page or NotAuthenticated for guest)
+    let rel_res = client.space_followings("2", 1, 10, None).await;
+    assert!(
+        rel_res.is_ok()
+            || matches!(
+                rel_res,
+                Err(miaobb_native_core::infrastructure::bilibili::BilibiliError::NotAuthenticated)
+            ),
+        "unexpected space_followings error: {rel_res:?}"
+    );
+}

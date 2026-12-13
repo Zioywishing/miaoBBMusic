@@ -4,22 +4,24 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use miaobb_native_core::domain::catalog::{
     CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudFavoriteVideo,
-    CloudHistoryItem, CloudHistoryPage, CommentEmote, CommentItem, CommentRepliesPage,
+    CloudHistoryItem, CloudHistoryPage, CloudHistorySearchPage, CommentEmote, CommentItem,
+    CommentRepliesPage,
     CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, DynamicFeedItem,
     DynamicFeedPage, DynamicImage, DynamicOriginItem, FeedPage, FollowingFeedPage, FollowingUp,
     FollowingVideoItem, HotSearchItem, InteractResult, LiveDanmuHost, LiveDanmuInfo, LivePlayInfo,
-    LiveQualityOption, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MessageItem, MessageTarget,
+    LiveParentArea, LiveQualityOption, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MessageItem,
+    MessageTarget,
     MessagesPage,
     MessagesUnread, PgcFollowItem, PgcFollowPage, PgcMeta, ResolvedShortLink, SearchPage,
-    SearchPgcItem, SearchPgcPage, SearchUserItem, SearchUsersPage,
-    SpaceCollectionArchivesPage, SpaceCollectionSummary, SpaceCollectionsPage, SpaceProfile,
-    SpaceVideosPage, SubtitleCue, SubtitleTrack, SubtitleTracksPage, VideoChapter, VideoDetail,
+    SearchLiveRoomItem, SearchLiveRoomsPage, SearchPgcItem, SearchPgcPage, SearchUserItem,
+    SearchUsersPage, SpaceCollectionArchivesPage, SpaceCollectionSummary, SpaceCollectionsPage,
+    SpaceProfile, SpaceRelationUser, SpaceRelationsPage, SpaceVideosPage, SubtitleCue, SubtitleTrack, SubtitleTracksPage, VideoChapter, VideoDetail,
     VideoPart, VideoRelation, VideoSeason, VideoSeasonEpisode, VideoSeasonSection, VideoShotData,
     VideoStats, VideoSummary, VideoTag, WatchLaterItem, WatchLaterPage,
 };
 use miaobb_native_core::infrastructure::bilibili::{
-    BilibiliError, QrLogin, classify_bilibili_url, parse_pgc_ep_id, parse_pgc_season_id,
-    validate_short_link_entry,
+    BilibiliError, QrLogin, classify_bilibili_url, normalize_history_kid, parse_pgc_ep_id,
+    parse_pgc_season_id, validate_short_link_entry,
 };
 
 use crate::source::{
@@ -34,6 +36,8 @@ pub struct FixtureSource {
     pgc_unfollowed: Mutex<HashSet<u64>>,
     cloud_folders: Mutex<Vec<CloudFavoriteFolder>>,
     next_cloud_folder_id: Mutex<u64>,
+    cloud_history: Mutex<Vec<CloudHistoryItem>>,
+    cloud_history_paused: Mutex<bool>,
 }
 
 impl FixtureSource {
@@ -92,8 +96,104 @@ impl FixtureSource {
                 },
             ]),
             next_cloud_folder_id: Mutex::new(3_709_891_300),
+            cloud_history: Mutex::new(initial_fixture_cloud_history()),
+            cloud_history_paused: Mutex::new(false),
         }
     }
+}
+
+fn initial_fixture_cloud_history() -> Vec<CloudHistoryItem> {
+    let all = videos();
+    vec![
+        CloudHistoryItem {
+            video_id: all[0].bvid.clone(),
+            aid: all[0].aid.unwrap_or(100_001),
+            business: "archive".into(),
+            kid: format!("archive_{}", all[0].aid.unwrap_or(100_001)),
+            part_id: Some("1000".into()),
+            title: all[0].title.clone(),
+            author_name: all[0].creator.clone(),
+            author_id: all[0].author_id.clone(),
+            cover_url: all[0].cover_url.clone(),
+            duration_ms: all[0].duration_ms,
+            position_ms: 75_000,
+            progress_percent: 31,
+            finished: false,
+            watched_at: 1_700_060_000,
+            ep_id: None,
+            season_id: None,
+            room_id: None,
+            live_status: None,
+            badge: None,
+            show_title: None,
+        },
+        CloudHistoryItem {
+            video_id: "ep216794".into(),
+            aid: 24_439,
+            business: "pgc".into(),
+            kid: "pgc_24439".into(),
+            part_id: Some("44308001".into()),
+            title: "人生一串".into(),
+            author_name: "哔哩哔哩纪录片".into(),
+            author_id: Some("7584632".into()),
+            cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+            duration_ms: 1_869_000,
+            position_ms: 420_000,
+            progress_percent: 22,
+            finished: false,
+            watched_at: 1_700_058_000,
+            ep_id: Some(216_794),
+            season_id: Some(24_439),
+            room_id: None,
+            live_status: None,
+            badge: Some("纪录片".into()),
+            show_title: Some("第1集 无肉不欢".into()),
+        },
+        CloudHistoryItem {
+            video_id: "live_22637261".into(),
+            aid: 0,
+            business: "live".into(),
+            kid: "live_22637261".into(),
+            part_id: None,
+            title: "深夜钢琴即兴直播间".into(),
+            author_name: "星夜乐坊".into(),
+            author_id: Some("20088".into()),
+            cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+            duration_ms: 0,
+            position_ms: 0,
+            progress_percent: 0,
+            finished: false,
+            watched_at: 1_700_056_000,
+            ep_id: None,
+            season_id: None,
+            room_id: Some(22_637_261),
+            live_status: Some(1),
+            badge: Some("直播中".into()),
+            show_title: None,
+        },
+        CloudHistoryItem {
+            video_id: all[1].bvid.clone(),
+            aid: all[1].aid.unwrap_or(100_002),
+            business: "archive".into(),
+            kid: format!("archive_{}", all[1].aid.unwrap_or(100_002)),
+            part_id: Some("1000".into()),
+            title: all[1].title.clone(),
+            author_name: all[1].creator.clone(),
+            author_id: all[1].author_id.clone(),
+            cover_url: all[1].cover_url.clone(),
+            duration_ms: all[1].duration_ms,
+            position_ms: all[1].duration_ms,
+            progress_percent: 100,
+            finished: true,
+            watched_at: 1_700_055_000,
+            ep_id: None,
+            season_id: None,
+            room_id: None,
+            live_status: None,
+            badge: None,
+            show_title: None,
+        },
+    ]
 }
 
 fn videos() -> Vec<VideoSummary> {
@@ -2084,57 +2184,334 @@ impl SourceAdapter for FixtureSource {
     async fn cloud_history_list(
         &self,
         max: Option<u64>,
+        view_at: Option<u64>,
+        page_size: u32,
+    ) -> Result<CloudHistoryPage, SourceError> {
+        self.cloud_history_list_filtered("archive", max, view_at, None, page_size)
+            .await
+    }
+
+    async fn cloud_history_list_filtered(
+        &self,
+        history_type: &str,
+        max: Option<u64>,
         _view_at: Option<u64>,
+        _cursor_business: Option<&str>,
         _page_size: u32,
     ) -> Result<CloudHistoryPage, SourceError> {
-        let all = videos();
         if max.is_some_and(|m| m > 0) {
             return Ok(CloudHistoryPage {
                 items: Vec::new(),
                 max: 0,
                 view_at: 0,
+                cursor_business: String::new(),
                 has_more: false,
             });
         }
+        let target = match history_type.trim() {
+            "archive" => "archive",
+            "pgc" => "pgc",
+            "live" => "live",
+            _ => "all",
+        };
+        let items: Vec<CloudHistoryItem> = self
+            .cloud_history
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|item| target == "all" || item.business == target)
+            .cloned()
+            .collect();
+        let last_view_at = items.last().map_or(0, |item| item.watched_at);
+        let last_biz = items.last().map(|item| item.business.clone()).unwrap_or_default();
         Ok(CloudHistoryPage {
-            items: vec![
-                CloudHistoryItem {
-                    video_id: all[0].bvid.clone(),
-                    aid: all[0].aid.unwrap_or(100_001),
-                    part_id: Some("1000".into()),
-                    title: all[0].title.clone(),
-                    author_name: all[0].creator.clone(),
-                    author_id: all[0].author_id.clone(),
-                    cover_url: all[0].cover_url.clone(),
-                    duration_ms: all[0].duration_ms,
-                    position_ms: 75_000,
-                    progress_percent: 31,
-                    finished: false,
-                    watched_at: 1_700_060_000,
-                },
-                CloudHistoryItem {
-                    video_id: all[1].bvid.clone(),
-                    aid: all[1].aid.unwrap_or(100_002),
-                    part_id: Some("1000".into()),
-                    title: all[1].title.clone(),
-                    author_name: all[1].creator.clone(),
-                    author_id: all[1].author_id.clone(),
-                    cover_url: all[1].cover_url.clone(),
-                    duration_ms: all[1].duration_ms,
-                    position_ms: all[1].duration_ms,
-                    progress_percent: 100,
-                    finished: true,
-                    watched_at: 1_700_055_000,
-                },
-            ],
+            items,
             max: 100_002,
-            view_at: 1_700_055_000,
+            view_at: last_view_at,
+            cursor_business: last_biz,
             has_more: false,
         })
     }
 
-    async fn cloud_history_remove(&self, _aid: u64) -> Result<(), SourceError> {
+    async fn cloud_history_search(
+        &self,
+        keyword: &str,
+        business: &str,
+        page: u32,
+        _page_size: u32,
+    ) -> Result<CloudHistorySearchPage, SourceError> {
+        let trimmed = keyword.trim();
+        if trimmed.is_empty() {
+            return Err(SourceError::Bilibili(BilibiliError::InvalidInput(
+                "搜索关键词不能为空".into(),
+            )));
+        }
+        let biz = match business.trim() {
+            "archive" => "archive",
+            "pgc" => "pgc",
+            "live" => "live",
+            _ => "all",
+        };
+        let needle = trimmed.to_lowercase();
+        let items: Vec<CloudHistoryItem> = self
+            .cloud_history
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|item| biz == "all" || item.business == biz)
+            .filter(|item| {
+                item.title.to_lowercase().contains(&needle)
+                    || item.author_name.to_lowercase().contains(&needle)
+            })
+            .cloned()
+            .collect();
+        Ok(CloudHistorySearchPage {
+            keyword: trimmed.to_owned(),
+            business: biz.to_owned(),
+            items: if page <= 1 { items } else { Vec::new() },
+            page: page.max(1),
+            has_more: false,
+        })
+    }
+
+    async fn cloud_history_remove(&self, aid: u64) -> Result<(), SourceError> {
+        self.cloud_history_remove_kid(&format!("archive_{aid}")).await
+    }
+
+    async fn cloud_history_remove_kid(&self, kid: &str) -> Result<(), SourceError> {
+        let normalized = normalize_history_kid(kid)?;
+        self.cloud_history
+            .lock()
+            .unwrap()
+            .retain(|item| item.kid != normalized);
         Ok(())
+    }
+
+    async fn cloud_history_clear(&self) -> Result<(), SourceError> {
+        self.cloud_history.lock().unwrap().clear();
+        Ok(())
+    }
+
+    async fn cloud_history_shadow_get(&self) -> Result<bool, SourceError> {
+        Ok(*self.cloud_history_paused.lock().unwrap())
+    }
+
+    async fn cloud_history_shadow_set(&self, paused: bool) -> Result<bool, SourceError> {
+        *self.cloud_history_paused.lock().unwrap() = paused;
+        Ok(paused)
+    }
+
+    async fn search_live_rooms(
+        &self,
+        keyword: &str,
+        page: u32,
+    ) -> Result<SearchLiveRoomsPage, SourceError> {
+        let needle = keyword.trim().to_lowercase();
+        let catalog = vec![
+            SearchLiveRoomItem {
+                room_id: 22_637_261,
+                uid: "20088".into(),
+                title: "深夜钢琴即兴直播".into(),
+                uname: "星夜乐坊".into(),
+                avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+                cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                online: 48_200,
+                cate_name: "虚拟日常".into(),
+                live_status: 1,
+            },
+            SearchLiveRoomItem {
+                room_id: 22_637_262,
+                uid: "20089".into(),
+                title: "吉他指弹教学直播间".into(),
+                uname: "木吉他小栈".into(),
+                avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+                cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                online: 12_400,
+                cate_name: "音乐现场".into(),
+                live_status: 0,
+            },
+        ];
+        let matched: Vec<_> = if needle.is_empty() {
+            catalog.clone()
+        } else {
+            let m: Vec<_> = catalog
+                .iter()
+                .filter(|r| {
+                    r.title.to_lowercase().contains(&needle)
+                        || r.uname.to_lowercase().contains(&needle)
+                        || r.cate_name.to_lowercase().contains(&needle)
+                })
+                .cloned()
+                .collect();
+            if m.is_empty() { catalog } else { m }
+        };
+        let total = matched.len() as u64;
+        Ok(SearchLiveRoomsPage {
+            items: if page <= 1 { matched } else { Vec::new() },
+            page: page.max(1),
+            total,
+            has_more: false,
+        })
+    }
+
+    async fn live_areas(&self) -> Result<Vec<LiveParentArea>, SourceError> {
+        Ok(vec![
+            LiveParentArea { id: 1, name: "娱乐".into() },
+            LiveParentArea { id: 2, name: "网游".into() },
+            LiveParentArea { id: 3, name: "手游".into() },
+            LiveParentArea { id: 5, name: "电台".into() },
+            LiveParentArea { id: 6, name: "单机游戏".into() },
+            LiveParentArea { id: 9, name: "虚拟主播".into() },
+            LiveParentArea { id: 10, name: "生活".into() },
+            LiveParentArea { id: 11, name: "知识".into() },
+            LiveParentArea { id: 13, name: "赛事".into() },
+        ])
+    }
+
+    async fn live_popular_by_area(
+        &self,
+        page: u32,
+        parent_area_id: u32,
+    ) -> Result<LiveRoomsPage, SourceError> {
+        if parent_area_id == 0 {
+            return self.live_popular(page).await;
+        }
+        let (parent_name, area_name) = match parent_area_id {
+            2 => ("网游", "英雄联盟"),
+            9 => ("虚拟主播", "虚拟日常"),
+            1 => ("娱乐", "颜值"),
+            _ => ("生活", "日常"),
+        };
+        Ok(LiveRoomsPage {
+            items: if page <= 1 {
+                vec![LiveRoomSummary {
+                    room_id: 300_000 + u64::from(parent_area_id),
+                    uid: "20099".into(),
+                    title: format!("{parent_name}分区热门直播间"),
+                    uname: format!("{parent_name}主播"),
+                    avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+                    cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                    online: 25_000,
+                    area_name: area_name.into(),
+                    parent_area_name: parent_name.into(),
+                    live_status: 1,
+                }]
+            } else {
+                Vec::new()
+            },
+            page: page.max(1),
+            has_more: false,
+        })
+    }
+
+    async fn space_followings(
+        &self,
+        mid: &str,
+        page: u32,
+        page_size: u32,
+        keyword: Option<&str>,
+    ) -> Result<SpaceRelationsPage, SourceError> {
+        if mid.trim() == "999999" {
+            return Ok(SpaceRelationsPage {
+                items: Vec::new(),
+                page: page.max(1),
+                total: 0,
+                has_more: false,
+                privacy_hidden: true,
+                limited_by_privacy: false,
+            });
+        }
+        if mid.trim() != "10001" && page > 5 {
+            return Ok(SpaceRelationsPage {
+                items: Vec::new(),
+                page,
+                total: 0,
+                has_more: false,
+                privacy_hidden: false,
+                limited_by_privacy: true,
+            });
+        }
+        let all = vec![
+            SpaceRelationUser {
+                mid: "10002".into(),
+                name: "城市留声机".into(),
+                avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+                sign: "记录每一段城市旋律".into(),
+                following: true,
+                mutual: true,
+                mtime: 1_700_040_000,
+            },
+            SpaceRelationUser {
+                mid: "10003".into(),
+                name: "深夜放映室".into(),
+                avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+                sign: "精选电影与纪录片解析".into(),
+                following: true,
+                mutual: false,
+                mtime: 1_700_030_000,
+            },
+        ];
+        let filtered: Vec<_> = if let Some(kw) = keyword.map(str::trim).filter(|s| !s.is_empty()) {
+            let needle = kw.to_lowercase();
+            all.into_iter()
+                .filter(|u| u.name.to_lowercase().contains(&needle))
+                .collect()
+        } else {
+            all
+        };
+        let total = filtered.len() as u64;
+        let pn = page.max(1);
+        let ps = page_size.clamp(1, 50);
+        let start = ((pn - 1) * ps) as usize;
+        let items: Vec<_> = filtered.into_iter().skip(start).take(ps as usize).collect();
+        Ok(SpaceRelationsPage {
+            has_more: u64::from(pn) * u64::from(ps) < total && !items.is_empty(),
+            items,
+            page: pn,
+            total,
+            privacy_hidden: false,
+            limited_by_privacy: false,
+        })
+    }
+
+    async fn space_followers(
+        &self,
+        mid: &str,
+        page: u32,
+        page_size: u32,
+    ) -> Result<SpaceRelationsPage, SourceError> {
+        if mid.trim() == "999999" {
+            return Ok(SpaceRelationsPage {
+                items: Vec::new(),
+                page: page.max(1),
+                total: 0,
+                has_more: false,
+                privacy_hidden: true,
+                limited_by_privacy: false,
+            });
+        }
+        let all = vec![SpaceRelationUser {
+            mid: "20001".into(),
+            name: "热心观众A".into(),
+            avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+            sign: "每日打卡".into(),
+            following: false,
+            mutual: false,
+            mtime: 1_700_050_000,
+        }];
+        let total = all.len() as u64;
+        let pn = page.max(1);
+        let ps = page_size.clamp(1, 50);
+        let start = ((pn - 1) * ps) as usize;
+        let items: Vec<_> = all.into_iter().skip(start).take(ps as usize).collect();
+        Ok(SpaceRelationsPage {
+            has_more: u64::from(pn) * u64::from(ps) < total && !items.is_empty(),
+            items,
+            page: pn,
+            total,
+            privacy_hidden: false,
+            limited_by_privacy: false,
+        })
     }
 
     fn session(&self) -> Option<String> {

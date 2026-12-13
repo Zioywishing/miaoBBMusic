@@ -502,10 +502,19 @@ impl SourceAdapter for Sprint4MockSource {
                 progress_percent: 100,
                 finished: true,
                 watched_at: 1_700_000_900,
+                business: "archive".into(),
+                kid: String::new(),
+                ep_id: None,
+                season_id: None,
+                room_id: None,
+                live_status: None,
+                badge: None,
+                show_title: None,
             }],
             max: 70001,
             view_at: 1_700_000_900,
             has_more: true,
+            cursor_business: String::new(),
         })
     }
 

@@ -479,6 +479,7 @@ impl SourceAdapter for MockSource {
             max: 0,
             view_at: 0,
             has_more: false,
+            cursor_business: String::new(),
         })
     }
 

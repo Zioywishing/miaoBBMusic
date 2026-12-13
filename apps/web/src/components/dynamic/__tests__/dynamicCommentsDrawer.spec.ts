@@ -340,7 +340,17 @@ describe('Sprint 16 Pillar 3: Dynamic comments drawer, 64-bit oidStr & Top-Layer
     expect(wrapper.find('.ui-popover-content').exists()).toBe(false)
     expect(wrapper.find('[data-testid="dynamic-comments-drawer"]').exists()).toBe(true)
 
-    // 3. Clicking a comment author / videoRef closes drawer BEFORE navigating away (0 ghost backdrops)
+    // 2b. S17-UX2-03: A leaving .ui-popover-content (.popover-motion-leave-active) MUST NOT block a fast 2nd Escape cancel from closing UiDrawer!
+    const leavingGhost = document.createElement('div')
+    leavingGhost.className = 'ui-popover-content popover-motion-leave-active popover-motion-leave-to'
+    drawerDialogEl.appendChild(leavingGhost)
+    drawerDialogEl.dispatchEvent(new Event('cancel', { cancelable: true }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="dynamic-comments-drawer"]').exists()).toBe(false)
+
+    // Re-open drawer to verify 3. Clicking a comment author / videoRef closes drawer BEFORE navigating away (0 ghost backdrops)
+    await cards[2]!.get('[data-testid="dynamic-comment-btn"]').trigger('click')
+    await flushPromises()
     const pushSpy = vi.spyOn(router, 'push')
     await wrapper.get('[data-testid="comment-video-ref"]').trigger('click')
     await flushPromises()

@@ -451,10 +451,18 @@ pub struct WatchLaterPage {
     pub items: Vec<WatchLaterItem>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+fn default_cloud_history_business() -> String {
+    "archive".into()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudHistoryItem {
     pub video_id: String,
     pub aid: u64,
+    #[serde(default = "default_cloud_history_business")]
+    pub business: String,
+    #[serde(default)]
+    pub kid: String,
     pub part_id: Option<String>,
     pub title: String,
     pub author_name: String,
@@ -465,13 +473,36 @@ pub struct CloudHistoryItem {
     pub progress_percent: u8,
     pub finished: bool,
     pub watched_at: u64,
+    #[serde(default)]
+    pub ep_id: Option<u64>,
+    #[serde(default)]
+    pub season_id: Option<u64>,
+    #[serde(default)]
+    pub room_id: Option<u64>,
+    #[serde(default)]
+    pub live_status: Option<i32>,
+    #[serde(default)]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub show_title: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudHistoryPage {
     pub items: Vec<CloudHistoryItem>,
     pub max: u64,
     pub view_at: u64,
+    #[serde(default)]
+    pub cursor_business: String,
+    pub has_more: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudHistorySearchPage {
+    pub keyword: String,
+    pub business: String,
+    pub items: Vec<CloudHistoryItem>,
+    pub page: u32,
     pub has_more: bool,
 }
 
@@ -853,4 +884,60 @@ pub struct PgcFollowPage {
     pub page_size: u32,
     pub total: u64,
     pub has_more: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchLiveRoomItem {
+    pub room_id: u64,
+    pub uid: String,
+    pub title: String,
+    pub uname: String,
+    pub avatar_url: String,
+    pub cover_url: String,
+    pub online: u64,
+    pub cate_name: String,
+    pub live_status: i32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchLiveRoomsPage {
+    pub items: Vec<SearchLiveRoomItem>,
+    pub page: u32,
+    pub total: u64,
+    pub has_more: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveParentArea {
+    pub id: u32,
+    pub name: String,
+}
+
+pub type LiveAreaItem = LiveParentArea;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceRelationUser {
+    pub mid: String,
+    pub name: String,
+    pub avatar_url: String,
+    pub sign: String,
+    pub following: bool,
+    pub mutual: bool,
+    pub mtime: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceRelationsPage {
+    pub items: Vec<SpaceRelationUser>,
+    pub page: u32,
+    pub total: u64,
+    pub has_more: bool,
+    #[serde(default)]
+    pub privacy_hidden: bool,
+    #[serde(default)]
+    pub limited_by_privacy: bool,
 }

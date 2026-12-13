@@ -33,6 +33,14 @@ export function useSpacePage(
   navigate: (to: string | { path: string; query?: Record<string, string> }) => void,
 ) {
   const authStore = useAuthStore()
+  const isSelf = computed(() => {
+    const targetMid = (profile.value?.mid || midRef.value).trim()
+    return Boolean(
+      authStore.status === 'authenticated' &&
+        authStore.user?.userId &&
+        authStore.user.userId.trim() === targetMid,
+    )
+  })
   const blocklistStore = useBlocklistStore()
   const mediaStore = useMediaStore()
   const queueStore = useQueueStore()
@@ -486,6 +494,7 @@ export function useSpacePage(
       }
     },
     async toggleFollow() {
+      if (isSelf.value) return
       const current = profile.value
       if (!current || followPending.value) return
       const previousFollowing = current.following
@@ -588,6 +597,13 @@ export function useSpacePage(
           : entry,
       )
     },
+    adjustFollowingCount(delta: number) {
+      if (!profile.value || !delta) return
+      profile.value = {
+        ...profile.value,
+        followingCount: Math.max(0, profile.value.followingCount + delta),
+      }
+    },
     openUser(mid: string) {
       const trimmed = mid.trim()
       if (!trimmed || trimmed === midRef.value.trim()) return
@@ -684,6 +700,7 @@ export function useSpacePage(
 
     return {
       mid: midRef.value,
+      isSelf: isSelf.value,
       activeTab: activeTab.value,
       profileStatus: profileStatus.value,
       profile: profileView,

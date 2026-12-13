@@ -13,6 +13,7 @@ import type {
   FollowingUpDto,
   FollowingVideoItemDto,
   HotSearchItemDto,
+  LiveParentAreaDto,
   LiveRoomSummaryDto,
   MessageItemDto,
   OfflineDownloadRecordDto,
@@ -24,6 +25,7 @@ import type {
   PgcFollowItemDto,
   PracticeBookmarkDto,
   ResolvedShortLinkDto,
+  SearchLiveRoomDto,
   SearchPgcItemDto,
   SavedQueueStateDto,
   RequestOf,
@@ -31,6 +33,7 @@ import type {
   SearchUserItemDto,
   SettingsPatchDto,
   SpaceProfileDto,
+  SpaceRelationUserDto,
   StorageUsageDto,
   StoredLocalLyricsDto,
   SubtitleCueDto,
@@ -365,6 +368,7 @@ export class MockNativeTransport implements NativeTransport {
   readonly #relations = new Map<string, VideoRelationDto>()
   readonly #stats = new Map<string, VideoStatsDto>()
   readonly #followingMids = new Set<string>()
+  readonly #unfollowedMids = new Set<string>()
   readonly #pgcFollowing = new Set<number>()
   readonly #pgcUnfollowed = new Set<number>()
   #nextCloudFolderId = 3_709_891_300
@@ -478,10 +482,13 @@ export class MockNativeTransport implements NativeTransport {
       invalid: true,
     },
   ]
+  #cloudHistoryPaused = false
   #cloudHistory: CloudHistoryItemDto[] = [
     {
       videoId: VIDEO_FIXTURES[3]!.id,
       aid: VIDEO_FIXTURES[3]!.aid ?? 100_004,
+      business: 'archive',
+      kid: `archive_${VIDEO_FIXTURES[3]!.aid ?? 100_004}`,
       partId: `${VIDEO_FIXTURES[3]!.id}-part-1`,
       title: VIDEO_FIXTURES[3]!.title,
       authorName: VIDEO_FIXTURES[3]!.creator,
@@ -492,10 +499,18 @@ export class MockNativeTransport implements NativeTransport {
       progressPercent: 37,
       finished: false,
       watchedAt: Math.floor(Date.now() / 1000) - 1_800,
+      epId: null,
+      seasonId: null,
+      roomId: null,
+      liveStatus: null,
+      badge: null,
+      showTitle: null,
     },
     {
       videoId: VIDEO_FIXTURES[4]!.id,
       aid: VIDEO_FIXTURES[4]!.aid ?? 100_005,
+      business: 'archive',
+      kid: `archive_${VIDEO_FIXTURES[4]!.aid ?? 100_005}`,
       partId: `${VIDEO_FIXTURES[4]!.id}-part-1`,
       title: VIDEO_FIXTURES[4]!.title,
       authorName: VIDEO_FIXTURES[4]!.creator,
@@ -506,34 +521,56 @@ export class MockNativeTransport implements NativeTransport {
       progressPercent: 100,
       finished: true,
       watchedAt: Math.floor(Date.now() / 1000) - 3_600,
+      epId: null,
+      seasonId: null,
+      roomId: null,
+      liveStatus: null,
+      badge: null,
+      showTitle: null,
     },
     {
-      videoId: VIDEO_FIXTURES[5]!.id,
-      aid: VIDEO_FIXTURES[5]!.aid ?? 100_006,
-      partId: `${VIDEO_FIXTURES[5]!.id}-part-1`,
-      title: VIDEO_FIXTURES[5]!.title,
-      authorName: VIDEO_FIXTURES[5]!.creator,
-      authorId: VIDEO_FIXTURES[5]!.authorId ?? null,
+      videoId: 'ep216794',
+      aid: 24_439,
+      business: 'pgc',
+      kid: 'pgc_24439',
+      partId: 'ep216794',
+      title: '人生一串',
+      authorName: '哔哩哔哩纪录片',
+      authorId: null,
       coverResourceId: VIDEO_FIXTURES[5]!.coverResourceId,
-      durationMs: VIDEO_FIXTURES[5]!.durationMs,
-      positionMs: 65_000,
-      progressPercent: 25,
+      durationMs: 1_800_000,
+      positionMs: 420_000,
+      progressPercent: 23,
       finished: false,
       watchedAt: Math.floor(Date.now() / 1000) - 90_000,
+      epId: 216_794,
+      seasonId: 24_439,
+      roomId: null,
+      liveStatus: null,
+      badge: '纪录片',
+      showTitle: '第 1 集 无肉不欢',
     },
     {
-      videoId: VIDEO_FIXTURES[6]!.id,
-      aid: VIDEO_FIXTURES[6]!.aid ?? 100_007,
-      partId: `${VIDEO_FIXTURES[6]!.id}-part-1`,
-      title: VIDEO_FIXTURES[6]!.title,
-      authorName: VIDEO_FIXTURES[6]!.creator,
-      authorId: VIDEO_FIXTURES[6]!.authorId ?? null,
+      videoId: 'live_21452505',
+      aid: 0,
+      business: 'live',
+      kid: 'live_21452505',
+      partId: null,
+      title: '深夜木吉他不插电现场',
+      authorName: '音乐现场',
+      authorId: '10001',
       coverResourceId: VIDEO_FIXTURES[6]!.coverResourceId,
-      durationMs: VIDEO_FIXTURES[6]!.durationMs,
-      positionMs: 120_000,
-      progressPercent: 46,
+      durationMs: 0,
+      positionMs: 0,
+      progressPercent: 0,
       finished: false,
       watchedAt: Math.floor(Date.now() / 1000) - 5 * 86_400,
+      epId: null,
+      seasonId: null,
+      roomId: 21_452_505,
+      liveStatus: 1,
+      badge: '直播',
+      showTitle: null,
     },
   ]
 
@@ -678,7 +715,7 @@ export class MockNativeTransport implements NativeTransport {
   async #dispatch<M extends NativeMethod>(method: M, payload: NativeMethodMap[M]['request']): Promise<NativeMethodMap[M]['response']> {
     switch (method) {
       case 'system.handshake':
-        return { selectedProtocolVersion: 1, platform: this.#snapshot.platform, capabilities: ['auth', 'search', 'favorites', 'native-media-pipeline', 'plugins', 'settings', 'pgc-playback', 'cloud-favorites-crud', 'player-gestures', 'pgc-search', 'short-link-resolve', 'pgc-follow-list', 'dynamic-comments'] } as NativeMethodMap[M]['response']
+        return { selectedProtocolVersion: 1, platform: this.#snapshot.platform, capabilities: ['auth', 'search', 'favorites', 'native-media-pipeline', 'plugins', 'settings', 'pgc-playback', 'cloud-favorites-crud', 'player-gestures', 'pgc-search', 'short-link-resolve', 'pgc-follow-list', 'dynamic-comments', 'cloud-history-full', 'live-search', 'live-areas', 'space-relations'] } as NativeMethodMap[M]['response']
       case 'app.getCoreSnapshot':
         return this.#snapshot as NativeMethodMap[M]['response']
       case 'storage.getUsage':
@@ -731,6 +768,8 @@ export class MockNativeTransport implements NativeTransport {
         return this.#pgcFollowList(payload as NativeMethodMap['pgc.followList']['request']) as NativeMethodMap[M]['response']
       case 'search.pgc':
         return this.#searchPgc(payload as NativeMethodMap['search.pgc']['request']) as NativeMethodMap[M]['response']
+      case 'search.live':
+        return this.#searchLive(payload as NativeMethodMap['search.live']['request']) as NativeMethodMap[M]['response']
       case 'link.resolveShort':
         return this.#resolveShortLink(payload as NativeMethodMap['link.resolveShort']['request']) as NativeMethodMap[M]['response']
       case 'media.resolve':
@@ -820,6 +859,10 @@ export class MockNativeTransport implements NativeTransport {
         return this.#spaceCollectionArchives(payload as NativeMethodMap['space.collectionArchives']['request']) as NativeMethodMap[M]['response']
       case 'space.dynamics':
         return this.#spaceDynamics(payload as NativeMethodMap['space.dynamics']['request']) as NativeMethodMap[M]['response']
+      case 'space.followings':
+        return this.#spaceFollowings(payload as NativeMethodMap['space.followings']['request']) as NativeMethodMap[M]['response']
+      case 'space.followers':
+        return this.#spaceFollowers(payload as NativeMethodMap['space.followers']['request']) as NativeMethodMap[M]['response']
       case 'messages.unread':
         return this.#messagesUnreadQuery() as NativeMethodMap[M]['response']
       case 'messages.reply':
@@ -898,10 +941,20 @@ export class MockNativeTransport implements NativeTransport {
         return { items: [] } as NativeMethodMap[M]['response']
       case 'history.cloudList':
         return this.#historyCloudList(payload as NativeMethodMap['history.cloudList']['request']) as NativeMethodMap[M]['response']
+      case 'history.cloudSearch':
+        return this.#historyCloudSearch(payload as NativeMethodMap['history.cloudSearch']['request']) as NativeMethodMap[M]['response']
       case 'history.cloudRemove':
         return this.#historyCloudRemove(payload as NativeMethodMap['history.cloudRemove']['request']) as NativeMethodMap[M]['response']
+      case 'history.cloudClear':
+        return this.#historyCloudClear() as NativeMethodMap[M]['response']
+      case 'history.cloudShadowGet':
+        return this.#historyCloudShadowGet() as NativeMethodMap[M]['response']
+      case 'history.cloudShadowSet':
+        return this.#historyCloudShadowSet(payload as NativeMethodMap['history.cloudShadowSet']['request']) as NativeMethodMap[M]['response']
       case 'history.reportProgress':
         return this.#historyReportProgress(payload as NativeMethodMap['history.reportProgress']['request']) as NativeMethodMap[M]['response']
+      case 'live.areas':
+        return this.#liveAreas() as NativeMethodMap[M]['response']
       case 'live.popular':
         return this.#livePopular(payload as NativeMethodMap['live.popular']['request']) as NativeMethodMap[M]['response']
       case 'live.followed':
@@ -1737,8 +1790,13 @@ export class MockNativeTransport implements NativeTransport {
     if (payload.action === 'follow' || payload.action === 'unfollow') {
       if (!targetMid) throw hybridError('INVALID_PAYLOAD', 'validation', false)
       const following = payload.action === 'follow'
-      if (following) this.#followingMids.add(targetMid)
-      else this.#followingMids.delete(targetMid)
+      if (following) {
+        this.#followingMids.add(targetMid)
+        this.#unfollowedMids.delete(targetMid)
+      } else {
+        this.#followingMids.delete(targetMid)
+        this.#unfollowedMids.add(targetMid)
+      }
       if (video) this.#getOrCreateRelation(video).following = following
       return { action: payload.action, liked: null, coined: null, favorited: null, following, message: null }
     }
@@ -2507,27 +2565,77 @@ export class MockNativeTransport implements NativeTransport {
       throw hybridError('AUTH_REQUIRED', 'auth', false)
     }
     const pageSize = Math.max(1, Math.min(30, payload.pageSize ?? 20))
-    let list = [...this.#cloudHistory]
+    const filterType = payload.type ?? 'all'
+    let list = this.#cloudHistory.filter((item) =>
+      filterType === 'all' ? true : (item.business ?? 'archive') === filterType,
+    )
     if (typeof payload.viewAt === 'number' && payload.viewAt > 0) {
       list = list.filter((item) => item.watchedAt < payload.viewAt!)
     } else if (typeof payload.max === 'number' && payload.max > 0) {
-      const idx = list.findIndex((item) => item.aid === payload.max)
+      const idx = list.findIndex((item) => (item.business === 'live' ? item.roomId === payload.max : item.aid === payload.max))
       if (idx >= 0) list = list.slice(idx + 1)
     }
     const items = list.slice(0, pageSize)
     const last = items[items.length - 1]
     const hasMore = items.length < list.length
+    const nextMax = last ? (last.business === 'live' ? (last.roomId ?? 0) : last.aid) : 0
     return {
       items,
-      max: last?.aid ?? 0,
+      max: nextMax,
       viewAt: last?.watchedAt ?? 0,
+      cursorBusiness: last?.business ?? '',
       hasMore,
+    }
+  }
+
+  #historyCloudSearch(payload: NativeMethodMap['history.cloudSearch']['request']): NativeMethodMap['history.cloudSearch']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const keyword = (payload.keyword ?? '').trim()
+    if (!keyword) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    const business = payload.business ?? 'all'
+    const page = Math.max(1, payload.page ?? 1)
+    const pageSize = Math.max(1, Math.min(30, payload.pageSize ?? 20))
+    const needle = keyword.toLowerCase()
+    const matched = this.#cloudHistory.filter((item) => {
+      if (business !== 'all' && (item.business ?? 'archive') !== business) return false
+      return (
+        item.title.toLowerCase().includes(needle)
+        || item.authorName.toLowerCase().includes(needle)
+        || (item.showTitle ?? '').toLowerCase().includes(needle)
+      )
+    })
+    const start = (page - 1) * pageSize
+    const items = matched.slice(start, start + pageSize)
+    return {
+      keyword,
+      business,
+      items,
+      page,
+      hasMore: start + items.length < matched.length,
     }
   }
 
   #historyCloudRemove(payload: NativeMethodMap['history.cloudRemove']['request']): NativeMethodMap['history.cloudRemove']['response'] {
     if (this.#snapshot.auth.status !== 'authenticated') {
       throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const rawKid = (payload.kid ?? '').trim()
+    if (rawKid) {
+      const normalizedKid = /^[0-9]+$/.test(rawKid) ? `archive_${rawKid}` : rawKid
+      if (!/^(archive|pgc|live)_[0-9]+$/.test(normalizedKid)) {
+        throw hybridError('INVALID_REQUEST', 'validation', false)
+      }
+      this.#cloudHistory = this.#cloudHistory.filter((item) => {
+        const itemKid =
+          item.kid
+          ?? (item.business === 'live' ? `live_${item.roomId ?? 0}` : `${item.business ?? 'archive'}_${item.aid}`)
+        return itemKid !== normalizedKid
+      })
+      return { removed: true }
     }
     const video = this.#findVideoByAidOrId(payload)
     const targetId = video?.id ?? payload.videoId ?? ''
@@ -2540,22 +2648,134 @@ export class MockNativeTransport implements NativeTransport {
     return { removed: true }
   }
 
+  #historyCloudClear(): NativeMethodMap['history.cloudClear']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    this.#cloudHistory = []
+    return { cleared: true }
+  }
+
+  #historyCloudShadowGet(): NativeMethodMap['history.cloudShadowGet']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    return { paused: this.#cloudHistoryPaused }
+  }
+
+  #historyCloudShadowSet(payload: NativeMethodMap['history.cloudShadowSet']['request']): NativeMethodMap['history.cloudShadowSet']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    this.#cloudHistoryPaused = Boolean(payload.paused)
+    return { paused: this.#cloudHistoryPaused }
+  }
+
   #spaceProfile(payload: NativeMethodMap['space.profile']['request']): SpaceProfileDto {
     const creator = CREATORS.find((item) => item.mid === payload.mid)
-    if (!creator) throw hybridError('SPACE_NOT_FOUND', 'source', false)
-    const archiveCount = VIDEO_FIXTURES.filter((video) => video.authorId === creator.mid).length
+    const extra = creator ? undefined : EXTRA_SEARCH_USERS.find((item) => item.mid === payload.mid)
+    const target = creator ?? extra
+    if (!target) throw hybridError('SPACE_NOT_FOUND', 'source', false)
+    const archiveCount = VIDEO_FIXTURES.filter((video) => video.authorId === target.mid).length
     return {
-      mid: creator.mid,
-      name: creator.name,
-      avatarResourceId: creator.avatar,
-      sign: creator.sign,
-      level: creator.level,
-      fans: creator.fans + (this.#followingMids.has(creator.mid) ? 1 : 0),
+      mid: target.mid,
+      name: target.name,
+      avatarResourceId: target.avatar,
+      sign: target.sign,
+      level: target.level,
+      fans: target.fans + (this.#followingMids.has(target.mid) ? 1 : 0),
       followingCount: 42,
       archiveCount,
-      likeNum: creator.likes,
+      likeNum: creator ? creator.likes : target.fans * 4,
       topPhotoResourceId: 'mock-cover-1',
-      following: this.#followingMids.has(creator.mid),
+      following: this.#followingMids.has(target.mid),
+    }
+  }
+
+  #buildRelationUsers(kind: 'followings' | 'followers', mid: string): SpaceRelationUserDto[] {
+    const all = [...CREATORS, ...EXTRA_SEARCH_USERS].filter((entry) => entry.mid !== mid)
+    const ordered = kind === 'followers' ? [...all].reverse() : all
+    const nowSec = Math.floor(Date.now() / 1000)
+    return ordered.map((entry, idx) => {
+      const defaultFollowed = kind === 'followings' ? idx < 4 : idx === 0
+      const following = this.#followingMids.has(entry.mid)
+        ? true
+        : this.#unfollowedMids.has(entry.mid)
+          ? false
+          : defaultFollowed
+      const mutual = following && (idx % 2 === 0)
+      return {
+        mid: entry.mid,
+        name: entry.name,
+        avatarResourceId: entry.avatar,
+        avatarUrl: entry.avatar,
+        sign: entry.sign,
+        following,
+        mutual,
+        mtime: nowSec - (idx + 1) * 3_600,
+      }
+    })
+  }
+
+  #spaceFollowings(payload: NativeMethodMap['space.followings']['request']): NativeMethodMap['space.followings']['response'] {
+    const mid = String(payload.mid ?? '').trim()
+    if (!/^[0-9]+$/.test(mid)) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    const page = Math.max(1, payload.page ?? 1)
+    const pageSize = Math.max(1, Math.min(50, payload.pageSize ?? 20))
+    const keyword = (payload.keyword ?? '').trim()
+    if (keyword && this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    if (mid === '999999') {
+      return { items: [], page, total: 0, hasMore: false, privacyHidden: true, limitedByPrivacy: false }
+    }
+    const isSelf = this.#snapshot.auth.user?.id === mid
+    if (!isSelf && !keyword && page > 5) {
+      return { items: [], page, total: 0, hasMore: false, privacyHidden: false, limitedByPrivacy: true }
+    }
+    let pool = this.#buildRelationUsers('followings', mid)
+    if (keyword) {
+      const needle = keyword.toLowerCase()
+      pool = pool.filter((u) => u.name.toLowerCase().includes(needle) || u.sign.toLowerCase().includes(needle))
+    }
+    const start = (page - 1) * pageSize
+    const items = pool.slice(start, start + pageSize)
+    return {
+      items,
+      page,
+      total: pool.length,
+      hasMore: start + items.length < pool.length,
+      privacyHidden: false,
+      limitedByPrivacy: false,
+    }
+  }
+
+  #spaceFollowers(payload: NativeMethodMap['space.followers']['request']): NativeMethodMap['space.followers']['response'] {
+    const mid = String(payload.mid ?? '').trim()
+    if (!/^[0-9]+$/.test(mid)) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    const page = Math.max(1, payload.page ?? 1)
+    const pageSize = Math.max(1, Math.min(50, payload.pageSize ?? 20))
+    if (mid === '999999') {
+      return { items: [], page, total: 0, hasMore: false, privacyHidden: true, limitedByPrivacy: false }
+    }
+    const isSelf = this.#snapshot.auth.user?.id === mid
+    if (!isSelf && page > 5) {
+      return { items: [], page, total: 0, hasMore: false, privacyHidden: false, limitedByPrivacy: true }
+    }
+    const pool = this.#buildRelationUsers('followers', mid)
+    const start = (page - 1) * pageSize
+    const items = pool.slice(start, start + pageSize)
+    return {
+      items,
+      page,
+      total: pool.length,
+      hasMore: start + items.length < pool.length,
+      privacyHidden: false,
+      limitedByPrivacy: false,
     }
   }
 
@@ -3713,11 +3933,130 @@ export class MockNativeTransport implements NativeTransport {
     ]
   }
 
+  #liveAreas(): NativeMethodMap['live.areas']['response'] {
+    const items: LiveParentAreaDto[] = [
+      { id: 2, name: '网游' },
+      { id: 3, name: '手游' },
+      { id: 6, name: '单机游戏' },
+      { id: 1, name: '娱乐' },
+      { id: 5, name: '电台' },
+      { id: 9, name: '虚拟主播' },
+      { id: 10, name: '生活' },
+      { id: 11, name: '知识' },
+      { id: 13, name: '赛事' },
+    ]
+    return { items }
+  }
+
+  #searchLive(payload: NativeMethodMap['search.live']['request']): NativeMethodMap['search.live']['response'] {
+    const page = Math.max(1, payload.page ?? 1)
+    const needle = (payload.keyword ?? '').trim().toLowerCase()
+    const baseRooms: SearchLiveRoomDto[] = [
+      ...this.#buildLiveRoomFixtures().map((room) => ({
+        roomId: room.roomId,
+        uid: room.uid,
+        title: room.title,
+        uname: room.uname,
+        avatarUrl: room.avatarUrl ?? room.avatarResourceId ?? '',
+        avatarResourceId: room.avatarResourceId ?? room.avatarUrl ?? '',
+        coverUrl: room.coverUrl ?? room.coverResourceId ?? '',
+        coverResourceId: room.coverResourceId ?? room.coverUrl ?? '',
+        online: room.online,
+        cateName: room.areaName,
+        liveStatus: room.liveStatus,
+      })),
+      {
+        roomId: 25_009_001,
+        uid: '10004',
+        title: '虚拟歌姬深夜歌回 · 原创翻唱',
+        uname: '原声吉他社',
+        avatarUrl: 'mock-avatar-1',
+        avatarResourceId: 'mock-avatar-1',
+        coverUrl: 'mock-cover-5',
+        coverResourceId: 'mock-cover-5',
+        online: 24_300,
+        cateName: '虚拟Singer',
+        liveStatus: 1,
+      },
+      {
+        roomId: 25_009_002,
+        uid: '10005',
+        title: '英雄联盟 S 赛复盘直播间',
+        uname: '黑胶唱片馆',
+        avatarUrl: 'mock-avatar-2',
+        avatarResourceId: 'mock-avatar-2',
+        coverUrl: 'mock-cover-6',
+        coverResourceId: 'mock-cover-6',
+        online: 0,
+        cateName: '英雄联盟',
+        liveStatus: 0,
+      },
+    ]
+    const matched = needle
+      ? baseRooms.filter(
+          (room) =>
+            room.title.toLowerCase().includes(needle)
+            || room.uname.toLowerCase().includes(needle)
+            || room.cateName.toLowerCase().includes(needle),
+        )
+      : baseRooms
+    const pageSize = 20
+    const start = (page - 1) * pageSize
+    const items = matched.slice(start, start + pageSize)
+    return {
+      items,
+      page,
+      total: matched.length,
+      hasMore: start + items.length < matched.length,
+    }
+  }
+
   #livePopular(payload: NativeMethodMap['live.popular']['request']): NativeMethodMap['live.popular']['response'] {
     const page = Math.max(1, payload.page ?? 1)
+    const parentAreaId = Math.max(0, Number(payload.parentAreaId ?? 0) || 0)
     const all = this.#buildLiveRoomFixtures()
+    if (parentAreaId === 0) {
+      return {
+        items: page === 1 ? all : [],
+        page,
+        hasMore: false,
+      }
+    }
+    const areaMeta = this.#liveAreas().items.find((a) => a.id === parentAreaId)
+    if (!areaMeta) {
+      return { items: [], page, hasMore: false }
+    }
+    if (parentAreaId === 5) {
+      const radio = all.filter((room) => room.parentAreaName === '电台')
+      return { items: page === 1 ? radio : [], page, hasMore: false }
+    }
+    if (parentAreaId === 9) {
+      const virtualRooms: LiveRoomSummaryDto[] = [
+        {
+          roomId: 25_009_001,
+          uid: '10004',
+          title: '虚拟歌姬深夜歌回 · 原创翻唱',
+          uname: '原声吉他社',
+          avatarUrl: 'mock-avatar-1',
+          avatarResourceId: 'mock-avatar-1',
+          coverUrl: 'mock-cover-5',
+          coverResourceId: 'mock-cover-5',
+          online: 24_300,
+          areaName: '虚拟Singer',
+          parentAreaName: '虚拟主播',
+          liveStatus: 1,
+        },
+      ]
+      return { items: page === 1 ? virtualRooms : [], page, hasMore: false }
+    }
+    const scoped = all.slice(0, 2).map((room, idx) => ({
+      ...room,
+      roomId: room.roomId + parentAreaId * 100 + idx,
+      parentAreaName: areaMeta.name,
+      areaName: `${areaMeta.name}热播`,
+    }))
     return {
-      items: page === 1 ? all : [],
+      items: page === 1 ? scoped : [],
       page,
       hasMore: false,
     }

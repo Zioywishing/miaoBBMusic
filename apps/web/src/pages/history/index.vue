@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onActivated, onMounted, ref, watch } from 'vue'
+import { onActivated, onDeactivated, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import PageFrame from '@/components/app-shell/PageFrame.vue'
 import { EditorialTabs } from '@/components/ui'
@@ -88,6 +88,10 @@ onActivated(() => {
     void actions.load()
   }
 })
+
+onDeactivated(() => {
+  cloud.actions.deactivate()
+})
 </script>
 
 <template>
@@ -124,10 +128,18 @@ onActivated(() => {
         :model="cloud.vm.value"
         :refresh-handler="cloud.actions.refresh"
         :load-more-handler="cloud.actions.loadMore"
-        @open-video="cloud.actions.openVideo"
+        @open-item="cloud.actions.openItem"
         @remove="cloud.actions.remove"
         @retry="cloud.actions.retry"
         @go-login="cloud.actions.goLogin"
+        @filter-type-change="cloud.actions.setFilterType"
+        @search-query-change="cloud.actions.setSearchQuery"
+        @submit-search="cloud.actions.submitSearch"
+        @clear-search="cloud.actions.clearSearch"
+        @toggle-shadow="cloud.actions.toggleShadow"
+        @open-clear="cloud.actions.openClearDialog"
+        @close-clear="cloud.actions.closeClearDialog"
+        @confirm-clear="cloud.actions.confirmClear"
       />
     </div>
   </PageFrame>
@@ -136,8 +148,10 @@ onActivated(() => {
 <style scoped>
 .history-shell {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1.25rem;
   align-content: start;
+  min-width: 0;
 }
 
 .history-tabs-bar {

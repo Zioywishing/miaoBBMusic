@@ -203,6 +203,22 @@ function onPointerCancel(event: PointerEvent) {
   clearDragStyle()
 }
 
+let escClearTimer: ReturnType<typeof setTimeout> | null = null
+
+function onDialogKeyUp(event: KeyboardEvent) {
+  if (event.key !== 'Escape') return
+  const el = panel.value
+  const captured = el?.dataset.popoverEscTs
+  if (!el || !captured) return
+  if (escClearTimer !== null) clearTimeout(escClearTimer)
+  escClearTimer = setTimeout(() => {
+    escClearTimer = null
+    if (el.dataset.popoverEscTs === captured) {
+      delete el.dataset.popoverEscTs
+    }
+  }, 0)
+}
+
 onMounted(() => {
   previous = document.activeElement
   const el = panel.value
@@ -212,12 +228,18 @@ onMounted(() => {
     el.addEventListener('touchmove', onTouchMove, { passive: false })
     el.addEventListener('touchend', onTouchEnd, { passive: true })
     el.addEventListener('touchcancel', onTouchCancel, { passive: true })
+    el.addEventListener('keyup', onDialogKeyUp)
   }
 })
 
 function onDialogCancel() {
   const el = panel.value
-  if (el?.querySelector('.ui-popover-content')) return
+  if (el?.querySelector('.ui-popover-content:not(.popover-motion-leave-active):not(.popover-motion-leave-to)')) {
+    if (el.dataset.popoverEscTs !== undefined) {
+      delete el.dataset.popoverEscTs
+    }
+    return
+  }
   const escTs = Number(el?.dataset.popoverEscTs ?? '0')
   if (escTs > 0 && Date.now() - escTs < 80) {
     if (el) delete el.dataset.popoverEscTs
@@ -230,12 +252,17 @@ function onDialogCancel() {
 }
 
 onBeforeUnmount(() => {
+  if (escClearTimer !== null) {
+    clearTimeout(escClearTimer)
+    escClearTimer = null
+  }
   const element = panel.value
   if (element) {
     element.removeEventListener('touchstart', onTouchStart)
     element.removeEventListener('touchmove', onTouchMove)
     element.removeEventListener('touchend', onTouchEnd)
     element.removeEventListener('touchcancel', onTouchCancel)
+    element.removeEventListener('keyup', onDialogKeyUp)
   }
   clearDragStyle()
   const restore = () => { if (previous instanceof HTMLElement && previous.isConnected && !previous.closest('[inert]')) previous.focus({ preventScroll: true }) }

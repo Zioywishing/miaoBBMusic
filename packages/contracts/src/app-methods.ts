@@ -173,9 +173,14 @@ export interface WatchLaterItemDto extends VideoSummaryDto {
   invalid: boolean
 }
 
+export type CloudHistoryBusinessDto = 'archive' | 'pgc' | 'live'
+export type CloudHistoryFilterTypeDto = 'all' | 'archive' | 'pgc' | 'live'
+
 export interface CloudHistoryItemDto {
   videoId: string
   aid: number
+  business?: CloudHistoryBusinessDto | string
+  kid?: string
   partId: string | null
   title: string
   authorName: string
@@ -186,6 +191,28 @@ export interface CloudHistoryItemDto {
   progressPercent: number
   finished: boolean
   watchedAt: number
+  epId?: number | null
+  seasonId?: number | null
+  roomId?: number | null
+  liveStatus?: number | null
+  badge?: string | null
+  showTitle?: string | null
+}
+
+export interface CloudHistoryPageDto {
+  items: CloudHistoryItemDto[]
+  max: number
+  viewAt: number
+  cursorBusiness?: string
+  hasMore: boolean
+}
+
+export interface CloudHistorySearchPageDto {
+  keyword: string
+  business: string
+  items: CloudHistoryItemDto[]
+  page: number
+  hasMore: boolean
 }
 
 export interface PgcMetaDto {
@@ -267,6 +294,27 @@ export interface SearchPgcItemDto {
 export interface SearchPgcPageDto {
   searchType: SearchPgcTypeDto
   items: SearchPgcItemDto[]
+  page: number
+  total: number
+  hasMore: boolean
+}
+
+export interface SearchLiveRoomDto {
+  roomId: number
+  uid: string
+  title: string
+  uname: string
+  avatarUrl?: string
+  avatarResourceId?: string
+  coverUrl?: string
+  coverResourceId?: string
+  online: number
+  cateName: string
+  liveStatus: number
+}
+
+export interface SearchLiveRoomsPageDto {
+  items: SearchLiveRoomDto[]
   page: number
   total: number
   hasMore: boolean
@@ -405,6 +453,26 @@ export interface SpaceProfileDto {
   likeNum: number
   topPhotoResourceId: string | null
   following: boolean
+}
+
+export interface SpaceRelationUserDto {
+  mid: string
+  name: string
+  avatarResourceId?: string
+  avatarUrl?: string
+  sign: string
+  following: boolean
+  mutual: boolean
+  mtime: number
+}
+
+export interface SpaceRelationsPageDto {
+  items: SpaceRelationUserDto[]
+  page: number
+  total: number
+  hasMore: boolean
+  privacyHidden: boolean
+  limitedByPrivacy: boolean
 }
 
 export interface DanmakuItemDto {
@@ -847,6 +915,11 @@ export interface LiveRoomSummaryDto {
   liveStatus: number
 }
 
+export interface LiveParentAreaDto {
+  id: number
+  name: string
+}
+
 export interface LiveRoomsPageDto {
   items: LiveRoomSummaryDto[]
   page: number
@@ -1046,6 +1119,10 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
     request: { keyword: string; searchType: SearchPgcTypeDto; page?: number }
     response: SearchPgcPageDto
   }
+  'search.live': {
+    request: { keyword: string; page?: number }
+    response: SearchLiveRoomsPageDto
+  }
   'link.resolveShort': {
     request: { url: string }
     response: ResolvedShortLinkDto
@@ -1125,6 +1202,14 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'space.dynamics': {
     request: { mid: string; offset?: string }
     response: DynamicFeedPageDto
+  }
+  'space.followings': {
+    request: { mid: string; page?: number; pageSize?: number; keyword?: string }
+    response: SpaceRelationsPageDto
+  }
+  'space.followers': {
+    request: { mid: string; page?: number; pageSize?: number }
+    response: SpaceRelationsPageDto
   }
 
   // Messages Inbox (Law 5 Default-OFF)
@@ -1322,12 +1407,39 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
     response: { items: WatchHistoryItemDto[] }
   }
   'history.cloudList': {
-    request: { max?: number; viewAt?: number; pageSize?: number }
-    response: { items: CloudHistoryItemDto[]; max: number; viewAt: number; hasMore: boolean }
+    request: {
+      type?: CloudHistoryFilterTypeDto
+      max?: number
+      viewAt?: number
+      cursorBusiness?: string
+      pageSize?: number
+    }
+    response: CloudHistoryPageDto
+  }
+  'history.cloudSearch': {
+    request: {
+      keyword: string
+      business?: CloudHistoryFilterTypeDto
+      page?: number
+      pageSize?: number
+    }
+    response: CloudHistorySearchPageDto
   }
   'history.cloudRemove': {
-    request: { videoId?: string; aid?: number }
+    request: { kid?: string; videoId?: string; aid?: number }
     response: { removed: boolean }
+  }
+  'history.cloudClear': {
+    request: Record<string, never>
+    response: { cleared: boolean }
+  }
+  'history.cloudShadowGet': {
+    request: Record<string, never>
+    response: { paused: boolean }
+  }
+  'history.cloudShadowSet': {
+    request: { paused: boolean }
+    response: { paused: boolean }
   }
   'history.reportProgress': {
     request: { videoId: string; aid?: number; cid: number; playedTimeSec: number; ended?: boolean }
@@ -1335,8 +1447,12 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   }
 
   // Bilibili Live Rooms (Law 5 Default-OFF)
+  'live.areas': {
+    request: Record<string, never>
+    response: { items: LiveParentAreaDto[] }
+  }
   'live.popular': {
-    request: { page?: number }
+    request: { page?: number; parentAreaId?: number }
     response: LiveRoomsPageDto
   }
   'live.followed': {

@@ -273,7 +273,7 @@ describe('Sprint 16 Pillar 1: Search 4 Tabs (番剧/影视), SearchPgcCard, b23.
 
     const view = mount(SearchPageView, { props: { model: page.vm.value } })
     const tabs = view.findAll('[role="tab"]').map((t) => t.text())
-    expect(tabs).toEqual(['视频', '番剧', '影视', 'UP 主'])
+    expect(tabs).toEqual(['视频', '番剧', '影视', '直播', 'UP 主'])
     expect(view.find('[data-testid="search-pgc-ft"]').exists()).toBe(true)
     expect(view.findAll('[data-testid="search-pgc-card"]')).toHaveLength(1)
     view.unmount()

@@ -514,6 +514,16 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
         hint: 'UP 主',
         run: () => ctx.navigate({ path: '/search', query: { q: trimmed, tab: 'user' } }),
       },
+      {
+        id: 'search:live',
+        group: 'search',
+        groupLabel: '搜索',
+        title: `搜索直播：「${trimmed}」`,
+        keywords: ['search', 'live', 'zhibo', '直播', '直播间', trimmed],
+        icon: 'tv',
+        hint: '直播',
+        run: () => ctx.navigate({ path: '/search', query: { q: trimmed, tab: 'live' } }),
+      },
     )
   }
 
