@@ -684,12 +684,12 @@ onBeforeUnmount(() => {
 
 .article-drawer-footer {
   position: sticky;
-  bottom: 0;
+  bottom: -1.5rem;
   z-index: 2;
+  margin: 1.25rem -1.5rem -1.5rem;
+  padding: 0.75rem 1.5rem calc(1.25rem + env(safe-area-inset-bottom, 0px));
   background: var(--surface-1);
   border-top: 1px solid var(--border-subtle);
-  padding: 0.75rem 0 0.15rem;
-  margin-top: 1.25rem;
 }
 
 .article-comments-btn {
@@ -733,6 +733,14 @@ onBeforeUnmount(() => {
 .article-comments-btn:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
+}
+
+@media (max-width: 600px) {
+  .article-drawer-footer {
+    bottom: -1.25rem;
+    margin: 1rem -1.25rem -1.25rem;
+    padding: 0.75rem 1.25rem calc(1rem + env(safe-area-inset-bottom, 0px));
+  }
 }
 
 @media (max-width: 360px) {

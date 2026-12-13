@@ -100,7 +100,6 @@ const shouldKeepControlsVisible = computed(
   () =>
     !props.model.isLive
     || props.model.paused
-    || Boolean(props.model.streamError)
     || qualityMenuOpen.value
     || lineMenuOpen.value
     || controlsFocused.value,
@@ -568,7 +567,7 @@ function chooseQuality(qn: number) {
 
             <div
               class="live-controls"
-              :class="{ 'is-hidden': !controlsShown }"
+              :class="{ 'is-hidden': !controlsShown || Boolean(model.streamError) || !model.isLive }"
               role="toolbar"
               aria-label="直播控制栏"
               @pointerdown.stop="revealControls"
@@ -1039,7 +1038,7 @@ function chooseQuality(qn: number) {
 .stage-offline-overlay {
   position: absolute;
   inset: 0;
-  z-index: 4;
+  z-index: 7;
   display: grid;
   justify-items: center;
   align-content: center;
@@ -1417,6 +1416,7 @@ function chooseQuality(qn: number) {
 
 .anchor-meta {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.2rem;
   min-width: 0;
 }
@@ -1936,6 +1936,11 @@ function chooseQuality(qn: number) {
     display: none;
   }
 
+  .stage-offline-overlay {
+    padding: 1rem;
+    gap: 0.625rem;
+  }
+
   .live-controls {
     gap: 0.2rem;
     padding: 1.5rem 0.45rem 0.35rem;
@@ -1949,6 +1954,28 @@ function chooseQuality(qn: number) {
 
   .live-room-page:not(.is-fullscreen) .quality-menu {
     max-height: 7.5rem;
+  }
+}
+
+@media (max-width: 420px) {
+  .anchor-strip {
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 0.625rem 0.75rem;
+    padding: 0.75rem 0.85rem;
+  }
+
+  .anchor-follow-btn {
+    grid-column: 1 / -1;
+    width: 100%;
+  }
+
+  .anchor-sub {
+    column-gap: 0.65rem;
+    row-gap: 0.2rem;
+  }
+
+  .anchor-sub .meta-sep {
+    display: none;
   }
 }
 

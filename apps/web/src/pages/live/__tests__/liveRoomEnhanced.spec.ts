@@ -473,4 +473,33 @@ describe('Sprint 19 Pillar 1: Live Room Multi-CDN, Real Follow, Uptime, Gestures
     emptyWrapper.unmount()
     emptyDescRoom.actions.cleanup()
   })
+
+  it('hides .live-controls and keeps stream-error fallback line CTA clickable when streamError occurs (S19-UX1-01)', async () => {
+    const { services } = await setup()
+    const room = useLiveRoomPage(services, 21452505, () => undefined, {
+      webSocketCtor: FakeLiveSocket as unknown as LiveDanmakuClientOptions['webSocketCtor'],
+    })
+    await room.actions.load()
+
+    const switchLineSpy = vi.fn()
+    const errorModel = {
+      ...room.vm.value,
+      streamError: '直播流加载失败，请切换线路或刷新重试',
+    }
+    const wrapper = mount(LiveRoomView, {
+      props: { model: errorModel, attachVideo: () => undefined },
+      attrs: { onSwitchLine: switchLineSpy },
+    })
+
+    expect(wrapper.get('.live-controls').classes()).toContain('is-hidden')
+    const switchBtn = wrapper.get('[data-testid="live-error-switch-line"]')
+    expect(switchBtn.text()).toContain('切换至线路 2')
+    expect(wrapper.get('[data-testid="live-error-reload"]').text()).toContain('刷新流')
+
+    await switchBtn.trigger('click')
+    expect(switchLineSpy).toHaveBeenCalledWith(1)
+
+    wrapper.unmount()
+    room.actions.cleanup()
+  })
 })

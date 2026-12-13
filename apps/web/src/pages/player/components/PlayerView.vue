@@ -2565,7 +2565,7 @@ onBeforeUnmount(() => {
           v-if="sidebar && !desktopMini"
           ref="panel"
           class="plugin-panel"
-          :class="{ 'is-sheet': useBottomSheet }"
+          :class="{ 'is-sheet': useBottomSheet, 'is-batch-panel': sidebar === 'download' && isBatchDownload }"
           role="dialog"
           :aria-label="title"
           @pointerdown.stop
@@ -4152,6 +4152,30 @@ onBeforeUnmount(() => {
   background: rgba(255, 255, 255, 0.24);
 }
 
+.plugin-panel.is-batch-panel {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  max-height: 100%;
+  padding: 0.75rem 1rem 0.85rem;
+}
+
+.plugin-panel.is-sheet.is-batch-panel {
+  height: min(74dvh, 34rem);
+  max-height: 78dvh;
+  padding: 0.5rem 0.9rem max(0.75rem, env(safe-area-inset-bottom));
+}
+
+.plugin-panel.is-batch-panel .sheet-handle {
+  flex-shrink: 0;
+  margin-bottom: 0.4rem;
+}
+
+.plugin-panel.is-batch-panel .plugin-header {
+  flex-shrink: 0;
+  margin-bottom: 0.5rem;
+}
+
 .plugin-header {
   display: flex;
   justify-content: space-between;
@@ -5043,16 +5067,29 @@ onBeforeUnmount(() => {
 .download-panel.is-batch {
   display: flex;
   flex-direction: column;
-  gap: 0.75rem;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  gap: 0.5rem;
   min-width: 0;
 }
 
 .batch-dl-head {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 0.65rem;
+  gap: 0.45rem;
   flex-shrink: 0;
   min-width: 0;
+}
+
+.download-panel.is-batch .aspect-ratio-option {
+  min-height: 2rem;
+  padding: 0.2rem 0.25rem;
+}
+
+.download-panel.is-batch .download-quality-option {
+  min-height: 1.95rem;
+  padding: 0.2rem 0.65rem;
 }
 
 .batch-dl-toolbar {
@@ -5060,7 +5097,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
-  padding-top: 0.1rem;
+  padding-top: 0;
   min-width: 0;
 }
 
@@ -5101,13 +5138,14 @@ onBeforeUnmount(() => {
 
 .batch-dl-list {
   flex: 1 1 auto;
-  min-height: 0;
-  max-height: min(20rem, 42dvh);
+  min-height: 4.5rem;
+  max-height: none;
   overflow-y: auto;
   overscroll-behavior: contain;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 0.25rem;
+  align-content: start;
+  gap: 0.2rem;
   padding: 0.25rem;
   border-radius: var(--radius-sm, 10px);
   background: var(--surface-2);
@@ -5219,9 +5257,9 @@ onBeforeUnmount(() => {
 .batch-dl-footer {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 0.45rem;
+  gap: 0.35rem;
   flex-shrink: 0;
-  padding-top: 0.5rem;
+  padding-top: 0.45rem;
   border-top: 1px solid var(--border-subtle);
   min-width: 0;
 }
@@ -5276,8 +5314,20 @@ onBeforeUnmount(() => {
     min-height: 2.75rem;
   }
 
-  .batch-dl-select-all {
+  .download-panel.is-batch .aspect-ratio-option {
+    min-height: 2.25rem;
+  }
+
+  .download-panel.is-batch .download-quality-option {
+    min-height: 2.125rem;
+  }
+
+  .download-panel.is-batch .download-action-btn {
     min-height: 2.5rem;
+  }
+
+  .batch-dl-select-all {
+    min-height: 2.25rem;
   }
 }
 </style>

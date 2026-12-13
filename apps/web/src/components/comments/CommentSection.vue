@@ -488,8 +488,9 @@ function getVisibleVerticalBounds(container: HTMLElement | null): { top: number;
   const vh = typeof window !== 'undefined' ? window.innerHeight : 0
   let top = 0
   let bottom = vh
+  let cRect: DOMRect | null = null
   if (container) {
-    const cRect = container.getBoundingClientRect()
+    cRect = container.getBoundingClientRect()
     top = Math.max(0, cRect.top)
     bottom = vh > 0 ? Math.min(vh, cRect.bottom) : cRect.bottom
   }
@@ -498,8 +499,21 @@ function getVisibleVerticalBounds(container: HTMLElement | null): { top: number;
     const sticky = document.querySelector<HTMLElement>('.detail-page .media-sticky-shell, .detail-page .media-entry')
     if (sticky) {
       const sRect = sticky.getBoundingClientRect()
-      if (sRect.height > 0 && sRect.top <= top + 16 && sRect.bottom > top && sRect.bottom < bottom - 80) {
-        top = sRect.bottom + 8
+      const overlapsHorizontally =
+        !cRect || (sRect.width > 0 && sRect.right > cRect.left && sRect.left < cRect.right)
+      const stickyStyle =
+        typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+          ? window.getComputedStyle(sticky)
+          : null
+      if (sRect.height > 0 && overlapsHorizontally && stickyStyle?.position === 'sticky') {
+        const stickyTopOffset = Math.max(0, Number.parseFloat(stickyStyle.top) || 0)
+        const effectiveBottom =
+          sRect.top <= top + 16
+            ? sRect.bottom + 8
+            : top + stickyTopOffset + sRect.height + 8
+        if (effectiveBottom > top && effectiveBottom < bottom - 80) {
+          top = effectiveBottom
+        }
       }
     }
   }
@@ -522,14 +536,26 @@ function scrollElementNearest(el: HTMLElement, container?: HTMLElement | null, b
   const behavior: ScrollBehavior = reduced ? 'auto' : 'smooth'
   if (container && bounds && typeof container.scrollTo === 'function' && typeof el.getBoundingClientRect === 'function') {
     const rect = el.getBoundingClientRect()
-    if (rect.height > 0 && rect.top < bounds.top) {
-      const nextTop = Math.max(0, container.scrollTop + (rect.top - bounds.top))
-      try {
-        container.scrollTo({ top: nextTop, behavior })
-        return
-      } catch {
-        container.scrollTop = nextTop
-        return
+    if (rect.height > 0) {
+      let nextTop: number | null = null
+      if (rect.top < bounds.top) {
+        nextTop = Math.max(0, container.scrollTop + (rect.top - bounds.top))
+      } else if (rect.bottom > bounds.bottom) {
+        const revealBottomDelta = rect.bottom - (bounds.bottom - 8)
+        const maxSafeDelta = Math.max(0, rect.top - bounds.top)
+        const delta = Math.min(revealBottomDelta, maxSafeDelta)
+        if (delta > 0) {
+          nextTop = Math.max(0, container.scrollTop + delta)
+        }
+      }
+      if (nextTop !== null) {
+        try {
+          container.scrollTo({ top: nextTop, behavior })
+          return
+        } catch {
+          container.scrollTop = nextTop
+          return
+        }
       }
     }
   }
