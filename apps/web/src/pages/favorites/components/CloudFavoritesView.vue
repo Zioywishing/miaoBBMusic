@@ -377,10 +377,9 @@ const infinite = useInfiniteScroll({
                 v-if="video.invalid"
                 class="invalid-tile"
                 :class="{ 'is-removing': model.removingVideoKey === videoKey(video) }"
-                aria-disabled="true"
                 data-testid="invalid-cloud-video"
               >
-                <div class="invalid-cover">
+                <div class="invalid-cover" aria-hidden="true">
                   <span class="invalid-label">已失效</span>
                 </div>
                 <div class="invalid-caption">

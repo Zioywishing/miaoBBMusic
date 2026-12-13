@@ -101,6 +101,7 @@ const subtitlesStore = useSubtitlesStore()
 
 const query = ref('')
 const selectedIndex = ref(0)
+const hoverSelectionUnlocked = ref(false)
 const inputRef = ref<HTMLInputElement>()
 const listRef = ref<HTMLElement>()
 
@@ -173,6 +174,7 @@ const flatIndexById = computed(() => {
 function openPalette() {
   query.value = ''
   selectedIndex.value = 0
+  hoverSelectionUnlocked.value = false
   playerStore.setCommandPaletteOpen(true)
 }
 
@@ -210,16 +212,27 @@ function scrollActiveIntoView() {
   })
 }
 
+function onListPointerMove() {
+  hoverSelectionUnlocked.value = true
+}
+
+function onRowMouseEnter(id: string) {
+  if (!hoverSelectionUnlocked.value) return
+  selectedIndex.value = flatIndexById.value.get(id) ?? 0
+}
+
 function onInputKeydown(event: KeyboardEvent) {
   const count = filteredItems.value.length
   if (event.key === 'ArrowDown') {
     event.preventDefault()
     if (!count) return
+    hoverSelectionUnlocked.value = false
     selectedIndex.value = (selectedIndex.value + 1) % count
     scrollActiveIntoView()
   } else if (event.key === 'ArrowUp') {
     event.preventDefault()
     if (!count) return
+    hoverSelectionUnlocked.value = false
     selectedIndex.value = (selectedIndex.value - 1 + count) % count
     scrollActiveIntoView()
   } else if (event.key === 'Enter') {
@@ -242,9 +255,16 @@ watch(open, (isOpen) => {
   if (!isOpen) return
   query.value = ''
   selectedIndex.value = 0
+  hoverSelectionUnlocked.value = false
   void nextTick(() => {
     inputRef.value?.focus({ preventScroll: true })
   })
+})
+
+watch(query, () => {
+  selectedIndex.value = 0
+  hoverSelectionUnlocked.value = false
+  scrollActiveIntoView()
 })
 
 watch(filteredItems, (next) => {
@@ -297,7 +317,14 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div ref="listRef" class="command-list" role="listbox" aria-label="可用命令">
+        <div
+          ref="listRef"
+          class="command-list"
+          role="listbox"
+          aria-label="可用命令"
+          @pointermove="onListPointerMove"
+          @mousemove="onListPointerMove"
+        >
           <template v-if="groupedItems.length">
             <section
               v-for="group in groupedItems"
@@ -315,7 +342,7 @@ onBeforeUnmount(() => {
                 :class="{ 'is-selected': flatIndexById.get(item.id) === selectedIndex }"
                 :data-selected="flatIndexById.get(item.id) === selectedIndex ? 'true' : undefined"
                 :aria-selected="flatIndexById.get(item.id) === selectedIndex"
-                @mouseenter="selectedIndex = flatIndexById.get(item.id) ?? 0"
+                @mouseenter="onRowMouseEnter(item.id)"
                 @click="executeItem(item)"
               >
                 <component :is="ICONS[item.icon]" class="command-row-icon" aria-hidden="true" />

@@ -1102,10 +1102,10 @@ function finishSlideGesture(commitSeek: boolean, suppressFollowup = true): boole
   if (commitSeek && activeMode === 'seek' && gestureHud.value?.mode === 'seek' && typeof gestureHud.value.targetMs === 'number') {
     emit('seek', gestureHud.value.targetMs)
   }
-  releaseGestureCapture()
   gestureMode.value = 'idle'
   gestureStart = null
   lastGestureEmittedVolume = -1
+  releaseGestureCapture()
   clearTimeout(longPressTimer)
   longPressTimer = undefined
   longPressPointerId = null
@@ -1441,6 +1441,9 @@ function onStagePointerUp(event: PointerEvent) {
 }
 
 function onStagePointerCancel(event: PointerEvent) {
+  if (event.type === 'lostpointercapture' && event.target !== event.currentTarget) {
+    return
+  }
   activePointers.delete(event.pointerId)
   if (
     (gestureStart && event.pointerId === gestureStart.pointerId)
@@ -1867,7 +1870,7 @@ onBeforeUnmount(() => {
       @pointermove="onStagePointerMove"
       @pointerup="onStagePointerUp"
       @pointercancel="onStagePointerCancel"
-      @lostpointercapture="onStagePointerCancel"
+      @lostpointercapture.self="onStagePointerCancel"
       @contextmenu="onStageContextMenu"
       @click="onStageClick"
       @dblclick="onStageDoubleClick"

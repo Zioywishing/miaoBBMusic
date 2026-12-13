@@ -754,4 +754,265 @@ describe('Sprint 15 Pillar 2 — Cinema Touch Gestures, enablePlayerGestures, S3
       wrapper.unmount()
     }
   })
+
+  it('S15-UX1-01: ignores bubbling lostpointercapture from child <canvas> during Chromium capture transfer and only cancels on stage-surface self lostpointercapture', async () => {
+    vi.useFakeTimers()
+    const StubCanvasSurface = defineComponent({
+      template: '<div class="video-surface"><canvas class="aspect-fit" data-testid="stage-canvas" /></div>',
+    })
+    const wrapper = mount(PlayerView, {
+      props: {
+        session: makeSession(),
+        desiredPlaying: true,
+        fullscreen: true,
+        volume: 0.5,
+        volumeLabel: '50%',
+        rate: 1,
+        playbackRateLabel: '1×',
+        videoQualities: [{ value: 80, label: '1080P' }],
+        audioQualities: [],
+        audioQuality: 30280,
+        qualityPending: false,
+        activePluginCount: 0,
+        playbackBuffering: false,
+        playbackError: '',
+        epoch: 1,
+        outputGeneration: 1,
+        videoWidth: 1280,
+        videoHeight: 720,
+        posterUrl: '',
+        boostActive: false,
+        videoshot: null,
+        enablePlayerGestures: true,
+      },
+      global: {
+        stubs: {
+          WebVideoSurface: StubCanvasSurface,
+        },
+      },
+      attachTo: document.body,
+    })
+
+    try {
+      const stage = wrapper.get('.stage-surface')
+      const canvas = wrapper.get('[data-testid="stage-canvas"]')
+      mockStageRect(stage.element, 800, 450, 0, 0)
+
+      // Simulate Chromium transferring implicit pointer capture from child <canvas> -> stageSurface:
+      // setPointerCapture synchronously bubbles lostpointercapture from <canvas>!
+      ;(stage.element as HTMLElement & { setPointerCapture: (id: number) => void }).setPointerCapture = (pid: number) => {
+        const bubbling = new Event('lostpointercapture', { bubbles: true, cancelable: false })
+        Object.defineProperty(bubbling, 'pointerId', { value: pid })
+        canvas.element.dispatchEvent(bubbling)
+      }
+      // Also simulate synchronous lostpointercapture on stageSurface itself when releasePointerCapture runs on pointerup
+      ;(stage.element as HTMLElement & { releasePointerCapture: (id: number) => void }).releasePointerCapture = (pid: number) => {
+        const selfLost = new Event('lostpointercapture', { bubbles: true, cancelable: false })
+        Object.defineProperty(selfLost, 'pointerId', { value: pid })
+        stage.element.dispatchEvent(selfLost)
+      }
+
+      // 1. Seek gesture survives child <canvas> bubbling lostpointercapture and commits cleanly on pointerup
+      dispatchPointer(canvas.element, 'pointerdown', { pointerId: 11, pointerType: 'touch', clientX: 200, clientY: 220 })
+      dispatchPointer(canvas.element, 'pointermove', { pointerId: 11, pointerType: 'touch', clientX: 300, clientY: 220 })
+      await nextTick()
+      dispatchPointer(stage.element, 'pointermove', { pointerId: 11, pointerType: 'touch', clientX: 400, clientY: 220 })
+      await nextTick()
+      expect(wrapper.get('[data-testid="gesture-hud"]').attributes('data-gesture-mode')).toBe('seek')
+      dispatchPointer(stage.element, 'pointerup', { pointerId: 11, pointerType: 'touch', clientX: 400, clientY: 220 })
+      await nextTick()
+      expect(wrapper.emitted('seek')).toEqual([[75_000]])
+      // HUD stays alive for its 400ms fade even though releasePointerCapture fired lostpointercapture on stageSurface
+      expect(wrapper.find('[data-testid="gesture-hud"]').exists()).toBe(true)
+      await vi.advanceTimersByTimeAsync(420)
+      expect(wrapper.find('[data-testid="gesture-hud"]').exists()).toBe(false)
+
+      // 2. Brightness gesture (left half) survives child <canvas> bubbling lostpointercapture
+      dispatchPointer(canvas.element, 'pointerdown', { pointerId: 12, pointerType: 'touch', clientX: 160, clientY: 120 })
+      dispatchPointer(canvas.element, 'pointermove', { pointerId: 12, pointerType: 'touch', clientX: 160, clientY: 300 })
+      await nextTick()
+      expect(wrapper.get('[data-testid="gesture-hud"]').attributes('data-gesture-mode')).toBe('brightness')
+      expect(wrapper.find('[data-testid="stage-brightness-dimmer"]').exists()).toBe(true)
+      dispatchPointer(stage.element, 'pointerup', { pointerId: 12, pointerType: 'touch', clientX: 160, clientY: 300 })
+      await vi.advanceTimersByTimeAsync(420)
+
+      // 3. Volume gesture (right half) survives child <canvas> bubbling lostpointercapture
+      dispatchPointer(canvas.element, 'pointerdown', { pointerId: 13, pointerType: 'touch', clientX: 640, clientY: 320 })
+      dispatchPointer(canvas.element, 'pointermove', { pointerId: 13, pointerType: 'touch', clientX: 640, clientY: 180 })
+      await nextTick()
+      expect(wrapper.get('[data-testid="gesture-hud"]').attributes('data-gesture-mode')).toBe('volume')
+      expect(wrapper.emitted('volume')?.length).toBeGreaterThan(0)
+      dispatchPointer(stage.element, 'pointerup', { pointerId: 13, pointerType: 'touch', clientX: 640, clientY: 180 })
+      await vi.advanceTimersByTimeAsync(420)
+
+      // 4. Genuine lostpointercapture directly on stageSurface itself DOES cancel active seek without committing
+      dispatchPointer(canvas.element, 'pointerdown', { pointerId: 14, pointerType: 'touch', clientX: 200, clientY: 220 })
+      dispatchPointer(canvas.element, 'pointermove', { pointerId: 14, pointerType: 'touch', clientX: 350, clientY: 220 })
+      await nextTick()
+      expect(wrapper.find('[data-testid="gesture-hud"]').exists()).toBe(true)
+
+      const selfLostEvt = new Event('lostpointercapture', { bubbles: true, cancelable: false })
+      Object.defineProperty(selfLostEvt, 'pointerId', { value: 14 })
+      stage.element.dispatchEvent(selfLostEvt)
+      await nextTick()
+      expect(wrapper.find('[data-testid="gesture-hud"]').exists()).toBe(false)
+      dispatchPointer(stage.element, 'pointerup', { pointerId: 14, pointerType: 'touch', clientX: 350, clientY: 220 })
+      expect(wrapper.emitted('seek')).toHaveLength(1)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('S15-UX1-02: maps PLAYBACK_CHEESE_UNSUPPORTED to exact classroom message and keeps MockNativeTransport BV1CHEESE001 detail/resolve consistent', async () => {
+    const transport = new MockNativeTransport({ jobTickMs: 1 })
+    const detail = await transport.request('video.getDetail', { videoId: 'BV1CHEESE001' })
+    expect(detail.bvid).toBe('BV1CHEESE001')
+    await expect(
+      transport.request('media.resolve', { videoId: 'BV1CHEESE001', partId: 'cheese-cid-1', quality: 80 }),
+    ).rejects.toMatchObject({ code: 'PLAYBACK_CHEESE_UNSUPPORTED' })
+
+    const cheeseErr = Object.assign(new Error('PLAYBACK_CHEESE_UNSUPPORTED: 课堂内容暂不支持站内播放'), {
+      code: 'PLAYBACK_CHEESE_UNSUPPORTED',
+    })
+    const services = {
+      player: {
+        graph: async () => ({ nodes: [], edges: null }),
+        attachVideo: async () => ({}),
+        detachVideo: async () => ({}),
+        pause: async () => ({ state: 'paused', desired: 'paused', epoch: 1, graphRevision: 1, positionMs: 0, durationMs: 0, volume: 1, rate: 1, nodes: [], edges: null, error: null }),
+        open: vi.fn(async () => { throw cheeseErr }),
+        play: async () => ({}),
+        snapshot: async () => ({}),
+        stop: async () => ({}),
+        fullscreen: async (fullscreen: boolean) => ({ fullscreen }),
+        volume: async () => ({}),
+      },
+    } as unknown as NativeServices
+
+    const playerStore = usePlayerStore()
+    playerStore.replace({
+      sessionId: 'cheese-sess-1',
+      videoId: 'BV1CHEESE001',
+      partId: 'cheese-cid-1',
+      title: 'B 站课堂课程示例',
+      authorName: '哔哩哔哩课堂',
+      durationMs: 1_440_000,
+      positionMs: 0,
+      playing: true,
+      quality: 80,
+      rate: 1,
+    })
+
+    let exposed: ReturnType<typeof useWebPlayerPage> | null = null
+    const Host = defineComponent({
+      setup() {
+        exposed = useWebPlayerPage(services)
+        return () => null
+      },
+    })
+    const wrapper = mount(Host)
+    try {
+      await vi.waitFor(() => {
+        expect(exposed!.vm.value.playbackError).toBe('B 站课堂内容暂不支持站内播放')
+      })
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('S15-UX1-03: clears VIP preview HUD toast immediately when switching to a free episode within 3s', async () => {
+    vi.useFakeTimers()
+    const makeSnap = (isPreview: boolean) => ({
+      epoch: 1,
+      graphRevision: 1,
+      graphState: 'ready' as const,
+      state: 'playing' as const,
+      desired: 'playing' as const,
+      positionMs: 0,
+      durationMs: 360_000,
+      volume: 1,
+      rate: 1,
+      renderedFrames: 1,
+      droppedFrames: 0,
+      audioFramesSubmitted: 1,
+      bufferingCount: 0,
+      reconnectCount: 0,
+      backend: 'webcodecs-webaudio' as const,
+      nodes: [],
+      edges: null,
+      error: null,
+      isPreview,
+      selection: { videoQuality: 80, audioQuality: 30280, videoQualities: [80], audioQualities: [30280] },
+    })
+    let currentSnap = makeSnap(true)
+    const services = {
+      player: {
+        graph: async () => ({ nodes: [], edges: null }),
+        attachVideo: async () => ({}),
+        detachVideo: async () => ({}),
+        pause: async () => ({ ...currentSnap, state: 'paused', desired: 'paused' }),
+        open: vi.fn(async (req: { videoId: string }) => {
+          currentSnap = makeSnap(req.videoId === 'ep199612')
+          return currentSnap
+        }),
+        play: async () => currentSnap,
+        snapshot: async () => currentSnap,
+        stop: async () => ({ ...currentSnap, state: 'idle', desired: 'paused', isPreview: false }),
+        fullscreen: async (fullscreen: boolean) => ({ fullscreen }),
+        volume: async (volume: number) => ({ ...currentSnap, volume }),
+      },
+    } as unknown as NativeServices
+
+    const playerStore = usePlayerStore()
+    playerStore.replace({
+      sessionId: 'vip-ep-1',
+      videoId: 'ep199612',
+      partId: 'cid-vip',
+      title: '《经典番剧》第1话 序章',
+      authorName: '哔哩哔哩番剧',
+      durationMs: 360_000,
+      positionMs: 0,
+      playing: true,
+      quality: 80,
+      rate: 1,
+    })
+
+    let exposed: ReturnType<typeof useWebPlayerPage> | null = null
+    const Host = defineComponent({
+      setup() {
+        exposed = useWebPlayerPage(services)
+        return () => null
+      },
+    })
+    const wrapper = mount(Host)
+    try {
+      await vi.advanceTimersByTimeAsync(10)
+      expect(exposed!.vm.value.isPreview).toBe(true)
+      expect(exposed!.vm.value.hudToast).toBe('大会员专享，当前试看前段')
+
+      // Switch to free episode ep999001 within 500ms (< 3000ms preview toast duration)
+      await vi.advanceTimersByTimeAsync(500)
+      playerStore.replace({
+        sessionId: 'free-ep-2',
+        videoId: 'ep999001',
+        partId: 'cid-free',
+        title: '《怀旧经典老番》第1话',
+        authorName: '哔哩哔哩番剧',
+        durationMs: 360_000,
+        positionMs: 0,
+        playing: true,
+        quality: 80,
+        rate: 1,
+      })
+      await nextTick()
+      // Cleared immediately on session switch before 3s timer expires!
+      expect(exposed!.vm.value.hudToast).toBeNull()
+
+      await vi.advanceTimersByTimeAsync(20)
+      expect(exposed!.vm.value.isPreview).toBe(false)
+      expect(exposed!.vm.value.hudToast).toBeNull()
+    } finally {
+      wrapper.unmount()
+    }
+  })
 })

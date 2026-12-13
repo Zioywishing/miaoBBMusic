@@ -222,6 +222,12 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   let fullscreenQueue = Promise.resolve()
   let requestedNativeFullscreen = false
 
+  function clearHudToast() {
+    clearTimeout(hudToastTimer)
+    hudToastTimer = undefined
+    hudToast.value = null
+  }
+
   function showHudToast(text: string, durationMs = HUD_TOAST_DURATION_MS) {
     hudToast.value = text
     clearTimeout(hudToastTimer)
@@ -847,6 +853,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   let operationRevision = 0
   let poll: ReturnType<typeof setTimeout> | undefined
   let previewToastedKey = ''
+  let lastBoundMediaKey = ''
 
   function resolveSessionEpId(videoId: string): number | undefined {
     const epMatch = /^ep(\d+)$/i.exec(videoId.trim())
@@ -959,8 +966,8 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     if (raw.includes('PLAYBACK_PGC_UNAVAILABLE')) {
       return '该剧集暂无可用播放流，请稍后重试。'
     }
-    if (raw.includes('UNSUPPORTED_CHEESE_COURSE')) {
-      return '课堂内容暂不支持站内播放。'
+    if (raw.includes('PLAYBACK_CHEESE_UNSUPPORTED') || raw.includes('UNSUPPORTED_CHEESE_COURSE')) {
+      return 'B 站课堂内容暂不支持站内播放'
     }
     if (raw.includes('PLAYBACK_PGC_UNSUPPORTED')) {
       return '番剧或影视剧集暂不支持站内直接播放。'
@@ -1019,6 +1026,11 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     const resolvedQuality = quality ?? (prefVideo !== 'auto' ? PREFERRED_VIDEO_QN[prefVideo] : (session.quality || 80))
     const resolvedAudioQuality = audioQuality ?? selection.value?.audioQuality ?? PREFERRED_AUDIO_ID[settingsStore.settings.preferredAudioQuality]
     const current = ++generation
+    const nextMediaKey = `${session.videoId}:${session.partId}`
+    if (lastBoundMediaKey && lastBoundMediaKey !== nextMediaKey) {
+      clearHudToast()
+    }
+    lastBoundMediaKey = nextMediaKey
     pendingSeek = positionMs
     handledEndedEpoch = -1
     loopTriggeredEpoch = -1
@@ -2124,6 +2136,8 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     actions.setBoostRate(false)
     selection.value = undefined
     flacFallbackNotified = false
+    previewToastedKey = ''
+    clearHudToast()
     clearLoopState(false)
     cancelAutoNext()
     if (mounted) {
@@ -2147,6 +2161,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     ([nextVideoId, partId], prev) => {
       if (!mounted) return
       if (prev && prev[0] && (prev[0] !== nextVideoId || prev[1] !== partId)) {
+        clearHudToast()
         reportCloudProgress(true, false, lastKnownPositionMs, {
           videoId: prev[0],
           partId: prev[1] ?? '',
@@ -2355,7 +2370,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     mounted = false
     generation++
     clearTimeout(poll)
-    clearTimeout(hudToastTimer)
+    clearHudToast()
     cancelAutoNext()
     if (systemMedia) {
       for (const actionName of ['play', 'pause', 'stop', 'seekto', 'seekbackward', 'seekforward', 'nexttrack', 'previoustrack'] as MediaSessionAction[]) {

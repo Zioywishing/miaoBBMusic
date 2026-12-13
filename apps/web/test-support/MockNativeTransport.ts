@@ -1405,6 +1405,29 @@ export class MockNativeTransport implements NativeTransport {
   }
 
   #videoDetail(videoId: string): VideoDetailDto {
+    if (videoId === 'BV1CHEESE001') {
+      return {
+        id: 'BV1CHEESE001',
+        bvid: 'BV1CHEESE001',
+        aid: 555001,
+        title: 'B 站课堂课程示例',
+        creator: '哔哩哔哩课堂',
+        authorId: '10086',
+        authorAvatar: 'mock-avatar-1',
+        durationMs: 1_440_000,
+        playCount: 12_000,
+        danmakuCount: 0,
+        pubdate: 1_700_000_000,
+        coverResourceId: 'mock-cover-1',
+        tone: 'slate',
+        description: 'B 站付费课堂课程示例（仅支持官方客户端查看）。',
+        parts: [{ id: 'cheese-cid-1', title: '第1课', durationMs: 1_440_000 }],
+        stats: { view: 12_000, like: 0, coin: 0, favorite: 0, reply: 0, danmaku: 0, share: 0 },
+        relation: { liked: false, coined: 0, favorited: false, following: false },
+        season: null,
+        pgc: null,
+      }
+    }
     const pgc = this.#pgcDetail(videoId)
     if (pgc) return pgc
     const video = this.#findVideo(videoId)

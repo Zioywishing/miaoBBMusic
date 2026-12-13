@@ -653,6 +653,9 @@ describe('Sprint 15 Pillar 3: Cloud Favorites Full CRUD, Ownership Isolation & S
       expect(tile.props('menuRemoveLabel')).toBe('移出此收藏夹')
     }
     const invalidRemoveBtn = defaultView.get('[data-testid="invalid-cloud-remove-btn"]')
+    // S15-SQ2-03: remove button must NOT inherit aria-disabled="true" from any ancestor
+    expect(invalidRemoveBtn.element.closest('[aria-disabled="true"]')).toBeNull()
+    expect(invalidRemoveBtn.attributes('disabled')).toBeUndefined()
     await invalidRemoveBtn.trigger('click')
     expect(defaultView.emitted('removeVideo')?.[0]?.[0]).toMatchObject({ invalid: true, aid: 999_001 })
     defaultView.unmount()

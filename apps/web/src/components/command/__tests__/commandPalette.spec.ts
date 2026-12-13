@@ -34,6 +34,7 @@ async function createTestRouter() {
       { path: '/search', component: { template: '<div />' } },
       { path: '/history', component: { template: '<div />' } },
       { path: '/favorites', component: { template: '<div />' } },
+      { path: '/video/:videoId', component: { template: '<div />' } },
       { path: '/plugins', component: { template: '<div />' } },
       { path: '/player/plugins/:id', component: { template: '<div />' } },
       { path: '/settings', component: { template: '<div />' } },
@@ -451,5 +452,57 @@ describe('CommandPalette, EditorialTabs & MiniPlayerBar v2', () => {
     expect(items[0]!.id).toBe('help:diagnostics')
     items[0]!.run()
     expect(navigated[0]).toEqual({ path: '/settings', query: { section: 'diagnostics' } })
+  })
+
+  it('guards against stationary-cursor ghost hover and resets selection to index 0 on query change so ep216794 + Enter jumps directly (S15-SQ2-02)', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const services = await setup()
+    const router = await createTestRouter()
+
+    const wrapper = mount(CommandPalette, {
+      attachTo: document.body,
+      global: {
+        plugins: [pinia, router],
+        provide: { [SERVICES_KEY as symbol]: services },
+      },
+    })
+
+    // Open palette via Ctrl+K
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, cancelable: true }))
+    await nextTick()
+
+    const list = wrapper.get('.command-list')
+    const initialRows = wrapper.findAll('.command-row')
+    expect(initialRows.length).toBeGreaterThanOrEqual(3)
+
+    // Ghost mouseenter on open BEFORE any pointer movement must be ignored
+    await initialRows[2]!.trigger('mouseenter')
+    expect(initialRows[0]!.attributes('data-selected')).toBe('true')
+    expect(initialRows[2]!.attributes('data-selected')).toBeUndefined()
+
+    // Real mouse movement unlocks hover selection and moves selection to row 2
+    await list.trigger('mousemove')
+    await initialRows[1]!.trigger('mouseenter')
+    expect(initialRows[1]!.attributes('data-selected')).toBe('true')
+
+    // Typing/pasting ep216794 resets selectedIndex to 0 AND re-locks ghost hover
+    const input = wrapper.get('input[aria-label="快捷命令搜索"]')
+    await input.setValue('ep216794')
+    await nextTick()
+
+    const jumpRows = wrapper.findAll('.command-row')
+    expect(jumpRows.length).toBeGreaterThanOrEqual(2)
+    expect(jumpRows[0]!.attributes('data-selected')).toBe('true')
+    expect(jumpRows[0]!.text()).toContain('ep216794')
+
+    // Ghost mouseenter on row 2 after list re-layout must NOT steal selection from index 0
+    await jumpRows[1]!.trigger('mouseenter')
+    expect(jumpRows[0]!.attributes('data-selected')).toBe('true')
+
+    // Pressing Enter jumps directly to /video/ep216794 (NOT /search)
+    await input.trigger('keydown', { key: 'Enter' })
+    await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/video/ep216794'))
+    wrapper.unmount()
   })
 })
