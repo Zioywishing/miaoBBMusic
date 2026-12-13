@@ -29,6 +29,7 @@ onMounted(() => { void actions.load() })
       @retry="actions.load"
       @toggle-pause="actions.togglePause"
       @reload-stream="actions.reloadStream"
+      @switch-line="actions.switchLine"
       @select-quality="actions.selectQuality"
       @set-volume="actions.setVolume"
       @toggle-mute="actions.toggleMute"

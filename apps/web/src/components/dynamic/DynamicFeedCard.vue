@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { MessageSquare, Repeat2, ThumbsUp } from '@lucide/vue'
+import { FileText, MessageSquare, Radio, Repeat2, ThumbsUp, Tv } from '@lucide/vue'
 import MediaCover from '@/components/media/MediaCover.vue'
 import { parseCommentRichText } from '@/components/comments/richText'
 import type { VideoCardModel } from '@/types/app'
-import type { DynamicFeedItem, DynamicImage } from '@/types/dynamic'
+import type { DynamicFeedItem, DynamicImage, DynamicLiveCard, DynamicPgcCard } from '@/types/dynamic'
 
 defineOptions({ name: 'DynamicFeedCard' })
 
@@ -36,6 +36,8 @@ const props = withDefaults(
 const emit = defineEmits<{
   openVideo: [payload: DynamicVideoOpenPayload]
   openVideoId: [videoId: string]
+  openLive: [roomId: number]
+  openArticle: [item: DynamicFeedItem]
   openUser: [mid: string]
   openComments: [videoId: string]
   openDynamicComments: [item: DynamicFeedItem]
@@ -45,6 +47,7 @@ const emit = defineEmits<{
 
 const avatarBroken = ref(false)
 const brokenEmotes = ref(new Set<string>())
+const brokenMedia = ref<Record<string, boolean>>({})
 const expandedText = ref(false)
 
 watch(
@@ -59,8 +62,13 @@ watch(
   () => {
     expandedText.value = false
     brokenEmotes.value = new Set()
+    brokenMedia.value = {}
   },
 )
+
+function markMediaBroken(key: string) {
+  brokenMedia.value = { ...brokenMedia.value, [key]: true }
+}
 
 function markEmoteBroken(url: string) {
   if (brokenEmotes.value.has(url)) return
@@ -167,6 +175,42 @@ function handleOpenVideo(video: VideoCardModel) {
     authorName: video.authorName || props.item.authorName,
     coverUrl: video.coverId,
   })
+}
+
+function resolvePgcTarget(pgc: DynamicPgcCard): string {
+  if (typeof pgc.epId === 'number' && pgc.epId > 0) return `ep${pgc.epId}`
+  if (typeof pgc.seasonId === 'number' && pgc.seasonId > 0) return `ss${pgc.seasonId}`
+  return ''
+}
+
+function handleOpenLive(live: DynamicLiveCard) {
+  if (!live.roomId || live.roomId <= 0) return
+  emit('openLive', live.roomId)
+}
+
+function handleOpenPgc(pgc: DynamicPgcCard) {
+  const target = resolvePgcTarget(pgc)
+  if (!target) return
+  emit('openVideo', {
+    videoId: target,
+    title: pgc.title,
+    authorName: pgc.badge || props.item.authorName,
+    coverUrl: pgc.coverUrl,
+  })
+}
+
+function liveWatchedLabel(live: DynamicLiveCard): string {
+  const watched = live.watchedText?.trim()
+  if (watched) return watched
+  if (live.online > 0) return `${formatCompactCount(live.online)}人气`
+  return ''
+}
+
+function buildPgcMeta(pgc: DynamicPgcCard): string {
+  const parts: string[] = [pgc.badge?.trim() || '番剧']
+  if (pgc.playText?.trim()) parts.push(pgc.playText.trim())
+  if (pgc.durationText?.trim()) parts.push(pgc.durationText.trim())
+  return parts.join(' · ')
 }
 
 function handlePreviewImages(images: DynamicImage[], index: number, event: MouseEvent) {
@@ -318,13 +362,24 @@ function buildVideoMeta(video: VideoCardModel): string {
       </p>
 
       <button
-        v-if="isLongBody"
+        v-if="isLongBody && !item.hasFullArticle"
         type="button"
         class="expand-text-btn"
         :aria-expanded="expandedText"
         @click="expandedText = !expandedText"
       >
         {{ expandedText ? '收起' : '展开全文' }}
+      </button>
+
+      <button
+        v-if="item.hasFullArticle"
+        type="button"
+        class="read-full-btn"
+        data-testid="dynamic-read-full-btn"
+        @click="emit('openArticle', item)"
+      >
+        <FileText class="read-full-icon" aria-hidden="true" />
+        <span>阅读全文</span>
       </button>
 
       <button
@@ -345,6 +400,72 @@ function buildVideoMeta(video: VideoCardModel): string {
         <span class="video-info">
           <span class="video-title">{{ item.video.title }}</span>
           <span v-if="buildVideoMeta(item.video)" class="video-meta">{{ buildVideoMeta(item.video) }}</span>
+        </span>
+      </button>
+
+      <button
+        v-if="item.live && item.live.roomId > 0"
+        type="button"
+        class="rich-attachment live-attachment"
+        data-testid="dynamic-live-card"
+        @click="handleOpenLive(item.live)"
+      >
+        <span class="rich-cover">
+          <img
+            v-if="item.live.coverUrl && !brokenMedia[`live-${item.id}`]"
+            :src="item.live.coverUrl"
+            :alt="item.live.title"
+            loading="lazy"
+            decoding="async"
+            @error="markMediaBroken(`live-${item.id}`)"
+          />
+          <Radio v-else class="rich-cover-fallback" aria-hidden="true" />
+        </span>
+        <span class="rich-info">
+          <span class="rich-title">{{ item.live.title }}</span>
+          <span class="rich-meta live-meta">
+            <span
+              class="live-status-dot"
+              :class="{ 'is-live': item.live.liveStatus === 1 }"
+              aria-hidden="true"
+            />
+            <span :class="{ 'live-status-active': item.live.liveStatus === 1 }">
+              {{ item.live.liveStatus === 1 ? '直播中' : '已下播' }}
+            </span>
+            <template v-if="item.live.areaName">
+              <span aria-hidden="true">·</span>
+              <span class="meta-truncate">{{ item.live.areaName }}</span>
+            </template>
+            <template v-if="item.live.liveStatus === 1 && liveWatchedLabel(item.live)">
+              <span aria-hidden="true">·</span>
+              <span>{{ liveWatchedLabel(item.live) }}</span>
+            </template>
+          </span>
+        </span>
+      </button>
+
+      <button
+        v-if="item.pgc && resolvePgcTarget(item.pgc)"
+        type="button"
+        class="rich-attachment pgc-attachment"
+        data-testid="dynamic-pgc-card"
+        @click="handleOpenPgc(item.pgc)"
+      >
+        <span class="rich-cover">
+          <MediaCover
+            v-if="item.pgc.coverUrl && !brokenMedia[`pgc-${item.id}`]"
+            class="rich-cover-media"
+            :media-key="resolvePgcTarget(item.pgc)"
+            :src="item.pgc.coverUrl"
+            :alt="item.pgc.title"
+            presentation="preview"
+            lazy
+          />
+          <Tv v-else class="rich-cover-fallback" aria-hidden="true" />
+        </span>
+        <span class="rich-info">
+          <span class="rich-title">{{ item.pgc.title }}</span>
+          <span class="rich-meta">{{ buildPgcMeta(item.pgc) }}</span>
         </span>
       </button>
 
@@ -457,6 +578,72 @@ function buildVideoMeta(video: VideoCardModel): string {
             </span>
           </button>
 
+          <button
+            v-if="item.orig.live && item.orig.live.roomId > 0"
+            type="button"
+            class="rich-attachment live-attachment is-orig"
+            data-testid="dynamic-orig-live-card"
+            @click="handleOpenLive(item.orig.live)"
+          >
+            <span class="rich-cover">
+              <img
+                v-if="item.orig.live.coverUrl && !brokenMedia[`orig-live-${item.id}`]"
+                :src="item.orig.live.coverUrl"
+                :alt="item.orig.live.title"
+                loading="lazy"
+                decoding="async"
+                @error="markMediaBroken(`orig-live-${item.id}`)"
+              />
+              <Radio v-else class="rich-cover-fallback" aria-hidden="true" />
+            </span>
+            <span class="rich-info">
+              <span class="rich-title">{{ item.orig.live.title }}</span>
+              <span class="rich-meta live-meta">
+                <span
+                  class="live-status-dot"
+                  :class="{ 'is-live': item.orig.live.liveStatus === 1 }"
+                  aria-hidden="true"
+                />
+                <span :class="{ 'live-status-active': item.orig.live.liveStatus === 1 }">
+                  {{ item.orig.live.liveStatus === 1 ? '直播中' : '已下播' }}
+                </span>
+                <template v-if="item.orig.live.areaName">
+                  <span aria-hidden="true">·</span>
+                  <span class="meta-truncate">{{ item.orig.live.areaName }}</span>
+                </template>
+                <template v-if="item.orig.live.liveStatus === 1 && liveWatchedLabel(item.orig.live)">
+                  <span aria-hidden="true">·</span>
+                  <span>{{ liveWatchedLabel(item.orig.live) }}</span>
+                </template>
+              </span>
+            </span>
+          </button>
+
+          <button
+            v-if="item.orig.pgc && resolvePgcTarget(item.orig.pgc)"
+            type="button"
+            class="rich-attachment pgc-attachment is-orig"
+            data-testid="dynamic-orig-pgc-card"
+            @click="handleOpenPgc(item.orig.pgc)"
+          >
+            <span class="rich-cover">
+              <MediaCover
+                v-if="item.orig.pgc.coverUrl && !brokenMedia[`orig-pgc-${item.id}`]"
+                class="rich-cover-media"
+                :media-key="resolvePgcTarget(item.orig.pgc)"
+                :src="item.orig.pgc.coverUrl"
+                :alt="item.orig.pgc.title"
+                presentation="preview"
+                lazy
+              />
+              <Tv v-else class="rich-cover-fallback" aria-hidden="true" />
+            </span>
+            <span class="rich-info">
+              <span class="rich-title">{{ item.orig.pgc.title }}</span>
+              <span class="rich-meta">{{ buildPgcMeta(item.orig.pgc) }}</span>
+            </span>
+          </button>
+
           <div
             v-if="item.orig.images.length"
             class="image-grid is-orig"
@@ -525,12 +712,15 @@ function buildVideoMeta(video: VideoCardModel): string {
 <style scoped>
 .dynamic-card {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: .65rem;
+  min-width: 0;
   padding: 1rem 1.25rem;
   border-radius: var(--radius-lg, 1rem);
   background: var(--surface-1, var(--surface));
   border: 1px solid var(--border-subtle, var(--line));
   box-shadow: var(--shadow-sm);
+  contain: style;
 }
 
 .card-header {
@@ -610,6 +800,7 @@ function buildVideoMeta(video: VideoCardModel): string {
 
 .card-content {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: .7rem;
   min-width: 0;
 }
@@ -843,6 +1034,7 @@ function buildVideoMeta(video: VideoCardModel): string {
 
 .forward-quote {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: .55rem;
   margin-top: .1rem;
   padding: .85rem 1rem;
@@ -948,6 +1140,158 @@ function buildVideoMeta(video: VideoCardModel): string {
   flex-shrink: 0;
 }
 
+.read-full-btn {
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  gap: .32rem;
+  padding: .25rem 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink-secondary);
+  font: inherit;
+  font-size: var(--text-meta, .8125rem);
+  font-weight: 500;
+  cursor: pointer;
+  transition: color var(--motion-duration, 160ms) var(--motion-easing, ease), opacity var(--motion-duration, 160ms) var(--motion-easing, ease);
+}
+
+.read-full-btn:hover {
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.read-full-btn:active {
+  opacity: .76;
+}
+
+.read-full-icon {
+  width: .875rem;
+  height: .875rem;
+  flex-shrink: 0;
+}
+
+.rich-attachment {
+  display: grid;
+  grid-template-columns: 10rem minmax(0, 1fr);
+  justify-content: stretch;
+  justify-items: stretch;
+  align-items: center;
+  gap: .85rem;
+  width: 100%;
+  min-width: 0;
+  padding: .6rem;
+  border-radius: var(--radius-sm, 10px);
+  background: var(--surface-2, var(--soft));
+  border: 1px solid var(--border-subtle, var(--line));
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background var(--motion-duration, 160ms) var(--motion-easing, ease),
+    border-color var(--motion-duration, 160ms) var(--motion-easing, ease),
+    opacity var(--motion-duration, 160ms) var(--motion-easing, ease);
+}
+
+.rich-attachment:hover {
+  background: var(--surface-hover, var(--surface-2));
+  border-color: var(--border-strong, var(--line));
+}
+
+.rich-attachment:active {
+  opacity: .82;
+}
+
+.rich-attachment.is-orig {
+  grid-template-columns: 8.5rem minmax(0, 1fr);
+  background: var(--surface-1, var(--surface));
+}
+
+.rich-cover {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: var(--radius-xs, 6px);
+  overflow: hidden;
+  background: var(--surface-3, var(--soft));
+  box-shadow: inset 0 0 0 1px var(--border-inner, var(--line));
+}
+
+.rich-cover img,
+.rich-cover-media {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.rich-cover-fallback {
+  width: 1.35rem;
+  height: 1.35rem;
+  color: var(--ink-tertiary, var(--muted));
+}
+
+.rich-info {
+  display: grid;
+  gap: .35rem;
+  align-content: center;
+  min-width: 0;
+  padding-right: .2rem;
+}
+
+.rich-title {
+  color: var(--ink);
+  font-size: .875rem;
+  font-weight: 550;
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.rich-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .25rem .35rem;
+  min-width: 0;
+  color: var(--muted);
+  font-size: .75rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+}
+
+.live-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--ink-tertiary, var(--muted));
+}
+
+.live-status-dot.is-live {
+  background: var(--live, #FB5A7A);
+  box-shadow: 0 0 0 2px var(--live-soft, rgba(251, 90, 122, 0.14));
+}
+
+.live-status-active {
+  color: var(--ink-secondary);
+  font-weight: 500;
+}
+
+.meta-truncate {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 @media (max-width: 600px) {
   .dynamic-card {
     padding: .9rem 1rem;
@@ -965,6 +1309,7 @@ function buildVideoMeta(video: VideoCardModel): string {
 
   .author-name,
   .expand-text-btn,
+  .read-full-btn,
   .footer-btn,
   .footer-stat {
     min-height: 2.5rem;
@@ -975,6 +1320,36 @@ function buildVideoMeta(video: VideoCardModel): string {
   .video-attachment {
     grid-template-columns: minmax(0, 1fr);
     gap: .55rem;
+  }
+
+  .rich-attachment {
+    grid-template-columns: 6.75rem minmax(0, 1fr);
+    gap: .65rem;
+    padding: .5rem;
+  }
+
+  .rich-attachment.is-orig {
+    grid-template-columns: 6rem minmax(0, 1fr);
+    gap: .55rem;
+    padding: .45rem;
+  }
+}
+
+@media (max-width: 360px) {
+  .rich-attachment {
+    grid-template-columns: 6rem minmax(0, 1fr);
+    gap: .55rem;
+    padding: .45rem;
+  }
+
+  .rich-attachment.is-orig {
+    grid-template-columns: 5.25rem minmax(0, 1fr);
+    gap: .5rem;
+    padding: .45rem;
+  }
+
+  .rich-title {
+    font-size: .825rem;
   }
 }
 

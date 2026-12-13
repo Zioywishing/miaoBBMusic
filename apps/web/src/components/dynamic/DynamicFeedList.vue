@@ -13,16 +13,17 @@ export const DYNAMIC_COMMENT_COUNT_ADJUST_KEY: InjectionKey<
 
 <script setup lang="ts">
 import { computed, getCurrentInstance, inject, onDeactivated, ref, watch } from 'vue'
-import { routeLocationKey } from 'vue-router'
+import { routeLocationKey, routerKey } from 'vue-router'
 import { RotateCcw } from '@lucide/vue'
 import CommentSection from '@/components/comments/CommentSection.vue'
+import DynamicArticleDrawer from '@/components/dynamic/DynamicArticleDrawer.vue'
 import DynamicFeedCard, {
   type DynamicImagePreviewPayload,
   type DynamicVideoOpenPayload,
 } from '@/components/dynamic/DynamicFeedCard.vue'
 import ImageGalleryLightbox from '@/components/media/ImageGalleryLightbox.vue'
 import { UiButton, UiDrawer, UiEmptyState, UiSkeleton } from '@/components/ui'
-import type { DynamicFeedItem } from '@/types/dynamic'
+import type { DynamicArticleDetail, DynamicFeedItem } from '@/types/dynamic'
 
 defineOptions({ name: 'DynamicFeedList' })
 
@@ -51,6 +52,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   openVideo: [payload: DynamicVideoOpenPayload]
   openVideoId: [videoId: string]
+  openLive: [roomId: number]
   openUser: [mid: string]
   openComments: [videoId: string]
   commentCountDelta: [payload: DynamicCommentCountDeltaPayload]
@@ -60,6 +62,7 @@ const emit = defineEmits<{
 
 const instance = getCurrentInstance()
 const route = inject(routeLocationKey, null)
+const router = inject(routerKey, undefined)
 
 const lightboxOpen = ref(false)
 const lightboxImages = ref<string[]>([])
@@ -68,6 +71,7 @@ const lightboxTriggerEl = ref<HTMLElement | null>(null)
 
 const activeCommentId = ref<string | null>(null)
 const activeCommentSnapshot = ref<DynamicFeedItem | null>(null)
+const activeArticleItem = ref<DynamicFeedItem | null>(null)
 const localCountDeltas = ref<Record<string, number>>({})
 
 watch(
@@ -147,6 +151,7 @@ const drawerTitle = computed(() => {
 })
 
 function handleOpenDynamicComments(item: DynamicFeedItem) {
+  activeArticleItem.value = null
   activeCommentId.value = item.id
   activeCommentSnapshot.value = item
 }
@@ -154,6 +159,79 @@ function handleOpenDynamicComments(item: DynamicFeedItem) {
 function closeCommentDrawer() {
   activeCommentId.value = null
   activeCommentSnapshot.value = null
+}
+
+function handleOpenArticle(item: DynamicFeedItem) {
+  closeCommentDrawer()
+  activeArticleItem.value = item
+}
+
+function closeArticleDrawer() {
+  activeArticleItem.value = null
+}
+
+function handleArticleOpenComments(detail: DynamicArticleDetail | null) {
+  const source = activeArticleItem.value
+  closeArticleDrawer()
+  if (!source) return
+  const enriched: DynamicFeedItem = detail
+    ? {
+        ...source,
+        commentIdStr: detail.commentIdStr ?? source.commentIdStr,
+        commentType: detail.commentType ?? source.commentType,
+        commentCount: detail.commentCount || source.commentCount,
+      }
+    : source
+  if (enriched.commentIdStr && enriched.commentType) {
+    handleOpenDynamicComments(enriched)
+  } else if (/^\d+$/.test(enriched.id.trim())) {
+    handleOpenDynamicComments({
+      ...enriched,
+      commentIdStr: enriched.id.trim(),
+      commentType: enriched.commentType ?? 17,
+    })
+  }
+}
+
+function handleOpenVideo(payload: DynamicVideoOpenPayload) {
+  closeCommentDrawer()
+  closeArticleDrawer()
+  emit('openVideo', payload)
+  if (!instance?.vnode.props?.onOpenVideo && payload.videoId) {
+    void router?.push(`/video/${encodeURIComponent(payload.videoId)}`)
+  }
+}
+
+function handleOpenVideoId(videoId: string) {
+  const trimmed = videoId.trim()
+  if (!trimmed) return
+  closeCommentDrawer()
+  closeArticleDrawer()
+  emit('openVideoId', trimmed)
+  if (!instance?.vnode.props?.onOpenVideoId) {
+    void router?.push(`/video/${encodeURIComponent(trimmed)}`)
+  }
+}
+
+function handleOpenLive(roomId: number) {
+  if (!roomId || roomId <= 0) return
+  closeCommentDrawer()
+  closeArticleDrawer()
+  emit('openLive', roomId)
+  if (!instance?.vnode.props?.onOpenLive) {
+    void router?.push(`/live/${roomId}`)
+  }
+}
+
+function handleOpenUser(mid: string) {
+  const trimmed = mid.trim()
+  if (!trimmed) return
+  closeCommentDrawer()
+  closeArticleDrawer()
+  emit('openUser', trimmed)
+  if (!instance?.vnode.props?.onOpenUser) {
+    void router?.push(`/space/${encodeURIComponent(trimmed)}`)
+  }
 }
 
 function handleCommentCountDelta(delta: number) {
@@ -187,12 +265,16 @@ if (route) {
       if (activeCommentId.value) {
         closeCommentDrawer()
       }
+      if (activeArticleItem.value) {
+        closeArticleDrawer()
+      }
     },
   )
 }
 
 onDeactivated(() => {
   closeCommentDrawer()
+  closeArticleDrawer()
   handleCloseLightbox()
 })
 </script>
@@ -229,9 +311,11 @@ onDeactivated(() => {
         :item="item"
         :liking="Boolean(likingIds?.has(item.id))"
         :show-author-header="showAuthorHeader"
-        @open-video="emit('openVideo', $event)"
-        @open-video-id="emit('openVideoId', $event)"
-        @open-user="emit('openUser', $event)"
+        @open-video="handleOpenVideo"
+        @open-video-id="handleOpenVideoId"
+        @open-live="handleOpenLive"
+        @open-article="handleOpenArticle"
+        @open-user="handleOpenUser"
         @open-comments="emit('openComments', $event)"
         @open-dynamic-comments="handleOpenDynamicComments"
         @like="emit('like', $event)"
@@ -261,6 +345,21 @@ onDeactivated(() => {
       />
     </UiDrawer>
 
+    <DynamicArticleDrawer
+      :open="Boolean(activeArticleItem)"
+      :dynamic-id="activeArticleItem?.id ?? null"
+      :fallback-title="activeArticleItem?.title ?? null"
+      :fallback-author-mid="activeArticleItem?.authorMid ?? ''"
+      :fallback-author-name="activeArticleItem?.authorName ?? ''"
+      :fallback-pub-time="activeArticleItem?.pubTimeLabel ?? ''"
+      :fallback-comment-count="activeArticleItem?.commentCount ?? 0"
+      :can-open-comments="Boolean(activeArticleItem && (activeArticleItem.commentIdStr || /^\d+$/.test(activeArticleItem.id.trim())))"
+      @close="closeArticleDrawer"
+      @open-comments="handleArticleOpenComments"
+      @open-video-id="handleOpenVideoId"
+      @open-user="handleOpenUser"
+    />
+
     <ImageGalleryLightbox
       :images="lightboxImages"
       :initial-index="lightboxIndex"
@@ -284,7 +383,9 @@ onDeactivated(() => {
 .feed-stream,
 .skeleton-stream {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: .85rem;
+  min-width: 0;
 }
 
 .skeleton-card {

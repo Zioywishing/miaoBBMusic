@@ -24,6 +24,7 @@ const emit = defineEmits<{
   clearAll: []
   setQuota: [bytes: number]
   playOffline: [record: OfflineDownloadRecord]
+  playAllCompleted: []
 }>()
 
 const clearDialogOpen = ref(false)
@@ -132,6 +133,17 @@ function confirmClearAll() {
           <span class="tab-count">{{ model.activeCount }}</span>
         </button>
       </div>
+
+      <button
+        v-if="model.activeTab === 'completed' && model.completedCount >= 2"
+        type="button"
+        class="play-all-offline-btn"
+        data-testid="downloads-play-all-btn"
+        @click="emit('playAllCompleted')"
+      >
+        <Play aria-hidden="true" />
+        <span>全部连播</span>
+      </button>
     </div>
 
     <div v-if="model.errorMessage" class="inline-error" role="alert">
@@ -306,6 +318,7 @@ function confirmClearAll() {
   width: min(100%, 48rem);
   margin: 0.5rem auto 1.5rem;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1.15rem;
   align-content: start;
   min-width: 0;
@@ -420,7 +433,49 @@ function confirmClearAll() {
 }
 
 .downloads-tabs-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
   min-width: 0;
+}
+
+.play-all-offline-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  min-height: 2.25rem;
+  padding: 0 0.85rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--text-meta, 0.8125rem);
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    border-color var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing);
+}
+
+.play-all-offline-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+
+.play-all-offline-btn:active {
+  opacity: 0.8;
+}
+
+.play-all-offline-btn svg {
+  width: 0.85rem;
+  height: 0.85rem;
+  flex-shrink: 0;
 }
 
 .downloads-tabs {
@@ -517,12 +572,14 @@ function confirmClearAll() {
 .skeleton-list,
 .download-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   background: var(--surface-1);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg, 16px);
   box-shadow: var(--shadow-sm);
   overflow: hidden;
   min-width: 0;
+  contain: style;
 }
 
 .skeleton-row {
@@ -793,6 +850,7 @@ function confirmClearAll() {
   }
   .clear-all-btn,
   .downloads-tab,
+  .play-all-offline-btn,
   .retry-inline,
   .row-text-btn,
   .row-icon-btn {
@@ -831,6 +889,28 @@ function confirmClearAll() {
   }
   .row-actions {
     gap: 0.15rem;
+  }
+}
+
+@media (max-width: 380px) {
+  .downloads-tabs-wrap {
+    gap: 0.375rem;
+  }
+  .downloads-tabs {
+    padding: 0.15rem;
+    gap: 0.125rem;
+  }
+  .downloads-tab {
+    padding: 0 0.55rem;
+    gap: 0.25rem;
+    font-size: 0.75rem;
+    min-height: 2.25rem;
+  }
+  .play-all-offline-btn {
+    padding: 0 0.65rem;
+    gap: 0.25rem;
+    font-size: 0.75rem;
+    min-height: 2.25rem;
   }
 }
 

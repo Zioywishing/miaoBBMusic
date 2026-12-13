@@ -8,9 +8,10 @@ import { usePlayerStore } from '@/stores/player'
 import { useSettingsStore } from '@/stores/settings'
 import { AppError } from '@/types/app'
 import type { DanmakuOverlayItem, DanmakuSettings } from '@/types/danmaku'
-import type { LiveChatMessage, LiveQualityOption, LiveRoomDetail } from '@/types/live'
+import type { LiveChatMessage, LivePlayInfo, LivePlayLine, LiveQualityOption, LiveRoomDetail } from '@/types/live'
 
 export const MAX_LIVE_CHAT_MESSAGES = 200
+const UPTIME_TICK_MS = 60_000
 
 export interface UseLiveRoomPageOptions {
   webSocketCtor?: LiveDanmakuClientOptions['webSocketCtor']
@@ -24,14 +25,20 @@ export interface LiveRoomViewModel {
   detail: LiveRoomDetail | null
   isLive: boolean
   onlineLabel: string
+  uptimeLabel: string
   playerState: LiveStreamPlayerState
   streamError: string
   paused: boolean
   muted: boolean
   volume: number
   fullscreen: boolean
+  enablePlayerGestures: boolean
   currentQn: number
   acceptQn: LiveQualityOption[]
+  lines: LivePlayLine[]
+  currentLineIndex: number
+  currentLineLabel: string
+  nextFallbackLine: LivePlayLine | null
   showDanmakuFeature: boolean
   danmakuEnabled: boolean
   danmakuSettings: DanmakuSettings
@@ -44,6 +51,54 @@ export interface LiveRoomViewModel {
   chatFeedback: string
   following: boolean
   followPending: boolean
+}
+
+export function formatLiveUptime(liveStartTs: number | null | undefined, nowMs = Date.now()): string {
+  if (typeof liveStartTs !== 'number' || !Number.isFinite(liveStartTs) || liveStartTs <= 0) return ''
+  const startMs = liveStartTs < 1_000_000_000_000 ? liveStartTs * 1_000 : liveStartTs
+  const diffSec = Math.max(0, Math.floor((nowMs - startMs) / 1_000))
+  const totalMinutes = Math.floor(diffSec / 60)
+  if (totalMinutes < 1) return '不足 1 分'
+  const hours = Math.floor(totalMinutes / 60)
+  const mins = totalMinutes % 60
+  if (hours === 0) return `${mins} 分`
+  if (mins === 0) return `${hours} 小时`
+  return `${hours} 小时 ${mins} 分`
+}
+
+function collectSourceIds(playInfo: LivePlayInfo): string[] {
+  const ids = new Set<string>()
+  if (playInfo.sourceId?.trim()) ids.add(playInfo.sourceId.trim())
+  if (Array.isArray(playInfo.lines)) {
+    for (const line of playInfo.lines) {
+      if (line?.sourceId?.trim()) ids.add(line.sourceId.trim())
+    }
+  }
+  return [...ids]
+}
+
+function normalizePlayLines(playInfo: LivePlayInfo): LivePlayLine[] {
+  if (Array.isArray(playInfo.lines) && playInfo.lines.length > 0) {
+    return playInfo.lines
+      .filter((line) => Boolean(line?.streamUrl?.trim()))
+      .map((line, idx) => ({
+        index: idx,
+        label: line.label?.trim() || (idx === 0 ? '主线' : `线路 ${idx + 1}`),
+        sourceId: line.sourceId?.trim() || playInfo.sourceId,
+        streamUrl: line.streamUrl.trim(),
+      }))
+  }
+  if (playInfo.streamUrl?.trim()) {
+    return [
+      {
+        index: 0,
+        label: '主线',
+        sourceId: playInfo.sourceId,
+        streamUrl: playInfo.streamUrl.trim(),
+      },
+    ]
+  }
+  return []
 }
 
 export function useLiveRoomPage(
@@ -69,6 +124,7 @@ export function useLiveRoomPage(
   const errorMessage = ref<string | null>(null)
   const detail = ref<LiveRoomDetail | null>(null)
   const onlineCount = ref(0)
+  const nowTickMs = ref(Date.now())
   const playerState = ref<LiveStreamPlayerState>('idle')
   const streamError = ref('')
   const paused = ref(false)
@@ -77,6 +133,9 @@ export function useLiveRoomPage(
   const fullscreen = ref(false)
   const currentQn = ref(10_000)
   const acceptQn = ref<LiveQualityOption[]>([])
+  const lines = ref<LivePlayLine[]>([])
+  const currentLineIndex = ref(0)
+  const triedLineIndices = ref<Set<number>>(new Set())
   const danmakuEnabled = ref(true)
   const danmakuStatus = ref<LiveDanmakuStatus>('disconnected')
   const latestOverlayItem = ref<DanmakuOverlayItem | null>(null)
@@ -89,11 +148,30 @@ export function useLiveRoomPage(
 
   let loadToken = 0
   let activeSourceId: string | null = null
+  let activeSourceIds: string[] = []
   let activeStreamUrl = ''
   let videoEl: HTMLVideoElement | null = null
   let livePlayer: LiveStreamPlayer | null = null
   let liveDanmaku: LiveDanmakuClient | null = null
+  let uptimeTimer: ReturnType<typeof setInterval> | null = null
   let selfMsgSeq = 0
+
+  function stopUptimeTimer() {
+    if (uptimeTimer !== null) {
+      clearInterval(uptimeTimer)
+      uptimeTimer = null
+    }
+  }
+
+  function startUptimeTimerIfNeeded(info: LiveRoomDetail | null) {
+    stopUptimeTimer()
+    nowTickMs.value = Date.now()
+    if (info && info.liveStatus === 1 && typeof info.liveStartTs === 'number' && info.liveStartTs > 0) {
+      uptimeTimer = setInterval(() => {
+        nowTickMs.value = Date.now()
+      }, UPTIME_TICK_MS)
+    }
+  }
 
   function pauseActiveVodPlayback() {
     // UXO #2 + UX1-01 Dual-Audio Guard: VOD playback MUST pause & stay suppressed while live room is active
@@ -107,14 +185,30 @@ export function useLiveRoomPage(
     }
   }
 
-  function releaseActiveSource() {
-    if (!activeSourceId) return
-    const sid = activeSourceId
-    activeSourceId = null
-    activeStreamUrl = ''
-    if (typeof services.live?.releasePlay === 'function') {
-      void services.live.releasePlay(sid).catch(() => undefined)
+  function releasePlaySources(primaryId: string | null, allIds: string[]) {
+    const merged = new Set<string>()
+    if (primaryId?.trim()) merged.add(primaryId.trim())
+    for (const id of allIds) {
+      if (id?.trim()) merged.add(id.trim())
     }
+    if (merged.size === 0) return
+    if (typeof services.live?.releasePlay !== 'function') return
+    const sourceIds = [...merged]
+    const payload: { sourceId?: string; sourceIds: string[] } = { sourceIds }
+    if (primaryId?.trim()) payload.sourceId = primaryId.trim()
+    void services.live.releasePlay(payload).catch(() => undefined)
+  }
+
+  function releaseActiveSource() {
+    const prevPrimary = activeSourceId
+    const prevAll = activeSourceIds
+    activeSourceId = null
+    activeSourceIds = []
+    activeStreamUrl = ''
+    lines.value = []
+    currentLineIndex.value = 0
+    triedLineIndices.value = new Set()
+    releasePlaySources(prevPrimary, prevAll)
   }
 
   function destroyPlayer() {
@@ -134,6 +228,7 @@ export function useLiveRoomPage(
 
   function cleanup() {
     loadToken++
+    stopUptimeTimer()
     destroyPlayer()
     disconnectDanmaku()
     releaseActiveSource()
@@ -155,7 +250,7 @@ export function useLiveRoomPage(
       ? next.slice(next.length - MAX_LIVE_CHAT_MESSAGES)
       : next
 
-    if (settingsStore.showDanmaku && danmakuEnabled.value && !paused.value) {
+    if (msg.kind === 'danmaku' && settingsStore.showDanmaku && danmakuEnabled.value && !paused.value) {
       latestOverlayItem.value = {
         id: msg.id,
         timeMs: 0,
@@ -191,20 +286,30 @@ export function useLiveRoomPage(
 
   async function startStream(roomId: number, qn: number | undefined, token: number) {
     const playInfo = await services.live.playInfo(roomId, qn)
+    const incomingIds = collectSourceIds(playInfo)
     if (token !== loadToken) {
-      if (playInfo.sourceId && typeof services.live?.releasePlay === 'function') {
-        void services.live.releasePlay(playInfo.sourceId).catch(() => undefined)
-      }
+      releasePlaySources(playInfo.sourceId || null, incomingIds)
       return
     }
-    const previousSource = activeSourceId
+
+    const incomingSet = new Set(incomingIds)
+    const prevPrimary = activeSourceId && !incomingSet.has(activeSourceId) ? activeSourceId : null
+    const prevToRelease = activeSourceIds.filter((id) => !incomingSet.has(id))
+
+    const resolvedLines = normalizePlayLines(playInfo)
     activeSourceId = playInfo.sourceId
+    activeSourceIds = incomingIds
+    lines.value = resolvedLines
+    currentLineIndex.value = 0
+    triedLineIndices.value = new Set([0])
     currentQn.value = playInfo.currentQn
     acceptQn.value = playInfo.acceptQn
-    if (previousSource && previousSource !== playInfo.sourceId && typeof services.live?.releasePlay === 'function') {
-      void services.live.releasePlay(previousSource).catch(() => undefined)
+
+    if (prevPrimary || prevToRelease.length > 0) {
+      releasePlaySources(prevPrimary, prevToRelease)
     }
-    ensurePlayerAndStart(playInfo.streamUrl)
+
+    ensurePlayerAndStart(resolvedLines[0]?.streamUrl || playInfo.streamUrl)
   }
 
   async function startDanmaku(roomId: number, token: number) {
@@ -250,13 +355,16 @@ export function useLiveRoomPage(
     chatFeedback.value = ''
     messages.value = []
     latestOverlayItem.value = null
+    following.value = false
 
     try {
       const info = await services.live.roomDetail(roomId)
       if (token !== loadToken) return
       detail.value = info
       onlineCount.value = info.online
+      following.value = info.following === true
       status.value = 'ready'
+      startUptimeTimerIfNeeded(info)
 
       if (info.liveStatus !== 1) {
         return
@@ -275,6 +383,19 @@ export function useLiveRoomPage(
       status.value = 'error'
       errorMessage.value = '无法加载直播间信息，请重试'
     }
+  }
+
+  function switchLine(index: number) {
+    const list = lines.value
+    if (index < 0 || index >= list.length) return
+    if (index === currentLineIndex.value && !streamError.value) return
+    const target = list[index]
+    if (!target?.streamUrl) return
+    currentLineIndex.value = index
+    triedLineIndices.value = new Set(triedLineIndices.value).add(index)
+    streamError.value = ''
+    // Only swap video stream — NEVER disconnect LiveDanmakuClient stream
+    ensurePlayerAndStart(target.streamUrl)
   }
 
   const actions = {
@@ -311,6 +432,8 @@ export function useLiveRoomPage(
         if (token === loadToken) streamError.value = '刷新直播流失败，请重试'
       }
     },
+    switchLine,
+    selectLine: switchLine,
     async selectQuality(qn: number) {
       const roomId = detail.value?.roomId || numericRoomId.value
       if (!roomId || qn === currentQn.value) return
@@ -430,43 +553,64 @@ export function useLiveRoomPage(
     onBeforeUnmount(cleanup)
   }
 
-  const vm = computed<LiveRoomViewModel>(() => ({
-    roomId: numericRoomId.value,
-    status: status.value,
-    errorMessage: errorMessage.value,
-    detail: detail.value,
-    isLive: detail.value?.liveStatus === 1,
-    onlineLabel: `${formatOnline(onlineCount.value)}人气`,
-    playerState: playerState.value,
-    streamError: streamError.value,
-    paused: paused.value,
-    muted: muted.value,
-    volume: volume.value,
-    fullscreen: fullscreen.value,
-    currentQn: currentQn.value,
-    acceptQn: acceptQn.value,
-    showDanmakuFeature: settingsStore.showDanmaku,
-    danmakuEnabled: danmakuEnabled.value,
-    danmakuSettings: {
-      ...settingsStore.settings.danmaku,
-      enabled: settingsStore.showDanmaku && danmakuEnabled.value,
-    },
-    danmakuStatus: danmakuStatus.value,
-    latestOverlayItem: latestOverlayItem.value,
-    messages: messages.value,
-    authenticated: authStore.status === 'authenticated',
-    chatDraft: chatDraft.value,
-    sendingChat: sendingChat.value,
-    chatFeedback: chatFeedback.value,
-    following: following.value,
-    followPending: followPending.value,
-  }))
+  const nextFallbackLine = computed<LivePlayLine | null>(() => {
+    const list = lines.value
+    if (list.length <= 1) return null
+    const untried = list.find(
+      (line) => line.index !== currentLineIndex.value && !triedLineIndices.value.has(line.index),
+    )
+    if (untried) return untried
+    const nextIdx = (currentLineIndex.value + 1) % list.length
+    return list[nextIdx] ?? null
+  })
+
+  const vm = computed<LiveRoomViewModel>(() => {
+    const isLive = detail.value?.liveStatus === 1
+    const activeLine = lines.value[currentLineIndex.value] ?? lines.value[0] ?? null
+    return {
+      roomId: numericRoomId.value,
+      status: status.value,
+      errorMessage: errorMessage.value,
+      detail: detail.value,
+      isLive,
+      onlineLabel: `${formatOnline(onlineCount.value)}人气`,
+      uptimeLabel: isLive ? formatLiveUptime(detail.value?.liveStartTs, nowTickMs.value) : '',
+      playerState: playerState.value,
+      streamError: streamError.value,
+      paused: paused.value,
+      muted: muted.value,
+      volume: volume.value,
+      fullscreen: fullscreen.value,
+      enablePlayerGestures: settingsStore.enablePlayerGestures,
+      currentQn: currentQn.value,
+      acceptQn: acceptQn.value,
+      lines: lines.value,
+      currentLineIndex: currentLineIndex.value,
+      currentLineLabel: activeLine?.label || '主线',
+      nextFallbackLine: nextFallbackLine.value,
+      showDanmakuFeature: settingsStore.showDanmaku,
+      danmakuEnabled: danmakuEnabled.value,
+      danmakuSettings: {
+        ...settingsStore.settings.danmaku,
+        enabled: settingsStore.showDanmaku && danmakuEnabled.value,
+      },
+      danmakuStatus: danmakuStatus.value,
+      latestOverlayItem: latestOverlayItem.value,
+      messages: messages.value,
+      authenticated: authStore.status === 'authenticated',
+      chatDraft: chatDraft.value,
+      sendingChat: sendingChat.value,
+      chatFeedback: chatFeedback.value,
+      following: following.value,
+      followPending: followPending.value,
+    }
+  })
 
   return {
     vm,
     actions,
     getActiveSocketCount: () => liveDanmaku?.activeSocketCount ?? 0,
-    hasActiveTimers: () => Boolean(liveDanmaku?.hasActiveTimers || livePlayer?.hasActiveTimer),
+    hasActiveTimers: () => Boolean(liveDanmaku?.hasActiveTimers || livePlayer?.hasActiveTimer || uptimeTimer !== null),
   }
 }
 

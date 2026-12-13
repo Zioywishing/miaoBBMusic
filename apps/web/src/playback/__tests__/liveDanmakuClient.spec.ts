@@ -233,4 +233,54 @@ describe('LiveDanmakuClient lifecycle & zero-leak teardown (UXO #2)', () => {
     vi.advanceTimersByTime(60_000)
     expect(FakeWebSocket.instances).toHaveLength(2)
   })
+
+  it('parses SUPER_CHAT_MESSAGE and SUPER_CHAT_MESSAGE_JPN into superchat LiveChatMessage and ignores empty messages', () => {
+    const parsed = parseLiveCommand({
+      cmd: 'SUPER_CHAT_MESSAGE',
+      data: {
+        id: 880123,
+        uid: 42001,
+        price: 50,
+        ts: 1_710_000_500,
+        message: '今晚不插电音色太顶了！',
+        user_info: { uname: '木吉他听众' },
+      },
+    })
+    expect(parsed).toEqual({
+      type: 'danmaku',
+      message: {
+        id: 'live-sc-880123',
+        kind: 'superchat',
+        uid: '42001',
+        uname: '木吉他听众',
+        text: '今晚不插电音色太顶了！',
+        color: '',
+        timestamp: 1_710_000_500_000,
+        price: 50,
+      },
+    })
+
+    const jpn = parseLiveCommand({
+      cmd: 'SUPER_CHAT_MESSAGE_JPN',
+      data: {
+        uid: 99,
+        price: -10,
+        message: '応援しています',
+        user_info: { uname: '' },
+      },
+    })
+    expect(jpn?.type).toBe('danmaku')
+    if (jpn?.type === 'danmaku') {
+      expect(jpn.message.kind).toBe('superchat')
+      expect(jpn.message.uname).toBe('观众')
+      expect(jpn.message.price).toBe(0)
+    }
+
+    expect(
+      parseLiveCommand({
+        cmd: 'SUPER_CHAT_MESSAGE',
+        data: { id: 1, uid: 2, price: 30, message: '   ', user_info: { uname: '空消息' } },
+      }),
+    ).toBeNull()
+  })
 })

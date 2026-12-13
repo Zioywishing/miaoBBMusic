@@ -2,7 +2,10 @@ import { computed, getCurrentInstance, onActivated, onBeforeUnmount, onDeactivat
 import type { NativeServices } from '@/services/NativeServices'
 import { useDownloadsStore } from '@/stores/downloads'
 import { useMediaStore } from '@/stores/media'
+import { useQueueStore } from '@/stores/queue'
 import type { OfflineDownloadRecord, OfflineDownloadsSnapshot } from '@/types/downloads'
+import type { QueueItem } from '@/types/queue'
+import { humanizeAppError } from '@/utils/errorMessage'
 
 export type DownloadsTab = 'completed' | 'active'
 
@@ -48,6 +51,23 @@ export interface DownloadsPageViewModel {
   clearingAll: boolean
 }
 
+function recordToQueueItem(record: OfflineDownloadRecord): QueueItem {
+  const partSuffix = record.partTitle.trim()
+  const title =
+    partSuffix && partSuffix !== record.title && !record.title.includes(partSuffix)
+      ? `${record.title} · ${partSuffix}`
+      : record.title
+  return {
+    videoId: record.videoId,
+    partId: record.partId || `${record.videoId}-part-1`,
+    title,
+    authorName: record.authorName,
+    authorId: record.authorId ?? null,
+    coverId: record.coverUrl || undefined,
+    durationMs: record.durationMs,
+  }
+}
+
 function isSnapshotLike(payload: unknown): payload is OfflineDownloadsSnapshot {
   if (!payload || typeof payload !== 'object') return false
   const rec = payload as Record<string, unknown>
@@ -60,6 +80,7 @@ export function useDownloadsPage(
 ) {
   const store = useDownloadsStore()
   const mediaStore = useMediaStore()
+  const queueStore = useQueueStore()
 
   const activeTab = ref<DownloadsTab>('completed')
   const loading = ref(false)
@@ -196,6 +217,13 @@ export function useDownloadsPage(
       }
     },
     playOffline(record: OfflineDownloadRecord) {
+      const sameVideoParts = store.completedItems.filter(
+        (item) => item.videoId === record.videoId && Boolean(item.partId),
+      )
+      if (sameVideoParts.length >= 2) {
+        const startIdx = Math.max(0, sameVideoParts.findIndex((item) => item.id === record.id))
+        queueStore.replaceQueue(sameVideoParts.map(recordToQueueItem), startIdx)
+      }
       if (record.coverUrl || record.title) {
         mediaStore.remember({
           mediaKey: record.videoId,
@@ -206,6 +234,23 @@ export function useDownloadsPage(
       }
       const path = `/video/${encodeURIComponent(record.videoId)}`
       navigate(record.partId ? { path, query: { part: record.partId } } : path)
+    },
+    playAllCompleted() {
+      const completed = store.completedItems
+      if (completed.length < 2) return
+      const queueItems = completed.map(recordToQueueItem)
+      queueStore.replaceQueue(queueItems, 0)
+      const first = completed[0]!
+      if (first.coverUrl || first.title) {
+        mediaStore.remember({
+          mediaKey: first.videoId,
+          title: first.title,
+          authorName: first.authorName,
+          coverUrl: first.coverUrl,
+        })
+      }
+      const path = `/video/${encodeURIComponent(first.videoId)}`
+      navigate(first.partId ? { path, query: { part: first.partId } } : path)
     },
   }
 
@@ -244,7 +289,9 @@ export function useDownloadsPage(
         const q = record.mode === 'audio' ? '仅音频' : (record.qualityLabel || '默认')
         metaLine = `已暂停 · ${progressPercent}% · ${q}`
       } else {
-        metaLine = '下载中断'
+        metaLine = record.error
+          ? humanizeAppError(new Error(record.error), '下载中断')
+          : '下载中断'
       }
 
       return {

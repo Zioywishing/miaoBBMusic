@@ -1,0 +1,476 @@
+import { defineComponent, nextTick } from 'vue'
+import { mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
+import LiveRoomView from '@/pages/live/components/LiveRoomView.vue'
+import { formatLiveUptime, useLiveRoomPage } from '@/pages/live/hooks/useLiveRoomPage'
+import {
+  encodeLivePacket,
+  LIVE_WS_OP_NOTIFICATION,
+  type LiveDanmakuClientOptions,
+} from '@/playback/LiveDanmakuClient'
+import { NativeServices } from '@/services/NativeServices'
+import { useAuthStore } from '@/stores/auth'
+import { useBlocklistStore } from '@/stores/blocklist'
+import { useSettingsStore } from '@/stores/settings'
+import { mockWebPipeline } from '@test/mockWebPipeline'
+import { MockNativeTransport } from '@test/MockNativeTransport'
+
+class FakeLiveSocket {
+  static instances: FakeLiveSocket[] = []
+  static readonly OPEN = 1
+  static readonly CLOSED = 3
+  readyState = 0
+  binaryType = 'arraybuffer'
+  onopen: (() => void) | null = null
+  onmessage: ((event: { data: unknown }) => void) | null = null
+  onerror: (() => void) | null = null
+  onclose: (() => void) | null = null
+  closed = false
+
+  constructor(public readonly url: string) {
+    FakeLiveSocket.instances.push(this)
+  }
+
+  send(_data: unknown) {}
+
+  close() {
+    this.closed = true
+    this.readyState = FakeLiveSocket.CLOSED
+  }
+
+  open() {
+    this.readyState = FakeLiveSocket.OPEN
+    this.onopen?.()
+  }
+
+  pushCommand(payload: Record<string, unknown>) {
+    const packet = encodeLivePacket(LIVE_WS_OP_NOTIFICATION, JSON.stringify(payload), 0)
+    this.onmessage?.({ data: packet.slice().buffer as ArrayBuffer })
+  }
+}
+
+function makePointerEvent(
+  type: string,
+  init: {
+    pointerId?: number
+    pointerType?: string
+    clientX?: number
+    clientY?: number
+    bubbles?: boolean
+  } = {},
+): Event {
+  const event = new Event(type, { bubbles: init.bubbles ?? true, cancelable: true })
+  Object.defineProperties(event, {
+    pointerId: { value: init.pointerId ?? 1 },
+    pointerType: { value: init.pointerType ?? 'touch' },
+    clientX: { value: init.clientX ?? 100 },
+    clientY: { value: init.clientY ?? 100 },
+  })
+  return event
+}
+
+async function setup() {
+  setActivePinia(createPinia())
+  FakeLiveSocket.instances = []
+  const transport = new MockNativeTransport({ jobTickMs: 1 })
+  const services = new NativeServices(transport, mockWebPipeline)
+  await useAppBootstrap(services).start()
+  return { services, transport }
+}
+
+describe('Sprint 19 Pillar 1: Live Room Multi-CDN, Real Follow, Uptime, Gestures, SC & Description', () => {
+  beforeEach(() => {
+    vi.useRealTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+    document.body.innerHTML = ''
+  })
+
+  it('syncs real detail.following state, formats uptime cleanly, ticks every 60s, and cleans timer on unmount', async () => {
+    vi.useFakeTimers()
+    const baseNow = 1_750_000_000_000
+    vi.setSystemTime(baseNow)
+
+    expect(formatLiveUptime(Math.floor(baseNow / 1000) - 30, baseNow)).toBe('不足 1 分')
+    expect(formatLiveUptime(Math.floor(baseNow / 1000) - 45 * 60, baseNow)).toBe('45 分')
+    expect(formatLiveUptime(Math.floor(baseNow / 1000) - 120 * 60, baseNow)).toBe('2 小时')
+    expect(formatLiveUptime(Math.floor(baseNow / 1000) - (2 * 60 + 14) * 60, baseNow)).toBe('2 小时 14 分')
+    expect(formatLiveUptime(null, baseNow)).toBe('')
+
+    const { services } = await setup()
+    vi.spyOn(services.live, 'roomDetail').mockResolvedValueOnce({
+      roomId: 21452505,
+      shortId: 0,
+      uid: '10001',
+      title: '深夜排练室现场',
+      uname: '音乐现场',
+      avatarUrl: '',
+      coverUrl: '',
+      keyframeUrl: null,
+      areaName: '音乐现场',
+      online: 12_500,
+      liveStatus: 1,
+      description: '今晚不插电试音',
+      liveStartTs: Math.floor(baseNow / 1000) - (2 * 60 + 14) * 60,
+      following: true,
+    })
+
+    let roomApi!: ReturnType<typeof useLiveRoomPage>
+    const Host = defineComponent({
+      components: { LiveRoomView },
+      setup() {
+        roomApi = useLiveRoomPage(services, 21452505, () => undefined, {
+          webSocketCtor: FakeLiveSocket as unknown as LiveDanmakuClientOptions['webSocketCtor'],
+          heartbeatIntervalMs: 60_000,
+        })
+        return { roomApi }
+      },
+      template: `<LiveRoomView :model="roomApi.vm.value" :attach-video="roomApi.actions.attachVideo" />`,
+    })
+
+    const wrapper = mount(Host, { attachTo: document.body })
+    await roomApi.actions.load()
+    await nextTick()
+
+    expect(roomApi.vm.value.following).toBe(true)
+    expect(wrapper.get('.anchor-follow-btn').text()).toContain('已关注')
+    expect(wrapper.get('[data-testid="live-uptime"]').text()).toBe('已播 2 小时 14 分')
+
+    // Advances 1 minute -> updates uptime label
+    await vi.advanceTimersByTimeAsync(60_000)
+    await nextTick()
+    expect(wrapper.get('[data-testid="live-uptime"]').text()).toBe('已播 2 小时 15 分')
+
+    // Unmount cleans uptime interval & sockets (0 active timers)
+    wrapper.unmount()
+    expect(roomApi.hasActiveTimers()).toBe(false)
+    expect(roomApi.getActiveSocketCount()).toBe(0)
+
+    // Guest room (following: null) shows unfollowed and redirects to /login on toggleFollow
+    useAuthStore().replace('anonymous', null)
+    const visited: string[] = []
+    vi.spyOn(services.live, 'roomDetail').mockResolvedValueOnce({
+      roomId: 21452505,
+      shortId: 0,
+      uid: '10001',
+      title: '游客进入测试',
+      uname: '音乐现场',
+      avatarUrl: '',
+      coverUrl: '',
+      keyframeUrl: null,
+      areaName: '音乐',
+      online: 500,
+      liveStatus: 1,
+      description: '',
+      liveStartTs: null,
+      following: null,
+    })
+    const guestRoom = useLiveRoomPage(services, 21452505, (path) => visited.push(path), {
+      webSocketCtor: FakeLiveSocket as unknown as LiveDanmakuClientOptions['webSocketCtor'],
+    })
+    await guestRoom.actions.load()
+    expect(guestRoom.vm.value.following).toBe(false)
+    await guestRoom.actions.toggleFollow()
+    expect(visited).toEqual(['/login'])
+    guestRoom.actions.cleanup()
+  })
+
+  it('switches multi-CDN lines without disconnecting danmaku WS, releases ALL sourceIds atomically, and renders 0 DOM for single-line rooms', async () => {
+    const { services } = await setup()
+    const releaseSpy = vi.spyOn(services.live, 'releasePlay')
+
+    let roomApi!: ReturnType<typeof useLiveRoomPage>
+    const Host = defineComponent({
+      components: { LiveRoomView },
+      setup() {
+        roomApi = useLiveRoomPage(services, 21452505, () => undefined, {
+          webSocketCtor: FakeLiveSocket as unknown as LiveDanmakuClientOptions['webSocketCtor'],
+        })
+        return { roomApi }
+      },
+      template: `
+        <LiveRoomView
+          :model="roomApi.vm.value"
+          :attach-video="roomApi.actions.attachVideo"
+          @switch-line="roomApi.actions.switchLine"
+          @select-quality="roomApi.actions.selectQuality"
+          @reload-stream="roomApi.actions.reloadStream"
+        />
+      `,
+    })
+
+    const wrapper = mount(Host, { attachTo: document.body })
+    await roomApi.actions.load()
+    await nextTick()
+
+    expect(roomApi.vm.value.lines).toHaveLength(3)
+    expect(FakeLiveSocket.instances).toHaveLength(1)
+    const ws = FakeLiveSocket.instances[0]!
+    ws.open()
+
+    // Mutual exclusion between line menu and quality menu
+    await wrapper.get('button[aria-label="直播画质"]').trigger('click')
+    expect(wrapper.find('.quality-menu:not(.line-menu)').exists()).toBe(true)
+    await wrapper.get('[data-testid="live-line-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="live-line-menu"]').exists()).toBe(true)
+    expect(wrapper.find('.quality-menu:not(.line-menu)').exists()).toBe(false)
+
+    // Switching to 线路 2 swaps stream ONLY — WS stays connected!
+    const initialSourceIds = roomApi.vm.value.lines.map((l) => l.sourceId)
+    await wrapper.get('[data-testid="live-line-opt-1"]').trigger('click')
+    await nextTick()
+    expect(roomApi.vm.value.currentLineIndex).toBe(1)
+    expect(roomApi.vm.value.currentLineLabel).toBe('线路 2')
+    expect(ws.closed).toBe(false)
+    expect(FakeLiveSocket.instances).toHaveLength(1)
+    expect(releaseSpy).not.toHaveBeenCalled()
+
+    // Switching quality releases ALL 3 old proxy handles atomically
+    await roomApi.actions.selectQuality(400)
+    expect(releaseSpy).toHaveBeenCalledTimes(1)
+    expect(releaseSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        sourceId: initialSourceIds[0],
+        sourceIds: expect.arrayContaining(initialSourceIds),
+      }),
+    )
+
+    // Unmount releases ALL 3 new proxy handles atomically
+    const secondSourceIds = roomApi.vm.value.lines.map((l) => l.sourceId)
+    wrapper.unmount()
+    expect(releaseSpy).toHaveBeenCalledTimes(2)
+    expect(releaseSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        sourceId: secondSourceIds[0],
+        sourceIds: expect.arrayContaining(secondSourceIds),
+      }),
+    )
+
+    // Single-line room: strict 0 DOM for line switcher!
+    vi.spyOn(services.live, 'playInfo').mockResolvedValueOnce({
+      sourceId: 'single-src',
+      roomId: 21452505,
+      currentQn: 10_000,
+      acceptQn: [{ qn: 10_000, label: '原画' }],
+      streamKind: 'hls-fmp4',
+      streamUrl: 'http://127.0.0.1:0/live-hls/single/playlist.m3u8',
+      lines: [
+        { index: 0, label: '主线', sourceId: 'single-src', streamUrl: 'http://127.0.0.1:0/live-hls/single/playlist.m3u8' },
+      ],
+    })
+    const singleRoom = useLiveRoomPage(services, 21452505, () => undefined, {
+      webSocketCtor: FakeLiveSocket as unknown as LiveDanmakuClientOptions['webSocketCtor'],
+    })
+    await singleRoom.actions.load()
+    const singleWrapper = mount(LiveRoomView, {
+      props: { model: singleRoom.vm.value, attachVideo: () => undefined },
+    })
+    expect(singleWrapper.find('[data-testid="live-line-switcher"]').exists()).toBe(false)
+    singleWrapper.unmount()
+    singleRoom.actions.cleanup()
+  })
+
+  it('handles fullscreen touch gestures (left brightness >=15%, right volume, 28px edge moat, mouse isolation, S15-UX1-01 lostpointercapture.self)', async () => {
+    vi.useFakeTimers()
+    const { services } = await setup()
+    useSettingsStore().setSwitch('enablePlayerGestures', true)
+
+    const room = useLiveRoomPage(services, 21452505, () => undefined, {
+      webSocketCtor: FakeLiveSocket as unknown as LiveDanmakuClientOptions['webSocketCtor'],
+    })
+    await room.actions.load()
+    await room.actions.toggleFullscreen()
+    expect(room.vm.value.fullscreen).toBe(true)
+
+    const setVolumeSpy = vi.fn()
+    const wrapper = mount(LiveRoomView, {
+      props: { model: room.vm.value, attachVideo: () => undefined },
+      attrs: { onSetVolume: setVolumeSpy },
+      attachTo: document.body,
+    })
+
+    const stage = wrapper.get('[data-testid="live-stage-box"]').element as HTMLElement
+    vi.spyOn(stage, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 400,
+      bottom: 600,
+      width: 400,
+      height: 600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    })
+
+    // 1. Mouse drag MUST NOT trigger gesture
+    stage.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 1, pointerType: 'mouse', clientX: 100, clientY: 300 }))
+    stage.dispatchEvent(makePointerEvent('pointermove', { pointerId: 1, pointerType: 'mouse', clientX: 100, clientY: 450 }))
+    stage.dispatchEvent(makePointerEvent('pointerup', { pointerId: 1, pointerType: 'mouse', clientX: 100, clientY: 450 }))
+    await nextTick()
+    expect(wrapper.find('[data-testid="live-gesture-hud"]').exists()).toBe(false)
+    expect(setVolumeSpy).not.toHaveBeenCalled()
+
+    // 2. Touch starting inside 28px edge moat MUST be ignored
+    stage.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 2, pointerType: 'touch', clientX: 14, clientY: 300 }))
+    stage.dispatchEvent(makePointerEvent('pointermove', { pointerId: 2, pointerType: 'touch', clientX: 14, clientY: 450 }))
+    stage.dispatchEvent(makePointerEvent('pointerup', { pointerId: 2, pointerType: 'touch', clientX: 14, clientY: 450 }))
+    await nextTick()
+    expect(wrapper.find('[data-testid="live-gesture-hud"]').exists()).toBe(false)
+
+    // 3. Touch horizontal swipe MUST NOT trigger seek or HUD
+    stage.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 3, pointerType: 'touch', clientX: 120, clientY: 300 }))
+    stage.dispatchEvent(makePointerEvent('pointermove', { pointerId: 3, pointerType: 'touch', clientX: 240, clientY: 302 }))
+    stage.dispatchEvent(makePointerEvent('pointerup', { pointerId: 3, pointerType: 'touch', clientX: 240, clientY: 302 }))
+    await nextTick()
+    expect(wrapper.find('[data-testid="live-gesture-hud"]').exists()).toBe(false)
+
+    // 4. Touch vertical swipe on LEFT half -> brightness dimmer (clamped at 15% floor!)
+    stage.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 4, pointerType: 'touch', clientX: 100, clientY: 150 }))
+    stage.dispatchEvent(makePointerEvent('pointermove', { pointerId: 4, pointerType: 'touch', clientX: 100, clientY: 560 }))
+    await nextTick()
+    expect(wrapper.get('[data-testid="live-gesture-hud"]').text()).toContain('15%')
+    expect(wrapper.find('[data-testid="live-brightness-dimmer"]').exists()).toBe(true)
+
+    // S15-UX1-01 regression: child lostpointercapture bubbling MUST NOT cancel active stage gesture
+    const videoEl = wrapper.get('video').element
+    videoEl.dispatchEvent(makePointerEvent('lostpointercapture', { pointerId: 4, pointerType: 'touch', bubbles: true }))
+    stage.dispatchEvent(makePointerEvent('pointermove', { pointerId: 4, pointerType: 'touch', clientX: 100, clientY: 300 }))
+    await nextTick()
+    expect(wrapper.find('[data-testid="live-gesture-hud"]').exists()).toBe(true)
+
+    stage.dispatchEvent(makePointerEvent('pointerup', { pointerId: 4, pointerType: 'touch', clientX: 100, clientY: 300 }))
+    await vi.advanceTimersByTimeAsync(450)
+    await nextTick()
+    expect(wrapper.find('[data-testid="live-gesture-hud"]').exists()).toBe(false)
+
+    // 5. Touch vertical swipe on RIGHT half -> volume adjustment
+    stage.dispatchEvent(makePointerEvent('pointerdown', { pointerId: 5, pointerType: 'touch', clientX: 300, clientY: 200 }))
+    stage.dispatchEvent(makePointerEvent('pointermove', { pointerId: 5, pointerType: 'touch', clientX: 300, clientY: 395 }))
+    await nextTick()
+    expect(setVolumeSpy).toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="live-gesture-hud"]').text()).toMatch(/%/)
+    stage.dispatchEvent(makePointerEvent('pointerup', { pointerId: 5, pointerType: 'touch', clientX: 300, clientY: 395 }))
+
+    wrapper.unmount()
+    room.actions.cleanup()
+  })
+
+  it('renders SUPER_CHAT_MESSAGE cards with blocklist filtering and collapsible plain-text description (0 DOM when empty, 0 v-html)', async () => {
+    const { services } = await setup()
+    useBlocklistStore().hydrate({
+      keywords: [{ id: 'kw-1', pattern: '广告屏蔽词', isRegex: false, createdAt: 1 }],
+      ups: [],
+    })
+
+    vi.spyOn(services.live, 'roomDetail').mockResolvedValueOnce({
+      roomId: 21452505,
+      shortId: 0,
+      uid: '10001',
+      title: '不插电排练',
+      uname: '音乐现场',
+      avatarUrl: '',
+      coverUrl: '',
+      keyframeUrl: null,
+      areaName: '音乐现场',
+      online: 9_800,
+      liveStatus: 1,
+      description: '第一行简介\n<img src=x onerror=alert(1)>纯文本安全测试',
+      liveStartTs: Math.floor(Date.now() / 1000) - 900,
+      following: false,
+    })
+
+    const room = useLiveRoomPage(services, 21452505, () => undefined, {
+      webSocketCtor: FakeLiveSocket as unknown as LiveDanmakuClientOptions['webSocketCtor'],
+    })
+    await room.actions.load()
+    const ws = FakeLiveSocket.instances[0]!
+    ws.open()
+
+    // Push 1 allowed SC + 1 blocked SC
+    ws.pushCommand({
+      cmd: 'SUPER_CHAT_MESSAGE',
+      data: {
+        id: 777,
+        uid: 8001,
+        price: 50,
+        ts: Math.floor(Date.now() / 1000),
+        message: '这段木吉他独奏太舒服了',
+        user_info: { uname: '乐迷甲' },
+      },
+    })
+    ws.pushCommand({
+      cmd: 'SUPER_CHAT_MESSAGE',
+      data: {
+        id: 778,
+        uid: 8002,
+        price: 100,
+        ts: Math.floor(Date.now() / 1000),
+        message: '这里包含广告屏蔽词不应渲染',
+        user_info: { uname: '推广号' },
+      },
+    })
+
+    const wrapper = mount(LiveRoomView, {
+      props: { model: room.vm.value, attachVideo: () => undefined },
+      attachTo: document.body,
+    })
+    await nextTick()
+
+    // Only allowed SC renders; blocked SC filtered out; SC does NOT flood scrolling danmaku overlay
+    const scCards = wrapper.findAll('[data-testid="live-chat-sc"]')
+    expect(scCards).toHaveLength(1)
+    expect(scCards[0]!.text()).toContain('乐迷甲')
+    expect(scCards[0]!.text()).toContain('¥50')
+    expect(scCards[0]!.text()).toContain('这段木吉他独奏太舒服了')
+    expect(room.vm.value.latestOverlayItem).toBeNull()
+
+    // Collapsible description: default collapsed, toggles expand/collapse, strictly escaped plain text (0 <img> XSS)
+    const descCard = wrapper.get('[data-testid="live-room-description"]')
+    const toggleBtn = wrapper.get('[data-testid="live-desc-toggle"]')
+    expect(toggleBtn.attributes('aria-expanded')).toBe('false')
+    expect(toggleBtn.text()).toContain('展开')
+    expect(descCard.find('img').exists()).toBe(false)
+    expect(descCard.text()).toContain('<img src=x onerror=alert(1)>')
+
+    await toggleBtn.trigger('click')
+    expect(toggleBtn.attributes('aria-expanded')).toBe('true')
+    expect(toggleBtn.text()).toContain('收起')
+    expect(descCard.classes()).toContain('is-expanded')
+
+    wrapper.unmount()
+    room.actions.cleanup()
+
+    // Empty description -> strict 0 DOM!
+    vi.spyOn(services.live, 'roomDetail').mockResolvedValueOnce({
+      roomId: 21452505,
+      shortId: 0,
+      uid: '10001',
+      title: '无简介房间',
+      uname: '音乐现场',
+      avatarUrl: '',
+      coverUrl: '',
+      keyframeUrl: null,
+      areaName: '音乐',
+      online: 100,
+      liveStatus: 1,
+      description: '   ',
+      liveStartTs: null,
+      following: false,
+    })
+    const emptyDescRoom = useLiveRoomPage(services, 21452505, () => undefined, {
+      webSocketCtor: FakeLiveSocket as unknown as LiveDanmakuClientOptions['webSocketCtor'],
+    })
+    await emptyDescRoom.actions.load()
+    const emptyWrapper = mount(LiveRoomView, {
+      props: { model: emptyDescRoom.vm.value, attachVideo: () => undefined },
+    })
+    expect(emptyWrapper.find('[data-testid="live-room-description"]').exists()).toBe(false)
+    emptyWrapper.unmount()
+    emptyDescRoom.actions.cleanup()
+  })
+})

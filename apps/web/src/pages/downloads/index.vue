@@ -27,6 +27,7 @@ onMounted(() => { void actions.start() })
       @clear-all="actions.clearAll"
       @set-quota="actions.setQuota"
       @play-offline="actions.playOffline"
+      @play-all-completed="actions.playAllCompleted"
     />
   </PageFrame>
 </template>
