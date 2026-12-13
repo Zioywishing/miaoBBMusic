@@ -1,16 +1,36 @@
 import type { VideoCardModel } from '@/types/app'
 
+export type CloudFavoriteOwnership = 'created' | 'collected'
+
 export interface CloudFavoriteFolder {
   id: number
   fid: number
   mid: string
   title: string
+  intro?: string | null
   coverId: string | null
   mediaCount: number
   attr: number
   isPrivate: boolean
   isDefault: boolean
   favState: boolean
+  ownership?: CloudFavoriteOwnership
+  ownerName?: string | null
+}
+
+export interface CloudFavoriteCreateInput {
+  title: string
+  intro?: string
+  isPrivate?: boolean
+}
+
+export interface CloudFavoriteEditInput {
+  folderId: number
+  title: string
+  intro?: string
+  isPrivate?: boolean
+  ownership?: CloudFavoriteOwnership
+  isDefault?: boolean
 }
 
 export type CloudFavoriteFolderModel = CloudFavoriteFolder

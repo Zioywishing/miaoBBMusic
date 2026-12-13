@@ -93,6 +93,7 @@ impl SourceAdapter for Sprint6MockSource {
                 title: "完整版".into(),
                 duration_ms: 245_000,
             }],
+            pgc: None,
         })
     }
 
@@ -109,6 +110,7 @@ impl SourceAdapter for Sprint6MockSource {
             cookie_header: None,
             bytes: Some(vec![0, 1, 2, 3]),
             quality,
+            referer: None,
         })
     }
 

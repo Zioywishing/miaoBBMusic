@@ -88,6 +88,7 @@ impl SourceAdapter for Sprint12MockSource {
             stats: Some(VideoStats::default()),
             relation: Some(VideoRelation::default()),
             season: None,
+            pgc: None,
         })
     }
 
@@ -104,6 +105,7 @@ impl SourceAdapter for Sprint12MockSource {
             cookie_header: None,
             bytes: None,
             quality,
+            referer: None,
         })
     }
 

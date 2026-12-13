@@ -1174,6 +1174,7 @@ mod tests {
             cookie_header: None,
             bytes: None,
             quality: 30280,
+            referer: None,
         };
         let handle = ActiveDownloadHandle::new();
         let bytes_206 = mgr
@@ -1218,6 +1219,7 @@ mod tests {
             cookie_header: None,
             bytes: None,
             quality: 30280,
+            referer: None,
         };
         let bytes_200 = mgr
             .download_stream_resumable(&stream_200, &part_path2, &final_path2, &handle, |_, _| {})

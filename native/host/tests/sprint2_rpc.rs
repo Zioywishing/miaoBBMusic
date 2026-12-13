@@ -146,6 +146,7 @@ impl SourceAdapter for Sprint2MockSource {
                 title: "P1".into(),
                 duration_ms: 210_000,
             }],
+            pgc: None,
         })
     }
 
@@ -162,6 +163,7 @@ impl SourceAdapter for Sprint2MockSource {
             cookie_header: None,
             bytes: Some(vec![0; 64]),
             quality: 64,
+            referer: None,
         })
     }
 
@@ -327,6 +329,8 @@ impl SourceAdapter for Sprint2MockSource {
                 is_private: false,
                 is_default: true,
                 fav_state: rid.is_some(),
+                ownership: "created".into(),
+                owner_name: None,
             },
             CloudFavoriteFolder {
                 id: 3_709_891_228,
@@ -340,6 +344,8 @@ impl SourceAdapter for Sprint2MockSource {
                 is_private: true,
                 is_default: false,
                 fav_state: false,
+                ownership: "created".into(),
+                owner_name: None,
             },
         ])
     }

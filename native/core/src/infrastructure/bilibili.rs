@@ -22,7 +22,7 @@ use crate::domain::catalog::{
     FollowingVideoItem, HotSearchItem, InteractResult, LiveDanmuHost, LiveDanmuInfo, LivePlayInfo,
     LiveQualityOption, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MediaStream, MessageItem,
     MessageTarget,
-    MessagesPage, MessagesUnread, PlayStreams, SearchPage, SearchUserItem, SearchUsersPage,
+    MessagesPage, MessagesUnread, PgcMeta, PlayStreams, SearchPage, SearchUserItem, SearchUsersPage,
     SpaceCollectionArchivesPage, SpaceCollectionSummary, SpaceCollectionsPage, SpaceProfile,
     SpaceVideosPage, SubtitleCue, SubtitleTrack, SubtitleTracksPage, VideoChapter,
     VideoChaptersPage, VideoDetail, VideoPart, VideoRelation, VideoSeason, VideoSeasonEpisode,
@@ -45,6 +45,7 @@ const VIDEO_TAGS_CACHE_TTL: Duration = Duration::from_secs(1800);
 const VIDEO_TAGS_CACHE_MAX_ENTRIES: usize = 32;
 const MAX_VIDEO_TAGS: usize = 12;
 const PLAYBACK_HINTS_MAX_ENTRIES: usize = 64;
+const PGC_EP_MAP_MAX_ENTRIES: usize = 64;
 const MAX_DANMAKU_ITEMS: usize = 3000;
 const MIXIN_KEY_ORDER: [usize; 64] = [
     46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19, 29,
@@ -97,6 +98,20 @@ pub enum ResolvedPlayUrl {
     Progressive(MediaStream),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PgcResolvedPlayUrl {
+    pub resolved: ResolvedPlayUrl,
+    pub is_preview: bool,
+}
+
+#[derive(Default)]
+struct PgcEpMapCache {
+    by_bvid: HashMap<String, u64>,
+    by_cid: HashMap<u64, u64>,
+    bvid_order: VecDeque<String>,
+    cid_order: VecDeque<u64>,
+}
+
 #[derive(Default)]
 struct PlayerV2Cache {
     entries: HashMap<(u64, bool), (Instant, SubtitleTracksPage)>,
@@ -136,6 +151,7 @@ pub struct BilibiliClient {
     videoshot_cache: Mutex<VideoShotCache>,
     video_tags_cache: Mutex<VideoTagsCache>,
     playback_hints: Mutex<PlaybackHintsCache>,
+    pgc_ep_map: Mutex<PgcEpMapCache>,
     buvid_seeded: AtomicBool,
 }
 
@@ -255,6 +271,7 @@ impl BilibiliClient {
             videoshot_cache: Mutex::new(VideoShotCache::default()),
             video_tags_cache: Mutex::new(VideoTagsCache::default()),
             playback_hints: Mutex::new(PlaybackHintsCache::default()),
+            pgc_ep_map: Mutex::new(PgcEpMapCache::default()),
             buvid_seeded: AtomicBool::new(false),
         })
     }
@@ -622,10 +639,17 @@ impl BilibiliClient {
         bvid: &str,
         signer: &WbiSigner,
     ) -> Result<VideoDetail, BilibiliError> {
-        let signed = if let Some(aid) = parse_av_id(bvid) {
+        let trimmed = bvid.trim();
+        if let Some(ep_id) = parse_pgc_ep_id(trimmed) {
+            return self.get_pgc_detail(Some(ep_id), None, None, None).await;
+        }
+        if let Some(season_id) = parse_pgc_season_id(trimmed) {
+            return self.get_pgc_detail(None, Some(season_id), None, None).await;
+        }
+        let signed = if let Some(aid) = parse_av_id(trimmed) {
             signer.sign_at(&[("aid", aid)], unix_timestamp()?)
         } else {
-            signer.sign_at(&[("bvid", bvid.trim())], unix_timestamp()?)
+            signer.sign_at(&[("bvid", trimmed)], unix_timestamp()?)
         };
         let response: ApiResponse<ViewData> = self
             .client
@@ -640,8 +664,22 @@ impl BilibiliClient {
             return Err(map_playback_api_error(response.code, response.message, None));
         }
         let data = response.data()?;
-        let restriction_hint = detect_view_playback_hint(&data.redirect_url, data.is_upower_exclusive);
+        let restriction_hint =
+            detect_view_playback_hint(&data.redirect_url, data.is_upower_exclusive);
         self.record_playback_hint(&data.bvid, data.aid, restriction_hint);
+        if restriction_hint.is_none()
+            && let Some((pgc_ep_id, pgc_season_id)) =
+                parse_redirect_pgc_target(&data.redirect_url)
+        {
+            return self
+                .get_pgc_detail(
+                    pgc_ep_id,
+                    pgc_season_id,
+                    Some(&data.bvid),
+                    Some(&data),
+                )
+                .await;
+        }
         let author_id = data
             .owner
             .mid
@@ -695,7 +733,575 @@ impl BilibiliClient {
             stats: Some(stats),
             relation: None,
             season: data.ugc_season.and_then(map_ugc_season),
+            pgc: None,
         })
+    }
+
+    pub fn lookup_pgc_ep_id(&self, video_id: &str, cid: u64) -> Option<u64> {
+        if let Some(ep_id) = parse_pgc_ep_id(video_id) {
+            return Some(ep_id);
+        }
+        let cache = self.pgc_ep_map.lock().ok()?;
+        if cid > 0
+            && let Some(&ep_id) = cache.by_cid.get(&cid)
+        {
+            return Some(ep_id);
+        }
+        let key = video_id.trim();
+        if !key.is_empty()
+            && let Some(&ep_id) = cache.by_bvid.get(key)
+        {
+            return Some(ep_id);
+        }
+        None
+    }
+
+    fn record_pgc_ep(&self, bvid: &str, cid: u64, ep_id: u64) {
+        if ep_id == 0 {
+            return;
+        }
+        let Ok(mut cache) = self.pgc_ep_map.lock() else {
+            return;
+        };
+        let key = bvid.trim().to_owned();
+        if !key.is_empty() {
+            if !cache.by_bvid.contains_key(&key) {
+                while cache.by_bvid.len() >= PGC_EP_MAP_MAX_ENTRIES {
+                    let Some(oldest) = cache.bvid_order.pop_front() else {
+                        break;
+                    };
+                    cache.by_bvid.remove(&oldest);
+                }
+                cache.bvid_order.push_back(key.clone());
+            }
+            cache.by_bvid.insert(key, ep_id);
+        }
+        if cid > 0 {
+            if !cache.by_cid.contains_key(&cid) {
+                while cache.by_cid.len() >= PGC_EP_MAP_MAX_ENTRIES {
+                    let Some(oldest) = cache.cid_order.pop_front() else {
+                        break;
+                    };
+                    cache.by_cid.remove(&oldest);
+                }
+                cache.cid_order.push_back(cid);
+            }
+            cache.by_cid.insert(cid, ep_id);
+        }
+    }
+
+    async fn get_pgc_detail(
+        &self,
+        ep_id: Option<u64>,
+        season_id: Option<u64>,
+        preserve_bvid: Option<&str>,
+        fallback_view: Option<&ViewData>,
+    ) -> Result<VideoDetail, BilibiliError> {
+        let mut query: Vec<(&str, String)> = Vec::with_capacity(1);
+        if let Some(ep) = ep_id.filter(|&v| v > 0) {
+            query.push(("ep_id", ep.to_string()));
+        } else if let Some(ss) = season_id.filter(|&v| v > 0) {
+            query.push(("season_id", ss.to_string()));
+        } else {
+            return Err(BilibiliError::Api {
+                code: -400,
+                message: "PLAYBACK_VIDEO_UNAVAILABLE: 缺少剧集编号".into(),
+            });
+        }
+        let response: PgcApiResponse<RawPgcSeason> = self
+            .client
+            .get(self.api_url("/pgc/view/web/season"))
+            .query(&query)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if response.code == -101 || response.code == -401 {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        if response.code != 0 {
+            return Err(map_playback_api_error(response.code, response.message, None));
+        }
+        let season = response.result.ok_or_else(|| BilibiliError::Api {
+            code: -404,
+            message: "PLAYBACK_VIDEO_UNAVAILABLE: 剧集信息不存在".into(),
+        })?;
+
+        let last_ep_id = season
+            .user_status
+            .as_ref()
+            .and_then(|u| u.progress.as_ref())
+            .map(|p| p.last_ep_id)
+            .filter(|&v| v > 0);
+        let find_ep = |target_id: u64| -> Option<&RawPgcEpisode> {
+            season
+                .episodes
+                .iter()
+                .find(|ep| ep.id == target_id)
+                .or_else(|| {
+                    season
+                        .section
+                        .iter()
+                        .flat_map(|sec| sec.episodes.iter())
+                        .find(|ep| ep.id == target_id)
+                })
+        };
+        let target = ep_id
+            .and_then(find_ep)
+            .or_else(|| last_ep_id.and_then(find_ep))
+            .or_else(|| season.episodes.first())
+            .or_else(|| {
+                season
+                    .section
+                    .iter()
+                    .find_map(|sec| sec.episodes.first())
+            })
+            .cloned()
+            .ok_or_else(|| BilibiliError::Api {
+                code: -404,
+                message: "PLAYBACK_VIDEO_UNAVAILABLE: 该剧集暂无可播分集".into(),
+            })?;
+
+        for ep in season
+            .episodes
+            .iter()
+            .chain(season.section.iter().flat_map(|s| s.episodes.iter()))
+        {
+            self.record_pgc_ep(&ep.bvid, ep.cid, ep.id);
+        }
+        self.record_pgc_ep(&target.bvid, target.cid, target.id);
+        if let Some(orig) = preserve_bvid.map(str::trim).filter(|s| !s.is_empty()) {
+            self.record_pgc_ep(orig, target.cid, target.id);
+        }
+
+        let season_type = season.season_type;
+        let season_title = if !season.season_title.trim().is_empty() {
+            season.season_title.trim().to_owned()
+        } else {
+            season.title.trim().to_owned()
+        };
+        let main_ep_count = season.episodes.len();
+
+        let map_ep = |ep: &RawPgcEpisode| -> VideoSeasonEpisode {
+            let ep_label = format_pgc_ep_label(ep.title.trim(), season_type);
+            let long_t = ep.long_title.trim();
+            let row_title = if !ep_label.is_empty()
+                && !long_t.is_empty()
+                && long_t != ep_label
+                && long_t != ep.title.trim()
+            {
+                format!("{ep_label} {long_t}")
+            } else if !ep_label.is_empty() {
+                ep_label
+            } else if !long_t.is_empty() {
+                long_t.to_owned()
+            } else if !ep.show_title.trim().is_empty() {
+                ep.show_title.trim().to_owned()
+            } else {
+                format!("第 {} 集", ep.id)
+            };
+            let badge = non_empty_trimmed(&ep.badge);
+            let ep_bvid = if ep.bvid.trim().is_empty() {
+                format!("ep{}", ep.id)
+            } else {
+                ep.bvid.trim().to_owned()
+            };
+            // IMPORTANT: Bilibili `/pgc/view/web/season` `episodes[].duration` is ALREADY in ms!
+            VideoSeasonEpisode {
+                ep_id: ep.id,
+                aid: ep.aid,
+                bvid: ep_bvid,
+                cid: ep.cid,
+                title: row_title,
+                duration_ms: ep.duration,
+                cover_url: normalize_image_url(ep.cover.clone()),
+                badge,
+                is_pgc: true,
+            }
+        };
+
+        let mut sections: Vec<VideoSeasonSection> = Vec::new();
+        if !season.episodes.is_empty() {
+            sections.push(VideoSeasonSection {
+                section_id: 0,
+                title: "正片".into(),
+                episodes: season.episodes.iter().map(&map_ep).collect(),
+            });
+        }
+        for sec in &season.section {
+            if sec.episodes.is_empty() {
+                continue;
+            }
+            let sec_title = if sec.title.trim().is_empty() {
+                "预告与花絮".into()
+            } else {
+                sec.title.trim().to_owned()
+            };
+            sections.push(VideoSeasonSection {
+                section_id: sec.id,
+                title: sec_title,
+                episodes: sec.episodes.iter().map(&map_ep).collect(),
+            });
+        }
+
+        let season_cover = non_empty_trimmed(&season.horizontal_cover_169)
+            .or_else(|| non_empty_trimmed(&season.horizontal_cover_1610))
+            .or_else(|| non_empty_trimmed(&season.cover))
+            .map(normalize_image_url);
+        let total_ep_count = if season.total > 0 {
+            season.total
+        } else {
+            sections.iter().map(|s| s.episodes.len() as u64).sum()
+        };
+        let video_season = (!sections.is_empty()).then_some(VideoSeason {
+            season_id: season.season_id,
+            title: season_title.clone(),
+            cover_url: season_cover.clone(),
+            ep_count: total_ep_count,
+            sections,
+        });
+
+        let summary_bvid = preserve_bvid
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| non_empty_trimmed(&target.bvid))
+            .unwrap_or_else(|| format!("ep{}", target.id));
+        let display_title = format_pgc_display_title(
+            &season_title,
+            &target.title,
+            &target.long_title,
+            main_ep_count,
+            season_type,
+        );
+        let ep_label = format_pgc_ep_label(target.title.trim(), season_type);
+        let ep_title = if !ep_label.is_empty()
+            && !target.long_title.trim().is_empty()
+            && target.long_title.trim() != ep_label
+        {
+            format!("{} {}", ep_label, target.long_title.trim())
+        } else if !ep_label.is_empty() {
+            ep_label
+        } else {
+            target.long_title.trim().to_owned()
+        };
+
+        // IMPORTANT: `target.duration` is ALREADY in milliseconds!
+        let duration_ms = if target.duration > 0 {
+            target.duration
+        } else {
+            fallback_view.map_or(0, |v| v.duration.saturating_mul(1_000))
+        };
+        let cover_url = non_empty_trimmed(&target.cover)
+            .map(normalize_image_url)
+            .or_else(|| season_cover.clone())
+            .or_else(|| fallback_view.map(|v| normalize_image_url(v.pic.clone())))
+            .unwrap_or_default();
+
+        let (creator, author_id, author_avatar) = if let Some(up) = season.up_info.as_ref()
+            && !up.uname.trim().is_empty()
+        {
+            (
+                up.uname.trim().to_owned(),
+                (up.mid > 0).then(|| up.mid.to_string()),
+                non_empty_trimmed(&up.avatar).map(normalize_image_url),
+            )
+        } else if let Some(view) = fallback_view
+            && !view.owner.name.trim().is_empty()
+        {
+            (
+                view.owner.name.trim().to_owned(),
+                view.owner.mid.filter(|&m| m > 0).map(|m| m.to_string()),
+                view.owner
+                    .face
+                    .as_deref()
+                    .and_then(non_empty_trimmed)
+                    .map(normalize_image_url),
+            )
+        } else {
+            (
+                pgc_default_publisher(season_type).to_owned(),
+                None,
+                None,
+            )
+        };
+
+        let raw_stat = season.stat.unwrap_or_default();
+        let stats = VideoStats {
+            view: if raw_stat.views > 0 {
+                raw_stat.views
+            } else {
+                fallback_view.map_or(0, |v| v.stat.view)
+            },
+            like: if raw_stat.likes > 0 {
+                raw_stat.likes
+            } else {
+                fallback_view.map_or(0, |v| v.stat.like)
+            },
+            coin: if raw_stat.coins > 0 {
+                raw_stat.coins
+            } else {
+                fallback_view.map_or(0, |v| v.stat.coin)
+            },
+            favorite: if raw_stat.favorites > 0 {
+                raw_stat.favorites
+            } else {
+                fallback_view.map_or(0, |v| v.stat.favorite)
+            },
+            reply: if raw_stat.reply > 0 {
+                raw_stat.reply
+            } else {
+                fallback_view.map_or(0, |v| v.stat.reply)
+            },
+            danmaku: if raw_stat.danmakus > 0 {
+                raw_stat.danmakus
+            } else {
+                fallback_view.map_or(0, |v| v.stat.danmaku)
+            },
+            share: if raw_stat.share > 0 {
+                raw_stat.share
+            } else {
+                fallback_view.map_or(0, |v| v.stat.share)
+            },
+        };
+
+        let aid = (target.aid > 0).then_some(target.aid);
+        let following = season
+            .user_status
+            .as_ref()
+            .is_some_and(|status| status.follow == 1);
+        let publish_status = season
+            .new_ep
+            .as_ref()
+            .and_then(|ep| non_empty_trimmed(&ep.desc))
+            .or_else(|| {
+                season
+                    .publish
+                    .as_ref()
+                    .and_then(|p| non_empty_trimmed(&p.pub_time_show))
+            })
+            .unwrap_or_default();
+        let rating_score = season
+            .rating
+            .as_ref()
+            .filter(|r| r.score.is_finite() && r.score > 0.0)
+            .map(|r| format!("{:.1}", r.score));
+        let pgc_meta = PgcMeta {
+            season_id: season.season_id,
+            ep_id: target.id,
+            media_id: season.media_id,
+            season_type,
+            season_title: season_title.clone(),
+            ep_title: ep_title.clone(),
+            badge: non_empty_trimmed(&target.badge),
+            publish_status,
+            rating_score,
+            following,
+            is_preview: false,
+            can_interact: aid.is_some(),
+        };
+        let description = if !season.evaluate.trim().is_empty() {
+            season.evaluate.trim().to_owned()
+        } else {
+            fallback_view.map(|v| v.desc.clone()).unwrap_or_default()
+        };
+        let pubdate = target
+            .pub_time
+            .filter(|&v| v > 0)
+            .or_else(|| fallback_view.and_then(|v| v.pubdate));
+        let part_title = if !ep_title.is_empty() {
+            ep_title
+        } else {
+            display_title.clone()
+        };
+
+        Ok(VideoDetail {
+            summary: VideoSummary {
+                bvid: summary_bvid,
+                title: display_title,
+                creator,
+                duration_ms,
+                play_count: stats.view,
+                cover_url,
+                aid,
+                author_id: author_id.clone(),
+                author_avatar: author_avatar.clone(),
+                danmaku_count: Some(stats.danmaku),
+                pubdate,
+                rcmd_reason: None,
+                editorial_note: None,
+            },
+            description,
+            parts: vec![VideoPart {
+                cid: target.cid,
+                page: 1,
+                title: part_title,
+                duration_ms,
+            }],
+            aid,
+            author_id,
+            author_avatar,
+            pubdate,
+            stats: Some(stats),
+            relation: Some(VideoRelation {
+                liked: false,
+                coined: 0,
+                favorited: false,
+                following,
+            }),
+            season: video_season,
+            pgc: Some(pgc_meta),
+        })
+    }
+
+    pub async fn get_pgc_play_url(
+        &self,
+        ep_id: u64,
+        cid: u64,
+        quality: u32,
+    ) -> Result<PgcResolvedPlayUrl, BilibiliError> {
+        let ep_value = ep_id.to_string();
+        let cid_value = cid.to_string();
+        let quality_value = quality.to_string();
+        let referer = format!("https://www.bilibili.com/bangumi/play/ep{ep_id}");
+        let mut query = vec![
+            ("ep_id", ep_value.as_str()),
+            ("qn", quality_value.as_str()),
+            ("fnval", "4048"),
+            ("fnver", "0"),
+            ("fourk", "1"),
+            ("try_look", "1"),
+        ];
+        if cid > 0 {
+            query.push(("cid", cid_value.as_str()));
+        }
+        let response: PgcApiResponse<PgcPlayUrlResult> = self
+            .client
+            .get(self.api_url("/pgc/player/web/playurl"))
+            .header(REFERER, referer)
+            .query(&query)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if response.code == -101 || response.code == -401 {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        if response.code != 0 {
+            return Err(map_playback_api_error(response.code, response.message, None));
+        }
+        let result = response.result.ok_or_else(|| BilibiliError::Api {
+            code: -404,
+            message: "PLAYBACK_VIDEO_UNAVAILABLE: 未获取到剧集播放流".into(),
+        })?;
+        if result.is_drm {
+            return Err(BilibiliError::Api {
+                code: -10403,
+                message: "PLAYBACK_REGION_RESTRICTED: 该剧集受 DRM 版权保护，暂不支持站内播放"
+                    .into(),
+            });
+        }
+        let is_preview = result.is_preview == 1;
+        let actual_quality = if result.quality == 0 {
+            quality
+        } else {
+            result.quality
+        };
+        if let Some(dash) = result.dash {
+            let mut audio: Vec<MediaStream> = dash.audio.into_iter().map(MediaStream::from).collect();
+            // Ingest Hi-Res lossless stereo FLAC (30251); intentionally ignore `dash.dolby`!
+            if let Some(flac) = dash.flac
+                && let Some(mut flac_audio) = flac.audio
+                && !flac_audio.resolved_base_url().trim().is_empty()
+            {
+                if flac_audio.id == 0 {
+                    flac_audio.id = 30251;
+                }
+                if flac_audio.codecs.trim().is_empty() {
+                    flac_audio.codecs = "fLaC".into();
+                }
+                if flac_audio.mime_type.trim().is_empty()
+                    && flac_audio.mime_type_snake.trim().is_empty()
+                {
+                    flac_audio.mime_type = "audio/mp4".into();
+                }
+                audio.push(MediaStream::from(flac_audio));
+            }
+            let video: Vec<MediaStream> = dash.video.into_iter().map(MediaStream::from).collect();
+            if !video.is_empty() && !audio.is_empty() {
+                return Ok(PgcResolvedPlayUrl {
+                    resolved: ResolvedPlayUrl::Dash(PlayStreams { video, audio }),
+                    is_preview,
+                });
+            }
+        }
+        let progressive = result
+            .durl
+            .into_iter()
+            .chain(result.durls.into_iter().flat_map(|group| group.durl))
+            .find(|item| !item.url.trim().is_empty());
+        if let Some(stream) = progressive {
+            return Ok(PgcResolvedPlayUrl {
+                resolved: ResolvedPlayUrl::Progressive(MediaStream {
+                    quality: actual_quality,
+                    url: stream.url,
+                    backup_urls: stream.backup_url,
+                    codecs: String::new(),
+                    mime_type: "video/mp4".into(),
+                    ..Default::default()
+                }),
+                is_preview,
+            });
+        }
+        Err(BilibiliError::Api {
+            code: -1,
+            message: "PLAYBACK_VIDEO_UNAVAILABLE: 该剧集暂无可用清晰度流".into(),
+        })
+    }
+
+    pub async fn pgc_follow(
+        &self,
+        season_id: u64,
+        follow: bool,
+    ) -> Result<bool, BilibiliError> {
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let path = if follow {
+            "/pgc/web/follow/add"
+        } else {
+            "/pgc/web/follow/del"
+        };
+        let body = {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            ser.append_pair("season_id", &season_id.to_string());
+            ser.append_pair("csrf", &csrf);
+            ser.finish()
+        };
+        let response: PgcApiResponse<Value> = self
+            .client
+            .post(self.api_url(path))
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(
+                REFERER,
+                format!("https://www.bilibili.com/bangumi/play/ss{season_id}"),
+            )
+            .body(body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if response.code == -101 || response.code == -401 {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        if response.code != 0 {
+            return Err(BilibiliError::Api {
+                code: response.code,
+                message: response.message,
+            });
+        }
+        Ok(follow)
     }
 
     fn record_playback_hint(&self, bvid: &str, aid: Option<u64>, hint: Option<&'static str>) {
@@ -2140,42 +2746,216 @@ impl BilibiliClient {
                 .json()
                 .await?
         };
-        let Some(data) = response.optional_data()? else {
-            return Ok(Vec::new());
-        };
-        Ok(data
-            .list
-            .into_iter()
-            .filter(|folder| folder.id > 0)
-            .map(|raw| {
-                let mid = if raw.mid.trim().is_empty() {
-                    up_mid.to_owned()
-                } else {
-                    raw.mid
-                };
-                let cover_url = raw
-                    .cover
-                    .map(normalize_image_url)
-                    .filter(|url| !url.is_empty());
-                let intro = raw
-                    .intro
-                    .map(|value| value.trim().to_owned())
-                    .filter(|value| !value.is_empty());
-                CloudFavoriteFolder {
-                    id: raw.id,
-                    fid: raw.fid,
-                    mid,
-                    title: raw.title,
-                    intro,
-                    cover_url,
-                    media_count: raw.media_count,
-                    attr: raw.attr,
-                    is_private: (raw.attr & 1) == 1,
-                    is_default: ((raw.attr >> 1) & 1) == 0,
-                    fav_state: raw.fav_state == 1,
-                }
+        let mut folders: Vec<CloudFavoriteFolder> = response
+            .optional_data()?
+            .map(|data| {
+                data.list
+                    .into_iter()
+                    .filter(|folder| folder.id > 0)
+                    .map(|raw| map_created_cloud_folder(raw, up_mid))
+                    .collect()
             })
-            .collect())
+            .unwrap_or_default();
+
+        // When listing for the Library tab (rid == None), also best-effort load collected
+        // third-party folders. Strictly keep ONLY `type == 11` (real folders) and exclude
+        // `type == 21` (subscribed UGC seasons, which return empty `medias: []` on resource/list).
+        if rid.filter(|&value| value > 0).is_none() {
+            let collected_res = self
+                .client
+                .get(self.api_url("/x/v3/fav/folder/collected/list"))
+                .query(&[
+                    ("pn", "1".to_owned()),
+                    ("ps", "50".to_owned()),
+                    ("up_mid", up_mid.to_owned()),
+                    ("platform", "web".to_owned()),
+                ])
+                .send()
+                .await;
+            if let Ok(resp) = collected_res
+                && resp.status().is_success()
+                && let Ok(parsed) = resp.json::<ApiResponse<CloudFavCollectedData>>().await
+                && parsed.code == 0
+                && let Some(collected_data) = parsed.data
+            {
+                let mut seen_ids: HashSet<u64> = folders.iter().map(|f| f.id).collect();
+                for raw in collected_data.list {
+                    if raw.folder_type != 11
+                        || raw.id == 0
+                        || raw.state == 1
+                        || raw.title.trim().is_empty()
+                        || raw.title.trim() == "已失效收藏夹"
+                        || !seen_ids.insert(raw.id)
+                    {
+                        continue;
+                    }
+                    let mid = if raw.mid.trim().is_empty() {
+                        up_mid.to_owned()
+                    } else {
+                        raw.mid
+                    };
+                    let cover_url = raw
+                        .cover
+                        .map(normalize_image_url)
+                        .filter(|url| !url.is_empty());
+                    let intro = raw
+                        .intro
+                        .map(|value| value.trim().to_owned())
+                        .filter(|value| !value.is_empty());
+                    let owner_name = raw
+                        .upper
+                        .map(|u| u.name.trim().to_owned())
+                        .filter(|name| !name.is_empty());
+                    folders.push(CloudFavoriteFolder {
+                        id: raw.id,
+                        fid: raw.fid,
+                        mid,
+                        title: raw.title,
+                        intro,
+                        cover_url,
+                        media_count: raw.media_count,
+                        attr: raw.attr,
+                        is_private: (raw.attr & 1) == 1,
+                        is_default: false,
+                        fav_state: false,
+                        ownership: "collected".into(),
+                        owner_name,
+                    });
+                }
+            }
+        }
+        Ok(folders)
+    }
+
+    pub async fn cloud_favorite_create(
+        &self,
+        title: &str,
+        intro: Option<&str>,
+        is_private: bool,
+    ) -> Result<CloudFavoriteFolder, BilibiliError> {
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let title_trimmed = title.trim();
+        let title_len = title_trimmed.chars().count();
+        if !(1..=20).contains(&title_len) {
+            return Err(BilibiliError::Api {
+                code: -400,
+                message: "收藏夹名称需为 1–20 个字符".into(),
+            });
+        }
+        let intro_trimmed = intro.unwrap_or("").trim();
+        if intro_trimmed.chars().count() > 200 {
+            return Err(BilibiliError::Api {
+                code: -400,
+                message: "收藏夹简介不能超过 200 个字符".into(),
+            });
+        }
+        let privacy = if is_private { "1" } else { "0" };
+        let params = vec![
+            ("title", title_trimmed.to_owned()),
+            ("intro", intro_trimmed.to_owned()),
+            ("privacy", privacy.to_owned()),
+            ("csrf", csrf),
+        ];
+        let response: ApiResponse<CloudFavFolderRaw> =
+            self.post_form("/x/v3/fav/folder/add", &params).await?;
+        let raw = response.data()?;
+        let mut folder = map_created_cloud_folder(raw, "");
+        if folder.title.trim().is_empty() {
+            folder.title = title_trimmed.to_owned();
+        }
+        if folder.intro.is_none() && !intro_trimmed.is_empty() {
+            folder.intro = Some(intro_trimmed.to_owned());
+        }
+        folder.is_private = is_private || (folder.attr & 1) == 1;
+        folder.is_default = false;
+        folder.ownership = "created".into();
+        Ok(folder)
+    }
+
+    pub async fn cloud_favorite_edit(
+        &self,
+        folder_id: u64,
+        title: &str,
+        intro: Option<&str>,
+        is_private: bool,
+    ) -> Result<CloudFavoriteFolder, BilibiliError> {
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        if folder_id == 0 {
+            return Err(BilibiliError::Api {
+                code: -400,
+                message: "无效的收藏夹 ID".into(),
+            });
+        }
+        let title_trimmed = title.trim();
+        let title_len = title_trimmed.chars().count();
+        if !(1..=20).contains(&title_len) {
+            return Err(BilibiliError::Api {
+                code: -400,
+                message: "收藏夹名称需为 1–20 个字符".into(),
+            });
+        }
+        let intro_trimmed = intro.unwrap_or("").trim();
+        if intro_trimmed.chars().count() > 200 {
+            return Err(BilibiliError::Api {
+                code: -400,
+                message: "收藏夹简介不能超过 200 个字符".into(),
+            });
+        }
+        let privacy = if is_private { "1" } else { "0" };
+        let params = vec![
+            ("media_id", folder_id.to_string()),
+            ("title", title_trimmed.to_owned()),
+            ("intro", intro_trimmed.to_owned()),
+            ("privacy", privacy.to_owned()),
+            ("csrf", csrf),
+        ];
+        let response: ApiResponse<CloudFavFolderRaw> =
+            self.post_form("/x/v3/fav/folder/edit", &params).await?;
+        let raw_opt = response.optional_data()?;
+        let mut folder = match raw_opt {
+            Some(raw) => map_created_cloud_folder(raw, ""),
+            None => CloudFavoriteFolder {
+                id: folder_id,
+                fid: 0,
+                mid: String::new(),
+                title: title_trimmed.to_owned(),
+                intro: (!intro_trimmed.is_empty()).then(|| intro_trimmed.to_owned()),
+                cover_url: None,
+                media_count: 0,
+                attr: if is_private { 1 } else { 0 },
+                is_private,
+                is_default: false,
+                fav_state: false,
+                ownership: "created".into(),
+                owner_name: None,
+            },
+        };
+        if folder.id == 0 {
+            folder.id = folder_id;
+        }
+        folder.title = title_trimmed.to_owned();
+        folder.intro = (!intro_trimmed.is_empty()).then(|| intro_trimmed.to_owned());
+        folder.is_private = is_private;
+        folder.ownership = "created".into();
+        Ok(folder)
+    }
+
+    pub async fn cloud_favorite_delete(&self, folder_id: u64) -> Result<(), BilibiliError> {
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        if folder_id == 0 {
+            return Err(BilibiliError::Api {
+                code: -400,
+                message: "无效的收藏夹 ID".into(),
+            });
+        }
+        let params = vec![
+            ("media_ids", folder_id.to_string()),
+            ("csrf", csrf),
+        ];
+        let response: ApiResponse<Value> =
+            self.post_form("/x/v3/fav/folder/del", &params).await?;
+        let _ = response.optional_data()?;
+        Ok(())
     }
 
     pub async fn cloud_favorite_resources(
@@ -6021,6 +6801,8 @@ fn map_ugc_season(raw: RawUgcSeason) -> Option<VideoSeason> {
                         title: ep.title,
                         duration_ms,
                         cover_url: arc_pic,
+                        badge: None,
+                        is_pgc: false,
                     }
                 })
                 .collect();
@@ -6454,8 +7236,8 @@ fn map_cloud_history_item(raw: RawCloudHistoryItem) -> Option<CloudHistoryItem> 
 
 fn detect_view_playback_hint(redirect_url: &str, is_upower_exclusive: bool) -> Option<&'static str> {
     let lower = redirect_url.trim().to_ascii_lowercase();
-    if lower.contains("/bangumi/play/") || lower.contains("/cheese/play/") {
-        return Some("PLAYBACK_PGC_UNSUPPORTED");
+    if lower.contains("/cheese/play/") {
+        return Some("PLAYBACK_CHEESE_UNSUPPORTED");
     }
     if is_upower_exclusive {
         return Some("PLAYBACK_VIP_OR_CHARGING_REQUIRED");
@@ -6489,9 +7271,10 @@ fn map_playback_api_error(code: i64, message: String, hint: Option<&'static str>
         || trimmed.contains("专属")
     {
         Some("PLAYBACK_VIP_OR_CHARGING_REQUIRED")
+    } else if trimmed.contains("课堂") || trimmed.contains("课程") {
+        Some("PLAYBACK_CHEESE_UNSUPPORTED")
     } else if trimmed.contains("番剧")
         || trimmed.contains("影视")
-        || trimmed.contains("课程")
         || trimmed.to_ascii_uppercase().contains("PGC")
     {
         Some("PLAYBACK_PGC_UNSUPPORTED")
@@ -7376,3 +8159,368 @@ fn default_live_qn_label(qn: u32) -> &'static str {
     }
 }
 
+
+
+pub fn parse_pgc_ep_id(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() > 2
+        && bytes[0].eq_ignore_ascii_case(&b'e')
+        && bytes[1].eq_ignore_ascii_case(&b'p')
+        && bytes[2] != b'0'
+        && bytes[2..].iter().all(u8::is_ascii_digit)
+    {
+        trimmed[2..].parse::<u64>().ok().filter(|&v| v > 0)
+    } else {
+        None
+    }
+}
+
+pub fn parse_pgc_season_id(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() > 2
+        && bytes[0].eq_ignore_ascii_case(&b's')
+        && bytes[1].eq_ignore_ascii_case(&b's')
+        && bytes[2] != b'0'
+        && bytes[2..].iter().all(u8::is_ascii_digit)
+    {
+        trimmed[2..].parse::<u64>().ok().filter(|&v| v > 0)
+    } else {
+        None
+    }
+}
+
+pub fn parse_redirect_pgc_target(redirect_url: &str) -> Option<(Option<u64>, Option<u64>)> {
+    let trimmed = redirect_url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let marker = "/bangumi/play/";
+    let pos = lower.find(marker)?;
+    let rest = &trimmed[pos + marker.len()..];
+    let token = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if let Some(ep_id) = parse_pgc_ep_id(token) {
+        return Some((Some(ep_id), None));
+    }
+    if let Some(season_id) = parse_pgc_season_id(token) {
+        return Some((None, Some(season_id)));
+    }
+    None
+}
+
+fn non_empty_trimmed(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn pgc_default_publisher(season_type: u32) -> &'static str {
+    match season_type {
+        1 => "哔哩哔哩番剧",
+        2 => "哔哩哔哩电影",
+        3 => "哔哩哔哩纪录片",
+        4 => "哔哩哔哩国创",
+        5 => "哔哩哔哩电视剧",
+        7 => "哔哩哔哩综艺",
+        _ => "哔哩哔哩影视",
+    }
+}
+
+fn format_pgc_ep_label(ep_title: &str, season_type: u32) -> String {
+    let trimmed = ep_title.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let is_numeric = trimmed
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b == b'.')
+        && trimmed.bytes().any(|b| b.is_ascii_digit());
+    if is_numeric {
+        let unit = if season_type == 1 || season_type == 4 {
+            "话"
+        } else {
+            "集"
+        };
+        format!("第{trimmed}{unit}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn format_pgc_display_title(
+    season_title: &str,
+    ep_title: &str,
+    long_title: &str,
+    main_ep_count: usize,
+    season_type: u32,
+) -> String {
+    let season_t = season_title.trim();
+    let ep_t = ep_title.trim();
+    let long_t = long_title.trim();
+    if (main_ep_count <= 1 && season_type == 2)
+        || ep_t == season_t
+        || (ep_t.is_empty() && long_t.is_empty())
+    {
+        return season_t.to_owned();
+    }
+    let ep_label = format_pgc_ep_label(ep_t, season_type);
+    let show_long = !long_t.is_empty()
+        && long_t != ep_t
+        && long_t != ep_label
+        && long_t != season_t;
+    match (season_t.is_empty(), ep_label.is_empty(), show_long) {
+        (false, false, true) => format!("《{season_t}》{ep_label} {long_t}"),
+        (false, false, false) => format!("《{season_t}》{ep_label}"),
+        (false, true, true) => format!("《{season_t}》{long_t}"),
+        (false, true, false) => season_t.to_owned(),
+        (true, false, true) => format!("{ep_label} {long_t}"),
+        (true, false, false) => ep_label,
+        (true, true, true) => long_t.to_owned(),
+        (true, true, false) => String::new(),
+    }
+}
+
+fn map_created_cloud_folder(raw: CloudFavFolderRaw, fallback_mid: &str) -> CloudFavoriteFolder {
+    let mid = if raw.mid.trim().is_empty() {
+        fallback_mid.to_owned()
+    } else {
+        raw.mid
+    };
+    let cover_url = raw
+        .cover
+        .map(normalize_image_url)
+        .filter(|url| !url.is_empty());
+    let intro = raw
+        .intro
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    CloudFavoriteFolder {
+        id: raw.id,
+        fid: raw.fid,
+        mid,
+        title: raw.title,
+        intro,
+        cover_url,
+        media_count: raw.media_count,
+        attr: raw.attr,
+        is_private: (raw.attr & 1) == 1,
+        is_default: ((raw.attr >> 1) & 1) == 0,
+        fav_state: raw.fav_state == 1,
+        ownership: "created".into(),
+        owner_name: None,
+    }
+}
+
+fn deserialize_bool_lenient<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(value_to_bool(Option::<Value>::deserialize(deserializer)?))
+}
+
+#[derive(Deserialize)]
+struct PgcApiResponse<T> {
+    code: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    message: String,
+    #[serde(default)]
+    result: Option<T>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawPgcSeason {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    season_id: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    media_id: u64,
+    #[serde(rename = "type", default)]
+    season_type: u32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    season_title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    evaluate: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    cover: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    horizontal_cover_169: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    horizontal_cover_1610: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    total: u64,
+    #[serde(default)]
+    new_ep: Option<RawPgcNewEp>,
+    #[serde(default)]
+    publish: Option<RawPgcPublish>,
+    #[serde(default)]
+    rating: Option<RawPgcRating>,
+    #[serde(default)]
+    stat: Option<RawPgcStat>,
+    #[serde(default)]
+    up_info: Option<RawPgcUpInfo>,
+    #[serde(default)]
+    user_status: Option<RawPgcUserStatus>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    episodes: Vec<RawPgcEpisode>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    section: Vec<RawPgcSection>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawPgcNewEp {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    desc: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawPgcPublish {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub_time_show: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawPgcRating {
+    #[serde(default, deserialize_with = "deserialize_f64_lenient")]
+    score: f64,
+}
+
+#[derive(Default, Deserialize)]
+struct RawPgcStat {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    views: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    likes: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    coins: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    favorites: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    reply: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    danmakus: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    share: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct RawPgcUpInfo {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    mid: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    uname: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    avatar: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawPgcUserStatus {
+    #[serde(default, deserialize_with = "deserialize_i32_lenient")]
+    follow: i32,
+    #[serde(default)]
+    progress: Option<RawPgcProgress>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawPgcProgress {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    last_ep_id: u64,
+}
+
+#[derive(Clone, Default, Deserialize)]
+struct RawPgcEpisode {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    id: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    aid: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    bvid: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    cid: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    long_title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    show_title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    cover: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    duration: u64,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    pub_time: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    badge: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawPgcSection {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    episodes: Vec<RawPgcEpisode>,
+}
+
+#[derive(Default, Deserialize)]
+struct PgcPlayUrlResult {
+    #[serde(default)]
+    quality: u32,
+    #[serde(default, deserialize_with = "deserialize_i32_lenient")]
+    is_preview: i32,
+    #[serde(default, deserialize_with = "deserialize_bool_lenient")]
+    is_drm: bool,
+    #[serde(default)]
+    dash: Option<DashData>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    durl: Vec<ProgressiveStream>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    durls: Vec<RawPgcDurlGroup>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawPgcDurlGroup {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    durl: Vec<ProgressiveStream>,
+}
+
+#[derive(Default, Deserialize)]
+struct CloudFavCollectedData {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    list: Vec<CloudFavCollectedRaw>,
+}
+
+#[derive(Deserialize)]
+struct CloudFavCollectedRaw {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    id: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    fid: u64,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    mid: String,
+    #[serde(default)]
+    attr: u32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default)]
+    cover: Option<String>,
+    #[serde(default)]
+    intro: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    media_count: u64,
+    #[serde(rename = "type", default)]
+    folder_type: u32,
+    #[serde(default, deserialize_with = "deserialize_i32_lenient")]
+    state: i32,
+    #[serde(default)]
+    upper: Option<CloudFavCollectedUpper>,
+}
+
+#[derive(Deserialize)]
+struct CloudFavCollectedUpper {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+}

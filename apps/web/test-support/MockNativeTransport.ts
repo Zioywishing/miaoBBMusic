@@ -54,6 +54,7 @@ import { RANKING_BOARDS } from '@/types/ranking'
 interface MockNativeOptions {
   jobTickMs?: number
   platform?: 'browser' | 'desktop' | 'mobile'
+  includeCollectedCloudFolders?: boolean
 }
 
 function mockPhotoDataUri(label: string, accent: string): string {
@@ -184,10 +185,13 @@ interface MockCloudFolderState {
   fid: number
   mid: string
   title: string
+  intro?: string | null
   coverResourceId: string | null
   attr: number
   isPrivate: boolean
   isDefault: boolean
+  ownership?: 'created' | 'collected'
+  ownerName?: string | null
   videoIds: string[]
   includeInvalid?: boolean
 }
@@ -358,6 +362,8 @@ export class MockNativeTransport implements NativeTransport {
   readonly #relations = new Map<string, VideoRelationDto>()
   readonly #stats = new Map<string, VideoStatsDto>()
   readonly #followingMids = new Set<string>()
+  readonly #pgcFollowing = new Set<number>()
+  #nextCloudFolderId = 3_709_891_300
   readonly #comments = new Map<number, CommentItemDto[]>()
   readonly #sentDanmaku = new Map<number, DanmakuItemDto[]>()
   readonly #cloudFolders: MockCloudFolderState[] = [
@@ -624,11 +630,34 @@ export class MockNativeTransport implements NativeTransport {
         showLiveNav: false,
         showDownloadsNav: false,
         syncCloudHistory: true,
+        enablePlayerGestures: true,
       },
       player: null,
       revision: '1',
       storage: { mediaCacheBytes: 210_000_000, totalBytes: 210_000_000 },
     }
+    if (options.includeCollectedCloudFolders) {
+      this.seedCollectedCloudFolder()
+    }
+  }
+
+  seedCollectedCloudFolder(overrides: Partial<MockCloudFolderState> = {}): void {
+    const id = overrides.id ?? 3_900_000_001
+    if (this.#cloudFolders.some((f) => f.id === id)) return
+    this.#cloudFolders.push({
+      id,
+      fid: overrides.fid ?? 39_000_000,
+      mid: overrides.mid ?? 'user-888',
+      title: overrides.title ?? '公开古典音乐收藏',
+      intro: overrides.intro ?? '订阅的他人的公开收藏夹',
+      coverResourceId: overrides.coverResourceId ?? 'mock-cover-3',
+      attr: overrides.attr ?? 0,
+      isPrivate: overrides.isPrivate ?? false,
+      isDefault: false,
+      ownership: 'collected',
+      ownerName: overrides.ownerName ?? '古典乐策展人',
+      videoIds: overrides.videoIds ?? ['video-1', 'video-2'],
+    })
   }
 
   subscribe(listener: NativeEventListener): () => void {
@@ -645,7 +674,7 @@ export class MockNativeTransport implements NativeTransport {
   async #dispatch<M extends NativeMethod>(method: M, payload: NativeMethodMap[M]['request']): Promise<NativeMethodMap[M]['response']> {
     switch (method) {
       case 'system.handshake':
-        return { selectedProtocolVersion: 1, platform: this.#snapshot.platform, capabilities: ['auth', 'search', 'favorites', 'native-media-pipeline', 'plugins', 'settings'] } as NativeMethodMap[M]['response']
+        return { selectedProtocolVersion: 1, platform: this.#snapshot.platform, capabilities: ['auth', 'search', 'favorites', 'native-media-pipeline', 'plugins', 'settings', 'pgc-playback', 'cloud-favorites-crud', 'player-gestures'] } as NativeMethodMap[M]['response']
       case 'app.getCoreSnapshot':
         return this.#snapshot as NativeMethodMap[M]['response']
       case 'storage.getUsage':
@@ -686,6 +715,16 @@ export class MockNativeTransport implements NativeTransport {
         return this.#cloudFavoritesResources(payload as NativeMethodMap['cloudFavorites.resources']['request']) as NativeMethodMap[M]['response']
       case 'cloudFavorites.deal':
         return this.#cloudFavoritesDeal(payload as NativeMethodMap['cloudFavorites.deal']['request']) as NativeMethodMap[M]['response']
+      case 'cloudFavorites.create':
+        return this.#cloudFavoritesCreate(payload as NativeMethodMap['cloudFavorites.create']['request']) as NativeMethodMap[M]['response']
+      case 'cloudFavorites.edit':
+        return this.#cloudFavoritesEdit(payload as NativeMethodMap['cloudFavorites.edit']['request']) as NativeMethodMap[M]['response']
+      case 'cloudFavorites.delete':
+        return this.#cloudFavoritesDelete(payload as NativeMethodMap['cloudFavorites.delete']['request']) as NativeMethodMap[M]['response']
+      case 'pgc.follow':
+        return this.#pgcFollow(payload as NativeMethodMap['pgc.follow']['request']) as NativeMethodMap[M]['response']
+      case 'media.resolve':
+        return this.#mediaResolve(payload as NativeMethodMap['media.resolve']['request']) as NativeMethodMap[M]['response']
       case 'settings.update':
         return this.#updateSettings(payload as SettingsPatchDto) as NativeMethodMap[M]['response']
       case 'window.miniMode': {
@@ -1047,6 +1086,11 @@ export class MockNativeTransport implements NativeTransport {
     } else if (patch.syncCloudHistory === null) {
       next.syncCloudHistory = true
     }
+    if (typeof patch.enablePlayerGestures === 'boolean') {
+      next.enablePlayerGestures = patch.enablePlayerGestures
+    } else if (patch.enablePlayerGestures === null) {
+      next.enablePlayerGestures = true
+    }
     this.#snapshot.settings = next
     this.#bump('settings.changed', this.#snapshot.settings)
     return this.#snapshot.settings
@@ -1204,7 +1248,165 @@ export class MockNativeTransport implements NativeTransport {
     return rel
   }
 
+  #pgcDetail(videoId: string): VideoDetailDto | null {
+    const lower = videoId.trim().toLowerCase()
+    if (lower === 'ep216794' || lower === 'ep216795' || lower === 'ss24439' || videoId === 'BV16s411j727') {
+      const epId = lower === 'ep216795' ? 216795 : 216794
+      const cid = epId === 216795 ? '44308002' : '44308001'
+      const epTitle = epId === 216795 ? '第2集 暗黑料理' : '第1集 无肉不欢'
+      const following = this.#pgcFollowing.has(24439)
+      const preservedId = videoId === 'BV16s411j727' ? 'BV16s411j727' : `ep${epId}`
+      return {
+        id: preservedId,
+        bvid: preservedId,
+        aid: 25241484,
+        title: `《人生一串》${epTitle}`,
+        creator: '哔哩哔哩纪录片',
+        authorId: '7584632',
+        authorAvatar: 'mock-avatar-1',
+        durationMs: 1_869_000,
+        playCount: 142_000_000,
+        danmakuCount: 580_000,
+        pubdate: 1_529_492_400,
+        coverResourceId: 'mock-cover-1',
+        tone: 'amber',
+        description: '市井烟火气，最抚凡人心。',
+        parts: [{ id: cid, title: epTitle, durationMs: 1_869_000 }],
+        stats: { view: 142_000_000, like: 2_300_000, coin: 850_000, favorite: 4_100_000, reply: 98_000, danmaku: 580_000, share: 310_000 },
+        relation: { liked: false, coined: 0, favorited: false, following },
+        season: {
+          seasonId: 24439,
+          title: '人生一串',
+          coverResourceId: 'mock-cover-1',
+          epCount: 3,
+          sections: [
+            {
+              sectionId: 0,
+              title: '正片',
+              episodes: [
+                { epId: 216794, aid: 25241484, videoId: 'BV16s411j727', partId: '44308001', title: '第1集 无肉不欢', durationMs: 1_869_000, coverResourceId: 'mock-cover-1', badge: null, isPgc: true },
+                { epId: 216795, aid: 25241485, videoId: 'BV16s411j728', partId: '44308002', title: '第2集 暗黑料理', durationMs: 1_845_000, coverResourceId: 'mock-cover-2', badge: '限免', isPgc: true },
+              ],
+            },
+            {
+              sectionId: 301,
+              title: '预告与花絮',
+              episodes: [
+                { epId: 216799, aid: 25241499, videoId: 'BV16s411j799', partId: '44308099', title: '终极预告', durationMs: 95_000, coverResourceId: 'mock-cover-3', badge: '预告', isPgc: true },
+              ],
+            },
+          ],
+        },
+        pgc: {
+          seasonId: 24439,
+          epId,
+          mediaId: 102392,
+          seasonType: 3,
+          seasonTitle: '人生一串',
+          epTitle,
+          badge: null,
+          publishStatus: '已完结, 全6集',
+          ratingScore: '9.8',
+          following,
+          isPreview: false,
+          canInteract: true,
+        },
+      }
+    }
+    if (lower === 'ep199612' || lower === 'ss23850') {
+      const following = this.#pgcFollowing.has(23850)
+      return {
+        id: 'ep199612',
+        bvid: 'ep199612',
+        aid: 25000001,
+        title: '《经典番剧》第1话 序章',
+        creator: '哔哩哔哩番剧',
+        authorId: '928123',
+        authorAvatar: 'mock-avatar-1',
+        durationMs: 1_440_000,
+        playCount: 8_800_000,
+        danmakuCount: 92_000,
+        pubdate: 1_520_000_000,
+        coverResourceId: 'mock-cover-2',
+        tone: 'amber',
+        description: '大会员专享番剧，支持试看前段。',
+        parts: [{ id: '40199612', title: '第1话 序章', durationMs: 1_440_000 }],
+        stats: { view: 8_800_000, like: 320_000, coin: 110_000, favorite: 620_000, reply: 12_000, danmaku: 92_000, share: 24_000 },
+        relation: { liked: false, coined: 0, favorited: false, following },
+        season: {
+          seasonId: 23850,
+          title: '经典番剧',
+          coverResourceId: 'mock-cover-2',
+          epCount: 1,
+          sections: [
+            {
+              sectionId: 0,
+              title: '正片',
+              episodes: [
+                { epId: 199612, aid: 25000001, videoId: 'BV1VIP199612', partId: '40199612', title: '第1话 序章', durationMs: 1_440_000, coverResourceId: 'mock-cover-2', badge: '会员', isPgc: true },
+              ],
+            },
+          ],
+        },
+        pgc: {
+          seasonId: 23850,
+          epId: 199612,
+          mediaId: 100850,
+          seasonType: 1,
+          seasonTitle: '经典番剧',
+          epTitle: '第1话 序章',
+          badge: '会员',
+          publishStatus: '已完结, 全12话',
+          ratingScore: '9.5',
+          following,
+          isPreview: true,
+          canInteract: true,
+        },
+      }
+    }
+    if (lower === 'ep999001') {
+      const following = this.#pgcFollowing.has(99900)
+      return {
+        id: 'ep999001',
+        bvid: 'ep999001',
+        aid: null,
+        title: '《怀旧经典老番》第1话',
+        creator: '哔哩哔哩番剧',
+        authorId: null,
+        authorAvatar: null,
+        durationMs: 1_400_000,
+        playCount: 500_000,
+        danmakuCount: 12_000,
+        pubdate: 1_300_000_000,
+        coverResourceId: 'mock-cover-3',
+        tone: 'amber',
+        description: '无独立 aid 的经典番剧。',
+        parts: [{ id: '99900001', title: '第1话', durationMs: 1_400_000 }],
+        stats: { view: 500_000, like: 0, coin: 0, favorite: 45_000, reply: 0, danmaku: 12_000, share: 1_200 },
+        relation: { liked: false, coined: 0, favorited: false, following },
+        season: null,
+        pgc: {
+          seasonId: 99900,
+          epId: 999001,
+          mediaId: 99900,
+          seasonType: 1,
+          seasonTitle: '怀旧经典老番',
+          epTitle: '第1话',
+          badge: null,
+          publishStatus: '已完结',
+          ratingScore: null,
+          following,
+          isPreview: false,
+          canInteract: false,
+        },
+      }
+    }
+    return null
+  }
+
   #videoDetail(videoId: string): VideoDetailDto {
+    const pgc = this.#pgcDetail(videoId)
+    if (pgc) return pgc
     const video = this.#findVideo(videoId)
     if (!video) throw hybridError('VIDEO_NOT_FOUND', 'source', false)
     return {
@@ -1218,6 +1420,39 @@ export class MockNativeTransport implements NativeTransport {
       stats: this.#getOrCreateStats(video),
       relation: this.#getOrCreateRelation(video),
       season: SEASON_VIDEO_IDS.has(video.id) ? buildMockSeason() : null,
+      pgc: null,
+    }
+  }
+
+  #pgcFollow(payload: NativeMethodMap['pgc.follow']['request']): NativeMethodMap['pgc.follow']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    if (payload.follow) {
+      this.#pgcFollowing.add(payload.seasonId)
+    } else {
+      this.#pgcFollowing.delete(payload.seasonId)
+    }
+    return { seasonId: payload.seasonId, following: Boolean(payload.follow) }
+  }
+
+  #mediaResolve(payload: NativeMethodMap['media.resolve']['request']): NativeMethodMap['media.resolve']['response'] {
+    if (payload.videoId === 'BV1CHEESE001') {
+      throw hybridError('PLAYBACK_CHEESE_UNSUPPORTED', 'playback', false)
+    }
+    const isPreview = payload.videoId.toLowerCase() === 'ep199612' || payload.epId === 199612
+    const quality = payload.quality ?? 80
+    return {
+      sourceId: `mock-src-${payload.videoId}-${payload.partId}`,
+      videoUrl: 'http://127.0.0.1/mock-video.m4s',
+      audioUrl: 'http://127.0.0.1/mock-audio.m4s',
+      durationMs: 240_000,
+      contentIdentity: { videoId: payload.videoId, partId: payload.partId, epId: payload.epId ?? null },
+      selection: { videoQuality: quality, audioQuality: 30280, videoQualities: [64, 80], audioQualities: [30280] },
+      streamInfo: null,
+      offline: false,
+      audioOnly: false,
+      isPreview,
     }
   }
 
@@ -1312,25 +1547,104 @@ export class MockNativeTransport implements NativeTransport {
     throw hybridError('INVALID_ACTION', 'validation', false)
   }
 
-  #cloudFavoritesFolders(payload: NativeMethodMap['cloudFavorites.folders']['request']): NativeMethodMap['cloudFavorites.folders']['response'] {
-    if (!payload.mid && this.#snapshot.auth.status !== 'authenticated') {
-      throw hybridError('AUTH_REQUIRED', 'auth', false)
-    }
-    const targetVideo = this.#findVideoByAidOrId(payload)
-    const mid = payload.mid ?? this.#snapshot.auth.user?.id ?? 'user-1'
-    const folders: CloudFavoriteFolderDto[] = this.#cloudFolders.map((folder) => ({
+  #mapMockCloudFolder(folder: MockCloudFolderState, mid: string, favState: boolean): CloudFavoriteFolderDto {
+    const ownership = folder.ownership ?? 'created'
+    return {
       id: folder.id,
       fid: folder.fid,
-      mid,
+      mid: ownership === 'collected' ? folder.mid : mid,
       title: folder.title,
+      intro: folder.intro ?? null,
       coverResourceId: folder.coverResourceId,
       mediaCount: folder.videoIds.length + (folder.includeInvalid ? 1 : 0),
       attr: folder.attr,
       isPrivate: folder.isPrivate,
       isDefault: folder.isDefault,
-      favState: targetVideo ? folder.videoIds.includes(targetVideo.id) : false,
-    }))
+      favState,
+      ownership,
+      ownerName: folder.ownerName ?? null,
+    }
+  }
+
+  #cloudFavoritesFolders(payload: NativeMethodMap['cloudFavorites.folders']['request']): NativeMethodMap['cloudFavorites.folders']['response'] {
+    if (!payload.mid && this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const targetVideo = this.#findVideoByAidOrId(payload)
+    const isPicker = Boolean(payload.videoId || (typeof payload.aid === 'number' && payload.aid > 0))
+    const mid = payload.mid ?? this.#snapshot.auth.user?.id ?? 'user-1'
+    const folders: CloudFavoriteFolderDto[] = this.#cloudFolders
+      .filter((folder) => !isPicker || (folder.ownership ?? 'created') === 'created')
+      .map((folder) =>
+        this.#mapMockCloudFolder(folder, mid, targetVideo ? folder.videoIds.includes(targetVideo.id) : false),
+      )
     return { mid, folders }
+  }
+
+  #cloudFavoritesCreate(payload: NativeMethodMap['cloudFavorites.create']['request']): NativeMethodMap['cloudFavorites.create']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const title = (payload.title ?? '').trim()
+    const intro = (payload.intro ?? '').trim()
+    if (title.length < 1 || title.length > 20 || intro.length > 200) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    const mid = this.#snapshot.auth.user?.id ?? 'user-1'
+    const id = this.#nextCloudFolderId++
+    const isPrivate = Boolean(payload.isPrivate)
+    const folder: MockCloudFolderState = {
+      id,
+      fid: Math.floor(id / 100),
+      mid,
+      title,
+      intro: intro || null,
+      coverResourceId: 'mock-cover-1',
+      attr: isPrivate ? 3 : 2,
+      isPrivate,
+      isDefault: false,
+      ownership: 'created',
+      ownerName: null,
+      videoIds: [],
+    }
+    this.#cloudFolders.push(folder)
+    return { folder: this.#mapMockCloudFolder(folder, mid, false) }
+  }
+
+  #cloudFavoritesEdit(payload: NativeMethodMap['cloudFavorites.edit']['request']): NativeMethodMap['cloudFavorites.edit']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const folder = this.#cloudFolders.find((item) => item.id === payload.folderId)
+    if (!folder) throw hybridError('FOLDER_NOT_FOUND', 'source', false)
+    if (payload.ownership === 'collected' || folder.ownership === 'collected') {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    const title = (payload.title ?? '').trim()
+    const intro = (payload.intro ?? '').trim()
+    if (title.length < 1 || title.length > 20 || intro.length > 200) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    folder.title = title
+    folder.intro = intro || null
+    folder.isPrivate = Boolean(payload.isPrivate)
+    folder.attr = folder.isDefault ? (folder.isPrivate ? 1 : 0) : (folder.isPrivate ? 3 : 2)
+    const mid = this.#snapshot.auth.user?.id ?? 'user-1'
+    return { folder: this.#mapMockCloudFolder(folder, mid, false) }
+  }
+
+  #cloudFavoritesDelete(payload: NativeMethodMap['cloudFavorites.delete']['request']): NativeMethodMap['cloudFavorites.delete']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const idx = this.#cloudFolders.findIndex((item) => item.id === payload.folderId)
+    if (idx < 0) throw hybridError('FOLDER_NOT_FOUND', 'source', false)
+    const folder = this.#cloudFolders[idx]!
+    if (payload.ownership === 'collected' || folder.ownership === 'collected' || payload.isDefault || folder.isDefault) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    this.#cloudFolders.splice(idx, 1)
+    return { deleted: true, folderId: payload.folderId }
   }
 
   #cloudFavoritesResources(payload: NativeMethodMap['cloudFavorites.resources']['request']): NativeMethodMap['cloudFavorites.resources']['response'] {

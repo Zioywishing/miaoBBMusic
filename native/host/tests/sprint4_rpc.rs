@@ -114,6 +114,8 @@ impl SourceAdapter for Sprint4MockSource {
                             title: "合集第一集".into(),
                             duration_ms: 200_000,
                             cover_url: "https://i2.hdslb.com/ep1.jpg".into(),
+                            badge: None,
+                            is_pgc: false,
                         },
                         VideoSeasonEpisode {
                             ep_id: 102,
@@ -123,6 +125,8 @@ impl SourceAdapter for Sprint4MockSource {
                             title: "合集第二集".into(),
                             duration_ms: 185_000,
                             cover_url: "https://i2.hdslb.com/ep2.jpg".into(),
+                            badge: None,
+                            is_pgc: false,
                         },
                     ],
                 }],
@@ -135,6 +139,7 @@ impl SourceAdapter for Sprint4MockSource {
                 title: "P1".into(),
                 duration_ms: 200_000,
             }],
+            pgc: None,
         })
     }
 
@@ -151,6 +156,7 @@ impl SourceAdapter for Sprint4MockSource {
             cookie_header: None,
             bytes: Some(vec![0; 64]),
             quality: 64,
+            referer: None,
         })
     }
 

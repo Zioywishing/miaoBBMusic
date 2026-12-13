@@ -95,6 +95,7 @@ impl SourceAdapter for Sprint3MockSource {
             stats: Some(VideoStats::default()),
             relation: Some(VideoRelation::default()),
             season: None,
+            pgc: None,
         })
     }
 
@@ -111,6 +112,7 @@ impl SourceAdapter for Sprint3MockSource {
             cookie_header: None,
             bytes: Some(vec![0; 64]),
             quality: 64,
+            referer: None,
         })
     }
 

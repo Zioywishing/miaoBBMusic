@@ -82,6 +82,7 @@ impl SourceAdapter for Sprint10AuthedMockSource {
                 title: "P1".into(),
                 duration_ms: 200_000,
             }],
+            pgc: None,
         })
     }
 
@@ -98,6 +99,7 @@ impl SourceAdapter for Sprint10AuthedMockSource {
             cookie_header: None,
             bytes: Some(vec![0, 1, 2, 3]),
             quality,
+            referer: None,
         })
     }
 

@@ -38,7 +38,7 @@ pub enum MediaGatewayError {
     AlreadyStarted,
 }
 
-type RemoteKey = (String, Option<String>);
+type RemoteKey = (String, Option<String>, Option<String>);
 
 #[derive(Clone)]
 struct MediaEntry {
@@ -57,6 +57,7 @@ enum MediaSource {
         urls: Vec<String>,
         active_index: Arc<AtomicUsize>,
         cookie_header: Option<HeaderValue>,
+        referer: Option<HeaderValue>,
         headers: Option<HeaderMap>,
     },
 }
@@ -352,13 +353,18 @@ impl NativeMediaGateway {
         &self,
         url: &str,
         cookie_header: Option<&HeaderValue>,
+        referer: Option<&HeaderValue>,
         range: Option<&HeaderValue>,
     ) -> reqwest::RequestBuilder {
         let mut request = self
             .remote_client
             .get(url)
-            .header("Referer", "https://www.bilibili.com/")
             .header("Origin", "https://www.bilibili.com");
+        if let Some(custom_referer) = referer {
+            request = request.header(reqwest::header::REFERER, custom_referer.clone());
+        } else {
+            request = request.header("Referer", "https://www.bilibili.com/");
+        }
         if let Some(cookie_header) = cookie_header
             && reqwest::Url::parse(url)
                 .ok()
@@ -418,6 +424,16 @@ impl NativeMediaGateway {
         content_type: &str,
         cookie_header: Option<&str>,
     ) -> Result<String, MediaGatewayError> {
+        self.register_remote_with_options(urls, content_type, cookie_header, None)
+    }
+
+    pub fn register_remote_with_options(
+        &self,
+        urls: &[String],
+        content_type: &str,
+        cookie_header: Option<&str>,
+        referer: Option<&str>,
+    ) -> Result<String, MediaGatewayError> {
         let mut valid_urls = Vec::with_capacity(urls.len());
         let mut seen = HashSet::new();
         let mut any_bilibili_host = false;
@@ -447,6 +463,13 @@ impl NativeMediaGateway {
             .map(HeaderValue::from_str)
             .transpose()
             .map_err(|_| MediaGatewayError::InvalidContentType)?;
+        let normalized_referer = referer
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let referer_header = normalized_referer
+            .map(HeaderValue::from_str)
+            .transpose()
+            .map_err(|_| MediaGatewayError::InvalidContentType)?;
         let content_type = HeaderValue::from_str(content_type)
             .map_err(|_| MediaGatewayError::InvalidContentType)?;
         let key_url = if valid_urls.len() == 1 {
@@ -460,6 +483,7 @@ impl NativeMediaGateway {
                 .as_ref()
                 .and_then(|value| value.to_str().ok())
                 .map(str::to_owned),
+            normalized_referer.map(str::to_owned),
         );
         let mut registry = self.registry.write().expect("media registry poisoned");
         if let Some(existing_token) = registry.remote_index.get(&remote_key).cloned()
@@ -475,6 +499,7 @@ impl NativeMediaGateway {
                 urls: valid_urls,
                 active_index: Arc::new(AtomicUsize::new(0)),
                 cookie_header,
+                referer: referer_header,
                 headers: None,
             },
             content_type,
@@ -500,6 +525,7 @@ impl NativeMediaGateway {
                 urls: vec![url.into()],
                 active_index: Arc::new(AtomicUsize::new(0)),
                 cookie_header: None,
+                referer: None,
                 headers: Some(headers),
             },
             content_type,
@@ -849,6 +875,7 @@ async fn serve_media(
         urls,
         active_index,
         cookie_header,
+        referer,
         headers,
     } = &entry.source
     {
@@ -870,6 +897,7 @@ async fn serve_media(
                 gateway.remote_request(
                     candidate_url,
                     cookie_header.as_ref(),
+                    referer.as_ref(),
                     request_headers.get(RANGE),
                 )
             };
@@ -1079,6 +1107,7 @@ mod tests {
                 "https://api.bilibili.com/video.mp4",
                 Some(&HeaderValue::from_static("SESSDATA=secret")),
                 None,
+                None,
             )
             .build()
             .unwrap();
@@ -1173,6 +1202,7 @@ mod tests {
                     ],
                     active_index: Arc::new(AtomicUsize::new(0)),
                     cookie_header: None,
+                    referer: None,
                     headers: None,
                 },
                 "video/mp4",
@@ -1268,6 +1298,7 @@ mod tests {
                     ],
                     active_index: Arc::new(AtomicUsize::new(0)),
                     cookie_header: None,
+                    referer: None,
                     headers: None,
                 },
                 "audio/mp4",
@@ -1430,5 +1461,90 @@ mod tests {
                 .status(),
             reqwest::StatusCode::NOT_FOUND
         );
+    }
+
+    #[tokio::test]
+    async fn custom_pgc_referer_distinct_token_and_upstream_header() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let gateway = Arc::new(NativeMediaGateway::bind_local().await.unwrap());
+        let pgc_ref = "https://www.bilibili.com/bangumi/play/ep216794";
+        let default_token = gateway
+            .register_remote_with_options(
+                &["https://upos-sz-mirrorcos.bilivideo.com/pgc.m4s".into()],
+                "video/mp4",
+                None,
+                None,
+            )
+            .unwrap();
+        let pgc_token = gateway
+            .register_remote_with_options(
+                &["https://upos-sz-mirrorcos.bilivideo.com/pgc.m4s".into()],
+                "video/mp4",
+                None,
+                Some(pgc_ref),
+            )
+            .unwrap();
+        let pgc_token_again = gateway
+            .register_remote_with_options(
+                &["https://upos-sz-mirrorcos.bilivideo.com/pgc.m4s".into()],
+                "video/mp4",
+                None,
+                Some(pgc_ref),
+            )
+            .unwrap();
+        assert_ne!(default_token, pgc_token, "custom referer must not collide with default token");
+        assert_eq!(pgc_token, pgc_token_again, "same url+referer should reuse token");
+
+        let upstream_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let seen_referer = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen_clone = seen_referer.clone();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = upstream_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                for line in req.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("referer")
+                    {
+                        *seen_clone.lock().unwrap() = v.trim().to_owned();
+                    }
+                }
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 4\r\nConnection: close\r\n\r\nPGC!",
+                    )
+                    .await;
+            }
+        });
+
+        let media_url = gateway
+            .register_source(
+                MediaSource::Remote {
+                    urls: vec![format!("http://{upstream_addr}/ep216794.m4s")],
+                    active_index: Arc::new(AtomicUsize::new(0)),
+                    cookie_header: None,
+                    referer: Some(HeaderValue::from_static(
+                        "https://www.bilibili.com/bangumi/play/ep216794",
+                    )),
+                    headers: None,
+                },
+                "video/mp4",
+                None,
+            )
+            .unwrap();
+        let server = gateway.clone();
+        tokio::spawn(async move {
+            let _ = server.serve().await;
+        });
+
+        let resp = reqwest::Client::new().get(&media_url).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), b"PGC!");
+        assert_eq!(seen_referer.lock().unwrap().as_str(), pgc_ref);
     }
 }

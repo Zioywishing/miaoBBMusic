@@ -54,7 +54,7 @@ pub enum HostError {
     #[error("invalid backup format: {0}")]InvalidBackupFormat(String),
 }
 struct NativeSource {urls:Vec<String>}
-struct HostState {auth:Option<SourceUser>,qr_key:Option<String>,revision:u64,videos:HashMap<String,VideoDetail>,video_summaries:HashMap<String,VideoSummary>,video_aids:HashMap<String,u64>,cover_urls:HashMap<String,String>,subtitle_cache:HashMap<String,Vec<SubtitleCue>>,subtitle_cache_order:VecDeque<String>,conditions:Value}
+struct HostState {auth:Option<SourceUser>,qr_key:Option<String>,revision:u64,videos:HashMap<String,VideoDetail>,video_summaries:HashMap<String,VideoSummary>,video_aids:HashMap<String,u64>,cover_urls:HashMap<String,String>,cloud_folder_meta:HashMap<u64,(String,bool)>,subtitle_cache:HashMap<String,Vec<SubtitleCue>>,subtitle_cache_order:VecDeque<String>,conditions:Value}
 pub struct NativeHost {
     events:Arc<crate::events::Events>,
     native_sources:Mutex<HashMap<String,NativeSource>>,
@@ -85,7 +85,7 @@ impl NativeHost {
         let _=downloads.recover_on_startup(&store);
         let auth=source.current_user().await.unwrap_or(None).map(|mut user| {user.avatar_url=gateway.register_remote(&user.avatar_url,"image/jpeg",source.session().as_deref()).unwrap_or_default();user});
         let host=Arc::new(Self {events,native_sources:Mutex::new(HashMap::new()),live_sources:Mutex::new(HashMap::new()),plugins:crate::plugin_service::PluginService::new(&config.data_dir)?,config,source,store:Arc::new(Mutex::new(store)),downloads,cache,gateway,
-            state:Arc::new(Mutex::new(HostState {auth,qr_key:None,revision:1,videos:HashMap::new(),video_summaries:HashMap::new(),video_aids:HashMap::new(),cover_urls:HashMap::new(),subtitle_cache:HashMap::new(),subtitle_cache_order:VecDeque::new(),conditions:json!({"charging":false,"unmetered":false,"idle":false})})),_directory_lock:directory_lock});
+            state:Arc::new(Mutex::new(HostState {auth,qr_key:None,revision:1,videos:HashMap::new(),video_summaries:HashMap::new(),video_aids:HashMap::new(),cover_urls:HashMap::new(),cloud_folder_meta:HashMap::new(),subtitle_cache:HashMap::new(),subtitle_cache_order:VecDeque::new(),conditions:json!({"charging":false,"unmetered":false,"idle":false})})),_directory_lock:directory_lock});
         Ok(host)
     }
     pub fn update_platform_state(&self,value:Value) {if value.is_object() {let mut state=self.state.lock().unwrap();if state.conditions==value {return;}state.conditions=value;drop(state);self.events.publish("system.conditions");}}
@@ -199,6 +199,7 @@ impl NativeHost {
                     },
                     "selection": selection,
                     "streamInfo": Value::Null,
+                    "isPreview": false,
                 }));
             }
             self.native_sources
@@ -226,13 +227,15 @@ impl NativeHost {
                 },
                 "selection": selection,
                 "streamInfo": Value::Null,
+                "isPreview": false,
             }));
         }
         let quality=payload["quality"].as_u64().unwrap_or(80) as u32;
         let audio_quality=payload["audioQuality"].as_u64().map(|v|v as u32);
         let allow_flac=payload["allowFlac"].as_bool().unwrap_or(true);
         let allow_hevc=payload.get("allowHevc").or_else(||payload.get("allow_hevc")).and_then(Value::as_bool).unwrap_or(true);
-        let streams=self.source.playback_sources_with_codecs(video_id,part_id,quality,audio_quality,allow_flac,allow_hevc).await?;
+        let ep_id=optional_u64_field(payload,"epId").or_else(||optional_u64_field(payload,"ep_id")).filter(|&v|v>0);
+        let streams=self.source.playback_sources_for_request(video_id,part_id,quality,audio_quality,allow_flac,allow_hevc,ep_id).await?;
         let cached=self.state.lock().expect("state lock poisoned").videos.get(video_id).cloned();
         let detail=match cached {Some(detail)=>detail,None=>self.source.detail(video_id).await?};
         let duration=detail.parts.iter().find(|p|p.cid.to_string()==part_id).map(|p|p.duration_ms).unwrap_or(detail.summary.duration_ms);
@@ -243,7 +246,7 @@ impl NativeHost {
                     let mut urls=Vec::with_capacity(1+stream.backup_urls.len());
                     urls.push(stream.url);
                     urls.extend(stream.backup_urls);
-                    self.gateway.register_remote_with_fallbacks(&urls,&stream.content_type,stream.cookie_header.as_deref())
+                    self.gateway.register_remote_with_options(&urls,&stream.content_type,stream.cookie_header.as_deref(),stream.referer.as_deref())
                 }
             }
             .map_err(|e|HostError::Media(e.to_string()))
@@ -255,7 +258,7 @@ impl NativeHost {
         let audio=match streams.audio {Some(stream)=>match register(stream) {Ok(url)=>url,Err(error)=>{self.gateway.unregister(&video);return Err(error);}},None=>video.clone()};
         let id=uuid::Uuid::new_v4().to_string();
         self.native_sources.lock().expect("sources lock poisoned").insert(id.clone(),NativeSource {urls:if audio==video {vec![video.clone()]} else {vec![video.clone(),audio.clone()]}});
-        Ok(json!({"sourceId":id,"videoUrl":video,"audioUrl":audio,"durationMs":duration,"offline":false,"audioOnly":false,"contentIdentity":{"upstream":upstream,"provider":self.config.source_mode.as_deref().unwrap_or("bilibili"),"videoId":video_id,"partId":part_id,"selection":streams.selection},"selection":streams.selection,"streamInfo":streams.stream_info}))
+        Ok(json!({"sourceId":id,"videoUrl":video,"audioUrl":audio,"durationMs":duration,"offline":false,"audioOnly":false,"isPreview":streams.is_preview,"contentIdentity":{"upstream":upstream,"provider":self.config.source_mode.as_deref().unwrap_or("bilibili"),"videoId":video_id,"partId":part_id,"selection":streams.selection},"selection":streams.selection,"streamInfo":streams.stream_info}))
     }
 
     fn register_plugin_source(&self,_id:&str,method:&str,request:&Value)->Result<Value,HostError> {
@@ -279,6 +282,14 @@ impl NativeHost {
                     "auth.pollQrLogin" | "auth.logout" => Some("accounts"),
                     "settings.update" => Some("settings"),
                     method if method.starts_with("favorite.") => Some("favorites"),
+                    "cloudFavorites.create"
+                    | "fav.cloud.create"
+                    | "cloudFavorites.edit"
+                    | "fav.cloud.edit"
+                    | "cloudFavorites.delete"
+                    | "fav.cloud.delete"
+                    | "cloudFavorites.deal"
+                    | "fav.cloud.deal" => Some("favorites"),
                     method if method.starts_with("plugins.") && !matches!(method,"plugins.call"|"plugins.list"|"plugins.panel"|"plugins.requireEnabled"|"plugins.checkUpdate"|"plugins.resolveNodes"|"plugins.resolveTask") => Some("plugins"),
                     _ => None,
                 };
@@ -331,7 +342,7 @@ impl NativeHost {
                 "capabilities": [
                     "auth", "search", "favorites", "settings", "plugins",
                     "web-media-pipeline", "feed", "comments", "danmaku", "space", "history",
-                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist", "rankings-14", "live-rooms", "cloud-heartbeat", "offline-downloads"
+                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist", "rankings-14", "live-rooms", "cloud-heartbeat", "offline-downloads", "pgc-playback", "cloud-favorites-crud", "player-gestures"
                 ],
             })),
             "app.getBootstrapSnapshot" => self.bootstrap(),
@@ -383,9 +394,13 @@ impl NativeHost {
             "space.dynamics" => self.space_dynamics(&payload).await,
             "danmaku.list" => self.danmaku_list(&payload).await,
             "danmaku.send" | "danmaku.post" => self.danmaku_send(&payload).await,
+            "pgc.follow" => self.pgc_follow(&payload).await,
             "cloudFavorites.folders" | "fav.cloud.folders" => self.cloud_favorites_folders(&payload).await,
             "cloudFavorites.resources" | "fav.cloud.resources" => self.cloud_favorites_resources(&payload).await,
             "cloudFavorites.deal" | "fav.cloud.deal" => self.cloud_favorites_deal(&payload).await,
+            "cloudFavorites.create" | "fav.cloud.create" => self.cloud_favorites_create(&payload).await,
+            "cloudFavorites.edit" | "fav.cloud.edit" => self.cloud_favorites_edit(&payload).await,
+            "cloudFavorites.delete" | "fav.cloud.delete" => self.cloud_favorites_delete(&payload).await,
             "subtitles.list" | "subtitle.tracks" => self.subtitles_list(&payload).await,
             "subtitles.fetch" | "subtitle.fetch" => self.subtitles_fetch(&payload).await,
             "subtitles.local.get" => self.subtitles_local_get(&payload),
@@ -753,6 +768,54 @@ impl NativeHost {
         Err(HostError::Source(SourceError::NotAuthenticated))
     }
 
+    fn cloud_folder_dto(&self, folder: miaobb_native_core::domain::catalog::CloudFavoriteFolder) -> Value {
+        let cover = self.proxy_opt_image(folder.cover_url.as_deref());
+        json!({
+            "id": folder.id,
+            "fid": folder.fid,
+            "mid": folder.mid,
+            "title": folder.title,
+            "intro": folder.intro,
+            "coverResourceId": cover,
+            "mediaCount": folder.media_count,
+            "attr": folder.attr,
+            "isPrivate": folder.is_private,
+            "isDefault": folder.is_default,
+            "favState": folder.fav_state,
+            "ownership": folder.ownership,
+            "ownerName": folder.owner_name,
+        })
+    }
+
+    async fn pgc_follow(&self, payload: &Value) -> Result<Value, HostError> {
+        let season_id = optional_u64_field(payload, "seasonId")
+            .or_else(|| optional_u64_field(payload, "season_id"))
+            .filter(|&value| value > 0)
+            .ok_or(HostError::InvalidPayload)?;
+        let follow = payload
+            .get("follow")
+            .and_then(Value::as_bool)
+            .ok_or(HostError::InvalidPayload)?;
+        let following = self.source.pgc_follow(season_id, follow).await?;
+        {
+            let mut state = self.state.lock().expect("state lock poisoned");
+            for detail in state.videos.values_mut() {
+                if let Some(pgc) = detail.pgc.as_mut()
+                    && pgc.season_id == season_id
+                {
+                    pgc.following = following;
+                    if let Some(relation) = detail.relation.as_mut() {
+                        relation.following = following;
+                    }
+                }
+            }
+        }
+        Ok(json!({
+            "seasonId": season_id,
+            "following": following,
+        }))
+    }
+
     async fn cloud_favorites_folders(&self, payload: &Value) -> Result<Value, HostError> {
         let mid = self.resolve_cloud_mid(payload).await?;
         let rid = if let Some(explicit) = optional_u64_field(payload, "rid")
@@ -772,26 +835,139 @@ impl NativeHost {
             None
         };
         let folders = self.source.cloud_favorite_folders(&mid, rid).await?;
+        {
+            let mut state = self.state.lock().expect("state lock poisoned");
+            if state.cloud_folder_meta.len() > 512 {
+                state.cloud_folder_meta.clear();
+            }
+            for folder in &folders {
+                state
+                    .cloud_folder_meta
+                    .insert(folder.id, (folder.ownership.clone(), folder.is_default));
+            }
+        }
         let dtos: Vec<Value> = folders
             .into_iter()
-            .map(|folder| {
-                let cover = self.proxy_opt_image(folder.cover_url.as_deref());
-                json!({
-                    "id": folder.id,
-                    "fid": folder.fid,
-                    "mid": folder.mid,
-                    "title": folder.title,
-                    "intro": folder.intro,
-                    "coverResourceId": cover,
-                    "mediaCount": folder.media_count,
-                    "attr": folder.attr,
-                    "isPrivate": folder.is_private,
-                    "isDefault": folder.is_default,
-                    "favState": folder.fav_state,
-                })
-            })
+            .map(|folder| self.cloud_folder_dto(folder))
             .collect();
         Ok(json!({ "mid": mid, "folders": dtos }))
+    }
+
+    async fn cloud_favorites_create(&self, payload: &Value) -> Result<Value, HostError> {
+        let title = string_field(payload, "title")?.trim();
+        let intro = payload.get("intro").and_then(Value::as_str);
+        validate_cloud_folder_input(title, intro)?;
+        let is_private = payload
+            .get("isPrivate")
+            .or_else(|| payload.get("is_private"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let folder = self
+            .source
+            .cloud_favorite_create(title, intro, is_private)
+            .await?;
+        {
+            let mut state = self.state.lock().expect("state lock poisoned");
+            state
+                .cloud_folder_meta
+                .insert(folder.id, (folder.ownership.clone(), folder.is_default));
+            bump(&mut state);
+        }
+        Ok(json!({ "folder": self.cloud_folder_dto(folder) }))
+    }
+
+    async fn cloud_favorites_edit(&self, payload: &Value) -> Result<Value, HostError> {
+        let folder_id = optional_u64_field(payload, "folderId")
+            .or_else(|| optional_u64_field(payload, "mediaId"))
+            .filter(|&value| value > 0)
+            .ok_or(HostError::InvalidPayload)?;
+        let payload_ownership = payload.get("ownership").and_then(Value::as_str);
+        let cached_meta = self
+            .state
+            .lock()
+            .expect("state lock poisoned")
+            .cloud_folder_meta
+            .get(&folder_id)
+            .cloned();
+        if payload_ownership == Some("collected")
+            || cached_meta
+                .as_ref()
+                .is_some_and(|(ownership, _)| ownership == "collected")
+        {
+            return Err(HostError::InvalidInput(
+                "订阅的他人收藏夹仅支持只读浏览".into(),
+            ));
+        }
+        let title = string_field(payload, "title")?.trim();
+        let intro = payload.get("intro").and_then(Value::as_str);
+        validate_cloud_folder_input(title, intro)?;
+        let is_private = payload
+            .get("isPrivate")
+            .or_else(|| payload.get("is_private"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut folder = self
+            .source
+            .cloud_favorite_edit(folder_id, title, intro, is_private)
+            .await?;
+        let known_default = payload
+            .get("isDefault")
+            .or_else(|| payload.get("is_default"))
+            .and_then(Value::as_bool)
+            .or_else(|| cached_meta.map(|(_, is_def)| is_def));
+        if let Some(is_def) = known_default {
+            folder.is_default = is_def;
+        }
+        {
+            let mut state = self.state.lock().expect("state lock poisoned");
+            state
+                .cloud_folder_meta
+                .insert(folder.id, (folder.ownership.clone(), folder.is_default));
+            bump(&mut state);
+        }
+        Ok(json!({ "folder": self.cloud_folder_dto(folder) }))
+    }
+
+    async fn cloud_favorites_delete(&self, payload: &Value) -> Result<Value, HostError> {
+        let folder_id = optional_u64_field(payload, "folderId")
+            .or_else(|| optional_u64_field(payload, "mediaId"))
+            .filter(|&value| value > 0)
+            .ok_or(HostError::InvalidPayload)?;
+        let payload_ownership = payload.get("ownership").and_then(Value::as_str);
+        let payload_is_default = payload
+            .get("isDefault")
+            .or_else(|| payload.get("is_default"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let cached_meta = self
+            .state
+            .lock()
+            .expect("state lock poisoned")
+            .cloud_folder_meta
+            .get(&folder_id)
+            .cloned();
+        if payload_ownership == Some("collected")
+            || cached_meta
+                .as_ref()
+                .is_some_and(|(ownership, _)| ownership == "collected")
+        {
+            return Err(HostError::InvalidInput(
+                "订阅的他人收藏夹仅支持只读浏览".into(),
+            ));
+        }
+        if payload_is_default || cached_meta.as_ref().is_some_and(|(_, is_def)| *is_def) {
+            return Err(HostError::InvalidInput("默认收藏夹不可删除".into()));
+        }
+        self.source.cloud_favorite_delete(folder_id).await?;
+        {
+            let mut state = self.state.lock().expect("state lock poisoned");
+            state.cloud_folder_meta.remove(&folder_id);
+            bump(&mut state);
+        }
+        Ok(json!({
+            "deleted": true,
+            "folderId": folder_id,
+        }))
     }
 
     async fn cloud_favorites_resources(&self, payload: &Value) -> Result<Value, HostError> {
@@ -3135,6 +3311,8 @@ impl NativeHost {
                                 "title": ep.title,
                                 "durationMs": ep.duration_ms,
                                 "coverResourceId": ep_cover,
+                                "badge": ep.badge,
+                                "isPgc": ep.is_pgc,
                             })
                         })
                         .collect();
@@ -3154,6 +3332,7 @@ impl NativeHost {
             })
         });
         object.insert("season".into(), json!(season_dto));
+        object.insert("pgc".into(), json!(detail.pgc));
         Ok(summary)
     }
 
@@ -3770,6 +3949,7 @@ const SETTINGS_FEATURE_DEFAULTS: &[(&str, bool)] = &[
     ("showLiveNav", false),
     ("showDownloadsNav", false),
     ("syncCloudHistory", true),
+    ("enablePlayerGestures", true),
 ];
 
 const SETTINGS_EXTRA_KEYS: &[&str] = &[
@@ -3801,6 +3981,7 @@ const SETTINGS_EXTRA_KEYS: &[&str] = &[
     "showLiveNav",
     "showDownloadsNav",
     "syncCloudHistory",
+    "enablePlayerGestures",
 ];
 
 fn is_valid_feed_category(value: &str) -> bool {
@@ -3946,6 +4127,7 @@ fn error_dto(error:&HostError)->HybridErrorDto {
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36704, .. }))=>("DANMAKU_DISABLED","validation",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36701 | 36702, .. }))=>("INVALID_REQUEST","validation",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::InvalidSubtitleUrl))=>("INVALID_REQUEST","validation",false,None),
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { message, .. })) if message.starts_with("PLAYBACK_CHEESE_UNSUPPORTED")=>("PLAYBACK_CHEESE_UNSUPPORTED","playback",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { message, .. })) if message.starts_with("PLAYBACK_PGC_UNSUPPORTED")=>("PLAYBACK_PGC_UNSUPPORTED","playback",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { message, .. })) if message.starts_with("PLAYBACK_VIP_OR_CHARGING_REQUIRED")=>("PLAYBACK_VIP_OR_CHARGING_REQUIRED","playback",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { message, .. })) if message.starts_with("PLAYBACK_REGION_RESTRICTED")=>("PLAYBACK_REGION_RESTRICTED","playback",false,None),
@@ -4319,3 +4501,20 @@ fn validate_safe_regex(pattern: &str) -> Result<(), HostError> {
     Ok(())
 }
 
+
+
+fn validate_cloud_folder_input(title: &str, intro: Option<&str>) -> Result<(), HostError> {
+    let title_len = title.trim().chars().count();
+    if !(1..=20).contains(&title_len) {
+        return Err(HostError::InvalidInput(
+            "收藏夹名称需为 1–20 个字符".into(),
+        ));
+    }
+    let intro_len = intro.unwrap_or("").trim().chars().count();
+    if intro_len > 200 {
+        return Err(HostError::InvalidInput(
+            "收藏夹简介不能超过 200 个字符".into(),
+        ));
+    }
+    Ok(())
+}
