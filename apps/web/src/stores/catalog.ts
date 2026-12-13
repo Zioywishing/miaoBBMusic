@@ -5,6 +5,7 @@ import type {
   SearchOrder,
   SearchPgcItem,
   SearchTab,
+  SearchTid,
   SearchUserItem,
   VideoCardModel,
 } from '@/types/app'
@@ -66,6 +67,7 @@ export const useCatalogStore = defineStore('catalog', {
     activeTab: SearchTab
     order: SearchOrder
     duration: SearchDuration
+    tid: SearchTid
     videos: VideoCardModel[]
     nextCursor: string
     total: number
@@ -87,6 +89,7 @@ export const useCatalogStore = defineStore('catalog', {
     activeTab: 'video',
     order: 'totalrank',
     duration: 0,
+    tid: 0,
     videos: [],
     nextCursor: '',
     total: 0,
@@ -117,9 +120,13 @@ export const useCatalogStore = defineStore('catalog', {
     setDuration(duration: SearchDuration) {
       this.duration = duration
     },
+    setTid(tid: SearchTid) {
+      this.tid = tid
+    },
     resetFilters() {
       this.order = 'totalrank'
       this.duration = 0
+      this.tid = 0
     },
     begin(keyword: string, append: boolean) {
       this.keyword = keyword
@@ -136,7 +143,7 @@ export const useCatalogStore = defineStore('catalog', {
       this.videos = append ? [...this.videos, ...videos] : [...videos]
       this.nextCursor = nextCursor
       this.total = total
-      this.videoSignature = `${this.keyword}|${this.order}|${this.duration}`
+      this.videoSignature = `${this.keyword}|${this.order}|${this.duration}|${this.tid}`
       this.status = this.videos.length ? 'ready' : 'empty'
     },
     fail(code: string, canRetry: boolean) {

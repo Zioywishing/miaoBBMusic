@@ -29,6 +29,14 @@ export interface CloudResourceRemovalSnapshot {
   prevFolderMediaCount: number | null
 }
 
+export interface CloudFolderRemovalSnapshot {
+  folder: CloudFavoriteFolder
+  index: number
+  bucket: CloudFolderResourcesBucket | null
+  prevSelectedFolderId: number | null
+  prevFoldersStatus: CloudFavoriteStatus
+}
+
 function normalizeFolder(folder: CloudFavoriteFolder): CloudFavoriteFolder {
   return {
     ...folder,
@@ -65,6 +73,7 @@ export const useCloudFavoriteStore = defineStore('cloudFavorites', {
     folders: CloudFavoriteFolder[]
     foldersStatus: CloudFavoriteStatus
     foldersError: string | null
+    stale: boolean
     selectedFolderId: number | null
     buckets: Record<number, CloudFolderResourcesBucket>
   } => ({
@@ -72,6 +81,7 @@ export const useCloudFavoriteStore = defineStore('cloudFavorites', {
     folders: [],
     foldersStatus: 'idle',
     foldersError: null,
+    stale: false,
     selectedFolderId: null,
     buckets: {},
   }),
@@ -91,10 +101,20 @@ export const useCloudFavoriteStore = defineStore('cloudFavorites', {
       this.foldersStatus = 'loading'
       this.foldersError = null
     },
+    markStale() {
+      this.stale = true
+    },
+    markFoldersStale() {
+      this.stale = true
+    },
+    clearStale() {
+      this.stale = false
+    },
     setFolders(mid: string, folders: CloudFavoriteFolder[]) {
       this.mid = mid
       this.folders = folders.map(normalizeFolder)
       this.foldersError = null
+      this.stale = false
       this.foldersStatus = this.folders.length > 0 ? 'ready' : 'empty'
       if (this.folders.length === 0) {
         this.selectedFolderId = null
@@ -150,7 +170,18 @@ export const useCloudFavoriteStore = defineStore('cloudFavorites', {
         this.selectedFolderId = normalized.id
       }
     },
-    removeFolder(folderId: number) {
+    removeFolderLocal(folderId: number): CloudFolderRemovalSnapshot | null {
+      const index = this.folders.findIndex((item) => item.id === folderId)
+      if (index < 0) return null
+      const folder = this.folders[index]!
+      const bucket = this.buckets[folderId] ?? null
+      const snapshot: CloudFolderRemovalSnapshot = {
+        folder,
+        index,
+        bucket,
+        prevSelectedFolderId: this.selectedFolderId,
+        prevFoldersStatus: this.foldersStatus,
+      }
       this.folders = this.folders.filter((item) => item.id !== folderId)
       if (this.buckets[folderId]) {
         delete this.buckets[folderId]
@@ -158,7 +189,7 @@ export const useCloudFavoriteStore = defineStore('cloudFavorites', {
       this.foldersStatus = this.folders.length > 0 ? 'ready' : 'empty'
       if (this.folders.length === 0) {
         this.selectedFolderId = null
-        return
+        return snapshot
       }
       if (this.selectedFolderId === folderId || !this.folders.some((item) => item.id === this.selectedFolderId)) {
         const fallback =
@@ -167,6 +198,26 @@ export const useCloudFavoriteStore = defineStore('cloudFavorites', {
           ?? this.folders[0]!
         this.selectedFolderId = fallback.id
       }
+      return snapshot
+    },
+    restoreFolderLocal(snapshot: CloudFolderRemovalSnapshot) {
+      if (!this.folders.some((item) => item.id === snapshot.folder.id)) {
+        const next = [...this.folders]
+        const insertAt = Math.min(Math.max(0, snapshot.index), next.length)
+        next.splice(insertAt, 0, snapshot.folder)
+        this.folders = next
+      }
+      if (snapshot.bucket) {
+        this.buckets[snapshot.folder.id] = snapshot.bucket
+      }
+      this.selectedFolderId = snapshot.prevSelectedFolderId
+      this.foldersStatus = this.folders.length > 0 ? 'ready' : snapshot.prevFoldersStatus
+    },
+    removeCollectedFolder(folderId: number): CloudFolderRemovalSnapshot | null {
+      return this.removeFolderLocal(folderId)
+    },
+    removeFolder(folderId: number) {
+      this.removeFolderLocal(folderId)
     },
     beginResources(folderId: number, append = false, keyword?: string) {
       const folder = this.folders.find((item) => item.id === folderId)
@@ -345,6 +396,7 @@ export const useCloudFavoriteStore = defineStore('cloudFavorites', {
       this.folders = []
       this.foldersStatus = 'idle'
       this.foldersError = null
+      this.stale = false
       this.selectedFolderId = null
       this.buckets = {}
     },

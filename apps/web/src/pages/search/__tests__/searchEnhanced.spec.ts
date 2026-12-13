@@ -78,6 +78,7 @@ describe('Enhanced Search', () => {
       activeTab: 'video' as const,
       order: 'totalrank' as const,
       duration: 0 as const,
+      tid: 0 as const,
       hasActiveFilters: false,
       showSearchDiscovery: false,
       status: 'idle' as const,

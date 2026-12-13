@@ -7,11 +7,13 @@ import { useMediaStore } from '@/stores/media'
 import { useSettingsStore } from '@/stores/settings'
 import {
   AppError,
+  SEARCH_VIDEO_TIDS,
   type SearchDuration,
   type SearchOrder,
   type SearchPgcItem,
   type SearchPgcType,
   type SearchTab,
+  type SearchTid,
 } from '@/types/app'
 import type { SearchLiveCardView, SearchPageViewModel, SearchPgcCardView } from '@/pages/search/types'
 import {
@@ -23,6 +25,21 @@ import {
 } from '@/utils/bilibiliUrl'
 
 const SUGGEST_DEBOUNCE_MS = 200
+const SEARCH_TID_SET = new Set<number>(SEARCH_VIDEO_TIDS.map((item) => item.id))
+
+export function normalizeSearchTid(raw: unknown): SearchTid {
+  if (typeof raw === 'number' && Number.isInteger(raw) && SEARCH_TID_SET.has(raw)) {
+    return raw as SearchTid
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number.parseInt(trimmed, 10)
+      if (SEARCH_TID_SET.has(parsed)) return parsed as SearchTid
+    }
+  }
+  return 0
+}
 
 function toSearchPgcType(tab: SearchPgcTab): SearchPgcType {
   return tab === 'ft' ? 'media_ft' : 'media_bangumi'
@@ -143,7 +160,7 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
     const cursor = append ? store.nextCursor : ''
     if (append && !cursor) return
 
-    const requestKey = `${keyword}|${store.order}|${store.duration}|${cursor}`
+    const requestKey = `${keyword}|${store.order}|${store.duration}|${store.tid}|${cursor}`
     if (store.status === 'loading' && inFlightVideoKey === requestKey) return
     if (append && store.status === 'loading') return
 
@@ -162,6 +179,7 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
         cursor,
         ...(store.order !== 'totalrank' ? { order: store.order } : {}),
         ...(store.duration !== 0 ? { duration: store.duration } : {}),
+        ...(store.tid !== 0 ? { tid: store.tid } : {}),
       })
       if (version !== videoRequestVersion) return
       store.complete(result.videos, result.nextCursor, result.total, append)
@@ -486,7 +504,7 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
         }
         return Promise.resolve()
       }
-      const expectedSig = `${keyword}|${store.order}|${store.duration}`
+      const expectedSig = `${keyword}|${store.order}|${store.duration}|${store.tid}`
       if (store.videoSignature !== expectedSig || store.status === 'idle' || store.status === 'error') {
         return runVideos(false, keyword)
       }
@@ -506,8 +524,17 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
       if (!keyword) return Promise.resolve()
       return runVideos(false, keyword)
     },
+    setTid(tid: SearchTid, options?: { run?: boolean }) {
+      const normalized = normalizeSearchTid(tid)
+      if (store.tid === normalized) return Promise.resolve()
+      store.setTid(normalized)
+      if (options?.run === false) return Promise.resolve()
+      const keyword = resolveEffectiveKeyword()
+      if (!keyword) return Promise.resolve()
+      return runVideos(false, keyword)
+    },
     resetFilters() {
-      if (store.order === 'totalrank' && store.duration === 0) return Promise.resolve()
+      if (store.order === 'totalrank' && store.duration === 0 && store.tid === 0) return Promise.resolve()
       store.resetFilters()
       const keyword = resolveEffectiveKeyword()
       if (!keyword) return Promise.resolve()
@@ -655,7 +682,8 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
       activeTab: store.activeTab,
       order: store.order,
       duration: store.duration,
-      hasActiveFilters: store.order !== 'totalrank' || store.duration !== 0,
+      tid: store.tid,
+      hasActiveFilters: store.order !== 'totalrank' || store.duration !== 0 || store.tid !== 0,
       showSearchDiscovery: settingsStore.settings.showSearchDiscovery,
       status: store.status,
       videos: store.videos

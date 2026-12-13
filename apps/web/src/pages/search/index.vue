@@ -3,9 +3,9 @@ import { onActivated, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import PageFrame from '@/components/app-shell/PageFrame.vue'
 import SearchPageView from '@/pages/search/components/SearchPageView.vue'
-import { useSearchPage } from '@/pages/search/hooks/useSearchPage'
+import { normalizeSearchTid, useSearchPage } from '@/pages/search/hooks/useSearchPage'
 import { useServices } from '@/services/context'
-import type { SearchTab } from '@/types/app'
+import type { SearchTab, SearchTid } from '@/types/app'
 
 defineOptions({ name: 'SearchPage' })
 
@@ -20,25 +20,65 @@ const { vm, actions } = useSearchPage(useServices(), (path) => { void router.pus
 
 let lastAppliedQueryKey = ''
 
+function syncTidQuery(tid: SearchTid) {
+  if (route.path !== '/search') return
+  const currentTid = normalizeSearchTid(route.query.tid)
+  const hasRawTid = route.query.tid !== undefined && route.query.tid !== null && route.query.tid !== ''
+  if (currentTid === tid && (tid !== 0 || !hasRawTid)) return
+  const nextQuery: Record<string, string> = {}
+  for (const [k, v] of Object.entries(route.query)) {
+    if (k === 'tid') continue
+    if (typeof v === 'string') nextQuery[k] = v
+  }
+  if (tid !== 0) {
+    nextQuery.tid = String(tid)
+  }
+  const rawQ = typeof nextQuery.q === 'string' ? nextQuery.q.trim() : ''
+  const rawTab = parseSearchTabQuery(nextQuery.tab)
+  lastAppliedQueryKey = `${rawTab}|${rawQ}|${tid}`
+  void router.replace({ path: '/search', query: nextQuery })
+}
+
+function handleTidChange(tid: SearchTid) {
+  const normalized = normalizeSearchTid(tid)
+  syncTidQuery(normalized)
+  void actions.setTid(normalized)
+}
+
+function handleResetFilters() {
+  syncTidQuery(0)
+  void actions.resetFilters()
+}
+
 function applyRouteQuery() {
   if (route.path !== '/search') return
   const rawQ = typeof route.query.q === 'string' ? route.query.q.trim() : ''
   const rawTab = parseSearchTabQuery(route.query.tab)
-  if (!rawQ && !rawTab) return
-  const key = `${rawTab}|${rawQ}`
+  const hasTidQuery = route.query.tid !== undefined && route.query.tid !== null && route.query.tid !== ''
+  const rawTid = normalizeSearchTid(route.query.tid)
+  if (!rawQ && !rawTab && !hasTidQuery && vm.value.tid === 0) return
+  const key = `${rawTab}|${rawQ}|${rawTid}`
   if (key === lastAppliedQueryKey) return
   lastAppliedQueryKey = key
 
+  if (rawQ) {
+    void actions.setTid(rawTid, { run: false })
+    if (rawTab) {
+      void actions.setActiveTab(rawTab)
+    }
+    void actions.selectKeyword(rawQ)
+    return
+  }
   if (rawTab) {
     void actions.setActiveTab(rawTab)
   }
-  if (rawQ) {
-    void actions.selectKeyword(rawQ)
+  if (hasTidQuery || vm.value.tid !== rawTid) {
+    void actions.setTid(rawTid)
   }
 }
 
 watch(
-  () => [route.path, route.query.q, route.query.tab],
+  () => [route.path, route.query.q, route.query.tab, route.query.tid],
   () => { applyRouteQuery() },
 )
 
@@ -74,7 +114,8 @@ onActivated(() => {
       @tab-change="actions.setActiveTab"
       @order-change="actions.setOrder"
       @duration-change="actions.setDuration"
-      @reset-filters="actions.resetFilters"
+      @tid-change="handleTidChange"
+      @reset-filters="handleResetFilters"
       @open-video="actions.openVideo"
       @open-pgc="actions.openPgc"
       @open-live-room="actions.openLiveRoom"

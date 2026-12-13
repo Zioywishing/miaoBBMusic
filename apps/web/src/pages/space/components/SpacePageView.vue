@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { getCurrentInstance, inject, ref, watch, type ComponentPublicInstance } from 'vue'
-import { ArrowLeft, ListPlus, Play, Search, User, UserCheck, UserPlus, X } from '@lucide/vue'
+import { ArrowLeft, BookmarkCheck, BookmarkPlus, Folder, ListPlus, Lock, Play, Search, User, UserCheck, UserPlus, X } from '@lucide/vue'
 import type { DynamicVideoOpenPayload } from '@/components/dynamic/DynamicFeedCard.vue'
 import DynamicFeedList, {
   DYNAMIC_COMMENT_COUNT_ADJUST_KEY,
@@ -10,13 +10,14 @@ import VideoTile from '@/components/media/VideoTile.vue'
 import { EditorialTabs, UiButton, UiIconButton, UiSkeleton, UiSpinner, UiTextField } from '@/components/ui'
 import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
 import { usePullToRefresh } from '@/composables/usePullToRefresh'
-import type { SpaceCollectionCardView, SpacePageViewModel, SpaceTab } from '@/pages/space/types'
+import type { SpaceCollectionCardView, SpaceFavoriteFolderCardView, SpacePageViewModel, SpaceTab } from '@/pages/space/types'
 import type { DynamicFeedItem } from '@/types/dynamic'
 import type { SpaceRelationTab, SpaceVideoOrder } from '@/types/space'
 
 const SPACE_TABS = [
   { value: 'videos', label: '投稿' },
   { value: 'collections', label: '合集' },
+  { value: 'favorites', label: '收藏' },
   { value: 'dynamics', label: '动态' },
 ]
 
@@ -58,6 +59,15 @@ const emit = defineEmits<{
   loadMoreCollectionArchives: []
   playAllCollection: []
   enqueueCollection: []
+  retryFavorites: []
+  loadMoreFavorites: []
+  openFavorite: [folder: SpaceFavoriteFolderCardView]
+  closeFavorite: []
+  retryFavoriteResources: []
+  loadMoreFavoriteResources: []
+  playAllFavorite: []
+  enqueueFavorite: []
+  toggleFavoriteSubscribe: []
   refreshDynamics: []
   retryDynamics: []
   loadMoreDynamics: []
@@ -86,7 +96,7 @@ function markCoverBroken(key: string) {
 
 function onTabChange(value: string | number) {
   const next = String(value)
-  if (next === 'videos' || next === 'collections' || next === 'dynamics') {
+  if (next === 'videos' || next === 'collections' || next === 'favorites' || next === 'dynamics') {
     infinite.resetAutoFills()
     emit('tabChange', next)
   }
@@ -129,6 +139,16 @@ const infinite = useInfiniteScroll({
       }
       return props.model.collectionsHasMore && !props.model.collectionsError
     }
+    if (props.model.activeTab === 'favorites') {
+      if (props.model.activeFavorite) {
+        return props.model.activeFavorite.hasMore && !props.model.activeFavorite.error
+      }
+      return (
+        props.model.favoritesHasMore
+        && !props.model.favoritesError
+        && !props.model.favoritesPrivacyHidden
+      )
+    }
     return props.model.dynamicsHasMore && !props.model.dynamicsError
   },
   loading: () => {
@@ -141,6 +161,12 @@ const infinite = useInfiniteScroll({
       }
       return props.model.collectionsLoadingMore || props.model.collectionsStatus === 'loading'
     }
+    if (props.model.activeTab === 'favorites') {
+      if (props.model.activeFavorite) {
+        return props.model.activeFavorite.loadingMore || props.model.activeFavorite.status === 'loading'
+      }
+      return props.model.favoritesLoadingMore || props.model.favoritesStatus === 'loading'
+    }
     return props.model.dynamicsLoadingMore || props.model.dynamicsStatus === 'loading'
   },
   refreshing: () =>
@@ -152,6 +178,9 @@ const infinite = useInfiniteScroll({
     } else if (props.model.activeTab === 'collections') {
       if (props.model.activeCollection) emit('loadMoreCollectionArchives')
       else emit('loadMoreCollections')
+    } else if (props.model.activeTab === 'favorites') {
+      if (props.model.activeFavorite) emit('loadMoreFavoriteResources')
+      else emit('loadMoreFavorites')
     } else {
       emit('loadMoreDynamics')
     }
@@ -521,7 +550,222 @@ const infinite = useInfiniteScroll({
       </template>
     </section>
 
-    <!-- Tab 3: 动态 -->
+    <!-- Tab 3: 收藏 -->
+    <section
+      v-else-if="model.activeTab === 'favorites'"
+      class="favorites-section"
+      aria-label="TA 的公开收藏夹"
+      data-testid="space-favorites-section"
+    >
+      <template v-if="model.activeFavorite">
+        <div class="space-fav-detail" data-testid="space-favorite-detail">
+          <button
+            type="button"
+            class="collection-back-btn"
+            data-testid="favorite-back-btn"
+            @click="emit('closeFavorite')"
+          >
+            <ArrowLeft aria-hidden="true" />
+            <span>返回收藏夹列表</span>
+          </button>
+
+          <div class="collection-detail-head space-fav-detail-head">
+            <div class="collection-detail-meta">
+              <h2>{{ model.activeFavorite.title }}</h2>
+              <p class="collection-detail-sub">共 {{ model.activeFavorite.mediaCount }} 个视频</p>
+              <p v-if="model.activeFavorite.intro" class="collection-detail-desc space-fav-detail-desc">
+                {{ model.activeFavorite.intro }}
+              </p>
+            </div>
+            <div class="collection-detail-actions space-fav-detail-actions">
+              <UiButton
+                class="primary collection-action-btn"
+                :disabled="model.activeFavorite.items.length === 0"
+                data-testid="favorite-play-all"
+                @click="emit('playAllFavorite')"
+              >
+                <Play aria-hidden="true" />
+                <span>播放全部</span>
+              </UiButton>
+              <button
+                type="button"
+                class="collection-enqueue-btn"
+                :disabled="model.activeFavorite.items.length === 0"
+                data-testid="favorite-enqueue-all"
+                @click="emit('enqueueFavorite')"
+              >
+                <ListPlus aria-hidden="true" />
+                <span>加入队列</span>
+              </button>
+              <button
+                v-if="!model.isSelf"
+                type="button"
+                class="space-fav-subscribe-btn"
+                :class="{ 'is-subscribed': model.activeFavorite.isSubscribed }"
+                :disabled="model.activeFavorite.subscribePending"
+                :aria-pressed="model.activeFavorite.isSubscribed"
+                data-testid="space-fav-subscribe-btn"
+                @click="emit('toggleFavoriteSubscribe')"
+              >
+                <BookmarkCheck v-if="model.activeFavorite.isSubscribed" aria-hidden="true" />
+                <BookmarkPlus v-else aria-hidden="true" />
+                <span>{{ model.activeFavorite.isSubscribed ? '已订阅' : '订阅收藏夹' }}</span>
+              </button>
+            </div>
+          </div>
+
+          <div
+            v-if="model.activeFavorite.subscribeFeedback"
+            class="follow-message space-fav-subscribe-feedback"
+            role="status"
+            data-testid="space-fav-subscribe-feedback"
+          >
+            <span>{{ model.activeFavorite.subscribeFeedback }}</span>
+            <UiButton
+              v-if="model.activeFavorite.subscribeRequiresLogin"
+              class="text-button"
+              data-testid="space-fav-subscribe-login"
+              @click="emit('goLogin')"
+            >
+              去登录
+            </UiButton>
+          </div>
+
+          <p v-if="model.favoriteFeedback" class="collection-feedback" role="status" data-testid="space-fav-feedback">
+            {{ model.favoriteFeedback }}
+          </p>
+
+          <div
+            v-if="model.activeFavorite.status === 'loading'"
+            class="space-grid"
+            aria-busy="true"
+            aria-label="正在加载收藏夹视频"
+          >
+            <article v-for="index in 6" :key="`fav-vid-sk-${index}`" class="space-skeleton">
+              <UiSkeleton cover />
+              <UiSkeleton :lines="2" />
+            </article>
+          </div>
+
+          <div v-else-if="model.activeFavorite.status === 'error'" class="videos-error" role="alert">
+            <p>{{ model.activeFavorite.error || '暂时无法加载收藏夹视频' }}</p>
+            <UiButton @click="emit('retryFavoriteResources')">重试</UiButton>
+          </div>
+
+          <div v-else-if="model.activeFavorite.status === 'empty'" class="empty-state">
+            <p>该收藏夹暂无公开视频</p>
+          </div>
+
+          <template v-else>
+            <div class="space-grid" data-testid="space-favorite-videos-grid">
+              <VideoTile
+                v-for="video in model.activeFavorite.items"
+                :key="video.videoId"
+                :video="video"
+                menu-remove-label=""
+                :play-count-label="video.playCountLabel"
+                @open="emit('openVideo', $event)"
+              />
+            </div>
+
+            <div v-if="model.activeFavorite.error && model.activeFavorite.items.length" class="inline-error" role="alert">
+              <span>{{ model.activeFavorite.error }}</span>
+              <button type="button" class="inline-link-btn" @click="emit('loadMoreFavoriteResources')">
+                点击重试
+              </button>
+            </div>
+
+            <div :ref="infinite.setSentinel" class="infinite-sentinel" aria-hidden="true" />
+            <div v-if="model.activeFavorite.loadingMore" class="stream-loading" role="status">
+              <UiSpinner class="stream-spinner" />
+            </div>
+            <p v-else-if="!model.activeFavorite.hasMore" class="space-end">
+              共 {{ model.activeFavorite.mediaCount || model.activeFavorite.items.length }} 个视频
+            </p>
+          </template>
+        </div>
+      </template>
+
+      <template v-else>
+        <div
+          v-if="model.favoritesStatus === 'loading' || model.favoritesStatus === 'idle'"
+          class="space-fav-grid"
+          aria-busy="true"
+          aria-label="正在加载公开收藏夹"
+        >
+          <article v-for="index in 4" :key="`fav-sk-${index}`" class="space-skeleton">
+            <UiSkeleton cover />
+            <UiSkeleton :lines="2" />
+          </article>
+        </div>
+
+        <div v-else-if="model.favoritesStatus === 'error'" class="videos-error" role="alert">
+          <p>{{ model.favoritesError || '暂时无法加载公开收藏夹' }}</p>
+          <UiButton @click="emit('retryFavorites')">重试</UiButton>
+        </div>
+
+        <div
+          v-else-if="model.favoritesPrivacyHidden"
+          class="space-fav-privacy-card"
+          role="status"
+          data-testid="space-favorites-privacy"
+        >
+          <Lock class="space-fav-privacy-icon" aria-hidden="true" />
+          <p class="space-fav-privacy-title">该 UP 主未公开收藏夹</p>
+          <p class="space-fav-privacy-hint">该用户已隐藏收藏夹，受隐私设置保护</p>
+        </div>
+
+        <div v-else-if="model.favoritesStatus === 'empty' || model.favorites.length === 0" class="empty-state" data-testid="space-favorites-empty">
+          <p>该 UP 主暂无公开收藏夹</p>
+        </div>
+
+        <template v-else>
+          <div class="space-fav-grid" data-testid="space-favorites-grid">
+            <button
+              v-for="folder in model.favorites"
+              :key="folder.id"
+              type="button"
+              class="space-fav-card"
+              data-testid="space-favorite-card"
+              @click="emit('openFavorite', folder)"
+            >
+              <span class="space-fav-cover">
+                <img
+                  v-if="folder.coverUrl && !brokenCovers[`fav-${folder.id}`]"
+                  :src="folder.coverUrl"
+                  alt=""
+                  loading="lazy"
+                  decoding="async"
+                  @error="markCoverBroken(`fav-${folder.id}`)"
+                />
+                <Folder v-else class="space-fav-cover-fallback" aria-hidden="true" />
+              </span>
+              <span class="space-fav-info">
+                <span class="space-fav-title">{{ folder.title }}</span>
+                <span class="space-fav-sub">共 {{ folder.mediaCount }} 个视频</span>
+              </span>
+            </button>
+          </div>
+
+          <div v-if="model.favoritesError && model.favorites.length" class="inline-error" role="alert">
+            <span>{{ model.favoritesError }}</span>
+            <button type="button" class="inline-link-btn" @click="emit('loadMoreFavorites')">
+              点击重试
+            </button>
+          </div>
+
+          <div :ref="infinite.setSentinel" class="infinite-sentinel" aria-hidden="true" />
+          <div v-if="model.favoritesLoadingMore" class="stream-loading" role="status">
+            <UiSpinner class="stream-spinner" />
+          </div>
+          <p v-else-if="!model.favoritesHasMore" class="space-end">
+            共 {{ model.favorites.length }} 个公开收藏夹
+          </p>
+        </template>
+      </template>
+    </section>
+
+    <!-- Tab 4: 动态 -->
     <section v-else class="dynamics-section" aria-label="TA 的动态">
       <div
         class="pull-indicator"
@@ -773,8 +1017,23 @@ const infinite = useInfiniteScroll({
 }
 .clear-btn { width: 2rem; min-width: 2rem; min-height: 2rem; padding: 0; border-radius: 50%; color: var(--muted); }
 
+.space-primary-tabs-wrap {
+  min-width: 0;
+  max-width: 100%;
+}
+.space-primary-tabs-wrap :deep(.editorial-tabs.is-pill .editorial-tab) {
+  min-width: max-content;
+  flex-shrink: 0;
+}
+
 .space-grid,
-.collection-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(15.25rem, 1fr)); gap: 1.5rem 1.125rem; }
+.collection-grid,
+.space-fav-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(15.25rem, 1fr));
+  gap: 1.5rem 1.125rem;
+  contain: style;
+}
 .space-skeleton { display: grid; gap: .625rem; min-width: 0; align-content: start; }
 .videos-error,
 .empty-state { display: grid; justify-items: center; align-content: center; gap: .85rem; min-height: 14rem; padding: 2rem 1rem; color: var(--muted); font-size: .88rem; text-align: center; }
@@ -945,6 +1204,181 @@ const infinite = useInfiniteScroll({
 .episode-meta { font-size: .74rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 .episode-duration { font-size: .76rem; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 
+/* Public Favorites tab (Pillar 2) */
+.favorites-section,
+.space-fav-detail {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+  align-content: start;
+  min-width: 0;
+}
+
+.space-fav-card {
+  display: grid;
+  gap: .6rem;
+  align-content: start;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+  transition: opacity var(--motion-duration) var(--motion-easing);
+}
+.space-fav-card:hover { background: transparent; }
+.space-fav-card:active { background: transparent; opacity: .82; }
+
+.space-fav-cover {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: var(--radius-md, .75rem);
+  overflow: hidden;
+  background: var(--surface-2, var(--soft));
+  box-shadow: inset 0 0 0 1px var(--border-inner, var(--line));
+}
+.space-fav-cover img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transition: transform var(--motion-duration) var(--motion-easing);
+}
+@media (hover: hover) and (pointer: fine) {
+  .space-fav-card:hover .space-fav-cover img { transform: scale(1.02); }
+}
+.space-fav-cover-fallback {
+  width: 1.5rem;
+  height: 1.5rem;
+  color: var(--ink-tertiary, var(--muted));
+}
+.space-fav-info {
+  display: grid;
+  gap: .22rem;
+  min-width: 0;
+}
+.space-fav-title {
+  font-size: var(--text-body, .875rem);
+  font-weight: 550;
+  color: var(--ink);
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.space-fav-sub {
+  font-size: .78rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.space-fav-privacy-card {
+  width: min(100%, 24rem);
+  margin: 1.5rem auto;
+  padding: 2rem 1.25rem;
+  display: grid;
+  justify-items: center;
+  text-align: center;
+  gap: .45rem;
+  border-radius: var(--radius-lg, 1rem);
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle, var(--line));
+  box-shadow: var(--shadow-sm);
+}
+.space-fav-privacy-icon {
+  width: 1.375rem;
+  height: 1.375rem;
+  color: var(--muted);
+  margin-bottom: .15rem;
+}
+.space-fav-privacy-title {
+  margin: 0;
+  font-size: var(--text-body, .875rem);
+  font-weight: 500;
+  color: var(--ink-secondary);
+  line-height: 1.5;
+}
+.space-fav-privacy-hint {
+  margin: 0;
+  font-size: .78rem;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.space-fav-detail-desc {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+.space-fav-detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem;
+}
+.space-fav-subscribe-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .35rem;
+  min-height: 2.25rem;
+  padding: 0 .9rem;
+  border: 1px solid var(--border-strong, var(--line));
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
+  color: var(--ink);
+  font: inherit;
+  font-size: .82rem;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    border-color var(--motion-duration) var(--motion-easing),
+    color var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing);
+}
+.space-fav-subscribe-btn svg {
+  width: .95rem;
+  height: .95rem;
+  flex-shrink: 0;
+}
+.space-fav-subscribe-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+.space-fav-subscribe-btn.is-subscribed {
+  background: var(--accent-soft);
+  color: var(--accent-ink, var(--accent));
+  border-color: var(--accent-border);
+}
+.space-fav-subscribe-btn:active:not(:disabled) {
+  opacity: .78;
+}
+.space-fav-subscribe-btn:disabled {
+  opacity: .55;
+  cursor: default;
+}
+.space-fav-subscribe-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.space-fav-subscribe-feedback {
+  padding: .65rem .9rem;
+  border: 1px solid var(--border-subtle, var(--line));
+  border-radius: var(--radius-md, .75rem);
+  background: var(--surface-1);
+}
+
 /* Dynamics tab */
 .dynamics-section { position: relative; min-width: 0; }
 .pull-indicator { position: absolute; top: -2.25rem; left: 0; right: 0; height: 2rem; display: flex; align-items: center; justify-content: center; gap: .5rem; pointer-events: none; opacity: 0; transition: opacity var(--motion-duration) var(--motion-easing); }
@@ -968,13 +1402,17 @@ const infinite = useInfiniteScroll({
   .inline-link-btn,
   .collection-back-btn,
   .collection-action-btn,
-  .collection-enqueue-btn { min-height: 2.75rem; }
+  .collection-enqueue-btn,
+  .space-fav-subscribe-btn { min-height: 2.75rem; }
   .videos-controls { gap: .6rem; }
   .order-tabs { width: 100%; }
   .space-search { flex: 1 1 100%; max-width: none; min-height: 2.625rem; }
   .space-grid,
-  .collection-grid { grid-template-columns: 1fr; gap: 1rem; }
-  .collection-card { grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; align-items: start; }
+  .collection-grid,
+  .space-fav-grid { grid-template-columns: 1fr; gap: 1rem; }
+  .collection-card,
+  .space-fav-card { grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; align-items: start; }
+  .space-fav-cover { border-radius: var(--radius-sm, .5rem); }
   .space-skeleton { grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; align-items: start; }
   .episode-row { padding: .6rem .75rem; }
 }
@@ -982,9 +1420,24 @@ const infinite = useInfiniteScroll({
   .episode-row { grid-template-columns: 1.4rem 4.5rem minmax(0, 1fr) auto; gap: .5rem; }
   .episode-thumb { width: 4.5rem; height: 2.5rem; }
 }
+@media (max-width: 360px) {
+  .space-primary-tabs-wrap :deep(.editorial-tabs.is-pill) {
+    gap: .2rem;
+  }
+  .space-primary-tabs-wrap :deep(.editorial-tabs.is-pill .editorial-tab) {
+    padding: 0 .65rem;
+    font-size: .78rem;
+    min-height: 2.25rem;
+  }
+  .space-fav-card {
+    grid-template-columns: 6.5rem minmax(0, 1fr);
+    gap: .65rem;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   .pull-indicator { position: static; height: auto; }
   .pull-indicator.is-visible { padding-bottom: .5rem; }
-  .collection-cover img { transition: none; }
+  .collection-cover img,
+  .space-fav-cover img { transition: none; }
 }
 </style>

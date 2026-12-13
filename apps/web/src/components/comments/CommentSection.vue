@@ -16,7 +16,7 @@ export function formatSubReplyMessage(raw: string, target: CommentReplyRequest):
 <script setup lang="ts">
 import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
 import { routerKey } from 'vue-router'
-import { RotateCcw, SendHorizontal, Smile } from '@lucide/vue'
+import { CornerDownRight, Info, RotateCcw, SendHorizontal, Smile, X } from '@lucide/vue'
 import ImageGalleryLightbox from '@/components/media/ImageGalleryLightbox.vue'
 import CommentItem, {
   type CommentImagePreviewRequest,
@@ -24,6 +24,7 @@ import CommentItem, {
 import {
   UiButton,
   UiEmptyState,
+  UiIconButton,
   UiInlineMessage,
   UiPopover,
   UiSkeleton,
@@ -31,7 +32,7 @@ import {
 import { useServices } from '@/services/context'
 import { useAuthStore } from '@/stores/auth'
 import { useBlocklistStore } from '@/stores/blocklist'
-import { buildCommentCacheKey, useCommentsStore } from '@/stores/comments'
+import { buildCommentCacheKey, type SubRepliesState, useCommentsStore } from '@/stores/comments'
 import { useSettingsStore } from '@/stores/settings'
 import { AppError } from '@/types/app'
 import type { CommentModel, CommentSort, CommentTargetInput } from '@/types/comments'
@@ -60,8 +61,11 @@ const props = defineProps<{
   videoId?: string
   aid?: number | null
   oid?: string | null
+  oidStr?: string | null
   replyType?: number
   authorMid?: string | null
+  focusRpid?: number | string | null
+  focusRootRpid?: number | string | null
   hideHeading?: boolean
   hideSort?: boolean
   forceShow?: boolean
@@ -74,6 +78,8 @@ const emit = defineEmits<{
   openVideo: [videoId: string]
   commentCountDelta: [delta: number]
   navigateAway: []
+  dismissFocus: []
+  clearFocus: []
 }>()
 
 const services = useServices()
@@ -83,6 +89,7 @@ const blocklistStore = useBlocklistStore()
 const settingsStore = useSettingsStore()
 const router = inject(routerKey, undefined)
 
+const sectionRef = ref<HTMLElement | null>(null)
 const composerFormRef = ref<HTMLFormElement | null>(null)
 const composerRef = ref<HTMLTextAreaElement | null>(null)
 const emojiPopoverRef = ref<{ reposition: () => void } | null>(null)
@@ -107,7 +114,17 @@ const lightboxImages = ref<string[]>([])
 const lightboxIndex = ref(0)
 const lightboxReturnFocusEl = ref<HTMLElement | null>(null)
 
+const activeHighlightRpid = ref<number | null>(null)
+const locatedState = ref<'idle' | 'loading' | 'ready' | 'missing'>('idle')
+const locatedRoot = ref<CommentModel | null>(null)
+const locatedReplies = ref<SubRepliesState | null>(null)
+const locatedExpanded = ref(true)
+const dismissedFocusSignature = ref('')
+const resolvedFocusSignature = ref('')
+
 let listIntent = 0
+let focusRequestVersion = 0
+let focusHighlightTimer: ReturnType<typeof setTimeout> | null = null
 let disposed = false
 let observer: IntersectionObserver | null = null
 let active = true
@@ -118,10 +135,32 @@ const showComments = computed(() => Boolean(props.forceShow) || settingsStore.sh
 const showCommentBadges = computed(() => settingsStore.showCommentBadges)
 const hasDraftContent = computed(() => draft.value.trim().length > 0)
 const isComposerExpanded = computed(() => composerFocused.value || hasDraftContent.value)
+function parsePositiveRpid(raw: number | string | null | undefined): number | null {
+  if (typeof raw === 'number') {
+    return Number.isSafeInteger(raw) && raw > 0 ? raw : null
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!/^[1-9]\d*$/.test(trimmed)) return null
+    const parsed = Number(trimmed)
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null
+  }
+  return null
+}
+
 const normalizedOid = computed(() => {
-  const raw = props.oid?.trim() ?? ''
+  const raw = props.oidStr?.trim() || props.oid?.trim() || ''
   return raw.length > 0 ? raw : null
 })
+const parsedFocusRpid = computed(() => parsePositiveRpid(props.focusRpid))
+const parsedFocusRootRpid = computed(() => parsePositiveRpid(props.focusRootRpid))
+const targetFocusRoot = computed(() => parsedFocusRootRpid.value ?? parsedFocusRpid.value)
+const targetFocusRpid = computed(() => parsedFocusRpid.value ?? parsedFocusRootRpid.value)
+const focusSignature = computed(() =>
+  cacheKey.value && targetFocusRoot.value && targetFocusRpid.value
+    ? `${cacheKey.value}|${targetFocusRoot.value}|${targetFocusRpid.value}`
+    : '',
+)
 const normalizedReplyType = computed(() => {
   const raw = props.replyType
   return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 1
@@ -192,11 +231,27 @@ function getFilteredSubReplies(rootRpid: number) {
   return { ...state, items: visible }
 }
 
-const filteredComments = computed<CommentModel[]>(() =>
-  displayComments.value
-    .filter((item) => !blocklistStore.isCommentBlocked(item))
-    .map(sanitizeRepliesPreview),
-)
+const locatedDisplayRoot = computed<CommentModel | null>(() => {
+  const root = locatedRoot.value
+  if (!root || blocklistStore.isCommentBlocked(root)) return null
+  return sanitizeRepliesPreview(root)
+})
+
+const locatedFilteredReplies = computed<SubRepliesState | null>(() => {
+  const state = locatedReplies.value
+  if (!state) return null
+  if (!state.items.length) return state
+  const visible = state.items.filter((reply) => !blocklistStore.isCommentBlocked(reply))
+  if (visible.length === state.items.length) return state
+  return { ...state, items: visible }
+})
+
+const filteredComments = computed<CommentModel[]>(() => {
+  const pinnedLocatedRpid = locatedState.value === 'ready' ? (locatedRoot.value?.rpid ?? null) : null
+  return displayComments.value
+    .filter((item) => item.rpid !== pinnedLocatedRpid && !blocklistStore.isCommentBlocked(item))
+    .map(sanitizeRepliesPreview)
+})
 
 const hasComments = computed(() => displayComments.value.length > 0)
 const isInitialLoading = computed(() => Boolean(props.deferLoad) || (status.value === 'loading' && !hasComments.value))
@@ -387,6 +442,237 @@ async function submitComment() {
   }
 }
 
+function clearHighlightTimer() {
+  if (focusHighlightTimer !== null) {
+    clearTimeout(focusHighlightTimer)
+    focusHighlightTimer = null
+  }
+  activeHighlightRpid.value = null
+}
+
+function resetLocatedState() {
+  focusRequestVersion++
+  clearHighlightTimer()
+  locatedState.value = 'idle'
+  locatedRoot.value = null
+  locatedReplies.value = null
+  locatedExpanded.value = true
+  resolvedFocusSignature.value = ''
+}
+
+function triggerHighlightAndScroll(rpid: number) {
+  clearHighlightTimer()
+  activeHighlightRpid.value = rpid
+  void nextTick(() => {
+    if (disposed || !active) return
+    const targetEl = sectionRef.value?.querySelector<HTMLElement>(`[data-comment-rpid="${rpid}"]`)
+    if (targetEl && typeof targetEl.scrollIntoView === 'function') {
+      const reduced =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches
+      try {
+        targetEl.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' })
+      } catch {
+        targetEl.scrollIntoView({ block: 'center' })
+      }
+    }
+  })
+  focusHighlightTimer = setTimeout(() => {
+    activeHighlightRpid.value = null
+    focusHighlightTimer = null
+  }, 2_400)
+}
+
+function isCommentNotFoundError(caught: unknown): boolean {
+  return caught instanceof AppError && (caught.code === 'COMMENT_NOT_FOUND' || caught.code === 'NOT_FOUND')
+}
+
+function patchCommentLike(item: CommentModel, rpid: number, liked: boolean): CommentModel {
+  let changed = false
+  let nextLiked = item.liked
+  let nextCount = item.likeCount
+  if (item.rpid === rpid && item.liked !== liked) {
+    nextLiked = liked
+    nextCount = Math.max(0, item.likeCount + (liked ? 1 : -1))
+    changed = true
+  }
+  let nextPreview = item.repliesPreview
+  if (item.repliesPreview.length) {
+    const mapped = item.repliesPreview.map((sub) => patchCommentLike(sub, rpid, liked))
+    if (mapped.some((sub, idx) => sub !== item.repliesPreview[idx])) {
+      nextPreview = mapped
+      changed = true
+    }
+  }
+  if (!changed) return item
+  return { ...item, liked: nextLiked, likeCount: nextCount, repliesPreview: nextPreview }
+}
+
+function patchLocatedLike(rpid: number, liked: boolean) {
+  if (locatedRoot.value) {
+    const nextRoot = patchCommentLike(locatedRoot.value, rpid, liked)
+    if (nextRoot !== locatedRoot.value) locatedRoot.value = nextRoot
+  }
+  if (locatedReplies.value && locatedReplies.value.items.length) {
+    const mapped = locatedReplies.value.items.map((sub) => patchCommentLike(sub, rpid, liked))
+    if (mapped.some((sub, idx) => sub !== locatedReplies.value!.items[idx])) {
+      locatedReplies.value = { ...locatedReplies.value, items: mapped }
+    }
+  }
+}
+
+function dismissLocated() {
+  if (focusSignature.value) {
+    dismissedFocusSignature.value = focusSignature.value
+  }
+  resetLocatedState()
+  emit('dismissFocus')
+  emit('clearFocus')
+}
+
+async function resolveFocusedComment() {
+  if (!showComments.value || props.commentsDisabled || props.deferLoad || !cacheKey.value) return
+  const sig = focusSignature.value
+  const rootId = targetFocusRoot.value
+  const rpid = targetFocusRpid.value
+  if (!sig || !rootId || !rpid) {
+    if (locatedState.value !== 'idle' || activeHighlightRpid.value !== null) {
+      resetLocatedState()
+    }
+    return
+  }
+  if (sig === dismissedFocusSignature.value || sig === resolvedFocusSignature.value) return
+  if (status.value !== 'ready' && status.value !== 'empty') return
+
+  // Path A: first-page hit (root comment or preview sub-reply)
+  let matchedRoot = displayComments.value.find((item) => item.rpid === rootId) ?? null
+  if (!matchedRoot && parsedFocusRootRpid.value === null) {
+    matchedRoot =
+      displayComments.value.find((item) => item.repliesPreview.some((sub) => sub.rpid === rpid)) ?? null
+  }
+  if (matchedRoot && !blocklistStore.isCommentBlocked(matchedRoot)) {
+    const version = ++focusRequestVersion
+    const key = cacheKey.value
+    locatedState.value = 'idle'
+    locatedRoot.value = null
+    locatedReplies.value = null
+    resolvedFocusSignature.value = sig
+
+    if (rpid !== matchedRoot.rpid) {
+      expandedRoots.value = { ...expandedRoots.value, [matchedRoot.rpid]: true }
+      const existingSub = commentsState.value?.replies[matchedRoot.rpid]
+      const alreadyLoaded = Boolean(existingSub && existingSub.items.some((sub) => sub.rpid === rpid))
+      if (!alreadyLoaded) {
+        await loadRepliesPage(matchedRoot.rpid, 1, false)
+        if (disposed || version !== focusRequestVersion || key !== cacheKey.value || sig !== focusSignature.value) {
+          return
+        }
+      }
+    }
+    triggerHighlightAndScroll(rpid)
+    return
+  }
+
+  // Path B: direct server lookup via /x/v2/reply/reply (ZERO fake pagination scan)
+  const version = ++focusRequestVersion
+  const key = cacheKey.value
+  locatedState.value = 'loading'
+  locatedRoot.value = null
+  locatedReplies.value = null
+  locatedExpanded.value = true
+
+  try {
+    const result = await services.comments.replies({
+      ...buildTargetParams(),
+      root: rootId,
+      page: 1,
+      pageSize: 20,
+    })
+    if (disposed || version !== focusRequestVersion || key !== cacheKey.value || sig !== focusSignature.value) {
+      return
+    }
+    if (!result.root) {
+      locatedState.value = 'missing'
+      locatedRoot.value = null
+      locatedReplies.value = null
+      resolvedFocusSignature.value = sig
+      return
+    }
+    locatedRoot.value = result.root
+    locatedReplies.value = {
+      items: result.items,
+      page: result.page,
+      total: Math.max(result.total, result.root.replyCount, result.items.length),
+      hasMore: result.hasMore,
+      loading: false,
+      error: null,
+    }
+    locatedExpanded.value = true
+    locatedState.value = 'ready'
+    resolvedFocusSignature.value = sig
+    triggerHighlightAndScroll(rpid)
+  } catch (caught) {
+    if (disposed || version !== focusRequestVersion || key !== cacheKey.value || sig !== focusSignature.value) {
+      return
+    }
+    if (isCommentNotFoundError(caught)) {
+      locatedState.value = 'missing'
+      locatedRoot.value = null
+      locatedReplies.value = null
+      resolvedFocusSignature.value = sig
+    } else {
+      locatedState.value = 'idle'
+      locatedRoot.value = null
+      locatedReplies.value = null
+      resolvedFocusSignature.value = sig
+      actionNotice.value = '定位评论加载失败，可浏览下方评论列表'
+      actionNoticeNeedsLogin.value = false
+    }
+  }
+}
+
+async function handleLocatedLoadMoreReplies() {
+  const root = locatedRoot.value
+  const sub = locatedReplies.value
+  if (!root || !sub || sub.loading || !sub.hasMore) return
+  const key = cacheKey.value
+  const version = focusRequestVersion
+  locatedReplies.value = { ...sub, loading: true, error: null }
+  try {
+    const result = await services.comments.replies({
+      ...buildTargetParams(),
+      root: root.rpid,
+      page: sub.page + 1,
+      pageSize: 20,
+    })
+    if (disposed || version !== focusRequestVersion || key !== cacheKey.value || locatedRoot.value?.rpid !== root.rpid) {
+      return
+    }
+    const seen = new Set(sub.items.map((item) => item.rpid))
+    const merged = [...sub.items, ...result.items.filter((item) => !seen.has(item.rpid))]
+    locatedReplies.value = {
+      items: merged,
+      page: result.page,
+      total: Math.max(result.total, sub.total, merged.length),
+      hasMore: result.hasMore,
+      loading: false,
+      error: null,
+    }
+  } catch {
+    if (disposed || version !== focusRequestVersion || key !== cacheKey.value || !locatedReplies.value) return
+    locatedReplies.value = { ...locatedReplies.value, loading: false, error: '加载回复失败，请重试。' }
+  }
+}
+
+function handleLocatedExpandReplies() {
+  locatedExpanded.value = true
+}
+
+function handleLocatedCollapseReplies() {
+  locatedExpanded.value = false
+}
+
 async function handleLike(comment: CommentModel) {
   if (props.commentsDisabled) return
   if (!isAuthenticated.value) {
@@ -403,6 +689,7 @@ async function handleLike(comment: CommentModel) {
   actionNoticeNeedsLogin.value = false
   likingRpids.value = new Set(likingRpids.value).add(comment.rpid)
   commentsStore.toggleLikeOptimistic(key, comment.rpid, nextLiked)
+  patchLocatedLike(comment.rpid, nextLiked)
 
   try {
     await services.comments.like({
@@ -412,6 +699,7 @@ async function handleLike(comment: CommentModel) {
     })
   } catch (caught) {
     commentsStore.toggleLikeOptimistic(key, comment.rpid, !nextLiked)
+    patchLocatedLike(comment.rpid, !nextLiked)
     if (caught instanceof AppError && caught.code === 'AUTH_REQUIRED') {
       actionNotice.value = '登录后即可发表评论、点赞和回复'
       actionNoticeNeedsLogin.value = true
@@ -442,6 +730,37 @@ async function handleDelete(comment: CommentModel) {
   actionNoticeNeedsLogin.value = false
   deletingRpids.value = new Set(deletingRpids.value).add(comment.rpid)
   const snapshot = commentsStore.removeComment(key, comment.rpid)
+  const locatedSnapshot =
+    locatedRoot.value &&
+    (locatedRoot.value.rpid === comment.rpid ||
+      Boolean(locatedReplies.value?.items.some((item) => item.rpid === comment.rpid)))
+      ? {
+          state: locatedState.value,
+          root: locatedRoot.value,
+          replies: locatedReplies.value ? { ...locatedReplies.value, items: [...locatedReplies.value.items] } : null,
+        }
+      : null
+  if (locatedSnapshot) {
+    if (locatedRoot.value?.rpid === comment.rpid) {
+      locatedState.value = 'idle'
+      locatedRoot.value = null
+      locatedReplies.value = null
+    } else if (locatedReplies.value) {
+      const remaining = locatedReplies.value.items.filter((item) => item.rpid !== comment.rpid)
+      locatedReplies.value = {
+        ...locatedReplies.value,
+        items: remaining,
+        total: Math.max(remaining.length, locatedReplies.value.total - 1),
+      }
+      if (locatedRoot.value) {
+        locatedRoot.value = {
+          ...locatedRoot.value,
+          replyCount: Math.max(0, locatedRoot.value.replyCount - 1),
+          repliesPreview: locatedRoot.value.repliesPreview.filter((item) => item.rpid !== comment.rpid),
+        }
+      }
+    }
+  }
   if (replyTarget.value?.parent === comment.rpid || replyTarget.value?.root === comment.rpid) {
     replyTarget.value = null
     replyDraft.value = ''
@@ -457,6 +776,11 @@ async function handleDelete(comment: CommentModel) {
   } catch (caught) {
     if (snapshot) {
       commentsStore.restoreComment(key, snapshot)
+    }
+    if (locatedSnapshot) {
+      locatedState.value = locatedSnapshot.state
+      locatedRoot.value = locatedSnapshot.root
+      locatedReplies.value = locatedSnapshot.replies
     }
     if (caught instanceof AppError && caught.code === 'AUTH_REQUIRED') {
       actionNotice.value = '登录后即可发表评论、点赞和回复'
@@ -528,6 +852,25 @@ async function submitReply() {
         !expandedRoots.value[target.root],
     )
     commentsStore.prependPosted(key, created)
+    if (locatedRoot.value && target.root === locatedRoot.value.rpid) {
+      locatedRoot.value = {
+        ...locatedRoot.value,
+        replyCount: locatedRoot.value.replyCount + 1,
+      }
+      const prevSub = locatedReplies.value
+      const nextItems = prevSub
+        ? [created, ...prevSub.items.filter((item) => item.rpid !== created.rpid)]
+        : [created]
+      locatedReplies.value = {
+        items: nextItems,
+        page: prevSub?.page ?? 1,
+        total: Math.max((prevSub?.total ?? 0) + 1, nextItems.length),
+        hasMore: prevSub?.hasMore ?? false,
+        loading: false,
+        error: null,
+      }
+      locatedExpanded.value = true
+    }
     emit('commentCountDelta', 1)
     if (needsExpand) {
       handleExpandReplies(target.root)
@@ -625,6 +968,8 @@ watch(
       replyDraft.value = ''
       replyError.value = ''
       expandedRoots.value = {}
+      dismissedFocusSignature.value = ''
+      resetLocatedState()
       closeLightbox(false)
     }
     if (!key || !enabled || disabled || deferred) {
@@ -641,6 +986,25 @@ watch(
     if (!existing || existing.status === 'idle' || existing.status === 'error') {
       void loadComments(existing?.sort ?? 'hot', false)
     }
+  },
+  { immediate: true },
+)
+
+watch(
+  [focusSignature, status, showComments, () => Boolean(props.commentsDisabled), () => Boolean(props.deferLoad)] as const,
+  ([sig], prev) => {
+    const prevSig = prev?.[0] ?? ''
+    if (sig !== prevSig) {
+      if (!sig) {
+        dismissedFocusSignature.value = ''
+        resetLocatedState()
+        return
+      }
+      if (sig !== dismissedFocusSignature.value) {
+        resetLocatedState()
+      }
+    }
+    void resolveFocusedComment()
   },
   { immediate: true },
 )
@@ -670,6 +1034,7 @@ function closeLightbox(_restoreFocus = false) {
 
 onDeactivated(() => {
   active = false
+  clearHighlightTimer()
   closeLightbox(false)
   disconnectObserver()
   if (commentsStore.activeVideoId === cacheKey.value) {
@@ -686,6 +1051,8 @@ onBeforeUnmount(() => {
   disposed = true
   active = false
   listIntent++
+  focusRequestVersion++
+  clearHighlightTimer()
   closeLightbox(false)
   disconnectObserver()
   if (commentsStore.activeVideoId === cacheKey.value) {
@@ -697,6 +1064,7 @@ onBeforeUnmount(() => {
 <template>
   <section
     v-if="showComments"
+    ref="sectionRef"
     class="comment-section"
     :class="{ 'is-tab-embedded': hideHeading }"
     aria-label="评论区"
@@ -802,6 +1170,110 @@ onBeforeUnmount(() => {
       </UiButton>
     </div>
 
+
+    <div
+      v-if="locatedState === 'loading'"
+      class="located-comment-card"
+      aria-busy="true"
+      data-testid="located-comment-loading"
+    >
+      <div class="located-comment-head">
+        <span class="located-comment-label">
+          <CornerDownRight class="located-icon" aria-hidden="true" />
+          <span class="located-title">定位评论</span>
+          <span class="located-sub">· 正在定位</span>
+        </span>
+        <UiIconButton
+          class="located-close-btn"
+          aria-label="收起定位"
+          title="收起定位"
+          data-testid="located-comment-dismiss"
+          @click="dismissLocated"
+        >
+          <X />
+        </UiIconButton>
+      </div>
+      <div class="located-comment-body located-skeleton-body">
+        <UiSkeleton width="2rem" height="2rem" class="skeleton-avatar" label="正在定位评论" />
+        <div class="skeleton-body">
+          <UiSkeleton :lines="2" label="正在加载定位评论" />
+        </div>
+      </div>
+    </div>
+
+    <div
+      v-else-if="locatedState === 'ready' && locatedDisplayRoot"
+      class="located-comment-card"
+      data-testid="located-comment-card"
+    >
+      <div class="located-comment-head">
+        <span class="located-comment-label">
+          <CornerDownRight class="located-icon" aria-hidden="true" />
+          <span class="located-title">定位评论</span>
+          <span class="located-sub">· 来自消息通知</span>
+        </span>
+        <UiIconButton
+          class="located-close-btn"
+          aria-label="收起定位"
+          title="收起定位"
+          data-testid="located-comment-dismiss"
+          @click="dismissLocated"
+        >
+          <X />
+        </UiIconButton>
+      </div>
+      <div class="located-comment-body">
+        <CommentItem
+          :comment="locatedDisplayRoot"
+          :sub-replies="locatedFilteredReplies"
+          :expanded="locatedExpanded"
+          :active-reply-parent="replyTarget?.parent ?? null"
+          :reply-draft="replyDraft"
+          :reply-posting="replyPosting"
+          :reply-error="replyError"
+          :liking-rpids="likingRpids"
+          :deleting-rpids="deletingRpids"
+          :current-user-id="currentUserId"
+          :show-badges="showCommentBadges"
+          :focused-rpid="activeHighlightRpid"
+          @seek="emit('seek', $event)"
+          @like="handleLike"
+          @delete="handleDelete"
+          @reply="handleOpenReply"
+          @cancel-reply="cancelReply"
+          @update:reply-draft="replyDraft = $event"
+          @submit-reply="submitReply"
+          @expand-replies="handleLocatedExpandReplies"
+          @load-more-replies="handleLocatedLoadMoreReplies"
+          @collapse-replies="handleLocatedCollapseReplies"
+          @open-user="openUserSpace"
+          @open-video="openVideoRef"
+          @preview-image="openLightbox($event)"
+        />
+      </div>
+    </div>
+
+    <div
+      v-else-if="locatedState === 'missing'"
+      class="located-comment-missing"
+      role="status"
+      data-testid="located-comment-missing"
+    >
+      <span class="located-missing-copy">
+        <Info class="located-missing-icon" aria-hidden="true" />
+        <span>原评论可能已被删除或折叠</span>
+      </span>
+      <UiIconButton
+        class="located-close-btn"
+        aria-label="关闭提示"
+        title="关闭提示"
+        data-testid="located-missing-dismiss"
+        @click="dismissLocated"
+      >
+        <X />
+      </UiIconButton>
+    </div>
+
     <div v-if="isInitialLoading" class="skeleton-list" aria-busy="true">
       <div v-for="i in 4" :key="i" class="skeleton-row">
         <UiSkeleton width="2.25rem" height="2.25rem" class="skeleton-avatar" label="正在加载评论" />
@@ -838,6 +1310,7 @@ onBeforeUnmount(() => {
         :deleting-rpids="deletingRpids"
         :current-user-id="currentUserId"
         :show-badges="showCommentBadges"
+        :focused-rpid="activeHighlightRpid"
         @seek="emit('seek', $event)"
         @like="handleLike"
         @delete="handleDelete"
@@ -888,8 +1361,140 @@ onBeforeUnmount(() => {
 <style scoped>
 .comment-section {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: .75rem;
+  min-width: 0;
   margin-top: 1.25rem;
+}
+
+.located-comment-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  margin-bottom: 0.35rem;
+  background: var(--surface-1);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md, 12px);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+
+.located-comment-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  min-width: 0;
+  padding: 0.45rem 0.65rem 0.45rem 0.75rem;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.located-comment-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.located-icon {
+  width: 0.875rem;
+  height: 0.875rem;
+  flex-shrink: 0;
+  color: var(--accent-ink, var(--accent));
+}
+
+.located-title {
+  flex-shrink: 0;
+  font-size: var(--text-micro, 0.75rem);
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.located-sub {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.located-close-btn {
+  flex-shrink: 0;
+  width: 1.75rem;
+  height: 1.75rem;
+  min-width: 1.75rem;
+  min-height: 1.75rem;
+  padding: 0;
+  color: var(--muted);
+}
+
+.located-close-btn :deep(svg) {
+  width: 0.9375rem;
+  height: 0.9375rem;
+}
+
+.located-close-btn:hover {
+  color: var(--ink);
+}
+
+.located-comment-body {
+  padding: 0.25rem 0.85rem 0.5rem;
+  min-width: 0;
+}
+
+.located-comment-body :deep(> .comment-item) {
+  border-bottom: 0;
+}
+
+.located-skeleton-body {
+  display: grid;
+  grid-template-columns: 2rem minmax(0, 1fr);
+  gap: 0.65rem;
+  align-items: start;
+  padding: 0.75rem 0.85rem;
+}
+
+.located-comment-missing {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.625rem;
+  min-width: 0;
+  padding: 0.5rem 0.65rem 0.5rem 0.75rem;
+  margin-bottom: 0.25rem;
+  border-radius: var(--radius-sm, 10px);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: var(--text-meta, 0.8125rem);
+  line-height: 1.45;
+}
+
+.located-missing-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.located-missing-icon {
+  width: 0.9375rem;
+  height: 0.9375rem;
+  flex-shrink: 0;
+  color: var(--ink-tertiary, var(--muted));
+}
+
+@media (hover: none), (pointer: coarse) {
+  .located-close-btn {
+    width: 2.25rem;
+    height: 2.25rem;
+    min-width: 2.25rem;
+    min-height: 2.25rem;
+  }
 }
 
 .comment-section.is-tab-embedded {
@@ -1210,7 +1815,9 @@ onBeforeUnmount(() => {
 
 .comment-list {
   display: grid;
-  contain: layout style;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  contain: style;
 }
 
 .comment-list > :deep(.comment-item) {

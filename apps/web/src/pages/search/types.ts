@@ -1,4 +1,4 @@
-import type { SearchDuration, SearchOrder, SearchTab } from '@/types/app'
+import type { SearchDuration, SearchOrder, SearchTab, SearchTid } from '@/types/app'
 import type { HotSearchItem } from '@/types/history'
 import type {
   ParsedBilibiliLiveInput,
@@ -67,6 +67,7 @@ export interface SearchPageViewModel {
   activeTab: SearchTab
   order: SearchOrder
   duration: SearchDuration
+  tid: SearchTid
   hasActiveFilters: boolean
   showSearchDiscovery?: boolean
   status: 'idle' | 'loading' | 'ready' | 'empty' | 'error'

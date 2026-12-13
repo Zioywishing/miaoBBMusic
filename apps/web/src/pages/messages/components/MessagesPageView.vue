@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { Bell, RotateCcw } from '@lucide/vue'
-import { UiButton, UiSkeleton, UiSpinner } from '@/components/ui'
+import { Bell, Info, RotateCcw, X } from '@lucide/vue'
+import CommentSection from '@/components/comments/CommentSection.vue'
+import { UiButton, UiDrawer, UiIconButton, UiSkeleton, UiSpinner } from '@/components/ui'
 import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
 import { usePullToRefresh } from '@/composables/usePullToRefresh'
 import type { MessagesPageViewModel } from '@/pages/messages/hooks/useMessagesPage'
@@ -28,6 +29,8 @@ const emit = defineEmits<{
   openMessage: [item: MessageItem]
   openActor: [mid: string]
   goLogin: []
+  closeDynamicDrawer: []
+  dismissNotice: []
 }>()
 
 const brokenImages = ref<Record<string, boolean>>({})
@@ -38,7 +41,7 @@ function markBroken(key: string) {
 
 const pull = usePullToRefresh({
   minRefreshMs: 220,
-  enabled: () => props.model.loggedIn && !(props.model.status === 'loading' && props.model.items.length === 0),
+  enabled: () => props.model.loggedIn && !props.model.activeDynamicDrawer && !(props.model.status === 'loading' && props.model.items.length === 0),
   async onRefresh() {
     if (props.refreshHandler) {
       await props.refreshHandler()
@@ -124,6 +127,25 @@ function emptyLabelFor(kind: MessageKind): string {
               />
             </button>
           </div>
+        </div>
+
+        <div
+          v-if="model.feedbackNotice"
+          class="messages-feedback-notice"
+          role="status"
+          data-testid="messages-feedback-notice"
+        >
+          <span class="feedback-notice-copy">
+            <Info class="feedback-notice-icon" aria-hidden="true" />
+            <span>{{ model.feedbackNotice }}</span>
+          </span>
+          <UiIconButton
+            class="feedback-close-btn"
+            aria-label="关闭提示"
+            @click="emit('dismissNotice')"
+          >
+            <X />
+          </UiIconButton>
         </div>
 
         <div
@@ -238,6 +260,26 @@ function emptyLabelFor(kind: MessageKind): string {
         </div>
       </div>
     </template>
+
+    <UiDrawer
+      v-if="model.activeDynamicDrawer"
+      class="messages-dynamic-drawer"
+      :title="model.activeDynamicDrawer.title"
+      data-testid="messages-dynamic-drawer"
+      @close="emit('closeDynamicDrawer')"
+    >
+      <CommentSection
+        :video-id="`dynamic:${model.activeDynamicDrawer.oidStr}`"
+        :oid-str="model.activeDynamicDrawer.oidStr"
+        :reply-type="model.activeDynamicDrawer.replyType"
+        :focus-rpid="model.activeDynamicDrawer.rpid"
+        :focus-root-rpid="model.activeDynamicDrawer.rootRpid"
+        hide-heading
+        force-show
+        @open-video="emit('closeDynamicDrawer')"
+        @navigate-away="emit('closeDynamicDrawer')"
+      />
+    </UiDrawer>
   </section>
 </template>
 
@@ -259,9 +301,61 @@ function emptyLabelFor(kind: MessageKind): string {
   width: min(100%, 48rem);
   margin: 0 auto;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1rem;
   align-content: start;
   min-width: 0;
+}
+
+.messages-feedback-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.625rem;
+  min-width: 0;
+  padding: 0.55rem 0.65rem 0.55rem 0.8rem;
+  border-radius: var(--radius-sm, 10px);
+  border: 1px solid var(--border-subtle, var(--line));
+  background: var(--surface-2, var(--soft));
+  color: var(--muted);
+  font-size: var(--text-meta, 0.8125rem);
+  line-height: 1.45;
+}
+
+.feedback-notice-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.feedback-notice-icon {
+  width: 0.9375rem;
+  height: 0.9375rem;
+  flex-shrink: 0;
+  color: var(--ink-tertiary, var(--muted));
+}
+
+.feedback-close-btn {
+  flex-shrink: 0;
+  width: 1.75rem;
+  height: 1.75rem;
+  min-width: 1.75rem;
+  min-height: 1.75rem;
+  padding: 0;
+  color: var(--muted);
+}
+
+.feedback-close-btn :deep(svg) {
+  width: 0.9375rem;
+  height: 0.9375rem;
+}
+
+.messages-dynamic-drawer :deep(header h2) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .messages-tabs-wrap {
@@ -345,6 +439,8 @@ function emptyLabelFor(kind: MessageKind): string {
 
 .messages-skeletons {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   border-radius: var(--radius-lg, 1rem);
   background: var(--surface-1, var(--surface));
   border: 1px solid var(--border-subtle, var(--line));
@@ -376,10 +472,11 @@ function emptyLabelFor(kind: MessageKind): string {
   text-align: center;
 }
 
-.messages-list { display: grid; min-width: 0; }
+.messages-list { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; }
 
 .messages-card {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   border-radius: var(--radius-lg, 1rem);
   background: var(--surface-1, var(--surface));
   border: 1px solid var(--border-subtle, var(--line));
@@ -421,7 +518,7 @@ function emptyLabelFor(kind: MessageKind): string {
 .actor-avatar img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .actor-initial { font-size: .82rem; font-weight: 600; color: var(--muted); }
 
-.message-body { display: grid; gap: .4rem; min-width: 0; }
+.message-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: .4rem; min-width: 0; }
 .message-head {
   display: flex;
   align-items: baseline;

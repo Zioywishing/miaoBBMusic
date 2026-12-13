@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { onActivated, onMounted, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { onActivated, onDeactivated, onMounted, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import PageFrame from '@/components/app-shell/PageFrame.vue'
 import MessagesPageView from '@/pages/messages/components/MessagesPageView.vue'
 import { useMessagesPage } from '@/pages/messages/hooks/useMessagesPage'
@@ -9,6 +9,7 @@ import { useAuthStore } from '@/stores/auth'
 
 defineOptions({ name: 'MessagesPage' })
 
+const route = useRoute()
 const router = useRouter()
 const authStore = useAuthStore()
 const { vm, actions } = useMessagesPage(useServices(), (to) => { void router.push(to) })
@@ -20,6 +21,17 @@ onActivated(() => {
   if (firstActivation) { firstActivation = false; return }
   void actions.onEnter()
 })
+
+onDeactivated(() => {
+  actions.deactivate()
+})
+
+watch(
+  () => route.fullPath,
+  () => {
+    actions.closeDynamicDrawer()
+  },
+)
 
 watch(() => authStore.status, () => {
   void actions.onEnter()
@@ -39,6 +51,8 @@ watch(() => authStore.status, () => {
       @open-message="actions.openMessage"
       @open-actor="actions.openActor"
       @go-login="actions.goLogin"
+      @close-dynamic-drawer="actions.closeDynamicDrawer"
+      @dismiss-notice="actions.dismissFeedbackNotice"
     />
   </PageFrame>
 </template>

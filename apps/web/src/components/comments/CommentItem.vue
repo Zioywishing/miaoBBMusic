@@ -36,6 +36,7 @@ const props = withDefaults(
     deletingRpids?: ReadonlySet<number>
     currentUserId?: string | null
     showBadges?: boolean
+    focusedRpid?: number | null
   }>(),
   {
     isSubReply: false,
@@ -48,6 +49,7 @@ const props = withDefaults(
     replyError: null,
     currentUserId: null,
     showBadges: false,
+    focusedRpid: null,
   },
 )
 
@@ -147,6 +149,9 @@ watch(
   },
 )
 
+const isFocused = computed(
+  () => typeof props.focusedRpid === 'number' && props.focusedRpid > 0 && props.comment.rpid === props.focusedRpid,
+)
 const isReplyOpen = computed(() => props.activeReplyParent === props.comment.rpid)
 const replyFormRef = ref<HTMLFormElement | null>(null)
 
@@ -256,8 +261,9 @@ function formatRelativeTime(ctime: number): string {
 <template>
   <article
     class="comment-item"
-    :class="{ 'is-sub': isSubReply }"
+    :class="{ 'is-sub': isSubReply, 'is-focused': isFocused }"
     :data-rpid="comment.rpid"
+    :data-comment-rpid="comment.rpid"
   >
     <button
       type="button"
@@ -481,6 +487,7 @@ function formatRelativeTime(ctime: number): string {
           :deleting-rpids="deletingRpids"
           :current-user-id="currentUserId"
           :show-badges="showBadges"
+          :focused-rpid="focusedRpid"
           @seek="emit('seek', $event)"
           @like="emit('like', $event)"
           @delete="emit('delete', $event)"
@@ -549,6 +556,43 @@ function formatRelativeTime(ctime: number): string {
   gap: .65rem;
   padding: .85rem .15rem;
   border-bottom: 1px solid var(--border-subtle);
+  scroll-margin-top: 4rem;
+}
+
+.comment-item.is-focused {
+  position: relative;
+  margin-inline: -0.625rem;
+  padding-inline: 0.625rem;
+  border-radius: var(--radius-xs, 6px);
+  animation: comment-focus-fade 2.4s var(--motion-easing) forwards;
+}
+
+.comment-item.is-sub.is-focused {
+  margin-inline: -0.5rem;
+  padding-inline: 0.5rem;
+}
+
+@keyframes comment-focus-fade {
+  0% {
+    background-color: var(--accent-soft);
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  65% {
+    background-color: var(--accent-soft);
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: inset 2px 0 0 transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comment-item.is-focused {
+    animation: none;
+    background-color: var(--accent-soft);
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
 }
 
 .comment-item.is-sub {

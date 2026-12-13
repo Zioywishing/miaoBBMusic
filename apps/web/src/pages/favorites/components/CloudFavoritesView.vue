@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, type ComponentPublicInstance } from 'vue'
-import { ArrowLeft, Cloud, Download, Folder, ListPlus, Lock, MoreHorizontal, Pencil, Play, Plus, RefreshCw, Search, Trash2, X } from '@lucide/vue'
+import { computed, nextTick, ref, watch, type ComponentPublicInstance } from 'vue'
+import { ArrowLeft, BookmarkMinus, Cloud, Download, Folder, ListPlus, Lock, MoreHorizontal, Pencil, Play, Plus, RefreshCw, Search, Trash2, X } from '@lucide/vue'
 import VideoTile from '@/components/media/VideoTile.vue'
 import { EditorialTabs, UiButton, UiDialog, UiIconButton, UiPopover, UiProgress, UiSelect, UiSkeleton, UiSpinner, UiTextField } from '@/components/ui'
 import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
@@ -39,6 +39,9 @@ const emit = defineEmits<{
   openDelete: []
   closeDeleteDialog: []
   confirmDeleteFolder: []
+  openUnsubscribe: []
+  closeUnsubscribeDialog: []
+  confirmUnsubscribe: []
   removeVideo: [video: CloudVideoView]
   openImport: []
   closeImport: []
@@ -51,8 +54,22 @@ const emit = defineEmits<{
 }>()
 
 const brokenCovers = ref<Record<number, boolean>>({})
+const cancelUnsubBtnRef = ref<ComponentPublicInstance | HTMLElement | null>(null)
 
 const isSelectedCreated = computed(() => props.model.selectedFolder?.ownership === 'created')
+
+watch(
+  () => props.model.unsubscribeDialog?.open,
+  (isOpen) => {
+    if (!isOpen) return
+    void nextTick(() => {
+      const raw = cancelUnsubBtnRef.value
+      const btn = raw instanceof HTMLElement ? raw : (raw?.$el as HTMLElement | undefined)
+      btn?.focus({ preventScroll: true })
+    })
+  },
+  { immediate: true },
+)
 
 const localSelectItems = computed(() =>
   props.model.localFolderOptions.map((item) => ({ value: item.nodeId, label: item.label })),
@@ -314,6 +331,18 @@ const infinite = useInfiniteScroll({
                   <span>删除收藏夹</span>
                 </UiButton>
               </template>
+              <template v-else-if="model.selectedFolder.ownership === 'collected'">
+                <hr class="popover-divider" />
+                <UiButton
+                  class="popover-menu-item is-danger"
+                  aria-label="取消订阅"
+                  data-testid="cloud-fav-unsubscribe-btn"
+                  @click="emit('openUnsubscribe')"
+                >
+                  <BookmarkMinus aria-hidden="true" />
+                  <span>取消订阅</span>
+                </UiButton>
+              </template>
             </UiPopover>
           </div>
         </header>
@@ -439,6 +468,48 @@ const infinite = useInfiniteScroll({
     />
 
     <Transition name="dialog-motion">
+      <UiDialog
+        v-if="model.unsubscribeDialog?.open"
+        title="取消订阅收藏夹"
+        data-testid="cloud-fav-unsubscribe-dialog"
+        @close="emit('closeUnsubscribeDialog')"
+      >
+        <div class="unsubscribe-confirm">
+          <p class="unsubscribe-confirm-copy">
+            确定取消订阅「{{ model.unsubscribeDialog.title }}」吗？取消后将从你的订阅收藏夹列表中移除。
+          </p>
+          <p
+            v-if="model.unsubscribeDialog.error"
+            class="message error"
+            role="alert"
+            data-testid="cloud-fav-unsubscribe-error"
+          >
+            {{ model.unsubscribeDialog.error }}
+          </p>
+          <div class="dialog-actions">
+            <UiButton
+              ref="cancelUnsubBtnRef"
+              autofocus
+              data-testid="cloud-fav-unsubscribe-cancel"
+              :disabled="model.unsubscribeDialog.pending"
+              @click="emit('closeUnsubscribeDialog')"
+            >
+              取消
+            </UiButton>
+            <UiButton
+              class="danger confirm-unsubscribe-btn"
+              data-testid="cloud-fav-unsubscribe-confirm"
+              :loading="model.unsubscribeDialog.pending"
+              @click="emit('confirmUnsubscribe')"
+            >
+              确认取消订阅
+            </UiButton>
+          </div>
+        </div>
+      </UiDialog>
+    </Transition>
+
+    <Transition name="dialog-motion">
       <UiDialog v-if="model.importDialogOpen" title="导入到本地收藏夹" @close="emit('closeImport')">
         <form class="import-form" @submit.prevent="emit('confirmImport')">
           <EditorialTabs
@@ -514,8 +585,10 @@ const infinite = useInfiniteScroll({
 <style scoped>
 .cloud-favorites {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1.25rem;
   align-content: start;
+  min-width: 0;
 }
 
 .login-gate {
@@ -584,6 +657,7 @@ const infinite = useInfiniteScroll({
 
 .folder-rail {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.5rem;
   padding: 0.85rem;
   background: var(--surface-1);
@@ -752,6 +826,7 @@ const infinite = useInfiniteScroll({
 
 .folder-detail {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1.15rem;
   min-width: 0;
   align-content: start;
@@ -1011,7 +1086,7 @@ const infinite = useInfiniteScroll({
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(13.5rem, 1fr));
   gap: 1.35rem 1rem;
-  contain: layout style;
+  contain: style;
 }
 
 :deep(.video-tile.is-removing),
@@ -1280,6 +1355,24 @@ const infinite = useInfiniteScroll({
     min-height: 2.75rem;
     margin: -0.45rem -0.5rem 0 0;
   }
+}
+
+.unsubscribe-confirm {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.9rem;
+  min-width: 0;
+}
+
+.unsubscribe-confirm-copy {
+  margin: 0;
+  font-size: var(--text-body, 0.875rem);
+  line-height: 1.6;
+  color: var(--ink-secondary);
+}
+
+.confirm-unsubscribe-btn {
+  border: 1px solid color-mix(in srgb, var(--danger) 28%, transparent);
 }
 
 @media (max-width: 380px) {

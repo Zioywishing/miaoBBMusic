@@ -7,6 +7,8 @@ import {
 import type {
   SpaceCollectionCardView,
   SpaceCollectionDetailView,
+  SpaceFavoriteDetailView,
+  SpaceFavoriteFolderCardView,
   SpacePageViewModel,
   SpaceProfileView,
   SpaceTab,
@@ -15,9 +17,11 @@ import type {
 import type { NativeServices } from '@/services/NativeServices'
 import { useAuthStore } from '@/stores/auth'
 import { useBlocklistStore } from '@/stores/blocklist'
+import { useCloudFavoriteStore } from '@/stores/cloudFavorites'
 import { useMediaStore } from '@/stores/media'
 import { useQueueStore } from '@/stores/queue'
 import { AppError, type SpaceCollectionSummary, type VideoCardModel } from '@/types/app'
+import type { CloudFavoriteFolder, CloudFavoriteResourceItem } from '@/types/cloudFavorites'
 import type { DynamicFeedItem } from '@/types/dynamic'
 import type { QueueItem } from '@/types/queue'
 import type { SpaceProfileModel, SpaceVideoOrder } from '@/types/space'
@@ -42,6 +46,7 @@ export function useSpacePage(
     )
   })
   const blocklistStore = useBlocklistStore()
+  const cloudFavoriteStore = useCloudFavoriteStore()
   const mediaStore = useMediaStore()
   const queueStore = useQueueStore()
   const midRef = isRef(midSource) ? midSource : ref(midSource)
@@ -88,7 +93,33 @@ export function useSpacePage(
   const collectionArchivesError = ref<string | null>(null)
   const collectionFeedback = ref('')
 
-  // Tab 3: Dynamics (strictly lazy)
+  // Tab 3: Public Favorites (strictly lazy)
+  const favoritesStatus = ref<'idle' | 'loading' | 'ready' | 'empty' | 'error'>('idle')
+  const favorites = ref<CloudFavoriteFolder[]>([])
+  const favoritesPage = ref(0)
+  const favoritesHasMore = ref(false)
+  const favoritesLoadingMore = ref(false)
+  const favoritesPrivacyHidden = ref(false)
+  const favoritesError = ref<string | null>(null)
+  let favoritesLoaded = false
+
+  // Public Favorite drill-down
+  const activeFavoriteMeta = ref<CloudFavoriteFolder | null>(null)
+  const favoriteResourcesStatus = ref<'loading' | 'ready' | 'empty' | 'error'>('loading')
+  const favoriteResources = ref<CloudFavoriteResourceItem[]>([])
+  const favoriteResourcesPage = ref(0)
+  const favoriteResourcesTotal = ref(0)
+  const favoriteResourcesHasMore = ref(false)
+  const favoriteResourcesLoadingMore = ref(false)
+  const favoriteResourcesError = ref<string | null>(null)
+  const favoriteIntro = ref('')
+  const favoriteSubscribed = ref(false)
+  const favoriteSubscribePending = ref(false)
+  const favoriteSubscribeFeedback = ref('')
+  const favoriteSubscribeRequiresLogin = ref(false)
+  const favoriteFeedback = ref('')
+
+  // Tab 4: Dynamics (strictly lazy)
   const dynamicsStatus = ref<'idle' | 'loading' | 'ready' | 'empty' | 'error'>('idle')
   const dynamics = ref<DynamicFeedItem[]>([])
   const dynamicsOffset = ref('')
@@ -104,6 +135,8 @@ export function useSpacePage(
   let videosToken = 0
   let collectionsToken = 0
   let collectionArchivesToken = 0
+  let favoritesToken = 0
+  let favoriteResourcesToken = 0
   let dynamicsToken = 0
   let observer: IntersectionObserver | null = null
   let trigger: Element | null = null
@@ -117,7 +150,33 @@ export function useSpacePage(
   function resetLazyTabs() {
     collectionsToken++
     collectionArchivesToken++
+    favoritesToken++
+    favoriteResourcesToken++
     dynamicsToken++
+
+    favoritesStatus.value = 'idle'
+    favorites.value = []
+    favoritesPage.value = 0
+    favoritesHasMore.value = false
+    favoritesLoadingMore.value = false
+    favoritesPrivacyHidden.value = false
+    favoritesError.value = null
+    favoritesLoaded = false
+
+    activeFavoriteMeta.value = null
+    favoriteResourcesStatus.value = 'loading'
+    favoriteResources.value = []
+    favoriteResourcesPage.value = 0
+    favoriteResourcesTotal.value = 0
+    favoriteResourcesHasMore.value = false
+    favoriteResourcesLoadingMore.value = false
+    favoriteResourcesError.value = null
+    favoriteIntro.value = ''
+    favoriteSubscribed.value = false
+    favoriteSubscribePending.value = false
+    favoriteSubscribeFeedback.value = ''
+    favoriteSubscribeRequiresLogin.value = false
+    favoriteFeedback.value = ''
 
     collectionsStatus.value = 'idle'
     collections.value = []
@@ -331,6 +390,147 @@ export function useSpacePage(
     }
   }
 
+  async function loadFavorites(append = false) {
+    const mid = midRef.value.trim()
+    if (!mid || typeof services.space?.favorites !== 'function') return
+    if (
+      append
+      && (favoritesLoadingMore.value || !favoritesHasMore.value || favoritesStatus.value === 'loading' || favoritesPrivacyHidden.value)
+    ) {
+      return
+    }
+    const token = ++favoritesToken
+    const nextPage = append ? Math.max(1, favoritesPage.value) + 1 : 1
+    favoritesError.value = null
+
+    if (append) {
+      favoritesLoadingMore.value = true
+    } else {
+      favoritesStatus.value = 'loading'
+      favorites.value = []
+      favoritesPage.value = 0
+      favoritesHasMore.value = false
+      favoritesPrivacyHidden.value = false
+    }
+
+    try {
+      const result = await services.space.favorites({ mid, page: nextPage, pageSize: PAGE_SIZE })
+      if (token !== favoritesToken || midRef.value.trim() !== mid) return
+      favoritesLoaded = true
+      if (result.privacyHidden) {
+        favoritesPrivacyHidden.value = true
+        favorites.value = []
+        favoritesPage.value = result.page || nextPage
+        favoritesHasMore.value = false
+        favoritesStatus.value = 'ready'
+        return
+      }
+      if (append) {
+        const seen = new Set(favorites.value.map((item) => item.id))
+        favorites.value = [
+          ...favorites.value,
+          ...result.items.filter((item) => !seen.has(item.id)),
+        ]
+      } else {
+        favorites.value = [...result.items]
+      }
+      favoritesPage.value = result.page || nextPage
+      favoritesHasMore.value = Boolean(result.hasMore)
+      favoritesStatus.value = favorites.value.length > 0 ? 'ready' : 'empty'
+    } catch (caught) {
+      if (token !== favoritesToken || midRef.value.trim() !== mid) return
+      const appError = caught instanceof AppError ? caught : new AppError('UNEXPECTED_ERROR', true)
+      if (appError.code === 'RELATION_PRIVACY_RESTRICTED') {
+        favoritesLoaded = true
+        favoritesPrivacyHidden.value = true
+        favorites.value = []
+        favoritesHasMore.value = false
+        favoritesStatus.value = 'ready'
+        return
+      }
+      favoritesError.value = '暂时无法加载公开收藏夹，请重试'
+      if (!append) {
+        favoritesStatus.value = 'error'
+      }
+    } finally {
+      if (token === favoritesToken) favoritesLoadingMore.value = false
+    }
+  }
+
+  async function loadFavoriteResources(append = false) {
+    const folder = activeFavoriteMeta.value
+    const mid = midRef.value.trim()
+    if (!folder || !mid || typeof services.cloudFavorites?.resources !== 'function') return
+    if (append && (favoriteResourcesLoadingMore.value || !favoriteResourcesHasMore.value || favoriteResourcesStatus.value === 'loading')) {
+      return
+    }
+    const token = ++favoriteResourcesToken
+    const nextPage = append ? Math.max(1, favoriteResourcesPage.value) + 1 : 1
+    favoriteResourcesError.value = null
+
+    if (append) {
+      favoriteResourcesLoadingMore.value = true
+    } else {
+      favoriteResourcesStatus.value = 'loading'
+      favoriteResources.value = []
+      favoriteResourcesPage.value = 0
+      favoriteResourcesTotal.value = folder.mediaCount
+      favoriteResourcesHasMore.value = false
+    }
+
+    try {
+      const result = await services.cloudFavorites.resources({
+        folderId: folder.id,
+        page: nextPage,
+        pageSize: PAGE_SIZE,
+      })
+      if (
+        token !== favoriteResourcesToken
+        || midRef.value.trim() !== mid
+        || activeFavoriteMeta.value?.id !== folder.id
+      ) {
+        return
+      }
+      const playable = result.items.filter((item) => !item.invalid && Boolean(item.bvid || item.videoId))
+      if (append) {
+        const seen = new Set(favoriteResources.value.map((item) => item.bvid || item.videoId))
+        favoriteResources.value = [
+          ...favoriteResources.value,
+          ...playable.filter((item) => !seen.has(item.bvid || item.videoId)),
+        ]
+      } else {
+        favoriteResources.value = [...playable]
+        if (typeof result.intro === 'string' && result.intro.trim()) {
+          favoriteIntro.value = result.intro.trim()
+        }
+        if (typeof result.isSubscribed === 'boolean') {
+          favoriteSubscribed.value = result.isSubscribed
+          favorites.value = favorites.value.map((item) =>
+            item.id === folder.id ? { ...item, favState: result.isSubscribed! } : item,
+          )
+        }
+      }
+      favoriteResourcesPage.value = result.page || nextPage
+      favoriteResourcesTotal.value = result.mediaCount || favoriteResources.value.length
+      favoriteResourcesHasMore.value = Boolean(result.hasMore)
+      favoriteResourcesStatus.value = favoriteResources.value.length > 0 ? 'ready' : 'empty'
+    } catch {
+      if (
+        token !== favoriteResourcesToken
+        || midRef.value.trim() !== mid
+        || activeFavoriteMeta.value?.id !== folder.id
+      ) {
+        return
+      }
+      favoriteResourcesError.value = '暂时无法加载收藏夹视频，请重试'
+      if (!append) {
+        favoriteResourcesStatus.value = 'error'
+      }
+    } finally {
+      if (token === favoriteResourcesToken) favoriteResourcesLoadingMore.value = false
+    }
+  }
+
   async function loadDynamics(options: { append?: boolean; refresh?: boolean } = {}) {
     const mid = midRef.value.trim()
     if (!mid || typeof services.space?.dynamics !== 'function') return
@@ -406,6 +606,8 @@ export function useSpacePage(
       activeTab.value = tab
       if (tab === 'collections' && !collectionsLoaded && collectionsStatus.value !== 'loading') {
         void loadCollections(false)
+      } else if (tab === 'favorites' && !favoritesLoaded && favoritesStatus.value !== 'loading') {
+        void loadFavorites(false)
       } else if (tab === 'dynamics' && !dynamicsLoaded && dynamicsStatus.value !== 'loading') {
         void loadDynamics()
       }
@@ -456,6 +658,109 @@ export function useSpacePage(
       if (list.length === 0) return
       queueStore.enqueueAll(mapToQueueItems(list))
       collectionFeedback.value = `已将 ${list.length} 个视频加入播放队列`
+    },
+    retryFavorites: () => loadFavorites(false),
+    loadMoreFavorites: () => loadFavorites(true),
+    openFavorite(folder: SpaceFavoriteFolderCardView) {
+      const found = favorites.value.find((item) => item.id === folder.id)
+      activeFavoriteMeta.value = found ?? {
+        id: folder.id,
+        fid: 0,
+        mid: folder.mid,
+        title: folder.title,
+        intro: folder.intro || null,
+        coverId: folder.coverUrl || null,
+        mediaCount: folder.mediaCount,
+        attr: 0,
+        isPrivate: false,
+        isDefault: false,
+        favState: folder.isSubscribed,
+        ownership: 'created',
+        ownerName: profile.value?.name ?? null,
+      }
+      favoriteIntro.value = (found?.intro ?? folder.intro ?? '').trim()
+      favoriteSubscribed.value = Boolean(found?.favState ?? folder.isSubscribed)
+      favoriteSubscribePending.value = false
+      favoriteSubscribeFeedback.value = ''
+      favoriteSubscribeRequiresLogin.value = false
+      favoriteFeedback.value = ''
+      void loadFavoriteResources(false)
+    },
+    closeFavorite() {
+      favoriteResourcesToken++
+      activeFavoriteMeta.value = null
+      favoriteSubscribeFeedback.value = ''
+      favoriteSubscribeRequiresLogin.value = false
+      favoriteFeedback.value = ''
+    },
+    retryFavoriteResources: () => loadFavoriteResources(false),
+    loadMoreFavoriteResources: () => loadFavoriteResources(true),
+    playAllFavorite() {
+      const list = favoriteResources.value.filter((item) => !item.invalid && Boolean(item.bvid || item.videoId))
+      if (list.length === 0) return
+      const queueItems = mapToQueueItems(list)
+      queueStore.setQueue(queueItems, 0)
+      const first = list[0]!
+      const key = first.bvid || first.videoId
+      mediaStore.remember({
+        mediaKey: key,
+        title: first.title,
+        authorName: first.authorName || profile.value?.name || '',
+        coverUrl: first.coverId,
+      })
+      navigate(`/video/${encodeURIComponent(key)}`)
+    },
+    enqueueFavorite() {
+      const list = favoriteResources.value.filter((item) => !item.invalid && Boolean(item.bvid || item.videoId))
+      if (list.length === 0) return
+      queueStore.enqueueAll(mapToQueueItems(list))
+      favoriteFeedback.value = `已将 ${list.length} 个视频加入播放队列`
+    },
+    async toggleFavoriteSubscribe() {
+      if (isSelf.value) return
+      const current = activeFavoriteMeta.value
+      if (!current || favoriteSubscribePending.value) return
+      favoriteSubscribeFeedback.value = ''
+      favoriteSubscribeRequiresLogin.value = false
+      favoriteFeedback.value = ''
+
+      if (authStore.status !== 'authenticated') {
+        favoriteSubscribeRequiresLogin.value = true
+        favoriteSubscribeFeedback.value = '请先登录后再订阅收藏夹'
+        return
+      }
+
+      const prev = favoriteSubscribed.value
+      const next = !prev
+      favoriteSubscribePending.value = true
+      favoriteSubscribed.value = next
+      favorites.value = favorites.value.map((item) =>
+        item.id === current.id ? { ...item, favState: next } : item,
+      )
+
+      try {
+        if (next) {
+          await services.cloudFavorites.subscribe(current.id)
+        } else {
+          await services.cloudFavorites.unsubscribe(current.id)
+        }
+        cloudFavoriteStore.markStale()
+        favoriteFeedback.value = next ? '已订阅该收藏夹' : '已取消订阅'
+      } catch (caught) {
+        favoriteSubscribed.value = prev
+        favorites.value = favorites.value.map((item) =>
+          item.id === current.id ? { ...item, favState: prev } : item,
+        )
+        const appError = caught instanceof AppError ? caught : new AppError('UNEXPECTED_ERROR', true)
+        if (appError.code === 'AUTH_REQUIRED') {
+          favoriteSubscribeRequiresLogin.value = true
+          favoriteSubscribeFeedback.value = '请先登录后再订阅收藏夹'
+        } else {
+          favoriteSubscribeFeedback.value = next ? '订阅失败，请重试' : '取消订阅失败，请重试'
+        }
+      } finally {
+        favoriteSubscribePending.value = false
+      }
     },
     refreshDynamics: () => loadDynamics({ refresh: true }),
     retryDynamics: () => loadDynamics({ refresh: dynamics.value.length > 0 }),
@@ -565,6 +870,7 @@ export function useSpacePage(
       const found =
         videos.value.find((item) => item.videoId === videoId)
         ?? collectionArchives.value.find((item) => item.videoId === videoId)
+        ?? favoriteResources.value.find((item) => (item.bvid || item.videoId) === videoId || item.videoId === videoId)
       if (found) {
         mediaStore.remember({
           mediaKey: found.videoId,
@@ -698,6 +1004,38 @@ export function useSpacePage(
         }
       : null
 
+    const favoriteViews: SpaceFavoriteFolderCardView[] = favorites.value.map((item) => ({
+      id: item.id,
+      mid: item.mid,
+      title: item.title,
+      intro: item.intro?.trim() ?? '',
+      coverUrl: item.coverId ?? '',
+      mediaCount: item.mediaCount,
+      isSubscribed: Boolean(item.favState),
+    }))
+
+    const activeFavorite: SpaceFavoriteDetailView | null = activeFavoriteMeta.value
+      ? {
+          id: activeFavoriteMeta.value.id,
+          mid: activeFavoriteMeta.value.mid,
+          title: activeFavoriteMeta.value.title,
+          intro: favoriteIntro.value,
+          mediaCount: favoriteResourcesTotal.value || activeFavoriteMeta.value.mediaCount,
+          isSubscribed: favoriteSubscribed.value,
+          subscribePending: favoriteSubscribePending.value,
+          subscribeFeedback: favoriteSubscribeFeedback.value,
+          subscribeRequiresLogin: favoriteSubscribeRequiresLogin.value,
+          status: favoriteResourcesStatus.value,
+          items: favoriteResources.value.map((item) => ({
+            ...mapVideoView(item),
+            videoId: item.bvid || item.videoId,
+          })),
+          hasMore: favoriteResourcesHasMore.value,
+          loadingMore: favoriteResourcesLoadingMore.value,
+          error: favoriteResourcesError.value,
+        }
+      : null
+
     return {
       mid: midRef.value,
       isSelf: isSelf.value,
@@ -726,6 +1064,14 @@ export function useSpacePage(
       collectionsError: collectionsError.value,
       activeCollection,
       collectionFeedback: collectionFeedback.value,
+      favoritesStatus: favoritesStatus.value,
+      favorites: favoriteViews,
+      favoritesHasMore: favoritesHasMore.value,
+      favoritesLoadingMore: favoritesLoadingMore.value,
+      favoritesPrivacyHidden: favoritesPrivacyHidden.value,
+      favoritesError: favoritesError.value,
+      activeFavorite,
+      favoriteFeedback: favoriteFeedback.value,
       dynamicsStatus: dynamicsStatus.value,
       dynamics: dynamics.value,
       dynamicsHasMore: dynamicsHasMore.value,

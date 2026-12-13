@@ -59,6 +59,8 @@ const props = withDefaults(
     resumePositionMs?: number | null
     resumeLabel?: string
     activePartId?: string
+    focusRpid?: number | null
+    focusRootRpid?: number | null
   }>(),
   {
     preview: null,
@@ -77,6 +79,8 @@ const props = withDefaults(
     resumePositionMs: null,
     resumeLabel: '',
     activePartId: '',
+    focusRpid: null,
+    focusRootRpid: null,
   },
 )
 
@@ -105,6 +109,7 @@ const emit = defineEmits<{
   searchTag: [tagName: string]
   relationChange: [relation: VideoRelationModel, stats: VideoStatsModel | null]
   pgcFollowChange: [following: boolean]
+  clearFocusComment: []
 }>()
 
 const blocklistStore = useBlocklistStore()
@@ -271,7 +276,8 @@ const streamBlockNotice = computed<{
   return null
 })
 
-const showComments = computed(() => settingsStore.showComments)
+const hasCommentFocus = computed(() => Boolean(props.focusRpid || props.focusRootRpid))
+const showComments = computed(() => settingsStore.showComments || hasCommentFocus.value)
 const showRelated = computed(() => settingsStore.showRelated)
 const showSubtitles = computed(() => settingsStore.showSubtitles)
 const showResumePrompt = computed(() => settingsStore.showResumePrompt)
@@ -510,10 +516,11 @@ watch(
 
 function applyTabQuery(tabValue: unknown, shouldScroll = true) {
   const raw = Array.isArray(tabValue) ? tabValue[0] : tabValue
-  if (raw !== 'comments' || !showComments.value) return
+  const wantComments = (raw === 'comments' || hasCommentFocus.value) && showComments.value
+  if (!wantComments) return
   desktopSideTab.value = 'comments'
   mobileTab.value = 'comments'
-  if (!shouldScroll) return
+  if (!shouldScroll || hasCommentFocus.value) return
   void nextTick(() => {
     if (typeof document === 'undefined') return
     const commentEl = document.querySelector<HTMLElement>('.detail-page .comment-section')
@@ -530,7 +537,9 @@ watch(
   () => props.videoId,
   () => {
     const rawTab = route?.query?.tab
-    const wantComments = (Array.isArray(rawTab) ? rawTab[0] : rawTab) === 'comments' && showComments.value
+    const wantComments =
+      ((Array.isArray(rawTab) ? rawTab[0] : rawTab) === 'comments' || hasCommentFocus.value) &&
+      showComments.value
     mobileTabScrollTop.value = {}
     mobileTab.value = wantComments ? 'comments' : 'info'
     desktopSideTab.value = wantComments ? 'comments' : resolveDefaultDesktopTab()
@@ -546,6 +555,17 @@ if (route) {
     { immediate: true },
   )
 }
+
+watch(
+  hasCommentFocus,
+  (focused) => {
+    if (focused && showComments.value) {
+      desktopSideTab.value = 'comments'
+      mobileTab.value = 'comments'
+    }
+  },
+  { immediate: true },
+)
 
 function formatCompactTabCount(count: number): string {
   if (count >= 10_000) return `${(count / 10_000).toFixed(1).replace(/\.0$/, '')}万`
@@ -870,10 +890,14 @@ function handleTimestampSeek(ms: number) {
               :video-id="videoId"
               :aid="detail?.aid ?? null"
               :author-mid="detail?.authorId ?? null"
+              :focus-rpid="focusRpid"
+              :focus-root-rpid="focusRootRpid"
+              :force-show="hasCommentFocus"
               :hide-heading="showMobileTabBar"
               :comments-disabled="commentsDisabled"
               :defer-load="commentsDeferLoad"
               @seek="handleTimestampSeek"
+              @dismiss-focus="emit('clearFocusComment')"
             />
           </div>
 
@@ -980,11 +1004,15 @@ function handleTimestampSeek(ms: number) {
             :video-id="videoId"
             :aid="detail?.aid ?? null"
             :author-mid="detail?.authorId ?? null"
+            :focus-rpid="focusRpid"
+            :focus-root-rpid="focusRootRpid"
+            :force-show="hasCommentFocus"
             :hide-heading="showDesktopSideTabs"
             :hide-sort="showDesktopSideTabs"
             :comments-disabled="commentsDisabled"
-              :defer-load="commentsDeferLoad"
+            :defer-load="commentsDeferLoad"
             @seek="handleTimestampSeek"
+            @dismiss-focus="emit('clearFocusComment')"
           />
 
           <template v-else-if="desktopSideTab === 'browse' && hasDesktopBrowseContent">

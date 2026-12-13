@@ -1,10 +1,10 @@
-import { computed, reactive, ref } from 'vue'
+import { computed, getCurrentInstance, onBeforeUnmount, reactive, ref } from 'vue'
 import type { NativeServices } from '@/services/NativeServices'
 import { useAuthStore } from '@/stores/auth'
 import { useMediaStore } from '@/stores/media'
 import { useMessagesStore } from '@/stores/messages'
 import { AppError } from '@/types/app'
-import type { MessageItem, MessageKind, MessagesPage } from '@/types/messages'
+import type { MessageItem, MessageKind, MessagesPage, MessageTarget } from '@/types/messages'
 
 export type MessagesTabStatus = 'idle' | 'loading' | 'ready' | 'empty' | 'error'
 
@@ -38,6 +38,31 @@ function createBucket(): TabBucket {
   }
 }
 
+export interface ActiveDynamicDrawer {
+  oidStr: string
+  replyType: 11 | 17
+  rpid: number | null
+  rootRpid: number | null
+  title: string
+}
+
+export function isDynamicDrawerTarget(
+  target: MessageTarget | null | undefined,
+): target is MessageTarget & { oidStr: string; replyType: 11 | 17 } {
+  if (!target || target.kind !== 'dynamic') return false
+  const oidStr = target.oidStr?.trim() ?? ''
+  if (!/^\d+$/.test(oidStr)) return false
+  return target.replyType === 11 || target.replyType === 17
+}
+
+function buildDynamicDrawerTitle(item: MessageItem): string {
+  const raw = (item.target?.title?.trim() || item.sourceExcerpt?.trim() || '').replace(/\s+/g, ' ')
+  if (!raw) return '动态评论'
+  const chars = Array.from(raw)
+  const short = chars.length > 18 ? `${chars.slice(0, 18).join('')}…` : raw
+  return `评论 · ${short}`
+}
+
 export interface MessageRowView {
   id: number
   kind: MessageKind
@@ -67,6 +92,8 @@ export interface MessagesPageViewModel {
   loadingMore: boolean
   errorMessage: string | null
   loadMoreError: string | null
+  activeDynamicDrawer: ActiveDynamicDrawer | null
+  feedbackNotice: string
 }
 
 const KINDS: readonly MessageKind[] = ['reply', 'at', 'like', 'system']
@@ -81,6 +108,33 @@ export function useMessagesPage(
 
   const activeTab = ref<MessageKind>('reply')
   const authRequired = ref(false)
+  const activeDynamicDrawer = ref<ActiveDynamicDrawer | null>(null)
+  const feedbackNotice = ref('')
+  let feedbackTimer: ReturnType<typeof setTimeout> | null = null
+
+  function clearFeedbackNotice() {
+    feedbackNotice.value = ''
+    if (feedbackTimer !== null) {
+      clearTimeout(feedbackTimer)
+      feedbackTimer = null
+    }
+  }
+
+  function showFeedbackNotice(text: string) {
+    feedbackNotice.value = text
+    if (feedbackTimer !== null) clearTimeout(feedbackTimer)
+    feedbackTimer = setTimeout(() => {
+      feedbackNotice.value = ''
+      feedbackTimer = null
+    }, 4_000)
+  }
+
+  if (getCurrentInstance()) {
+    onBeforeUnmount(() => {
+      clearFeedbackNotice()
+      activeDynamicDrawer.value = null
+    })
+  }
   const tabUnread = reactive<Record<MessageKind, boolean>>({
     reply: false,
     at: false,
@@ -100,6 +154,8 @@ export function useMessagesPage(
 
   function resetAll() {
     authRequired.value = false
+    activeDynamicDrawer.value = null
+    clearFeedbackNotice()
     for (const kind of KINDS) {
       tabUnread[kind] = false
       const b = buckets[kind]
@@ -258,36 +314,76 @@ export function useMessagesPage(
       await requestTab(activeTab.value, { refresh: bucket.items.length > 0 })
     },
     openMessage(item: MessageItem) {
-      if (item.target?.bvid) {
-        if (item.target.coverUrl || item.target.title) {
+      const target = item.target
+      // Branch 1: Video / PGC notification -> /video/:id?tab=comments&rpid=...(&root=...)
+      if (target?.bvid && target.kind !== 'other') {
+        activeDynamicDrawer.value = null
+        clearFeedbackNotice()
+        if (target.coverUrl || target.title) {
           mediaStore.remember({
-            mediaKey: item.target.bvid,
-            title: item.target.title,
+            mediaKey: target.bvid,
+            title: target.title,
             authorName: item.actorName,
-            coverUrl: item.target.coverUrl ?? '',
+            coverUrl: target.coverUrl ?? '',
           })
         }
         const query: Record<string, string> = { tab: 'comments' }
-        if (item.target.rpid) {
-          query.rpid = String(item.target.rpid)
+        if (target.rpid && target.rpid > 0) {
+          query.rpid = String(target.rpid)
+        }
+        if (target.rootRpid && target.rootRpid > 0 && target.rootRpid !== target.rpid) {
+          query.root = String(target.rootRpid)
         }
         navigate({
-          path: `/video/${encodeURIComponent(item.target.bvid)}`,
+          path: `/video/${encodeURIComponent(target.bvid)}`,
           query,
         })
         return
       }
+
+      // Branch 2: Dynamic comment notification -> in-place UiDrawer + CommentSection
+      if (isDynamicDrawerTarget(target)) {
+        clearFeedbackNotice()
+        activeDynamicDrawer.value = {
+          oidStr: target.oidStr.trim(),
+          replyType: target.replyType,
+          rpid: target.rpid && target.rpid > 0 ? target.rpid : null,
+          rootRpid: target.rootRpid && target.rootRpid > 0 ? target.rootRpid : null,
+          title: buildDynamicDrawerTitle(item),
+        }
+        return
+      }
+
+      // Branch 3: Non-commentable content (article/other or dynamic without valid oid/type) -> honest feedback, never hijack to stranger's space
+      if (target) {
+        showFeedbackNotice('暂不支持站内查看该类型内容的原评论，可点击头像查看对方空间')
+        return
+      }
+
       if (item.actorMid) {
+        activeDynamicDrawer.value = null
         navigate(`/space/${encodeURIComponent(item.actorMid)}`)
       }
+    },
+    closeDynamicDrawer() {
+      activeDynamicDrawer.value = null
+    },
+    dismissFeedbackNotice() {
+      clearFeedbackNotice()
     },
     openActor(mid: string) {
       const trimmed = mid.trim()
       if (!trimmed) return
+      activeDynamicDrawer.value = null
       navigate(`/space/${encodeURIComponent(trimmed)}`)
     },
     goLogin() {
+      activeDynamicDrawer.value = null
       navigate('/login')
+    },
+    deactivate() {
+      activeDynamicDrawer.value = null
+      clearFeedbackNotice()
     },
   }
 
@@ -307,7 +403,7 @@ export function useMessagesPage(
       timeLabel: formatRelativeTime(item.time),
       targetCoverUrl: item.target?.coverUrl ?? null,
       targetTitle: item.target?.title ?? '',
-      clickable: Boolean(item.target?.bvid || item.actorMid),
+      clickable: Boolean((item.target?.bvid && item.target.kind !== 'other') || isDynamicDrawerTarget(item.target) || item.target?.kind === 'other' || (!item.target && item.actorMid)),
       raw: item,
     }))
 
@@ -322,6 +418,8 @@ export function useMessagesPage(
       loadingMore: bucket.loadingMore,
       errorMessage: bucket.error,
       loadMoreError: bucket.loadMoreError,
+      activeDynamicDrawer: activeDynamicDrawer.value,
+      feedbackNotice: feedbackNotice.value,
     }
   })
 
