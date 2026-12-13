@@ -225,6 +225,12 @@ function openRelatedVideo(video: VideoCardModel) {
   void router.push(`/video/${encodeURIComponent(video.videoId)}`)
 }
 
+function openVideoRef(targetVideoId: string) {
+  const id = targetVideoId.trim()
+  if (!id || id.toLowerCase() === props.videoId.toLowerCase()) return
+  void router.push(`/video/${encodeURIComponent(id)}`)
+}
+
 function openQueueItem(item: QueueItem, index: number) {
   if (index >= 0 && index < queueStore.items.length) {
     queueStore.currentIndex = index
@@ -311,6 +317,7 @@ function openSpace(mid: string) {
       @resume-watch="actions.resumeFromHistory"
       @dismiss-resume="actions.dismissResume"
       @open-video="openRelatedVideo"
+      @open-video-ref="openVideoRef"
       @open-queue-item="openQueueItem"
       @select-season-episode="openSeasonEpisode"
       @open-space="openSpace"

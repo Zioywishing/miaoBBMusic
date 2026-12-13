@@ -92,4 +92,45 @@ describe('parseCommentRichText', () => {
       { type: 'emote', text: '[星星眼]', url: 'https://i0.hdslb.com/star.png' },
     ])
   })
+
+  it('parses standalone BV/av references with strict word-boundary guards and upgrades Bilibili URLs to videoRef (Sprint 10 UXO #3)', () => {
+    expect(
+      parseCommentRichText('推荐看 BV1xx411c7mD 和 AV170001，但 save12345 与 ABV1xx411c7mD 不是视频号'),
+    ).toEqual([
+      { type: 'text', text: '推荐看 ' },
+      { type: 'videoRef', text: 'BV1xx411c7mD', videoId: 'BV1xx411c7mD' },
+      { type: 'text', text: ' 和 ' },
+      { type: 'videoRef', text: 'AV170001', videoId: 'av170001' },
+      { type: 'text', text: '，但 save12345 与 ABV1xx411c7mD 不是视频号' },
+    ])
+
+    // Bilibili video URL upgrades to in-app videoRef even when allowLinks is false
+    expect(
+      parseCommentRichText('原版：https://www.bilibili.com/video/BV1Ab411c7mD/?p=2&t=30。'),
+    ).toEqual([
+      { type: 'text', text: '原版：' },
+      { type: 'videoRef', text: 'BV1Ab411c7mD', videoId: 'BV1Ab411c7mD' },
+      { type: 'text', text: '。' },
+    ])
+  })
+
+  it('emits safe https/http links when allowLinks is true while blocking javascript/data/file protocols and trimming trailing punctuation', () => {
+    expect(
+      parseCommentRichText(
+        '曲谱下载 (https://example.com/score_(v2).pdf)，禁 javascript:alert(1) data:text/html,x file:///etc/passwd',
+        { allowLinks: true, allowVideoRefs: true },
+      ),
+    ).toEqual([
+      { type: 'text', text: '曲谱下载 (' },
+      {
+        type: 'link',
+        text: 'https://example.com/score_(v2).pdf',
+        href: 'https://example.com/score_(v2).pdf',
+      },
+      {
+        type: 'text',
+        text: ')，禁 javascript:alert(1) data:text/html,x file:///etc/passwd',
+      },
+    ])
+  })
 })

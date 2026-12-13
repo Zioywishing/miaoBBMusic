@@ -85,6 +85,7 @@ const emit = defineEmits<{
           <VideoTile
             v-for="item in group.items"
             :key="item.videoId"
+            :class="{ 'is-removing': model.removingId === item.videoId }"
             :video="item"
             :author-id="item.authorId"
             :progress-percent="item.progressPercent"
@@ -96,17 +97,6 @@ const emit = defineEmits<{
               <span class="position-meta">{{ item.positionLabel }}</span>
               <span v-if="item.watchedTimeLabel" class="meta-dot" aria-hidden="true">·</span>
               <span v-if="item.watchedTimeLabel" class="watched-time">{{ item.watchedTimeLabel }}</span>
-            </template>
-            <template #actions>
-              <UiButton
-                class="remove-history"
-                :loading="model.removingId === item.videoId"
-                :disabled="!!model.removingId || model.clearing"
-                :aria-label="`删除历史记录 ${item.title}`"
-                @click="emit('remove', item.videoId)"
-              >
-                <X v-if="model.removingId !== item.videoId" />
-              </UiButton>
             </template>
           </VideoTile>
         </div>
@@ -146,15 +136,9 @@ const emit = defineEmits<{
 .history-grid > :deep(.video-tile) { content-visibility: auto; contain-intrinsic-size: auto 16rem; overflow-clip-margin: 6px; }
 .history-skeleton { display: grid; gap: .6rem; min-width: 0; align-content: start; }
 .position-meta, .watched-time, .meta-dot { font-size: .72rem; color: var(--muted); font-variant-numeric: tabular-nums; }
-.remove-history { width: 2.5rem; min-width: 2.5rem; min-height: 2.5rem; padding: .5rem; background: var(--surface); background: color-mix(in srgb, var(--surface) 90%, transparent); color: var(--ink); border: 0; opacity: 0; transition: opacity var(--motion-duration) var(--motion-easing), background var(--motion-duration) var(--motion-easing); }
-.remove-history svg { width: 1rem; height: 1rem; }
-:deep(.video-tile:hover) .remove-history, :deep(.video-tile:focus-within) .remove-history, .remove-history:focus-visible { opacity: 1; }
+.history-grid > :deep(.video-tile.is-removing) { opacity: .42; pointer-events: none; }
 .dialog-copy { font-size: .88rem; color: var(--muted); line-height: 1.6; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: .5rem; margin-top: 1.5rem; }
-@media (hover: none), (pointer: coarse), (max-width: 600px) {
-  .remove-history { opacity: .82; }
-  .remove-history:hover, .remove-history:focus-visible, .remove-history:active { opacity: 1; }
-}
 @media (max-width: 600px) {
   .history-header { gap: .75rem; }
   .clear-btn { min-height: 2.75rem; }
@@ -163,6 +147,5 @@ const emit = defineEmits<{
   .history-grid { grid-template-columns: 1fr; gap: 1.25rem; }
   .history-grid > :deep(.video-tile) { contain-intrinsic-size: auto 5.5rem; }
   .history-skeleton { grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; align-items: start; }
-  .remove-history { width: 2.75rem; min-width: 2.75rem; min-height: 2.75rem; background: var(--surface); color: var(--ink); }
 }
 </style>

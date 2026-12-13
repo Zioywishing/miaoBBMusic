@@ -846,6 +846,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       session.positionMs = value.positionMs
       session.durationMs = value.durationMs || session.durationMs
       session.playing = value.state === 'playing'
+      session.rate = value.rate
     }
     if (!opening.value) {
       wanted.value = value.desired === 'playing'
@@ -1100,6 +1101,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     setPlaybackRate(value: number) {
       const clamped = Math.round(Math.max(0.5, Math.min(2, value)) * 100) / 100
       rate.value = clamped
+      if (store.session) store.session.rate = clamped
       showHudToast(`倍速 ${Number(clamped.toFixed(2))}×`)
       return action(() => services.player.rate(clamped))
     },
@@ -1741,10 +1743,13 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   }
 
   function dispatchMediaCommand(
-    command: 'play' | 'pause' | 'toggle' | 'next' | 'prev' | 'stop',
-    _source: 'session' | 'desktop',
+    command: 'play' | 'pause' | 'pauseNoisy' | 'toggle' | 'next' | 'prev' | 'stop',
+    _source: 'session' | 'desktop' | 'native',
   ) {
-    const group = command === 'play' || command === 'pause' || command === 'toggle' ? 'playback' : command
+    const group =
+      command === 'play' || command === 'pause' || command === 'pauseNoisy' || command === 'toggle'
+        ? 'playback'
+        : command
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
     if (group === lastMediaKeyGroup && now - lastMediaKeyAt < 250) return
     lastMediaKeyAt = now
@@ -1760,12 +1765,18 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
         if (snapshot.value?.state === 'idle') void bind(0)
         else void action(() => services.player.play())
       }
-    } else if (command === 'pause') {
+    } else if (command === 'pause' || command === 'pauseNoisy') {
       cancelAutoNext()
+      const wasPlaying = wanted.value
       wanted.value = false
       store.playbackIntent = false
       saveWatchHistory(true)
       if (!opening.value) void action(() => services.player.pause())
+      const isForeground =
+        !options.isBackground?.() && (typeof document === 'undefined' || !document.hidden)
+      if (command === 'pauseNoisy' && wasPlaying && isForeground) {
+        showHudToast('音频设备已断开，已暂停', 2_200)
+      }
     } else if (command === 'stop') {
       cancelAutoNext()
       wanted.value = false
@@ -1780,8 +1791,11 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   }
 
   function mediaCommand(command: MobileMediaCommand, positionMs?: number) {
-    if (command === 'seek' && positionMs !== undefined) void actions.seek(positionMs)
-    else if ((command === 'play' && !wanted.value) || ((command === 'pause' || command === 'stop') && wanted.value)) actions.togglePlayback()
+    if (command === 'seek') {
+      if (positionMs !== undefined && Number.isFinite(positionMs)) void actions.seek(positionMs)
+      return
+    }
+    dispatchMediaCommand(command, 'native')
   }
 
   onMounted(() => {

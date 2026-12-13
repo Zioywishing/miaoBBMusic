@@ -352,7 +352,7 @@ describe('CommandPalette, EditorialTabs & MiniPlayerBar v2', () => {
 
     const dialog = mount(ShortcutHelpDialog, { attachTo: document.body })
     expect(dialog.text()).toContain('播放控制')
-    expect(dialog.text()).toContain('唱练与队列')
+    expect(dialog.text()).toContain('播放与队列')
     expect(dialog.text()).toContain('导航与效率')
     expect(dialog.text()).toContain('桌面端小窗置顶')
     expect(dialog.text()).toContain('调整队列顺序')
@@ -423,9 +423,9 @@ describe('CommandPalette, EditorialTabs & MiniPlayerBar v2', () => {
 
     // Reopen & save scene
     await wrapper.get('[data-testid="scene-add-btn"]').trigger('click')
-    await wrapper.get('[data-testid="scene-save-form"] input').setValue('练唱预设')
+    await wrapper.get('[data-testid="scene-save-form"] input').setValue('夜间预设')
     await wrapper.get('[data-testid="scene-save-form"]').trigger('submit')
-    await vi.waitFor(() => expect(wrapper.text()).toContain('练唱预设'))
+    await vi.waitFor(() => expect(wrapper.text()).toContain('夜间预设'))
 
     const store = useAudioScenesStore(pinia)
     expect(store.items).toHaveLength(1)
@@ -472,5 +472,37 @@ describe('CommandPalette, EditorialTabs & MiniPlayerBar v2', () => {
     await wrapper.get(`[data-testid="scene-delete-${savedId}"]`).trigger('click')
     await vi.waitFor(() => expect(store.items.some((s) => s.id === savedId)).toBe(false))
     wrapper.unmount()
+  })
+
+  it('routes 关于与诊断 command cleanly to /settings?section=diagnostics (UXO #4)', () => {
+    const navigated: Array<string | { path: string; query?: Record<string, string> }> = []
+    const items = filterCommands(
+      buildCommandItems({
+        query: '诊断',
+        currentPath: '/home',
+        themeMode: 'light',
+        hasSession: false,
+        playing: false,
+        canNext: false,
+        audioFocusMode: false,
+        danmakuEnabled: false,
+        subtitleEnabled: false,
+        sleepTimerMode: 'off',
+        sleepTimerFormatted: '',
+        navigate: (to) => navigated.push(to),
+        setThemeMode: vi.fn(),
+        togglePlayback: vi.fn(),
+        playNext: vi.fn(),
+        toggleAudioFocus: vi.fn(),
+        toggleDanmaku: vi.fn(),
+        toggleSubtitles: vi.fn(),
+        selectSleepTimer: vi.fn(),
+        openPlugins: vi.fn(),
+      }),
+      '诊断',
+    )
+    expect(items[0]!.id).toBe('help:diagnostics')
+    items[0]!.run()
+    expect(navigated[0]).toEqual({ path: '/settings', query: { section: 'diagnostics' } })
   })
 })

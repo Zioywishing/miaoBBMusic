@@ -168,7 +168,7 @@ function submitBookmark() {
 
     <div class="speed-section">
       <div class="speed-stepper-row">
-        <span class="section-label">练唱倍速</span>
+        <span class="section-label">播放倍速</span>
         <div class="speed-stepper" role="group" aria-label="倍速微调">
           <button
             type="button"
@@ -221,7 +221,7 @@ function submitBookmark() {
 
     <div class="bookmark-section">
       <div class="section-head">
-        <span class="section-label">练唱书签</span>
+        <span class="section-label">片段书签</span>
         <span class="bookmark-count">{{ sortedBookmarks.length }}/50</span>
       </div>
 
@@ -232,7 +232,7 @@ function submitBookmark() {
           class="bookmark-input"
           maxlength="40"
           placeholder="片段名，如 副歌（留空自动命名）"
-          aria-label="练唱书签名称"
+          aria-label="片段书签名称"
           :disabled="bookmarkSaving"
           @keydown.stop
         />
@@ -244,11 +244,11 @@ function submitBookmark() {
           {{ bookmarkSaving ? '保存中' : '保存' }}
         </button>
       </form>
-      <p v-else class="bookmark-hint">设定 A-B 区间后可保存常用练唱片段</p>
+      <p v-else class="bookmark-hint">设定 A-B 区间后可保存常用片段</p>
 
       <p v-if="bookmarkError" class="bookmark-error" role="alert">{{ bookmarkError }}</p>
 
-      <div v-if="sortedBookmarks.length" class="bookmark-list" role="list" aria-label="已保存练唱书签">
+      <div v-if="sortedBookmarks.length" class="bookmark-list" role="list" aria-label="已保存片段书签">
         <div
           v-for="bm in sortedBookmarks"
           :key="bm.id"

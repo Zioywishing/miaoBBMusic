@@ -9,6 +9,7 @@ import type {
   CommentItemDto,
   CoreSnapshotDto,
   DanmakuItemDto,
+  DiagnosticsSummaryDto,
   EnrichedSearchPageDto,
   FollowingUpDto,
   FollowingVideoItemDto,
@@ -49,6 +50,7 @@ import {
   type AudioScene,
   type AudioSceneNode,
   type AudioSceneSaveInput,
+  type DiagnosticsSummary,
   type AuthState,
   type FavoriteTreeNode,
   type FavoriteVideoModel,
@@ -481,6 +483,28 @@ function mapAudioSceneNode(dto: AudioSceneNodeDto): AudioSceneNode {
     nodeId: dto.nodeId,
     ...(dto.parameters ? { parameters: { ...dto.parameters } } : {}),
     ...(dto.configuration ? { configuration: { ...dto.configuration } } : {}),
+  }
+}
+
+function mapDiagnosticsSummary(dto: DiagnosticsSummaryDto): DiagnosticsSummary {
+  return {
+    appName: dto.appName || 'MiaoMusic',
+    appVersion: dto.appVersion || '1.0.0',
+    platform: dto.platform || 'browser',
+    storageBytes: Math.max(0, Number(dto.storageBytes) || 0),
+    counts: {
+      folders: Math.max(0, Number(dto.counts?.folders) || 0),
+      favoriteVideos: Math.max(0, Number(dto.counts?.favoriteVideos) || 0),
+      watchHistory: Math.max(0, Number(dto.counts?.watchHistory) || 0),
+      bookmarks: Math.max(0, Number(dto.counts?.bookmarks) || 0),
+      audioScenes: Math.max(0, Number(dto.counts?.audioScenes) || 0),
+      localLyrics: Math.max(0, Number(dto.counts?.localLyrics) || 0),
+    },
+    plugins: (dto.plugins ?? []).map((plugin) => ({
+      name: String(plugin.name ?? ''),
+      version: String(plugin.version ?? ''),
+      enabled: Boolean(plugin.enabled),
+    })),
   }
 }
 
@@ -936,6 +960,11 @@ export class NativeServices {
           items: dto.items.map(mapAudioScene),
         }
       }),
+  }
+
+  readonly diagnostics = {
+    summary: (): Promise<DiagnosticsSummary> =>
+      this.#call(async () => mapDiagnosticsSummary(await this.#transport.request('diagnostics.summary', {}))),
   }
 
   readonly bookmarks = {

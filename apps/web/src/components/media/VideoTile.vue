@@ -73,7 +73,6 @@ const resolvedProgress = computed(() => {
   if (!Number.isFinite(raw) || raw <= 0) return 0
   return Math.min(100, Math.max(0, raw))
 })
-const hasMenuRemove = computed(() => Boolean(props.menuRemoveLabel.trim()))
 const resolvedRank = computed<number | null>(() => {
   const raw = props.rank ?? props.rankIndex
   return typeof raw === 'number' && Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : null
@@ -143,7 +142,6 @@ function handleMenuArrowDown(event: KeyboardEvent) {
 <template>
   <article
     class="video-tile"
-    :class="{ 'has-actions': !!$slots.actions, 'has-menu-remove': hasMenuRemove }"
     data-testid="video-card"
     @click="open"
   >
@@ -193,7 +191,6 @@ function handleMenuArrowDown(event: KeyboardEvent) {
       </div>
       <div v-if="$slots.meta" class="tile-meta"><slot name="meta" /></div>
     </div>
-    <div v-if="$slots.actions" class="tile-actions" @click.stop><slot name="actions" /></div>
   </article>
 </template>
 <style scoped>
@@ -236,7 +233,6 @@ function handleMenuArrowDown(event: KeyboardEvent) {
 .meta-dot { flex-shrink: 0; color: var(--muted); }
 .meta-stat { font-size: .74rem; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; flex-shrink: 0; }
 .tile-meta { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem; font-size: .72rem; color: var(--muted); font-variant-numeric: tabular-nums; }
-.tile-actions { position: absolute; right: .25rem; top: .25rem; }
 @media (max-width: 600px) {
   .video-tile { display: grid; grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; align-items: start; contain-intrinsic-size: auto 5.5rem; }
   .caption { padding-top: .05rem; gap: .25rem; }
@@ -244,11 +240,6 @@ function handleMenuArrowDown(event: KeyboardEvent) {
   .tile-menu-btn { width: 2.75rem; height: 2.75rem; min-width: 2.75rem; min-height: 2.75rem; margin: -.25rem 0 0 0; }
   .meta-row, .author-link, .author-name { font-size: .72rem; }
   .meta-stat { font-size: .7rem; }
-  .has-actions:not(.has-menu-remove) .caption { padding-right: 2.75rem; }
-  .tile-actions { top: auto; bottom: 0; right: 0; }
-}
-@media (max-width: 600px), (hover: none) {
-  .has-menu-remove .tile-actions { display: none; }
 }
 @media (max-width: 360px) {
   .video-tile { grid-template-columns: 6.5rem minmax(0, 1fr); gap: .6rem; }

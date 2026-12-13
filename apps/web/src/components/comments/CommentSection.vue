@@ -49,6 +49,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   seek: [ms: number]
+  openVideo: [videoId: string]
 }>()
 
 const services = useServices()
@@ -197,6 +198,13 @@ function goToLogin() {
 function openUserSpace(mid: string) {
   if (!mid) return
   void router?.push(`/space/${encodeURIComponent(mid)}`)
+}
+
+function openVideoRef(targetVideoId: string) {
+  const id = targetVideoId.trim()
+  if (!id || id.toLowerCase() === props.videoId.toLowerCase()) return
+  emit('openVideo', id)
+  void router?.push(`/video/${encodeURIComponent(id)}`)
 }
 
 function handleComposerFocusIn() {
@@ -995,6 +1003,7 @@ onBeforeUnmount(() => {
         @load-more-replies="handleLoadMoreReplies"
         @collapse-replies="handleCollapseReplies"
         @open-user="openUserSpace"
+        @open-video="openVideoRef"
         @preview-image="openLightbox($event)"
       />
 

@@ -224,7 +224,7 @@ export function useFavoritesPage(
         if (file.canceled || file.content === undefined) return
         const result = await services.library.importJson({ content: file.content, mode: 'merge' })
         const dupPart = result.skippedDuplicates > 0 ? `（跳过 ${result.skippedDuplicates} 条重复）` : ''
-        notice.value = `已导入 ${result.importedFolders} 个收藏夹、${result.importedVideos} 个视频、${result.importedBookmarks} 条练唱书签${dupPart}`
+        notice.value = `已导入 ${result.importedFolders} 个收藏夹、${result.importedVideos} 个视频、${result.importedBookmarks} 条片段书签${dupPart}`
       } catch (error) {
         if (error instanceof AppError && error.code === 'INVALID_BACKUP_FORMAT') {
           message.value = '备份文件格式无效，请选择 MiaoMusic 导出的 JSON 备份文件。'

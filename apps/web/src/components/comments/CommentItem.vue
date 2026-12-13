@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ChevronDown, ChevronUp, MessageSquare, ThumbsUp } from '@lucide/vue'
 import { parseCommentRichText } from '@/components/comments/richText'
+import { copyTextToClipboard } from '@/utils/clipboard'
 import { UiButton, UiInlineMessage, UiSkeleton } from '@/components/ui'
 import type { SubRepliesState } from '@/stores/comments'
 import type { CommentModel } from '@/types/comments'
@@ -60,10 +61,30 @@ const emit = defineEmits<{
   loadMoreReplies: [rootRpid: number]
   collapseReplies: [rootRpid: number]
   openUser: [mid: string]
+  openVideo: [videoId: string]
   previewImage: [payload: CommentImagePreviewRequest]
 }>()
 
 const avatarBroken = ref(false)
+const copyState = ref<'idle' | 'copied' | 'failed'>('idle')
+let copyTimer: ReturnType<typeof setTimeout> | null = null
+
+async function handleCopyComment() {
+  const ok = await copyTextToClipboard(props.comment.message)
+  copyState.value = ok ? 'copied' : 'failed'
+  if (copyTimer) clearTimeout(copyTimer)
+  copyTimer = setTimeout(() => {
+    copyState.value = 'idle'
+    copyTimer = null
+  }, 1_500)
+}
+
+onBeforeUnmount(() => {
+  if (copyTimer) {
+    clearTimeout(copyTimer)
+    copyTimer = null
+  }
+})
 watch(
   () => props.comment.memberAvatar,
   () => {
@@ -238,6 +259,16 @@ function formatRelativeTime(ctime: number): string {
           >
             {{ segment.text }}
           </button>
+          <button
+            v-else-if="segment.type === 'videoRef'"
+            type="button"
+            class="video-ref-jump"
+            :aria-label="`打开视频 ${segment.videoId}`"
+            data-testid="comment-video-ref"
+            @click="emit('openVideo', segment.videoId)"
+          >
+            {{ segment.text }}
+          </button>
         </template>
       </p>
 
@@ -280,6 +311,19 @@ function formatRelativeTime(ctime: number): string {
           <MessageSquare />
           <span>回复</span>
         </button>
+        <button
+          type="button"
+          class="action-btn copy-btn"
+          :class="{ 'is-copied': copyState === 'copied', 'is-copy-failed': copyState === 'failed' }"
+          aria-label="复制评论内容"
+          data-testid="comment-copy-btn"
+          @click="handleCopyComment"
+        >
+          <span>{{ copyState === 'copied' ? '已复制' : copyState === 'failed' ? '复制失败' : '复制' }}</span>
+        </button>
+        <span class="sr-only" role="status" aria-live="polite">
+          {{ copyState === 'copied' ? '已复制评论' : copyState === 'failed' ? '复制评论失败' : '' }}
+        </span>
         <template v-if="canDelete">
           <button
             v-if="!confirmDeleteOpen"
@@ -364,6 +408,7 @@ function formatRelativeTime(ctime: number): string {
           @update:reply-draft="emit('update:replyDraft', $event)"
           @submit-reply="emit('submitReply')"
           @open-user="emit('openUser', $event)"
+          @open-video="emit('openVideo', $event)"
           @preview-image="emit('previewImage', $event)"
         />
 
@@ -577,6 +622,48 @@ function formatRelativeTime(ctime: number): string {
 .timestamp-jump:active:not(:disabled) {
   background: var(--soft);
   opacity: .78;
+}
+
+.video-ref-jump {
+  display: inline;
+  padding: .08rem .22rem;
+  border: 0;
+  border-radius: .2rem;
+  background: transparent;
+  color: var(--ink);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: .88em;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-decoration-color: var(--line);
+  text-underline-offset: .22em;
+  cursor: pointer;
+}
+
+.video-ref-jump:hover {
+  background: var(--soft);
+  text-decoration-color: var(--ink);
+}
+
+.video-ref-jump:active:not(:disabled) {
+  background: var(--soft);
+  opacity: .72;
+}
+
+.copy-btn {
+  min-width: 3.2em;
+  justify-content: center;
+}
+
+.copy-btn.is-copied {
+  color: var(--ink);
+  font-weight: 550;
+}
+
+.copy-btn.is-copy-failed {
+  color: var(--error, #b44137);
 }
 
 .comment-pictures {

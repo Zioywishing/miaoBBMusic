@@ -685,6 +685,8 @@ export class MockNativeTransport implements NativeTransport {
         return this.#audioScenesSave(payload as NativeMethodMap['audioScenes.save']['request']) as NativeMethodMap[M]['response']
       case 'audioScenes.remove':
         return this.#audioScenesRemove(payload as NativeMethodMap['audioScenes.remove']['request']) as NativeMethodMap[M]['response']
+      case 'diagnostics.summary':
+        return this.#diagnosticsSummary() as NativeMethodMap[M]['response']
       case 'bookmarks.list':
         return this.#bookmarksList(payload as NativeMethodMap['bookmarks.list']['request']) as NativeMethodMap[M]['response']
       case 'bookmarks.save':
@@ -1956,6 +1958,27 @@ export class MockNativeTransport implements NativeTransport {
     const before = this.#audioScenes.length
     this.#audioScenes = this.#audioScenes.filter((scene) => scene.id !== payload.id)
     return { removed: this.#audioScenes.length < before, items: clone(this.#audioScenes) }
+  }
+
+  #diagnosticsSummary(): NativeMethodMap['diagnostics.summary']['response'] {
+    const countFolders = (node: FavoriteNodeDto): number =>
+      node.children.reduce((acc, child) => acc + 1 + countFolders(child), 0)
+    const bookmarksCount = [...this.#bookmarks.values()].reduce((acc, list) => acc + list.length, 0)
+    return {
+      appName: 'MiaoMusic',
+      appVersion: '1.0.0',
+      platform: this.#snapshot.platform,
+      storageBytes: this.#snapshot.storage.totalBytes,
+      counts: {
+        folders: countFolders(this.#snapshot.favorites),
+        favoriteVideos: this.#snapshot.favoriteVideos.length,
+        watchHistory: this.#watchHistory.length,
+        bookmarks: bookmarksCount,
+        audioScenes: this.#audioScenes.length,
+        localLyrics: this.#localLyrics.size,
+      },
+      plugins: [],
+    }
   }
 
   #libraryExportJson(): NativeMethodMap['library.exportJson']['response'] {

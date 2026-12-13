@@ -8,18 +8,31 @@ export type CommentSegment =
   | { type: 'emote'; text: string; url: string }
   | { type: 'mention'; text: string; name: string }
   | { type: 'timestamp'; text: string; ms: number }
+  | { type: 'videoRef'; text: string; videoId: string }
+  | { type: 'link'; text: string; href: string }
 
-const URL_PREFIX = /^https?:\/\/[^\s\u3000]+/i
+export interface ParseRichTextOptions {
+  emotes?: Record<string, CommentEmoteInfo>
+  allowLinks?: boolean
+  allowVideoRefs?: boolean
+}
+
+const URL_PREFIX = /^https?:\/\/[^\s\u3000-\u303F\u4E00-\u9FFF\uFF00-\uFFEF<>"'“”‘’]+/i
+const TRAILING_PUNCT_RE = /[.,;:!?\]】》」』，。；：！？]+$/
+const BILI_HOST_RE = /^(?:www\.|m\.)?bilibili\.com$/i
+const BILI_VIDEO_PATH_RE = /^\/video\/(BV1[0-9A-Za-z]{9}|av[1-9]\d{3,11})(?:\/|$)/i
+const STANDALONE_BV_RE = /^(BV1[0-9A-Za-z]{9})(?![0-9A-Za-z_])/
+const STANDALONE_AV_RE = /^(av[1-9]\d{3,11})(?![0-9A-Za-z_])/i
 const THREE_PART_TIMESTAMP = /^(\d{1,2})[:：](\d{2})[:：](\d{2})/
 const TWO_PART_TIMESTAMP = /^(\d{1,3})[:：](\d{2})/
-const MENTION_BODY = /^[^\s\u3000:：,，.。!！?？;；()（）[\]【】<>《》"'“”‘’/\\|@#$%^&*+=~`]+/
+const MENTION_BODY = /^[^\s\u3000@:：,，.。!！?？;；()（）\[\]【】<>"']+/
 const ASCII_WORD_CHAR = /[A-Za-z0-9_]/
-const TIMESTAMP_BLOCKED_BEFORE = /[0-9A-Za-z./]/
-const TIMESTAMP_BLOCKED_AFTER = /[0-9A-Za-z.]/
+const TIMESTAMP_BLOCKED_BEFORE = /[A-Za-z0-9_.\/]/
+const TIMESTAMP_BLOCKED_AFTER = /[A-Za-z0-9_.]/
 const COLON_CHAR = /[:：]/
-const DIGIT_CHAR = /[0-9]/
+const DIGIT_CHAR = /\d/
 
-function pushText(segments: CommentSegment[], text: string): void {
+function pushText(segments: CommentSegment[], text: string) {
   if (!text) return
   const last = segments[segments.length - 1]
   if (last && last.type === 'text') {
@@ -29,8 +42,101 @@ function pushText(segments: CommentSegment[], text: string): void {
   }
 }
 
+function isParseOptions(
+  input?: Record<string, CommentEmoteInfo> | ParseRichTextOptions,
+): input is ParseRichTextOptions {
+  if (!input || typeof input !== 'object') return false
+  return 'allowLinks' in input || 'allowVideoRefs' in input || 'emotes' in input
+}
+
+function trimUrlCandidate(raw: string): string {
+  let candidate = raw
+  while (candidate.length > 0) {
+    const trimmed = candidate.replace(TRAILING_PUNCT_RE, '')
+    if (trimmed !== candidate) {
+      candidate = trimmed
+      continue
+    }
+    if (candidate.endsWith(')')) {
+      const opens = (candidate.match(/\(/g) ?? []).length
+      const closes = (candidate.match(/\)/g) ?? []).length
+      if (closes > opens) {
+        candidate = candidate.slice(0, -1)
+        continue
+      }
+    }
+    break
+  }
+  return candidate
+}
+
+function normalizeBilibiliId(raw: string): string {
+  if (/^bv/i.test(raw)) {
+    return `BV${raw.slice(2)}`
+  }
+  return raw.toLowerCase()
+}
+
+function matchUrl(
+  content: string,
+  pos: number,
+  allowLinks: boolean,
+  allowVideoRefs: boolean,
+): { rawLength: number; segment: CommentSegment } | null {
+  if (pos > 0 && ASCII_WORD_CHAR.test(content[pos - 1]!)) return null
+  const match = URL_PREFIX.exec(content.slice(pos))
+  if (!match) return null
+  const candidate = trimUrlCandidate(match[0])
+  if (!candidate) return null
+
+  let parsed: URL
+  try {
+    parsed = new URL(candidate)
+  } catch {
+    return { rawLength: candidate.length, segment: { type: 'text', text: candidate } }
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { rawLength: candidate.length, segment: { type: 'text', text: candidate } }
+  }
+
+  if (allowVideoRefs && BILI_HOST_RE.test(parsed.hostname)) {
+    const videoMatch = BILI_VIDEO_PATH_RE.exec(parsed.pathname)
+    if (videoMatch && videoMatch[1]) {
+      const videoId = normalizeBilibiliId(videoMatch[1])
+      return {
+        rawLength: candidate.length,
+        segment: { type: 'videoRef', text: videoId, videoId },
+      }
+    }
+  }
+
+  if (allowLinks) {
+    return {
+      rawLength: candidate.length,
+      segment: { type: 'link', text: candidate, href: parsed.href },
+    }
+  }
+
+  return { rawLength: candidate.length, segment: { type: 'text', text: candidate } }
+}
+
+function matchVideoRef(content: string, pos: number): { text: string; videoId: string } | null {
+  if (pos > 0 && ASCII_WORD_CHAR.test(content[pos - 1]!)) return null
+  const slice = content.slice(pos)
+  const bv = STANDALONE_BV_RE.exec(slice)
+  if (bv && bv[1]) {
+    return { text: bv[1], videoId: bv[1] }
+  }
+  const av = STANDALONE_AV_RE.exec(slice)
+  if (av && av[1]) {
+    return { text: av[1], videoId: av[1].toLowerCase() }
+  }
+  return null
+}
+
 function isValidTimestampStart(content: string, pos: number): boolean {
-  if (pos === 0) return true
+  if (pos <= 0) return true
   const prev = content[pos - 1]!
   if (TIMESTAMP_BLOCKED_BEFORE.test(prev)) return false
   if (COLON_CHAR.test(prev) && pos >= 2 && DIGIT_CHAR.test(content[pos - 2]!)) return false
@@ -121,9 +227,16 @@ function matchMention(content: string, pos: number): { text: string; name: strin
 
 export function parseCommentRichText(
   content: string,
-  emotes?: Record<string, CommentEmoteInfo>,
+  emotesOrOptions?: Record<string, CommentEmoteInfo> | ParseRichTextOptions,
 ): CommentSegment[] {
   if (!content) return []
+
+  const options = isParseOptions(emotesOrOptions)
+    ? emotesOrOptions
+    : { emotes: emotesOrOptions }
+  const emotes = options.emotes
+  const allowLinks = options.allowLinks === true
+  const allowVideoRefs = options.allowVideoRefs !== false
 
   const segments: CommentSegment[] = []
   let pos = 0
@@ -131,16 +244,21 @@ export function parseCommentRichText(
   while (pos < content.length) {
     const ch = content[pos]!
 
-    // Preserve URLs verbatim so ports, path numbers, and @handles inside URLs are never misparsed
+    // 1. URL-first precedence: upgrades bilibili.com/video/BV|av to videoRef, safely links https/http when allowLinks=true
     if (ch === 'h' || ch === 'H') {
-      const urlMatch = URL_PREFIX.exec(content.slice(pos))
-      if (urlMatch) {
-        pushText(segments, urlMatch[0])
-        pos += urlMatch[0].length
+      const urlHit = matchUrl(content, pos, allowLinks, allowVideoRefs)
+      if (urlHit) {
+        if (urlHit.segment.type === 'text') {
+          pushText(segments, urlHit.segment.text)
+        } else {
+          segments.push(urlHit.segment)
+        }
+        pos += urlHit.rawLength
         continue
       }
     }
 
+    // 2. Emote
     if (ch === '[') {
       const emote = matchEmote(content, pos, emotes)
       if (emote) {
@@ -150,6 +268,17 @@ export function parseCommentRichText(
       }
     }
 
+    // 3. Standalone BV / av video reference (word-boundary guarded!)
+    if (allowVideoRefs && (ch === 'B' || ch === 'a' || ch === 'A')) {
+      const refHit = matchVideoRef(content, pos)
+      if (refHit) {
+        segments.push({ type: 'videoRef', text: refHit.text, videoId: refHit.videoId })
+        pos += refHit.text.length
+        continue
+      }
+    }
+
+    // 4. @mention
     if (ch === '@') {
       const mention = matchMention(content, pos)
       if (mention) {
@@ -159,6 +288,7 @@ export function parseCommentRichText(
       }
     }
 
+    // 5. Timestamp
     if (DIGIT_CHAR.test(ch)) {
       const timestamp = matchTimestamp(content, pos)
       if (timestamp) {

@@ -122,7 +122,7 @@ describe('Sprint 5 Dev 3: Plugin-Agnostic Practice Studio, Desktop PiP, Media Ke
     expect(abPill.text()).toContain('A-B')
     expect(abPill.text()).toContain('×3')
     await view.get('[aria-label="管理区间循环"]').trigger('click')
-    expect(view.get('[role="dialog"]').attributes('aria-label')).toBe('唱练与工具')
+    expect(view.get('[role="dialog"]').attributes('aria-label')).toBe('扩展与工具')
     expect(view.classes()).toContain('has-split-panel')
     expect(view.emitted('updateStudioTab')?.slice(-1)[0]).toEqual(['loop'])
 

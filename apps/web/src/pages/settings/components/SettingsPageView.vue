@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { ChevronRight } from '@lucide/vue'
 import { RouterLink } from 'vue-router'
 import { UiAccordion, UiButton, UiSelect, UiSkeleton, UiSwitch } from '@/components/ui'
 import { SHORTCUT_GROUPS } from '@/pages/player/hooks/usePlayerShortcuts'
 import type { StorageRowView } from '@/pages/settings/types'
-import type { FeatureSwitchKey, MobileNavPosition, PreferredAudioQuality, PreferredVideoQuality, ThemeMode } from '@/types/app'
+import type { DiagnosticsSummary, FeatureSwitchKey, MobileNavPosition, PreferredAudioQuality, PreferredVideoQuality, ThemeMode } from '@/types/app'
+import { formatInstalledPluginsLine, formatLocalDataOverview, formatPlatformLabel } from '@/utils/diagnostics'
 
 const THEME_OPTIONS: ReadonlyArray<{ value: ThemeMode; label: string }> = [
   { value: 'system', label: '跟随系统' },
@@ -74,6 +75,11 @@ const props = withDefaults(defineProps<{
   preferredAudioQuality?: PreferredAudioQuality
   restoreQueueOnLaunch?: boolean
   showVideoChapters?: boolean
+  diagnosticsOpen?: boolean
+  diagnosticsLoading?: boolean
+  diagnosticsSummary?: DiagnosticsSummary | null
+  diagnosticsError?: string
+  diagnosticsCopyState?: 'idle' | 'copied' | 'error'
   busy?: boolean
   backupBusy?: 'export' | 'import' | ''
   backupMessage?: string
@@ -98,6 +104,11 @@ const props = withDefaults(defineProps<{
   preferredAudioQuality: 'auto',
   restoreQueueOnLaunch: false,
   showVideoChapters: false,
+  diagnosticsOpen: false,
+  diagnosticsLoading: false,
+  diagnosticsSummary: null,
+  diagnosticsError: '',
+  diagnosticsCopyState: 'idle',
   backupBusy: '',
   backupMessage: '',
   backupError: false,
@@ -118,6 +129,9 @@ const emit = defineEmits<{
   autoNext: [autoNext: boolean]
   resumePlayback: [resumePlayback: boolean]
   reload: []
+  toggleDiagnostics: [open: boolean]
+  copyDiagnostics: []
+  retryDiagnostics: []
 }>()
 
 const activeThemeMode = computed<ThemeMode>(() => props.themeMode ?? (props.followSystem ? 'system' : 'light'))
@@ -143,6 +157,29 @@ function isSwitchPending(key: FeatureSwitchKey): boolean {
   if (key === 'autoPlayNext') return Boolean(props.autoNextPending || props.pendingKeys[key])
   return Boolean(props.pendingKeys[key])
 }
+
+const diagnosticsRowRef = ref<HTMLElement>()
+const platformLabel = computed(() =>
+  props.diagnosticsSummary ? formatPlatformLabel(props.diagnosticsSummary.platform) : '',
+)
+const pluginsLabel = computed(() =>
+  props.diagnosticsSummary ? formatInstalledPluginsLine(props.diagnosticsSummary.plugins) : '',
+)
+const localDataLabel = computed(() =>
+  props.diagnosticsSummary ? formatLocalDataOverview(props.diagnosticsSummary) : '',
+)
+
+function scrollToDiagnostics() {
+  const el = diagnosticsRowRef.value
+  if (!el || typeof el.scrollIntoView !== 'function') return
+  const reduced =
+    typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  el.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' })
+}
+
+defineExpose({ scrollToDiagnostics })
 </script>
 <template>
   <section class="settings-page" aria-label="设置">
@@ -457,6 +494,7 @@ function isSwitchPending(key: FeatureSwitchKey): boolean {
           @change="value => emit('resumePlayback', value)"
         />
       </label>
+
     </section>
 
     <!-- 4. 插件与存储 -->
@@ -474,7 +512,7 @@ function isSwitchPending(key: FeatureSwitchKey): boolean {
       <div class="setting-row setting-row-backup">
         <span class="setting-label">
           <span>备份与迁移</span>
-          <small class="setting-hint">备份或合并导入本地收藏夹与练唱书签 (.miaomusic.json)</small>
+          <small class="setting-hint">备份或合并导入本地收藏夹与片段书签 (.miaomusic.json)</small>
         </span>
         <div class="row-control">
           <UiButton
@@ -518,6 +556,53 @@ function isSwitchPending(key: FeatureSwitchKey): boolean {
             {{ busy ? '清理中…' : '清理缓存' }}
           </UiButton>
         </div>
+      </div>
+
+      <div ref="diagnosticsRowRef" class="setting-accordion-row diagnostics-row" data-testid="settings-diagnostics-section">
+        <UiAccordion
+          label="关于与诊断"
+          :open="diagnosticsOpen"
+          @toggle="open => emit('toggleDiagnostics', Boolean(open))"
+        >
+          <div class="diag-body">
+            <UiSkeleton v-if="diagnosticsLoading && !diagnosticsSummary" :lines="4" />
+            <div v-else-if="diagnosticsError && !diagnosticsSummary" class="diag-error" role="alert">
+              <span>{{ diagnosticsError }}</span>
+              <UiButton class="text-button" @click="emit('retryDiagnostics')">重试</UiButton>
+            </div>
+            <template v-else-if="diagnosticsSummary">
+              <dl class="diag-list">
+                <div class="diag-item">
+                  <dt>应用版本</dt>
+                  <dd>{{ diagnosticsSummary.appName }} v{{ diagnosticsSummary.appVersion }}</dd>
+                </div>
+                <div class="diag-item">
+                  <dt>运行平台</dt>
+                  <dd>{{ platformLabel }}</dd>
+                </div>
+                <div class="diag-item">
+                  <dt>已安装插件{{ diagnosticsSummary.plugins.length ? `（${diagnosticsSummary.plugins.length}）` : '' }}</dt>
+                  <dd>{{ pluginsLabel }}</dd>
+                </div>
+                <div class="diag-item">
+                  <dt>本地数据概览</dt>
+                  <dd>{{ localDataLabel }}</dd>
+                </div>
+              </dl>
+              <div class="diag-footer">
+                <UiButton
+                  class="cache-btn diag-copy-btn"
+                  :class="{ 'is-error': diagnosticsCopyState === 'error' }"
+                  data-testid="copy-diagnostics-btn"
+                  @click="emit('copyDiagnostics')"
+                >
+                  {{ diagnosticsCopyState === 'copied' ? '已复制脱敏摘要' : diagnosticsCopyState === 'error' ? '复制失败' : '复制诊断摘要' }}
+                </UiButton>
+                <p class="diag-privacy-note">仅包含版本与本地统计，不含账号、Cookie 或私密路径</p>
+              </div>
+            </template>
+          </div>
+        </UiAccordion>
       </div>
     </section>
 
@@ -565,6 +650,20 @@ function isSwitchPending(key: FeatureSwitchKey): boolean {
 .cache-btn { font-size: .8rem; min-height: 2.5rem; padding: .35rem .75rem; }
 .backup-status { margin: 0; padding: .55rem 0; border-bottom: 1px solid var(--line); font-size: .78rem; color: var(--muted); line-height: 1.5; }
 .backup-status.is-error { color: var(--error, #b44137); }
+.diag-body { display: grid; gap: .85rem; padding: .25rem 0 .65rem; min-width: 0; }
+.diag-list { display: grid; margin: 0; min-width: 0; }
+.diag-item { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem 1.25rem; min-height: 2.4rem; padding: .45rem 0; border-top: 1px solid var(--line); font-size: .8rem; line-height: 1.5; min-width: 0; }
+.diag-item:first-child { border-top: 0; }
+.diag-item dt { color: var(--muted); flex-shrink: 0; white-space: nowrap; }
+.diag-item dd { margin: 0; color: var(--ink); text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; min-width: 0; }
+.diag-footer { display: grid; justify-items: start; gap: .45rem; padding-top: .25rem; }
+.diag-copy-btn.is-error { color: var(--error, #b44137); }
+.diag-privacy-note { margin: 0; font-size: .72rem; color: var(--muted); line-height: 1.5; }
+.diag-error { display: flex; align-items: center; justify-content: space-between; gap: .75rem; font-size: .8rem; color: var(--error, #b44137); }
+@media (max-width: 480px) {
+  .diag-item { flex-direction: column; align-items: flex-start; gap: .2rem; }
+  .diag-item dd { text-align: left; }
+}
 @media (max-width: 600px) {
   .settings-page { margin-top: 1rem; gap: 2rem; }
   .setting-row { min-height: 4.5rem; font-size: .86rem; }

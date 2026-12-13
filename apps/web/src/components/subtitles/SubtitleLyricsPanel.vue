@@ -1027,7 +1027,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-else-if="showLoginCta" class="lyrics-state" data-testid="subtitles-login-cta">
-      <p class="state-copy">登录后加载官方 / AI 字幕与歌词练唱</p>
+      <p class="state-copy">登录后加载官方 / AI 字幕与歌词</p>
       <div class="state-actions">
         <UiButton class="primary" @click="handleGoLogin">去登录</UiButton>
         <button

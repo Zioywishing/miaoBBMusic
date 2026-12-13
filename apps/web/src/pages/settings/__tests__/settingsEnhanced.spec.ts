@@ -211,4 +211,47 @@ describe('Enhanced Settings (Sprint 3.5 4-Group User-Control Hub)', () => {
     expect(page.vm.value.preferredAudioQuality).toBe('flac')
     expect(page.vm.value.message).toContain('保存失败')
   })
+
+  it('lazy-loads 关于与诊断 only on expand and copies redacted diagnostic summary (UXO #4)', async () => {
+    const services = await setup()
+    const diagSpy = vi.spyOn(services.diagnostics, 'summary')
+    const writeText = vi.fn(async (_text: string) => undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+
+    const page = useSettingsPage(services)
+    expect(page.vm.value.diagnosticsOpen).toBe(false)
+    expect(page.vm.value.diagnosticsSummary).toBeNull()
+    expect(diagSpy).not.toHaveBeenCalled()
+
+    page.actions.toggleDiagnostics(true)
+    await vi.waitFor(() => expect(page.vm.value.diagnosticsSummary).not.toBeNull())
+    expect(diagSpy).toHaveBeenCalledTimes(1)
+    expect(page.vm.value.diagnosticsSummary!.appVersion).toBe('1.0.0')
+
+    await page.actions.copyDiagnostics()
+    expect(writeText).toHaveBeenCalledTimes(1)
+    expect(writeText.mock.calls[0]![0]).toContain('MiaoMusic v1.0.0')
+    expect(page.vm.value.diagnosticsCopyState).toBe('copied')
+
+    const wrapper = mount(SettingsPageView, {
+      global: { stubs: { RouterLink: { template: '<a><slot /></a>' } } },
+      props: {
+        userName: '测试',
+        loggedIn: true,
+        message: '',
+        mediaStorage: { label: '播放缓存', sizeLabel: '12 MB', widthStyle: '40%' },
+        totalStorageLabel: '12 MB',
+        diagnosticsOpen: true,
+        diagnosticsSummary: page.vm.value.diagnosticsSummary,
+        diagnosticsCopyState: page.vm.value.diagnosticsCopyState,
+      },
+    })
+    expect(wrapper.find('[data-testid="settings-diagnostics-section"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('MiaoMusic v1.0.0')
+    expect(wrapper.text()).toContain('已复制脱敏摘要')
+    wrapper.unmount()
+  })
 })

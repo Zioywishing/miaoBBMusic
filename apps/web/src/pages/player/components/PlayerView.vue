@@ -424,7 +424,7 @@ const title = computed(() => {
     case 'hub':
       return '播放器设置'
     case 'studio':
-      return '唱练与工具'
+      return '扩展与工具'
     case 'plugins':
       return '音效与插件'
     case 'subtitles':
@@ -1578,14 +1578,14 @@ onBeforeUnmount(() => {
           </header>
 
           <div v-if="sidebar === 'hub'" class="hub-list">
-            <p class="hub-group-label">唱练工作台</p>
+            <p class="hub-group-label">工具</p>
             <button
               type="button"
               class="hub-row"
-              aria-label="唱练与工具"
+              aria-label="扩展与工具"
               @click="openStudio(activeStudioTab, undefined, true)"
             >
-              <span>唱练与工具</span>
+              <span>扩展与工具</span>
               <span class="hub-meta">{{ studioHubMeta }}</span>
               <ChevronRight />
             </button>
@@ -1604,7 +1604,7 @@ onBeforeUnmount(() => {
               <ChevronRight />
             </button>
 
-            <p class="hub-group-label">唱练与聆听</p>
+            <p class="hub-group-label">扩展与工具</p>
             <div class="hub-row hub-switch-row">
               <span>纯听省电模式</span>
               <UiSwitch
@@ -2109,7 +2109,7 @@ onBeforeUnmount(() => {
 .top-actions {
   display: flex;
   align-items: center;
-  gap: 0.25rem;
+  gap: 0.5rem;
   flex-shrink: 0;
 }
 

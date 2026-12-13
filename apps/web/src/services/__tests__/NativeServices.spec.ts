@@ -492,4 +492,16 @@ describe('NativeServices', () => {
     expect(imported.importedAudioScenes).toBe(1)
     expect((await services.audioScenes.list()).map((s) => s.name)).toEqual(['深夜听歌'])
   })
+
+  it('supports Sprint 10 redacted diagnostics.summary RPC with zero credential or path leaks', async () => {
+    const transport = new MockNativeTransport()
+    const services = new NativeServices(transport)
+
+    const summary = await services.diagnostics.summary()
+    expect(summary.appName).toBe('MiaoMusic')
+    expect(summary.appVersion).toBe('1.0.0')
+    expect(summary.counts.folders).toBeGreaterThanOrEqual(0)
+    expect(Array.isArray(summary.plugins)).toBe(true)
+    expect(JSON.stringify(summary)).not.toMatch(/SESSDATA|bili_jct|Cookie|\/home\//i)
+  })
 })

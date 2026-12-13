@@ -225,7 +225,7 @@ impl NativeHost {
                 "capabilities": [
                     "auth", "search", "favorites", "settings", "plugins",
                     "web-media-pipeline", "feed", "comments", "danmaku", "space", "history",
-                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters"
+                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics"
                 ],
             })),
             "app.getBootstrapSnapshot" => self.bootstrap(),
@@ -293,6 +293,7 @@ impl NativeHost {
             "audioScenes.list" => self.audio_scenes_list(),
             "audioScenes.save" => self.audio_scenes_save(&payload),
             "audioScenes.remove" => self.audio_scenes_remove(&payload),
+            "diagnostics.summary" => self.diagnostics_summary().await,
             "settings.update" => self.update_settings(&payload),
             "cache.clear" => self.clear_cache(),
             _ => Err(HostError::MethodNotFound),
@@ -2293,6 +2294,76 @@ impl NativeHost {
             .remove_audio_scene(id)
             .map_err(|error| HostError::Storage(error.to_string()))?;
         Ok(json!({ "removed": removed, "items": items }))
+    }
+
+    async fn diagnostics_summary(&self) -> Result<Value, HostError> {
+        // Strictly allowlisted privacy-safe summary: NEVER includes cookies, SESSDATA, tokens,
+        // user IDs, nicknames, raw User-Agent, or filesystem paths.
+        let storage_bytes = self.cache.size_bytes().unwrap_or(0);
+        let counts = self
+            .store
+            .lock()
+            .expect("storage lock poisoned")
+            .load_diagnostics_counts()
+            .map_err(|error| HostError::Storage(error.to_string()))?;
+        let plugins_raw = self.plugins.dispatch("plugins.list", json!({})).await.ok();
+        let plugins: Vec<Value> = plugins_raw
+            .as_ref()
+            .and_then(|value| value.get("items"))
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|entry| {
+                        let manifest = entry.get("manifest")?;
+                        let id = manifest.get("id").and_then(Value::as_str)?.trim();
+                        let name = manifest.get("name").and_then(Value::as_str)?.trim();
+                        let version = manifest.get("version").and_then(Value::as_str)?.trim();
+                        let enabled = entry
+                            .get("enabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if id.is_empty() || name.is_empty() {
+                            return None;
+                        }
+                        Some(json!({
+                            "id": id,
+                            "name": name,
+                            "version": version,
+                            "enabled": enabled,
+                        }))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let safe_platform: String = self
+            .config
+            .platform
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+            .take(32)
+            .collect();
+        let platform = if safe_platform.is_empty() {
+            "unknown"
+        } else {
+            safe_platform.as_str()
+        };
+        Ok(json!({
+            "appName": "MiaoMusic",
+            "appVersion": "1.0.0",
+            "platform": platform,
+            "arch": std::env::consts::ARCH,
+            "storageBytes": storage_bytes,
+            "counts": {
+                "folders": counts.folders,
+                "favoriteVideos": counts.favorite_videos,
+                "watchHistory": counts.watch_history,
+                "bookmarks": counts.bookmarks,
+                "audioScenes": counts.audio_scenes,
+                "localLyrics": counts.local_lyrics,
+            },
+            "plugins": plugins,
+        }))
     }
 
     fn update_settings(&self, payload: &Value) -> Result<Value, HostError> {

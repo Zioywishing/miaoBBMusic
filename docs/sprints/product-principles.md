@@ -77,3 +77,16 @@ MiaoMusic 的核心竞争力不是「把所有音效按钮塞进主应用」，�
 2. **次级与噪点功能一律默认关闭（Default-OFF = `false`）**：
    - 首页分区栏、搜索热搜/历史、弹幕、CC 字幕与歌词、自动连播、续播横幅、评论等级与 IP 属地标签，以及未来迭代新增的可选扩展入口（如「关注动态」导航项、「稍后再看」标签等），**开箱默认全部为关闭（`false`）**！
    - **真关闭（Zero DOM & Zero Network）**：当某项开关关闭时，不仅隐藏 UI，更必须做到**零多余 DOM 渲染、零按钮占位、零无谓网络请求**——让默认态的 MiaoMusic 轻盈如白纸、快如闪电，同时让需要这些功能的高级用户一键即开！
+
+---
+
+## Law 6: Neutral General-Purpose Bilibili Client Identity (v2.1 — Direct User Mandate)
+
+> **User Feedback (2026-12-13 11:20)**: The original vocal-separation module was only a small demo plugin — **MiaoMusic's core mission is to be a complete, rock-solid, minimalist cross-platform Bilibili client + general-purpose daily tools**, NOT a karaoke / singing-practice workstation!
+
+### Mandatory Permanent Rules (ALL Roles Enforce With Veto Power)
+1. **ZERO Karaoke / Singing-Practice Identity in Core**:
+   - Core UI, Settings, Shortcuts, Command Palette, and Core Rust/Web APIs MUST use neutral, general-purpose Bilibili terminology (`扩展与工具`, `播放倍速`, `片段书签`, `播放与队列`) — **NEVER** `唱练`, `练唱`, `K歌`, or `KTV`!
+   - Existing audio DSP plugins (`separation`, `pitch`, `equalizer`, `dynamics`, `reverb`) remain strictly optional plugins under `plugins/` with zero special prominence in Core; **DO NOT** build further karaoke/singing-practice features or audio DSP plugins unless explicitly requested by the user!
+2. **Roadmap Priority = Complete Bilibili Ecosystem + High-Frequency Daily Utilities**:
+   - Prioritize real everyday Bilibili capabilities across Desktop, Pad, and Phone: Long-press `2×` fast-forward, official `videoshot` scrub thumbnails, Video Tags click-to-search, full Comments (official emotes, UP-liked/pinned, `@reply` in sub-replies), full UP Space (collections, dynamic feed, stats), Following image/repost dynamics, Messages inbox, Danmaku appearance/filter settings, Content/UP blocklist, All-category rankings, Bilibili Live rooms, and offline cache/export.

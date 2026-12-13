@@ -26,6 +26,7 @@ export type CommandIconKey =
   | 'flame'
   | 'keyboard'
   | 'sliders'
+  | 'info'
 
 export interface CommandItem {
   id: string
@@ -240,13 +241,22 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
       hint: '?',
       run: () => ctx.openShortcuts?.(),
     },
+    {
+      id: 'help:diagnostics',
+      group: 'navigation',
+      groupLabel: '页面',
+      title: '关于与诊断',
+      keywords: ['about', 'diagnostics', 'version', 'info', '关于', '诊断', '版本', '信息'],
+      icon: 'info',
+      run: () => ctx.navigate({ path: '/settings', query: { section: 'diagnostics' } }),
+    },
   )
 
   if (ctx.hasSession) {
     items.push({
       id: 'playback:toggle',
       group: 'playback',
-      groupLabel: '播放与唱练',
+      groupLabel: '播放与工具',
       title: ctx.playing ? '暂停播放' : '继续播放',
       keywords: ['play', 'pause', 'toggle', '播放', '暂停'],
       icon: ctx.playing ? 'pause' : 'play',
@@ -258,7 +268,7 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
       items.push({
         id: 'playback:next',
         group: 'playback',
-        groupLabel: '播放与唱练',
+        groupLabel: '播放与工具',
         title: '播放下一首',
         keywords: ['next', 'skip', '下一首', '切歌'],
         icon: 'next',
@@ -269,7 +279,7 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
     items.push({
       id: 'playback:audio-focus',
       group: 'playback',
-      groupLabel: '播放与唱练',
+      groupLabel: '播放与工具',
       title: ctx.audioFocusMode ? '退出纯听模式' : '切换纯听模式',
       keywords: ['audio', 'focus', '纯听', '纯音频', '省电'],
       icon: 'headphones',
@@ -282,7 +292,7 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
       items.push({
         id: 'playback:danmaku',
         group: 'playback',
-        groupLabel: '播放与唱练',
+        groupLabel: '播放与工具',
         title: ctx.danmakuEnabled ? '关闭弹幕' : '开启弹幕',
         keywords: ['danmaku', 'dm', '弹幕'],
         icon: 'message',
@@ -295,7 +305,7 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
       items.push({
         id: 'playback:subtitles',
         group: 'playback',
-        groupLabel: '播放与唱练',
+        groupLabel: '播放与工具',
         title: ctx.subtitleEnabled ? '关闭 CC 字幕' : '开启 CC 字幕',
         keywords: ['subtitle', 'captions', 'cc', '字幕', '歌词'],
         icon: 'captions',
@@ -308,7 +318,7 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
       {
         id: 'playback:plugins',
         group: 'playback',
-        groupLabel: '播放与唱练',
+        groupLabel: '播放与工具',
         title: '打开音效插件',
         keywords: ['plugin', 'audio', 'effect', '音效', '插件', '声效'],
         icon: 'puzzle',
@@ -317,7 +327,7 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
       {
         id: 'playback:sleep-15',
         group: 'playback',
-        groupLabel: '播放与唱练',
+        groupLabel: '播放与工具',
         title: '定时关闭：15 分钟',
         keywords: ['sleep', 'timer', '15', '定时', '睡眠'],
         icon: 'clock',
@@ -326,7 +336,7 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
       {
         id: 'playback:sleep-30',
         group: 'playback',
-        groupLabel: '播放与唱练',
+        groupLabel: '播放与工具',
         title: '定时关闭：30 分钟',
         keywords: ['sleep', 'timer', '30', '定时', '睡眠'],
         icon: 'clock',
@@ -335,7 +345,7 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
       {
         id: 'playback:sleep-60',
         group: 'playback',
-        groupLabel: '播放与唱练',
+        groupLabel: '播放与工具',
         title: '定时关闭：60 分钟',
         keywords: ['sleep', 'timer', '60', '定时', '睡眠'],
         icon: 'clock',
@@ -344,7 +354,7 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
       {
         id: 'playback:sleep-eot',
         group: 'playback',
-        groupLabel: '播放与唱练',
+        groupLabel: '播放与工具',
         title: '定时关闭：播完当前视频停止',
         keywords: ['sleep', 'timer', 'end', '播完', '当前', '定时'],
         icon: 'clock',
@@ -356,7 +366,7 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
       items.push({
         id: 'playback:sleep-eoq',
         group: 'playback',
-        groupLabel: '播放与唱练',
+        groupLabel: '播放与工具',
         title: '定时关闭：播完当前队列停止',
         keywords: ['sleep', 'timer', 'queue', 'end', '播完', '队列', '定时'],
         icon: 'clock',
@@ -368,7 +378,7 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
       items.push({
         id: 'playback:sleep-off',
         group: 'playback',
-        groupLabel: '播放与唱练',
+        groupLabel: '播放与工具',
         title: '取消定时关闭',
         keywords: ['sleep', 'timer', 'cancel', 'off', '取消', '关闭定时'],
         icon: 'clock',
@@ -382,7 +392,7 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
       items.push({
         id: 'playback:scene-bypass',
         group: 'playback',
-        groupLabel: '播放与唱练',
+        groupLabel: '播放与工具',
         title: '全部直通（关闭所有音效插件）',
         keywords: ['bypass', 'direct', 'scene', 'audio', '直通', '全部直通', '场景', '关闭音效'],
         icon: 'sliders',
@@ -395,7 +405,7 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
         items.push({
           id: `playback:scene:${scene.id}`,
           group: 'playback',
-          groupLabel: '播放与唱练',
+          groupLabel: '播放与工具',
           title: `声效场景：${scene.name}`,
           keywords: ['scene', 'audio', 'preset', '声效', '场景', scene.name],
           icon: 'sliders',

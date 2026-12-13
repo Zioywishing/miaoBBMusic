@@ -371,6 +371,30 @@ export interface AudioSceneDto {
   nodes: AudioSceneNodeDto[]
 }
 
+export interface DiagnosticPluginDto {
+  name: string
+  version: string
+  enabled: boolean
+}
+
+export interface DiagnosticsCountsDto {
+  folders: number
+  favoriteVideos: number
+  watchHistory: number
+  bookmarks: number
+  audioScenes: number
+  localLyrics: number
+}
+
+export interface DiagnosticsSummaryDto {
+  appName: string
+  appVersion: string
+  platform: string
+  storageBytes: number
+  counts: DiagnosticsCountsDto
+  plugins: DiagnosticPluginDto[]
+}
+
 export interface SubtitleCueDto {
   index: number
   fromMs: number
@@ -706,6 +730,12 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'audioScenes.remove': {
     request: { id: string }
     response: { removed: boolean; items: AudioSceneDto[] }
+  }
+
+  // Redacted Diagnostics Summary
+  'diagnostics.summary': {
+    request: Record<string, never>
+    response: DiagnosticsSummaryDto
   }
 
   // Persistent per-video Practice A-B Bookmarks

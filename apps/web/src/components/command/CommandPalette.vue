@@ -11,6 +11,7 @@ import {
   History,
   Keyboard,
   Home,
+  Info,
   MessageSquare,
   Monitor,
   Moon,
@@ -64,6 +65,7 @@ const ICONS: Record<CommandIconKey, Component> = {
   flame: Flame,
   keyboard: Keyboard,
   sliders: SlidersHorizontal,
+  info: Info,
 }
 
 const props = withDefaults(

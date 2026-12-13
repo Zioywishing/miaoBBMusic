@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { X } from '@lucide/vue'
 import VideoTile from '@/components/media/VideoTile.vue'
 import { UiButton, UiSkeleton, UiSpinner } from '@/components/ui'
 import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
@@ -97,6 +96,7 @@ const pullFillStyle = computed(() => ({
                 <VideoTile
                   v-for="item in group.items"
                   :key="item.videoId"
+                  :class="{ 'is-removing': model.removingId === item.videoId }"
                   :video="item"
                   :author-id="item.authorId"
                   :progress-percent="item.progressPercent"
@@ -108,17 +108,6 @@ const pullFillStyle = computed(() => ({
                     <span class="position-meta">{{ item.positionLabel }}</span>
                     <span v-if="item.watchedTimeLabel" class="meta-dot" aria-hidden="true">·</span>
                     <span v-if="item.watchedTimeLabel" class="watched-time">{{ item.watchedTimeLabel }}</span>
-                  </template>
-                  <template #actions>
-                    <UiButton
-                      class="remove-history"
-                      :loading="model.removingId === item.videoId"
-                      :disabled="!!model.removingId"
-                      :aria-label="`删除云端历史 ${item.title}`"
-                      @click="emit('remove', item.videoId)"
-                    >
-                      <X v-if="model.removingId !== item.videoId" />
-                    </UiButton>
                   </template>
                 </VideoTile>
               </div>
@@ -160,25 +149,17 @@ const pullFillStyle = computed(() => ({
 .cloud-history-grid > :deep(.video-tile) { content-visibility: auto; contain-intrinsic-size: auto 16rem; }
 .history-skeleton { display: grid; gap: .6rem; min-width: 0; align-content: start; }
 .position-meta, .watched-time, .meta-dot { font-size: .72rem; color: var(--muted); font-variant-numeric: tabular-nums; }
-.remove-history { width: 2.5rem; min-width: 2.5rem; min-height: 2.5rem; padding: .5rem; background: var(--surface); background: color-mix(in srgb, var(--surface) 90%, transparent); color: var(--ink); border: 0; opacity: 0; transition: opacity var(--motion-duration) var(--motion-easing), background var(--motion-duration) var(--motion-easing); }
-.remove-history svg { width: 1rem; height: 1rem; }
-:deep(.video-tile:hover) .remove-history, :deep(.video-tile:focus-within) .remove-history, .remove-history:focus-visible { opacity: 1; }
-.remove-history:active:not(:disabled) { background: var(--soft); opacity: .78; }
+.cloud-history-grid > :deep(.video-tile.is-removing) { opacity: .42; pointer-events: none; }
 .infinite-sentinel { height: 1px; width: 100%; pointer-events: none; }
 .feed-loading { display: flex; align-items: center; justify-content: center; height: 2rem; padding: .5rem 0; }
 .feed-spinner { width: .875rem; height: .875rem; border-width: 1.5px; color: var(--muted); opacity: .7; }
 .feed-end { text-align: center; padding: 1.25rem 0 .5rem; font-size: .74rem; color: var(--muted); }
-@media (hover: none), (pointer: coarse), (max-width: 600px) {
-  .remove-history { opacity: .82; }
-  .remove-history:hover, .remove-history:focus-visible, .remove-history:active { opacity: 1; }
-}
 @media (max-width: 600px) {
   .cloud-history-content { gap: 1.15rem; }
   .login-cta, .retry-btn, .retry-inline { min-height: 2.75rem; }
   .cloud-history-grid { grid-template-columns: 1fr; gap: 1.25rem; }
   .cloud-history-grid > :deep(.video-tile) { contain-intrinsic-size: auto 5.5rem; }
   .history-skeleton { grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; align-items: start; }
-  .remove-history { width: 2.75rem; min-width: 2.75rem; min-height: 2.75rem; background: var(--surface); color: var(--ink); }
 }
 @media (prefers-reduced-motion: reduce) {
   .pull-indicator { position: static; height: auto; }

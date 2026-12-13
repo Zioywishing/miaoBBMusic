@@ -1,4 +1,4 @@
-import { computed, ref } from 'vue'
+import { computed, getCurrentInstance, onBeforeUnmount, ref } from 'vue'
 import { openTextFile, saveTextFile } from '@/hybrid/FileTransfer'
 import type { NativeServices } from '@/services/NativeServices'
 import { useAuthStore } from '@/stores/auth'
@@ -6,7 +6,9 @@ import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { useStorageStore } from '@/stores/storage'
 import { useSubtitlesStore } from '@/stores/subtitles'
-import { AppError, type FeatureSwitchKey, type MobileNavPosition, type PreferredAudioQuality, type PreferredVideoQuality, type ThemeMode } from '@/types/app'
+import { AppError, type DiagnosticsSummary, type FeatureSwitchKey, type MobileNavPosition, type PreferredAudioQuality, type PreferredVideoQuality, type ThemeMode } from '@/types/app'
+import { copyTextToClipboard } from '@/utils/clipboard'
+import { formatDiagnosticSummary } from '@/utils/diagnostics'
 
 export function useSettingsPage(services: NativeServices, navigate: (path: string) => void = () => undefined) {
   const settingsStore = useSettingsStore()
@@ -28,6 +30,23 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
   const backupBusy = ref<'export' | 'import' | ''>('')
   const backupMessage = ref('')
   const backupError = ref(false)
+  const diagnosticsOpen = ref(false)
+  const diagnosticsLoading = ref(false)
+  const diagnosticsSummary = ref<DiagnosticsSummary | null>(null)
+  const diagnosticsError = ref('')
+  const diagnosticsCopyState = ref<'idle' | 'copied' | 'error'>('idle')
+  let copyTimer: ReturnType<typeof setTimeout> | undefined
+
+  function clearCopyTimer() {
+    if (copyTimer !== undefined) {
+      clearTimeout(copyTimer)
+      copyTimer = undefined
+    }
+  }
+
+  if (getCurrentInstance()) {
+    onBeforeUnmount(clearCopyTimer)
+  }
 
   function setPending(key: string, value: boolean) {
     if (value) {
@@ -240,7 +259,7 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
         if (file.canceled || file.content === undefined) return
         const result = await services.library.importJson({ content: file.content, mode: 'merge' })
         const dupPart = result.skippedDuplicates > 0 ? `（跳过 ${result.skippedDuplicates} 条重复）` : ''
-        backupMessage.value = `已导入 ${result.importedFolders} 个收藏夹、${result.importedVideos} 个视频、${result.importedBookmarks} 条练唱书签${dupPart}`
+        backupMessage.value = `已导入 ${result.importedFolders} 个收藏夹、${result.importedVideos} 个视频、${result.importedBookmarks} 条片段书签${dupPart}`
       } catch (error) {
         backupError.value = true
         if (error instanceof AppError && error.code === 'INVALID_BACKUP_FORMAT') {
@@ -256,6 +275,47 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
     },
     login() {
       navigate('/login')
+    },
+    async loadDiagnostics(force = false) {
+      if (diagnosticsLoading.value) return
+      if (!force && diagnosticsSummary.value) return
+      diagnosticsLoading.value = true
+      diagnosticsError.value = ''
+      try {
+        diagnosticsSummary.value = await services.diagnostics.summary()
+      } catch {
+        diagnosticsError.value = '暂时无法读取诊断信息，请重试。'
+      } finally {
+        diagnosticsLoading.value = false
+      }
+    },
+    toggleDiagnostics(open: boolean) {
+      diagnosticsOpen.value = open
+      if (open && !diagnosticsSummary.value) {
+        void actions.loadDiagnostics()
+      }
+    },
+    openDiagnostics() {
+      diagnosticsOpen.value = true
+      void actions.loadDiagnostics()
+    },
+    async copyDiagnostics() {
+      if (!diagnosticsSummary.value) {
+        await actions.loadDiagnostics()
+      }
+      if (!diagnosticsSummary.value) return
+      clearCopyTimer()
+      const viewport = typeof window !== 'undefined' ? `${window.innerWidth}×${window.innerHeight}` : undefined
+      const payload = formatDiagnosticSummary(diagnosticsSummary.value, {
+        theme: settingsStore.settings.themeMode,
+        viewport,
+      })
+      const ok = await copyTextToClipboard(payload)
+      diagnosticsCopyState.value = ok ? 'copied' : 'error'
+      copyTimer = setTimeout(() => {
+        diagnosticsCopyState.value = 'idle'
+        copyTimer = undefined
+      }, 1_800)
     },
   }
 
@@ -303,6 +363,11 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
         preferredAudioQuality: s.preferredAudioQuality,
         restoreQueueOnLaunch: s.restoreQueueOnLaunch,
         showVideoChapters: s.showVideoChapters,
+        diagnosticsOpen: diagnosticsOpen.value,
+        diagnosticsLoading: diagnosticsLoading.value,
+        diagnosticsSummary: diagnosticsSummary.value,
+        diagnosticsError: diagnosticsError.value,
+        diagnosticsCopyState: diagnosticsCopyState.value,
         busy: busy.value,
         backupBusy: backupBusy.value,
         backupMessage: backupMessage.value,

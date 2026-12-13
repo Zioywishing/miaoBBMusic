@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ArrowLeft, Clock, X } from '@lucide/vue'
 import CommentSection from '@/components/comments/CommentSection.vue'
+import { parseCommentRichText } from '@/components/comments/richText'
 import MediaCover from '@/components/media/MediaCover.vue'
 import SubtitleLyricsPanel from '@/components/subtitles/SubtitleLyricsPanel.vue'
 import {
@@ -84,6 +85,7 @@ const emit = defineEmits<{
   resumeWatch: []
   dismissResume: []
   openVideo: [video: VideoCardModel]
+  openVideoRef: [videoId: string]
   openQueueItem: [item: QueueItem, index: number]
   selectSeasonEpisode: [episode: VideoSeasonEpisodeModel]
   openSpace: [mid: string]
@@ -192,6 +194,20 @@ function handleToggleChapterLoop(chapter: VideoChapter) {
   emit('loopLine', range)
 }
 
+const descriptionSegments = computed(() =>
+  props.detail?.description
+    ? parseCommentRichText(props.detail.description, { allowLinks: true, allowVideoRefs: true })
+    : [],
+)
+
+function handleDescriptionVideoRef(targetVideoId: string) {
+  const id = targetVideoId.trim()
+  if (!id) return
+  if (id.toLowerCase() === props.videoId.toLowerCase()) return
+  if (props.detail?.bvid && id.toLowerCase() === props.detail.bvid.toLowerCase()) return
+  emit('openVideoRef', id)
+}
+
 const isMultipart = computed(() => (props.detail?.parts.length ?? 0) > 1)
 const activePartNumber = computed(() => {
   const parts = props.detail?.parts ?? []
@@ -281,7 +297,8 @@ function handleTimestampSeek(ms: number) {
   if (!el || typeof window === 'undefined') return
   const rect = el.getBoundingClientRect()
   if (rect.top < 0 || rect.bottom > window.innerHeight) {
-    el.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    const reduced = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    el.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'nearest' })
   }
 }
 </script>
@@ -397,7 +414,32 @@ function handleTimestampSeek(ms: number) {
         <template v-if="isDesktop">
           <UiSkeleton v-if="status === 'loading'" class="detail-content-skeleton" :lines="4" />
           <UiAccordion v-else-if="detail?.description" class="description" label="简介">
-            <p>{{ detail.description }}</p>
+            <p class="description-body" data-testid="description-body">
+              <template v-for="(seg, idx) in descriptionSegments" :key="idx">
+                <button
+                  v-if="seg.type === 'timestamp'"
+                  type="button"
+                  class="rich-inline-btn is-timestamp"
+                  :aria-label="`跳转到 ${seg.text}`"
+                  @click="handleTimestampSeek(seg.ms)"
+                >{{ seg.text }}</button>
+                <button
+                  v-else-if="seg.type === 'videoRef'"
+                  type="button"
+                  class="rich-inline-btn is-video-ref"
+                  :aria-label="`打开视频 ${seg.videoId}`"
+                  @click="handleDescriptionVideoRef(seg.videoId)"
+                >{{ seg.text }}</button>
+                <a
+                  v-else-if="seg.type === 'link'"
+                  class="rich-inline-link"
+                  :href="seg.href"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >{{ seg.text }}</a>
+                <template v-else>{{ seg.text }}</template>
+              </template>
+            </p>
           </UiAccordion>
 
           <CommentSection
@@ -435,7 +477,32 @@ function handleTimestampSeek(ms: number) {
           <div v-if="mobileTab === 'info'" class="mobile-tab-panel">
             <UiSkeleton v-if="status === 'loading'" class="detail-content-skeleton" :lines="3" />
             <UiAccordion v-else-if="detail?.description" class="description" label="简介">
-              <p>{{ detail.description }}</p>
+              <p class="description-body" data-testid="description-body">
+                <template v-for="(seg, idx) in descriptionSegments" :key="idx">
+                  <button
+                    v-if="seg.type === 'timestamp'"
+                    type="button"
+                    class="rich-inline-btn is-timestamp"
+                    :aria-label="`跳转到 ${seg.text}`"
+                    @click="handleTimestampSeek(seg.ms)"
+                  >{{ seg.text }}</button>
+                  <button
+                    v-else-if="seg.type === 'videoRef'"
+                    type="button"
+                    class="rich-inline-btn is-video-ref"
+                    :aria-label="`打开视频 ${seg.videoId}`"
+                    @click="handleDescriptionVideoRef(seg.videoId)"
+                  >{{ seg.text }}</button>
+                  <a
+                    v-else-if="seg.type === 'link'"
+                    class="rich-inline-link"
+                    :href="seg.href"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >{{ seg.text }}</a>
+                  <template v-else>{{ seg.text }}</template>
+                </template>
+              </p>
             </UiAccordion>
 
             <RelatedVideosList
@@ -858,11 +925,95 @@ function handleTimestampSeek(ms: number) {
   font-size: .85rem;
 }
 
-.description p {
+.description p,
+.description-body {
   margin-top: .75rem;
   color: var(--muted);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  line-height: 1.75;
+}
+
+.rich-inline-btn {
+  display: inline;
+  padding: .1rem .25rem;
+  border: 0;
+  border-radius: .2rem;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  line-height: 1.45;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-decoration-color: var(--line);
+  text-underline-offset: .22em;
+  cursor: pointer;
+  transition: background var(--motion-duration) var(--motion-easing),
+    text-decoration-color var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing);
+}
+
+.rich-inline-btn.is-timestamp {
+  font-size: .92em;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.rich-inline-btn.is-video-ref {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: .88em;
+  font-variant-numeric: tabular-nums;
+}
+
+.rich-inline-link {
+  display: inline;
+  color: var(--ink);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-decoration-color: var(--line);
+  text-underline-offset: .22em;
+  overflow-wrap: anywhere;
+  border-radius: .15rem;
+  transition: background var(--motion-duration) var(--motion-easing),
+    text-decoration-color var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing);
+}
+
+.rich-inline-link::after {
+  content: ' ↗';
+  display: inline-block;
+  font-size: .78em;
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.rich-inline-btn:hover,
+.rich-inline-link:hover {
+  background: var(--soft);
+  text-decoration-color: var(--ink);
+}
+
+.rich-inline-btn:active,
+.rich-inline-link:active {
+  background: var(--soft);
+  opacity: .72;
+}
+
+.rich-inline-btn:focus-visible,
+.rich-inline-link:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+@media (max-width: 600px), (pointer: coarse) {
+  .description-body {
+    line-height: 2.05;
+  }
+
+  .rich-inline-btn {
+    padding: .24rem .35rem;
+    margin: 0 .06rem;
+  }
 }
 
 .mobile-tabs {

@@ -266,7 +266,7 @@ it('drills into Danmaku, Loop+Bookmarks, SleepTimer, Subtitles, Queue, and 6-spe
   // Open 3-group Hub and check all groups
   await view.get('[aria-label="播放器设置"]').trigger('click')
   expect(view.text()).toContain('音效与插件')
-  expect(view.text()).toContain('唱练与聆听')
+  expect(view.text()).toContain('扩展与工具')
   expect(view.text()).toContain('播放与弹幕')
 
   // Full 6 speeds

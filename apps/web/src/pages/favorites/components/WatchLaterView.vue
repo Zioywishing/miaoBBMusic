@@ -117,31 +117,32 @@ const pullFillStyle = computed(() => ({
             <article
               v-if="video.invalid"
               class="invalid-tile"
+              :class="{ 'is-removing': model.removingId === video.videoId }"
               data-testid="invalid-watch-later-video"
             >
               <div class="invalid-cover" aria-hidden="true">
                 <span class="invalid-label">已失效</span>
               </div>
               <div class="invalid-caption">
-                <strong class="invalid-title">{{ video.title || '已失效视频' }}</strong>
+                <div class="invalid-caption-head">
+                  <strong class="invalid-title">{{ video.title || '已失效视频' }}</strong>
+                  <UiButton
+                    class="invalid-remove-btn"
+                    :loading="model.removingId === video.videoId"
+                    :disabled="!!model.removingId || model.clearingViewed"
+                    :aria-label="`移出稍后再看 ${video.title}`"
+                    @click="emit('remove', video.videoId)"
+                  >
+                    <X v-if="model.removingId !== video.videoId" />
+                  </UiButton>
+                </div>
                 <span class="invalid-author">{{ video.authorName || '视频已失效' }}</span>
-              </div>
-              <div class="invalid-actions">
-                <UiButton
-                  class="remove-video is-visible"
-                  :loading="model.removingId === video.videoId"
-                  :disabled="!!model.removingId || model.clearingViewed"
-                  :aria-label="`移出稍后再看 ${video.title}`"
-                  @click="emit('remove', video.videoId)"
-                >
-                  <X v-if="model.removingId !== video.videoId" />
-                </UiButton>
               </div>
             </article>
 
             <VideoTile
               v-else
-              :class="{ 'is-watched': video.watched }"
+              :class="{ 'is-watched': video.watched, 'is-removing': model.removingId === video.videoId }"
               :video="video"
               :author-id="video.authorId"
               :play-count-label="video.statusLabel ? '' : video.playCountLabel"
@@ -150,19 +151,7 @@ const pullFillStyle = computed(() => ({
               menu-remove-label="移出稍后再看"
               @open="emit('openVideo', $event)"
               @menu-remove="emit('remove', video.videoId)"
-            >
-              <template #actions>
-                <UiButton
-                  class="remove-video"
-                  :loading="model.removingId === video.videoId"
-                  :disabled="!!model.removingId || model.clearingViewed"
-                  :aria-label="`移出稍后再看 ${video.title}`"
-                  @click="emit('remove', video.videoId)"
-                >
-                  <X v-if="model.removingId !== video.videoId" />
-                </UiButton>
-              </template>
-            </VideoTile>
+            />
           </template>
         </div>
 
@@ -284,43 +273,19 @@ const pullFillStyle = computed(() => ({
   opacity: 1;
 }
 
-.remove-video {
-  width: 2.5rem;
-  min-width: 2.5rem;
-  min-height: 2.5rem;
-  padding: .5rem;
-  background: var(--surface);
-  background: color-mix(in srgb, var(--surface) 90%, transparent);
-  color: var(--ink);
-  border: 0;
-  opacity: 0;
-  transition: opacity var(--motion-duration) var(--motion-easing), background var(--motion-duration) var(--motion-easing);
-}
-
-.remove-video.is-visible,
-:deep(.video-tile:hover) .remove-video,
-:deep(.video-tile:focus-within) .remove-video,
-.remove-video:focus-visible {
-  opacity: 1;
-}
-
-.remove-video:active:not(:disabled) {
-  background: var(--soft);
-  opacity: .78;
-}
-
-.remove-video svg {
-  width: 1rem;
-  height: 1rem;
+:deep(.video-tile.is-removing),
+.invalid-tile.is-removing {
+  opacity: .42;
+  pointer-events: none;
 }
 
 .invalid-tile {
-  position: relative;
   display: flex;
   flex-direction: column;
   gap: .6rem;
   min-width: 0;
   color: var(--muted);
+  transition: opacity var(--motion-duration) var(--motion-easing);
 }
 
 .invalid-cover {
@@ -343,9 +308,18 @@ const pullFillStyle = computed(() => ({
   min-width: 0;
 }
 
+.invalid-caption-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: .15rem;
+  min-width: 0;
+}
+
 .invalid-title {
-  font-size: .88rem;
+  font-size: .86rem;
   font-weight: 500;
+  line-height: 1.45;
   color: var(--muted);
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -353,27 +327,36 @@ const pullFillStyle = computed(() => ({
   overflow: hidden;
 }
 
+.invalid-remove-btn {
+  width: 2.5rem;
+  min-width: 2.5rem;
+  min-height: 2.5rem;
+  margin: -.25rem 0 0 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.invalid-remove-btn:hover:not(:disabled) {
+  background: var(--soft);
+  color: var(--ink);
+}
+
+.invalid-remove-btn:active:not(:disabled) {
+  background: var(--soft);
+  opacity: .78;
+}
+
+.invalid-remove-btn svg {
+  width: 1rem;
+  height: 1rem;
+}
+
 .invalid-author {
   font-size: .75rem;
   color: var(--muted);
-}
-
-.invalid-actions {
-  position: absolute;
-  top: .35rem;
-  right: .35rem;
-}
-
-@media (hover: none), (pointer: coarse), (max-width: 600px) {
-  .remove-video {
-    opacity: .82;
-  }
-
-  .remove-video:hover,
-  .remove-video:focus-visible,
-  .remove-video:active {
-    opacity: 1;
-  }
 }
 
 @media (max-width: 600px) {
@@ -403,25 +386,24 @@ const pullFillStyle = computed(() => ({
 
   .invalid-tile {
     display: grid;
-    grid-template-columns: 7.5rem minmax(0, 1fr) auto;
+    grid-template-columns: 7.5rem minmax(0, 1fr);
     align-items: start;
-    gap: .65rem;
+    gap: .75rem;
   }
 
-  .invalid-actions {
-    position: static;
-  }
-
-  .remove-video {
+  .invalid-remove-btn {
     width: 2.75rem;
     min-width: 2.75rem;
     min-height: 2.75rem;
-    background: var(--surface);
-    color: var(--ink);
   }
 }
 
 @media (max-width: 360px) {
+  .invalid-tile {
+    grid-template-columns: 6.5rem minmax(0, 1fr);
+    gap: .6rem;
+  }
+
   .wl-actions {
     gap: .25rem;
   }

@@ -33,7 +33,7 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
     ],
   },
   {
-    title: '唱练与队列',
+    title: '播放与队列',
     items: [
       { keys: ['A'], label: '设定 A-B 循环起点' },
       { keys: ['B'], label: '设定 A-B 循环终点' },

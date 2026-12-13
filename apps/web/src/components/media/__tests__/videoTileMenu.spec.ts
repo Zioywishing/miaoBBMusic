@@ -87,11 +87,7 @@ async function mountHost(options?: {
           :show-menu="showMenu"
           @open="onOpenSpy"
           @menu-remove="onRemoveSpy(tile.videoId)"
-        >
-          <template v-if="removeLabel" #actions>
-            <button type="button" class="legacy-delete">×</button>
-          </template>
-        </VideoTile>
+        />
         <VideoTileContextMenu />
       </div>
     `,
@@ -120,6 +116,7 @@ describe('Singleton VideoTileContextMenu + VideoTile', () => {
     try {
       expect(document.body.querySelector('[data-testid="tile-context-menu"]')).toBeNull()
       expect(document.body.querySelector('[data-testid="tile-menu-backdrop"]')).toBeNull()
+      expect(wrapper.find('.tile-actions').exists()).toBe(false)
 
       const triggers = wrapper.findAll('.tile-menu-btn')
       expect(triggers).toHaveLength(3)
@@ -169,8 +166,8 @@ describe('Singleton VideoTileContextMenu + VideoTile', () => {
     )
 
     try {
-      // Article carries has-menu-remove class for Phone collision hiding
-      expect(wrapper.find('.video-tile.has-menu-remove').exists()).toBe(true)
+      // Retired #actions cover delete overlay renders 0 DOM across all grids (Sprint 10 UXO #1)
+      expect(wrapper.find('.tile-actions').exists()).toBe(false)
 
       const triggers = wrapper.findAll('.tile-menu-btn')
 

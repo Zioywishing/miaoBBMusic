@@ -161,8 +161,8 @@ function onTabKeydown(event: KeyboardEvent, index: number) {
 </script>
 
 <template>
-  <section class="practice-studio" aria-label="唱练与工具">
-    <nav class="studio-tabs" role="tablist" aria-label="唱练工具切换">
+  <section class="practice-studio" aria-label="扩展与工具">
+    <nav class="studio-tabs" role="tablist" aria-label="工具切换">
       <button
         v-for="(tab, idx) in visibleTabs"
         :key="tab.id"

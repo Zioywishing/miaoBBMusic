@@ -232,6 +232,7 @@ export interface PlayerSession {
   positionMs: number
   playing: boolean
   quality: number
+  rate?: number
 }
 
 export interface AppSnapshot {
@@ -309,4 +310,28 @@ export interface AudioSceneSaveInput {
   id?: string
   name: string
   nodes: AudioSceneNode[]
+}
+
+export interface DiagnosticPluginEntry {
+  name: string
+  version: string
+  enabled: boolean
+}
+
+export interface DiagnosticsCounts {
+  folders: number
+  favoriteVideos: number
+  watchHistory: number
+  bookmarks: number
+  audioScenes: number
+  localLyrics: number
+}
+
+export interface DiagnosticsSummary {
+  appName: string
+  appVersion: string
+  platform: string
+  storageBytes: number
+  counts: DiagnosticsCounts
+  plugins: DiagnosticPluginEntry[]
 }

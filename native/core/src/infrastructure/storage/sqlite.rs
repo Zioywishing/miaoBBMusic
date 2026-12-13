@@ -200,6 +200,16 @@ pub struct LocalLyricsSaveInput {
     pub secondary_cues: Vec<SubtitleCue>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiagnosticsCounts {
+    pub folders: usize,
+    pub favorite_videos: usize,
+    pub watch_history: usize,
+    pub bookmarks: usize,
+    pub audio_scenes: usize,
+    pub local_lyrics: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MiaoBackupV1 {
@@ -1282,6 +1292,28 @@ impl SqliteUserDataStore {
         }
     }
 
+    pub fn load_diagnostics_counts(&self) -> Result<DiagnosticsCounts, StorageError> {
+        let tree = self.load_favorites()?;
+        let folders = count_favorite_child_folders(&tree.root().children);
+        let favorite_videos = self.load_favorite_videos()?.len();
+        let watch_history = self.load_watch_history()?.len();
+        let bookmarks = self
+            .load_all_loop_bookmarks()?
+            .values()
+            .map(Vec::len)
+            .sum();
+        let audio_scenes = self.load_audio_scenes()?.len();
+        let local_lyrics = self.load_local_lyrics_map()?.len();
+        Ok(DiagnosticsCounts {
+            folders,
+            favorite_videos,
+            watch_history,
+            bookmarks,
+            audio_scenes,
+            local_lyrics,
+        })
+    }
+
     fn load_json<T: for<'de> Deserialize<'de>>(
         &self,
         key: &str,
@@ -1775,4 +1807,11 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
         y += 1;
     }
     (y, m, d)
+}
+
+fn count_favorite_child_folders(nodes: &[FavoriteNode]) -> usize {
+    nodes
+        .iter()
+        .map(|node| 1 + count_favorite_child_folders(&node.children))
+        .sum()
 }
