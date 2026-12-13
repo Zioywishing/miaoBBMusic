@@ -16,12 +16,55 @@ export type {
 }
 
 export type DynamicFeedType = 'all' | 'video' | 'draw'
-export type DynamicItemKind = 'av' | 'draw' | 'forward' | 'word'
+export type DynamicItemKind = 'av' | 'draw' | 'forward' | 'word' | 'live' | 'pgc'
 
 export interface DynamicImage {
   url: string
   width: number
   height: number
+}
+
+export interface DynamicLiveCard {
+  roomId: number
+  title: string
+  coverUrl: string
+  areaName: string
+  liveStatus: number
+  online: number
+  watchedText: string
+}
+
+export interface DynamicPgcCard {
+  epId: number | null
+  seasonId: number | null
+  title: string
+  coverUrl: string
+  badge: string
+  playText: string
+  durationText: string
+}
+
+export type DynamicArticleBlock =
+  | { kind: 'heading'; text: string }
+  | { kind: 'paragraph'; text: string }
+  | { kind: 'quote'; text: string }
+  | { kind: 'list'; ordered: boolean; items: string[] }
+  | { kind: 'image'; url: string; width: number; height: number; caption: string | null }
+  | { kind: 'code'; lang: string; content: string }
+  | { kind: 'divider' }
+
+export interface DynamicArticleDetail {
+  id: string
+  title: string
+  authorMid: string
+  authorName: string
+  authorAvatarUrl: string
+  pubTimeLabel: string
+  blocks: DynamicArticleBlock[]
+  commentIdStr: string | null
+  commentType: number | null
+  commentCount: number
+  likeCount: number
 }
 
 export interface DynamicOriginItem {
@@ -35,6 +78,9 @@ export interface DynamicOriginItem {
   emotes: CommentEmoteMap
   video: VideoCardModel | null
   images: DynamicImage[]
+  live?: DynamicLiveCard | null
+  pgc?: DynamicPgcCard | null
+  hasFullArticle?: boolean
 }
 
 export interface DynamicFeedItem {
@@ -50,6 +96,9 @@ export interface DynamicFeedItem {
   title: string | null
   video: VideoCardModel | null
   images: DynamicImage[]
+  live?: DynamicLiveCard | null
+  pgc?: DynamicPgcCard | null
+  hasFullArticle?: boolean
   forwardCount: number
   commentCount: number
   likeCount: number

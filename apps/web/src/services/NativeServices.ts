@@ -13,9 +13,13 @@ import type {
   CoreSnapshotDto,
   DanmakuItemDto,
   DiagnosticsSummaryDto,
+  DynamicArticleBlockDto,
+  DynamicArticleDetailDto,
   DynamicFeedItemDto,
   DynamicImageDto,
+  DynamicLiveCardDto,
   DynamicOriginItemDto,
+  DynamicPgcCardDto,
   EnrichedSearchPageDto,
   FollowingUpDto,
   FollowingVideoItemDto,
@@ -172,13 +176,17 @@ import type { SpaceFavoriteFoldersPage, SpaceProfileModel, SpaceRelationsPage, S
 import type { LocalLyricsEntry, LocalLyricsSaveInput, SubtitleFetchModel, SubtitleTracksModel, VideoChapter, VideoChaptersModel } from '@/types/subtitles'
 import type { ContentBlocklist } from '@/types/blocklist'
 import type {
+  DynamicArticleBlock,
+  DynamicArticleDetail,
   DynamicFeedItem,
   DynamicFeedPage,
   DynamicFeedType,
   DynamicImage,
   DynamicItemKind,
   DynamicLikeResult,
+  DynamicLiveCard,
   DynamicOriginItem,
+  DynamicPgcCard,
   RichFollowingFeedPageModel,
 } from '@/types/dynamic'
 import type {
@@ -201,6 +209,7 @@ import type {
   LiveDanmuInfo,
   LiveParentArea,
   LivePlayInfo,
+  LivePlayLine,
   LiveRoomDetail,
   LiveRoomsPage,
   LiveRoomSummary,
@@ -537,7 +546,7 @@ function mapEmotes(raw: readonly CommentEmoteDto[] | null | undefined): CommentE
 }
 
 function normalizeDynamicKind(raw: string | undefined): DynamicItemKind {
-  if (raw === 'av' || raw === 'draw' || raw === 'forward' || raw === 'word') return raw
+  if (raw === 'av' || raw === 'draw' || raw === 'forward' || raw === 'word' || raw === 'live' || raw === 'pgc') return raw
   return 'word'
 }
 
@@ -546,6 +555,80 @@ function mapDynamicImage(dto: DynamicImageDto): DynamicImage {
     url: typeof dto.url === 'string' ? dto.url : '',
     width: typeof dto.width === 'number' && Number.isFinite(dto.width) && dto.width > 0 ? Math.round(dto.width) : 0,
     height: typeof dto.height === 'number' && Number.isFinite(dto.height) && dto.height > 0 ? Math.round(dto.height) : 0,
+  }
+}
+
+function mapDynamicLiveCard(dto: DynamicLiveCardDto): DynamicLiveCard {
+  return {
+    roomId: Math.max(0, Number(dto.roomId) || 0),
+    title: dto.title ?? '',
+    coverUrl: dto.coverUrl ?? '',
+    areaName: dto.areaName ?? '',
+    liveStatus: Number(dto.liveStatus) === 1 ? 1 : 0,
+    online: Math.max(0, Number(dto.online) || 0),
+    watchedText: dto.watchedText ?? '',
+  }
+}
+
+function mapDynamicPgcCard(dto: DynamicPgcCardDto): DynamicPgcCard {
+  return {
+    epId: typeof dto.epId === 'number' && Number.isFinite(dto.epId) && dto.epId > 0 ? Math.floor(dto.epId) : null,
+    seasonId: typeof dto.seasonId === 'number' && Number.isFinite(dto.seasonId) && dto.seasonId > 0 ? Math.floor(dto.seasonId) : null,
+    title: dto.title ?? '',
+    coverUrl: dto.coverUrl ?? '',
+    badge: dto.badge ?? '',
+    playText: dto.playText ?? '',
+    durationText: dto.durationText ?? '',
+  }
+}
+
+function mapDynamicArticleBlock(dto: DynamicArticleBlockDto): DynamicArticleBlock | null {
+  if (!dto || typeof dto !== 'object') return null
+  switch (dto.kind) {
+    case 'heading':
+      return { kind: 'heading', text: String(dto.text ?? '') }
+    case 'paragraph':
+      return { kind: 'paragraph', text: String(dto.text ?? '') }
+    case 'quote':
+      return { kind: 'quote', text: String(dto.text ?? '') }
+    case 'list':
+      return {
+        kind: 'list',
+        ordered: Boolean(dto.ordered),
+        items: Array.isArray(dto.items) ? dto.items.map((entry) => String(entry ?? '')).filter(Boolean) : [],
+      }
+    case 'image':
+      return {
+        kind: 'image',
+        url: String(dto.url ?? ''),
+        width: Math.max(0, Number(dto.width) || 0),
+        height: Math.max(0, Number(dto.height) || 0),
+        caption: typeof dto.caption === 'string' && dto.caption.trim() ? dto.caption.trim() : null,
+      }
+    case 'code':
+      return { kind: 'code', lang: String(dto.lang ?? ''), content: String(dto.content ?? '') }
+    case 'divider':
+      return { kind: 'divider' }
+    default:
+      return null
+  }
+}
+
+function mapDynamicArticleDetail(dto: DynamicArticleDetailDto): DynamicArticleDetail {
+  return {
+    id: dto.id ?? '',
+    title: dto.title ?? '',
+    authorMid: dto.authorMid ?? '',
+    authorName: dto.authorName ?? '',
+    authorAvatarUrl: dto.authorAvatarUrl ?? '',
+    pubTimeLabel: dto.pubTimeLabel ?? '',
+    blocks: (dto.blocks ?? [])
+      .map(mapDynamicArticleBlock)
+      .filter((block): block is DynamicArticleBlock => block !== null),
+    commentIdStr: typeof dto.commentIdStr === 'string' && dto.commentIdStr.trim() ? dto.commentIdStr.trim() : null,
+    commentType: typeof dto.commentType === 'number' && Number.isFinite(dto.commentType) && dto.commentType > 0 ? Math.floor(dto.commentType) : null,
+    commentCount: Math.max(0, Number(dto.commentCount) || 0),
+    likeCount: Math.max(0, Number(dto.likeCount) || 0),
   }
 }
 
@@ -561,6 +644,9 @@ function mapDynamicOrigin(dto: DynamicOriginItemDto): DynamicOriginItem {
     emotes: mapEmotes(dto.emotes),
     video: dto.video ? mapVideo(dto.video) : null,
     images: (dto.images ?? []).map(mapDynamicImage).filter((img) => img.url.length > 0),
+    live: dto.live ? mapDynamicLiveCard(dto.live) : null,
+    pgc: dto.pgc ? mapDynamicPgcCard(dto.pgc) : null,
+    hasFullArticle: Boolean(dto.hasFullArticle),
   }
 }
 
@@ -578,6 +664,9 @@ function mapDynamicFeedItem(dto: DynamicFeedItemDto): DynamicFeedItem {
     title: dto.title ?? null,
     video: dto.video ? mapVideo(dto.video) : null,
     images: (dto.images ?? []).map(mapDynamicImage).filter((img) => img.url.length > 0),
+    live: dto.live ? mapDynamicLiveCard(dto.live) : null,
+    pgc: dto.pgc ? mapDynamicPgcCard(dto.pgc) : null,
+    hasFullArticle: Boolean(dto.hasFullArticle),
     forwardCount: Math.max(0, Number(dto.forwardCount) || 0),
     commentCount: Math.max(0, Number(dto.commentCount) || 0),
     likeCount: Math.max(0, Number(dto.likeCount) || 0),
@@ -799,6 +888,10 @@ function mapLiveRoomDetail(dto: LiveRoomDetailDto): LiveRoomDetail {
     online: Math.max(0, Number(dto.online) || 0),
     liveStatus: Number(dto.liveStatus) || 0,
     description: dto.description ?? '',
+    liveStartTs: typeof dto.liveStartTs === 'number' && Number.isFinite(dto.liveStartTs) && dto.liveStartTs > 0
+      ? Math.floor(dto.liveStartTs)
+      : null,
+    following: typeof dto.following === 'boolean' ? dto.following : null,
   }
 }
 
@@ -808,13 +901,27 @@ function normalizeLiveStreamKind(raw: string | undefined): LiveStreamKind {
 }
 
 function mapLivePlayInfo(dto: LivePlayInfoDto): LivePlayInfo {
+  const sourceId = dto.sourceId ?? ''
+  const streamUrl = dto.streamUrl ?? ''
+  const rawLines = Array.isArray(dto.lines) ? dto.lines : []
+  const lines: LivePlayLine[] = rawLines.length > 0
+    ? rawLines.map((line, idx) => ({
+        index: typeof line.index === 'number' ? line.index : idx,
+        label: line.label || (idx === 0 ? '主线' : `线路 ${idx + 1}`),
+        sourceId: line.sourceId ?? '',
+        streamUrl: line.streamUrl ?? '',
+      }))
+    : (streamUrl
+        ? [{ index: 0, label: '主线', sourceId, streamUrl }]
+        : [])
   return {
-    sourceId: dto.sourceId ?? '',
+    sourceId,
     roomId: Number(dto.roomId) || 0,
     currentQn: Number(dto.currentQn) || 0,
     acceptQn: (dto.acceptQn ?? []).map((q) => ({ qn: Number(q.qn) || 0, label: String(q.label ?? '') })),
     streamKind: normalizeLiveStreamKind(dto.streamKind),
-    streamUrl: dto.streamUrl ?? '',
+    streamUrl,
+    lines,
   }
 }
 
@@ -1443,8 +1550,12 @@ export class NativeServices {
       this.#call(async () =>
         mapLivePlayInfo(await this.#transport.request('live.playInfo', qn !== undefined ? { roomId, qn } : { roomId })),
       ),
-    releasePlay: (sourceId: string): Promise<{ released: boolean }> =>
-      this.#call(() => this.#transport.request('live.releasePlay', { sourceId })),
+    releasePlay: (
+      input: string | { sourceId?: string; sourceIds?: string[] },
+    ): Promise<{ released: boolean; releasedCount?: number }> => {
+      const payload = typeof input === 'string' ? { sourceId: input } : input
+      return this.#call(() => this.#transport.request('live.releasePlay', payload))
+    },
     danmuInfo: (roomId: number): Promise<LiveDanmuInfo> =>
       this.#call(async () => mapLiveDanmuInfo(await this.#transport.request('live.danmuInfo', { roomId }))),
     sendDanmaku: (input: { roomId: number; msg: string; color?: number; mode?: number }): Promise<{ sent: boolean }> =>
@@ -1700,6 +1811,8 @@ export class NativeServices {
   readonly dynamic = {
     like: (dynamicId: string, like: boolean): Promise<DynamicLikeResult> =>
       this.#call(() => this.#transport.request('dynamic.like', { dynamicId, like })),
+    detail: (dynamicId: string): Promise<DynamicArticleDetail> =>
+      this.#call(async () => mapDynamicArticleDetail(await this.#transport.request('dynamic.detail', { dynamicId }))),
   }
 
   readonly watchLater = {

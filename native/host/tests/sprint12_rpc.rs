@@ -294,6 +294,9 @@ impl SourceAdapter for Sprint12MockSource {
         Ok(DynamicFeedPage {
             items: vec![
                 DynamicFeedItem {
+                live: None,
+                pgc: None,
+                has_full_article: false,
                     id: "d-draw-1".into(),
                     kind: "draw".into(),
                     author_mid: mid.into(),
@@ -323,6 +326,9 @@ impl SourceAdapter for Sprint12MockSource {
                     comment_type: None,
                 },
                 DynamicFeedItem {
+                live: None,
+                pgc: None,
+                has_full_article: false,
                     id: "d-fwd-2".into(),
                     kind: "forward".into(),
                     author_mid: mid.into(),
@@ -340,6 +346,9 @@ impl SourceAdapter for Sprint12MockSource {
                     like_count: 4,
                     liked: true,
                     orig: Some(Box::new(DynamicOriginItem {
+                        live: None,
+                        pgc: None,
+                        has_full_article: false,
                         deleted: true,
                         deleted_reason: Some("原动态已失效".into()),
                         id: "d-old".into(),
@@ -391,6 +400,9 @@ impl SourceAdapter for Sprint12MockSource {
         }
         let mut items = vec![
             DynamicFeedItem {
+                live: None,
+                pgc: None,
+                has_full_article: false,
                 id: "fol-av-1".into(),
                 kind: "av".into(),
                 author_mid: "946974".into(),
@@ -412,6 +424,9 @@ impl SourceAdapter for Sprint12MockSource {
                 comment_type: None,
             },
             DynamicFeedItem {
+                live: None,
+                pgc: None,
+                has_full_article: false,
                 id: "fol-draw-2".into(),
                 kind: "draw".into(),
                 author_mid: "946974".into(),

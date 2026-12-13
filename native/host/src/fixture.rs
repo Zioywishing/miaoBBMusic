@@ -6,8 +6,9 @@ use miaobb_native_core::domain::catalog::{
     CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudFavoriteVideo,
     CloudHistoryItem, CloudHistoryPage, CloudHistorySearchPage, CommentEmote, CommentItem,
     CommentRepliesPage,
-    CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, DynamicFeedItem,
-    DynamicFeedPage, DynamicImage, DynamicOriginItem, FeedPage, FollowingFeedPage, FollowingUp,
+    CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, DynamicArticleBlock,
+    DynamicArticleDetail, DynamicFeedItem, DynamicFeedPage, DynamicImage, DynamicLiveCard,
+    DynamicOriginItem, DynamicPgcCard, FeedPage, FollowingFeedPage, FollowingUp,
     FollowingVideoItem, HotSearchItem, InteractResult, LiveDanmuHost, LiveDanmuInfo, LivePlayInfo,
     LiveParentArea, LiveQualityOption, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MessageItem,
     MessageTarget,
@@ -1067,6 +1068,18 @@ impl SourceAdapter for FixtureSource {
         next: u64,
         offset: Option<&str>,
     ) -> Result<CommentsPage, SourceError> {
+        if oid == 404_404 {
+            return Err(SourceError::Bilibili(BilibiliError::Api {
+                code: -404,
+                message: "啥都木有".into(),
+            }));
+        }
+        if oid == 120_002 {
+            return Err(SourceError::Bilibili(BilibiliError::Api {
+                code: 12002,
+                message: "评论区已关闭".into(),
+            }));
+        }
         if reply_type == 1 {
             return self.comments_main(oid, sort, next, offset).await;
         }
@@ -1964,6 +1977,57 @@ impl SourceAdapter for FixtureSource {
         Ok(())
     }
 
+    async fn dynamic_detail(&self, dynamic_id: &str) -> Result<DynamicArticleDetail, SourceError> {
+        let id = dynamic_id.trim();
+        if id == "404404" {
+            return Err(SourceError::Bilibili(BilibiliError::Api {
+                code: -404,
+                message: "原动态已不存在".into(),
+            }));
+        }
+        Ok(DynamicArticleDetail {
+            id: id.to_owned(),
+            title: "不插电现场录制全流程记录".into(),
+            author_mid: "10001".into(),
+            author_name: "音乐现场".into(),
+            author_avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+            pub_time_label: "2026年12月13日 20:00".into(),
+            blocks: vec![
+                DynamicArticleBlock::Heading {
+                    text: "一、场地拾音与话筒摆位".into(),
+                },
+                DynamicArticleBlock::Paragraph {
+                    text: "这次专场采用双大振膜心形电容搭配立体声 XY 拾音，详细回放可看 BV1FIXTURE001。".into(),
+                },
+                DynamicArticleBlock::Quote {
+                    text: "好听的现场不是修出来的，而是演奏当下留住的空气感。".into(),
+                },
+                DynamicArticleBlock::List {
+                    ordered: false,
+                    items: vec![
+                        "主唱人声：U87 直进前置".into(),
+                        "箱琴拾音：12 品位 25cm 距离".into(),
+                    ],
+                },
+                DynamicArticleBlock::Image {
+                    url: "https://i0.hdslb.com/bfs/new_dyn/fixture-draw-1.jpg".into(),
+                    width: 1280,
+                    height: 720,
+                    caption: Some("排练室拾音机位实拍".into()),
+                },
+                DynamicArticleBlock::Code {
+                    lang: "json".into(),
+                    content: "{\"sampleRate\":48000,\"channels\":2}".into(),
+                },
+                DynamicArticleBlock::Divider,
+            ],
+            comment_id_str: Some(id.to_owned()),
+            comment_type: Some(17),
+            comment_count: 19,
+            like_count: 92,
+        })
+    }
+
     async fn messages_unread(&self) -> Result<MessagesUnread, SourceError> {
         Ok(MessagesUnread {
             reply: 2,
@@ -2261,6 +2325,8 @@ impl SourceAdapter for FixtureSource {
             online: 42_500,
             live_status: 1,
             description: "每晚八点准时不插电现场演出。".into(),
+            live_start_ts: Some(1_730_000_000),
+            following: Some(true),
         })
     }
 
@@ -2291,6 +2357,7 @@ impl SourceAdapter for FixtureSource {
             urls: vec![
                 format!("https://d1--cn-gotcha01.bilivideo.com/live-bvc/{room_id}/index.m3u8"),
                 format!("https://d1--cn-gotcha04.bilivideo.com/live-bvc/{room_id}/index.m3u8"),
+                format!("https://d1--cn-gotcha208b.bilivideo.com/live-bvc/{room_id}/index.m3u8"),
             ],
         })
     }
@@ -2927,7 +2994,7 @@ fn fixture_cloud_folder_items(folder_id: u64) -> (&'static str, Vec<CloudFavorit
 fn fixture_rich_dynamics(host_mid: Option<&str>, feed_type: &str) -> DynamicFeedPage {
     let mid = host_mid.unwrap_or("10001");
     let first_video = videos().into_iter().next().unwrap();
-    let all = vec![
+    let mut all = vec![
         DynamicFeedItem {
             id: "dyn-av-1".into(),
             kind: "av".into(),
@@ -2941,6 +3008,9 @@ fn fixture_rich_dynamics(host_mid: Option<&str>, feed_type: &str) -> DynamicFeed
             title: None,
             video: Some(first_video),
             images: Vec::new(),
+            live: None,
+            pgc: None,
+            has_full_article: false,
             forward_count: 12,
             comment_count: 34,
             like_count: 188,
@@ -2977,6 +3047,9 @@ fn fixture_rich_dynamics(host_mid: Option<&str>, feed_type: &str) -> DynamicFeed
                     height: 720,
                 },
             ],
+            live: None,
+            pgc: None,
+            has_full_article: true,
             forward_count: 5,
             comment_count: 19,
             like_count: 92,
@@ -2998,6 +3071,9 @@ fn fixture_rich_dynamics(host_mid: Option<&str>, feed_type: &str) -> DynamicFeed
             title: None,
             video: None,
             images: Vec::new(),
+            live: None,
+            pgc: None,
+            has_full_article: false,
             forward_count: 1,
             comment_count: 3,
             like_count: 15,
@@ -3013,6 +3089,9 @@ fn fixture_rich_dynamics(host_mid: Option<&str>, feed_type: &str) -> DynamicFeed
                 emotes: Vec::new(),
                 video: None,
                 images: Vec::new(),
+                live: None,
+                pgc: None,
+                has_full_article: false,
             })),
             comment_id_str: Some("1029384756192837465".into()),
             comment_type: Some(17),
@@ -3030,6 +3109,9 @@ fn fixture_rich_dynamics(host_mid: Option<&str>, feed_type: &str) -> DynamicFeed
             title: None,
             video: None,
             images: Vec::new(),
+            live: None,
+            pgc: None,
+            has_full_article: false,
             forward_count: 2,
             comment_count: 45,
             like_count: 77,
@@ -3039,6 +3121,72 @@ fn fixture_rich_dynamics(host_mid: Option<&str>, feed_type: &str) -> DynamicFeed
             comment_type: Some(17),
         },
     ];
+    if mid == "19001" {
+        all.push(DynamicFeedItem {
+            id: "190010001".into(),
+            kind: "live".into(),
+            author_mid: mid.to_owned(),
+            author_name: "音乐现场".into(),
+            author_avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+            pub_ts: 1_700_210_000,
+            pub_time_label: "刚刚".into(),
+            text: "正在直播中，欢迎进房间点歌！".into(),
+            emotes: Vec::new(),
+            title: None,
+            video: None,
+            images: Vec::new(),
+            live: Some(DynamicLiveCard {
+                room_id: 21_452_505,
+                title: "不插电吉他弹唱直播间".into(),
+                cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                area_name: "音乐现场".into(),
+                live_status: 1,
+                online: 42_500,
+                watched_text: "4.2万人看过".into(),
+            }),
+            pgc: None,
+            has_full_article: false,
+            forward_count: 0,
+            comment_count: 8,
+            like_count: 35,
+            liked: false,
+            orig: None,
+            comment_id_str: Some("190010001".into()),
+            comment_type: Some(17),
+        });
+        all.push(DynamicFeedItem {
+            id: "190010002".into(),
+            kind: "pgc".into(),
+            author_mid: mid.to_owned(),
+            author_name: "哔哩哔哩纪录片".into(),
+            author_avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+            pub_ts: 1_700_205_000,
+            pub_time_label: "30分钟前".into(),
+            text: "第 1 集正式上线！".into(),
+            emotes: Vec::new(),
+            title: None,
+            video: None,
+            images: Vec::new(),
+            live: None,
+            pgc: Some(DynamicPgcCard {
+                ep_id: Some(216_794),
+                season_id: Some(24_439),
+                title: "人生一串 第 1 集 无肉不欢".into(),
+                cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                badge: "纪录片".into(),
+                play_text: "120.4万播放".into(),
+                duration_text: "31:09".into(),
+            }),
+            has_full_article: false,
+            forward_count: 10,
+            comment_count: 66,
+            like_count: 520,
+            liked: false,
+            orig: None,
+            comment_id_str: Some("190010002".into()),
+            comment_type: Some(17),
+        });
+    }
     let items = all
         .into_iter()
         .filter(|item| match feed_type {

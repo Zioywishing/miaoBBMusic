@@ -48,6 +48,8 @@ pub enum HostError {
     #[error("a QR login has not been started")]LoginNotStarted,
     #[error("video not loaded")]VideoNotLoaded,
     #[error("comment not found")]CommentNotFound,
+    #[error("原动态或评论区已不存在")]CommentAreaNotFound,
+    #[error("该内容已关闭评论区")]CommentsDisabled,
     #[error("method not found")]MethodNotFound,
     #[error("task still running")]TaskRunning,
     #[error("invalid payload")]InvalidPayload,
@@ -59,7 +61,7 @@ struct HostState {auth:Option<SourceUser>,qr_key:Option<String>,revision:u64,vid
 pub struct NativeHost {
     events:Arc<crate::events::Events>,
     native_sources:Mutex<HashMap<String,NativeSource>>,
-    live_sources:Mutex<HashMap<String,String>>,
+    live_sources:Mutex<HashMap<String,Vec<String>>>,
     pub(crate) plugins:crate::plugin_service::PluginService,
     config:HostConfig,source:Arc<dyn SourceAdapter>,store:Arc<Mutex<SqliteUserDataStore>>,downloads:OfflineDownloadManager,cache:Arc<NativeFileCache>,gateway:Arc<NativeMediaGateway>,state:Arc<Mutex<HostState>>,_directory_lock:std::fs::File,
 }
@@ -347,7 +349,7 @@ impl NativeHost {
                 "capabilities": [
                     "auth", "search", "favorites", "settings", "plugins",
                     "web-media-pipeline", "feed", "comments", "danmaku", "space", "history",
-                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist", "rankings-14", "live-rooms", "cloud-heartbeat", "offline-downloads", "pgc-playback", "cloud-favorites-crud", "player-gestures", "pgc-search", "short-link-resolve", "pgc-follow-list", "dynamic-comments", "cloud-history-full", "live-search", "live-areas", "space-relations", "message-focus", "space-favorites", "cloud-favorites-subscribe", "search-tids", "weekly-issues"
+                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist", "rankings-14", "live-rooms", "cloud-heartbeat", "offline-downloads", "pgc-playback", "cloud-favorites-crud", "player-gestures", "pgc-search", "short-link-resolve", "pgc-follow-list", "dynamic-comments", "cloud-history-full", "live-search", "live-areas", "space-relations", "message-focus", "space-favorites", "cloud-favorites-subscribe", "search-tids", "weekly-issues", "live-multi-line", "live-room-following", "dynamic-rich-cards", "dynamic-article-detail", "comment-terminal-errors", "pgc-offline-download"
                 ],
             })),
             "app.getBootstrapSnapshot" => self.bootstrap(),
@@ -430,6 +432,7 @@ impl NativeHost {
             "following.feed" | "feed.following" => self.following_feed(&payload).await,
             "following.portal" | "feed.followingUps" => self.following_portal().await,
             "dynamic.like" => self.dynamic_like(&payload).await,
+            "dynamic.detail" => self.dynamic_detail(&payload).await,
             "messages.unread" => self.messages_unread().await,
             "messages.reply" => self.messages_reply(&payload).await,
             "messages.at" => self.messages_at(&payload).await,
@@ -1752,6 +1755,9 @@ impl NativeHost {
                     title: None,
                     video: Some(entry.summary.clone()),
                     images: Vec::new(),
+                    live: None,
+                    pgc: None,
+                    has_full_article: false,
                     forward_count: 0,
                     comment_count: 0,
                     like_count: 0,
@@ -2487,7 +2493,23 @@ impl NativeHost {
         let page = self
             .source
             .comments_main_typed(oid, reply_type, sort, next, offset)
-            .await?;
+            .await
+            .map_err(|err| match err {
+                SourceError::Bilibili(BilibiliError::Api {
+                    code: -404 | 12022,
+                    ..
+                }) => HostError::CommentAreaNotFound,
+                SourceError::Bilibili(BilibiliError::Api {
+                    code: 12002 | 12051 | 12052,
+                    ..
+                }) => HostError::CommentsDisabled,
+                SourceError::Bilibili(BilibiliError::Api { ref message, .. })
+                    if message.contains("啥都木有") =>
+                {
+                    HostError::CommentAreaNotFound
+                }
+                other => HostError::Source(other),
+            })?;
         let oid_str = if page.oid_str.is_empty() {
             oid.to_string()
         } else {
@@ -2835,6 +2857,8 @@ impl NativeHost {
             .as_ref()
             .map(|v| self.video_summary_dto(v))
             .transpose()?;
+        let live = orig.live.as_ref().map(|card| self.dynamic_live_card_dto(card));
+        let pgc = orig.pgc.as_ref().map(|card| self.dynamic_pgc_card_dto(card));
         Ok(json!({
             "deleted": orig.deleted,
             "deletedReason": orig.deleted_reason,
@@ -2846,6 +2870,78 @@ impl NativeHost {
             "emotes": emotes,
             "video": video,
             "images": images,
+            "live": live,
+            "pgc": pgc,
+            "hasFullArticle": orig.has_full_article,
+        }))
+    }
+
+    fn dynamic_live_card_dto(&self, card: &miaobb_native_core::domain::catalog::DynamicLiveCard) -> Value {
+        let cover = self.proxy_image(&card.cover_url);
+        json!({
+            "roomId": card.room_id,
+            "title": card.title,
+            "coverUrl": cover,
+            "areaName": card.area_name,
+            "liveStatus": card.live_status,
+            "online": card.online,
+            "watchedText": card.watched_text,
+        })
+    }
+
+    fn dynamic_pgc_card_dto(&self, card: &miaobb_native_core::domain::catalog::DynamicPgcCard) -> Value {
+        let cover = self.proxy_image(&card.cover_url);
+        json!({
+            "epId": card.ep_id,
+            "seasonId": card.season_id,
+            "title": card.title,
+            "coverUrl": cover,
+            "badge": card.badge,
+            "playText": card.play_text,
+            "durationText": card.duration_text,
+        })
+    }
+
+    async fn dynamic_detail(&self, payload: &Value) -> Result<Value, HostError> {
+        let dynamic_id = optional_string_or_u64(payload, "dynamicId")
+            .or_else(|| optional_string_or_u64(payload, "id"))
+            .ok_or(HostError::InvalidPayload)?;
+        let detail = self.source.dynamic_detail(&dynamic_id).await?;
+        let avatar = self.proxy_image(&detail.author_avatar_url);
+        let blocks: Vec<Value> = detail
+            .blocks
+            .into_iter()
+            .map(|block| match block {
+                miaobb_native_core::domain::catalog::DynamicArticleBlock::Image {
+                    url,
+                    width,
+                    height,
+                    caption,
+                } => {
+                    let proxied = self.proxy_image(&url);
+                    json!({
+                        "kind": "image",
+                        "url": proxied,
+                        "width": width,
+                        "height": height,
+                        "caption": caption,
+                    })
+                }
+                other => serde_json::to_value(other).unwrap_or(Value::Null),
+            })
+            .collect();
+        Ok(json!({
+            "id": detail.id,
+            "title": detail.title,
+            "authorMid": detail.author_mid,
+            "authorName": detail.author_name,
+            "authorAvatarUrl": avatar,
+            "pubTimeLabel": detail.pub_time_label,
+            "blocks": blocks,
+            "commentIdStr": detail.comment_id_str,
+            "commentType": detail.comment_type,
+            "commentCount": detail.comment_count,
+            "likeCount": detail.like_count,
         }))
     }
 
@@ -2877,6 +2973,8 @@ impl NativeHost {
             .as_ref()
             .map(|v| self.video_summary_dto(v))
             .transpose()?;
+        let live = item.live.as_ref().map(|card| self.dynamic_live_card_dto(card));
+        let pgc = item.pgc.as_ref().map(|card| self.dynamic_pgc_card_dto(card));
         let orig = item
             .orig
             .as_deref()
@@ -2896,6 +2994,9 @@ impl NativeHost {
             "title": item.title,
             "video": video,
             "images": images,
+            "live": live,
+            "pgc": pgc,
+            "hasFullArticle": item.has_full_article,
             "forwardCount": item.forward_count,
             "commentCount": item.comment_count,
             "likeCount": item.like_count,
@@ -3381,34 +3482,74 @@ impl NativeHost {
             "online": detail.online,
             "liveStatus": detail.live_status,
             "description": detail.description,
+            "liveStartTs": detail.live_start_ts,
+            "following": detail.following,
         }))
     }
 
     async fn live_play_info(&self, payload: &Value) -> Result<Value, HostError> {
+        const MAX_LIVE_PLAY_LINES: usize = 4;
         let room_id = optional_u64_field(payload, "roomId")
             .filter(|&v| v > 0)
             .ok_or(HostError::InvalidPayload)?;
         let qn = optional_u64_field(payload, "qn").map(|v| v as u32);
         let info = self.source.live_play_info(room_id, qn).await?;
-        let (source_id, stream_url) = if info.urls.is_empty() {
-            (String::new(), String::new())
-        } else {
-            let proxied = if info.stream_kind.starts_with("hls") {
+
+        let mut dedup_urls: Vec<String> = Vec::new();
+        for raw in info.urls {
+            let trimmed = raw.trim().to_owned();
+            if !trimmed.is_empty() && !dedup_urls.contains(&trimmed) {
+                dedup_urls.push(trimmed);
+                if dedup_urls.len() >= MAX_LIVE_PLAY_LINES {
+                    break;
+                }
+            }
+        }
+
+        let mut lines: Vec<Value> = Vec::new();
+        let mut all_proxied: Vec<String> = Vec::new();
+        let mut line_registrations: Vec<(String, String)> = Vec::new();
+        let is_hls = info.stream_kind.starts_with("hls");
+        for (idx, url) in dedup_urls.into_iter().enumerate() {
+            let proxied = if is_hls {
                 self.gateway
-                    .register_live_hls(&info.urls)
+                    .register_live_hls(&[url])
                     .map_err(|e| HostError::Media(e.to_string()))?
             } else {
                 self.gateway
-                    .register_remote_with_fallbacks(&info.urls, "video/x-flv", None)
+                    .register_remote_with_fallbacks(&[url], "video/x-flv", None)
                     .map_err(|e| HostError::Media(e.to_string()))?
             };
-            let sid = Uuid::new_v4().to_string();
-            self.live_sources
+            let line_sid = Uuid::new_v4().to_string();
+            let label = if idx == 0 {
+                "主线".to_owned()
+            } else {
+                format!("线路 {}", idx + 1)
+            };
+            all_proxied.push(proxied.clone());
+            line_registrations.push((line_sid.clone(), proxied.clone()));
+            lines.push(json!({
+                "index": idx,
+                "label": label,
+                "sourceId": line_sid,
+                "streamUrl": proxied,
+            }));
+        }
+
+        let (source_id, stream_url) = if let Some((first_sid, first_url)) = line_registrations.first() {
+            let mut guard = self
+                .live_sources
                 .lock()
-                .expect("live_sources lock poisoned")
-                .insert(sid.clone(), proxied.clone());
-            (sid, proxied)
+                .expect("live_sources lock poisoned");
+            guard.insert(first_sid.clone(), all_proxied.clone());
+            for (line_sid, proxied) in line_registrations.iter().skip(1) {
+                guard.insert(line_sid.clone(), vec![proxied.clone()]);
+            }
+            (first_sid.clone(), first_url.clone())
+        } else {
+            (String::new(), String::new())
         };
+
         Ok(json!({
             "sourceId": source_id,
             "roomId": info.room_id,
@@ -3416,22 +3557,63 @@ impl NativeHost {
             "acceptQn": info.accept_qn,
             "streamKind": info.stream_kind,
             "streamUrl": stream_url,
+            "lines": lines,
         }))
     }
 
     fn live_release_play(&self, payload: &Value) -> Result<Value, HostError> {
-        let source_id = string_field(payload, "sourceId")?.trim();
-        let removed_url = self
-            .live_sources
-            .lock()
-            .expect("live_sources lock poisoned")
-            .remove(source_id);
-        let released = if let Some(url) = removed_url {
-            self.gateway.unregister_live_hls(&url) || self.gateway.unregister(&url)
-        } else {
-            false
+        let mut target_ids: Vec<String> = Vec::new();
+        if let Some(single) = payload
+            .get("sourceId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            target_ids.push(single.to_owned());
+        }
+        if let Some(arr) = payload.get("sourceIds").and_then(Value::as_array) {
+            for entry in arr {
+                if let Some(sid) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !target_ids.iter().any(|existing| existing == sid) {
+                        target_ids.push(sid.to_owned());
+                    }
+                }
+            }
+        }
+        if target_ids.is_empty() {
+            return Err(HostError::InvalidPayload);
+        }
+
+        let urls_to_release: Vec<String> = {
+            let mut guard = self
+                .live_sources
+                .lock()
+                .expect("live_sources lock poisoned");
+            let mut collected: HashSet<String> = HashSet::new();
+            for sid in &target_ids {
+                if let Some(urls) = guard.remove(sid) {
+                    collected.extend(urls);
+                }
+            }
+            if !collected.is_empty() {
+                guard.retain(|_, urls| {
+                    urls.retain(|u| !collected.contains(u));
+                    !urls.is_empty()
+                });
+            }
+            collected.into_iter().collect()
         };
-        Ok(json!({ "released": released }))
+
+        let mut released_count: usize = 0;
+        for url in urls_to_release {
+            if self.gateway.unregister_live_hls(&url) || self.gateway.unregister(&url) {
+                released_count += 1;
+            }
+        }
+        Ok(json!({
+            "released": released_count > 0,
+            "releasedCount": released_count,
+        }))
     }
 
     async fn live_danmu_info(&self, payload: &Value) -> Result<Value, HostError> {
@@ -3584,7 +3766,11 @@ impl NativeHost {
             .videos
             .get(&video_id)
             .cloned();
-        let detail = if part_id.is_empty() || title.is_empty() || duration_ms == 0 {
+        let detail = if part_id.is_empty()
+            || title.is_empty()
+            || duration_ms == 0
+            || cover_url.is_empty()
+        {
             match cached_detail {
                 Some(d) => Some(d),
                 None => match self.source.detail(&video_id).await {
@@ -4641,6 +4827,8 @@ fn error_dto(error:&HostError)->HybridErrorDto {
     let (code,category,retryable,action)=match error {
         HostError::InvalidRequest(_)|HostError::InvalidPayload|HostError::InvalidInput(_)=> ("INVALID_REQUEST","validation",false,None),
         HostError::Source(SourceError::NotAuthenticated)|HostError::Source(SourceError::Bilibili(BilibiliError::NotAuthenticated))=>("AUTH_REQUIRED","auth",false,Some("login")),
+        HostError::CommentAreaNotFound=>("COMMENT_AREA_NOT_FOUND","not_found",false,None),
+        HostError::CommentsDisabled|HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 12002 | 12051 | 12052, .. }))=>("COMMENTS_DISABLED","permission",false,None),
         HostError::CommentNotFound|HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 12006 | 12022, .. }))=>("COMMENT_NOT_FOUND","not_found",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 22115, .. }))=>("RELATION_PRIVACY_RESTRICTED","permission",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36703, .. }))=>("RATE_LIMITED","rate_limit",true,Some("retry")),

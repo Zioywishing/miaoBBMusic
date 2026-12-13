@@ -16,7 +16,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, Semaphore};
 
 use crate::events::Events;
-use crate::source::{PlayableStream, SourceAdapter, prioritize_cdn_urls};
+use crate::source::{PlayableStream, SourceAdapter, SourceError, prioritize_cdn_urls};
 
 pub const OFFLINE_DOWNLOADS_STATE_KEY: &str = "offline_downloads_v1";
 pub const DEFAULT_OFFLINE_QUOTA_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB (UXO #5)
@@ -681,13 +681,19 @@ impl OfflineDownloadManager {
                 record.quality,
                 record.audio_quality,
                 true,
-                true,
+                false,
             )
             .await
         {
             Ok(p) => p,
             Err(err) => {
-                self.update_record_status(&store_arc, id, "failed", Some(err.to_string()), 0);
+                self.update_record_status(
+                    &store_arc,
+                    id,
+                    "failed",
+                    Some(humanize_download_error(&err)),
+                    0,
+                );
                 return;
             }
         };
@@ -915,10 +921,16 @@ impl OfflineDownloadManager {
             }
 
             let mut existing_len = tokio::fs::metadata(part_path).await.map_or(0, |m| m.len());
+            let referer = stream
+                .referer
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .unwrap_or("https://www.bilibili.com/");
             let mut req = self
                 .http_client
                 .get(parsed.clone())
-                .header(REFERER, "https://www.bilibili.com/")
+                .header(REFERER, referer)
                 .header(ORIGIN, "https://www.bilibili.com");
             if let Some(ref cookie) = stream.cookie_header
                 && permits_bilibili_cookie(&parsed)
@@ -1103,6 +1115,7 @@ impl OfflineDownloadManager {
     }
 }
 
+#[derive(Debug)]
 enum DownloadStop {
     Paused,
     Cancelled,
@@ -1115,6 +1128,26 @@ fn parse_content_range_total(header: &str) -> Option<u64> {
         return None;
     }
     total_str.trim().parse::<u64>().ok()
+}
+
+pub(crate) fn humanize_download_error(err: &SourceError) -> String {
+    let raw = err.to_string();
+    if raw.contains("PLAYBACK_VIP_OR_CHARGING_REQUIRED") {
+        return "需大会员或充电观看，暂无法缓存".into();
+    }
+    if raw.contains("PLAYBACK_REGION_RESTRICTED") {
+        return "因版权或地区限制，暂无法缓存".into();
+    }
+    if raw.contains("PLAYBACK_CHEESE_UNSUPPORTED") {
+        return "B 站课堂内容暂不支持缓存".into();
+    }
+    if raw.contains("PLAYBACK_VIDEO_UNAVAILABLE") || raw.contains("code -404") || raw.contains("-404") {
+        return "视频或剧集已失效，无法缓存".into();
+    }
+    if matches!(err, SourceError::NotAuthenticated) || raw.contains("code -101") {
+        return "请先登录 B 站账号后再尝试缓存".into();
+    }
+    raw
 }
 
 #[cfg(test)]
@@ -1286,6 +1319,93 @@ mod tests {
         assert!(
             max_seen.load(Ordering::SeqCst) <= 2,
             "concurrency must be <= 2"
+        );
+    }
+
+    #[test]
+    fn humanize_download_error_maps_pgc_vip_region_cheese_and_404_cleanly() {
+        use miaobb_native_core::infrastructure::bilibili::BilibiliError;
+
+        let vip = SourceError::Bilibili(BilibiliError::Api {
+            code: -10400,
+            message: "PLAYBACK_VIP_OR_CHARGING_REQUIRED: vip only".into(),
+        });
+        assert_eq!(humanize_download_error(&vip), "需大会员或充电观看，暂无法缓存");
+
+        let region = SourceError::Bilibili(BilibiliError::Api {
+            code: -10403,
+            message: "PLAYBACK_REGION_RESTRICTED: area limit".into(),
+        });
+        assert_eq!(humanize_download_error(&region), "因版权或地区限制，暂无法缓存");
+
+        let cheese = SourceError::Bilibili(BilibiliError::Api {
+            code: -404,
+            message: "PLAYBACK_CHEESE_UNSUPPORTED".into(),
+        });
+        assert_eq!(humanize_download_error(&cheese), "B 站课堂内容暂不支持缓存");
+
+        let missing = SourceError::Bilibili(BilibiliError::Api {
+            code: -404,
+            message: "nothing".into(),
+        });
+        assert_eq!(humanize_download_error(&missing), "视频或剧集已失效，无法缓存");
+    }
+
+    #[tokio::test]
+    async fn download_stream_forwards_custom_pgc_referer_header() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_referer = Arc::new(Mutex::new(String::new()));
+        let seen_clone = seen_referer.clone();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            for line in req.lines() {
+                if line.to_ascii_lowercase().starts_with("referer:") {
+                    *seen_clone.lock().unwrap() = line.split_once(':').unwrap().1.trim().to_owned();
+                }
+            }
+            let body = b"pgc-free-ep-stream-bytes";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.write_all(body).await.unwrap();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(Events::default());
+        let mut mgr = OfflineDownloadManager::new(dir.path(), events).unwrap();
+        mgr.allow_insecure_for_test = true;
+        let part_path = dir.path().join("ep216794.part");
+        let final_path = dir.path().join("ep216794.m4s");
+        let stream = crate::source::PlayableStream {
+            url: format!("http://{addr}/ep216794.m4s"),
+            backup_urls: Vec::new(),
+            content_type: "video/mp4".into(),
+            cookie_header: None,
+            referer: Some("https://www.bilibili.com/bangumi/play/ep216794".into()),
+            bytes: None,
+            quality: 80,
+        };
+        let handle = ActiveDownloadHandle::new();
+        let total = mgr
+            .download_stream_resumable(&stream, &part_path, &final_path, &handle, |_, _| {})
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(total, 24);
+        assert_eq!(
+            seen_referer.lock().unwrap().as_str(),
+            "https://www.bilibili.com/bangumi/play/ep216794"
         );
     }
 }

@@ -6320,3 +6320,439 @@ async fn live_smoke_sprint18_space_favorites_tids_and_weekly_readonly() {
         "unexpected deleted comment error: {reply_err:?}"
     );
 }
+
+
+#[tokio::test]
+async fn sprint19_live_room_detail_parses_cst_live_time_and_concurrent_following_status() {
+    use serde_json::json;
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/room/v1/Room/get_info"))
+        .and(query_param("room_id", "24158116"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "data": {
+                "room_id": 24158116,
+                "short_id": 0,
+                "uid": 10001,
+                "title": "深夜现场直播",
+                "description": "不插电歌单",
+                "user_cover": "//i0.hdslb.com/live_cover.jpg",
+                "keyframe": "",
+                "area_name": "弹唱",
+                "online": 12345,
+                "live_status": 1,
+                "live_time": "2026-12-13 18:36:49"
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/room/v1/Room/get_info"))
+        .and(query_param("room_id", "24158117"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "data": {
+                "room_id": 24158117,
+                "uid": 10002,
+                "title": "未开播房间",
+                "live_status": 0,
+                "live_time": "0000-00-00 00:00:00"
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/live_user/v1/Master/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "data": { "info": { "uname": "音乐现场", "face": "//i0.hdslb.com/face.jpg" } }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/relation"))
+        .and(query_param("fid", "10001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "data": { "attribute": 2 }
+        })))
+        .mount(&server)
+        .await;
+
+    let guest = BilibiliClient::for_test(server.uri()).unwrap();
+    let guest_detail = guest.live_room_detail(24_158_116).await.unwrap();
+    // 2026-12-13 18:36:49 CST (UTC+8) == 2026-12-13 10:36:49 UTC == 1797158209
+    assert_eq!(guest_detail.live_start_ts, Some(1_797_158_209));
+    assert_eq!(guest_detail.following, None);
+
+    let authed = BilibiliClient::for_test_with_session(
+        server.uri(),
+        Some("SESSDATA=demo; bili_jct=csrf_tok; DedeUserID=40870994"),
+    )
+    .unwrap();
+    let authed_detail = authed.live_room_detail(24_158_116).await.unwrap();
+    assert_eq!(authed_detail.live_start_ts, Some(1_797_158_209));
+    assert_eq!(authed_detail.following, Some(true));
+
+    let offline = authed.live_room_detail(24_158_117).await.unwrap();
+    assert_eq!(offline.live_status, 0);
+    assert_eq!(offline.live_start_ts, None);
+}
+
+#[tokio::test]
+async fn sprint19_dynamic_live_rcmd_pgc_has_full_article_and_opus_detail_with_fallback() {
+    use miaobb_native_core::domain::catalog::DynamicArticleBlock;
+    use serde_json::json;
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+
+    let live_rcmd_json = json!({
+        "live_play_info": {
+            "room_id": 21452505,
+            "title": "今晚不插电<em>现场</em>",
+            "cover": "//i0.hdslb.com/live-card.jpg",
+            "area_name": "弹唱",
+            "live_status": 1,
+            "online": 18200,
+            "watched_show": { "text_large": "2.4万人看过" }
+        }
+    })
+    .to_string();
+
+    Mock::given(method("GET"))
+        .and(path("/x/polymer/web-dynamic/v1/feed/space"))
+        .and(query_param("host_mid", "10001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "data": {
+                "has_more": false,
+                "offset": "",
+                "items": [
+                    {
+                        "id_str": "190001",
+                        "type": "DYNAMIC_TYPE_LIVE_RCMD",
+                        "basic": { "comment_id_str": "190001", "comment_type": 17 },
+                        "modules": {
+                            "module_author": { "mid": 10001, "name": "音乐现场", "face": "//i0.hdslb.com/a.jpg", "pub_time": "刚刚" },
+                            "module_dynamic": {
+                                "major": {
+                                    "type": "MAJOR_TYPE_LIVE_RCMD",
+                                    "live_rcmd": { "content": live_rcmd_json }
+                                }
+                            },
+                            "module_stat": { "comment": { "count": 5 }, "like": { "count": 20, "status": false } }
+                        }
+                    },
+                    {
+                        "id_str": "190002",
+                        "type": "DYNAMIC_TYPE_PGC_UNION",
+                        "basic": { "comment_id_str": "190002", "comment_type": 17 },
+                        "modules": {
+                            "module_author": { "mid": 7584632, "name": "纪录片", "face": "//i0.hdslb.com/b.jpg", "pub_time": "1小时前" },
+                            "module_dynamic": {
+                                "major": {
+                                    "type": "MAJOR_TYPE_PGC",
+                                    "pgc": {
+                                        "epid": 216794,
+                                        "season_id": 24439,
+                                        "title": "人生一串 第1集",
+                                        "cover": "http://i0.hdslb.com/pgc.jpg",
+                                        "badge": { "text": "纪录片" },
+                                        "stat": { "play": "120万" },
+                                        "duration_text": "31:09",
+                                        "jump_url": "https://www.bilibili.com/bangumi/play/ep216794"
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "id_str": "190003",
+                        "type": "DYNAMIC_TYPE_FORWARD",
+                        "modules": {
+                            "module_author": { "mid": 10001, "name": "转发者", "face": "", "pub_time": "2小时前" },
+                            "module_dynamic": { "desc": { "text": "安利这部纪录片" } }
+                        },
+                        "orig": {
+                            "id_str": "190002",
+                            "type": "DYNAMIC_TYPE_PGC",
+                            "modules": {
+                                "module_author": { "mid": 7584632, "name": "纪录片", "face": "" },
+                                "module_dynamic": {
+                                    "major": {
+                                        "type": "MAJOR_TYPE_PGC",
+                                        "pgc": {
+                                            "title": "人生一串",
+                                            "cover": "//i0.hdslb.com/pgc2.jpg",
+                                            "badge": { "text": "番剧" },
+                                            "jump_url": "https://www.bilibili.com/bangumi/play/ep216794"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "id_str": "190004",
+                        "type": "DYNAMIC_TYPE_ARTICLE",
+                        "modules": {
+                            "module_author": { "mid": 10001, "name": "专栏作者", "face": "", "pub_time": "昨天" },
+                            "module_dynamic": {
+                                "major": {
+                                    "type": "MAJOR_TYPE_OPUS",
+                                    "opus": {
+                                        "title": "录音棚拾音指南",
+                                        "fold_action": "展开",
+                                        "summary": { "text": "这是一篇长文摘要..." },
+                                        "pics": []
+                                    }
+                                }
+                            }
+                        }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // Primary opus/detail with all paragraph block types
+    Mock::given(method("GET"))
+        .and(path("/x/polymer/web-dynamic/v1/opus/detail"))
+        .and(query_param("id", "190004"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "data": {
+                "item": {
+                    "id_str": "190004",
+                    "basic": { "comment_id_str": "190004", "comment_type": 17 },
+                    "modules": [
+                        { "module_type": "MODULE_TYPE_TITLE", "module_title": { "text": "录音棚拾音指南" } },
+                        { "module_type": "MODULE_TYPE_AUTHOR", "module_author": { "mid": 10001, "name": "专栏作者", "face": "//i0.hdslb.com/a.jpg", "pub_time": "2026-12-13" } },
+                        {
+                            "module_type": "MODULE_TYPE_CONTENT",
+                            "module_content": {
+                                "paragraphs": [
+                                    { "para_type": 1, "text": { "nodes": [{ "node_type": "TEXT_NODE_TYPE_WORD", "word": { "words": "大标题章节", "font_size": 22 } }] } },
+                                    { "para_type": 1, "text": { "nodes": [
+                                        { "node_type": "TEXT_NODE_TYPE_WORD", "word": { "words": "正文内容 ", "font_size": 16 } },
+                                        { "node_type": "TEXT_NODE_TYPE_RICH", "rich": { "text": "BV1Test123456" } }
+                                    ] } },
+                                    { "para_type": 2, "pic": { "pics": [{ "url": "//i0.hdslb.com/pic1.jpg", "width": 1200, "height": 800, "alt": "图注" }] } },
+                                    { "para_type": 3 },
+                                    { "para_type": 4, "text": { "nodes": [{ "node_type": "TEXT_NODE_TYPE_WORD", "word": { "words": "引用名言", "font_size": 16 } }] } },
+                                    { "para_type": 5, "list": { "style": 1, "items": [{ "nodes": [{ "node_type": "TEXT_NODE_TYPE_WORD", "word": { "words": "第一步" } }] }] } },
+                                    { "para_type": 7, "code": { "lang": "rust", "content": "fn main() {}" } }
+                                ]
+                            }
+                        },
+                        { "module_type": "MODULE_TYPE_STAT", "module_stat": { "comment": { "count": 42 }, "like": { "count": 128 } } }
+                    ]
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // Fallback test: opus/detail returns item: null -> falls back to web-dynamic/v1/detail
+    Mock::given(method("GET"))
+        .and(path("/x/polymer/web-dynamic/v1/opus/detail"))
+        .and(query_param("id", "190005"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "data": { "item": null, "fallback": { "type": 2, "id": "cv123" } }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/polymer/web-dynamic/v1/detail"))
+        .and(query_param("id", "190005"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "data": {
+                "item": {
+                    "id_str": "190005",
+                    "type": "DYNAMIC_TYPE_DRAW",
+                    "basic": { "comment_id_str": "555001", "comment_type": 11 },
+                    "modules": {
+                        "module_author": { "mid": 10001, "name": "回退作者", "face": "//i0.hdslb.com/f.jpg", "pub_time": "昨天" },
+                        "module_dynamic": {
+                            "major": {
+                                "type": "MAJOR_TYPE_OPUS",
+                                "opus": {
+                                    "title": "回退标题",
+                                    "summary": { "text": "第一段\n第二段" },
+                                    "pics": [{ "url": "//i0.hdslb.com/fb.jpg", "width": 800, "height": 600 }]
+                                }
+                            }
+                        },
+                        "module_stat": { "comment": { "count": 7 }, "like": { "count": 33 } }
+                    }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    let feed = client.space_dynamics("10001", None).await.unwrap();
+    assert_eq!(feed.items.len(), 4);
+
+    assert_eq!(feed.items[0].kind, "live");
+    let live = feed.items[0].live.as_ref().unwrap();
+    assert_eq!(live.room_id, 21_452_505);
+    assert_eq!(live.title, "今晚不插电现场");
+    assert_eq!(live.cover_url, "https://i0.hdslb.com/live-card.jpg");
+    assert_eq!(live.watched_text, "2.4万人看过");
+
+    assert_eq!(feed.items[1].kind, "pgc");
+    let pgc = feed.items[1].pgc.as_ref().unwrap();
+    assert_eq!(pgc.ep_id, Some(216_794));
+    assert_eq!(pgc.season_id, Some(24_439));
+    assert_eq!(pgc.cover_url, "https://i0.hdslb.com/pgc.jpg");
+    assert_eq!(pgc.badge, "纪录片");
+
+    assert_eq!(feed.items[2].kind, "forward");
+    let orig = feed.items[2].orig.as_ref().unwrap();
+    assert_eq!(orig.kind, "pgc");
+    assert_eq!(orig.pgc.as_ref().unwrap().ep_id, Some(216_794));
+
+    assert!(feed.items[3].has_full_article);
+
+    // Opus detail primary path
+    let art = client.dynamic_detail("190004").await.unwrap();
+    assert_eq!(art.title, "录音棚拾音指南");
+    assert_eq!(art.comment_count, 42);
+    assert_eq!(art.blocks.len(), 7);
+    assert!(matches!(art.blocks[0], DynamicArticleBlock::Heading { ref text } if text == "大标题章节"));
+    assert!(matches!(art.blocks[1], DynamicArticleBlock::Paragraph { ref text } if text.contains("BV1Test123456")));
+    assert!(matches!(art.blocks[2], DynamicArticleBlock::Image { ref url, .. } if url == "https://i0.hdslb.com/pic1.jpg"));
+    assert!(matches!(art.blocks[3], DynamicArticleBlock::Divider));
+    assert!(matches!(art.blocks[4], DynamicArticleBlock::Quote { ref text } if text == "引用名言"));
+    assert!(matches!(art.blocks[5], DynamicArticleBlock::List { ordered: true, .. }));
+    assert!(matches!(art.blocks[6], DynamicArticleBlock::Code { ref lang, .. } if lang == "rust"));
+
+    // Opus item=null fallback path
+    let fb = client.dynamic_detail("190005").await.unwrap();
+    assert_eq!(fb.title, "回退标题");
+    assert_eq!(fb.comment_id_str.as_deref(), Some("555001"));
+    assert_eq!(fb.comment_type, Some(11));
+    assert_eq!(fb.blocks.len(), 3);
+}
+
+#[tokio::test]
+async fn sprint19_comments_main_short_circuits_terminal_404_and_12002() {
+    use miaobb_native_core::infrastructure::bilibili::BilibiliError;
+    use serde_json::json;
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/nav"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "data": {
+                "isLogin": false,
+                "wbi_img": {
+                    "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                    "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/v2/reply/wbi/main"))
+        .and(query_param("oid", "404404"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": -404,
+            "message": "啥都木有"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/v2/reply/wbi/main"))
+        .and(query_param("oid", "120002"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 12002,
+            "message": "评论区已关闭"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/v2/reply/main"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "code": 0 })))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    let e404 = client
+        .comments_main_typed(404_404, 17, "hot", 0, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(e404, BilibiliError::Api { code: -404, .. }));
+
+    let e12002 = client
+        .comments_main_typed(120_002, 1, "hot", 0, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(e12002, BilibiliError::Api { code: 12002, .. }));
+}
+
+#[tokio::test]
+#[ignore = "hits live read-only public Bilibili endpoints for Sprint 19 verification"]
+async fn live_smoke_sprint19_live_time_multi_cdn_and_terminal_comment_readonly() {
+    use miaobb_native_core::infrastructure::bilibili::BilibiliError;
+
+    let client = BilibiliClient::new().unwrap();
+
+    // 1. Real live room detail parses live_time -> live_start_ts + multi-CDN play info
+    let popular = client.live_popular(1).await.unwrap();
+    let live_room = popular
+        .items
+        .iter()
+        .find(|r| r.live_status == 1 && r.room_id > 0)
+        .expect("at least one active live room");
+    let detail = client.live_room_detail(live_room.room_id).await.unwrap();
+    assert_eq!(detail.room_id, live_room.room_id);
+    if detail.live_status == 1 {
+        assert!(
+            detail.live_start_ts.unwrap_or(0) > 1_600_000_000,
+            "expected valid live_start_ts for live room {}, got {:?}",
+            detail.room_id,
+            detail.live_start_ts
+        );
+    }
+    let play = client.live_play_info(live_room.room_id, None).await.unwrap();
+    assert!(!play.urls.is_empty(), "expected live play CDN URLs");
+
+    // 2. Real non-existent dynamic comment area returns terminal -404 / 12022 / 12002
+    let err = client
+        .comments_main_typed(999_999_999_999_999, 17, "hot", 0, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            BilibiliError::Api {
+                code: -404 | 12022 | 12002 | 12006,
+                ..
+            }
+        ),
+        "unexpected terminal comment error: {err:?}"
+    );
+}

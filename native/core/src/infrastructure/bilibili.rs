@@ -18,8 +18,9 @@ use crate::domain::catalog::{
     CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudFavoriteVideo,
     CloudHistoryItem, CloudHistoryPage, CloudHistorySearchPage, CommentEmote, CommentItem,
     CommentRepliesPage,
-    CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, DynamicFeedItem,
-    DynamicFeedPage, DynamicImage, DynamicOriginItem, FeedPage, FollowingFeedPage, FollowingUp,
+    CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, DynamicArticleBlock,
+    DynamicArticleDetail, DynamicFeedItem, DynamicFeedPage, DynamicImage, DynamicLiveCard,
+    DynamicOriginItem, DynamicPgcCard, FeedPage, FollowingFeedPage, FollowingUp,
     FollowingVideoItem, HotSearchItem, InteractResult, LiveDanmuHost, LiveDanmuInfo, LivePlayInfo,
     LiveParentArea, LiveQualityOption, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MediaStream,
     MessageItem,
@@ -2729,6 +2730,12 @@ impl BilibiliClient {
             .await;
         match wbi_result {
             Ok(page) => Ok(page),
+            Err(
+                err @ BilibiliError::Api {
+                    code: -404 | 12002 | 12006 | 12022 | 12051 | 12052,
+                    ..
+                },
+            ) => Err(err),
             Err(_) => {
                 self.fetch_comments_legacy_main(oid, reply_type, mode, next)
                     .await
@@ -5481,11 +5488,12 @@ impl BilibiliClient {
             .json()
             .await?;
         let info = response.data()?;
-        let mut uname = String::new();
-        let mut avatar_url = String::new();
-        if !info.uid.trim().is_empty()
-            && info.uid.trim() != "0"
-            && let Ok(master_resp) = self
+        let has_uid = !info.uid.trim().is_empty() && info.uid.trim() != "0";
+        let master_fut = async {
+            if !has_uid {
+                return None;
+            }
+            let master_resp = self
                 .client
                 .get(self.live_url("/live_user/v1/Master/info"))
                 .header(REFERER, format!("https://live.bilibili.com/{room_id}"))
@@ -5493,14 +5501,34 @@ impl BilibiliClient {
                 .query(&[("uid", info.uid.as_str())])
                 .send()
                 .await
-            && let Ok(master_resp) = master_resp.error_for_status()
-            && let Ok(parsed) = master_resp.json::<ApiResponse<RawLiveMasterInfoData>>().await
-            && let Ok(Some(master)) = parsed.optional_data()
-            && let Some(m) = master.info
-        {
-            uname = m.uname;
-            avatar_url = normalize_image_url(m.face);
-        }
+                .ok()?;
+            let master_resp = master_resp.error_for_status().ok()?;
+            let parsed = master_resp
+                .json::<ApiResponse<RawLiveMasterInfoData>>()
+                .await
+                .ok()?;
+            let master = parsed.optional_data().ok()??;
+            master.info
+        };
+        let follow_fut = async {
+            if has_uid && self.session().is_some() {
+                self.fetch_following_status(info.uid.trim()).await
+            } else {
+                None
+            }
+        };
+        let (master_opt, following) = tokio::join!(master_fut, follow_fut);
+        let (uname, avatar_url) = match master_opt {
+            Some(m) => (m.uname, normalize_image_url(m.face)),
+            None => (String::new(), String::new()),
+        };
+        let live_status = u8::try_from(info.live_status).unwrap_or(0);
+        let live_start_ts = if live_status == 1 {
+            let parsed_ts = parse_system_notify_time(&info.live_time);
+            (parsed_ts > 0).then_some(parsed_ts)
+        } else {
+            None
+        };
         let keyframe_url = non_empty_image(info.keyframe.clone());
         let cover_url = first_non_empty_image([info.user_cover, info.keyframe]);
         Ok(LiveRoomDetail {
@@ -5514,9 +5542,96 @@ impl BilibiliClient {
             keyframe_url,
             area_name: info.area_name,
             online: info.online,
-            live_status: info.live_status,
+            live_status,
             description: strip_html(info.description.trim()),
+            live_start_ts,
+            following,
         })
+    }
+
+    pub async fn dynamic_detail(
+        &self,
+        dynamic_id: &str,
+    ) -> Result<DynamicArticleDetail, BilibiliError> {
+        let id = dynamic_id.trim();
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(BilibiliError::InvalidInput("动态 ID 格式无效".into()));
+        }
+        self.ensure_buvid3().await;
+
+        // Step 1: Primary opus/detail path (works cleanly even when guest!)
+        let opus_res: Result<Option<DynamicArticleDetail>, BilibiliError> = async {
+            let features = "onlyfansVote,onlyfansAssetsV2,decorationCard,htmlTag,header";
+            let query = match self.get_wbi_signer().await {
+                Ok(signer) => {
+                    let signed = signer.sign_at(&[("id", id), ("features", features)], unix_timestamp()?);
+                    parse_signed_query(&signed)
+                }
+                Err(_) => vec![
+                    ("id".into(), id.to_owned()),
+                    ("features".into(), features.to_owned()),
+                ],
+            };
+            let resp: ApiResponse<RawOpusDetailData> = self
+                .client
+                .get(self.api_url("/x/polymer/web-dynamic/v1/opus/detail"))
+                .header(REFERER, format!("https://www.bilibili.com/opus/{id}"))
+                .header(ORIGIN, "https://www.bilibili.com")
+                .query(&query)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let Some(data) = resp.optional_data()? else {
+                return Ok(None);
+            };
+            let Some(item) = data.item else {
+                return Ok(None);
+            };
+            Ok(Some(map_opus_detail_item(id, item)))
+        }
+        .await;
+
+        if let Ok(Some(detail)) = opus_res
+            && (!detail.blocks.is_empty() || !detail.title.is_empty())
+        {
+            return Ok(detail);
+        }
+
+        // Step 2: Fallback web-dynamic/v1/detail?features=itemOpusStyle
+        let fallback_query = match self.get_wbi_signer().await {
+            Ok(signer) => {
+                let signed = signer.sign_at(
+                    &[("id", id), ("features", "itemOpusStyle")],
+                    unix_timestamp()?,
+                );
+                parse_signed_query(&signed)
+            }
+            Err(_) => vec![
+                ("id".into(), id.to_owned()),
+                ("features".into(), "itemOpusStyle".to_owned()),
+            ],
+        };
+        let resp: ApiResponse<RawDynamicDetailData> = self
+            .client
+            .get(self.api_url("/x/polymer/web-dynamic/v1/detail"))
+            .header(REFERER, format!("https://t.bilibili.com/{id}"))
+            .header(ORIGIN, "https://t.bilibili.com")
+            .query(&fallback_query)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = resp.optional_data()?.unwrap_or_default();
+        let Some(item) = data.item else {
+            return Err(BilibiliError::Api {
+                code: -404,
+                message: "原动态已不存在".into(),
+            });
+        };
+        Ok(map_dynamic_detail_item(id, item))
     }
 
     pub async fn live_play_info(
@@ -7983,7 +8098,7 @@ struct RawDynamicEmoji {
 
 #[derive(Default, Deserialize)]
 struct RawDynamicMajor {
-    #[serde(rename = "type", default, deserialize_with = "deserialize_null_default")]
+    #[serde(rename = "type", default, deserialize_with = "deserialize_string_or_u64")]
     major_type: String,
     #[serde(default)]
     archive: Option<RawDynamicArchive>,
@@ -7992,7 +8107,73 @@ struct RawDynamicMajor {
     #[serde(default)]
     opus: Option<RawDynamicOpus>,
     #[serde(default)]
+    live_rcmd: Option<RawDynamicLiveRcmd>,
+    #[serde(default)]
+    pgc: Option<RawDynamicPgc>,
+    #[serde(default)]
     none: Option<RawDynamicNone>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawDynamicLiveRcmd {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    content: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLiveRcmdPayload {
+    #[serde(default)]
+    live_play_info: Option<RawLiveRcmdPlayInfo>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLiveRcmdPlayInfo {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    room_id: u64,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    cover: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    area_name: String,
+    #[serde(default, deserialize_with = "deserialize_i32_lenient")]
+    live_status: i32,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    online: u64,
+    #[serde(default)]
+    watched_show: Option<RawLiveWatchedShow>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLiveWatchedShow {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    text_large: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawDynamicPgc {
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    epid: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_lenient")]
+    season_id: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    cover: String,
+    #[serde(default)]
+    badge: Option<RawDynamicPgcBadge>,
+    #[serde(default)]
+    stat: Option<RawDynamicArchiveStat>,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    duration_text: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    jump_url: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawDynamicPgcBadge {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    text: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -8003,32 +8184,198 @@ struct RawDynamicDraw {
 
 #[derive(Default, Deserialize)]
 struct RawDynamicDrawItem {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     src: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_u32_lenient")]
     width: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_u32_lenient")]
     height: u32,
 }
 
 #[derive(Default, Deserialize)]
 struct RawDynamicOpus {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     title: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    fold_action: String,
     #[serde(default)]
     summary: Option<RawDynamicDesc>,
+    #[serde(default)]
+    content: Option<RawOpusContentModule>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pics: Vec<RawDynamicOpusPic>,
 }
 
 #[derive(Default, Deserialize)]
 struct RawDynamicOpusPic {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_u32_lenient")]
     width: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_u32_lenient")]
     height: u32,
+}
+
+#[derive(Default, Deserialize)]
+struct RawDynamicDetailData {
+    #[serde(default)]
+    item: Option<RawDynamicItem>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawOpusDetailData {
+    #[serde(default)]
+    item: Option<RawOpusDetailItem>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawOpusDetailItem {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    id_str: String,
+    #[serde(default)]
+    basic: Option<RawDynamicBasic>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    modules: Vec<RawOpusModule>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawOpusModule {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    module_type: String,
+    #[serde(default)]
+    module_title: Option<RawOpusTitleModule>,
+    #[serde(default)]
+    module_author: Option<RawOpusAuthorModule>,
+    #[serde(default)]
+    module_content: Option<RawOpusContentModule>,
+    #[serde(default)]
+    module_stat: Option<RawDynamicStat>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawOpusTitleModule {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    text: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawOpusAuthorModule {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    mid: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    name: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    face: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    pub_time: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawOpusContentModule {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    paragraphs: Vec<RawOpusParagraph>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawOpusParagraph {
+    #[serde(default, deserialize_with = "deserialize_i32_lenient")]
+    para_type: i32,
+    #[serde(default)]
+    text: Option<RawOpusText>,
+    #[serde(default)]
+    pic: Option<RawOpusPicPara>,
+    #[serde(default)]
+    list: Option<RawOpusListPara>,
+    #[serde(default)]
+    code: Option<RawOpusCodePara>,
+    #[serde(default)]
+    heading: Option<RawOpusHeadingPara>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawOpusHeadingPara {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    nodes: Vec<RawOpusTextNode>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawOpusText {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    nodes: Vec<RawOpusTextNode>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawOpusTextNode {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    node_type: String,
+    #[serde(default)]
+    word: Option<RawOpusWordNode>,
+    #[serde(default)]
+    rich: Option<RawOpusRichNode>,
+    #[serde(default)]
+    formula: Option<RawOpusFormulaNode>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawOpusWordNode {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    words: String,
+    #[serde(default, deserialize_with = "deserialize_u32_lenient")]
+    font_size: u32,
+}
+
+#[derive(Default, Deserialize)]
+struct RawOpusRichNode {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    text: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    orig_text: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawOpusFormulaNode {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    latex_content: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawOpusPicPara {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pics: Vec<RawOpusParaPicItem>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawOpusParaPicItem {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    url: String,
+    #[serde(default, deserialize_with = "deserialize_u32_lenient")]
+    width: u32,
+    #[serde(default, deserialize_with = "deserialize_u32_lenient")]
+    height: u32,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    alt: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawOpusListPara {
+    #[serde(default, deserialize_with = "deserialize_i32_lenient")]
+    style: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    items: Vec<RawOpusListItem>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawOpusListItem {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    nodes: Vec<RawOpusTextNode>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawOpusCodePara {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    lang: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    content: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -8817,57 +9164,133 @@ fn extract_dynamic_video(
     })
 }
 
+#[derive(Default)]
+struct ExtractedDynamicBody {
+    text: String,
+    emotes: Vec<CommentEmote>,
+    title: Option<String>,
+    video: Option<VideoSummary>,
+    images: Vec<DynamicImage>,
+    live: Option<DynamicLiveCard>,
+    pgc: Option<DynamicPgcCard>,
+    is_opus_major: bool,
+    has_fold_action: bool,
+    deleted_tips: Option<String>,
+    opus_paragraphs: Vec<RawOpusParagraph>,
+}
+
+fn extract_dynamic_live(live_rcmd: Option<RawDynamicLiveRcmd>) -> Option<DynamicLiveCard> {
+    let raw = live_rcmd?;
+    let content = raw.content.trim();
+    if content.is_empty() {
+        return None;
+    }
+    let parsed: RawLiveRcmdPayload = serde_json::from_str(content).ok()?;
+    let info = parsed.live_play_info?;
+    if info.room_id == 0 {
+        return None;
+    }
+    let watched_text = info
+        .watched_show
+        .map(|w| w.text_large.trim().to_owned())
+        .unwrap_or_default();
+    Some(DynamicLiveCard {
+        room_id: info.room_id,
+        title: strip_html(info.title.trim()),
+        cover_url: normalize_image_url(info.cover),
+        area_name: strip_html(info.area_name.trim()),
+        live_status: if info.live_status == 1 { 1 } else { 0 },
+        online: info.online,
+        watched_text,
+    })
+}
+
+fn extract_dynamic_pgc(pgc: Option<RawDynamicPgc>) -> Option<DynamicPgcCard> {
+    let raw = pgc?;
+    let mut ep_id = raw.epid.filter(|&v| v > 0);
+    let mut season_id = raw.season_id.filter(|&v| v > 0);
+    if (ep_id.is_none() || season_id.is_none())
+        && let Some(pgc_id) = extract_pgc_id_from_str(&raw.jump_url)
+    {
+        if let Some(digits) = pgc_id.strip_prefix("ep")
+            && ep_id.is_none()
+        {
+            ep_id = digits.parse::<u64>().ok().filter(|&v| v > 0);
+        } else if let Some(digits) = pgc_id.strip_prefix("ss")
+            && season_id.is_none()
+        {
+            season_id = digits.parse::<u64>().ok().filter(|&v| v > 0);
+        }
+    }
+    let title = strip_html(raw.title.trim());
+    if ep_id.is_none() && season_id.is_none() && title.is_empty() {
+        return None;
+    }
+    let badge = raw
+        .badge
+        .map(|b| strip_html(b.text.trim()))
+        .unwrap_or_default();
+    let play_text = raw
+        .stat
+        .map(|s| s.play.trim().to_owned())
+        .unwrap_or_default();
+    Some(DynamicPgcCard {
+        ep_id,
+        season_id,
+        title,
+        cover_url: normalize_image_url(raw.cover),
+        badge,
+        play_text,
+        duration_text: raw.duration_text.trim().to_owned(),
+    })
+}
+
 fn extract_dynamic_body(
     body: Option<RawDynamicBody>,
     author: &RawDynamicAuthor,
-) -> (
-    String,
-    Vec<CommentEmote>,
-    Option<String>,
-    Option<VideoSummary>,
-    Vec<DynamicImage>,
-    Option<String>,
-) {
+) -> ExtractedDynamicBody {
     let Some(body) = body else {
-        return (String::new(), Vec::new(), None, None, Vec::new(), None);
+        return ExtractedDynamicBody::default();
     };
-    let mut text = String::new();
-    let mut emotes = Vec::new();
+    let mut out = ExtractedDynamicBody::default();
     if let Some(desc) = body.desc {
-        text = desc.text.trim().to_owned();
-        collect_dynamic_emotes(&desc.rich_text_nodes, &mut emotes);
+        out.text = desc.text.trim().to_owned();
+        collect_dynamic_emotes(&desc.rich_text_nodes, &mut out.emotes);
     }
-    let mut title = None;
-    let mut video = None;
-    let mut images = Vec::new();
-    let mut deleted_tips = None;
     if let Some(major) = body.major {
         if let Some(none_data) = major.none {
             let tips = none_data.tips.trim();
-            deleted_tips = Some(if tips.is_empty() {
+            out.deleted_tips = Some(if tips.is_empty() {
                 "原动态已失效".into()
             } else {
                 tips.to_owned()
             });
         } else if major.major_type == "MAJOR_TYPE_NONE" {
-            deleted_tips = Some("原动态已失效".into());
+            out.deleted_tips = Some("原动态已失效".into());
         }
-        video = extract_dynamic_video(major.archive, author);
+        out.is_opus_major = major.major_type == "MAJOR_TYPE_OPUS";
+        out.video = extract_dynamic_video(major.archive, author);
+        out.live = extract_dynamic_live(major.live_rcmd);
+        out.pgc = extract_dynamic_pgc(major.pgc);
         if let Some(opus) = major.opus {
             let opus_title = strip_html(opus.title.trim());
             if !opus_title.is_empty() {
-                title = Some(opus_title);
+                out.title = Some(opus_title);
+            }
+            out.has_fold_action = !opus.fold_action.trim().is_empty();
+            if let Some(content) = opus.content {
+                out.opus_paragraphs = content.paragraphs;
             }
             if let Some(summary) = opus.summary {
-                if text.is_empty() {
-                    text = summary.text.trim().to_owned();
+                if out.text.is_empty() {
+                    out.text = summary.text.trim().to_owned();
                 }
-                collect_dynamic_emotes(&summary.rich_text_nodes, &mut emotes);
+                collect_dynamic_emotes(&summary.rich_text_nodes, &mut out.emotes);
             }
             for pic in opus.pics {
                 let url = normalize_image_url(pic.url);
                 if !url.is_empty() {
-                    images.push(DynamicImage {
+                    out.images.push(DynamicImage {
                         url,
                         width: pic.width,
                         height: pic.height,
@@ -8875,13 +9298,13 @@ fn extract_dynamic_body(
                 }
             }
         }
-        if images.is_empty()
+        if out.images.is_empty()
             && let Some(draw) = major.draw
         {
             for item in draw.items {
                 let url = normalize_image_url(item.src);
                 if !url.is_empty() {
-                    images.push(DynamicImage {
+                    out.images.push(DynamicImage {
                         url,
                         width: item.width,
                         height: item.height,
@@ -8890,25 +9313,323 @@ fn extract_dynamic_body(
             }
         }
     }
-    (text, emotes, title, video, images, deleted_tips)
+    out
+}
+
+fn compute_has_full_article(dyn_type: &str, body: &ExtractedDynamicBody) -> bool {
+    if dyn_type == "DYNAMIC_TYPE_ARTICLE" {
+        return true;
+    }
+    if body.is_opus_major {
+        let trimmed = body.text.trim();
+        return body.title.is_some()
+            || body.has_fold_action
+            || trimmed.ends_with("...")
+            || trimmed.ends_with('…')
+            || trimmed.chars().count() >= 120;
+    }
+    false
+}
+
+fn concat_opus_text_nodes(nodes: &[RawOpusTextNode]) -> (String, bool) {
+    let mut text = String::new();
+    let mut is_heading_size = false;
+    for node in nodes {
+        match node.node_type.as_str() {
+            "TEXT_NODE_TYPE_WORD" => {
+                if let Some(word) = node.word.as_ref() {
+                    if word.font_size >= 20 {
+                        is_heading_size = true;
+                    }
+                    text.push_str(&word.words);
+                }
+            }
+            "TEXT_NODE_TYPE_RICH" => {
+                if let Some(rich) = node.rich.as_ref() {
+                    let piece = if !rich.text.is_empty() {
+                        &rich.text
+                    } else {
+                        &rich.orig_text
+                    };
+                    text.push_str(piece);
+                }
+            }
+            "TEXT_NODE_TYPE_FORMULA" => {
+                if let Some(formula) = node.formula.as_ref() {
+                    text.push_str(&formula.latex_content);
+                }
+            }
+            _ => {
+                if let Some(word) = node.word.as_ref() {
+                    if word.font_size >= 20 {
+                        is_heading_size = true;
+                    }
+                    text.push_str(&word.words);
+                } else if let Some(rich) = node.rich.as_ref() {
+                    let piece = if !rich.text.is_empty() {
+                        &rich.text
+                    } else {
+                        &rich.orig_text
+                    };
+                    text.push_str(piece);
+                }
+            }
+        }
+    }
+    (strip_html(text.trim()), is_heading_size)
+}
+
+fn parse_opus_paragraphs(paragraphs: Vec<RawOpusParagraph>) -> Vec<DynamicArticleBlock> {
+    let mut blocks = Vec::new();
+    for para in paragraphs {
+        match para.para_type {
+            1 => {
+                if let Some(text_node) = para.text {
+                    let (joined, is_heading) = concat_opus_text_nodes(&text_node.nodes);
+                    if !joined.is_empty() {
+                        if is_heading {
+                            blocks.push(DynamicArticleBlock::Heading { text: joined });
+                        } else {
+                            blocks.push(DynamicArticleBlock::Paragraph { text: joined });
+                        }
+                    }
+                }
+            }
+            2 => {
+                if let Some(pic_para) = para.pic {
+                    for pic in pic_para.pics {
+                        let url = normalize_image_url(pic.url);
+                        if !url.is_empty() {
+                            let caption = non_empty_trimmed(&strip_html(&pic.alt));
+                            blocks.push(DynamicArticleBlock::Image {
+                                url,
+                                width: pic.width,
+                                height: pic.height,
+                                caption,
+                            });
+                        }
+                    }
+                }
+            }
+            3 => {
+                blocks.push(DynamicArticleBlock::Divider);
+            }
+            4 => {
+                if let Some(text_node) = para.text {
+                    let (joined, _) = concat_opus_text_nodes(&text_node.nodes);
+                    if !joined.is_empty() {
+                        blocks.push(DynamicArticleBlock::Quote { text: joined });
+                    }
+                }
+            }
+            5 => {
+                if let Some(list_para) = para.list {
+                    let items: Vec<String> = list_para
+                        .items
+                        .iter()
+                        .filter_map(|item| {
+                            let (joined, _) = concat_opus_text_nodes(&item.nodes);
+                            (!joined.is_empty()).then_some(joined)
+                        })
+                        .collect();
+                    if !items.is_empty() {
+                        blocks.push(DynamicArticleBlock::List {
+                            ordered: list_para.style == 1,
+                            items,
+                        });
+                    }
+                }
+            }
+            7 => {
+                if let Some(code_para) = para.code {
+                    let content = code_para.content.trim_end().to_owned();
+                    if !content.is_empty() {
+                        blocks.push(DynamicArticleBlock::Code {
+                            lang: code_para.lang.trim().to_owned(),
+                            content,
+                        });
+                    }
+                }
+            }
+            8 => {
+                if let Some(heading_para) = para.heading {
+                    let (joined, _) = concat_opus_text_nodes(&heading_para.nodes);
+                    if !joined.is_empty() {
+                        blocks.push(DynamicArticleBlock::Heading { text: joined });
+                    }
+                } else if let Some(text_node) = para.text {
+                    let (joined, _) = concat_opus_text_nodes(&text_node.nodes);
+                    if !joined.is_empty() {
+                        blocks.push(DynamicArticleBlock::Heading { text: joined });
+                    }
+                }
+            }
+            _ => {
+                if let Some(text_node) = para.text {
+                    let (joined, _) = concat_opus_text_nodes(&text_node.nodes);
+                    if !joined.is_empty() {
+                        blocks.push(DynamicArticleBlock::Paragraph { text: joined });
+                    }
+                }
+            }
+        }
+    }
+    blocks
+}
+
+fn map_opus_detail_item(fallback_id: &str, item: RawOpusDetailItem) -> DynamicArticleDetail {
+    let id = if item.id_str.trim().is_empty() {
+        fallback_id.to_owned()
+    } else {
+        item.id_str.trim().to_owned()
+    };
+    let mut title = String::new();
+    let mut author_mid = String::new();
+    let mut author_name = String::new();
+    let mut author_avatar_url = String::new();
+    let mut pub_time_label = String::new();
+    let mut blocks = Vec::new();
+    let mut comment_count = 0;
+    let mut like_count = 0;
+
+    for module in item.modules {
+        match module.module_type.as_str() {
+            "MODULE_TYPE_TITLE" => {
+                if let Some(m) = module.module_title {
+                    title = strip_html(m.text.trim());
+                }
+            }
+            "MODULE_TYPE_AUTHOR" => {
+                if let Some(m) = module.module_author {
+                    author_mid = m.mid;
+                    author_name = m.name;
+                    author_avatar_url = normalize_image_url(m.face);
+                    pub_time_label = m.pub_time;
+                }
+            }
+            "MODULE_TYPE_CONTENT" => {
+                if let Some(m) = module.module_content {
+                    blocks.extend(parse_opus_paragraphs(m.paragraphs));
+                }
+            }
+            "MODULE_TYPE_STAT" => {
+                if let Some(stat) = module.module_stat {
+                    comment_count = stat.comment.map_or(0, |s| s.count);
+                    like_count = stat.like.map_or(0, |s| s.count);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let comment_id_str = item
+        .basic
+        .as_ref()
+        .map(|b| b.comment_id_str.trim().to_owned())
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .or_else(|| id.bytes().all(|b| b.is_ascii_digit()).then(|| id.clone()));
+    let comment_type = item
+        .basic
+        .as_ref()
+        .map(|b| b.comment_type)
+        .filter(|&t| (1..=64).contains(&t))
+        .map(|t| t as u32)
+        .or(Some(17));
+
+    DynamicArticleDetail {
+        id,
+        title,
+        author_mid,
+        author_name,
+        author_avatar_url,
+        pub_time_label,
+        blocks,
+        comment_id_str,
+        comment_type,
+        comment_count,
+        like_count,
+    }
+}
+
+fn map_dynamic_detail_item(fallback_id: &str, raw: RawDynamicItem) -> DynamicArticleDetail {
+    let id = if raw.id_str.trim().is_empty() {
+        fallback_id.to_owned()
+    } else {
+        raw.id_str.trim().to_owned()
+    };
+    let modules = raw.modules.unwrap_or_default();
+    let author = modules.module_author.unwrap_or_default();
+    let stat = modules.module_stat.unwrap_or_default();
+    let body = extract_dynamic_body(modules.module_dynamic, &author);
+
+    let mut blocks = if !body.opus_paragraphs.is_empty() {
+        parse_opus_paragraphs(body.opus_paragraphs)
+    } else {
+        Vec::new()
+    };
+    if blocks.is_empty() {
+        for line in body.text.split('\n') {
+            let trimmed = strip_html(line.trim());
+            if !trimmed.is_empty() {
+                blocks.push(DynamicArticleBlock::Paragraph { text: trimmed });
+            }
+        }
+        for img in body.images {
+            blocks.push(DynamicArticleBlock::Image {
+                url: img.url,
+                width: img.width,
+                height: img.height,
+                caption: None,
+            });
+        }
+    }
+
+    let comment_id_str = raw
+        .basic
+        .as_ref()
+        .map(|b| b.comment_id_str.trim().to_owned())
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .or_else(|| id.bytes().all(|b| b.is_ascii_digit()).then(|| id.clone()));
+    let comment_type = raw
+        .basic
+        .as_ref()
+        .map(|b| b.comment_type)
+        .filter(|&t| (1..=64).contains(&t))
+        .map(|t| t as u32)
+        .or(Some(17));
+
+    DynamicArticleDetail {
+        id,
+        title: body.title.unwrap_or_default(),
+        author_mid: author.mid,
+        author_name: author.name,
+        author_avatar_url: normalize_image_url(author.face),
+        pub_time_label: author.pub_time,
+        blocks,
+        comment_id_str,
+        comment_type,
+        comment_count: stat.comment.map_or(0, |s| s.count),
+        like_count: stat.like.map_or(0, |s| s.count),
+    }
 }
 
 fn map_dynamic_origin_item(raw: RawDynamicItem) -> DynamicOriginItem {
     let modules = raw.modules.unwrap_or_default();
     let author = modules.module_author.unwrap_or_default();
-    let (text, emotes, title, video, images, deleted_tips) =
-        extract_dynamic_body(modules.module_dynamic, &author);
+    let body = extract_dynamic_body(modules.module_dynamic, &author);
     let is_deleted = raw.dyn_type == "DYNAMIC_TYPE_NONE"
-        || deleted_tips.is_some()
+        || body.deleted_tips.is_some()
         || (author.name.trim().is_empty()
-            && text.is_empty()
-            && title.is_none()
-            && video.is_none()
-            && images.is_empty());
+            && body.text.is_empty()
+            && body.title.is_none()
+            && body.video.is_none()
+            && body.live.is_none()
+            && body.pgc.is_none()
+            && body.images.is_empty());
     if is_deleted {
         return DynamicOriginItem {
             deleted: true,
-            deleted_reason: Some(deleted_tips.unwrap_or_else(|| "原动态已失效".into())),
+            deleted_reason: Some(body.deleted_tips.unwrap_or_else(|| "原动态已失效".into())),
             id: raw.id_str,
             kind: "word".into(),
             author_mid: String::new(),
@@ -8917,19 +9638,33 @@ fn map_dynamic_origin_item(raw: RawDynamicItem) -> DynamicOriginItem {
             emotes: Vec::new(),
             video: None,
             images: Vec::new(),
+            live: None,
+            pgc: None,
+            has_full_article: false,
         };
     }
-    let kind = if video.is_some() || raw.dyn_type == "DYNAMIC_TYPE_AV" {
+    let has_full_article = compute_has_full_article(&raw.dyn_type, &body);
+    let kind = if body.video.is_some() || raw.dyn_type == "DYNAMIC_TYPE_AV" {
         "av"
-    } else if !images.is_empty() || raw.dyn_type == "DYNAMIC_TYPE_DRAW" {
+    } else if body.live.is_some() && raw.dyn_type == "DYNAMIC_TYPE_LIVE_RCMD" {
+        "live"
+    } else if body.pgc.is_some()
+        && matches!(raw.dyn_type.as_str(), "DYNAMIC_TYPE_PGC" | "DYNAMIC_TYPE_PGC_UNION")
+    {
+        "pgc"
+    } else if body.live.is_some() {
+        "live"
+    } else if body.pgc.is_some() {
+        "pgc"
+    } else if !body.images.is_empty() || raw.dyn_type == "DYNAMIC_TYPE_DRAW" {
         "draw"
     } else {
         "word"
     };
-    let combined_text = if text.is_empty() {
-        title.unwrap_or_default()
+    let combined_text = if body.text.is_empty() {
+        body.title.unwrap_or_default()
     } else {
-        text
+        body.text
     };
     DynamicOriginItem {
         deleted: false,
@@ -8939,9 +9674,12 @@ fn map_dynamic_origin_item(raw: RawDynamicItem) -> DynamicOriginItem {
         author_mid: author.mid,
         author_name: author.name,
         text: combined_text,
-        emotes,
-        video,
-        images,
+        emotes: body.emotes,
+        video: body.video,
+        images: body.images,
+        live: body.live,
+        pgc: body.pgc,
+        has_full_article,
     }
 }
 
@@ -8953,23 +9691,32 @@ fn map_rich_dynamic_item(raw: RawDynamicItem) -> Option<DynamicFeedItem> {
     let modules = raw.modules.unwrap_or_default();
     let author = modules.module_author.unwrap_or_default();
     let stat = modules.module_stat.unwrap_or_default();
-    let (text, emotes, title, video, images, _) =
-        extract_dynamic_body(modules.module_dynamic, &author);
+    let body = extract_dynamic_body(modules.module_dynamic, &author);
+    let has_full_article = compute_has_full_article(&raw.dyn_type, &body);
     let orig = raw.orig.map(|inner| Box::new(map_dynamic_origin_item(*inner)));
     let kind = if orig.is_some() || raw.dyn_type == "DYNAMIC_TYPE_FORWARD" {
         "forward"
-    } else if video.is_some() || raw.dyn_type == "DYNAMIC_TYPE_AV" {
-        if video.is_none() {
+    } else if body.video.is_some() || raw.dyn_type == "DYNAMIC_TYPE_AV" {
+        if body.video.is_none() {
             return None;
         }
         "av"
-    } else if !images.is_empty() || raw.dyn_type == "DYNAMIC_TYPE_DRAW" {
+    } else if body.live.is_some()
+        && (raw.dyn_type == "DYNAMIC_TYPE_LIVE_RCMD" || body.live.is_some())
+    {
+        "live"
+    } else if body.pgc.is_some()
+        && (matches!(raw.dyn_type.as_str(), "DYNAMIC_TYPE_PGC" | "DYNAMIC_TYPE_PGC_UNION")
+            || body.pgc.is_some())
+    {
+        "pgc"
+    } else if !body.images.is_empty() || raw.dyn_type == "DYNAMIC_TYPE_DRAW" {
         "draw"
     } else if matches!(
         raw.dyn_type.as_str(),
         "DYNAMIC_TYPE_WORD" | "DYNAMIC_TYPE_ARTICLE"
-    ) || !text.is_empty()
-        || title.is_some()
+    ) || !body.text.is_empty()
+        || body.title.is_some()
     {
         "word"
     } else {
@@ -8989,12 +9736,12 @@ fn map_rich_dynamic_item(raw: RawDynamicItem) -> Option<DynamicFeedItem> {
             .map(|t| t as u32);
         if let (Some(oid), Some(rtype)) = (basic_oid, basic_type) {
             (Some(oid), Some(rtype))
-        } else if matches!(kind, "forward" | "word")
+        } else if matches!(kind, "forward" | "word" | "live" | "pgc")
             && id.bytes().all(|byte| byte.is_ascii_digit())
         {
             (Some(id.clone()), Some(17))
         } else if kind == "av"
-            && let Some(aid) = video.as_ref().and_then(|v| v.aid).filter(|&a| a > 0)
+            && let Some(aid) = body.video.as_ref().and_then(|v| v.aid).filter(|&a| a > 0)
         {
             (Some(aid.to_string()), Some(1))
         } else {
@@ -9009,11 +9756,14 @@ fn map_rich_dynamic_item(raw: RawDynamicItem) -> Option<DynamicFeedItem> {
         author_avatar_url: normalize_image_url(author.face),
         pub_ts: author.pub_ts,
         pub_time_label: author.pub_time,
-        text,
-        emotes,
-        title,
-        video,
-        images,
+        text: body.text,
+        emotes: body.emotes,
+        title: body.title,
+        video: body.video,
+        images: body.images,
+        live: body.live,
+        pgc: body.pgc,
+        has_full_article,
         forward_count: stat.forward.map_or(0, |s| s.count),
         comment_count: stat.comment.map_or(0, |s| s.count),
         like_count: stat.like.as_ref().map_or(0, |s| s.count),
@@ -9348,20 +10098,22 @@ struct RawLiveRoomInfoData {
     short_id: u64,
     #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     uid: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     title: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     description: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     user_cover: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     keyframe: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     area_name: String,
     #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     online: u64,
-    #[serde(default)]
-    live_status: u8,
+    #[serde(default, deserialize_with = "deserialize_i32_lenient")]
+    live_status: i32,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    live_time: String,
 }
 
 #[derive(Default, Deserialize)]

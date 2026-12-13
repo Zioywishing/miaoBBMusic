@@ -747,7 +747,7 @@ export class MockNativeTransport implements NativeTransport {
   async #dispatch<M extends NativeMethod>(method: M, payload: NativeMethodMap[M]['request']): Promise<NativeMethodMap[M]['response']> {
     switch (method) {
       case 'system.handshake':
-        return { selectedProtocolVersion: 1, platform: this.#snapshot.platform, capabilities: ['auth', 'search', 'favorites', 'native-media-pipeline', 'plugins', 'settings', 'pgc-playback', 'cloud-favorites-crud', 'player-gestures', 'pgc-search', 'short-link-resolve', 'pgc-follow-list', 'dynamic-comments', 'cloud-history-full', 'live-search', 'live-areas', 'space-relations', 'message-focus', 'space-favorites', 'cloud-favorites-subscribe', 'search-tids', 'weekly-issues'] } as NativeMethodMap[M]['response']
+        return { selectedProtocolVersion: 1, platform: this.#snapshot.platform, capabilities: ['auth', 'search', 'favorites', 'native-media-pipeline', 'plugins', 'settings', 'pgc-playback', 'cloud-favorites-crud', 'player-gestures', 'pgc-search', 'short-link-resolve', 'pgc-follow-list', 'dynamic-comments', 'cloud-history-full', 'live-search', 'live-areas', 'space-relations', 'message-focus', 'space-favorites', 'cloud-favorites-subscribe', 'search-tids', 'weekly-issues', 'live-multi-line', 'live-room-following', 'dynamic-rich-cards', 'dynamic-article-detail', 'comment-terminal-errors', 'pgc-offline-download'] } as NativeMethodMap[M]['response']
       case 'app.getCoreSnapshot':
         return this.#snapshot as NativeMethodMap[M]['response']
       case 'storage.getUsage':
@@ -881,6 +881,8 @@ export class MockNativeTransport implements NativeTransport {
         return this.#followingPortal() as NativeMethodMap[M]['response']
       case 'dynamic.like':
         return this.#dynamicLike(payload as NativeMethodMap['dynamic.like']['request']) as NativeMethodMap[M]['response']
+      case 'dynamic.detail':
+        return this.#dynamicDetail(payload as NativeMethodMap['dynamic.detail']['request']) as NativeMethodMap[M]['response']
       case 'watchLater.list':
         return this.#watchLaterList() as NativeMethodMap[M]['response']
       case 'watchLater.add':
@@ -2219,6 +2221,12 @@ export class MockNativeTransport implements NativeTransport {
   }
 
   #commentsList(payload: NativeMethodMap['comments.list']['request']): NativeMethodMap['comments.list']['response'] {
+    if (payload.oidStr === '404404' || payload.aid === 404_404) {
+      throw hybridError('COMMENT_AREA_NOT_FOUND', 'not_found', false)
+    }
+    if (payload.oidStr === '120002' || payload.aid === 120_002) {
+      throw hybridError('COMMENTS_DISABLED', 'permission', false)
+    }
     const target = this.#resolveCommentTarget(payload)
     const all = this.#ensureComments(target)
     const pinned = all.find((item) => item.isPinned) ?? null
@@ -2397,6 +2405,7 @@ export class MockNativeTransport implements NativeTransport {
         text: '巡演后台试音随拍四张，今晚会唱 BV1MOCK001 里的那首老歌 [doge] @音乐现场',
         emotes: [{ text: '[doge]', url: MOCK_DYNAMIC_EMOTE_DOGE, size: 1 }],
         title: '巡演后台试音记录',
+        hasFullArticle: true,
         video: null,
         images: [
           { url: mockPhotoDataUri('试音现场 · 01', '#1c1c1c'), width: 1280, height: 960 },
@@ -2505,42 +2514,62 @@ export class MockNativeTransport implements NativeTransport {
         commentType: 17,
       },
       {
-        id: 'dyn-av-3',
-        kind: 'av',
+        id: 'dyn-live-1',
+        kind: 'live',
         authorMid: c1.mid,
         authorName: c1.name,
         authorAvatarUrl: c1.avatar,
-        pubTs: nowSec - 43_200,
-        pubTimeLabel: '昨天',
-        text: '乐队现场排练实录上线。',
+        pubTs: nowSec - 21_600,
+        pubTimeLabel: '6小时前',
+        text: '今晚不插电歌友会已开播，欢迎来直播间点歌！',
         emotes: [],
         title: null,
-        video: VIDEO_FIXTURES[2]!,
+        video: null,
         images: [],
-        forwardCount: 27,
-        commentCount: 143,
-        likeCount: 910,
+        live: {
+          roomId: 21_452_505,
+          title: '深夜木吉他不插电弹唱 Live',
+          coverUrl: mockPhotoDataUri('深夜弹唱直播间', '#1b2838'),
+          areaName: '音乐现场',
+          liveStatus: 1,
+          online: 8_420,
+          watchedText: '3.2万人看过',
+        },
+        pgc: null,
+        hasFullArticle: false,
+        forwardCount: 15,
+        commentCount: 44,
+        likeCount: 620,
         liked: false,
         orig: null,
       },
       {
-        id: 'dyn-draw-single-1',
-        kind: 'draw',
-        authorMid: c1.mid,
-        authorName: c1.name,
-        authorAvatarUrl: c1.avatar,
-        pubTs: nowSec - 86_400,
-        pubTimeLabel: '昨天',
-        text: '单张演出海报预览。',
+        id: 'dyn-pgc-1',
+        kind: 'pgc',
+        authorMid: c2.mid,
+        authorName: c2.name,
+        authorAvatarUrl: c2.avatar,
+        pubTs: nowSec - 28_800,
+        pubTimeLabel: '8小时前',
+        text: '新番第 1 话上线啦，配乐和作画都太顶了！',
         emotes: [],
         title: null,
         video: null,
-        images: [
-          { url: mockPhotoDataUri('不插电专场海报', '#181818'), width: 1200, height: 1600 },
-        ],
-        forwardCount: 11,
-        commentCount: 38,
-        likeCount: 298,
+        images: [],
+        live: null,
+        pgc: {
+          epId: 216_794,
+          seasonId: 24_439,
+          title: '葬送的芙莉莲 第 1 话 冒险的终点',
+          coverUrl: mockPhotoDataUri('番剧剧集封面', '#23293a'),
+          badge: '番剧',
+          playText: '128.4万播放',
+          durationText: '24:00',
+        },
+        hasFullArticle: false,
+        forwardCount: 22,
+        commentCount: 108,
+        likeCount: 1_540,
         liked: false,
         orig: null,
       },
@@ -2612,6 +2641,35 @@ export class MockNativeTransport implements NativeTransport {
     if (!id) throw hybridError('INVALID_REQUEST', 'validation', false)
     this.#dynamicLikeOverrides.set(id, Boolean(payload.like))
     return { dynamicId: id, liked: Boolean(payload.like) }
+  }
+
+  #dynamicDetail(payload: NativeMethodMap['dynamic.detail']['request']): NativeMethodMap['dynamic.detail']['response'] {
+    const id = payload.dynamicId.trim()
+    if (!id) throw hybridError('INVALID_REQUEST', 'validation', false)
+    if (id === '404404') {
+      throw hybridError('COMMENT_AREA_NOT_FOUND', 'not_found', false)
+    }
+    return {
+      id,
+      title: '巡演后台试音完整手记',
+      authorMid: '10002',
+      authorName: '城市留声机',
+      authorAvatarUrl: 'mock-avatar-2',
+      pubTimeLabel: '2026年12月13日 19:30',
+      blocks: [
+        { kind: 'heading', text: '一、场地拾音与话筒摆位' },
+        { kind: 'paragraph', text: '本场采用双电容心形拾音搭配现场直出，关联视频见 BV1MOCK001。' },
+        { kind: 'quote', text: '好听的现场，是把房间里的呼吸感原封不动留下来。' },
+        { kind: 'list', ordered: false, items: ['人声话筒：U87 直进模拟前置', '吉他拾音：12 品位立体声 XY'] },
+        { kind: 'image', url: mockPhotoDataUri('拾音机位图', '#1f2937'), width: 1280, height: 720, caption: '彩排拾音实拍' },
+        { kind: 'code', lang: 'json', content: '{"sampleRate":48000,"channels":2}' },
+        { kind: 'divider' },
+      ],
+      commentIdStr: id.match(/^[0-9]+$/) ? id : '300011',
+      commentType: 17,
+      commentCount: 28,
+      likeCount: 164,
+    }
   }
 
   #watchLaterList(): NativeMethodMap['watchLater.list']['response'] {
@@ -4243,6 +4301,8 @@ export class MockNativeTransport implements NativeTransport {
     const rooms = this.#buildLiveRoomFixtures()
     const matched = rooms.find((r) => r.roomId === payload.roomId)
     const isOfflineRoom = payload.roomId === 999999
+    const isAuthed = this.#snapshot.auth.status === 'authenticated'
+    const nowSec = Math.floor(Date.now() / 1000)
     if (matched) {
       return {
         roomId: matched.roomId,
@@ -4260,6 +4320,8 @@ export class MockNativeTransport implements NativeTransport {
         online: matched.online,
         liveStatus: matched.liveStatus,
         description: '欢迎来到极简直播间，专注高质量音视频直出。',
+        liveStartTs: matched.liveStatus === 1 ? nowSec - 3_600 : null,
+        following: isAuthed ? this.#followingMids.has(matched.uid) : null,
       }
     }
     return {
@@ -4278,15 +4340,28 @@ export class MockNativeTransport implements NativeTransport {
       online: isOfflineRoom ? 0 : 1_280,
       liveStatus: isOfflineRoom ? 0 : 1,
       description: 'Bilibili 直播间简介。',
+      liveStartTs: isOfflineRoom ? null : nowSec - 3_600,
+      following: isAuthed ? this.#followingMids.has('10001') : null,
     }
   }
 
   #livePlayInfo(payload: NativeMethodMap['live.playInfo']['request']): NativeMethodMap['live.playInfo']['response'] {
-    const sourceId = `mock-live-${++this.#livePlaySequence}`
-    this.#livePlaySources.add(sourceId)
+    const seq = ++this.#livePlaySequence
+    const lineLabels = ['主线', '线路 2', '线路 3']
+    const lines = lineLabels.map((label, index) => {
+      const id = index === 0 ? `mock-live-${seq}` : `mock-live-${seq}-cdn${index + 1}`
+      this.#livePlaySources.add(id)
+      return {
+        index,
+        label,
+        sourceId: id,
+        streamUrl: `http://127.0.0.1:0/live-hls/${id}/playlist.m3u8`,
+      }
+    })
+    const primary = lines[0]!
     const qn = payload.qn ?? 10_000
     return {
-      sourceId,
+      sourceId: primary.sourceId,
       roomId: payload.roomId,
       currentQn: qn,
       acceptQn: [
@@ -4296,13 +4371,26 @@ export class MockNativeTransport implements NativeTransport {
         { qn: 150, label: '高清' },
       ],
       streamKind: 'hls-fmp4',
-      streamUrl: `http://127.0.0.1:0/live-hls/${sourceId}/playlist.m3u8`,
+      streamUrl: primary.streamUrl,
+      lines,
     }
   }
 
   #liveReleasePlay(payload: NativeMethodMap['live.releasePlay']['request']): NativeMethodMap['live.releasePlay']['response'] {
-    const existed = this.#livePlaySources.delete(payload.sourceId)
-    return { released: existed || Boolean(payload.sourceId) }
+    const ids = new Set<string>()
+    if (payload.sourceId) ids.add(payload.sourceId)
+    if (Array.isArray(payload.sourceIds)) {
+      for (const id of payload.sourceIds) {
+        if (id) ids.add(id)
+      }
+    }
+    let releasedCount = 0
+    for (const id of ids) {
+      if (this.#livePlaySources.delete(id)) {
+        releasedCount += 1
+      }
+    }
+    return { released: releasedCount > 0 || ids.size > 0, releasedCount }
   }
 
   #liveDanmuInfo(payload: NativeMethodMap['live.danmuInfo']['request']): NativeMethodMap['live.danmuInfo']['response'] {
