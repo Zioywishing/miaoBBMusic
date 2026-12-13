@@ -330,6 +330,7 @@ impl SourceAdapter for Sprint3MockSource {
                 cid,
                 need_login: true,
                 tracks: Vec::new(),
+                chapters: Vec::new(),
             });
         }
         Ok(SubtitleTracksPage {
@@ -345,6 +346,7 @@ impl SourceAdapter for Sprint3MockSource {
                 ai_type: 0,
                 ai_status: 0,
             }],
+            chapters: Vec::new(),
         })
     }
 

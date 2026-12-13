@@ -431,4 +431,65 @@ describe('NativeServices', () => {
     await services.settings.update({ restoreQueueOnLaunch: false })
     expect((await services.queue.getSaved()).items).toEqual([])
   })
+
+  it('supports Sprint 9 video.chapters, additive subtitles.list chapters, subtitles.local LRU 50, audioScenes CRUD, and backup round-trip', async () => {
+    const transport = new MockNativeTransport()
+    const services = new NativeServices(transport)
+
+    // showVideoChapters defaults to false (Law 5)
+    const snap = await services.app.getBootstrapSnapshot()
+    expect(snap.settings.showVideoChapters).toBe(false)
+    const enabledChapters = await services.settings.update({ showVideoChapters: true })
+    expect(enabledChapters.showVideoChapters).toBe(true)
+
+    // video.chapters returns 4 chapters for fixture video-1 and [] for video-2
+    const ch1 = await services.catalog.chapters({ videoId: 'video-1', cid: 1001 })
+    expect(ch1.chapters).toHaveLength(4)
+    expect(ch1.chapters[0]!.title).toBe('前奏')
+    const ch2 = await services.catalog.chapters({ videoId: 'video-2', cid: 2002 })
+    expect(ch2.chapters).toEqual([])
+
+    // subtitles.list carries additive chapters for single-RPC dedup
+    const subList = await services.subtitles.list({ videoId: 'video-1', cid: 1001 })
+    expect(subList.chapters).toHaveLength(4)
+
+    // subtitles.local.{get,save,remove} + 50-scope LRU eviction
+    expect(await services.subtitles.getLocal({ videoId: 'video-1', partId: 'p1' })).toBeNull()
+    const savedLyrics = await services.subtitles.saveLocal({
+      videoId: 'video-1',
+      partId: 'p1',
+      label: 'night.lrc',
+      format: 'lrc',
+      cues: [{ index: 0, fromMs: 1_000, toMs: 4_000, text: '第一句歌词' }],
+      secondaryCues: [{ index: 0, fromMs: 1_000, toMs: 4_000, text: 'First line' }],
+    })
+    expect(savedLyrics.cues).toHaveLength(1)
+    expect(savedLyrics.secondaryCues).toHaveLength(1)
+    expect((await services.subtitles.getLocal({ videoId: 'video-1', partId: 'p1' }))?.label).toBe('night.lrc')
+    expect((await services.subtitles.removeLocal({ videoId: 'video-1', partId: 'p1' })).removed).toBe(true)
+    expect(await services.subtitles.getLocal({ videoId: 'video-1', partId: 'p1' })).toBeNull()
+
+    // audioScenes.{list,save,remove}: strip instanceId, reject $host, upsert by name, backup roundtrip
+    expect(await services.audioScenes.list()).toEqual([])
+    const savedScene = await services.audioScenes.save({
+      name: '深夜听歌',
+      nodes: [{ pluginId: 'vendor.demo', nodeId: 'main', parameters: { gain: -2 } }],
+    })
+    expect(savedScene.item.name).toBe('深夜听歌')
+    expect(savedScene.items).toHaveLength(1)
+
+    await expect(
+      services.audioScenes.save({ name: '非法', nodes: [{ pluginId: '$host', nodeId: 'x' }] }),
+    ).rejects.toMatchObject({ code: 'INVALID_REQUEST' })
+
+    const exported = await services.library.exportJson()
+    expect(exported.stats.audioScenes).toBe(1)
+
+    // Remove scene then re-import backup -> restores audioScenes cleanly
+    await services.audioScenes.remove(savedScene.item.id)
+    expect(await services.audioScenes.list()).toEqual([])
+    const imported = await services.library.importJson({ content: exported.content, mode: 'merge' })
+    expect(imported.importedAudioScenes).toBe(1)
+    expect((await services.audioScenes.list()).map((s) => s.name)).toEqual(['深夜听歌'])
+  })
 })

@@ -1,5 +1,7 @@
 import type { FavoriteNodeDto, HybridErrorDto, HybridEventDto } from '@contracts/generated/hybrid'
 import type {
+  AudioSceneDto,
+  AudioSceneNodeDto,
   CloudFavoriteFolderDto,
   CloudFavoriteVideoDto,
   CloudHistoryItemDto,
@@ -19,7 +21,9 @@ import type {
   SettingsPatchDto,
   SpaceProfileDto,
   StorageUsageDto,
+  StoredLocalLyricsDto,
   SubtitleCueDto,
+  VideoChapterDto,
   VideoDetailDto,
   VideoRelationDto,
   VideoSeasonDto,
@@ -470,6 +474,10 @@ export class MockNativeTransport implements NativeTransport {
     },
   ]
 
+  readonly #localLyrics = new Map<string, StoredLocalLyricsDto>()
+  #audioScenes: AudioSceneDto[] = []
+  #audioSceneSequence = 0
+
   constructor(options: MockNativeOptions = {}) {
     this.#snapshot = {
       platform: options.platform ?? 'browser',
@@ -519,6 +527,7 @@ export class MockNativeTransport implements NativeTransport {
         preferredVideoQuality: 'auto',
         preferredAudioQuality: 'auto',
         restoreQueueOnLaunch: false,
+        showVideoChapters: false,
       },
       player: null,
       revision: '1',
@@ -658,10 +667,24 @@ export class MockNativeTransport implements NativeTransport {
         return this.#danmakuList(payload as NativeMethodMap['danmaku.list']['request']) as NativeMethodMap[M]['response']
       case 'danmaku.send':
         return this.#danmakuSend(payload as NativeMethodMap['danmaku.send']['request']) as NativeMethodMap[M]['response']
+      case 'video.chapters':
+        return this.#videoChapters(payload as NativeMethodMap['video.chapters']['request']) as NativeMethodMap[M]['response']
       case 'subtitles.list':
         return this.#subtitlesList(payload as NativeMethodMap['subtitles.list']['request']) as NativeMethodMap[M]['response']
       case 'subtitles.fetch':
         return this.#subtitlesFetch(payload as NativeMethodMap['subtitles.fetch']['request']) as NativeMethodMap[M]['response']
+      case 'subtitles.local.get':
+        return this.#subtitlesLocalGet(payload as NativeMethodMap['subtitles.local.get']['request']) as NativeMethodMap[M]['response']
+      case 'subtitles.local.save':
+        return this.#subtitlesLocalSave(payload as NativeMethodMap['subtitles.local.save']['request']) as NativeMethodMap[M]['response']
+      case 'subtitles.local.remove':
+        return this.#subtitlesLocalRemove(payload as NativeMethodMap['subtitles.local.remove']['request']) as NativeMethodMap[M]['response']
+      case 'audioScenes.list':
+        return { items: clone(this.#audioScenes) } as NativeMethodMap[M]['response']
+      case 'audioScenes.save':
+        return this.#audioScenesSave(payload as NativeMethodMap['audioScenes.save']['request']) as NativeMethodMap[M]['response']
+      case 'audioScenes.remove':
+        return this.#audioScenesRemove(payload as NativeMethodMap['audioScenes.remove']['request']) as NativeMethodMap[M]['response']
       case 'bookmarks.list':
         return this.#bookmarksList(payload as NativeMethodMap['bookmarks.list']['request']) as NativeMethodMap[M]['response']
       case 'bookmarks.save':
@@ -816,6 +839,11 @@ export class MockNativeTransport implements NativeTransport {
     } else if (patch.restoreQueueOnLaunch === null) {
       next.restoreQueueOnLaunch = false
       this.#savedQueue = { items: [], currentIndex: -1, playMode: 'order' }
+    }
+    if (typeof patch.showVideoChapters === 'boolean') {
+      next.showVideoChapters = patch.showVideoChapters
+    } else if (patch.showVideoChapters === null) {
+      next.showVideoChapters = false
     }
     this.#snapshot.settings = next
     this.#bump('settings.changed', this.#snapshot.settings)
@@ -1551,14 +1579,40 @@ export class MockNativeTransport implements NativeTransport {
     return { cid, dmid, item }
   }
 
+  #chaptersFor(payload: { videoId?: string; bvid?: string; cid?: number | string; partId?: string }, cid: number): VideoChapterDto[] {
+    const hasFixtureChapters =
+      cid === 11
+      || cid === 1001
+      || payload.videoId === 'video-1'
+      || payload.bvid === 'BV1MOCK001'
+      || payload.partId === 'video-1-part-1'
+    if (!hasFixtureChapters) return []
+    return [
+      { title: '前奏', fromMs: 0, toMs: 45_000 },
+      { title: '主歌 · 晴天', fromMs: 45_000, toMs: 100_000 },
+      { title: '副歌', fromMs: 100_000, toMs: 165_000 },
+      { title: '尾奏', fromMs: 165_000, toMs: 240_000 },
+    ]
+  }
+
+  #videoChapters(payload: NativeMethodMap['video.chapters']['request']): NativeMethodMap['video.chapters']['response'] {
+    const cid = this.#resolveCid(payload)
+    return {
+      cid,
+      chapters: this.#chaptersFor(payload, cid),
+    }
+  }
+
   #subtitlesList(payload: NativeMethodMap['subtitles.list']['request']): NativeMethodMap['subtitles.list']['response'] {
     const cid = this.#resolveCid(payload)
+    const chapters = this.#chaptersFor(payload, cid)
     if (this.#snapshot.auth.status !== 'authenticated') {
-      return { cid, needLogin: true, tracks: [] }
+      return { cid, needLogin: true, tracks: [], ...(chapters.length > 0 ? { chapters } : {}) }
     }
     return {
       cid,
       needLogin: false,
+      ...(chapters.length > 0 ? { chapters } : {}),
       tracks: [
         {
           id: `${cid}-zh-cn`,
@@ -1762,6 +1816,148 @@ export class MockNativeTransport implements NativeTransport {
     return { savedCount: valid.length }
   }
 
+  #localLyricsScopeKey(videoId: string, partId?: string): string {
+    const cleanVideo = videoId.trim()
+    const cleanPart = partId?.trim() ?? ''
+    return cleanPart ? `${cleanVideo}::${cleanPart}` : cleanVideo
+  }
+
+  #subtitlesLocalGet(payload: NativeMethodMap['subtitles.local.get']['request']): NativeMethodMap['subtitles.local.get']['response'] {
+    const key = this.#localLyricsScopeKey(payload.videoId, payload.partId)
+    const found = this.#localLyrics.get(key)
+    return { item: found ? clone(found) : null }
+  }
+
+  #subtitlesLocalSave(payload: NativeMethodMap['subtitles.local.save']['request']): NativeMethodMap['subtitles.local.save']['response'] {
+    const videoId = payload.videoId.trim()
+    if (!videoId || !Array.isArray(payload.cues) || payload.cues.length === 0 || payload.cues.length > 5_000) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    const partId = payload.partId?.trim() || null
+    const scopeKey = this.#localLyricsScopeKey(videoId, partId ?? undefined)
+    const label = (payload.label || '本地歌词').trim().slice(0, 80)
+    const entry: StoredLocalLyricsDto = {
+      scopeKey,
+      videoId,
+      partId,
+      label,
+      format: payload.format === 'srt' ? 'srt' : 'lrc',
+      cues: payload.cues.slice(0, 5_000).map((c, index) => ({
+        index,
+        fromMs: Math.max(0, Math.round(c.fromMs)),
+        toMs: Math.max(Math.round(c.fromMs), Math.round(c.toMs)),
+        text: String(c.text ?? '').slice(0, 500),
+      })),
+      ...(payload.secondaryCues && payload.secondaryCues.length > 0
+        ? {
+            secondaryCues: payload.secondaryCues.slice(0, 5_000).map((c, index) => ({
+              index,
+              fromMs: Math.max(0, Math.round(c.fromMs)),
+              toMs: Math.max(Math.round(c.fromMs), Math.round(c.toMs)),
+              text: String(c.text ?? '').slice(0, 500),
+            })),
+          }
+        : {}),
+      updatedAt: Date.now(),
+    }
+    this.#localLyrics.set(scopeKey, entry)
+    // Deterministic 50-scope LRU eviction
+    if (this.#localLyrics.size > 50) {
+      const sorted = [...this.#localLyrics.entries()].sort((a, b) => a[1].updatedAt - b[1].updatedAt)
+      while (this.#localLyrics.size > 50 && sorted.length > 0) {
+        const [evictKey] = sorted.shift()!
+        this.#localLyrics.delete(evictKey)
+      }
+    }
+    return { item: clone(entry) }
+  }
+
+  #subtitlesLocalRemove(payload: NativeMethodMap['subtitles.local.remove']['request']): NativeMethodMap['subtitles.local.remove']['response'] {
+    const key = this.#localLyricsScopeKey(payload.videoId, payload.partId)
+    return { removed: this.#localLyrics.delete(key) }
+  }
+
+  #sanitizeAudioSceneNode(raw: AudioSceneNodeDto): AudioSceneNodeDto {
+    const pluginId = typeof raw.pluginId === 'string' ? raw.pluginId.trim() : ''
+    const nodeId = typeof raw.nodeId === 'string' ? raw.nodeId.trim() : ''
+    if (!pluginId || !nodeId || pluginId.length > 128 || nodeId.length > 128 || pluginId === '$host') {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    let parameters: Record<string, number> | undefined
+    if (raw.parameters && typeof raw.parameters === 'object') {
+      const entries = Object.entries(raw.parameters)
+      if (entries.length > 64) throw hybridError('INVALID_REQUEST', 'validation', false)
+      parameters = {}
+      for (const [key, value] of entries) {
+        if (!key || key.length > 64 || typeof value !== 'number' || !Number.isFinite(value)) {
+          throw hybridError('INVALID_REQUEST', 'validation', false)
+        }
+        parameters[key] = value
+      }
+    }
+    let configuration: Record<string, unknown> | undefined
+    if (raw.configuration && typeof raw.configuration === 'object' && !Array.isArray(raw.configuration)) {
+      const serialized = JSON.stringify(raw.configuration)
+      if (serialized.length > 8192) throw hybridError('INVALID_REQUEST', 'validation', false)
+      configuration = JSON.parse(serialized) as Record<string, unknown>
+    }
+    return {
+      pluginId,
+      nodeId,
+      ...(parameters ? { parameters } : {}),
+      ...(configuration ? { configuration } : {}),
+    }
+  }
+
+  #audioScenesSave(payload: NativeMethodMap['audioScenes.save']['request']): NativeMethodMap['audioScenes.save']['response'] {
+    const name = typeof payload.name === 'string' ? payload.name.replace(/[\u0000-\u001f\u007f]/g, '').trim() : ''
+    if ([...name].length < 1 || [...name].length > 32) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    if (!Array.isArray(payload.nodes) || payload.nodes.length < 1 || payload.nodes.length > 16) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    const nodes = payload.nodes.map((node) => this.#sanitizeAudioSceneNode(node))
+    const now = Date.now()
+    const normalizedName = name.toLowerCase()
+    const existingIndex = this.#audioScenes.findIndex(
+      (scene) => (payload.id && scene.id === payload.id) || scene.name.trim().toLowerCase() === normalizedName,
+    )
+
+    let saved: AudioSceneDto
+    if (existingIndex >= 0) {
+      const prev = this.#audioScenes[existingIndex]!
+      saved = {
+        id: prev.id,
+        name,
+        createdAt: prev.createdAt,
+        updatedAt: Math.max(now, prev.updatedAt + 1),
+        nodes,
+      }
+      this.#audioScenes.splice(existingIndex, 1, saved)
+    } else {
+      if (this.#audioScenes.length >= 20) {
+        throw hybridError('INVALID_REQUEST', 'validation', false)
+      }
+      saved = {
+        id: `scene-${++this.#audioSceneSequence}`,
+        name,
+        createdAt: now,
+        updatedAt: now,
+        nodes,
+      }
+      this.#audioScenes.push(saved)
+    }
+    this.#audioScenes.sort((a, b) => b.updatedAt - a.updatedAt)
+    return { item: clone(saved), items: clone(this.#audioScenes) }
+  }
+
+  #audioScenesRemove(payload: NativeMethodMap['audioScenes.remove']['request']): NativeMethodMap['audioScenes.remove']['response'] {
+    const before = this.#audioScenes.length
+    this.#audioScenes = this.#audioScenes.filter((scene) => scene.id !== payload.id)
+    return { removed: this.#audioScenes.length < before, items: clone(this.#audioScenes) }
+  }
+
   #libraryExportJson(): NativeMethodMap['library.exportJson']['response'] {
     const mapFolder = (node: FavoriteNodeDto): { name: string; videoIds: string[]; children: unknown[] } => ({
       name: node.name,
@@ -1796,6 +1992,7 @@ export class MockNativeTransport implements NativeTransport {
         endMs: bm.endMs,
         createdAt: bm.createdAt,
       })),
+      ...(this.#audioScenes.length > 0 ? { audioScenes: clone(this.#audioScenes) } : {}),
     }
     const content = JSON.stringify(payload, null, 2)
     return {
@@ -1806,6 +2003,7 @@ export class MockNativeTransport implements NativeTransport {
         folders: countFolders(this.#snapshot.favorites),
         videos: payload.videos.length,
         bookmarks: payload.bookmarks.length,
+        audioScenes: this.#audioScenes.length,
       },
     }
   }
@@ -1964,11 +2162,46 @@ export class MockNativeTransport implements NativeTransport {
       importedBookmarks += 1
     }
 
+    let importedAudioScenes = 0
+    if (Array.isArray(parsed.audioScenes)) {
+      const validatedScenes: AudioSceneDto[] = []
+      for (const rawScene of parsed.audioScenes) {
+        if (!rawScene || typeof rawScene !== 'object') {
+          throw hybridError('INVALID_BACKUP_FORMAT', 'validation', false)
+        }
+        const candidate = rawScene as { id?: unknown; name?: unknown; nodes?: unknown; createdAt?: unknown; updatedAt?: unknown }
+        const name = typeof candidate.name === 'string' ? candidate.name.replace(/[\u0000-\u001f\u007f]/g, '').trim() : ''
+        if ([...name].length < 1 || [...name].length > 32 || !Array.isArray(candidate.nodes) || candidate.nodes.length < 1 || candidate.nodes.length > 16) {
+          throw hybridError('INVALID_BACKUP_FORMAT', 'validation', false)
+        }
+        const nodes = (candidate.nodes as AudioSceneNodeDto[]).map((node) => this.#sanitizeAudioSceneNode(node))
+        const now = Date.now()
+        validatedScenes.push({
+          id: typeof candidate.id === 'string' && candidate.id.trim() ? candidate.id.trim() : `scene-imported-${++this.#audioSceneSequence}`,
+          name,
+          createdAt: typeof candidate.createdAt === 'number' ? Math.round(candidate.createdAt) : now,
+          updatedAt: typeof candidate.updatedAt === 'number' ? Math.round(candidate.updatedAt) : now,
+          nodes,
+        })
+      }
+      for (const incoming of validatedScenes) {
+        const dup = this.#audioScenes.some((existing) => existing.name.trim().toLowerCase() === incoming.name.trim().toLowerCase())
+        if (dup || this.#audioScenes.length >= 20) {
+          skippedDuplicates += 1
+          continue
+        }
+        this.#audioScenes.push(incoming)
+        importedAudioScenes += 1
+      }
+      this.#audioScenes.sort((a, b) => b.updatedAt - a.updatedAt)
+    }
+
     const revision = this.#bump('favorites.changed', this.#snapshot.favorites)
     return {
       importedFolders,
       importedVideos,
       importedBookmarks,
+      importedAudioScenes,
       skippedDuplicates,
       revision,
     }

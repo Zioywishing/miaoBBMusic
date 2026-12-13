@@ -38,6 +38,7 @@ onActivated(() => {
       :preferred-video-quality="vm.preferredVideoQuality"
       :preferred-audio-quality="vm.preferredAudioQuality"
       :restore-queue-on-launch="vm.restoreQueueOnLaunch"
+      :show-video-chapters="vm.showVideoChapters"
       :pending-keys="vm.pendingKeys"
       :loading="vm.loading"
       :appearance-pending="vm.appearancePending"

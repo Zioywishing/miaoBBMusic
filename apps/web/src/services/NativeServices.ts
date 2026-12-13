@@ -1,6 +1,8 @@
 import { WebPipeline } from '@/playback/WebPipeline'
 import { SUBTITLES_CUES_RPC } from '@contracts/app-methods'
 import type {
+  AudioSceneDto,
+  AudioSceneNodeDto,
   CloudFavoriteFolderDto,
   CloudFavoriteVideoDto,
   CloudHistoryItemDto,
@@ -17,6 +19,8 @@ import type {
   SettingsDto,
   SettingsPatchDto,
   SpaceProfileDto,
+  StoredLocalLyricsDto,
+  VideoChapterDto,
   VideoDetailDto,
   VideoSeasonDto,
   VideoSummaryDto,
@@ -42,6 +46,9 @@ import {
   type AppEvent,
   type AppSettings,
   type AppSnapshot,
+  type AudioScene,
+  type AudioSceneNode,
+  type AudioSceneSaveInput,
   type AuthState,
   type FavoriteTreeNode,
   type FavoriteVideoModel,
@@ -105,7 +112,7 @@ import type { WatchLaterItem, WatchLaterListModel } from '@/types/watchLater'
 import type { PlayMode, SavedQueueState } from '@/types/queue'
 import type { PracticeBookmark, PracticeBookmarkSaveInput } from '@/types/bookmarks'
 import type { SpaceProfileModel, SpaceVideoOrder, SpaceVideosPageModel } from '@/types/space'
-import type { SubtitleFetchModel, SubtitleTracksModel } from '@/types/subtitles'
+import type { LocalLyricsEntry, LocalLyricsSaveInput, SubtitleFetchModel, SubtitleTracksModel, VideoChapter, VideoChaptersModel } from '@/types/subtitles'
 
 const VALID_THEME_MODES = new Set<ThemeMode>(['system', 'light', 'dark'])
 const VALID_PLAY_MODES = new Set<PlayMode>(['order', 'single', 'loop', 'shuffle'])
@@ -362,6 +369,7 @@ function mapSettings(dto: SettingsDto): AppSettings {
       ? dto.preferredAudioQuality
       : 'auto',
     restoreQueueOnLaunch: typeof dto.restoreQueueOnLaunch === 'boolean' ? dto.restoreQueueOnLaunch : false,
+    showVideoChapters: typeof dto.showVideoChapters === 'boolean' ? dto.showVideoChapters : false,
   }
 }
 
@@ -433,6 +441,56 @@ function mapDanmakuItem(dto: DanmakuItemDto): DanmakuOverlayItem {
     color: dto.color,
     text: dto.text,
     timestamp: dto.timestamp,
+  }
+}
+
+function mapChapter(dto: VideoChapterDto): VideoChapter {
+  return {
+    title: dto.title,
+    fromMs: dto.fromMs,
+    toMs: dto.toMs,
+  }
+}
+
+function mapLocalLyrics(dto: StoredLocalLyricsDto): LocalLyricsEntry {
+  return {
+    scopeKey: dto.scopeKey,
+    videoId: dto.videoId,
+    partId: dto.partId ?? null,
+    label: dto.label,
+    format: dto.format === 'srt' ? 'srt' : 'lrc',
+    cues: (dto.cues ?? []).map((cue) => ({
+      index: cue.index,
+      fromMs: cue.fromMs,
+      toMs: cue.toMs,
+      text: cue.text,
+    })),
+    secondaryCues: (dto.secondaryCues ?? []).map((cue) => ({
+      index: cue.index,
+      fromMs: cue.fromMs,
+      toMs: cue.toMs,
+      text: cue.text,
+    })),
+    updatedAt: dto.updatedAt,
+  }
+}
+
+function mapAudioSceneNode(dto: AudioSceneNodeDto): AudioSceneNode {
+  return {
+    pluginId: dto.pluginId,
+    nodeId: dto.nodeId,
+    ...(dto.parameters ? { parameters: { ...dto.parameters } } : {}),
+    ...(dto.configuration ? { configuration: { ...dto.configuration } } : {}),
+  }
+}
+
+function mapAudioScene(dto: AudioSceneDto): AudioScene {
+  return {
+    id: dto.id,
+    name: dto.name,
+    createdAt: dto.createdAt,
+    updatedAt: dto.updatedAt,
+    nodes: (dto.nodes ?? []).map(mapAudioSceneNode),
   }
 }
 
@@ -646,6 +704,14 @@ export class NativeServices {
       this.#call(async () => (await this.#transport.request('video.related', { videoId })).items.map(mapVideo)),
     interact: (params: VideoInteractInput): Promise<VideoInteractResult> =>
       this.#call(() => this.#transport.request('video.interact', params)),
+    chapters: (input: { videoId?: string; bvid?: string; aid?: number; cid: number | string; partId?: string }): Promise<VideoChaptersModel> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('video.chapters', input)
+        return {
+          cid: dto.cid,
+          chapters: (dto.chapters ?? []).map(mapChapter),
+        }
+      }),
   }
 
   readonly cloudFavorites = {
@@ -804,6 +870,7 @@ export class NativeServices {
             isAi: Boolean(track.isAi),
             subtitleUrl: track.subtitleUrl,
           })),
+          ...(Array.isArray(dto.chapters) ? { chapters: dto.chapters.map(mapChapter) } : {}),
         }
       }),
     load: (input: { url: string; cid?: number | string; trackId?: string }): Promise<SubtitleFetchModel> =>
@@ -817,6 +884,56 @@ export class NativeServices {
             toMs: cue.toMs,
             text: cue.text,
           })),
+        }
+      }),
+    getLocal: (input: { videoId: string; partId?: string }): Promise<LocalLyricsEntry | null> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('subtitles.local.get', input)
+        return dto.item ? mapLocalLyrics(dto.item) : null
+      }),
+    saveLocal: (input: LocalLyricsSaveInput): Promise<LocalLyricsEntry> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('subtitles.local.save', {
+          videoId: input.videoId,
+          ...(input.partId ? { partId: input.partId } : {}),
+          label: input.label,
+          format: input.format,
+          cues: input.cues,
+          ...(input.secondaryCues && input.secondaryCues.length > 0 ? { secondaryCues: input.secondaryCues } : {}),
+        })
+        return mapLocalLyrics(dto.item)
+      }),
+    removeLocal: (input: { videoId: string; partId?: string }): Promise<{ removed: boolean }> =>
+      this.#call(() => this.#transport.request('subtitles.local.remove', input)),
+  }
+
+  readonly audioScenes = {
+    list: (): Promise<AudioScene[]> =>
+      this.#call(async () => (await this.#transport.request('audioScenes.list', {})).items.map(mapAudioScene)),
+    save: (input: AudioSceneSaveInput): Promise<{ item: AudioScene; items: AudioScene[] }> =>
+      this.#call(async () => {
+        const sanitizedNodes: AudioSceneNodeDto[] = input.nodes.map((node) => ({
+          pluginId: node.pluginId,
+          nodeId: node.nodeId,
+          ...(node.parameters ? { parameters: { ...node.parameters } } : {}),
+          ...(node.configuration ? { configuration: { ...node.configuration } } : {}),
+        }))
+        const dto = await this.#transport.request('audioScenes.save', {
+          ...(input.id ? { id: input.id } : {}),
+          name: input.name,
+          nodes: sanitizedNodes,
+        })
+        return {
+          item: mapAudioScene(dto.item),
+          items: dto.items.map(mapAudioScene),
+        }
+      }),
+    remove: (id: string): Promise<{ removed: boolean; items: AudioScene[] }> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('audioScenes.remove', { id })
+        return {
+          removed: Boolean(dto.removed),
+          items: dto.items.map(mapAudioScene),
         }
       }),
   }

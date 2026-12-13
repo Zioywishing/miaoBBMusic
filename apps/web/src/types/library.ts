@@ -4,6 +4,7 @@ export interface LibraryExportStats {
   folders: number
   videos: number
   bookmarks: number
+  audioScenes?: number
 }
 
 export interface LibraryExportJsonResult {
@@ -24,6 +25,7 @@ export interface LibraryImportJsonResult {
   importedFolders: number
   importedVideos: number
   importedBookmarks: number
+  importedAudioScenes?: number
   skippedDuplicates: number
   revision: string
 }

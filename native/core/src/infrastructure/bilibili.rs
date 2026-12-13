@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,7 +20,8 @@ use crate::domain::catalog::{
     CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, FeedPage, FollowingFeedPage,
     FollowingUp, FollowingVideoItem, HotSearchItem, InteractResult, MediaStream, PlayStreams,
     SearchPage, SearchUserItem, SearchUsersPage, SpaceProfile, SpaceVideosPage, SubtitleCue,
-    SubtitleTrack, SubtitleTracksPage, VideoDetail, VideoPart, VideoRelation, VideoSeason,
+    SubtitleTrack, SubtitleTracksPage, VideoChapter, VideoChaptersPage, VideoDetail, VideoPart,
+    VideoRelation, VideoSeason,
     VideoSeasonEpisode, VideoSeasonSection, VideoStats, VideoSummary, WatchLaterItem,
     WatchLaterPage,
 };
@@ -30,6 +31,8 @@ const DEFAULT_API_ORIGIN: &str = "https://api.bilibili.com";
 const DEFAULT_PASSPORT_ORIGIN: &str = "https://passport.bilibili.com";
 const DEFAULT_SUGGEST_ORIGIN: &str = "https://s.search.bilibili.com";
 const WBI_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const PLAYER_V2_CACHE_TTL: Duration = Duration::from_secs(300);
+const PLAYER_V2_CACHE_MAX_ENTRIES: usize = 32;
 const MAX_DANMAKU_ITEMS: usize = 3000;
 const MIXIN_KEY_ORDER: [usize; 64] = [
     46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19, 29,
@@ -76,6 +79,12 @@ pub enum BilibiliError {
     InvalidSubtitleUrl,
 }
 
+#[derive(Default)]
+struct PlayerV2Cache {
+    entries: HashMap<(u64, bool), (Instant, SubtitleTracksPage)>,
+    order: VecDeque<(u64, bool)>,
+}
+
 pub struct BilibiliClient {
     client: Client,
     subtitle_client: Client,
@@ -85,6 +94,7 @@ pub struct BilibiliClient {
     suggest_origin: String,
     allowed_subtitle_test_origin: Option<reqwest::Url>,
     wbi_cache: Mutex<Option<(Instant, WbiSigner)>>,
+    player_v2_cache: Mutex<PlayerV2Cache>,
     buvid_seeded: AtomicBool,
 }
 
@@ -175,6 +185,7 @@ impl BilibiliClient {
             suggest_origin,
             allowed_subtitle_test_origin,
             wbi_cache: Mutex::new(None),
+            player_v2_cache: Mutex::new(PlayerV2Cache::default()),
             buvid_seeded: AtomicBool::new(false),
         })
     }
@@ -301,6 +312,10 @@ impl BilibiliClient {
         }
         if let Ok(mut cache) = self.wbi_cache.lock() {
             *cache = None;
+        }
+        if let Ok(mut cache) = self.player_v2_cache.lock() {
+            cache.entries.clear();
+            cache.order.clear();
         }
     }
 
@@ -2083,16 +2098,31 @@ impl BilibiliClient {
         })
     }
 
-    pub async fn subtitle_tracks(
+    async fn player_v2_meta(
         &self,
         bvid: Option<&str>,
         aid: Option<u64>,
         cid: u64,
     ) -> Result<SubtitleTracksPage, BilibiliError> {
+        let bvid_trimmed = bvid.map(str::trim).filter(|value| !value.is_empty());
+        let is_authenticated = self.session().is_some();
+        let cache_key = (cid, is_authenticated);
+        if let Ok(cache) = self.player_v2_cache.lock()
+            && let Some((cached_at, cached_page)) = cache.entries.get(&cache_key)
+            && cached_at.elapsed() < PLAYER_V2_CACHE_TTL
+        {
+            let mut page = cached_page.clone();
+            if page.bvid.is_empty()
+                && let Some(bvid) = bvid_trimmed
+            {
+                page.bvid = bvid.to_owned();
+            }
+            return Ok(page);
+        }
+
         let signer = self.get_wbi_signer().await?;
         let cid_value = cid.to_string();
         let aid_value = aid.filter(|&value| value > 0).map(|value| value.to_string());
-        let bvid_trimmed = bvid.map(str::trim).filter(|value| !value.is_empty());
         let mut params: Vec<(&str, &str)> = vec![("cid", &cid_value)];
         if let Some(bvid) = bvid_trimmed {
             params.push(("bvid", bvid));
@@ -2139,11 +2169,83 @@ impl BilibiliClient {
                 })
             })
             .collect();
-        Ok(SubtitleTracksPage {
+        let mut chapters: Vec<VideoChapter> = data
+            .view_points
+            .into_iter()
+            .filter_map(|vp| {
+                if vp.kind != 2 {
+                    return None;
+                }
+                let title = vp.content.trim();
+                if title.is_empty() {
+                    return None;
+                }
+                if !vp.from.is_finite() || !vp.to.is_finite() || vp.from < 0.0 || vp.to <= vp.from {
+                    return None;
+                }
+                let from_ms = (vp.from * 1_000.0).round() as u64;
+                let to_ms = (vp.to * 1_000.0).round() as u64;
+                if to_ms <= from_ms {
+                    return None;
+                }
+                let raw_img = if !vp.img_url.trim().is_empty() {
+                    vp.img_url
+                } else {
+                    vp.img_url_snake
+                };
+                let normalized_img = normalize_image_url(raw_img);
+                let img_url = (!normalized_img.is_empty()).then_some(normalized_img);
+                Some(VideoChapter {
+                    title: title.to_owned(),
+                    from_ms,
+                    to_ms,
+                    img_url,
+                })
+            })
+            .collect();
+        chapters.sort_by_key(|chapter| (chapter.from_ms, chapter.to_ms));
+
+        let page = SubtitleTracksPage {
             bvid: bvid_trimmed.unwrap_or("").to_owned(),
             cid,
             need_login: data.need_login_subtitle,
             tracks,
+            chapters,
+        };
+        if let Ok(mut cache) = self.player_v2_cache.lock() {
+            if !cache.entries.contains_key(&cache_key) {
+                while cache.entries.len() >= PLAYER_V2_CACHE_MAX_ENTRIES {
+                    let Some(oldest) = cache.order.pop_front() else {
+                        break;
+                    };
+                    cache.entries.remove(&oldest);
+                }
+                cache.order.push_back(cache_key);
+            }
+            cache.entries.insert(cache_key, (Instant::now(), page.clone()));
+        }
+        Ok(page)
+    }
+
+    pub async fn subtitle_tracks(
+        &self,
+        bvid: Option<&str>,
+        aid: Option<u64>,
+        cid: u64,
+    ) -> Result<SubtitleTracksPage, BilibiliError> {
+        self.player_v2_meta(bvid, aid, cid).await
+    }
+
+    pub async fn video_chapters(
+        &self,
+        bvid: Option<&str>,
+        aid: Option<u64>,
+        cid: u64,
+    ) -> Result<VideoChaptersPage, BilibiliError> {
+        let meta = self.player_v2_meta(bvid, aid, cid).await?;
+        Ok(VideoChaptersPage {
+            cid: meta.cid,
+            chapters: meta.chapters,
         })
     }
 
@@ -4082,6 +4184,24 @@ struct PlayerV2Data {
     need_login_subtitle: bool,
     #[serde(default)]
     subtitle: Option<PlayerV2Subtitle>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    view_points: Vec<RawViewPoint>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawViewPoint {
+    #[serde(default, rename = "type", deserialize_with = "deserialize_i32_lenient")]
+    kind: i32,
+    #[serde(default, deserialize_with = "deserialize_f64_lenient")]
+    from: f64,
+    #[serde(default, deserialize_with = "deserialize_f64_lenient")]
+    to: f64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    content: String,
+    #[serde(default, rename = "imgUrl", deserialize_with = "deserialize_null_default")]
+    img_url: String,
+    #[serde(default, rename = "img_url", deserialize_with = "deserialize_null_default")]
+    img_url_snake: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -4192,6 +4312,18 @@ where
             .unwrap_or(0),
         Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
         _ => 0,
+    })
+}
+
+fn deserialize_f64_lenient<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(Value::Number(num)) => num.as_f64().unwrap_or(0.0),
+        Some(Value::String(s)) => s.trim().parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
     })
 }
 

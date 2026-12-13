@@ -10,9 +10,11 @@ import CommandPalette from '@/components/command/CommandPalette.vue'
 import { buildCommandItems, filterCommands } from '@/components/command/commandRegistry'
 import MiniPlayerBar from '@/components/media/MiniPlayerBar.vue'
 import ShortcutHelpDialog from '@/components/player/ShortcutHelpDialog.vue'
+import PlayerPluginList from '@/components/PlayerPluginList.vue'
 import { EditorialTabs } from '@/components/ui'
 import { SERVICES_KEY } from '@/services/context'
 import { NativeServices } from '@/services/NativeServices'
+import { useAudioScenesStore } from '@/stores/audioScenes'
 import { usePlayerStore } from '@/stores/player'
 import { useSettingsStore } from '@/stores/settings'
 import { useSleepTimerStore } from '@/stores/sleepTimer'
@@ -33,6 +35,7 @@ async function createTestRouter() {
       { path: '/history', component: { template: '<div />' } },
       { path: '/favorites', component: { template: '<div />' } },
       { path: '/plugins', component: { template: '<div />' } },
+      { path: '/player/plugins/:id', component: { template: '<div />' } },
       { path: '/settings', component: { template: '<div />' } },
     ],
   })
@@ -358,5 +361,116 @@ describe('CommandPalette, EditorialTabs & MiniPlayerBar v2', () => {
     await nextTick()
     expect(dialog.emitted('close')).toHaveLength(1)
     dialog.unmount()
+  })
+
+  it('implements Sprint 9 UXO #1 PlayerPluginList top Audio Chain Scenes: zero-chrome when idle, inline save Escape guard, partial/all-disabled recall, and manage/done delete', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const services = await setup()
+    const router = await createTestRouter()
+    const applyNodes = vi.fn(async (_nodes: Array<{ pluginId: string; nodeId: string }>) => undefined)
+
+    vi.spyOn(services.plugins, 'list').mockResolvedValue({
+      items: [
+        {
+          manifest: { id: 'vendor.eq', name: '均衡器演示', version: '1.0.0', nodes: [{ id: 'eq-node' }] },
+          enabled: true,
+          source: null,
+          pendingVersion: null,
+        } as unknown as Awaited<ReturnType<typeof services.plugins.list>>['items'][number],
+        {
+          manifest: { id: 'vendor.space', name: '空间演示', version: '1.0.0', nodes: [{ id: 'space-node' }] },
+          enabled: false,
+          source: null,
+          pendingVersion: null,
+        } as unknown as Awaited<ReturnType<typeof services.plugins.list>>['items'][number],
+      ],
+    })
+
+    // 1. No active nodes & no saved scenes -> 0 DOM scene section!
+    const idleWrapper = mount(PlayerPluginList, {
+      global: {
+        plugins: [pinia, router],
+        provide: { [SERVICES_KEY as symbol]: services },
+      },
+      props: { nodes: [], applyNodes },
+    })
+    await vi.waitFor(() => expect(idleWrapper.find('.plugin-link').exists()).toBe(true))
+    expect(idleWrapper.find('[data-testid="audio-scene-section"]').exists()).toBe(false)
+    idleWrapper.unmount()
+
+    // 2. Active nodes -> scene strip appears at TOP above plugin links
+    const activeNodes = [
+      { pluginId: 'vendor.eq', nodeId: 'eq-node', instanceId: 'runtime-1', parameters: { bass: 2 } },
+    ]
+    const wrapper = mount(PlayerPluginList, {
+      global: {
+        plugins: [pinia, router],
+        provide: { [SERVICES_KEY as symbol]: services },
+      },
+      props: { nodes: activeNodes, applyNodes },
+    })
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="audio-scene-section"]').exists()).toBe(true))
+
+    // Verify zero delete icons in default browse mode
+    expect(wrapper.find('[data-testid="scene-manage-list"]').exists()).toBe(false)
+
+    // Open inline save form; Escape cancels ONLY the inline form without bubbling
+    await wrapper.get('[data-testid="scene-add-btn"]').trigger('click')
+    expect(wrapper.find('[data-testid="scene-save-form"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="scene-save-form"] input').trigger('keydown', { key: 'Escape' })
+    expect(wrapper.find('[data-testid="scene-save-form"]').exists()).toBe(false)
+
+    // Reopen & save scene
+    await wrapper.get('[data-testid="scene-add-btn"]').trigger('click')
+    await wrapper.get('[data-testid="scene-save-form"] input').setValue('练唱预设')
+    await wrapper.get('[data-testid="scene-save-form"]').trigger('submit')
+    await vi.waitFor(() => expect(wrapper.text()).toContain('练唱预设'))
+
+    const store = useAudioScenesStore(pinia)
+    expect(store.items).toHaveLength(1)
+    const savedId = store.items[0]!.id
+    // Active highlight matches structurally ignoring transient instanceId
+    expect(wrapper.get(`[data-testid="scene-item-${savedId}"]`).classes()).toContain('is-active')
+
+    // 全部直通 calls applyNodes([])
+    await wrapper.get('[data-testid="scene-bypass-btn"]').trigger('click')
+    expect(applyNodes).toHaveBeenCalledWith([])
+    applyNodes.mockClear()
+
+    // Seed a scene whose ONLY plugin is disabled -> MUST NOT call applyNodes([])!
+    const disabledOnly = await services.audioScenes.save({
+      name: '仅停用插件',
+      nodes: [{ pluginId: 'vendor.space', nodeId: 'space-node' }],
+    })
+    store.setItems(disabledOnly.items)
+    await nextTick()
+    await wrapper.get(`[data-testid="scene-item-${disabledOnly.item.id}"]`).trigger('click')
+    expect(applyNodes).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="scene-status"]').text()).toContain('当前播放未更改')
+
+    // Seed a mixed scene (1 enabled + 1 disabled) -> applies enabled node & notes 1 skipped
+    const mixed = await services.audioScenes.save({
+      name: '混合场景',
+      nodes: [
+        { pluginId: 'vendor.eq', nodeId: 'eq-node', parameters: { bass: 4 } },
+        { pluginId: 'vendor.space', nodeId: 'space-node' },
+      ],
+    })
+    store.setItems(mixed.items)
+    await nextTick()
+    await wrapper.get(`[data-testid="scene-item-${mixed.item.id}"]`).trigger('click')
+    await vi.waitFor(() => expect(applyNodes).toHaveBeenCalledTimes(1))
+    const appliedArg = applyNodes.mock.calls[0]![0]
+    expect(appliedArg).toHaveLength(1)
+    expect(appliedArg[0]!.pluginId).toBe('vendor.eq')
+    expect(wrapper.get('[data-testid="scene-status"]').text()).toContain('已跳过 1 个')
+
+    // Accident-proof delete via 管理 / 完成 toggle
+    await wrapper.get('[data-testid="scene-manage-toggle"]').trigger('click')
+    expect(wrapper.find('[data-testid="scene-manage-list"]').exists()).toBe(true)
+    await wrapper.get(`[data-testid="scene-delete-${savedId}"]`).trigger('click')
+    await vi.waitFor(() => expect(store.items.some((s) => s.id === savedId)).toBe(false))
+    wrapper.unmount()
   })
 })

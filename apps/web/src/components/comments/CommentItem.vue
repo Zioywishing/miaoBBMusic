@@ -14,6 +14,12 @@ export interface CommentReplyRequest {
   memberName: string
 }
 
+export interface CommentImagePreviewRequest {
+  images: string[]
+  index: number
+  triggerEl?: HTMLElement | null
+}
+
 const props = withDefaults(
   defineProps<{
     comment: CommentModel
@@ -54,7 +60,7 @@ const emit = defineEmits<{
   loadMoreReplies: [rootRpid: number]
   collapseReplies: [rootRpid: number]
   openUser: [mid: string]
-  previewImage: [url: string]
+  previewImage: [payload: CommentImagePreviewRequest]
 }>()
 
 const avatarBroken = ref(false)
@@ -242,7 +248,7 @@ function formatRelativeTime(ctime: number): string {
           type="button"
           class="picture-thumb"
           :aria-label="`查看评论图片 ${idx + 1}`"
-          @click="emit('previewImage', pic)"
+          @click="emit('previewImage', { images: [...comment.pictures], index: idx, triggerEl: $event.currentTarget as HTMLElement | null })"
         >
           <img :src="pic" alt="评论图片" loading="lazy" decoding="async" />
         </button>

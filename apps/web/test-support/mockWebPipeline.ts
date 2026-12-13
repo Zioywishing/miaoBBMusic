@@ -24,6 +24,7 @@ export function mockWebPipeline(transport: NativeTransport): WebPipeline {
         droppedFrames: 0,
         audioFramesSubmitted: 0,
         backend: 'mock',
+        reconnectCount: 0,
         diagnostics: { visible },
       })
     }
@@ -36,5 +37,6 @@ export function mockWebPipeline(transport: NativeTransport): WebPipeline {
     mutatePlugin: request,
     attach() {},
     detach() {},
+    dispose() {},
   } as unknown as WebPipeline
 }

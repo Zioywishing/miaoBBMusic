@@ -36,7 +36,7 @@ import { UiSlider, UiSwitch } from '@/components/ui'
 import { usePlayerShortcuts } from '@/pages/player/hooks/usePlayerShortcuts'
 import type { AutoNextTarget, PlayerSessionView } from '@/pages/player/types'
 import type { SleepTimerMode, SleepTimerPreset } from '@/stores/sleepTimer'
-import type { SubtitleLoadStatus } from '@/stores/subtitles'
+import { findActiveChapterIndex, type SubtitleLoadStatus } from '@/stores/subtitles'
 import type { MediaStreamInfo } from '@contracts/player'
 import type { PracticeStudioTab, VideoPartModel, VideoSeason, VideoSeasonEpisode } from '@/types/app'
 import type { PracticeBookmark } from '@/types/bookmarks'
@@ -47,7 +47,7 @@ import {
   type DanmakuSettings,
 } from '@/types/danmaku'
 import type { PlayMode, QueueItem } from '@/types/queue'
-import type { SubtitleCue, SubtitleTrack } from '@/types/subtitles'
+import type { SubtitleCue, SubtitleTrack, VideoChapter } from '@/types/subtitles'
 
 const props = withDefaults(
   defineProps<{
@@ -88,6 +88,10 @@ const props = withDefaults(
     audioFocusMode?: boolean
     showDanmaku?: boolean
     showSubtitles?: boolean
+    showVideoChapters?: boolean
+    chapters?: VideoChapter[]
+    hasLocalLyrics?: boolean
+    localLyricsError?: string
     danmakuItems?: DanmakuOverlayItem[]
     danmakuCount?: number
     danmakuSettings?: DanmakuSettings
@@ -152,6 +156,10 @@ const props = withDefaults(
     audioFocusMode: false,
     showDanmaku: false,
     showSubtitles: false,
+    showVideoChapters: false,
+    chapters: () => [],
+    hasLocalLyrics: false,
+    localLyricsError: '',
     danmakuItems: () => [],
     danmakuCount: undefined,
     latestSentDanmaku: null,
@@ -228,8 +236,12 @@ const emit = defineEmits<{
   selectSecondarySubtitleTrack: [trackId: string | null]
   stepSubtitleOffset: [deltaMs: number]
   resetSubtitleOffset: []
+  importLocalLyrics: []
+  exportLrc: []
+  removeLocalLyrics: []
   retrySubtitles: []
   toggleCueLoop: [cue: SubtitleCue]
+  toggleChapterLoop: [chapter: VideoChapter]
   selectSleepPreset: [preset: SleepTimerPreset]
   login: []
   setLoopA: []
@@ -440,6 +452,9 @@ const title = computed(() => {
 
 const queueHubMeta = computed(() => {
   if (props.queueItems.length > 0) return `${props.queueItems.length} 首`
+  if (props.showVideoChapters && props.chapters.length > 0 && !props.season) {
+    return `章节 · ${props.chapters.length} 章`
+  }
   if (props.season && props.season.epCount > 0) return `合集 · ${props.season.epCount} 集`
   return `${props.parts.length} P`
 })
@@ -579,6 +594,77 @@ function clearSeekTimers() {
   seekPendingTimer = undefined
   clearTimeout(dragReleaseTimer)
   dragReleaseTimer = undefined
+}
+
+const timelineRef = ref<HTMLElement>()
+const timelineHover = ref<{ ms: number; ratio: number } | null>(null)
+
+const chapterTicks = computed(() => {
+  if (!props.showVideoChapters || !props.chapters.length || props.session.durationMs <= 0) return []
+  const dur = props.session.durationMs
+  const ticks: Array<{ fromMs: number; percent: number; title: string }> = []
+  for (const ch of props.chapters) {
+    if (ch.fromMs <= 0 || ch.fromMs >= dur) continue
+    ticks.push({
+      fromMs: ch.fromMs,
+      percent: Math.max(0.5, Math.min(99.5, (ch.fromMs / dur) * 100)),
+      title: ch.title,
+    })
+  }
+  return ticks
+})
+
+const chapterPreview = computed<{
+  timeLabel: string
+  title: string
+  style: Record<string, string>
+} | null>(() => {
+  if (!props.showVideoChapters || !props.chapters.length || props.session.durationMs <= 0) return null
+  let ms: number | null = null
+  let ratio = 0
+  if (seekPhase.value === 'dragging' && seekDraft.value !== null) {
+    ms = seekDraft.value
+    ratio = Math.max(0, Math.min(1, ms / props.session.durationMs))
+  } else if (timelineHover.value) {
+    ms = timelineHover.value.ms
+    ratio = timelineHover.value.ratio
+  }
+  if (ms === null) return null
+  const idx = findActiveChapterIndex(props.chapters, ms)
+  if (idx < 0) return null
+  const chapter = props.chapters[idx]!
+  const style: Record<string, string> =
+    ratio < 0.18
+      ? { left: '0.5rem', transform: 'none' }
+      : ratio > 0.82
+        ? { right: '0.5rem', left: 'auto', transform: 'none' }
+        : { left: `${(ratio * 100).toFixed(2)}%`, transform: 'translateX(-50%)' }
+  return {
+    timeLabel: formatTime(ms),
+    title: chapter.title,
+    style,
+  }
+})
+
+function onTimelinePointerMove(event: PointerEvent) {
+  if (event.pointerType === 'touch') return
+  if (!props.showVideoChapters || !props.chapters.length || props.session.durationMs <= 0) {
+    timelineHover.value = null
+    return
+  }
+  const el = timelineRef.value
+  if (!el) return
+  const rect = el.getBoundingClientRect()
+  if (rect.width <= 0) return
+  const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width))
+  timelineHover.value = {
+    ms: Math.round(ratio * props.session.durationMs),
+    ratio,
+  }
+}
+
+function onTimelinePointerLeave() {
+  timelineHover.value = null
 }
 
 function cancelSeek() {
@@ -1278,12 +1364,31 @@ onBeforeUnmount(() => {
 
     <div v-else class="overlay-controls" :inert="!showControls" @pointerdown.stop="reveal">
       <div
+        ref="timelineRef"
         class="timeline"
         :style="{ '--played': `${progress}%`, '--buffered': `${bufferedPercent}%` }"
+        @pointermove="onTimelinePointerMove"
+        @pointerleave="onTimelinePointerLeave"
       >
+        <div
+          v-if="chapterPreview"
+          class="timeline-chapter-preview"
+          data-testid="timeline-chapter-preview"
+          :style="chapterPreview.style"
+          aria-hidden="true"
+        >
+          {{ chapterPreview.timeLabel }} · {{ chapterPreview.title }}
+        </div>
         <div class="timeline-track" aria-hidden="true">
           <div v-if="bufferedPercent > 0" class="timeline-buffered" />
           <div class="timeline-fill" />
+          <span
+            v-for="(tick, idx) in chapterTicks"
+            :key="`${tick.fromMs}-${idx}`"
+            class="timeline-chapter-tick"
+            data-testid="timeline-chapter-tick"
+            :style="{ left: `${tick.percent}%` }"
+          />
           <div
             v-if="loopAPercent !== null && loopBPercent !== null"
             class="timeline-loop-range"
@@ -1577,7 +1682,7 @@ onBeforeUnmount(() => {
               aria-label="播放队列"
               @click="openSidebar('queue', undefined, true)"
             >
-              <span>{{ season ? '合集与队列' : '播放队列与分 P' }}</span>
+              <span>{{ showVideoChapters && chapters.length > 0 && !season ? '章节与队列' : season ? '合集与队列' : '播放队列与分 P' }}</span>
               <span class="hub-meta">
                 {{ queueHubMeta }}
               </span>
@@ -1688,6 +1793,47 @@ onBeforeUnmount(() => {
             <template #plugin-detail>
               <slot name="plugin-detail" />
             </template>
+            <template #lyrics>
+              <SubtitleLyricsPanel
+                compact
+                controlled
+                :video-id="session.videoId"
+                :part-id="session.partId"
+                :video-title="session.title"
+                :author-name="session.authorName"
+                :show-subtitles="showSubtitles"
+                :position-ms="position"
+                :duration-ms="session.durationMs"
+                :loop-a="loopA"
+                :loop-b="loopB"
+                :subtitle-tracks="subtitleTracks"
+                :subtitle-cues="subtitleCues"
+                :subtitle-active-track-id="subtitleActiveTrackId"
+                :subtitle-status="subtitleStatus"
+                :subtitle-cues-status="subtitleCuesStatus"
+                :subtitle-need-login="subtitleNeedLogin"
+                :subtitle-enabled="subtitleEnabled"
+                :subtitle-error="subtitleError"
+                :active-cue-index-prop="activeCueIndex"
+                :subtitle-secondary-track-id="subtitleSecondaryTrackId"
+                :subtitle-secondary-cues="subtitleSecondaryCues"
+                :subtitle-secondary-cues-status="subtitleSecondaryCuesStatus"
+                :subtitle-offset-ms="subtitleOffsetMs"
+                :has-local-lyrics="hasLocalLyrics"
+                :local-lyrics-error="localLyricsError"
+                @select-track="emit('selectSubtitleTrack', $event)"
+                @select-secondary-track="emit('selectSecondarySubtitleTrack', $event)"
+                @step-offset="emit('stepSubtitleOffset', $event)"
+                @reset-offset="emit('resetSubtitleOffset')"
+                @import-local-lyrics="emit('importLocalLyrics')"
+                @export-lrc="emit('exportLrc')"
+                @remove-local-lyrics="emit('removeLocalLyrics')"
+                @retry="emit('retrySubtitles')"
+                @go-login="emit('login')"
+                @seek="emit('seek', $event)"
+                @toggle-cue-loop="emit('toggleCueLoop', $event)"
+              />
+            </template>
           </PracticeStudioPanel>
 
           <div v-else-if="sidebar === 'plugins'" class="plugin-content" :class="{ 'is-detail': pluginDetail }">
@@ -1728,10 +1874,17 @@ onBeforeUnmount(() => {
                 :subtitle-secondary-cues="subtitleSecondaryCues"
                 :subtitle-secondary-cues-status="subtitleSecondaryCuesStatus"
                 :subtitle-offset-ms="subtitleOffsetMs"
+                :video-title="session.title"
+                :author-name="session.authorName"
+                :has-local-lyrics="hasLocalLyrics"
+                :local-lyrics-error="localLyricsError"
                 @select-track="emit('selectSubtitleTrack', $event)"
                 @select-secondary-track="emit('selectSecondarySubtitleTrack', $event)"
                 @step-offset="emit('stepSubtitleOffset', $event)"
                 @reset-offset="emit('resetSubtitleOffset')"
+                @import-local-lyrics="emit('importLocalLyrics')"
+                @export-lrc="emit('exportLrc')"
+                @remove-local-lyrics="emit('removeLocalLyrics')"
                 @retry="emit('retrySubtitles')"
                 @go-login="emit('login')"
                 @seek="emit('seek', $event)"
@@ -1799,6 +1952,12 @@ onBeforeUnmount(() => {
             :play-mode="playMode"
             :auto-next="autoNext"
             :radio-active="radioActive"
+            :show-video-chapters="showVideoChapters"
+            :chapters="chapters"
+            :position-ms="position"
+            :duration-ms="session.durationMs"
+            :loop-a="loopA"
+            :loop-b="loopB"
             @select-part="emit('selectPart', $event)"
             @select-season-episode="emit('selectSeasonEpisode', $event)"
             @enqueue-season="emit('enqueueSeason', $event)"
@@ -1808,6 +1967,8 @@ onBeforeUnmount(() => {
             @toggle-auto-next="emit('toggleAutoNext', $event)"
             @clear-queue="emit('clearQueue')"
             @move-queue-item="(from: number, to: number) => emit('moveQueueItem', from, to)"
+            @seek="emit('seek', $event)"
+            @toggle-chapter-loop="emit('toggleChapterLoop', $event)"
             @start-radio="emit('startRadio')"
             @stop-radio="emit('stopRadio')"
           />
@@ -2023,6 +2184,35 @@ onBeforeUnmount(() => {
   height: 100%;
   border-radius: 1rem;
   background: #ffffff;
+}
+
+.timeline-chapter-tick {
+  position: absolute;
+  top: 50%;
+  width: 1px;
+  height: 0.375rem;
+  transform: translate(-50%, -50%);
+  background: rgba(255, 255, 255, 0.55);
+  pointer-events: none;
+}
+
+.timeline-chapter-preview {
+  position: absolute;
+  bottom: calc(100% + 0.35rem);
+  z-index: 4;
+  max-width: min(14rem, 72%);
+  padding: 0.2rem 0.55rem;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 0.25rem;
+  background: rgba(14, 14, 14, 0.86);
+  color: #f5f5f5;
+  font-size: 0.74rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
 }
 
 .timeline-loop-range {

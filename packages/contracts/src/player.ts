@@ -34,6 +34,7 @@ export interface WebPlayerSnapshot {
   backend: string
   diagnostics?: Record<string, unknown> | null
   bufferingCount?: number
+  reconnectCount?: number
   waitingReasons?: string[]
   /** [audio, video] final contiguous ranges in content microseconds. */
   readyRanges?: [[number, number], [number, number]]

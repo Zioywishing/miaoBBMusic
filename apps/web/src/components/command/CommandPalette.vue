@@ -20,6 +20,7 @@ import {
   Search,
   Settings,
   SkipForward,
+  SlidersHorizontal,
   Sun,
   User,
 } from '@lucide/vue'
@@ -33,12 +34,13 @@ import {
   type CommandItem,
 } from '@/components/command/commandRegistry'
 import { useServices } from '@/services/context'
+import { useAudioScenesStore } from '@/stores/audioScenes'
 import { usePlayerStore } from '@/stores/player'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { useSleepTimerStore, type SleepTimerPreset } from '@/stores/sleepTimer'
 import { useSubtitlesStore } from '@/stores/subtitles'
-import type { ThemeMode } from '@/types/app'
+import type { AudioNodeSelection, AudioScene, ThemeMode } from '@/types/app'
 
 const ICONS: Record<CommandIconKey, Component> = {
   search: Search,
@@ -61,6 +63,7 @@ const ICONS: Record<CommandIconKey, Component> = {
   'arrow-up-right': ArrowUpRight,
   flame: Flame,
   keyboard: Keyboard,
+  sliders: SlidersHorizontal,
 }
 
 const props = withDefaults(
@@ -73,6 +76,9 @@ const props = withDefaults(
     onSelectSleepTimer?: (preset: SleepTimerPreset) => void
     onOpenPlugins?: () => void
     onOpenShortcuts?: () => void
+    onGetActiveNodes?: () => AudioNodeSelection[]
+    onApplyAudioScene?: (scene: AudioScene) => void | Promise<void>
+    onBypassAudioChain?: () => void | Promise<void>
   }>(),
   {},
 )
@@ -80,6 +86,7 @@ const props = withDefaults(
 const router = useRouter()
 const route = useRoute()
 const services = useServices()
+const audioScenesStore = useAudioScenesStore()
 const playerStore = usePlayerStore()
 const queueStore = useQueueStore()
 const settingsStore = useSettingsStore()
@@ -140,6 +147,10 @@ const allItems = computed(() =>
     openShortcuts: () => {
       props.onOpenShortcuts?.()
     },
+    audioScenes: audioScenesStore.items,
+    activeAudioNodeCount: open.value ? (props.onGetActiveNodes?.().length ?? 0) : 0,
+    applyAudioScene: props.onApplyAudioScene,
+    bypassAudioChain: props.onBypassAudioChain,
   }),
 )
 
@@ -226,6 +237,13 @@ watch(open, (isOpen) => {
   if (!isOpen) return
   query.value = ''
   selectedIndex.value = 0
+  if (playerStore.session && !audioScenesStore.loaded && !audioScenesStore.loading) {
+    audioScenesStore.setLoading(true)
+    void services.audioScenes
+      .list()
+      .then((scenes) => audioScenesStore.setItems(scenes))
+      .catch(() => audioScenesStore.setLoading(false))
+  }
   void nextTick(() => {
     inputRef.value?.focus({ preventScroll: true })
   })

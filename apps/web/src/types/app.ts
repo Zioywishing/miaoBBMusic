@@ -185,6 +185,7 @@ export type FeatureSwitchKey =
   | 'showResumePrompt'
   | 'showFollowingNav'
   | 'restoreQueueOnLaunch'
+  | 'showVideoChapters'
 
 export interface AppSettings {
   resumePlayback: boolean
@@ -211,6 +212,7 @@ export interface AppSettings {
   preferredVideoQuality: PreferredVideoQuality
   preferredAudioQuality: PreferredAudioQuality
   restoreQueueOnLaunch: boolean
+  showVideoChapters: boolean
 }
 
 export type SettingsState = AppSettings
@@ -276,4 +278,35 @@ export interface MediaPlayerExposed {
   startSimilarRadio?: () => void | Promise<void>
   stopSimilarRadio?: () => void
   moveQueueItem?: (fromIndex: number, toIndex: number) => void
+  setNodes?: (nodes: AudioNodeSelection[]) => Promise<void>
+  getActiveNodes?: () => AudioNodeSelection[]
+}
+
+export interface AudioNodeSelection {
+  pluginId: string
+  nodeId: string
+  instanceId?: string
+  parameters?: Record<string, number>
+  configuration?: Record<string, unknown>
+}
+
+export interface AudioSceneNode {
+  pluginId: string
+  nodeId: string
+  parameters?: Record<string, number>
+  configuration?: Record<string, unknown>
+}
+
+export interface AudioScene {
+  id: string
+  name: string
+  createdAt: number
+  updatedAt: number
+  nodes: AudioSceneNode[]
+}
+
+export interface AudioSceneSaveInput {
+  id?: string
+  name: string
+  nodes: AudioSceneNode[]
 }

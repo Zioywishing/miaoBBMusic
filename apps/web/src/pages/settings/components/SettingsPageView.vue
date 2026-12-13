@@ -73,6 +73,7 @@ const props = withDefaults(defineProps<{
   preferredVideoQuality?: PreferredVideoQuality
   preferredAudioQuality?: PreferredAudioQuality
   restoreQueueOnLaunch?: boolean
+  showVideoChapters?: boolean
   busy?: boolean
   backupBusy?: 'export' | 'import' | ''
   backupMessage?: string
@@ -96,6 +97,7 @@ const props = withDefaults(defineProps<{
   preferredVideoQuality: 'auto',
   preferredAudioQuality: 'auto',
   restoreQueueOnLaunch: false,
+  showVideoChapters: false,
   backupBusy: '',
   backupMessage: '',
   backupError: false,
@@ -318,6 +320,20 @@ function isSwitchPending(key: FeatureSwitchKey): boolean {
           :disabled="isSwitchPending('showResumePrompt')"
           :aria-busy="isSwitchPending('showResumePrompt')"
           @change="value => toggleSwitch('showResumePrompt', value)"
+        />
+      </label>
+
+      <label class="setting-row is-toggle">
+        <span class="setting-label">
+          <span>视频章节分段</span>
+          <small class="setting-hint">在带章节的长视频上显示进度条刻度与章节目录</small>
+        </span>
+        <UiSwitch
+          aria-label="视频章节分段"
+          :model-value="showVideoChapters"
+          :disabled="isSwitchPending('showVideoChapters')"
+          :aria-busy="isSwitchPending('showVideoChapters')"
+          @change="value => toggleSwitch('showVideoChapters', value)"
         />
       </label>
     </section>

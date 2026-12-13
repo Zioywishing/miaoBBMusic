@@ -2374,3 +2374,98 @@ async fn cloud_favorite_resources_passes_type_0_order_mtime_and_encodes_or_omits
     assert!(omitted_blank.items.is_empty());
     assert_eq!(omitted_blank.media_count, 509);
 }
+
+#[tokio::test]
+async fn player_v2_parses_type_2_chapters_deduplicates_cache_and_isolates_auth_state() {
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/nav"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "isLogin": false,
+                "wbi_img": {
+                    "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                    "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/player/wbi/v2"))
+        .and(query_param("cid", "29177677875"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "need_login_subtitle": true,
+                "subtitle": { "subtitles": [] },
+                "view_points": [
+                    { "type": 1, "from": 10, "to": 30, "content": "高能进度条提示", "imgUrl": "http://i0.hdslb.com/ad.jpg" },
+                    { "type": 2, "from": 50, "to": 60, "content": "   ", "imgUrl": "" },
+                    { "type": 2, "from": 100, "to": 100, "content": "无效零长章节", "imgUrl": "" },
+                    {
+                        "type": 2,
+                        "from": 224,
+                        "to": 410,
+                        "content": "第二首",
+                        "imgUrl": "http://i0.hdslb.com/bfs/vchapter/c2.jpg",
+                        "img_url": "http://i0.hdslb.com/bfs/vchapter/c2.jpg"
+                    },
+                    {
+                        "type": 2,
+                        "from": 0,
+                        "to": 224,
+                        "content": "星と仆らと",
+                        "imgUrl": "//i0.hdslb.com/bfs/vchapter/c1.jpg"
+                    }
+                ]
+            }
+        })))
+        .expect(2) // 1 hit for guest (shared across subtitle_tracks + video_chapters), 1 hit after auth change
+        .mount(&server)
+        .await;
+
+    let guest = BilibiliClient::for_test(server.uri()).unwrap();
+    let tracks_page = guest
+        .subtitle_tracks(Some("BV1bdZxYCEXi"), None, 29177677875)
+        .await
+        .unwrap();
+    assert!(tracks_page.need_login);
+    assert_eq!(tracks_page.chapters.len(), 2);
+    assert_eq!(tracks_page.chapters[0].title, "星と仆らと");
+    assert_eq!(tracks_page.chapters[0].from_ms, 0);
+    assert_eq!(tracks_page.chapters[0].to_ms, 224_000);
+    assert_eq!(
+        tracks_page.chapters[0].img_url.as_deref(),
+        Some("https://i0.hdslb.com/bfs/vchapter/c1.jpg")
+    );
+    assert_eq!(tracks_page.chapters[1].title, "第二首");
+    assert_eq!(tracks_page.chapters[1].from_ms, 224_000);
+    assert_eq!(tracks_page.chapters[1].to_ms, 410_000);
+    assert_eq!(
+        tracks_page.chapters[1].img_url.as_deref(),
+        Some("https://i0.hdslb.com/bfs/vchapter/c2.jpg")
+    );
+
+    // Calling video_chapters for the exact same cid MUST hit the cache (0 additional HTTP calls!)
+    let chapters_page = guest
+        .video_chapters(Some("BV1bdZxYCEXi"), None, 29177677875)
+        .await
+        .unwrap();
+    assert_eq!(chapters_page.cid, 29177677875);
+    assert_eq!(chapters_page.chapters, tracks_page.chapters);
+
+    // Authenticated client has distinct auth state & does NOT reuse guest cache entry
+    let authed =
+        BilibiliClient::for_test_with_session(server.uri(), Some("SESSDATA=ok; bili_jct=jct9"))
+            .unwrap();
+    let authed_chapters = authed
+        .video_chapters(Some("BV1bdZxYCEXi"), None, 29177677875)
+        .await
+        .unwrap();
+    assert_eq!(authed_chapters.chapters.len(), 2);
+}

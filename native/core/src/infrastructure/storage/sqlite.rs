@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::application::ports::{ApplicationError, FavoriteRepository};
+use crate::domain::catalog::SubtitleCue;
 use crate::domain::favorites::{FavoriteNode, FavoriteTree};
 
 const MAX_WATCH_HISTORY_ITEMS: usize = 200;
@@ -124,7 +125,82 @@ pub struct MiaoBackupBookmark {
     pub created_at: u64,
 }
 
+pub const AUDIO_SCENES_STATE_KEY: &str = "audio_scenes_v1";
+pub const MAX_AUDIO_SCENES: usize = 20;
+pub const MAX_AUDIO_SCENE_NAME_CHARS: usize = 32;
+pub const MAX_AUDIO_SCENE_NODES: usize = 16;
+pub const MAX_AUDIO_SCENE_PARAMS_PER_NODE: usize = 64;
+pub const MAX_AUDIO_SCENE_CONFIG_BYTES: usize = 8 * 1024;
+const MAX_BACKUP_AUDIO_SCENES: usize = 100;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredAudioSceneNode {
+    pub plugin_id: String,
+    pub node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<BTreeMap<String, f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredAudioScene {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default)]
+    pub nodes: Vec<StoredAudioSceneNode>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioSceneSaveInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub nodes: Vec<StoredAudioSceneNode>,
+}
+
+pub const LOCAL_LYRICS_STATE_KEY: &str = "local_lyrics_v1";
+pub const MAX_LOCAL_LYRICS_SCOPES: usize = 50;
+pub const MAX_LOCAL_LYRICS_CUES: usize = 5_000;
+pub const MAX_LOCAL_LYRICS_LABEL_CHARS: usize = 80;
+pub const MAX_LOCAL_LYRICS_CUE_CHARS: usize = 500;
+pub const MAX_LOCAL_LYRICS_PAYLOAD_BYTES: usize = 1024 * 1024;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredLocalLyrics {
+    pub scope_key: String,
+    pub video_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part_id: Option<String>,
+    pub label: String,
+    pub format: String,
+    #[serde(default)]
+    pub cues: Vec<SubtitleCue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secondary_cues: Vec<SubtitleCue>,
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalLyricsSaveInput {
+    pub video_id: String,
+    pub part_id: Option<String>,
+    pub label: String,
+    pub format: String,
+    pub cues: Vec<SubtitleCue>,
+    pub secondary_cues: Vec<SubtitleCue>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MiaoBackupV1 {
     pub schema_version: u32,
@@ -137,6 +213,8 @@ pub struct MiaoBackupV1 {
     pub videos: Vec<MiaoBackupVideo>,
     #[serde(default)]
     pub bookmarks: Vec<MiaoBackupBookmark>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_scenes: Vec<StoredAudioScene>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -144,6 +222,7 @@ pub struct LibraryExportStats {
     pub folders: usize,
     pub videos: usize,
     pub bookmarks: usize,
+    pub audio_scenes: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,6 +252,7 @@ pub struct LibraryImportSummary {
     pub imported_folders: usize,
     pub imported_videos: usize,
     pub imported_bookmarks: usize,
+    pub imported_audio_scenes: usize,
     pub skipped_duplicates: usize,
 }
 
@@ -281,6 +361,10 @@ pub enum StorageError {
     InvalidBackupFormat(String),
     #[error("storage item not found: {0}")]
     NotFound(String),
+    #[error("invalid storage input: {0}")]
+    InvalidInput(String),
+    #[error("{0}")]
+    LimitExceeded(String),
 }
 
 pub struct SqliteUserDataStore {
@@ -627,11 +711,13 @@ impl SqliteUserDataStore {
             }
         }
 
+        let audio_scenes = self.load_audio_scenes()?;
         let (exported_at, date_str) = current_utc_iso_and_date();
         let stats = LibraryExportStats {
             folders,
             videos: backup_videos.len(),
             bookmarks: backup_bookmarks.len(),
+            audio_scenes: audio_scenes.len(),
         };
         let backup = MiaoBackupV1 {
             schema_version: 1,
@@ -640,6 +726,7 @@ impl SqliteUserDataStore {
             favorites,
             videos: backup_videos,
             bookmarks: backup_bookmarks,
+            audio_scenes,
         };
         let content = serde_json::to_string_pretty(&backup)?;
         Ok(LibraryExportJson {
@@ -862,10 +949,60 @@ impl SqliteUserDataStore {
             !entries.is_empty()
         });
 
-        // Serialize all three payloads before opening SQLite transaction for atomic commit.
+        let mut merged_scenes = self.load_audio_scenes()?;
+        let scenes_touched = !backup.audio_scenes.is_empty();
+        if scenes_touched {
+            let mut existing_names: HashSet<String> = merged_scenes
+                .iter()
+                .map(|scene| scene.name.trim().to_lowercase())
+                .collect();
+            let mut existing_ids: HashSet<String> =
+                merged_scenes.iter().map(|scene| scene.id.clone()).collect();
+            for incoming in &backup.audio_scenes {
+                let (name, nodes) = validate_audio_scene_fields(&incoming.name, &incoming.nodes)
+                    .map_err(|err| StorageError::InvalidBackupFormat(err.to_string()))?;
+                let lower = name.to_lowercase();
+                if existing_names.contains(&lower) || merged_scenes.len() >= MAX_AUDIO_SCENES {
+                    summary.skipped_duplicates += 1;
+                    continue;
+                }
+                let candidate_id = sanitize_plain_text(&incoming.id);
+                let id = if !candidate_id.is_empty() && !existing_ids.contains(&candidate_id) {
+                    candidate_id
+                } else {
+                    format!("scene-{}", uuid::Uuid::new_v4().simple())
+                };
+                let created_at = if incoming.created_at > 0 {
+                    incoming.created_at
+                } else {
+                    now_ms
+                };
+                let updated_at = if incoming.updated_at > 0 {
+                    incoming.updated_at
+                } else {
+                    created_at
+                };
+                existing_names.insert(lower);
+                existing_ids.insert(id.clone());
+                merged_scenes.push(StoredAudioScene {
+                    id,
+                    name,
+                    created_at,
+                    updated_at,
+                    nodes,
+                });
+                summary.imported_audio_scenes += 1;
+            }
+            sort_audio_scenes(&mut merged_scenes);
+        }
+
+        // Serialize all payloads before opening SQLite transaction for atomic commit.
         let tree_json = serde_json::to_string(&merged_tree)?;
         let videos_json = serde_json::to_string(&videos)?;
         let bookmarks_json = serde_json::to_string(&bookmarks_map)?;
+        let scenes_json = scenes_touched
+            .then(|| serde_json::to_string(&merged_scenes))
+            .transpose()?;
 
         let transaction = self.connection.transaction()?;
         for (key, json) in [
@@ -880,6 +1017,16 @@ impl SqliteUserDataStore {
                    state_json = excluded.state_json,
                    updated_at = excluded.updated_at",
                 params![key, json],
+            )?;
+        }
+        if let Some(json) = scenes_json {
+            transaction.execute(
+                "INSERT INTO app_state(state_key, state_json, updated_at)
+                 VALUES (?1, ?2, unixepoch())
+                 ON CONFLICT(state_key) DO UPDATE SET
+                   state_json = excluded.state_json,
+                   updated_at = excluded.updated_at",
+                params![AUDIO_SCENES_STATE_KEY, json],
             )?;
         }
         transaction.commit()?;
@@ -917,6 +1064,222 @@ impl SqliteUserDataStore {
             params![SAVED_QUEUE_STATE_KEY],
         )?;
         Ok(deleted > 0)
+    }
+
+    pub fn load_audio_scenes(&self) -> Result<Vec<StoredAudioScene>, StorageError> {
+        let raw: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT state_json FROM app_state WHERE state_key = ?1",
+                params![AUDIO_SCENES_STATE_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(json) = raw else {
+            return Ok(Vec::new());
+        };
+        match serde_json::from_str::<Vec<StoredAudioScene>>(&json) {
+            Ok(mut scenes) => {
+                sort_audio_scenes(&mut scenes);
+                Ok(scenes)
+            }
+            Err(_) => Ok(Vec::new()),
+        }
+    }
+
+    pub fn save_audio_scene(
+        &self,
+        input: AudioSceneSaveInput,
+    ) -> Result<(StoredAudioScene, Vec<StoredAudioScene>), StorageError> {
+        let (name, nodes) = validate_audio_scene_fields(&input.name, &input.nodes)?;
+        let requested_id = input
+            .id
+            .as_deref()
+            .map(sanitize_plain_text)
+            .filter(|id| !id.is_empty());
+        let mut scenes = self.load_audio_scenes()?;
+        let max_existing_ts = scenes.iter().map(|s| s.updated_at).max().unwrap_or(0);
+        let now_ms = current_unix_millis().max(max_existing_ts.saturating_add(1));
+
+        let lower_name = name.to_lowercase();
+        let existing_idx = requested_id
+            .as_deref()
+            .and_then(|id| scenes.iter().position(|scene| scene.id == id))
+            .or_else(|| {
+                scenes
+                    .iter()
+                    .position(|scene| scene.name.trim().to_lowercase() == lower_name)
+            });
+
+        let saved_item = if let Some(idx) = existing_idx {
+            let entry = &mut scenes[idx];
+            entry.name = name;
+            entry.nodes = nodes;
+            entry.updated_at = now_ms;
+            entry.clone()
+        } else {
+            if scenes.len() >= MAX_AUDIO_SCENES {
+                return Err(StorageError::LimitExceeded(
+                    "声效场景数量已达上限（20 个）".into(),
+                ));
+            }
+            let item = StoredAudioScene {
+                id: requested_id
+                    .unwrap_or_else(|| format!("scene-{}", uuid::Uuid::new_v4().simple())),
+                name,
+                created_at: now_ms,
+                updated_at: now_ms,
+                nodes,
+            };
+            scenes.push(item.clone());
+            item
+        };
+
+        sort_audio_scenes(&mut scenes);
+        self.save_json(AUDIO_SCENES_STATE_KEY, &scenes)?;
+        Ok((saved_item, scenes))
+    }
+
+    pub fn remove_audio_scene(
+        &self,
+        id: &str,
+    ) -> Result<(bool, Vec<StoredAudioScene>), StorageError> {
+        let target = id.trim();
+        let mut scenes = self.load_audio_scenes()?;
+        let before = scenes.len();
+        scenes.retain(|scene| scene.id != target);
+        let removed = scenes.len() != before;
+        if removed {
+            sort_audio_scenes(&mut scenes);
+            self.save_json(AUDIO_SCENES_STATE_KEY, &scenes)?;
+        }
+        Ok((removed, scenes))
+    }
+
+    pub fn load_local_lyrics(
+        &self,
+        video_id: &str,
+        part_id: Option<&str>,
+    ) -> Result<Option<StoredLocalLyrics>, StorageError> {
+        let scope_key = local_lyrics_scope_key(video_id, part_id);
+        if scope_key.is_empty() {
+            return Ok(None);
+        }
+        let map = self.load_local_lyrics_map()?;
+        Ok(map.get(&scope_key).cloned())
+    }
+
+    pub fn save_local_lyrics(
+        &self,
+        input: LocalLyricsSaveInput,
+    ) -> Result<StoredLocalLyrics, StorageError> {
+        let video_id = sanitize_plain_text(&input.video_id);
+        if video_id.is_empty() || video_id.chars().count() > 128 {
+            return Err(StorageError::InvalidInput(
+                "local lyrics videoId must be 1..=128 characters".into(),
+            ));
+        }
+        let part_id = input
+            .part_id
+            .as_deref()
+            .map(sanitize_plain_text)
+            .filter(|s| !s.is_empty() && s.chars().count() <= 64);
+        let format = match input.format.trim().to_ascii_lowercase().as_str() {
+            "lrc" => "lrc".to_owned(),
+            "srt" => "srt".to_owned(),
+            _ => {
+                return Err(StorageError::InvalidInput(
+                    "local lyrics format must be 'lrc' or 'srt'".into(),
+                ));
+            }
+        };
+        let label_clean = sanitize_single_line_text(&input.label);
+        let label: String = if label_clean.is_empty() {
+            "本地歌词".into()
+        } else {
+            label_clean
+                .chars()
+                .take(MAX_LOCAL_LYRICS_LABEL_CHARS)
+                .collect()
+        };
+        let cues = sanitize_local_lyrics_cues(input.cues)?;
+        if cues.is_empty() {
+            return Err(StorageError::InvalidInput(
+                "local lyrics must contain at least one valid cue".into(),
+            ));
+        }
+        let secondary_cues = sanitize_local_lyrics_cues(input.secondary_cues)?;
+
+        let mut map = self.load_local_lyrics_map()?;
+        let max_existing_ts = map.values().map(|item| item.updated_at).max().unwrap_or(0);
+        let updated_at = current_unix_millis().max(max_existing_ts.saturating_add(1));
+        let scope_key = local_lyrics_scope_key(&video_id, part_id.as_deref());
+
+        let entry = StoredLocalLyrics {
+            scope_key: scope_key.clone(),
+            video_id,
+            part_id,
+            label,
+            format,
+            cues,
+            secondary_cues,
+            updated_at,
+        };
+        let serialized_len = serde_json::to_vec(&entry)?.len();
+        if serialized_len > MAX_LOCAL_LYRICS_PAYLOAD_BYTES {
+            return Err(StorageError::InvalidInput(
+                "local lyrics payload exceeds 1 MB limit".into(),
+            ));
+        }
+
+        map.insert(scope_key, entry.clone());
+        while map.len() > MAX_LOCAL_LYRICS_SCOPES {
+            let oldest_key = map
+                .iter()
+                .min_by_key(|(key, item)| (item.updated_at, key.as_str()))
+                .map(|(key, _)| key.clone());
+            let Some(evict) = oldest_key else {
+                break;
+            };
+            map.remove(&evict);
+        }
+        self.save_json(LOCAL_LYRICS_STATE_KEY, &map)?;
+        Ok(entry)
+    }
+
+    pub fn remove_local_lyrics(
+        &self,
+        video_id: &str,
+        part_id: Option<&str>,
+    ) -> Result<bool, StorageError> {
+        let scope_key = local_lyrics_scope_key(video_id, part_id);
+        if scope_key.is_empty() {
+            return Ok(false);
+        }
+        let mut map = self.load_local_lyrics_map()?;
+        let removed = map.remove(&scope_key).is_some();
+        if removed {
+            self.save_json(LOCAL_LYRICS_STATE_KEY, &map)?;
+        }
+        Ok(removed)
+    }
+
+    fn load_local_lyrics_map(&self) -> Result<BTreeMap<String, StoredLocalLyrics>, StorageError> {
+        let raw: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT state_json FROM app_state WHERE state_key = ?1",
+                params![LOCAL_LYRICS_STATE_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(json) = raw else {
+            return Ok(BTreeMap::new());
+        };
+        match serde_json::from_str::<BTreeMap<String, StoredLocalLyrics>>(&json) {
+            Ok(parsed) => Ok(parsed),
+            Err(_) => Ok(BTreeMap::new()),
+        }
     }
 
     fn load_json<T: for<'de> Deserialize<'de>>(
@@ -1069,7 +1432,162 @@ pub fn validate_backup_json(content: &str) -> Result<MiaoBackupV1, StorageError>
             ));
         }
     }
+    if backup.audio_scenes.len() > MAX_BACKUP_AUDIO_SCENES {
+        return Err(StorageError::InvalidBackupFormat(format!(
+            "backup exceeds maximum audio scene count of {MAX_BACKUP_AUDIO_SCENES}"
+        )));
+    }
+    for scene in &backup.audio_scenes {
+        validate_audio_scene_fields(&scene.name, &scene.nodes)
+            .map_err(|err| StorageError::InvalidBackupFormat(err.to_string()))?;
+    }
     Ok(backup)
+}
+
+pub fn local_lyrics_scope_key(video_id: &str, part_id: Option<&str>) -> String {
+    let vid = video_id.trim();
+    if vid.is_empty() {
+        return String::new();
+    }
+    match part_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pid) => format!("{vid}::{pid}"),
+        None => vid.to_owned(),
+    }
+}
+
+fn sort_audio_scenes(scenes: &mut [StoredAudioScene]) {
+    scenes.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+}
+
+fn sanitize_single_line_text(input: &str) -> String {
+    input
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+pub fn validate_audio_scene_fields(
+    raw_name: &str,
+    raw_nodes: &[StoredAudioSceneNode],
+) -> Result<(String, Vec<StoredAudioSceneNode>), StorageError> {
+    let name = sanitize_single_line_text(raw_name);
+    let name_len = name.chars().count();
+    if name_len == 0 || name_len > MAX_AUDIO_SCENE_NAME_CHARS {
+        return Err(StorageError::InvalidInput(format!(
+            "audio scene name must be 1..={MAX_AUDIO_SCENE_NAME_CHARS} characters"
+        )));
+    }
+    if raw_nodes.is_empty() || raw_nodes.len() > MAX_AUDIO_SCENE_NODES {
+        return Err(StorageError::InvalidInput(format!(
+            "audio scene must contain 1..={MAX_AUDIO_SCENE_NODES} nodes"
+        )));
+    }
+    let mut normalized_nodes = Vec::with_capacity(raw_nodes.len());
+    for node in raw_nodes {
+        let plugin_id = sanitize_single_line_text(&node.plugin_id);
+        let node_id = sanitize_single_line_text(&node.node_id);
+        if plugin_id.is_empty()
+            || plugin_id.chars().count() > 128
+            || plugin_id.eq_ignore_ascii_case("$host")
+        {
+            return Err(StorageError::InvalidInput(
+                "audio scene node pluginId is invalid".into(),
+            ));
+        }
+        if node_id.is_empty() || node_id.chars().count() > 128 {
+            return Err(StorageError::InvalidInput(
+                "audio scene node nodeId is invalid".into(),
+            ));
+        }
+        let parameters = match &node.parameters {
+            Some(map) => {
+                if map.len() > MAX_AUDIO_SCENE_PARAMS_PER_NODE {
+                    return Err(StorageError::InvalidInput(format!(
+                        "audio scene node exceeds {MAX_AUDIO_SCENE_PARAMS_PER_NODE} parameters"
+                    )));
+                }
+                let mut clean = BTreeMap::new();
+                for (key, &value) in map {
+                    let clean_key = sanitize_single_line_text(key);
+                    if clean_key.is_empty() || clean_key.chars().count() > 64 {
+                        return Err(StorageError::InvalidInput(
+                            "audio scene parameter key is invalid".into(),
+                        ));
+                    }
+                    if !value.is_finite() {
+                        return Err(StorageError::InvalidInput(
+                            "audio scene parameter value must be finite".into(),
+                        ));
+                    }
+                    clean.insert(clean_key, value);
+                }
+                (!clean.is_empty()).then_some(clean)
+            }
+            None => None,
+        };
+        let configuration = match &node.configuration {
+            Some(obj) => {
+                let bytes = serde_json::to_vec(obj)?;
+                if bytes.len() > MAX_AUDIO_SCENE_CONFIG_BYTES {
+                    return Err(StorageError::InvalidInput(format!(
+                        "audio scene node configuration exceeds {MAX_AUDIO_SCENE_CONFIG_BYTES} bytes"
+                    )));
+                }
+                (!obj.is_empty()).then(|| obj.clone())
+            }
+            None => None,
+        };
+        normalized_nodes.push(StoredAudioSceneNode {
+            plugin_id,
+            node_id,
+            parameters,
+            configuration,
+        });
+    }
+    Ok((name, normalized_nodes))
+}
+
+fn sanitize_local_lyrics_cues(raw: Vec<SubtitleCue>) -> Result<Vec<SubtitleCue>, StorageError> {
+    if raw.len() > MAX_LOCAL_LYRICS_CUES {
+        return Err(StorageError::InvalidInput(format!(
+            "local lyrics exceeds maximum of {MAX_LOCAL_LYRICS_CUES} cues"
+        )));
+    }
+    let mut cleaned: Vec<(u64, u64, String)> = Vec::with_capacity(raw.len());
+    for cue in raw {
+        let text: String = cue
+            .text
+            .chars()
+            .filter(|&ch| ch != '\0' && (ch == '\n' || !ch.is_control()))
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(MAX_LOCAL_LYRICS_CUE_CHARS)
+            .collect();
+        if text.is_empty() {
+            continue;
+        }
+        let to_ms = cue.to_ms.max(cue.from_ms.saturating_add(1));
+        cleaned.push((cue.from_ms, to_ms, text));
+    }
+    cleaned.sort_by_key(|(from_ms, to_ms, _)| (*from_ms, *to_ms));
+    Ok(cleaned
+        .into_iter()
+        .enumerate()
+        .map(|(index, (from_ms, to_ms, text))| SubtitleCue {
+            index,
+            from_ms,
+            to_ms,
+            text,
+        })
+        .collect())
 }
 
 fn validate_backup_children(

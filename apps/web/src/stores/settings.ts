@@ -17,6 +17,7 @@ export const DEFAULT_FEATURE_SWITCHES: Readonly<Record<FeatureSwitchKey, boolean
   showResumePrompt: false,
   showFollowingNav: false,
   restoreQueueOnLaunch: false,
+  showVideoChapters: false,
 })
 
 function cloneDanmaku(source?: Partial<DanmakuSettings>): DanmakuSettings {
@@ -52,6 +53,7 @@ export function createDefaultSettings(): AppSettings {
     preferredVideoQuality: 'auto',
     preferredAudioQuality: 'auto',
     restoreQueueOnLaunch: DEFAULT_FEATURE_SWITCHES.restoreQueueOnLaunch,
+    showVideoChapters: DEFAULT_FEATURE_SWITCHES.showVideoChapters,
   }
 }
 
@@ -223,6 +225,7 @@ export function normalizeSettings(
     preferredVideoQuality: normalizePreferredVideoQuality(input.preferredVideoQuality, base.preferredVideoQuality),
     preferredAudioQuality: normalizePreferredAudioQuality(input.preferredAudioQuality, base.preferredAudioQuality),
     restoreQueueOnLaunch: typeof input.restoreQueueOnLaunch === 'boolean' ? input.restoreQueueOnLaunch : base.restoreQueueOnLaunch,
+    showVideoChapters: typeof input.showVideoChapters === 'boolean' ? input.showVideoChapters : base.showVideoChapters,
   }
 }
 
@@ -245,6 +248,7 @@ export const useSettingsStore = defineStore('settings', {
     preferredVideoQuality: (state): PreferredVideoQuality => state.settings.preferredVideoQuality,
     preferredAudioQuality: (state): PreferredAudioQuality => state.settings.preferredAudioQuality,
     restoreQueueOnLaunch: (state): boolean => state.settings.restoreQueueOnLaunch,
+    showVideoChapters: (state): boolean => state.settings.showVideoChapters,
   },
   actions: {
     hydrate(settings: Partial<AppSettings>) {

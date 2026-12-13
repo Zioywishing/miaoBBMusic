@@ -4,7 +4,7 @@ use miaobb_native_core::domain::catalog::{
     CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest,
     DanmakuSendResult, FeedPage, FollowingFeedPage, FollowingUp, HotSearchItem, InteractResult,
     SearchPage, SearchUsersPage, SpaceProfile, SpaceVideosPage, SubtitleCue, SubtitleTracksPage,
-    VideoDetail, VideoSummary, WatchLaterPage,
+    VideoChaptersPage, VideoDetail, VideoSummary, WatchLaterPage,
 };
 use miaobb_native_core::infrastructure::bilibili::{
     BilibiliClient, BilibiliError, LoginPollState, QrLogin,
@@ -284,6 +284,18 @@ pub trait SourceAdapter: Send + Sync {
         aid: Option<u64>,
         cid: u64,
     ) -> Result<SubtitleTracksPage, SourceError>;
+    async fn video_chapters(
+        &self,
+        bvid: Option<&str>,
+        aid: Option<u64>,
+        cid: u64,
+    ) -> Result<VideoChaptersPage, SourceError> {
+        let page = self.subtitle_tracks(bvid, aid, cid).await?;
+        Ok(VideoChaptersPage {
+            cid: page.cid,
+            chapters: page.chapters,
+        })
+    }
     async fn fetch_subtitle_cues(&self, url: &str) -> Result<Vec<SubtitleCue>, SourceError>;
     async fn delete_comment(&self, aid: u64, rpid: u64) -> Result<(), SourceError>;
     async fn following_feed(
@@ -757,6 +769,15 @@ impl SourceAdapter for BilibiliSource {
         cid: u64,
     ) -> Result<SubtitleTracksPage, SourceError> {
         Ok(self.client.subtitle_tracks(bvid, aid, cid).await?)
+    }
+
+    async fn video_chapters(
+        &self,
+        bvid: Option<&str>,
+        aid: Option<u64>,
+        cid: u64,
+    ) -> Result<VideoChaptersPage, SourceError> {
+        Ok(self.client.video_chapters(bvid, aid, cid).await?)
     }
 
     async fn fetch_subtitle_cues(&self, url: &str) -> Result<Vec<SubtitleCue>, SourceError> {

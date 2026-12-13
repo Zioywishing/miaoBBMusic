@@ -7,8 +7,10 @@ import { useMediaStore } from '@/stores/media'
 import { usePlayerStore } from '@/stores/player'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
+import { findActiveChapterIndex, type SubtitleLoopRange } from '@/stores/subtitles'
 import type { VideoSeasonEpisodeModel, VideoSeasonModel } from '@/types/app'
 import type { PlayMode, QueueItem } from '@/types/queue'
+import type { VideoChapter } from '@/types/subtitles'
 
 export interface WatchPartItem {
   partId: string
@@ -16,13 +18,17 @@ export interface WatchPartItem {
   durationLabel: string
 }
 
-type PanelTab = 'season' | 'parts' | 'queue'
+type PanelTab = 'chapters' | 'season' | 'parts' | 'queue'
 
 const props = withDefaults(
   defineProps<{
     videoId: string
     parts: WatchPartItem[]
     season?: VideoSeasonModel | null
+    chapters?: VideoChapter[]
+    showVideoChapters?: boolean
+    positionMs?: number
+    activeLoop?: SubtitleLoopRange | null
     authorName?: string
     videoTitle?: string
     coverUrl?: string
@@ -33,6 +39,10 @@ const props = withDefaults(
   }>(),
   {
     season: null,
+    chapters: () => [],
+    showVideoChapters: false,
+    positionMs: 0,
+    activeLoop: null,
     authorName: '',
     videoTitle: '',
     coverUrl: '',
@@ -47,6 +57,8 @@ const emit = defineEmits<{
   playPart: [partId: string]
   openQueueItem: [item: QueueItem, index: number]
   selectSeasonEpisode: [episode: VideoSeasonEpisodeModel]
+  seek: [ms: number]
+  toggleChapterLoop: [chapter: VideoChapter]
 }>()
 
 const services = useServices()
@@ -68,15 +80,30 @@ const flattenedEpisodes = computed<VideoSeasonEpisodeModel[]>(() =>
 const totalSeasonCount = computed(() =>
   Math.max(props.season?.epCount ?? 0, flattenedEpisodes.value.length),
 )
+const hasChapters = computed(() => Boolean(props.showVideoChapters && props.chapters.length > 0))
 const hasSeason = computed(() => Boolean(props.season && flattenedEpisodes.value.length > 0))
 const hasMultipart = computed(() => props.parts.length > 1)
 const hasQueue = computed(() => queueStore.items.length > 0)
 const showPanel = computed(
-  () => props.alwaysShow || hasSeason.value || hasMultipart.value || hasQueue.value,
+  () => props.alwaysShow || hasChapters.value || hasSeason.value || hasMultipart.value || hasQueue.value,
 )
+
+const activeChapterIndex = computed(() =>
+  hasChapters.value ? findActiveChapterIndex(props.chapters, props.positionMs) : -1,
+)
+
+function isChapterLooping(chapter: VideoChapter): boolean {
+  const loop = props.activeLoop
+  if (!loop) return false
+  const startMs = Math.max(0, Math.round(chapter.fromMs))
+  const rawEnd = Math.max(Math.round(chapter.toMs), startMs + 600)
+  const endMs = props.durationMs > 0 ? Math.min(props.durationMs, rawEnd) : rawEnd
+  return Math.abs(loop.startMs - startMs) <= 250 && Math.abs(loop.endMs - endMs) <= 250
+}
 
 const availableTabs = computed<PanelTab[]>(() => {
   const tabs: PanelTab[] = []
+  if (hasChapters.value) tabs.push('chapters')
   if (hasSeason.value) tabs.push('season')
   if (hasMultipart.value) tabs.push('parts')
   if (hasQueue.value) tabs.push('queue')
@@ -103,6 +130,7 @@ const effectiveTab = computed<PanelTab>(() => {
   if (showToggle.value && availableTabs.value.includes(activeTab.value)) {
     return activeTab.value
   }
+  if (hasChapters.value) return 'chapters'
   if (hasSeason.value) return 'season'
   if (hasMultipart.value) return 'parts'
   if (hasQueue.value) return 'queue'
@@ -324,8 +352,29 @@ function formatDuration(ms: number): string {
 }
 
 const LIST_FILTER_THRESHOLD = 15
+const chaptersFilter = ref('')
 const seasonFilter = ref('')
 const partsFilter = ref('')
+
+const showChaptersFilter = computed(() => props.chapters.length >= LIST_FILTER_THRESHOLD)
+const filteredChapters = computed<Array<{ chapter: VideoChapter; originalIndex: number }>>(() => {
+  const list = props.chapters
+  const q = showChaptersFilter.value ? chaptersFilter.value.trim().toLowerCase() : ''
+  if (!q) return list.map((chapter, originalIndex) => ({ chapter, originalIndex }))
+  const matched: Array<{ chapter: VideoChapter; originalIndex: number }> = []
+  for (let originalIndex = 0; originalIndex < list.length; originalIndex++) {
+    const chapter = list[originalIndex]!
+    const num = String(originalIndex + 1)
+    if (
+      chapter.title.toLowerCase().includes(q) ||
+      num.includes(q) ||
+      formatDuration(chapter.fromMs).includes(q)
+    ) {
+      matched.push({ chapter, originalIndex })
+    }
+  }
+  return matched
+})
 
 const showSeasonFilter = computed(() => visibleEpisodes.value.length >= LIST_FILTER_THRESHOLD)
 const showPartsFilter = computed(() => props.parts.length >= LIST_FILTER_THRESHOLD)
@@ -370,8 +419,8 @@ const filteredParts = computed<Array<{ part: WatchPartItem; originalIndex: numbe
   return matched
 })
 
-function onFilterKeydown(kind: 'season' | 'parts', event: KeyboardEvent) {
-  const targetRef = kind === 'season' ? seasonFilter : partsFilter
+function onFilterKeydown(kind: 'chapters' | 'season' | 'parts', event: KeyboardEvent) {
+  const targetRef = kind === 'chapters' ? chaptersFilter : kind === 'season' ? seasonFilter : partsFilter
   if (event.key === 'Escape') {
     if (targetRef.value.length > 0) {
       event.preventDefault()
@@ -391,9 +440,10 @@ watch(
 )
 
 watch(
-  () => props.videoId,
+  () => [props.videoId, props.activePartId] as const,
   () => {
     partsFilter.value = ''
+    chaptersFilter.value = ''
   },
 )
 
@@ -562,7 +612,18 @@ onBeforeUnmount(() => {
 <template>
   <section v-if="showPanel" class="queue-panel" aria-label="合集、分P与播放队列">
     <header v-if="showToggle || effectiveTab !== 'season'" class="panel-header">
-      <div v-if="showToggle" class="editorial-tabs" role="tablist" aria-label="切换合集、分P与播放队列">
+      <div v-if="showToggle" class="editorial-tabs" role="tablist" aria-label="切换章节、合集、分P与播放队列">
+        <button
+          v-if="hasChapters"
+          type="button"
+          role="tab"
+          class="editorial-tab"
+          :class="{ 'is-active': activeTab === 'chapters' }"
+          :aria-selected="activeTab === 'chapters'"
+          @click="activeTab = 'chapters'"
+        >
+          章节 <span class="tab-count">{{ chapters.length }}</span>
+        </button>
         <button
           v-if="hasSeason"
           type="button"
@@ -594,9 +655,13 @@ onBeforeUnmount(() => {
           :aria-selected="activeTab === 'queue'"
           @click="activeTab = 'queue'"
         >
-          播放队列 <span class="tab-count">{{ queueStore.items.length }}</span>
+          {{ availableTabs.length >= 4 ? '队列' : '播放队列' }} <span class="tab-count">{{ queueStore.items.length }}</span>
         </button>
       </div>
+      <template v-else-if="effectiveTab === 'chapters'">
+        <h2>视频章节</h2>
+        <span class="panel-count">共 {{ chapters.length }} 章</span>
+      </template>
       <template v-else-if="effectiveTab === 'parts'">
         <h2>分 P 列表</h2>
         <span class="panel-count">共 {{ parts.length }} P</span>
@@ -622,7 +687,72 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <div v-if="effectiveTab === 'season' && season" class="season-content" aria-label="视频合集">
+    <div v-if="effectiveTab === 'chapters' && hasChapters" class="chapters-content" data-testid="watch-chapters-section">
+      <div v-if="showChaptersFilter" class="list-filter-row" data-testid="chapters-filter-row">
+        <Search class="list-filter-icon" aria-hidden="true" />
+        <input
+          v-model="chaptersFilter"
+          type="text"
+          class="list-filter-input"
+          placeholder="筛章节…"
+          aria-label="筛选章节"
+          data-testid="chapters-filter-input"
+          @keydown="onFilterKeydown('chapters', $event)"
+        />
+        <button
+          v-if="chaptersFilter.length > 0"
+          type="button"
+          class="list-filter-clear"
+          aria-label="清空章节筛选"
+          data-testid="chapters-filter-clear"
+          @click="chaptersFilter = ''"
+        >
+          <X />
+        </button>
+      </div>
+
+      <p
+        v-if="showChaptersFilter && filteredChapters.length === 0"
+        class="filter-empty"
+        data-testid="chapters-filter-empty"
+      >
+        未找到匹配的章节
+      </p>
+      <div v-else class="chapters-list" role="list" aria-label="视频章节列表">
+        <div
+          v-for="{ chapter, originalIndex } in filteredChapters"
+          :key="`${chapter.fromMs}-${originalIndex}`"
+          class="chapter-row"
+          :class="{ active: originalIndex === activeChapterIndex, 'is-looping': isChapterLooping(chapter) }"
+          role="listitem"
+          data-testid="chapter-row"
+        >
+          <button
+            type="button"
+            class="chapter-select"
+            data-testid="chapter-seek-btn"
+            :aria-current="originalIndex === activeChapterIndex ? 'true' : undefined"
+            @click="emit('seek', chapter.fromMs)"
+          >
+            <span class="row-time">{{ formatDuration(chapter.fromMs) }}</span>
+            <span class="row-title" :title="chapter.title">{{ chapter.title }}</span>
+          </button>
+          <button
+            type="button"
+            class="chapter-loop-btn"
+            :class="{ 'is-looping': isChapterLooping(chapter) }"
+            :aria-label="isChapterLooping(chapter) ? '取消循环此章节' : '循环此章节'"
+            :aria-pressed="isChapterLooping(chapter)"
+            data-testid="chapter-loop-btn"
+            @click.stop="emit('toggleChapterLoop', chapter)"
+          >
+            <Repeat aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div v-else-if="effectiveTab === 'season' && season" class="season-content" aria-label="视频合集">
       <div class="season-header">
         <div class="season-title-row">
           <h2 class="season-title" :title="season.title">{{ season.title }}</h2>
@@ -1571,6 +1701,128 @@ onBeforeUnmount(() => {
   height: .88rem;
 }
 
+.chapters-content {
+  display: grid;
+  gap: .35rem;
+}
+
+.chapters-list {
+  display: grid;
+  max-height: 22rem;
+  overflow-y: auto;
+}
+
+.chapter-row {
+  display: flex;
+  align-items: center;
+  gap: .2rem;
+  border-left: 2px solid transparent;
+  border-bottom: 1px solid var(--line);
+}
+
+.chapter-row.active,
+.chapter-row.is-looping {
+  border-left-color: var(--ink);
+}
+
+.chapter-row.active {
+  background: var(--soft);
+}
+
+.chapter-select {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: .55rem;
+  min-height: 3rem;
+  padding: .45rem .5rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: .84rem;
+  text-align: left;
+  cursor: pointer;
+}
+
+.chapter-row.active .chapter-select {
+  font-weight: 600;
+}
+
+.chapter-select:hover {
+  background: var(--soft);
+}
+
+.chapter-select:active {
+  opacity: .72;
+}
+
+.chapter-loop-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.5rem;
+  height: 2.5rem;
+  min-width: 2.5rem;
+  min-height: 2.5rem;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ui-radius, .25rem);
+  background: transparent;
+  color: var(--muted);
+  opacity: .38;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: opacity var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing);
+}
+
+.chapter-row:hover .chapter-loop-btn,
+.chapter-row:focus-within .chapter-loop-btn,
+.chapter-loop-btn.is-looping {
+  opacity: 1;
+}
+
+.chapter-loop-btn:hover,
+.chapter-loop-btn.is-looping {
+  color: var(--ink);
+  background: var(--soft);
+}
+
+.chapter-loop-btn:active {
+  opacity: .72;
+}
+
+.chapter-loop-btn svg {
+  width: .92rem;
+  height: .92rem;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .chapter-loop-btn {
+    opacity: .55;
+  }
+
+  .chapter-loop-btn.is-looping {
+    opacity: 1;
+  }
+}
+
+@media (max-width: 380px) {
+  .editorial-tabs {
+    gap: .65rem;
+  }
+
+  .editorial-tab {
+    font-size: .78rem;
+  }
+
+  .tab-count {
+    display: none;
+  }
+}
+
 @media (max-width: 600px) {
   .editorial-tab,
   .remove-btn,
@@ -1583,12 +1835,21 @@ onBeforeUnmount(() => {
     min-height: 2.75rem;
   }
 
-  .season-row {
+  .season-row,
+  .chapter-select {
     min-height: 3.25rem;
   }
 
-  .season-list {
+  .season-list,
+  .chapters-list {
     max-height: none;
+  }
+
+  .chapter-loop-btn {
+    width: 2.75rem;
+    height: 2.75rem;
+    min-width: 2.75rem;
+    min-height: 2.75rem;
   }
 
   .list-filter-input {

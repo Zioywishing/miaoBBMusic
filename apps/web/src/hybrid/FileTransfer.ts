@@ -15,6 +15,8 @@ export interface OpenTextFileOptions {
   accept?: string
   filters?: SystemFileFilter[]
   maxBytes?: number
+  tooLargeCode?: string
+  tooLargeMessage?: string
 }
 
 export async function saveTextFile(
@@ -60,17 +62,31 @@ export async function openTextFile(
   options: OpenTextFileOptions = {},
 ): Promise<{ canceled: boolean; filename?: string; content?: string }> {
   const maxBytes = options.maxBytes ?? MAX_TEXT_FILE_BYTES
-  const nativeResult = await services.system.openTextFile({
-    filters: options.filters,
-    maxBytes,
-  })
+  const tooLargeCode = options.tooLargeCode ?? 'BACKUP_TOO_LARGE'
+  const tooLargeMessage = options.tooLargeMessage ?? '备份文件不能超过 5 MB'
+  let nativeResult
+  try {
+    nativeResult = await services.system.openTextFile({
+      filters: options.filters,
+      maxBytes,
+    })
+  } catch (error) {
+    if (
+      error instanceof AppError &&
+      (error.code === 'BACKUP_TOO_LARGE' || error.code === 'FILE_TOO_LARGE') &&
+      (options.tooLargeCode !== undefined || options.tooLargeMessage !== undefined)
+    ) {
+      throw new AppError(tooLargeCode, false, tooLargeMessage)
+    }
+    throw error
+  }
   if (nativeResult.supported !== false) {
     if (nativeResult.canceled || nativeResult.content === undefined) {
       return { canceled: true }
     }
     const byteLength = new TextEncoder().encode(nativeResult.content).byteLength
     if (byteLength > maxBytes) {
-      throw new AppError('BACKUP_TOO_LARGE', false, '备份文件不能超过 5 MB')
+      throw new AppError(tooLargeCode, false, tooLargeMessage)
     }
     return {
       canceled: false,
@@ -122,7 +138,7 @@ export async function openTextFile(
         return
       }
       if (file.size > maxBytes) {
-        reject(new AppError('BACKUP_TOO_LARGE', false, '备份文件不能超过 5 MB'))
+        reject(new AppError(tooLargeCode, false, tooLargeMessage))
         return
       }
       void file.text()

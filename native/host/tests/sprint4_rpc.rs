@@ -368,6 +368,7 @@ impl SourceAdapter for Sprint4MockSource {
             cid,
             need_login: false,
             tracks: Vec::new(),
+            chapters: Vec::new(),
         })
     }
 

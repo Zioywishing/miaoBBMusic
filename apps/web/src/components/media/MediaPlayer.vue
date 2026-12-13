@@ -334,6 +334,8 @@ defineExpose({
   fullscreen: actions.fullscreen,
   exitFullscreen: actions.exitFullscreen,
   toggleMiniMode: actions.toggleMiniMode,
+  setNodes: actions.setNodes,
+  getActiveNodes: actions.getActiveNodes,
 })
 </script>
 
@@ -407,6 +409,10 @@ defineExpose({
           :audio-focus-mode="vm.audioFocusMode"
           :show-danmaku="vm.showDanmaku"
           :show-subtitles="vm.showSubtitles"
+          :show-video-chapters="vm.showVideoChapters"
+          :chapters="vm.chapters"
+          :has-local-lyrics="vm.hasLocalLyrics"
+          :local-lyrics-error="vm.localLyricsError"
           :subtitle-tracks="vm.subtitleTracks"
           :subtitle-cues="vm.subtitleCues"
           :subtitle-active-track-id="vm.subtitleActiveTrackId"
@@ -475,8 +481,12 @@ defineExpose({
           @select-secondary-subtitle-track="actions.selectSecondarySubtitleTrack"
           @step-subtitle-offset="actions.stepSubtitleOffset"
           @reset-subtitle-offset="actions.resetSubtitleOffset"
+          @import-local-lyrics="actions.importLocalLyrics"
+          @export-lrc="actions.exportLrc"
+          @remove-local-lyrics="actions.removeLocalLyrics"
           @retry-subtitles="actions.retrySubtitles"
           @toggle-cue-loop="actions.toggleCueLoop"
+          @toggle-chapter-loop="actions.toggleChapterLoop"
           @select-sleep-preset="actions.selectSleepPreset"
           @save-bookmark="actions.saveBookmark"
           @apply-bookmark="actions.applyBookmark"

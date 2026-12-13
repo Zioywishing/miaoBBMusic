@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VideoSummary {
     pub bvid: String,
@@ -290,16 +292,35 @@ pub struct SubtitleTrack {
     pub ai_status: i32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoChapter {
+    pub title: String,
+    pub from_ms: u64,
+    pub to_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub img_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VideoChaptersPage {
+    pub cid: u64,
+    pub chapters: Vec<VideoChapter>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubtitleTracksPage {
     pub bvid: String,
     pub cid: u64,
     pub need_login: bool,
     pub tracks: Vec<SubtitleTrack>,
+    pub chapters: Vec<VideoChapter>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SubtitleCue {
+    #[serde(default)]
     pub index: usize,
     pub from_ms: u64,
     pub to_ms: u64,

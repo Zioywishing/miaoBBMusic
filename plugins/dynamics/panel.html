@@ -103,7 +103,7 @@ __PLUGIN_UI_STYLES__
   font-size: .84rem;
 }
 
-.value-reset {
+.slider-header .value-reset {
   display: inline-flex;
   align-items: center;
   justify-content: flex-end;
@@ -122,11 +122,11 @@ __PLUGIN_UI_STYLES__
   cursor: pointer;
 }
 
-.value-reset.is-neutral { color: var(--muted); font-weight: 450; }
-.value-reset:hover:not(:disabled) { background: var(--soft); }
-.value-reset:active:not(:disabled) { background: var(--soft); opacity: .72; }
-.value-reset:disabled { opacity: .45; cursor: default; }
-.value-reset:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.slider-header .value-reset.is-neutral { color: var(--muted); font-weight: 450; }
+.slider-header .value-reset:hover:not(:disabled) { background: var(--soft); }
+.slider-header .value-reset:active:not(:disabled) { background: var(--soft); opacity: .72; }
+.slider-header .value-reset:disabled { opacity: .45; cursor: default; }
+.slider-header .value-reset:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 
 .control-block m-slider {
   width: 100%;
@@ -181,7 +181,7 @@ m-select { text-align: right; max-width: 65%; color: var(--muted); }
     font-size: .78rem;
   }
 
-  .value-reset,
+  .slider-header .value-reset,
   .control-block m-slider,
   .panel-actions .ui-button,
   .action-row .ui-button {

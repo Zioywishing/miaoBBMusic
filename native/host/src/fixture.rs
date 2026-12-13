@@ -6,7 +6,8 @@ use miaobb_native_core::domain::catalog::{
     CloudHistoryItem, CloudHistoryPage, CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem,
     DanmakuSendRequest, DanmakuSendResult, FeedPage, FollowingFeedPage, FollowingUp,
     FollowingVideoItem, HotSearchItem, InteractResult, SearchPage, SearchUserItem, SearchUsersPage,
-    SpaceProfile, SpaceVideosPage, SubtitleCue, SubtitleTrack, SubtitleTracksPage, VideoDetail,
+    SpaceProfile, SpaceVideosPage, SubtitleCue, SubtitleTrack, SubtitleTracksPage, VideoChapter,
+    VideoDetail,
     VideoPart, VideoRelation, VideoSeason, VideoSeasonEpisode, VideoSeasonSection, VideoStats,
     VideoSummary, WatchLaterItem, WatchLaterPage,
 };
@@ -753,6 +754,36 @@ impl SourceAdapter for FixtureSource {
                     ai_status: 2,
                 },
             ],
+            chapters: if cid == 1000 {
+                vec![
+                    VideoChapter {
+                        title: "前奏".into(),
+                        from_ms: 0,
+                        to_ms: 45_000,
+                        img_url: None,
+                    },
+                    VideoChapter {
+                        title: "主歌 · 夜曲".into(),
+                        from_ms: 45_000,
+                        to_ms: 100_000,
+                        img_url: None,
+                    },
+                    VideoChapter {
+                        title: "副歌".into(),
+                        from_ms: 100_000,
+                        to_ms: 165_000,
+                        img_url: None,
+                    },
+                    VideoChapter {
+                        title: "尾奏".into(),
+                        from_ms: 165_000,
+                        to_ms: 240_000,
+                        img_url: None,
+                    },
+                ]
+            } else {
+                Vec::new()
+            },
         })
     }
 

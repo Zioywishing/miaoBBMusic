@@ -2,8 +2,8 @@ use std::collections::{HashMap,HashSet,VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc,Mutex};
 use miaobb_contracts::generated::{HybridErrorDto,HybridRequestEnvelope,HybridResponseEnvelope};
-use miaobb_native_core::domain::catalog::{CommentItem,DanmakuSendRequest,SubtitleCue,VideoDetail,VideoSummary};
-use miaobb_native_core::infrastructure::{bilibili::{BilibiliError,normalize_image_url,normalize_subtitle_fetch_url},cache::NativeFileCache,media_gateway::NativeMediaGateway,storage::sqlite::{AppSettings,LibraryImportMode,SavedQueueState,SqliteUserDataStore,StorageError,StoredFavoriteVideo,StoredLoopBookmark,StoredWatchHistoryItem}};
+use miaobb_native_core::domain::catalog::{CommentItem,DanmakuSendRequest,SubtitleCue,VideoChapter,VideoDetail,VideoSummary};
+use miaobb_native_core::infrastructure::{bilibili::{BilibiliError,normalize_image_url,normalize_subtitle_fetch_url},cache::NativeFileCache,media_gateway::NativeMediaGateway,storage::sqlite::{AppSettings,AudioSceneSaveInput,LibraryImportMode,LocalLyricsSaveInput,SavedQueueState,SqliteUserDataStore,StorageError,StoredFavoriteVideo,StoredLoopBookmark,StoredWatchHistoryItem}};
 use qrcode::{QrCode,render::svg};
 use serde::Deserialize;
 use serde_json::{Value,json};
@@ -49,6 +49,7 @@ pub enum HostError {
     #[error("method not found")]MethodNotFound,
     #[error("task still running")]TaskRunning,
     #[error("invalid payload")]InvalidPayload,
+    #[error("{0}")]InvalidInput(String),
     #[error("invalid backup format: {0}")]InvalidBackupFormat(String),
 }
 struct NativeSource {urls:Vec<String>}
@@ -224,7 +225,7 @@ impl NativeHost {
                 "capabilities": [
                     "auth", "search", "favorites", "settings", "plugins",
                     "web-media-pipeline", "feed", "comments", "danmaku", "space", "history",
-                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence"
+                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters"
                 ],
             })),
             "app.getBootstrapSnapshot" => self.bootstrap(),
@@ -245,6 +246,7 @@ impl NativeHost {
             "video.getDetail" => self.detail(&payload).await,
             "video.related" => self.video_related(&payload).await,
             "video.interact" => self.video_interact(&payload).await,
+            "video.chapters" => self.video_chapters(&payload).await,
             "comments.list" => self.comments_list(&payload).await,
             "comments.replies" => self.comments_replies(&payload).await,
             "comments.post" => self.comments_post(&payload).await,
@@ -258,6 +260,9 @@ impl NativeHost {
             "cloudFavorites.deal" | "fav.cloud.deal" => self.cloud_favorites_deal(&payload).await,
             "subtitles.list" | "subtitle.tracks" => self.subtitles_list(&payload).await,
             "subtitles.fetch" | "subtitle.fetch" => self.subtitles_fetch(&payload).await,
+            "subtitles.local.get" => self.subtitles_local_get(&payload),
+            "subtitles.local.save" => self.subtitles_local_save(&payload),
+            "subtitles.local.remove" => self.subtitles_local_remove(&payload),
             "bookmarks.list" => self.bookmarks_list(&payload),
             "bookmarks.save" => self.bookmarks_save(&payload),
             "bookmarks.remove" | "bookmarks.delete" => self.bookmarks_remove(&payload),
@@ -285,6 +290,9 @@ impl NativeHost {
             "queue.getSaved" => self.queue_get_saved(),
             "queue.save" => self.queue_save(&payload),
             "queue.clearSaved" => self.queue_clear_saved(),
+            "audioScenes.list" => self.audio_scenes_list(),
+            "audioScenes.save" => self.audio_scenes_save(&payload),
+            "audioScenes.remove" => self.audio_scenes_remove(&payload),
             "settings.update" => self.update_settings(&payload),
             "cache.clear" => self.clear_cache(),
             _ => Err(HostError::MethodNotFound),
@@ -785,7 +793,10 @@ impl NativeHost {
         }))
     }
 
-    async fn subtitles_list(&self, payload: &Value) -> Result<Value, HostError> {
+    fn resolve_player_v2_target<'a>(
+        &self,
+        payload: &'a Value,
+    ) -> Result<(Option<&'a str>, Option<u64>, u64), HostError> {
         let cid = optional_u64_field(payload, "cid")
             .or_else(|| optional_u64_field(payload, "partId"))
             .filter(|&value| value > 0)
@@ -810,6 +821,22 @@ impl NativeHost {
         if bvid.is_none() && aid.is_none() {
             return Err(HostError::InvalidPayload);
         }
+        Ok((bvid, aid, cid))
+    }
+
+    fn chapter_dto(&self, chapter: &VideoChapter) -> Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("title".into(), json!(chapter.title));
+        obj.insert("fromMs".into(), json!(chapter.from_ms));
+        obj.insert("toMs".into(), json!(chapter.to_ms));
+        if let Some(img_url) = self.proxy_opt_image(chapter.img_url.as_deref()) {
+            obj.insert("imgUrl".into(), json!(img_url));
+        }
+        Value::Object(obj)
+    }
+
+    async fn subtitles_list(&self, payload: &Value) -> Result<Value, HostError> {
+        let (bvid, aid, cid) = self.resolve_player_v2_target(payload)?;
         let page = self.source.subtitle_tracks(bvid, aid, cid).await?;
         let tracks: Vec<Value> = page
             .tracks
@@ -827,12 +854,102 @@ impl NativeHost {
                 })
             })
             .collect();
+        let chapters: Vec<Value> = page
+            .chapters
+            .iter()
+            .map(|ch| self.chapter_dto(ch))
+            .collect();
         Ok(json!({
             "bvid": page.bvid,
             "cid": page.cid,
             "needLogin": page.need_login,
             "tracks": tracks,
+            "chapters": chapters,
         }))
+    }
+
+    async fn video_chapters(&self, payload: &Value) -> Result<Value, HostError> {
+        let (bvid, aid, cid) = self.resolve_player_v2_target(payload)?;
+        let page = self.source.video_chapters(bvid, aid, cid).await?;
+        let chapters: Vec<Value> = page
+            .chapters
+            .iter()
+            .map(|ch| self.chapter_dto(ch))
+            .collect();
+        Ok(json!({
+            "cid": page.cid,
+            "chapters": chapters,
+        }))
+    }
+
+    fn subtitles_local_get(&self, payload: &Value) -> Result<Value, HostError> {
+        let video_id = string_field(payload, "videoId")?.trim();
+        if video_id.is_empty() {
+            return Err(HostError::InvalidPayload);
+        }
+        let part_id = optional_string_or_u64(payload, "partId");
+        let item = self
+            .store
+            .lock()
+            .expect("storage lock poisoned")
+            .load_local_lyrics(video_id, part_id.as_deref())
+            .map_err(|error| HostError::Storage(error.to_string()))?;
+        Ok(json!({ "item": item }))
+    }
+
+    fn subtitles_local_save(&self, payload: &Value) -> Result<Value, HostError> {
+        let video_id = string_field(payload, "videoId")?.trim().to_owned();
+        if video_id.is_empty() {
+            return Err(HostError::InvalidPayload);
+        }
+        let part_id = optional_string_or_u64(payload, "partId");
+        let label = payload
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let format = string_field(payload, "format")?.to_owned();
+        let cues = parse_local_lyrics_cue_array(
+            payload.get("cues").ok_or(HostError::InvalidPayload)?,
+        )?;
+        let secondary_cues = match payload.get("secondaryCues") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(value) => parse_local_lyrics_cue_array(value)?,
+        };
+        let saved = self
+            .store
+            .lock()
+            .expect("storage lock poisoned")
+            .save_local_lyrics(LocalLyricsSaveInput {
+                video_id,
+                part_id,
+                label,
+                format,
+                cues,
+                secondary_cues,
+            })
+            .map_err(|error| match error {
+                StorageError::InvalidInput(msg) | StorageError::LimitExceeded(msg) => {
+                    HostError::InvalidInput(msg)
+                }
+                other => HostError::Storage(other.to_string()),
+            })?;
+        Ok(json!({ "item": saved }))
+    }
+
+    fn subtitles_local_remove(&self, payload: &Value) -> Result<Value, HostError> {
+        let video_id = string_field(payload, "videoId")?.trim();
+        if video_id.is_empty() {
+            return Err(HostError::InvalidPayload);
+        }
+        let part_id = optional_string_or_u64(payload, "partId");
+        let removed = self
+            .store
+            .lock()
+            .expect("storage lock poisoned")
+            .remove_local_lyrics(video_id, part_id.as_deref())
+            .map_err(|error| HostError::Storage(error.to_string()))?;
+        Ok(json!({ "removed": removed }))
     }
 
     async fn subtitles_fetch(&self, payload: &Value) -> Result<Value, HostError> {
@@ -1999,6 +2116,7 @@ impl NativeHost {
                 "folders": exported.stats.folders,
                 "videos": exported.stats.videos,
                 "bookmarks": exported.stats.bookmarks,
+                "audioScenes": exported.stats.audio_scenes,
             },
         }))
     }
@@ -2050,6 +2168,7 @@ impl NativeHost {
             "importedFolders": summary.imported_folders,
             "importedVideos": summary.imported_videos,
             "importedBookmarks": summary.imported_bookmarks,
+            "importedAudioScenes": summary.imported_audio_scenes,
             "skippedDuplicates": summary.skipped_duplicates,
             "revision": revision,
         }))
@@ -2133,6 +2252,47 @@ impl NativeHost {
             .clear_saved_queue()
             .map_err(|error| HostError::Storage(error.to_string()))?;
         Ok(json!({ "cleared": cleared }))
+    }
+
+    fn audio_scenes_list(&self) -> Result<Value, HostError> {
+        let items = self
+            .store
+            .lock()
+            .expect("storage lock poisoned")
+            .load_audio_scenes()
+            .map_err(|error| HostError::Storage(error.to_string()))?;
+        Ok(json!({ "items": items }))
+    }
+
+    fn audio_scenes_save(&self, payload: &Value) -> Result<Value, HostError> {
+        let input: AudioSceneSaveInput =
+            serde_json::from_value(payload.clone()).map_err(|_| HostError::InvalidPayload)?;
+        let (item, items) = self
+            .store
+            .lock()
+            .expect("storage lock poisoned")
+            .save_audio_scene(input)
+            .map_err(|error| match error {
+                StorageError::InvalidInput(msg) | StorageError::LimitExceeded(msg) => {
+                    HostError::InvalidInput(msg)
+                }
+                other => HostError::Storage(other.to_string()),
+            })?;
+        Ok(json!({ "item": item, "items": items }))
+    }
+
+    fn audio_scenes_remove(&self, payload: &Value) -> Result<Value, HostError> {
+        let id = string_field(payload, "id")?.trim();
+        if id.is_empty() {
+            return Err(HostError::InvalidPayload);
+        }
+        let (removed, items) = self
+            .store
+            .lock()
+            .expect("storage lock poisoned")
+            .remove_audio_scene(id)
+            .map_err(|error| HostError::Storage(error.to_string()))?;
+        Ok(json!({ "removed": removed, "items": items }))
     }
 
     fn update_settings(&self, payload: &Value) -> Result<Value, HostError> {
@@ -2309,6 +2469,7 @@ const SETTINGS_FEATURE_DEFAULTS: &[(&str, bool)] = &[
     ("showResumePrompt", false),
     ("showFollowingNav", false),
     ("restoreQueueOnLaunch", false),
+    ("showVideoChapters", false),
 ];
 
 const SETTINGS_EXTRA_KEYS: &[&str] = &[
@@ -2334,6 +2495,7 @@ const SETTINGS_EXTRA_KEYS: &[&str] = &[
     "showCommentBadges",
     "showResumePrompt",
     "showFollowingNav",
+    "showVideoChapters",
 ];
 
 fn is_valid_feed_category(value: &str) -> bool {
@@ -2458,7 +2620,7 @@ fn retain_referenced_videos(
 
 fn error_dto(error:&HostError)->HybridErrorDto {
     let (code,category,retryable,action)=match error {
-        HostError::InvalidRequest(_)|HostError::InvalidPayload=>("INVALID_REQUEST","validation",false,None),
+        HostError::InvalidRequest(_)|HostError::InvalidPayload|HostError::InvalidInput(_)=> ("INVALID_REQUEST","validation",false,None),
         HostError::Source(SourceError::NotAuthenticated)|HostError::Source(SourceError::Bilibili(BilibiliError::NotAuthenticated))=>("AUTH_REQUIRED","auth",false,Some("login")),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36703, .. }))=>("RATE_LIMITED","rate_limit",true,Some("retry")),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36704, .. }))=>("DANMAKU_DISABLED","validation",false,None),
@@ -2600,4 +2762,34 @@ fn bookmark_dto(item: &StoredLoopBookmark) -> Value {
         "endMs": item.end_ms,
         "createdAt": item.created_at,
     })
+}
+
+fn parse_local_lyrics_cue_array(value: &Value) -> Result<Vec<SubtitleCue>, HostError> {
+    let array = value.as_array().ok_or(HostError::InvalidPayload)?;
+    let mut cues = Vec::with_capacity(array.len());
+    for (idx, item) in array.iter().enumerate() {
+        let obj = item.as_object().ok_or(HostError::InvalidPayload)?;
+        let from_ms = obj
+            .get("fromMs")
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f.round() as u64)))
+            .ok_or(HostError::InvalidPayload)?;
+        let to_ms = obj
+            .get("toMs")
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f.round() as u64)))
+            .ok_or(HostError::InvalidPayload)?;
+        let text = obj
+            .get("text")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| obj.get("content").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_owned();
+        cues.push(SubtitleCue {
+            index: idx,
+            from_ms,
+            to_ms,
+            text,
+        });
+    }
+    Ok(cues)
 }

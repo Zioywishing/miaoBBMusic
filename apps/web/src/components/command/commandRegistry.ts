@@ -1,5 +1,5 @@
 import type { SleepTimerMode, SleepTimerPreset } from '@/stores/sleepTimer'
-import type { ThemeMode } from '@/types/app'
+import type { AudioScene, ThemeMode } from '@/types/app'
 import { buildVideoJumpRoute, parseBilibiliVideoInput } from '@/utils/bilibiliUrl'
 
 export type CommandGroupId = 'jump' | 'search' | 'navigation' | 'playback' | 'appearance'
@@ -25,6 +25,7 @@ export type CommandIconKey =
   | 'arrow-up-right'
   | 'flame'
   | 'keyboard'
+  | 'sliders'
 
 export interface CommandItem {
   id: string
@@ -63,6 +64,10 @@ export interface CommandContext {
   selectSleepTimer: (preset: SleepTimerPreset) => void
   openPlugins: () => void
   openShortcuts?: () => void
+  audioScenes?: readonly AudioScene[]
+  activeAudioNodeCount?: number
+  applyAudioScene?: (scene: AudioScene) => void | Promise<void>
+  bypassAudioChain?: () => void | Promise<void>
 }
 
 export interface CommandGroup {
@@ -305,7 +310,7 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
         group: 'playback',
         groupLabel: '播放与唱练',
         title: '打开音效插件',
-        keywords: ['plugin', 'eq', 'equalizer', 'separation', '音效', '均衡器', '人声分离'],
+        keywords: ['plugin', 'audio', 'effect', '音效', '插件', '声效'],
         icon: 'puzzle',
         run: () => ctx.openPlugins(),
       },
@@ -371,6 +376,33 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
         active: true,
         run: () => ctx.selectSleepTimer(0),
       })
+    }
+
+    if ((ctx.activeAudioNodeCount ?? 0) > 0 && ctx.bypassAudioChain) {
+      items.push({
+        id: 'playback:scene-bypass',
+        group: 'playback',
+        groupLabel: '播放与唱练',
+        title: '全部直通（关闭所有音效插件）',
+        keywords: ['bypass', 'direct', 'scene', 'audio', '直通', '全部直通', '场景', '关闭音效'],
+        icon: 'sliders',
+        run: () => ctx.bypassAudioChain?.(),
+      })
+    }
+
+    if (ctx.applyAudioScene && ctx.audioScenes && ctx.audioScenes.length > 0) {
+      for (const scene of ctx.audioScenes) {
+        items.push({
+          id: `playback:scene:${scene.id}`,
+          group: 'playback',
+          groupLabel: '播放与唱练',
+          title: `声效场景：${scene.name}`,
+          keywords: ['scene', 'audio', 'preset', '声效', '场景', scene.name],
+          icon: 'sliders',
+          hint: `${scene.nodes.length} 个插件`,
+          run: () => ctx.applyAudioScene?.(scene),
+        })
+      }
     }
   }
 

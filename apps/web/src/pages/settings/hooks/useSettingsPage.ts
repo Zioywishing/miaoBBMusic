@@ -302,6 +302,7 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
         preferredVideoQuality: s.preferredVideoQuality,
         preferredAudioQuality: s.preferredAudioQuality,
         restoreQueueOnLaunch: s.restoreQueueOnLaunch,
+        showVideoChapters: s.showVideoChapters,
         busy: busy.value,
         backupBusy: backupBusy.value,
         backupMessage: backupMessage.value,

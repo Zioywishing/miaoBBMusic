@@ -4,12 +4,14 @@ import type { Pinia } from 'pinia'
 import { routerKey } from 'vue-router'
 import { ArrowDown, Repeat, RotateCcw, Search, X } from '@lucide/vue'
 import { UiButton, UiSelect, UiSkeleton, type UiOption } from '@/components/ui'
+import { openTextFile, saveTextFile } from '@/hybrid/FileTransfer'
 import { SERVICES_KEY } from '@/services/context'
 import { usePlayerStore } from '@/stores/player'
 import { useSettingsStore } from '@/stores/settings'
 import {
   findActiveCueIndex,
   findPairedCueText,
+  LOCAL_LYRICS_SECONDARY_TRACK_ID,
   pickPreferredTrack,
   SUBTITLE_OFFSET_MAX_MS,
   SUBTITLE_OFFSET_MIN_MS,
@@ -18,7 +20,14 @@ import {
   type SubtitleLoadStatus,
   type SubtitleLoopRange,
 } from '@/stores/subtitles'
+import { AppError } from '@/types/app'
 import type { SubtitleCue, SubtitleTrack } from '@/types/subtitles'
+import {
+  formatCuesToLrc,
+  MAX_SUBTITLE_FILE_BYTES,
+  parseSubtitleFile,
+  SubtitleParseError,
+} from '@/utils/subtitleFormat'
 
 const MANUAL_SCROLL_PAUSE_MS = 4_000
 const VIRTUAL_THRESHOLD = 200
@@ -58,6 +67,10 @@ const props = withDefaults(
     subtitleSecondaryCues?: SubtitleCue[]
     subtitleSecondaryCuesStatus?: SubtitleLoadStatus
     subtitleOffsetMs?: number
+    hasLocalLyrics?: boolean
+    videoTitle?: string
+    authorName?: string
+    localLyricsError?: string
   }>(),
   {
     videoId: '',
@@ -86,6 +99,10 @@ const props = withDefaults(
     subtitleSecondaryCues: () => [],
     subtitleSecondaryCuesStatus: 'idle',
     subtitleOffsetMs: 0,
+    hasLocalLyrics: undefined,
+    videoTitle: '',
+    authorName: '',
+    localLyricsError: '',
   },
 )
 
@@ -97,6 +114,9 @@ const emit = defineEmits<{
   selectSecondaryTrack: [trackId: string | null]
   stepOffset: [deltaMs: number]
   resetOffset: []
+  importLocalLyrics: []
+  exportLrc: []
+  removeLocalLyrics: []
   retry: []
   goLogin: []
 }>()
@@ -113,6 +133,8 @@ const listRef = ref<HTMLElement | null>(null)
 const manualScrollPaused = ref(false)
 const scrollAnchorIndex = ref(0)
 const searchQuery = ref('')
+const localFileBusy = ref(false)
+const standaloneLocalError = ref('')
 let pauseTimer: ReturnType<typeof setTimeout> | null = null
 let tracksIntent = 0
 let cuesIntent = 0
@@ -121,6 +143,9 @@ let disposed = false
 
 const effectiveTracks = computed<SubtitleTrack[]>(() =>
   props.controlled ? props.subtitleTracks : (subtitlesStore?.tracks ?? []),
+)
+const primaryTrackTabs = computed<SubtitleTrack[]>(() =>
+  effectiveTracks.value.filter((track) => track.id !== LOCAL_LYRICS_SECONDARY_TRACK_ID),
 )
 const effectiveEnabled = computed<boolean>(() =>
   props.controlled ? props.subtitleEnabled : Boolean(subtitlesStore?.enabled),
@@ -153,6 +178,12 @@ const effectiveSecondaryCuesStatus = computed<SubtitleLoadStatus>(() =>
 )
 const effectiveOffsetMs = computed<number>(() =>
   props.controlled ? props.subtitleOffsetMs : (subtitlesStore?.offsetMs ?? 0),
+)
+const effectiveHasLocalLyrics = computed<boolean>(() =>
+  props.hasLocalLyrics !== undefined ? props.hasLocalLyrics : Boolean(subtitlesStore?.hasLocalLyrics),
+)
+const effectiveLocalError = computed<string>(() =>
+  props.controlled ? props.localLyricsError : standaloneLocalError.value,
 )
 
 const effectiveCidKey = computed(() => {
@@ -382,6 +413,7 @@ function handleSearchKeydown(event: KeyboardEvent) {
       event.preventDefault()
       event.stopPropagation()
       searchQuery.value = ''
+    standaloneLocalError.value = ''
     }
     return
   }
@@ -497,21 +529,42 @@ async function loadTracks(force = false) {
   const intent = ++tracksIntent
   cuesIntent++
   subtitlesStore.beginTracks(cidKey)
+  const localPromise =
+    showSubtitlesFlag.value && typeof services.subtitles?.getLocal === 'function'
+      ? services.subtitles
+          .getLocal({ videoId: id, partId: props.partId || undefined })
+          .catch(() => null)
+      : Promise.resolve(null)
   try {
-    const response = await services.subtitles.list({
-      videoId: id,
-      bvid: props.bvid || undefined,
-      aid: props.aid ?? undefined,
-      cid: props.cid ?? undefined,
-      partId: props.partId ?? undefined,
-    })
+    const [response, localEntry] = await Promise.all([
+      services.subtitles.list({
+        videoId: id,
+        bvid: props.bvid || undefined,
+        aid: props.aid ?? undefined,
+        cid: props.cid ?? undefined,
+        partId: props.partId ?? undefined,
+      }),
+      localPromise,
+    ])
     if (disposed || intent !== tracksIntent || cidKey !== effectiveCidKey.value) return
+    if (localEntry) {
+      subtitlesStore.setLocalLyrics(localEntry)
+    }
     const chosen = subtitlesStore.setTracks(cidKey, response.tracks, response.needLogin)
+    if (settingsStore?.showVideoChapters && Array.isArray(response.chapters)) {
+      subtitlesStore.setChapters(String(response.cid || cidKey), response.chapters)
+    }
     if (chosen && subtitlesStore.cuesStatus === 'idle') {
       void loadTrackCues(chosen, response.cid || cidKey)
     }
   } catch {
     if (disposed || intent !== tracksIntent || cidKey !== effectiveCidKey.value) return
+    const localEntry = await localPromise
+    if (disposed || intent !== tracksIntent || cidKey !== effectiveCidKey.value) return
+    if (localEntry) {
+      subtitlesStore.setLocalLyrics(localEntry, { activate: true })
+      return
+    }
     subtitlesStore.failTracks('字幕加载失败，请稍后重试')
   }
 }
@@ -601,6 +654,114 @@ function handleResetOffset() {
   emit('resetOffset')
   if (props.controlled || !subtitlesStore) return
   subtitlesStore.resetOffset()
+}
+
+function sanitizeFilename(raw: string): string {
+  const cleaned = raw.replace(/[\\/:*?"<>|\r\n]+/g, ' ').trim()
+  return (cleaned || props.videoId || 'lyrics').slice(0, 64)
+}
+
+async function handleImportLocalLyrics() {
+  if (!showSubtitlesFlag.value) return
+  if (props.controlled) {
+    emit('importLocalLyrics')
+    return
+  }
+  if (localFileBusy.value || !services || !subtitlesStore || !props.videoId) return
+  standaloneLocalError.value = ''
+  localFileBusy.value = true
+  try {
+    const picked = await openTextFile(services, {
+      accept: '.lrc,.srt,text/plain',
+      filters: [{ name: '歌词文件', extensions: ['lrc', 'srt'] }],
+      maxBytes: MAX_SUBTITLE_FILE_BYTES,
+      tooLargeCode: 'SUBTITLE_TOO_LARGE',
+      tooLargeMessage: '字幕文件不能超过 1 MB',
+    })
+    if (picked.canceled || !picked.content) return
+    const parsed = parseSubtitleFile(
+      picked.content,
+      picked.filename,
+      effectiveDurationMs.value > 0 ? effectiveDurationMs.value : undefined,
+    )
+    const fallbackLabel = (picked.filename ?? '外挂歌词').replace(/\.(lrc|srt|txt)$/i, '').trim()
+    const label = parsed.title?.trim() || fallbackLabel || '外挂歌词'
+    const saved = await services.subtitles.saveLocal({
+      videoId: props.videoId,
+      partId: props.partId || undefined,
+      label,
+      format: parsed.format,
+      cues: parsed.cues,
+      secondaryCues: parsed.secondaryCues,
+    })
+    subtitlesStore.setLocalLyrics(saved, { activate: true })
+    emit('importLocalLyrics')
+  } catch (caught) {
+    if (caught instanceof SubtitleParseError || caught instanceof AppError) {
+      standaloneLocalError.value = caught.message
+    } else {
+      standaloneLocalError.value = '无法解析歌词文件，请检查 UTF-8 .lrc / .srt 格式'
+    }
+  } finally {
+    localFileBusy.value = false
+  }
+}
+
+async function handleExportLrc() {
+  if (!showSubtitlesFlag.value || !cues.value.length) return
+  if (props.controlled) {
+    emit('exportLrc')
+    return
+  }
+  if (localFileBusy.value || !services) return
+  standaloneLocalError.value = ''
+  localFileBusy.value = true
+  try {
+    const content = formatCuesToLrc(cues.value, {
+      title: props.videoTitle || playerStore?.session?.title || props.videoId,
+      creator: props.authorName || playerStore?.session?.authorName || '',
+      secondaryCues: effectiveSecondaryCues.value,
+      offsetMs: effectiveOffsetMs.value,
+    })
+    const suggestedName = `${sanitizeFilename(props.videoTitle || playerStore?.session?.title || props.videoId)}.lrc`
+    await saveTextFile(services, {
+      suggestedName,
+      content,
+      mimeType: 'text/plain;charset=utf-8',
+      filters: [{ name: 'LRC 歌词', extensions: ['lrc'] }],
+    })
+    emit('exportLrc')
+  } catch {
+    standaloneLocalError.value = '导出 .lrc 失败，请重试'
+  } finally {
+    localFileBusy.value = false
+  }
+}
+
+async function handleRemoveLocalLyrics() {
+  if (!showSubtitlesFlag.value || !effectiveHasLocalLyrics.value) return
+  if (props.controlled) {
+    emit('removeLocalLyrics')
+    return
+  }
+  if (localFileBusy.value || !services || !subtitlesStore || !props.videoId) return
+  standaloneLocalError.value = ''
+  localFileBusy.value = true
+  try {
+    await services.subtitles.removeLocal({
+      videoId: props.videoId,
+      partId: props.partId || undefined,
+    })
+    const fallbackTrack = subtitlesStore.clearLocalLyrics()
+    if (fallbackTrack && subtitlesStore.cuesStatus === 'idle') {
+      void loadTrackCues(fallbackTrack, effectiveCidKey.value)
+    }
+    emit('removeLocalLyrics')
+  } catch {
+    standaloneLocalError.value = '移除本地歌词失败，请重试'
+  } finally {
+    localFileBusy.value = false
+  }
 }
 
 function handleSeekCue(cue: SubtitleCue) {
@@ -742,7 +903,7 @@ onBeforeUnmount(() => {
           关闭
         </button>
         <button
-          v-for="track in effectiveTracks"
+          v-for="track in primaryTrackTabs"
           :key="track.id"
           type="button"
           role="tab"
@@ -785,7 +946,7 @@ onBeforeUnmount(() => {
           :disabled="effectiveOffsetMs <= SUBTITLE_OFFSET_MIN_MS"
           @click="handleStepOffset(-SUBTITLE_OFFSET_STEP_MS)"
         >
-          −0.5s
+          −
         </button>
         <button
           type="button"
@@ -806,10 +967,60 @@ onBeforeUnmount(() => {
           :disabled="effectiveOffsetMs >= SUBTITLE_OFFSET_MAX_MS"
           @click="handleStepOffset(SUBTITLE_OFFSET_STEP_MS)"
         >
-          +0.5s
+          +
         </button>
       </div>
     </div>
+
+    <div
+      v-if="showSubtitlesFlag && (effectiveTracks.length > 0 || effectiveHasLocalLyrics)"
+      class="lyrics-file-bar"
+      data-testid="lyrics-file-bar"
+    >
+      <div class="lyrics-file-actions">
+        <button
+          type="button"
+          class="lyrics-file-btn"
+          aria-label="导入本地歌词"
+          data-testid="import-local-lyrics-btn"
+          :disabled="localFileBusy"
+          @click="handleImportLocalLyrics"
+        >
+          导入歌词
+        </button>
+        <button
+          v-if="cues.length > 0"
+          type="button"
+          class="lyrics-file-btn"
+          aria-label="导出 .lrc 歌词"
+          data-testid="export-lrc-btn"
+          :disabled="localFileBusy"
+          @click="handleExportLrc"
+        >
+          导出 .lrc
+        </button>
+      </div>
+      <button
+        v-if="effectiveHasLocalLyrics"
+        type="button"
+        class="lyrics-file-btn is-danger"
+        aria-label="移除本地歌词"
+        data-testid="remove-local-lyrics-btn"
+        :disabled="localFileBusy"
+        @click="handleRemoveLocalLyrics"
+      >
+        移除
+      </button>
+    </div>
+
+    <p
+      v-if="showSubtitlesFlag && effectiveLocalError"
+      class="lyrics-file-error"
+      role="alert"
+      data-testid="lyrics-file-error"
+    >
+      {{ effectiveLocalError }}
+    </p>
 
     <div v-if="isLoading" class="lyrics-skeletons" aria-busy="true">
       <UiSkeleton v-for="i in 6" :key="i" :lines="1" label="正在加载字幕" />
@@ -817,7 +1028,19 @@ onBeforeUnmount(() => {
 
     <div v-else-if="showLoginCta" class="lyrics-state" data-testid="subtitles-login-cta">
       <p class="state-copy">登录后加载官方 / AI 字幕与歌词练唱</p>
-      <UiButton class="primary" @click="handleGoLogin">去登录</UiButton>
+      <div class="state-actions">
+        <UiButton class="primary" @click="handleGoLogin">去登录</UiButton>
+        <button
+          v-if="showSubtitlesFlag"
+          type="button"
+          class="empty-import-btn"
+          data-testid="empty-import-lyrics-btn"
+          :disabled="localFileBusy"
+          @click="handleImportLocalLyrics"
+        >
+          导入本地歌词 (.lrc / .srt)
+        </button>
+      </div>
     </div>
 
     <div v-else-if="showErrorState" class="lyrics-state" role="alert">
@@ -830,6 +1053,16 @@ onBeforeUnmount(() => {
 
     <div v-else-if="showEmptyState" class="lyrics-state" data-testid="subtitles-empty">
       <p class="state-copy">当前视频暂无字幕</p>
+      <button
+        v-if="showSubtitlesFlag"
+        type="button"
+        class="empty-import-btn"
+        data-testid="empty-import-lyrics-btn"
+        :disabled="localFileBusy"
+        @click="handleImportLocalLyrics"
+      >
+        导入本地歌词 (.lrc / .srt)
+      </button>
     </div>
 
     <div v-else-if="showDisabledState" class="lyrics-state" data-testid="subtitles-off">
@@ -839,6 +1072,16 @@ onBeforeUnmount(() => {
 
     <div v-else-if="cues.length === 0" class="lyrics-state" data-testid="subtitles-empty">
       <p class="state-copy">当前视频暂无字幕</p>
+      <button
+        v-if="showSubtitlesFlag"
+        type="button"
+        class="empty-import-btn"
+        data-testid="empty-import-lyrics-btn"
+        :disabled="localFileBusy"
+        @click="handleImportLocalLyrics"
+      >
+        导入本地歌词 (.lrc / .srt)
+      </button>
     </div>
 
     <div v-else class="lyrics-stage">
@@ -1099,17 +1342,112 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  min-width: 2.25rem;
   min-height: 2.5rem;
-  padding: 0 .4rem;
+  padding: 0 .35rem;
+  border: 0;
+  border-radius: var(--ui-radius, .25rem);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: .78rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.offset-btn {
+  font-size: .92rem;
+  font-weight: 500;
+}
+
+.lyrics-file-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  min-width: 0;
+  padding: .1rem 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.lyrics-file-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: .85rem;
+  min-width: 0;
+}
+
+.lyrics-file-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.5rem;
+  padding: 0 .2rem;
   border: 0;
   border-radius: var(--ui-radius, .25rem);
   background: transparent;
   color: var(--muted);
   font: inherit;
   font-size: .76rem;
-  font-variant-numeric: tabular-nums;
   white-space: nowrap;
   cursor: pointer;
+}
+
+.lyrics-file-btn:hover:not(:disabled) {
+  color: var(--ink);
+  background: var(--soft);
+}
+
+.lyrics-file-btn:active:not(:disabled) {
+  background: var(--soft);
+  opacity: .72;
+}
+
+.lyrics-file-btn.is-danger:hover:not(:disabled) {
+  color: var(--error, #b44137);
+}
+
+.lyrics-file-btn:disabled {
+  opacity: .4;
+  cursor: default;
+}
+
+.lyrics-file-error {
+  margin: 0;
+  padding: .15rem 0;
+  color: var(--error, #b44137);
+  font-size: .75rem;
+  line-height: 1.45;
+}
+
+.state-actions {
+  display: grid;
+  justify-items: center;
+  gap: .5rem;
+}
+
+.empty-import-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.5rem;
+  padding: .35rem .75rem;
+  border: 1px solid var(--line);
+  border-radius: var(--ui-radius, .25rem);
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: .78rem;
+  cursor: pointer;
+}
+
+.empty-import-btn:hover:not(:disabled) {
+  background: var(--soft);
+}
+
+.empty-import-btn:active:not(:disabled) {
+  opacity: .72;
 }
 
 .offset-btn:hover:not(:disabled),
@@ -1486,7 +1824,9 @@ onBeforeUnmount(() => {
   .lyrics-search-clear,
   .secondary-select,
   .offset-btn,
-  .offset-readout-btn {
+  .offset-readout-btn,
+  .lyrics-file-btn,
+  .empty-import-btn {
     min-height: 2.75rem;
   }
 

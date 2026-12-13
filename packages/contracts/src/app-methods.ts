@@ -56,6 +56,7 @@ export interface SettingsDto extends BaseSettingsDto {
   preferredVideoQuality?: PreferredVideoQualityDto
   preferredAudioQuality?: PreferredAudioQualityDto
   restoreQueueOnLaunch?: boolean
+  showVideoChapters?: boolean
 }
 
 export interface SettingsPatchDto extends BaseSettingsPatchDto {
@@ -81,6 +82,7 @@ export interface SettingsPatchDto extends BaseSettingsPatchDto {
   preferredVideoQuality?: PreferredVideoQualityDto | null
   preferredAudioQuality?: PreferredAudioQualityDto | null
   restoreQueueOnLaunch?: boolean | null
+  showVideoChapters?: boolean | null
 }
 
 export interface VideoStatsDto {
@@ -323,10 +325,50 @@ export interface SubtitleTrackDto {
   subtitleUrl: string
 }
 
+export interface VideoChapterDto {
+  title: string
+  fromMs: number
+  toMs: number
+}
+
+export interface VideoChaptersResponseDto {
+  cid: number
+  chapters: VideoChapterDto[]
+}
+
 export interface SubtitleTracksResponseDto {
   cid: number
   needLogin: boolean
   tracks: SubtitleTrackDto[]
+  chapters?: VideoChapterDto[]
+}
+
+export type LocalLyricsFormatDto = 'lrc' | 'srt'
+
+export interface StoredLocalLyricsDto {
+  scopeKey: string
+  videoId: string
+  partId?: string | null
+  label: string
+  format: LocalLyricsFormatDto
+  cues: SubtitleCueDto[]
+  secondaryCues?: SubtitleCueDto[]
+  updatedAt: number
+}
+
+export interface AudioSceneNodeDto {
+  pluginId: string
+  nodeId: string
+  parameters?: Record<string, number>
+  configuration?: Record<string, unknown>
+}
+
+export interface AudioSceneDto {
+  id: string
+  name: string
+  createdAt: number
+  updatedAt: number
+  nodes: AudioSceneNodeDto[]
 }
 
 export interface SubtitleCueDto {
@@ -371,6 +413,7 @@ export interface LibraryExportStatsDto {
   folders: number
   videos: number
   bookmarks: number
+  audioScenes?: number
 }
 
 export interface LibraryExportJsonResultDto {
@@ -391,6 +434,7 @@ export interface LibraryImportJsonResultDto {
   importedFolders: number
   importedVideos: number
   importedBookmarks: number
+  importedAudioScenes?: number
   skippedDuplicates: number
   revision: string
 }
@@ -617,7 +661,11 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   }
 
 
-  // Official Bilibili CC Subtitles
+  // Official Bilibili CC Subtitles, Video Chapters & Local Lyrics
+  'video.chapters': {
+    request: { videoId?: string; bvid?: string; aid?: number; cid: number | string; partId?: string }
+    response: VideoChaptersResponseDto
+  }
   'subtitles.list': {
     request: { videoId?: string; bvid?: string; aid?: number; cid?: number | string; partId?: string }
     response: SubtitleTracksResponseDto
@@ -625,6 +673,39 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'subtitles.fetch': {
     request: { url: string; cid?: number | string; trackId?: string }
     response: SubtitleFetchResponseDto
+  }
+  'subtitles.local.get': {
+    request: { videoId: string; partId?: string }
+    response: { item: StoredLocalLyricsDto | null }
+  }
+  'subtitles.local.save': {
+    request: {
+      videoId: string
+      partId?: string
+      label: string
+      format: LocalLyricsFormatDto
+      cues: SubtitleCueDto[]
+      secondaryCues?: SubtitleCueDto[]
+    }
+    response: { item: StoredLocalLyricsDto }
+  }
+  'subtitles.local.remove': {
+    request: { videoId: string; partId?: string }
+    response: { removed: boolean }
+  }
+
+  // Plugin-Agnostic Audio Chain Scenes
+  'audioScenes.list': {
+    request: Record<string, never>
+    response: { items: AudioSceneDto[] }
+  }
+  'audioScenes.save': {
+    request: { id?: string; name: string; nodes: AudioSceneNodeDto[] }
+    response: { item: AudioSceneDto; items: AudioSceneDto[] }
+  }
+  'audioScenes.remove': {
+    request: { id: string }
+    response: { removed: boolean; items: AudioSceneDto[] }
   }
 
   // Persistent per-video Practice A-B Bookmarks

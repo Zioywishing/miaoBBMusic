@@ -14,6 +14,7 @@ import { UiSpinner } from '@/components/ui'
 import { useQueuePersistence } from '@/composables/useQueuePersistence'
 import { useServices } from '@/services/context'
 import { useAppStore } from '@/stores/app'
+import { resolveApplicableSceneNodes } from '@/stores/audioScenes'
 import { useAuthStore } from '@/stores/auth'
 import { useMediaStore } from '@/stores/media'
 import { usePlayerStore } from '@/stores/player'
@@ -21,7 +22,7 @@ import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { useSleepTimerStore, type SleepTimerPreset } from '@/stores/sleepTimer'
 import { useSubtitlesStore } from '@/stores/subtitles'
-import type { MediaPlayerExposed, PlayerSession } from '@/types/app'
+import type { AudioScene, MediaPlayerExposed, PlayerSession } from '@/types/app'
 import type { QueueItem } from '@/types/queue'
 
 type MediaPlayerBridge = Partial<MediaPlayerExposed> & {
@@ -373,6 +374,27 @@ function onOpenShortcutsEvent() {
   handleOpenShortcuts()
 }
 
+function handleGetActiveNodes() {
+  return playerBridge.value?.getActiveNodes?.() ?? []
+}
+
+async function handleApplyAudioScene(scene: AudioScene) {
+  if (!playerBridge.value?.setNodes) return
+  try {
+    const installed = await services.plugins.list()
+    const { applicable } = resolveApplicableSceneNodes(scene, installed.items)
+    if (applicable.length === 0) return
+    await playerBridge.value.setNodes(applicable)
+  } catch {
+    // Keep current playback chain untouched on failure
+  }
+}
+
+async function handleBypassAudioChain() {
+  if (!playerBridge.value?.setNodes) return
+  await playerBridge.value.setNodes([]).catch(() => undefined)
+}
+
 // UXO #2: Disabling enableMiniPlayer while off the active Watch Page immediately stops background playback & cancels any fading sleep timer (0 zombie audio).
 watch(
   () => settings.settings.enableMiniPlayer,
@@ -509,6 +531,9 @@ onBeforeUnmount(() => {
       :on-select-sleep-timer="handleSelectSleepTimer"
       :on-open-plugins="handleOpenPlugins"
       :on-open-shortcuts="handleOpenShortcuts"
+      :on-get-active-nodes="handleGetActiveNodes"
+      :on-apply-audio-scene="handleApplyAudioScene"
+      :on-bypass-audio-chain="handleBypassAudioChain"
     />
 
     <Transition name="dialog-motion">

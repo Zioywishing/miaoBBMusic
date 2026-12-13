@@ -21,7 +21,9 @@ import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { useSubtitlesStore, type SubtitleLoopRange } from '@/stores/subtitles'
 import type { VideoCardModel, VideoRelationModel, VideoSeasonEpisodeModel, VideoStatsModel } from '@/types/app'
+import { usePlayerStore } from '@/stores/player'
 import type { QueueItem } from '@/types/queue'
+import type { VideoChapter } from '@/types/subtitles'
 
 type MobileTabId = 'info' | 'comments' | 'queue' | 'subtitles'
 type DesktopSideTabId = 'browse' | 'subtitles'
@@ -92,6 +94,7 @@ const commentsStore = useCommentsStore()
 const queueStore = useQueueStore()
 const settingsStore = useSettingsStore()
 const subtitlesStore = useSubtitlesStore()
+const playerStore = usePlayerStore()
 
 const mediaEntryRef = ref<HTMLElement | null>(null)
 const stageHostRef = ref<HTMLElement | null>(null)
@@ -151,6 +154,43 @@ const showComments = computed(() => settingsStore.showComments)
 const showRelated = computed(() => settingsStore.showRelated)
 const showSubtitles = computed(() => settingsStore.showSubtitles)
 const showResumePrompt = computed(() => settingsStore.showResumePrompt)
+const showVideoChapters = computed(() => settingsStore.showVideoChapters)
+const activeChapters = computed<VideoChapter[]>(() => {
+  if (!showVideoChapters.value) return []
+  if (playerStore.session?.videoId !== props.videoId) return []
+  const currentPart = props.activePartId?.trim() || ''
+  if (currentPart && subtitlesStore.chaptersCid && subtitlesStore.chaptersCid !== currentPart) {
+    return []
+  }
+  return subtitlesStore.chapters
+})
+const hasChapters = computed(() => activeChapters.value.length > 0)
+const activeWatchPositionMs = computed(() =>
+  playerStore.session?.videoId === props.videoId ? playerStore.session.positionMs : 0,
+)
+const activeWatchDurationMs = computed(() =>
+  playerStore.session?.videoId === props.videoId ? playerStore.session.durationMs : 0,
+)
+
+function handleToggleChapterLoop(chapter: VideoChapter) {
+  const startMs = Math.max(0, Math.round(chapter.fromMs))
+  const dur = activeWatchDurationMs.value
+  const rawEnd = Math.max(Math.round(chapter.toMs), startMs + 600)
+  const endMs = dur > 0 ? Math.min(dur, rawEnd) : rawEnd
+  const active = subtitlesStore.activeLoopRange
+  if (
+    active &&
+    Math.abs(active.startMs - startMs) <= 250 &&
+    Math.abs(active.endMs - endMs) <= 250
+  ) {
+    subtitlesStore.requestLoopRange(null, { kind: 'chapter' })
+    emit('loopLine', null)
+    return
+  }
+  const range = { startMs, endMs }
+  subtitlesStore.requestLoopRange(range, { kind: 'chapter', label: chapter.title })
+  emit('loopLine', range)
+}
 
 const isMultipart = computed(() => (props.detail?.parts.length ?? 0) > 1)
 const activePartNumber = computed(() => {
@@ -163,7 +203,7 @@ const hasSeason = computed(() =>
   Boolean(props.detail?.season && props.detail.season.sections.some((section) => section.episodes.length > 0)),
 )
 const hasPartsOrQueue = computed(
-  () => hasSeason.value || isMultipart.value || queueStore.items.length > 0,
+  () => hasChapters.value || hasSeason.value || isMultipart.value || queueStore.items.length > 0,
 )
 const hasDesktopBrowseContent = computed(() => showRelated.value || hasPartsOrQueue.value)
 const hasDesktopSide = computed(() => showSubtitles.value || hasDesktopBrowseContent.value)
@@ -175,8 +215,9 @@ const commentTotal = computed(
 )
 
 const queueTabLabel = computed(() => {
+  if (hasChapters.value && !hasSeason.value && !isMultipart.value) return '章节'
   if (hasSeason.value && !isMultipart.value) return '合集'
-  if (!hasSeason.value && !isMultipart.value && queueStore.items.length > 0) return '队列'
+  if (!hasChapters.value && !hasSeason.value && !isMultipart.value && queueStore.items.length > 0) return '队列'
   return '选集'
 })
 
@@ -421,6 +462,11 @@ function handleTimestampSeek(ms: number) {
               :video-id="videoId"
               :parts="detail?.parts ?? []"
               :season="detail?.season ?? null"
+              :chapters="activeChapters"
+              :show-video-chapters="showVideoChapters"
+              :position-ms="activeWatchPositionMs"
+              :duration-ms="activeWatchDurationMs"
+              :active-loop="subtitlesStore.activeLoopRange"
               :author-name="detail?.authorName ?? ''"
               :video-title="detail?.title ?? ''"
               :cover-url="detail?.coverUrl ?? ''"
@@ -430,6 +476,8 @@ function handleTimestampSeek(ms: number) {
               @play-part="emit('play', $event)"
               @open-queue-item="(item, index) => emit('openQueueItem', item, index)"
               @select-season-episode="emit('selectSeasonEpisode', $event)"
+              @seek="handleTimestampSeek"
+              @toggle-chapter-loop="handleToggleChapterLoop"
             />
           </div>
 
@@ -439,6 +487,8 @@ function handleTimestampSeek(ms: number) {
               :bvid="detail?.bvid"
               :aid="detail?.aid ?? null"
               :part-id="activePartId"
+              :video-title="detail?.title ?? ''"
+              :author-name="detail?.authorName ?? ''"
               @seek="handleTimestampSeek"
               @loop-line="emit('loopLine', $event)"
             />
@@ -486,6 +536,11 @@ function handleTimestampSeek(ms: number) {
             :video-id="videoId"
             :parts="detail.parts"
             :season="detail.season ?? null"
+            :chapters="activeChapters"
+            :show-video-chapters="showVideoChapters"
+            :position-ms="activeWatchPositionMs"
+            :duration-ms="activeWatchDurationMs"
+            :active-loop="subtitlesStore.activeLoopRange"
             :author-name="detail.authorName"
             :video-title="detail.title"
             :cover-url="detail.coverUrl"
@@ -494,6 +549,8 @@ function handleTimestampSeek(ms: number) {
             @play-part="emit('play', $event)"
             @open-queue-item="(item, index) => emit('openQueueItem', item, index)"
             @select-season-episode="emit('selectSeasonEpisode', $event)"
+            @seek="handleTimestampSeek"
+            @toggle-chapter-loop="handleToggleChapterLoop"
           />
 
           <RelatedVideosList
@@ -512,6 +569,8 @@ function handleTimestampSeek(ms: number) {
           :bvid="detail?.bvid"
           :aid="detail?.aid ?? null"
           :part-id="activePartId"
+          :video-title="detail?.title ?? ''"
+          :author-name="detail?.authorName ?? ''"
           @seek="handleTimestampSeek"
           @loop-line="emit('loopLine', $event)"
         />

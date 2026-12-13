@@ -39,6 +39,7 @@ describe('Enhanced Settings (Sprint 3.5 4-Group User-Control Hub)', () => {
     expect(page.vm.value.showCommentBadges).toBe(false)
     expect(page.vm.value.showResumePrompt).toBe(false)
     expect(page.vm.value.showFollowingNav).toBe(false)
+    expect(page.vm.value.showVideoChapters).toBe(false)
     expect(page.vm.value.mobileNavPosition).toBe('auto')
     expect(page.vm.value.preferredVideoQuality).toBe('auto')
     expect(page.vm.value.preferredAudioQuality).toBe('auto')
@@ -52,6 +53,10 @@ describe('Enhanced Settings (Sprint 3.5 4-Group User-Control Hub)', () => {
     await page.actions.setFeatureSwitch('showFollowingNav', true)
     expect(updateSpy).toHaveBeenCalledWith({ showFollowingNav: true })
     expect(page.vm.value.showFollowingNav).toBe(true)
+
+    await page.actions.setFeatureSwitch('showVideoChapters', true)
+    expect(updateSpy).toHaveBeenCalledWith({ showVideoChapters: true })
+    expect(page.vm.value.showVideoChapters).toBe(true)
 
     await page.actions.setMobileNavPosition('top')
     expect(updateSpy).toHaveBeenCalledWith({ mobileNavPosition: 'top' })
@@ -127,7 +132,7 @@ describe('Enhanced Settings (Sprint 3.5 4-Group User-Control Hub)', () => {
     expect(wrapper.text()).toContain('启动时恢复上次播放队列')
     expect(wrapper.find('[data-testid="settings-video-quality"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="settings-audio-quality"]').exists()).toBe(true)
-    expect(wrapper.findAll('m-switch')).toHaveLength(13)
+    expect(wrapper.findAll('m-switch')).toHaveLength(14)
 
     await themeRadios[1]!.trigger('click')
     expect(wrapper.emitted('themeMode')?.[0]).toEqual(['light'])

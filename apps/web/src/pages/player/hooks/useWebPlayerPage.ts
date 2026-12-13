@@ -5,6 +5,7 @@ import type {
   ProcessingNodeSelection,
   WebPlayerSnapshot,
 } from '@contracts/player'
+import { openTextFile, saveTextFile } from '@/hybrid/FileTransfer'
 import type { MobileMediaCommand } from '@/hybrid/MobileHost'
 import { useSleepTimerController } from '@/pages/player/hooks/useSleepTimerController'
 import type { AutoNextTarget } from '@/pages/player/types'
@@ -28,7 +29,13 @@ import {
 import type { PracticeBookmark } from '@/types/bookmarks'
 import type { DanmakuMode, DanmakuOverlayItem, DanmakuSettings } from '@/types/danmaku'
 import type { PlayMode, QueueItem } from '@/types/queue'
-import type { SubtitleCue, SubtitleTrack } from '@/types/subtitles'
+import type { SubtitleCue, SubtitleTrack, VideoChapter } from '@/types/subtitles'
+import {
+  formatCuesToLrc,
+  MAX_SUBTITLE_FILE_BYTES,
+  parseSubtitleFile,
+  SubtitleParseError,
+} from '@/utils/subtitleFormat'
 
 export const PLAYBACK_RATES = [0.5, 0.6, 0.75, 0.8, 0.9, 1, 1.25, 1.5, 2] as const
 
@@ -152,11 +159,14 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   const bookmarkError = ref('')
   let bookmarkRequestId = 0
 
-  // Subtitles local display toggle & request guards
+  // Subtitles local display toggle, local lyrics & video chapters request guards
   const subtitlesActive = ref(true)
+  const localLyricsError = ref('')
   let subtitleListToken = 0
   let subtitleCuesToken = 0
   let subtitleSecondaryCuesToken = 0
+  let chaptersToken = 0
+  let lastReconnectCount = 0
 
   // Auto-Next countdown state
   const autoNextTarget = ref<AutoNextTarget | null>(null)
@@ -173,13 +183,13 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   let fullscreenQueue = Promise.resolve()
   let requestedNativeFullscreen = false
 
-  function showHudToast(text: string) {
+  function showHudToast(text: string, durationMs = HUD_TOAST_DURATION_MS) {
     hudToast.value = text
     clearTimeout(hudToastTimer)
     hudToastTimer = setTimeout(() => {
       hudToast.value = null
       hudToastTimer = undefined
-    }, HUD_TOAST_DURATION_MS)
+    }, durationMs)
   }
 
   function setFullscreen(enabled: boolean, restore = false) {
@@ -415,8 +425,39 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     }
   }
 
+  async function loadChapters() {
+    const session = store.session
+    if (!settingsStore.showVideoChapters || !session) {
+      chaptersToken++
+      subtitlesStore.clearChapters()
+      return
+    }
+    const cidKey = session.partId
+    if (!cidKey || typeof services.catalog?.chapters !== 'function') return
+    if (subtitlesStore.chaptersCid === cidKey && subtitlesStore.chaptersStatus === 'ready') {
+      return
+    }
+    const token = ++chaptersToken
+    subtitlesStore.beginChapters(cidKey)
+    try {
+      const res = await services.catalog.chapters({
+        videoId: session.videoId,
+        cid: cidKey,
+        partId: cidKey,
+        aid: store.videoContext?.detail?.aid ?? undefined,
+      })
+      if (!mounted || token !== chaptersToken || store.session?.partId !== cidKey) return
+      subtitlesStore.setChapters(cidKey, res.chapters ?? [])
+    } catch {
+      if (mounted && token === chaptersToken) {
+        subtitlesStore.setChapters(cidKey, [])
+      }
+    }
+  }
+
   async function loadSubtitles() {
     const session = store.session
+    localLyricsError.value = ''
     if (!settingsStore.showSubtitles || !session || typeof services.subtitles?.list !== 'function') {
       subtitleListToken++
       subtitleCuesToken++
@@ -432,25 +473,49 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       settingsStore.settings.subtitlePreferredLan,
     )
     subtitlesStore.beginTracks(session.partId)
+
+    const localPromise =
+      typeof services.subtitles?.getLocal === 'function'
+        ? services.subtitles
+            .getLocal({ videoId: session.videoId, partId: session.partId || undefined })
+            .catch(() => null)
+        : Promise.resolve(null)
+
     try {
-      const result = await services.subtitles.list({
-        videoId: session.videoId,
-        partId: session.partId,
-        aid: store.videoContext?.detail?.aid ?? undefined,
-      })
+      const [result, localEntry] = await Promise.all([
+        services.subtitles.list({
+          videoId: session.videoId,
+          partId: session.partId,
+          aid: store.videoContext?.detail?.aid ?? undefined,
+        }),
+        localPromise,
+      ])
       if (!mounted || token !== subtitleListToken || store.session?.partId !== session.partId) return
+      if (localEntry) {
+        subtitlesStore.setLocalLyrics(localEntry)
+      }
       const chosen = subtitlesStore.setTracks(
         String(result.cid || session.partId),
         result.tracks,
         result.needLogin,
       )
+      // Shared player/wbi/v2 hydration: when both switches are ON, consume chapters with 0 extra video.chapters RPC!
+      if (settingsStore.showVideoChapters && Array.isArray(result.chapters)) {
+        chaptersToken++
+        subtitlesStore.setChapters(session.partId, result.chapters)
+      }
       if (chosen) {
         void loadSubtitleCues(chosen, result.cid || session.partId)
       }
     } catch {
-      if (mounted && token === subtitleListToken) {
-        subtitlesStore.failTracks('字幕列表加载失败，请稍后重试')
+      if (!mounted || token !== subtitleListToken || store.session?.partId !== session.partId) return
+      const localEntry = await localPromise
+      if (!mounted || token !== subtitleListToken || store.session?.partId !== session.partId) return
+      if (localEntry) {
+        subtitlesStore.setLocalLyrics(localEntry, { activate: true })
+        return
       }
+      subtitlesStore.failTracks('字幕列表加载失败，请稍后重试')
     }
   }
 
@@ -762,6 +827,13 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
 
   function accept(value: WebPlayerSnapshot) {
     const recovered = !!snapshot.value?.error && !value.error
+    const nextReconnect = typeof value.reconnectCount === 'number' ? value.reconnectCount : 0
+    if (nextReconnect > lastReconnectCount) {
+      lastReconnectCount = nextReconnect
+      showHudToast('已重新连接媒体流', 1_600)
+    } else if (nextReconnect < lastReconnectCount) {
+      lastReconnectCount = nextReconnect
+    }
     snapshot.value = value
     publishSystemMedia(value)
     volume.value = value.volume
@@ -1178,6 +1250,26 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
         }
       }
     },
+    toggleChapterLoop(chapter: VideoChapter) {
+      const dur = currentDurationMs()
+      const startMs = Math.max(0, Math.round(chapter.fromMs))
+      const rawEnd = Math.max(Math.round(chapter.toMs), startMs + 600)
+      const endMs = dur > 0 ? Math.min(dur, rawEnd) : rawEnd
+      if (
+        loopA.value !== null &&
+        loopB.value !== null &&
+        Math.abs(loopA.value - startMs) <= 250 &&
+        Math.abs(loopB.value - endMs) <= 250
+      ) {
+        clearLoopState(false)
+        showHudToast('已关闭章节循环')
+        return
+      }
+      actions.setLoopRange(startMs, endMs, {
+        seekAndPlay: true,
+        toast: `已循环此章节（${chapter.title}）`,
+      })
+    },
     toggleCueLoop(cue: SubtitleCue) {
       const dur = currentDurationMs()
       const offset = subtitlesStore.offsetMs
@@ -1312,6 +1404,91 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       if (!settingsStore.showSubtitles) return
       subtitlesStore.resetOffset()
       showHudToast('字幕偏移已归零')
+    },
+    async importLocalLyrics() {
+      if (!settingsStore.showSubtitles) return
+      const session = store.session
+      if (!session || typeof services.subtitles?.saveLocal !== 'function') return
+      localLyricsError.value = ''
+      try {
+        const picked = await openTextFile(services, {
+          accept: '.lrc,.srt,text/plain',
+          filters: [{ name: '歌词文件', extensions: ['lrc', 'srt'] }],
+          maxBytes: MAX_SUBTITLE_FILE_BYTES,
+          tooLargeCode: 'SUBTITLE_TOO_LARGE',
+          tooLargeMessage: '字幕文件不能超过 1 MB',
+        })
+        if (picked.canceled || !picked.content) return
+        const parsed = parseSubtitleFile(
+          picked.content,
+          picked.filename,
+          currentDurationMs() > 0 ? currentDurationMs() : undefined,
+        )
+        const fallbackLabel = (picked.filename ?? '外挂歌词').replace(/\.(lrc|srt|txt)$/i, '').trim()
+        const label = parsed.title?.trim() || fallbackLabel || '外挂歌词'
+        const saved = await services.subtitles.saveLocal({
+          videoId: session.videoId,
+          partId: session.partId || undefined,
+          label,
+          format: parsed.format,
+          cues: parsed.cues,
+          secondaryCues: parsed.secondaryCues,
+        })
+        subtitlesActive.value = true
+        subtitlesStore.setLocalLyrics(saved, { activate: true })
+        showHudToast(`已导入本地歌词：${saved.label}`)
+      } catch (caught) {
+        if (caught instanceof SubtitleParseError || caught instanceof AppError) {
+          localLyricsError.value = caught.message
+        } else {
+          localLyricsError.value = '无法解析歌词文件，请检查 UTF-8 .lrc / .srt 格式'
+        }
+      }
+    },
+    async exportLrc() {
+      if (!settingsStore.showSubtitles || !subtitlesStore.cues.length) return
+      const session = store.session
+      localLyricsError.value = ''
+      try {
+        const title = session?.title || session?.videoId || 'lyrics'
+        const content = formatCuesToLrc(subtitlesStore.cues, {
+          title,
+          creator: session?.authorName || '',
+          secondaryCues: subtitlesStore.secondaryCues,
+          offsetMs: subtitlesStore.offsetMs,
+        })
+        const safeName = title.replace(/[\\/:*?"<>|\r\n]+/g, ' ').trim().slice(0, 64) || 'lyrics'
+        const res = await saveTextFile(services, {
+          suggestedName: `${safeName}.lrc`,
+          content,
+          mimeType: 'text/plain;charset=utf-8',
+          filters: [{ name: 'LRC 歌词', extensions: ['lrc'] }],
+        })
+        if (res.saved && !res.canceled) {
+          showHudToast('已导出 .lrc 歌词')
+        }
+      } catch {
+        localLyricsError.value = '导出 .lrc 失败，请重试'
+      }
+    },
+    async removeLocalLyrics() {
+      if (!settingsStore.showSubtitles || !subtitlesStore.hasLocalLyrics) return
+      const session = store.session
+      if (!session || typeof services.subtitles?.removeLocal !== 'function') return
+      localLyricsError.value = ''
+      try {
+        await services.subtitles.removeLocal({
+          videoId: session.videoId,
+          partId: session.partId || undefined,
+        })
+        const fallbackTrack = subtitlesStore.clearLocalLyrics()
+        if (fallbackTrack && subtitlesStore.cuesStatus === 'idle') {
+          void loadSubtitleCues(fallbackTrack)
+        }
+        showHudToast('已移除本地歌词')
+      } catch {
+        localLyricsError.value = '移除本地歌词失败，请重试'
+      }
     },
     retrySubtitles() {
       void loadSubtitles()
@@ -1521,6 +1698,15 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     async setNodes(value: ProcessingNodeSelection[]) {
       if (!await action(() => services.player.setNodes(value, snapshot.value?.graphRevision))) throw new Error(message.value)
     },
+    getActiveNodes(): ProcessingNodeSelection[] {
+      return nodes.value.map((node) => ({
+        pluginId: node.pluginId,
+        nodeId: node.nodeId,
+        ...(node.instanceId ? { instanceId: node.instanceId } : {}),
+        ...(node.parameters ? { parameters: { ...node.parameters } } : {}),
+        ...(node.configuration ? { configuration: { ...node.configuration } } : {}),
+      }))
+    },
     async setGraph(value: ProcessingNodeSelection[], connections: ProcessingGraphEdge[], revision?: number) {
       if (await action(() => services.player.setGraph(value, connections, revision ?? snapshot.value?.graphRevision))) {
         nodes.value = value
@@ -1626,6 +1812,9 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     syncDesktopMediaKeys(appStore.platform === 'desktop' && Boolean(store.session))
     void loadDanmaku(store.session?.partId)
     void loadSubtitles()
+    if (settingsStore.showVideoChapters && !settingsStore.showSubtitles) {
+      void loadChapters()
+    }
     void loadBookmarks()
     if (typeof services.plugins?.list === 'function') {
       void services.plugins.list()
@@ -1661,9 +1850,28 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     () => [store.session?.videoId, store.session?.partId] as const,
     ([, partId]) => {
       if (!mounted) return
+      if (!partId || subtitlesStore.chaptersCid !== partId) {
+        chaptersToken++
+        subtitlesStore.clearChapters()
+      }
       void loadDanmaku(partId)
       void loadSubtitles()
+      if (settingsStore.showVideoChapters && !settingsStore.showSubtitles) {
+        void loadChapters()
+      }
       void loadBookmarks()
+    },
+  )
+
+  watch(
+    () => settingsStore.showVideoChapters,
+    (enabled) => {
+      if (!enabled) {
+        chaptersToken++
+        subtitlesStore.clearChapters()
+      } else if (mounted && store.session && subtitlesStore.chaptersCid !== store.session.partId) {
+        void loadChapters()
+      }
     },
   )
 
@@ -1712,11 +1920,22 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     (req) => {
       if (!req) return
       if (req.clear) {
-        clearLoopState(true)
+        if (req.kind === 'chapter') {
+          clearLoopState(false)
+          showHudToast('已关闭章节循环')
+        } else {
+          clearLoopState(true)
+        }
       } else {
+        const toast =
+          req.kind === 'chapter'
+            ? req.label
+              ? `已循环此章节（${req.label}）`
+              : `已循环此章节（${duration(req.startMs)} – ${duration(req.endMs)}）`
+            : `已循环此句（${duration(req.startMs)} – ${duration(req.endMs)}）`
         actions.setLoopRange(req.startMs, req.endMs, {
           seekAndPlay: true,
-          toast: `已循环此句（${duration(req.startMs)} – ${duration(req.endMs)}）`,
+          toast,
         })
       }
       subtitlesStore.clearPendingLoopRequest()
@@ -1942,6 +2161,10 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       subtitleNeedLogin: subtitlesStore.needLogin,
       showDanmaku: settingsStore.showDanmaku,
       showSubtitles: settingsStore.showSubtitles,
+      showVideoChapters: settingsStore.showVideoChapters,
+      chapters: settingsStore.showVideoChapters ? subtitlesStore.chapters : [],
+      hasLocalLyrics: settingsStore.showSubtitles && subtitlesStore.hasLocalLyrics,
+      localLyricsError: settingsStore.showSubtitles ? localLyricsError.value : '',
       subtitleEnabled: settingsStore.showSubtitles && subtitlesActive.value,
       subtitleError: subtitlesStore.error ?? '',
       subtitleSecondaryTrackId: subtitlesStore.secondaryTrackId,
