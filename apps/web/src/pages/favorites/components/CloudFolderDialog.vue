@@ -325,6 +325,12 @@ function onIntroInput(event: Event) {
   margin-top: 0.25rem;
 }
 
+@media (pointer: coarse), (max-width: 600px) {
+  .crud-textarea {
+    resize: none;
+  }
+}
+
 @media (max-width: 600px) {
   .dialog-actions :deep(.ui-button) {
     min-height: 2.5rem;

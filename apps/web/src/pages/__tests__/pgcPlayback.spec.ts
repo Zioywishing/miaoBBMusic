@@ -265,6 +265,9 @@ describe('Sprint 15 Pillar 1: PGC playback, Watch page integration, interact bar
       },
     })
 
+    // Comma in publishStatus is normalized to clean middot separator
+    expect(bar.get('.up-sub').text()).toBe('纪录片 · 已完结 · 全6集')
+
     // Guest clicking 追剧 prompts login without calling pgc.follow
     const followBtn = bar.get('[data-testid="pgc-follow-btn"]')
     expect(followBtn.text()).toContain('追剧')
@@ -414,7 +417,11 @@ describe('Sprint 15 Pillar 1: PGC playback, Watch page integration, interact bar
       },
     })
 
-    const streamErr = regionView.get('[data-testid="pgc-stream-error"]')
+    // Stream-level error renders as dark stage overlay INSIDE .media-entry (above fold on 1138x710 Pad)
+    const mediaEntry = regionView.get('.media-entry')
+    expect(mediaEntry.attributes('data-media-key')).toBe('ep216794')
+    const streamErr = mediaEntry.get('[data-testid="pgc-stream-error"]')
+    expect(streamErr.classes()).toContain('stage-error-overlay')
     expect(streamErr.text()).toContain('当前地区暂无播放版权')
     expect(streamErr.text()).not.toContain('-10403')
     expect(streamErr.text()).not.toContain('PLAYBACK_REGION_RESTRICTED')
@@ -449,6 +456,14 @@ describe('Sprint 15 Pillar 1: PGC playback, Watch page integration, interact bar
     })
 
     const wRows = wqp.findAll('.season-row')
+    // Must never call scrollIntoView() which propagates to outer .page-frame
+    const scrollIntoViewSpy = vi.fn()
+    wRows[1]!.element.scrollIntoView = scrollIntoViewSpy
+    await wqp.setProps({ activePgcEpId: 216794 })
+    await flushPromises()
+    expect(scrollIntoViewSpy).not.toHaveBeenCalled()
+    await wqp.setProps({ activePgcEpId: 216795 })
+    await flushPromises()
     expect(wRows[1]!.classes()).toContain('active')
     expect(wRows[1]!.get('[data-testid="episode-badge"]').text()).toBe('限免')
     wqp.unmount()

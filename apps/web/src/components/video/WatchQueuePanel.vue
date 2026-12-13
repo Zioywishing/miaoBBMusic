@@ -227,22 +227,39 @@ const playModeLabel = computed(() => {
 })
 
 watch(
-  [effectiveTab, selectedSectionId, () => props.videoId] as const,
+  [effectiveTab, selectedSectionId, () => props.videoId, () => props.activePgcEpId] as const,
   ([tab]) => {
     if (tab !== 'season') return
     void nextTick(() => {
       const container = seasonListRef.value
       if (!container) return
       const activeRow = container.querySelector<HTMLElement>('.season-row.active')
-      if (!activeRow || typeof activeRow.scrollIntoView !== 'function') return
+      if (!activeRow) return
+      if (container.scrollHeight <= container.clientHeight) return
+      const containerRect = container.getBoundingClientRect()
+      const rowRect = activeRow.getBoundingClientRect()
+      const rowTopInContainer = rowRect.top - containerRect.top + container.scrollTop
+      const rowBottomInContainer = rowTopInContainer + rowRect.height
+      const viewTop = container.scrollTop
+      const viewBottom = viewTop + container.clientHeight
+      if (rowTopInContainer >= viewTop && rowBottomInContainer <= viewBottom) return
+      const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight)
+      const targetTop = Math.max(
+        0,
+        Math.min(maxScroll, rowTopInContainer - (container.clientHeight - rowRect.height) / 2),
+      )
       const reducedMotion =
         typeof window !== 'undefined' &&
         typeof window.matchMedia === 'function' &&
         window.matchMedia('(prefers-reduced-motion: reduce)').matches
-      activeRow.scrollIntoView({
-        block: 'nearest',
-        behavior: reducedMotion ? 'auto' : 'smooth',
-      })
+      if (typeof container.scrollTo === 'function') {
+        container.scrollTo({
+          top: targetTop,
+          behavior: reducedMotion ? 'auto' : 'smooth',
+        })
+      } else {
+        container.scrollTop = targetTop
+      }
     })
   },
   { immediate: true },

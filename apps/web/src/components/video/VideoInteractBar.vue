@@ -206,13 +206,23 @@ const pgcTypeLabel = computed(() => {
 const displayCreatorName = computed(
   () => props.authorName.trim() || props.pgc?.seasonTitle?.trim() || '',
 )
+function formatPublishStatus(raw?: string | null): string {
+  const trimmed = raw?.trim() ?? ''
+  if (!trimmed) return ''
+  return trimmed
+    .replace(/\s*[,，]+\s*/g, ' · ')
+    .replace(/(?:\s*·\s*){2,}/g, ' · ')
+    .replace(/^(?:\s*·\s*)|(?:\s*·\s*)$/g, '')
+}
+
+const normalizedPublishStatus = computed(() => formatPublishStatus(props.pgc?.publishStatus))
+
 const pgcSubtitle = computed(() => {
   if (!props.pgc) return ''
   const parts: string[] = []
   if (pgcTypeLabel.value) parts.push(pgcTypeLabel.value)
-  const statusText = props.pgc.publishStatus?.trim()
-  if (statusText) {
-    parts.push(statusText)
+  if (normalizedPublishStatus.value) {
+    parts.push(normalizedPublishStatus.value)
   } else if (props.pgc.ratingScore?.trim()) {
     parts.push(`${props.pgc.ratingScore.trim()}分`)
   }
@@ -240,10 +250,10 @@ const metaParts = computed(() => {
   }
   if (pubdateLabel.value) {
     parts.push(pubdateLabel.value)
-  } else if (props.pgc?.publishStatus?.trim()) {
-    parts.push(props.pgc.publishStatus.trim())
+  } else if (normalizedPublishStatus.value) {
+    parts.push(normalizedPublishStatus.value)
   }
-  if (props.pgc?.ratingScore?.trim() && props.pgc?.publishStatus?.trim()) {
+  if (props.pgc?.ratingScore?.trim() && normalizedPublishStatus.value) {
     parts.push(`${props.pgc.ratingScore.trim()}分`)
   }
   return parts
@@ -1466,6 +1476,11 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 360px) {
+  .follow-btn,
+  .follow-btn.is-following {
+    padding: 0 .78rem;
+  }
+
   .interact-primary {
     gap: .25rem;
   }

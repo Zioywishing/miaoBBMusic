@@ -619,6 +619,22 @@ function handleTimestampSeek(ms: number) {
             class="media-stage-host"
             :class="{ 'is-docked': docked }"
           />
+          <div
+            v-if="streamBlockNotice"
+            class="stage-error-overlay"
+            role="alert"
+            data-testid="pgc-stream-error"
+          >
+            <div class="stage-error-card">
+              <span class="stage-error-icon" aria-hidden="true">
+                <BookOpen v-if="streamBlockNotice.kind === 'cheese'" />
+                <GlobeLock v-else-if="streamBlockNotice.kind === 'region'" />
+                <Lock v-else />
+              </span>
+              <p class="stage-error-title">{{ streamBlockNotice.title }}</p>
+              <p class="stage-error-hint">{{ streamBlockNotice.hint }}</p>
+            </div>
+          </div>
         </div>
         </div>
 
@@ -689,23 +705,7 @@ function handleTimestampSeek(ms: number) {
           </div>
         </template>
 
-        <div
-          v-if="streamBlockNotice"
-          class="pgc-stream-error"
-          role="alert"
-          data-testid="pgc-stream-error"
-        >
-          <span class="pgc-stream-error-icon" aria-hidden="true">
-            <BookOpen v-if="streamBlockNotice.kind === 'cheese'" />
-            <GlobeLock v-else-if="streamBlockNotice.kind === 'region'" />
-            <Lock v-else />
-          </span>
-          <div class="pgc-stream-error-copy">
-            <p class="pgc-stream-error-title">{{ streamBlockNotice.title }}</p>
-            <p class="pgc-stream-error-hint">{{ streamBlockNotice.hint }}</p>
-          </div>
-        </div>
-        <template v-else>
+        <template v-if="!streamBlockNotice">
           <p v-if="message" class="message error" role="alert">{{ message }}</p>
           <UiButton
             v-if="playError && playErrorRetryable"
@@ -1397,51 +1397,69 @@ function handleTimestampSeek(ms: number) {
   flex-shrink: 0;
 }
 
-.pgc-stream-error {
-  display: flex;
-  align-items: flex-start;
-  gap: .65rem;
-  margin-top: .75rem;
-  padding: .75rem .95rem;
-  border-radius: var(--radius-md, 12px);
-  background: var(--surface-1);
-  border: 1px solid var(--border-subtle);
-  box-shadow: var(--shadow-sm);
+.stage-error-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: grid;
+  place-items: center;
+  padding: 1.25rem;
+  background: rgba(14, 15, 18, 0.88);
+  text-align: center;
 }
 
-.pgc-stream-error-icon {
+.stage-error-card {
+  display: grid;
+  justify-items: center;
+  gap: .38rem;
+  max-width: 24rem;
+}
+
+.stage-error-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding-top: .1rem;
-  color: var(--muted);
-  flex-shrink: 0;
+  color: rgba(242, 243, 245, 0.68);
+  margin-bottom: .15rem;
 }
 
-.pgc-stream-error-icon svg {
-  width: 1.15rem;
-  height: 1.15rem;
+.stage-error-icon svg {
+  width: 1.85rem;
+  height: 1.85rem;
 }
 
-.pgc-stream-error-copy {
-  display: grid;
-  gap: .2rem;
-  min-width: 0;
-}
-
-.pgc-stream-error-title {
+.stage-error-title {
   margin: 0;
-  font-size: var(--text-body, .875rem);
+  font-size: .9375rem;
   font-weight: 600;
-  color: var(--ink);
+  color: #F2F3F5;
   line-height: 1.4;
 }
 
-.pgc-stream-error-hint {
+.stage-error-hint {
   margin: 0;
   font-size: var(--text-meta, .8125rem);
-  color: var(--muted);
+  color: rgba(242, 243, 245, 0.68);
   line-height: 1.5;
+}
+
+@media (max-width: 480px) {
+  .stage-error-overlay {
+    padding: .75rem;
+  }
+
+  .stage-error-icon svg {
+    width: 1.5rem;
+    height: 1.5rem;
+  }
+
+  .stage-error-title {
+    font-size: var(--text-body, .875rem);
+  }
+
+  .stage-error-hint {
+    font-size: var(--text-micro, .75rem);
+  }
 }
 
 .detail-error-card {
