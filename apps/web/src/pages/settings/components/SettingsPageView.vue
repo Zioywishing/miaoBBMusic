@@ -2,6 +2,8 @@
 import { computed, ref } from 'vue'
 import { ChevronRight } from '@lucide/vue'
 import { RouterLink } from 'vue-router'
+import BlocklistSettingsSection from '@/pages/settings/components/BlocklistSettingsSection.vue'
+import { useBlocklistStore } from '@/stores/blocklist'
 import { UiAccordion, UiButton, UiSelect, UiSkeleton, UiSwitch } from '@/components/ui'
 import { SHORTCUT_GROUPS } from '@/pages/player/hooks/usePlayerShortcuts'
 import type { StorageRowView } from '@/pages/settings/types'
@@ -70,6 +72,7 @@ const props = withDefaults(defineProps<{
   showCommentBadges?: boolean
   showResumePrompt?: boolean
   showFollowingNav?: boolean
+  showMessagesNav?: boolean
   mobileNavPosition?: MobileNavPosition
   preferredVideoQuality?: PreferredVideoQuality
   preferredAudioQuality?: PreferredAudioQuality
@@ -99,6 +102,7 @@ const props = withDefaults(defineProps<{
   showCommentBadges: false,
   showResumePrompt: false,
   showFollowingNav: false,
+  showMessagesNav: false,
   mobileNavPosition: 'auto',
   preferredVideoQuality: 'auto',
   preferredAudioQuality: 'auto',
@@ -135,6 +139,9 @@ const emit = defineEmits<{
 }>()
 
 const activeThemeMode = computed<ThemeMode>(() => props.themeMode ?? (props.followSystem ? 'system' : 'light'))
+const blocklistStore = useBlocklistStore()
+const blocklistOpen = ref(false)
+const blocklistAccordionLabel = computed(() => `屏蔽管理 · 共 ${blocklistStore.totalRules} 条规则`)
 const resolvedAutoPlayNext = computed(() => props.autoPlayNext ?? props.autoNext)
 
 function onThemeSelect(mode: ThemeMode) {
@@ -278,6 +285,20 @@ defineExpose({ scrollToDiagnostics })
 
       <label class="setting-row is-toggle">
         <span class="setting-label">
+          <span>显示消息中心入口</span>
+          <small class="setting-hint">在顶部导航栏显示未读消息与回复通知入口</small>
+        </span>
+        <UiSwitch
+          aria-label="显示消息中心入口"
+          :model-value="showMessagesNav"
+          :disabled="isSwitchPending('showMessagesNav')"
+          :aria-busy="isSwitchPending('showMessagesNav')"
+          @change="value => toggleSwitch('showMessagesNav', value)"
+        />
+      </label>
+
+      <label class="setting-row is-toggle">
+        <span class="setting-label">
           <span>首页分类栏</span>
           <small class="setting-hint">在首页顶部显示分区切换</small>
         </span>
@@ -373,6 +394,18 @@ defineExpose({ scrollToDiagnostics })
           @change="value => toggleSwitch('showVideoChapters', value)"
         />
       </label>
+
+      <div class="setting-accordion-row" data-testid="settings-blocklist-section">
+        <UiAccordion
+          :label="blocklistAccordionLabel"
+          :open="blocklistOpen"
+          @toggle="open => { blocklistOpen = Boolean(open) }"
+        >
+          <div class="blocklist-accordion-slot">
+            <BlocklistSettingsSection v-if="blocklistOpen" />
+          </div>
+        </UiAccordion>
+      </div>
     </section>
 
     <!-- 3. 播放体验 -->
@@ -512,7 +545,7 @@ defineExpose({ scrollToDiagnostics })
       <div class="setting-row setting-row-backup">
         <span class="setting-label">
           <span>备份与迁移</span>
-          <small class="setting-hint">备份或合并导入本地收藏夹与片段书签 (.miaomusic.json)</small>
+          <small class="setting-hint">备份或合并导入本地收藏夹与片段书签 (.miaobili.json / .miaomusic.json)</small>
         </span>
         <div class="row-control">
           <UiButton

@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { routeLocationKey, routerKey } from 'vue-router'
-import { Check, Clock, ListPlus, ListStart, Trash2, User } from '@lucide/vue'
+import { Ban, Check, Clock, ListPlus, ListStart, Trash2, User } from '@lucide/vue'
 import { registerBackHandler } from '@/app/navigation/back'
 import { SERVICES_KEY } from '@/services/context'
 import { useAuthStore } from '@/stores/auth'
+import { useBlocklistStore } from '@/stores/blocklist'
 import { useQueueStore } from '@/stores/queue'
 import { useTileMenuStore, type VideoTileMenuTarget } from '@/stores/tileMenu'
 import { useWatchLaterStore } from '@/stores/watchLater'
@@ -20,6 +21,7 @@ const ANCHOR_GAP_PX = 6
 const tileMenu = useTileMenuStore()
 const queueStore = useQueueStore()
 const watchLaterStore = useWatchLaterStore()
+const blocklistStore = useBlocklistStore()
 const authStore = useAuthStore()
 const services = inject(SERVICES_KEY, null)
 const router = inject(routerKey, undefined)
@@ -29,6 +31,10 @@ const menuRef = ref<HTMLElement | null>(null)
 const menuTop = ref(VIEWPORT_MARGIN_PX)
 const menuLeft = ref(VIEWPORT_MARGIN_PX)
 const watchLaterPending = ref(false)
+const blockUpPending = ref(false)
+const isAuthorBlocked = computed(() =>
+  Boolean(target.value?.authorId && blocklistStore.isUpBlocked(target.value.authorId)),
+)
 
 let listenersAttached = false
 let unregisterBack: (() => void) | null = null
@@ -58,10 +64,31 @@ function toQueueItem(item: VideoTileMenuTarget): QueueItem {
   }
 }
 
-function showTimedToast(message: string, needsLogin = false) {
-  tileMenu.showToast(message, { needsLogin })
+function showTimedToast(
+  message: string,
+  options?:
+    | boolean
+    | {
+        needsLogin?: boolean
+        actionLabel?: string
+        onAction?: (() => void) | null
+        durationMs?: number
+      },
+) {
+  const opts = typeof options === 'boolean' ? { needsLogin: options } : (options ?? {})
+  const duration =
+    typeof opts.durationMs === 'number' && opts.durationMs > 0
+      ? opts.durationMs
+      : opts.needsLogin
+        ? 3_500
+        : 1_800
+  tileMenu.showToast(message, {
+    needsLogin: opts.needsLogin,
+    actionLabel: opts.actionLabel,
+    onAction: opts.onAction,
+    durationMs: duration,
+  })
   if (toastTimer) clearTimeout(toastTimer)
-  const duration = needsLogin ? 3500 : 1800
   const toastId = tileMenu.toast?.id
   toastTimer = setTimeout(() => {
     tileMenu.clearToast(toastId)
@@ -348,6 +375,61 @@ function handleOpenAuthor() {
   }
 }
 
+async function handleToggleBlockUp() {
+  const current = target.value
+  const mid = current?.authorId?.trim() ?? ''
+  if (!current || !mid || blockUpPending.value) return
+  if (!services?.blocklist) {
+    closeMenu(false)
+    showTimedToast('屏蔽服务暂不可用')
+    return
+  }
+  const name = current.authorName?.trim() || `UID ${mid}`
+  const wasBlocked = blocklistStore.isUpBlocked(mid)
+  blockUpPending.value = true
+  closeMenu(false)
+  try {
+    if (wasBlocked) {
+      const updated = await services.blocklist.removeUp({ mid })
+      blocklistStore.replace(updated)
+      showTimedToast(`已取消屏蔽「${name}」`)
+    } else {
+      const updated = await services.blocklist.addUp({ mid, name })
+      blocklistStore.replace(updated)
+      showTimedToast(`已屏蔽 UP 主「${name}」`, {
+        actionLabel: '撤回',
+        durationMs: 5_000,
+        onAction: () => {
+          if (!services?.blocklist) return
+          void services.blocklist
+            .removeUp({ mid })
+            .then((restored) => {
+              blocklistStore.replace(restored)
+              showTimedToast(`已撤回屏蔽「${name}」`)
+            })
+            .catch(() => {
+              showTimedToast('撤回失败，请在设置中管理屏蔽列表')
+            })
+        },
+      })
+    }
+  } catch {
+    showTimedToast(wasBlocked ? '取消屏蔽失败，请重试' : '屏蔽 UP 主失败，请重试')
+  } finally {
+    blockUpPending.value = false
+  }
+}
+
+function handleToastAction() {
+  const callback = tileMenu.toast?.onAction
+  if (toastTimer) {
+    clearTimeout(toastTimer)
+    toastTimer = null
+  }
+  tileMenu.clearToast()
+  callback?.()
+}
+
 function handleRemove() {
   const callback = target.value?.onRemove
   closeMenu(false)
@@ -426,6 +508,18 @@ function goToLogin() {
           <User />
           <span>前往 UP 主空间</span>
         </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="tile-menu-item"
+          :class="{ 'is-danger': !isAuthorBlocked }"
+          :disabled="blockUpPending"
+          data-testid="tile-menu-block-up"
+          @click="handleToggleBlockUp"
+        >
+          <Ban />
+          <span>{{ isAuthorBlocked ? '取消屏蔽此 UP 主' : '屏蔽此 UP 主' }}</span>
+        </button>
       </template>
 
       <template v-if="target.removeLabel">
@@ -445,16 +539,26 @@ function goToLogin() {
     <div
       v-if="tileMenu.toast"
       class="tile-menu-toast"
+      :class="{ 'has-action': Boolean(tileMenu.toast.needsLogin || tileMenu.toast.actionLabel) }"
       role="status"
       aria-live="polite"
       data-testid="tile-menu-toast"
     >
-      <span>{{ tileMenu.toast.message }}</span>
+      <span class="toast-message">{{ tileMenu.toast.message }}</span>
+      <button
+        v-if="tileMenu.toast.actionLabel"
+        type="button"
+        class="toast-action-btn"
+        data-testid="tile-menu-toast-action"
+        @click.stop="handleToastAction"
+      >
+        {{ tileMenu.toast.actionLabel }}
+      </button>
       <button
         v-if="tileMenu.toast.needsLogin"
         type="button"
         class="toast-login-btn"
-        @click="goToLogin"
+        @click.stop="goToLogin"
       >
         去登录
       </button>
@@ -576,12 +680,27 @@ function goToLogin() {
   font-size: .8rem;
   line-height: 1.4;
   white-space: nowrap;
+  pointer-events: none;
   box-shadow: 0 4px 16px rgba(0, 0, 0, .14);
 }
 
-.toast-login-btn {
-  min-height: 1.75rem;
-  padding: .1rem .25rem;
+.tile-menu-toast.has-action {
+  pointer-events: auto;
+}
+
+.toast-message {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.toast-login-btn,
+.toast-action-btn {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.5rem;
+  margin: -.45rem -.25rem -.45rem 0;
+  padding: .25rem .45rem;
   border: 0;
   border-radius: .2rem;
   background: transparent;
@@ -589,16 +708,25 @@ function goToLogin() {
   font-size: .8rem;
   font-weight: 600;
   text-decoration: underline;
+  text-underline-offset: .2em;
+  flex-shrink: 0;
   cursor: pointer;
 }
 
-.toast-login-btn:active {
+.toast-login-btn:active,
+.toast-action-btn:active {
   opacity: .75;
 }
 
 @media (max-width: 600px), (pointer: coarse) {
   .tile-menu-item {
     min-height: 2.75rem;
+  }
+
+  .toast-login-btn,
+  .toast-action-btn {
+    min-height: 2.75rem;
+    margin: -.55rem -.25rem -.55rem 0;
   }
 }
 </style>

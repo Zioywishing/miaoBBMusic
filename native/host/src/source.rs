@@ -2,9 +2,11 @@ use async_trait::async_trait;
 use miaobb_native_core::domain::catalog::{
     CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudHistoryPage,
     CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest,
-    DanmakuSendResult, FeedPage, FollowingFeedPage, FollowingUp, HotSearchItem, InteractResult,
-    SearchPage, SearchUsersPage, SpaceProfile, SpaceVideosPage, SubtitleCue, SubtitleTracksPage,
-    VideoChaptersPage, VideoDetail, VideoShotData, VideoSummary, VideoTag, WatchLaterPage,
+    DanmakuSendResult, DynamicFeedItem, DynamicFeedPage, FeedPage, FollowingFeedPage, FollowingUp,
+    HotSearchItem, InteractResult, MessagesPage, MessagesUnread, SearchPage, SearchUsersPage,
+    SpaceCollectionArchivesPage, SpaceCollectionsPage, SpaceProfile, SpaceVideosPage, SubtitleCue,
+    SubtitleTracksPage, VideoChaptersPage, VideoDetail, VideoShotData, VideoSummary, VideoTag,
+    WatchLaterPage,
 };
 use miaobb_native_core::infrastructure::bilibili::{
     BilibiliClient, BilibiliError, LoginPollState, QrLogin, ResolvedPlayUrl,
@@ -368,6 +370,115 @@ pub trait SourceAdapter: Send + Sync {
         host_mid: Option<&str>,
     ) -> Result<FollowingFeedPage, SourceError>;
     async fn following_portal(&self) -> Result<Vec<FollowingUp>, SourceError>;
+    async fn space_collections(
+        &self,
+        _mid: &str,
+        page: u32,
+        page_size: u32,
+    ) -> Result<SpaceCollectionsPage, SourceError> {
+        Ok(SpaceCollectionsPage {
+            items: Vec::new(),
+            page,
+            page_size,
+            total: 0,
+            has_more: false,
+        })
+    }
+    async fn space_collection_archives(
+        &self,
+        _mid: &str,
+        kind: &str,
+        id: u64,
+        page: u32,
+        page_size: u32,
+    ) -> Result<SpaceCollectionArchivesPage, SourceError> {
+        Ok(SpaceCollectionArchivesPage {
+            kind: kind.to_owned(),
+            id,
+            title: String::new(),
+            items: Vec::new(),
+            page,
+            page_size,
+            total: 0,
+            has_more: false,
+        })
+    }
+    async fn space_dynamics(
+        &self,
+        _mid: &str,
+        _offset: Option<&str>,
+    ) -> Result<DynamicFeedPage, SourceError> {
+        Ok(DynamicFeedPage::default())
+    }
+    async fn following_dynamic_feed(
+        &self,
+        feed_type: &str,
+        offset: Option<&str>,
+        host_mid: Option<&str>,
+    ) -> Result<DynamicFeedPage, SourceError> {
+        let page = self.following_feed(offset, host_mid).await?;
+        let items = if feed_type.eq_ignore_ascii_case("draw") {
+            Vec::new()
+        } else {
+            page.items
+                .into_iter()
+                .map(|entry| DynamicFeedItem {
+                    id: entry.dynamic_id,
+                    kind: "av".into(),
+                    author_mid: entry.summary.author_id.clone().unwrap_or_default(),
+                    author_name: entry.summary.creator.clone(),
+                    author_avatar_url: entry.summary.author_avatar.clone().unwrap_or_default(),
+                    pub_ts: entry.pub_ts,
+                    pub_time_label: entry.pub_time_label,
+                    text: String::new(),
+                    emotes: Vec::new(),
+                    title: None,
+                    video: Some(entry.summary),
+                    images: Vec::new(),
+                    forward_count: 0,
+                    comment_count: 0,
+                    like_count: 0,
+                    liked: false,
+                    orig: None,
+                })
+                .collect()
+        };
+        Ok(DynamicFeedPage {
+            items,
+            offset: page.offset,
+            has_more: page.has_more,
+        })
+    }
+    async fn dynamic_like(&self, _dynamic_id: &str, _like: bool) -> Result<(), SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn messages_unread(&self) -> Result<MessagesUnread, SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn messages_reply(
+        &self,
+        _cursor_id: Option<u64>,
+        _cursor_time: Option<u64>,
+    ) -> Result<MessagesPage, SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn messages_at(
+        &self,
+        _cursor_id: Option<u64>,
+        _cursor_time: Option<u64>,
+    ) -> Result<MessagesPage, SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn messages_like(
+        &self,
+        _cursor_id: Option<u64>,
+        _cursor_time: Option<u64>,
+    ) -> Result<MessagesPage, SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn messages_system(&self, _cursor: Option<u64>) -> Result<MessagesPage, SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
     async fn watch_later_list(&self) -> Result<WatchLaterPage, SourceError>;
     async fn watch_later_add(
         &self,
@@ -944,6 +1055,85 @@ impl SourceAdapter for BilibiliSource {
 
     async fn following_portal(&self) -> Result<Vec<FollowingUp>, SourceError> {
         Ok(self.client.following_portal().await?)
+    }
+
+    async fn space_collections(
+        &self,
+        mid: &str,
+        page: u32,
+        page_size: u32,
+    ) -> Result<SpaceCollectionsPage, SourceError> {
+        Ok(self.client.space_collections(mid, page, page_size).await?)
+    }
+
+    async fn space_collection_archives(
+        &self,
+        mid: &str,
+        kind: &str,
+        id: u64,
+        page: u32,
+        page_size: u32,
+    ) -> Result<SpaceCollectionArchivesPage, SourceError> {
+        Ok(self
+            .client
+            .space_collection_archives(mid, kind, id, page, page_size)
+            .await?)
+    }
+
+    async fn space_dynamics(
+        &self,
+        mid: &str,
+        offset: Option<&str>,
+    ) -> Result<DynamicFeedPage, SourceError> {
+        Ok(self.client.space_dynamics(mid, offset).await?)
+    }
+
+    async fn following_dynamic_feed(
+        &self,
+        feed_type: &str,
+        offset: Option<&str>,
+        host_mid: Option<&str>,
+    ) -> Result<DynamicFeedPage, SourceError> {
+        Ok(self
+            .client
+            .following_dynamic_feed(feed_type, offset, host_mid)
+            .await?)
+    }
+
+    async fn dynamic_like(&self, dynamic_id: &str, like: bool) -> Result<(), SourceError> {
+        Ok(self.client.dynamic_like(dynamic_id, like).await?)
+    }
+
+    async fn messages_unread(&self) -> Result<MessagesUnread, SourceError> {
+        Ok(self.client.messages_unread().await?)
+    }
+
+    async fn messages_reply(
+        &self,
+        cursor_id: Option<u64>,
+        cursor_time: Option<u64>,
+    ) -> Result<MessagesPage, SourceError> {
+        Ok(self.client.messages_reply(cursor_id, cursor_time).await?)
+    }
+
+    async fn messages_at(
+        &self,
+        cursor_id: Option<u64>,
+        cursor_time: Option<u64>,
+    ) -> Result<MessagesPage, SourceError> {
+        Ok(self.client.messages_at(cursor_id, cursor_time).await?)
+    }
+
+    async fn messages_like(
+        &self,
+        cursor_id: Option<u64>,
+        cursor_time: Option<u64>,
+    ) -> Result<MessagesPage, SourceError> {
+        Ok(self.client.messages_like(cursor_id, cursor_time).await?)
+    }
+
+    async fn messages_system(&self, cursor: Option<u64>) -> Result<MessagesPage, SourceError> {
+        Ok(self.client.messages_system(cursor).await?)
     }
 
     async fn watch_later_list(&self) -> Result<WatchLaterPage, SourceError> {

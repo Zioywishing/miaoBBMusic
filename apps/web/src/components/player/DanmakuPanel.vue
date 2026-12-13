@@ -152,6 +152,14 @@ function update(patch: Partial<DanmakuSettings>) {
             @update:model-value="update({ blockScroll: $event })"
           />
         </label>
+        <label class="toggle-row">
+          <span>防重叠</span>
+          <UiSwitch
+            :model-value="modelValue.preventOverlap ?? true"
+            aria-label="弹幕防重叠"
+            @update:model-value="update({ preventOverlap: $event })"
+          />
+        </label>
       </div>
     </div>
   </section>

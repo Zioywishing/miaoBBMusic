@@ -1,0 +1,555 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
+import { ChevronLeft, ChevronRight, X, ZoomIn, ZoomOut } from '@lucide/vue'
+import { registerBackHandler } from '@/app/navigation/back'
+
+defineOptions({ name: 'ImageGalleryLightbox' })
+
+const props = withDefaults(
+  defineProps<{
+    images: string[]
+    initialIndex?: number
+    open: boolean
+    ariaLabel?: string
+    imageAlt?: string
+    testId?: string
+    returnFocusEl?: HTMLElement | null
+  }>(),
+  {
+    initialIndex: 0,
+    ariaLabel: '图片预览',
+    imageAlt: '原图预览',
+    testId: 'image-gallery-lightbox',
+    returnFocusEl: null,
+  },
+)
+
+const emit = defineEmits<{
+  close: []
+}>()
+
+const LIGHTBOX_EDGE_GUARD_PX = 28
+const LIGHTBOX_SWIPE_LOCK_PX = 10
+const LIGHTBOX_SWIPE_THRESHOLD_PX = 48
+const LIGHTBOX_SWIPE_RATIO = 1.3
+const LIGHTBOX_PAN_LIMIT_PX = 320
+
+const validImages = computed(() =>
+  props.images.filter((url): url is string => typeof url === 'string' && url.trim().length > 0),
+)
+const isVisible = computed(() => props.open && validImages.value.length > 0)
+
+const currentIndex = ref(0)
+const zoomed = ref(false)
+const pan = ref({ x: 0, y: 0 })
+const swipeX = ref(0)
+
+let pointerId: number | null = null
+let startX = 0
+let startY = 0
+let panOriginX = 0
+let panOriginY = 0
+let gestureAxis: 'none' | 'x' | 'y' | 'pan' = 'none'
+let suppressBackdropClick = false
+let keyListenerAttached = false
+let capturedReturnEl: HTMLElement | null = null
+
+const currentSrc = computed(() => validImages.value[currentIndex.value] ?? '')
+const count = computed(() => validImages.value.length)
+const isMulti = computed(() => count.value > 1)
+const canPrev = computed(() => currentIndex.value > 0)
+const canNext = computed(() => currentIndex.value < count.value - 1)
+
+const imageStyle = computed((): Record<string, string> => {
+  if (zoomed.value) {
+    return {
+      transform: `translate3d(${pan.value.x}px, ${pan.value.y}px, 0) scale(2)`,
+    }
+  }
+  if (swipeX.value !== 0) {
+    return {
+      transform: `translate3d(${swipeX.value}px, 0, 0)`,
+    }
+  }
+  return {}
+})
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  )
+}
+
+function resetGesture() {
+  pointerId = null
+  gestureAxis = 'none'
+  swipeX.value = 0
+}
+
+function attachKeyListener() {
+  if (keyListenerAttached || typeof window === 'undefined') return
+  window.addEventListener('keydown', onKeydown, true)
+  keyListenerAttached = true
+}
+
+function detachKeyListener() {
+  if (!keyListenerAttached || typeof window === 'undefined') return
+  window.removeEventListener('keydown', onKeydown, true)
+  keyListenerAttached = false
+}
+
+function clampIndex(idx: number): number {
+  const max = Math.max(0, validImages.value.length - 1)
+  return Math.max(0, Math.min(idx, max))
+}
+
+function restoreReturnFocus() {
+  const el = capturedReturnEl
+  capturedReturnEl = null
+  if (el && el.isConnected) {
+    void nextTick(() => {
+      el.focus()
+    })
+  }
+}
+
+function requestClose(restoreFocus = true) {
+  if (!isVisible.value && !keyListenerAttached) return
+  detachKeyListener()
+  zoomed.value = false
+  pan.value = { x: 0, y: 0 }
+  resetGesture()
+  if (restoreFocus) {
+    restoreReturnFocus()
+  } else {
+    capturedReturnEl = null
+  }
+  emit('close')
+}
+
+function step(delta: -1 | 1) {
+  if (!isVisible.value) return
+  const nextIndex = currentIndex.value + delta
+  if (nextIndex < 0 || nextIndex >= count.value) return
+  zoomed.value = false
+  pan.value = { x: 0, y: 0 }
+  resetGesture()
+  currentIndex.value = nextIndex
+}
+
+function toggleZoom() {
+  if (!isVisible.value) return
+  zoomed.value = !zoomed.value
+  pan.value = { x: 0, y: 0 }
+  resetGesture()
+}
+
+function onKeydown(event: KeyboardEvent) {
+  if (!isVisible.value) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopImmediatePropagation()
+    requestClose(true)
+    return
+  }
+  if (event.key === 'ArrowLeft') {
+    event.preventDefault()
+    event.stopImmediatePropagation()
+    step(-1)
+    return
+  }
+  if (event.key === 'ArrowRight') {
+    event.preventDefault()
+    event.stopImmediatePropagation()
+    step(1)
+    return
+  }
+  if ([' ', 'f', 'F', 'm', 'M', 'ArrowUp', 'ArrowDown'].includes(event.key)) {
+    event.stopImmediatePropagation()
+  }
+}
+
+function onBackdropClick() {
+  if (suppressBackdropClick) {
+    suppressBackdropClick = false
+    return
+  }
+  requestClose(true)
+}
+
+function onStagePointerDown(event: PointerEvent) {
+  if (!isVisible.value) return
+  if (event.pointerType === 'mouse' && event.button !== 0) return
+  if (zoomed.value) {
+    pointerId = event.pointerId
+    startX = event.clientX
+    startY = event.clientY
+    panOriginX = pan.value.x
+    panOriginY = pan.value.y
+    gestureAxis = 'pan'
+    suppressBackdropClick = false
+    return
+  }
+  if (!isMulti.value) return
+  const viewportW = typeof window !== 'undefined' ? window.innerWidth : 0
+  if (
+    viewportW > 0 &&
+    (event.clientX < LIGHTBOX_EDGE_GUARD_PX || event.clientX > viewportW - LIGHTBOX_EDGE_GUARD_PX)
+  ) {
+    return
+  }
+  pointerId = event.pointerId
+  startX = event.clientX
+  startY = event.clientY
+  gestureAxis = 'none'
+  suppressBackdropClick = false
+  swipeX.value = 0
+}
+
+function onStagePointerMove(event: PointerEvent) {
+  if (pointerId === null || event.pointerId !== pointerId) return
+  const dx = event.clientX - startX
+  const dy = event.clientY - startY
+  if (gestureAxis === 'pan') {
+    if (Math.hypot(dx, dy) > 4) suppressBackdropClick = true
+    pan.value = {
+      x: Math.max(-LIGHTBOX_PAN_LIMIT_PX, Math.min(LIGHTBOX_PAN_LIMIT_PX, Math.round(panOriginX + dx))),
+      y: Math.max(-LIGHTBOX_PAN_LIMIT_PX, Math.min(LIGHTBOX_PAN_LIMIT_PX, Math.round(panOriginY + dy))),
+    }
+    return
+  }
+  if (gestureAxis === 'none') {
+    if (Math.hypot(dx, dy) < LIGHTBOX_SWIPE_LOCK_PX) return
+    if (Math.abs(dx) > Math.abs(dy) * LIGHTBOX_SWIPE_RATIO) {
+      gestureAxis = 'x'
+      suppressBackdropClick = true
+    } else {
+      gestureAxis = 'y'
+      return
+    }
+  }
+  if (gestureAxis !== 'x') return
+  swipeX.value = prefersReducedMotion() ? 0 : Math.max(-96, Math.min(96, Math.round(dx * 0.45)))
+}
+
+function onStagePointerUp(event: PointerEvent) {
+  if (pointerId === null || event.pointerId !== pointerId) return
+  const dx = event.clientX - startX
+  const dy = event.clientY - startY
+  const mode = gestureAxis
+  resetGesture()
+  if (mode !== 'x' || zoomed.value) return
+  if (Math.abs(dx) >= LIGHTBOX_SWIPE_THRESHOLD_PX && Math.abs(dx) > Math.abs(dy) * LIGHTBOX_SWIPE_RATIO) {
+    if (dx <= -LIGHTBOX_SWIPE_THRESHOLD_PX) step(1)
+    else if (dx >= LIGHTBOX_SWIPE_THRESHOLD_PX) step(-1)
+  }
+}
+
+function onStagePointerCancel(event: PointerEvent) {
+  if (pointerId === null || event.pointerId !== pointerId) return
+  resetGesture()
+}
+
+watch(
+  [() => props.open, () => props.initialIndex, () => props.images] as const,
+  ([open, initialIndex], prev) => {
+    const wasOpen = prev ? prev[0] : false
+    if (open && validImages.value.length > 0) {
+      if (!wasOpen) {
+        capturedReturnEl =
+          props.returnFocusEl ??
+          (typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null)
+        currentIndex.value = clampIndex(initialIndex)
+        zoomed.value = false
+        pan.value = { x: 0, y: 0 }
+        resetGesture()
+        suppressBackdropClick = false
+        attachKeyListener()
+      } else {
+        currentIndex.value = clampIndex(currentIndex.value)
+      }
+    } else if (wasOpen) {
+      detachKeyListener()
+      zoomed.value = false
+      pan.value = { x: 0, y: 0 }
+      resetGesture()
+    }
+  },
+  { immediate: true },
+)
+
+const removeBackHandler = registerBackHandler(() => {
+  if (!isVisible.value) return false
+  requestClose(true)
+  return true
+})
+
+onDeactivated(() => {
+  if (isVisible.value) {
+    requestClose(false)
+  } else {
+    detachKeyListener()
+  }
+})
+
+onBeforeUnmount(() => {
+  detachKeyListener()
+  removeBackHandler()
+  capturedReturnEl = null
+})
+</script>
+
+<template>
+  <Transition name="dialog-motion">
+    <div
+      v-if="isVisible"
+      class="gallery-lightbox"
+      role="dialog"
+      aria-modal="true"
+      :aria-label="ariaLabel"
+      :data-testid="testId"
+      @click="onBackdropClick"
+    >
+      <header class="lightbox-topbar" @click.stop>
+        <span
+          v-if="isMulti"
+          class="lightbox-counter"
+          data-testid="lightbox-counter"
+        >
+          {{ currentIndex + 1 }} / {{ count }}
+        </span>
+        <span v-else class="lightbox-counter-spacer" aria-hidden="true" />
+        <div class="lightbox-actions">
+          <button
+            type="button"
+            class="lightbox-ctrl-btn"
+            :aria-label="zoomed ? '还原图片' : '放大图片'"
+            :aria-pressed="zoomed"
+            data-testid="lightbox-zoom-btn"
+            @click="toggleZoom"
+          >
+            <ZoomOut v-if="zoomed" aria-hidden="true" />
+            <ZoomIn v-else aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            class="lightbox-ctrl-btn"
+            aria-label="关闭图片预览"
+            data-testid="lightbox-close-btn"
+            @click="requestClose(true)"
+          >
+            <X aria-hidden="true" />
+          </button>
+        </div>
+      </header>
+
+      <div
+        class="lightbox-stage"
+        :class="{ 'is-zoomed': zoomed }"
+        data-testid="lightbox-stage"
+        @pointerdown="onStagePointerDown"
+        @pointermove="onStagePointerMove"
+        @pointerup="onStagePointerUp"
+        @pointercancel="onStagePointerCancel"
+      >
+        <button
+          v-if="isMulti"
+          type="button"
+          class="lightbox-nav-btn is-prev"
+          aria-label="上一张图片"
+          data-testid="lightbox-prev"
+          :disabled="!canPrev"
+          @click.stop="step(-1)"
+        >
+          <ChevronLeft aria-hidden="true" />
+        </button>
+
+        <img
+          :src="currentSrc"
+          :alt="imageAlt"
+          class="lightbox-image"
+          :class="{ 'is-zoomed': zoomed }"
+          :style="imageStyle"
+          draggable="false"
+          @click.stop
+          @dblclick.stop="toggleZoom"
+        />
+
+        <button
+          v-if="isMulti"
+          type="button"
+          class="lightbox-nav-btn is-next"
+          aria-label="下一张图片"
+          data-testid="lightbox-next"
+          :disabled="!canNext"
+          @click.stop="step(1)"
+        >
+          <ChevronRight aria-hidden="true" />
+        </button>
+      </div>
+    </div>
+  </Transition>
+</template>
+
+<style scoped>
+.gallery-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  background: rgba(10, 10, 10, .94);
+  color: #f5f5f5;
+  overscroll-behavior: contain;
+}
+
+.lightbox-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+  padding: max(.75rem, env(safe-area-inset-top, 0px)) 1rem .5rem;
+}
+
+.lightbox-counter {
+  font-size: .84rem;
+  color: rgba(255, 255, 255, .88);
+  font-variant-numeric: tabular-nums;
+}
+
+.lightbox-counter-spacer {
+  width: 1px;
+  height: 1px;
+}
+
+.lightbox-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: .25rem;
+}
+
+.lightbox-ctrl-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.75rem;
+  height: 2.75rem;
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ui-radius, .25rem);
+  background: transparent;
+  color: rgba(255, 255, 255, .88);
+  cursor: pointer;
+}
+
+.lightbox-ctrl-btn:hover {
+  background: rgba(255, 255, 255, .12);
+  color: #ffffff;
+}
+
+.lightbox-ctrl-btn:active {
+  background: rgba(255, 255, 255, .18);
+  opacity: .78;
+}
+
+.lightbox-ctrl-btn svg {
+  width: 1.15rem;
+  height: 1.15rem;
+}
+
+.lightbox-stage {
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-height: 0;
+  overflow: hidden;
+  padding: .5rem 1rem max(1rem, env(safe-area-inset-bottom, 0px));
+  touch-action: pan-y;
+}
+
+.lightbox-stage.is-zoomed {
+  touch-action: none;
+  cursor: grab;
+}
+
+.lightbox-stage.is-zoomed:active {
+  cursor: grabbing;
+}
+
+.lightbox-image {
+  display: block;
+  max-width: min(94vw, 68rem);
+  max-height: calc(100dvh - 5.5rem);
+  border-radius: var(--ui-radius, .25rem);
+  object-fit: contain;
+  user-select: none;
+  transition: transform var(--motion-duration, 160ms) var(--motion-easing, ease);
+}
+
+.lightbox-image.is-zoomed {
+  cursor: zoom-out;
+}
+
+.lightbox-nav-btn {
+  position: absolute;
+  top: 50%;
+  z-index: 2;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.75rem;
+  height: 2.75rem;
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ui-radius, .25rem);
+  background: rgba(255, 255, 255, .08);
+  color: rgba(255, 255, 255, .82);
+  cursor: pointer;
+}
+
+.lightbox-nav-btn.is-prev {
+  left: 1rem;
+}
+
+.lightbox-nav-btn.is-next {
+  right: 1rem;
+}
+
+.lightbox-nav-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, .16);
+  color: #ffffff;
+}
+
+.lightbox-nav-btn:active:not(:disabled) {
+  opacity: .72;
+}
+
+.lightbox-nav-btn:disabled {
+  opacity: .24;
+  cursor: default;
+}
+
+.lightbox-nav-btn svg {
+  width: 1.25rem;
+  height: 1.25rem;
+}
+
+@media (hover: none), (max-width: 639px) {
+  .lightbox-nav-btn {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lightbox-image {
+    transition: none;
+  }
+}
+</style>

@@ -11,7 +11,7 @@ defineOptions({ name: 'FollowingPage' })
 
 const router = useRouter()
 const authStore = useAuthStore()
-const { vm, actions } = useFollowingPage(useServices(), (path) => { void router.push(path) })
+const { vm, actions } = useFollowingPage(useServices(), (to) => { void router.push(to) })
 
 onMounted(() => { void actions.ensureLoaded() })
 
@@ -27,16 +27,21 @@ watch(() => authStore.status, () => {
 </script>
 
 <template>
-  <PageFrame wide :ready="vm.status !== 'loading' || vm.videos.length > 0 || !vm.loggedIn">
+  <PageFrame wide :ready="vm.status !== 'loading' || vm.videos.length > 0 || vm.dynamics.length > 0 || !vm.loggedIn">
     <FollowingPageView
       :model="vm"
       :refresh-handler="actions.refresh"
       :load-more-handler="actions.loadMore"
       @select-up="actions.selectUp"
+      @select-feed-type="actions.selectFeedType"
       @refresh="actions.refresh"
       @load-more="actions.loadMore"
       @retry="actions.retry"
       @open-video="actions.openVideo"
+      @open-dynamic-video="actions.openDynamicVideo"
+      @open-comments="actions.openComments"
+      @open-user="actions.openUser"
+      @like-dynamic="actions.toggleLike"
       @go-login="actions.goLogin"
     />
   </PageFrame>

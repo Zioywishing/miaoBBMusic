@@ -444,3 +444,151 @@ pub struct VideoTag {
     pub tag_id: u64,
     pub tag_name: String,
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceCollectionSummary {
+    #[serde(default)]
+    pub kind: String, // "season" | "series"
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub mid: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub cover_url: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpaceCollectionsPage {
+    pub items: Vec<SpaceCollectionSummary>,
+    pub page: u32,
+    pub page_size: u32,
+    pub total: u64,
+    pub has_more: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpaceCollectionArchivesPage {
+    pub kind: String,
+    pub id: u64,
+    pub title: String,
+    pub items: Vec<VideoSummary>,
+    pub page: u32,
+    pub page_size: u32,
+    pub total: u64,
+    pub has_more: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DynamicImage {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DynamicFeedItem {
+    pub id: String,
+    /// "av" | "draw" | "forward" | "word"
+    pub kind: String,
+    pub author_mid: String,
+    pub author_name: String,
+    pub author_avatar_url: String,
+    pub pub_ts: u64,
+    pub pub_time_label: String,
+    pub text: String,
+    pub emotes: Vec<CommentEmote>,
+    pub title: Option<String>,
+    pub video: Option<VideoSummary>,
+    pub images: Vec<DynamicImage>,
+    pub forward_count: u64,
+    pub comment_count: u64,
+    pub like_count: u64,
+    pub liked: bool,
+    pub orig: Option<Box<DynamicOriginItem>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DynamicOriginItem {
+    pub deleted: bool,
+    pub deleted_reason: Option<String>,
+    pub id: String,
+    pub kind: String,
+    pub author_mid: String,
+    pub author_name: String,
+    pub text: String,
+    pub emotes: Vec<CommentEmote>,
+    pub video: Option<VideoSummary>,
+    pub images: Vec<DynamicImage>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DynamicFeedPage {
+    pub items: Vec<DynamicFeedItem>,
+    pub offset: String,
+    pub has_more: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessagesUnread {
+    #[serde(default)]
+    pub reply: u64,
+    #[serde(default)]
+    pub at: u64,
+    #[serde(default)]
+    pub like: u64,
+    #[serde(default)]
+    pub system: u64,
+    #[serde(default)]
+    pub total: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MessageTarget {
+    pub kind: String, // "video" | "dynamic" | "other"
+    pub bvid: Option<String>,
+    pub aid: Option<u64>,
+    pub rpid: Option<u64>,
+    pub root_rpid: Option<u64>,
+    pub title: String,
+    pub cover_url: Option<String>,
+    pub uri: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MessageItem {
+    pub id: u64,
+    /// "reply" | "at" | "like" | "system"
+    pub kind: String,
+    pub actor_mid: Option<String>,
+    pub actor_name: String,
+    pub actor_avatar_url: Option<String>,
+    pub extra_actors_count: u64,
+    pub title: Option<String>,
+    pub content: String,
+    pub source_excerpt: Option<String>,
+    pub time: u64,
+    pub target: Option<MessageTarget>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MessagesPage {
+    pub items: Vec<MessageItem>,
+    pub cursor_id: Option<u64>,
+    pub cursor_time: Option<u64>,
+    pub has_more: bool,
+}
+

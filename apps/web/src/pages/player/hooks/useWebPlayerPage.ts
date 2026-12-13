@@ -10,6 +10,7 @@ import type { MobileMediaCommand } from '@/hybrid/MobileHost'
 import { useSleepTimerController } from '@/pages/player/hooks/useSleepTimerController'
 import type { AutoNextTarget } from '@/pages/player/types'
 import { useAppStore } from '@/stores/app'
+import { useBlocklistStore } from '@/stores/blocklist'
 import { useHistoryStore } from '@/stores/history'
 import { usePlayerStore } from '@/stores/player'
 import { useQueueStore } from '@/stores/queue'
@@ -125,6 +126,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   const historyStore = useHistoryStore()
   const sleepTimerStore = useSleepTimerStore()
   const subtitlesStore = useSubtitlesStore()
+  const blocklistStore = useBlocklistStore()
 
   const snapshot = ref<WebPlayerSnapshot>()
   const volume = ref(1)
@@ -145,6 +147,9 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
 
   // Danmaku state
   const danmakuItems = ref<DanmakuOverlayItem[]>([])
+  const visibleDanmakuItems = computed(() =>
+    danmakuItems.value.filter((item) => !blocklistStore.isDanmakuBlocked(item)),
+  )
   const danmakuSettings = computed(() => settingsStore.settings.danmaku)
   const latestSentDanmaku = ref<DanmakuOverlayItem | null>(null)
   const sentDanmakuCount = ref(0)
@@ -2254,8 +2259,8 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       nodes: nodes.value,
       edges: edges.value,
       graphRevision: snapshot.value?.graphRevision ?? 0,
-      danmakuItems: danmakuItems.value,
-      danmakuCount: danmakuItems.value.length + sentDanmakuCount.value,
+      danmakuItems: visibleDanmakuItems.value,
+      danmakuCount: visibleDanmakuItems.value.length + sentDanmakuCount.value,
       danmakuSettings: danmakuSettings.value,
       latestSentDanmaku: latestSentDanmaku.value,
       danmakuSending: danmakuSending.value,

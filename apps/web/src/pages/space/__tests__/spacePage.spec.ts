@@ -2,12 +2,15 @@ import { mockWebPipeline } from '@test/mockWebPipeline'
 import { MockNativeTransport } from '@test/MockNativeTransport'
 import { mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { ref } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
 import SpacePageView from '@/pages/space/components/SpacePageView.vue'
 import { useSpacePage } from '@/pages/space/hooks/useSpacePage'
 import { NativeServices } from '@/services/NativeServices'
 import { useAuthStore } from '@/stores/auth'
+import { useBlocklistStore } from '@/stores/blocklist'
+import { useQueueStore } from '@/stores/queue'
 import { AppError } from '@/types/app'
 
 async function setup() {
@@ -21,18 +24,23 @@ describe('SpacePage', () => {
     setActivePinia(createPinia())
   })
 
-  it('loads UP profile and videos, toggles follow optimistically, sorts, and filters', async () => {
+  it('loads UP profile and videos with strict lazy loading of collections and dynamics, sorts, and filters', async () => {
     const services = await setup()
     const interactSpy = vi.spyOn(services.catalog, 'interact')
     const videosSpy = vi.spyOn(services.space, 'videos')
-    const visited: string[] = []
-    const page = useSpacePage(services, '10001', (path) => visited.push(path))
+    const collectionsSpy = vi.spyOn(services.space, 'collections')
+    const dynamicsSpy = vi.spyOn(services.space, 'dynamics')
+    const visited: Array<string | { path: string; query?: Record<string, string> }> = []
+    const page = useSpacePage(services, '10001', (to) => visited.push(to))
 
     await page.actions.load()
     expect(page.vm.value.profileStatus).toBe('ready')
     expect(page.vm.value.profile?.name).toBeTruthy()
     expect(page.vm.value.videosStatus).toBe('ready')
     expect(page.vm.value.videos.length).toBeGreaterThan(0)
+    // Strict lazy loading: 0 calls to collections or dynamics on initial load!
+    expect(collectionsSpy).not.toHaveBeenCalled()
+    expect(dynamicsSpy).not.toHaveBeenCalled()
 
     const initialFollowing = page.vm.value.profile!.following
     await page.actions.toggleFollow()
@@ -50,12 +58,93 @@ describe('SpacePage', () => {
     expect(page.vm.value.videosStatus).toBe('empty')
   })
 
+  it('renders dot-separated stats, concise 3 tabs (投稿|合集|动态), collection drill-down Play All/Enqueue, lazy dynamics like+rollback, and blocked-UP banner', async () => {
+    const services = await setup()
+    const collectionsSpy = vi.spyOn(services.space, 'collections')
+    const archivesSpy = vi.spyOn(services.space, 'collectionArchives')
+    const dynamicsSpy = vi.spyOn(services.space, 'dynamics')
+    const visited: Array<string | { path: string; query?: Record<string, string> }> = []
+    const midRef = ref('10001')
+    const page = useSpacePage(services, midRef, (to) => visited.push(to))
+
+    await page.actions.load()
+    // Block UP -> quiet hairline banner visible + unblock calls blocklist.removeUp
+    const updatedBlocklist = await services.blocklist.addUp({ mid: '10001', name: '音乐现场' })
+    useBlocklistStore().replace(updatedBlocklist)
+    expect(page.vm.value.isBlocked).toBe(true)
+
+    const wrapper = mount(SpacePageView, {
+      props: { model: page.vm.value },
+    })
+    expect(wrapper.get('[data-testid="space-stats-inline"]').text()).toContain('粉丝')
+    expect(wrapper.get('[data-testid="space-stats-inline"]').text()).toContain('关注')
+    expect(wrapper.get('[data-testid="space-stats-inline"]').text()).toContain('获赞')
+    expect(wrapper.text()).not.toContain('加载更多')
+    expect(wrapper.text()).not.toContain('合集/系列')
+    expect(wrapper.find('[data-testid="space-blocked-banner"]').exists()).toBe(true)
+    await wrapper.get('[data-testid="space-unblock-btn"]').trigger('click')
+    expect(wrapper.emitted('unblockUp')).toHaveLength(1)
+    wrapper.unmount()
+
+    await page.actions.unblockUp()
+    expect(page.vm.value.isBlocked).toBe(false)
+
+    // First switch to 合集 triggers space.collections once
+    page.actions.setTab('collections')
+    await vi.waitFor(() => expect(page.vm.value.collectionsStatus).toBe('ready'))
+    expect(collectionsSpy).toHaveBeenCalledTimes(1)
+    expect(page.vm.value.collections.length).toBeGreaterThan(0)
+
+    // Drill into collection -> loads archives -> Play All replaces queue & navigates to ep 1
+    page.actions.openCollection(page.vm.value.collections[0]!)
+    await vi.waitFor(() => expect(page.vm.value.activeCollection?.status).toBe('ready'))
+    expect(archivesSpy).toHaveBeenCalledTimes(1)
+    const epCount = page.vm.value.activeCollection!.items.length
+    expect(epCount).toBeGreaterThan(0)
+
+    page.actions.playAllCollection()
+    expect(useQueueStore().items).toHaveLength(epCount)
+    expect(useQueueStore().currentIndex).toBe(0)
+    expect(visited[0]).toBe(`/video/${encodeURIComponent(page.vm.value.activeCollection!.items[0]!.videoId)}`)
+
+    page.actions.enqueueCollection()
+    expect(page.vm.value.collectionFeedback).toContain(`${epCount}`)
+
+    // First switch to 动态 triggers space.dynamics once + optimistic like & rollback
+    page.actions.setTab('dynamics')
+    await vi.waitFor(() => expect(page.vm.value.dynamicsStatus).toBe('ready'))
+    expect(dynamicsSpy).toHaveBeenCalledTimes(1)
+    const firstDyn = page.vm.value.dynamics[0]!
+    const prevLikes = firstDyn.likeCount
+
+    await page.actions.toggleDynamicLike(firstDyn)
+    expect(page.vm.value.dynamics[0]!.liked).toBe(!firstDyn.liked)
+    expect(page.vm.value.dynamics[0]!.likeCount).toBe(prevLikes + (firstDyn.liked ? -1 : 1))
+
+    // Failed like rolls back cleanly
+    const likedNow = page.vm.value.dynamics[0]!.liked
+    const countNow = page.vm.value.dynamics[0]!.likeCount
+    vi.spyOn(services.dynamic, 'like').mockRejectedValueOnce(new AppError('NETWORK_ERROR', true))
+    await page.actions.toggleDynamicLike(page.vm.value.dynamics[0]!)
+    expect(page.vm.value.dynamics[0]!.liked).toBe(likedNow)
+    expect(page.vm.value.dynamics[0]!.likeCount).toBe(countNow)
+    expect(page.vm.value.dynamicFeedback).toBe('点赞失败，请重试')
+
+    // Changing mid resets tabs & lazy states cleanly back to 投稿
+    midRef.value = '10002'
+    await vi.waitFor(() => expect(page.vm.value.profile?.mid).toBe('10002'))
+    expect(page.vm.value.activeTab).toBe('videos')
+    expect(page.vm.value.collectionsStatus).toBe('idle')
+    expect(page.vm.value.dynamicsStatus).toBe('idle')
+    expect(page.vm.value.activeCollection).toBeNull()
+  })
+
   it('keeps profile visible and shows login prompt when space.videos returns guest auth/rate-limit error', async () => {
     const services = await setup()
     useAuthStore().replace('anonymous', null)
     vi.spyOn(services.space, 'videos').mockRejectedValueOnce(new AppError('AUTH_REQUIRED', false, 'guest rate limit -352'))
-    const visited: string[] = []
-    const page = useSpacePage(services, '10001', (path) => visited.push(path))
+    const visited: Array<string | { path: string; query?: Record<string, string> }> = []
+    const page = useSpacePage(services, '10001', (to) => visited.push(to))
 
     await page.actions.load()
     expect(page.vm.value.profileStatus).toBe('ready')

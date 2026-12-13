@@ -2,10 +2,10 @@ use std::collections::{HashMap,HashSet,VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc,Mutex};
 use miaobb_contracts::generated::{HybridErrorDto,HybridRequestEnvelope,HybridResponseEnvelope};
-use miaobb_native_core::domain::catalog::{CommentItem,DanmakuSendRequest,SubtitleCue,VideoChapter,VideoDetail,VideoSummary};
+use miaobb_native_core::domain::catalog::{CommentItem,DanmakuSendRequest,DynamicFeedItem,DynamicOriginItem,MessageItem,MessagesPage,SubtitleCue,VideoChapter,VideoDetail,VideoSummary};
 use miaobb_native_core::infrastructure::{bilibili::{BilibiliError,normalize_image_url,normalize_subtitle_fetch_url},cache::NativeFileCache,media_gateway::NativeMediaGateway,storage::sqlite::{AppSettings,AudioSceneSaveInput,LibraryImportMode,LocalLyricsSaveInput,SavedQueueState,SqliteUserDataStore,StorageError,StoredFavoriteVideo,StoredLoopBookmark,StoredWatchHistoryItem}};
 use qrcode::{QrCode,render::svg};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value,json};
 use thiserror::Error;
 use uuid::Uuid;
@@ -234,7 +234,7 @@ impl NativeHost {
                 "capabilities": [
                     "auth", "search", "favorites", "settings", "plugins",
                     "web-media-pipeline", "feed", "comments", "danmaku", "space", "history",
-                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags"
+                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist"
                 ],
             })),
             "app.getBootstrapSnapshot" => self.bootstrap(),
@@ -264,6 +264,9 @@ impl NativeHost {
             "comments.like" => self.comments_like(&payload).await,
             "space.profile" => self.space_profile(&payload).await,
             "space.videos" => self.space_videos(&payload).await,
+            "space.collections" => self.space_collections(&payload).await,
+            "space.collectionArchives" => self.space_collection_archives(&payload).await,
+            "space.dynamics" => self.space_dynamics(&payload).await,
             "danmaku.list" => self.danmaku_list(&payload).await,
             "danmaku.send" | "danmaku.post" => self.danmaku_send(&payload).await,
             "cloudFavorites.folders" | "fav.cloud.folders" => self.cloud_favorites_folders(&payload).await,
@@ -280,6 +283,17 @@ impl NativeHost {
             "comments.delete" => self.comments_delete(&payload).await,
             "following.feed" | "feed.following" => self.following_feed(&payload).await,
             "following.portal" | "feed.followingUps" => self.following_portal().await,
+            "dynamic.like" => self.dynamic_like(&payload).await,
+            "messages.unread" => self.messages_unread().await,
+            "messages.reply" => self.messages_reply(&payload).await,
+            "messages.at" => self.messages_at(&payload).await,
+            "messages.like" => self.messages_like(&payload).await,
+            "messages.system" => self.messages_system(&payload).await,
+            "blocklist.get" => self.blocklist_get(),
+            "blocklist.addKeyword" => self.blocklist_add_keyword(&payload),
+            "blocklist.removeKeyword" => self.blocklist_remove_keyword(&payload),
+            "blocklist.addUp" => self.blocklist_add_up(&payload),
+            "blocklist.removeUp" => self.blocklist_remove_up(&payload),
             "watchLater.list" | "toview.list" => self.watch_later_list().await,
             "watchLater.add" | "toview.add" => self.watch_later_add(&payload).await,
             "watchLater.remove" | "toview.remove" => self.watch_later_remove(&payload).await,
@@ -1150,6 +1164,42 @@ impl NativeHost {
             .map(str::trim)
             .filter(|value| !value.is_empty());
         let host_mid = optional_string_or_u64(payload, "hostMid");
+        let feed_type = payload
+            .get("feedType")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let Some(ft) = feed_type {
+            let page = self
+                .source
+                .following_dynamic_feed(ft, offset, host_mid.as_deref())
+                .await?;
+            self.remember_dynamic_summaries(&page.items);
+            let dynamics = page
+                .items
+                .iter()
+                .map(|item| self.dynamic_item_dto(item))
+                .collect::<Result<Vec<Value>, HostError>>()?;
+            let items = page
+                .items
+                .iter()
+                .filter_map(|item| {
+                    let summary = item.video.as_ref()?;
+                    let mut dto = self.video_summary_dto(summary).ok()?;
+                    let obj = dto.as_object_mut().expect("summary is an object");
+                    obj.insert("dynamicId".into(), json!(item.id));
+                    obj.insert("pubTs".into(), json!(item.pub_ts));
+                    obj.insert("pubTimeLabel".into(), json!(item.pub_time_label));
+                    Some(dto)
+                })
+                .collect::<Vec<Value>>();
+            return Ok(json!({
+                "items": items,
+                "dynamics": dynamics,
+                "offset": page.offset,
+                "hasMore": page.has_more,
+            }));
+        }
         let page = self
             .source
             .following_feed(offset, host_mid.as_deref())
@@ -1172,11 +1222,263 @@ impl NativeHost {
                 Ok(dto)
             })
             .collect::<Result<Vec<Value>, HostError>>()?;
+        let dynamics = page
+            .items
+            .iter()
+            .map(|entry| {
+                let synth = DynamicFeedItem {
+                    id: entry.dynamic_id.clone(),
+                    kind: "av".into(),
+                    author_mid: entry.summary.author_id.clone().unwrap_or_default(),
+                    author_name: entry.summary.creator.clone(),
+                    author_avatar_url: entry.summary.author_avatar.clone().unwrap_or_default(),
+                    pub_ts: entry.pub_ts,
+                    pub_time_label: entry.pub_time_label.clone(),
+                    text: String::new(),
+                    emotes: Vec::new(),
+                    title: None,
+                    video: Some(entry.summary.clone()),
+                    images: Vec::new(),
+                    forward_count: 0,
+                    comment_count: 0,
+                    like_count: 0,
+                    liked: false,
+                    orig: None,
+                };
+                self.dynamic_item_dto(&synth)
+            })
+            .collect::<Result<Vec<Value>, HostError>>()?;
         Ok(json!({
             "items": items,
+            "dynamics": dynamics,
             "offset": page.offset,
             "hasMore": page.has_more,
         }))
+    }
+
+    async fn dynamic_like(&self, payload: &Value) -> Result<Value, HostError> {
+        let dynamic_id = optional_string_or_u64(payload, "dynamicId")
+            .ok_or(HostError::InvalidPayload)?;
+        let like = payload
+            .get("like")
+            .and_then(Value::as_bool)
+            .ok_or(HostError::InvalidPayload)?;
+        self.source.dynamic_like(&dynamic_id, like).await?;
+        Ok(json!({
+            "dynamicId": dynamic_id,
+            "liked": like,
+        }))
+    }
+
+    async fn messages_unread(&self) -> Result<Value, HostError> {
+        let unread = self.source.messages_unread().await?;
+        Ok(json!(unread))
+    }
+
+    async fn messages_reply(&self, payload: &Value) -> Result<Value, HostError> {
+        let cursor_id = optional_u64_field(payload, "cursorId");
+        let cursor_time = optional_u64_field(payload, "cursorTime");
+        let page = self.source.messages_reply(cursor_id, cursor_time).await?;
+        Ok(self.messages_page_dto(&page))
+    }
+
+    async fn messages_at(&self, payload: &Value) -> Result<Value, HostError> {
+        let cursor_id = optional_u64_field(payload, "cursorId");
+        let cursor_time = optional_u64_field(payload, "cursorTime");
+        let page = self.source.messages_at(cursor_id, cursor_time).await?;
+        Ok(self.messages_page_dto(&page))
+    }
+
+    async fn messages_like(&self, payload: &Value) -> Result<Value, HostError> {
+        let cursor_id = optional_u64_field(payload, "cursorId");
+        let cursor_time = optional_u64_field(payload, "cursorTime");
+        let page = self.source.messages_like(cursor_id, cursor_time).await?;
+        Ok(self.messages_page_dto(&page))
+    }
+
+    async fn messages_system(&self, payload: &Value) -> Result<Value, HostError> {
+        let cursor = optional_u64_field(payload, "cursor")
+            .or_else(|| optional_u64_field(payload, "cursorId"));
+        let page = self.source.messages_system(cursor).await?;
+        Ok(self.messages_page_dto(&page))
+    }
+
+    fn messages_page_dto(&self, page: &MessagesPage) -> Value {
+        let items: Vec<Value> = page
+            .items
+            .iter()
+            .map(|item| self.message_item_dto(item))
+            .collect();
+        json!({
+            "items": items,
+            "cursorId": page.cursor_id,
+            "cursorTime": page.cursor_time,
+            "hasMore": page.has_more,
+        })
+    }
+
+    fn message_item_dto(&self, item: &MessageItem) -> Value {
+        let avatar = self.proxy_opt_image(item.actor_avatar_url.as_deref());
+        let target = item.target.as_ref().map(|t| {
+            let cover = self.proxy_opt_image(t.cover_url.as_deref());
+            json!({
+                "kind": t.kind,
+                "bvid": t.bvid,
+                "aid": t.aid,
+                "rpid": t.rpid,
+                "rootRpid": t.root_rpid,
+                "title": t.title,
+                "coverUrl": cover,
+                "coverResourceId": cover,
+                "uri": t.uri,
+            })
+        });
+        json!({
+            "id": item.id,
+            "kind": item.kind,
+            "actorMid": item.actor_mid,
+            "actorName": item.actor_name,
+            "actorAvatarUrl": avatar,
+            "actorAvatarResourceId": avatar,
+            "extraActorsCount": item.extra_actors_count,
+            "title": item.title,
+            "content": item.content,
+            "sourceExcerpt": item.source_excerpt,
+            "time": item.time,
+            "target": target,
+        })
+    }
+
+    fn load_blocklist(&self, store: &SqliteUserDataStore) -> Result<ContentBlocklist, HostError> {
+        let raw = store
+            .read_state(CONTENT_BLOCKLIST_STATE_KEY)
+            .map_err(|e| HostError::Storage(e.to_string()))?;
+        let Some(val) = raw else {
+            return Ok(ContentBlocklist::default());
+        };
+        Ok(serde_json::from_value::<ContentBlocklist>(val).unwrap_or_default())
+    }
+
+    fn save_blocklist(
+        &self,
+        store: &SqliteUserDataStore,
+        blocklist: &ContentBlocklist,
+    ) -> Result<(), HostError> {
+        let val = serde_json::to_value(blocklist)
+            .map_err(|e| HostError::Storage(e.to_string()))?;
+        store
+            .write_state(CONTENT_BLOCKLIST_STATE_KEY, &val)
+            .map_err(|e| HostError::Storage(e.to_string()))
+    }
+
+    fn blocklist_get(&self) -> Result<Value, HostError> {
+        let store = self.store.lock().expect("storage lock poisoned");
+        let list = self.load_blocklist(&store)?;
+        Ok(json!(list))
+    }
+
+    fn blocklist_add_keyword(&self, payload: &Value) -> Result<Value, HostError> {
+        let raw_pattern = string_field(payload, "pattern")?;
+        let is_regex = payload
+            .get("isRegex")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let pattern = validate_blocklist_pattern(raw_pattern, is_regex)?;
+        let store = self.store.lock().expect("storage lock poisoned");
+        let mut list = self.load_blocklist(&store)?;
+        let lower = pattern.to_lowercase();
+        if list
+            .keywords
+            .iter()
+            .any(|rule| rule.is_regex == is_regex && rule.pattern.to_lowercase() == lower)
+        {
+            return Ok(json!(list));
+        }
+        if list.keywords.len() >= MAX_BLOCKED_KEYWORDS {
+            return Err(HostError::InvalidInput(format!(
+                "blocked keywords limit reached (max {MAX_BLOCKED_KEYWORDS})"
+            )));
+        }
+        list.keywords.insert(
+            0,
+            BlockedKeywordRule {
+                id: Uuid::new_v4().to_string(),
+                pattern,
+                is_regex,
+                created_at: current_unix_secs(),
+            },
+        );
+        self.save_blocklist(&store, &list)?;
+        self.next_revision();
+        Ok(json!(list))
+    }
+
+    fn blocklist_remove_keyword(&self, payload: &Value) -> Result<Value, HostError> {
+        let id = string_field(payload, "id")?.trim();
+        if id.is_empty() {
+            return Err(HostError::InvalidPayload);
+        }
+        let store = self.store.lock().expect("storage lock poisoned");
+        let mut list = self.load_blocklist(&store)?;
+        let before = list.keywords.len();
+        list.keywords.retain(|rule| rule.id != id);
+        if list.keywords.len() != before {
+            self.save_blocklist(&store, &list)?;
+            self.next_revision();
+        }
+        Ok(json!(list))
+    }
+
+    fn blocklist_add_up(&self, payload: &Value) -> Result<Value, HostError> {
+        let mid = optional_string_or_u64(payload, "mid")
+            .ok_or(HostError::InvalidPayload)?;
+        let name = payload
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|v| v.chars().take(MAX_KEYWORD_LEN).collect::<String>())
+            .unwrap_or_else(|| format!("UP {mid}"));
+        let store = self.store.lock().expect("storage lock poisoned");
+        let mut list = self.load_blocklist(&store)?;
+        if let Some(existing) = list.ups.iter_mut().find(|u| u.mid == mid) {
+            if existing.name != name {
+                existing.name = name;
+                self.save_blocklist(&store, &list)?;
+                self.next_revision();
+            }
+            return Ok(json!(list));
+        }
+        if list.ups.len() >= MAX_BLOCKED_UPS {
+            return Err(HostError::InvalidInput(format!(
+                "blocked creators limit reached (max {MAX_BLOCKED_UPS})"
+            )));
+        }
+        list.ups.insert(
+            0,
+            BlockedUpRule {
+                mid,
+                name,
+                created_at: current_unix_secs(),
+            },
+        );
+        self.save_blocklist(&store, &list)?;
+        self.next_revision();
+        Ok(json!(list))
+    }
+
+    fn blocklist_remove_up(&self, payload: &Value) -> Result<Value, HostError> {
+        let mid = optional_string_or_u64(payload, "mid")
+            .ok_or(HostError::InvalidPayload)?;
+        let store = self.store.lock().expect("storage lock poisoned");
+        let mut list = self.load_blocklist(&store)?;
+        let before = list.ups.len();
+        list.ups.retain(|u| u.mid != mid);
+        if list.ups.len() != before {
+            self.save_blocklist(&store, &list)?;
+            self.next_revision();
+        }
+        Ok(json!(list))
     }
 
     async fn following_portal(&self) -> Result<Value, HostError> {
@@ -1626,6 +1928,211 @@ impl NativeHost {
             "pageSize": result.page_size,
             "total": result.total,
             "hasMore": result.has_more,
+        }))
+    }
+
+    async fn space_collections(&self, payload: &Value) -> Result<Value, HostError> {
+        let mid = optional_string_or_u64(payload, "mid").ok_or(HostError::InvalidPayload)?;
+        let page = optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32;
+        let page_size = optional_u64_field(payload, "pageSize")
+            .unwrap_or(20)
+            .clamp(1, 50) as u32;
+        let result = self.source.space_collections(&mid, page, page_size).await?;
+        let items: Vec<Value> = result
+            .items
+            .iter()
+            .map(|col| {
+                let cover = self.proxy_image(&col.cover_url);
+                json!({
+                    "kind": col.kind,
+                    "id": col.id,
+                    "mid": col.mid,
+                    "title": col.title,
+                    "coverUrl": cover,
+                    "coverResourceId": cover,
+                    "description": col.description,
+                    "total": col.total,
+                    "updatedAt": col.updated_at,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "items": items,
+            "page": result.page,
+            "pageSize": result.page_size,
+            "total": result.total,
+            "hasMore": result.has_more,
+        }))
+    }
+
+    async fn space_collection_archives(&self, payload: &Value) -> Result<Value, HostError> {
+        let mid = optional_string_or_u64(payload, "mid").ok_or(HostError::InvalidPayload)?;
+        let kind = payload
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| matches!(*v, "season" | "series"))
+            .ok_or(HostError::InvalidPayload)?;
+        let id = optional_u64_field(payload, "id")
+            .filter(|&v| v > 0)
+            .ok_or(HostError::InvalidPayload)?;
+        let page = optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32;
+        let page_size = optional_u64_field(payload, "pageSize")
+            .unwrap_or(20)
+            .clamp(1, 50) as u32;
+        let result = self
+            .source
+            .space_collection_archives(&mid, kind, id, page, page_size)
+            .await?;
+        self.remember_summaries(&result.items);
+        let items = result
+            .items
+            .iter()
+            .map(|item| self.video_summary_dto(item))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!({
+            "kind": result.kind,
+            "id": result.id,
+            "title": result.title,
+            "items": items,
+            "page": result.page,
+            "pageSize": result.page_size,
+            "total": result.total,
+            "hasMore": result.has_more,
+        }))
+    }
+
+    async fn space_dynamics(&self, payload: &Value) -> Result<Value, HostError> {
+        let mid = optional_string_or_u64(payload, "mid").ok_or(HostError::InvalidPayload)?;
+        let offset = payload
+            .get("offset")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let page = self.source.space_dynamics(&mid, offset).await?;
+        self.remember_dynamic_summaries(&page.items);
+        let items = page
+            .items
+            .iter()
+            .map(|item| self.dynamic_item_dto(item))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!({
+            "items": items,
+            "offset": page.offset,
+            "hasMore": page.has_more,
+        }))
+    }
+
+    fn remember_dynamic_summaries(&self, items: &[DynamicFeedItem]) {
+        let mut summaries = Vec::new();
+        for item in items {
+            if let Some(ref v) = item.video {
+                summaries.push(v.clone());
+            }
+            if let Some(ref orig) = item.orig
+                && let Some(ref v) = orig.video
+            {
+                summaries.push(v.clone());
+            }
+        }
+        if !summaries.is_empty() {
+            self.remember_summaries(&summaries);
+        }
+    }
+
+    fn dynamic_origin_dto(&self, orig: &DynamicOriginItem) -> Result<Value, HostError> {
+        let emotes: Vec<Value> = orig
+            .emotes
+            .iter()
+            .filter_map(|emote| {
+                let url = self.proxy_image(&emote.url);
+                let size = if emote.size == 2 { 2 } else { 1 };
+                (!url.is_empty()).then(|| json!({ "text": emote.text, "url": url, "size": size }))
+            })
+            .collect();
+        let images: Vec<Value> = orig
+            .images
+            .iter()
+            .filter_map(|img| {
+                let url = self.proxy_image(&img.url);
+                (!url.is_empty()).then(|| json!({
+                    "url": url,
+                    "width": img.width,
+                    "height": img.height,
+                }))
+            })
+            .collect();
+        let video = orig
+            .video
+            .as_ref()
+            .map(|v| self.video_summary_dto(v))
+            .transpose()?;
+        Ok(json!({
+            "deleted": orig.deleted,
+            "deletedReason": orig.deleted_reason,
+            "id": orig.id,
+            "kind": orig.kind,
+            "authorMid": orig.author_mid,
+            "authorName": orig.author_name,
+            "text": orig.text,
+            "emotes": emotes,
+            "video": video,
+            "images": images,
+        }))
+    }
+
+    fn dynamic_item_dto(&self, item: &DynamicFeedItem) -> Result<Value, HostError> {
+        let avatar = self.proxy_image(&item.author_avatar_url);
+        let emotes: Vec<Value> = item
+            .emotes
+            .iter()
+            .filter_map(|emote| {
+                let url = self.proxy_image(&emote.url);
+                let size = if emote.size == 2 { 2 } else { 1 };
+                (!url.is_empty()).then(|| json!({ "text": emote.text, "url": url, "size": size }))
+            })
+            .collect();
+        let images: Vec<Value> = item
+            .images
+            .iter()
+            .filter_map(|img| {
+                let url = self.proxy_image(&img.url);
+                (!url.is_empty()).then(|| json!({
+                    "url": url,
+                    "width": img.width,
+                    "height": img.height,
+                }))
+            })
+            .collect();
+        let video = item
+            .video
+            .as_ref()
+            .map(|v| self.video_summary_dto(v))
+            .transpose()?;
+        let orig = item
+            .orig
+            .as_deref()
+            .map(|inner| self.dynamic_origin_dto(inner))
+            .transpose()?;
+        Ok(json!({
+            "id": item.id,
+            "kind": item.kind,
+            "authorMid": item.author_mid,
+            "authorName": item.author_name,
+            "authorAvatarUrl": avatar,
+            "authorAvatarResourceId": avatar,
+            "pubTs": item.pub_ts,
+            "pubTimeLabel": item.pub_time_label,
+            "text": item.text,
+            "emotes": emotes,
+            "title": item.title,
+            "video": video,
+            "images": images,
+            "forwardCount": item.forward_count,
+            "commentCount": item.comment_count,
+            "likeCount": item.like_count,
+            "liked": item.liked,
+            "orig": orig,
         }))
     }
 
@@ -2461,6 +2968,21 @@ impl NativeHost {
                     if let Some(pref) = value.as_str().filter(|v| is_valid_audio_quality_pref(v)) {
                         settings.extra.insert(key.to_owned(), json!(pref));
                     }
+                } else if key == "danmaku" {
+                    if let Some(incoming) = value.as_object() {
+                        let mut merged = settings
+                            .extra
+                            .get("danmaku")
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        for (k, v) in incoming {
+                            merged.insert(k.clone(), v.clone());
+                        }
+                        settings
+                            .extra
+                            .insert(key.to_owned(), sanitize_danmaku_object(&merged));
+                    }
                 } else {
                     settings.extra.insert(key.to_owned(), value.clone());
                 }
@@ -2598,6 +3120,7 @@ const SETTINGS_FEATURE_DEFAULTS: &[(&str, bool)] = &[
     ("showFollowingNav", false),
     ("restoreQueueOnLaunch", false),
     ("showVideoChapters", false),
+    ("showMessagesNav", false),
 ];
 
 const SETTINGS_EXTRA_KEYS: &[&str] = &[
@@ -2624,6 +3147,7 @@ const SETTINGS_EXTRA_KEYS: &[&str] = &[
     "showResumePrompt",
     "showFollowingNav",
     "showVideoChapters",
+    "showMessagesNav",
 ];
 
 fn is_valid_feed_category(value: &str) -> bool {
@@ -2687,6 +3211,10 @@ fn settings_dto(settings: &AppSettings) -> Value {
             } else if key == "preferredAudioQuality" {
                 if let Some(pref) = value.as_str().filter(|v| is_valid_audio_quality_pref(v)) {
                     object.insert(key.to_owned(), json!(pref));
+                }
+            } else if key == "danmaku" {
+                if let Some(obj) = value.as_object() {
+                    object.insert(key.to_owned(), sanitize_danmaku_object(obj));
                 }
             } else {
                 object.insert(key.to_owned(), value.clone());
@@ -2925,3 +3453,205 @@ fn parse_local_lyrics_cue_array(value: &Value) -> Result<Vec<SubtitleCue>, HostE
     }
     Ok(cues)
 }
+
+const CONTENT_BLOCKLIST_STATE_KEY: &str = "content_blocklist_v1";
+const MAX_BLOCKED_KEYWORDS: usize = 200;
+const MAX_BLOCKED_UPS: usize = 200;
+const MAX_KEYWORD_LEN: usize = 80;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BlockedKeywordRule {
+    id: String,
+    pattern: String,
+    #[serde(default)]
+    is_regex: bool,
+    #[serde(default)]
+    created_at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BlockedUpRule {
+    mid: String,
+    name: String,
+    #[serde(default)]
+    created_at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ContentBlocklist {
+    #[serde(default)]
+    keywords: Vec<BlockedKeywordRule>,
+    #[serde(default)]
+    ups: Vec<BlockedUpRule>,
+}
+
+fn current_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn sanitize_danmaku_object(raw: &serde_json::Map<String, Value>) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(v) = raw.get("enabled").and_then(Value::as_bool) {
+        out.insert("enabled".into(), json!(v));
+    }
+    if let Some(v) = raw.get("opacity").and_then(Value::as_f64).filter(|v| v.is_finite()) {
+        out.insert("opacity".into(), json!((v.clamp(0.2, 1.0) * 100.0).round() / 100.0));
+    }
+    if let Some(v) = raw.get("area").and_then(Value::as_f64).filter(|v| v.is_finite()) {
+        out.insert("area".into(), json!((v.clamp(0.25, 1.0) * 100.0).round() / 100.0));
+    }
+    if let Some(v) = raw.get("fontSize").and_then(Value::as_f64).filter(|v| v.is_finite()) {
+        out.insert("fontSize".into(), json!((v.clamp(14.0, 28.0) * 10.0).round() / 10.0));
+    }
+    if let Some(v) = raw.get("speed").and_then(Value::as_f64).filter(|v| v.is_finite()) {
+        out.insert("speed".into(), json!((v.clamp(0.6, 1.6) * 100.0).round() / 100.0));
+    }
+    for key in ["blockTop", "blockBottom", "blockScroll"] {
+        if let Some(v) = raw.get(key).and_then(Value::as_bool) {
+            out.insert(key.into(), json!(v));
+        }
+    }
+    let prevent_overlap = raw
+        .get("preventOverlap")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    out.insert("preventOverlap".into(), json!(prevent_overlap));
+    Value::Object(out)
+}
+
+fn validate_blocklist_pattern(raw: &str, is_regex: bool) -> Result<String, HostError> {
+    let pattern = raw.trim();
+    if pattern.is_empty() {
+        return Err(HostError::InvalidInput("keyword pattern cannot be empty".into()));
+    }
+    if pattern.chars().count() > MAX_KEYWORD_LEN {
+        return Err(HostError::InvalidInput(format!(
+            "keyword pattern exceeds max length ({MAX_KEYWORD_LEN})"
+        )));
+    }
+    if !is_regex {
+        return Ok(pattern.to_owned());
+    }
+    validate_safe_regex(pattern)?;
+    Ok(pattern.to_owned())
+}
+
+fn validate_safe_regex(pattern: &str) -> Result<(), HostError> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let len = chars.len();
+    let mut i = 0;
+    let mut in_class = false;
+    let mut group_has_quantifier: Vec<bool> = Vec::new();
+
+    while i < len {
+        let ch = chars[i];
+        if ch == '\\' {
+            if i + 1 >= len {
+                return Err(HostError::InvalidInput(
+                    "regex has trailing backslash".into(),
+                ));
+            }
+            let next = chars[i + 1];
+            if !in_class && ('1'..='9').contains(&next) {
+                return Err(HostError::InvalidInput(
+                    "regex backreferences (\\1-\\9) are not allowed".into(),
+                ));
+            }
+            i += 2;
+            continue;
+        }
+        if in_class {
+            if ch == ']' {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '[' => {
+                in_class = true;
+                i += 1;
+            }
+            '(' => {
+                if i + 1 < len && matches!(chars[i + 1], '+' | '*' | '{') {
+                    return Err(HostError::InvalidInput(
+                        "regex quantifier cannot follow group opener".into(),
+                    ));
+                }
+                if i + 2 < len && chars[i + 1] == '?' {
+                    let lookahead = matches!(chars[i + 2], '=' | '!');
+                    let lookbehind = i + 3 < len
+                        && chars[i + 2] == '<'
+                        && matches!(chars[i + 3], '=' | '!');
+                    if lookahead || lookbehind {
+                        return Err(HostError::InvalidInput(
+                            "regex lookarounds are not allowed".into(),
+                        ));
+                    }
+                }
+                group_has_quantifier.push(false);
+                i += 1;
+            }
+            ')' => {
+                let Some(inner_quant) = group_has_quantifier.pop() else {
+                    return Err(HostError::InvalidInput(
+                        "regex has unmatched closing parenthesis".into(),
+                    ));
+                };
+                if i + 1 < len && matches!(chars[i + 1], '+' | '*' | '{') {
+                    return Err(HostError::InvalidInput(
+                        "regex group quantifiers ()+ / ()* / (){} are not allowed".into(),
+                    ));
+                }
+                if inner_quant
+                    && let Some(parent) = group_has_quantifier.last_mut()
+                {
+                    *parent = true;
+                }
+                i += 1;
+            }
+            '+' | '*' => {
+                if i + 1 < len && matches!(chars[i + 1], '+' | '*' | '{') {
+                    return Err(HostError::InvalidInput(
+                        "regex nested quantifiers are not allowed".into(),
+                    ));
+                }
+                if let Some(top) = group_has_quantifier.last_mut() {
+                    *top = true;
+                }
+                i += 1;
+            }
+            '}' => {
+                if i + 1 < len && matches!(chars[i + 1], '+' | '*' | '?' | '{') {
+                    return Err(HostError::InvalidInput(
+                        "regex quantifier after {n,m} is not allowed".into(),
+                    ));
+                }
+                if let Some(top) = group_has_quantifier.last_mut() {
+                    *top = true;
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    if in_class {
+        return Err(HostError::InvalidInput(
+            "regex has unclosed character class".into(),
+        ));
+    }
+    if !group_has_quantifier.is_empty() {
+        return Err(HostError::InvalidInput(
+            "regex has unclosed parenthesis".into(),
+        ));
+    }
+    Ok(())
+}
+

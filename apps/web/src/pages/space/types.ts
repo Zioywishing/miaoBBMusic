@@ -1,4 +1,7 @@
+import type { DynamicFeedItem, SpaceCollectionKind } from '@/types/dynamic'
 import type { SpaceVideoOrder } from '@/types/space'
+
+export type SpaceTab = 'videos' | 'collections' | 'dynamics'
 
 export interface SpaceProfileView {
   mid: string
@@ -23,16 +26,44 @@ export interface SpaceVideoView {
   durationLabel: string
   playCountLabel: string
   danmakuLabel?: string
+  pubdateLabel?: string
+}
+
+export interface SpaceCollectionCardView {
+  kind: SpaceCollectionKind
+  id: number
+  mid: string
+  title: string
+  coverUrl: string
+  description: string
+  total: number
+  updatedLabel: string
+}
+
+export interface SpaceCollectionDetailView {
+  kind: SpaceCollectionKind
+  id: number
+  title: string
+  description: string
+  total: number
+  status: 'loading' | 'ready' | 'empty' | 'error'
+  items: SpaceVideoView[]
+  hasMore: boolean
+  loadingMore: boolean
+  error: string | null
 }
 
 export interface SpacePageViewModel {
   mid: string
+  activeTab: SpaceTab
   profileStatus: 'loading' | 'ready' | 'error'
   profile: SpaceProfileView | null
   profileError: string | null
   followPending: boolean
   followMessage: string
   followRequiresLogin: boolean
+  isBlocked: boolean
+  unblockPending: boolean
   order: SpaceVideoOrder
   keyword: string
   videosStatus: 'loading' | 'ready' | 'empty' | 'error'
@@ -42,4 +73,19 @@ export interface SpacePageViewModel {
   loadingMore: boolean
   videosError: string | null
   videosRequireLogin: boolean
+  collectionsStatus: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
+  collections: SpaceCollectionCardView[]
+  collectionsHasMore: boolean
+  collectionsLoadingMore: boolean
+  collectionsError: string | null
+  activeCollection: SpaceCollectionDetailView | null
+  collectionFeedback: string
+  dynamicsStatus: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
+  dynamics: DynamicFeedItem[]
+  dynamicsHasMore: boolean
+  dynamicsLoadingMore: boolean
+  dynamicsRefreshing: boolean
+  dynamicsError: string | null
+  likingDynamicIds: ReadonlySet<string>
+  dynamicFeedback: string
 }

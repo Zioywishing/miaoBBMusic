@@ -9,7 +9,8 @@ import { useFollowingPage } from '@/pages/following/hooks/useFollowingPage'
 import { NativeServices } from '@/services/NativeServices'
 import { useAuthStore } from '@/stores/auth'
 import { useMediaStore } from '@/stores/media'
-import type { FollowingFeedPageModel } from '@/types/following'
+import { AppError } from '@/types/app'
+import type { RichFollowingFeedPageModel } from '@/types/dynamic'
 
 async function setup() {
   const services = new NativeServices(new MockNativeTransport({ jobTickMs: 1 }), mockWebPipeline)
@@ -22,24 +23,41 @@ describe('FollowingPage', () => {
     setActivePinia(createPinia())
   })
 
-  it('loads portal UPs and feed, filters by UP with race guard, toggles back to all, and paginates', async () => {
+  it('loads portal UPs and rich dynamics across 全部/视频/图文, filters by UP with race guard, toggles back to all, and paginates', async () => {
     const services = await setup()
-    const visited: string[] = []
-    const page = useFollowingPage(services, (path) => visited.push(path))
+    const visited: Array<string | { path: string; query?: Record<string, string> }> = []
+    const page = useFollowingPage(services, (to) => visited.push(to))
 
     await page.actions.ensureLoaded()
     expect(page.vm.value.loggedIn).toBe(true)
+    expect(page.vm.value.feedType).toBe('all')
     expect(page.vm.value.ups).toHaveLength(3)
-    expect(page.vm.value.videos).toHaveLength(6)
+    expect(page.vm.value.dynamics).toHaveLength(6)
     expect(page.vm.value.hasMore).toBe(true)
 
+    // Paginate rich dynamics
+    await page.actions.loadMore()
+    expect(page.vm.value.dynamics).toHaveLength(7)
+    expect(page.vm.value.hasMore).toBe(false)
+
+    // Switch to 视频 tab -> pure video feed with pagination
+    await page.actions.selectFeedType('video')
+    expect(page.vm.value.feedType).toBe('video')
+    expect(page.vm.value.videos).toHaveLength(6)
+    expect(page.vm.value.hasMore).toBe(true)
     await page.actions.loadMore()
     expect(page.vm.value.videos).toHaveLength(12)
     expect(page.vm.value.hasMore).toBe(false)
 
+    // Switch to 图文 tab -> only draw/word items
+    await page.actions.selectFeedType('draw')
+    expect(page.vm.value.dynamics.length).toBeGreaterThan(0)
+    expect(page.vm.value.dynamics.every((item) => item.kind === 'draw' || item.kind === 'word')).toBe(true)
+
     // Race guard on rapid UP switch
-    let resolveFirst!: (page: FollowingFeedPageModel) => void
-    let resolveSecond!: (page: FollowingFeedPageModel) => void
+    await page.actions.selectFeedType('video')
+    let resolveFirst!: (page: RichFollowingFeedPageModel) => void
+    let resolveSecond!: (page: RichFollowingFeedPageModel) => void
     vi.spyOn(services.following, 'feed')
       .mockImplementationOnce(() => new Promise((r) => { resolveFirst = r }))
       .mockImplementationOnce(() => new Promise((r) => { resolveSecond = r }))
@@ -63,6 +81,7 @@ describe('FollowingPage', () => {
         pubTs: 1_710_000_000,
         pubTimeLabel: '1小时前',
       }],
+      dynamics: [],
       offset: '',
       hasMore: false,
     })
@@ -85,6 +104,7 @@ describe('FollowingPage', () => {
         pubTs: 1_710_000_000,
         pubTimeLabel: '2小时前',
       }],
+      dynamics: [],
       offset: '',
       hasMore: false,
     })
@@ -101,11 +121,52 @@ describe('FollowingPage', () => {
     expect(page.vm.value.selectedMid).toBeNull()
   })
 
-  it('shows guest CTA when anonymous and renders zero retro buttons when authenticated', async () => {
+  it('renders all 4 dynamic types (av/draw+Lightbox/forward+deleted/word) and handles optimistic like + rollback', async () => {
+    const services = await setup()
+    const visited: Array<string | { path: string; query?: Record<string, string> }> = []
+    const page = useFollowingPage(services, (to) => visited.push(to))
+    await page.actions.ensureLoaded()
+
+    // Optimistic like + rollback
+    const target = page.vm.value.dynamics[0]!
+    const baseLikes = target.likeCount
+    await page.actions.toggleLike(target)
+    expect(page.vm.value.dynamics[0]!.liked).toBe(true)
+    expect(page.vm.value.dynamics[0]!.likeCount).toBe(baseLikes + 1)
+
+    vi.spyOn(services.dynamic, 'like').mockRejectedValueOnce(new AppError('NETWORK_ERROR', true))
+    await page.actions.toggleLike(page.vm.value.dynamics[0]!)
+    expect(page.vm.value.dynamics[0]!.liked).toBe(true)
+    expect(page.vm.value.dynamics[0]!.likeCount).toBe(baseLikes + 1)
+    expect(page.vm.value.likeFeedback).toBe('点赞失败，请重试')
+
+    const wrapper = mount(FollowingPageView, {
+      global: { plugins: [createPinia()] },
+      props: { model: page.vm.value },
+      attachTo: document.body,
+    })
+    try {
+      // All 4 dynamic kinds rendered, including deleted forward copy
+      expect(wrapper.find('[data-testid="dynamic-feed-list"]').exists()).toBe(true)
+      expect(wrapper.text()).toContain('原动态已被作者删除')
+      expect(wrapper.text()).not.toContain('换一换')
+      expect(wrapper.text()).not.toContain('加载更多')
+
+      // Click draw image -> opens shared Lightbox!
+      const drawBtn = wrapper.find('.grid-image-btn')
+      expect(drawBtn.exists()).toBe(true)
+      await drawBtn.trigger('click')
+      expect(document.body.querySelector('[data-testid="dynamic-lightbox"]')).not.toBeNull()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('shows guest CTA when anonymous and renders zero retro buttons in video grid mode', async () => {
     const services = await setup()
     useAuthStore().replace('anonymous', null)
-    const visited: string[] = []
-    const page = useFollowingPage(services, (path) => visited.push(path))
+    const visited: Array<string | { path: string; query?: Record<string, string> }> = []
+    const page = useFollowingPage(services, (to) => visited.push(to))
     await page.actions.ensureLoaded()
 
     const guestWrapper = mount(FollowingPageView, {
@@ -125,6 +186,7 @@ describe('FollowingPage', () => {
           ups: [{ mid: '10001', name: '音乐现场', avatarUrl: 'mock-avatar-1', initial: '音', hasUpdate: true }],
           selectedMid: null,
           selectedUpName: '',
+          feedType: 'video',
           status: 'ready',
           videos: [{
             dynamicId: 'dyn-1',
@@ -137,11 +199,14 @@ describe('FollowingPage', () => {
             playCountLabel: '12.3万',
             pubTimeLabel: '20分钟前',
           }],
+          dynamics: [],
           hasMore: true,
           refreshing: false,
           loadingMore: false,
           errorMessage: null,
           loadMoreError: null,
+          likingIds: new Set<string>(),
+          likeFeedback: '',
         },
       },
     })
@@ -149,8 +214,9 @@ describe('FollowingPage', () => {
     expect(readyWrapper.text()).not.toContain('换一换')
     expect(readyWrapper.text()).not.toContain('加载更多')
     expect(readyWrapper.text()).toContain('20分钟前')
-    expect(readyWrapper.findAll('[role="tab"]')).toHaveLength(2)
-    await readyWrapper.findAll('[role="tab"]')[1]!.trigger('click')
+    const upTabs = readyWrapper.findAll('.up-strip [role="tab"]')
+    expect(upTabs).toHaveLength(2)
+    await upTabs[1]!.trigger('click')
     expect(readyWrapper.emitted('selectUp')?.[0]).toEqual(['10001'])
     readyWrapper.unmount()
   })

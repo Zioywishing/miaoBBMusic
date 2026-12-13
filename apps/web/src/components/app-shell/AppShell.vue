@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { Bookmark, Clock, Home, Play, Radio, Search, Settings, User, X } from '@lucide/vue'
+import { Bell, Bookmark, Clock, Home, Play, Radio, Search, Settings, User, X } from '@lucide/vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { useSettingsStore } from '@/stores/settings'
 import type { MobileNavPosition } from '@/types/app'
@@ -15,6 +15,7 @@ const props = withDefaults(defineProps<{
   userId?: string
   mobileNavPosition?: MobileNavPosition
   sessionExpired?: boolean
+  unreadMessagesCount?: number
 }>(), {
   hasPlayer: false,
   miniPlayerVisible: false,
@@ -25,6 +26,7 @@ const props = withDefaults(defineProps<{
   userId: '',
   mobileNavPosition: 'auto',
   sessionExpired: false,
+  unreadMessagesCount: 0,
 })
 
 const emit = defineEmits<{
@@ -64,6 +66,7 @@ const mobileTitle = computed(() => {
   if (route.path === '/search') return '搜索'
   if (route.path === '/history') return '历史'
   if (route.path === '/favorites') return '收藏'
+  if (route.path === '/messages') return '消息'
   if (route.path === '/settings') return '设置'
   if (route.path === '/plugins') return '扩展插件'
   if (route.path.startsWith('/space/')) return 'UP 主空间'
@@ -155,6 +158,23 @@ function onFollowingClick() {
             <span class="auth-dot" aria-hidden="true" />
           </span>
           <User v-else aria-hidden="true" />
+        </RouterLink>
+        <RouterLink
+          v-if="settingsStore.showMessagesNav"
+          to="/messages"
+          class="icon-link messages-link"
+          :aria-label="unreadMessagesCount > 0 ? '消息中心（有新消息）' : '消息中心'"
+          data-testid="topbar-messages-link"
+        >
+          <span class="messages-icon-wrap">
+            <Bell aria-hidden="true" />
+            <span
+              v-if="unreadMessagesCount > 0"
+              class="messages-unread-dot"
+              data-testid="messages-unread-dot"
+              aria-hidden="true"
+            />
+          </span>
         </RouterLink>
         <RouterLink to="/settings" class="icon-link" aria-label="设置"><Settings /></RouterLink>
       </div>
@@ -283,6 +303,8 @@ function onFollowingClick() {
 .auth-avatar img { display: block; width: 100%; height: 100%; border-radius: 50%; object-fit: cover; }
 .auth-initial { font-size: .68rem; font-weight: 600; line-height: 1; }
 .auth-dot { position: absolute; right: -1px; bottom: -1px; width: 5px; height: 5px; border-radius: 50%; background: var(--ink); border: 1px solid var(--surface); }
+.messages-icon-wrap { position: relative; display: grid; place-items: center; }
+.messages-unread-dot { position: absolute; top: -1px; right: -1px; width: 5px; height: 5px; border-radius: 50%; background: var(--ink); }
 .session-expiry-banner {
   background: var(--soft);
   border-top: 1px solid var(--line);
@@ -452,7 +474,8 @@ function onFollowingClick() {
 @media (max-width: 420px) {
   .shell.nav-mode-top .topbar { padding: 0 .75rem; gap: .4rem; }
   .shell.nav-mode-top .auth-link { display: none; }
-  .shell.nav-mode-top .top-nav { gap: .35rem; }
+  .shell.nav-mode-top .top-nav { gap: .35rem; overflow-x: auto; scrollbar-width: none; }
+  .shell.nav-mode-top .top-nav::-webkit-scrollbar { display: none; }
   .shell.nav-mode-top .top-nav a { font-size: .8rem; min-width: 2.25rem; min-height: 2.75rem; padding: .5rem .25rem; }
 }
 @media (max-width: 360px) {

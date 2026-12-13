@@ -5,6 +5,8 @@ import { MockNativeTransport } from '@test/MockNativeTransport'
 import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
 import { NativeServices } from '@/services/NativeServices'
 import { useAuthStore } from '@/stores/auth'
+import { useBlocklistStore } from '@/stores/blocklist'
+import { useMessagesStore } from '@/stores/messages'
 import { useFavoriteStore } from '@/stores/favorites'
 import { usePlayerStore } from '@/stores/player'
 import { useQueueStore } from '@/stores/queue'
@@ -24,7 +26,9 @@ describe('useAppBootstrap', () => {
     expect(bootstrap.ready.value).toBe(true)
     expect(useAuthStore().user?.displayName).toBe('喵春')
     expect(useFavoriteStore().tree.nodes).toHaveLength(2)
-    expect(request.mock.calls.map(([method]) => method)).toEqual(['system.handshake', 'app.getCoreSnapshot'])
+    expect(request.mock.calls.map(([method]) => method)).toEqual(['system.handshake', 'app.getCoreSnapshot', 'blocklist.get'])
+    expect(useBlocklistStore().loaded).toBe(true)
+    expect(useMessagesStore().totalUnread).toBe(0)
     expect(useSettingsStore().settings.resumePlayback).toBe(true)
   })
 
@@ -100,5 +104,30 @@ describe('useAppBootstrap', () => {
     await bootstrap.refresh()
     expect(request.mock.calls.map(([method]) => method)).not.toContain('queue.getSaved')
     bootstrap.stop()
+  })
+
+  it('calls messages.unread STRICTLY ONLY when showMessagesNav is true and user is authenticated (Sprint 12 Law 5)', async () => {
+    // Default showMessagesNav: false -> 0 messages.unread RPCs
+    const transportOff = new MockNativeTransport()
+    const requestOff = vi.spyOn(transportOff, 'request')
+    const servicesOff = new NativeServices(transportOff, mockWebPipeline)
+    const bootOff = useAppBootstrap(servicesOff)
+    await bootOff.start()
+    expect(requestOff.mock.calls.map(([m]) => m)).not.toContain('messages.unread')
+    expect(useMessagesStore().totalUnread).toBe(0)
+    bootOff.stop()
+
+    // Opt-in showMessagesNav: true + authenticated -> hydrates unread count once
+    const transportOn = new MockNativeTransport()
+    const servicesOn = new NativeServices(transportOn, mockWebPipeline)
+    await servicesOn.settings.update({ showMessagesNav: true })
+
+    setActivePinia(createPinia())
+    const requestOn = vi.spyOn(transportOn, 'request')
+    const bootOn = useAppBootstrap(servicesOn)
+    await bootOn.start()
+    expect(requestOn.mock.calls.map(([m]) => m)).toContain('messages.unread')
+    expect(useMessagesStore().totalUnread).toBeGreaterThan(0)
+    bootOn.stop()
   })
 })

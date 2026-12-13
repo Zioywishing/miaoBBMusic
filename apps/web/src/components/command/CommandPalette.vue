@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Compon
 import { useRoute, useRouter } from 'vue-router'
 import {
   ArrowUpRight,
+  Bell,
   Captions,
   Flame,
   Clock,
@@ -66,6 +67,7 @@ const ICONS: Record<CommandIconKey, Component> = {
   keyboard: Keyboard,
   sliders: SlidersHorizontal,
   info: Info,
+  bell: Bell,
 }
 
 const props = withDefaults(

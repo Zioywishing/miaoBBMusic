@@ -36,6 +36,9 @@ export interface TileMenuToast {
   id: number
   message: string
   needsLogin: boolean
+  actionLabel?: string
+  onAction?: (() => void) | null
+  durationMs?: number
 }
 
 let toastSeq = 0
@@ -97,12 +100,25 @@ export const useTileMenuStore = defineStore('tileMenu', {
         anchor.focus({ preventScroll: true })
       }
     },
-    showToast(message: string, options?: { needsLogin?: boolean }) {
+    showToast(
+      message: string,
+      options?: {
+        needsLogin?: boolean
+        actionLabel?: string
+        onAction?: (() => void) | null
+        durationMs?: number
+      },
+    ) {
       toastSeq += 1
       this.toast = {
         id: toastSeq,
         message,
         needsLogin: Boolean(options?.needsLogin),
+        ...(options?.actionLabel ? { actionLabel: options.actionLabel } : {}),
+        ...(options?.onAction ? { onAction: markRaw(options.onAction) } : {}),
+        ...(typeof options?.durationMs === 'number' && options.durationMs > 0
+          ? { durationMs: options.durationMs }
+          : {}),
       }
     },
     clearToast(id?: number) {

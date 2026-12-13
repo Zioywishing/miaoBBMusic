@@ -2,6 +2,7 @@ import { computed, getCurrentInstance, onBeforeUnmount, ref } from 'vue'
 import { openTextFile, saveTextFile } from '@/hybrid/FileTransfer'
 import type { NativeServices } from '@/services/NativeServices'
 import { useAuthStore } from '@/stores/auth'
+import { useBlocklistStore } from '@/stores/blocklist'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { useStorageStore } from '@/stores/storage'
@@ -16,6 +17,7 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
   const subtitlesStore = useSubtitlesStore()
   const busy = ref(false)
   const authStore = useAuthStore()
+  const blocklistStore = useBlocklistStore()
   const storageStore = useStorageStore()
   const message = ref('')
   const loaded = ref(false)
@@ -208,6 +210,9 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
       try {
         const result = await services.cache.clear()
         storageStore.replace(await services.storage.usage())
+      if (!blocklistStore.loaded && typeof services.blocklist?.get === 'function') {
+        void services.blocklist.get().then((data) => blocklistStore.hydrate(data)).catch(() => undefined)
+      }
         loaded.value = true
         message.value = `已清理 ${Math.round(result.clearedBytes / 1_000_000)} MB 缓存`
         return result.clearedBytes
@@ -358,6 +363,7 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
         showCommentBadges: s.showCommentBadges,
         showResumePrompt: s.showResumePrompt,
         showFollowingNav: s.showFollowingNav,
+        showMessagesNav: s.showMessagesNav,
         mobileNavPosition: s.mobileNavPosition,
         preferredVideoQuality: s.preferredVideoQuality,
         preferredAudioQuality: s.preferredAudioQuality,

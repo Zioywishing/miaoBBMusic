@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { routeLocationKey } from 'vue-router'
 import { ArrowLeft, Clock, X } from '@lucide/vue'
 import CommentSection from '@/components/comments/CommentSection.vue'
 import { parseCommentRichText } from '@/components/comments/richText'
@@ -16,6 +17,7 @@ import RelatedVideosList from '@/components/video/RelatedVideosList.vue'
 import VideoInteractBar from '@/components/video/VideoInteractBar.vue'
 import WatchQueuePanel from '@/components/video/WatchQueuePanel.vue'
 import type { FavoriteFolderOption, VideoDetailViewModel } from '@/pages/video-detail/types'
+import { useBlocklistStore } from '@/stores/blocklist'
 import { useCommentsStore } from '@/stores/comments'
 import type { MediaPreview } from '@/stores/media'
 import { useQueueStore } from '@/stores/queue'
@@ -96,7 +98,9 @@ const emit = defineEmits<{
   relationChange: [relation: VideoRelationModel, stats: VideoStatsModel | null]
 }>()
 
+const blocklistStore = useBlocklistStore()
 const commentsStore = useCommentsStore()
+const route = inject(routeLocationKey, null)
 const queueStore = useQueueStore()
 const settingsStore = useSettingsStore()
 const subtitlesStore = useSubtitlesStore()
@@ -144,14 +148,8 @@ onBeforeUnmount(() => {
   emit('stageHostChange', null)
 })
 
-watch(
-  () => props.videoId,
-  () => {
-    mobileTab.value = 'info'
-    desktopSideTab.value = resolveDefaultDesktopTab()
-    descriptionOpen.value = false
-    tagsRequestedForVideo.value = false
-  },
+const filteredRelated = computed(() =>
+  props.related.filter((item) => !blocklistStore.isVideoBlocked(item)),
 )
 
 const presentation = computed(
@@ -352,6 +350,44 @@ watch(
   },
   { immediate: true },
 )
+
+function applyTabQuery(tabValue: unknown, shouldScroll = true) {
+  const raw = Array.isArray(tabValue) ? tabValue[0] : tabValue
+  if (raw !== 'comments' || !showComments.value) return
+  desktopSideTab.value = 'comments'
+  mobileTab.value = 'comments'
+  if (!shouldScroll) return
+  void nextTick(() => {
+    if (typeof document === 'undefined') return
+    const commentEl = document.querySelector<HTMLElement>('.detail-page .comment-section')
+    if (!commentEl || typeof commentEl.scrollIntoView !== 'function') return
+    const reduced =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    commentEl.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' })
+  })
+}
+
+watch(
+  () => props.videoId,
+  () => {
+    const rawTab = route?.query?.tab
+    const wantComments = (Array.isArray(rawTab) ? rawTab[0] : rawTab) === 'comments' && showComments.value
+    mobileTab.value = wantComments ? 'comments' : 'info'
+    desktopSideTab.value = wantComments ? 'comments' : resolveDefaultDesktopTab()
+    descriptionOpen.value = false
+    tagsRequestedForVideo.value = false
+  },
+)
+
+if (route) {
+  watch(
+    () => route.query.tab,
+    (tabValue) => applyTabQuery(tabValue, true),
+    { immediate: true },
+  )
+}
 
 function formatCompactTabCount(count: number): string {
   if (count >= 10_000) return `${(count / 10_000).toFixed(1).replace(/\.0$/, '')}万`
@@ -619,7 +655,7 @@ function handleTimestampSeek(ms: number) {
 
             <RelatedVideosList
               v-if="showRelated"
-              :items="related"
+              :items="filteredRelated"
               :status="relatedStatus"
               @retry="emit('retryRelated')"
               @open-video="emit('openVideo', $event)"
@@ -736,7 +772,7 @@ function handleTimestampSeek(ms: number) {
 
             <RelatedVideosList
               v-if="showRelated"
-              :items="related"
+              :items="filteredRelated"
               :status="relatedStatus"
               @retry="emit('retryRelated')"
               @open-video="emit('openVideo', $event)"

@@ -186,6 +186,7 @@ export type FeatureSwitchKey =
   | 'showFollowingNav'
   | 'restoreQueueOnLaunch'
   | 'showVideoChapters'
+  | 'showMessagesNav'
 
 export interface AppSettings {
   resumePlayback: boolean
@@ -213,6 +214,7 @@ export interface AppSettings {
   preferredAudioQuality: PreferredAudioQuality
   restoreQueueOnLaunch: boolean
   showVideoChapters: boolean
+  showMessagesNav: boolean
 }
 
 export type SettingsState = AppSettings
@@ -349,4 +351,37 @@ export interface VideoShotData {
 export interface VideoTag {
   tagId: number
   tagName: string
+}
+
+export type SpaceCollectionKind = 'season' | 'series'
+
+export interface SpaceCollectionSummary {
+  kind: SpaceCollectionKind
+  id: number
+  mid: string
+  title: string
+  coverUrl: string
+  coverId: string
+  description: string
+  total: number
+  updatedAt: number
+}
+
+export interface SpaceCollectionsPage {
+  items: SpaceCollectionSummary[]
+  page: number
+  pageSize: number
+  total: number
+  hasMore: boolean
+}
+
+export interface SpaceCollectionArchivesPage {
+  kind: SpaceCollectionKind
+  id: number
+  title: string
+  items: VideoCardModel[]
+  page: number
+  pageSize: number
+  total: number
+  hasMore: boolean
 }

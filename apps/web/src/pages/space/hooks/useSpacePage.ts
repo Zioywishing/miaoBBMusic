@@ -1,23 +1,40 @@
 import { computed, getCurrentInstance, isRef, onActivated, onBeforeUnmount, onDeactivated, ref, watch, type ComponentPublicInstance, type Ref } from 'vue'
+import type { DynamicVideoOpenPayload } from '@/components/dynamic/DynamicFeedCard.vue'
+import type {
+  SpaceCollectionCardView,
+  SpaceCollectionDetailView,
+  SpacePageViewModel,
+  SpaceProfileView,
+  SpaceTab,
+  SpaceVideoView,
+} from '@/pages/space/types'
 import type { NativeServices } from '@/services/NativeServices'
 import { useAuthStore } from '@/stores/auth'
-import { AppError, type VideoCardModel } from '@/types/app'
+import { useBlocklistStore } from '@/stores/blocklist'
+import { useMediaStore } from '@/stores/media'
+import { useQueueStore } from '@/stores/queue'
+import { AppError, type SpaceCollectionSummary, type VideoCardModel } from '@/types/app'
+import type { DynamicFeedItem } from '@/types/dynamic'
+import type { QueueItem } from '@/types/queue'
 import type { SpaceProfileModel, SpaceVideoOrder } from '@/types/space'
-import type { SpacePageViewModel, SpaceProfileView, SpaceVideoView } from '@/pages/space/types'
 
-export interface SpaceVideoItemView extends SpaceVideoView {
-  pubdateLabel?: string
-}
-
-export interface SpacePageViewModelWithDates extends Omit<SpacePageViewModel, 'videos'> {
-  videos: SpaceVideoItemView[]
-}
+export type SpaceVideoItemView = SpaceVideoView
+export type SpacePageViewModelWithDates = SpacePageViewModel
 
 const PAGE_SIZE = 20
 
-export function useSpacePage(services: NativeServices, midSource: string | Ref<string>, navigate: (path: string) => void) {
+export function useSpacePage(
+  services: NativeServices,
+  midSource: string | Ref<string>,
+  navigate: (to: string | { path: string; query?: Record<string, string> }) => void,
+) {
   const authStore = useAuthStore()
+  const blocklistStore = useBlocklistStore()
+  const mediaStore = useMediaStore()
+  const queueStore = useQueueStore()
   const midRef = isRef(midSource) ? midSource : ref(midSource)
+
+  const activeTab = ref<SpaceTab>('videos')
 
   const profileStatus = ref<'loading' | 'ready' | 'error'>('loading')
   const profile = ref<SpaceProfileModel | null>(null)
@@ -25,7 +42,9 @@ export function useSpacePage(services: NativeServices, midSource: string | Ref<s
   const followPending = ref(false)
   const followMessage = ref('')
   const followRequiresLogin = ref(false)
+  const unblockPending = ref(false)
 
+  // Tab 1: Videos
   const order = ref<SpaceVideoOrder>('pubdate')
   const keyword = ref('')
   const videosStatus = ref<'loading' | 'ready' | 'empty' | 'error'>('loading')
@@ -37,8 +56,43 @@ export function useSpacePage(services: NativeServices, midSource: string | Ref<s
   const videosError = ref<string | null>(null)
   const videosRequireLogin = ref(false)
 
+  // Tab 2: Collections (strictly lazy)
+  const collectionsStatus = ref<'idle' | 'loading' | 'ready' | 'empty' | 'error'>('idle')
+  const collections = ref<SpaceCollectionSummary[]>([])
+  const collectionsPage = ref(0)
+  const collectionsHasMore = ref(false)
+  const collectionsLoadingMore = ref(false)
+  const collectionsError = ref<string | null>(null)
+  let collectionsLoaded = false
+
+  // Collection drill-down
+  const activeCollectionMeta = ref<SpaceCollectionSummary | null>(null)
+  const collectionArchivesStatus = ref<'loading' | 'ready' | 'empty' | 'error'>('loading')
+  const collectionArchives = ref<VideoCardModel[]>([])
+  const collectionArchivesPage = ref(0)
+  const collectionArchivesTotal = ref(0)
+  const collectionArchivesHasMore = ref(false)
+  const collectionArchivesLoadingMore = ref(false)
+  const collectionArchivesError = ref<string | null>(null)
+  const collectionFeedback = ref('')
+
+  // Tab 3: Dynamics (strictly lazy)
+  const dynamicsStatus = ref<'idle' | 'loading' | 'ready' | 'empty' | 'error'>('idle')
+  const dynamics = ref<DynamicFeedItem[]>([])
+  const dynamicsOffset = ref('')
+  const dynamicsHasMore = ref(false)
+  const dynamicsLoadingMore = ref(false)
+  const dynamicsRefreshing = ref(false)
+  const dynamicsError = ref<string | null>(null)
+  const likingDynamicIds = ref<Set<string>>(new Set())
+  const dynamicFeedback = ref('')
+  let dynamicsLoaded = false
+
   let profileToken = 0
   let videosToken = 0
+  let collectionsToken = 0
+  let collectionArchivesToken = 0
+  let dynamicsToken = 0
   let observer: IntersectionObserver | null = null
   let trigger: Element | null = null
   let active = true
@@ -46,6 +100,41 @@ export function useSpacePage(services: NativeServices, midSource: string | Ref<s
   function disconnect() {
     observer?.disconnect()
     observer = null
+  }
+
+  function resetLazyTabs() {
+    collectionsToken++
+    collectionArchivesToken++
+    dynamicsToken++
+
+    collectionsStatus.value = 'idle'
+    collections.value = []
+    collectionsPage.value = 0
+    collectionsHasMore.value = false
+    collectionsLoadingMore.value = false
+    collectionsError.value = null
+    collectionsLoaded = false
+
+    activeCollectionMeta.value = null
+    collectionArchivesStatus.value = 'loading'
+    collectionArchives.value = []
+    collectionArchivesPage.value = 0
+    collectionArchivesTotal.value = 0
+    collectionArchivesHasMore.value = false
+    collectionArchivesLoadingMore.value = false
+    collectionArchivesError.value = null
+    collectionFeedback.value = ''
+
+    dynamicsStatus.value = 'idle'
+    dynamics.value = []
+    dynamicsOffset.value = ''
+    dynamicsHasMore.value = false
+    dynamicsLoadingMore.value = false
+    dynamicsRefreshing.value = false
+    dynamicsError.value = null
+    likingDynamicIds.value = new Set()
+    dynamicFeedback.value = ''
+    dynamicsLoaded = false
   }
 
   async function loadProfile() {
@@ -128,14 +217,270 @@ export function useSpacePage(services: NativeServices, midSource: string | Ref<s
     }
   }
 
+  async function loadCollections(append = false) {
+    const mid = midRef.value.trim()
+    if (!mid || typeof services.space?.collections !== 'function') return
+    if (append && (collectionsLoadingMore.value || !collectionsHasMore.value || collectionsStatus.value === 'loading')) return
+    const token = ++collectionsToken
+    const nextPage = append ? Math.max(1, collectionsPage.value) + 1 : 1
+    collectionsError.value = null
+
+    if (append) {
+      collectionsLoadingMore.value = true
+    } else {
+      collectionsStatus.value = 'loading'
+      collections.value = []
+      collectionsPage.value = 0
+      collectionsHasMore.value = false
+    }
+
+    try {
+      const result = await services.space.collections({
+        mid,
+        page: nextPage,
+        pageSize: PAGE_SIZE,
+      })
+      if (token !== collectionsToken || midRef.value.trim() !== mid) return
+      collectionsLoaded = true
+      if (append) {
+        const seen = new Set(collections.value.map((item) => `${item.kind}:${item.id}`))
+        collections.value = [
+          ...collections.value,
+          ...result.items.filter((item) => !seen.has(`${item.kind}:${item.id}`)),
+        ]
+      } else {
+        collections.value = [...result.items]
+      }
+      collectionsPage.value = result.page
+      collectionsHasMore.value = result.hasMore
+      collectionsStatus.value = collections.value.length > 0 ? 'ready' : 'empty'
+    } catch {
+      if (token !== collectionsToken || midRef.value.trim() !== mid) return
+      collectionsError.value = '暂时无法加载合集列表，请重试'
+      if (!append) {
+        collectionsStatus.value = 'error'
+      }
+    } finally {
+      if (token === collectionsToken) collectionsLoadingMore.value = false
+    }
+  }
+
+  async function loadCollectionArchives(append = false) {
+    const mid = midRef.value.trim()
+    const col = activeCollectionMeta.value
+    if (!mid || !col || typeof services.space?.collectionArchives !== 'function') return
+    if (append && (collectionArchivesLoadingMore.value || !collectionArchivesHasMore.value || collectionArchivesStatus.value === 'loading')) {
+      return
+    }
+    const token = ++collectionArchivesToken
+    const nextPage = append ? Math.max(1, collectionArchivesPage.value) + 1 : 1
+    collectionArchivesError.value = null
+
+    if (append) {
+      collectionArchivesLoadingMore.value = true
+    } else {
+      collectionArchivesStatus.value = 'loading'
+      collectionArchives.value = []
+      collectionArchivesPage.value = 0
+      collectionArchivesTotal.value = col.total
+      collectionArchivesHasMore.value = false
+    }
+
+    try {
+      const result = await services.space.collectionArchives({
+        mid,
+        kind: col.kind,
+        id: col.id,
+        page: nextPage,
+        pageSize: PAGE_SIZE,
+      })
+      if (token !== collectionArchivesToken || midRef.value.trim() !== mid) return
+      if (append) {
+        const seen = new Set(collectionArchives.value.map((item) => item.videoId))
+        collectionArchives.value = [
+          ...collectionArchives.value,
+          ...result.items.filter((item) => !seen.has(item.videoId)),
+        ]
+      } else {
+        collectionArchives.value = [...result.items]
+      }
+      collectionArchivesPage.value = result.page
+      collectionArchivesTotal.value = result.total || collectionArchives.value.length
+      collectionArchivesHasMore.value = result.hasMore
+      collectionArchivesStatus.value = collectionArchives.value.length > 0 ? 'ready' : 'empty'
+    } catch {
+      if (token !== collectionArchivesToken || midRef.value.trim() !== mid) return
+      collectionArchivesError.value = '暂时无法加载合集剧集，请重试'
+      if (!append) {
+        collectionArchivesStatus.value = 'error'
+      }
+    } finally {
+      if (token === collectionArchivesToken) collectionArchivesLoadingMore.value = false
+    }
+  }
+
+  async function loadDynamics(options: { append?: boolean; refresh?: boolean } = {}) {
+    const mid = midRef.value.trim()
+    if (!mid || typeof services.space?.dynamics !== 'function') return
+    const append = Boolean(options.append)
+    const refresh = Boolean(options.refresh)
+    if (append && (dynamicsLoadingMore.value || !dynamicsHasMore.value || dynamicsStatus.value === 'loading')) {
+      return
+    }
+    const token = ++dynamicsToken
+    dynamicsError.value = null
+
+    if (append) {
+      dynamicsLoadingMore.value = true
+    } else if (refresh && dynamics.value.length > 0) {
+      dynamicsRefreshing.value = true
+    } else {
+      dynamicsStatus.value = 'loading'
+      dynamics.value = []
+      dynamicsOffset.value = ''
+      dynamicsHasMore.value = false
+    }
+
+    try {
+      const result = await services.space.dynamics({
+        mid,
+        offset: append ? dynamicsOffset.value : '',
+      })
+      if (token !== dynamicsToken || midRef.value.trim() !== mid) return
+      dynamicsLoaded = true
+      if (append) {
+        const seen = new Set(dynamics.value.map((item) => item.id))
+        dynamics.value = [...dynamics.value, ...result.items.filter((item) => !seen.has(item.id))]
+      } else {
+        dynamics.value = [...result.items]
+      }
+      dynamicsOffset.value = result.offset
+      dynamicsHasMore.value = result.hasMore
+      dynamicsStatus.value = dynamics.value.length > 0 ? 'ready' : 'empty'
+    } catch {
+      if (token !== dynamicsToken || midRef.value.trim() !== mid) return
+      dynamicsError.value = '暂时无法加载 UP 主动态，请重试'
+      if (!append && dynamics.value.length === 0) {
+        dynamicsStatus.value = 'error'
+      }
+    } finally {
+      if (token === dynamicsToken) {
+        dynamicsLoadingMore.value = false
+        dynamicsRefreshing.value = false
+      }
+    }
+  }
+
+  function mapToQueueItems(items: VideoCardModel[]): QueueItem[] {
+    const fallbackAuthor = profile.value?.name ?? ''
+    return items.map((video) => ({
+      videoId: video.videoId,
+      partId: `${video.videoId}-part-1`,
+      title: video.title,
+      authorName: video.authorName || fallbackAuthor,
+      coverId: video.coverId,
+      durationMs: video.durationMs,
+    }))
+  }
+
   const actions = {
     async load() {
       followMessage.value = ''
       followRequiresLogin.value = false
       await Promise.all([loadProfile(), loadVideos(false)])
     },
+    setTab(tab: SpaceTab) {
+      if (activeTab.value === tab) return
+      activeTab.value = tab
+      if (tab === 'collections' && !collectionsLoaded && collectionsStatus.value !== 'loading') {
+        void loadCollections(false)
+      } else if (tab === 'dynamics' && !dynamicsLoaded && dynamicsStatus.value !== 'loading') {
+        void loadDynamics()
+      }
+    },
     retryProfile: loadProfile,
     retryVideos: () => loadVideos(false),
+    retryCollections: () => loadCollections(false),
+    loadMoreCollections: () => loadCollections(true),
+    openCollection(col: SpaceCollectionCardView) {
+      const found = collections.value.find((item) => item.kind === col.kind && item.id === col.id)
+      activeCollectionMeta.value = found ?? {
+        kind: col.kind,
+        id: col.id,
+        mid: col.mid,
+        title: col.title,
+        coverUrl: col.coverUrl,
+        coverId: col.coverUrl,
+        description: col.description,
+        total: col.total,
+        updatedAt: 0,
+      }
+      collectionFeedback.value = ''
+      void loadCollectionArchives(false)
+    },
+    closeCollection() {
+      collectionArchivesToken++
+      activeCollectionMeta.value = null
+      collectionFeedback.value = ''
+    },
+    retryCollectionArchives: () => loadCollectionArchives(false),
+    loadMoreCollectionArchives: () => loadCollectionArchives(true),
+    playAllCollection() {
+      const list = collectionArchives.value
+      if (list.length === 0) return
+      const queueItems = mapToQueueItems(list)
+      queueStore.setQueue(queueItems, 0)
+      const first = list[0]!
+      mediaStore.remember({
+        mediaKey: first.videoId,
+        title: first.title,
+        authorName: first.authorName || profile.value?.name || '',
+        coverUrl: first.coverId,
+      })
+      navigate(`/video/${encodeURIComponent(first.videoId)}`)
+    },
+    enqueueCollection() {
+      const list = collectionArchives.value
+      if (list.length === 0) return
+      queueStore.enqueueAll(mapToQueueItems(list))
+      collectionFeedback.value = `已将 ${list.length} 个视频加入播放队列`
+    },
+    refreshDynamics: () => loadDynamics({ refresh: true }),
+    retryDynamics: () => loadDynamics({ refresh: dynamics.value.length > 0 }),
+    loadMoreDynamics: () => loadDynamics({ append: true }),
+    async toggleDynamicLike(item: DynamicFeedItem) {
+      if (likingDynamicIds.value.has(item.id) || typeof services.dynamic?.like !== 'function') return
+      const prevLiked = item.liked
+      const prevCount = item.likeCount
+      const nextLiked = !prevLiked
+      const nextCount = Math.max(0, prevCount + (nextLiked ? 1 : -1))
+
+      const nextSet = new Set(likingDynamicIds.value)
+      nextSet.add(item.id)
+      likingDynamicIds.value = nextSet
+      dynamicFeedback.value = ''
+
+      dynamics.value = dynamics.value.map((entry) =>
+        entry.id === item.id ? { ...entry, liked: nextLiked, likeCount: nextCount } : entry,
+      )
+
+      try {
+        const res = await services.dynamic.like(item.id, nextLiked)
+        dynamics.value = dynamics.value.map((entry) =>
+          entry.id === item.id ? { ...entry, liked: res.liked } : entry,
+        )
+      } catch (error) {
+        dynamics.value = dynamics.value.map((entry) =>
+          entry.id === item.id ? { ...entry, liked: prevLiked, likeCount: prevCount } : entry,
+        )
+        const appError = error instanceof AppError ? error : new AppError('UNEXPECTED_ERROR', true)
+        dynamicFeedback.value = appError.code === 'AUTH_REQUIRED' ? '请先登录后再点赞' : '点赞失败，请重试'
+      } finally {
+        const done = new Set(likingDynamicIds.value)
+        done.delete(item.id)
+        likingDynamicIds.value = done
+      }
+    },
     async toggleFollow() {
       const current = profile.value
       if (!current || followPending.value) return
@@ -175,6 +520,17 @@ export function useSpacePage(services: NativeServices, midSource: string | Ref<s
         followPending.value = false
       }
     },
+    async unblockUp() {
+      const targetMid = (profile.value?.mid || midRef.value).trim()
+      if (!targetMid || unblockPending.value || typeof services.blocklist?.removeUp !== 'function') return
+      unblockPending.value = true
+      try {
+        const updated = await services.blocklist.removeUp(targetMid)
+        blocklistStore.replace(updated)
+      } finally {
+        unblockPending.value = false
+      }
+    },
     setOrder(nextOrder: SpaceVideoOrder) {
       if (order.value === nextOrder) return
       order.value = nextOrder
@@ -193,7 +549,37 @@ export function useSpacePage(services: NativeServices, midSource: string | Ref<s
     },
     loadMore: () => loadVideos(true),
     openVideo(videoId: string) {
-      navigate(`/video/${videoId}`)
+      const found =
+        videos.value.find((item) => item.videoId === videoId)
+        ?? collectionArchives.value.find((item) => item.videoId === videoId)
+      if (found) {
+        mediaStore.remember({
+          mediaKey: found.videoId,
+          title: found.title,
+          authorName: found.authorName || profile.value?.name || '',
+          coverUrl: found.coverId,
+        })
+      }
+      navigate(`/video/${encodeURIComponent(videoId)}`)
+    },
+    openDynamicVideo(payload: DynamicVideoOpenPayload) {
+      if (payload.coverUrl || payload.title) {
+        mediaStore.remember({
+          mediaKey: payload.videoId,
+          title: payload.title,
+          authorName: payload.authorName,
+          coverUrl: payload.coverUrl,
+        })
+      }
+      navigate(`/video/${encodeURIComponent(payload.videoId)}`)
+    },
+    openDynamicComments(videoId: string) {
+      navigate({ path: `/video/${encodeURIComponent(videoId)}`, query: { tab: 'comments' } })
+    },
+    openUser(mid: string) {
+      const trimmed = mid.trim()
+      if (!trimmed || trimmed === midRef.value.trim()) return
+      navigate(`/space/${encodeURIComponent(trimmed)}`)
     },
     goLogin() {
       navigate('/login')
@@ -213,9 +599,11 @@ export function useSpacePage(services: NativeServices, midSource: string | Ref<s
 
   watch(midRef, (nextMid, prevMid) => {
     if (nextMid !== prevMid) {
+      activeTab.value = 'videos'
       order.value = 'pubdate'
       keyword.value = ''
       profile.value = null
+      resetLazyTabs()
       void actions.load()
     }
   })
@@ -226,7 +614,7 @@ export function useSpacePage(services: NativeServices, midSource: string | Ref<s
     onBeforeUnmount(disconnect)
   }
 
-  const vm = computed<SpacePageViewModelWithDates>(() => {
+  const vm = computed<SpacePageViewModel>(() => {
     const p = profile.value
     const profileView: SpaceProfileView | null = p
       ? {
@@ -244,7 +632,7 @@ export function useSpacePage(services: NativeServices, midSource: string | Ref<s
         }
       : null
 
-    const videoViews: SpaceVideoItemView[] = videos.value.map((video) => ({
+    const mapVideoView = (video: VideoCardModel): SpaceVideoView => ({
       videoId: video.videoId,
       title: video.title,
       authorName: video.authorName || p?.name || '',
@@ -254,25 +642,69 @@ export function useSpacePage(services: NativeServices, midSource: string | Ref<s
       playCountLabel: formatCount(video.plays),
       danmakuLabel: typeof video.danmakuCount === 'number' && video.danmakuCount > 0 ? formatCount(video.danmakuCount) : undefined,
       pubdateLabel: formatPubdate(video.pubdate),
+    })
+
+    const collectionViews: SpaceCollectionCardView[] = collections.value.map((item) => ({
+      kind: item.kind,
+      id: item.id,
+      mid: item.mid,
+      title: item.title,
+      coverUrl: item.coverUrl,
+      description: item.description,
+      total: item.total,
+      updatedLabel: formatYearMonth(item.updatedAt),
     }))
+
+    const activeCollection: SpaceCollectionDetailView | null = activeCollectionMeta.value
+      ? {
+          kind: activeCollectionMeta.value.kind,
+          id: activeCollectionMeta.value.id,
+          title: activeCollectionMeta.value.title,
+          description: activeCollectionMeta.value.description,
+          total: collectionArchivesTotal.value || activeCollectionMeta.value.total,
+          status: collectionArchivesStatus.value,
+          items: collectionArchives.value.map(mapVideoView),
+          hasMore: collectionArchivesHasMore.value,
+          loadingMore: collectionArchivesLoadingMore.value,
+          error: collectionArchivesError.value,
+        }
+      : null
 
     return {
       mid: midRef.value,
+      activeTab: activeTab.value,
       profileStatus: profileStatus.value,
       profile: profileView,
       profileError: profileError.value,
       followPending: followPending.value,
       followMessage: followMessage.value,
       followRequiresLogin: followRequiresLogin.value,
+      isBlocked: blocklistStore.isUpBlocked(p?.mid || midRef.value),
+      unblockPending: unblockPending.value,
       order: order.value,
       keyword: keyword.value,
       videosStatus: videosStatus.value,
-      videos: videoViews,
+      videos: videos.value.map(mapVideoView),
       total: total.value,
       hasMore: hasMore.value,
       loadingMore: loadingMore.value,
       videosError: videosError.value,
       videosRequireLogin: videosRequireLogin.value,
+      collectionsStatus: collectionsStatus.value,
+      collections: collectionViews,
+      collectionsHasMore: collectionsHasMore.value,
+      collectionsLoadingMore: collectionsLoadingMore.value,
+      collectionsError: collectionsError.value,
+      activeCollection,
+      collectionFeedback: collectionFeedback.value,
+      dynamicsStatus: dynamicsStatus.value,
+      dynamics: dynamics.value,
+      dynamicsHasMore: dynamicsHasMore.value,
+      dynamicsLoadingMore: dynamicsLoadingMore.value,
+      dynamicsRefreshing: dynamicsRefreshing.value,
+      dynamicsError: dynamicsError.value,
+      likingDynamicIds: likingDynamicIds.value,
+      dynamicFeedback: dynamicFeedback.value,
     }
   })
 
@@ -306,4 +738,14 @@ function formatPubdate(pubdate?: number | null): string | undefined {
   const m = String(date.getMonth() + 1).padStart(2, '0')
   const d = String(date.getDate()).padStart(2, '0')
   return `${y}-${m}-${d}`
+}
+
+function formatYearMonth(ts?: number | null): string {
+  if (!ts || !Number.isFinite(ts) || ts <= 0) return ''
+  const ms = ts > 1_000_000_000_000 ? ts : ts * 1_000
+  const date = new Date(ms)
+  if (Number.isNaN(date.getTime())) return ''
+  const y = date.getFullYear()
+  const m = String(date.getMonth() + 1).padStart(2, '0')
+  return `更新于 ${y}-${m}`
 }

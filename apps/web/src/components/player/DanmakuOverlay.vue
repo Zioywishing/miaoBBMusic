@@ -192,20 +192,42 @@ function pickScrollLane(itemWidth: number, speedPxPerSec: number, force = false)
     }
   }
 
-  if (bestClearance >= 0) return bestLane
-  return force ? Math.max(0, bestLane) : -1
+  const preventOverlap = props.settings.preventOverlap ?? true
+  if (preventOverlap) {
+    return force ? Math.max(0, bestLane) : -1
+  }
+  return bestLane >= 0 ? bestLane : 0
 }
 
 function pickFixedLane(position: 'top' | 'bottom', force = false): number {
   const lanes = maxLanes()
   const occupied = new Set<number>()
+  const laneEarliestExpiry = new Map<number, number>()
   for (const bullet of activeFixed) {
-    if (bullet.position === position) occupied.add(bullet.lane)
+    if (bullet.position !== position) continue
+    occupied.add(bullet.lane)
+    const prev = laneEarliestExpiry.get(bullet.lane)
+    if (prev === undefined || bullet.expiresAtMs < prev) {
+      laneEarliestExpiry.set(bullet.lane, bullet.expiresAtMs)
+    }
   }
   for (let lane = 0; lane < lanes; lane++) {
     if (!occupied.has(lane)) return lane
   }
-  return force ? 0 : -1
+  const preventOverlap = props.settings.preventOverlap ?? true
+  if (preventOverlap) {
+    return force ? 0 : -1
+  }
+  let bestLane = 0
+  let earliest = Infinity
+  for (let lane = 0; lane < lanes; lane++) {
+    const exp = laneEarliestExpiry.get(lane) ?? 0
+    if (exp < earliest) {
+      earliest = exp
+      bestLane = lane
+    }
+  }
+  return bestLane
 }
 
 function spawnItem(item: DanmakuOverlayItem, forceImmediate = false) {

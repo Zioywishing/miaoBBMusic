@@ -16,8 +16,8 @@ export function formatSubReplyMessage(raw: string, target: CommentReplyRequest):
 <script setup lang="ts">
 import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
 import { routerKey } from 'vue-router'
-import { ChevronLeft, ChevronRight, RotateCcw, Search, Smile, X, ZoomIn, ZoomOut } from '@lucide/vue'
-import { registerBackHandler } from '@/app/navigation/back'
+import { RotateCcw, Search, Smile, X } from '@lucide/vue'
+import ImageGalleryLightbox from '@/components/media/ImageGalleryLightbox.vue'
 import CommentItem, {
   type CommentImagePreviewRequest,
 } from '@/components/comments/CommentItem.vue'
@@ -30,6 +30,7 @@ import {
 } from '@/components/ui'
 import { useServices } from '@/services/context'
 import { useAuthStore } from '@/stores/auth'
+import { useBlocklistStore } from '@/stores/blocklist'
 import { useCommentsStore } from '@/stores/comments'
 import { useSettingsStore } from '@/stores/settings'
 import { AppError } from '@/types/app'
@@ -69,6 +70,7 @@ const emit = defineEmits<{
 const services = useServices()
 const commentsStore = useCommentsStore()
 const authStore = useAuthStore()
+const blocklistStore = useBlocklistStore()
 const settingsStore = useSettingsStore()
 const router = inject(routerKey, undefined)
 
@@ -90,19 +92,10 @@ const replyError = ref('')
 const expandedRoots = ref<Record<number, boolean>>({})
 const likingRpids = ref<Set<number>>(new Set())
 const deletingRpids = ref<Set<number>>(new Set())
-const lightbox = ref<{ images: string[]; index: number } | null>(null)
-const lightboxZoomed = ref(false)
-const lightboxPan = ref({ x: 0, y: 0 })
-const lightboxSwipeX = ref(0)
-let lightboxReturnFocusEl: HTMLElement | null = null
-let lightboxKeyListenerAttached = false
-let lbPointerId: number | null = null
-let lbStartX = 0
-let lbStartY = 0
-let lbPanOriginX = 0
-let lbPanOriginY = 0
-let lbAxis: 'none' | 'x' | 'y' | 'pan' = 'none'
-let lbSuppressBackdropClick = false
+const lightboxOpen = ref(false)
+const lightboxImages = ref<string[]>([])
+const lightboxIndex = ref(0)
+const lightboxReturnFocusEl = ref<HTMLElement | null>(null)
 const upOnly = ref(false)
 const keywordFilter = ref('')
 
@@ -169,14 +162,30 @@ function matchesKeyword(comment: CommentModel, keyword: string): boolean {
   )
 }
 
+function sanitizeRepliesPreview(item: CommentModel): CommentModel {
+  if (!item.repliesPreview.length) return item
+  const visible = item.repliesPreview.filter((reply) => !blocklistStore.isCommentBlocked(reply))
+  if (visible.length === item.repliesPreview.length) return item
+  return { ...item, repliesPreview: visible }
+}
+
+function getFilteredSubReplies(rootRpid: number) {
+  const state = commentsState.value?.replies[rootRpid] ?? null
+  if (!state || !state.items.length) return state
+  const visible = state.items.filter((reply) => !blocklistStore.isCommentBlocked(reply))
+  if (visible.length === state.items.length) return state
+  return { ...state, items: visible }
+}
+
 const filteredComments = computed<CommentModel[]>(() => {
   let list = displayComments.value
-  const state = commentsState.value
+    .filter((item) => !blocklistStore.isCommentBlocked(item))
+    .map(sanitizeRepliesPreview)
   if (upOnly.value) {
     list = list.filter((item) => {
       if (isCommentFromUp(item)) return true
       if (item.repliesPreview.some(isCommentFromUp)) return true
-      const loadedReplies = state?.replies[item.rpid]?.items
+      const loadedReplies = getFilteredSubReplies(item.rpid)?.items
       return Boolean(loadedReplies?.some(isCommentFromUp))
     })
   }
@@ -185,7 +194,7 @@ const filteredComments = computed<CommentModel[]>(() => {
     list = list.filter((item) => {
       if (matchesKeyword(item, kw)) return true
       if (item.repliesPreview.some((reply) => matchesKeyword(reply, kw))) return true
-      const loadedReplies = state?.replies[item.rpid]?.items
+      const loadedReplies = getFilteredSubReplies(item.rpid)?.items
       return Boolean(loadedReplies?.some((reply) => matchesKeyword(reply, kw)))
     })
   }
@@ -615,221 +624,20 @@ onActivated(() => {
   setupObserver()
 })
 
-const LIGHTBOX_EDGE_GUARD_PX = 28
-const LIGHTBOX_SWIPE_LOCK_PX = 10
-const LIGHTBOX_SWIPE_THRESHOLD_PX = 48
-const LIGHTBOX_SWIPE_RATIO = 1.3
-const LIGHTBOX_PAN_LIMIT_PX = 320
-
-const lightboxCurrentSrc = computed(() =>
-  lightbox.value ? (lightbox.value.images[lightbox.value.index] ?? '') : '',
-)
-const lightboxCount = computed(() => lightbox.value?.images.length ?? 0)
-const lightboxIsMulti = computed(() => lightboxCount.value > 1)
-const lightboxCanPrev = computed(() => Boolean(lightbox.value && lightbox.value.index > 0))
-const lightboxCanNext = computed(() =>
-  Boolean(lightbox.value && lightbox.value.index < lightbox.value.images.length - 1),
-)
-
-const lightboxImageStyle = computed((): Record<string, string> => {
-  if (lightboxZoomed.value) {
-    return {
-      transform: `translate3d(${lightboxPan.value.x}px, ${lightboxPan.value.y}px, 0) scale(2)`,
-    }
-  }
-  if (lightboxSwipeX.value !== 0) {
-    return {
-      transform: `translate3d(${lightboxSwipeX.value}px, 0, 0)`,
-    }
-  }
-  return {}
-})
-
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  )
-}
-
-function resetLightboxGesture() {
-  lbPointerId = null
-  lbAxis = 'none'
-  lightboxSwipeX.value = 0
-}
-
-function attachLightboxKeyListener() {
-  if (lightboxKeyListenerAttached || typeof window === 'undefined') return
-  window.addEventListener('keydown', onLightboxKeydown, true)
-  lightboxKeyListenerAttached = true
-}
-
-function detachLightboxKeyListener() {
-  if (!lightboxKeyListenerAttached || typeof window === 'undefined') return
-  window.removeEventListener('keydown', onLightboxKeydown, true)
-  lightboxKeyListenerAttached = false
-}
-
 function openLightbox(payload: CommentImagePreviewRequest) {
   const images = payload.images.filter((url) => typeof url === 'string' && url.trim().length > 0)
   if (!images.length) return
-  const safeIndex = Math.max(0, Math.min(payload.index, images.length - 1))
-  lightboxReturnFocusEl =
-    payload.triggerEl ?? (typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null)
-  lightboxZoomed.value = false
-  lightboxPan.value = { x: 0, y: 0 }
-  resetLightboxGesture()
-  lbSuppressBackdropClick = false
-  lightbox.value = { images, index: safeIndex }
-  attachLightboxKeyListener()
+  lightboxReturnFocusEl.value =
+    payload.triggerEl ??
+    (typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null)
+  lightboxImages.value = images
+  lightboxIndex.value = Math.max(0, Math.min(payload.index, images.length - 1))
+  lightboxOpen.value = true
 }
 
-function closeLightbox(restoreFocus = true) {
-  if (!lightbox.value && !lightboxKeyListenerAttached) return
-  detachLightboxKeyListener()
-  lightbox.value = null
-  lightboxZoomed.value = false
-  lightboxPan.value = { x: 0, y: 0 }
-  resetLightboxGesture()
-  const returnEl = lightboxReturnFocusEl
-  lightboxReturnFocusEl = null
-  if (restoreFocus && returnEl && returnEl.isConnected) {
-    void nextTick(() => {
-      returnEl.focus()
-    })
-  }
+function closeLightbox(_restoreFocus = false) {
+  lightboxOpen.value = false
 }
-
-function stepLightbox(delta: -1 | 1) {
-  const current = lightbox.value
-  if (!current) return
-  const nextIndex = current.index + delta
-  if (nextIndex < 0 || nextIndex >= current.images.length) return
-  lightboxZoomed.value = false
-  lightboxPan.value = { x: 0, y: 0 }
-  resetLightboxGesture()
-  lightbox.value = { ...current, index: nextIndex }
-}
-
-function toggleLightboxZoom() {
-  if (!lightbox.value) return
-  lightboxZoomed.value = !lightboxZoomed.value
-  lightboxPan.value = { x: 0, y: 0 }
-  resetLightboxGesture()
-}
-
-function onLightboxKeydown(event: KeyboardEvent) {
-  if (!lightbox.value) return
-  if (event.key === 'Escape') {
-    event.preventDefault()
-    event.stopImmediatePropagation()
-    closeLightbox(true)
-    return
-  }
-  if (event.key === 'ArrowLeft') {
-    event.preventDefault()
-    event.stopImmediatePropagation()
-    stepLightbox(-1)
-    return
-  }
-  if (event.key === 'ArrowRight') {
-    event.preventDefault()
-    event.stopImmediatePropagation()
-    stepLightbox(1)
-    return
-  }
-  if ([' ', 'f', 'F', 'm', 'M', 'ArrowUp', 'ArrowDown'].includes(event.key)) {
-    event.stopImmediatePropagation()
-  }
-}
-
-function onLightboxBackdropClick() {
-  if (lbSuppressBackdropClick) {
-    lbSuppressBackdropClick = false
-    return
-  }
-  closeLightbox(true)
-}
-
-function onLightboxStagePointerDown(event: PointerEvent) {
-  if (!lightbox.value) return
-  if (event.pointerType === 'mouse' && event.button !== 0) return
-  if (lightboxZoomed.value) {
-    lbPointerId = event.pointerId
-    lbStartX = event.clientX
-    lbStartY = event.clientY
-    lbPanOriginX = lightboxPan.value.x
-    lbPanOriginY = lightboxPan.value.y
-    lbAxis = 'pan'
-    lbSuppressBackdropClick = false
-    return
-  }
-  if (!lightboxIsMulti.value) return
-  const viewportW = typeof window !== 'undefined' ? window.innerWidth : 0
-  if (
-    viewportW > 0 &&
-    (event.clientX < LIGHTBOX_EDGE_GUARD_PX || event.clientX > viewportW - LIGHTBOX_EDGE_GUARD_PX)
-  ) {
-    return
-  }
-  lbPointerId = event.pointerId
-  lbStartX = event.clientX
-  lbStartY = event.clientY
-  lbAxis = 'none'
-  lbSuppressBackdropClick = false
-  lightboxSwipeX.value = 0
-}
-
-function onLightboxStagePointerMove(event: PointerEvent) {
-  if (lbPointerId === null || event.pointerId !== lbPointerId) return
-  const dx = event.clientX - lbStartX
-  const dy = event.clientY - lbStartY
-  if (lbAxis === 'pan') {
-    if (Math.hypot(dx, dy) > 4) lbSuppressBackdropClick = true
-    lightboxPan.value = {
-      x: Math.max(-LIGHTBOX_PAN_LIMIT_PX, Math.min(LIGHTBOX_PAN_LIMIT_PX, Math.round(lbPanOriginX + dx))),
-      y: Math.max(-LIGHTBOX_PAN_LIMIT_PX, Math.min(LIGHTBOX_PAN_LIMIT_PX, Math.round(lbPanOriginY + dy))),
-    }
-    return
-  }
-  if (lbAxis === 'none') {
-    if (Math.hypot(dx, dy) < LIGHTBOX_SWIPE_LOCK_PX) return
-    if (Math.abs(dx) > Math.abs(dy) * LIGHTBOX_SWIPE_RATIO) {
-      lbAxis = 'x'
-      lbSuppressBackdropClick = true
-    } else {
-      lbAxis = 'y'
-      return
-    }
-  }
-  if (lbAxis !== 'x') return
-  lightboxSwipeX.value = prefersReducedMotion() ? 0 : Math.max(-96, Math.min(96, Math.round(dx * 0.45)))
-}
-
-function onLightboxStagePointerUp(event: PointerEvent) {
-  if (lbPointerId === null || event.pointerId !== lbPointerId) return
-  const dx = event.clientX - lbStartX
-  const dy = event.clientY - lbStartY
-  const mode = lbAxis
-  resetLightboxGesture()
-  if (mode !== 'x' || lightboxZoomed.value) return
-  if (Math.abs(dx) >= LIGHTBOX_SWIPE_THRESHOLD_PX && Math.abs(dx) > Math.abs(dy) * LIGHTBOX_SWIPE_RATIO) {
-    if (dx <= -LIGHTBOX_SWIPE_THRESHOLD_PX) stepLightbox(1)
-    else if (dx >= LIGHTBOX_SWIPE_THRESHOLD_PX) stepLightbox(-1)
-  }
-}
-
-function onLightboxStagePointerCancel(event: PointerEvent) {
-  if (lbPointerId === null || event.pointerId !== lbPointerId) return
-  resetLightboxGesture()
-}
-
-const removeLightboxBack = registerBackHandler(() => {
-  if (!lightbox.value) return false
-  closeLightbox(true)
-  return true
-})
 
 onDeactivated(() => {
   active = false
@@ -845,7 +653,6 @@ onBeforeUnmount(() => {
   active = false
   listIntent++
   closeLightbox(false)
-  removeLightboxBack()
   disconnectObserver()
   if (commentsStore.activeVideoId === props.videoId) {
     commentsStore.setActiveVideo(null)
@@ -997,7 +804,7 @@ onBeforeUnmount(() => {
         v-for="item in filteredComments"
         :key="item.rpid"
         :comment="item"
-        :sub-replies="commentsState?.replies[item.rpid] ?? null"
+        :sub-replies="getFilteredSubReplies(item.rpid)"
         :expanded="Boolean(expandedRoots[item.rpid])"
         :active-reply-parent="replyTarget?.parent ?? null"
         :reply-draft="replyDraft"
@@ -1040,95 +847,16 @@ onBeforeUnmount(() => {
       <p v-else-if="hasComments && commentsState?.isEnd" class="list-end">没有更多评论了</p>
     </div>
 
-    <Transition name="dialog-motion">
-      <div
-        v-if="lightbox"
-        class="comment-lightbox"
-        role="dialog"
-        aria-modal="true"
-        aria-label="评论图片预览"
-        data-testid="comment-lightbox"
-        @click="onLightboxBackdropClick"
-      >
-        <header class="lightbox-topbar" @click.stop>
-          <span
-            v-if="lightboxIsMulti"
-            class="lightbox-counter"
-            data-testid="lightbox-counter"
-          >
-            {{ lightbox.index + 1 }} / {{ lightboxCount }}
-          </span>
-          <span v-else class="lightbox-counter-spacer" aria-hidden="true" />
-          <div class="lightbox-actions">
-            <button
-              type="button"
-              class="lightbox-ctrl-btn"
-              :aria-label="lightboxZoomed ? '还原图片' : '放大图片'"
-              :aria-pressed="lightboxZoomed"
-              data-testid="lightbox-zoom-btn"
-              @click="toggleLightboxZoom"
-            >
-              <ZoomOut v-if="lightboxZoomed" aria-hidden="true" />
-              <ZoomIn v-else aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              class="lightbox-ctrl-btn"
-              aria-label="关闭图片预览"
-              data-testid="lightbox-close-btn"
-              @click="closeLightbox(true)"
-            >
-              <X aria-hidden="true" />
-            </button>
-          </div>
-        </header>
-
-        <div
-          class="lightbox-stage"
-          :class="{ 'is-zoomed': lightboxZoomed }"
-          data-testid="lightbox-stage"
-          @pointerdown="onLightboxStagePointerDown"
-          @pointermove="onLightboxStagePointerMove"
-          @pointerup="onLightboxStagePointerUp"
-          @pointercancel="onLightboxStagePointerCancel"
-        >
-          <button
-            v-if="lightboxIsMulti"
-            type="button"
-            class="lightbox-nav-btn is-prev"
-            aria-label="上一张图片"
-            data-testid="lightbox-prev"
-            :disabled="!lightboxCanPrev"
-            @click.stop="stepLightbox(-1)"
-          >
-            <ChevronLeft aria-hidden="true" />
-          </button>
-
-          <img
-            :src="lightboxCurrentSrc"
-            alt="评论原图"
-            class="lightbox-image"
-            :class="{ 'is-zoomed': lightboxZoomed }"
-            :style="lightboxImageStyle"
-            draggable="false"
-            @click.stop
-            @dblclick.stop="toggleLightboxZoom"
-          />
-
-          <button
-            v-if="lightboxIsMulti"
-            type="button"
-            class="lightbox-nav-btn is-next"
-            aria-label="下一张图片"
-            data-testid="lightbox-next"
-            :disabled="!lightboxCanNext"
-            @click.stop="stepLightbox(1)"
-          >
-            <ChevronRight aria-hidden="true" />
-          </button>
-        </div>
-      </div>
-    </Transition>
+    <ImageGalleryLightbox
+      :open="lightboxOpen"
+      :images="lightboxImages"
+      :initial-index="lightboxIndex"
+      :return-focus-el="lightboxReturnFocusEl"
+      aria-label="评论图片预览"
+      image-alt="评论原图"
+      test-id="comment-lightbox"
+      @close="closeLightbox(false)"
+    />
   </section>
 </template>
 
@@ -1507,165 +1235,6 @@ onBeforeUnmount(() => {
   color: var(--muted);
   font-size: .78rem;
   text-align: center;
-}
-
-.comment-lightbox {
-  position: fixed;
-  inset: 0;
-  z-index: 80;
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
-  background: rgba(10, 10, 10, .94);
-  color: #f5f5f5;
-  overscroll-behavior: contain;
-}
-
-.lightbox-topbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: .75rem;
-  padding: max(.75rem, env(safe-area-inset-top, 0px)) 1rem .5rem;
-}
-
-.lightbox-counter {
-  font-size: .84rem;
-  color: rgba(255, 255, 255, .88);
-  font-variant-numeric: tabular-nums;
-}
-
-.lightbox-counter-spacer {
-  width: 1px;
-  height: 1px;
-}
-
-.lightbox-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: .25rem;
-}
-
-.lightbox-ctrl-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 2.75rem;
-  height: 2.75rem;
-  min-width: 2.75rem;
-  min-height: 2.75rem;
-  padding: 0;
-  border: 0;
-  border-radius: var(--ui-radius, .25rem);
-  background: transparent;
-  color: rgba(255, 255, 255, .88);
-  cursor: pointer;
-}
-
-.lightbox-ctrl-btn:hover {
-  background: rgba(255, 255, 255, .12);
-  color: #ffffff;
-}
-
-.lightbox-ctrl-btn:active {
-  background: rgba(255, 255, 255, .18);
-  opacity: .78;
-}
-
-.lightbox-ctrl-btn svg {
-  width: 1.15rem;
-  height: 1.15rem;
-}
-
-.lightbox-stage {
-  position: relative;
-  display: grid;
-  place-items: center;
-  min-height: 0;
-  overflow: hidden;
-  padding: .5rem 1rem max(1rem, env(safe-area-inset-bottom, 0px));
-  touch-action: pan-y;
-}
-
-.lightbox-stage.is-zoomed {
-  touch-action: none;
-  cursor: grab;
-}
-
-.lightbox-stage.is-zoomed:active {
-  cursor: grabbing;
-}
-
-.lightbox-image {
-  display: block;
-  max-width: min(94vw, 68rem);
-  max-height: calc(100dvh - 5.5rem);
-  border-radius: var(--ui-radius, .25rem);
-  object-fit: contain;
-  user-select: none;
-  transition: transform var(--motion-duration, 160ms) var(--motion-easing, ease);
-}
-
-.lightbox-image.is-zoomed {
-  cursor: zoom-out;
-}
-
-.lightbox-nav-btn {
-  position: absolute;
-  top: 50%;
-  z-index: 2;
-  transform: translateY(-50%);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 2.75rem;
-  height: 2.75rem;
-  min-width: 2.75rem;
-  min-height: 2.75rem;
-  padding: 0;
-  border: 0;
-  border-radius: var(--ui-radius, .25rem);
-  background: rgba(255, 255, 255, .08);
-  color: rgba(255, 255, 255, .82);
-  cursor: pointer;
-}
-
-.lightbox-nav-btn.is-prev {
-  left: 1rem;
-}
-
-.lightbox-nav-btn.is-next {
-  right: 1rem;
-}
-
-.lightbox-nav-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, .16);
-  color: #ffffff;
-}
-
-.lightbox-nav-btn:active:not(:disabled) {
-  opacity: .72;
-}
-
-.lightbox-nav-btn:disabled {
-  opacity: .24;
-  cursor: default;
-}
-
-.lightbox-nav-btn svg {
-  width: 1.25rem;
-  height: 1.25rem;
-}
-
-@media (hover: none), (max-width: 639px) {
-  .lightbox-nav-btn {
-    display: none;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .lightbox-image {
-    transition: none;
-  }
 }
 
 @media (max-width: 600px) {

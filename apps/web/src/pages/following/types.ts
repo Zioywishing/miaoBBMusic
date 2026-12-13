@@ -1,3 +1,5 @@
+import type { DynamicFeedItem, DynamicFeedType } from '@/types/dynamic'
+
 export interface FollowingUpView {
   mid: string
   name: string
@@ -23,11 +25,15 @@ export interface FollowingPageViewModel {
   ups: FollowingUpView[]
   selectedMid: string | null
   selectedUpName: string
+  feedType: DynamicFeedType
   status: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
   videos: FollowingVideoView[]
+  dynamics: DynamicFeedItem[]
   hasMore: boolean
   refreshing: boolean
   loadingMore: boolean
   errorMessage: string | null
   loadMoreError: string | null
+  likingIds: ReadonlySet<string>
+  likeFeedback: string
 }

@@ -428,6 +428,10 @@ impl SqliteUserDataStore {
         self.load_json(key)
     }
 
+    pub fn write_state(&self, key: &str, value: &serde_json::Value) -> Result<(), StorageError> {
+        self.save_json(key, value)
+    }
+
     pub fn load_favorites(&self) -> Result<FavoriteTree, StorageError> {
         self.load_json("favorites")
             .map(|value| value.unwrap_or_else(|| FavoriteTree::new("本地收藏")))

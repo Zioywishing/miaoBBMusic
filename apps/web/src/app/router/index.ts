@@ -10,6 +10,7 @@ export const router = createRouter({
     { path: '/search', component: () => import('@/pages/search/index.vue'), meta: { motionOrder: 1 } },
     { path: '/history', component: () => import('@/pages/history/index.vue'), meta: { motionOrder: 2 } },
     { path: '/favorites', component: () => import('@/pages/favorites/index.vue'), meta: { motionOrder: 3 } },
+    { path: '/messages', name: 'messages', component: () => import('@/pages/messages/index.vue'), meta: { motionOrder: 3.5 } },
     { path: '/settings', component: () => import('@/pages/settings/index.vue'), meta: { motionOrder: 4 } },
     { path: '/space/:mid', component: () => import('@/pages/space/index.vue'), props: true, meta: { motionDepth: 1 } },
     { path: '/video/:videoId', component: () => import('@/pages/video-detail/index.vue'), props: true, meta: { motionDepth: 1, mediaEntry: true }, children: [{ path: 'plugins/:pluginId', component: () => import('@/pages/plugin-detail/index.vue'), meta: { pluginMode: 'playback' } }] },

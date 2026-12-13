@@ -4,12 +4,14 @@ use async_trait::async_trait;
 use miaobb_native_core::domain::catalog::{
     CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudFavoriteVideo,
     CloudHistoryItem, CloudHistoryPage, CommentEmote, CommentItem, CommentRepliesPage,
-    CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, FeedPage, FollowingFeedPage,
-    FollowingUp, FollowingVideoItem, HotSearchItem, InteractResult, SearchPage, SearchUserItem,
-    SearchUsersPage, SpaceProfile, SpaceVideosPage, SubtitleCue, SubtitleTrack, SubtitleTracksPage,
-    VideoChapter, VideoDetail, VideoPart, VideoRelation, VideoSeason, VideoSeasonEpisode,
-    VideoSeasonSection, VideoShotData, VideoStats, VideoSummary, VideoTag, WatchLaterItem,
-    WatchLaterPage,
+    CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, DynamicFeedItem,
+    DynamicFeedPage, DynamicImage, DynamicOriginItem, FeedPage, FollowingFeedPage, FollowingUp,
+    FollowingVideoItem, HotSearchItem, InteractResult, MessageItem, MessageTarget, MessagesPage,
+    MessagesUnread, SearchPage, SearchUserItem, SearchUsersPage, SpaceCollectionArchivesPage,
+    SpaceCollectionSummary, SpaceCollectionsPage, SpaceProfile, SpaceVideosPage, SubtitleCue,
+    SubtitleTrack, SubtitleTracksPage, VideoChapter, VideoDetail, VideoPart, VideoRelation,
+    VideoSeason, VideoSeasonEpisode, VideoSeasonSection, VideoShotData, VideoStats, VideoSummary,
+    VideoTag, WatchLaterItem, WatchLaterPage,
 };
 use miaobb_native_core::infrastructure::bilibili::QrLogin;
 
@@ -909,6 +911,233 @@ impl SourceAdapter for FixtureSource {
         })
     }
 
+    async fn space_collections(
+        &self,
+        mid: &str,
+        page: u32,
+        page_size: u32,
+    ) -> Result<SpaceCollectionsPage, SourceError> {
+        let items = vec![
+            SpaceCollectionSummary {
+                kind: "season".into(),
+                id: 5001,
+                mid: mid.to_owned(),
+                title: "现场合集 · 不插电精选".into(),
+                cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                description: "精选不插电现场合集".into(),
+                total: 3,
+                updated_at: 1_700_100_000,
+            },
+            SpaceCollectionSummary {
+                kind: "series".into(),
+                id: 6001,
+                mid: mid.to_owned(),
+                title: "系列 · 幕后排练花絮".into(),
+                cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                description: "巡演排练与幕后记录".into(),
+                total: 2,
+                updated_at: 1_700_080_000,
+            },
+        ];
+        Ok(SpaceCollectionsPage {
+            total: items.len() as u64,
+            items,
+            page,
+            page_size,
+            has_more: false,
+        })
+    }
+
+    async fn space_collection_archives(
+        &self,
+        mid: &str,
+        kind: &str,
+        id: u64,
+        page: u32,
+        page_size: u32,
+    ) -> Result<SpaceCollectionArchivesPage, SourceError> {
+        let items: Vec<VideoSummary> = videos()
+            .into_iter()
+            .take(3)
+            .map(|mut v| {
+                v.author_id = Some(mid.to_owned());
+                v
+            })
+            .collect();
+        let title = if kind == "series" {
+            "系列 · 幕后排练花絮"
+        } else {
+            "现场合集 · 不插电精选"
+        };
+        Ok(SpaceCollectionArchivesPage {
+            kind: kind.to_owned(),
+            id,
+            title: title.into(),
+            total: items.len() as u64,
+            items,
+            page,
+            page_size,
+            has_more: false,
+        })
+    }
+
+    async fn space_dynamics(
+        &self,
+        mid: &str,
+        _offset: Option<&str>,
+    ) -> Result<DynamicFeedPage, SourceError> {
+        Ok(fixture_rich_dynamics(Some(mid), "all"))
+    }
+
+    async fn following_dynamic_feed(
+        &self,
+        feed_type: &str,
+        _offset: Option<&str>,
+        host_mid: Option<&str>,
+    ) -> Result<DynamicFeedPage, SourceError> {
+        Ok(fixture_rich_dynamics(host_mid, feed_type))
+    }
+
+    async fn dynamic_like(&self, _dynamic_id: &str, _like: bool) -> Result<(), SourceError> {
+        Ok(())
+    }
+
+    async fn messages_unread(&self) -> Result<MessagesUnread, SourceError> {
+        Ok(MessagesUnread {
+            reply: 2,
+            at: 1,
+            like: 3,
+            system: 1,
+            total: 7,
+        })
+    }
+
+    async fn messages_reply(
+        &self,
+        _cursor_id: Option<u64>,
+        _cursor_time: Option<u64>,
+    ) -> Result<MessagesPage, SourceError> {
+        Ok(MessagesPage {
+            items: vec![MessageItem {
+                id: 7001,
+                kind: "reply".into(),
+                actor_mid: Some("10002".into()),
+                actor_name: "吉他听众".into(),
+                actor_avatar_url: Some("https://i0.hdslb.com/fixture-avatar.jpg".into()),
+                extra_actors_count: 0,
+                title: None,
+                content: "这个现场编曲太顶了！".into(),
+                source_excerpt: Some("这段吉他独奏太好听了！".into()),
+                time: 1_700_200_000,
+                target: Some(MessageTarget {
+                    kind: "video".into(),
+                    bvid: Some("BV1FIXTURE001".into()),
+                    aid: Some(100_001),
+                    rpid: Some(900_003),
+                    root_rpid: Some(900_002),
+                    title: "晴天 · 现场版".into(),
+                    cover_url: Some("https://i0.hdslb.com/bfs/archive/fixture.jpg".into()),
+                    uri: Some("https://www.bilibili.com/video/BV1FIXTURE001".into()),
+                }),
+            }],
+            cursor_id: None,
+            cursor_time: None,
+            has_more: false,
+        })
+    }
+
+    async fn messages_at(
+        &self,
+        _cursor_id: Option<u64>,
+        _cursor_time: Option<u64>,
+    ) -> Result<MessagesPage, SourceError> {
+        Ok(MessagesPage {
+            items: vec![MessageItem {
+                id: 7002,
+                kind: "at".into(),
+                actor_mid: Some("10003".into()),
+                actor_name: "城市留声机".into(),
+                actor_avatar_url: Some("https://i0.hdslb.com/fixture-avatar.jpg".into()),
+                extra_actors_count: 0,
+                title: None,
+                content: "@喵春 快来看这个新现场！".into(),
+                source_excerpt: Some("一路向北 · Live".into()),
+                time: 1_700_190_000,
+                target: Some(MessageTarget {
+                    kind: "video".into(),
+                    bvid: Some("BV1FIXTURE002".into()),
+                    aid: Some(100_002),
+                    rpid: Some(900_010),
+                    root_rpid: None,
+                    title: "一路向北 · Live".into(),
+                    cover_url: Some("https://i0.hdslb.com/bfs/archive/fixture.jpg".into()),
+                    uri: Some("https://www.bilibili.com/video/BV1FIXTURE002".into()),
+                }),
+            }],
+            cursor_id: None,
+            cursor_time: None,
+            has_more: false,
+        })
+    }
+
+    async fn messages_like(
+        &self,
+        _cursor_id: Option<u64>,
+        _cursor_time: Option<u64>,
+    ) -> Result<MessagesPage, SourceError> {
+        Ok(MessagesPage {
+            items: vec![MessageItem {
+                id: 7003,
+                kind: "like".into(),
+                actor_mid: Some("10002".into()),
+                actor_name: "吉他听众".into(),
+                actor_avatar_url: Some("https://i0.hdslb.com/fixture-avatar.jpg".into()),
+                extra_actors_count: 4,
+                title: None,
+                content: "这段吉他独奏太好听了！".into(),
+                source_excerpt: Some("这段吉他独奏太好听了！".into()),
+                time: 1_700_180_000,
+                target: Some(MessageTarget {
+                    kind: "video".into(),
+                    bvid: Some("BV1FIXTURE001".into()),
+                    aid: Some(100_001),
+                    rpid: Some(900_002),
+                    root_rpid: None,
+                    title: "晴天 · 现场版".into(),
+                    cover_url: Some("https://i0.hdslb.com/bfs/archive/fixture.jpg".into()),
+                    uri: Some("https://www.bilibili.com/video/BV1FIXTURE001".into()),
+                }),
+            }],
+            cursor_id: None,
+            cursor_time: None,
+            has_more: false,
+        })
+    }
+
+    async fn messages_system(
+        &self,
+        _cursor: Option<u64>,
+    ) -> Result<MessagesPage, SourceError> {
+        Ok(MessagesPage {
+            items: vec![MessageItem {
+                id: 7004,
+                kind: "system".into(),
+                actor_mid: None,
+                actor_name: "系统通知".into(),
+                actor_avatar_url: None,
+                extra_actors_count: 0,
+                title: Some("账号安全提醒".into()),
+                content: "欢迎使用 MiaoBili，您的登录状态正常。".into(),
+                source_excerpt: None,
+                time: 1_700_170_000,
+                target: None,
+            }],
+            cursor_id: None,
+            cursor_time: None,
+            has_more: false,
+        })
+    }
+
     async fn following_portal(&self) -> Result<Vec<FollowingUp>, SourceError> {
         Ok(vec![
             FollowingUp {
@@ -1216,3 +1445,126 @@ fn fixture_cloud_folder_items(folder_id: u64) -> (&'static str, Vec<CloudFavorit
     });
     ("默认收藏夹", items)
 }
+
+fn fixture_rich_dynamics(host_mid: Option<&str>, feed_type: &str) -> DynamicFeedPage {
+    let mid = host_mid.unwrap_or("10001");
+    let first_video = videos().into_iter().next().unwrap();
+    let all = vec![
+        DynamicFeedItem {
+            id: "dyn-av-1".into(),
+            kind: "av".into(),
+            author_mid: mid.to_owned(),
+            author_name: "音乐现场".into(),
+            author_avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+            pub_ts: 1_700_200_000,
+            pub_time_label: "1小时前".into(),
+            text: "今晚新上传的完整现场版！".into(),
+            emotes: Vec::new(),
+            title: None,
+            video: Some(first_video),
+            images: Vec::new(),
+            forward_count: 12,
+            comment_count: 34,
+            like_count: 188,
+            liked: false,
+            orig: None,
+        },
+        DynamicFeedItem {
+            id: "dyn-draw-2".into(),
+            kind: "draw".into(),
+            author_mid: mid.to_owned(),
+            author_name: "音乐现场".into(),
+            author_avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+            pub_ts: 1_700_180_000,
+            pub_time_label: "3小时前".into(),
+            text: "彩排现场图集来啦[doge]".into(),
+            emotes: vec![CommentEmote {
+                text: "[doge]".into(),
+                url: "https://i0.hdslb.com/bfs/emote/doge.png".into(),
+                size: 1,
+            }],
+            title: Some("彩排花絮".into()),
+            video: None,
+            images: vec![
+                DynamicImage {
+                    url: "https://i0.hdslb.com/bfs/new_dyn/fixture-draw-1.jpg".into(),
+                    width: 1280,
+                    height: 720,
+                },
+                DynamicImage {
+                    url: "https://i0.hdslb.com/bfs/new_dyn/fixture-draw-2.jpg".into(),
+                    width: 1280,
+                    height: 720,
+                },
+            ],
+            forward_count: 5,
+            comment_count: 19,
+            like_count: 92,
+            liked: true,
+            orig: None,
+        },
+        DynamicFeedItem {
+            id: "dyn-fwd-3".into(),
+            kind: "forward".into(),
+            author_mid: mid.to_owned(),
+            author_name: "音乐现场".into(),
+            author_avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+            pub_ts: 1_700_160_000,
+            pub_time_label: "昨天".into(),
+            text: "这条动态原内容已删除".into(),
+            emotes: Vec::new(),
+            title: None,
+            video: None,
+            images: Vec::new(),
+            forward_count: 1,
+            comment_count: 3,
+            like_count: 15,
+            liked: false,
+            orig: Some(Box::new(DynamicOriginItem {
+                deleted: true,
+                deleted_reason: Some("原动态已失效".into()),
+                id: "dyn-gone-0".into(),
+                kind: "word".into(),
+                author_mid: String::new(),
+                author_name: String::new(),
+                text: String::new(),
+                emotes: Vec::new(),
+                video: None,
+                images: Vec::new(),
+            })),
+        },
+        DynamicFeedItem {
+            id: "dyn-word-4".into(),
+            kind: "word".into(),
+            author_mid: mid.to_owned(),
+            author_name: "音乐现场".into(),
+            author_avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+            pub_ts: 1_700_140_000,
+            pub_time_label: "2天前".into(),
+            text: "周末巡演歌单征集，欢迎在评论区留言！".into(),
+            emotes: Vec::new(),
+            title: None,
+            video: None,
+            images: Vec::new(),
+            forward_count: 2,
+            comment_count: 45,
+            like_count: 77,
+            liked: false,
+            orig: None,
+        },
+    ];
+    let items = all
+        .into_iter()
+        .filter(|item| match feed_type {
+            "video" => item.kind == "av",
+            "draw" => item.kind == "draw" || item.kind == "word",
+            _ => true,
+        })
+        .collect();
+    DynamicFeedPage {
+        items,
+        offset: "fixture-dyn-next".into(),
+        has_more: false,
+    }
+}
+

@@ -31,6 +31,7 @@ export interface DanmakuSettingsDto {
   blockTop: boolean
   blockBottom: boolean
   blockScroll: boolean
+  preventOverlap?: boolean
 }
 
 export interface SettingsDto extends BaseSettingsDto {
@@ -57,6 +58,7 @@ export interface SettingsDto extends BaseSettingsDto {
   preferredAudioQuality?: PreferredAudioQualityDto
   restoreQueueOnLaunch?: boolean
   showVideoChapters?: boolean
+  showMessagesNav?: boolean
 }
 
 export interface SettingsPatchDto extends BaseSettingsPatchDto {
@@ -83,6 +85,7 @@ export interface SettingsPatchDto extends BaseSettingsPatchDto {
   preferredAudioQuality?: PreferredAudioQualityDto | null
   restoreQueueOnLaunch?: boolean | null
   showVideoChapters?: boolean | null
+  showMessagesNav?: boolean | null
 }
 
 export interface VideoStatsDto {
@@ -543,6 +546,161 @@ export interface StorageUsageDto {
   totalBytes: number
 }
 
+export type SpaceCollectionKindDto = 'season' | 'series'
+export type DynamicFeedTypeDto = 'all' | 'video' | 'draw'
+export type DynamicItemKindDto = 'av' | 'draw' | 'forward' | 'word'
+export type MessageKindDto = 'reply' | 'at' | 'like' | 'system'
+export type MessageTargetKindDto = 'video' | 'dynamic' | 'other'
+
+export interface SpaceCollectionSummaryDto {
+  kind: SpaceCollectionKindDto | string
+  id: number
+  mid: string
+  title: string
+  coverUrl?: string
+  coverResourceId?: string
+  description: string
+  total: number
+  updatedAt: number
+}
+
+export interface SpaceCollectionsPageDto {
+  items: SpaceCollectionSummaryDto[]
+  page: number
+  pageSize: number
+  total: number
+  hasMore: boolean
+}
+
+export interface SpaceCollectionArchivesPageDto {
+  kind: SpaceCollectionKindDto | string
+  id: number
+  title: string
+  items: VideoSummaryDto[]
+  page: number
+  pageSize: number
+  total: number
+  hasMore: boolean
+}
+
+export interface DynamicImageDto {
+  url: string
+  width?: number
+  height?: number
+}
+
+export interface DynamicOriginItemDto {
+  deleted: boolean
+  deletedReason?: string | null
+  id: string
+  kind: DynamicItemKindDto | string
+  authorMid: string
+  authorName: string
+  text: string
+  emotes?: CommentEmoteDto[]
+  video?: VideoSummaryDto | null
+  images?: DynamicImageDto[]
+}
+
+export interface DynamicFeedItemDto {
+  id: string
+  kind: DynamicItemKindDto | string
+  authorMid: string
+  authorName: string
+  authorAvatarUrl?: string
+  authorAvatarResourceId?: string
+  pubTs: number
+  pubTimeLabel: string
+  text: string
+  emotes?: CommentEmoteDto[]
+  title?: string | null
+  video?: VideoSummaryDto | null
+  images?: DynamicImageDto[]
+  forwardCount: number
+  commentCount: number
+  likeCount: number
+  liked: boolean
+  orig?: DynamicOriginItemDto | null
+}
+
+export interface DynamicFeedPageDto {
+  items: DynamicFeedItemDto[]
+  offset: string
+  hasMore: boolean
+}
+
+export interface FollowingFeedPageDto {
+  items: FollowingVideoItemDto[]
+  dynamics?: DynamicFeedItemDto[]
+  offset: string
+  hasMore: boolean
+}
+
+export interface DynamicLikeResponseDto {
+  dynamicId: string
+  liked: boolean
+}
+
+export interface MessagesUnreadDto {
+  reply: number
+  at: number
+  like: number
+  system: number
+  total: number
+}
+
+export interface MessageTargetDto {
+  kind: MessageTargetKindDto | string
+  bvid?: string | null
+  aid?: number | null
+  rpid?: number | null
+  rootRpid?: number | null
+  title: string
+  coverUrl?: string | null
+  coverResourceId?: string | null
+  uri?: string | null
+}
+
+export interface MessageItemDto {
+  id: number
+  kind: MessageKindDto | string
+  actorMid?: string | null
+  actorName: string
+  actorAvatarUrl?: string | null
+  actorAvatarResourceId?: string | null
+  extraActorsCount: number
+  title?: string | null
+  content: string
+  sourceExcerpt?: string | null
+  time: number
+  target?: MessageTargetDto | null
+}
+
+export interface MessagesPageDto {
+  items: MessageItemDto[]
+  cursorId?: number | null
+  cursorTime?: number | null
+  hasMore: boolean
+}
+
+export interface BlockedKeywordRuleDto {
+  id: string
+  pattern: string
+  isRegex: boolean
+  createdAt: number
+}
+
+export interface BlockedUpRuleDto {
+  mid: string
+  name: string
+  createdAt: number
+}
+
+export interface ContentBlocklistDto {
+  keywords: BlockedKeywordRuleDto[]
+  ups: BlockedUpRuleDto[]
+}
+
 type CoreMethods = Pick<
   CoreWireMethods,
   | 'system.handshake'
@@ -649,12 +807,16 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
 
   // Following feed & UP portal
   'following.feed': {
-    request: { offset?: string; hostMid?: string }
-    response: { items: FollowingVideoItemDto[]; offset: string; hasMore: boolean }
+    request: { offset?: string; hostMid?: string; feedType?: DynamicFeedTypeDto }
+    response: FollowingFeedPageDto
   }
   'following.portal': {
     request: Record<string, never>
     response: { items: FollowingUpDto[] }
+  }
+  'dynamic.like': {
+    request: { dynamicId: string; like: boolean }
+    response: DynamicLikeResponseDto
   }
 
   // Watch Later (Bilibili toview)
@@ -683,6 +845,62 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'space.videos': {
     request: { mid: string; page?: number; pageSize?: number; order?: SpaceVideoOrderDto; keyword?: string }
     response: { mid: string; items: VideoSummaryDto[]; page: number; pageSize: number; total: number; hasMore: boolean }
+  }
+  'space.collections': {
+    request: { mid: string; page?: number; pageSize?: number }
+    response: SpaceCollectionsPageDto
+  }
+  'space.collectionArchives': {
+    request: { mid: string; kind: SpaceCollectionKindDto; id: number; page?: number; pageSize?: number }
+    response: SpaceCollectionArchivesPageDto
+  }
+  'space.dynamics': {
+    request: { mid: string; offset?: string }
+    response: DynamicFeedPageDto
+  }
+
+  // Messages Inbox (Law 5 Default-OFF)
+  'messages.unread': {
+    request: Record<string, never>
+    response: MessagesUnreadDto
+  }
+  'messages.reply': {
+    request: { cursorId?: number; cursorTime?: number }
+    response: MessagesPageDto
+  }
+  'messages.at': {
+    request: { cursorId?: number; cursorTime?: number }
+    response: MessagesPageDto
+  }
+  'messages.like': {
+    request: { cursorId?: number; cursorTime?: number }
+    response: MessagesPageDto
+  }
+  'messages.system': {
+    request: { cursor?: number }
+    response: MessagesPageDto
+  }
+
+  // Content Blocklist (SQLite offline)
+  'blocklist.get': {
+    request: Record<string, never>
+    response: ContentBlocklistDto
+  }
+  'blocklist.addKeyword': {
+    request: { pattern: string; isRegex?: boolean }
+    response: ContentBlocklistDto
+  }
+  'blocklist.removeKeyword': {
+    request: { id: string }
+    response: ContentBlocklistDto
+  }
+  'blocklist.addUp': {
+    request: { mid: string; name: string }
+    response: ContentBlocklistDto
+  }
+  'blocklist.removeUp': {
+    request: { mid: string }
+    response: ContentBlocklistDto
   }
 
   // Danmaku

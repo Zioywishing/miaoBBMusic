@@ -6,19 +6,29 @@ import type {
   CloudFavoriteFolderDto,
   CloudFavoriteVideoDto,
   CloudHistoryItemDto,
+  CommentEmoteDto,
   CommentItemDto,
+  ContentBlocklistDto,
   CoreSnapshotDto,
   DanmakuItemDto,
   DiagnosticsSummaryDto,
+  DynamicFeedItemDto,
+  DynamicImageDto,
+  DynamicOriginItemDto,
   EnrichedSearchPageDto,
   FollowingUpDto,
   FollowingVideoItemDto,
   HotSearchItemDto,
+  MessageItemDto,
+  MessagesPageDto,
+  MessagesUnreadDto,
+  MessageTargetDto,
   PracticeBookmarkDto,
   SavedQueueStateDto,
   SearchUserItemDto,
   SettingsDto,
   SettingsPatchDto,
+  SpaceCollectionSummaryDto,
   SpaceProfileDto,
   StoredLocalLyricsDto,
   VideoChapterDto,
@@ -65,6 +75,10 @@ import {
   type SearchResultModel,
   type SearchUserItem,
   type SearchUsersPageModel,
+  type SpaceCollectionArchivesPage,
+  type SpaceCollectionKind,
+  type SpaceCollectionsPage,
+  type SpaceCollectionSummary,
   type ThemeMode,
   type VideoCardModel,
   type VideoDetailModel,
@@ -119,6 +133,25 @@ import type { PlayMode, SavedQueueState } from '@/types/queue'
 import type { PracticeBookmark, PracticeBookmarkSaveInput } from '@/types/bookmarks'
 import type { SpaceProfileModel, SpaceVideoOrder, SpaceVideosPageModel } from '@/types/space'
 import type { LocalLyricsEntry, LocalLyricsSaveInput, SubtitleFetchModel, SubtitleTracksModel, VideoChapter, VideoChaptersModel } from '@/types/subtitles'
+import type { ContentBlocklist } from '@/types/blocklist'
+import type {
+  DynamicFeedItem,
+  DynamicFeedPage,
+  DynamicFeedType,
+  DynamicImage,
+  DynamicItemKind,
+  DynamicLikeResult,
+  DynamicOriginItem,
+  RichFollowingFeedPageModel,
+} from '@/types/dynamic'
+import type {
+  MessageItem,
+  MessageKind,
+  MessagesPage,
+  MessagesUnread,
+  MessageTarget,
+  MessageTargetKind,
+} from '@/types/messages'
 
 const VALID_THEME_MODES = new Set<ThemeMode>(['system', 'light', 'dark'])
 const VALID_PLAY_MODES = new Set<PlayMode>(['order', 'single', 'loop', 'shuffle'])
@@ -312,6 +345,7 @@ function mapDanmakuSettings(raw?: Partial<DanmakuSettings> | null): DanmakuSetti
     blockTop: typeof raw.blockTop === 'boolean' ? raw.blockTop : DEFAULT_DANMAKU_SETTINGS.blockTop,
     blockBottom: typeof raw.blockBottom === 'boolean' ? raw.blockBottom : DEFAULT_DANMAKU_SETTINGS.blockBottom,
     blockScroll: typeof raw.blockScroll === 'boolean' ? raw.blockScroll : DEFAULT_DANMAKU_SETTINGS.blockScroll,
+    preventOverlap: typeof raw.preventOverlap === 'boolean' ? raw.preventOverlap : DEFAULT_DANMAKU_SETTINGS.preventOverlap,
   }
 }
 
@@ -376,12 +410,13 @@ function mapSettings(dto: SettingsDto): AppSettings {
       : 'auto',
     restoreQueueOnLaunch: typeof dto.restoreQueueOnLaunch === 'boolean' ? dto.restoreQueueOnLaunch : false,
     showVideoChapters: typeof dto.showVideoChapters === 'boolean' ? dto.showVideoChapters : false,
+    showMessagesNav: typeof dto.showMessagesNav === 'boolean' ? dto.showMessagesNav : false,
   }
 }
 
-function mapComment(dto: CommentItemDto): CommentModel {
+function mapEmotes(raw: readonly CommentEmoteDto[] | null | undefined): CommentEmoteMap {
   const emotes: CommentEmoteMap = {}
-  for (const emote of dto.emotes ?? []) {
+  for (const emote of raw ?? []) {
     if (emote?.text && emote.url) {
       emotes[emote.text] = {
         text: emote.text,
@@ -390,6 +425,151 @@ function mapComment(dto: CommentItemDto): CommentModel {
       }
     }
   }
+  return emotes
+}
+
+function normalizeDynamicKind(raw: string | undefined): DynamicItemKind {
+  if (raw === 'av' || raw === 'draw' || raw === 'forward' || raw === 'word') return raw
+  return 'word'
+}
+
+function mapDynamicImage(dto: DynamicImageDto): DynamicImage {
+  return {
+    url: typeof dto.url === 'string' ? dto.url : '',
+    width: typeof dto.width === 'number' && Number.isFinite(dto.width) && dto.width > 0 ? Math.round(dto.width) : 0,
+    height: typeof dto.height === 'number' && Number.isFinite(dto.height) && dto.height > 0 ? Math.round(dto.height) : 0,
+  }
+}
+
+function mapDynamicOrigin(dto: DynamicOriginItemDto): DynamicOriginItem {
+  return {
+    deleted: Boolean(dto.deleted),
+    deletedReason: dto.deletedReason ?? null,
+    id: dto.id ?? '',
+    kind: normalizeDynamicKind(dto.kind),
+    authorMid: dto.authorMid ?? '',
+    authorName: dto.authorName ?? '',
+    text: dto.text ?? '',
+    emotes: mapEmotes(dto.emotes),
+    video: dto.video ? mapVideo(dto.video) : null,
+    images: (dto.images ?? []).map(mapDynamicImage).filter((img) => img.url.length > 0),
+  }
+}
+
+function mapDynamicFeedItem(dto: DynamicFeedItemDto): DynamicFeedItem {
+  return {
+    id: dto.id,
+    kind: normalizeDynamicKind(dto.kind),
+    authorMid: dto.authorMid ?? '',
+    authorName: dto.authorName ?? '',
+    authorAvatarUrl: dto.authorAvatarResourceId || dto.authorAvatarUrl || '',
+    pubTs: typeof dto.pubTs === 'number' && Number.isFinite(dto.pubTs) ? dto.pubTs : 0,
+    pubTimeLabel: dto.pubTimeLabel ?? '',
+    text: dto.text ?? '',
+    emotes: mapEmotes(dto.emotes),
+    title: dto.title ?? null,
+    video: dto.video ? mapVideo(dto.video) : null,
+    images: (dto.images ?? []).map(mapDynamicImage).filter((img) => img.url.length > 0),
+    forwardCount: Math.max(0, Number(dto.forwardCount) || 0),
+    commentCount: Math.max(0, Number(dto.commentCount) || 0),
+    likeCount: Math.max(0, Number(dto.likeCount) || 0),
+    liked: Boolean(dto.liked),
+    orig: dto.orig ? mapDynamicOrigin(dto.orig) : null,
+  }
+}
+
+function mapSpaceCollection(dto: SpaceCollectionSummaryDto): SpaceCollectionSummary {
+  const cover = dto.coverResourceId || dto.coverUrl || ''
+  return {
+    kind: dto.kind === 'series' ? 'series' : 'season',
+    id: Number(dto.id) || 0,
+    mid: dto.mid ?? '',
+    title: dto.title ?? '',
+    coverUrl: cover,
+    coverId: cover,
+    description: dto.description ?? '',
+    total: Math.max(0, Number(dto.total) || 0),
+    updatedAt: Math.max(0, Number(dto.updatedAt) || 0),
+  }
+}
+
+function mapMessagesUnread(dto: MessagesUnreadDto | null | undefined): MessagesUnread {
+  const reply = Math.max(0, Number(dto?.reply) || 0)
+  const at = Math.max(0, Number(dto?.at) || 0)
+  const like = Math.max(0, Number(dto?.like) || 0)
+  const system = Math.max(0, Number(dto?.system) || 0)
+  const sum = reply + at + like + system
+  const total = typeof dto?.total === 'number' && Number.isFinite(dto.total) && dto.total >= 0
+    ? Math.max(Math.floor(dto.total), sum)
+    : sum
+  return { reply, at, like, system, total }
+}
+
+function mapMessageTarget(dto: MessageTargetDto): MessageTarget {
+  const kind: MessageTargetKind = dto.kind === 'video' || dto.kind === 'dynamic' ? dto.kind : 'other'
+  return {
+    kind,
+    bvid: dto.bvid ?? null,
+    aid: typeof dto.aid === 'number' && Number.isFinite(dto.aid) ? dto.aid : null,
+    rpid: typeof dto.rpid === 'number' && Number.isFinite(dto.rpid) ? dto.rpid : null,
+    rootRpid: typeof dto.rootRpid === 'number' && Number.isFinite(dto.rootRpid) ? dto.rootRpid : null,
+    title: dto.title ?? '',
+    coverUrl: dto.coverResourceId ?? dto.coverUrl ?? null,
+    uri: dto.uri ?? null,
+  }
+}
+
+function mapMessageItem(dto: MessageItemDto): MessageItem {
+  const kind: MessageKind =
+    dto.kind === 'reply' || dto.kind === 'at' || dto.kind === 'like' || dto.kind === 'system'
+      ? dto.kind
+      : 'system'
+  return {
+    id: Number(dto.id) || 0,
+    kind,
+    actorMid: dto.actorMid ?? null,
+    actorName: dto.actorName ?? '',
+    actorAvatarUrl: dto.actorAvatarResourceId ?? dto.actorAvatarUrl ?? null,
+    extraActorsCount: Math.max(0, Number(dto.extraActorsCount) || 0),
+    title: dto.title ?? null,
+    content: dto.content ?? '',
+    sourceExcerpt: dto.sourceExcerpt ?? null,
+    time: Math.max(0, Number(dto.time) || 0),
+    target: dto.target ? mapMessageTarget(dto.target) : null,
+  }
+}
+
+function mapMessagesPage(dto: MessagesPageDto): MessagesPage {
+  return {
+    items: (dto.items ?? []).map(mapMessageItem),
+    cursorId: typeof dto.cursorId === 'number' && Number.isFinite(dto.cursorId) ? dto.cursorId : null,
+    cursorTime: typeof dto.cursorTime === 'number' && Number.isFinite(dto.cursorTime) ? dto.cursorTime : null,
+    hasMore: Boolean(dto.hasMore),
+  }
+}
+
+function mapBlocklist(dto: ContentBlocklistDto | null | undefined): ContentBlocklist {
+  return {
+    keywords: (dto?.keywords ?? [])
+      .filter((rule) => rule && typeof rule.pattern === 'string' && rule.pattern.trim().length > 0)
+      .map((rule) => ({
+        id: String(rule.id ?? ''),
+        pattern: rule.pattern,
+        isRegex: Boolean(rule.isRegex),
+        createdAt: Math.max(0, Number(rule.createdAt) || 0),
+      })),
+    ups: (dto?.ups ?? [])
+      .filter((up) => up && typeof up.mid === 'string' && up.mid.trim().length > 0)
+      .map((up) => ({
+        mid: up.mid.trim(),
+        name: String(up.name ?? ''),
+        createdAt: Math.max(0, Number(up.createdAt) || 0),
+      })),
+  }
+}
+
+function mapComment(dto: CommentItemDto): CommentModel {
+  const emotes = mapEmotes(dto.emotes)
   return {
     rpid: dto.rpid,
     root: dto.root,
@@ -871,17 +1051,23 @@ export class NativeServices {
   }
 
   readonly following = {
-    feed: (input: { offset?: string; hostMid?: string } = {}): Promise<FollowingFeedPageModel> =>
+    feed: (input: { offset?: string; hostMid?: string; feedType?: DynamicFeedType } = {}): Promise<RichFollowingFeedPageModel> =>
       this.#call(async () => {
         const dto = await this.#transport.request('following.feed', input)
         return {
-          items: dto.items.map(mapFollowingVideo),
-          offset: dto.offset,
+          items: (dto.items ?? []).map(mapFollowingVideo),
+          dynamics: (dto.dynamics ?? []).map(mapDynamicFeedItem),
+          offset: dto.offset ?? '',
           hasMore: Boolean(dto.hasMore),
         }
       }),
     portal: (): Promise<FollowingUp[]> =>
       this.#call(async () => (await this.#transport.request('following.portal', {})).items.map(mapFollowingUp)),
+  }
+
+  readonly dynamic = {
+    like: (dynamicId: string, like: boolean): Promise<DynamicLikeResult> =>
+      this.#call(() => this.#transport.request('dynamic.like', { dynamicId, like })),
   }
 
   readonly watchLater = {
@@ -915,6 +1101,78 @@ export class NativeServices {
           total: dto.total,
           hasMore: dto.hasMore,
         }
+      }),
+    collections: (params: { mid: string; page?: number; pageSize?: number }): Promise<SpaceCollectionsPage> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('space.collections', params)
+        return {
+          items: (dto.items ?? []).map(mapSpaceCollection),
+          page: dto.page,
+          pageSize: dto.pageSize,
+          total: dto.total,
+          hasMore: Boolean(dto.hasMore),
+        }
+      }),
+    collectionArchives: (params: {
+      mid: string
+      kind: SpaceCollectionKind
+      id: number
+      page?: number
+      pageSize?: number
+    }): Promise<SpaceCollectionArchivesPage> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('space.collectionArchives', params)
+        return {
+          kind: dto.kind === 'series' ? 'series' : 'season',
+          id: dto.id,
+          title: dto.title ?? '',
+          items: (dto.items ?? []).map(mapVideo),
+          page: dto.page,
+          pageSize: dto.pageSize,
+          total: dto.total,
+          hasMore: Boolean(dto.hasMore),
+        }
+      }),
+    dynamics: (params: { mid: string; offset?: string }): Promise<DynamicFeedPage> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('space.dynamics', params)
+        return {
+          items: (dto.items ?? []).map(mapDynamicFeedItem),
+          offset: dto.offset ?? '',
+          hasMore: Boolean(dto.hasMore),
+        }
+      }),
+  }
+
+  readonly messages = {
+    unread: (): Promise<MessagesUnread> =>
+      this.#call(async () => mapMessagesUnread(await this.#transport.request('messages.unread', {}))),
+    reply: (params: { cursorId?: number; cursorTime?: number } = {}): Promise<MessagesPage> =>
+      this.#call(async () => mapMessagesPage(await this.#transport.request('messages.reply', params))),
+    at: (params: { cursorId?: number; cursorTime?: number } = {}): Promise<MessagesPage> =>
+      this.#call(async () => mapMessagesPage(await this.#transport.request('messages.at', params))),
+    like: (params: { cursorId?: number; cursorTime?: number } = {}): Promise<MessagesPage> =>
+      this.#call(async () => mapMessagesPage(await this.#transport.request('messages.like', params))),
+    system: (params: { cursor?: number } = {}): Promise<MessagesPage> =>
+      this.#call(async () => mapMessagesPage(await this.#transport.request('messages.system', params))),
+  }
+
+  readonly blocklist = {
+    get: (): Promise<ContentBlocklist> =>
+      this.#call(async () => mapBlocklist(await this.#transport.request('blocklist.get', {}))),
+    addKeyword: (input: { pattern: string; isRegex?: boolean }): Promise<ContentBlocklist> =>
+      this.#call(async () => mapBlocklist(await this.#transport.request('blocklist.addKeyword', input))),
+    removeKeyword: (input: string | { id: string }): Promise<ContentBlocklist> =>
+      this.#call(async () => {
+        const id = typeof input === 'string' ? input : input.id
+        return mapBlocklist(await this.#transport.request('blocklist.removeKeyword', { id }))
+      }),
+    addUp: (input: { mid: string; name: string }): Promise<ContentBlocklist> =>
+      this.#call(async () => mapBlocklist(await this.#transport.request('blocklist.addUp', input))),
+    removeUp: (input: string | { mid: string }): Promise<ContentBlocklist> =>
+      this.#call(async () => {
+        const mid = typeof input === 'string' ? input : input.mid
+        return mapBlocklist(await this.#transport.request('blocklist.removeUp', { mid }))
       }),
   }
 

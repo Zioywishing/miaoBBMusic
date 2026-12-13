@@ -17,6 +17,7 @@ import { useAppStore } from '@/stores/app'
 import { resolveApplicableSceneNodes } from '@/stores/audioScenes'
 import { useAuthStore } from '@/stores/auth'
 import { useMediaStore } from '@/stores/media'
+import { useMessagesStore } from '@/stores/messages'
 import { usePlayerStore } from '@/stores/player'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
@@ -41,6 +42,7 @@ const app = useAppStore()
 const auth = useAuthStore()
 const player = usePlayerStore()
 const mediaStore = useMediaStore()
+const messagesStore = useMessagesStore()
 const queueStore = useQueueStore()
 const settings = useSettingsStore()
 const sleepTimer = useSleepTimerStore()
@@ -433,6 +435,44 @@ watch(
   },
 )
 
+const UNREAD_REFRESH_THROTTLE_MS = 60_000
+
+async function refreshUnreadMessages(force = false) {
+  if (!settings.settings.showMessagesNav || auth.status !== 'authenticated') {
+    return
+  }
+  if (typeof services.messages?.unread !== 'function') return
+  const now = Date.now()
+  if (!force && messagesStore.lastFetchedAt > 0 && now - messagesStore.lastFetchedAt < UNREAD_REFRESH_THROTTLE_MS) {
+    return
+  }
+  try {
+    const unread = await services.messages.unread()
+    messagesStore.setUnread(unread, Date.now())
+  } catch {
+    // Non-fatal: unread dot is best-effort.
+  }
+}
+
+watch(
+  () => [settings.settings.showMessagesNav, auth.status] as const,
+  ([showNav, authStatus]) => {
+    if (!showNav || authStatus !== 'authenticated') {
+      messagesStore.reset()
+      return
+    }
+    if (app.ready) {
+      void refreshUnreadMessages(false)
+    }
+  },
+)
+
+function onVisibilityChange() {
+  if (typeof document !== 'undefined' && !document.hidden) {
+    void refreshUnreadMessages(false)
+  }
+}
+
 useMobileNavigation()
 watchEffect(() => {
   document.documentElement.dataset.appearance = settings.settings.themeMode ?? (settings.settings.followSystem ? 'system' : 'light')
@@ -440,9 +480,11 @@ watchEffect(() => {
 void bootstrap.start().catch(() => undefined)
 onMounted(() => {
   window.addEventListener('miaomusic:open-shortcuts', onOpenShortcutsEvent)
+  document.addEventListener('visibilitychange', onVisibilityChange)
 })
 onBeforeUnmount(() => {
   window.removeEventListener('miaomusic:open-shortcuts', onOpenShortcutsEvent)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
   bootstrap.stop()
 })
 </script>
@@ -465,13 +507,14 @@ onBeforeUnmount(() => {
       :user-id="auth.user?.userId ?? ''"
       :mobile-nav-position="settings.settings.mobileNavPosition"
       :session-expired="auth.sessionExpired"
+      :unread-messages-count="messagesStore.totalUnread"
       @dismiss-session-expired="auth.clearSessionExpired()"
     >
       <RouterView v-slot="{ Component, route: pageRoute }">
         <PageTransition>
           <KeepAlive
-            :include="['HomePage', 'FollowingPage', 'SearchPage', 'HistoryPage', 'FavoritesPage', 'SpacePage', 'SettingsPage']"
-            :max="7"
+            :include="['HomePage', 'FollowingPage', 'SearchPage', 'HistoryPage', 'FavoritesPage', 'SpacePage', 'MessagesPage', 'SettingsPage']"
+            :max="8"
           >
             <component
               :is="Component"

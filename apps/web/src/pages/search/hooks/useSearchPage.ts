@@ -1,6 +1,7 @@
 import { computed, getCurrentInstance, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
 import type { NativeServices } from '@/services/NativeServices'
 import { useCatalogStore } from '@/stores/catalog'
+import { useBlocklistStore } from '@/stores/blocklist'
 import { useHistoryStore } from '@/stores/history'
 import { useSettingsStore } from '@/stores/settings'
 import { AppError, type SearchDuration, type SearchOrder, type SearchTab } from '@/types/app'
@@ -12,6 +13,7 @@ const SUGGEST_DEBOUNCE_MS = 200
 export function useSearchPage(services: NativeServices, navigate: (path: string) => void) {
   const store = useCatalogStore()
   const historyStore = useHistoryStore()
+  const blocklistStore = useBlocklistStore()
   const settingsStore = useSettingsStore()
   const query = ref(store.keyword)
   const suggestions = ref<string[]>([])
@@ -377,7 +379,9 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
     hasActiveFilters: store.order !== 'totalrank' || store.duration !== 0,
     showSearchDiscovery: settingsStore.settings.showSearchDiscovery,
     status: store.status,
-    videos: store.videos.map((video) => ({
+    videos: store.videos
+      .filter((video) => !blocklistStore.isVideoBlocked(video))
+      .map((video) => ({
       videoId: video.videoId,
       title: video.title,
       authorName: video.authorName,
@@ -396,7 +400,9 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
     errorCode: store.errorCode,
     canRetry: store.canRetry,
     userStatus: store.userStatus,
-    users: store.users.map((user) => ({
+    users: store.users
+      .filter((user) => !blocklistStore.isUpBlocked(user.mid))
+      .map((user) => ({
       mid: user.mid,
       name: user.name,
       avatarUrl: user.avatarId,

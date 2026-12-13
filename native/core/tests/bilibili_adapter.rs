@@ -2929,3 +2929,598 @@ async fn get_play_url_passes_try_look_falls_back_to_durl_and_classifies_errors()
     }
 }
 
+#[tokio::test]
+async fn space_collections_and_archives_merge_seasons_and_series_with_cover_fallback() {
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/frontend/finger/spi"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "b_3": "buvid3-s12-test" }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/polymer/web-space/seasons_series_list"))
+        .and(query_param("mid", "12345"))
+        .and(query_param("page_num", "1"))
+        .and(query_param("page_size", "20"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "items_lists": {
+                    "page": { "page_num": 1, "page_size": 20, "total": 2 },
+                    "seasons_list": [
+                        {
+                            "meta": {
+                                "season_id": 8801,
+                                "mid": 12345,
+                                "name": "合集·不插电现场",
+                                "title": "",
+                                "cover": "//i0.hdslb.com/bfs/archive/season-cover.jpg",
+                                "description": "合集简介",
+                                "total": 5,
+                                "ptime": 1700100000
+                            },
+                            "archives": []
+                        }
+                    ],
+                    "series_list": [
+                        {
+                            "meta": {
+                                "series_id": 9901,
+                                "mid": 12345,
+                                "name": "幕后花絮系列",
+                                "description": "系列简介",
+                                "total": 3,
+                                "mtime": 1700090000
+                            },
+                            "archives": [
+                                {
+                                    "aid": 5001,
+                                    "bvid": "BV1SER000001",
+                                    "title": "第1期",
+                                    "pic": "//i1.hdslb.com/bfs/archive/series-fallback.jpg",
+                                    "duration": 180
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/polymer/web-space/seasons_archives_list"))
+        .and(query_param("mid", "12345"))
+        .and(query_param("season_id", "8801"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "meta": { "title": "不插电现场" },
+                "page": { "page_num": 1, "page_size": 20, "total": 1 },
+                "archives": [
+                    {
+                        "aid": 7001,
+                        "bvid": "BV1SEA000001",
+                        "title": "晴天 · 现场",
+                        "pic": "//i0.hdslb.com/bfs/archive/ep1.jpg",
+                        "duration": 245,
+                        "pubdate": 1700100000,
+                        "stat": { "view": 88000, "danmaku": 420 }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/series/archives"))
+        .and(query_param("mid", "12345"))
+        .and(query_param("series_id", "9901"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "page": { "num": 1, "size": 20, "total": 1 },
+                "archives": [
+                    {
+                        "aid": 7002,
+                        "bvid": "BV1SER000002",
+                        "title": "彩排花絮",
+                        "pic": "http://i0.hdslb.com/bfs/archive/ser2.jpg",
+                        "duration": 120,
+                        "pubdate": 1700090000,
+                        "stat": { "view": 12000, "danmaku": 66 }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    let cols = client.space_collections("12345", 1, 20).await.unwrap();
+    assert_eq!(cols.items.len(), 2);
+    assert_eq!(cols.items[0].kind, "season");
+    assert_eq!(cols.items[0].id, 8801);
+    assert_eq!(cols.items[0].title, "不插电现场");
+    assert_eq!(
+        cols.items[0].cover_url,
+        "https://i0.hdslb.com/bfs/archive/season-cover.jpg"
+    );
+    assert_eq!(cols.items[1].kind, "series");
+    assert_eq!(cols.items[1].id, 9901);
+    assert_eq!(
+        cols.items[1].cover_url,
+        "https://i1.hdslb.com/bfs/archive/series-fallback.jpg"
+    );
+
+    let season_page = client
+        .space_collection_archives("12345", "season", 8801, 1, 20)
+        .await
+        .unwrap();
+    assert_eq!(season_page.kind, "season");
+    assert_eq!(season_page.title, "不插电现场");
+    assert_eq!(season_page.items.len(), 1);
+    assert_eq!(season_page.items[0].bvid, "BV1SEA000001");
+    assert_eq!(season_page.items[0].author_id.as_deref(), Some("12345"));
+    assert_eq!(season_page.items[0].duration_ms, 245_000);
+
+    let series_page = client
+        .space_collection_archives("12345", "series", 9901, 1, 20)
+        .await
+        .unwrap();
+    assert_eq!(series_page.kind, "series");
+    assert_eq!(series_page.items[0].bvid, "BV1SER000002");
+    assert_eq!(
+        series_page.items[0].cover_url,
+        "https://i0.hdslb.com/bfs/archive/ser2.jpg"
+    );
+}
+
+#[tokio::test]
+async fn space_dynamics_sends_space_referer_origin_and_parses_dual_opus_draw_forward_word() {
+    use wiremock::matchers::{header, query_param};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/frontend/finger/spi"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "b_3": "buvid3-space-dyn" }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/polymer/web-dynamic/v1/feed/space"))
+        .and(query_param("host_mid", "946974"))
+        .and(query_param("features", "itemOpusStyle"))
+        .and(header("referer", "https://space.bilibili.com/946974/dynamic"))
+        .and(header("origin", "https://space.bilibili.com"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "has_more": true,
+                "offset": "next-dyn-cur",
+                "items": [
+                    {
+                        "id_str": "1001",
+                        "type": "DYNAMIC_TYPE_DRAW",
+                        "modules": {
+                            "module_author": { "mid": 946974, "name": "影视飓风", "face": "//i0.hdslb.com/face.jpg", "pub_ts": 1700200000, "pub_time": "1小时前" },
+                            "module_stat": { "forward": { "count": 10 }, "comment": { "count": 20 }, "like": { "count": 300, "status": true } },
+                            "module_dynamic": {
+                                "major": {
+                                    "type": "MAJOR_TYPE_OPUS",
+                                    "opus": {
+                                        "title": "新棚搭建完成",
+                                        "summary": {
+                                            "text": "快来看看[doge]",
+                                            "rich_text_nodes": [
+                                                { "emoji": { "text": "[doge]", "icon_url": "//i0.hdslb.com/doge.png", "size": 1 } }
+                                            ]
+                                        },
+                                        "pics": [
+                                            { "url": "//i0.hdslb.com/opus1.jpg", "width": 1920, "height": 1080 }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "id_str": "1002",
+                        "type": "DYNAMIC_TYPE_DRAW",
+                        "modules": {
+                            "module_author": { "mid": 946974, "name": "影视飓风", "face": "//i0.hdslb.com/face.jpg", "pub_ts": 1700190000, "pub_time": "2小时前" },
+                            "module_dynamic": {
+                                "desc": { "text": "旧版图文格式" },
+                                "major": {
+                                    "type": "MAJOR_TYPE_DRAW",
+                                    "draw": {
+                                        "items": [
+                                            { "src": "//i0.hdslb.com/legacy-draw.jpg", "width": 800, "height": 600 }
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "id_str": "1003",
+                        "type": "DYNAMIC_TYPE_FORWARD",
+                        "modules": {
+                            "module_author": { "mid": 946974, "name": "影视飓风", "face": "//i0.hdslb.com/face.jpg", "pub_ts": 1700180000, "pub_time": "3小时前" },
+                            "module_dynamic": { "desc": { "text": "转发这条" } }
+                        },
+                        "orig": {
+                            "id_str": "999",
+                            "type": "DYNAMIC_TYPE_NONE",
+                            "modules": {
+                                "module_dynamic": {
+                                    "major": { "type": "MAJOR_TYPE_NONE", "none": { "tips": "源动态已被作者删除" } }
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "id_str": "1004",
+                        "type": "DYNAMIC_TYPE_WORD",
+                        "modules": {
+                            "module_author": { "mid": 946974, "name": "影视飓风", "face": "//i0.hdslb.com/face.jpg", "pub_ts": 1700170000, "pub_time": "昨天" },
+                            "module_dynamic": { "desc": { "text": "纯文字动态" } }
+                        }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    let page = client.space_dynamics("946974", None).await.unwrap();
+    assert!(page.has_more);
+    assert_eq!(page.offset, "next-dyn-cur");
+    assert_eq!(page.items.len(), 4);
+
+    // 1. MAJOR_TYPE_OPUS
+    assert_eq!(page.items[0].kind, "draw");
+    assert_eq!(page.items[0].title.as_deref(), Some("新棚搭建完成"));
+    assert_eq!(page.items[0].text, "快来看看[doge]");
+    assert_eq!(page.items[0].emotes.len(), 1);
+    assert_eq!(page.items[0].emotes[0].url, "https://i0.hdslb.com/doge.png");
+    assert_eq!(page.items[0].images[0].url, "https://i0.hdslb.com/opus1.jpg");
+    assert_eq!(page.items[0].like_count, 300);
+    assert!(page.items[0].liked);
+
+    // 2. Legacy MAJOR_TYPE_DRAW
+    assert_eq!(page.items[1].kind, "draw");
+    assert_eq!(
+        page.items[1].images[0].url,
+        "https://i0.hdslb.com/legacy-draw.jpg"
+    );
+
+    // 3. Forward with deleted origin
+    assert_eq!(page.items[2].kind, "forward");
+    let orig = page.items[2].orig.as_ref().unwrap();
+    assert!(orig.deleted);
+    assert_eq!(orig.deleted_reason.as_deref(), Some("源动态已被作者删除"));
+
+    // 4. Word
+    assert_eq!(page.items[3].kind, "word");
+    assert_eq!(page.items[3].text, "纯文字动态");
+}
+
+#[tokio::test]
+async fn following_dynamic_feed_filters_draw_across_2_pages_and_dynamic_like_posts_csrf_json() {
+    use miaobb_native_core::infrastructure::bilibili::BilibiliError;
+    use wiremock::matchers::{body_json, query_param};
+
+    let server = MockServer::start().await;
+    // Page 1: only AV -> 0 draw matches, has_more = true
+    Mock::given(method("GET"))
+        .and(path("/x/polymer/web-dynamic/v1/feed/all"))
+        .and(query_param("type", "all"))
+        .and(query_param("features", "itemOpusStyle"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "has_more": true,
+                "offset": "page-2-cursor",
+                "items": [
+                    {
+                        "id_str": "av-only-1",
+                        "type": "DYNAMIC_TYPE_AV",
+                        "modules": {
+                            "module_author": { "mid": 100, "name": "UP", "face": "https://i0.hdslb.com/u.jpg", "pub_ts": 1700000001 },
+                            "module_dynamic": {
+                                "major": {
+                                    "archive": { "bvid": "BV1AVONLY001", "title": "视频", "cover": "https://i0.hdslb.com/c.jpg", "duration_text": "03:00" }
+                                }
+                            }
+                        }
+                    }
+                ]
+            }
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+
+    // Page 2 with offset=page-2-cursor -> contains a draw item!
+    Mock::given(method("GET"))
+        .and(path("/x/polymer/web-dynamic/v1/feed/all"))
+        .and(query_param("offset", "page-2-cursor"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "has_more": true,
+                "offset": "page-3-cursor",
+                "items": [
+                    {
+                        "id_str": "draw-hit-2",
+                        "type": "DYNAMIC_TYPE_DRAW",
+                        "modules": {
+                            "module_author": { "mid": 100, "name": "UP", "face": "https://i0.hdslb.com/u.jpg", "pub_ts": 1700000000 },
+                            "module_dynamic": {
+                                "major": {
+                                    "type": "MAJOR_TYPE_OPUS",
+                                    "opus": {
+                                        "summary": { "text": "图文命中" },
+                                        "pics": [{ "url": "//i0.hdslb.com/hit.jpg", "width": 500, "height": 500 }]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/x/dynamic/feed/operate/like"))
+        .and(query_param("csrf", "jct12"))
+        .and(body_json(serde_json::json!({ "dyn_id_str": "draw-hit-2", "up": 1 })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "code": 0, "data": {} })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let guest = BilibiliClient::for_test(server.uri()).unwrap();
+    assert!(matches!(
+        guest.dynamic_like("draw-hit-2", true).await,
+        Err(BilibiliError::NotAuthenticated)
+    ));
+
+    let authed =
+        BilibiliClient::for_test_with_session(server.uri(), Some("SESSDATA=ok; bili_jct=jct12"))
+            .unwrap();
+    let page = authed
+        .following_dynamic_feed("draw", None, None)
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, "draw-hit-2");
+    assert_eq!(page.offset, "page-3-cursor");
+    assert!(page.has_more);
+
+    authed.dynamic_like("draw-hit-2", true).await.unwrap();
+}
+
+#[tokio::test]
+async fn messages_unread_reply_at_like_and_system_sanitize_markup_and_extract_targets() {
+    use miaobb_native_core::infrastructure::bilibili::BilibiliError;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/msgfeed/unread"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "reply": 3, "at": 2, "like": 5, "sys_msg": 1 }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/msgfeed/reply"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "cursor": { "id": 500, "time": 1700000100, "is_end": false },
+                "items": [
+                    {
+                        "id": 501,
+                        "user": { "mid": 77, "nickname": "听众A", "avatar": "//i0.hdslb.com/a.jpg" },
+                        "item": {
+                            "subject_id": 80433022,
+                            "root_id": 1001,
+                            "source_id": 1002,
+                            "business_id": 1,
+                            "title": "经典视频",
+                            "image": "//i0.hdslb.com/cover.jpg",
+                            "uri": "https://www.bilibili.com/video/BV1GJ411x7h7",
+                            "source_content": "回复你啦",
+                            "target_reply_content": "我的原评论"
+                        },
+                        "reply_time": 1700000200
+                    },
+                    {
+                        "id": 502,
+                        "user": { "mid": 78, "nickname": "听众B", "avatar": "" },
+                        "item": {
+                            "subject_id": 170001,
+                            "business_id": 1,
+                            "title": "仅aid目标",
+                            "uri": "",
+                            "source_content": "赞同"
+                        },
+                        "reply_time": 1700000150
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/msgfeed/at"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "cursor": { "id": 600, "time": 1700000050, "is_end": true },
+                "items": [
+                    {
+                        "id": 601,
+                        "user": { "mid": 88, "nickname": "朋友", "avatar": "//i0.hdslb.com/b.jpg" },
+                        "item": {
+                            "subject_id": 999,
+                            "business_id": 1,
+                            "title": "现场版",
+                            "uri": "https://www.bilibili.com/video/BV1ATTEST001",
+                            "source_content": "@你 快听"
+                        },
+                        "at_time": 1700000050
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/msgfeed/like"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "latest": {
+                    "items": [
+                        {
+                            "id": 701,
+                            "users": [{ "mid": 91, "nickname": "乐迷1", "avatar": "//i0.hdslb.com/l1.jpg" }],
+                            "item": { "subject_id": 123, "business_id": 1, "title": "我的评论", "uri": "https://www.bilibili.com/video/BV1LIKE00001" },
+                            "counts": 4,
+                            "like_time": 1700000300
+                        }
+                    ]
+                },
+                "total": {
+                    "cursor": { "id": 700, "time": 1700000200, "is_end": true },
+                    "items": [
+                        {
+                            "id": 701,
+                            "users": [{ "mid": 91, "nickname": "乐迷1", "avatar": "//i0.hdslb.com/l1.jpg" }],
+                            "item": { "subject_id": 123, "business_id": 1, "title": "我的评论", "uri": "https://www.bilibili.com/video/BV1LIKE00001" },
+                            "counts": 4,
+                            "like_time": 1700000300
+                        },
+                        {
+                            "id": 700,
+                            "users": [{ "mid": 92, "nickname": "乐迷2", "avatar": "//i0.hdslb.com/l2.jpg" }],
+                            "item": { "subject_id": 124, "business_id": 1, "title": "旧评论", "uri": "" },
+                            "counts": 1,
+                            "like_time": 1700000200
+                        }
+                    ]
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/sys-msg/query_user_notify"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "cursor": 800,
+                "system_notify_list": [
+                    {
+                        "id": 801,
+                        "title": "<b>安全通知</b>",
+                        "content": "点击#{查看详情}{\"https://www.bilibili.com/test\"}了解<script>alert(1)</script>详情",
+                        "time_at": "2026-04-12 18:30:00"
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let guest = BilibiliClient::for_test(server.uri()).unwrap();
+    assert!(matches!(guest.messages_unread().await, Err(BilibiliError::NotAuthenticated)));
+    assert!(matches!(guest.messages_system(None).await, Err(BilibiliError::NotAuthenticated)));
+
+    let authed =
+        BilibiliClient::for_test_with_session(server.uri(), Some("SESSDATA=ok; bili_jct=jct12"))
+            .unwrap();
+    let unread = authed.messages_unread().await.unwrap();
+    assert_eq!(unread.reply, 3);
+    assert_eq!(unread.at, 2);
+    assert_eq!(unread.like, 5);
+    assert_eq!(unread.system, 1);
+    assert_eq!(unread.total, 11);
+
+    let replies = authed.messages_reply(None, None).await.unwrap();
+    assert_eq!(replies.items.len(), 2);
+    assert!(replies.has_more);
+    assert_eq!(
+        replies.items[0].target.as_ref().unwrap().bvid.as_deref(),
+        Some("BV1GJ411x7h7")
+    );
+    assert_eq!(replies.items[0].target.as_ref().unwrap().rpid, Some(1002));
+    assert_eq!(
+        replies.items[1].target.as_ref().unwrap().bvid.as_deref(),
+        Some("av170001")
+    );
+
+    let ats = authed.messages_at(None, None).await.unwrap();
+    assert_eq!(ats.items.len(), 1);
+    assert_eq!(
+        ats.items[0].target.as_ref().unwrap().bvid.as_deref(),
+        Some("BV1ATTEST001")
+    );
+
+    let likes = authed.messages_like(None, None).await.unwrap();
+    // Deduped id 701 from latest + total -> 2 distinct items total!
+    assert_eq!(likes.items.len(), 2);
+    assert_eq!(likes.items[0].extra_actors_count, 3);
+    assert_eq!(likes.items[1].extra_actors_count, 0);
+    assert_eq!(
+        likes.items[1].target.as_ref().unwrap().bvid.as_deref(),
+        Some("av124")
+    );
+
+    let sys = authed.messages_system(None).await.unwrap();
+    assert_eq!(sys.items.len(), 1);
+    assert_eq!(sys.items[0].title.as_deref(), Some("安全通知"));
+    assert_eq!(sys.items[0].content, "点击查看详情了解alert(1)详情");
+    assert!(!sys.items[0].content.contains("#{"));
+    assert!(!sys.items[0].content.contains('<'));
+    assert!(sys.items[0].time > 1_700_000_000);
+}
+
+#[tokio::test]
+#[ignore = "hits live public Bilibili endpoints for Sprint 12 space collections/archives/dynamics verification"]
+async fn live_smoke_sprint12_space_collections_archives_and_dynamics() {
+    let client = BilibiliClient::new().unwrap();
+    let cols = client.space_collections("946974", 1, 10).await.unwrap();
+    assert!(!cols.items.is_empty(), "expected non-empty collections for mid 946974");
+    let first = &cols.items[0];
+    let archives = client
+        .space_collection_archives("946974", &first.kind, first.id, 1, 10)
+        .await
+        .unwrap();
+    assert!(!archives.items.is_empty(), "expected archives inside first collection");
+
+    let dynamics = client.space_dynamics("946974", None).await.unwrap();
+    // Guest IP may receive 0 items when unauthenticated; deserializing code=0 cleanly proves schema & headers work.
+    assert!(dynamics.items.len() <= 50);
+}
+

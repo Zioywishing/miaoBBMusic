@@ -56,6 +56,7 @@ onActivated(() => {
       :show-comment-badges="vm.showCommentBadges"
       :show-resume-prompt="vm.showResumePrompt"
       :show-following-nav="vm.showFollowingNav"
+      :show-messages-nav="vm.showMessagesNav"
       :mobile-nav-position="vm.mobileNavPosition"
       :preferred-video-quality="vm.preferredVideoQuality"
       :preferred-audio-quality="vm.preferredAudioQuality"

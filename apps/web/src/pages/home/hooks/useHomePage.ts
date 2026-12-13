@@ -1,5 +1,6 @@
 import { computed, getCurrentInstance, onBeforeUnmount, onDeactivated, ref, toRaw, watch } from 'vue'
 import type { NativeServices } from '@/services/NativeServices'
+import { useBlocklistStore } from '@/stores/blocklist'
 import { useFeedStore } from '@/stores/feed'
 import { useMediaStore } from '@/stores/media'
 import { useQueueStore } from '@/stores/queue'
@@ -15,6 +16,7 @@ const APPEND_FALLBACK_DELAY_MS = 32
 
 export function useHomePage(services: NativeServices, navigate: (path: string) => void) {
   const store = useFeedStore()
+  const blocklistStore = useBlocklistStore()
   const settingsStore = useSettingsStore()
   const queueStore = useQueueStore()
   const mediaStore = useMediaStore()
@@ -381,7 +383,9 @@ export function useHomePage(services: NativeServices, navigate: (path: string) =
   const vm = computed<HomePageViewModel>(() => {
     const category = resolveActiveCategory()
     const bucket = store.bucket(category)
-    const videos: HomeVideoView[] = bucket.items.map(mapVideoView)
+    const videos: HomeVideoView[] = bucket.items
+      .filter((item) => !blocklistStore.isVideoBlocked(item))
+      .map(mapVideoView)
     const chartMode = isChartCategory(category)
     return {
       activeCategory: category,

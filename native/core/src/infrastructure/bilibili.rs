@@ -17,19 +17,22 @@ use thiserror::Error;
 use crate::domain::catalog::{
     CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudFavoriteVideo,
     CloudHistoryItem, CloudHistoryPage, CommentEmote, CommentItem, CommentRepliesPage,
-    CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, FeedPage, FollowingFeedPage,
-    FollowingUp, FollowingVideoItem, HotSearchItem, InteractResult, MediaStream, PlayStreams,
-    SearchPage, SearchUserItem, SearchUsersPage, SpaceProfile, SpaceVideosPage, SubtitleCue,
-    SubtitleTrack, SubtitleTracksPage, VideoChapter, VideoChaptersPage, VideoDetail, VideoPart,
-    VideoRelation, VideoSeason,
-    VideoSeasonEpisode, VideoSeasonSection, VideoShotData, VideoStats, VideoSummary, VideoTag,
-    WatchLaterItem, WatchLaterPage,
+    CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, DynamicFeedItem,
+    DynamicFeedPage, DynamicImage, DynamicOriginItem, FeedPage, FollowingFeedPage, FollowingUp,
+    FollowingVideoItem, HotSearchItem, InteractResult, MediaStream, MessageItem, MessageTarget,
+    MessagesPage, MessagesUnread, PlayStreams, SearchPage, SearchUserItem, SearchUsersPage,
+    SpaceCollectionArchivesPage, SpaceCollectionSummary, SpaceCollectionsPage, SpaceProfile,
+    SpaceVideosPage, SubtitleCue, SubtitleTrack, SubtitleTracksPage, VideoChapter,
+    VideoChaptersPage, VideoDetail, VideoPart, VideoRelation, VideoSeason, VideoSeasonEpisode,
+    VideoSeasonSection, VideoShotData, VideoStats, VideoSummary, VideoTag, WatchLaterItem,
+    WatchLaterPage,
 };
 use crate::infrastructure::http::webpki_client_builder;
 
 const DEFAULT_API_ORIGIN: &str = "https://api.bilibili.com";
 const DEFAULT_PASSPORT_ORIGIN: &str = "https://passport.bilibili.com";
 const DEFAULT_SUGGEST_ORIGIN: &str = "https://s.search.bilibili.com";
+const DEFAULT_MESSAGE_ORIGIN: &str = "https://message.bilibili.com";
 const WBI_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const PLAYER_V2_CACHE_TTL: Duration = Duration::from_secs(300);
 const PLAYER_V2_CACHE_MAX_ENTRIES: usize = 32;
@@ -122,6 +125,7 @@ pub struct BilibiliClient {
     api_origin: String,
     passport_origin: String,
     suggest_origin: String,
+    message_origin: String,
     allowed_subtitle_test_origin: Option<reqwest::Url>,
     wbi_cache: Mutex<Option<(Instant, WbiSigner)>>,
     player_v2_cache: Mutex<PlayerV2Cache>,
@@ -137,6 +141,7 @@ impl BilibiliClient {
             DEFAULT_API_ORIGIN.into(),
             DEFAULT_PASSPORT_ORIGIN.into(),
             DEFAULT_SUGGEST_ORIGIN.into(),
+            DEFAULT_MESSAGE_ORIGIN.into(),
             None,
         )
     }
@@ -146,37 +151,54 @@ impl BilibiliClient {
             DEFAULT_API_ORIGIN.into(),
             DEFAULT_PASSPORT_ORIGIN.into(),
             DEFAULT_SUGGEST_ORIGIN.into(),
+            DEFAULT_MESSAGE_ORIGIN.into(),
             session,
         )
     }
 
     pub fn for_test(origin: String) -> Result<Self, BilibiliError> {
-        Self::with_origins_and_session(origin.clone(), origin.clone(), origin, None)
+        Self::with_origins_and_session(
+            origin.clone(),
+            origin.clone(),
+            origin.clone(),
+            origin,
+            None,
+        )
     }
 
     pub fn for_test_with_session(
         origin: String,
         session: Option<&str>,
     ) -> Result<Self, BilibiliError> {
-        Self::with_origins_and_session(origin.clone(), origin.clone(), origin, session)
+        Self::with_origins_and_session(
+            origin.clone(),
+            origin.clone(),
+            origin.clone(),
+            origin,
+            session,
+        )
     }
 
     fn with_origins_and_session(
         api_origin: String,
         passport_origin: String,
         suggest_origin: String,
+        message_origin: String,
         session: Option<&str>,
     ) -> Result<Self, BilibiliError> {
         let cookies = Arc::new(Jar::default());
-        if let Some(session) = session
-            && let Ok(url) = reqwest::Url::parse(&api_origin)
-        {
-            for cookie in session
+        if let Some(session) = session {
+            let cookie_parts: Vec<&str> = session
                 .split(';')
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
-            {
-                cookies.add_cookie_str(cookie, &url);
+                .collect();
+            for origin in [&api_origin, &message_origin] {
+                if let Ok(url) = reqwest::Url::parse(origin) {
+                    for cookie in &cookie_parts {
+                        cookies.add_cookie_str(cookie, &url);
+                    }
+                }
             }
         }
         let mut headers = HeaderMap::new();
@@ -216,6 +238,7 @@ impl BilibiliClient {
             api_origin,
             passport_origin,
             suggest_origin,
+            message_origin,
             allowed_subtitle_test_origin,
             wbi_cache: Mutex::new(None),
             player_v2_cache: Mutex::new(PlayerV2Cache::default()),
@@ -2768,6 +2791,644 @@ impl BilibiliClient {
         response.check_ok()
     }
 
+    pub async fn space_collections(
+        &self,
+        mid: &str,
+        page: u32,
+        page_size: u32,
+    ) -> Result<SpaceCollectionsPage, BilibiliError> {
+        let mid_trimmed = mid.trim();
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 50);
+        self.ensure_buvid3().await;
+        let response: ApiResponse<SpaceSeasonsSeriesData> = self
+            .client
+            .get(self.api_url("/x/polymer/web-space/seasons_series_list"))
+            .header(REFERER, format!("https://space.bilibili.com/{mid_trimmed}/lists"))
+            .header(ORIGIN, "https://space.bilibili.com")
+            .query(&[
+                ("mid", mid_trimmed.to_owned()),
+                ("page_num", page.to_string()),
+                ("page_size", page_size.to_string()),
+            ])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let lists = response
+            .optional_data()?
+            .and_then(|data| data.items_lists)
+            .unwrap_or_default();
+        let mut items = Vec::with_capacity(lists.seasons_list.len() + lists.series_list.len());
+        for entry in lists.seasons_list {
+            let meta = entry.meta;
+            let raw_title = if !meta.title.trim().is_empty() {
+                meta.title.trim().to_owned()
+            } else {
+                meta.name
+                    .trim()
+                    .strip_prefix("合集·")
+                    .unwrap_or(meta.name.trim())
+                    .to_owned()
+            };
+            let cover = {
+                let direct = normalize_image_url(meta.cover);
+                if !direct.is_empty() {
+                    direct
+                } else {
+                    entry
+                        .archives
+                        .first()
+                        .map(|arc| normalize_image_url(arc.pic.clone()))
+                        .unwrap_or_default()
+                }
+            };
+            let entry_mid = if !meta.mid.trim().is_empty() && meta.mid.trim() != "0" {
+                meta.mid
+            } else {
+                mid_trimmed.to_owned()
+            };
+            items.push(SpaceCollectionSummary {
+                kind: "season".into(),
+                id: meta.season_id,
+                mid: entry_mid,
+                title: strip_html(&raw_title),
+                cover_url: cover,
+                description: meta.description.trim().to_owned(),
+                total: meta.total,
+                updated_at: meta.ptime,
+            });
+        }
+        for entry in lists.series_list {
+            let meta = entry.meta;
+            let cover = {
+                let direct = normalize_image_url(meta.cover);
+                if !direct.is_empty() {
+                    direct
+                } else {
+                    entry
+                        .archives
+                        .first()
+                        .map(|arc| normalize_image_url(arc.pic.clone()))
+                        .unwrap_or_default()
+                }
+            };
+            let entry_mid = if !meta.mid.trim().is_empty() && meta.mid.trim() != "0" {
+                meta.mid
+            } else {
+                mid_trimmed.to_owned()
+            };
+            items.push(SpaceCollectionSummary {
+                kind: "series".into(),
+                id: meta.series_id,
+                mid: entry_mid,
+                title: strip_html(meta.name.trim()),
+                cover_url: cover,
+                description: meta.description.trim().to_owned(),
+                total: meta.total,
+                updated_at: meta.mtime,
+            });
+        }
+        let total = lists
+            .page
+            .as_ref()
+            .map(|p| p.total)
+            .filter(|&v| v > 0)
+            .unwrap_or(items.len() as u64);
+        let has_more = u64::from(page) * u64::from(page_size) < total && !items.is_empty();
+        Ok(SpaceCollectionsPage {
+            items,
+            page,
+            page_size,
+            total,
+            has_more,
+        })
+    }
+
+    pub async fn space_collection_archives(
+        &self,
+        mid: &str,
+        kind: &str,
+        id: u64,
+        page: u32,
+        page_size: u32,
+    ) -> Result<SpaceCollectionArchivesPage, BilibiliError> {
+        let mid_trimmed = mid.trim();
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 50);
+        let normalized_kind = if kind.eq_ignore_ascii_case("series") {
+            "series"
+        } else {
+            "season"
+        };
+        self.ensure_buvid3().await;
+        let response: ApiResponse<SpaceCollectionArchivesData> = if normalized_kind == "series" {
+            self.client
+                .get(self.api_url("/x/series/archives"))
+                .header(REFERER, format!("https://space.bilibili.com/{mid_trimmed}/lists"))
+                .header(ORIGIN, "https://space.bilibili.com")
+                .query(&[
+                    ("mid", mid_trimmed.to_owned()),
+                    ("series_id", id.to_string()),
+                    ("only_normal", "true".into()),
+                    ("sort", "desc".into()),
+                    ("pn", page.to_string()),
+                    ("ps", page_size.to_string()),
+                ])
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?
+        } else {
+            self.client
+                .get(self.api_url("/x/polymer/web-space/seasons_archives_list"))
+                .header(REFERER, format!("https://space.bilibili.com/{mid_trimmed}/lists"))
+                .header(ORIGIN, "https://space.bilibili.com")
+                .query(&[
+                    ("mid", mid_trimmed.to_owned()),
+                    ("season_id", id.to_string()),
+                    ("sort_reverse", "false".into()),
+                    ("page_num", page.to_string()),
+                    ("page_size", page_size.to_string()),
+                ])
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?
+        };
+        let data = response.optional_data()?.unwrap_or_default();
+        let title = data
+            .meta
+            .as_ref()
+            .map(|m| {
+                let t = if !m.title.trim().is_empty() {
+                    m.title.trim()
+                } else {
+                    m.name.trim()
+                };
+                strip_html(t)
+            })
+            .unwrap_or_default();
+        let items: Vec<VideoSummary> = data
+            .archives
+            .into_iter()
+            .filter(|arc| !arc.bvid.trim().is_empty())
+            .map(|arc| {
+                let author_id = if !mid_trimmed.is_empty() {
+                    Some(mid_trimmed.to_owned())
+                } else {
+                    None
+                };
+                VideoSummary {
+                    bvid: arc.bvid,
+                    title: strip_html(&arc.title),
+                    creator: arc.author,
+                    duration_ms: arc.duration * 1_000,
+                    play_count: arc.stat.as_ref().map_or(0, |s| s.view),
+                    cover_url: normalize_image_url(arc.pic),
+                    aid: (arc.aid > 0).then_some(arc.aid),
+                    author_id,
+                    author_avatar: None,
+                    danmaku_count: arc.stat.as_ref().map(|s| s.danmaku),
+                    pubdate: (arc.pubdate > 0).then_some(arc.pubdate),
+                    rcmd_reason: None,
+                }
+            })
+            .collect();
+        let total = data
+            .page
+            .as_ref()
+            .map(|p| p.total)
+            .filter(|&v| v > 0)
+            .unwrap_or(items.len() as u64);
+        let has_more = u64::from(page) * u64::from(page_size) < total && !items.is_empty();
+        Ok(SpaceCollectionArchivesPage {
+            kind: normalized_kind.into(),
+            id,
+            title,
+            items,
+            page,
+            page_size,
+            total,
+            has_more,
+        })
+    }
+
+    pub async fn space_dynamics(
+        &self,
+        mid: &str,
+        offset: Option<&str>,
+    ) -> Result<DynamicFeedPage, BilibiliError> {
+        let mid_trimmed = mid.trim();
+        self.ensure_buvid3().await;
+        let mut raw_params: Vec<(&str, &str)> = vec![
+            ("host_mid", mid_trimmed),
+            ("features", "itemOpusStyle"),
+        ];
+        let offset_clean = offset.map(str::trim).filter(|value| !value.is_empty());
+        if let Some(off) = offset_clean {
+            raw_params.push(("offset", off));
+        }
+        let query: Vec<(String, String)> = match self.get_wbi_signer().await {
+            Ok(signer) => parse_signed_query(&signer.sign_at(&raw_params, unix_timestamp()?)),
+            Err(_) => raw_params
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        };
+        let response: ApiResponse<DynamicFeedData> = self
+            .client
+            .get(self.api_url("/x/polymer/web-dynamic/v1/feed/space"))
+            .header(REFERER, format!("https://space.bilibili.com/{mid_trimmed}/dynamic"))
+            .header(ORIGIN, "https://space.bilibili.com")
+            .query(&query)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.optional_data()?.unwrap_or_default();
+        let items: Vec<DynamicFeedItem> = data
+            .items
+            .into_iter()
+            .filter_map(map_rich_dynamic_item)
+            .collect();
+        Ok(DynamicFeedPage {
+            items,
+            offset: data.offset,
+            has_more: data.has_more,
+        })
+    }
+
+    pub async fn following_dynamic_feed(
+        &self,
+        feed_type: &str,
+        offset: Option<&str>,
+        host_mid: Option<&str>,
+    ) -> Result<DynamicFeedPage, BilibiliError> {
+        if self.session().is_none() {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        let normalized_type = match feed_type.trim().to_ascii_lowercase().as_str() {
+            "video" => "video",
+            "draw" => "draw",
+            _ => "all",
+        };
+        let upstream_type = if normalized_type == "video" {
+            "video"
+        } else {
+            "all"
+        };
+        let max_attempts = if normalized_type == "draw" { 2 } else { 1 };
+        let mut current_offset = offset
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let mut collected = Vec::new();
+        let mut final_offset = String::new();
+        let mut final_has_more = false;
+
+        for _ in 0..max_attempts {
+            let mut query = vec![
+                ("type", upstream_type.to_owned()),
+                ("features", "itemOpusStyle".into()),
+                ("timezone_offset", "-480".into()),
+                ("page", "1".into()),
+            ];
+            if let Some(ref off) = current_offset {
+                query.push(("offset", off.clone()));
+            }
+            if let Some(mid) = host_mid.map(str::trim).filter(|value| !value.is_empty()) {
+                query.push(("host_mid", mid.to_owned()));
+            }
+            let response: ApiResponse<DynamicFeedData> = self
+                .client
+                .get(self.api_url("/x/polymer/web-dynamic/v1/feed/all"))
+                .query(&query)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let data = response.optional_data()?.unwrap_or_default();
+            final_offset = data.offset;
+            final_has_more = data.has_more;
+            for item in data.items.into_iter().filter_map(map_rich_dynamic_item) {
+                let keep = match normalized_type {
+                    "video" => item.kind == "av" && item.video.is_some(),
+                    "draw" => item.kind == "draw" || item.kind == "word",
+                    _ => true,
+                };
+                if keep {
+                    collected.push(item);
+                }
+            }
+            if !collected.is_empty() || !final_has_more || final_offset.is_empty() {
+                break;
+            }
+            current_offset = Some(final_offset.clone());
+        }
+
+        Ok(DynamicFeedPage {
+            items: collected,
+            offset: final_offset,
+            has_more: final_has_more,
+        })
+    }
+
+    pub async fn dynamic_like(&self, dynamic_id: &str, like: bool) -> Result<(), BilibiliError> {
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let dyn_id = dynamic_id.trim();
+        let response: ApiResponse<Value> = self
+            .client
+            .post(self.api_url("/x/dynamic/feed/operate/like"))
+            .query(&[("csrf", csrf)])
+            .json(&serde_json::json!({
+                "dyn_id_str": dyn_id,
+                "up": if like { 1 } else { 2 }
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        response.check_ok()
+    }
+
+    pub async fn messages_unread(&self) -> Result<MessagesUnread, BilibiliError> {
+        if self.session().is_none() {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        let response: ApiResponse<RawMessagesUnreadData> = self
+            .client
+            .get(self.api_url("/x/msgfeed/unread"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.optional_data()?.unwrap_or_default();
+        Ok(MessagesUnread {
+            reply: data.reply,
+            at: data.at,
+            like: data.like,
+            system: data.sys_msg,
+            total: data.reply + data.at + data.like + data.sys_msg,
+        })
+    }
+
+    pub async fn messages_reply(
+        &self,
+        cursor_id: Option<u64>,
+        cursor_time: Option<u64>,
+    ) -> Result<MessagesPage, BilibiliError> {
+        if self.session().is_none() {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        let mut query = vec![("build", "0".to_owned()), ("mobi_app", "web".to_owned())];
+        if let Some(id) = cursor_id.filter(|&v| v > 0) {
+            query.push(("id", id.to_string()));
+        }
+        if let Some(t) = cursor_time.filter(|&v| v > 0) {
+            query.push(("reply_time", t.to_string()));
+        }
+        let response: ApiResponse<RawMsgFeedListData> = self
+            .client
+            .get(self.api_url("/x/msgfeed/reply"))
+            .query(&query)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.optional_data()?.unwrap_or_default();
+        let items: Vec<MessageItem> = data
+            .items
+            .into_iter()
+            .map(|entry| {
+                let user = entry.user.unwrap_or_default();
+                let item = entry.item.unwrap_or_default();
+                let content = strip_html(item.source_content.trim());
+                let excerpt = {
+                    let target_reply = strip_html(item.target_reply_content.trim());
+                    if !target_reply.is_empty() {
+                        Some(target_reply)
+                    } else {
+                        let t = strip_html(item.title.trim());
+                        (!t.is_empty()).then_some(t)
+                    }
+                };
+                let target = extract_message_target(&item);
+                MessageItem {
+                    id: entry.id,
+                    kind: "reply".into(),
+                    actor_mid: non_empty_mid(user.mid),
+                    actor_name: user.nickname,
+                    actor_avatar_url: non_empty_image(user.avatar),
+                    extra_actors_count: 0,
+                    title: None,
+                    content,
+                    source_excerpt: excerpt,
+                    time: entry.reply_time,
+                    target,
+                }
+            })
+            .collect();
+        let cursor = data.cursor.unwrap_or_default();
+        let has_more = !cursor.is_end && !items.is_empty();
+        Ok(MessagesPage {
+            items,
+            cursor_id: (cursor.id > 0).then_some(cursor.id),
+            cursor_time: (cursor.time > 0).then_some(cursor.time),
+            has_more,
+        })
+    }
+
+    pub async fn messages_at(
+        &self,
+        cursor_id: Option<u64>,
+        cursor_time: Option<u64>,
+    ) -> Result<MessagesPage, BilibiliError> {
+        if self.session().is_none() {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        let mut query = vec![("build", "0".to_owned()), ("mobi_app", "web".to_owned())];
+        if let Some(id) = cursor_id.filter(|&v| v > 0) {
+            query.push(("id", id.to_string()));
+        }
+        if let Some(t) = cursor_time.filter(|&v| v > 0) {
+            query.push(("at_time", t.to_string()));
+        }
+        let response: ApiResponse<RawMsgFeedListData> = self
+            .client
+            .get(self.api_url("/x/msgfeed/at"))
+            .query(&query)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.optional_data()?.unwrap_or_default();
+        let items: Vec<MessageItem> = data
+            .items
+            .into_iter()
+            .map(|entry| {
+                let user = entry.user.unwrap_or_default();
+                let item = entry.item.unwrap_or_default();
+                let content = strip_html(item.source_content.trim());
+                let excerpt = {
+                    let t = strip_html(item.title.trim());
+                    (!t.is_empty()).then_some(t)
+                };
+                let target = extract_message_target(&item);
+                MessageItem {
+                    id: entry.id,
+                    kind: "at".into(),
+                    actor_mid: non_empty_mid(user.mid),
+                    actor_name: user.nickname,
+                    actor_avatar_url: non_empty_image(user.avatar),
+                    extra_actors_count: 0,
+                    title: None,
+                    content,
+                    source_excerpt: excerpt,
+                    time: entry.at_time,
+                    target,
+                }
+            })
+            .collect();
+        let cursor = data.cursor.unwrap_or_default();
+        let has_more = !cursor.is_end && !items.is_empty();
+        Ok(MessagesPage {
+            items,
+            cursor_id: (cursor.id > 0).then_some(cursor.id),
+            cursor_time: (cursor.time > 0).then_some(cursor.time),
+            has_more,
+        })
+    }
+
+    pub async fn messages_like(
+        &self,
+        cursor_id: Option<u64>,
+        cursor_time: Option<u64>,
+    ) -> Result<MessagesPage, BilibiliError> {
+        if self.session().is_none() {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        let mut query = vec![("build", "0".to_owned()), ("mobi_app", "web".to_owned())];
+        if let Some(id) = cursor_id.filter(|&v| v > 0) {
+            query.push(("id", id.to_string()));
+        }
+        if let Some(t) = cursor_time.filter(|&v| v > 0) {
+            query.push(("like_time", t.to_string()));
+        }
+        let response: ApiResponse<RawMsgFeedLikeData> = self
+            .client
+            .get(self.api_url("/x/msgfeed/like"))
+            .query(&query)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.optional_data()?.unwrap_or_default();
+        let latest_items = data.latest.map(|b| b.items).unwrap_or_default();
+        let total_bucket = data.total.unwrap_or_default();
+        let cursor = total_bucket.cursor.unwrap_or_default();
+        let mut seen = HashSet::new();
+        let mut items = Vec::with_capacity(latest_items.len() + total_bucket.items.len());
+        for entry in latest_items.into_iter().chain(total_bucket.items.into_iter()) {
+            if entry.id > 0 && !seen.insert(entry.id) {
+                continue;
+            }
+            let primary_user = entry.users.into_iter().next().unwrap_or_default();
+            let item = entry.item.unwrap_or_default();
+            let title_clean = strip_html(item.title.trim());
+            let target = extract_message_target(&item);
+            items.push(MessageItem {
+                id: entry.id,
+                kind: "like".into(),
+                actor_mid: non_empty_mid(primary_user.mid),
+                actor_name: primary_user.nickname,
+                actor_avatar_url: non_empty_image(primary_user.avatar),
+                extra_actors_count: entry.counts.saturating_sub(1),
+                title: None,
+                content: title_clean.clone(),
+                source_excerpt: (!title_clean.is_empty()).then_some(title_clean),
+                time: entry.like_time,
+                target,
+            });
+        }
+        let has_more = !cursor.is_end && !items.is_empty();
+        Ok(MessagesPage {
+            items,
+            cursor_id: (cursor.id > 0).then_some(cursor.id),
+            cursor_time: (cursor.time > 0).then_some(cursor.time),
+            has_more,
+        })
+    }
+
+    pub async fn messages_system(
+        &self,
+        cursor: Option<u64>,
+    ) -> Result<MessagesPage, BilibiliError> {
+        if self.session().is_none() {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        let mut query = vec![
+            ("page_size", "20".to_owned()),
+            ("build", "0".to_owned()),
+            ("mobi_app", "web".to_owned()),
+        ];
+        if let Some(c) = cursor.filter(|&v| v > 0) {
+            query.push(("cursor", c.to_string()));
+        }
+        let response: ApiResponse<RawSystemNotifyData> = self
+            .client
+            .get(self.message_url("/x/sys-msg/query_user_notify"))
+            .header(REFERER, "https://message.bilibili.com/")
+            .header(ORIGIN, "https://message.bilibili.com")
+            .query(&query)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.optional_data()?.unwrap_or_default();
+        let next_cursor = (data.cursor > 0).then_some(data.cursor);
+        let items: Vec<MessageItem> = data
+            .system_notify_list
+            .into_iter()
+            .map(|entry| {
+                let title_clean = strip_html(entry.title.trim());
+                let content_clean = sanitize_system_notify_text(&entry.content);
+                let time = parse_system_notify_time(&entry.time_at);
+                MessageItem {
+                    id: entry.id,
+                    kind: "system".into(),
+                    actor_mid: None,
+                    actor_name: "系统通知".into(),
+                    actor_avatar_url: None,
+                    extra_actors_count: 0,
+                    title: (!title_clean.is_empty()).then_some(title_clean),
+                    content: content_clean,
+                    source_excerpt: None,
+                    time,
+                    target: None,
+                }
+            })
+            .collect();
+        let has_more = items.len() >= 20 && next_cursor.is_some();
+        Ok(MessagesPage {
+            items,
+            cursor_id: next_cursor,
+            cursor_time: None,
+            has_more,
+        })
+    }
+
     fn api_url(&self, path: &str) -> String {
         format!("{}{path}", self.api_origin.trim_end_matches('/'))
     }
@@ -2778,6 +3439,10 @@ impl BilibiliClient {
 
     fn suggest_url(&self, path: &str) -> String {
         format!("{}{path}", self.suggest_origin.trim_end_matches('/'))
+    }
+
+    fn message_url(&self, path: &str) -> String {
+        format!("{}{path}", self.message_origin.trim_end_matches('/'))
     }
 }
 
@@ -4824,16 +5489,22 @@ struct DynamicFeedData {
 struct RawDynamicItem {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     id_str: String,
+    #[serde(rename = "type", default, deserialize_with = "deserialize_null_default")]
+    dyn_type: String,
     #[serde(default)]
     modules: Option<RawDynamicModules>,
+    #[serde(default)]
+    orig: Option<Box<RawDynamicItem>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct RawDynamicModules {
     #[serde(default)]
     module_author: Option<RawDynamicAuthor>,
     #[serde(default)]
     module_dynamic: Option<RawDynamicBody>,
+    #[serde(default)]
+    module_stat: Option<RawDynamicStat>,
 }
 
 #[derive(Default, Deserialize)]
@@ -4850,16 +5521,116 @@ struct RawDynamicAuthor {
     pub_time: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+struct RawDynamicStat {
+    #[serde(default)]
+    forward: Option<RawDynamicStatCount>,
+    #[serde(default)]
+    comment: Option<RawDynamicStatCount>,
+    #[serde(default)]
+    like: Option<RawDynamicStatLike>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawDynamicStatCount {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    count: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct RawDynamicStatLike {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    count: u64,
+    #[serde(default)]
+    status: bool,
+}
+
+#[derive(Default, Deserialize)]
 struct RawDynamicBody {
+    #[serde(default)]
+    desc: Option<RawDynamicDesc>,
     #[serde(default)]
     major: Option<RawDynamicMajor>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+struct RawDynamicDesc {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    text: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    rich_text_nodes: Vec<RawRichTextNode>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawRichTextNode {
+    #[serde(default)]
+    emoji: Option<RawDynamicEmoji>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawDynamicEmoji {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    text: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    icon_url: String,
+    #[serde(default)]
+    size: u8,
+}
+
+#[derive(Default, Deserialize)]
 struct RawDynamicMajor {
+    #[serde(rename = "type", default, deserialize_with = "deserialize_null_default")]
+    major_type: String,
     #[serde(default)]
     archive: Option<RawDynamicArchive>,
+    #[serde(default)]
+    draw: Option<RawDynamicDraw>,
+    #[serde(default)]
+    opus: Option<RawDynamicOpus>,
+    #[serde(default)]
+    none: Option<RawDynamicNone>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawDynamicDraw {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    items: Vec<RawDynamicDrawItem>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawDynamicDrawItem {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    src: String,
+    #[serde(default)]
+    width: u32,
+    #[serde(default)]
+    height: u32,
+}
+
+#[derive(Default, Deserialize)]
+struct RawDynamicOpus {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default)]
+    summary: Option<RawDynamicDesc>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pics: Vec<RawDynamicOpusPic>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawDynamicOpusPic {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    url: String,
+    #[serde(default)]
+    width: u32,
+    #[serde(default)]
+    height: u32,
+}
+
+#[derive(Default, Deserialize)]
+struct RawDynamicNone {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    tips: String,
 }
 
 #[derive(Deserialize)]
@@ -5171,5 +5942,623 @@ fn map_missing_stream_error(hint: Option<&'static str>, fallback: &str) -> Bilib
         code: -1,
         message: format!("{prefix}: {fallback}"),
     }
+}
+
+#[derive(Default, Deserialize)]
+struct SpaceSeasonsSeriesData {
+    #[serde(default)]
+    items_lists: Option<SpaceSeasonsSeriesLists>,
+}
+
+#[derive(Default, Deserialize)]
+struct SpaceSeasonsSeriesLists {
+    #[serde(default)]
+    page: Option<SpaceListPageMeta>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    seasons_list: Vec<RawSpaceSeasonEntry>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    series_list: Vec<RawSpaceSeriesEntry>,
+}
+
+#[derive(Default, Deserialize)]
+struct SpaceListPageMeta {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    total: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct RawSpaceSeasonEntry {
+    #[serde(default)]
+    meta: RawSpaceSeasonMeta,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    archives: Vec<RawSpaceCollectionArchive>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawSpaceSeasonMeta {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    season_id: u64,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    mid: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    cover: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    description: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    total: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    ptime: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct RawSpaceSeriesEntry {
+    #[serde(default)]
+    meta: RawSpaceSeriesMeta,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    archives: Vec<RawSpaceCollectionArchive>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawSpaceSeriesMeta {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    series_id: u64,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    mid: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    cover: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    description: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    total: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    mtime: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct SpaceCollectionArchivesData {
+    #[serde(default)]
+    page: Option<SpaceListPageMeta>,
+    #[serde(default)]
+    meta: Option<RawSpaceArchiveMetaTitle>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    archives: Vec<RawSpaceCollectionArchive>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawSpaceArchiveMetaTitle {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawSpaceCollectionArchive {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    aid: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    bvid: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pic: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    author: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    duration: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    pubdate: u64,
+    #[serde(default)]
+    stat: Option<RawSpaceArchiveStat>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawSpaceArchiveStat {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    view: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    danmaku: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct RawMessagesUnreadData {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    reply: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    at: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    like: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    sys_msg: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct RawMsgFeedCursor {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    id: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    time: u64,
+    #[serde(default)]
+    is_end: bool,
+}
+
+#[derive(Default, Deserialize)]
+struct RawMsgFeedListData {
+    #[serde(default)]
+    cursor: Option<RawMsgFeedCursor>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    items: Vec<RawMsgFeedEntry>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawMsgFeedEntry {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    id: u64,
+    #[serde(default)]
+    user: Option<RawMsgFeedUser>,
+    #[serde(default)]
+    item: Option<RawMsgFeedTarget>,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    reply_time: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    at_time: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct RawMsgFeedLikeData {
+    #[serde(default)]
+    latest: Option<RawMsgFeedLikeBucket>,
+    #[serde(default)]
+    total: Option<RawMsgFeedLikeBucket>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawMsgFeedLikeBucket {
+    #[serde(default)]
+    cursor: Option<RawMsgFeedCursor>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    items: Vec<RawMsgFeedLikeEntry>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawMsgFeedLikeEntry {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    users: Vec<RawMsgFeedUser>,
+    #[serde(default)]
+    item: Option<RawMsgFeedTarget>,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    counts: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    like_time: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct RawMsgFeedUser {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    mid: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    nickname: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    avatar: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawMsgFeedTarget {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    subject_id: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    root_id: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    source_id: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    business_id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    image: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    uri: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    native_uri: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    source_content: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    target_reply_content: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawSystemNotifyData {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    cursor: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    system_notify_list: Vec<RawSystemNotifyItem>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawSystemNotifyItem {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    content: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    time_at: String,
+}
+
+fn collect_dynamic_emotes(nodes: &[RawRichTextNode], out: &mut Vec<CommentEmote>) {
+    let mut seen: HashSet<String> = out.iter().map(|e| e.text.clone()).collect();
+    for node in nodes {
+        let Some(emoji) = node.emoji.as_ref() else {
+            continue;
+        };
+        let text = emoji.text.trim();
+        let url = normalize_image_url(emoji.icon_url.clone());
+        if text.is_empty() || url.is_empty() {
+            continue;
+        }
+        if seen.insert(text.to_owned()) {
+            let size = if emoji.size == 2 { 2 } else { 1 };
+            out.push(CommentEmote {
+                text: text.to_owned(),
+                url,
+                size,
+            });
+        }
+    }
+}
+
+fn extract_dynamic_video(
+    archive: Option<RawDynamicArchive>,
+    author: &RawDynamicAuthor,
+) -> Option<VideoSummary> {
+    let archive = archive?;
+    if archive.bvid.trim().is_empty() {
+        return None;
+    }
+    let stat = archive.stat.unwrap_or_default();
+    let author_id = (!author.mid.trim().is_empty() && author.mid.trim() != "0")
+        .then(|| author.mid.clone());
+    let author_avatar = non_empty_image(author.face.clone());
+    let pub_ts = author.pub_ts;
+    Some(VideoSummary {
+        bvid: archive.bvid,
+        title: strip_html(&archive.title),
+        creator: author.name.clone(),
+        duration_ms: parse_duration_ms(&archive.duration_text),
+        play_count: parse_cn_count(&stat.play),
+        cover_url: normalize_image_url(archive.cover),
+        aid: archive.aid.filter(|&value| value > 0),
+        author_id,
+        author_avatar,
+        danmaku_count: Some(parse_cn_count(&stat.danmaku)),
+        pubdate: (pub_ts > 0).then_some(pub_ts),
+        rcmd_reason: None,
+    })
+}
+
+fn extract_dynamic_body(
+    body: Option<RawDynamicBody>,
+    author: &RawDynamicAuthor,
+) -> (
+    String,
+    Vec<CommentEmote>,
+    Option<String>,
+    Option<VideoSummary>,
+    Vec<DynamicImage>,
+    Option<String>,
+) {
+    let Some(body) = body else {
+        return (String::new(), Vec::new(), None, None, Vec::new(), None);
+    };
+    let mut text = String::new();
+    let mut emotes = Vec::new();
+    if let Some(desc) = body.desc {
+        text = desc.text.trim().to_owned();
+        collect_dynamic_emotes(&desc.rich_text_nodes, &mut emotes);
+    }
+    let mut title = None;
+    let mut video = None;
+    let mut images = Vec::new();
+    let mut deleted_tips = None;
+    if let Some(major) = body.major {
+        if let Some(none_data) = major.none {
+            let tips = none_data.tips.trim();
+            deleted_tips = Some(if tips.is_empty() {
+                "原动态已失效".into()
+            } else {
+                tips.to_owned()
+            });
+        } else if major.major_type == "MAJOR_TYPE_NONE" {
+            deleted_tips = Some("原动态已失效".into());
+        }
+        video = extract_dynamic_video(major.archive, author);
+        if let Some(opus) = major.opus {
+            let opus_title = strip_html(opus.title.trim());
+            if !opus_title.is_empty() {
+                title = Some(opus_title);
+            }
+            if let Some(summary) = opus.summary {
+                if text.is_empty() {
+                    text = summary.text.trim().to_owned();
+                }
+                collect_dynamic_emotes(&summary.rich_text_nodes, &mut emotes);
+            }
+            for pic in opus.pics {
+                let url = normalize_image_url(pic.url);
+                if !url.is_empty() {
+                    images.push(DynamicImage {
+                        url,
+                        width: pic.width,
+                        height: pic.height,
+                    });
+                }
+            }
+        }
+        if images.is_empty()
+            && let Some(draw) = major.draw
+        {
+            for item in draw.items {
+                let url = normalize_image_url(item.src);
+                if !url.is_empty() {
+                    images.push(DynamicImage {
+                        url,
+                        width: item.width,
+                        height: item.height,
+                    });
+                }
+            }
+        }
+    }
+    (text, emotes, title, video, images, deleted_tips)
+}
+
+fn map_dynamic_origin_item(raw: RawDynamicItem) -> DynamicOriginItem {
+    let modules = raw.modules.unwrap_or_default();
+    let author = modules.module_author.unwrap_or_default();
+    let (text, emotes, title, video, images, deleted_tips) =
+        extract_dynamic_body(modules.module_dynamic, &author);
+    let is_deleted = raw.dyn_type == "DYNAMIC_TYPE_NONE"
+        || deleted_tips.is_some()
+        || (author.name.trim().is_empty()
+            && text.is_empty()
+            && title.is_none()
+            && video.is_none()
+            && images.is_empty());
+    if is_deleted {
+        return DynamicOriginItem {
+            deleted: true,
+            deleted_reason: Some(deleted_tips.unwrap_or_else(|| "原动态已失效".into())),
+            id: raw.id_str,
+            kind: "word".into(),
+            author_mid: String::new(),
+            author_name: String::new(),
+            text: String::new(),
+            emotes: Vec::new(),
+            video: None,
+            images: Vec::new(),
+        };
+    }
+    let kind = if video.is_some() || raw.dyn_type == "DYNAMIC_TYPE_AV" {
+        "av"
+    } else if !images.is_empty() || raw.dyn_type == "DYNAMIC_TYPE_DRAW" {
+        "draw"
+    } else {
+        "word"
+    };
+    let combined_text = if text.is_empty() {
+        title.unwrap_or_default()
+    } else {
+        text
+    };
+    DynamicOriginItem {
+        deleted: false,
+        deleted_reason: None,
+        id: raw.id_str,
+        kind: kind.into(),
+        author_mid: author.mid,
+        author_name: author.name,
+        text: combined_text,
+        emotes,
+        video,
+        images,
+    }
+}
+
+fn map_rich_dynamic_item(raw: RawDynamicItem) -> Option<DynamicFeedItem> {
+    let id = raw.id_str.trim().to_owned();
+    if id.is_empty() {
+        return None;
+    }
+    let modules = raw.modules.unwrap_or_default();
+    let author = modules.module_author.unwrap_or_default();
+    let stat = modules.module_stat.unwrap_or_default();
+    let (text, emotes, title, video, images, _) =
+        extract_dynamic_body(modules.module_dynamic, &author);
+    let orig = raw.orig.map(|inner| Box::new(map_dynamic_origin_item(*inner)));
+    let kind = if orig.is_some() || raw.dyn_type == "DYNAMIC_TYPE_FORWARD" {
+        "forward"
+    } else if video.is_some() || raw.dyn_type == "DYNAMIC_TYPE_AV" {
+        if video.is_none() {
+            return None;
+        }
+        "av"
+    } else if !images.is_empty() || raw.dyn_type == "DYNAMIC_TYPE_DRAW" {
+        "draw"
+    } else if matches!(
+        raw.dyn_type.as_str(),
+        "DYNAMIC_TYPE_WORD" | "DYNAMIC_TYPE_ARTICLE"
+    ) || !text.is_empty()
+        || title.is_some()
+    {
+        "word"
+    } else {
+        return None;
+    };
+    Some(DynamicFeedItem {
+        id,
+        kind: kind.into(),
+        author_mid: author.mid,
+        author_name: author.name,
+        author_avatar_url: normalize_image_url(author.face),
+        pub_ts: author.pub_ts,
+        pub_time_label: author.pub_time,
+        text,
+        emotes,
+        title,
+        video,
+        images,
+        forward_count: stat.forward.map_or(0, |s| s.count),
+        comment_count: stat.comment.map_or(0, |s| s.count),
+        like_count: stat.like.as_ref().map_or(0, |s| s.count),
+        liked: stat.like.as_ref().is_some_and(|s| s.status),
+        orig,
+    })
+}
+
+fn non_empty_mid(mid: String) -> Option<String> {
+    let trimmed = mid.trim();
+    (!trimmed.is_empty() && trimmed != "0").then(|| trimmed.to_owned())
+}
+
+fn non_empty_image(url: String) -> Option<String> {
+    let normalized = normalize_image_url(url);
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+fn extract_bvid_from_str(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 12 {
+        return None;
+    }
+    for i in 0..=(bytes.len() - 12) {
+        if &bytes[i..i + 3] == b"BV1"
+            && bytes[i + 3..i + 12]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric())
+        {
+            return Some(raw[i..i + 12].to_owned());
+        }
+    }
+    None
+}
+
+fn extract_message_target(item: &RawMsgFeedTarget) -> Option<MessageTarget> {
+    let bvid_from_uri =
+        extract_bvid_from_str(&item.uri).or_else(|| extract_bvid_from_str(&item.native_uri));
+    let (kind, bvid, aid) = if let Some(bvid) = bvid_from_uri {
+        ("video", Some(bvid), (item.subject_id > 0).then_some(item.subject_id))
+    } else if item.business_id == 1 && item.subject_id > 0 {
+        (
+            "video",
+            Some(format!("av{}", item.subject_id)),
+            Some(item.subject_id),
+        )
+    } else if matches!(item.business_id, 11 | 17)
+        || item.uri.contains("t.bilibili.com")
+        || item.uri.contains("/opus/")
+    {
+        ("dynamic", None, (item.subject_id > 0).then_some(item.subject_id))
+    } else {
+        ("other", None, (item.subject_id > 0).then_some(item.subject_id))
+    };
+    let title = strip_html(item.title.trim());
+    let cover_url = non_empty_image(item.image.clone());
+    let uri = {
+        let trimmed = item.uri.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    };
+    if bvid.is_none() && title.is_empty() && cover_url.is_none() && uri.is_none() {
+        return None;
+    }
+    Some(MessageTarget {
+        kind: kind.into(),
+        bvid,
+        aid,
+        rpid: (item.source_id > 0).then_some(item.source_id),
+        root_rpid: (item.root_id > 0).then_some(item.root_id),
+        title,
+        cover_url,
+        uri,
+    })
+}
+
+/// Safely converts Bilibili `#{label}{"url"}` markup to plain `label` text and strips any HTML.
+fn sanitize_system_notify_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("#{") {
+        out.push_str(&rest[..start]);
+        let after_hash = &rest[start + 2..];
+        if let Some(close_label) = after_hash.find('}') {
+            let label = &after_hash[..close_label];
+            let after_label = &after_hash[close_label + 1..];
+            if let Some(after_open_meta) = after_label.strip_prefix('{')
+                && let Some(close_meta) = after_open_meta.find('}')
+            {
+                out.push_str(label);
+                rest = &after_open_meta[close_meta + 1..];
+                continue;
+            }
+        }
+        out.push_str("#{");
+        rest = after_hash;
+    }
+    out.push_str(rest);
+    strip_html(out.trim())
+}
+
+fn parse_system_notify_time(raw: &str) -> u64 {
+    let trimmed = raw.trim();
+    if let Ok(ts) = trimmed.parse::<u64>() {
+        return ts;
+    }
+    // Parse "YYYY-MM-DD HH:MM:SS" (Bilibili CST / UTC+8) cleanly without extra crates.
+    let mut parts = trimmed.split_whitespace();
+    let Some(date_part) = parts.next() else {
+        return 0;
+    };
+    let Some(time_part) = parts.next() else {
+        return 0;
+    };
+    let d: Vec<i64> = date_part
+        .split('-')
+        .filter_map(|p| p.parse::<i64>().ok())
+        .collect();
+    let t: Vec<i64> = time_part
+        .split(':')
+        .filter_map(|p| p.parse::<i64>().ok())
+        .collect();
+    if d.len() != 3 || t.len() < 2 {
+        return 0;
+    }
+    let (year, month, day) = (d[0], d[1], d[2]);
+    let (hour, min, sec) = (t[0], t[1], t.get(2).copied().unwrap_or(0));
+    if !(1970..=2200).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=59).contains(&sec)
+    {
+        return 0;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hour * 3_600 + min * 60 + sec - 8 * 3_600;
+    u64::try_from(secs).unwrap_or(0)
 }
 

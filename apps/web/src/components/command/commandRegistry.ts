@@ -27,6 +27,7 @@ export type CommandIconKey =
   | 'keyboard'
   | 'sliders'
   | 'info'
+  | 'bell'
 
 export interface CommandItem {
   id: string
@@ -208,6 +209,17 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
       keywords: ['watch', 'later', 'toview', '稍后再看', '待看'],
       icon: 'clock',
       run: () => ctx.navigate({ path: '/favorites', query: { tab: 'watch-later' } }),
+    },
+    {
+      id: 'nav:messages',
+      group: 'navigation',
+      groupLabel: '页面',
+      title: '打开消息中心',
+      keywords: ['messages', 'inbox', 'xiaoxi', 'notify', '消息', '消息中心', '通知', '回复', '点赞'],
+      icon: 'bell',
+      hint: ctx.currentPath === '/messages' ? '当前' : undefined,
+      active: ctx.currentPath === '/messages',
+      run: () => ctx.navigate('/messages'),
     },
     {
       id: 'nav:plugins',

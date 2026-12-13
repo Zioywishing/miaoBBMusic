@@ -20,6 +20,7 @@ export interface DanmakuSettings {
   blockTop: boolean
   blockBottom: boolean
   blockScroll: boolean
+  preventOverlap?: boolean
 }
 
 export interface DanmakuListModel {
@@ -45,7 +46,7 @@ export interface DanmakuSendResult {
   item: DanmakuOverlayItem
 }
 
-export const DEFAULT_DANMAKU_SETTINGS: Readonly<DanmakuSettings> = Object.freeze({
+export const DEFAULT_DANMAKU_SETTINGS: Readonly<Required<DanmakuSettings>> = Object.freeze({
   enabled: false,
   opacity: 0.85,
   area: 0.5,
@@ -54,4 +55,5 @@ export const DEFAULT_DANMAKU_SETTINGS: Readonly<DanmakuSettings> = Object.freeze
   blockTop: false,
   blockBottom: false,
   blockScroll: false,
+  preventOverlap: true,
 })

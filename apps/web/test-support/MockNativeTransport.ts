@@ -6,11 +6,16 @@ import type {
   CloudFavoriteVideoDto,
   CloudHistoryItemDto,
   CommentItemDto,
+  ContentBlocklistDto,
   CoreSnapshotDto,
   DanmakuItemDto,
+  DynamicFeedItemDto,
   FollowingUpDto,
   FollowingVideoItemDto,
   HotSearchItemDto,
+  MessageItemDto,
+  MessagesUnreadDto,
+  SpaceCollectionSummaryDto,
   NativeMethod,
   NativeMethodMap,
   PracticeBookmarkDto,
@@ -34,11 +39,22 @@ import type {
 } from '@contracts/app-methods'
 import type { NativeEventListener, NativeTransport } from '@/hybrid/NativeTransport'
 import { DEFAULT_DANMAKU_SETTINGS } from '@/types/danmaku'
+import { MAX_BLOCKED_KEYWORDS, MAX_BLOCKED_UPS } from '@/types/blocklist'
+import { validateBlocklistPattern } from '@/utils/blocklist'
 
 interface MockNativeOptions {
   jobTickMs?: number
   platform?: 'browser' | 'desktop' | 'mobile'
 }
+
+function mockPhotoDataUri(label: string, accent: string): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="480" viewBox="0 0 640 480"><rect width="640" height="480" fill="${accent}"/><rect x="24" y="24" width="592" height="432" fill="none" stroke="rgba(255,255,255,0.22)" stroke-width="2"/><text x="320" y="248" text-anchor="middle" fill="#f5f5f5" font-family="sans-serif" font-size="28" font-weight="600">${label}</text></svg>`
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`
+}
+
+const MOCK_DYNAMIC_EMOTE_DOGE =
+  'data:image/svg+xml;charset=utf-8,' +
+  encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32"><circle cx="16" cy="16" r="14" fill="#2a2a2a" stroke="#f5f5f5" stroke-width="1.5"/><text x="16" y="21" text-anchor="middle" fill="#f5f5f5" font-family="sans-serif" font-size="11">D</text></svg>')
 
 const CREATORS = [
   { mid: '10001', name: '音乐现场', avatar: 'mock-avatar-1', sign: '专注高品质现场演出与乐队排练录影。', fans: 482_000, likes: 3_210_000, videos: 186, level: 6, officialDesc: '知名音乐现场 UP 主', isLive: true },
@@ -505,6 +521,10 @@ export class MockNativeTransport implements NativeTransport {
   readonly #localLyrics = new Map<string, StoredLocalLyricsDto>()
   #audioScenes: AudioSceneDto[] = []
   #audioSceneSequence = 0
+  readonly #dynamicLikeOverrides = new Map<string, boolean>()
+  #blocklist: ContentBlocklistDto = { keywords: [], ups: [] }
+  #blocklistSequence = 0
+  #messagesUnread: MessagesUnreadDto = { reply: 2, at: 1, like: 3, system: 1, total: 7 }
 
   constructor(options: MockNativeOptions = {}) {
     this.#snapshot = {
@@ -556,6 +576,7 @@ export class MockNativeTransport implements NativeTransport {
         preferredAudioQuality: 'auto',
         restoreQueueOnLaunch: false,
         showVideoChapters: false,
+        showMessagesNav: false,
       },
       player: null,
       revision: '1',
@@ -679,6 +700,8 @@ export class MockNativeTransport implements NativeTransport {
         return this.#followingFeed(payload as NativeMethodMap['following.feed']['request']) as NativeMethodMap[M]['response']
       case 'following.portal':
         return this.#followingPortal() as NativeMethodMap[M]['response']
+      case 'dynamic.like':
+        return this.#dynamicLike(payload as NativeMethodMap['dynamic.like']['request']) as NativeMethodMap[M]['response']
       case 'watchLater.list':
         return this.#watchLaterList() as NativeMethodMap[M]['response']
       case 'watchLater.add':
@@ -691,6 +714,32 @@ export class MockNativeTransport implements NativeTransport {
         return this.#spaceProfile(payload as NativeMethodMap['space.profile']['request']) as NativeMethodMap[M]['response']
       case 'space.videos':
         return this.#spaceVideos(payload as NativeMethodMap['space.videos']['request']) as NativeMethodMap[M]['response']
+      case 'space.collections':
+        return this.#spaceCollections(payload as NativeMethodMap['space.collections']['request']) as NativeMethodMap[M]['response']
+      case 'space.collectionArchives':
+        return this.#spaceCollectionArchives(payload as NativeMethodMap['space.collectionArchives']['request']) as NativeMethodMap[M]['response']
+      case 'space.dynamics':
+        return this.#spaceDynamics(payload as NativeMethodMap['space.dynamics']['request']) as NativeMethodMap[M]['response']
+      case 'messages.unread':
+        return this.#messagesUnreadQuery() as NativeMethodMap[M]['response']
+      case 'messages.reply':
+        return this.#messagesPage('reply', payload as NativeMethodMap['messages.reply']['request']) as NativeMethodMap[M]['response']
+      case 'messages.at':
+        return this.#messagesPage('at', payload as NativeMethodMap['messages.at']['request']) as NativeMethodMap[M]['response']
+      case 'messages.like':
+        return this.#messagesPage('like', payload as NativeMethodMap['messages.like']['request']) as NativeMethodMap[M]['response']
+      case 'messages.system':
+        return this.#messagesPage('system', payload as NativeMethodMap['messages.system']['request']) as NativeMethodMap[M]['response']
+      case 'blocklist.get':
+        return clone(this.#blocklist) as NativeMethodMap[M]['response']
+      case 'blocklist.addKeyword':
+        return this.#blocklistAddKeyword(payload as NativeMethodMap['blocklist.addKeyword']['request']) as NativeMethodMap[M]['response']
+      case 'blocklist.removeKeyword':
+        return this.#blocklistRemoveKeyword(payload as NativeMethodMap['blocklist.removeKeyword']['request']) as NativeMethodMap[M]['response']
+      case 'blocklist.addUp':
+        return this.#blocklistAddUp(payload as NativeMethodMap['blocklist.addUp']['request']) as NativeMethodMap[M]['response']
+      case 'blocklist.removeUp':
+        return this.#blocklistRemoveUp(payload as NativeMethodMap['blocklist.removeUp']['request']) as NativeMethodMap[M]['response']
       case 'danmaku.list':
         return this.#danmakuList(payload as NativeMethodMap['danmaku.list']['request']) as NativeMethodMap[M]['response']
       case 'danmaku.send':
@@ -780,7 +829,16 @@ export class MockNativeTransport implements NativeTransport {
       next.autoPlayNext = false
     }
     if (patch.playMode !== undefined && patch.playMode !== null) next.playMode = patch.playMode
-    if (patch.danmaku !== undefined && patch.danmaku !== null) next.danmaku = clone(patch.danmaku)
+    if (patch.danmaku !== undefined && patch.danmaku !== null) {
+      next.danmaku = {
+        ...DEFAULT_DANMAKU_SETTINGS,
+        ...clone(patch.danmaku),
+        preventOverlap:
+          typeof patch.danmaku.preventOverlap === 'boolean'
+            ? patch.danmaku.preventOverlap
+            : (next.danmaku?.preventOverlap ?? DEFAULT_DANMAKU_SETTINGS.preventOverlap),
+      }
+    }
     if (typeof patch.showSubtitles === 'boolean') {
       next.showSubtitles = patch.showSubtitles
       next.subtitleEnabled = patch.showSubtitles
@@ -878,6 +936,11 @@ export class MockNativeTransport implements NativeTransport {
       next.showVideoChapters = patch.showVideoChapters
     } else if (patch.showVideoChapters === null) {
       next.showVideoChapters = false
+    }
+    if (typeof patch.showMessagesNav === 'boolean') {
+      next.showMessagesNav = patch.showMessagesNav
+    } else if (patch.showMessagesNav === null) {
+      next.showMessagesNav = false
     }
     this.#snapshot.settings = next
     this.#bump('settings.changed', this.#snapshot.settings)
@@ -1400,34 +1463,249 @@ export class MockNativeTransport implements NativeTransport {
     return { items }
   }
 
+  #buildDynamicFixtures(filterMid?: string): DynamicFeedItemDto[] {
+    const nowSec = Math.floor(Date.now() / 1000)
+    const c1 = CREATORS[0]!
+    const c2 = CREATORS[1]!
+    const c3 = CREATORS[2]!
+    const base: DynamicFeedItemDto[] = [
+      {
+        id: 'dyn-1',
+        kind: 'av',
+        authorMid: c1.mid,
+        authorName: c1.name,
+        authorAvatarUrl: c1.avatar,
+        pubTs: nowSec - 1_200,
+        pubTimeLabel: '20分钟前',
+        text: '今晚的现场收音非常干净，推荐戴耳机听副歌层次 [doge]',
+        emotes: [{ text: '[doge]', url: MOCK_DYNAMIC_EMOTE_DOGE, size: 1 }],
+        title: null,
+        video: VIDEO_FIXTURES[0]!,
+        images: [],
+        forwardCount: 48,
+        commentCount: 286,
+        likeCount: 1_240,
+        liked: false,
+        orig: null,
+      },
+      {
+        id: 'dyn-draw-1',
+        kind: 'draw',
+        authorMid: c2.mid,
+        authorName: c2.name,
+        authorAvatarUrl: c2.avatar,
+        pubTs: nowSec - 3_600,
+        pubTimeLabel: '1小时前',
+        text: '巡演后台试音随拍四张，今晚会唱 BV1MOCK001 里的那首老歌 [doge] @音乐现场',
+        emotes: [{ text: '[doge]', url: MOCK_DYNAMIC_EMOTE_DOGE, size: 1 }],
+        title: '巡演后台试音记录',
+        video: null,
+        images: [
+          { url: mockPhotoDataUri('试音现场 · 01', '#1c1c1c'), width: 1280, height: 960 },
+          { url: mockPhotoDataUri('吉他效果器 · 02', '#262626'), width: 1280, height: 960 },
+          { url: mockPhotoDataUri('调音台推子 · 03', '#303030'), width: 1280, height: 960 },
+          { url: mockPhotoDataUri('观众入场 · 04', '#222222'), width: 1280, height: 960 },
+        ],
+        forwardCount: 32,
+        commentCount: 118,
+        likeCount: 865,
+        liked: false,
+        orig: null,
+      },
+      {
+        id: 'dyn-fwd-1',
+        kind: 'forward',
+        authorMid: c1.mid,
+        authorName: c1.name,
+        authorAvatarUrl: c1.avatar,
+        pubTs: nowSec - 7_200,
+        pubTimeLabel: '2小时前',
+        text: '这段不插电编排太稳了，分享给大家一起听。',
+        emotes: [],
+        title: null,
+        video: null,
+        images: [],
+        forwardCount: 19,
+        commentCount: 64,
+        likeCount: 412,
+        liked: false,
+        orig: {
+          deleted: false,
+          deletedReason: null,
+          id: 'dyn-orig-av-2',
+          kind: 'av',
+          authorMid: c2.mid,
+          authorName: c2.name,
+          text: '深夜留声机精选 Live',
+          emotes: [],
+          video: VIDEO_FIXTURES[1]!,
+          images: [],
+        },
+      },
+      {
+        id: 'dyn-word-1',
+        kind: 'word',
+        authorMid: c3.mid,
+        authorName: c3.name,
+        authorAvatarUrl: c3.avatar,
+        pubTs: nowSec - 14_400,
+        pubTimeLabel: '4小时前',
+        text: [
+          '本周不插电专场歌单已经整理完毕，包含六首华语经典木吉他改编。',
+          '第一首是晴天现场版，第二首是一路向北。',
+          '第三首是夜曲乐队排练录影，第四首是最长的电影。',
+          '第五首是花海音乐节纯享，第六首是搁浅。',
+          '完整录像将在周五晚八点准时更新，欢迎大家在评论区留言想听的曲目。',
+          '如果喜欢这种极简的收音风格，也欢迎收藏本合集！',
+        ].join('\n'),
+        emotes: [],
+        title: null,
+        video: null,
+        images: [],
+        forwardCount: 14,
+        commentCount: 92,
+        likeCount: 530,
+        liked: false,
+        orig: null,
+      },
+      {
+        id: 'dyn-fwd-deleted-1',
+        kind: 'forward',
+        authorMid: c3.mid,
+        authorName: c3.name,
+        authorAvatarUrl: c3.avatar,
+        pubTs: nowSec - 28_800,
+        pubTimeLabel: '8小时前',
+        text: '之前收藏的一条彩排花絮，好像已经下架了。',
+        emotes: [],
+        title: null,
+        video: null,
+        images: [],
+        forwardCount: 2,
+        commentCount: 11,
+        likeCount: 45,
+        liked: false,
+        orig: {
+          deleted: true,
+          deletedReason: '原动态已被作者删除',
+          id: 'dyn-gone-1',
+          kind: 'word',
+          authorMid: '',
+          authorName: '',
+          text: '',
+          emotes: [],
+          video: null,
+          images: [],
+        },
+      },
+      {
+        id: 'dyn-av-3',
+        kind: 'av',
+        authorMid: c1.mid,
+        authorName: c1.name,
+        authorAvatarUrl: c1.avatar,
+        pubTs: nowSec - 43_200,
+        pubTimeLabel: '昨天',
+        text: '乐队现场排练实录上线。',
+        emotes: [],
+        title: null,
+        video: VIDEO_FIXTURES[2]!,
+        images: [],
+        forwardCount: 27,
+        commentCount: 143,
+        likeCount: 910,
+        liked: false,
+        orig: null,
+      },
+      {
+        id: 'dyn-draw-single-1',
+        kind: 'draw',
+        authorMid: c1.mid,
+        authorName: c1.name,
+        authorAvatarUrl: c1.avatar,
+        pubTs: nowSec - 86_400,
+        pubTimeLabel: '昨天',
+        text: '单张演出海报预览。',
+        emotes: [],
+        title: null,
+        video: null,
+        images: [
+          { url: mockPhotoDataUri('不插电专场海报', '#181818'), width: 1200, height: 1600 },
+        ],
+        forwardCount: 11,
+        commentCount: 38,
+        likeCount: 298,
+        liked: false,
+        orig: null,
+      },
+    ]
+
+    const list = filterMid ? base.filter((item) => item.authorMid === filterMid) : base
+    return list.map((item) => {
+      const override = this.#dynamicLikeOverrides.get(item.id)
+      if (override === undefined) return clone(item)
+      const delta = override === item.liked ? 0 : override ? 1 : -1
+      return {
+        ...clone(item),
+        liked: override,
+        likeCount: Math.max(0, item.likeCount + delta),
+      }
+    })
+  }
+
   #followingFeed(payload: NativeMethodMap['following.feed']['request']): NativeMethodMap['following.feed']['response'] {
     if (this.#snapshot.auth.status !== 'authenticated') {
       throw hybridError('AUTH_REQUIRED', 'auth', false)
     }
     const nowSec = Math.floor(Date.now() / 1000)
     const timeLabels = ['20分钟前', '1小时前', '3小时前', '6小时前', '昨天', '2天前']
-    let all: FollowingVideoItemDto[] = VIDEO_FIXTURES.map((video, index) => ({
+    const targetMid = payload.hostMid?.trim() || undefined
+    const feedType = payload.feedType ?? 'video'
+
+    let allVideos: FollowingVideoItemDto[] = VIDEO_FIXTURES.map((video, index) => ({
       ...video,
       dynamicId: `dyn-${index + 1}`,
       pubTs: nowSec - (index + 1) * 3_600,
       pubTimeLabel: timeLabels[index % timeLabels.length]!,
     }))
-    if (payload.hostMid?.trim()) {
-      const targetMid = payload.hostMid.trim()
-      all = all.filter((item) => item.authorId === targetMid)
+    if (targetMid) {
+      allVideos = allVideos.filter((item) => item.authorId === targetMid)
     }
+
+    let allDynamics = this.#buildDynamicFixtures(targetMid)
+    if (feedType === 'video') {
+      allDynamics = allDynamics.filter((item) => item.kind === 'av' || (item.kind === 'forward' && item.orig?.kind === 'av'))
+    } else if (feedType === 'draw') {
+      allDynamics = allDynamics.filter((item) => item.kind === 'draw' || item.kind === 'word')
+    }
+
     const offsetIndex = payload.offset && payload.offset.startsWith('off-')
       ? Math.max(0, Number.parseInt(payload.offset.slice(4), 10) || 0)
       : 0
     const pageSize = 6
-    const items = all.slice(offsetIndex, offsetIndex + pageSize)
-    const nextIndex = offsetIndex + items.length
-    const hasMore = nextIndex < all.length
+    const items = allVideos.slice(offsetIndex, offsetIndex + pageSize)
+    const dynamics = allDynamics.slice(offsetIndex, offsetIndex + pageSize)
+
+    const activeTotal = feedType === 'video' ? allVideos.length : allDynamics.length
+    const activeLen = feedType === 'video' ? items.length : dynamics.length
+    const nextIndex = offsetIndex + activeLen
+    const hasMore = nextIndex < activeTotal
     return {
       items,
+      dynamics,
       offset: hasMore ? `off-${nextIndex}` : '',
       hasMore,
     }
+  }
+
+  #dynamicLike(payload: NativeMethodMap['dynamic.like']['request']): NativeMethodMap['dynamic.like']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const id = payload.dynamicId.trim()
+    if (!id) throw hybridError('INVALID_REQUEST', 'validation', false)
+    this.#dynamicLikeOverrides.set(id, Boolean(payload.like))
+    return { dynamicId: id, liked: Boolean(payload.like) }
   }
 
   #watchLaterList(): NativeMethodMap['watchLater.list']['response'] {
@@ -1568,6 +1846,296 @@ export class MockNativeTransport implements NativeTransport {
       total: list.length,
       hasMore: start + items.length < list.length,
     }
+  }
+
+  #spaceCollections(payload: NativeMethodMap['space.collections']['request']): NativeMethodMap['space.collections']['response'] {
+    const mid = payload.mid.trim() || '10001'
+    const page = Math.max(1, payload.page ?? 1)
+    const pageSize = Math.max(1, payload.pageSize ?? 20)
+    const all: SpaceCollectionSummaryDto[] = [
+      {
+        kind: 'season',
+        id: 5001,
+        mid,
+        title: '不插电现场精选合集',
+        coverUrl: 'mock-cover-1',
+        coverResourceId: 'mock-cover-1',
+        description: '收录高质量不插电演出现场录影。',
+        total: 6,
+        updatedAt: 1_710_100_000,
+      },
+      {
+        kind: 'season',
+        id: 5002,
+        mid,
+        title: '乐队排练室全记录',
+        coverUrl: 'mock-cover-3',
+        coverResourceId: 'mock-cover-3',
+        description: '排练室多机位直出与分轨混音演示。',
+        total: 4,
+        updatedAt: 1_709_800_000,
+      },
+      {
+        kind: 'series',
+        id: 6001,
+        mid,
+        title: '深夜原声吉他系列',
+        coverUrl: 'mock-cover-5',
+        coverResourceId: 'mock-cover-5',
+        description: '精选木吉他弹唱与指弹改编视频。',
+        total: 5,
+        updatedAt: 1_709_500_000,
+      },
+    ]
+    const start = (page - 1) * pageSize
+    const items = all.slice(start, start + pageSize)
+    return {
+      items,
+      page,
+      pageSize,
+      total: all.length,
+      hasMore: start + items.length < all.length,
+    }
+  }
+
+  #spaceCollectionArchives(
+    payload: NativeMethodMap['space.collectionArchives']['request'],
+  ): NativeMethodMap['space.collectionArchives']['response'] {
+    const page = Math.max(1, payload.page ?? 1)
+    const pageSize = Math.max(1, payload.pageSize ?? 20)
+    const pool = payload.kind === 'series' ? VIDEO_FIXTURES.slice(4, 9) : VIDEO_FIXTURES.slice(0, 6)
+    const start = (page - 1) * pageSize
+    const items = pool.slice(start, start + pageSize)
+    const title =
+      payload.kind === 'series'
+        ? '深夜原声吉他系列'
+        : payload.id === 5002
+          ? '乐队排练室全记录'
+          : '不插电现场精选合集'
+    return {
+      kind: payload.kind,
+      id: payload.id,
+      title,
+      items,
+      page,
+      pageSize,
+      total: pool.length,
+      hasMore: start + items.length < pool.length,
+    }
+  }
+
+  #spaceDynamics(payload: NativeMethodMap['space.dynamics']['request']): NativeMethodMap['space.dynamics']['response'] {
+    const mid = payload.mid.trim()
+    let all = this.#buildDynamicFixtures(mid)
+    if (all.length === 0) {
+      all = this.#buildDynamicFixtures()
+    }
+    const offsetIndex = payload.offset && payload.offset.startsWith('off-')
+      ? Math.max(0, Number.parseInt(payload.offset.slice(4), 10) || 0)
+      : 0
+    const pageSize = 5
+    const items = all.slice(offsetIndex, offsetIndex + pageSize)
+    const nextIndex = offsetIndex + items.length
+    const hasMore = nextIndex < all.length
+    return {
+      items,
+      offset: hasMore ? `off-${nextIndex}` : '',
+      hasMore,
+    }
+  }
+
+  #messagesUnreadQuery(): NativeMethodMap['messages.unread']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    return { ...this.#messagesUnread }
+  }
+
+  #messagesPage(
+    kind: 'reply' | 'at' | 'like' | 'system',
+    payload: { cursorId?: number; cursorTime?: number; cursor?: number },
+  ): NativeMethodMap['messages.reply']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const nowSec = Math.floor(Date.now() / 1000)
+    const byKind: Record<'reply' | 'at' | 'like' | 'system', MessageItemDto[]> = {
+      reply: [
+        {
+          id: 9001,
+          kind: 'reply',
+          actorMid: '10002',
+          actorName: '吉他手小王',
+          actorAvatarUrl: 'mock-avatar-2',
+          extraActorsCount: 0,
+          title: null,
+          content: '确实，02:18 切进副歌那一段的混音层次特别干净！',
+          sourceExcerpt: '这段现场的鼓组收音质感太好了',
+          time: nowSec - 720,
+          target: {
+            kind: 'video',
+            bvid: VIDEO_FIXTURES[0]!.id,
+            aid: VIDEO_FIXTURES[0]!.aid ?? 100_001,
+            rpid: 1001,
+            rootRpid: 1001,
+            title: VIDEO_FIXTURES[0]!.title,
+            coverUrl: VIDEO_FIXTURES[0]!.coverResourceId,
+            uri: `https://www.bilibili.com/video/${VIDEO_FIXTURES[0]!.bvid}`,
+          },
+        },
+        {
+          id: 9002,
+          kind: 'reply',
+          actorMid: '10003',
+          actorName: '深夜放映室',
+          actorAvatarUrl: 'mock-avatar-3',
+          extraActorsCount: 0,
+          title: null,
+          content: '谢谢喜欢，下周会把完整版合集整理出来。',
+          sourceExcerpt: '求这份现场歌单的完整合集！',
+          time: nowSec - 7_200,
+          target: {
+            kind: 'video',
+            bvid: VIDEO_FIXTURES[1]!.id,
+            aid: VIDEO_FIXTURES[1]!.aid ?? 100_002,
+            rpid: 1002,
+            rootRpid: 1002,
+            title: VIDEO_FIXTURES[1]!.title,
+            coverUrl: VIDEO_FIXTURES[1]!.coverResourceId,
+            uri: `https://www.bilibili.com/video/${VIDEO_FIXTURES[1]!.bvid}`,
+          },
+        },
+      ],
+      at: [
+        {
+          id: 9101,
+          kind: 'at',
+          actorMid: '10001',
+          actorName: '音乐现场',
+          actorAvatarUrl: 'mock-avatar-1',
+          extraActorsCount: 0,
+          title: null,
+          content: '@喵春 来看这场新的不插电现场！',
+          sourceExcerpt: null,
+          time: nowSec - 3_600,
+          target: {
+            kind: 'video',
+            bvid: VIDEO_FIXTURES[2]!.id,
+            aid: VIDEO_FIXTURES[2]!.aid ?? 100_003,
+            rpid: 1003,
+            rootRpid: 1003,
+            title: VIDEO_FIXTURES[2]!.title,
+            coverUrl: VIDEO_FIXTURES[2]!.coverResourceId,
+            uri: `https://www.bilibili.com/video/${VIDEO_FIXTURES[2]!.bvid}`,
+          },
+        },
+      ],
+      like: [
+        {
+          id: 9201,
+          kind: 'like',
+          actorMid: '10002',
+          actorName: '城市留声机',
+          actorAvatarUrl: 'mock-avatar-2',
+          extraActorsCount: 5,
+          title: null,
+          content: '赞了你的评论',
+          sourceExcerpt: '这段现场的吉他扫弦太舒服了',
+          time: nowSec - 1_800,
+          target: {
+            kind: 'video',
+            bvid: VIDEO_FIXTURES[0]!.id,
+            aid: VIDEO_FIXTURES[0]!.aid ?? 100_001,
+            rpid: 1001,
+            rootRpid: 1001,
+            title: VIDEO_FIXTURES[0]!.title,
+            coverUrl: VIDEO_FIXTURES[0]!.coverResourceId,
+            uri: `https://www.bilibili.com/video/${VIDEO_FIXTURES[0]!.bvid}`,
+          },
+        },
+      ],
+      system: [
+        {
+          id: 9301,
+          kind: 'system',
+          actorMid: null,
+          actorName: '系统通知',
+          actorAvatarUrl: null,
+          extraActorsCount: 0,
+          title: '账号安全提醒',
+          content: '你的 Bilibili 账号近期已完成新设备登录验证，如非本人操作请及时检查账号安全设置。',
+          sourceExcerpt: null,
+          time: nowSec - 86_400,
+          target: null,
+        },
+      ],
+    }
+    const items = payload.cursorId || payload.cursor ? [] : byKind[kind]
+    return {
+      items,
+      cursorId: null,
+      cursorTime: null,
+      hasMore: false,
+    }
+  }
+
+  #blocklistAddKeyword(payload: NativeMethodMap['blocklist.addKeyword']['request']): ContentBlocklistDto {
+    const pattern = (payload.pattern ?? '').trim()
+    const isRegex = Boolean(payload.isRegex)
+    const check = validateBlocklistPattern(pattern, isRegex)
+    if (!check.ok) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    const lowered = pattern.toLowerCase()
+    const exists = this.#blocklist.keywords.some(
+      (rule) => rule.isRegex === isRegex && rule.pattern.toLowerCase() === lowered,
+    )
+    if (!exists) {
+      if (this.#blocklist.keywords.length >= MAX_BLOCKED_KEYWORDS) {
+        throw hybridError('INVALID_REQUEST', 'validation', false)
+      }
+      this.#blocklist.keywords.unshift({
+        id: `kw-${++this.#blocklistSequence}`,
+        pattern,
+        isRegex,
+        createdAt: Date.now(),
+      })
+    }
+    return clone(this.#blocklist)
+  }
+
+  #blocklistRemoveKeyword(payload: NativeMethodMap['blocklist.removeKeyword']['request']): ContentBlocklistDto {
+    const id = (payload.id ?? '').trim()
+    this.#blocklist.keywords = this.#blocklist.keywords.filter((rule) => rule.id !== id)
+    return clone(this.#blocklist)
+  }
+
+  #blocklistAddUp(payload: NativeMethodMap['blocklist.addUp']['request']): ContentBlocklistDto {
+    const mid = (payload.mid ?? '').trim()
+    if (!mid) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    const name = (payload.name ?? '').trim() || `UID ${mid}`
+    const existing = this.#blocklist.ups.find((up) => up.mid === mid)
+    if (existing) {
+      existing.name = name
+    } else {
+      if (this.#blocklist.ups.length >= MAX_BLOCKED_UPS) {
+        throw hybridError('INVALID_REQUEST', 'validation', false)
+      }
+      this.#blocklist.ups.unshift({
+        mid,
+        name,
+        createdAt: Date.now(),
+      })
+    }
+    return clone(this.#blocklist)
+  }
+
+  #blocklistRemoveUp(payload: NativeMethodMap['blocklist.removeUp']['request']): ContentBlocklistDto {
+    const mid = (payload.mid ?? '').trim()
+    this.#blocklist.ups = this.#blocklist.ups.filter((up) => up.mid !== mid)
+    return clone(this.#blocklist)
   }
 
   #resolveCid(payload: { cid?: number | string; partId?: string }): number {

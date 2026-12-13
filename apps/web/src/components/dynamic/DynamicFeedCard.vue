@@ -1,0 +1,899 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { MessageSquare, Repeat2, ThumbsUp } from '@lucide/vue'
+import MediaCover from '@/components/media/MediaCover.vue'
+import { parseCommentRichText } from '@/components/comments/richText'
+import type { VideoCardModel } from '@/types/app'
+import type { DynamicFeedItem, DynamicImage } from '@/types/dynamic'
+
+defineOptions({ name: 'DynamicFeedCard' })
+
+export interface DynamicVideoOpenPayload {
+  videoId: string
+  title: string
+  authorName: string
+  coverUrl: string
+}
+
+export interface DynamicImagePreviewPayload {
+  images: string[]
+  index: number
+  triggerEl?: HTMLElement | null
+}
+
+const props = withDefaults(
+  defineProps<{
+    item: DynamicFeedItem
+    liking?: boolean
+    showAuthorHeader?: boolean
+  }>(),
+  {
+    liking: false,
+    showAuthorHeader: true,
+  },
+)
+
+const emit = defineEmits<{
+  openVideo: [payload: DynamicVideoOpenPayload]
+  openVideoId: [videoId: string]
+  openUser: [mid: string]
+  openComments: [videoId: string]
+  like: [item: DynamicFeedItem]
+  previewImages: [payload: DynamicImagePreviewPayload]
+}>()
+
+const avatarBroken = ref(false)
+const brokenEmotes = ref(new Set<string>())
+const expandedText = ref(false)
+
+watch(
+  () => props.item.authorAvatarUrl,
+  () => {
+    avatarBroken.value = false
+  },
+)
+
+watch(
+  () => props.item.id,
+  () => {
+    expandedText.value = false
+    brokenEmotes.value = new Set()
+  },
+)
+
+function markEmoteBroken(url: string) {
+  if (brokenEmotes.value.has(url)) return
+  const next = new Set(brokenEmotes.value)
+  next.add(url)
+  brokenEmotes.value = next
+}
+
+const authorInitial = computed(() => {
+  const name = props.item.authorName.trim()
+  return name ? name.slice(0, 1).toUpperCase() : 'U'
+})
+
+const timeLabel = computed(() => {
+  if (props.item.pubTimeLabel?.trim()) return props.item.pubTimeLabel.trim()
+  return formatRelativeTime(props.item.pubTs)
+})
+
+const showOpusTitle = computed(() => {
+  const title = props.item.title?.trim() ?? ''
+  if (!title) return false
+  if (props.item.video && props.item.video.title.trim() === title) return false
+  return true
+})
+
+const bodySegments = computed(() =>
+  parseCommentRichText(props.item.text, {
+    emotes: props.item.emotes,
+    allowLinks: true,
+    allowVideoRefs: true,
+  }),
+)
+
+const isLongBody = computed(() => {
+  const text = props.item.text ?? ''
+  if (!text) return false
+  const lines = text.split('\n').length
+  return lines > 6 || text.length > 220
+})
+
+const origSegments = computed(() => {
+  const orig = props.item.orig
+  if (!orig || orig.deleted || !orig.text) return []
+  return parseCommentRichText(orig.text, {
+    emotes: orig.emotes,
+    allowLinks: true,
+    allowVideoRefs: true,
+  })
+})
+
+const primaryImageGridClass = computed(() => resolveImageGridClass(props.item.images.length))
+const origImageGridClass = computed(() => resolveImageGridClass(props.item.orig?.images.length ?? 0))
+
+const commentTargetVideoId = computed(() => props.item.video?.videoId ?? props.item.orig?.video?.videoId ?? '')
+
+function resolveImageGridClass(count: number): string {
+  if (count <= 1) return 'is-single'
+  if (count === 2 || count === 4) return 'is-two'
+  return 'is-three'
+}
+
+function handleOpenVideo(video: VideoCardModel) {
+  emit('openVideo', {
+    videoId: video.videoId,
+    title: video.title,
+    authorName: video.authorName || props.item.authorName,
+    coverUrl: video.coverId,
+  })
+}
+
+function handlePreviewImages(images: DynamicImage[], index: number, event: MouseEvent) {
+  const urls = images.map((img) => img.url).filter(Boolean)
+  if (!urls.length) return
+  emit('previewImages', {
+    images: urls,
+    index,
+    triggerEl: (event.currentTarget as HTMLElement | null) ?? null,
+  })
+}
+
+function handleOpenComments() {
+  if (commentTargetVideoId.value) {
+    emit('openComments', commentTargetVideoId.value)
+  }
+}
+
+function formatCompactCount(count: number): string {
+  if (!count || count <= 0) return ''
+  if (count >= 100_000_000) return `${(count / 100_000_000).toFixed(1).replace(/\.0$/, '')}亿`
+  if (count >= 10_000) return `${(count / 10_000).toFixed(1).replace(/\.0$/, '')}万`
+  return String(count)
+}
+
+function formatDuration(durationMs: number): string {
+  if (!durationMs || durationMs <= 0) return ''
+  const totalSec = Math.floor(durationMs / 1000)
+  const h = Math.floor(totalSec / 3600)
+  const m = Math.floor((totalSec % 3600) / 60)
+  const s = totalSec % 60
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+}
+
+function formatRelativeTime(ts: number): string {
+  if (!ts) return ''
+  const ms = ts > 1_000_000_000_000 ? ts : ts * 1000
+  const diffSec = Math.floor((Date.now() - ms) / 1000)
+  if (diffSec < 60) return '刚刚'
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}分钟前`
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}小时前`
+  if (diffSec < 86400 * 7) return `${Math.floor(diffSec / 86400)}天前`
+  const date = new Date(ms)
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+
+function buildVideoMeta(video: VideoCardModel): string {
+  const parts: string[] = []
+  const dur = formatDuration(video.durationMs)
+  if (dur) parts.push(dur)
+  const plays = formatCompactCount(video.plays)
+  if (plays) parts.push(`${plays}播放`)
+  if (typeof video.danmakuCount === 'number' && video.danmakuCount > 0) {
+    parts.push(`${formatCompactCount(video.danmakuCount)}弹幕`)
+  }
+  return parts.join(' · ')
+}
+</script>
+
+<template>
+  <article
+    class="dynamic-card"
+    :data-dynamic-id="item.id"
+    :data-dynamic-kind="item.kind"
+  >
+    <header v-if="showAuthorHeader" class="card-header">
+      <button
+        type="button"
+        class="avatar-btn"
+        :aria-label="`查看 ${item.authorName} 的空间`"
+        :disabled="!item.authorMid"
+        @click="item.authorMid && emit('openUser', item.authorMid)"
+      >
+        <img
+          v-if="item.authorAvatarUrl && !avatarBroken"
+          :src="item.authorAvatarUrl"
+          :alt="item.authorName"
+          loading="lazy"
+          decoding="async"
+          class="avatar-img"
+          @error="avatarBroken = true"
+        />
+        <span v-else class="avatar-fallback" aria-hidden="true">{{ authorInitial }}</span>
+      </button>
+
+      <div class="author-meta">
+        <button
+          type="button"
+          class="author-name"
+          :disabled="!item.authorMid"
+          @click="item.authorMid && emit('openUser', item.authorMid)"
+        >
+          {{ item.authorName }}
+        </button>
+        <span v-if="timeLabel" class="pub-time">· {{ timeLabel }}</span>
+      </div>
+    </header>
+
+    <div class="card-content" :class="{ 'is-indented': showAuthorHeader }">
+      <h3 v-if="showOpusTitle" class="opus-title">{{ item.title }}</h3>
+
+      <p
+        v-if="bodySegments.length"
+        class="dynamic-text"
+        :class="{ 'is-clamped': isLongBody && !expandedText }"
+      >
+        <template v-for="(seg, idx) in bodySegments" :key="idx">
+          <span v-if="seg.type === 'text'">{{ seg.text }}</span>
+          <template v-else-if="seg.type === 'emote'">
+            <img
+              v-if="!brokenEmotes.has(seg.url)"
+              class="seg-emote"
+              :class="{ 'is-large': seg.size === 2 }"
+              :src="seg.url"
+              :alt="seg.text"
+              :title="seg.text"
+              loading="lazy"
+              decoding="async"
+              @error="markEmoteBroken(seg.url)"
+            />
+            <span v-else class="seg-emote-fallback">{{ seg.text }}</span>
+          </template>
+          <span v-else-if="seg.type === 'mention'" class="seg-mention">{{ seg.text }}</span>
+          <button
+            v-else-if="seg.type === 'videoRef'"
+            type="button"
+            class="rich-ref-btn"
+            :aria-label="`打开视频 ${seg.videoId}`"
+            @click="emit('openVideoId', seg.videoId)"
+          >
+            {{ seg.text }}
+          </button>
+          <a
+            v-else-if="seg.type === 'link'"
+            class="rich-ext-link"
+            :href="seg.href"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            {{ seg.text }}
+          </a>
+          <span v-else>{{ seg.text }}</span>
+        </template>
+      </p>
+
+      <button
+        v-if="isLongBody"
+        type="button"
+        class="expand-text-btn"
+        :aria-expanded="expandedText"
+        @click="expandedText = !expandedText"
+      >
+        {{ expandedText ? '收起' : '展开全文' }}
+      </button>
+
+      <button
+        v-if="item.video"
+        type="button"
+        class="video-attachment"
+        data-testid="dynamic-video-card"
+        @click="handleOpenVideo(item.video)"
+      >
+        <MediaCover
+          class="video-cover"
+          :media-key="item.video.videoId"
+          :src="item.video.coverId"
+          :alt="item.video.title"
+          presentation="preview"
+          lazy
+        />
+        <span class="video-info">
+          <span class="video-title">{{ item.video.title }}</span>
+          <span v-if="buildVideoMeta(item.video)" class="video-meta">{{ buildVideoMeta(item.video) }}</span>
+        </span>
+      </button>
+
+      <div
+        v-if="item.images.length"
+        class="image-grid"
+        :class="primaryImageGridClass"
+        data-testid="dynamic-image-grid"
+      >
+        <button
+          v-for="(img, idx) in item.images"
+          :key="`${img.url}-${idx}`"
+          type="button"
+          class="grid-image-btn"
+          :aria-label="`查看动态图片 ${idx + 1}`"
+          data-testid="dynamic-image-thumb"
+          @click="handlePreviewImages(item.images, idx, $event)"
+        >
+          <img
+            :src="img.url"
+            :alt="`动态配图 ${idx + 1}`"
+            loading="lazy"
+            decoding="async"
+            class="grid-image"
+          />
+        </button>
+      </div>
+
+      <div
+        v-if="item.kind === 'forward' && item.orig"
+        class="forward-quote"
+        data-testid="dynamic-forward-quote"
+      >
+        <p
+          v-if="item.orig.deleted"
+          class="orig-deleted"
+          data-testid="dynamic-orig-deleted"
+        >
+          {{ item.orig.deletedReason || '原动态已失效' }}
+        </p>
+
+        <template v-else>
+          <button
+            v-if="item.orig.authorName"
+            type="button"
+            class="orig-author"
+            :disabled="!item.orig.authorMid"
+            @click="item.orig.authorMid && emit('openUser', item.orig.authorMid)"
+          >
+            @{{ item.orig.authorName }}
+          </button>
+
+          <p v-if="origSegments.length" class="orig-text">
+            <template v-for="(seg, idx) in origSegments" :key="idx">
+              <span v-if="seg.type === 'text'">{{ seg.text }}</span>
+              <template v-else-if="seg.type === 'emote'">
+                <img
+                  v-if="!brokenEmotes.has(seg.url)"
+                  class="seg-emote"
+                  :class="{ 'is-large': seg.size === 2 }"
+                  :src="seg.url"
+                  :alt="seg.text"
+                  :title="seg.text"
+                  loading="lazy"
+                  decoding="async"
+                  @error="markEmoteBroken(seg.url)"
+                />
+                <span v-else class="seg-emote-fallback">{{ seg.text }}</span>
+              </template>
+              <span v-else-if="seg.type === 'mention'" class="seg-mention">{{ seg.text }}</span>
+              <button
+                v-else-if="seg.type === 'videoRef'"
+                type="button"
+                class="rich-ref-btn"
+                @click="emit('openVideoId', seg.videoId)"
+              >
+                {{ seg.text }}
+              </button>
+              <a
+                v-else-if="seg.type === 'link'"
+                class="rich-ext-link"
+                :href="seg.href"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                {{ seg.text }}
+              </a>
+              <span v-else>{{ seg.text }}</span>
+            </template>
+          </p>
+
+          <button
+            v-if="item.orig.video"
+            type="button"
+            class="video-attachment is-orig"
+            data-testid="dynamic-orig-video"
+            @click="handleOpenVideo(item.orig.video)"
+          >
+            <MediaCover
+              class="video-cover"
+              :media-key="item.orig.video.videoId"
+              :src="item.orig.video.coverId"
+              :alt="item.orig.video.title"
+              presentation="preview"
+              lazy
+            />
+            <span class="video-info">
+              <span class="video-title">{{ item.orig.video.title }}</span>
+              <span v-if="buildVideoMeta(item.orig.video)" class="video-meta">{{ buildVideoMeta(item.orig.video) }}</span>
+            </span>
+          </button>
+
+          <div
+            v-if="item.orig.images.length"
+            class="image-grid is-orig"
+            :class="origImageGridClass"
+          >
+            <button
+              v-for="(img, idx) in item.orig.images"
+              :key="`${img.url}-${idx}`"
+              type="button"
+              class="grid-image-btn"
+              :aria-label="`查看原动态图片 ${idx + 1}`"
+              @click="handlePreviewImages(item.orig.images, idx, $event)"
+            >
+              <img
+                :src="img.url"
+                :alt="`原动态配图 ${idx + 1}`"
+                loading="lazy"
+                decoding="async"
+                class="grid-image"
+              />
+            </button>
+          </div>
+        </template>
+      </div>
+
+      <footer class="card-footer">
+        <button
+          type="button"
+          class="footer-btn"
+          :class="{ 'is-active': item.liked }"
+          :aria-pressed="item.liked"
+          :aria-label="item.liked ? '取消点赞动态' : '点赞动态'"
+          :disabled="liking"
+          data-testid="dynamic-like-btn"
+          @click="emit('like', item)"
+        >
+          <ThumbsUp :fill="item.liked ? 'currentColor' : 'none'" aria-hidden="true" />
+          <span>{{ formatCompactCount(item.likeCount) || '赞' }}</span>
+        </button>
+
+        <button
+          v-if="commentTargetVideoId"
+          type="button"
+          class="footer-btn"
+          aria-label="查看评论"
+          data-testid="dynamic-comment-btn"
+          @click="handleOpenComments"
+        >
+          <MessageSquare aria-hidden="true" />
+          <span>{{ formatCompactCount(item.commentCount) || '评论' }}</span>
+        </button>
+        <span v-else class="footer-stat">
+          <MessageSquare aria-hidden="true" />
+          <span>{{ formatCompactCount(item.commentCount) || '0' }}</span>
+        </span>
+
+        <span class="footer-stat">
+          <Repeat2 aria-hidden="true" />
+          <span>{{ formatCompactCount(item.forwardCount) || '0' }}</span>
+        </span>
+      </footer>
+    </div>
+  </article>
+</template>
+
+<style scoped>
+.dynamic-card {
+  display: grid;
+  gap: .5rem;
+  padding: 1.05rem 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.card-header {
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+  min-width: 0;
+}
+
+.avatar-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--soft);
+  color: var(--ink);
+  overflow: hidden;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.avatar-btn:disabled {
+  cursor: default;
+}
+
+.avatar-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.avatar-fallback {
+  font-size: .82rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.author-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .35rem;
+  min-width: 0;
+}
+
+.author-name {
+  min-height: 2.5rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: .88rem;
+  font-weight: 550;
+  cursor: pointer;
+  text-align: left;
+}
+
+.author-name:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+.author-name:disabled {
+  cursor: default;
+}
+
+.pub-time {
+  color: var(--muted);
+  font-size: .78rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.card-content {
+  display: grid;
+  gap: .6rem;
+  min-width: 0;
+}
+
+.card-content.is-indented {
+  padding-left: 2.9rem;
+}
+
+.opus-title {
+  margin: 0;
+  color: var(--ink);
+  font-size: .94rem;
+  font-weight: 600;
+  line-height: 1.45;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.dynamic-text,
+.orig-text {
+  margin: 0;
+  color: var(--ink);
+  font-size: .9rem;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.orig-text {
+  font-size: .84rem;
+  line-height: 1.55;
+}
+
+.dynamic-text.is-clamped {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 6;
+  overflow: hidden;
+}
+
+.seg-emote {
+  display: inline-block;
+  width: 1.25em;
+  height: 1.25em;
+  vertical-align: -0.2em;
+  margin: 0 .08em;
+  object-fit: contain;
+}
+
+.seg-emote.is-large {
+  width: 2.5rem;
+  height: 2.5rem;
+  vertical-align: middle;
+}
+
+.seg-emote-fallback {
+  color: var(--muted);
+}
+
+.seg-mention {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.rich-ref-btn,
+.rich-ext-link {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.rich-ref-btn:hover,
+.rich-ext-link:hover {
+  opacity: .75;
+}
+
+.expand-text-btn {
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.5rem;
+  padding: 0 .15rem;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: .82rem;
+  cursor: pointer;
+}
+
+.expand-text-btn:hover {
+  color: var(--ink);
+}
+
+.expand-text-btn:active {
+  opacity: .72;
+}
+
+.video-attachment {
+  display: grid;
+  grid-template-columns: 14rem minmax(0, 1fr);
+  gap: .85rem;
+  align-items: start;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: var(--ui-radius, .25rem);
+  transition: opacity var(--motion-duration, 160ms) var(--motion-easing, ease);
+}
+
+.video-attachment:hover .video-title {
+  text-decoration: underline;
+}
+
+.video-attachment:active {
+  opacity: .78;
+}
+
+.video-cover {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: var(--ui-radius, .25rem);
+  overflow: hidden;
+  background: var(--soft);
+  border: 1px solid var(--line);
+}
+
+.video-info {
+  display: grid;
+  gap: .35rem;
+  align-content: start;
+  min-width: 0;
+  padding-top: .1rem;
+}
+
+.video-title {
+  color: var(--ink);
+  font-size: .88rem;
+  font-weight: 550;
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.video-meta {
+  color: var(--muted);
+  font-size: .78rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.image-grid {
+  display: grid;
+  gap: .35rem;
+}
+
+.image-grid.is-single {
+  grid-template-columns: minmax(0, 1fr);
+  max-width: min(22rem, 100%);
+}
+
+.image-grid.is-two {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  max-width: min(24rem, 100%);
+}
+
+.image-grid.is-three {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  max-width: min(28rem, 100%);
+}
+
+.grid-image-btn {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--ui-radius, .25rem);
+  background: var(--soft);
+  overflow: hidden;
+  cursor: zoom-in;
+}
+
+.image-grid.is-two .grid-image-btn,
+.image-grid.is-three .grid-image-btn {
+  aspect-ratio: 1 / 1;
+}
+
+.grid-image {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.image-grid.is-single .grid-image {
+  max-height: 20rem;
+}
+
+.grid-image-btn:active {
+  opacity: .8;
+}
+
+.forward-quote {
+  display: grid;
+  gap: .5rem;
+  margin-top: .1rem;
+  padding-left: .85rem;
+  border-left: 1.5px solid var(--line);
+  min-width: 0;
+}
+
+.orig-author {
+  justify-self: start;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: .82rem;
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.orig-author:hover:not(:disabled) {
+  color: var(--ink);
+  text-decoration: underline;
+}
+
+.orig-author:disabled {
+  cursor: default;
+}
+
+.orig-deleted {
+  margin: 0;
+  padding: .25rem 0;
+  color: var(--muted);
+  font-size: .84rem;
+}
+
+.card-footer {
+  display: flex;
+  align-items: center;
+  gap: .95rem;
+  margin-top: .1rem;
+}
+
+.footer-btn,
+.footer-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+  min-height: 2.5rem;
+  padding: 0 .35rem;
+  border: 0;
+  border-radius: var(--ui-radius, .25rem);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: .8rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.footer-btn {
+  margin-left: -.35rem;
+  cursor: pointer;
+}
+
+.footer-btn:hover:not(:disabled) {
+  color: var(--ink);
+  background: var(--soft);
+}
+
+.footer-btn:active:not(:disabled) {
+  background: var(--soft);
+  opacity: .78;
+}
+
+.footer-btn.is-active {
+  color: var(--ink);
+  font-weight: 550;
+}
+
+.footer-btn:disabled {
+  opacity: .55;
+  cursor: default;
+}
+
+.footer-btn svg,
+.footer-stat svg {
+  width: .92rem;
+  height: .92rem;
+  flex-shrink: 0;
+}
+
+@media (max-width: 600px) {
+  .avatar-btn {
+    width: 2rem;
+    height: 2rem;
+  }
+
+  .card-content.is-indented {
+    padding-left: 0;
+  }
+
+  .author-name,
+  .expand-text-btn,
+  .footer-btn,
+  .footer-stat {
+    min-height: 2.75rem;
+  }
+}
+
+@media (max-width: 480px) {
+  .video-attachment {
+    grid-template-columns: minmax(0, 1fr);
+    gap: .5rem;
+  }
+}
+</style>

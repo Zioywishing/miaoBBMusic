@@ -1,0 +1,44 @@
+<script setup lang="ts">
+import { onActivated, onMounted, watch } from 'vue'
+import { useRouter } from 'vue-router'
+import PageFrame from '@/components/app-shell/PageFrame.vue'
+import MessagesPageView from '@/pages/messages/components/MessagesPageView.vue'
+import { useMessagesPage } from '@/pages/messages/hooks/useMessagesPage'
+import { useServices } from '@/services/context'
+import { useAuthStore } from '@/stores/auth'
+
+defineOptions({ name: 'MessagesPage' })
+
+const router = useRouter()
+const authStore = useAuthStore()
+const { vm, actions } = useMessagesPage(useServices(), (to) => { void router.push(to) })
+
+onMounted(() => { void actions.onEnter() })
+
+let firstActivation = true
+onActivated(() => {
+  if (firstActivation) { firstActivation = false; return }
+  void actions.onEnter()
+})
+
+watch(() => authStore.status, () => {
+  void actions.onEnter()
+})
+</script>
+
+<template>
+  <PageFrame :ready="vm.status !== 'loading' || vm.items.length > 0 || !vm.loggedIn">
+    <MessagesPageView
+      :model="vm"
+      :refresh-handler="actions.refresh"
+      :load-more-handler="actions.loadMore"
+      @select-tab="actions.selectTab"
+      @refresh="actions.refresh"
+      @load-more="actions.loadMore"
+      @retry="actions.retry"
+      @open-message="actions.openMessage"
+      @open-actor="actions.openActor"
+      @go-login="actions.goLogin"
+    />
+  </PageFrame>
+</template>
