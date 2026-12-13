@@ -104,8 +104,13 @@ const props = withDefaults(
     subtitleNeedLogin?: boolean
     subtitleEnabled?: boolean
     subtitleError?: string
+    subtitleSecondaryTrackId?: string | null
+    subtitleSecondaryCues?: SubtitleCue[]
+    subtitleSecondaryCuesStatus?: SubtitleLoadStatus
+    subtitleOffsetMs?: number
     activeCueIndex?: number
     activeSubtitleText?: string
+    activeSecondarySubtitleText?: string
     sleepMode?: SleepTimerMode
     sleepPreset?: SleepTimerPreset
     sleepFormattedRemaining?: string
@@ -162,8 +167,13 @@ const props = withDefaults(
     subtitleNeedLogin: false,
     subtitleEnabled: true,
     subtitleError: '',
+    subtitleSecondaryTrackId: null,
+    subtitleSecondaryCues: () => [],
+    subtitleSecondaryCuesStatus: 'idle',
+    subtitleOffsetMs: 0,
     activeCueIndex: -1,
     activeSubtitleText: '',
+    activeSecondarySubtitleText: '',
     sleepMode: 'off',
     sleepPreset: 0,
     sleepFormattedRemaining: '',
@@ -215,6 +225,9 @@ const emit = defineEmits<{
   sendDanmaku: [payload: { text: string; color: string; mode: DanmakuMode }]
   toggleSubtitles: []
   selectSubtitleTrack: [trackId: string | null]
+  selectSecondarySubtitleTrack: [trackId: string | null]
+  stepSubtitleOffset: [deltaMs: number]
+  resetSubtitleOffset: []
   retrySubtitles: []
   toggleCueLoop: [cue: SubtitleCue]
   selectSleepPreset: [preset: SleepTimerPreset]
@@ -1048,6 +1061,7 @@ onBeforeUnmount(() => {
         :author-name="session.authorName"
         :poster-url="posterUrl"
         :active-cue-text="showSubtitles ? activeSubtitleText : ''"
+        :secondary-cue-text="showSubtitles ? activeSecondarySubtitleText : ''"
         :loop-active="loopActive"
         :sleep-label="sleepFormattedRemaining || null"
         :vocal-active="vocalActive"
@@ -1056,6 +1070,7 @@ onBeforeUnmount(() => {
       <SubtitleOverlay
         v-if="showSubtitles"
         :text="activeSubtitleText"
+        :secondary-text="activeSecondarySubtitleText"
         :visible="!audioFocusMode"
         :show-controls="showControls"
         :composer-inline-visible="false"
@@ -1638,10 +1653,15 @@ onBeforeUnmount(() => {
             :subtitle-enabled="subtitleEnabled"
             :subtitle-error="subtitleError"
             :active-cue-index="activeCueIndex"
+            :subtitle-secondary-track-id="subtitleSecondaryTrackId"
+            :subtitle-secondary-cues="subtitleSecondaryCues"
+            :subtitle-secondary-cues-status="subtitleSecondaryCuesStatus"
+            :subtitle-offset-ms="subtitleOffsetMs"
             :sleep-mode="sleepMode"
             :sleep-preset="sleepPreset"
             :sleep-formatted-remaining="sleepFormattedRemaining"
             :sleep-fading="sleepFading"
+            :queue-length="queueItems.length"
             @update:model-value="setStudioTab"
             @set-a="emit('setLoopA')"
             @set-b="emit('setLoopB')"
@@ -1653,6 +1673,9 @@ onBeforeUnmount(() => {
             @apply-bookmark="emit('applyBookmark', $event)"
             @remove-bookmark="emit('removeBookmark', $event)"
             @select-subtitle-track="emit('selectSubtitleTrack', $event)"
+            @select-secondary-subtitle-track="emit('selectSecondarySubtitleTrack', $event)"
+            @step-subtitle-offset="emit('stepSubtitleOffset', $event)"
+            @reset-subtitle-offset="emit('resetSubtitleOffset')"
             @retry-subtitles="emit('retrySubtitles')"
             @login="emit('login')"
             @seek="emit('seek', $event)"
@@ -1701,7 +1724,14 @@ onBeforeUnmount(() => {
                 :subtitle-enabled="subtitleEnabled"
                 :subtitle-error="subtitleError"
                 :active-cue-index-prop="activeCueIndex"
+                :subtitle-secondary-track-id="subtitleSecondaryTrackId"
+                :subtitle-secondary-cues="subtitleSecondaryCues"
+                :subtitle-secondary-cues-status="subtitleSecondaryCuesStatus"
+                :subtitle-offset-ms="subtitleOffsetMs"
                 @select-track="emit('selectSubtitleTrack', $event)"
+                @select-secondary-track="emit('selectSecondarySubtitleTrack', $event)"
+                @step-offset="emit('stepSubtitleOffset', $event)"
+                @reset-offset="emit('resetSubtitleOffset')"
                 @retry="emit('retrySubtitles')"
                 @go-login="emit('login')"
                 @seek="emit('seek', $event)"
@@ -1716,6 +1746,7 @@ onBeforeUnmount(() => {
             :preset="sleepPreset"
             :formatted-remaining="sleepFormattedRemaining"
             :fading="sleepFading"
+            :queue-length="queueItems.length"
             @select="emit('selectSleepPreset', $event)"
           />
 

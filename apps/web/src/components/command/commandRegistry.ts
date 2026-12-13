@@ -24,6 +24,7 @@ export type CommandIconKey =
   | 'clock'
   | 'arrow-up-right'
   | 'flame'
+  | 'keyboard'
 
 export interface CommandItem {
   id: string
@@ -51,6 +52,7 @@ export interface CommandContext {
   subtitleEnabled: boolean
   sleepTimerMode: SleepTimerMode
   sleepTimerFormatted: string
+  queueLength?: number
   navigate: (to: string | { path: string; query?: Record<string, string> }) => void
   setThemeMode: (mode: ThemeMode) => void
   togglePlayback: () => void
@@ -60,6 +62,7 @@ export interface CommandContext {
   toggleSubtitles: () => void
   selectSleepTimer: (preset: SleepTimerPreset) => void
   openPlugins: () => void
+  openShortcuts?: () => void
 }
 
 export interface CommandGroup {
@@ -222,6 +225,16 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
       active: ctx.currentPath === '/settings',
       run: () => ctx.navigate('/settings'),
     },
+    {
+      id: 'help:shortcuts',
+      group: 'navigation',
+      groupLabel: '页面',
+      title: '查看快捷键说明',
+      keywords: ['shortcut', 'shortcuts', 'hotkey', 'keyboard', 'help', '快捷键', '热键', '键盘', '?'],
+      icon: 'keyboard',
+      hint: '?',
+      run: () => ctx.openShortcuts?.(),
+    },
   )
 
   if (ctx.hasSession) {
@@ -333,6 +346,18 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
         run: () => ctx.selectSleepTimer('end-of-track'),
       },
     )
+
+    if ((ctx.queueLength ?? 0) > 1 || ctx.sleepTimerMode === 'end-of-queue') {
+      items.push({
+        id: 'playback:sleep-eoq',
+        group: 'playback',
+        groupLabel: '播放与唱练',
+        title: '定时关闭：播完当前队列停止',
+        keywords: ['sleep', 'timer', 'queue', 'end', '播完', '队列', '定时'],
+        icon: 'clock',
+        run: () => ctx.selectSleepTimer('end-of-queue'),
+      })
+    }
 
     if (ctx.sleepTimerMode !== 'off') {
       items.push({

@@ -12,6 +12,7 @@ export interface CloudFolderResourcesBucket {
   title: string
   coverId: string | null
   mediaCount: number
+  keyword: string
   items: CloudFavoriteResourceItem[]
   page: number
   hasMore: boolean
@@ -19,12 +20,19 @@ export interface CloudFolderResourcesBucket {
   error: string | null
 }
 
-function createEmptyBucket(folderId: number, title = '', coverId: string | null = null, mediaCount = 0): CloudFolderResourcesBucket {
+function createEmptyBucket(
+  folderId: number,
+  title = '',
+  coverId: string | null = null,
+  mediaCount = 0,
+  keyword = '',
+): CloudFolderResourcesBucket {
   return {
     folderId,
     title,
     coverId,
     mediaCount,
+    keyword,
     items: [],
     page: 0,
     hasMore: true,
@@ -83,16 +91,20 @@ export const useCloudFavoriteStore = defineStore('cloudFavorites', {
     selectFolder(folderId: number | null) {
       this.selectedFolderId = folderId
     },
-    beginResources(folderId: number, append = false) {
+    beginResources(folderId: number, append = false, keyword?: string) {
       const folder = this.folders.find((item) => item.id === folderId)
       const existing = this.buckets[folderId] ?? createEmptyBucket(
         folderId,
         folder?.title ?? '',
         folder?.coverId ?? null,
         folder?.mediaCount ?? 0,
+        keyword?.trim() ?? '',
       )
       existing.status = 'loading'
       existing.error = null
+      if (keyword !== undefined) {
+        existing.keyword = keyword.trim()
+      }
       if (!append) {
         existing.items = []
         existing.page = 0
@@ -100,12 +112,14 @@ export const useCloudFavoriteStore = defineStore('cloudFavorites', {
       }
       this.buckets[folderId] = existing
     },
-    completeResources(page: CloudFavoriteResourcesPageModel, append = false) {
+    completeResources(page: CloudFavoriteResourcesPageModel, append = false, keyword = '') {
+      const trimmedKeyword = keyword.trim()
       const existing = this.buckets[page.folderId] ?? createEmptyBucket(
         page.folderId,
         page.title,
         page.coverId,
         page.mediaCount,
+        trimmedKeyword,
       )
       if (append) {
         const seen = new Set(existing.items.map((item) => item.videoId || String(item.aid ?? '')))
@@ -121,7 +135,10 @@ export const useCloudFavoriteStore = defineStore('cloudFavorites', {
       }
       existing.title = page.title || existing.title
       existing.coverId = page.coverId ?? existing.coverId
-      existing.mediaCount = page.mediaCount
+      existing.keyword = trimmedKeyword
+      if (!trimmedKeyword) {
+        existing.mediaCount = page.mediaCount
+      }
       existing.page = page.page
       existing.hasMore = page.hasMore
       existing.error = null
@@ -130,7 +147,10 @@ export const useCloudFavoriteStore = defineStore('cloudFavorites', {
 
       const folder = this.folders.find((item) => item.id === page.folderId)
       if (folder) {
-        folder.mediaCount = page.mediaCount
+        // Never overwrite total folder mediaCount with a filtered search subset count (Sprint 8 UXO #5)
+        if (!trimmedKeyword) {
+          folder.mediaCount = page.mediaCount
+        }
         if (page.coverId) folder.coverId = page.coverId
       }
     },

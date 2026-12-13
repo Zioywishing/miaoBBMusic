@@ -9,6 +9,7 @@ import {
   Headphones,
   Heart,
   History,
+  Keyboard,
   Home,
   MessageSquare,
   Monitor,
@@ -33,6 +34,7 @@ import {
 } from '@/components/command/commandRegistry'
 import { useServices } from '@/services/context'
 import { usePlayerStore } from '@/stores/player'
+import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { useSleepTimerStore, type SleepTimerPreset } from '@/stores/sleepTimer'
 import { useSubtitlesStore } from '@/stores/subtitles'
@@ -58,6 +60,7 @@ const ICONS: Record<CommandIconKey, Component> = {
   clock: Clock,
   'arrow-up-right': ArrowUpRight,
   flame: Flame,
+  keyboard: Keyboard,
 }
 
 const props = withDefaults(
@@ -69,6 +72,7 @@ const props = withDefaults(
     onToggleSubtitles?: () => void
     onSelectSleepTimer?: (preset: SleepTimerPreset) => void
     onOpenPlugins?: () => void
+    onOpenShortcuts?: () => void
   }>(),
   {},
 )
@@ -77,6 +81,7 @@ const router = useRouter()
 const route = useRoute()
 const services = useServices()
 const playerStore = usePlayerStore()
+const queueStore = useQueueStore()
 const settingsStore = useSettingsStore()
 const sleepTimerStore = useSleepTimerStore()
 const subtitlesStore = useSubtitlesStore()
@@ -116,6 +121,7 @@ const allItems = computed(() =>
     subtitleEnabled: subtitlesStore.enabled,
     sleepTimerMode: sleepTimerStore.mode,
     sleepTimerFormatted: sleepTimerStore.formattedRemaining,
+    queueLength: queueStore.items.length,
     navigate: (to) => { void router.push(to) },
     setThemeMode,
     togglePlayback: () => props.onTogglePlayback?.(),
@@ -130,6 +136,9 @@ const allItems = computed(() =>
       } else {
         void router.push('/plugins')
       }
+    },
+    openShortcuts: () => {
+      props.onOpenShortcuts?.()
     },
   }),
 )
@@ -153,6 +162,18 @@ function openPalette() {
 
 function closePalette() {
   playerStore.setCommandPaletteOpen(false)
+}
+
+function onPaletteAfterLeave() {
+  // UXO #4: ensure CommandPalette's ModalDialog leave MutationObserver never steals focus from a newly opened dialog
+  queueMicrotask(() => {
+    const activeDialog = document.querySelector<HTMLDialogElement>('dialog[open]')
+    if (!activeDialog) return
+    if (!document.activeElement || !activeDialog.contains(document.activeElement)) {
+      const target = activeDialog.querySelector<HTMLElement>('header button, button, [tabindex]:not([tabindex="-1"])') ?? activeDialog
+      target.focus?.({ preventScroll: true })
+    }
+  })
 }
 
 function togglePalette() {
@@ -234,7 +255,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <Transition name="dialog-motion">
+  <Transition name="dialog-motion" @after-leave="onPaletteAfterLeave">
     <ModalDialog
       v-if="open"
       class="command-dialog"

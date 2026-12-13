@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import { ChevronRight } from '@lucide/vue'
 import { RouterLink } from 'vue-router'
 import { UiAccordion, UiButton, UiSelect, UiSkeleton, UiSwitch } from '@/components/ui'
+import { SHORTCUT_GROUPS } from '@/pages/player/hooks/usePlayerShortcuts'
 import type { StorageRowView } from '@/pages/settings/types'
 import type { FeatureSwitchKey, MobileNavPosition, PreferredAudioQuality, PreferredVideoQuality, ThemeMode } from '@/types/app'
 
@@ -34,15 +35,9 @@ const AUDIO_QUALITY_OPTIONS: Array<{ value: PreferredAudioQuality; label: string
   { value: 'standard', label: '标准' },
 ]
 
-const SHORTCUTS: ReadonlyArray<{ key: string; desc: string }> = [
-  { key: 'Space', desc: '播放 / 暂停' },
-  { key: '← / →', desc: '快退 / 快进 5 秒' },
-  { key: '↑ / ↓', desc: '调节音量' },
-  { key: 'F', desc: '全屏 / 退出全屏' },
-  { key: 'R', desc: '刷新首页内容' },
-  { key: 'Ctrl / Cmd + K', desc: '打开快捷命令' },
-  { key: 'A / B / X', desc: '设定或清除 A-B 循环' },
-]
+function openShortcutHelpDialog() {
+  window.dispatchEvent(new CustomEvent('miaomusic:open-shortcuts'))
+}
 
 const props = withDefaults(defineProps<{
   storageLoaded?: boolean
@@ -184,12 +179,20 @@ function isSwitchPending(key: FeatureSwitchKey): boolean {
 
       <div class="setting-accordion-row">
         <UiAccordion label="快捷键说明">
-          <dl class="shortcut-list">
-            <div v-for="item in SHORTCUTS" :key="item.key" class="shortcut-item">
-              <dt><kbd class="shortcut-key">{{ item.key }}</kbd></dt>
-              <dd>{{ item.desc }}</dd>
+          <div class="shortcut-sections">
+            <div v-for="group in SHORTCUT_GROUPS" :key="group.title" class="shortcut-section">
+              <p class="shortcut-group-heading">{{ group.title }}</p>
+              <dl class="shortcut-list">
+                <div v-for="item in group.items" :key="item.label" class="shortcut-item">
+                  <dt><kbd class="shortcut-key">{{ item.keys.join(' / ') }}</kbd></dt>
+                  <dd>{{ item.label }}</dd>
+                </div>
+              </dl>
             </div>
-          </dl>
+            <button type="button" class="shortcut-dialog-trigger" @click="openShortcutHelpDialog">
+              在弹窗中查看快捷键一览
+            </button>
+          </div>
         </UiAccordion>
       </div>
     </section>
@@ -525,12 +528,19 @@ function isSwitchPending(key: FeatureSwitchKey): boolean {
 .appearance-option.is-active::after { transform: scaleX(1); }
 .setting-accordion-row { border-bottom: 1px solid var(--line); padding: .35rem 0; font-size: .88rem; }
 .setting-accordion-row :deep(.ui-accordion-trigger) { color: var(--ink); font-size: .88rem; min-height: 3.25rem; }
+.shortcut-sections { display: grid; gap: 1rem; padding-top: .35rem; }
+.shortcut-section { display: grid; gap: .25rem; }
+.shortcut-group-heading { margin: 0; font-size: .72rem; font-weight: 500; color: var(--muted); letter-spacing: .04em; }
 .shortcut-list { display: grid; gap: .1rem; margin: 0; }
-.shortcut-item { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 2.4rem; padding: .3rem 0; border-top: 1px solid var(--line); font-size: .8rem; }
+.shortcut-item { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 2.35rem; padding: .3rem 0; border-top: 1px solid var(--line); font-size: .8rem; }
 .shortcut-item:first-child { border-top: 0; }
 .shortcut-item dt { flex-shrink: 0; }
 .shortcut-item dd { margin: 0; color: var(--muted); text-align: right; }
-.shortcut-key { font-family: inherit; font-size: .75rem; color: var(--ink); font-variant-numeric: tabular-nums; }
+.shortcut-key { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: .74rem; color: var(--ink); font-variant-numeric: tabular-nums; }
+.shortcut-dialog-trigger { justify-self: start; min-height: 2.5rem; padding: .25rem 0; border: 0; background: transparent; color: var(--ink); font: inherit; font-size: .8rem; text-decoration: underline; text-underline-offset: .25rem; cursor: pointer; }
+.shortcut-dialog-trigger:hover { opacity: .75; }
+.shortcut-dialog-trigger:active { opacity: .6; }
+.shortcut-dialog-trigger:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .row-link { display: inline-flex; align-items: center; gap: .25rem; min-height: 2.5rem; color: var(--muted); font-size: .84rem; text-decoration: none; white-space: nowrap; }
 .row-link:hover { color: var(--ink); text-decoration: underline; }
 .row-link:active { opacity: .78; }
@@ -544,7 +554,7 @@ function isSwitchPending(key: FeatureSwitchKey): boolean {
   .setting-row { min-height: 4.5rem; font-size: .86rem; }
   .setting-row-appearance, .setting-row-backup { flex-wrap: wrap; gap: .5rem 1rem; }
   .appearance-options { gap: 1rem; }
-  .appearance-option, .row-link, .cache-btn, .pref-select { min-height: 2.75rem; }
+  .appearance-option, .row-link, .cache-btn, .pref-select, .shortcut-dialog-trigger { min-height: 2.75rem; }
   .text-button { min-height: 2.75rem; }
 }
 </style>

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { ArrowDown, ArrowUp, GripVertical, ListOrdered, ListPlus, Radio, Repeat, Repeat1, Shuffle, X } from '@lucide/vue'
+import { ArrowDown, ArrowUp, GripVertical, ListOrdered, ListPlus, Radio, Repeat, Repeat1, Search, Shuffle, X } from '@lucide/vue'
 import { UiButton, UiEmptyState, UiIconButton, UiSelect, type UiOption } from '@/components/ui'
 import { useServices } from '@/services/context'
 import { useMediaStore } from '@/stores/media'
@@ -323,6 +323,80 @@ function formatDuration(ms: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
 }
 
+const LIST_FILTER_THRESHOLD = 15
+const seasonFilter = ref('')
+const partsFilter = ref('')
+
+const showSeasonFilter = computed(() => visibleEpisodes.value.length >= LIST_FILTER_THRESHOLD)
+const showPartsFilter = computed(() => props.parts.length >= LIST_FILTER_THRESHOLD)
+
+const filteredSeasonEpisodes = computed<Array<{ episode: VideoSeasonEpisodeModel; originalIndex: number }>>(() => {
+  const list = visibleEpisodes.value
+  const q = showSeasonFilter.value ? seasonFilter.value.trim().toLowerCase() : ''
+  if (!q) return list.map((episode, originalIndex) => ({ episode, originalIndex }))
+  const matched: Array<{ episode: VideoSeasonEpisodeModel; originalIndex: number }> = []
+  for (let originalIndex = 0; originalIndex < list.length; originalIndex++) {
+    const episode = list[originalIndex]!
+    const num = String(originalIndex + 1)
+    const padded = formatEpisodeIndex(originalIndex)
+    if (
+      episode.title.toLowerCase().includes(q) ||
+      num.includes(q) ||
+      padded.includes(q) ||
+      `p${num}`.includes(q)
+    ) {
+      matched.push({ episode, originalIndex })
+    }
+  }
+  return matched
+})
+
+const filteredParts = computed<Array<{ part: WatchPartItem; originalIndex: number }>>(() => {
+  const list = props.parts
+  const q = showPartsFilter.value ? partsFilter.value.trim().toLowerCase() : ''
+  if (!q) return list.map((part, originalIndex) => ({ part, originalIndex }))
+  const matched: Array<{ part: WatchPartItem; originalIndex: number }> = []
+  for (let originalIndex = 0; originalIndex < list.length; originalIndex++) {
+    const part = list[originalIndex]!
+    const num = String(originalIndex + 1)
+    if (
+      part.label.toLowerCase().includes(q) ||
+      num.includes(q) ||
+      `p${num}`.includes(q)
+    ) {
+      matched.push({ part, originalIndex })
+    }
+  }
+  return matched
+})
+
+function onFilterKeydown(kind: 'season' | 'parts', event: KeyboardEvent) {
+  const targetRef = kind === 'season' ? seasonFilter : partsFilter
+  if (event.key === 'Escape') {
+    if (targetRef.value.length > 0) {
+      event.preventDefault()
+      event.stopPropagation()
+      targetRef.value = ''
+    }
+    return
+  }
+  event.stopPropagation()
+}
+
+watch(
+  () => [props.season?.seasonId, selectedSectionId.value] as const,
+  () => {
+    seasonFilter.value = ''
+  },
+)
+
+watch(
+  () => props.videoId,
+  () => {
+    partsFilter.value = ''
+  },
+)
+
 const FINE_POINTER_QUERY = '(hover: hover) and (pointer: fine)'
 const queueListRef = ref<HTMLElement | null>(null)
 const canPointerDrag = ref(false)
@@ -576,9 +650,39 @@ onBeforeUnmount(() => {
         <p v-if="seasonQueueFeedback" class="season-feedback" role="status">{{ seasonQueueFeedback }}</p>
       </div>
 
-      <div ref="seasonListRef" class="season-list" aria-label="合集剧集列表">
+      <div v-if="showSeasonFilter" class="list-filter-row" data-testid="season-filter-row">
+        <Search class="list-filter-icon" aria-hidden="true" />
+        <input
+          v-model="seasonFilter"
+          type="text"
+          class="list-filter-input"
+          placeholder="筛合集…"
+          aria-label="筛选合集"
+          data-testid="season-filter-input"
+          @keydown="onFilterKeydown('season', $event)"
+        />
         <button
-          v-for="(episode, index) in visibleEpisodes"
+          v-if="seasonFilter.length > 0"
+          type="button"
+          class="list-filter-clear"
+          aria-label="清空合集筛选"
+          data-testid="season-filter-clear"
+          @click="seasonFilter = ''"
+        >
+          <X />
+        </button>
+      </div>
+
+      <p
+        v-if="showSeasonFilter && filteredSeasonEpisodes.length === 0"
+        class="filter-empty"
+        data-testid="season-filter-empty"
+      >
+        未找到匹配的分集
+      </p>
+      <div v-else ref="seasonListRef" class="season-list" aria-label="合集剧集列表">
+        <button
+          v-for="{ episode, originalIndex } in filteredSeasonEpisodes"
           :key="`${episode.epId}-${episode.videoId}`"
           type="button"
           class="season-row"
@@ -587,33 +691,65 @@ onBeforeUnmount(() => {
           :aria-current="episode.videoId === videoId ? 'true' : undefined"
           @click="handleSelectEpisode(episode)"
         >
-          <span class="row-index">{{ formatEpisodeIndex(index) }}</span>
+          <span class="row-index">{{ formatEpisodeIndex(originalIndex) }}</span>
           <span class="row-title" :title="episode.title">{{ episode.title }}</span>
           <span v-if="episode.durationMs > 0" class="row-time">{{ formatDuration(episode.durationMs) }}</span>
         </button>
       </div>
     </div>
 
-    <div v-else-if="effectiveTab === 'parts'" class="parts-list" aria-label="分 P 列表">
-      <UiButton
-        v-for="(part, index) in parts"
-        :key="part.partId"
-        class="part-row"
-        :class="{ active: part.partId === activePartId }"
-        :aria-label="`播放分P ${part.label}`"
-        :aria-current="part.partId === activePartId ? 'true' : undefined"
-        :loading="playPending === part.partId"
-        @click="emit('playPart', part.partId)"
+    <div v-else-if="effectiveTab === 'parts'" class="parts-content">
+      <div v-if="showPartsFilter" class="list-filter-row" data-testid="parts-filter-row">
+        <Search class="list-filter-icon" aria-hidden="true" />
+        <input
+          v-model="partsFilter"
+          type="text"
+          class="list-filter-input"
+          placeholder="筛分 P…"
+          aria-label="筛选分 P"
+          data-testid="parts-filter-input"
+          @keydown="onFilterKeydown('parts', $event)"
+        />
+        <button
+          v-if="partsFilter.length > 0"
+          type="button"
+          class="list-filter-clear"
+          aria-label="清空分 P 筛选"
+          data-testid="parts-filter-clear"
+          @click="partsFilter = ''"
+        >
+          <X />
+        </button>
+      </div>
+
+      <p
+        v-if="showPartsFilter && filteredParts.length === 0"
+        class="filter-empty"
+        data-testid="parts-filter-empty"
       >
-        <span class="row-index">{{ index + 1 }}</span>
-        <span class="row-title">{{ part.label }}</span>
-        <span class="row-time">{{ part.durationLabel }}</span>
-      </UiButton>
+        未找到匹配的分集
+      </p>
+      <div v-else class="parts-list" aria-label="分 P 列表">
+        <UiButton
+          v-for="{ part, originalIndex } in filteredParts"
+          :key="part.partId"
+          class="part-row"
+          :class="{ active: part.partId === activePartId }"
+          :aria-label="`播放分P ${part.label}`"
+          :aria-current="part.partId === activePartId ? 'true' : undefined"
+          :loading="playPending === part.partId"
+          @click="emit('playPart', part.partId)"
+        >
+          <span class="row-index">{{ originalIndex + 1 }}</span>
+          <span class="row-title">{{ part.label }}</span>
+          <span class="row-time">{{ part.durationLabel }}</span>
+        </UiButton>
+      </div>
     </div>
 
     <div v-else class="queue-content">
       <div v-if="hasQueue" class="queue-toolbar">
-        <span class="queue-progress">{{ displayQueuePosition }}</span>
+        <span v-if="showToggle" class="queue-progress">{{ displayQueuePosition }}</span>
         <div class="queue-controls">
           <UiButton
             class="text-button mode-btn"
@@ -1023,6 +1159,92 @@ onBeforeUnmount(() => {
   gap: .35rem;
 }
 
+.parts-content {
+  display: grid;
+  gap: .35rem;
+}
+
+.list-filter-row {
+  display: flex;
+  align-items: center;
+  gap: .4rem;
+  min-width: 0;
+  padding: .1rem 0;
+  border-bottom: 1px solid var(--line);
+  transition: border-color var(--motion-duration) var(--motion-easing);
+}
+
+.list-filter-row:focus-within {
+  border-bottom-color: var(--ink);
+}
+
+.list-filter-icon {
+  width: .88rem;
+  height: .88rem;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.list-filter-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 2.5rem;
+  padding: .3rem 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: .8rem;
+}
+
+.list-filter-input:focus {
+  outline: none;
+}
+
+.list-filter-input::placeholder {
+  color: var(--muted);
+}
+
+.list-filter-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.5rem;
+  min-width: 2.5rem;
+  min-height: 2.5rem;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ui-radius, .25rem);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.list-filter-clear:hover {
+  background: var(--soft);
+  color: var(--ink);
+}
+
+.list-filter-clear:active {
+  background: var(--soft);
+  opacity: .72;
+}
+
+.list-filter-clear svg {
+  width: .85rem;
+  height: .85rem;
+}
+
+.filter-empty {
+  margin: 0;
+  padding: 1.25rem 0;
+  color: var(--muted);
+  font-size: .8rem;
+  text-align: center;
+}
+
 .queue-toolbar {
   display: flex;
   align-items: center;
@@ -1039,6 +1261,7 @@ onBeforeUnmount(() => {
 }
 
 .queue-controls {
+  margin-left: auto;
   display: inline-flex;
   align-items: center;
   gap: .25rem;
@@ -1368,10 +1591,16 @@ onBeforeUnmount(() => {
     max-height: none;
   }
 
+  .list-filter-input {
+    min-height: 2.75rem;
+  }
+
   .remove-btn,
-  .reorder-step-btn {
+  .reorder-step-btn,
+  .list-filter-clear {
     width: 2.75rem;
     min-width: 2.75rem;
+    min-height: 2.75rem;
   }
 }
 </style>

@@ -70,6 +70,42 @@ const VIDEO_FIXTURES: VideoSummaryDto[] = Array.from({ length: 12 }, (_, index) 
   }
 })
 
+const EXTRA_CLOUD_TITLES = [
+  '红豆 · 不插电翻唱',
+  '稻香 · 吉他弹唱',
+  '七里香 · 现场合唱',
+  '告白气球 · 钢琴版',
+  '枫 · 弦乐现场',
+  '珊瑚海 · 双人合唱',
+  '蒲公英的约定 · 弹唱',
+  '青花瓷 · 民乐改编',
+  '轨迹 · 演唱会纯享',
+  '简单爱 · 乐队排练',
+  '星晴 · 木吉他版',
+  '听海 · 深夜翻唱',
+] as const
+
+const EXTRA_CLOUD_VIDEO_FIXTURES: VideoSummaryDto[] = EXTRA_CLOUD_TITLES.map((title, idx) => {
+  const num = 13 + idx
+  const creator = CREATORS[idx % CREATORS.length]!
+  return {
+    id: `video-${num}`,
+    bvid: `BV1MOCK${String(num).padStart(3, '0')}`,
+    aid: 100_000 + num,
+    title,
+    creator: creator.name,
+    authorId: creator.mid,
+    authorAvatar: creator.avatar,
+    durationMs: 215_000 + idx * 9_000,
+    playCount: 520_000 - idx * 24_000,
+    danmakuCount: 2_400 - idx * 95,
+    pubdate: 1_708_900_000 - idx * 86_400,
+    rcmdReason: null,
+    coverResourceId: `mock-cover-${(idx % 6) + 1}`,
+    tone: ['blue', 'pink', 'yellow', 'cyan', 'violet', 'orange'][idx % 6]!,
+  }
+})
+
 const SEASON_VIDEO_IDS = new Set(['video-1', 'video-2', 'video-3', 'video-4'])
 
 function buildMockSeason(): VideoSeasonDto {
@@ -289,7 +325,10 @@ export class MockNativeTransport implements NativeTransport {
       attr: 2,
       isPrivate: false,
       isDefault: false,
-      videoIds: ['video-1', 'video-4', 'video-5', 'video-6'],
+      videoIds: [
+        'video-1', 'video-4', 'video-5', 'video-6',
+        ...EXTRA_CLOUD_VIDEO_FIXTURES.map((v) => v.id),
+      ],
     },
     {
       id: 3_709_891_229,
@@ -882,12 +921,13 @@ export class MockNativeTransport implements NativeTransport {
 
   #findVideo(videoId: string): VideoSummaryDto | undefined {
     const trimmed = videoId.trim()
-    const direct = VIDEO_FIXTURES.find((item) => item.id === trimmed || item.bvid === trimmed)
+    const pool = [...VIDEO_FIXTURES, ...EXTRA_CLOUD_VIDEO_FIXTURES]
+    const direct = pool.find((item) => item.id === trimmed || item.bvid === trimmed)
     if (direct) return direct
     const avMatch = /^av([1-9]\d*)$/i.exec(trimmed)
     if (avMatch) {
       const aid = Number(avMatch[1])
-      const byAid = VIDEO_FIXTURES.find((item) => item.aid === aid)
+      const byAid = pool.find((item) => item.aid === aid)
       if (byAid) return byAid
       if (aid === 170001) return VIDEO_FIXTURES[0]
     }
@@ -900,7 +940,7 @@ export class MockNativeTransport implements NativeTransport {
       if (byId) return byId
     }
     if (typeof payload.aid === 'number' && payload.aid > 0) {
-      return VIDEO_FIXTURES.find((item) => item.aid === payload.aid)
+      return [...VIDEO_FIXTURES, ...EXTRA_CLOUD_VIDEO_FIXTURES].find((item) => item.aid === payload.aid)
     }
     return undefined
   }
@@ -1100,7 +1140,7 @@ export class MockNativeTransport implements NativeTransport {
       folderId: folder.id,
       title: folder.title,
       coverResourceId: folder.coverResourceId,
-      mediaCount: all.length,
+      mediaCount: keyword ? filtered.length : all.length,
       items,
       page,
       pageSize,

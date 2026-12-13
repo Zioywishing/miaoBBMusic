@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, type ComponentPublicInstance } from 'vue'
-import { ArrowLeft, Cloud, Download, Folder, ListPlus, Lock, Play, RefreshCw } from '@lucide/vue'
+import { ArrowLeft, Cloud, Download, Folder, ListPlus, Lock, Play, RefreshCw, Search, X } from '@lucide/vue'
 import VideoTile from '@/components/media/VideoTile.vue'
 import { EditorialTabs, UiButton, UiDialog, UiIconButton, UiProgress, UiSelect, UiSkeleton, UiTextField } from '@/components/ui'
 import type { CloudFavoritesViewModel } from '@/pages/favorites/types'
@@ -21,6 +21,8 @@ const emit = defineEmits<{
   selectFolder: [folderId: number]
   backToList: []
   refreshFolder: []
+  searchChange: [value: string]
+  clearSearch: []
   loadMore: []
   playAll: []
   enqueueAll: []
@@ -58,6 +60,14 @@ function markCoverBroken(folderId: number) {
 
 function onImportModeChange(value: string | number) {
   emit('importModeChange', value === 'existing' ? 'existing' : 'new')
+}
+
+function onSearchEscape(event: KeyboardEvent) {
+  if (props.model.searchQuery) {
+    event.preventDefault()
+    event.stopPropagation()
+    emit('clearSearch')
+  }
 }
 </script>
 
@@ -191,6 +201,29 @@ function onImportModeChange(value: string | number) {
           </div>
         </header>
 
+        <div v-if="model.showSearch" class="cloud-filter-row" data-testid="cloud-fav-search">
+          <Search class="filter-icon" aria-hidden="true" />
+          <input
+            type="search"
+            class="filter-input"
+            aria-label="搜索当前云端收藏夹"
+            placeholder="搜收藏夹…"
+            :value="model.searchQuery"
+            @input="emit('searchChange', ($event.target as HTMLInputElement).value)"
+            @keydown.escape="onSearchEscape"
+          />
+          <span v-if="model.searching" class="filter-spinner" role="status" aria-label="正在搜索" />
+          <button
+            v-if="model.searchQuery"
+            type="button"
+            class="filter-clear-btn"
+            aria-label="清除搜索"
+            @click="emit('clearSearch')"
+          >
+            <X aria-hidden="true" />
+          </button>
+        </div>
+
         <p v-if="model.notice" class="notice-banner" role="status">{{ model.notice }}</p>
 
         <div v-if="model.resourcesStatus === 'loading' && !model.videos.length" class="cloud-grid" aria-busy="true" aria-label="正在加载收藏夹视频">
@@ -206,7 +239,11 @@ function onImportModeChange(value: string | number) {
         </div>
 
         <div v-else-if="model.resourcesStatus === 'empty'" class="empty-state">
-          <p>这个收藏夹还是空的</p>
+          <template v-if="model.activeKeyword">
+            <p>未找到包含「{{ model.activeKeyword }}」的收藏视频</p>
+            <UiButton class="text-button clear-filter-link" @click="emit('clearSearch')">清除搜索</UiButton>
+          </template>
+          <p v-else>这个收藏夹还是空的</p>
         </div>
 
         <template v-else-if="model.videos.length">
@@ -357,6 +394,20 @@ function onImportModeChange(value: string | number) {
 .ghost-action { min-height: 2.5rem; font-size: .8rem; padding: .35rem .6rem; color: var(--muted); }
 .ghost-action:hover:not(:disabled) { color: var(--ink); background: var(--soft); }
 .action-btn svg, .ghost-action svg { width: .95rem; height: .95rem; }
+.cloud-filter-row { display: flex; align-items: center; gap: .45rem; border-bottom: 1px solid var(--line); min-width: 0; transition: border-color var(--motion-duration) var(--motion-easing); }
+.cloud-filter-row:focus-within { border-bottom-color: var(--ink); }
+.filter-icon { width: .95rem; height: .95rem; color: var(--muted); flex-shrink: 0; }
+.filter-input { flex: 1 1 auto; min-width: 0; min-height: 2.5rem; padding: .35rem 0; border: 0; background: transparent; color: var(--ink); font: inherit; font-size: .84rem; outline: none; }
+.filter-input::placeholder { color: var(--muted); }
+.filter-input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
+.filter-spinner { width: .88rem; height: .88rem; border: 1.5px solid var(--line); border-top-color: var(--ink); border-radius: 999px; flex-shrink: 0; animation: cloud-filter-spin .7s linear infinite; }
+.filter-clear-btn { display: inline-flex; align-items: center; justify-content: center; width: 2.5rem; min-width: 2.5rem; min-height: 2.5rem; padding: 0; border: 0; border-radius: .25rem; background: transparent; color: var(--muted); cursor: pointer; flex-shrink: 0; }
+.filter-clear-btn:hover { color: var(--ink); background: var(--soft); }
+.filter-clear-btn:active:not(:disabled) { background: var(--soft); opacity: .78; }
+.filter-clear-btn:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.filter-clear-btn svg { width: .9rem; height: .9rem; }
+.clear-filter-link { margin-top: .5rem; min-height: 2.5rem; font-size: .82rem; color: var(--ink); text-decoration: underline; text-underline-offset: .25rem; }
+@keyframes cloud-filter-spin { to { transform: rotate(360deg); } }
 .notice-banner { padding: .45rem 0; border-bottom: 1px solid var(--line); font-size: .8rem; color: var(--ink); }
 .cloud-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: 2rem 1.25rem; contain: layout style; }
 .cloud-grid > :deep(.video-tile), .cloud-grid > .invalid-tile { content-visibility: auto; contain-intrinsic-size: auto 16rem; overflow-clip-margin: 6px; }
@@ -384,7 +435,8 @@ function onImportModeChange(value: string | number) {
 }
 
 @media (max-width: 600px) {
-  .action-btn, .ghost-action { min-height: 2.75rem; }
+  .action-btn, .ghost-action, .filter-input, .filter-clear-btn, .clear-filter-link { min-height: 2.75rem; }
+  .filter-clear-btn { width: 2.75rem; min-width: 2.75rem; }
   .cloud-grid { grid-template-columns: 1fr; gap: 1.25rem; }
   .cloud-grid > :deep(.video-tile), .cloud-grid > .invalid-tile { contain-intrinsic-size: auto 5.5rem; }
   .cloud-skeleton { grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; align-items: start; }

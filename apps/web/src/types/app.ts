@@ -271,7 +271,7 @@ export interface MediaPlayerExposed {
   toggleDanmaku: () => void
   toggleSubtitles: () => void
   toggleAudioFocus: () => void
-  selectSleepPreset: (preset: 0 | 15 | 30 | 45 | 60 | 'end-of-track') => void
+  selectSleepPreset: (preset: 0 | 15 | 30 | 45 | 60 | 'end-of-track' | 'end-of-queue') => void
   toggleMiniMode?: () => Promise<void>
   startSimilarRadio?: () => void | Promise<void>
   stopSimilarRadio?: () => void

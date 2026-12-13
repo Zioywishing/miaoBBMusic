@@ -605,6 +605,8 @@ impl SourceAdapter for FixtureSource {
         rid: Option<u64>,
     ) -> Result<Vec<CloudFavoriteFolder>, SourceError> {
         let cover = rid.is_none().then(|| "https://i0.hdslb.com/bfs/archive/fixture.jpg".into());
+        let (_, default_items) = fixture_cloud_folder_items(3_709_891_227);
+        let (_, private_items) = fixture_cloud_folder_items(3_709_891_228);
         Ok(vec![
             CloudFavoriteFolder {
                 id: 3_709_891_227,
@@ -613,7 +615,7 @@ impl SourceAdapter for FixtureSource {
                 title: "默认收藏夹".into(),
                 intro: Some("常用现场歌单".into()),
                 cover_url: cover.clone(),
-                media_count: 4,
+                media_count: default_items.len() as u64,
                 attr: 0,
                 is_private: false,
                 is_default: true,
@@ -626,7 +628,7 @@ impl SourceAdapter for FixtureSource {
                 title: "深夜不插电".into(),
                 intro: Some("私密歌单".into()),
                 cover_url: cover,
-                media_count: 2,
+                media_count: private_items.len() as u64,
                 attr: 3,
                 is_private: true,
                 is_default: false,
@@ -644,46 +646,35 @@ impl SourceAdapter for FixtureSource {
     ) -> Result<CloudFavoriteResourcesPage, SourceError> {
         let page = page.max(1);
         let page_size = page_size.clamp(1, 20);
-        let mut items: Vec<CloudFavoriteVideo> = videos()
-            .into_iter()
-            .take(3)
-            .enumerate()
-            .map(|(index, summary)| CloudFavoriteVideo {
-                summary,
-                invalid: false,
-                fav_time: Some(1_700_000_000 + index as u64 * 60),
-            })
-            .collect();
-        items.push(CloudFavoriteVideo {
-            summary: VideoSummary {
-                bvid: "BV1EXPIRED000".into(),
-                title: "已失效视频".into(),
-                creator: "已注销".into(),
-                duration_ms: 0,
-                play_count: 0,
-                cover_url: String::new(),
-                aid: Some(999_999),
-                author_id: None,
-                author_avatar: None,
-                danmaku_count: None,
-                pubdate: None,
-                rcmd_reason: None,
-            },
-            invalid: true,
-            fav_time: Some(1_699_000_000),
-        });
-        if let Some(kw) = keyword.map(str::trim).filter(|s| !s.is_empty()) {
-            items.retain(|item| item.summary.title.contains(kw));
-        }
-        let media_count = items.len() as u64;
+        let (folder_title, all_items) = fixture_cloud_folder_items(folder_id);
+        let total_folder_count = all_items.len() as u64;
+        let filtered: Vec<CloudFavoriteVideo> =
+            if let Some(kw) = keyword.map(str::trim).filter(|s| !s.is_empty()) {
+                let needle = kw.to_lowercase();
+                all_items
+                    .into_iter()
+                    .filter(|item| {
+                        item.summary.title.to_lowercase().contains(&needle)
+                            || item.summary.creator.to_lowercase().contains(&needle)
+                    })
+                    .collect()
+            } else {
+                all_items
+            };
+        let matched_count = filtered.len() as u64;
         let start = ((page - 1) * page_size) as usize;
-        let page_items: Vec<_> = items.into_iter().skip(start).take(page_size as usize).collect();
-        let has_more = u64::from(page) * u64::from(page_size) < media_count && !page_items.is_empty();
+        let page_items: Vec<_> = filtered
+            .into_iter()
+            .skip(start)
+            .take(page_size as usize)
+            .collect();
+        let has_more =
+            u64::from(page) * u64::from(page_size) < matched_count && !page_items.is_empty();
         Ok(CloudFavoriteResourcesPage {
             folder_id,
-            title: "默认收藏夹".into(),
+            title: folder_title.into(),
             cover_url: Some("https://i0.hdslb.com/bfs/archive/fixture.jpg".into()),
-            media_count,
+            media_count: total_folder_count,
             items: page_items,
             page,
             page_size,
@@ -1051,4 +1042,86 @@ fn fixture_season() -> VideoSeason {
             },
         ],
     }
+}
+
+fn fixture_cloud_folder_items(folder_id: u64) -> (&'static str, Vec<CloudFavoriteVideo>) {
+    if folder_id == 3_709_891_228 {
+        let items: Vec<CloudFavoriteVideo> = videos()
+            .into_iter()
+            .take(2)
+            .enumerate()
+            .map(|(index, summary)| CloudFavoriteVideo {
+                summary,
+                invalid: false,
+                fav_time: Some(1_700_050_000 + index as u64 * 60),
+            })
+            .collect();
+        return ("深夜不插电", items);
+    }
+
+    let mut items: Vec<CloudFavoriteVideo> = videos()
+        .into_iter()
+        .enumerate()
+        .map(|(index, summary)| CloudFavoriteVideo {
+            summary,
+            invalid: false,
+            fav_time: Some(1_700_000_000 + index as u64 * 60),
+        })
+        .collect();
+    // Append 2 additional acoustic/jazz live entries + 1 invalid item so default folder has 15 items (>= 12 threshold).
+    for (extra_idx, (bvid, title, creator, aid)) in [
+        (
+            "BV1FIXTURE013",
+            "Midnight Jazz · Acoustic Session",
+            "城市留声机",
+            100_013_u64,
+        ),
+        (
+            "BV1FIXTURE014",
+            "星晴 · Unplugged Piano Cover",
+            "BlueNote Studio",
+            100_014_u64,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        items.push(CloudFavoriteVideo {
+            summary: VideoSummary {
+                bvid: bvid.into(),
+                title: title.into(),
+                creator: creator.into(),
+                duration_ms: 265_000 + extra_idx as u64 * 12_000,
+                play_count: 420_000 - extra_idx as u64 * 35_000,
+                cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                aid: Some(aid),
+                author_id: Some(format!("{}", 10_010 + extra_idx)),
+                author_avatar: Some("https://i0.hdslb.com/fixture-avatar.jpg".into()),
+                danmaku_count: Some(180 + extra_idx as u64 * 20),
+                pubdate: Some(1_701_000_000 + extra_idx as u64 * 86_400),
+                rcmd_reason: None,
+            },
+            invalid: false,
+            fav_time: Some(1_700_100_000 + extra_idx as u64 * 60),
+        });
+    }
+    items.push(CloudFavoriteVideo {
+        summary: VideoSummary {
+            bvid: "BV1EXPIRED000".into(),
+            title: "已失效视频".into(),
+            creator: "已注销".into(),
+            duration_ms: 0,
+            play_count: 0,
+            cover_url: String::new(),
+            aid: Some(999_999),
+            author_id: None,
+            author_avatar: None,
+            danmaku_count: None,
+            pubdate: None,
+            rcmd_reason: None,
+        },
+        invalid: true,
+        fav_time: Some(1_699_000_000),
+    });
+    ("默认收藏夹", items)
 }

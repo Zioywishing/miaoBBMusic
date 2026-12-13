@@ -11,6 +11,7 @@ const props = withDefaults(
     authorName: string
     posterUrl?: string
     activeCueText?: string
+    secondaryCueText?: string
     loopActive?: boolean
     sleepLabel?: string | null
     vocalActive?: boolean
@@ -19,6 +20,7 @@ const props = withDefaults(
     backgroundHidden: false,
     posterUrl: '',
     activeCueText: '',
+    secondaryCueText: '',
     loopActive: false,
     sleepLabel: null,
     vocalActive: false,
@@ -79,7 +81,16 @@ const metaLine = computed(() => {
 
         <div v-if="activeCueText" class="focus-lyric-wrap" aria-live="off">
           <Transition name="fade" mode="out-in">
-            <p :key="activeCueText" class="focus-lyric">{{ activeCueText }}</p>
+            <div :key="`${activeCueText}::${secondaryCueText}`" class="focus-lyric-group">
+              <p class="focus-lyric">{{ activeCueText }}</p>
+              <p
+                v-if="secondaryCueText"
+                class="focus-lyric-secondary"
+                data-testid="focus-lyric-secondary"
+              >
+                {{ secondaryCueText }}
+              </p>
+            </div>
           </Transition>
         </div>
       </div>
@@ -229,12 +240,31 @@ const metaLine = computed(() => {
   place-items: center;
 }
 
+.focus-lyric-group {
+  display: grid;
+  justify-items: center;
+  gap: 0.28rem;
+}
+
 .focus-lyric {
   margin: 0;
   font-size: 1.05rem;
   font-weight: 500;
   line-height: 1.5;
   color: #ffffff;
+  text-wrap: balance;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.focus-lyric-secondary {
+  margin: 0;
+  font-size: 0.88rem;
+  font-weight: 400;
+  line-height: 1.45;
+  color: rgba(255, 255, 255, 0.68);
   text-wrap: balance;
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -312,6 +342,11 @@ const metaLine = computed(() => {
 
   .focus-lyric {
     font-size: 0.82rem;
+    -webkit-line-clamp: 1;
+  }
+
+  .focus-lyric-secondary {
+    font-size: 0.74rem;
     -webkit-line-clamp: 1;
   }
 }

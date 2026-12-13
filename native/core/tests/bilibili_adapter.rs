@@ -2278,3 +2278,99 @@ async fn get_play_streams_requests_fnval_4048_parses_flac_metadata_and_ignores_d
     assert_eq!(no_flac.audio.len(), 1);
     assert_eq!(no_flac.audio[0].quality, 30280);
 }
+
+#[tokio::test]
+async fn cloud_favorite_resources_passes_type_0_order_mtime_and_encodes_or_omits_keyword() {
+    use wiremock::matchers::{query_param, query_param_is_missing};
+
+    let server = MockServer::start().await;
+
+    // 1. Non-empty keyword sends type=0, order=mtime, and cleanly URL-encoded keyword (trimmed)
+    Mock::given(method("GET"))
+        .and(path("/x/v3/fav/resource/list"))
+        .and(query_param("media_id", "3709891227"))
+        .and(query_param("pn", "1"))
+        .and(query_param("ps", "20"))
+        .and(query_param("order", "mtime"))
+        .and(query_param("type", "0"))
+        .and(query_param("platform", "web"))
+        .and(query_param("keyword", "周杰伦 Live & 晴天"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "has_more": true,
+                "info": {
+                    "id": 3709891227_u64,
+                    "title": "默认收藏夹",
+                    "cover": "https://i0.hdslb.com/folder.jpg",
+                    "media_count": 509
+                },
+                "medias": [
+                    {
+                        "id": 10001,
+                        "bvid": "BV1SEARCHHIT",
+                        "title": "周杰伦 Live & 晴天 现场",
+                        "cover": "https://i0.hdslb.com/hit.jpg",
+                        "duration": 240,
+                        "attr": 0,
+                        "upper": { "mid": 88, "name": "音乐现场", "face": "https://i0.hdslb.com/u88.jpg" },
+                        "cnt_info": { "play": 120000, "danmaku": 450 }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // 2. Empty / whitespace keyword omits `keyword` param completely while still passing type=0 & order=mtime
+    Mock::given(method("GET"))
+        .and(path("/x/v3/fav/resource/list"))
+        .and(query_param("media_id", "3709891227"))
+        .and(query_param("pn", "2"))
+        .and(query_param("ps", "20"))
+        .and(query_param("order", "mtime"))
+        .and(query_param("type", "0"))
+        .and(query_param("platform", "web"))
+        .and(query_param_is_missing("keyword"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "has_more": false,
+                "info": {
+                    "id": 3709891227_u64,
+                    "title": "默认收藏夹",
+                    "media_count": 509
+                },
+                "medias": null
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+
+    let hit = client
+        .cloud_favorite_resources(3_709_891_227, 1, 20, Some("  周杰伦 Live & 晴天  "))
+        .await
+        .unwrap();
+    assert_eq!(hit.folder_id, 3_709_891_227);
+    assert_eq!(hit.media_count, 509);
+    assert!(hit.has_more);
+    assert_eq!(hit.items.len(), 1);
+    assert_eq!(hit.items[0].summary.bvid, "BV1SEARCHHIT");
+
+    let omitted_none = client
+        .cloud_favorite_resources(3_709_891_227, 2, 20, None)
+        .await
+        .unwrap();
+    assert!(omitted_none.items.is_empty());
+    assert!(!omitted_none.has_more);
+    assert_eq!(omitted_none.media_count, 509);
+
+    let omitted_blank = client
+        .cloud_favorite_resources(3_709_891_227, 2, 20, Some("   \t  "))
+        .await
+        .unwrap();
+    assert!(omitted_blank.items.is_empty());
+    assert_eq!(omitted_blank.media_count, 509);
+}

@@ -39,6 +39,8 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
   const foldersAuthExpired = ref(false)
   const loadingMoreFolderId = ref<number | null>(null)
   const refreshingFolderId = ref<number | null>(null)
+  const searchingFolderId = ref<number | null>(null)
+  const searchQuery = ref('')
   const notice = ref('')
 
   const importDialogOpen = ref(false)
@@ -57,11 +59,19 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
 
   let foldersToken = 0
   const resourceTokens = new Map<number, number>()
-  const inFlightResources = new Set<number>()
+  const inFlightAppendFolders = new Set<number>()
+  let searchTimer: ReturnType<typeof setTimeout> | undefined
   let importCancelled = false
   let observer: IntersectionObserver | null = null
   let trigger: Element | null = null
   let active = true
+
+  function clearSearchTimer() {
+    if (searchTimer !== undefined) {
+      clearTimeout(searchTimer)
+      searchTimer = undefined
+    }
+  }
 
   function disconnect() {
     observer?.disconnect()
@@ -74,19 +84,29 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
     return token
   }
 
-  async function fetchResources(folderId: number, mode: 'initial' | 'refresh' | 'append') {
-    if (inFlightResources.has(folderId)) return
+  async function loadFolderResources(
+    folderId: number,
+    mode: 'initial' | 'refresh' | 'append' | 'search',
+    keywordOverride?: string,
+  ) {
+    // Gate concurrency strictly on 'append' so debounced 'search'/'refresh' ALWAYS supersede stale calls (UXO #5)
+    if (mode === 'append' && inFlightAppendFolders.has(folderId)) return
     const existing = cloudStore.bucket(folderId)
     if (mode === 'append' && existing && !existing.hasMore) return
 
+    const keyword = (keywordOverride ?? (mode === 'append' ? existing?.keyword ?? searchQuery.value : searchQuery.value)).trim()
     const token = nextResourceToken(folderId)
-    inFlightResources.add(folderId)
+    if (mode === 'append') inFlightAppendFolders.add(folderId)
     const nextPage = mode === 'append' ? Math.max(1, existing?.page ?? 1) + 1 : 1
 
-    if (mode === 'initial' || (mode === 'refresh' && (!existing || existing.items.length === 0))) {
-      cloudStore.beginResources(folderId, false)
+    if (
+      mode === 'initial'
+      || ((mode === 'refresh' || mode === 'search') && (!existing || existing.items.length === 0))
+    ) {
+      cloudStore.beginResources(folderId, false, keyword)
     }
     if (mode === 'refresh') refreshingFolderId.value = folderId
+    if (mode === 'search') searchingFolderId.value = folderId
     if (mode === 'append') loadingMoreFolderId.value = folderId
 
     try {
@@ -94,9 +114,10 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
         folderId,
         page: nextPage,
         pageSize: PAGE_SIZE,
+        keyword: keyword || undefined,
       })
       if (resourceTokens.get(folderId) !== token) return
-      cloudStore.completeResources(result, mode === 'append')
+      cloudStore.completeResources(result, mode === 'append', keyword)
     } catch (error) {
       if (resourceTokens.get(folderId) !== token) return
       const appError = error instanceof AppError ? error : new AppError('UNEXPECTED_ERROR', true)
@@ -109,9 +130,12 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
         cloudStore.failResources(folderId, text)
       }
     } finally {
-      inFlightResources.delete(folderId)
-      if (refreshingFolderId.value === folderId) refreshingFolderId.value = null
-      if (loadingMoreFolderId.value === folderId) loadingMoreFolderId.value = null
+      if (mode === 'append') inFlightAppendFolders.delete(folderId)
+      if (resourceTokens.get(folderId) === token) {
+        if (refreshingFolderId.value === folderId) refreshingFolderId.value = null
+        if (searchingFolderId.value === folderId) searchingFolderId.value = null
+        if (loadingMoreFolderId.value === folderId) loadingMoreFolderId.value = null
+      }
     }
   }
 
@@ -138,7 +162,7 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
         if (current) {
           const bucket = cloudStore.bucket(current.id)
           if (!bucket || bucket.status === 'idle') {
-            await fetchResources(current.id, 'initial')
+            await loadFolderResources(current.id, 'initial', '')
           }
         }
         return
@@ -154,7 +178,7 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
         if (selected) {
           const bucket = cloudStore.bucket(selected.id)
           if (force || !bucket || bucket.status === 'idle' || bucket.status === 'error') {
-            await fetchResources(selected.id, force ? 'refresh' : 'initial')
+            await loadFolderResources(selected.id, force ? 'refresh' : 'initial', searchQuery.value)
           }
         }
       } catch (error) {
@@ -169,12 +193,38 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
       }
     },
     async selectFolder(folderId: number) {
+      clearSearchTimer()
+      searchQuery.value = ''
       cloudStore.selectFolder(folderId)
       mobileDetailOpen.value = true
       notice.value = ''
       const bucket = cloudStore.bucket(folderId)
-      if (!bucket || bucket.status === 'idle' || bucket.status === 'error') {
-        await fetchResources(folderId, 'initial')
+      if (!bucket || bucket.status === 'idle' || bucket.status === 'error' || bucket.keyword !== '') {
+        await loadFolderResources(folderId, 'initial', '')
+      }
+    },
+    setSearchQuery(value: string) {
+      searchQuery.value = value
+      clearSearchTimer()
+      const folder = cloudStore.selectedFolder
+      if (!folder) return
+      const trimmed = value.trim()
+      searchTimer = setTimeout(() => {
+        searchTimer = undefined
+        const current = cloudStore.selectedFolder
+        if (!current || current.id !== folder.id) return
+        void loadFolderResources(current.id, 'search', trimmed)
+      }, 250)
+    },
+    async clearSearch() {
+      clearSearchTimer()
+      const hadQuery = searchQuery.value.length > 0
+      searchQuery.value = ''
+      const folder = cloudStore.selectedFolder
+      if (!folder) return
+      const bucket = cloudStore.bucket(folder.id)
+      if (hadQuery || (bucket && bucket.keyword !== '') || searchingFolderId.value === folder.id) {
+        await loadFolderResources(folder.id, 'search', '')
       }
     },
     backToFolderList() {
@@ -184,14 +234,14 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
       const folder = cloudStore.selectedFolder
       if (!folder) return
       notice.value = ''
-      await fetchResources(folder.id, 'refresh')
+      await loadFolderResources(folder.id, 'refresh', searchQuery.value)
     },
     async loadMore() {
       const folder = cloudStore.selectedFolder
       if (!folder) return
       const bucket = cloudStore.bucket(folder.id)
-      if (!bucket || !bucket.hasMore || bucket.status === 'loading' || inFlightResources.has(folder.id)) return
-      await fetchResources(folder.id, 'append')
+      if (!bucket || !bucket.hasMore || bucket.status === 'loading' || inFlightAppendFolders.has(folder.id)) return
+      await loadFolderResources(folder.id, 'append', bucket.keyword)
     },
     playAll() {
       const items = validQueueItemsForSelected()
@@ -312,7 +362,7 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
 
         let startPage = 1
         let hasMore = true
-        if (existingBucket && existingBucket.status === 'ready' && existingBucket.items.length > 0) {
+        if (existingBucket && existingBucket.status === 'ready' && existingBucket.items.length > 0 && !existingBucket.keyword) {
           pushUnique(existingBucket.items)
           startPage = existingBucket.page + 1
           hasMore = existingBucket.hasMore
@@ -422,7 +472,7 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
           && entries.some((entry) => entry.isIntersecting)
           && bucket.hasMore
           && bucket.status === 'ready'
-          && !inFlightResources.has(folder.id)
+          && !inFlightAppendFolders.has(folder.id)
         ) {
           void actions.loadMore()
         }
@@ -435,6 +485,8 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
     () => authStore.status,
     (status) => {
       if (status !== 'authenticated') {
+        clearSearchTimer()
+        searchQuery.value = ''
         cloudStore.reset()
         mobileDetailOpen.value = false
         foldersAuthExpired.value = false
@@ -449,9 +501,13 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
     })
     onDeactivated(() => {
       active = false
+      clearSearchTimer()
       disconnect()
     })
-    onBeforeUnmount(disconnect)
+    onBeforeUnmount(() => {
+      clearSearchTimer()
+      disconnect()
+    })
   }
 
   const vm = computed<CloudFavoritesViewModel>(() => {
@@ -498,6 +554,10 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
       hasMore: bucket?.hasMore ?? false,
       loadingMore: selectedFolder !== null && loadingMoreFolderId.value === selectedFolder.id,
       refreshing: selectedFolder !== null && refreshingFolderId.value === selectedFolder.id,
+      searchQuery: searchQuery.value,
+      activeKeyword: bucket?.keyword ?? '',
+      showSearch: (selectedFolder?.mediaCount ?? 0) >= 12 || searchQuery.value.trim().length > 0,
+      searching: selectedFolder !== null && searchingFolderId.value === selectedFolder.id,
       notice: notice.value,
       importDialogOpen: importDialogOpen.value,
       importMode: importMode.value,

@@ -1,4 +1,5 @@
 export type FavoritesTab = 'local' | 'cloud' | 'watch-later'
+export type LocalFavoriteSortKey = 'added' | 'title' | 'author' | 'duration'
 
 export interface FavoriteNodeView {
   nodeId: string
@@ -66,6 +67,10 @@ export interface CloudFavoritesViewModel {
   hasMore: boolean
   loadingMore: boolean
   refreshing: boolean
+  searchQuery: string
+  activeKeyword: string
+  showSearch: boolean
+  searching: boolean
   notice: string
   importDialogOpen: boolean
   importMode: 'new' | 'existing'

@@ -156,6 +156,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   const subtitlesActive = ref(true)
   let subtitleListToken = 0
   let subtitleCuesToken = 0
+  let subtitleSecondaryCuesToken = 0
 
   // Auto-Next countdown state
   const autoNextTarget = ref<AutoNextTarget | null>(null)
@@ -391,16 +392,41 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     }
   }
 
+  async function loadSecondarySubtitleCues(track: SubtitleTrack, cidHint?: string | number) {
+    const cached = subtitlesStore.cuesCache[track.subtitleUrl]
+    if (cached) {
+      subtitlesStore.completeSecondaryCues(track.subtitleUrl, cached)
+      return
+    }
+    if (typeof services.subtitles?.load !== 'function') return
+    const token = ++subtitleSecondaryCuesToken
+    try {
+      const res = await services.subtitles.load({
+        url: track.subtitleUrl,
+        cid: cidHint ?? subtitlesStore.cid,
+        trackId: track.id,
+      })
+      if (!mounted || token !== subtitleSecondaryCuesToken) return
+      subtitlesStore.completeSecondaryCues(track.subtitleUrl, res.cues)
+    } catch {
+      if (mounted && token === subtitleSecondaryCuesToken) {
+        subtitlesStore.failSecondaryCues()
+      }
+    }
+  }
+
   async function loadSubtitles() {
     const session = store.session
     if (!settingsStore.showSubtitles || !session || typeof services.subtitles?.list !== 'function') {
       subtitleListToken++
       subtitleCuesToken++
+      subtitleSecondaryCuesToken++
       subtitlesStore.reset()
       return
     }
     const token = ++subtitleListToken
     subtitleCuesToken++
+    subtitleSecondaryCuesToken++
     subtitlesStore.setPreference(
       subtitlesActive.value,
       settingsStore.settings.subtitlePreferredLan,
@@ -544,6 +570,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
 
   async function refillRadioIfNeeded(force = false) {
     if (!mounted || !queueStore.radioActive || radioRefilling) return
+    if (sleepTimerStore.mode === 'end-of-queue') return
     if (typeof services.catalog?.related !== 'function') return
     const remaining =
       queueStore.currentIndex >= 0
@@ -626,11 +653,37 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     if (handledEndedEpoch === value.epoch) return
     handledEndedEpoch = value.epoch
 
-    // 0. Sleep timer end-of-track intercepts before single-loop / Auto-Next
-    if (sleepTimer.handleTrackEnded()) {
+    const isLastInQueue =
+      queueStore.items.length <= 1 ||
+      queueStore.currentIndex < 0 ||
+      queueStore.currentIndex >= queueStore.items.length - 1
+
+    // 0. Sleep timer end-of-track / end-of-queue (last track) intercepts BEFORE single-loop / Auto-Next
+    if (sleepTimer.handleTrackEnded({ isLastInQueue })) {
       wanted.value = false
       store.playbackIntent = false
       return
+    }
+
+    // 0.25. Sleep timer end-of-queue on non-final track: advance sequentially even if autoNext is OFF or single/loop/shuffle
+    if (sleepTimerStore.mode === 'end-of-queue' && !isLastInQueue) {
+      const nextIdx = queueStore.currentIndex + 1
+      const next = queueStore.items[nextIdx]
+      if (next) {
+        queueStore.setCurrentIndex(nextIdx)
+        if (store.session?.videoId === next.videoId && next.partId && next.partId !== store.session.partId) {
+          void selectPart(next.partId)
+        } else {
+          navigateToTarget({
+            videoId: next.videoId,
+            partId: next.partId || undefined,
+            title: next.title,
+            authorName: next.authorName,
+            coverId: next.coverId,
+          })
+        }
+        return
+      }
     }
 
     // 0.5. Single-track repeat
@@ -1127,8 +1180,9 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     },
     toggleCueLoop(cue: SubtitleCue) {
       const dur = currentDurationMs()
-      const startMs = Math.max(0, Math.round(cue.fromMs - 200))
-      const rawEnd = Math.max(Math.round(cue.toMs + 200), startMs + 600)
+      const offset = subtitlesStore.offsetMs
+      const startMs = Math.max(0, Math.round(cue.fromMs + offset - 200))
+      const rawEnd = Math.max(Math.round(cue.toMs + offset + 200), startMs + 600)
       const endMs = dur > 0 ? Math.min(dur, rawEnd) : rawEnd
       if (
         loopA.value !== null &&
@@ -1230,6 +1284,34 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       }
       void loadSubtitleCues(track)
       showHudToast(`字幕：${track.lanDoc}`)
+    },
+    selectSecondarySubtitleTrack(trackId: string | null) {
+      if (!settingsStore.showSubtitles) return
+      subtitleSecondaryCuesToken++
+      const trackToLoad = subtitlesStore.selectSecondaryTrack(trackId)
+      if (!trackId) {
+        showHudToast('双语字幕已关')
+        return
+      }
+      if (trackToLoad) {
+        void loadSecondarySubtitleCues(trackToLoad)
+      }
+      const chosen = subtitlesStore.secondaryTrack
+      if (chosen) {
+        showHudToast(`已开启双语：${chosen.lanDoc || chosen.lan}`)
+      }
+    },
+    stepSubtitleOffset(deltaMs: number) {
+      if (!settingsStore.showSubtitles) return
+      subtitlesStore.stepOffsetMs(deltaMs)
+      const ms = subtitlesStore.offsetMs
+      const formatted = ms === 0 ? '0.0s' : `${ms > 0 ? '+' : ''}${(ms / 1000).toFixed(1)}s`
+      showHudToast(`字幕偏移 ${formatted}`)
+    },
+    resetSubtitleOffset() {
+      if (!settingsStore.showSubtitles) return
+      subtitlesStore.resetOffset()
+      showHudToast('字幕偏移已归零')
     },
     retrySubtitles() {
       void loadSubtitles()
@@ -1606,6 +1688,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       if (!enabled) {
         subtitleListToken++
         subtitleCuesToken++
+        subtitleSecondaryCuesToken++
         subtitlesStore.reset()
       } else {
         subtitlesActive.value = true
@@ -1695,12 +1778,26 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     if (!settingsStore.showSubtitles || !subtitlesActive.value || !subtitlesStore.activeTrackId || !subtitlesStore.cues.length) {
       return -1
     }
-    return findActiveCueIndex(subtitlesStore.cues, currentPositionMs())
+    return findActiveCueIndex(subtitlesStore.cues, currentPositionMs() - subtitlesStore.offsetMs)
   })
 
   const activeSubtitleText = computed(() =>
     activeCueIndex.value >= 0 ? (subtitlesStore.cues[activeCueIndex.value]?.text ?? '') : '',
   )
+
+  const activeSecondarySubtitleText = computed(() => {
+    if (
+      !settingsStore.showSubtitles ||
+      !subtitlesActive.value ||
+      !subtitlesStore.activeTrackId ||
+      !subtitlesStore.secondaryTrackId ||
+      !subtitlesStore.secondaryCues.length
+    ) {
+      return ''
+    }
+    const idx = findActiveCueIndex(subtitlesStore.secondaryCues, currentPositionMs() - subtitlesStore.offsetMs)
+    return idx >= 0 ? (subtitlesStore.secondaryCues[idx]?.text ?? '') : ''
+  })
 
   watch(
     () => [appStore.platform, Boolean(store.session), options.posterUrl?.() ?? ''] as const,
@@ -1847,8 +1944,13 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       showSubtitles: settingsStore.showSubtitles,
       subtitleEnabled: settingsStore.showSubtitles && subtitlesActive.value,
       subtitleError: subtitlesStore.error ?? '',
+      subtitleSecondaryTrackId: subtitlesStore.secondaryTrackId,
+      subtitleSecondaryCues: subtitlesStore.secondaryCues,
+      subtitleSecondaryCuesStatus: subtitlesStore.secondaryCuesStatus,
+      subtitleOffsetMs: subtitlesStore.offsetMs,
       activeCueIndex: activeCueIndex.value,
       activeSubtitleText: activeSubtitleText.value,
+      activeSecondarySubtitleText: activeSecondarySubtitleText.value,
       sleepMode: sleepTimerStore.mode,
       sleepPreset: sleepTimerStore.preset,
       sleepFormattedRemaining: sleepTimerStore.formattedRemaining,

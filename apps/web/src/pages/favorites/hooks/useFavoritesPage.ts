@@ -6,6 +6,7 @@ import { useFavoriteStore } from '@/stores/favorites'
 import { useMediaStore } from '@/stores/media'
 import { useQueueStore } from '@/stores/queue'
 import type { FavoriteTreeNode } from '@/types/app'
+import type { LocalFavoriteSortKey } from '@/pages/favorites/types'
 import type { QueueItem } from '@/types/queue'
 
 function findNode(root: FavoriteTreeNode, nodeId: string): FavoriteTreeNode | null {
@@ -31,6 +32,8 @@ export function useFavoritesPage(
   const pending = ref('')
   const message = ref('')
   const notice = ref('')
+  const localQuery = ref('')
+  const localSort = ref<LocalFavoriteSortKey>('added')
 
   function buildSelectedQueueItems(): QueueItem[] {
     const selectedNode = findNode(store.tree, selectedNodeId.value)
@@ -53,7 +56,17 @@ export function useFavoritesPage(
   const actions = {
     selectNode(nodeId: string) {
       selectedNodeId.value = nodeId
+      localQuery.value = ''
       notice.value = ''
+    },
+    setLocalQuery(value: string) {
+      localQuery.value = value
+    },
+    clearLocalQuery() {
+      localQuery.value = ''
+    },
+    setLocalSort(sort: LocalFavoriteSortKey) {
+      localSort.value = sort
     },
     openCreate() {
       dialogMode.value = 'create'
@@ -232,23 +245,49 @@ export function useFavoritesPage(
   return {
     vm: computed(() => {
       const selectedNode = findNode(store.tree, selectedNodeId.value)
+      const rawVideos = (selectedNode?.videoIds ?? []).flatMap((videoId) => {
+        const video = store.videos[videoId]
+        return video
+          ? [
+              {
+                videoId,
+                title: video.title,
+                authorName: video.authorName,
+                coverUrl: video.coverId,
+                durationMs: video.durationMs,
+                durationLabel: formatDuration(video.durationMs),
+              },
+            ]
+          : []
+      })
+      const trimmedQuery = localQuery.value.trim().toLowerCase()
+      const filtered = trimmedQuery
+        ? rawVideos.filter(
+            (item) =>
+              item.title.toLowerCase().includes(trimmedQuery)
+              || item.authorName.toLowerCase().includes(trimmedQuery),
+          )
+        : rawVideos
+      const sorted = localSort.value === 'added' ? filtered : [...filtered]
+      if (localSort.value === 'title') {
+        sorted.sort((a, b) => a.title.localeCompare(b.title, 'zh-CN'))
+      } else if (localSort.value === 'author') {
+        sorted.sort(
+          (a, b) => a.authorName.localeCompare(b.authorName, 'zh-CN') || a.title.localeCompare(b.title, 'zh-CN'),
+        )
+      } else if (localSort.value === 'duration') {
+        sorted.sort((a, b) => b.durationMs - a.durationMs)
+      }
+      const selectedVideos = sorted.map(({ durationMs: _durationMs, ...view }) => view)
+
       return {
         tree: store.tree,
         selectedNode,
-        selectedVideos: (selectedNode?.videoIds ?? []).flatMap((videoId) => {
-          const video = store.videos[videoId]
-          return video
-            ? [
-                {
-                  videoId,
-                  title: video.title,
-                  authorName: video.authorName,
-                  coverUrl: video.coverId,
-                  durationLabel: formatDuration(video.durationMs),
-                },
-              ]
-            : []
-        }),
+        selectedVideos,
+        totalVideoCount: rawVideos.length,
+        showLocalControls: rawVideos.length >= 12 || trimmedQuery.length > 0,
+        localQuery: localQuery.value,
+        localSort: localSort.value,
         selectedNodeId: selectedNodeId.value,
         dialogOpen: dialogMode.value !== null,
         dialogMode: dialogMode.value ?? 'create',

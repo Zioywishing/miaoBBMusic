@@ -2,12 +2,14 @@
 withDefaults(
   defineProps<{
     text: string
+    secondaryText?: string
     visible?: boolean
     showControls?: boolean
     composerInlineVisible?: boolean
     compact?: boolean
   }>(),
   {
+    secondaryText: '',
     visible: true,
     showControls: false,
     composerInlineVisible: false,
@@ -29,7 +31,16 @@ withDefaults(
       aria-live="off"
       aria-hidden="true"
     >
-      <span class="subtitle-pill">{{ text }}</span>
+      <span class="subtitle-pill">
+        <span class="subtitle-primary">{{ text }}</span>
+        <span
+          v-if="secondaryText"
+          class="subtitle-secondary"
+          data-testid="subtitle-secondary-line"
+        >
+          {{ secondaryText }}
+        </span>
+      </span>
     </div>
   </Transition>
 </template>
@@ -59,23 +70,45 @@ withDefaults(
 }
 
 .subtitle-pill {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
   max-width: 100%;
+  overflow: hidden;
   padding: 0.35rem 0.75rem;
   border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 0.25rem;
   background: rgba(12, 12, 12, 0.76);
   color: #ffffff;
-  font-size: clamp(0.82rem, 1.8cqi, 1.05rem);
-  line-height: 1.45;
+  font-size: clamp(0.84rem, 1.8cqi, 1.04rem);
+  font-weight: 500;
+  line-height: 1.4;
   text-align: center;
   text-wrap: balance;
 }
 
-/* UXO #5: Desktop Compact PiP (420x276 / 360x240) — strict single-line ellipsis, zero line-2 bleed */
+.subtitle-primary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  max-width: 100%;
+}
+
+.subtitle-secondary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+  overflow: hidden;
+  max-width: 100%;
+  margin-top: 0.16rem;
+  font-size: 0.85em;
+  font-weight: 400;
+  line-height: 1.35;
+  color: rgba(255, 255, 255, 0.78);
+}
+
+/* UXO #2 & #5: Desktop Compact PiP (420x276 / 360x240) — strict single-line primary ellipsis, zero secondary collision */
 .subtitle-overlay.is-compact {
   bottom: 0.65rem;
   width: min(92%, 24rem);
@@ -87,20 +120,32 @@ withDefaults(
 
 .subtitle-overlay.is-compact .subtitle-pill {
   display: block;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  overflow: hidden;
-  -webkit-line-clamp: unset;
   padding: 0.2rem 0.55rem;
   font-size: 0.76rem;
   line-height: 1.35;
 }
 
-/* UXO #5: Short Phone Inline Stage (158-220px tall) — strict single-line ellipsis, zero top collision */
+.subtitle-overlay.is-compact .subtitle-primary {
+  display: block;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  -webkit-line-clamp: unset;
+}
+
+.subtitle-overlay.is-compact .subtitle-secondary {
+  display: none;
+}
+
+/* UXO #2 & #5: Short Phone Inline Stage (158-260px tall) — hide secondary line to guarantee >= 12px clearance */
 @container player (max-height: 260px) {
   .subtitle-overlay {
     bottom: 0.7rem;
     width: min(92%, 34rem);
+  }
+
+  .subtitle-overlay .subtitle-secondary {
+    display: none;
   }
 
   .subtitle-overlay.is-lifted {
@@ -109,13 +154,17 @@ withDefaults(
 
   .subtitle-overlay.is-lifted .subtitle-pill {
     display: block;
+    padding: 0.22rem 0.6rem;
+    font-size: 0.78rem;
+    line-height: 1.35;
+  }
+
+  .subtitle-overlay.is-lifted .subtitle-primary {
+    display: block;
     white-space: nowrap;
     text-overflow: ellipsis;
     overflow: hidden;
     -webkit-line-clamp: unset;
-    padding: 0.22rem 0.6rem;
-    font-size: 0.78rem;
-    line-height: 1.35;
   }
 }
 

@@ -40,10 +40,15 @@ const props = withDefaults(
     subtitleEnabled?: boolean
     subtitleError?: string
     activeCueIndex?: number
+    subtitleSecondaryTrackId?: string | null
+    subtitleSecondaryCues?: SubtitleCue[]
+    subtitleSecondaryCuesStatus?: SubtitleLoadStatus
+    subtitleOffsetMs?: number
     sleepMode?: SleepTimerMode
     sleepPreset?: SleepTimerPreset
     sleepFormattedRemaining?: string
     sleepFading?: boolean
+    queueLength?: number
   }>(),
   {
     showSubtitles: false,
@@ -62,10 +67,15 @@ const props = withDefaults(
     subtitleEnabled: false,
     subtitleError: '',
     activeCueIndex: -1,
+    subtitleSecondaryTrackId: null,
+    subtitleSecondaryCues: () => [],
+    subtitleSecondaryCuesStatus: 'idle',
+    subtitleOffsetMs: 0,
     sleepMode: 'off',
     sleepPreset: 0,
     sleepFormattedRemaining: '',
     sleepFading: false,
+    queueLength: 0,
   },
 )
 
@@ -81,6 +91,9 @@ const emit = defineEmits<{
   applyBookmark: [bookmark: PracticeBookmark]
   removeBookmark: [id: string]
   selectSubtitleTrack: [trackId: string | null]
+  selectSecondarySubtitleTrack: [trackId: string | null]
+  stepSubtitleOffset: [deltaMs: number]
+  resetSubtitleOffset: []
   retrySubtitles: []
   login: []
   seek: [positionMs: number]
@@ -223,7 +236,14 @@ function onTabKeydown(event: KeyboardEvent, index: number) {
             :subtitle-enabled="subtitleEnabled"
             :subtitle-error="subtitleError"
             :active-cue-index-prop="activeCueIndex"
+            :subtitle-secondary-track-id="subtitleSecondaryTrackId"
+            :subtitle-secondary-cues="subtitleSecondaryCues"
+            :subtitle-secondary-cues-status="subtitleSecondaryCuesStatus"
+            :subtitle-offset-ms="subtitleOffsetMs"
             @select-track="emit('selectSubtitleTrack', $event)"
+            @select-secondary-track="emit('selectSecondarySubtitleTrack', $event)"
+            @step-offset="emit('stepSubtitleOffset', $event)"
+            @reset-offset="emit('resetSubtitleOffset')"
             @retry="emit('retrySubtitles')"
             @go-login="emit('login')"
             @seek="emit('seek', $event)"
@@ -238,6 +258,7 @@ function onTabKeydown(event: KeyboardEvent, index: number) {
         :preset="sleepPreset"
         :formatted-remaining="sleepFormattedRemaining"
         :fading="sleepFading"
+        :queue-length="queueLength"
         @select="emit('selectSleepPreset', $event)"
       />
     </div>

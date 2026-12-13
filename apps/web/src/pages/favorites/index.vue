@@ -123,6 +123,10 @@ onDeactivated(() => {
         :selected-node="vm.selectedNode"
         :selected-videos="vm.selectedVideos"
         :selected-node-id="vm.selectedNodeId"
+        :total-video-count="vm.totalVideoCount"
+        :show-local-controls="vm.showLocalControls"
+        :local-query="vm.localQuery"
+        :local-sort="vm.localSort"
         :dialog-open="vm.dialogOpen"
         :dialog-mode="vm.dialogMode"
         :delete-dialog-open="vm.deleteDialogOpen"
@@ -146,6 +150,9 @@ onDeactivated(() => {
         @export-m3u8="actions.exportM3u8"
         @export-json="actions.exportJson"
         @import-json="actions.importJson"
+        @local-query-change="actions.setLocalQuery"
+        @clear-local-query="actions.clearLocalQuery"
+        @local-sort-change="actions.setLocalSort"
       />
 
       <CloudFavoritesView
@@ -157,6 +164,8 @@ onDeactivated(() => {
         @select-folder="cloud.actions.selectFolder"
         @back-to-list="cloud.actions.backToFolderList"
         @refresh-folder="cloud.actions.refreshFolder"
+        @search-change="cloud.actions.setSearchQuery"
+        @clear-search="cloud.actions.clearSearch"
         @load-more="cloud.actions.loadMore"
         @play-all="cloud.actions.playAll"
         @enqueue-all="cloud.actions.enqueueAll"

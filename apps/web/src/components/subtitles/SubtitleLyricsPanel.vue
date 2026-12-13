@@ -3,13 +3,17 @@ import { computed, getCurrentInstance, inject, nextTick, onBeforeUnmount, ref, w
 import type { Pinia } from 'pinia'
 import { routerKey } from 'vue-router'
 import { ArrowDown, Repeat, RotateCcw, Search, X } from '@lucide/vue'
-import { UiButton, UiSkeleton } from '@/components/ui'
+import { UiButton, UiSelect, UiSkeleton, type UiOption } from '@/components/ui'
 import { SERVICES_KEY } from '@/services/context'
 import { usePlayerStore } from '@/stores/player'
 import { useSettingsStore } from '@/stores/settings'
 import {
   findActiveCueIndex,
+  findPairedCueText,
   pickPreferredTrack,
+  SUBTITLE_OFFSET_MAX_MS,
+  SUBTITLE_OFFSET_MIN_MS,
+  SUBTITLE_OFFSET_STEP_MS,
   useSubtitlesStore,
   type SubtitleLoadStatus,
   type SubtitleLoopRange,
@@ -50,6 +54,10 @@ const props = withDefaults(
     subtitleEnabled?: boolean
     subtitleError?: string
     activeCueIndexProp?: number
+    subtitleSecondaryTrackId?: string | null
+    subtitleSecondaryCues?: SubtitleCue[]
+    subtitleSecondaryCuesStatus?: SubtitleLoadStatus
+    subtitleOffsetMs?: number
   }>(),
   {
     videoId: '',
@@ -74,6 +82,10 @@ const props = withDefaults(
     subtitleEnabled: false,
     subtitleError: '',
     activeCueIndexProp: undefined,
+    subtitleSecondaryTrackId: null,
+    subtitleSecondaryCues: () => [],
+    subtitleSecondaryCuesStatus: 'idle',
+    subtitleOffsetMs: 0,
   },
 )
 
@@ -82,6 +94,9 @@ const emit = defineEmits<{
   loopLine: [range: SubtitleLoopRange | null]
   toggleCueLoop: [cue: SubtitleCue]
   selectTrack: [trackId: string | null]
+  selectSecondaryTrack: [trackId: string | null]
+  stepOffset: [deltaMs: number]
+  resetOffset: []
   retry: []
   goLogin: []
 }>()
@@ -101,6 +116,7 @@ const searchQuery = ref('')
 let pauseTimer: ReturnType<typeof setTimeout> | null = null
 let tracksIntent = 0
 let cuesIntent = 0
+let secondaryCuesIntent = 0
 let disposed = false
 
 const effectiveTracks = computed<SubtitleTrack[]>(() =>
@@ -123,6 +139,20 @@ const effectiveNeedLogin = computed<boolean>(() =>
 )
 const effectiveError = computed<string>(() =>
   props.controlled ? props.subtitleError : (subtitlesStore?.error ?? ''),
+)
+const effectiveSecondaryTrackId = computed<string | null>(() =>
+  props.controlled ? props.subtitleSecondaryTrackId : (subtitlesStore?.secondaryTrackId ?? null),
+)
+const effectiveSecondaryCues = computed<SubtitleCue[]>(() =>
+  effectiveEnabled.value && effectiveActiveTrackId.value && effectiveSecondaryTrackId.value
+    ? (props.controlled ? props.subtitleSecondaryCues : (subtitlesStore?.secondaryCues ?? []))
+    : [],
+)
+const effectiveSecondaryCuesStatus = computed<SubtitleLoadStatus>(() =>
+  props.controlled ? props.subtitleSecondaryCuesStatus : (subtitlesStore?.secondaryCuesStatus ?? 'idle'),
+)
+const effectiveOffsetMs = computed<number>(() =>
+  props.controlled ? props.subtitleOffsetMs : (subtitlesStore?.offsetMs ?? 0),
 )
 
 const effectiveCidKey = computed(() => {
@@ -217,12 +247,51 @@ const activeCueIndex = computed(() => {
   if (props.controlled && typeof props.activeCueIndexProp === 'number') {
     return props.activeCueIndexProp
   }
-  return findActiveCueIndex(cues.value, effectivePositionMs.value)
+  return findActiveCueIndex(cues.value, effectivePositionMs.value - effectiveOffsetMs.value)
 })
 
 const showSubtitlesFlag = computed(() =>
   props.showSubtitles !== undefined ? props.showSubtitles : (settingsStore?.showSubtitles ?? true),
 )
+
+const secondaryTrackOptions = computed<UiOption[]>(() => {
+  const primaryId = effectiveActiveTrackId.value
+  const others = effectiveTracks.value.filter((track) => track.id !== primaryId)
+  if (!others.length) return []
+  return [
+    { value: '', label: '关闭' },
+    ...others.map((track) => ({
+      value: track.id,
+      label: formatTrackLabel(track),
+    })),
+  ]
+})
+
+const showSecondaryPicker = computed(
+  () =>
+    showSubtitlesFlag.value &&
+    effectiveEnabled.value &&
+    Boolean(effectiveActiveTrackId.value) &&
+    effectiveTracks.value.length >= 2 &&
+    secondaryTrackOptions.value.length > 1,
+)
+
+const showOffsetControls = computed(
+  () =>
+    showSubtitlesFlag.value &&
+    effectiveEnabled.value &&
+    Boolean(effectiveActiveTrackId.value) &&
+    cues.value.length > 0,
+)
+
+const showToolsBar = computed(() => showSecondaryPicker.value || showOffsetControls.value)
+
+const formattedOffset = computed(() => {
+  const ms = effectiveOffsetMs.value
+  if (ms === 0) return '0.0s'
+  const sec = (ms / 1000).toFixed(1)
+  return ms > 0 ? `+${sec}s` : `${sec}s`
+})
 
 const showLyricsSearch = computed(
   () => showSubtitlesFlag.value && cues.value.length >= LYRICS_SEARCH_MIN_CUES,
@@ -232,20 +301,25 @@ const isSearchFiltering = computed(
   () => showLyricsSearch.value && normalizedSearchQuery.value.length > 0,
 )
 
-const displayedCues = computed<Array<{ cue: SubtitleCue; idx: number }>>(() => {
+const displayedCues = computed<Array<{ cue: SubtitleCue; idx: number; secondaryText: string }>>(() => {
   const list = cues.value
-  if (!isSearchFiltering.value) {
-    return list.map((cue, idx) => ({ cue, idx }))
-  }
+  const secList = effectiveSecondaryCues.value
+  const hasSecondary = Boolean(effectiveSecondaryTrackId.value && secList.length > 0)
+  const filtering = isSearchFiltering.value
   const needle = normalizedSearchQuery.value
-  const matched: Array<{ cue: SubtitleCue; idx: number }> = []
+  const result: Array<{ cue: SubtitleCue; idx: number; secondaryText: string }> = []
   for (let idx = 0; idx < list.length; idx++) {
     const cue = list[idx]!
-    if (cue.text.toLowerCase().includes(needle)) {
-      matched.push({ cue, idx })
+    const secondaryText = hasSecondary ? findPairedCueText(secList, cue) : ''
+    if (
+      !filtering ||
+      cue.text.toLowerCase().includes(needle) ||
+      (secondaryText && secondaryText.toLowerCase().includes(needle))
+    ) {
+      result.push({ cue, idx, secondaryText })
     }
   }
-  return matched
+  return result
 })
 
 const isVirtualized = computed(() => displayedCues.value.length > VIRTUAL_THRESHOLD)
@@ -349,8 +423,9 @@ function formatCueTime(ms: number): string {
 }
 
 function computeCueLoopRange(cue: SubtitleCue): SubtitleLoopRange {
-  const startMs = Math.max(0, Math.round(cue.fromMs - LOOP_PAD_MS))
-  const paddedEnd = Math.max(startMs + LOOP_MIN_SPAN_MS, Math.round(cue.toMs + LOOP_PAD_MS))
+  const offset = effectiveOffsetMs.value
+  const startMs = Math.max(0, Math.round(cue.fromMs + offset - LOOP_PAD_MS))
+  const paddedEnd = Math.max(startMs + LOOP_MIN_SPAN_MS, Math.round(cue.toMs + offset + LOOP_PAD_MS))
   const endMs =
     effectiveDurationMs.value > 0
       ? Math.min(effectiveDurationMs.value, paddedEnd)
@@ -386,6 +461,23 @@ async function loadTrackCues(track: SubtitleTrack, cidValue?: number | string) {
   } catch {
     if (disposed || intent !== cuesIntent) return
     subtitlesStore.failCues('字幕内容加载失败，请稍后重试')
+  }
+}
+
+async function loadSecondaryTrackCues(track: SubtitleTrack, cidValue?: number | string) {
+  if (props.controlled || !subtitlesStore || !track.subtitleUrl || typeof services?.subtitles?.load !== 'function') return
+  const intent = ++secondaryCuesIntent
+  try {
+    const result = await services.subtitles.load({
+      url: track.subtitleUrl,
+      cid: cidValue ?? effectiveCidKey.value,
+      trackId: track.id,
+    })
+    if (disposed || intent !== secondaryCuesIntent) return
+    subtitlesStore.completeSecondaryCues(track.subtitleUrl, result.cues)
+  } catch {
+    if (disposed || intent !== secondaryCuesIntent) return
+    subtitlesStore.failSecondaryCues()
   }
 }
 
@@ -487,8 +579,32 @@ function handleGoLogin() {
   }
 }
 
+function handleSelectSecondary(value: string | number) {
+  const raw = String(value ?? '').trim()
+  const nextId = raw ? raw : null
+  emit('selectSecondaryTrack', nextId)
+  if (props.controlled || !subtitlesStore) return
+  secondaryCuesIntent++
+  const trackToLoad = subtitlesStore.selectSecondaryTrack(nextId)
+  if (trackToLoad) {
+    void loadSecondaryTrackCues(trackToLoad, effectiveCidKey.value)
+  }
+}
+
+function handleStepOffset(deltaMs: number) {
+  emit('stepOffset', deltaMs)
+  if (props.controlled || !subtitlesStore) return
+  subtitlesStore.stepOffsetMs(deltaMs)
+}
+
+function handleResetOffset() {
+  emit('resetOffset')
+  if (props.controlled || !subtitlesStore) return
+  subtitlesStore.resetOffset()
+}
+
 function handleSeekCue(cue: SubtitleCue) {
-  emit('seek', cue.fromMs)
+  emit('seek', Math.max(0, Math.round(cue.fromMs + effectiveOffsetMs.value)))
 }
 
 function handleToggleLoopLine(cue: SubtitleCue) {
@@ -599,6 +715,7 @@ onBeforeUnmount(() => {
   disposed = true
   tracksIntent++
   cuesIntent++
+  secondaryCuesIntent++
   if (pauseTimer) {
     clearTimeout(pauseTimer)
     pauseTimer = null
@@ -639,6 +756,60 @@ onBeforeUnmount(() => {
       </div>
       <span v-if="progressCounter" class="cue-counter">{{ progressCounter }}</span>
     </header>
+
+    <div
+      v-if="showToolsBar"
+      class="lyrics-tools-bar"
+      data-testid="lyrics-tools-bar"
+    >
+      <label v-if="showSecondaryPicker" class="secondary-picker">
+        <span class="tools-label">双语</span>
+        <UiSelect
+          class="secondary-select"
+          aria-label="双语副字幕"
+          data-testid="subtitle-secondary-select"
+          :model-value="effectiveSecondaryTrackId ?? ''"
+          :items="secondaryTrackOptions"
+          :disabled="effectiveSecondaryCuesStatus === 'loading'"
+          @update:model-value="handleSelectSecondary"
+        />
+      </label>
+
+      <div v-if="showOffsetControls" class="offset-controls" role="group" aria-label="字幕时间轴偏移">
+        <span class="tools-label">偏移</span>
+        <button
+          type="button"
+          class="offset-btn"
+          aria-label="字幕提前 0.5 秒"
+          data-testid="subtitle-offset-down"
+          :disabled="effectiveOffsetMs <= SUBTITLE_OFFSET_MIN_MS"
+          @click="handleStepOffset(-SUBTITLE_OFFSET_STEP_MS)"
+        >
+          −0.5s
+        </button>
+        <button
+          type="button"
+          class="offset-readout-btn"
+          :class="{ 'is-shifted': effectiveOffsetMs !== 0 }"
+          :aria-label="`当前字幕偏移 ${formattedOffset}，点击重置为 0.0 秒`"
+          data-testid="subtitle-offset-reset"
+          :disabled="effectiveOffsetMs === 0"
+          @click="handleResetOffset"
+        >
+          {{ formattedOffset }}
+        </button>
+        <button
+          type="button"
+          class="offset-btn"
+          aria-label="字幕延后 0.5 秒"
+          data-testid="subtitle-offset-up"
+          :disabled="effectiveOffsetMs >= SUBTITLE_OFFSET_MAX_MS"
+          @click="handleStepOffset(SUBTITLE_OFFSET_STEP_MS)"
+        >
+          +0.5s
+        </button>
+      </div>
+    </div>
 
     <div v-if="isLoading" class="lyrics-skeletons" aria-busy="true">
       <UiSkeleton v-for="i in 6" :key="i" :lines="1" label="正在加载字幕" />
@@ -731,7 +902,7 @@ onBeforeUnmount(() => {
           :style="{ height: `${virtualWindow.topPadPx}px` }"
         />
         <div
-          v-for="{ cue, idx } in visibleCues"
+          v-for="{ cue, idx, secondaryText } in visibleCues"
           :key="`${cue.index}-${cue.fromMs}`"
           role="listitem"
           class="lyric-row"
@@ -747,9 +918,14 @@ onBeforeUnmount(() => {
             :aria-current="idx === activeCueIndex ? 'true' : undefined"
             @click="handleSeekCue(cue)"
           >
-            <span class="cue-time">{{ formatCueTime(cue.fromMs) }}</span>
+            <span class="cue-time">{{ formatCueTime(Math.max(0, cue.fromMs + effectiveOffsetMs)) }}</span>
             <span class="cue-content">
               <span class="cue-text"><span v-for="(seg, sIdx) in splitHighlightSegments(cue.text)" :key="sIdx" :class="{ 'is-match': seg.hit }">{{ seg.text }}</span></span>
+              <span
+                v-if="secondaryText"
+                class="cue-text-secondary"
+                data-testid="cue-secondary-text"
+              ><span v-for="(seg, sIdx) in splitHighlightSegments(secondaryText)" :key="sIdx" :class="{ 'is-match': seg.hit }">{{ seg.text }}</span></span>
               <span v-if="isCueLooping(cue)" class="loop-tag">循环中</span>
             </span>
           </button>
@@ -876,6 +1052,106 @@ onBeforeUnmount(() => {
   font-size: .72rem;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+}
+
+.lyrics-tools-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: .25rem .75rem;
+  min-width: 0;
+  padding-bottom: .35rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.tools-label {
+  font-size: .74rem;
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.secondary-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  min-width: 0;
+}
+
+.secondary-select {
+  min-width: 5.5rem;
+  max-width: 10.5rem;
+  min-height: 2.5rem;
+  font-size: .78rem;
+  color-scheme: inherit;
+}
+
+.offset-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: .15rem;
+  flex-shrink: 0;
+}
+
+.offset-btn,
+.offset-readout-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.5rem;
+  padding: 0 .4rem;
+  border: 0;
+  border-radius: var(--ui-radius, .25rem);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: .76rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.offset-btn:hover:not(:disabled),
+.offset-readout-btn:hover:not(:disabled) {
+  background: var(--soft);
+  color: var(--ink);
+}
+
+.offset-btn:active:not(:disabled),
+.offset-readout-btn:active:not(:disabled) {
+  background: var(--soft);
+  opacity: .72;
+}
+
+.offset-btn:disabled {
+  opacity: .32;
+  cursor: default;
+}
+
+.offset-readout-btn {
+  min-width: 3rem;
+}
+
+.offset-readout-btn.is-shifted {
+  color: var(--ink);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: .22em;
+}
+
+.offset-readout-btn:disabled {
+  cursor: default;
+}
+
+.cue-text-secondary {
+  display: block;
+  margin-top: .14rem;
+  font-size: .74rem;
+  font-weight: 400;
+  line-height: 1.45;
+  color: var(--muted);
+  overflow-wrap: anywhere;
 }
 
 .lyrics-skeletons {
@@ -1207,7 +1483,10 @@ onBeforeUnmount(() => {
   .lyric-line-btn,
   .return-current-btn,
   .lyrics-search-input,
-  .lyrics-search-clear {
+  .lyrics-search-clear,
+  .secondary-select,
+  .offset-btn,
+  .offset-readout-btn {
     min-height: 2.75rem;
   }
 

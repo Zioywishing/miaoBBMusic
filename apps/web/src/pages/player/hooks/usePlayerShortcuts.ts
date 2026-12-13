@@ -33,12 +33,22 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
     ],
   },
   {
-    title: '循环与队列',
+    title: '唱练与队列',
     items: [
       { keys: ['A'], label: '设定 A-B 循环起点' },
       { keys: ['B'], label: '设定 A-B 循环终点' },
       { keys: ['X'], label: '清除 A-B 循环' },
       { keys: ['N', 'P'], label: '下一首 / 上一首' },
+      { keys: ['Alt + ↑', '↓'], label: '调整队列顺序（聚焦队列时）' },
+    ],
+  },
+  {
+    title: '导航与效率',
+    items: [
+      { keys: ['Ctrl / Cmd + K'], label: '打开快捷命令' },
+      { keys: ['Ctrl / Cmd + Shift + M'], label: '桌面端小窗置顶' },
+      { keys: ['R'], label: '刷新当前列表' },
+      { keys: ['?'], label: '快捷键说明（播放页）' },
     ],
   },
 ]

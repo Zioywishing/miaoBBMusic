@@ -42,7 +42,7 @@ __PLUGIN_UI_STYLES__
 
 .preset-tabs::-webkit-scrollbar { display: none; }
 
-.preset-tab {
+.preset-tabs .preset-tab {
   position: relative;
   display: inline-flex;
   align-items: center;
@@ -60,12 +60,12 @@ __PLUGIN_UI_STYLES__
   cursor: pointer;
 }
 
-.preset-tab.is-active {
+.preset-tabs .preset-tab.is-active {
   color: var(--ink);
   font-weight: 600;
 }
 
-.preset-tab.is-active::after {
+.preset-tabs .preset-tab.is-active::after {
   content: '';
   position: absolute;
   left: 0;
@@ -75,10 +75,10 @@ __PLUGIN_UI_STYLES__
   background: var(--ink);
 }
 
-.preset-tab:hover:not(:disabled) { color: var(--ink); }
-.preset-tab:active:not(:disabled) { opacity: .65; }
-.preset-tab:disabled { opacity: .45; cursor: default; }
-.preset-tab:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.preset-tabs .preset-tab:hover:not(:disabled) { color: var(--ink); }
+.preset-tabs .preset-tab:active:not(:disabled) { opacity: .65; }
+.preset-tabs .preset-tab:disabled { opacity: .45; cursor: default; }
+.preset-tabs .preset-tab:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 
 .sliders-group {
   display: grid;
@@ -176,7 +176,7 @@ m-select { text-align: right; max-width: 65%; color: var(--muted); }
     justify-content: space-between;
   }
 
-  .preset-tab {
+  .preset-tabs .preset-tab {
     min-height: 2.75rem;
     font-size: .78rem;
   }

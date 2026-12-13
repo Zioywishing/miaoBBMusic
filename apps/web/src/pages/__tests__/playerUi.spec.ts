@@ -1,12 +1,21 @@
 import { mount } from '@vue/test-utils'
-import { defineComponent, nextTick, onMounted, onUnmounted } from 'vue'
+import { createPinia, setActivePinia } from 'pinia'
+import { defineComponent, h, nextTick, onMounted, onUnmounted } from 'vue'
 import { afterEach, expect, it, vi } from 'vitest'
 import MiniPlayerBar from '@/components/media/MiniPlayerBar.vue'
 import LoopPanel from '@/components/player/LoopPanel.vue'
 import PlayerQueuePanel from '@/components/player/PlayerQueuePanel.vue'
 import PracticeStudioPanel from '@/components/player/PracticeStudioPanel.vue'
+import WatchQueuePanel from '@/components/video/WatchQueuePanel.vue'
 import PlayerView from '@/pages/player/components/PlayerView.vue'
+import { useWebPlayerPage } from '@/pages/player/hooks/useWebPlayerPage'
 import type { PlayerSessionView } from '@/pages/player/types'
+import type { NativeServices } from '@/services/NativeServices'
+import { SERVICES_KEY } from '@/services/context'
+import { usePlayerStore } from '@/stores/player'
+import { useQueueStore } from '@/stores/queue'
+import { useSettingsStore } from '@/stores/settings'
+import { useSubtitlesStore } from '@/stores/subtitles'
 
 const session: PlayerSessionView = {
   sessionId: 'session',
@@ -1058,4 +1067,278 @@ it('renders SubtitleLyricsPanel quick-search inside PracticeStudioPanel and Play
   expect(view.find('aside.plugin-panel').exists()).toBe(false)
 
   view.unmount()
+})
+
+it('gates >=15 parts & season filters with canonical ID dispatch, Escape-bubble guard, and WatchQueue dedupe (Sprint 8 UXO #5)', async () => {
+  const makeParts = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({
+      partId: `part-${i + 1}`,
+      label: i === 14 ? '安可压轴演出' : `章节 ${i + 1}`,
+      durationMs: 120_000 + i * 1_000,
+    }))
+  const makeSeason = (count: number) => ({
+    seasonId: 8801,
+    title: '超长现场合集',
+    coverId: '',
+    epCount: count,
+    sections: [
+      {
+        sectionId: 1,
+        title: '主辑',
+        episodes: Array.from({ length: count }, (_, i) => ({
+          epId: i + 1,
+          aid: 9000 + i,
+          videoId: `BV1ep${String(i + 1).padStart(2, '0')}`,
+          partId: `sp-${i + 1}`,
+          title: i === 14 ? '终章合唱 Live' : `合集曲目 ${i + 1}`,
+          durationMs: 180_000,
+          coverId: '',
+        })),
+      },
+    ],
+  })
+
+  // 1. PlayerQueuePanel: 0 DOM for 14 parts/episodes; filter renders at 15 and dispatches canonical partId / episode
+  const pqp14 = mount(PlayerQueuePanel, {
+    props: {
+      season: makeSeason(14),
+      parts: makeParts(14),
+      activeVideoId: 'BV1ep01',
+      activePartId: 'part-1',
+      queueItems: [],
+      currentQueueIndex: -1,
+      playMode: 'order',
+      autoNext: true,
+    },
+  })
+  expect(pqp14.find('[data-testid="season-filter-row"]').exists()).toBe(false)
+  expect(pqp14.find('[data-testid="parts-filter-row"]').exists()).toBe(false)
+  pqp14.unmount()
+
+  const pqp15 = mount(PlayerQueuePanel, {
+    props: {
+      season: makeSeason(15),
+      parts: makeParts(15),
+      activeVideoId: 'BV1ep01',
+      activePartId: 'part-1',
+      queueItems: [],
+      currentQueueIndex: -1,
+      playMode: 'order',
+      autoNext: true,
+    },
+  })
+  expect(pqp15.find('[data-testid="season-filter-row"]').exists()).toBe(true)
+  await pqp15.get('[data-testid="season-filter-input"]').setValue('终章')
+  const seasonRows = pqp15.findAll('.season-row')
+  expect(seasonRows).toHaveLength(1)
+  expect(seasonRows[0]!.text()).toContain('15')
+  await seasonRows[0]!.trigger('click')
+  expect(pqp15.emitted('selectSeasonEpisode')?.[0]?.[0]).toMatchObject({ videoId: 'BV1ep15' })
+
+  // Switch to Parts sub-tab and filter by "p15"
+  await pqp15.findAll('[role="tab"]')[1]!.trigger('click')
+  expect(pqp15.find('[data-testid="parts-filter-row"]').exists()).toBe(true)
+  await pqp15.get('[data-testid="parts-filter-input"]').setValue('p15')
+  const partRows = pqp15.findAll('.list-row')
+  expect(partRows).toHaveLength(1)
+  expect(partRows[0]!.text()).toContain('P15')
+  await partRows[0]!.trigger('click')
+  expect(pqp15.emitted('selectPart')?.[0]).toEqual(['part-15'])
+  pqp15.unmount()
+
+  // 2. PlayerView Escape-bubble guard inside parts filter (1st Escape clears filter, 2nd closes drawer)
+  const pv = mount(PlayerView, {
+    props: {
+      ...props,
+      embedded: true,
+      parts: makeParts(15),
+      queueItems: [],
+      currentQueueIndex: -1,
+    },
+    global: { stubs: { WebVideoSurface: true } },
+    attachTo: document.body,
+  })
+  await pv.get('[aria-label="播放器设置"]').trigger('click')
+  await pv.get('[aria-label="播放队列"]').trigger('click')
+  const pvFilter = pv.get('[data-testid="parts-filter-input"]')
+  await pvFilter.setValue('压轴')
+  await pvFilter.trigger('keydown', { key: 'Escape' })
+  expect((pvFilter.element as HTMLInputElement).value).toBe('')
+  expect(pv.find('aside.plugin-panel').exists()).toBe(true)
+  await pvFilter.trigger('keydown', { key: 'Escape' })
+  expect(pv.find('aside.plugin-panel').exists()).toBe(false)
+  pv.unmount()
+
+  // 3. WatchQueuePanel: 0 DOM < 15, filters at 15, dispatches canonical partId, and removes duplicate .queue-progress
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  const queueStore = useQueueStore(pinia)
+  queueStore.setQueue(
+    [
+      { videoId: 'BV1q1', partId: 'p1', title: '曲目 1', authorName: 'UP', durationMs: 120_000 },
+      { videoId: 'BV1q2', partId: 'p2', title: '曲目 2', authorName: 'UP', durationMs: 120_000 },
+    ],
+    0,
+  )
+  const wqp = mount(WatchQueuePanel, {
+    props: {
+      videoId: 'BV1q1',
+      parts: makeParts(15).map((pt) => ({ partId: pt.partId, label: pt.label, durationLabel: '2:00' })),
+      activePartId: 'part-1',
+    },
+    global: {
+      plugins: [pinia],
+      provide: { [SERVICES_KEY as symbol]: { settings: { update: vi.fn() }, catalog: { related: vi.fn() } } },
+    },
+  })
+  expect(wqp.find('[data-testid="parts-filter-row"]').exists()).toBe(true)
+  await wqp.get('[data-testid="parts-filter-input"]').setValue('安可')
+  await wqp.findAll('.part-row')[0]!.trigger('click')
+  expect(wqp.emitted('playPart')?.[0]).toEqual(['part-15'])
+
+  // Tabbed mode shows .queue-progress (1/2) in toolbar; queue-only mode omits it so header 1/2 is never duplicated
+  await wqp.findAll('[role="tab"]')[1]!.trigger('click')
+  expect(wqp.get('.queue-progress').text()).toBe('1/2')
+  await wqp.setProps({ parts: [{ partId: 'part-1', label: 'P1', durationLabel: '2:00' }] })
+  expect(wqp.get('.panel-count').text()).toBe('1/2')
+  expect(wqp.find('.queue-progress').exists()).toBe(false)
+  wqp.unmount()
+})
+
+it('gates SleepTimerPanel end-of-queue by queueLength in PlayerView and deterministically finishes queue in useWebPlayerPage (Sprint 8 UXO #3)', async () => {
+  // 1. PlayerView forwards queueLength to SleepTimerPanel (hidden for 1 item, shown for >= 2 items)
+  const view = mount(PlayerView, {
+    props: {
+      ...props,
+      embedded: true,
+      queueItems: [
+        { videoId: 'BV1a', partId: 'p1', title: 'A', authorName: 'UP', durationMs: 60_000 },
+      ],
+      currentQueueIndex: 0,
+    },
+    global: { stubs: { WebVideoSurface: true } },
+  })
+  await view.get('[aria-label="播放器设置"]').trigger('click')
+  await view.get('[aria-label="定时关闭"]').trigger('click')
+  expect(view.text()).not.toContain('播完当前队列停止')
+
+  await view.setProps({
+    queueItems: [
+      { videoId: 'BV1a', partId: 'p1', title: 'A', authorName: 'UP', durationMs: 60_000 },
+      { videoId: 'BV1b', partId: 'p2', title: 'B', authorName: 'UP', durationMs: 60_000 },
+    ],
+  })
+  expect(view.text()).toContain('播完当前队列停止')
+  view.unmount()
+
+  // 2. useWebPlayerPage deterministic end-of-queue: suppresses radio refill, advances track 0 -> track 1 even when autoNext=false & playMode=loop, then stops at track 1!
+  vi.useFakeTimers()
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  const playerStore = usePlayerStore(pinia)
+  const queueStore = useQueueStore(pinia)
+  const settingsStore = useSettingsStore(pinia)
+  const subtitlesStore = useSubtitlesStore(pinia)
+
+  playerStore.replace({
+    sessionId: 's-eoq',
+    videoId: 'BV1t1',
+    partId: 'p1',
+    title: 'Track 1',
+    authorName: 'UP',
+    durationMs: 60_000,
+    positionMs: 59_000,
+    playing: true,
+    quality: 80,
+  })
+  queueStore.startRadio(
+    { videoId: 'BV1t1', partId: 'p1', title: 'Track 1', authorName: 'UP', durationMs: 60_000 },
+    [{ videoId: 'BV1t2', partId: 'p2', title: 'Track 2', authorName: 'UP', durationMs: 60_000 }],
+  )
+  queueStore.setPlayMode('loop')
+  queueStore.setAutoNext(false)
+
+  let snap: Record<string, unknown> = {
+    state: 'playing',
+    desired: 'playing',
+    epoch: 1,
+    graphRevision: 0,
+    positionMs: 59_000,
+    durationMs: 60_000,
+    volume: 1,
+    rate: 1,
+    nodes: [],
+    edges: null,
+    error: null,
+  }
+  const relatedSpy = vi.fn().mockResolvedValue([])
+  const playSpy = vi.fn(async () => snap)
+  const seekSpy = vi.fn(async (ms: number) => ({ ...snap, positionMs: ms }))
+  const player = {
+    fullscreen: vi.fn(async (fullscreen: boolean) => ({ fullscreen })),
+    graph: async () => ({ nodes: [], edges: null }),
+    attachVideo: async () => {},
+    detachVideo: async () => {},
+    pause: async () => ({ ...snap, state: 'paused', desired: 'paused' }),
+    open: async () => ({ ...snap, state: 'paused', desired: 'paused' }),
+    play: playSpy,
+    seek: seekSpy,
+    snapshot: vi.fn(async () => snap),
+    stop: async () => ({ ...snap, state: 'idle', desired: 'paused' }),
+    setVolume: async (v: number) => ({ ...snap, volume: v }),
+  }
+  const onNavigateVideo = vi.fn()
+  let page!: ReturnType<typeof useWebPlayerPage>
+
+  const host = mount(
+    defineComponent({
+      setup() {
+        page = useWebPlayerPage(
+          { player, catalog: { related: relatedSpy } } as unknown as NativeServices,
+          { onNavigateVideo },
+        )
+        return () => h('div')
+      },
+    }),
+    { global: { plugins: [pinia] } },
+  )
+
+  try {
+    await vi.advanceTimersByTimeAsync(1)
+    relatedSpy.mockClear()
+
+    // Activate end-of-queue -> suppresses radio refill
+    page.actions.selectSleepPreset('end-of-queue')
+    expect(page.vm.value.sleepMode).toBe('end-of-queue')
+    await vi.advanceTimersByTimeAsync(100)
+    expect(relatedSpy).not.toHaveBeenCalled()
+
+    // Track 0 ends -> advances deterministically to Track 1 even though autoNext=false & playMode=loop
+    snap = { ...snap, state: 'ended', epoch: 2, positionMs: 60_000 }
+    await vi.advanceTimersByTimeAsync(100)
+    expect(queueStore.currentIndex).toBe(1)
+    expect(onNavigateVideo).toHaveBeenCalledWith('BV1t2', expect.objectContaining({ partId: 'p2' }))
+    expect(page.vm.value.sleepMode).toBe('end-of-queue')
+    expect(relatedSpy).not.toHaveBeenCalled()
+
+    // Track 1 (last track) ends -> intercepts BEFORE loop replay, pauses cleanly, resets sleepMode to off
+    playSpy.mockClear()
+    onNavigateVideo.mockClear()
+    snap = { ...snap, state: 'ended', epoch: 3, positionMs: 60_000 }
+    await vi.advanceTimersByTimeAsync(100)
+    expect(page.vm.value.sleepMode).toBe('off')
+    expect(page.vm.value.desiredPlaying).toBe(false)
+    expect(playSpy).not.toHaveBeenCalled()
+    expect(onNavigateVideo).not.toHaveBeenCalled()
+
+    // Bonus check: toggleCueLoop honors subtitlesStore.offsetMs (+500ms shifts [4000,7000] -> [4300,7700])
+    settingsStore.setSwitch('showSubtitles', true)
+    subtitlesStore.setOffsetMs(500)
+    page.actions.toggleCueLoop({ index: 0, fromMs: 4_000, toMs: 7_000, text: '副歌' })
+    expect(page.vm.value.loopA).toBe(4_300)
+    expect(page.vm.value.loopB).toBe(7_700)
+  } finally {
+    host.unmount()
+    vi.useRealTimers()
+  }
 })

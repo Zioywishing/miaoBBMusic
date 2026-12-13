@@ -1900,6 +1900,8 @@ impl BilibiliClient {
             ("media_id", folder_id.to_string()),
             ("pn", page.to_string()),
             ("ps", page_size.to_string()),
+            ("order", "mtime".to_owned()),
+            ("type", "0".to_owned()),
             ("platform", "web".to_owned()),
         ];
         if let Some(kw) = keyword.map(str::trim).filter(|kw| !kw.is_empty()) {

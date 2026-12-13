@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { Check } from '@lucide/vue'
 import type { SleepTimerMode, SleepTimerPreset } from '@/stores/sleepTimer'
 
-const PRESETS: ReadonlyArray<{ value: SleepTimerPreset; label: string }> = [
+const BASE_PRESETS: ReadonlyArray<{ value: SleepTimerPreset; label: string }> = [
   { value: 0, label: '关闭' },
   { value: 15, label: '15 分钟' },
   { value: 30, label: '30 分钟' },
@@ -11,16 +12,32 @@ const PRESETS: ReadonlyArray<{ value: SleepTimerPreset; label: string }> = [
   { value: 'end-of-track', label: '播完当前视频停止' },
 ]
 
-defineProps<{
-  mode: SleepTimerMode
-  preset: SleepTimerPreset
-  formattedRemaining: string
-  fading: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    mode: SleepTimerMode
+    preset: SleepTimerPreset
+    formattedRemaining: string
+    fading: boolean
+    queueLength?: number
+  }>(),
+  {
+    queueLength: 0,
+  },
+)
 
 const emit = defineEmits<{
   select: [preset: SleepTimerPreset]
 }>()
+
+const visiblePresets = computed(() => {
+  if (props.queueLength > 1 || props.preset === 'end-of-queue') {
+    return [
+      ...BASE_PRESETS,
+      { value: 'end-of-queue' as const, label: '播完当前队列停止' },
+    ]
+  }
+  return BASE_PRESETS
+})
 </script>
 
 <template>
@@ -29,6 +46,7 @@ const emit = defineEmits<{
       <span class="sleep-status-text">
         <template v-if="fading">音量渐弱中，即将暂停…</template>
         <template v-else-if="mode === 'end-of-track'">当前视频播完后自动停止</template>
+        <template v-else-if="mode === 'end-of-queue'">当前队列播完后自动停止</template>
         <template v-else>将在 {{ formattedRemaining }} 后渐弱暂停</template>
       </span>
       <button type="button" class="sleep-cancel-btn" @click="emit('select', 0)">
@@ -38,7 +56,7 @@ const emit = defineEmits<{
 
     <div class="sleep-option-list" role="radiogroup" aria-label="定时关闭预设">
       <button
-        v-for="item in PRESETS"
+        v-for="item in visiblePresets"
         :key="String(item.value)"
         type="button"
         class="sleep-option"
@@ -94,6 +112,11 @@ const emit = defineEmits<{
   color: var(--ink);
 }
 
+.sleep-cancel-btn:active:not(:disabled) {
+  background: var(--soft);
+  opacity: 0.78;
+}
+
 .sleep-option-list {
   display: grid;
 }
@@ -122,6 +145,11 @@ const emit = defineEmits<{
   color: var(--ink);
 }
 
+.sleep-option:active:not(:disabled) {
+  background: var(--soft);
+  opacity: 0.78;
+}
+
 .sleep-option.active {
   color: var(--ink);
   font-weight: 600;
@@ -137,5 +165,11 @@ const emit = defineEmits<{
   width: 1rem;
   height: 1rem;
   flex-shrink: 0;
+}
+
+@media (max-width: 600px) {
+  .sleep-cancel-btn {
+    min-height: 2.75rem;
+  }
 }
 </style>

@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 
-export type SleepTimerMode = 'off' | 'countdown' | 'end-of-track'
-export type SleepTimerPreset = 0 | 15 | 30 | 45 | 60 | 'end-of-track'
+export type SleepTimerMode = 'off' | 'countdown' | 'end-of-track' | 'end-of-queue'
+export type SleepTimerPreset = 0 | 15 | 30 | 45 | 60 | 'end-of-track' | 'end-of-queue'
 
 export interface SleepTimerState {
   mode: SleepTimerMode
@@ -32,6 +32,7 @@ export const useSleepTimerStore = defineStore('sleepTimer', {
     isActive: (state): boolean => state.mode !== 'off',
     formattedRemaining: (state): string => {
       if (state.mode === 'end-of-track') return '本曲后停'
+      if (state.mode === 'end-of-queue') return '队列后停'
       if (state.mode === 'countdown') return formatRemaining(state.remainingMs)
       return ''
     },
@@ -49,6 +50,14 @@ export const useSleepTimerStore = defineStore('sleepTimer', {
     startEndOfTrack() {
       this.mode = 'end-of-track'
       this.preset = 'end-of-track'
+      this.endsAtMs = null
+      this.remainingMs = 0
+      this.fading = false
+      this.savedVolume = null
+    },
+    startEndOfQueue() {
+      this.mode = 'end-of-queue'
+      this.preset = 'end-of-queue'
       this.endsAtMs = null
       this.remainingMs = 0
       this.fading = false

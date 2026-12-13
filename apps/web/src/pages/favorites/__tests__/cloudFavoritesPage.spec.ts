@@ -332,3 +332,201 @@ describe('Local Favorites Portability (UXO #1 Root Popover + M3U8/JSON)', () => 
     expect(page.vm.value.message).toContain('格式无效')
   })
 })
+
+
+describe('Sprint 8 Large Favorites Search, Sort & 100% Pure Covers (UXO #5)', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+  })
+
+  it('hides cloud search bar below 12 items, shows & preserves it on >= 12 folders including 0-hit queries, and supersedes stale requests', async () => {
+    vi.useFakeTimers()
+    try {
+      const services = await setup()
+      const page = useCloudFavoritesPage(services, vi.fn())
+      await page.actions.loadFolders()
+
+      // Small folder (默认收藏夹 has 4 items) -> 0 DOM search bar
+      expect(page.vm.value.showSearch).toBe(false)
+      const smallWrapper = mount(CloudFavoritesView, {
+        props: { model: page.vm.value, loadMoreTrigger: () => undefined },
+      })
+      expect(smallWrapper.find('[data-testid="cloud-fav-search"]').exists()).toBe(false)
+      smallWrapper.unmount()
+
+      // Large folder (现场音乐精选 has 16 items >= 12) -> shows search bar
+      const largeFolder = page.vm.value.folders.find((f) => f.title === '现场音乐精选')!
+      expect(largeFolder.mediaCount).toBeGreaterThanOrEqual(15)
+      await page.actions.selectFolder(largeFolder.id)
+      expect(page.vm.value.showSearch).toBe(true)
+      expect(page.vm.value.videos.length).toBeGreaterThanOrEqual(15)
+
+      // Search with keyword narrows results WITHOUT overwriting folder.mediaCount
+      page.actions.setSearchQuery('红豆')
+      await vi.advanceTimersByTimeAsync(260)
+      expect(page.vm.value.videos).toHaveLength(1)
+      expect(page.vm.value.videos[0]!.title).toContain('红豆')
+      expect(page.vm.value.selectedFolder!.mediaCount).toBe(16)
+      expect(page.vm.value.showSearch).toBe(true)
+
+      // 0-hit search STILL keeps search bar mounted (no threshold flicker!)
+      page.actions.setSearchQuery('绝对不存在的关键词XYZ')
+      await vi.advanceTimersByTimeAsync(260)
+      expect(page.vm.value.videos).toHaveLength(0)
+      expect(page.vm.value.resourcesStatus).toBe('empty')
+      expect(page.vm.value.showSearch).toBe(true)
+      expect(page.vm.value.selectedFolder!.mediaCount).toBe(16)
+
+      // Escape clears non-empty search & stops propagation; Escape on empty bubbles
+      const searchWrapper = mount(CloudFavoritesView, {
+        props: { model: page.vm.value, loadMoreTrigger: () => undefined },
+      })
+      expect(searchWrapper.find('[data-testid="cloud-fav-search"]').exists()).toBe(true)
+      expect(searchWrapper.text()).toContain('未找到包含「绝对不存在的关键词XYZ」的收藏视频')
+      const input = searchWrapper.get('[data-testid="cloud-fav-search"] input')
+      await input.trigger('keydown', { key: 'Escape' })
+      expect(searchWrapper.emitted('clearSearch')).toHaveLength(1)
+      searchWrapper.unmount()
+
+      // Superseding race guard: slow search "A" resolves AFTER fast search "B" -> "B" wins!
+      let resolveSlow!: (value: Awaited<ReturnType<typeof services.cloudFavorites.resources>>) => void
+      const slowPromise = new Promise<Awaited<ReturnType<typeof services.cloudFavorites.resources>>>((resolve) => {
+        resolveSlow = resolve
+      })
+      const spy = vi.spyOn(services.cloudFavorites, 'resources')
+        .mockReturnValueOnce(slowPromise)
+        .mockResolvedValueOnce({
+          folderId: largeFolder.id,
+          title: largeFolder.title,
+          coverId: null,
+          mediaCount: 1,
+          page: 1,
+          pageSize: 20,
+          hasMore: false,
+          items: [
+            { videoId: 'video-14', bvid: 'BV1MOCK014', title: '稻香 · 吉他弹唱', authorName: '城市留声机', durationMs: 224_000, plays: 100, coverId: 'c2', tone: 'pink', invalid: false },
+          ],
+        })
+
+      page.actions.setSearchQuery('A')
+      await vi.advanceTimersByTimeAsync(260)
+      page.actions.setSearchQuery('稻香')
+      await vi.advanceTimersByTimeAsync(260)
+      expect(page.vm.value.videos).toHaveLength(1)
+      expect(page.vm.value.videos[0]!.title).toContain('稻香')
+
+      // Now stale slow "A" resolves — MUST be ignored!
+      resolveSlow({
+        folderId: largeFolder.id,
+        title: largeFolder.title,
+        coverId: null,
+        mediaCount: 1,
+        page: 1,
+        pageSize: 20,
+        hasMore: false,
+        items: [
+          { videoId: 'video-99', bvid: 'BV1STALE', title: '过期结果', authorName: '旧', durationMs: 100_000, plays: 1, coverId: 'c1', tone: 'blue', invalid: false },
+        ],
+      })
+      await Promise.resolve()
+      expect(page.vm.value.videos[0]!.title).toContain('稻香')
+      expect(spy).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('gates local favorites search+sort at >= 12 items, sorts non-mutatingly, and removes cover delete overlay for 100% pure covers', async () => {
+    const services = await setup()
+    const favoriteStore = useFavoriteStore()
+    const page = useFavoritesPage(services, vi.fn())
+
+    // Small folder (< 12) -> 0 DOM controls & 0 cover .remove-video buttons
+    expect(page.vm.value.showLocalControls).toBe(false)
+    const smallView = mount(FavoritesPageView, {
+      props: {
+        tree: page.vm.value.tree,
+        selectedNode: page.vm.value.selectedNode,
+        selectedVideos: page.vm.value.selectedVideos,
+        selectedNodeId: page.vm.value.selectedNodeId,
+        totalVideoCount: page.vm.value.totalVideoCount,
+        showLocalControls: page.vm.value.showLocalControls,
+        localQuery: page.vm.value.localQuery,
+        localSort: page.vm.value.localSort,
+        dialogOpen: false,
+        dialogMode: 'create',
+        deleteDialogOpen: false,
+        folderName: '',
+      },
+    })
+    expect(smallView.find('[data-testid="local-fav-controls"]').exists()).toBe(false)
+    expect(smallView.find('.remove-video').exists()).toBe(false)
+    smallView.unmount()
+
+    // Populate >= 12 videos in a local folder
+    const videoIds = Array.from({ length: 12 }, (_, idx) => `local-v-${idx + 1}`)
+    const videosList = videoIds.map((id, idx) => ({
+      videoId: id,
+      bvid: `BV1LOCAL${String(idx + 1).padStart(3, '0')}`,
+      title: idx === 0 ? '夜曲' : idx === 1 ? '安河桥' : `晴天 ${String(idx + 1).padStart(2, '0')}`,
+      authorName: idx === 0 ? '周歌手' : idx === 1 ? '安歌手' : `林歌手 ${idx}`,
+      coverId: `cover-${idx}`,
+      durationMs: (idx + 1) * 60_000,
+    }))
+    favoriteStore.replace(
+      {
+        nodeId: 'root',
+        label: '本地收藏',
+        videoIds,
+        nodes: [],
+      },
+      'rev-12',
+      videosList,
+    )
+    page.actions.selectNode('root')
+
+    expect(page.vm.value.showLocalControls).toBe(true)
+    expect(page.vm.value.selectedVideos).toHaveLength(12)
+
+    // Sort by duration (descending) without mutating underlying store videoIds order
+    page.actions.setLocalSort('duration')
+    expect(page.vm.value.selectedVideos[0]!.videoId).toBe('local-v-12')
+    expect(favoriteStore.tree.videoIds[0]).toBe('local-v-1')
+
+    // Sort by title (zh-CN collation: 安河桥 < 晴天 < 夜曲)
+    page.actions.setLocalSort('title')
+    expect(page.vm.value.selectedVideos[0]!.title).toBe('安河桥')
+    expect(page.vm.value.selectedVideos.at(-1)!.title).toBe('夜曲')
+
+    // Sort by author (zh-CN collation: 安歌手 < 林歌手 < 周歌手)
+    page.actions.setLocalSort('author')
+    expect(page.vm.value.selectedVideos[0]!.authorName).toBe('安歌手')
+    expect(page.vm.value.selectedVideos.at(-1)!.authorName).toBe('周歌手')
+
+    // Filter by query
+    page.actions.setLocalQuery('安歌手')
+    expect(page.vm.value.selectedVideos).toHaveLength(1)
+    expect(page.vm.value.selectedVideos[0]!.videoId).toBe('local-v-2')
+    expect(page.vm.value.showLocalControls).toBe(true)
+
+    const largeView = mount(FavoritesPageView, {
+      props: {
+        tree: page.vm.value.tree,
+        selectedNode: page.vm.value.selectedNode,
+        selectedVideos: page.vm.value.selectedVideos,
+        selectedNodeId: page.vm.value.selectedNodeId,
+        totalVideoCount: page.vm.value.totalVideoCount,
+        showLocalControls: page.vm.value.showLocalControls,
+        localQuery: page.vm.value.localQuery,
+        localSort: page.vm.value.localSort,
+        dialogOpen: false,
+        dialogMode: 'create',
+        deleteDialogOpen: false,
+        folderName: '',
+      },
+    })
+    expect(largeView.find('[data-testid="local-fav-controls"]').exists()).toBe(true)
+    expect(largeView.find('.remove-video').exists()).toBe(false)
+    largeView.unmount()
+  })
+})

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch, watchEffect } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, watchEffect } from 'vue'
 import { RouterView, useRoute, useRouter } from 'vue-router'
 import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
 import { useMobileNavigation } from '@/app/navigation/useMobileNavigation'
@@ -9,6 +9,7 @@ import CommandPalette from '@/components/command/CommandPalette.vue'
 import MediaPlayer from '@/components/media/MediaPlayer.vue'
 import MiniPlayerBar from '@/components/media/MiniPlayerBar.vue'
 import VideoTileContextMenu from '@/components/media/VideoTileContextMenu.vue'
+import ShortcutHelpDialog from '@/components/player/ShortcutHelpDialog.vue'
 import { UiSpinner } from '@/components/ui'
 import { useQueuePersistence } from '@/composables/useQueuePersistence'
 import { useServices } from '@/services/context'
@@ -335,6 +336,8 @@ function handleSelectSleepTimer(preset: SleepTimerPreset) {
     sleepTimer.cancel()
   } else if (preset === 'end-of-track') {
     sleepTimer.startEndOfTrack()
+  } else if (preset === 'end-of-queue') {
+    sleepTimer.startEndOfQueue()
   } else {
     sleepTimer.startCountdown(preset)
   }
@@ -346,6 +349,28 @@ function handleOpenPlugins() {
     return
   }
   void router.push('/plugins')
+}
+
+const shortcutHelpOpen = ref(false)
+
+function handleOpenShortcuts() {
+  if (player.desktopMiniMode) {
+    if (playerBridge.value?.toggleMiniMode) {
+      void playerBridge.value.toggleMiniMode()
+    } else {
+      return
+    }
+  }
+  if (player.commandPaletteOpen) {
+    player.setCommandPaletteOpen(false)
+  }
+  void nextTick(() => {
+    shortcutHelpOpen.value = true
+  })
+}
+
+function onOpenShortcutsEvent() {
+  handleOpenShortcuts()
 }
 
 // UXO #2: Disabling enableMiniPlayer while off the active Watch Page immediately stops background playback & cancels any fading sleep timer (0 zombie audio).
@@ -380,6 +405,9 @@ watch(
     if (mini && player.commandPaletteOpen) {
       player.setCommandPaletteOpen(false)
     }
+    if (mini && shortcutHelpOpen.value) {
+      shortcutHelpOpen.value = false
+    }
   },
 )
 
@@ -388,7 +416,13 @@ watchEffect(() => {
   document.documentElement.dataset.appearance = settings.settings.themeMode ?? (settings.settings.followSystem ? 'system' : 'light')
 })
 void bootstrap.start().catch(() => undefined)
-onBeforeUnmount(bootstrap.stop)
+onMounted(() => {
+  window.addEventListener('miaomusic:open-shortcuts', onOpenShortcutsEvent)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('miaomusic:open-shortcuts', onOpenShortcutsEvent)
+  bootstrap.stop()
+})
 </script>
 
 <template>
@@ -474,7 +508,12 @@ onBeforeUnmount(bootstrap.stop)
       :on-toggle-subtitles="handleToggleSubtitles"
       :on-select-sleep-timer="handleSelectSleepTimer"
       :on-open-plugins="handleOpenPlugins"
+      :on-open-shortcuts="handleOpenShortcuts"
     />
+
+    <Transition name="dialog-motion">
+      <ShortcutHelpDialog v-if="shortcutHelpOpen" @close="shortcutHelpOpen = false" />
+    </Transition>
 
     <VideoTileContextMenu />
 

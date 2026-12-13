@@ -1,24 +1,43 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { Folder, ListPlus, MoreHorizontal, Play, Plus, Trash2 } from '@lucide/vue'
+import { Folder, ListPlus, MoreHorizontal, Play, Plus, Search, X } from '@lucide/vue'
 import VideoTile from '@/components/media/VideoTile.vue'
 import ModalDialog from '@/components/ModalDialog.vue'
 import { UiButton, UiIconButton, UiPopover, UiSelect, UiTextField } from '@/components/ui'
-import type { FavoriteNodeView, FavoriteVideoView } from '@/pages/favorites/types'
+import type { FavoriteNodeView, FavoriteVideoView, LocalFavoriteSortKey } from '@/pages/favorites/types'
 
-const props = defineProps<{
-  tree: FavoriteNodeView
-  selectedNode: FavoriteNodeView | null
-  selectedVideos: FavoriteVideoView[]
-  selectedNodeId: string
-  dialogOpen: boolean
-  dialogMode: 'create' | 'rename'
-  deleteDialogOpen: boolean
-  folderName: string
-  pending?: string
-  message?: string
-  notice?: string
-}>()
+const LOCAL_SORT_ITEMS: Array<{ value: LocalFavoriteSortKey; label: string }> = [
+  { value: 'added', label: '默认顺序' },
+  { value: 'title', label: '标题' },
+  { value: 'author', label: 'UP 主' },
+  { value: 'duration', label: '时长' },
+]
+
+const props = withDefaults(
+  defineProps<{
+    tree: FavoriteNodeView
+    selectedNode: FavoriteNodeView | null
+    selectedVideos: FavoriteVideoView[]
+    selectedNodeId: string
+    totalVideoCount?: number
+    showLocalControls?: boolean
+    localQuery?: string
+    localSort?: LocalFavoriteSortKey
+    dialogOpen: boolean
+    dialogMode: 'create' | 'rename'
+    deleteDialogOpen: boolean
+    folderName: string
+    pending?: string
+    message?: string
+    notice?: string
+  }>(),
+  {
+    totalVideoCount: undefined,
+    showLocalControls: undefined,
+    localQuery: '',
+    localSort: 'added',
+  },
+)
 
 const emit = defineEmits<{
   select: [nodeId: string]
@@ -37,6 +56,9 @@ const emit = defineEmits<{
   exportM3u8: []
   exportJson: []
   importJson: []
+  localQueryChange: [value: string]
+  clearLocalQuery: []
+  localSortChange: [value: LocalFavoriteSortKey]
 }>()
 
 function flatten(node: FavoriteNodeView, path = ''): { id: string; label: string }[] {
@@ -45,6 +67,25 @@ function flatten(node: FavoriteNodeView, path = ''): { id: string; label: string
 }
 
 const folders = computed(() => flatten(props.tree))
+const rawCount = computed(() => props.totalVideoCount ?? props.selectedVideos.length)
+const controlsVisible = computed(
+  () => props.showLocalControls ?? (rawCount.value >= 12 || props.localQuery.trim().length > 0),
+)
+
+function onSortChange(value: string | number) {
+  const next = String(value)
+  if (next === 'title' || next === 'author' || next === 'duration' || next === 'added') {
+    emit('localSortChange', next)
+  }
+}
+
+function onSearchEscape(event: KeyboardEvent) {
+  if (props.localQuery) {
+    event.preventDefault()
+    event.stopPropagation()
+    emit('clearLocalQuery')
+  }
+}
 </script>
 
 <template>
@@ -61,7 +102,7 @@ const folders = computed(() => flatten(props.tree))
       />
 
       <div class="folder-tools">
-        <template v-if="selectedVideos.length">
+        <template v-if="rawCount > 0">
           <UiButton class="primary queue-action" @click="emit('playAll')">
             <Play />
             <span>播放全部</span>
@@ -76,7 +117,7 @@ const folders = computed(() => flatten(props.tree))
           <template #trigger><MoreHorizontal /></template>
           <UiButton v-if="selectedNodeId !== tree.nodeId" aria-label="重命名收藏夹" @click="emit('openRename')">重命名</UiButton>
           <UiButton v-if="selectedNodeId !== tree.nodeId" aria-label="删除收藏夹" @click="emit('openDelete')">删除</UiButton>
-          <UiButton aria-label="导出当前歌单" :disabled="!!pending || !selectedVideos.length" @click="emit('exportM3u8')">导出当前歌单 (.m3u8)</UiButton>
+          <UiButton aria-label="导出当前歌单" :disabled="!!pending || rawCount === 0" @click="emit('exportM3u8')">导出当前歌单 (.m3u8)</UiButton>
           <UiButton aria-label="导出全部备份" :disabled="!!pending" @click="emit('exportJson')">导出全部备份 (.json)</UiButton>
           <UiButton aria-label="导入备份" :disabled="!!pending" @click="emit('importJson')">导入备份 (.json)</UiButton>
         </UiPopover>
@@ -86,6 +127,35 @@ const folders = computed(() => flatten(props.tree))
         </UiIconButton>
       </div>
     </header>
+
+    <div v-if="controlsVisible" class="local-filter-row" data-testid="local-fav-controls">
+      <Search class="filter-icon" aria-hidden="true" />
+      <input
+        type="search"
+        class="filter-input"
+        aria-label="筛选当前收藏夹"
+        placeholder="搜收藏夹…"
+        :value="localQuery"
+        @input="emit('localQueryChange', ($event.target as HTMLInputElement).value)"
+        @keydown.escape="onSearchEscape"
+      />
+      <button
+        v-if="localQuery"
+        type="button"
+        class="filter-clear-btn"
+        aria-label="清除筛选"
+        @click="emit('clearLocalQuery')"
+      >
+        <X aria-hidden="true" />
+      </button>
+      <UiSelect
+        class="local-sort-select"
+        aria-label="排序方式"
+        :model-value="localSort"
+        :items="LOCAL_SORT_ITEMS"
+        @change="onSortChange"
+      />
+    </div>
 
     <div v-if="selectedNode?.nodes.length" class="child-folders">
       <UiButton
@@ -106,19 +176,12 @@ const folders = computed(() => flatten(props.tree))
         menu-remove-label="从收藏夹移除"
         @open="emit('openVideo', $event)"
         @menu-remove="emit('removeVideo', video.videoId)"
-      >
-        <template #actions>
-          <UiButton
-            class="remove-video"
-            :loading="pending === `remove:${video.videoId}`"
-            :disabled="!!pending"
-            :aria-label="`从收藏夹移除 ${video.title}`"
-            @click="emit('removeVideo', video.videoId)"
-          >
-            <Trash2 v-if="pending !== `remove:${video.videoId}`" />
-          </UiButton>
-        </template>
-      </VideoTile>
+      />
+    </div>
+
+    <div v-else-if="localQuery.trim().length > 0" class="empty-state">
+      <p>当前收藏夹中没有匹配「{{ localQuery.trim() }}」的视频</p>
+      <UiButton class="text-button clear-filter-link" @click="emit('clearLocalQuery')">清除筛选</UiButton>
     </div>
 
     <div v-else-if="!selectedNode?.nodes.length" class="empty-state">这个收藏夹还是空的</div>
@@ -148,7 +211,7 @@ const folders = computed(() => flatten(props.tree))
               :loading="pending === 'folder'"
               :disabled="!folderName.trim()"
             >
-              {{ dialogMode === 'rename' ? '保存' : '创建' }}
+              保存
             </UiButton>
           </div>
         </form>
@@ -186,7 +249,7 @@ const folders = computed(() => flatten(props.tree))
   justify-content: space-between;
   gap: .75rem 1rem;
   padding-bottom: .75rem;
-  margin-bottom: 1.75rem;
+  margin-bottom: 1.5rem;
   border-bottom: 1px solid var(--line);
 }
 
@@ -228,6 +291,100 @@ const folders = computed(() => flatten(props.tree))
   height: .95rem;
 }
 
+.local-filter-row {
+  display: flex;
+  align-items: center;
+  gap: .35rem;
+  margin-bottom: 1.5rem;
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+  transition: border-color var(--motion-duration) var(--motion-easing);
+}
+
+.local-filter-row:focus-within {
+  border-bottom-color: var(--ink);
+}
+
+.filter-icon {
+  width: .95rem;
+  height: .95rem;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.filter-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 2.5rem;
+  padding: .35rem 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: .84rem;
+  outline: none;
+}
+
+.filter-input::placeholder {
+  color: var(--muted);
+}
+
+.filter-input::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.filter-clear-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.5rem;
+  min-width: 2.5rem;
+  min-height: 2.5rem;
+  padding: 0;
+  border: 0;
+  border-radius: .25rem;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.filter-clear-btn:hover {
+  color: var(--ink);
+  background: var(--soft);
+}
+
+.filter-clear-btn:active:not(:disabled) {
+  background: var(--soft);
+  opacity: .78;
+}
+
+.filter-clear-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.filter-clear-btn svg {
+  width: .9rem;
+  height: .9rem;
+}
+
+.local-sort-select {
+  flex-shrink: 0;
+  font-size: .8rem;
+  color: var(--muted);
+}
+
+.clear-filter-link {
+  margin-top: .5rem;
+  min-height: 2.5rem;
+  font-size: .82rem;
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: .25rem;
+}
+
 .child-folders {
   display: flex;
   flex-wrap: wrap;
@@ -262,42 +419,6 @@ const folders = computed(() => flatten(props.tree))
   overflow-clip-margin: 6px;
 }
 
-.remove-video {
-  width: 2.5rem;
-  min-width: 2.5rem;
-  min-height: 2.5rem;
-  padding: .5rem;
-  background: var(--surface);
-  background: color-mix(in srgb, var(--surface) 90%, transparent);
-  color: var(--ink);
-  border: 0;
-  opacity: 0;
-  transition: opacity var(--motion-duration) var(--motion-easing), background var(--motion-duration) var(--motion-easing);
-}
-
-:deep(.video-tile:hover) .remove-video,
-:deep(.video-tile:focus-within) .remove-video,
-.remove-video:focus-visible {
-  opacity: 1;
-}
-
-.remove-video svg {
-  width: 1rem;
-  height: 1rem;
-}
-
-@media (hover: none), (pointer: coarse), (max-width: 600px) {
-  .remove-video {
-    opacity: .82;
-  }
-
-  .remove-video:hover,
-  .remove-video:focus-visible,
-  .remove-video:active {
-    opacity: 1;
-  }
-}
-
 .name-field {
   display: grid;
   gap: .5rem;
@@ -318,8 +439,16 @@ const folders = computed(() => flatten(props.tree))
 
 @media (max-width: 600px) {
   .queue-action,
-  .ghost-action {
+  .ghost-action,
+  .filter-input,
+  .filter-clear-btn,
+  .clear-filter-link {
     min-height: 2.75rem;
+  }
+
+  .filter-clear-btn {
+    width: 2.75rem;
+    min-width: 2.75rem;
   }
 
   .favorites-grid {
@@ -331,16 +460,12 @@ const folders = computed(() => flatten(props.tree))
     contain-intrinsic-size: auto 5.5rem;
   }
 
-  .remove-video {
-    width: 2.75rem;
-    min-width: 2.75rem;
-    min-height: 2.75rem;
-    background: var(--surface);
-    color: var(--ink);
+  .folder-toolbar {
+    margin-bottom: 1.15rem;
   }
 
-  .folder-toolbar {
-    margin-bottom: 1.25rem;
+  .local-filter-row {
+    margin-bottom: 1.15rem;
   }
 }
 </style>

@@ -375,6 +375,7 @@ onBeforeUnmount(removeBack)
               :preset="sleepTimerPreset"
               :formatted-remaining="sleepTimerFormatted"
               :fading="sleepTimerFading"
+              :queue-length="queueItems.length"
               @select="emit('selectSleepTimer', $event)"
             />
           </div>

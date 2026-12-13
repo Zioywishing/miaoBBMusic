@@ -9,6 +9,7 @@ import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
 import CommandPalette from '@/components/command/CommandPalette.vue'
 import { buildCommandItems, filterCommands } from '@/components/command/commandRegistry'
 import MiniPlayerBar from '@/components/media/MiniPlayerBar.vue'
+import ShortcutHelpDialog from '@/components/player/ShortcutHelpDialog.vue'
 import { EditorialTabs } from '@/components/ui'
 import { SERVICES_KEY } from '@/services/context'
 import { NativeServices } from '@/services/NativeServices'
@@ -312,5 +313,50 @@ describe('CommandPalette, EditorialTabs & MiniPlayerBar v2', () => {
     expect(chartItems[0]!.id).toBe('nav:chart-music')
     chartItems[0]!.run()
     expect(navigated[1]).toEqual({ path: '/home', query: { category: 'rank_music' } })
+  })
+
+  it('exposes truthful ShortcutHelpDialog via CommandPalette and closes cleanly on Escape (UXO #4)', async () => {
+    const openShortcuts = vi.fn()
+    const items = filterCommands(
+      buildCommandItems({
+        query: '快捷键',
+        currentPath: '/home',
+        themeMode: 'light',
+        hasSession: false,
+        playing: false,
+        canNext: false,
+        audioFocusMode: false,
+        danmakuEnabled: false,
+        subtitleEnabled: false,
+        sleepTimerMode: 'off',
+        sleepTimerFormatted: '',
+        navigate: vi.fn(),
+        setThemeMode: vi.fn(),
+        togglePlayback: vi.fn(),
+        playNext: vi.fn(),
+        toggleAudioFocus: vi.fn(),
+        toggleDanmaku: vi.fn(),
+        toggleSubtitles: vi.fn(),
+        selectSleepTimer: vi.fn(),
+        openPlugins: vi.fn(),
+        openShortcuts,
+      }),
+      '快捷键',
+    )
+    expect(items[0]!.id).toBe('help:shortcuts')
+    items[0]!.run()
+    expect(openShortcuts).toHaveBeenCalledTimes(1)
+
+    const dialog = mount(ShortcutHelpDialog, { attachTo: document.body })
+    expect(dialog.text()).toContain('播放控制')
+    expect(dialog.text()).toContain('唱练与队列')
+    expect(dialog.text()).toContain('导航与效率')
+    expect(dialog.text()).toContain('桌面端小窗置顶')
+    expect(dialog.text()).toContain('调整队列顺序')
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }))
+    await nextTick()
+    expect(dialog.emitted('close')).toHaveLength(1)
+    dialog.unmount()
   })
 })

@@ -10,6 +10,10 @@ export interface SleepTimerControllerOptions {
   notify: (message: string) => void
 }
 
+export interface SleepTimerTrackEndedContext {
+  isLastInQueue?: boolean
+}
+
 const FADE_WINDOW_MS = 5_000
 
 export function useSleepTimerController(options: SleepTimerControllerOptions) {
@@ -84,6 +88,14 @@ export function useSleepTimerController(options: SleepTimerControllerOptions) {
       options.notify('已设定：播完当前后暂停')
       return
     }
+    if (preset === 'end-of-queue') {
+      store.startEndOfQueue()
+      if (restoreVol !== null) {
+        void options.restoreVolume(restoreVol).catch(() => undefined)
+      }
+      options.notify('已设定：播完当前队列后暂停')
+      return
+    }
     store.startCountdown(preset)
     if (restoreVol !== null) {
       void options.restoreVolume(restoreVol).catch(() => undefined)
@@ -98,12 +110,23 @@ export function useSleepTimerController(options: SleepTimerControllerOptions) {
     store.cancel()
   }
 
-  function handleTrackEnded(): boolean {
-    if (store.mode !== 'end-of-track') return false
-    clearTicker()
-    store.complete()
-    options.notify('定时关闭已生效，已暂停播放')
-    return true
+  function handleTrackEnded(context?: SleepTimerTrackEndedContext): boolean {
+    if (store.mode === 'end-of-track') {
+      clearTicker()
+      store.complete()
+      options.notify('定时关闭已生效，已暂停播放')
+      return true
+    }
+    if (store.mode === 'end-of-queue') {
+      if (context?.isLastInQueue !== false) {
+        clearTicker()
+        store.complete()
+        options.notify('当前队列已播完，定时关闭已生效')
+        return true
+      }
+      return false
+    }
+    return false
   }
 
   onUnmounted(() => {
