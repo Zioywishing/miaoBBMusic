@@ -84,6 +84,7 @@ const showMiniPlayer = computed(
     !player.expanded &&
     !player.desktopMiniMode &&
     route.path !== '/login' &&
+    !route.path.startsWith('/live/') &&
     !onActiveWatchPage.value,
 )
 
@@ -101,6 +102,7 @@ const showDormantMiniPlayer = computed(
     !player.desktopMiniMode &&
     !dormantDismissed.value &&
     route.path !== '/login' &&
+    !route.path.startsWith('/live/') &&
     route.meta.mediaEntry !== true &&
     Boolean(dormantQueueItem.value),
 )
@@ -513,8 +515,8 @@ onBeforeUnmount(() => {
       <RouterView v-slot="{ Component, route: pageRoute }">
         <PageTransition>
           <KeepAlive
-            :include="['HomePage', 'FollowingPage', 'SearchPage', 'HistoryPage', 'FavoritesPage', 'SpacePage', 'MessagesPage', 'SettingsPage']"
-            :max="8"
+            :include="['HomePage', 'RankingPage', 'LivePage', 'FollowingPage', 'SearchPage', 'HistoryPage', 'FavoritesPage', 'SpacePage', 'MessagesPage', 'DownloadsPage', 'SettingsPage']"
+            :max="10"
           >
             <component
               :is="Component"

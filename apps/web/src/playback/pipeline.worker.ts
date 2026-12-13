@@ -13,6 +13,7 @@ interface ActiveDecode {
   abort: AbortController
   videoAbort?: AbortController
   videoTrack?: any
+  audioOnly?: boolean
   videoGeneration: number
   pendingVideoStart?: number
   pendingVideoSingleFrame?: boolean
@@ -181,7 +182,9 @@ function resumeVideoAt(position: number, targetEpoch?: number, nextGen?: number,
     const videoGeneration = typeof nextGen === 'number' ? nextGen : active.videoGeneration + 1
     active.videoGeneration = videoGeneration
     stopVideoLoop()
-    if (active.videoTrack && active.fail) {
+    if (active.audioOnly) {
+      post({ type: 'video-end', epoch, videoGeneration })
+    } else if (active.videoTrack && active.fail) {
       const videoAbort = new AbortController()
       active.videoAbort = videoAbort
       startVideoLoop(active.videoTrack, resumePos, epoch, active.abort.signal, videoAbort, videoGeneration, active.fail, singleFrame)
@@ -196,14 +199,22 @@ async function decode(source: any, start: number, current: number, initialVisibl
   if (typeof initialVisible === 'boolean') visible = initialVisible
   epoch = current
   const abort = new AbortController(), signal = abort.signal
-  const videoInput = mediaInput(source.videoUrl), audioInput = source.audioUrl === source.videoUrl ? videoInput : mediaInput(source.audioUrl)
-  const currentActive: ActiveDecode = { abort, videoGeneration: initialVideoGeneration, inputs: [...new Set([videoInput, audioInput])] }
+  const isAudioOnly = Boolean(source?.audioOnly) || (!source?.videoUrl && Boolean(source?.audioUrl))
+  const videoInput = isAudioOnly ? null : mediaInput(source.videoUrl)
+  const audioInput = !isAudioOnly && source.audioUrl === source.videoUrl ? videoInput! : mediaInput(source.audioUrl)
+  const inputs = [...new Set([videoInput, audioInput].filter((input): input is ReturnType<typeof mediaInput> => Boolean(input)))]
+  const currentActive: ActiveDecode = { abort, audioOnly: isAudioOnly, videoGeneration: initialVideoGeneration, inputs }
   active = currentActive
-  const [videoTrack,audioTrack]=await Promise.all([videoInput.getPrimaryVideoTrack(),audioInput.getPrimaryAudioTrack()])
+  const [videoTrack, audioTrack] = await Promise.all([
+    videoInput ? videoInput.getPrimaryVideoTrack() : Promise.resolve(null),
+    audioInput.getPrimaryAudioTrack(),
+  ])
   if (signal.aborted || active !== currentActive) return
-  if(!videoTrack)throw Error('VIDEO_TRACK_MISSING')
+  if (!isAudioOnly && !videoTrack) throw Error('VIDEO_TRACK_MISSING')
+  if (isAudioOnly && !audioTrack) throw Error('AUDIO_TRACK_MISSING')
   currentActive.videoTrack = videoTrack
-  const durations=await Promise.all([videoTrack.getDurationFromMetadata(),audioTrack?.getDurationFromMetadata()]);const duration=Math.max(...durations.map(value=>value??0))||source.durationMs/1000
+  const durations = await Promise.all([videoTrack?.getDurationFromMetadata(), audioTrack?.getDurationFromMetadata()])
+  const duration = Math.max(...durations.map(value => value ?? 0)) || source.durationMs / 1000
   if (signal.aborted || active !== currentActive) return
   post({type:'metadata',epoch:current,durationMs:duration*1000})
   const fail = (error: unknown) => { if (!signal.aborted) { post({ type: 'failure', epoch: current, error: String(error) }); stop() } }
@@ -225,7 +236,11 @@ async function decode(source: any, start: number, current: number, initialVisibl
     await delivery
     if(!signal.aborted){post({type:'audio-end',epoch:current});await Promise.all(packets)}
   })().catch(fail)
-  if (visible && !signal.aborted) {
+  if (isAudioOnly) {
+    if (!signal.aborted) {
+      post({ type: 'video-end', epoch: current, videoGeneration: currentActive.videoGeneration })
+    }
+  } else if (visible && !signal.aborted && videoTrack) {
     const videoStart = currentActive.pendingVideoStart ?? start
     const singleFrame = Boolean(currentActive.pendingVideoSingleFrame)
     currentActive.pendingVideoStart = undefined

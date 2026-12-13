@@ -13,7 +13,10 @@ import type {
   FollowingUpDto,
   FollowingVideoItemDto,
   HotSearchItemDto,
+  LiveRoomSummaryDto,
   MessageItemDto,
+  OfflineDownloadRecordDto,
+  OfflineDownloadsSnapshotDto,
   MessagesUnreadDto,
   SpaceCollectionSummaryDto,
   NativeMethod,
@@ -41,6 +44,12 @@ import type { NativeEventListener, NativeTransport } from '@/hybrid/NativeTransp
 import { DEFAULT_DANMAKU_SETTINGS } from '@/types/danmaku'
 import { MAX_BLOCKED_KEYWORDS, MAX_BLOCKED_UPS } from '@/types/blocklist'
 import { validateBlocklistPattern } from '@/utils/blocklist'
+import {
+  DEFAULT_OFFLINE_QUOTA_BYTES,
+  MAX_OFFLINE_QUOTA_BYTES,
+  MIN_OFFLINE_QUOTA_BYTES,
+} from '@/types/downloads'
+import { RANKING_BOARDS } from '@/types/ranking'
 
 interface MockNativeOptions {
   jobTickMs?: number
@@ -525,6 +534,40 @@ export class MockNativeTransport implements NativeTransport {
   #blocklist: ContentBlocklistDto = { keywords: [], ups: [] }
   #blocklistSequence = 0
   #messagesUnread: MessagesUnreadDto = { reply: 2, at: 1, like: 3, system: 1, total: 7 }
+  #livePlaySources = new Set<string>()
+  #livePlaySequence = 0
+  #downloadsQuotaBytes = DEFAULT_OFFLINE_QUOTA_BYTES
+  #downloads: OfflineDownloadRecordDto[] = [
+    {
+      id: 'dl-seed-1',
+      videoId: VIDEO_FIXTURES[0]!.id,
+      bvid: VIDEO_FIXTURES[0]!.bvid,
+      aid: VIDEO_FIXTURES[0]!.aid ?? 100_001,
+      partId: `${VIDEO_FIXTURES[0]!.id}-part-1`,
+      partTitle: '完整现场版',
+      title: VIDEO_FIXTURES[0]!.title,
+      authorName: VIDEO_FIXTURES[0]!.creator,
+      authorId: VIDEO_FIXTURES[0]!.authorId ?? null,
+      coverUrl: VIDEO_FIXTURES[0]!.coverResourceId,
+      coverResourceId: VIDEO_FIXTURES[0]!.coverResourceId,
+      durationMs: VIDEO_FIXTURES[0]!.durationMs,
+      mode: 'audio',
+      quality: 0,
+      qualityLabel: '仅音频',
+      audioQuality: 30280,
+      status: 'completed',
+      downloadedBytes: 6_400_000,
+      totalBytes: 6_400_000,
+      speedBytesPerSec: 0,
+      error: null,
+      createdAt: 1_710_000_000_000,
+      updatedAt: 1_710_000_010_000,
+      completedAt: 1_710_000_010_000,
+    },
+  ]
+  #downloadSequence = 1
+  #lastSavedBinaryFile: { filename: string; mimeType: string; bytes: number } | null = null
+  #lastReportedHeartbeat: { videoId: string; cid: number; playedTimeSec: number; ended: boolean } | null = null
 
   constructor(options: MockNativeOptions = {}) {
     this.#snapshot = {
@@ -577,6 +620,9 @@ export class MockNativeTransport implements NativeTransport {
         restoreQueueOnLaunch: false,
         showVideoChapters: false,
         showMessagesNav: false,
+        showLiveNav: false,
+        showDownloadsNav: false,
+        syncCloudHistory: true,
       },
       player: null,
       revision: '1',
@@ -663,6 +709,8 @@ export class MockNativeTransport implements NativeTransport {
         return this.#libraryImportJson(payload as NativeMethodMap['library.importJson']['request']) as NativeMethodMap[M]['response']
       case 'system.saveTextFile':
         return this.#systemSaveTextFile(payload as NativeMethodMap['system.saveTextFile']['request']) as NativeMethodMap[M]['response']
+      case 'system.saveBinaryFile':
+        return this.#systemSaveBinaryFile(payload as NativeMethodMap['system.saveBinaryFile']['request']) as NativeMethodMap[M]['response']
       case 'system.openTextFile':
         return this.#systemOpenTextFile(payload as NativeMethodMap['system.openTextFile']['request']) as NativeMethodMap[M]['response']
       case 'window.mediaKeysActive': {
@@ -682,6 +730,8 @@ export class MockNativeTransport implements NativeTransport {
         return { clearedBytes: 210_000_000 } as NativeMethodMap[M]['response']
       case 'feed.recommended':
         return this.#feedRecommended(payload as NativeMethodMap['feed.recommended']['request']) as NativeMethodMap[M]['response']
+      case 'feed.ranking':
+        return this.#feedRanking(payload as NativeMethodMap['feed.ranking']['request']) as NativeMethodMap[M]['response']
       case 'video.related':
         return this.#videoRelated(payload as NativeMethodMap['video.related']['request']) as NativeMethodMap[M]['response']
       case 'video.interact':
@@ -800,6 +850,38 @@ export class MockNativeTransport implements NativeTransport {
         return this.#historyCloudList(payload as NativeMethodMap['history.cloudList']['request']) as NativeMethodMap[M]['response']
       case 'history.cloudRemove':
         return this.#historyCloudRemove(payload as NativeMethodMap['history.cloudRemove']['request']) as NativeMethodMap[M]['response']
+      case 'history.reportProgress':
+        return this.#historyReportProgress(payload as NativeMethodMap['history.reportProgress']['request']) as NativeMethodMap[M]['response']
+      case 'live.popular':
+        return this.#livePopular(payload as NativeMethodMap['live.popular']['request']) as NativeMethodMap[M]['response']
+      case 'live.followed':
+        return this.#liveFollowed(payload as NativeMethodMap['live.followed']['request']) as NativeMethodMap[M]['response']
+      case 'live.roomDetail':
+        return this.#liveRoomDetail(payload as NativeMethodMap['live.roomDetail']['request']) as NativeMethodMap[M]['response']
+      case 'live.playInfo':
+        return this.#livePlayInfo(payload as NativeMethodMap['live.playInfo']['request']) as NativeMethodMap[M]['response']
+      case 'live.releasePlay':
+        return this.#liveReleasePlay(payload as NativeMethodMap['live.releasePlay']['request']) as NativeMethodMap[M]['response']
+      case 'live.danmuInfo':
+        return this.#liveDanmuInfo(payload as NativeMethodMap['live.danmuInfo']['request']) as NativeMethodMap[M]['response']
+      case 'live.sendDanmaku':
+        return this.#liveSendDanmaku(payload as NativeMethodMap['live.sendDanmaku']['request']) as NativeMethodMap[M]['response']
+      case 'downloads.list':
+        return this.#downloadsSnapshot() as NativeMethodMap[M]['response']
+      case 'downloads.start':
+        return this.#downloadsStart(payload as NativeMethodMap['downloads.start']['request']) as NativeMethodMap[M]['response']
+      case 'downloads.pause':
+        return this.#downloadsMutateStatus((payload as NativeMethodMap['downloads.pause']['request']).id, 'paused') as NativeMethodMap[M]['response']
+      case 'downloads.resume':
+        return this.#downloadsMutateStatus((payload as NativeMethodMap['downloads.resume']['request']).id, 'downloading') as NativeMethodMap[M]['response']
+      case 'downloads.cancel':
+        return this.#downloadsRemove((payload as NativeMethodMap['downloads.cancel']['request']).id) as NativeMethodMap[M]['response']
+      case 'downloads.remove':
+        return this.#downloadsRemove((payload as NativeMethodMap['downloads.remove']['request']).id) as NativeMethodMap[M]['response']
+      case 'downloads.clearAll':
+        return this.#downloadsClearAll() as NativeMethodMap[M]['response']
+      case 'downloads.setQuota':
+        return this.#downloadsSetQuota((payload as NativeMethodMap['downloads.setQuota']['request']).quotaBytes) as NativeMethodMap[M]['response']
       default:
         throw hybridError('METHOD_NOT_FOUND', 'validation', false)
     }
@@ -941,6 +1023,21 @@ export class MockNativeTransport implements NativeTransport {
       next.showMessagesNav = patch.showMessagesNav
     } else if (patch.showMessagesNav === null) {
       next.showMessagesNav = false
+    }
+    if (typeof patch.showLiveNav === 'boolean') {
+      next.showLiveNav = patch.showLiveNav
+    } else if (patch.showLiveNav === null) {
+      next.showLiveNav = false
+    }
+    if (typeof patch.showDownloadsNav === 'boolean') {
+      next.showDownloadsNav = patch.showDownloadsNav
+    } else if (patch.showDownloadsNav === null) {
+      next.showDownloadsNav = false
+    }
+    if (typeof patch.syncCloudHistory === 'boolean') {
+      next.syncCloudHistory = patch.syncCloudHistory
+    } else if (patch.syncCloudHistory === null) {
+      next.syncCloudHistory = true
     }
     this.#snapshot.settings = next
     this.#bump('settings.changed', this.#snapshot.settings)
@@ -2887,6 +2984,343 @@ export class MockNativeTransport implements NativeTransport {
       content: fallback.content,
       supported: true,
     }
+  }
+
+  #feedRanking(payload: NativeMethodMap['feed.ranking']['request']): NativeMethodMap['feed.ranking']['response'] {
+    const board = payload.board || 'popular'
+    const page = Math.max(1, payload.page ?? 1)
+    const meta = RANKING_BOARDS.find((b) => b.id === board) ?? RANKING_BOARDS[0]!
+    const pool = [...VIDEO_FIXTURES, ...EXTRA_CLOUD_VIDEO_FIXTURES]
+    const shift = Math.max(0, RANKING_BOARDS.findIndex((b) => b.id === board))
+    const rotated = pool.map((_, idx) => {
+      const item = pool[(idx + shift) % pool.length]!
+      if (board === 'precious') {
+        return {
+          ...item,
+          editorialNote: `入站必刷编辑推荐：${item.title} 现场质感出众，百听不厌。`,
+        }
+      }
+      return { ...item }
+    })
+    const pageSize = 12
+    const start = (page - 1) * pageSize
+    const items = rotated.slice(start, start + pageSize)
+    return {
+      category: meta.id,
+      items,
+      page,
+      freshIdx: 1,
+      hasMore: start + items.length < rotated.length,
+      chartLabel: board === 'weekly' ? '第 280 期' : meta.label,
+    }
+  }
+
+  #buildLiveRoomFixtures(): LiveRoomSummaryDto[] {
+    return [
+      {
+        roomId: 21452505,
+        uid: '10001',
+        title: '深夜录音室混音直播 · 提问必答',
+        uname: '音乐现场',
+        avatarUrl: 'mock-avatar-1',
+        avatarResourceId: 'mock-avatar-1',
+        coverUrl: 'mock-cover-1',
+        coverResourceId: 'mock-cover-1',
+        online: 18_420,
+        areaName: '音乐现场',
+        parentAreaName: '音乐',
+        liveStatus: 1,
+      },
+      {
+        roomId: 22637261,
+        uid: '10002',
+        title: '不插电木吉他弹唱专场 · 点歌环节',
+        uname: '城市留声机',
+        avatarUrl: 'mock-avatar-2',
+        avatarResourceId: 'mock-avatar-2',
+        coverUrl: 'mock-cover-2',
+        coverResourceId: 'mock-cover-2',
+        online: 9_650,
+        areaName: '弹唱',
+        parentAreaName: '音乐',
+        liveStatus: 1,
+      },
+      {
+        roomId: 23058112,
+        uid: '10003',
+        title: '黑胶唱片深夜电台 · 无损试听',
+        uname: '深夜放映室',
+        avatarUrl: 'mock-avatar-3',
+        avatarResourceId: 'mock-avatar-3',
+        coverUrl: 'mock-cover-3',
+        coverResourceId: 'mock-cover-3',
+        online: 5_280,
+        areaName: '电台',
+        parentAreaName: '电台',
+        liveStatus: 1,
+      },
+      {
+        roomId: 24001004,
+        uid: '10006',
+        title: '乐队排练室多机位直出',
+        uname: '不插电乐队',
+        avatarUrl: 'mock-avatar-3',
+        avatarResourceId: 'mock-avatar-3',
+        coverUrl: 'mock-cover-4',
+        coverResourceId: 'mock-cover-4',
+        online: 12_100,
+        areaName: '乐队排练',
+        parentAreaName: '音乐',
+        liveStatus: 1,
+      },
+    ]
+  }
+
+  #livePopular(payload: NativeMethodMap['live.popular']['request']): NativeMethodMap['live.popular']['response'] {
+    const page = Math.max(1, payload.page ?? 1)
+    const all = this.#buildLiveRoomFixtures()
+    return {
+      items: page === 1 ? all : [],
+      page,
+      hasMore: false,
+    }
+  }
+
+  #liveFollowed(payload: NativeMethodMap['live.followed']['request']): NativeMethodMap['live.followed']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const page = Math.max(1, payload.page ?? 1)
+    const all = this.#buildLiveRoomFixtures().slice(0, 2)
+    return {
+      items: page === 1 ? all : [],
+      page,
+      hasMore: false,
+    }
+  }
+
+  #liveRoomDetail(payload: NativeMethodMap['live.roomDetail']['request']): NativeMethodMap['live.roomDetail']['response'] {
+    const rooms = this.#buildLiveRoomFixtures()
+    const matched = rooms.find((r) => r.roomId === payload.roomId)
+    const isOfflineRoom = payload.roomId === 999999
+    if (matched) {
+      return {
+        roomId: matched.roomId,
+        shortId: 0,
+        uid: matched.uid,
+        title: matched.title,
+        uname: matched.uname,
+        avatarUrl: matched.avatarUrl,
+        avatarResourceId: matched.avatarResourceId,
+        coverUrl: matched.coverUrl,
+        coverResourceId: matched.coverResourceId,
+        keyframeUrl: matched.coverUrl,
+        keyframeResourceId: matched.coverResourceId,
+        areaName: matched.areaName,
+        online: matched.online,
+        liveStatus: matched.liveStatus,
+        description: '欢迎来到极简直播间，专注高质量音视频直出。',
+      }
+    }
+    return {
+      roomId: payload.roomId,
+      shortId: 0,
+      uid: '10001',
+      title: isOfflineRoom ? '暂未开播的测试房间' : `直播间 ${payload.roomId}`,
+      uname: '音乐现场',
+      avatarUrl: 'mock-avatar-1',
+      avatarResourceId: 'mock-avatar-1',
+      coverUrl: 'mock-cover-1',
+      coverResourceId: 'mock-cover-1',
+      keyframeUrl: null,
+      keyframeResourceId: null,
+      areaName: '音乐现场',
+      online: isOfflineRoom ? 0 : 1_280,
+      liveStatus: isOfflineRoom ? 0 : 1,
+      description: 'Bilibili 直播间简介。',
+    }
+  }
+
+  #livePlayInfo(payload: NativeMethodMap['live.playInfo']['request']): NativeMethodMap['live.playInfo']['response'] {
+    const sourceId = `mock-live-${++this.#livePlaySequence}`
+    this.#livePlaySources.add(sourceId)
+    const qn = payload.qn ?? 10_000
+    return {
+      sourceId,
+      roomId: payload.roomId,
+      currentQn: qn,
+      acceptQn: [
+        { qn: 10_000, label: '原画' },
+        { qn: 400, label: '蓝光' },
+        { qn: 250, label: '超清' },
+        { qn: 150, label: '高清' },
+      ],
+      streamKind: 'hls-fmp4',
+      streamUrl: `http://127.0.0.1:0/live-hls/${sourceId}/playlist.m3u8`,
+    }
+  }
+
+  #liveReleasePlay(payload: NativeMethodMap['live.releasePlay']['request']): NativeMethodMap['live.releasePlay']['response'] {
+    const existed = this.#livePlaySources.delete(payload.sourceId)
+    return { released: existed || Boolean(payload.sourceId) }
+  }
+
+  #liveDanmuInfo(payload: NativeMethodMap['live.danmuInfo']['request']): NativeMethodMap['live.danmuInfo']['response'] {
+    return {
+      roomId: payload.roomId,
+      uid: this.#snapshot.auth.status === 'authenticated' ? 10001 : 0,
+      token: 'mock-live-danmu-token',
+      buvid: 'MOCK-BUVID3-0001',
+      hosts: [
+        { host: 'broadcastlv.chat.bilibili.com', port: 2243, wssPort: 443, wsPort: 2244 },
+      ],
+    }
+  }
+
+  #liveSendDanmaku(payload: NativeMethodMap['live.sendDanmaku']['request']): NativeMethodMap['live.sendDanmaku']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    if (!payload.msg?.trim()) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    return { sent: true }
+  }
+
+  #historyReportProgress(
+    payload: NativeMethodMap['history.reportProgress']['request'],
+  ): NativeMethodMap['history.reportProgress']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      return { reported: false }
+    }
+    this.#lastReportedHeartbeat = {
+      videoId: payload.videoId,
+      cid: payload.cid,
+      playedTimeSec: payload.playedTimeSec,
+      ended: Boolean(payload.ended),
+    }
+    return { reported: true }
+  }
+
+  #downloadsSnapshot(): OfflineDownloadsSnapshotDto {
+    let totalBytes = 0
+    for (const item of this.#downloads) {
+      totalBytes += item.status === 'completed' ? Math.max(item.totalBytes, item.downloadedBytes) : item.downloadedBytes
+    }
+    return {
+      items: clone(this.#downloads),
+      totalBytes,
+      quotaBytes: this.#downloadsQuotaBytes,
+    }
+  }
+
+  #downloadsStart(payload: NativeMethodMap['downloads.start']['request']): OfflineDownloadRecordDto {
+    const existing = this.#downloads.find(
+      (item) => (item.videoId === payload.videoId || item.bvid === payload.videoId) && item.partId === payload.partId,
+    )
+    if (existing) {
+      if (existing.status === 'paused' || existing.status === 'failed') {
+        existing.status = 'downloading'
+        existing.updatedAt = Date.now()
+        this.#bump('downloads', this.#downloadsSnapshot())
+      }
+      return clone(existing)
+    }
+    const video = this.#findVideoByAidOrId({ videoId: payload.videoId }) ?? VIDEO_FIXTURES[0]!
+    const now = Date.now()
+    const isAudio = payload.mode === 'audio'
+    const quality = isAudio ? 0 : (payload.quality ?? 80)
+    const qualityLabel = isAudio
+      ? '仅音频'
+      : quality >= 116
+        ? '1080P60'
+        : quality >= 80
+          ? '1080P'
+          : quality >= 64
+            ? '720P'
+            : '480P'
+    const totalBytes = isAudio ? 5_800_000 : 42_000_000
+    const record: OfflineDownloadRecordDto = {
+      id: `dl-${++this.#downloadSequence}`,
+      videoId: payload.videoId,
+      bvid: video.bvid || payload.videoId,
+      aid: video.aid ?? null,
+      partId: payload.partId || `${payload.videoId}-part-1`,
+      partTitle: payload.partTitle ?? '完整现场版',
+      title: payload.title ?? video.title,
+      authorName: payload.authorName ?? video.creator,
+      authorId: payload.authorId ?? video.authorId ?? null,
+      coverUrl: payload.coverUrl ?? video.coverResourceId,
+      coverResourceId: payload.coverUrl ?? video.coverResourceId,
+      durationMs: payload.durationMs ?? video.durationMs,
+      mode: payload.mode,
+      quality,
+      qualityLabel,
+      audioQuality: payload.audioQuality ?? 30280,
+      status: 'downloading',
+      downloadedBytes: Math.round(totalBytes * 0.25),
+      totalBytes,
+      speedBytesPerSec: 1_800_000,
+      error: null,
+      createdAt: now,
+      updatedAt: now,
+      completedAt: null,
+    }
+    this.#downloads.unshift(record)
+    this.#bump('downloads', this.#downloadsSnapshot())
+    return clone(record)
+  }
+
+  #downloadsMutateStatus(id: string, status: 'paused' | 'downloading'): OfflineDownloadsSnapshotDto {
+    const record = this.#downloads.find((item) => item.id === id)
+    if (record && record.status !== 'completed') {
+      record.status = status
+      record.speedBytesPerSec = status === 'downloading' ? 1_600_000 : 0
+      record.updatedAt = Date.now()
+    }
+    const snap = this.#downloadsSnapshot()
+    this.#bump('downloads', snap)
+    return snap
+  }
+
+  #downloadsRemove(id: string): OfflineDownloadsSnapshotDto {
+    this.#downloads = this.#downloads.filter((item) => item.id !== id)
+    const snap = this.#downloadsSnapshot()
+    this.#bump('downloads', snap)
+    return snap
+  }
+
+  #downloadsClearAll(): OfflineDownloadsSnapshotDto {
+    this.#downloads = []
+    const snap = this.#downloadsSnapshot()
+    this.#bump('downloads', snap)
+    return snap
+  }
+
+  #downloadsSetQuota(quotaBytes: number): OfflineDownloadsSnapshotDto {
+    const clamped = Math.max(
+      MIN_OFFLINE_QUOTA_BYTES,
+      Math.min(MAX_OFFLINE_QUOTA_BYTES, Math.floor(Number.isFinite(quotaBytes) ? quotaBytes : DEFAULT_OFFLINE_QUOTA_BYTES)),
+    )
+    this.#downloadsQuotaBytes = clamped
+    const snap = this.#downloadsSnapshot()
+    this.#bump('downloads', snap)
+    return snap
+  }
+
+  #systemSaveBinaryFile(
+    payload: NativeMethodMap['system.saveBinaryFile']['request'],
+  ): NativeMethodMap['system.saveBinaryFile']['response'] {
+    const approxBytes = Math.floor((payload.base64?.length ?? 0) * 0.75)
+    if (approxBytes > 25 * 1024 * 1024) {
+      throw hybridError('FILE_TOO_LARGE', 'validation', false)
+    }
+    this.#lastSavedBinaryFile = {
+      filename: payload.suggestedName,
+      mimeType: payload.mimeType,
+      bytes: approxBytes,
+    }
+    return { saved: true, supported: true }
   }
 
   #bump(topic: string, payload: unknown): string {

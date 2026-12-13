@@ -6,10 +6,15 @@ import type {
   WebPlayerSnapshot,
 } from '@contracts/player'
 import { openTextFile, saveTextFile } from '@/hybrid/FileTransfer'
+import { saveBinaryFile } from '@/hybrid/FileTransfer'
 import type { MobileMediaCommand } from '@/hybrid/MobileHost'
+import type { VideoAspectRatio } from '@/components/media/WebVideoSurface.vue'
 import { useSleepTimerController } from '@/pages/player/hooks/useSleepTimerController'
 import type { AutoNextTarget } from '@/pages/player/types'
+import type { OfflineDownloadMode } from '@/types/downloads'
 import { useAppStore } from '@/stores/app'
+import { useAuthStore } from '@/stores/auth'
+import { useDownloadsStore } from '@/stores/downloads'
 import { useBlocklistStore } from '@/stores/blocklist'
 import { useHistoryStore } from '@/stores/history'
 import { usePlayerStore } from '@/stores/player'
@@ -69,6 +74,7 @@ const PREFERRED_AUDIO_ID: Record<PreferredAudioQuality, number | undefined> = {
 const LOOP_MIN_SPAN_MS = 500
 const AUTO_NEXT_SECONDS = 3
 const HISTORY_SAVE_INTERVAL_MS = 15_000
+const CLOUD_HEARTBEAT_INTERVAL_MS = 15_000
 const HUD_TOAST_DURATION_MS = 1400
 
 const PLAY_MODE_TOAST: Record<PlayMode, string> = {
@@ -120,6 +126,8 @@ function mapDanmakuSendError(error: unknown): string {
 
 export function useWebPlayerPage(services: NativeServices, options: UseWebPlayerPageOptions = {}) {
   const appStore = useAppStore()
+  const authStore = useAuthStore()
+  const downloadsStore = useDownloadsStore()
   const store = usePlayerStore()
   const settingsStore = useSettingsStore()
   const queueStore = useQueueStore()
@@ -133,6 +141,13 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   const rate = ref(1)
   const boostActive = ref(false)
   let savedRateBeforeBoost: number | null = null
+  const aspectRatio = ref<VideoAspectRatio>('fit')
+  const mirrorHorizontal = ref(false)
+  const downloadPending = ref(false)
+  let lastCloudHeartbeatAt = 0
+  let lastCloudHeartbeatSec = -1
+  let lastCloudHeartbeatKey = ''
+  let lastKnownPositionMs = 0
   const videoshot = ref<VideoShotData | null>(null)
   const videoshotCache = new Map<string, VideoShotData>()
   let videoshotToken = 0
@@ -321,6 +336,75 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       coverId: store.videoContext?.videoId === s.videoId ? store.videoContext.posterUrl : '',
       durationMs: s.durationMs,
     }
+  }
+
+  function isSnapshotOffline(): boolean {
+    const raw = snapshot.value as
+      | (WebPlayerSnapshot & { offline?: boolean; streamInfo?: { offline?: boolean } | null })
+      | undefined
+    return Boolean(raw?.offline || raw?.streamInfo?.offline)
+  }
+
+  function isSnapshotAudioOnly(): boolean {
+    const raw = snapshot.value as
+      | (WebPlayerSnapshot & { audioOnly?: boolean; streamInfo?: { audioOnly?: boolean } | null })
+      | undefined
+    return Boolean(raw?.audioOnly || raw?.streamInfo?.audioOnly)
+  }
+
+  function parseNumericCid(partId?: string | null): number {
+    const raw = (partId ?? '').trim()
+    if (!raw) return 0
+    if (/^\d+$/.test(raw)) return Number.parseInt(raw, 10)
+    const match = raw.match(/(\d+)(?!.*\d)/)
+    return match ? Number.parseInt(match[1]!, 10) : 0
+  }
+
+  function reportCloudProgress(
+    force = false,
+    ended = false,
+    explicitPositionMs?: number,
+    overrideTarget?: { videoId: string; partId: string; aid?: number | null },
+  ) {
+    if (!settingsStore.syncCloudHistory) return
+    if (authStore.status !== 'authenticated') return
+    if (typeof services.history?.reportProgress !== 'function') return
+    if (!overrideTarget && isSnapshotOffline()) return
+    const targetVideoId = overrideTarget?.videoId ?? store.session?.videoId ?? lastSessionMeta?.videoId ?? ''
+    const targetPartId = overrideTarget?.partId ?? store.session?.partId ?? lastSessionMeta?.partId ?? ''
+    if (!targetVideoId) return
+
+    const posMs = Math.max(0, Math.round(explicitPositionMs ?? currentPositionMs()))
+    const playedTimeSec = Math.max(0, Math.floor(posMs / 1000))
+    if (!ended && playedTimeSec <= 0 && !force) return
+
+    const now = Date.now()
+    const key = `${targetVideoId}::${targetPartId}`
+    if (!force && !ended) {
+      if (now - lastCloudHeartbeatAt < CLOUD_HEARTBEAT_INTERVAL_MS) return
+      if (key === lastCloudHeartbeatKey && playedTimeSec === lastCloudHeartbeatSec) return
+    }
+    if (force && !ended && key === lastCloudHeartbeatKey && playedTimeSec === lastCloudHeartbeatSec) {
+      return
+    }
+
+    lastCloudHeartbeatAt = now
+    lastCloudHeartbeatSec = playedTimeSec
+    lastCloudHeartbeatKey = key
+
+    const aid =
+      overrideTarget?.aid ??
+      (store.videoContext?.videoId === targetVideoId ? store.videoContext.detail?.aid ?? undefined : undefined)
+
+    void services.history
+      .reportProgress({
+        videoId: targetVideoId,
+        ...(typeof aid === 'number' && Number.isFinite(aid) && aid > 0 ? { aid } : {}),
+        cid: parseNumericCid(targetPartId),
+        playedTimeSec,
+        ...(ended ? { ended: true } : {}),
+      })
+      .catch(() => undefined)
   }
 
   function saveWatchHistory(force = false, explicitPositionMs?: number) {
@@ -727,6 +811,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   function handleEnded(value: WebPlayerSnapshot) {
     if (handledEndedEpoch === value.epoch) return
     handledEndedEpoch = value.epoch
+    reportCloudProgress(true, true, value.durationMs || value.positionMs)
 
     const isLastInQueue =
       queueStore.items.length <= 1 ||
@@ -865,9 +950,13 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     if (value.error) message.value = userMessage(value.error)
     else if (recovered) message.value = ''
 
-    // Periodic watch-history save during active playback
+    if (Number.isFinite(value.positionMs) && value.positionMs > 0) {
+      lastKnownPositionMs = value.positionMs
+    }
+    // Periodic watch-history save & cloud progress heartbeat during active playback
     if (value.state === 'playing' && value.positionMs > 1000) {
       saveWatchHistory(false, value.positionMs)
+      reportCloudProgress(false, false, value.positionMs)
     }
 
     // Priority 1: A-B Practice Loop (guarded once per epoch)
@@ -1060,6 +1149,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       wanted.value = false
       store.playbackIntent = false
       saveWatchHistory(true)
+      reportCloudProgress(true, false)
       if (!opening.value) {
         await action(() => services.player.pause())
       }
@@ -1075,6 +1165,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       if (!wanted.value) {
         actions.setBoostRate(false)
         saveWatchHistory(true)
+        reportCloudProgress(true, false)
       }
       if (!opening.value) {
         if (wanted.value && snapshot.value?.state === 'idle') void bind(0)
@@ -1842,6 +1933,78 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     setStudioTab(tab: PracticeStudioTab) {
       store.setLastStudioTab(tab)
     },
+    setAspectRatio(next: VideoAspectRatio) {
+      aspectRatio.value = next
+    },
+    setMirrorHorizontal(next: boolean) {
+      mirrorHorizontal.value = Boolean(next)
+    },
+    async captureScreenshot() {
+      const session = store.session
+      if (!session) return
+      if (isSnapshotAudioOnly() || store.audioFocusMode) {
+        showHudToast('纯音频模式暂不支持截帧', 2_000)
+        return
+      }
+      if (typeof services.player?.captureFramePng !== 'function') {
+        showHudToast('当前环境暂不支持截帧', 2_000)
+        return
+      }
+      try {
+        const blob = await services.player.captureFramePng()
+        if (!blob) {
+          showHudToast('当前画面尚未就绪', 1_800)
+          return
+        }
+        const sec = Math.max(0, Math.floor(currentPositionMs() / 1000))
+        const mm = String(Math.floor(sec / 60)).padStart(2, '0')
+        const ss = String(sec % 60).padStart(2, '0')
+        const safeId = (session.videoId || 'video').replace(/[^A-Za-z0-9_-]/g, '_')
+        const res = await saveBinaryFile(services, {
+          suggestedName: `${safeId}_${mm}-${ss}.png`,
+          blob,
+          mimeType: 'image/png',
+          filters: [{ name: 'PNG 图片', extensions: ['png'] }],
+        })
+        if (res.saved) {
+          showHudToast('已保存画面截图', 1_800)
+        } else if (res.unsupported) {
+          showHudToast('当前浏览器不支持直接保存截图', 2_400)
+        }
+      } catch {
+        showHudToast('保存截图失败，请重试', 2_000)
+      }
+    },
+    async startOfflineDownload(mode: OfflineDownloadMode, quality?: number) {
+      const session = store.session
+      if (!session || downloadPending.value || typeof services.downloads?.start !== 'function') return
+      downloadPending.value = true
+      try {
+        const detail = store.videoContext?.videoId === session.videoId ? store.videoContext.detail : null
+        const part = currentParts().find((p) => p.partId === session.partId)
+        const record = await services.downloads.start({
+          videoId: session.videoId,
+          partId: session.partId,
+          mode,
+          ...(mode === 'video'
+            ? { quality: quality ?? session.quality ?? 80 }
+            : {}),
+          ...(selection.value?.audioQuality ? { audioQuality: selection.value.audioQuality } : {}),
+          title: session.title,
+          partTitle: part?.label,
+          authorName: session.authorName,
+          authorId: detail?.authorId ?? null,
+          coverUrl: store.videoContext?.videoId === session.videoId ? store.videoContext.posterUrl : '',
+          durationMs: session.durationMs,
+        })
+        downloadsStore.upsertRecord(record)
+        showHudToast('已加入离线缓存队列', 1_800)
+      } catch {
+        showHudToast('加入离线缓存失败，请重试', 2_000)
+      } finally {
+        downloadPending.value = false
+      }
+    },
     report,
   }
 
@@ -1875,6 +2038,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       wanted.value = false
       store.playbackIntent = false
       saveWatchHistory(true)
+      reportCloudProgress(true, false)
       if (!opening.value) void action(() => services.player.pause())
       const isForeground =
         !options.isBackground?.() && (typeof document === 'undefined' || !document.hidden)
@@ -1887,6 +2051,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       wanted.value = false
       store.playbackIntent = false
       saveWatchHistory(true)
+      reportCloudProgress(true, false)
       if (!opening.value) void action(() => services.player.stop())
     } else if (command === 'next') {
       actions.playNext()
@@ -1976,8 +2141,15 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
 
   watch(
     () => [store.session?.videoId, store.session?.partId] as const,
-    ([, partId]) => {
+    ([nextVideoId, partId], prev) => {
       if (!mounted) return
+      if (prev && prev[0] && (prev[0] !== nextVideoId || prev[1] !== partId)) {
+        reportCloudProgress(true, false, lastKnownPositionMs, {
+          videoId: prev[0],
+          partId: prev[1] ?? '',
+        })
+        lastKnownPositionMs = 0
+      }
       if (!partId || subtitlesStore.chaptersCid !== partId) {
         chaptersToken++
         subtitlesStore.clearChapters()
@@ -2175,6 +2347,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   onUnmounted(() => {
     actions.setBoostRate(false)
     saveWatchHistory(true)
+    reportCloudProgress(true, false)
     mounted = false
     generation++
     clearTimeout(poll)
@@ -2253,6 +2426,11 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       rate: rate.value,
       boostActive: boostActive.value,
       videoshot: videoshot.value,
+      aspectRatio: aspectRatio.value,
+      mirrorHorizontal: mirrorHorizontal.value,
+      audioOnly: isSnapshotAudioOnly(),
+      offlineSource: isSnapshotOffline(),
+      downloadPending: downloadPending.value,
       playbackRates: PLAYBACK_RATES,
       playbackRateLabel: `${Number(rate.value.toFixed(2))}×`,
       bufferedMs: bufferedMs.value,

@@ -37,6 +37,7 @@ fn sample_video(bvid: &str, title: &str) -> VideoSummary {
         danmaku_count: Some(300),
         pubdate: Some(1_700_000_000),
         rcmd_reason: None,
+        editorial_note: None,
     }
 }
 

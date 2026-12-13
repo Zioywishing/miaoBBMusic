@@ -14,6 +14,7 @@ pub struct VideoSummary {
     pub danmaku_count: Option<u64>,
     pub pubdate: Option<u64>,
     pub rcmd_reason: Option<String>,
+    pub editorial_note: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -590,5 +591,113 @@ pub struct MessagesPage {
     pub cursor_id: Option<u64>,
     pub cursor_time: Option<u64>,
     pub has_more: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveRoomSummary {
+    #[serde(default)]
+    pub room_id: u64,
+    #[serde(default)]
+    pub uid: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub uname: String,
+    #[serde(default)]
+    pub avatar_url: String,
+    #[serde(default)]
+    pub cover_url: String,
+    #[serde(default)]
+    pub online: u64,
+    #[serde(default)]
+    pub area_name: String,
+    #[serde(default)]
+    pub parent_area_name: String,
+    #[serde(default)]
+    pub live_status: u8,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveRoomsPage {
+    pub items: Vec<LiveRoomSummary>,
+    pub page: u32,
+    pub has_more: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveRoomDetail {
+    #[serde(default)]
+    pub room_id: u64,
+    #[serde(default)]
+    pub short_id: u64,
+    #[serde(default)]
+    pub uid: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub uname: String,
+    #[serde(default)]
+    pub avatar_url: String,
+    #[serde(default)]
+    pub cover_url: String,
+    #[serde(default)]
+    pub keyframe_url: Option<String>,
+    #[serde(default)]
+    pub area_name: String,
+    #[serde(default)]
+    pub online: u64,
+    #[serde(default)]
+    pub live_status: u8,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveQualityOption {
+    #[serde(default)]
+    pub qn: u32,
+    #[serde(default)]
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LivePlayInfo {
+    pub room_id: u64,
+    pub current_qn: u32,
+    pub accept_qn: Vec<LiveQualityOption>,
+    /// "hls-fmp4" | "hls-ts" | "flv"
+    pub stream_kind: String,
+    pub urls: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveDanmuHost {
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub wss_port: u16,
+    #[serde(default)]
+    pub ws_port: u16,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveDanmuInfo {
+    #[serde(default)]
+    pub room_id: u64,
+    #[serde(default)]
+    pub uid: u64,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub buvid: String,
+    #[serde(default)]
+    pub hosts: Vec<LiveDanmuHost>,
 }
 

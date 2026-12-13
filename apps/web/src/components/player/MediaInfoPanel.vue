@@ -4,7 +4,7 @@ import { ArrowLeft } from '@lucide/vue'
 import type { MediaStreamInfo } from '@contracts/player'
 
 const props = withDefaults(defineProps<{
-  streamInfo?: MediaStreamInfo | null
+  streamInfo?: (MediaStreamInfo & { offline?: boolean; audioOnly?: boolean }) | null
   audioFocusMode?: boolean
   activePluginNames?: string[]
   qualityLabel?: string
@@ -27,8 +27,11 @@ function formatBitrate(kbps: number): string {
   return `${Math.round(kbps)} kbps`
 }
 
+const isOfflineSource = computed(() => Boolean(props.streamInfo?.offline))
+
 const videoSpecText = computed(() => {
   const info = props.streamInfo
+  if (info?.audioOnly) return '仅音频'
   if (info && info.videoWidth > 0 && info.videoHeight > 0) {
     const fpsPart = typeof info.fps === 'number' && info.fps > 0
       ? ` · ${Number(info.fps.toFixed(2))}fps`
@@ -90,6 +93,10 @@ const fallbackNoticeText = computed(() =>
     </div>
 
     <dl class="info-list">
+      <div v-if="isOfflineSource" class="info-row">
+        <dt>播放来源</dt>
+        <dd data-testid="media-info-source">本地离线缓存</dd>
+      </div>
       <div class="info-row">
         <dt>视频规格</dt>
         <dd data-testid="media-info-video-spec">{{ videoSpecText }}</dd>

@@ -6,7 +6,9 @@ use miaobb_native_core::domain::catalog::{
     CloudHistoryItem, CloudHistoryPage, CommentEmote, CommentItem, CommentRepliesPage,
     CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, DynamicFeedItem,
     DynamicFeedPage, DynamicImage, DynamicOriginItem, FeedPage, FollowingFeedPage, FollowingUp,
-    FollowingVideoItem, HotSearchItem, InteractResult, MessageItem, MessageTarget, MessagesPage,
+    FollowingVideoItem, HotSearchItem, InteractResult, LiveDanmuHost, LiveDanmuInfo, LivePlayInfo,
+    LiveQualityOption, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MessageItem, MessageTarget,
+    MessagesPage,
     MessagesUnread, SearchPage, SearchUserItem, SearchUsersPage, SpaceCollectionArchivesPage,
     SpaceCollectionSummary, SpaceCollectionsPage, SpaceProfile, SpaceVideosPage, SubtitleCue,
     SubtitleTrack, SubtitleTracksPage, VideoChapter, VideoDetail, VideoPart, VideoRelation,
@@ -40,6 +42,7 @@ fn videos() -> Vec<VideoSummary> {
             danmaku_count: Some(320 + index as u64 * 11),
             pubdate: Some(1_700_000_000 + index as u64 * 86_400),
             rcmd_reason: (index % 2 == 0).then(|| "百万播放".into()),
+            editorial_note: None,
         })
         .collect()
 }
@@ -1138,6 +1141,162 @@ impl SourceAdapter for FixtureSource {
         })
     }
 
+    async fn ranking_board(&self, board: &str, page: u32) -> Result<FeedPage, SourceError> {
+        let mut items = videos();
+        if board == "precious" {
+            for (idx, item) in items.iter_mut().enumerate() {
+                item.editorial_note = Some(format!("入站必刷精选 · 经典现场 #{}", idx + 1));
+            }
+        }
+        let label = match board {
+            "precious" => "入站必刷",
+            "weekly" => "每周必看 · 第 300 期",
+            "rank_all" => "全站排行榜",
+            "rank_anime" => "动画排行榜",
+            "rank_music" => "音乐区热门榜",
+            "rank_game" => "游戏排行榜",
+            "rank_knowledge" => "知识排行榜",
+            "rank_tech" => "科技排行榜",
+            "rank_life" => "生活排行榜",
+            "rank_food" => "美食排行榜",
+            "rank_kichiku" => "鬼畜排行榜",
+            "rank_cinephile" => "影视排行榜",
+            "rank_doc" => "纪录片排行榜",
+            _ => "热门综合",
+        };
+        Ok(FeedPage {
+            category: board.to_owned(),
+            items,
+            page: page.max(1),
+            fresh_idx: page.max(1),
+            has_more: false,
+            chart_label: Some(label.into()),
+        })
+    }
+
+    async fn live_popular(&self, page: u32) -> Result<LiveRoomsPage, SourceError> {
+        Ok(LiveRoomsPage {
+            items: vec![
+                LiveRoomSummary {
+                    room_id: 21_452_505,
+                    uid: "10001".into(),
+                    title: "不插电吉他弹唱直播间".into(),
+                    uname: "音乐现场".into(),
+                    avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+                    cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                    online: 42_500,
+                    area_name: "音乐现场".into(),
+                    parent_area_name: "娱乐".into(),
+                    live_status: 1,
+                },
+                LiveRoomSummary {
+                    room_id: 22_637_261,
+                    uid: "10002".into(),
+                    title: "深夜爵士黑胶电台".into(),
+                    uname: "城市留声机".into(),
+                    avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+                    cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                    online: 18_900,
+                    area_name: "电台".into(),
+                    parent_area_name: "电台".into(),
+                    live_status: 1,
+                },
+            ],
+            page: page.max(1),
+            has_more: false,
+        })
+    }
+
+    async fn live_followed(&self, page: u32) -> Result<LiveRoomsPage, SourceError> {
+        let mut popular = self.live_popular(page).await?;
+        popular.items.truncate(1);
+        Ok(popular)
+    }
+
+    async fn live_room_detail(&self, room_id: u64) -> Result<LiveRoomDetail, SourceError> {
+        Ok(LiveRoomDetail {
+            room_id,
+            short_id: if room_id == 21_452_505 { 101 } else { 0 },
+            uid: "10001".into(),
+            title: "不插电吉他弹唱直播间".into(),
+            uname: "音乐现场".into(),
+            avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+            cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+            keyframe_url: Some("https://i0.hdslb.com/bfs/archive/fixture.jpg".into()),
+            area_name: "音乐现场".into(),
+            online: 42_500,
+            live_status: 1,
+            description: "每晚八点准时不插电现场演出。".into(),
+        })
+    }
+
+    async fn live_play_info(
+        &self,
+        room_id: u64,
+        qn: Option<u32>,
+    ) -> Result<LivePlayInfo, SourceError> {
+        let current_qn = qn.filter(|&v| v > 0).unwrap_or(10_000);
+        Ok(LivePlayInfo {
+            room_id,
+            current_qn,
+            accept_qn: vec![
+                LiveQualityOption {
+                    qn: 10_000,
+                    label: "原画".into(),
+                },
+                LiveQualityOption {
+                    qn: 400,
+                    label: "蓝光".into(),
+                },
+                LiveQualityOption {
+                    qn: 250,
+                    label: "超清".into(),
+                },
+            ],
+            stream_kind: "hls-fmp4".into(),
+            urls: vec![
+                format!("https://d1--cn-gotcha01.bilivideo.com/live-bvc/{room_id}/index.m3u8"),
+                format!("https://d1--cn-gotcha04.bilivideo.com/live-bvc/{room_id}/index.m3u8"),
+            ],
+        })
+    }
+
+    async fn live_danmu_info(&self, room_id: u64) -> Result<LiveDanmuInfo, SourceError> {
+        Ok(LiveDanmuInfo {
+            room_id,
+            uid: 10001,
+            token: "fixture-live-danmu-token".into(),
+            buvid: "fixture-buvid3".into(),
+            hosts: vec![LiveDanmuHost {
+                host: "broadcastlv.chat.bilibili.com".into(),
+                port: 2243,
+                wss_port: 443,
+                ws_port: 2244,
+            }],
+        })
+    }
+
+    async fn live_send_danmaku(
+        &self,
+        _room_id: u64,
+        _msg: &str,
+        _color: Option<u32>,
+        _mode: Option<u8>,
+    ) -> Result<(), SourceError> {
+        Ok(())
+    }
+
+    async fn report_heartbeat(
+        &self,
+        _bvid: &str,
+        _aid: Option<u64>,
+        _cid: u64,
+        _played_time_sec: i64,
+        _ended: bool,
+    ) -> Result<bool, SourceError> {
+        Ok(true)
+    }
+
     async fn following_portal(&self) -> Result<Vec<FollowingUp>, SourceError> {
         Ok(vec![
             FollowingUp {
@@ -1420,6 +1579,7 @@ fn fixture_cloud_folder_items(folder_id: u64) -> (&'static str, Vec<CloudFavorit
                 danmaku_count: Some(180 + extra_idx as u64 * 20),
                 pubdate: Some(1_701_000_000 + extra_idx as u64 * 86_400),
                 rcmd_reason: None,
+                editorial_note: None,
             },
             invalid: false,
             fav_time: Some(1_700_100_000 + extra_idx as u64 * 60),
@@ -1439,6 +1599,7 @@ fn fixture_cloud_folder_items(folder_id: u64) -> (&'static str, Vec<CloudFavorit
             danmaku_count: None,
             pubdate: None,
             rcmd_reason: None,
+            editorial_note: None,
         },
         invalid: true,
         fav_time: Some(1_699_000_000),

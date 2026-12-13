@@ -30,6 +30,7 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
       { keys: ['F'], label: '切换全屏' },
       { keys: ['D'], label: '开关弹幕（开启弹幕后可用）' },
       { keys: ['C'], label: '开关字幕（开启字幕后可用）' },
+      { keys: ['S'], label: '截取当前画面（PNG）' },
       { keys: ['Esc'], label: '关闭面板 / 退出全屏' },
     ],
   },
@@ -76,6 +77,7 @@ export interface PlayerShortcutOptions {
   prevTrack?: () => void
   toggleHelp?: () => void
   setBoost?: (active: boolean) => void
+  captureScreenshot?: () => void
 }
 
 function isEditableOrDialogTarget(target: EventTarget | null): boolean {
@@ -128,6 +130,8 @@ function resolveAction(event: KeyboardEvent, options: PlayerShortcutOptions): ((
       return options.allowDanmaku && !options.allowDanmaku() ? undefined : options.toggleDanmaku
     case 'c':
       return options.allowSubtitles && !options.allowSubtitles() ? undefined : options.toggleSubtitles
+    case 's':
+      return options.captureScreenshot
     case 'a':
       return options.setLoopA
     case 'b':

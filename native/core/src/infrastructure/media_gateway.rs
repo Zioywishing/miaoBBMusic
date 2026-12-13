@@ -22,6 +22,8 @@ use uuid::Uuid;
 use crate::infrastructure::http::webpki_client_builder;
 
 const DEFAULT_MAX_ENTRIES: usize = 4096;
+const LIVE_HLS_MAX_SESSIONS: usize = 64;
+const LIVE_HLS_MAX_SEGMENTS_PER_TOKEN: usize = 64;
 const CHROME_DESKTOP_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
 #[derive(Debug, Error)]
@@ -161,10 +163,86 @@ impl MediaRegistry {
     }
 }
 
+#[derive(Default)]
+struct LiveSegmentAllowlist {
+    by_id: HashMap<String, String>,
+    by_url: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl LiveSegmentAllowlist {
+    fn register_or_refresh(&mut self, upstream_url: String) -> String {
+        if let Some(existing_id) = self.by_url.get(&upstream_url).cloned() {
+            if let Some(pos) = self.order.iter().position(|id| id == &existing_id) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(existing_id.clone());
+            return existing_id;
+        }
+        while self.by_id.len() >= LIVE_HLS_MAX_SEGMENTS_PER_TOKEN {
+            let Some(oldest_id) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old_url) = self.by_id.remove(&oldest_id) {
+                self.by_url.remove(&old_url);
+            }
+        }
+        let seg_id = Uuid::new_v4().simple().to_string();
+        self.by_id.insert(seg_id.clone(), upstream_url.clone());
+        self.by_url.insert(upstream_url, seg_id.clone());
+        self.order.push_back(seg_id.clone());
+        seg_id
+    }
+
+    fn lookup(&self, seg_id: &str) -> Option<String> {
+        self.by_id.get(seg_id).cloned()
+    }
+}
+
+#[derive(Clone)]
+struct LiveHlsSession {
+    playlist_urls: Vec<String>,
+    active_index: Arc<AtomicUsize>,
+    segments: Arc<RwLock<LiveSegmentAllowlist>>,
+    #[cfg(test)]
+    allow_insecure_for_test: bool,
+}
+
+#[derive(Default)]
+struct LiveHlsRegistry {
+    sessions: HashMap<String, LiveHlsSession>,
+    order: VecDeque<String>,
+}
+
+impl LiveHlsRegistry {
+    fn insert(&mut self, token: String, session: LiveHlsSession) {
+        while self.sessions.len() >= LIVE_HLS_MAX_SESSIONS {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.sessions.remove(&oldest);
+        }
+        self.sessions.insert(token.clone(), session);
+        self.order.push_back(token);
+    }
+
+    fn remove(&mut self, token: &str) -> bool {
+        if self.sessions.remove(token).is_some() {
+            if let Some(pos) = self.order.iter().position(|id| id == token) {
+                self.order.remove(pos);
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub struct NativeMediaGateway {
     origin: String,
     listener: Mutex<Option<TcpListener>>,
     registry: RwLock<MediaRegistry>,
+    live_hls: RwLock<LiveHlsRegistry>,
     remote_client: reqwest::Client,
 }
 
@@ -182,6 +260,7 @@ impl NativeMediaGateway {
             origin,
             listener: Mutex::new(Some(listener)),
             registry: RwLock::new(MediaRegistry::new(max_entries)),
+            live_hls: RwLock::new(LiveHlsRegistry::default()),
             remote_client: webpki_client_builder()
                 .user_agent(CHROME_DESKTOP_USER_AGENT)
                 .referer(true)
@@ -444,6 +523,77 @@ impl NativeMediaGateway {
         Ok(format!("{}/media/{token}", self.origin))
     }
 
+    pub fn register_live_hls(&self, urls: &[String]) -> Result<String, MediaGatewayError> {
+        let mut valid_urls = Vec::with_capacity(urls.len());
+        let mut seen = HashSet::new();
+        for raw in urls {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+                continue;
+            };
+            if !permits_secure_media_url(&parsed) {
+                continue;
+            }
+            if seen.insert(trimmed.to_owned()) {
+                valid_urls.push(trimmed.to_owned());
+            }
+        }
+        if valid_urls.is_empty() {
+            return Err(MediaGatewayError::InvalidMediaPath);
+        }
+        let token = Uuid::new_v4().simple().to_string();
+        self.live_hls
+            .write()
+            .expect("live hls registry poisoned")
+            .insert(
+                token.clone(),
+                LiveHlsSession {
+                    playlist_urls: valid_urls,
+                    active_index: Arc::new(AtomicUsize::new(0)),
+                    segments: Arc::new(RwLock::new(LiveSegmentAllowlist::default())),
+                    #[cfg(test)]
+                    allow_insecure_for_test: false,
+                },
+            );
+        Ok(format!("{}/live-hls/{token}/playlist.m3u8", self.origin))
+    }
+
+    pub fn unregister_live_hls(&self, playlist_url: &str) -> bool {
+        let prefix = format!("{}/live-hls/", self.origin);
+        let Some(rest) = playlist_url.strip_prefix(&prefix) else {
+            return false;
+        };
+        let Some(token) = rest.strip_suffix("/playlist.m3u8") else {
+            return false;
+        };
+        if token.len() != 32 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return false;
+        }
+        self.live_hls
+            .write()
+            .expect("live hls registry poisoned")
+            .remove(token)
+    }
+
+    fn live_request(
+        &self,
+        url: &str,
+        range: Option<&HeaderValue>,
+    ) -> reqwest::RequestBuilder {
+        let mut request = self
+            .remote_client
+            .get(url)
+            .header("Referer", "https://live.bilibili.com/")
+            .header("Origin", "https://live.bilibili.com");
+        if let Some(range) = range {
+            request = request.header(RANGE, range.clone());
+        }
+        request
+    }
+
     pub async fn serve(self: Arc<Self>) -> Result<(), MediaGatewayError> {
         let listener = self
             .listener
@@ -453,6 +603,14 @@ impl NativeMediaGateway {
             .ok_or(MediaGatewayError::AlreadyStarted)?;
         let router = Router::new()
             .route("/media/{token}", get(serve_media).options(cors_preflight))
+            .route(
+                "/live-hls/{token}/playlist.m3u8",
+                get(serve_live_hls_playlist).options(cors_preflight),
+            )
+            .route(
+                "/live-hls/{token}/seg/{seg_id}",
+                get(serve_live_hls_segment).options(cors_preflight),
+            )
             .with_state(self);
         axum::serve(listener, router).await?;
         Ok(())
@@ -474,6 +632,198 @@ pub fn permits_secure_media_url(url: &reqwest::Url) -> bool {
 pub fn permits_bilibili_cookie(url: &reqwest::Url) -> bool {
     url.host_str()
         .is_some_and(|host| host_matches(host, "bilibili.com"))
+}
+
+fn rewrite_hls_attr_uri(
+    line: &str,
+    token: &str,
+    base_url: &reqwest::Url,
+    allowlist: &mut LiveSegmentAllowlist,
+    allow_insecure: bool,
+) -> Option<String> {
+    let marker = "URI=\"";
+    let start = line.find(marker)?;
+    let uri_start = start + marker.len();
+    let rest = &line[uri_start..];
+    let end_rel = rest.find('"')?;
+    let raw_uri = &rest[..end_rel];
+    let resolved = base_url.join(raw_uri.trim()).ok()?;
+    let permitted = permits_secure_media_url(&resolved)
+        || (allow_insecure && matches!(resolved.scheme(), "http" | "https"));
+    if !permitted {
+        return None;
+    }
+    let seg_id = allowlist.register_or_refresh(resolved.to_string());
+    let rewritten = format!(
+        "{}/live-hls/{token}/seg/{seg_id}{}",
+        &line[..uri_start],
+        &rest[end_rel..]
+    );
+    Some(rewritten)
+}
+
+fn rewrite_live_hls_playlist(
+    body: &str,
+    token: &str,
+    base_url: &reqwest::Url,
+    allowlist: &mut LiveSegmentAllowlist,
+    allow_insecure: bool,
+) -> String {
+    let mut output = String::with_capacity(body.len() + 256);
+    for raw_line in body.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            output.push('\n');
+            continue;
+        }
+        if trimmed.starts_with("#EXT-X-MAP:") || trimmed.starts_with("#EXT-X-KEY:") {
+            if let Some(rewritten) =
+                rewrite_hls_attr_uri(trimmed, token, base_url, allowlist, allow_insecure)
+            {
+                output.push_str(&rewritten);
+                output.push('\n');
+            }
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            output.push_str(trimmed);
+            output.push('\n');
+            continue;
+        }
+        if let Ok(resolved) = base_url.join(trimmed) {
+            let permitted = permits_secure_media_url(&resolved)
+                || (allow_insecure && matches!(resolved.scheme(), "http" | "https"));
+            if permitted {
+                let seg_id = allowlist.register_or_refresh(resolved.to_string());
+                output.push_str(&format!("/live-hls/{token}/seg/{seg_id}\n"));
+            }
+        }
+    }
+    output
+}
+
+async fn serve_live_hls_playlist(
+    State(gateway): State<Arc<NativeMediaGateway>>,
+    Path(token): Path<String>,
+) -> Response<Body> {
+    let session = gateway
+        .live_hls
+        .read()
+        .expect("live hls registry poisoned")
+        .sessions
+        .get(&token)
+        .cloned();
+    let Some(session) = session else {
+        return response(StatusCode::NOT_FOUND, Body::empty(), &[], None);
+    };
+    if session.playlist_urls.is_empty() {
+        return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
+    }
+    let start_idx = session.active_index.load(Ordering::Relaxed) % session.playlist_urls.len();
+    let mut chosen: Option<(usize, reqwest::Response)> = None;
+    for offset in 0..session.playlist_urls.len() {
+        let idx = (start_idx + offset) % session.playlist_urls.len();
+        let candidate_url = &session.playlist_urls[idx];
+        let Ok(upstream) = gateway.live_request(candidate_url, None).send().await else {
+            continue;
+        };
+        let status = upstream.status();
+        let has_more = offset + 1 < session.playlist_urls.len();
+        if should_failover_status(status) && has_more {
+            continue;
+        }
+        chosen = Some((idx, upstream));
+        break;
+    }
+    let Some((winning_idx, upstream)) = chosen else {
+        return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
+    };
+    let status = upstream.status();
+    if !status.is_success() {
+        return response(status, Body::empty(), &[], None);
+    }
+    session.active_index.store(winning_idx, Ordering::Relaxed);
+    let base_url = upstream.url().clone();
+    let Ok(playlist_text) = upstream.text().await else {
+        return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
+    };
+    #[cfg(test)]
+    let allow_insecure = session.allow_insecure_for_test;
+    #[cfg(not(test))]
+    let allow_insecure = false;
+    let rewritten = {
+        let mut allowlist = session.segments.write().expect("segment allowlist poisoned");
+        rewrite_live_hls_playlist(&playlist_text, &token, &base_url, &mut allowlist, allow_insecure)
+    };
+    let content_type = HeaderValue::from_static("application/vnd.apple.mpegurl");
+    let bytes = rewritten.into_bytes();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+        .header(ACCESS_CONTROL_ALLOW_HEADERS, "Range")
+        .header(reqwest::header::CACHE_CONTROL, "no-store")
+        .header(CONTENT_TYPE, content_type)
+        .header(CONTENT_LENGTH, bytes.len().to_string())
+        .body(Body::from(bytes))
+        .expect("valid hls playlist response")
+}
+
+async fn serve_live_hls_segment(
+    State(gateway): State<Arc<NativeMediaGateway>>,
+    Path((token, seg_id)): Path<(String, String)>,
+    request_headers: HeaderMap,
+) -> Response<Body> {
+    let session = gateway
+        .live_hls
+        .read()
+        .expect("live hls registry poisoned")
+        .sessions
+        .get(&token)
+        .cloned();
+    let Some(session) = session else {
+        return response(StatusCode::NOT_FOUND, Body::empty(), &[], None);
+    };
+    let upstream_url = session
+        .segments
+        .read()
+        .expect("segment allowlist poisoned")
+        .lookup(&seg_id);
+    let Some(upstream_url) = upstream_url else {
+        return response(StatusCode::NOT_FOUND, Body::empty(), &[], None);
+    };
+    let Ok(upstream) = gateway
+        .live_request(&upstream_url, request_headers.get(RANGE))
+        .send()
+        .await
+    else {
+        return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
+    };
+    let status = upstream.status();
+    let headers = upstream.headers().clone();
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .cloned()
+        .unwrap_or_else(|| HeaderValue::from_static("video/mp4"));
+    let mut builder = Response::builder()
+        .status(status)
+        .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(
+            ACCESS_CONTROL_EXPOSE_HEADERS,
+            "Content-Range, Content-Length, Accept-Ranges",
+        )
+        .header(ACCESS_CONTROL_ALLOW_HEADERS, "Range")
+        .header(ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+        .header(CONTENT_TYPE, content_type);
+    if let Some(value) = headers.get(CONTENT_LENGTH) {
+        builder = builder.header(CONTENT_LENGTH, value);
+    }
+    if let Some(value) = headers.get(CONTENT_RANGE) {
+        builder = builder.header(CONTENT_RANGE, value);
+    }
+    builder
+        .body(Body::from_stream(upstream.bytes_stream()))
+        .expect("valid hls segment response")
 }
 
 async fn cors_preflight() -> Response<Body> {
@@ -932,5 +1282,153 @@ mod tests {
         let resp = reqwest::Client::new().get(&media_url).send().await.unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         assert_eq!(resp.bytes().await.unwrap().as_ref(), b"OKAY");
+    }
+
+    #[tokio::test]
+    async fn live_hls_proxy_rewrites_playlist_blocks_ssrf_and_unregisters_cleanly() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Production register_live_hls MUST reject non-HTTPS / SSRF cleartext URLs
+        let gateway = Arc::new(NativeMediaGateway::bind_local().await.unwrap());
+        assert!(
+            gateway
+                .register_live_hls(&["http://169.254.169.254/latest/meta-data".into()])
+                .is_err()
+        );
+
+        // Local upstream mock serving HLS playlist + init.m4s + seg1.m4s
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if path.ends_with("index.m3u8") {
+                    let body = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"h0.m4s\"\n#EXTINF:2.0,\nseg1.m4s\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if path.ends_with("h0.m4s") {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 4\r\nConnection: close\r\n\r\nINIT")
+                        .await;
+                } else if path.ends_with("seg1.m4s") {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 4\r\nConnection: close\r\n\r\nSEG1")
+                        .await;
+                } else {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            }
+        });
+
+        let token = Uuid::new_v4().simple().to_string();
+        gateway
+            .live_hls
+            .write()
+            .unwrap()
+            .insert(
+                token.clone(),
+                LiveHlsSession {
+                    playlist_urls: vec![format!("http://{addr}/live/index.m3u8")],
+                    active_index: Arc::new(AtomicUsize::new(0)),
+                    segments: Arc::new(RwLock::new(LiveSegmentAllowlist::default())),
+                    allow_insecure_for_test: true,
+                },
+            );
+        let playlist_url = format!("{}/live-hls/{token}/playlist.m3u8", gateway.origin());
+        let server = gateway.clone();
+        tokio::spawn(async move {
+            let _ = server.serve().await;
+        });
+
+        let client = reqwest::Client::new();
+        let pl_resp = client.get(&playlist_url).send().await.unwrap();
+        assert_eq!(pl_resp.status(), reqwest::StatusCode::OK);
+        let rewritten = pl_resp.text().await.unwrap();
+        let map_line = rewritten
+            .lines()
+            .find(|l| l.starts_with("#EXT-X-MAP:URI=\""))
+            .expect("rewritten EXT-X-MAP");
+        let map_path = map_line
+            .split("URI=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        assert!(map_path.starts_with(&format!("/live-hls/{token}/seg/")));
+        let seg_path = rewritten
+            .lines()
+            .find(|l| l.starts_with(&format!("/live-hls/{token}/seg/")))
+            .expect("rewritten segment URI");
+
+        // Fetch allowlisted init & segment -> 200 OK + exact bytes
+        let init_resp = client
+            .get(format!("{}{map_path}", gateway.origin()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(init_resp.bytes().await.unwrap().as_ref(), b"INIT");
+
+        let seg_resp = client
+            .get(format!("{}{seg_path}", gateway.origin()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(seg_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(seg_resp.bytes().await.unwrap().as_ref(), b"SEG1");
+
+        // Unknown/forged seg_id -> STRICT 404 (SSRF guard!)
+        let forged = client
+            .get(format!("{}/live-hls/{token}/seg/not-in-allowlist", gateway.origin()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(forged.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // Production mode rewrite strictly drops non-HTTPS SSRF URIs!
+        let mut prod_allowlist = LiveSegmentAllowlist::default();
+        let base = reqwest::Url::parse("https://d1--cn-gotcha01.bilivideo.com/live/index.m3u8").unwrap();
+        let prod_rewritten = rewrite_live_hls_playlist(
+            "#EXTM3U\n#EXT-X-MAP:URI=\"http://169.254.169.254/meta\"\nhttp://127.0.0.1:8080/evil.ts\nhttps://d1--cn-gotcha01.bilivideo.com/live/ok.m4s\n",
+            &token,
+            &base,
+            &mut prod_allowlist,
+            false,
+        );
+        assert!(!prod_rewritten.contains("169.254.169.254"));
+        assert!(!prod_rewritten.contains("127.0.0.1"));
+        assert_eq!(prod_allowlist.by_id.len(), 1);
+
+        // Unregister drops session immediately -> both playlist and segment return 404!
+        assert!(gateway.unregister_live_hls(&playlist_url));
+        assert_eq!(
+            client.get(&playlist_url).send().await.unwrap().status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .get(format!("{}{seg_path}", gateway.origin()))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::NOT_FOUND
+        );
     }
 }

@@ -19,7 +19,13 @@ import type {
   FollowingUpDto,
   FollowingVideoItemDto,
   HotSearchItemDto,
+  LiveDanmuInfoDto,
+  LivePlayInfoDto,
+  LiveRoomDetailDto,
+  LiveRoomSummaryDto,
   MessageItemDto,
+  OfflineDownloadRecordDto,
+  OfflineDownloadsSnapshotDto,
   MessagesPageDto,
   MessagesUnreadDto,
   MessageTargetDto,
@@ -152,6 +158,23 @@ import type {
   MessageTarget,
   MessageTargetKind,
 } from '@/types/messages'
+import {
+  DEFAULT_OFFLINE_QUOTA_BYTES,
+  type OfflineDownloadMode,
+  type OfflineDownloadRecord,
+  type OfflineDownloadsSnapshot,
+  type OfflineDownloadStartInput,
+  type OfflineDownloadStatus,
+} from '@/types/downloads'
+import type {
+  LiveDanmuInfo,
+  LivePlayInfo,
+  LiveRoomDetail,
+  LiveRoomsPage,
+  LiveRoomSummary,
+  LiveStreamKind,
+} from '@/types/live'
+import { RANKING_BOARD_IDS, type RankingBoardId, type RankingFeedPageModel } from '@/types/ranking'
 
 const VALID_THEME_MODES = new Set<ThemeMode>(['system', 'light', 'dark'])
 const VALID_PLAY_MODES = new Set<PlayMode>(['order', 'single', 'loop', 'shuffle'])
@@ -177,6 +200,7 @@ function mapVideo(dto: VideoSummaryDto): VideoCardModel {
   if (dto.danmakuCount !== undefined) video.danmakuCount = dto.danmakuCount
   if (dto.pubdate !== undefined) video.pubdate = dto.pubdate
   if (dto.rcmdReason !== undefined) video.rcmdReason = dto.rcmdReason
+  if (dto.editorialNote !== undefined) video.editorialNote = dto.editorialNote
   return video
 }
 
@@ -411,6 +435,9 @@ function mapSettings(dto: SettingsDto): AppSettings {
     restoreQueueOnLaunch: typeof dto.restoreQueueOnLaunch === 'boolean' ? dto.restoreQueueOnLaunch : false,
     showVideoChapters: typeof dto.showVideoChapters === 'boolean' ? dto.showVideoChapters : false,
     showMessagesNav: typeof dto.showMessagesNav === 'boolean' ? dto.showMessagesNav : false,
+    showLiveNav: typeof dto.showLiveNav === 'boolean' ? dto.showLiveNav : false,
+    showDownloadsNav: typeof dto.showDownloadsNav === 'boolean' ? dto.showDownloadsNav : false,
+    syncCloudHistory: typeof dto.syncCloudHistory === 'boolean' ? dto.syncCloudHistory : true,
   }
 }
 
@@ -545,6 +572,142 @@ function mapMessagesPage(dto: MessagesPageDto): MessagesPage {
     cursorId: typeof dto.cursorId === 'number' && Number.isFinite(dto.cursorId) ? dto.cursorId : null,
     cursorTime: typeof dto.cursorTime === 'number' && Number.isFinite(dto.cursorTime) ? dto.cursorTime : null,
     hasMore: Boolean(dto.hasMore),
+  }
+}
+
+function mapLiveRoomSummary(dto: LiveRoomSummaryDto): LiveRoomSummary {
+  return {
+    roomId: Number(dto.roomId) || 0,
+    uid: String(dto.uid ?? ''),
+    title: dto.title ?? '',
+    uname: dto.uname ?? '',
+    avatarUrl: dto.avatarResourceId || dto.avatarUrl || '',
+    coverUrl: dto.coverResourceId || dto.coverUrl || '',
+    online: Math.max(0, Number(dto.online) || 0),
+    areaName: dto.areaName ?? '',
+    parentAreaName: dto.parentAreaName ?? '',
+    liveStatus: Number(dto.liveStatus) || 0,
+  }
+}
+
+function mapLiveRoomDetail(dto: LiveRoomDetailDto): LiveRoomDetail {
+  return {
+    roomId: Number(dto.roomId) || 0,
+    shortId: Number(dto.shortId) || 0,
+    uid: String(dto.uid ?? ''),
+    title: dto.title ?? '',
+    uname: dto.uname ?? '',
+    avatarUrl: dto.avatarResourceId || dto.avatarUrl || '',
+    coverUrl: dto.coverResourceId || dto.coverUrl || '',
+    keyframeUrl: dto.keyframeResourceId ?? dto.keyframeUrl ?? null,
+    areaName: dto.areaName ?? '',
+    online: Math.max(0, Number(dto.online) || 0),
+    liveStatus: Number(dto.liveStatus) || 0,
+    description: dto.description ?? '',
+  }
+}
+
+function normalizeLiveStreamKind(raw: string | undefined): LiveStreamKind {
+  if (raw === 'hls-fmp4' || raw === 'hls-ts' || raw === 'flv') return raw
+  return 'hls-fmp4'
+}
+
+function mapLivePlayInfo(dto: LivePlayInfoDto): LivePlayInfo {
+  return {
+    sourceId: dto.sourceId ?? '',
+    roomId: Number(dto.roomId) || 0,
+    currentQn: Number(dto.currentQn) || 0,
+    acceptQn: (dto.acceptQn ?? []).map((q) => ({ qn: Number(q.qn) || 0, label: String(q.label ?? '') })),
+    streamKind: normalizeLiveStreamKind(dto.streamKind),
+    streamUrl: dto.streamUrl ?? '',
+  }
+}
+
+function mapLiveDanmuInfo(dto: LiveDanmuInfoDto): LiveDanmuInfo {
+  return {
+    roomId: Number(dto.roomId) || 0,
+    uid: Math.max(0, Number(dto.uid) || 0),
+    token: dto.token ?? '',
+    buvid: dto.buvid ?? '',
+    hosts: (dto.hosts ?? [])
+      .filter((h) => h && typeof h.host === 'string' && h.host.trim().length > 0)
+      .map((h) => ({
+        host: h.host.trim(),
+        port: Number(h.port) || 2243,
+        wssPort: Number(h.wssPort) || 443,
+        wsPort: Number(h.wsPort) || 2244,
+      })),
+  }
+}
+
+function normalizeDownloadMode(raw: string | undefined): OfflineDownloadMode {
+  return raw === 'audio' ? 'audio' : 'video'
+}
+
+function normalizeDownloadStatus(raw: string | undefined): OfflineDownloadStatus {
+  if (raw === 'queued' || raw === 'downloading' || raw === 'paused' || raw === 'completed' || raw === 'failed') {
+    return raw
+  }
+  return 'queued'
+}
+
+function inferDownloadQualityLabel(mode: OfflineDownloadMode, quality: number, explicit?: string): string {
+  if (explicit && explicit.trim()) return explicit.trim()
+  if (mode === 'audio') return '仅音频'
+  if (quality >= 120) return '4K'
+  if (quality >= 116) return '1080P60'
+  if (quality >= 80) return '1080P'
+  if (quality >= 64) return '720P'
+  if (quality >= 32) return '480P'
+  return quality > 0 ? `${quality}P` : '视频'
+}
+
+function mapOfflineDownloadRecord(dto: OfflineDownloadRecordDto): OfflineDownloadRecord {
+  const mode = normalizeDownloadMode(dto.mode)
+  const quality = Math.max(0, Number(dto.quality) || 0)
+  const status = normalizeDownloadStatus(dto.status)
+  const updatedAt = Math.max(0, Number(dto.updatedAt) || 0)
+  return {
+    id: String(dto.id ?? ''),
+    videoId: String(dto.videoId ?? ''),
+    bvid: String(dto.bvid || dto.videoId || ''),
+    aid: typeof dto.aid === 'number' && Number.isFinite(dto.aid) ? dto.aid : null,
+    partId: String(dto.partId ?? ''),
+    partTitle: String(dto.partTitle ?? ''),
+    title: String(dto.title ?? ''),
+    authorName: String(dto.authorName || dto.creator || ''),
+    authorId: dto.authorId ?? null,
+    coverUrl: dto.coverResourceId || dto.coverUrl || '',
+    durationMs: Math.max(0, Number(dto.durationMs) || 0),
+    mode,
+    quality,
+    qualityLabel: inferDownloadQualityLabel(mode, quality, dto.qualityLabel),
+    audioQuality: Math.max(0, Number(dto.audioQuality) || 0),
+    status,
+    downloadedBytes: Math.max(0, Number(dto.downloadedBytes) || 0),
+    totalBytes: Math.max(0, Number(dto.totalBytes) || 0),
+    speedBytesPerSec: Math.max(0, Number(dto.speedBytesPerSec) || 0),
+    error: dto.error ?? null,
+    createdAt: Math.max(0, Number(dto.createdAt) || 0),
+    updatedAt,
+    completedAt:
+      typeof dto.completedAt === 'number' && Number.isFinite(dto.completedAt)
+        ? dto.completedAt
+        : status === 'completed'
+          ? updatedAt
+          : null,
+  }
+}
+
+function mapOfflineDownloadsSnapshot(dto: OfflineDownloadsSnapshotDto | null | undefined): OfflineDownloadsSnapshot {
+  const items = (dto?.items ?? []).map(mapOfflineDownloadRecord)
+  return {
+    items,
+    totalBytes: Math.max(0, Number(dto?.totalBytes) || 0),
+    quotaBytes:
+      typeof dto?.quotaBytes === 'number' && Number.isFinite(dto.quotaBytes) && dto.quotaBytes > 0
+        ? Math.floor(dto.quotaBytes)
+        : DEFAULT_OFFLINE_QUOTA_BYTES,
   }
 }
 
@@ -851,6 +1014,10 @@ export class NativeServices {
     setGraph: (nodes: ProcessingNodeSelection[], edges: ProcessingGraphEdge[], expectedRevision?: number) => this.webPipeline.request('player.setGraph', { nodes, edges, expectedRevision }),
     setNodes: (nodes: ProcessingNodeSelection[], expectedRevision?: number) => this.webPipeline.request('player.setNodes', { nodes, expectedRevision }),
     graph: (): Promise<WebPlayerMethods['player.getGraph']['response']> => this.webPipeline.request('player.getGraph', {}),
+    captureFramePng: (): Promise<Blob | null> =>
+      typeof this.webPipeline.captureFramePng === 'function'
+        ? this.webPipeline.captureFramePng()
+        : Promise.resolve(null),
   }
   readonly #transport: NativeTransport
   readonly #listeners = new Set<(event: AppEvent) => void | Promise<void>>()
@@ -940,6 +1107,96 @@ export class NativeServices {
           hasMore: dto.hasMore,
           ...(typeof dto.chartLabel === 'string' && dto.chartLabel ? { chartLabel: dto.chartLabel } : {}),
         }
+      }),
+    ranking: (board: RankingBoardId, page = 1): Promise<RankingFeedPageModel> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('feed.ranking', { board, page })
+        const normalizedBoard: RankingBoardId = RANKING_BOARD_IDS.has(dto.category as RankingBoardId)
+          ? (dto.category as RankingBoardId)
+          : board
+        return {
+          board: normalizedBoard,
+          items: (dto.items ?? []).map(mapVideo),
+          page: dto.page ?? page,
+          hasMore: Boolean(dto.hasMore),
+          ...(typeof dto.chartLabel === 'string' && dto.chartLabel ? { chartLabel: dto.chartLabel } : {}),
+        }
+      }),
+  }
+
+  readonly live = {
+    popular: (page = 1): Promise<LiveRoomsPage> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('live.popular', { page })
+        return {
+          items: (dto.items ?? []).map(mapLiveRoomSummary),
+          page: dto.page ?? page,
+          hasMore: Boolean(dto.hasMore),
+        }
+      }),
+    followed: (page = 1): Promise<LiveRoomsPage> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('live.followed', { page })
+        return {
+          items: (dto.items ?? []).map(mapLiveRoomSummary),
+          page: dto.page ?? page,
+          hasMore: Boolean(dto.hasMore),
+        }
+      }),
+    roomDetail: (roomId: number): Promise<LiveRoomDetail> =>
+      this.#call(async () => mapLiveRoomDetail(await this.#transport.request('live.roomDetail', { roomId }))),
+    playInfo: (roomId: number, qn?: number): Promise<LivePlayInfo> =>
+      this.#call(async () =>
+        mapLivePlayInfo(await this.#transport.request('live.playInfo', qn !== undefined ? { roomId, qn } : { roomId })),
+      ),
+    releasePlay: (sourceId: string): Promise<{ released: boolean }> =>
+      this.#call(() => this.#transport.request('live.releasePlay', { sourceId })),
+    danmuInfo: (roomId: number): Promise<LiveDanmuInfo> =>
+      this.#call(async () => mapLiveDanmuInfo(await this.#transport.request('live.danmuInfo', { roomId }))),
+    sendDanmaku: (input: { roomId: number; msg: string; color?: number; mode?: number }): Promise<{ sent: boolean }> =>
+      this.#call(() => this.#transport.request('live.sendDanmaku', input)),
+  }
+
+  readonly downloads = {
+    list: (): Promise<OfflineDownloadsSnapshot> =>
+      this.#call(async () => mapOfflineDownloadsSnapshot(await this.#transport.request('downloads.list', {}))),
+    start: (input: OfflineDownloadStartInput): Promise<OfflineDownloadRecord> =>
+      this.#call(async () => mapOfflineDownloadRecord(await this.#transport.request('downloads.start', input))),
+    pause: (id: string): Promise<OfflineDownloadsSnapshot> =>
+      this.#call(async () => {
+        const res = await this.#transport.request('downloads.pause', { id })
+        if (Array.isArray(res?.items)) return mapOfflineDownloadsSnapshot(res)
+        return mapOfflineDownloadsSnapshot(await this.#transport.request('downloads.list', {}))
+      }),
+    resume: (id: string): Promise<OfflineDownloadsSnapshot> =>
+      this.#call(async () => {
+        const res = await this.#transport.request('downloads.resume', { id })
+        if (Array.isArray(res?.items)) return mapOfflineDownloadsSnapshot(res)
+        return mapOfflineDownloadsSnapshot(await this.#transport.request('downloads.list', {}))
+      }),
+    cancel: (id: string): Promise<OfflineDownloadsSnapshot> =>
+      this.#call(async () => {
+        const res = await this.#transport.request('downloads.cancel', { id })
+        if (Array.isArray(res?.items)) return mapOfflineDownloadsSnapshot(res)
+        return mapOfflineDownloadsSnapshot(await this.#transport.request('downloads.list', {}))
+      }),
+    remove: (id: string): Promise<OfflineDownloadsSnapshot> =>
+      this.#call(async () => {
+        const res = await this.#transport.request('downloads.remove', { id })
+        if (Array.isArray(res?.items)) return mapOfflineDownloadsSnapshot(res)
+        return mapOfflineDownloadsSnapshot(await this.#transport.request('downloads.list', {}))
+      }),
+    clearAll: (): Promise<OfflineDownloadsSnapshot> =>
+      this.#call(async () => {
+        const res = await this.#transport.request('downloads.clearAll', {})
+        if (Array.isArray(res?.items)) return mapOfflineDownloadsSnapshot(res)
+        return mapOfflineDownloadsSnapshot(await this.#transport.request('downloads.list', {}))
+      }),
+    setQuota: (quotaBytes: number): Promise<OfflineDownloadsSnapshot> =>
+      this.#call(async () => {
+        const res = await this.#transport.request('downloads.setQuota', { quotaBytes })
+        if (Array.isArray(res?.items)) return mapOfflineDownloadsSnapshot(res)
+        return mapOfflineDownloadsSnapshot(await this.#transport.request('downloads.list', {}))
       }),
   }
 
@@ -1369,6 +1626,14 @@ export class NativeServices {
       }),
     cloudRemove: (input: { videoId?: string; aid?: number }): Promise<{ removed: boolean }> =>
       this.#call(() => this.#transport.request('history.cloudRemove', input)),
+    reportProgress: (input: {
+      videoId: string
+      aid?: number
+      cid: number
+      playedTimeSec: number
+      ended?: boolean
+    }): Promise<{ reported: boolean }> =>
+      this.#call(() => this.#transport.request('history.reportProgress', input)),
   }
 
   readonly favorites = {
@@ -1484,6 +1749,20 @@ export class NativeServices {
       this.#call(() => this.#transport.request('system.saveTextFile', input))
         .catch((error) => {
           if (isUnsupportedNativeMethod(error)) return { saved: false, supported: false }
+          throw error
+        }),
+    saveBinaryFile: (input: {
+      suggestedName: string
+      base64: string
+      mimeType: string
+      filters?: SystemSaveTextFileInput['filters']
+    }): Promise<SystemSaveTextFileResult> =>
+      this.#call(() => this.#transport.request('system.saveBinaryFile', input))
+        .catch((error) => {
+          if (isUnsupportedNativeMethod(error)) return { saved: false, supported: false }
+          if (isFileTooLargeError(error)) {
+            throw new AppError('FILE_TOO_LARGE', false, '导出文件不能超过 25 MB')
+          }
           throw error
         }),
     openTextFile: (input: SystemOpenTextFileInput = {}): Promise<SystemOpenTextFileResult> =>

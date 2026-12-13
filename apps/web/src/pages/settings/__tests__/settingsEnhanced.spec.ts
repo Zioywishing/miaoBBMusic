@@ -132,7 +132,7 @@ describe('Enhanced Settings (Sprint 3.5 4-Group User-Control Hub)', () => {
     expect(wrapper.text()).toContain('启动时恢复上次播放队列')
     expect(wrapper.find('[data-testid="settings-video-quality"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="settings-audio-quality"]').exists()).toBe(true)
-    expect(wrapper.findAll('m-switch')).toHaveLength(15)
+    expect(wrapper.findAll('m-switch')).toHaveLength(18)
 
     await themeRadios[1]!.trigger('click')
     expect(wrapper.emitted('themeMode')?.[0]).toEqual(['light'])

@@ -59,6 +59,9 @@ export interface SettingsDto extends BaseSettingsDto {
   restoreQueueOnLaunch?: boolean
   showVideoChapters?: boolean
   showMessagesNav?: boolean
+  showLiveNav?: boolean
+  showDownloadsNav?: boolean
+  syncCloudHistory?: boolean
 }
 
 export interface SettingsPatchDto extends BaseSettingsPatchDto {
@@ -86,6 +89,9 @@ export interface SettingsPatchDto extends BaseSettingsPatchDto {
   restoreQueueOnLaunch?: boolean | null
   showVideoChapters?: boolean | null
   showMessagesNav?: boolean | null
+  showLiveNav?: boolean | null
+  showDownloadsNav?: boolean | null
+  syncCloudHistory?: boolean | null
 }
 
 export interface VideoStatsDto {
@@ -112,6 +118,7 @@ export interface VideoSummaryDto extends BaseVideoSummaryDto {
   danmakuCount?: number | null
   pubdate?: number | null
   rcmdReason?: string | null
+  editorialNote?: string | null
 }
 
 export interface VideoSeasonEpisodeDto {
@@ -701,6 +708,135 @@ export interface ContentBlocklistDto {
   ups: BlockedUpRuleDto[]
 }
 
+export type RankingBoardIdDto =
+  | 'popular'
+  | 'weekly'
+  | 'precious'
+  | 'rank_all'
+  | 'rank_anime'
+  | 'rank_music'
+  | 'rank_game'
+  | 'rank_knowledge'
+  | 'rank_tech'
+  | 'rank_life'
+  | 'rank_food'
+  | 'rank_kichiku'
+  | 'rank_cinephile'
+  | 'rank_doc'
+
+export type LiveStreamKindDto = 'hls-fmp4' | 'hls-ts' | 'flv'
+export type OfflineDownloadModeDto = 'video' | 'audio'
+export type OfflineDownloadStatusDto = 'queued' | 'downloading' | 'paused' | 'completed' | 'failed'
+
+export interface SystemSaveBinaryFileRequestDto {
+  suggestedName: string
+  base64: string
+  mimeType: string
+  filters?: SystemFileFilterDto[]
+}
+
+export interface LiveRoomSummaryDto {
+  roomId: number
+  uid: string
+  title: string
+  uname: string
+  avatarUrl?: string
+  avatarResourceId?: string
+  coverUrl?: string
+  coverResourceId?: string
+  online: number
+  areaName: string
+  parentAreaName: string
+  liveStatus: number
+}
+
+export interface LiveRoomsPageDto {
+  items: LiveRoomSummaryDto[]
+  page: number
+  hasMore: boolean
+}
+
+export interface LiveRoomDetailDto {
+  roomId: number
+  shortId: number
+  uid: string
+  title: string
+  uname: string
+  avatarUrl?: string
+  avatarResourceId?: string
+  coverUrl?: string
+  coverResourceId?: string
+  keyframeUrl?: string | null
+  keyframeResourceId?: string | null
+  areaName: string
+  online: number
+  liveStatus: number
+  description: string
+}
+
+export interface LiveQualityOptionDto {
+  qn: number
+  label: string
+}
+
+export interface LivePlayInfoDto {
+  sourceId: string
+  roomId: number
+  currentQn: number
+  acceptQn: LiveQualityOptionDto[]
+  streamKind: LiveStreamKindDto | string
+  streamUrl: string
+}
+
+export interface LiveDanmuHostDto {
+  host: string
+  port: number
+  wssPort: number
+  wsPort: number
+}
+
+export interface LiveDanmuInfoDto {
+  roomId: number
+  uid: number
+  token: string
+  buvid: string
+  hosts: LiveDanmuHostDto[]
+}
+
+export interface OfflineDownloadRecordDto {
+  id: string
+  videoId: string
+  bvid?: string
+  aid?: number | null
+  partId: string
+  partTitle?: string
+  title: string
+  authorName?: string
+  creator?: string
+  authorId?: string | null
+  coverUrl?: string
+  coverResourceId?: string
+  durationMs: number
+  mode: OfflineDownloadModeDto | string
+  quality: number
+  qualityLabel?: string
+  audioQuality?: number | null
+  status: OfflineDownloadStatusDto | string
+  downloadedBytes: number
+  totalBytes: number
+  speedBytesPerSec: number
+  error?: string | null
+  createdAt: number
+  updatedAt: number
+  completedAt?: number | null
+}
+
+export interface OfflineDownloadsSnapshotDto {
+  items: OfflineDownloadRecordDto[]
+  totalBytes: number
+  quotaBytes: number
+}
+
 type CoreMethods = Pick<
   CoreWireMethods,
   | 'system.handshake'
@@ -739,6 +875,7 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'window.miniMode': { request: { enabled: boolean }; response: { enabled: boolean; supported?: boolean } }
   'window.mediaKeysActive': { request: { active: boolean }; response: { active: boolean; registered?: string[] } }
   'system.saveTextFile': { request: SystemSaveTextFileRequestDto; response: SystemSaveTextFileResultDto }
+  'system.saveBinaryFile': { request: SystemSaveBinaryFileRequestDto; response: SystemSaveTextFileResultDto }
   'system.openTextFile': { request: SystemOpenTextFileRequestDto; response: SystemOpenTextFileResultDto }
   'library.exportJson': { request: Record<string, never>; response: LibraryExportJsonResultDto }
   'library.exportM3u8': { request: { nodeId: string }; response: LibraryExportM3u8ResultDto }
@@ -746,7 +883,7 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'queue.getSaved': { request: Record<string, never>; response: SavedQueueStateDto }
   'queue.save': { request: SavedQueueStateDto; response: { savedCount: number } }
   'queue.clearSaved': { request: Record<string, never>; response: { cleared: boolean } }
-  'media.resolve': { request: { videoId: string; partId: string; quality?: number; audioQuality?: number; allowFlac?: boolean; allowHevc?: boolean }; response: { sourceId: string; videoUrl: string; audioUrl: string; durationMs: number; contentIdentity: unknown; selection?: { videoQuality: number; audioQuality: number; videoQualities: number[]; audioQualities: number[] }; streamInfo?: MediaStreamInfo | null } }
+  'media.resolve': { request: { videoId: string; partId: string; quality?: number; audioQuality?: number; allowFlac?: boolean; allowHevc?: boolean }; response: { sourceId: string; videoUrl: string; audioUrl: string; durationMs: number; contentIdentity: unknown; selection?: { videoQuality: number; audioQuality: number; videoQualities: number[]; audioQualities: number[] }; streamInfo?: MediaStreamInfo | null; offline?: boolean; audioOnly?: boolean } }
   'media.release': { request: { sourceId: string }; response: { released: boolean } }
   'app.getBootstrapSnapshot': { request: Record<string, never>; response: CoreSnapshotDto & { storage: StorageUsageDto } }
   'app.getCoreSnapshot': { request: Record<string, never>; response: CoreSnapshotDto }
@@ -758,6 +895,10 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   // Feed & recommendations
   'feed.recommended': {
     request: { category?: FeedCategoryDto; page?: number; freshIdx?: number }
+    response: FeedPageDto
+  }
+  'feed.ranking': {
+    request: { board: RankingBoardIdDto; page?: number }
     response: FeedPageDto
   }
   'video.related': {
@@ -1060,6 +1201,86 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'history.cloudRemove': {
     request: { videoId?: string; aid?: number }
     response: { removed: boolean }
+  }
+  'history.reportProgress': {
+    request: { videoId: string; aid?: number; cid: number; playedTimeSec: number; ended?: boolean }
+    response: { reported: boolean }
+  }
+
+  // Bilibili Live Rooms (Law 5 Default-OFF)
+  'live.popular': {
+    request: { page?: number }
+    response: LiveRoomsPageDto
+  }
+  'live.followed': {
+    request: { page?: number }
+    response: LiveRoomsPageDto
+  }
+  'live.roomDetail': {
+    request: { roomId: number }
+    response: LiveRoomDetailDto
+  }
+  'live.playInfo': {
+    request: { roomId: number; qn?: number }
+    response: LivePlayInfoDto
+  }
+  'live.releasePlay': {
+    request: { sourceId: string }
+    response: { released: boolean }
+  }
+  'live.danmuInfo': {
+    request: { roomId: number }
+    response: LiveDanmuInfoDto
+  }
+  'live.sendDanmaku': {
+    request: { roomId: number; msg: string; color?: number; mode?: number }
+    response: { sent: boolean }
+  }
+
+  // Resumable Local Offline Cache (Law 5 Default-OFF)
+  'downloads.list': {
+    request: Record<string, never>
+    response: OfflineDownloadsSnapshotDto
+  }
+  'downloads.start': {
+    request: {
+      videoId: string
+      partId: string
+      mode: OfflineDownloadModeDto
+      quality?: number
+      audioQuality?: number
+      title?: string
+      partTitle?: string
+      authorName?: string
+      authorId?: string | null
+      coverUrl?: string
+      durationMs?: number
+    }
+    response: OfflineDownloadRecordDto
+  }
+  'downloads.pause': {
+    request: { id: string }
+    response: OfflineDownloadsSnapshotDto
+  }
+  'downloads.resume': {
+    request: { id: string }
+    response: OfflineDownloadsSnapshotDto
+  }
+  'downloads.cancel': {
+    request: { id: string }
+    response: OfflineDownloadsSnapshotDto
+  }
+  'downloads.remove': {
+    request: { id: string }
+    response: OfflineDownloadsSnapshotDto
+  }
+  'downloads.clearAll': {
+    request: Record<string, never>
+    response: OfflineDownloadsSnapshotDto
+  }
+  'downloads.setQuota': {
+    request: { quotaBytes: number }
+    response: OfflineDownloadsSnapshotDto
   }
 }
 

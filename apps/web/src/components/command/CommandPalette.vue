@@ -7,6 +7,7 @@ import {
   Captions,
   Flame,
   Clock,
+  Download,
   Headphones,
   Heart,
   History,
@@ -24,6 +25,7 @@ import {
   SkipForward,
   SlidersHorizontal,
   Sun,
+  Tv,
   User,
 } from '@lucide/vue'
 import { registerBackHandler } from '@/app/navigation/back'
@@ -68,6 +70,8 @@ const ICONS: Record<CommandIconKey, Component> = {
   sliders: SlidersHorizontal,
   info: Info,
   bell: Bell,
+  tv: Tv,
+  download: Download,
 }
 
 const props = withDefaults(

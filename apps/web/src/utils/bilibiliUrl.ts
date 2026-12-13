@@ -183,3 +183,49 @@ export function buildVideoJumpRoute(parsed: ParsedBilibiliVideoInput): {
     query,
   }
 }
+
+export interface ParsedBilibiliLiveInput {
+  roomId: number
+  label: string
+  isUrl: boolean
+}
+
+const LIVE_URL_IN_TEXT_RE = /https?:\/\/live\.bilibili\.com\/(?:h5\/)?([1-9]\d*)(?:\/)?(?:\?[^\s#]*)?(?:#[^\s]*)?/i
+const SCHEMELESS_LIVE_URL_RE = /^live\.bilibili\.com\/(?:h5\/)?([1-9]\d*)(?:\/)?(?:\?[^\s#]*)?(?:#[^\s]*)?$/i
+
+export function parseBilibiliLiveInput(raw: string): ParsedBilibiliLiveInput | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+
+  let matchedUrl: string | null = null
+  const inText = LIVE_URL_IN_TEXT_RE.exec(trimmed)
+  if (inText) {
+    matchedUrl = inText[0]
+  } else if (SCHEMELESS_LIVE_URL_RE.test(trimmed)) {
+    matchedUrl = `https://${trimmed}`
+  }
+
+  if (!matchedUrl) return null
+
+  try {
+    const parsed = new URL(matchedUrl)
+    if (parsed.hostname.toLowerCase() !== 'live.bilibili.com') return null
+    const segMatch = /^\/(?:h5\/)?([1-9]\d*)(?:\/)?$/i.exec(parsed.pathname)
+    if (!segMatch) return null
+    const roomId = Number.parseInt(segMatch[1]!, 10)
+    if (!Number.isSafeInteger(roomId) || roomId <= 0) return null
+    return {
+      roomId,
+      label: `进入直播间 ${roomId}`,
+      isUrl: true,
+    }
+  } catch {
+    return null
+  }
+}
+
+export function buildLiveRoomRoute(parsed: ParsedBilibiliLiveInput): { path: string } {
+  return {
+    path: `/live/${parsed.roomId}`,
+  }
+}

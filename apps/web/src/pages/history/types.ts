@@ -1,3 +1,5 @@
+import type { HistoryDateGroupKey } from '@/utils/historyGroups'
+
 export type HistoryTab = 'local' | 'cloud'
 
 export interface HistoryVideoView {
@@ -14,8 +16,8 @@ export interface HistoryVideoView {
 }
 
 export interface HistoryGroupView {
-  key: 'today' | 'yesterday' | 'earlier'
-  label: '今天' | '昨天' | '更早'
+  key: HistoryDateGroupKey
+  label: string
   items: HistoryVideoView[]
 }
 
@@ -49,14 +51,16 @@ export interface CloudHistoryVideoView {
 }
 
 export interface CloudHistoryGroupView {
-  key: 'today' | 'yesterday' | 'earlier'
-  label: '今天' | '昨天' | '更早'
+  key: HistoryDateGroupKey
+  label: string
   items: CloudHistoryVideoView[]
 }
 
 export interface CloudHistoryViewModel {
   loggedIn: boolean
   status: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
+  keyword?: string
+  filteredCount?: number
   groups: CloudHistoryGroupView[]
   totalCount: number
   hasMore: boolean

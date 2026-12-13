@@ -3524,3 +3524,415 @@ async fn live_smoke_sprint12_space_collections_archives_and_dynamics() {
     assert!(dynamics.items.len() <= 50);
 }
 
+#[tokio::test]
+async fn ranking_board_precious_slices_pages_with_achievement_and_ranks_all_14_boards() {
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/frontend/finger/spi"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "b_3": "buvid3-s13-rank" }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/nav"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "isLogin": false,
+                "wbi_img": {
+                    "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                    "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf8b70ac45.png"
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let precious_list: Vec<_> = (1..=25)
+        .map(|i| {
+            serde_json::json!({
+                "bvid": format!("BV1PREC{:05}", i),
+                "aid": 900000 + i,
+                "title": format!("必刷经典 #{i}"),
+                "pic": format!("//i0.hdslb.com/bfs/archive/p{i}.jpg"),
+                "duration": 200 + i,
+                "owner": { "mid": 1000 + i, "name": "经典UP" },
+                "stat": { "view": 1_000_000 + i, "danmaku": 5000 },
+                "achievement": format!("入选第 {i} 期镇站之宝")
+            })
+        })
+        .collect();
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/popular/precious"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "title": "入站必刷", "list": precious_list }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/ranking/v2"))
+        .and(query_param("rid", "0"))
+        .and(query_param("type", "all"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "list": [
+                    {
+                        "bvid": "BV1ALL000001",
+                        "aid": 111,
+                        "title": "全站第一",
+                        "pic": "https://i0.hdslb.com/all1.jpg",
+                        "duration": 300,
+                        "owner": { "mid": 1, "name": "全站UP" },
+                        "stat": { "view": 5000000, "danmaku": 12000 }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/ranking/v2"))
+        .and(query_param("rid", "188"))
+        .and(query_param("type", "all"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "list": [
+                    {
+                        "bvid": "BV1TECH00001",
+                        "aid": 222,
+                        "title": "科技前沿",
+                        "pic": "https://i0.hdslb.com/tech1.jpg",
+                        "duration": 420,
+                        "owner": { "mid": 2, "name": "科技UP" },
+                        "stat": { "view": 800000, "danmaku": 2100 }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    let p1 = client.ranking_board("precious", 1).await.unwrap();
+    assert_eq!(p1.category, "precious");
+    assert_eq!(p1.chart_label.as_deref(), Some("入站必刷"));
+    assert_eq!(p1.items.len(), 20);
+    assert!(p1.has_more);
+    assert_eq!(
+        p1.items[0].editorial_note.as_deref(),
+        Some("入选第 1 期镇站之宝")
+    );
+
+    let p2 = client.ranking_board("precious", 2).await.unwrap();
+    assert_eq!(p2.items.len(), 5);
+    assert!(!p2.has_more);
+    assert_eq!(p2.items[0].bvid, "BV1PREC00021");
+
+    let rank_all = client.ranking_board("rank_all", 1).await.unwrap();
+    assert_eq!(rank_all.items[0].bvid, "BV1ALL000001");
+    assert_eq!(rank_all.chart_label.as_deref(), Some("全站排行榜"));
+
+    let rank_tech = client.ranking_board("rank_tech", 1).await.unwrap();
+    assert_eq!(rank_tech.items[0].bvid, "BV1TECH00001");
+    assert_eq!(rank_tech.chart_label.as_deref(), Some("科技排行榜"));
+}
+
+#[tokio::test]
+async fn live_popular_followed_detail_play_info_danmu_and_send_danmaku() {
+    use miaobb_native_core::infrastructure::bilibili::BilibiliError;
+    use wiremock::matchers::{body_string_contains, header, query_param};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/frontend/finger/spi"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "b_3": "buvid3-live-test" }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/nav"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "isLogin": true,
+                "wbi_img": {
+                    "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                    "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf8b70ac45.png"
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/room/v3/area/getRoomList"))
+        .and(header("referer", "https://live.bilibili.com/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "has_more": 1,
+                "list": [
+                    {
+                        "roomid": 21452505,
+                        "uid": 946974,
+                        "title": "直播间测试",
+                        "uname": "测试主播",
+                        "face": "//i0.hdslb.com/live-face.jpg",
+                        "cover": "//i0.hdslb.com/live-cover.jpg",
+                        "online": 12345,
+                        "area_name": "音乐现场",
+                        "parent_name": "娱乐"
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/xlive/web-ucenter/v1/xfetter/GetWebList"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "count": 1,
+                "rooms": [
+                    {
+                        "room_id": 21452505,
+                        "uid": 946974,
+                        "title": "关注主播直播中",
+                        "uname": "测试主播",
+                        "face": "//i0.hdslb.com/live-face.jpg",
+                        "cover_from_user": "//i0.hdslb.com/followed-cover.jpg",
+                        "online": 9999,
+                        "area_v2_name": "音乐现场",
+                        "area_v2_parent_name": "娱乐",
+                        "live_status": 1
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/room/v1/Room/get_info"))
+        .and(query_param("room_id", "21452505"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "room_id": 21452505,
+                "short_id": 101,
+                "uid": 946974,
+                "title": "今晚现场直播",
+                "description": "<p>欢迎收听</p>",
+                "user_cover": "//i0.hdslb.com/u-cover.jpg",
+                "keyframe": "//i0.hdslb.com/kf.jpg",
+                "area_name": "音乐现场",
+                "online": 20000,
+                "live_status": 1
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/live_user/v1/Master/info"))
+        .and(query_param("uid", "946974"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "info": { "uname": "测试主播", "face": "//i0.hdslb.com/master.jpg" } }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/xlive/web-room/v2/index/getRoomPlayInfo"))
+        .and(query_param("room_id", "21452505"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "room_id": 21452505,
+                "playurl_info": {
+                    "playurl": {
+                        "g_qn_desc": [
+                            { "qn": 10000, "desc": "原画" },
+                            { "qn": 400, "desc": "蓝光" }
+                        ],
+                        "stream": [
+                            {
+                                "protocol_name": "http_stream",
+                                "format": [{
+                                    "format_name": "flv",
+                                    "codec": [{
+                                        "codec_name": "avc",
+                                        "current_qn": 10000,
+                                        "accept_qn": [10000, 400],
+                                        "base_url": "/live.flv",
+                                        "url_info": [{ "host": "https://flv.bilivideo.com", "extra": "?k=1" }]
+                                    }]
+                                }]
+                            },
+                            {
+                                "protocol_name": "http_hls",
+                                "format": [{
+                                    "format_name": "fmp4",
+                                    "codec": [{
+                                        "codec_name": "avc",
+                                        "current_qn": 10000,
+                                        "accept_qn": [10000, 400],
+                                        "base_url": "/live-bvc/index.m3u8",
+                                        "url_info": [
+                                            { "host": "https://d1--cn-gotcha01.bilivideo.com", "extra": "?t=1" },
+                                            { "host": "https://d1--cn-gotcha04.bilivideo.com", "extra": "?t=2" }
+                                        ]
+                                    }]
+                                }]
+                            }
+                        ]
+                    }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/xlive/web-room/v1/index/getDanmuInfo"))
+        .and(query_param("id", "21452505"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "token": "danmu-tok-xyz",
+                "host_list": [
+                    { "host": "broadcastlv.chat.bilibili.com", "port": 2243, "wss_port": 443, "ws_port": 2244 }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/msg/send"))
+        .and(body_string_contains("csrf=jct13"))
+        .and(body_string_contains("roomid=21452505"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let guest = BilibiliClient::for_test(server.uri()).unwrap();
+    assert!(matches!(guest.live_followed(1).await, Err(BilibiliError::NotAuthenticated)));
+    assert!(matches!(
+        guest.live_send_danmaku(21452505, "hello", None, None).await,
+        Err(BilibiliError::NotAuthenticated)
+    ));
+
+    let pop = guest.live_popular(1).await.unwrap();
+    assert_eq!(pop.items.len(), 1);
+    assert!(pop.has_more);
+    assert_eq!(pop.items[0].cover_url, "https://i0.hdslb.com/live-cover.jpg");
+
+    let detail = guest.live_room_detail(21452505).await.unwrap();
+    assert_eq!(detail.uname, "测试主播");
+    assert_eq!(detail.avatar_url, "https://i0.hdslb.com/master.jpg");
+    assert_eq!(detail.description, "欢迎收听");
+
+    let play = guest.live_play_info(21452505, Some(10000)).await.unwrap();
+    // Ranks http_hls/fmp4/avc ahead of http_stream/flv/avc!
+    assert_eq!(play.stream_kind, "hls-fmp4");
+    assert_eq!(play.urls.len(), 2);
+    assert_eq!(play.urls[0], "https://d1--cn-gotcha01.bilivideo.com/live-bvc/index.m3u8?t=1");
+    assert_eq!(play.accept_qn[0].label, "原画");
+
+    let authed = BilibiliClient::for_test_with_session(
+        server.uri(),
+        Some("SESSDATA=ok; bili_jct=jct13; DedeUserID=424242; buvid3=b3-cookie"),
+    )
+    .unwrap();
+    let followed = authed.live_followed(1).await.unwrap();
+    assert_eq!(followed.items[0].room_id, 21452505);
+
+    let danmu = authed.live_danmu_info(21452505).await.unwrap();
+    assert_eq!(danmu.uid, 424242);
+    assert_eq!(danmu.buvid, "b3-cookie");
+    assert_eq!(danmu.token, "danmu-tok-xyz");
+    assert_eq!(danmu.hosts[0].wss_port, 443);
+
+    authed
+        .live_send_danmaku(21452505, "晚上好！", None, None)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn report_heartbeat_silently_noops_for_guest_and_posts_csrf_form_when_authed() {
+    use wiremock::matchers::body_string_contains;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/x/click-interface/web/heartbeat"))
+        .and(body_string_contains("bvid=BV1HB000001"))
+        .and(body_string_contains("played_time=45"))
+        .and(body_string_contains("csrf=jcthb"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "code": 0 })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/x/click-interface/web/heartbeat"))
+        .and(body_string_contains("played_time=-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "code": 0 })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let guest = BilibiliClient::for_test(server.uri()).unwrap();
+    assert!(!guest.report_heartbeat("BV1HB000001", Some(10), 20, 45, false).await.unwrap());
+
+    let authed =
+        BilibiliClient::for_test_with_session(server.uri(), Some("SESSDATA=ok; bili_jct=jcthb"))
+            .unwrap();
+    assert!(authed.report_heartbeat("BV1HB000001", Some(10), 20, 45, false).await.unwrap());
+    assert!(authed.report_heartbeat("BV1HB000001", Some(10), 20, 120, true).await.unwrap());
+}
+
+#[tokio::test]
+#[ignore = "hits live public Bilibili endpoints for Sprint 13 rankings & live schema verification"]
+async fn live_smoke_sprint13_rankings_and_live_public_endpoints() {
+    let client = BilibiliClient::new().unwrap();
+    let precious = client.ranking_board("precious", 1).await.unwrap();
+    assert!(!precious.items.is_empty());
+    assert!(precious.items.iter().any(|item| item.editorial_note.is_some()));
+
+    let rank_all = client.ranking_board("rank_all", 1).await.unwrap();
+    assert!(!rank_all.items.is_empty());
+
+    let live_pop = client.live_popular(1).await.unwrap();
+    assert!(!live_pop.items.is_empty());
+    let room_id = live_pop.items[0].room_id;
+
+    let detail = client.live_room_detail(room_id).await.unwrap();
+    assert_eq!(detail.room_id, room_id);
+
+    let play = client.live_play_info(room_id, None).await.unwrap();
+    assert!(!play.urls.is_empty());
+
+    let danmu = client.live_danmu_info(room_id).await.unwrap();
+    assert!(!danmu.token.is_empty());
+    assert!(!danmu.hosts.is_empty());
+}
+

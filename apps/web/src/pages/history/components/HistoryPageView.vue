@@ -131,7 +131,7 @@ const emit = defineEmits<{
 .clear-btn svg { width: .92rem; height: .92rem; }
 .history-groups { display: grid; gap: 2rem; }
 .history-group { display: grid; gap: 1rem; }
-.group-heading { font-size: .84rem; font-weight: 550; color: var(--muted); letter-spacing: .02em; }
+.group-heading { font-size: .74rem; font-weight: 550; color: var(--muted); letter-spacing: .04em; padding-bottom: .45rem; border-bottom: 1px solid var(--line); }
 .history-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(13.5rem, 1fr)); gap: 1.75rem 1.25rem; contain: layout style; }
 .history-grid > :deep(.video-tile) { content-visibility: auto; contain-intrinsic-size: auto 16rem; overflow-clip-margin: 6px; }
 .history-skeleton { display: grid; gap: .6rem; min-width: 0; align-content: start; }

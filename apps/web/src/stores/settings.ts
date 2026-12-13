@@ -19,6 +19,9 @@ export const DEFAULT_FEATURE_SWITCHES: Readonly<Record<FeatureSwitchKey, boolean
   restoreQueueOnLaunch: false,
   showVideoChapters: false,
   showMessagesNav: false,
+  showLiveNav: false,
+  showDownloadsNav: false,
+  syncCloudHistory: true,
 })
 
 function cloneDanmaku(source?: Partial<DanmakuSettings>): DanmakuSettings {
@@ -56,6 +59,9 @@ export function createDefaultSettings(): AppSettings {
     restoreQueueOnLaunch: DEFAULT_FEATURE_SWITCHES.restoreQueueOnLaunch,
     showVideoChapters: DEFAULT_FEATURE_SWITCHES.showVideoChapters,
     showMessagesNav: DEFAULT_FEATURE_SWITCHES.showMessagesNav,
+    showLiveNav: DEFAULT_FEATURE_SWITCHES.showLiveNav,
+    showDownloadsNav: DEFAULT_FEATURE_SWITCHES.showDownloadsNav,
+    syncCloudHistory: DEFAULT_FEATURE_SWITCHES.syncCloudHistory,
   }
 }
 
@@ -229,6 +235,9 @@ export function normalizeSettings(
     restoreQueueOnLaunch: typeof input.restoreQueueOnLaunch === 'boolean' ? input.restoreQueueOnLaunch : base.restoreQueueOnLaunch,
     showVideoChapters: typeof input.showVideoChapters === 'boolean' ? input.showVideoChapters : base.showVideoChapters,
     showMessagesNav: typeof input.showMessagesNav === 'boolean' ? input.showMessagesNav : base.showMessagesNav,
+    showLiveNav: typeof input.showLiveNav === 'boolean' ? input.showLiveNav : base.showLiveNav,
+    showDownloadsNav: typeof input.showDownloadsNav === 'boolean' ? input.showDownloadsNav : base.showDownloadsNav,
+    syncCloudHistory: typeof input.syncCloudHistory === 'boolean' ? input.syncCloudHistory : base.syncCloudHistory,
   }
 }
 
@@ -253,6 +262,9 @@ export const useSettingsStore = defineStore('settings', {
     restoreQueueOnLaunch: (state): boolean => state.settings.restoreQueueOnLaunch,
     showVideoChapters: (state): boolean => state.settings.showVideoChapters,
     showMessagesNav: (state): boolean => state.settings.showMessagesNav,
+    showLiveNav: (state): boolean => state.settings.showLiveNav,
+    showDownloadsNav: (state): boolean => state.settings.showDownloadsNav,
+    syncCloudHistory: (state): boolean => state.settings.syncCloudHistory,
   },
   actions: {
     hydrate(settings: Partial<AppSettings>) {

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { Search, X } from '@lucide/vue'
 import VideoTile from '@/components/media/VideoTile.vue'
-import { UiButton, UiSkeleton, UiSpinner } from '@/components/ui'
+import { UiButton, UiIconButton, UiSkeleton, UiSpinner, UiTextField } from '@/components/ui'
 import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
 import { usePullToRefresh } from '@/composables/usePullToRefresh'
 import type { CloudHistoryViewModel } from '@/pages/history/types'
@@ -13,6 +14,8 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
+  keywordChange: [value: string]
+  clearKeyword: []
   openVideo: [videoId: string]
   remove: [videoId: string]
   retry: []
@@ -89,7 +92,39 @@ const pullFillStyle = computed(() => ({
             <UiButton class="text-button retry-inline" @click="emit('retry')">点击重试</UiButton>
           </div>
 
-          <div class="history-groups">
+          <div class="cloud-filter-bar">
+            <div class="filter-field">
+              <Search class="filter-icon" aria-hidden="true" />
+              <UiTextField
+                class="filter-input"
+                type="search"
+                aria-label="筛选云端历史记录"
+                placeholder="搜索历史记录"
+                data-testid="cloud-history-search"
+                :model-value="model.keyword ?? ''"
+                @update:model-value="emit('keywordChange', $event)"
+              />
+              <UiIconButton
+                v-if="model.keyword"
+                class="clear-filter-btn"
+                aria-label="清除云端筛选关键词"
+                @click="emit('clearKeyword')"
+              >
+                <X />
+              </UiIconButton>
+            </div>
+          </div>
+
+          <div
+            v-if="typeof model.filteredCount === 'number' && model.filteredCount === 0 && model.keyword"
+            class="empty-state"
+            data-testid="cloud-history-filter-empty"
+          >
+            <p>没有找到匹配的云端观看记录</p>
+            <UiButton class="text-button" @click="emit('clearKeyword')">清除筛选</UiButton>
+          </div>
+
+          <div v-else class="history-groups">
             <section v-for="group in model.groups" :key="group.key" class="history-group" :aria-label="group.label">
               <h2 class="group-heading">{{ group.label }}</h2>
               <div class="cloud-history-grid">
@@ -144,7 +179,13 @@ const pullFillStyle = computed(() => ({
 .retry-inline:active { background: var(--soft); opacity: .72; }
 .history-groups { display: grid; gap: 2rem; }
 .history-group { display: grid; gap: 1rem; }
-.group-heading { font-size: .84rem; font-weight: 550; color: var(--muted); letter-spacing: .02em; }
+.cloud-filter-bar { display: flex; align-items: center; justify-content: flex-end; min-width: 0; }
+.filter-field { position: relative; display: flex; align-items: center; gap: .45rem; width: min(100%, 16rem); border-bottom: 1px solid var(--line); min-width: 0; }
+.filter-icon { width: .9rem; height: .9rem; color: var(--muted); flex-shrink: 0; }
+.filter-input { flex: 1 1 0; min-width: 0; }
+.filter-input :deep(input) { min-height: 2.5rem; padding: .35rem 0; border: 0; border-radius: 0; background: transparent; font-size: .84rem; }
+.clear-filter-btn { width: 2.5rem; min-width: 2.5rem; min-height: 2.5rem; color: var(--muted); flex-shrink: 0; }
+.group-heading { font-size: .74rem; font-weight: 550; color: var(--muted); letter-spacing: .04em; padding-bottom: .45rem; border-bottom: 1px solid var(--line); }
 .cloud-history-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(13.5rem, 1fr)); gap: 1.75rem 1.25rem; contain: layout style; }
 .cloud-history-grid > :deep(.video-tile) { content-visibility: auto; contain-intrinsic-size: auto 16rem; }
 .history-skeleton { display: grid; gap: .6rem; min-width: 0; align-content: start; }
@@ -156,6 +197,9 @@ const pullFillStyle = computed(() => ({
 .feed-end { text-align: center; padding: 1.25rem 0 .5rem; font-size: .74rem; color: var(--muted); }
 @media (max-width: 600px) {
   .cloud-history-content { gap: 1.15rem; }
+  .filter-field { width: 100%; }
+  .filter-input :deep(input), .clear-filter-btn { min-height: 2.75rem; }
+  .clear-filter-btn { width: 2.75rem; min-width: 2.75rem; }
   .login-cta, .retry-btn, .retry-inline { min-height: 2.75rem; }
   .cloud-history-grid { grid-template-columns: 1fr; gap: 1.25rem; }
   .cloud-history-grid > :deep(.video-tile) { contain-intrinsic-size: auto 5.5rem; }

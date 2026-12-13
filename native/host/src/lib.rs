@@ -2,6 +2,7 @@ pub mod ffi;
 #[cfg(feature = "test-fixtures")]
 pub mod fixture;
 pub mod host;
+pub mod offline_downloads;
 pub mod source;
 mod plugin_service;
 mod plugin_releases;

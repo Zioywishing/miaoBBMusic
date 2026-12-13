@@ -19,7 +19,9 @@ use crate::domain::catalog::{
     CloudHistoryItem, CloudHistoryPage, CommentEmote, CommentItem, CommentRepliesPage,
     CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, DynamicFeedItem,
     DynamicFeedPage, DynamicImage, DynamicOriginItem, FeedPage, FollowingFeedPage, FollowingUp,
-    FollowingVideoItem, HotSearchItem, InteractResult, MediaStream, MessageItem, MessageTarget,
+    FollowingVideoItem, HotSearchItem, InteractResult, LiveDanmuHost, LiveDanmuInfo, LivePlayInfo,
+    LiveQualityOption, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MediaStream, MessageItem,
+    MessageTarget,
     MessagesPage, MessagesUnread, PlayStreams, SearchPage, SearchUserItem, SearchUsersPage,
     SpaceCollectionArchivesPage, SpaceCollectionSummary, SpaceCollectionsPage, SpaceProfile,
     SpaceVideosPage, SubtitleCue, SubtitleTrack, SubtitleTracksPage, VideoChapter,
@@ -33,6 +35,7 @@ const DEFAULT_API_ORIGIN: &str = "https://api.bilibili.com";
 const DEFAULT_PASSPORT_ORIGIN: &str = "https://passport.bilibili.com";
 const DEFAULT_SUGGEST_ORIGIN: &str = "https://s.search.bilibili.com";
 const DEFAULT_MESSAGE_ORIGIN: &str = "https://message.bilibili.com";
+const DEFAULT_LIVE_ORIGIN: &str = "https://api.live.bilibili.com";
 const WBI_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const PLAYER_V2_CACHE_TTL: Duration = Duration::from_secs(300);
 const PLAYER_V2_CACHE_MAX_ENTRIES: usize = 32;
@@ -126,6 +129,7 @@ pub struct BilibiliClient {
     passport_origin: String,
     suggest_origin: String,
     message_origin: String,
+    live_origin: String,
     allowed_subtitle_test_origin: Option<reqwest::Url>,
     wbi_cache: Mutex<Option<(Instant, WbiSigner)>>,
     player_v2_cache: Mutex<PlayerV2Cache>,
@@ -142,6 +146,7 @@ impl BilibiliClient {
             DEFAULT_PASSPORT_ORIGIN.into(),
             DEFAULT_SUGGEST_ORIGIN.into(),
             DEFAULT_MESSAGE_ORIGIN.into(),
+            DEFAULT_LIVE_ORIGIN.into(),
             None,
         )
     }
@@ -152,12 +157,14 @@ impl BilibiliClient {
             DEFAULT_PASSPORT_ORIGIN.into(),
             DEFAULT_SUGGEST_ORIGIN.into(),
             DEFAULT_MESSAGE_ORIGIN.into(),
+            DEFAULT_LIVE_ORIGIN.into(),
             session,
         )
     }
 
     pub fn for_test(origin: String) -> Result<Self, BilibiliError> {
         Self::with_origins_and_session(
+            origin.clone(),
             origin.clone(),
             origin.clone(),
             origin.clone(),
@@ -174,6 +181,7 @@ impl BilibiliClient {
             origin.clone(),
             origin.clone(),
             origin.clone(),
+            origin.clone(),
             origin,
             session,
         )
@@ -184,6 +192,7 @@ impl BilibiliClient {
         passport_origin: String,
         suggest_origin: String,
         message_origin: String,
+        live_origin: String,
         session: Option<&str>,
     ) -> Result<Self, BilibiliError> {
         let cookies = Arc::new(Jar::default());
@@ -193,7 +202,7 @@ impl BilibiliClient {
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .collect();
-            for origin in [&api_origin, &message_origin] {
+            for origin in [&api_origin, &message_origin, &live_origin] {
                 if let Ok(url) = reqwest::Url::parse(origin) {
                     for cookie in &cookie_parts {
                         cookies.add_cookie_str(cookie, &url);
@@ -239,6 +248,7 @@ impl BilibiliClient {
             passport_origin,
             suggest_origin,
             message_origin,
+            live_origin,
             allowed_subtitle_test_origin,
             wbi_cache: Mutex::new(None),
             player_v2_cache: Mutex::new(PlayerV2Cache::default()),
@@ -252,6 +262,14 @@ impl BilibiliClient {
     fn raw_cookies(&self) -> Option<String> {
         let url = reqwest::Url::parse(&self.api_origin).ok()?;
         self.cookies.cookies(&url)?.to_str().ok().map(str::to_owned)
+    }
+
+    fn cookie_value(&self, name: &str) -> Option<String> {
+        let raw = self.raw_cookies()?;
+        raw.split(';').find_map(|part| {
+            let (k, v) = part.trim().split_once('=')?;
+            (k.trim() == name && !v.trim().is_empty()).then(|| v.trim().to_owned())
+        })
     }
 
     fn has_buvid3(&self) -> bool {
@@ -657,6 +675,7 @@ impl BilibiliClient {
                 danmaku_count: Some(data.stat.danmaku),
                 pubdate: data.pubdate,
                 rcmd_reason: None,
+                editorial_note: None,
             },
             description: data.desc,
             parts: data
@@ -903,9 +922,20 @@ impl BilibiliClient {
                 fallback.fresh_idx = fresh_idx;
                 Ok(fallback)
             }
-            "popular" => self.fetch_popular_feed(page).await,
-            "weekly" => self.fetch_weekly_feed(page).await,
-            "rank_music" => self.fetch_rank_music_feed(page).await,
+            "popular"
+            | "weekly"
+            | "precious"
+            | "rank_all"
+            | "rank_anime"
+            | "rank_music"
+            | "rank_game"
+            | "rank_knowledge"
+            | "rank_tech"
+            | "rank_life"
+            | "rank_food"
+            | "rank_kichiku"
+            | "rank_cinephile"
+            | "rank_doc" => self.ranking_board(category, page).await,
             "rank_cover" => self.fetch_rank_cover_feed().await,
             "music" => self.fetch_region_feed("music", 3, page).await,
             "cover" => self.fetch_region_feed("cover", 31, page).await,
@@ -1077,8 +1107,81 @@ impl BilibiliClient {
         })
     }
 
-    async fn fetch_rank_music_feed(&self, page: u32) -> Result<FeedPage, BilibiliError> {
-        if let Ok(raw_items) = self.fetch_ranking_v2_raw(3).await {
+    pub async fn ranking_board(&self, board: &str, page: u32) -> Result<FeedPage, BilibiliError> {
+        let page = page.max(1);
+        match board {
+            "popular" => self.fetch_popular_feed(page).await,
+            "weekly" => self.fetch_weekly_feed(page).await,
+            "precious" => self.fetch_precious_feed(page).await,
+            "rank_all" => self.fetch_ranking_v2_board("rank_all", 0, "全站排行榜", page).await,
+            "rank_anime" => self.fetch_ranking_v2_board("rank_anime", 1, "动画排行榜", page).await,
+            "rank_music" => self.fetch_ranking_v2_board("rank_music", 3, "音乐区热门榜", page).await,
+            "rank_game" => self.fetch_ranking_v2_board("rank_game", 4, "游戏排行榜", page).await,
+            "rank_knowledge" => self.fetch_ranking_v2_board("rank_knowledge", 36, "知识排行榜", page).await,
+            "rank_tech" => self.fetch_ranking_v2_board("rank_tech", 188, "科技排行榜", page).await,
+            "rank_life" => self.fetch_ranking_v2_board("rank_life", 160, "生活排行榜", page).await,
+            "rank_food" => self.fetch_ranking_v2_board("rank_food", 211, "美食排行榜", page).await,
+            "rank_kichiku" => self.fetch_ranking_v2_board("rank_kichiku", 119, "鬼畜排行榜", page).await,
+            "rank_cinephile" => self.fetch_ranking_v2_board("rank_cinephile", 181, "影视排行榜", page).await,
+            "rank_doc" => self.fetch_ranking_v2_board("rank_doc", 177, "纪录片排行榜", page).await,
+            _ => self.fetch_popular_feed(page).await,
+        }
+    }
+
+    async fn fetch_precious_feed(&self, page: u32) -> Result<FeedPage, BilibiliError> {
+        self.ensure_buvid3().await;
+        let response: ApiResponse<PreciousFeedData> = self
+            .client
+            .get(self.api_url("/x/web-interface/popular/precious"))
+            .query(&[("page_size", "20".to_owned()), ("page", page.to_string())])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.data()?;
+        let label = {
+            let trimmed = data.title.trim();
+            if trimmed.is_empty() {
+                "入站必刷".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        let all_items: Vec<VideoSummary> = data
+            .list
+            .into_iter()
+            .filter(|item| !item.bvid.trim().is_empty())
+            .map(VideoSummary::from)
+            .collect();
+        let page_size: usize = 20;
+        let (items, has_more) = if all_items.len() > page_size {
+            let offset = (page.saturating_sub(1) as usize).saturating_mul(page_size);
+            let more = offset.saturating_add(page_size) < all_items.len();
+            let slice = all_items.into_iter().skip(offset).take(page_size).collect();
+            (slice, more)
+        } else {
+            let more = !all_items.is_empty() && all_items.len() >= page_size && page < 5;
+            (all_items, more)
+        };
+        Ok(FeedPage {
+            category: "precious".into(),
+            items,
+            page,
+            fresh_idx: page,
+            has_more,
+            chart_label: Some(label),
+        })
+    }
+
+    async fn fetch_ranking_v2_board(
+        &self,
+        board: &str,
+        rid: u32,
+        label: &str,
+        page: u32,
+    ) -> Result<FeedPage, BilibiliError> {
+        if let Ok(raw_items) = self.fetch_ranking_v2_raw(rid).await {
             let all_items: Vec<VideoSummary> = raw_items
                 .into_iter()
                 .filter(|item| !item.bvid.is_empty())
@@ -1094,18 +1197,25 @@ impl BilibiliClient {
                     .take(page_size)
                     .collect();
                 return Ok(FeedPage {
-                    category: "rank_music".into(),
+                    category: board.to_owned(),
                     items,
                     page,
                     fresh_idx: page,
                     has_more,
-                    chart_label: Some("音乐区热门榜".into()),
+                    chart_label: Some(label.to_owned()),
                 });
             }
         }
-        let mut fallback = self.fetch_region_feed("rank_music", 3, page).await?;
-        fallback.chart_label = Some("音乐区热门榜".into());
-        Ok(fallback)
+        if rid > 0 {
+            let mut fallback = self.fetch_region_feed(board, rid, page).await?;
+            fallback.chart_label = Some(label.to_owned());
+            Ok(fallback)
+        } else {
+            let mut fallback = self.fetch_popular_feed(page).await?;
+            fallback.category = board.to_owned();
+            fallback.chart_label = Some(label.to_owned());
+            Ok(fallback)
+        }
     }
 
     async fn fetch_rank_cover_feed(&self) -> Result<FeedPage, BilibiliError> {
@@ -1195,10 +1305,20 @@ impl BilibiliClient {
     }
 
     async fn fetch_ranking_v2_raw(&self, rid: u32) -> Result<Vec<ArchiveItem>, BilibiliError> {
+        self.ensure_buvid3().await;
+        let rid_str = rid.to_string();
+        let params: Vec<(&str, &str)> = vec![("rid", &rid_str), ("type", "all")];
+        let query: Vec<(String, String)> = match self.get_wbi_signer().await {
+            Ok(signer) => parse_signed_query(&signer.sign_at(&params, unix_timestamp()?)),
+            Err(_) => params
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        };
         let response: ApiResponse<RankingFeedData> = self
             .client
             .get(self.api_url("/x/web-interface/ranking/v2"))
-            .query(&[("rid", rid.to_string()), ("type", "all".into())])
+            .query(&query)
             .send()
             .await?
             .error_for_status()?
@@ -2995,6 +3115,7 @@ impl BilibiliClient {
                     danmaku_count: arc.stat.as_ref().map(|s| s.danmaku),
                     pubdate: (arc.pubdate > 0).then_some(arc.pubdate),
                     rcmd_reason: None,
+                    editorial_note: None,
                 }
             })
             .collect();
@@ -3427,6 +3548,452 @@ impl BilibiliClient {
             cursor_time: None,
             has_more,
         })
+    }
+
+    pub async fn live_popular(&self, page: u32) -> Result<LiveRoomsPage, BilibiliError> {
+        let page = page.max(1);
+        self.ensure_buvid3().await;
+        let primary = self
+            .client
+            .get(self.live_url("/room/v3/area/getRoomList"))
+            .header(REFERER, "https://live.bilibili.com/")
+            .header(ORIGIN, "https://live.bilibili.com")
+            .query(&[
+                ("platform", "web".to_owned()),
+                ("parent_area_id", "0".to_owned()),
+                ("area_id", "0".to_owned()),
+                ("page", page.to_string()),
+                ("page_size", "20".to_owned()),
+                ("sort_type", "online".to_owned()),
+            ])
+            .send()
+            .await;
+        if let Ok(resp) = primary
+            && let Ok(resp) = resp.error_for_status()
+            && let Ok(parsed) = resp.json::<ApiResponse<RawLiveAreaRoomListData>>().await
+            && let Ok(Some(data)) = parsed.optional_data()
+            && !data.list.is_empty()
+        {
+            let items: Vec<LiveRoomSummary> = data
+                .list
+                .into_iter()
+                .filter(|r| r.roomid > 0)
+                .map(|r| {
+                    let cover = first_non_empty_image([r.cover, r.user_cover, r.system_cover, r.keyframe]);
+                    LiveRoomSummary {
+                        room_id: r.roomid,
+                        uid: r.uid,
+                        title: strip_html(r.title.trim()),
+                        uname: r.uname,
+                        avatar_url: normalize_image_url(r.face),
+                        cover_url: cover,
+                        online: r.online,
+                        area_name: r.area_name,
+                        parent_area_name: r.parent_name,
+                        live_status: 1,
+                    }
+                })
+                .collect();
+            let has_more = data.has_more != 0 || items.len() >= 20;
+            return Ok(LiveRoomsPage {
+                items,
+                page,
+                has_more,
+            });
+        }
+
+        let response: ApiResponse<RawLiveMoreRecData> = self
+            .client
+            .get(self.live_url("/xlive/web-interface/v1/webMain/getMoreRecList"))
+            .header(REFERER, "https://live.bilibili.com/")
+            .header(ORIGIN, "https://live.bilibili.com")
+            .query(&[("platform", "web")])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.optional_data()?.unwrap_or_default();
+        let items: Vec<LiveRoomSummary> = data
+            .recommend_room_list
+            .into_iter()
+            .filter(|r| r.roomid > 0)
+            .map(|r| {
+                let cover = first_non_empty_image([r.cover, r.user_cover, r.system_cover, r.keyframe]);
+                LiveRoomSummary {
+                    room_id: r.roomid,
+                    uid: r.uid,
+                    title: strip_html(r.title.trim()),
+                    uname: r.uname,
+                    avatar_url: normalize_image_url(r.face),
+                    cover_url: cover,
+                    online: r.online,
+                    area_name: r.area_name,
+                    parent_area_name: r.parent_name,
+                    live_status: 1,
+                }
+            })
+            .collect();
+        Ok(LiveRoomsPage {
+            items,
+            page,
+            has_more: false,
+        })
+    }
+
+    pub async fn live_followed(&self, page: u32) -> Result<LiveRoomsPage, BilibiliError> {
+        if self.session().is_none() {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        let page = page.max(1);
+        let response: ApiResponse<RawLiveFollowedData> = self
+            .client
+            .get(self.live_url("/xlive/web-ucenter/v1/xfetter/GetWebList"))
+            .header(REFERER, "https://live.bilibili.com/")
+            .header(ORIGIN, "https://live.bilibili.com")
+            .query(&[("page", page.to_string()), ("page_size", "20".to_owned())])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.optional_data()?.unwrap_or_default();
+        let items: Vec<LiveRoomSummary> = data
+            .rooms
+            .into_iter()
+            .filter(|r| r.room_id > 0)
+            .map(|r| {
+                let cover = first_non_empty_image([r.cover_from_user, r.keyframe, r.cover]);
+                LiveRoomSummary {
+                    room_id: r.room_id,
+                    uid: r.uid,
+                    title: strip_html(r.title.trim()),
+                    uname: r.uname,
+                    avatar_url: normalize_image_url(r.face),
+                    cover_url: cover,
+                    online: r.online,
+                    area_name: r.area_v2_name,
+                    parent_area_name: r.area_v2_parent_name,
+                    live_status: r.live_status,
+                }
+            })
+            .collect();
+        let has_more = u64::from(page) * 20 < data.count && !items.is_empty();
+        Ok(LiveRoomsPage {
+            items,
+            page,
+            has_more,
+        })
+    }
+
+    pub async fn live_room_detail(&self, room_id: u64) -> Result<LiveRoomDetail, BilibiliError> {
+        self.ensure_buvid3().await;
+        let response: ApiResponse<RawLiveRoomInfoData> = self
+            .client
+            .get(self.live_url("/room/v1/Room/get_info"))
+            .header(REFERER, format!("https://live.bilibili.com/{room_id}"))
+            .header(ORIGIN, "https://live.bilibili.com")
+            .query(&[("room_id", room_id.to_string())])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let info = response.data()?;
+        let mut uname = String::new();
+        let mut avatar_url = String::new();
+        if !info.uid.trim().is_empty()
+            && info.uid.trim() != "0"
+            && let Ok(master_resp) = self
+                .client
+                .get(self.live_url("/live_user/v1/Master/info"))
+                .header(REFERER, format!("https://live.bilibili.com/{room_id}"))
+                .header(ORIGIN, "https://live.bilibili.com")
+                .query(&[("uid", info.uid.as_str())])
+                .send()
+                .await
+            && let Ok(master_resp) = master_resp.error_for_status()
+            && let Ok(parsed) = master_resp.json::<ApiResponse<RawLiveMasterInfoData>>().await
+            && let Ok(Some(master)) = parsed.optional_data()
+            && let Some(m) = master.info
+        {
+            uname = m.uname;
+            avatar_url = normalize_image_url(m.face);
+        }
+        let keyframe_url = non_empty_image(info.keyframe.clone());
+        let cover_url = first_non_empty_image([info.user_cover, info.keyframe]);
+        Ok(LiveRoomDetail {
+            room_id: if info.room_id > 0 { info.room_id } else { room_id },
+            short_id: info.short_id,
+            uid: info.uid,
+            title: strip_html(info.title.trim()),
+            uname,
+            avatar_url,
+            cover_url,
+            keyframe_url,
+            area_name: info.area_name,
+            online: info.online,
+            live_status: info.live_status,
+            description: strip_html(info.description.trim()),
+        })
+    }
+
+    pub async fn live_play_info(
+        &self,
+        room_id: u64,
+        qn: Option<u32>,
+    ) -> Result<LivePlayInfo, BilibiliError> {
+        self.ensure_buvid3().await;
+        let target_qn = qn.filter(|&v| v > 0).unwrap_or(10_000);
+        let response: ApiResponse<RawLivePlayInfoData> = self
+            .client
+            .get(self.live_url("/xlive/web-room/v2/index/getRoomPlayInfo"))
+            .header(REFERER, format!("https://live.bilibili.com/{room_id}"))
+            .header(ORIGIN, "https://live.bilibili.com")
+            .query(&[
+                ("room_id", room_id.to_string()),
+                ("protocol", "0,1".into()),
+                ("format", "0,1,2".into()),
+                ("codec", "0,1".into()),
+                ("qn", target_qn.to_string()),
+                ("platform", "web".into()),
+            ])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.data()?;
+        let real_room_id = if data.room_id > 0 { data.room_id } else { room_id };
+        let Some(playurl) = data.playurl_info.and_then(|info| info.playurl) else {
+            return Ok(LivePlayInfo {
+                room_id: real_room_id,
+                current_qn: target_qn,
+                accept_qn: Vec::new(),
+                stream_kind: "hls-fmp4".into(),
+                urls: Vec::new(),
+            });
+        };
+        let mut qn_labels: HashMap<u32, String> = HashMap::new();
+        for desc in playurl.g_qn_desc {
+            if desc.qn > 0 && !desc.desc.trim().is_empty() {
+                qn_labels.insert(desc.qn, desc.desc.trim().to_owned());
+            }
+        }
+
+        struct Candidate {
+            rank: u8,
+            kind: &'static str,
+            current_qn: u32,
+            accept_qn: Vec<u32>,
+            urls: Vec<String>,
+        }
+        let mut candidates: Vec<Candidate> = Vec::new();
+        for stream in playurl.stream {
+            let proto = stream.protocol_name.trim().to_ascii_lowercase();
+            for format in stream.format {
+                let fmt = format.format_name.trim().to_ascii_lowercase();
+                for codec in format.codec {
+                    let codec_name = codec.codec_name.trim().to_ascii_lowercase();
+                    let (rank, kind) = match (proto.as_str(), fmt.as_str(), codec_name.as_str()) {
+                        ("http_hls", "fmp4", "avc") => (0, "hls-fmp4"),
+                        ("http_hls", "ts", "avc") => (1, "hls-ts"),
+                        ("http_stream", "flv", "avc") => (2, "flv"),
+                        ("http_hls", "fmp4", _) => (3, "hls-fmp4"),
+                        ("http_hls", "ts", _) => (4, "hls-ts"),
+                        ("http_stream", "flv", _) => (5, "flv"),
+                        _ => continue,
+                    };
+                    let mut seen = HashSet::new();
+                    let mut urls = Vec::new();
+                    for u in codec.url_info {
+                        let raw = format!("{}{}{}", u.host.trim(), codec.base_url.trim(), u.extra.trim());
+                        let normalized = normalize_image_url(raw);
+                        if !normalized.is_empty() && seen.insert(normalized.clone()) {
+                            urls.push(normalized);
+                        }
+                    }
+                    if urls.is_empty() {
+                        continue;
+                    }
+                    candidates.push(Candidate {
+                        rank,
+                        kind,
+                        current_qn: codec.current_qn,
+                        accept_qn: codec.accept_qn,
+                        urls,
+                    });
+                }
+            }
+        }
+        candidates.sort_by_key(|c| c.rank);
+        let Some(best) = candidates.into_iter().next() else {
+            return Ok(LivePlayInfo {
+                room_id: real_room_id,
+                current_qn: target_qn,
+                accept_qn: Vec::new(),
+                stream_kind: "hls-fmp4".into(),
+                urls: Vec::new(),
+            });
+        };
+        let accept_qn: Vec<LiveQualityOption> = best
+            .accept_qn
+            .into_iter()
+            .map(|q| LiveQualityOption {
+                qn: q,
+                label: qn_labels
+                    .get(&q)
+                    .cloned()
+                    .unwrap_or_else(|| default_live_qn_label(q).to_owned()),
+            })
+            .collect();
+        Ok(LivePlayInfo {
+            room_id: real_room_id,
+            current_qn: if best.current_qn > 0 { best.current_qn } else { target_qn },
+            accept_qn,
+            stream_kind: best.kind.into(),
+            urls: best.urls,
+        })
+    }
+
+    pub async fn live_danmu_info(&self, room_id: u64) -> Result<LiveDanmuInfo, BilibiliError> {
+        self.ensure_buvid3().await;
+        let room_str = room_id.to_string();
+        let params: Vec<(&str, &str)> = vec![("id", &room_str), ("type", "0")];
+        let query: Vec<(String, String)> = match self.get_wbi_signer().await {
+            Ok(signer) => parse_signed_query(&signer.sign_at(&params, unix_timestamp()?)),
+            Err(_) => params
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        };
+        let response: ApiResponse<RawLiveDanmuInfoData> = self
+            .client
+            .get(self.live_url("/xlive/web-room/v1/index/getDanmuInfo"))
+            .header(REFERER, format!("https://live.bilibili.com/{room_id}"))
+            .header(ORIGIN, "https://live.bilibili.com")
+            .query(&query)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.data()?;
+        let uid = self
+            .cookie_value("DedeUserID")
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .unwrap_or(0);
+        let buvid = self.cookie_value("buvid3").unwrap_or_default();
+        let hosts: Vec<LiveDanmuHost> = data
+            .host_list
+            .into_iter()
+            .filter(|h| !h.host.trim().is_empty())
+            .map(|h| LiveDanmuHost {
+                host: h.host,
+                port: if h.port > 0 { h.port } else { 2243 },
+                wss_port: if h.wss_port > 0 { h.wss_port } else { 443 },
+                ws_port: if h.ws_port > 0 { h.ws_port } else { 2244 },
+            })
+            .collect();
+        Ok(LiveDanmuInfo {
+            room_id,
+            uid,
+            token: data.token,
+            buvid,
+            hosts,
+        })
+    }
+
+    pub async fn live_send_danmaku(
+        &self,
+        room_id: u64,
+        msg: &str,
+        color: Option<u32>,
+        mode: Option<u8>,
+    ) -> Result<(), BilibiliError> {
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let trimmed = msg.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 40 {
+            return Err(BilibiliError::Api {
+                code: -400,
+                message: "live danmaku message must be 1..=40 characters".into(),
+            });
+        }
+        let rnd = unix_timestamp()?.to_string();
+        let params = vec![
+            ("bubble", "0".to_owned()),
+            ("msg", trimmed.to_owned()),
+            ("color", color.unwrap_or(16_777_215).to_string()),
+            ("mode", mode.unwrap_or(1).to_string()),
+            ("fontsize", "25".to_owned()),
+            ("rnd", rnd),
+            ("roomid", room_id.to_string()),
+            ("csrf", csrf.clone()),
+            ("csrf_token", csrf),
+        ];
+        let body = {
+            let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+            for (k, v) in &params {
+                serializer.append_pair(k, v);
+            }
+            serializer.finish()
+        };
+        let response: ApiResponse<Value> = self
+            .client
+            .post(self.live_url("/msg/send"))
+            .header(REFERER, format!("https://live.bilibili.com/{room_id}"))
+            .header(ORIGIN, "https://live.bilibili.com")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        response.check_ok()
+    }
+
+    pub async fn report_heartbeat(
+        &self,
+        bvid: &str,
+        aid: Option<u64>,
+        cid: u64,
+        played_time_sec: i64,
+        ended: bool,
+    ) -> Result<bool, BilibiliError> {
+        let Some(csrf) = self.csrf_token() else {
+            return Ok(false);
+        };
+        let played_time = if ended { -1 } else { played_time_sec.max(0) };
+        let realtime = played_time_sec.max(0);
+        let mut params = vec![
+            ("cid", cid.to_string()),
+            ("played_time", played_time.to_string()),
+            ("realtime", realtime.to_string()),
+            ("dt", "2".to_owned()),
+            ("play_type", "0".to_owned()),
+            ("csrf", csrf),
+        ];
+        let bvid_trimmed = bvid.trim();
+        if let Some(av_digits) = parse_av_id(bvid_trimmed) {
+            params.push(("aid", av_digits.to_owned()));
+        } else {
+            if !bvid_trimmed.is_empty() {
+                params.push(("bvid", bvid_trimmed.to_owned()));
+            }
+            if let Some(aid) = aid.filter(|&v| v > 0) {
+                params.push(("aid", aid.to_string()));
+            }
+        }
+        let response: ApiResponse<Value> = self
+            .post_form("/x/click-interface/web/heartbeat", &params)
+            .await?;
+        response.check_ok()?;
+        Ok(true)
+    }
+
+    fn live_url(&self, path: &str) -> String {
+        format!("{}{path}", self.live_origin.trim_end_matches('/'))
     }
 
     fn api_url(&self, path: &str) -> String {
@@ -4093,6 +4660,7 @@ impl From<NewlistRankItem> for VideoSummary {
             danmaku_count: value.video_review,
             pubdate: value.senddate,
             rcmd_reason: None,
+            editorial_note: None,
         }
     }
 }
@@ -4193,6 +4761,7 @@ impl From<RankingRegionItem> for VideoSummary {
             danmaku_count: value.video_review,
             pubdate: value.pubdate,
             rcmd_reason: None,
+            editorial_note: None,
         }
     }
 }
@@ -4221,6 +4790,8 @@ struct ArchiveItem {
     stat: Option<ArchiveStat>,
     #[serde(default)]
     rcmd_reason: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    achievement: String,
 }
 
 #[derive(Deserialize)]
@@ -4775,6 +5346,7 @@ impl From<SearchVideo> for VideoSummary {
             danmaku_count: value.video_review,
             pubdate: value.pubdate,
             rcmd_reason: None,
+            editorial_note: None,
         }
     }
 }
@@ -4809,6 +5381,10 @@ impl From<ArchiveItem> for VideoSummary {
             danmaku_count,
             pubdate: value.pubdate,
             rcmd_reason: extract_rcmd_reason(value.rcmd_reason),
+            editorial_note: {
+                let note = strip_html(value.achievement.trim());
+                (!note.is_empty()).then_some(note)
+            },
         }
     }
 }
@@ -4828,6 +5404,7 @@ impl From<SpaceVideoItem> for VideoSummary {
             danmaku_count: value.video_review,
             pubdate: value.created,
             rcmd_reason: None,
+            editorial_note: None,
         }
     }
 }
@@ -5103,6 +5680,7 @@ impl From<CloudFavMediaRaw> for CloudFavoriteVideo {
                 danmaku_count,
                 pubdate: raw.pubtime,
                 rcmd_reason: None,
+                editorial_note: None,
             },
             invalid,
             fav_time: raw.fav_time,
@@ -5685,6 +6263,7 @@ fn map_dynamic_video_item(raw: RawDynamicItem) -> Option<FollowingVideoItem> {
         danmaku_count: Some(parse_cn_count(&stat.danmaku)),
         pubdate: (pub_ts > 0).then_some(pub_ts),
         rcmd_reason: None,
+        editorial_note: None,
     };
     Some(FollowingVideoItem {
         summary,
@@ -5782,6 +6361,7 @@ fn map_toview_item(raw: RawToViewItem) -> WatchLaterItem {
         danmaku_count,
         pubdate: raw.pubdate,
         rcmd_reason: None,
+        editorial_note: None,
     };
     WatchLaterItem {
         summary,
@@ -6242,6 +6822,7 @@ fn extract_dynamic_video(
         danmaku_count: Some(parse_cn_count(&stat.danmaku)),
         pubdate: (pub_ts > 0).then_some(pub_ts),
         rcmd_reason: None,
+        editorial_note: None,
     })
 }
 
@@ -6560,5 +7141,238 @@ fn parse_system_notify_time(raw: &str) -> u64 {
     let days = era * 146_097 + doe - 719_468;
     let secs = days * 86_400 + hour * 3_600 + min * 60 + sec - 8 * 3_600;
     u64::try_from(secs).unwrap_or(0)
+}
+
+#[derive(Default, Deserialize)]
+struct PreciousFeedData {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    list: Vec<ArchiveItem>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLiveAreaRoomListData {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    list: Vec<RawLiveAreaRoomItem>,
+    #[serde(default)]
+    has_more: i64,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLiveMoreRecData {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    recommend_room_list: Vec<RawLiveAreaRoomItem>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLiveAreaRoomItem {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    roomid: u64,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    uid: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    uname: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    face: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    cover: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    user_cover: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    system_cover: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    keyframe: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    online: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    area_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    parent_name: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLiveFollowedData {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    count: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    rooms: Vec<RawLiveFollowedRoomItem>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLiveFollowedRoomItem {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    room_id: u64,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    uid: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    uname: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    face: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    cover_from_user: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    keyframe: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    cover: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    online: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    area_v2_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    area_v2_parent_name: String,
+    #[serde(default)]
+    live_status: u8,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLiveRoomInfoData {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    room_id: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    short_id: u64,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    uid: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    description: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    user_cover: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    keyframe: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    area_name: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    online: u64,
+    #[serde(default)]
+    live_status: u8,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLiveMasterInfoData {
+    #[serde(default)]
+    info: Option<RawLiveMasterInfo>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLiveMasterInfo {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    uname: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    face: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLivePlayInfoData {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    room_id: u64,
+    #[serde(default)]
+    playurl_info: Option<RawLivePlayUrlInfoWrap>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLivePlayUrlInfoWrap {
+    #[serde(default)]
+    playurl: Option<RawLivePlayUrl>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLivePlayUrl {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    g_qn_desc: Vec<RawLiveQnDesc>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    stream: Vec<RawLiveStream>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLiveQnDesc {
+    #[serde(default)]
+    qn: u32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    desc: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLiveStream {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    protocol_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    format: Vec<RawLiveFormat>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLiveFormat {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    format_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    codec: Vec<RawLiveCodec>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLiveCodec {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    codec_name: String,
+    #[serde(default)]
+    current_qn: u32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    accept_qn: Vec<u32>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    base_url: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    url_info: Vec<RawLiveUrlInfo>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLiveUrlInfo {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    host: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    extra: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLiveDanmuInfoData {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    token: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    host_list: Vec<RawLiveDanmuHost>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLiveDanmuHost {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    host: String,
+    #[serde(default)]
+    port: u16,
+    #[serde(default)]
+    wss_port: u16,
+    #[serde(default)]
+    ws_port: u16,
+}
+
+fn first_non_empty_image<const N: usize>(candidates: [String; N]) -> String {
+    for raw in candidates {
+        let norm = normalize_image_url(raw);
+        if !norm.is_empty() {
+            return norm;
+        }
+    }
+    String::new()
+}
+
+fn default_live_qn_label(qn: u32) -> &'static str {
+    match qn {
+        10_000 => "原画",
+        400 => "蓝光",
+        250 => "超清",
+        150 => "高清",
+        80 => "流畅",
+        _ => "默认",
+    }
 }
 

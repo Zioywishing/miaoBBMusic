@@ -9,6 +9,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useHistoryStore } from '@/stores/history'
 import { useMediaStore } from '@/stores/media'
 import { AppError } from '@/types/app'
+import { groupHistoryByDate, normalizeHistoryTimestampMs } from '@/utils/historyGroups'
 
 const PAGE_SIZE = 20
 const RESUME_THRESHOLD_MS = 5_000
@@ -59,6 +60,7 @@ export function useCloudHistoryPage(services: NativeServices, navigate: (path: s
   const refreshing = ref(false)
   const removingId = ref('')
   const actionError = ref<string | null>(null)
+  const keyword = ref('')
 
   let inFlight = false
   let requestToken = 0
@@ -128,6 +130,12 @@ export function useCloudHistoryPage(services: NativeServices, navigate: (path: s
 
   const actions = {
     load: () => requestPage('initial'),
+    setKeyword(value: string) {
+      keyword.value = value
+    },
+    clearKeyword() {
+      keyword.value = ''
+    },
     refresh: () => requestPage('refresh'),
     loadMore: () => requestPage('append'),
     retry: () => requestPage(historyStore.cloudItems.length > 0 ? 'append' : 'refresh'),
@@ -190,52 +198,51 @@ export function useCloudHistoryPage(services: NativeServices, navigate: (path: s
 
   const vm = computed<CloudHistoryViewModel>(() => {
     const loggedIn = authStore.status === 'authenticated' && !historyStore.cloudAuthRequired
+    const query = keyword.value.trim().toLowerCase()
     const sorted = [...historyStore.cloudItems].sort(
-      (a, b) => normalizeTimestampMs(b.watchedAt) - normalizeTimestampMs(a.watchedAt),
+      (a, b) => normalizeHistoryTimestampMs(b.watchedAt) - normalizeHistoryTimestampMs(a.watchedAt),
     )
+    const filtered = query
+      ? sorted.filter(
+          (item) =>
+            item.title.toLowerCase().includes(query) ||
+            item.authorName.toLowerCase().includes(query),
+        )
+      : sorted
 
-    const now = new Date()
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
-    const startOfYesterday = startOfToday - 86_400_000
-
-    const buckets: Record<CloudHistoryGroupView['key'], CloudHistoryVideoView[]> = {
-      today: [],
-      yesterday: [],
-      earlier: [],
-    }
-
-    for (const item of sorted) {
-      const ts = normalizeTimestampMs(item.watchedAt)
-      const groupKey: CloudHistoryGroupView['key'] =
-        ts >= startOfToday ? 'today' : ts >= startOfYesterday ? 'yesterday' : 'earlier'
-      const progressPercent = item.finished
-        ? 100
-        : Math.min(100, Math.max(0, Math.round(item.progressPercent)))
-
-      buckets[groupKey].push({
-        videoId: item.videoId,
-        aid: item.aid,
-        partId: item.partId,
-        title: item.title,
-        authorName: item.authorName,
-        authorId: item.authorId ?? undefined,
-        coverUrl: item.coverId,
-        durationLabel: item.durationMs > 0 ? formatDuration(item.durationMs) : '',
-        progressPercent,
-        finished: item.finished,
-        positionLabel: formatPositionLabel(item.positionMs, item.durationMs, item.finished),
-        watchedTimeLabel: formatWatchedTime(ts, groupKey),
-      })
-    }
-
-    const groups: CloudHistoryGroupView[] = []
-    if (buckets.today.length) groups.push({ key: 'today', label: '今天', items: buckets.today })
-    if (buckets.yesterday.length) groups.push({ key: 'yesterday', label: '昨天', items: buckets.yesterday })
-    if (buckets.earlier.length) groups.push({ key: 'earlier', label: '更早', items: buckets.earlier })
+    const groups: CloudHistoryGroupView[] = groupHistoryByDate(
+      filtered,
+      (item) => normalizeHistoryTimestampMs(item.watchedAt),
+    ).map((group) => ({
+      key: group.key,
+      label: group.label,
+      items: group.items.map<CloudHistoryVideoView>((item) => {
+        const ts = normalizeHistoryTimestampMs(item.watchedAt)
+        const progressPercent = item.finished
+          ? 100
+          : Math.min(100, Math.max(0, Math.round(item.progressPercent)))
+        return {
+          videoId: item.videoId,
+          aid: item.aid,
+          partId: item.partId,
+          title: item.title,
+          authorName: item.authorName,
+          authorId: item.authorId ?? undefined,
+          coverUrl: item.coverId,
+          durationLabel: item.durationMs > 0 ? formatDuration(item.durationMs) : '',
+          progressPercent,
+          finished: item.finished,
+          positionLabel: formatPositionLabel(item.positionMs, item.durationMs, item.finished),
+          watchedTimeLabel: formatWatchedTime(ts, group.key),
+        }
+      }),
+    }))
 
     return {
       loggedIn,
       status: loggedIn ? historyStore.cloudStatus : 'idle',
+      keyword: keyword.value,
+      filteredCount: filtered.length,
       groups,
       totalCount: sorted.length,
       hasMore: historyStore.cloudHasMore,

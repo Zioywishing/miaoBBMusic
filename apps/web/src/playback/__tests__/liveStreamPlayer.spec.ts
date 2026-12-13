@@ -1,0 +1,283 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { LiveStreamPlayer, parseHlsMediaPlaylist } from '@/playback/LiveStreamPlayer'
+import { WebPipeline } from '@/playback/WebPipeline'
+
+class FakeTimeRanges {
+  readonly #ranges: Array<[number, number]>
+  constructor(ranges: Array<[number, number]>) {
+    this.#ranges = ranges
+  }
+  get length(): number {
+    return this.#ranges.length
+  }
+  start(index: number): number {
+    return this.#ranges[index]![0]
+  }
+  end(index: number): number {
+    return this.#ranges[index]![1]
+  }
+}
+
+class FakeSourceBuffer extends EventTarget {
+  mode: AppendMode = 'segments'
+  updating = false
+  appended: number[] = []
+  removed: Array<[number, number]> = []
+  ranges: Array<[number, number]> = []
+
+  get buffered(): TimeRanges {
+    return new FakeTimeRanges(this.ranges) as unknown as TimeRanges
+  }
+
+  appendBuffer(data: BufferSource) {
+    this.updating = true
+    const len = data instanceof ArrayBuffer ? data.byteLength : data.byteLength
+    this.appended.push(len)
+    queueMicrotask(() => {
+      this.updating = false
+      this.dispatchEvent(new Event('updateend'))
+    })
+  }
+
+  remove(start: number, end: number) {
+    this.updating = true
+    this.removed.push([start, end])
+    queueMicrotask(() => {
+      this.updating = false
+      this.dispatchEvent(new Event('updateend'))
+    })
+  }
+
+  abort = vi.fn()
+}
+
+class FakeMediaSource extends EventTarget {
+  static isTypeSupported = vi.fn(() => true)
+  readyState: ReadyState = 'closed'
+  sourceBuffers: FakeSourceBuffer[] = []
+  endOfStream = vi.fn(() => {
+    this.readyState = 'ended'
+  })
+
+  addSourceBuffer = vi.fn((_mime: string) => {
+    const sb = new FakeSourceBuffer()
+    this.sourceBuffers.push(sb)
+    return sb as unknown as SourceBuffer
+  })
+
+  open() {
+    this.readyState = 'open'
+    this.dispatchEvent(new Event('sourceopen'))
+  }
+}
+
+describe('parseHlsMediaPlaylist', () => {
+  it('parses EXT-X-MAP, target duration, media sequence, relative segment URIs, and ENDLIST', () => {
+    const m3u8 = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:7',
+      '#EXT-X-TARGETDURATION:3',
+      '#EXT-X-MEDIA-SEQUENCE:42',
+      '#EXT-X-MAP:URI="/live-hls/tok/seg/init.m4s"',
+      '#EXTINF:2.0,',
+      'seg/100.m4s',
+      '#EXTINF:2.0,',
+      'seg/101.m4s',
+      '#EXT-X-ENDLIST',
+    ].join('\n')
+
+    const parsed = parseHlsMediaPlaylist(m3u8, 'http://127.0.0.1:9000/live-hls/tok/playlist.m3u8')
+    expect(parsed.isMaster).toBe(false)
+    expect(parsed.targetDurationSec).toBe(3)
+    expect(parsed.mediaSequence).toBe(42)
+    expect(parsed.initUri).toBe('http://127.0.0.1:9000/live-hls/tok/seg/init.m4s')
+    expect(parsed.segments).toEqual([
+      { uri: 'http://127.0.0.1:9000/live-hls/tok/seg/100.m4s', durationSec: 2 },
+      { uri: 'http://127.0.0.1:9000/live-hls/tok/seg/101.m4s', durationSec: 2 },
+    ])
+    expect(parsed.ended).toBe(true)
+  })
+
+  it('extracts first variant URL from master playlist', () => {
+    const master = [
+      '#EXTM3U',
+      '#EXT-X-STREAM-INF:BANDWIDTH=3000000',
+      'sub/index.m3u8',
+    ].join('\n')
+    const parsed = parseHlsMediaPlaylist(master, 'http://127.0.0.1:9000/live-hls/tok/master.m3u8')
+    expect(parsed.isMaster).toBe(true)
+    expect(parsed.variantUrl).toBe('http://127.0.0.1:9000/live-hls/tok/sub/index.m3u8')
+  })
+})
+
+describe('LiveStreamPlayer (Zero-Dep MSE & Native HLS)', () => {
+  const originalCreateObjectURL = URL.createObjectURL
+  const originalRevokeObjectURL = URL.revokeObjectURL
+
+  afterEach(() => {
+    vi.useRealTimers()
+    URL.createObjectURL = originalCreateObjectURL
+    URL.revokeObjectURL = originalRevokeObjectURL
+  })
+
+  it('appends init + unseen segments, trims >30s history, catches up >8s drift, and tears down cleanly on destroy()', async () => {
+    vi.useFakeTimers()
+    const createdMs: FakeMediaSource[] = []
+    class TrackedMediaSource extends FakeMediaSource {
+      constructor() {
+        super()
+        createdMs.push(this)
+      }
+    }
+
+    const revoked: string[] = []
+    URL.createObjectURL = vi.fn(() => 'blob:mock-live-ms')
+    URL.revokeObjectURL = vi.fn((url: string) => {
+      revoked.push(url)
+    })
+
+    const playlistV1 = [
+      '#EXTM3U',
+      '#EXT-X-TARGETDURATION:2',
+      '#EXT-X-MAP:URI="seg/init"',
+      '#EXTINF:2.0,',
+      'seg/1',
+      '#EXTINF:2.0,',
+      'seg/2',
+    ].join('\n')
+
+    const playlistV2 = [
+      '#EXTM3U',
+      '#EXT-X-TARGETDURATION:2',
+      '#EXT-X-MAP:URI="seg/init"',
+      '#EXTINF:2.0,',
+      'seg/2',
+      '#EXTINF:2.0,',
+      'seg/3',
+    ].join('\n')
+
+    let playlistCalls = 0
+    const fetchedUrls: string[] = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      fetchedUrls.push(url)
+      if (url.endsWith('playlist.m3u8')) {
+        playlistCalls += 1
+        const body = playlistCalls === 1 ? playlistV1 : playlistV2
+        return new Response(body, { status: 200 })
+      }
+      if (url.endsWith('seg/init')) return new Response(new Uint8Array(64), { status: 200 })
+      return new Response(new Uint8Array(128), { status: 200 })
+    })
+
+    const video = document.createElement('video')
+    Object.defineProperty(video, 'canPlayType', { value: vi.fn(() => ''), configurable: true })
+    Object.defineProperty(video, 'play', { value: vi.fn(async () => undefined), configurable: true })
+    Object.defineProperty(video, 'pause', { value: vi.fn(), configurable: true })
+    Object.defineProperty(video, 'load', { value: vi.fn(), configurable: true })
+
+    const states: string[] = []
+    const player = new LiveStreamPlayer({
+      video,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      mediaSourceCtor: TrackedMediaSource as unknown as typeof MediaSource,
+      onStateChange: (s) => states.push(s),
+    })
+
+    const loadPromise = player.load('http://127.0.0.1:9000/live-hls/tok/playlist.m3u8')
+    expect(createdMs).toHaveLength(1)
+    createdMs[0]!.open()
+    await loadPromise
+    await vi.advanceTimersByTimeAsync(10)
+
+    const sb = createdMs[0]!.sourceBuffers[0]!
+    // init (64) + seg/1 (128) + seg/2 (128)
+    expect(sb.appended).toEqual([64, 128, 128])
+    expect(states).toContain('playing')
+    expect(player.hasActiveTimer).toBe(true)
+
+    // Simulate buffered range [0, 60] while currentTime = 45 (>30s behind & >8s drift)
+    sb.ranges = [[0, 60]]
+    Object.defineProperty(video, 'paused', { value: false, configurable: true })
+    video.currentTime = 45
+
+    // Advance to next poll (1000ms) -> only seg/3 is new; seg/2 is skipped
+    await vi.advanceTimersByTimeAsync(1_100)
+    expect(sb.appended).toEqual([64, 128, 128, 128])
+    expect(sb.removed).toEqual([[0, 15]])
+    expect(video.currentTime).toBe(58) // liveEdge 60 - 2
+
+    // Destroy tears down poll timer, objectUrl, and MediaSource cleanly
+    player.destroy()
+    expect(player.hasActiveTimer).toBe(false)
+    expect(player.state).toBe('idle')
+    expect(revoked).toContain('blob:mock-live-ms')
+    expect(createdMs[0]!.endOfStream).toHaveBeenCalled()
+
+    const countBefore = fetchMock.mock.calls.length
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(fetchMock.mock.calls.length).toBe(countBefore)
+  })
+
+  it('uses native HLS fast path when video.canPlayType supports application/vnd.apple.mpegurl', async () => {
+    const video = document.createElement('video')
+    Object.defineProperty(video, 'canPlayType', { value: vi.fn(() => 'maybe'), configurable: true })
+    const playSpy = vi.fn(async () => undefined)
+    Object.defineProperty(video, 'play', { value: playSpy, configurable: true })
+    Object.defineProperty(video, 'pause', { value: vi.fn(), configurable: true })
+    Object.defineProperty(video, 'load', { value: vi.fn(), configurable: true })
+
+    const player = new LiveStreamPlayer({ video })
+    await player.load('http://127.0.0.1:9000/live-hls/tok/playlist.m3u8')
+    expect(video.src).toContain('/live-hls/tok/playlist.m3u8')
+    expect(playSpy).toHaveBeenCalledTimes(1)
+    player.destroy()
+  })
+})
+
+describe('WebPipeline Sprint 13 offline audioOnly & captureFramePng()', () => {
+  it('returns null from captureFramePng() when no frame rendered or when source is audioOnly, and returns PNG Blob when frame exists', async () => {
+    const transport = {
+      request: vi.fn(async () => ({})),
+      subscribe: vi.fn(() => () => undefined),
+    }
+    const pipeline = new WebPipeline(transport as never)
+
+    // No canvas attached -> null
+    expect(await pipeline.captureFramePng()).toBeNull()
+
+    const canvas = document.createElement('canvas')
+    canvas.width = 1280
+    canvas.height = 720
+    const fakePng = new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' })
+    canvas.toBlob = vi.fn((cb: BlobCallback) => cb(fakePng))
+    pipeline.attach(canvas)
+
+    // Still 0 rendered frames -> null
+    expect(await pipeline.captureFramePng()).toBeNull()
+
+    // Simulate rendered video frame
+    ;(pipeline as any).value.renderedFrames = 1
+    const captured = await pipeline.captureFramePng()
+    expect(captured).toBe(fakePng)
+
+    // Offline audio-only source exposes offline & audioOnly on snapshot and blocks captureFramePng()
+    ;(pipeline as any).source = {
+      sourceId: 'offline-1',
+      videoUrl: '',
+      audioUrl: 'http://127.0.0.1:9000/media/audio.m4s',
+      offline: true,
+      audioOnly: true,
+    }
+    expect(pipeline.isOffline).toBe(true)
+    expect(pipeline.isAudioOnly).toBe(true)
+    const snap = pipeline.snapshot()
+    expect(snap.offline).toBe(true)
+    expect(snap.audioOnly).toBe(true)
+    expect(snap.streamInfo?.offline).toBe(true)
+    expect(snap.streamInfo?.audioOnly).toBe(true)
+    expect(await pipeline.captureFramePng()).toBeNull()
+
+    pipeline.dispose()
+  })
+})

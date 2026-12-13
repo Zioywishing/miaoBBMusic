@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { Bell, Bookmark, Clock, Home, Play, Radio, Search, Settings, User, X } from '@lucide/vue'
+import { Bell, Bookmark, Clock, Download, Home, Play, Radio, Search, Settings, Tv, User, X } from '@lucide/vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { useSettingsStore } from '@/stores/settings'
 import type { MobileNavPosition } from '@/types/app'
@@ -55,6 +55,7 @@ const hideBottomNav = computed(
     || route.meta.player === true
     || route.path.startsWith('/video/')
     || route.path.startsWith('/player')
+    || route.path.startsWith('/live/')
     || route.path === '/login',
 )
 
@@ -67,6 +68,10 @@ const mobileTitle = computed(() => {
   if (route.path === '/history') return '历史'
   if (route.path === '/favorites') return '收藏'
   if (route.path === '/messages') return '消息'
+  if (route.path === '/ranking') return '排行榜'
+  if (route.path === '/live') return '直播'
+  if (route.path.startsWith('/live/')) return '直播间'
+  if (route.path === '/downloads') return '离线缓存'
   if (route.path === '/settings') return '设置'
   if (route.path === '/plugins') return '扩展插件'
   if (route.path.startsWith('/space/')) return 'UP 主空间'
@@ -126,6 +131,8 @@ function onFollowingClick() {
         <RouterLink to="/search">搜索</RouterLink>
         <RouterLink to="/history">历史</RouterLink>
         <RouterLink to="/favorites">收藏</RouterLink>
+        <RouterLink v-if="settingsStore.showLiveNav" to="/live" data-testid="topnav-live-link">直播</RouterLink>
+        <RouterLink v-if="settingsStore.showDownloadsNav" to="/downloads" data-testid="topnav-downloads-link">缓存</RouterLink>
       </nav>
       <div class="utilities">
         <RouterLink
@@ -158,6 +165,24 @@ function onFollowingClick() {
             <span class="auth-dot" aria-hidden="true" />
           </span>
           <User v-else aria-hidden="true" />
+        </RouterLink>
+        <RouterLink
+          v-if="settingsStore.showLiveNav"
+          to="/live"
+          class="icon-link mobile-optin-link"
+          aria-label="直播"
+          data-testid="topbar-live-link"
+        >
+          <Tv aria-hidden="true" />
+        </RouterLink>
+        <RouterLink
+          v-if="settingsStore.showDownloadsNav"
+          to="/downloads"
+          class="icon-link mobile-optin-link"
+          aria-label="离线缓存"
+          data-testid="topbar-downloads-link"
+        >
+          <Download aria-hidden="true" />
         </RouterLink>
         <RouterLink
           v-if="settingsStore.showMessagesNav"
@@ -299,6 +324,7 @@ function onFollowingClick() {
 .icon-link:hover { background: var(--soft); color: var(--ink); }
 .icon-link:active { background: var(--soft); opacity: .78; }
 .icon-link.router-link-active { color: var(--ink); }
+.mobile-optin-link { display: none; }
 .auth-avatar { position: relative; display: grid; place-items: center; width: 1.375rem; height: 1.375rem; border-radius: 50%; border: 1px solid var(--line); background: var(--soft); color: var(--ink); overflow: visible; }
 .auth-avatar img { display: block; width: 100%; height: 100%; border-radius: 50%; object-fit: cover; }
 .auth-initial { font-size: .68rem; font-weight: 600; line-height: 1; }
@@ -450,6 +476,7 @@ function onFollowingClick() {
   .shell.nav-mode-bottom .top-nav { display: none; }
   .shell.nav-mode-bottom .mobile-title { display: block; }
   .shell.nav-mode-bottom .bottom-nav { display: grid; }
+  .shell.nav-mode-bottom .mobile-optin-link { display: grid; }
 }
 @media (max-width: 600px) {
   .expiry-inner { padding: 0 1rem; gap: .5rem; }
@@ -467,6 +494,7 @@ function onFollowingClick() {
   .shell.nav-mode-auto .top-nav { display: none; }
   .shell.nav-mode-auto .mobile-title { display: block; }
   .shell.nav-mode-auto .bottom-nav { display: grid; }
+  .shell.nav-mode-auto .mobile-optin-link { display: grid; }
 }
 @media (max-width: 520px) {
   .unavailable { display: none; }

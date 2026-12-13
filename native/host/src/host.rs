@@ -2,7 +2,8 @@ use std::collections::{HashMap,HashSet,VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc,Mutex};
 use miaobb_contracts::generated::{HybridErrorDto,HybridRequestEnvelope,HybridResponseEnvelope};
-use miaobb_native_core::domain::catalog::{CommentItem,DanmakuSendRequest,DynamicFeedItem,DynamicOriginItem,MessageItem,MessagesPage,SubtitleCue,VideoChapter,VideoDetail,VideoSummary};
+use miaobb_native_core::domain::catalog::{CommentItem,DanmakuSendRequest,DynamicFeedItem,DynamicOriginItem,LiveRoomSummary,MessageItem,MessagesPage,SubtitleCue,VideoChapter,VideoDetail,VideoSummary};
+use crate::offline_downloads::{OfflineDownloadManager,OfflineDownloadRecord,offline_entry_id};
 use miaobb_native_core::infrastructure::{bilibili::{BilibiliError,normalize_image_url,normalize_subtitle_fetch_url},cache::NativeFileCache,media_gateway::NativeMediaGateway,storage::sqlite::{AppSettings,AudioSceneSaveInput,LibraryImportMode,LocalLyricsSaveInput,SavedQueueState,SqliteUserDataStore,StorageError,StoredFavoriteVideo,StoredLoopBookmark,StoredWatchHistoryItem}};
 use qrcode::{QrCode,render::svg};
 use serde::{Deserialize, Serialize};
@@ -56,8 +57,10 @@ struct NativeSource {urls:Vec<String>}
 struct HostState {auth:Option<SourceUser>,qr_key:Option<String>,revision:u64,videos:HashMap<String,VideoDetail>,video_summaries:HashMap<String,VideoSummary>,video_aids:HashMap<String,u64>,cover_urls:HashMap<String,String>,subtitle_cache:HashMap<String,Vec<SubtitleCue>>,subtitle_cache_order:VecDeque<String>,conditions:Value}
 pub struct NativeHost {
     events:Arc<crate::events::Events>,
-    native_sources:Mutex<HashMap<String,NativeSource>>,pub(crate) plugins:crate::plugin_service::PluginService,
-    config:HostConfig,source:Arc<dyn SourceAdapter>,store:Mutex<SqliteUserDataStore>,cache:Arc<NativeFileCache>,gateway:Arc<NativeMediaGateway>,state:Arc<Mutex<HostState>>,_directory_lock:std::fs::File,
+    native_sources:Mutex<HashMap<String,NativeSource>>,
+    live_sources:Mutex<HashMap<String,String>>,
+    pub(crate) plugins:crate::plugin_service::PluginService,
+    config:HostConfig,source:Arc<dyn SourceAdapter>,store:Arc<Mutex<SqliteUserDataStore>>,downloads:OfflineDownloadManager,cache:Arc<NativeFileCache>,gateway:Arc<NativeMediaGateway>,state:Arc<Mutex<HostState>>,_directory_lock:std::fs::File,
 }
 impl NativeHost {
     pub async fn new(config:HostConfig)->Result<Arc<Self>,HostError> {
@@ -77,8 +80,11 @@ impl NativeHost {
         let cache=Arc::new(NativeFileCache::new(&config.data_dir.join("cache")).map_err(|e|HostError::Storage(e.to_string()))?);
         let gateway=Arc::new(NativeMediaGateway::bind_local().await.map_err(|e|HostError::Media(e.to_string()))?);
         let server=gateway.clone();tokio::spawn(async move {let _=server.serve().await;});
+        let events=Arc::new(crate::events::Events::default());
+        let downloads=OfflineDownloadManager::new(&config.data_dir,events.clone()).map_err(|e|HostError::Storage(e.to_string()))?;
+        let _=downloads.recover_on_startup(&store);
         let auth=source.current_user().await.unwrap_or(None).map(|mut user| {user.avatar_url=gateway.register_remote(&user.avatar_url,"image/jpeg",source.session().as_deref()).unwrap_or_default();user});
-        let host=Arc::new(Self {events:Arc::new(crate::events::Events::default()),native_sources:Mutex::new(HashMap::new()),plugins:crate::plugin_service::PluginService::new(&config.data_dir)?,config,source,store:Mutex::new(store),cache,gateway,
+        let host=Arc::new(Self {events,native_sources:Mutex::new(HashMap::new()),live_sources:Mutex::new(HashMap::new()),plugins:crate::plugin_service::PluginService::new(&config.data_dir)?,config,source,store:Arc::new(Mutex::new(store)),downloads,cache,gateway,
             state:Arc::new(Mutex::new(HostState {auth,qr_key:None,revision:1,videos:HashMap::new(),video_summaries:HashMap::new(),video_aids:HashMap::new(),cover_urls:HashMap::new(),subtitle_cache:HashMap::new(),subtitle_cache_order:VecDeque::new(),conditions:json!({"charging":false,"unmetered":false,"idle":false})})),_directory_lock:directory_lock});
         Ok(host)
     }
@@ -131,6 +137,97 @@ impl NativeHost {
     pub(crate) async fn prepare_source(&self,payload:&Value)->Result<Value,HostError> {
         let video_id=payload["videoId"].as_str().ok_or(HostError::InvalidPayload)?;
         let part_id=payload["partId"].as_str().ok_or(HostError::InvalidPayload)?;
+        // Seamless offline playback: serve verified local files with 0 network calls!
+        let completed_offline = {
+            let store = self.store.lock().expect("store lock poisoned");
+            self.downloads.lookup_completed(&store, video_id, part_id)
+        };
+        if let Some(offline) = completed_offline {
+            let audio_mime = if offline.record.audio_mime.trim().is_empty() {
+                "audio/mp4"
+            } else {
+                offline.record.audio_mime.as_str()
+            };
+            let audio_url = self
+                .gateway
+                .register(&offline.audio_path, audio_mime)
+                .map_err(|e| HostError::Media(e.to_string()))?;
+            let id = uuid::Uuid::new_v4().to_string();
+            let selection = miaobb_contracts::generated::MediaQualitySelection {
+                video_quality: offline.record.quality,
+                audio_quality: offline.record.audio_quality.unwrap_or(30280),
+                video_qualities: vec![offline.record.quality],
+                audio_qualities: vec![offline.record.audio_quality.unwrap_or(30280)],
+            };
+            if offline.record.mode == "video"
+                && let Some(ref video_path) = offline.video_path
+            {
+                let video_mime = if offline.record.video_mime.trim().is_empty() {
+                    "video/mp4"
+                } else {
+                    offline.record.video_mime.as_str()
+                };
+                let video_url = match self.gateway.register(video_path, video_mime) {
+                    Ok(url) => url,
+                    Err(error) => {
+                        self.gateway.unregister(&audio_url);
+                        return Err(HostError::Media(error.to_string()));
+                    }
+                };
+                self.native_sources
+                    .lock()
+                    .expect("sources lock poisoned")
+                    .insert(
+                        id.clone(),
+                        NativeSource {
+                            urls: vec![video_url.clone(), audio_url.clone()],
+                        },
+                    );
+                return Ok(json!({
+                    "sourceId": id,
+                    "videoUrl": video_url,
+                    "audioUrl": audio_url,
+                    "durationMs": offline.record.duration_ms,
+                    "offline": true,
+                    "audioOnly": false,
+                    "contentIdentity": {
+                        "upstream": Value::Null,
+                        "provider": "offline",
+                        "videoId": video_id,
+                        "partId": part_id,
+                        "selection": selection,
+                    },
+                    "selection": selection,
+                    "streamInfo": Value::Null,
+                }));
+            }
+            self.native_sources
+                .lock()
+                .expect("sources lock poisoned")
+                .insert(
+                    id.clone(),
+                    NativeSource {
+                        urls: vec![audio_url.clone()],
+                    },
+                );
+            return Ok(json!({
+                "sourceId": id,
+                "videoUrl": "",
+                "audioUrl": audio_url,
+                "durationMs": offline.record.duration_ms,
+                "offline": true,
+                "audioOnly": true,
+                "contentIdentity": {
+                    "upstream": Value::Null,
+                    "provider": "offline",
+                    "videoId": video_id,
+                    "partId": part_id,
+                    "selection": selection,
+                },
+                "selection": selection,
+                "streamInfo": Value::Null,
+            }));
+        }
         let quality=payload["quality"].as_u64().unwrap_or(80) as u32;
         let audio_quality=payload["audioQuality"].as_u64().map(|v|v as u32);
         let allow_flac=payload["allowFlac"].as_bool().unwrap_or(true);
@@ -158,7 +255,7 @@ impl NativeHost {
         let audio=match streams.audio {Some(stream)=>match register(stream) {Ok(url)=>url,Err(error)=>{self.gateway.unregister(&video);return Err(error);}},None=>video.clone()};
         let id=uuid::Uuid::new_v4().to_string();
         self.native_sources.lock().expect("sources lock poisoned").insert(id.clone(),NativeSource {urls:if audio==video {vec![video.clone()]} else {vec![video.clone(),audio.clone()]}});
-        Ok(json!({"sourceId":id,"videoUrl":video,"audioUrl":audio,"durationMs":duration,"contentIdentity":{"upstream":upstream,"provider":self.config.source_mode.as_deref().unwrap_or("bilibili"),"videoId":video_id,"partId":part_id,"selection":streams.selection},"selection":streams.selection,"streamInfo":streams.stream_info}))
+        Ok(json!({"sourceId":id,"videoUrl":video,"audioUrl":audio,"durationMs":duration,"offline":false,"audioOnly":false,"contentIdentity":{"upstream":upstream,"provider":self.config.source_mode.as_deref().unwrap_or("bilibili"),"videoId":video_id,"partId":part_id,"selection":streams.selection},"selection":streams.selection,"streamInfo":streams.stream_info}))
     }
 
     fn register_plugin_source(&self,_id:&str,method:&str,request:&Value)->Result<Value,HostError> {
@@ -234,7 +331,7 @@ impl NativeHost {
                 "capabilities": [
                     "auth", "search", "favorites", "settings", "plugins",
                     "web-media-pipeline", "feed", "comments", "danmaku", "space", "history",
-                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist"
+                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist", "rankings-14", "live-rooms", "cloud-heartbeat", "offline-downloads"
                 ],
             })),
             "app.getBootstrapSnapshot" => self.bootstrap(),
@@ -252,6 +349,23 @@ impl NativeHost {
             "search.history.remove" => self.search_history_remove(&payload),
             "search.history.clear" => self.search_history_clear(),
             "feed.recommended" | "feed.home" => self.feed_recommended(&payload).await,
+            "feed.ranking" => self.feed_ranking(&payload).await,
+            "live.popular" => self.live_popular(&payload).await,
+            "live.followed" => self.live_followed(&payload).await,
+            "live.roomDetail" => self.live_room_detail(&payload).await,
+            "live.playInfo" => self.live_play_info(&payload).await,
+            "live.releasePlay" => self.live_release_play(&payload),
+            "live.danmuInfo" => self.live_danmu_info(&payload).await,
+            "live.sendDanmaku" => self.live_send_danmaku(&payload).await,
+            "history.reportProgress" => self.history_report_progress(&payload).await,
+            "downloads.list" => self.downloads_list(),
+            "downloads.start" => self.downloads_start(&payload).await,
+            "downloads.pause" => self.downloads_pause(&payload).await,
+            "downloads.resume" => self.downloads_resume(&payload),
+            "downloads.cancel" => self.downloads_cancel(&payload).await,
+            "downloads.remove" => self.downloads_remove(&payload).await,
+            "downloads.clearAll" => self.downloads_clear_all().await,
+            "downloads.setQuota" => self.downloads_set_quota(&payload),
             "video.getDetail" => self.detail(&payload).await,
             "video.related" => self.video_related(&payload).await,
             "video.interact" => self.video_interact(&payload).await,
@@ -2390,10 +2504,68 @@ impl NativeHost {
 
     async fn detail(&self, payload: &Value) -> Result<Value, HostError> {
         let video_id = string_field(payload, "videoId")?;
-        let detail = self.source.detail(video_id).await?;
-        let dto = self.video_detail_dto(&detail)?;
-        self.remember_detail(video_id, detail);
-        Ok(dto)
+        match self.source.detail(video_id).await {
+            Ok(detail) => {
+                let dto = self.video_detail_dto(&detail)?;
+                self.remember_detail(video_id, detail);
+                Ok(dto)
+            }
+            Err(err) => {
+                // Airplane-mode / offline fallback from completed local offline records!
+                let completed = {
+                    let store = self.store.lock().expect("store lock poisoned");
+                    self.downloads.lookup_completed_by_video(&store, video_id)
+                };
+                if let Some(first) = completed.first() {
+                    let cover = first
+                        .cover_path
+                        .as_deref()
+                        .and_then(|path| self.gateway.register(path, "image/jpeg").ok())
+                        .unwrap_or_default();
+                    let parts: Vec<Value> = completed
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, entry)| {
+                            json!({
+                                "id": entry.record.part_id,
+                                "cid": entry.record.part_id.parse::<u64>().unwrap_or(0),
+                                "page": idx + 1,
+                                "title": if entry.record.part_title.trim().is_empty() {
+                                    format!("P{}", idx + 1)
+                                } else {
+                                    entry.record.part_title.clone()
+                                },
+                                "durationMs": entry.record.duration_ms,
+                            })
+                        })
+                        .collect();
+                    return Ok(json!({
+                        "id": first.record.video_id,
+                        "bvid": first.record.video_id,
+                        "aid": first.record.aid,
+                        "title": first.record.title,
+                        "creator": first.record.creator,
+                        "authorId": first.record.author_id,
+                        "authorAvatar": Value::Null,
+                        "durationMs": first.record.duration_ms,
+                        "playCount": 0,
+                        "danmakuCount": 0,
+                        "pubdate": Value::Null,
+                        "rcmdReason": Value::Null,
+                        "editorialNote": Value::Null,
+                        "coverResourceId": cover,
+                        "tone": "blue",
+                        "description": "离线缓存内容",
+                        "parts": parts,
+                        "stats": Value::Null,
+                        "relation": Value::Null,
+                        "season": Value::Null,
+                        "offline": true,
+                    }));
+                }
+                Err(err.into())
+            }
+        }
     }
 
     fn video_summary_dto(&self, video: &VideoSummary) -> Result<Value, HostError> {
@@ -2412,8 +2584,480 @@ impl NativeHost {
             "danmakuCount": video.danmaku_count,
             "pubdate": video.pubdate,
             "rcmdReason": video.rcmd_reason,
+            "editorialNote": video.editorial_note,
             "coverResourceId": cover,
             "tone": "blue",
+        }))
+    }
+
+    async fn feed_ranking(&self, payload: &Value) -> Result<Value, HostError> {
+        let board = payload
+            .get("board")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("popular");
+        let page = optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32;
+        let feed = self.source.ranking_board(board, page).await?;
+        self.remember_summaries(&feed.items);
+        let items = feed
+            .items
+            .iter()
+            .map(|item| self.video_summary_dto(item))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!({
+            "category": feed.category,
+            "items": items,
+            "page": feed.page,
+            "freshIdx": feed.fresh_idx,
+            "hasMore": feed.has_more,
+            "chartLabel": feed.chart_label,
+        }))
+    }
+
+    fn live_room_summary_dto(&self, room: &LiveRoomSummary) -> Value {
+        let cover = self.proxy_image(&room.cover_url);
+        let avatar = self.proxy_image(&room.avatar_url);
+        json!({
+            "roomId": room.room_id,
+            "uid": room.uid,
+            "title": room.title,
+            "uname": room.uname,
+            "avatarUrl": avatar,
+            "avatarResourceId": avatar,
+            "coverUrl": cover,
+            "coverResourceId": cover,
+            "online": room.online,
+            "areaName": room.area_name,
+            "parentAreaName": room.parent_area_name,
+            "liveStatus": room.live_status,
+        })
+    }
+
+    async fn live_popular(&self, payload: &Value) -> Result<Value, HostError> {
+        let page = optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32;
+        let result = self.source.live_popular(page).await?;
+        let items: Vec<Value> = result
+            .items
+            .iter()
+            .map(|room| self.live_room_summary_dto(room))
+            .collect();
+        Ok(json!({
+            "items": items,
+            "page": result.page,
+            "hasMore": result.has_more,
+        }))
+    }
+
+    async fn live_followed(&self, payload: &Value) -> Result<Value, HostError> {
+        let page = optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32;
+        let result = self.source.live_followed(page).await?;
+        let items: Vec<Value> = result
+            .items
+            .iter()
+            .map(|room| self.live_room_summary_dto(room))
+            .collect();
+        Ok(json!({
+            "items": items,
+            "page": result.page,
+            "hasMore": result.has_more,
+        }))
+    }
+
+    async fn live_room_detail(&self, payload: &Value) -> Result<Value, HostError> {
+        let room_id = optional_u64_field(payload, "roomId")
+            .filter(|&v| v > 0)
+            .ok_or(HostError::InvalidPayload)?;
+        let detail = self.source.live_room_detail(room_id).await?;
+        let cover = self.proxy_image(&detail.cover_url);
+        let avatar = self.proxy_image(&detail.avatar_url);
+        let keyframe = self.proxy_opt_image(detail.keyframe_url.as_deref());
+        Ok(json!({
+            "roomId": detail.room_id,
+            "shortId": detail.short_id,
+            "uid": detail.uid,
+            "title": detail.title,
+            "uname": detail.uname,
+            "avatarUrl": avatar,
+            "avatarResourceId": avatar,
+            "coverUrl": cover,
+            "coverResourceId": cover,
+            "keyframeUrl": keyframe,
+            "areaName": detail.area_name,
+            "online": detail.online,
+            "liveStatus": detail.live_status,
+            "description": detail.description,
+        }))
+    }
+
+    async fn live_play_info(&self, payload: &Value) -> Result<Value, HostError> {
+        let room_id = optional_u64_field(payload, "roomId")
+            .filter(|&v| v > 0)
+            .ok_or(HostError::InvalidPayload)?;
+        let qn = optional_u64_field(payload, "qn").map(|v| v as u32);
+        let info = self.source.live_play_info(room_id, qn).await?;
+        let (source_id, stream_url) = if info.urls.is_empty() {
+            (String::new(), String::new())
+        } else {
+            let proxied = if info.stream_kind.starts_with("hls") {
+                self.gateway
+                    .register_live_hls(&info.urls)
+                    .map_err(|e| HostError::Media(e.to_string()))?
+            } else {
+                self.gateway
+                    .register_remote_with_fallbacks(&info.urls, "video/x-flv", None)
+                    .map_err(|e| HostError::Media(e.to_string()))?
+            };
+            let sid = Uuid::new_v4().to_string();
+            self.live_sources
+                .lock()
+                .expect("live_sources lock poisoned")
+                .insert(sid.clone(), proxied.clone());
+            (sid, proxied)
+        };
+        Ok(json!({
+            "sourceId": source_id,
+            "roomId": info.room_id,
+            "currentQn": info.current_qn,
+            "acceptQn": info.accept_qn,
+            "streamKind": info.stream_kind,
+            "streamUrl": stream_url,
+        }))
+    }
+
+    fn live_release_play(&self, payload: &Value) -> Result<Value, HostError> {
+        let source_id = string_field(payload, "sourceId")?.trim();
+        let removed_url = self
+            .live_sources
+            .lock()
+            .expect("live_sources lock poisoned")
+            .remove(source_id);
+        let released = if let Some(url) = removed_url {
+            self.gateway.unregister_live_hls(&url) || self.gateway.unregister(&url)
+        } else {
+            false
+        };
+        Ok(json!({ "released": released }))
+    }
+
+    async fn live_danmu_info(&self, payload: &Value) -> Result<Value, HostError> {
+        let room_id = optional_u64_field(payload, "roomId")
+            .filter(|&v| v > 0)
+            .ok_or(HostError::InvalidPayload)?;
+        let info = self.source.live_danmu_info(room_id).await?;
+        Ok(json!(info))
+    }
+
+    async fn live_send_danmaku(&self, payload: &Value) -> Result<Value, HostError> {
+        let room_id = optional_u64_field(payload, "roomId")
+            .filter(|&v| v > 0)
+            .ok_or(HostError::InvalidPayload)?;
+        let msg = string_field(payload, "msg")?.trim();
+        if msg.is_empty() || msg.chars().count() > 40 {
+            return Err(HostError::InvalidInput(
+                "live danmaku message must be 1..=40 characters".into(),
+            ));
+        }
+        let color = optional_u64_field(payload, "color").map(|v| v as u32);
+        let mode = optional_u64_field(payload, "mode").map(|v| v as u8);
+        self.source
+            .live_send_danmaku(room_id, msg, color, mode)
+            .await?;
+        Ok(json!({ "sent": true }))
+    }
+
+    async fn history_report_progress(&self, payload: &Value) -> Result<Value, HostError> {
+        let video_id = string_field(payload, "videoId")?.trim();
+        if video_id.is_empty() {
+            return Err(HostError::InvalidPayload);
+        }
+        let cid = optional_u64_field(payload, "cid")
+            .filter(|&v| v > 0)
+            .ok_or(HostError::InvalidPayload)?;
+        let played_time_sec = payload
+            .get("playedTimeSec")
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+            .unwrap_or(0);
+        let ended = payload
+            .get("ended")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut aid = optional_u64_field(payload, "aid").filter(|&v| v > 0);
+        if aid.is_none() {
+            let state = self.state.lock().expect("state lock poisoned");
+            aid = state
+                .videos
+                .get(video_id)
+                .and_then(|detail| detail.aid.or(detail.summary.aid))
+                .or_else(|| state.video_aids.get(video_id).copied());
+        }
+        let reported = self
+            .source
+            .report_heartbeat(video_id, aid, cid, played_time_sec, ended)
+            .await?;
+        Ok(json!({ "reported": reported }))
+    }
+
+    fn download_record_dto(&self, rec: &OfflineDownloadRecord) -> Value {
+        let cover_resource_id = self
+            .downloads
+            .cover_path_for(rec)
+            .and_then(|path| self.gateway.register(&path, "image/jpeg").ok())
+            .unwrap_or_else(|| self.proxy_image(&rec.cover_url));
+        let mut val = json!(rec);
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("coverResourceId".into(), json!(cover_resource_id));
+        }
+        val
+    }
+
+    fn downloads_list(&self) -> Result<Value, HostError> {
+        let state = {
+            let store = self.store.lock().expect("store lock poisoned");
+            self.downloads
+                .load_state(&store)
+                .map_err(HostError::Storage)?
+        };
+        let total_bytes = self.downloads.total_used_bytes(&state);
+        let items: Vec<Value> = state
+            .items
+            .iter()
+            .map(|rec| self.download_record_dto(rec))
+            .collect();
+        Ok(json!({
+            "items": items,
+            "totalBytes": total_bytes,
+            "quotaBytes": state.quota_bytes,
+        }))
+    }
+
+    async fn downloads_start(&self, payload: &Value) -> Result<Value, HostError> {
+        let video_id = string_field(payload, "videoId")?.trim().to_owned();
+        if video_id.is_empty() {
+            return Err(HostError::InvalidPayload);
+        }
+        let mode = match payload
+            .get("mode")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("video")
+        {
+            "audio" => "audio".to_owned(),
+            _ => "video".to_owned(),
+        };
+        let quality = optional_u64_field(payload, "quality").unwrap_or(80) as u32;
+        let audio_quality = optional_u64_field(payload, "audioQuality").map(|v| v as u32);
+        let mut part_id = optional_string_or_u64(payload, "partId").unwrap_or_default();
+        let mut title = payload
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let mut part_title = payload
+            .get("partTitle")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let mut creator = payload
+            .get("creator")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let mut author_id = optional_string_or_u64(payload, "authorId");
+        let mut cover_url = payload
+            .get("coverUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let mut duration_ms = optional_u64_field(payload, "durationMs").unwrap_or(0);
+        let mut aid = optional_u64_field(payload, "aid").filter(|&v| v > 0);
+
+        if cover_url.starts_with("http://127.0.0.1:")
+            && let Some(raw) = self.gateway.remote_url_for(&cover_url)
+        {
+            cover_url = raw;
+        }
+
+        // Fill missing metadata from HostState or source.detail
+        let cached_detail = self
+            .state
+            .lock()
+            .expect("state lock poisoned")
+            .videos
+            .get(&video_id)
+            .cloned();
+        let detail = if part_id.is_empty() || title.is_empty() || duration_ms == 0 {
+            match cached_detail {
+                Some(d) => Some(d),
+                None => match self.source.detail(&video_id).await {
+                    Ok(d) => {
+                        self.remember_detail(&video_id, d.clone());
+                        Some(d)
+                    }
+                    Err(_) => None,
+                },
+            }
+        } else {
+            cached_detail
+        };
+        if let Some(d) = detail {
+            if part_id.is_empty()
+                && let Some(first_part) = d.parts.first()
+            {
+                part_id = first_part.cid.to_string();
+                if part_title.is_empty() {
+                    part_title = first_part.title.clone();
+                }
+                if duration_ms == 0 {
+                    duration_ms = first_part.duration_ms;
+                }
+            } else if let Some(found_part) = d.parts.iter().find(|p| p.cid.to_string() == part_id)
+            {
+                if part_title.is_empty() {
+                    part_title = found_part.title.clone();
+                }
+                if duration_ms == 0 {
+                    duration_ms = found_part.duration_ms;
+                }
+            }
+            if title.is_empty() {
+                title = d.summary.title.clone();
+            }
+            if creator.is_empty() {
+                creator = d.summary.creator.clone();
+            }
+            if author_id.is_none() {
+                author_id = d.author_id.or(d.summary.author_id);
+            }
+            if cover_url.is_empty() {
+                cover_url = d.summary.cover_url.clone();
+            }
+            if duration_ms == 0 {
+                duration_ms = d.summary.duration_ms;
+            }
+            if aid.is_none() {
+                aid = d.aid.or(d.summary.aid);
+            }
+        }
+        if part_id.is_empty() {
+            return Err(HostError::InvalidPayload);
+        }
+        if title.is_empty() {
+            title = video_id.clone();
+        }
+        let id = offline_entry_id(&video_id, &part_id);
+        let record = OfflineDownloadRecord {
+            id,
+            video_id,
+            part_id,
+            aid,
+            title,
+            part_title,
+            creator,
+            author_id,
+            duration_ms,
+            cover_url: normalize_image_url(cover_url),
+            cover_file: None,
+            mode,
+            quality,
+            audio_quality,
+            video_mime: "video/mp4".into(),
+            audio_mime: "audio/mp4".into(),
+            status: "queued".into(),
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            speed_bytes_per_sec: 0,
+            error: None,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let saved = self
+            .downloads
+            .enqueue_or_update(self.store.clone(), self.source.clone(), record)
+            .map_err(HostError::InvalidInput)?;
+        Ok(self.download_record_dto(&saved))
+    }
+
+    async fn downloads_pause(&self, payload: &Value) -> Result<Value, HostError> {
+        let id = string_field(payload, "id")?.trim();
+        if id.is_empty() {
+            return Err(HostError::InvalidPayload);
+        }
+        let item = self
+            .downloads
+            .pause(self.store.clone(), id)
+            .await
+            .map_err(HostError::Storage)?;
+        Ok(json!({
+            "paused": item.is_some(),
+            "item": item.as_ref().map(|r| self.download_record_dto(r)),
+        }))
+    }
+
+    fn downloads_resume(&self, payload: &Value) -> Result<Value, HostError> {
+        let id = string_field(payload, "id")?.trim();
+        if id.is_empty() {
+            return Err(HostError::InvalidPayload);
+        }
+        let item = self
+            .downloads
+            .resume(self.store.clone(), self.source.clone(), id)
+            .map_err(HostError::InvalidInput)?;
+        Ok(json!({
+            "resumed": item.is_some(),
+            "item": item.as_ref().map(|r| self.download_record_dto(r)),
+        }))
+    }
+
+    async fn downloads_cancel(&self, payload: &Value) -> Result<Value, HostError> {
+        let id = string_field(payload, "id")?.trim();
+        if id.is_empty() {
+            return Err(HostError::InvalidPayload);
+        }
+        let removed = self
+            .downloads
+            .cancel_or_remove(self.store.clone(), id)
+            .await
+            .map_err(HostError::Storage)?;
+        Ok(json!({ "removed": removed }))
+    }
+
+    async fn downloads_remove(&self, payload: &Value) -> Result<Value, HostError> {
+        self.downloads_cancel(payload).await
+    }
+
+    async fn downloads_clear_all(&self) -> Result<Value, HostError> {
+        let cleared_bytes = self
+            .downloads
+            .clear_all(self.store.clone())
+            .await
+            .map_err(HostError::Storage)?;
+        Ok(json!({ "clearedBytes": cleared_bytes }))
+    }
+
+    fn downloads_set_quota(&self, payload: &Value) -> Result<Value, HostError> {
+        let quota_bytes = optional_u64_field(payload, "quotaBytes")
+            .ok_or(HostError::InvalidPayload)?;
+        let state = {
+            let store = self.store.lock().expect("store lock poisoned");
+            self.downloads
+                .set_quota(&store, quota_bytes)
+                .map_err(HostError::Storage)?
+        };
+        let total_bytes = self.downloads.total_used_bytes(&state);
+        let items: Vec<Value> = state
+            .items
+            .iter()
+            .map(|rec| self.download_record_dto(rec))
+            .collect();
+        Ok(json!({
+            "quotaBytes": state.quota_bytes,
+            "totalBytes": total_bytes,
+            "items": items,
         }))
     }
 
@@ -2588,6 +3232,7 @@ impl NativeHost {
                             danmaku_count: None,
                             pubdate: None,
                             rcmd_reason: None,
+                            editorial_note: None,
                         }
                     } else {
                         let detail = self.source.detail(video).await?;
@@ -3121,6 +3766,9 @@ const SETTINGS_FEATURE_DEFAULTS: &[(&str, bool)] = &[
     ("restoreQueueOnLaunch", false),
     ("showVideoChapters", false),
     ("showMessagesNav", false),
+    ("showLiveNav", false),
+    ("showDownloadsNav", false),
+    ("syncCloudHistory", true),
 ];
 
 const SETTINGS_EXTRA_KEYS: &[&str] = &[
@@ -3148,6 +3796,9 @@ const SETTINGS_EXTRA_KEYS: &[&str] = &[
     "showFollowingNav",
     "showVideoChapters",
     "showMessagesNav",
+    "showLiveNav",
+    "showDownloadsNav",
+    "syncCloudHistory",
 ];
 
 fn is_valid_feed_category(value: &str) -> bool {
@@ -3156,8 +3807,19 @@ fn is_valid_feed_category(value: &str) -> bool {
         "rcmd"
             | "popular"
             | "weekly"
+            | "precious"
+            | "rank_all"
+            | "rank_anime"
             | "rank_music"
             | "rank_cover"
+            | "rank_game"
+            | "rank_knowledge"
+            | "rank_tech"
+            | "rank_life"
+            | "rank_food"
+            | "rank_kichiku"
+            | "rank_cinephile"
+            | "rank_doc"
             | "music"
             | "cover"
             | "performance"

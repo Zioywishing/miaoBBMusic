@@ -3,7 +3,8 @@ use miaobb_native_core::domain::catalog::{
     CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudHistoryPage,
     CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest,
     DanmakuSendResult, DynamicFeedItem, DynamicFeedPage, FeedPage, FollowingFeedPage, FollowingUp,
-    HotSearchItem, InteractResult, MessagesPage, MessagesUnread, SearchPage, SearchUsersPage,
+    HotSearchItem, InteractResult, LiveDanmuInfo, LivePlayInfo, LiveRoomDetail, LiveRoomsPage,
+    MessagesPage, MessagesUnread, SearchPage, SearchUsersPage,
     SpaceCollectionArchivesPage, SpaceCollectionsPage, SpaceProfile, SpaceVideosPage, SubtitleCue,
     SubtitleTracksPage, VideoChaptersPage, VideoDetail, VideoShotData, VideoSummary, VideoTag,
     WatchLaterPage,
@@ -478,6 +479,51 @@ pub trait SourceAdapter: Send + Sync {
     }
     async fn messages_system(&self, _cursor: Option<u64>) -> Result<MessagesPage, SourceError> {
         Err(SourceError::NotAuthenticated)
+    }
+    async fn ranking_board(&self, board: &str, page: u32) -> Result<FeedPage, SourceError> {
+        self.recommended_feed(board, page, page).await
+    }
+    async fn live_popular(&self, page: u32) -> Result<LiveRoomsPage, SourceError> {
+        Ok(LiveRoomsPage {
+            items: Vec::new(),
+            page,
+            has_more: false,
+        })
+    }
+    async fn live_followed(&self, _page: u32) -> Result<LiveRoomsPage, SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn live_room_detail(&self, _room_id: u64) -> Result<LiveRoomDetail, SourceError> {
+        Err(SourceError::PartNotFound)
+    }
+    async fn live_play_info(
+        &self,
+        _room_id: u64,
+        _qn: Option<u32>,
+    ) -> Result<LivePlayInfo, SourceError> {
+        Err(SourceError::PartNotFound)
+    }
+    async fn live_danmu_info(&self, _room_id: u64) -> Result<LiveDanmuInfo, SourceError> {
+        Err(SourceError::PartNotFound)
+    }
+    async fn live_send_danmaku(
+        &self,
+        _room_id: u64,
+        _msg: &str,
+        _color: Option<u32>,
+        _mode: Option<u8>,
+    ) -> Result<(), SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn report_heartbeat(
+        &self,
+        _bvid: &str,
+        _aid: Option<u64>,
+        _cid: u64,
+        _played_time_sec: i64,
+        _ended: bool,
+    ) -> Result<bool, SourceError> {
+        Ok(false)
     }
     async fn watch_later_list(&self) -> Result<WatchLaterPage, SourceError>;
     async fn watch_later_add(
@@ -1134,6 +1180,58 @@ impl SourceAdapter for BilibiliSource {
 
     async fn messages_system(&self, cursor: Option<u64>) -> Result<MessagesPage, SourceError> {
         Ok(self.client.messages_system(cursor).await?)
+    }
+
+    async fn ranking_board(&self, board: &str, page: u32) -> Result<FeedPage, SourceError> {
+        Ok(self.client.ranking_board(board, page).await?)
+    }
+
+    async fn live_popular(&self, page: u32) -> Result<LiveRoomsPage, SourceError> {
+        Ok(self.client.live_popular(page).await?)
+    }
+
+    async fn live_followed(&self, page: u32) -> Result<LiveRoomsPage, SourceError> {
+        Ok(self.client.live_followed(page).await?)
+    }
+
+    async fn live_room_detail(&self, room_id: u64) -> Result<LiveRoomDetail, SourceError> {
+        Ok(self.client.live_room_detail(room_id).await?)
+    }
+
+    async fn live_play_info(
+        &self,
+        room_id: u64,
+        qn: Option<u32>,
+    ) -> Result<LivePlayInfo, SourceError> {
+        Ok(self.client.live_play_info(room_id, qn).await?)
+    }
+
+    async fn live_danmu_info(&self, room_id: u64) -> Result<LiveDanmuInfo, SourceError> {
+        Ok(self.client.live_danmu_info(room_id).await?)
+    }
+
+    async fn live_send_danmaku(
+        &self,
+        room_id: u64,
+        msg: &str,
+        color: Option<u32>,
+        mode: Option<u8>,
+    ) -> Result<(), SourceError> {
+        Ok(self.client.live_send_danmaku(room_id, msg, color, mode).await?)
+    }
+
+    async fn report_heartbeat(
+        &self,
+        bvid: &str,
+        aid: Option<u64>,
+        cid: u64,
+        played_time_sec: i64,
+        ended: bool,
+    ) -> Result<bool, SourceError> {
+        Ok(self
+            .client
+            .report_heartbeat(bvid, aid, cid, played_time_sec, ended)
+            .await?)
     }
 
     async fn watch_later_list(&self) -> Result<WatchLaterPage, SourceError> {

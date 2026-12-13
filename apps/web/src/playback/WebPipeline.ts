@@ -41,6 +41,17 @@ export interface WebPipelineOptions {
   now?: () => number
 }
 
+export interface WebPipelineStreamInfo extends MediaStreamInfo {
+  offline?: boolean
+  audioOnly?: boolean
+}
+
+export interface WebPipelineSnapshot extends WebPlayerSnapshot {
+  offline?: boolean
+  audioOnly?: boolean
+  streamInfo?: WebPipelineStreamInfo | null
+}
+
 export class WebPipeline {
   readonly host: HostCall
   private readonly now: () => number
@@ -190,13 +201,33 @@ export class WebPipeline {
               ? 'ended'
               : 'buffering'
     if (state === 'ended' && this.value.state !== 'ended') { this.value.state = 'ended'; this.value.desired = 'paused'; this.clock.position = presented.position; this.sendControl(); void this.activate('player.changed') }
-    const mergedStreamInfo = this.streamInfo
+    const offline = this.isOffline
+    const audioOnly = this.isAudioOnly
+    const mergedStreamInfo: WebPipelineStreamInfo | null = this.streamInfo
       ? {
           ...this.streamInfo,
-          videoWidth: this.value.videoWidth || this.streamInfo.videoWidth,
-          videoHeight: this.value.videoHeight || this.streamInfo.videoHeight,
+          videoWidth: audioOnly ? 0 : (this.value.videoWidth || this.streamInfo.videoWidth),
+          videoHeight: audioOnly ? 0 : (this.value.videoHeight || this.streamInfo.videoHeight),
+          ...(offline ? { offline: true } : {}),
+          ...(audioOnly ? { audioOnly: true } : {}),
         }
-      : null
+      : offline || audioOnly
+        ? {
+            videoQuality: 0,
+            videoCodec: '',
+            videoCodecLabel: audioOnly ? '纯音频离线' : '',
+            videoWidth: 0,
+            videoHeight: 0,
+            fps: null,
+            videoBitrateKbps: 0,
+            audioQuality: this.source?.selection?.audioQuality ?? 0,
+            audioCodec: '',
+            audioCodecLabel: '离线音频',
+            audioBitrateKbps: 0,
+            offline,
+            audioOnly,
+          }
+        : null
     const v = {
       ...this.value,
       state,
@@ -204,13 +235,23 @@ export class WebPipeline {
       positionMs: this.position() * 1000,
       waitReason: state === 'buffering' ? (recovering ? '正在重新连接' : '正在缓冲') : null,
       streamInfo: mergedStreamInfo,
-    } as WebPlayerSnapshot
+      offline,
+      audioOnly,
+    } as WebPipelineSnapshot
     if (this.diagnostics) v.diagnostics = { videoQueue: this.video.length, audioContext: this.audio?.state, currentTime: this.audio?.currentTime, outputTimestamp: this.audio?.getOutputTimestamp(), baseLatency: this.audio?.baseLatency, outputLatency: this.audio?.outputLatency, submittedFrames: this.submitted }
     return v
   }
 
+  get isOffline(): boolean {
+    return Boolean(this.source?.offline)
+  }
+
+  get isAudioOnly(): boolean {
+    return Boolean(this.source?.audioOnly || (this.source && !this.source.videoUrl && this.source.audioUrl))
+  }
+
   private effectiveHorizon() {
-    return this.visible && !this.videoCatchingUp ? this.horizon : Infinity
+    return this.isAudioOnly || !this.visible || this.videoCatchingUp ? Infinity : this.horizon
   }
 
   private applyVisibility(nextVisible: boolean) {
@@ -471,6 +512,23 @@ export class WebPipeline {
   attach(canvas: HTMLCanvasElement) { this.canvas = canvas; this.draw() }
   detach(canvas: HTMLCanvasElement) { if (this.canvas === canvas) this.canvas = undefined }
 
+  async captureFramePng(): Promise<Blob | null> {
+    if (!this.canvas || this.isAudioOnly) return null
+    if (this.canvas.width <= 0 || this.canvas.height <= 0 || this.value.renderedFrames <= 0) return null
+    if (typeof this.canvas.toBlob !== 'function') return null
+    try {
+      return await new Promise<Blob | null>((resolve) => {
+        try {
+          this.canvas!.toBlob((blob) => resolve(blob), 'image/png')
+        } catch {
+          resolve(null)
+        }
+      })
+    } catch {
+      return null
+    }
+  }
+
   private draw = () => {
     if (!this.canvas || !this.visible || !this.video.length && this.value.state !== 'playing') return
     if (this.raf) return
@@ -567,7 +625,7 @@ export class WebPipeline {
   }
 
   private async restart(position: number) {
-    this.clearVideo(); this.value.epoch++; this.videoGeneration++; this.videoCatchingUp = false; this.videoPendingResume = false; this.lastDrawn = -1; this.videoEnded = false; this.horizon = position; this.clock = { position, time: this.audio!.currentTime, playing: false }; this.value.positionMs = position * 1000; this.value.error = null; this.timeline.reset(position); this.outputState = 'paused'; this.healthyPlaySinceMs = null
+    this.clearVideo(); this.value.epoch++; this.videoGeneration++; this.videoCatchingUp = false; this.videoPendingResume = false; this.lastDrawn = -1; this.videoEnded = this.isAudioOnly; this.horizon = this.isAudioOnly ? Infinity : position; this.clock = { position, time: this.audio!.currentTime, playing: false }; this.value.positionMs = position * 1000; this.value.error = null; this.timeline.reset(position); this.outputState = 'paused'; this.healthyPlaySinceMs = null
     this.output!.port.postMessage({ type: 'reset', epoch: this.value.epoch, position }); this.value.state = this.value.desired === 'playing' ? 'buffering' : 'paused'
     try {
       try { await this.rpc('open', { epoch: this.value.epoch, source: this.source, position, visible: this.visible, videoGeneration: this.videoGeneration }) }
@@ -624,6 +682,7 @@ export class WebPipeline {
       this.value.streamInfo = this.streamInfo
       this.value.contentIdentity = source.contentIdentity
       this.value.durationMs = source.durationMs
+      if (this.isAudioOnly) { this.value.videoWidth = 0; this.value.videoHeight = 0 }
       this.value.nodes = nodes
       this.value.edges = p.edges ?? null
       this.value.graphRevision!++

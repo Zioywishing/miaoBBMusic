@@ -31,6 +31,7 @@ fn sample_video(bvid: &str, aid: u64) -> VideoSummary {
         danmaku_count: Some(888),
         pubdate: Some(1_700_000_000),
         rcmd_reason: Some("百万播放".into()),
+        editorial_note: None,
     }
 }
 

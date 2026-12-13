@@ -64,6 +64,7 @@ impl SourceAdapter for Sprint10AuthedMockSource {
             danmaku_count: None,
             pubdate: None,
             rcmd_reason: None,
+            editorial_note: None,
         };
         Ok(VideoDetail {
             aid: Some(10001),

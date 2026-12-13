@@ -73,6 +73,9 @@ const props = withDefaults(defineProps<{
   showResumePrompt?: boolean
   showFollowingNav?: boolean
   showMessagesNav?: boolean
+  showLiveNav?: boolean
+  showDownloadsNav?: boolean
+  syncCloudHistory?: boolean
   mobileNavPosition?: MobileNavPosition
   preferredVideoQuality?: PreferredVideoQuality
   preferredAudioQuality?: PreferredAudioQuality
@@ -103,6 +106,9 @@ const props = withDefaults(defineProps<{
   showResumePrompt: false,
   showFollowingNav: false,
   showMessagesNav: false,
+  showLiveNav: false,
+  showDownloadsNav: false,
+  syncCloudHistory: true,
   mobileNavPosition: 'auto',
   preferredVideoQuality: 'auto',
   preferredAudioQuality: 'auto',
@@ -294,6 +300,34 @@ defineExpose({ scrollToDiagnostics })
           :disabled="isSwitchPending('showMessagesNav')"
           :aria-busy="isSwitchPending('showMessagesNav')"
           @change="value => toggleSwitch('showMessagesNav', value)"
+        />
+      </label>
+
+      <label class="setting-row is-toggle">
+        <span class="setting-label">
+          <span>显示直播入口</span>
+          <small class="setting-hint">在导航栏显示直播广场与关注主播开播入口</small>
+        </span>
+        <UiSwitch
+          aria-label="显示直播入口"
+          :model-value="showLiveNav"
+          :disabled="isSwitchPending('showLiveNav')"
+          :aria-busy="isSwitchPending('showLiveNav')"
+          @change="value => toggleSwitch('showLiveNav', value)"
+        />
+      </label>
+
+      <label class="setting-row is-toggle">
+        <span class="setting-label">
+          <span>显示离线缓存入口</span>
+          <small class="setting-hint">在导航栏显示本地离线视频与音频缓存入口</small>
+        </span>
+        <UiSwitch
+          aria-label="显示离线缓存入口"
+          :model-value="showDownloadsNav"
+          :disabled="isSwitchPending('showDownloadsNav')"
+          :aria-busy="isSwitchPending('showDownloadsNav')"
+          @change="value => toggleSwitch('showDownloadsNav', value)"
         />
       </label>
 
@@ -528,6 +562,20 @@ defineExpose({ scrollToDiagnostics })
         />
       </label>
 
+      <label class="setting-row is-toggle">
+        <span class="setting-label">
+          <span>同步 B 站云端播放进度</span>
+          <small class="setting-hint">已登录时定时向 B 站云端历史同步播放位置</small>
+        </span>
+        <UiSwitch
+          aria-label="同步 B 站云端播放进度"
+          :model-value="syncCloudHistory"
+          :disabled="isSwitchPending('syncCloudHistory')"
+          :aria-busy="isSwitchPending('syncCloudHistory')"
+          @change="value => toggleSwitch('syncCloudHistory', value)"
+        />
+      </label>
+
     </section>
 
     <!-- 4. 插件与存储 -->
@@ -538,6 +586,14 @@ defineExpose({ scrollToDiagnostics })
         <span>扩展插件</span>
         <RouterLink to="/plugins" class="row-link">
           <span>管理插件与插件数据</span>
+          <ChevronRight class="link-chevron" aria-hidden="true" />
+        </RouterLink>
+      </div>
+
+      <div class="setting-row">
+        <span>离线缓存</span>
+        <RouterLink to="/downloads" class="row-link">
+          <span>管理已缓存视频与音频</span>
           <ChevronRight class="link-chevron" aria-hidden="true" />
         </RouterLink>
       </div>

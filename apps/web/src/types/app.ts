@@ -80,6 +80,7 @@ export interface VideoCardModel {
   danmakuCount?: number | null
   pubdate?: number | null
   rcmdReason?: string | null
+  editorialNote?: string | null
 }
 
 export interface VideoPartModel {
@@ -187,6 +188,9 @@ export type FeatureSwitchKey =
   | 'restoreQueueOnLaunch'
   | 'showVideoChapters'
   | 'showMessagesNav'
+  | 'showLiveNav'
+  | 'showDownloadsNav'
+  | 'syncCloudHistory'
 
 export interface AppSettings {
   resumePlayback: boolean
@@ -215,6 +219,9 @@ export interface AppSettings {
   restoreQueueOnLaunch: boolean
   showVideoChapters: boolean
   showMessagesNav: boolean
+  showLiveNav: boolean
+  showDownloadsNav: boolean
+  syncCloudHistory: boolean
 }
 
 export type SettingsState = AppSettings

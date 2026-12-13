@@ -21,7 +21,7 @@ import {
   X,
 } from '@lucide/vue'
 import { registerBackHandler } from '@/app/navigation/back'
-import WebVideoSurface from '@/components/media/WebVideoSurface.vue'
+import WebVideoSurface, { type VideoAspectRatio } from '@/components/media/WebVideoSurface.vue'
 import AudioFocusStage from '@/components/player/AudioFocusStage.vue'
 import DanmakuOverlay from '@/components/player/DanmakuOverlay.vue'
 import DanmakuPanel from '@/components/player/DanmakuPanel.vue'
@@ -39,6 +39,7 @@ import type { SleepTimerMode, SleepTimerPreset } from '@/stores/sleepTimer'
 import { findActiveChapterIndex, type SubtitleLoadStatus } from '@/stores/subtitles'
 import type { MediaStreamInfo } from '@contracts/player'
 import type { PracticeStudioTab, VideoPartModel, VideoSeason, VideoSeasonEpisode, VideoShotData } from '@/types/app'
+import type { OfflineDownloadMode } from '@/types/downloads'
 import { resolveVideoshotTile, type VideoshotSpriteTile } from '@/utils/videoshot'
 import type { PracticeBookmark } from '@/types/bookmarks'
 import {
@@ -60,7 +61,7 @@ const props = withDefaults(
     videoQualities?: { value: number; label: string }[]
     audioQualities?: { value: number; label: string }[]
     audioQuality?: number
-    streamInfo?: MediaStreamInfo | null
+    streamInfo?: (MediaStreamInfo & { offline?: boolean; audioOnly?: boolean }) | null
     activePluginNames?: string[]
     qualityPending?: boolean
     playbackBuffering: boolean
@@ -141,6 +142,10 @@ const props = withDefaults(
     canPrev?: boolean
     canNext?: boolean
     hudToast?: string | null
+    aspectRatio?: VideoAspectRatio
+    mirrorHorizontal?: boolean
+    audioOnly?: boolean
+    downloadPending?: boolean
   }>(),
   {
     desiredPlaying: false,
@@ -152,6 +157,10 @@ const props = withDefaults(
     rate: 1,
     boostActive: false,
     videoshot: null,
+    aspectRatio: 'fit',
+    mirrorHorizontal: false,
+    audioOnly: false,
+    downloadPending: false,
     playbackRates: () => [0.5, 0.75, 1, 1.25, 1.5, 2],
     bufferedMs: 0,
     activePluginCount: 0,
@@ -274,6 +283,10 @@ const emit = defineEmits<{
   cancelAutoNext: []
   boost: [active: boolean]
   requestVideoshot: []
+  captureScreenshot: []
+  aspectRatio: [value: VideoAspectRatio]
+  mirrorHorizontal: [value: boolean]
+  startDownload: [mode: OfflineDownloadMode, quality?: number]
 }>()
 
 type Panel =
@@ -289,6 +302,8 @@ type Panel =
   | 'audio'
   | 'speed'
   | 'info'
+  | 'display'
+  | 'download'
 
 const root = ref<HTMLElement>()
 const stageSurface = ref<HTMLElement>()
@@ -455,6 +470,10 @@ const title = computed(() => {
       return '弹幕设置'
     case 'info':
       return '媒体信息'
+    case 'display':
+      return '画面设置'
+    case 'download':
+      return '缓存到本地'
     case 'queue':
       return props.season ? '合集与队列' : '播放队列'
     case 'quality':
@@ -467,6 +486,46 @@ const title = computed(() => {
       return ''
   }
 })
+
+const ASPECT_RATIO_OPTIONS: ReadonlyArray<{ value: VideoAspectRatio; label: string }> = [
+  { value: 'fit', label: '适应' },
+  { value: 'fill', label: '填充' },
+  { value: '16:9', label: '16:9' },
+  { value: '4:3', label: '4:3' },
+]
+
+const displayHubMeta = computed(() => {
+  const ratioLabel = ASPECT_RATIO_OPTIONS.find((item) => item.value === props.aspectRatio)?.label ?? '适应'
+  return props.mirrorHorizontal ? `${ratioLabel} · 镜像` : ratioLabel
+})
+
+const selectedDownloadQuality = ref<number>(props.session.quality || 80)
+
+watch(
+  () => props.session.quality,
+  (q) => {
+    if (q) selectedDownloadQuality.value = q
+  },
+)
+
+const downloadQualityOptions = computed(() => {
+  if (props.videoQualities && props.videoQualities.length > 0) return props.videoQualities
+  return [
+    { value: 80, label: '1080P' },
+    { value: 64, label: '720P' },
+    { value: 32, label: '480P' },
+  ]
+})
+
+function triggerHubScreenshot() {
+  closeSidebar()
+  emit('captureScreenshot')
+}
+
+function triggerOfflineDownload(mode: OfflineDownloadMode) {
+  closeSidebar()
+  emit('startDownload', mode, mode === 'video' ? selectedDownloadQuality.value : undefined)
+}
 
 const queueHubMeta = computed(() => {
   if (props.queueItems.length > 0) return `${props.queueItems.length} 首`
@@ -1109,6 +1168,10 @@ usePlayerShortcuts({
     }
     emit('boost', active)
   },
+  captureScreenshot: () => {
+    if (props.desktopMini) return
+    emit('captureScreenshot')
+  },
 })
 
 function onPanelKeydown(event: KeyboardEvent) {
@@ -1391,6 +1454,9 @@ onBeforeUnmount(() => {
         :fullscreen="fullscreen"
         :width="videoWidth"
         :height="videoHeight"
+        :aspect-ratio="aspectRatio"
+        :mirror-horizontal="mirrorHorizontal"
+        :audio-only="audioOnly || Boolean(streamInfo?.audioOnly)"
         @error="emit('error', $event)"
       />
       <DanmakuOverlay
@@ -2021,12 +2087,46 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="hub-row"
+              aria-label="截取当前画面"
+              data-testid="hub-screenshot-btn"
+              @click="triggerHubScreenshot"
+            >
+              <span>截取当前画面</span>
+              <span class="hub-meta hub-key-hint">S</span>
+              <ChevronRight />
+            </button>
+            <button
+              type="button"
+              class="hub-row"
+              aria-label="画面设置"
+              data-testid="hub-display-btn"
+              @click="openSidebar('display', undefined, true)"
+            >
+              <span>画面设置</span>
+              <span class="hub-meta">{{ displayHubMeta }}</span>
+              <ChevronRight />
+            </button>
+            <button
+              type="button"
+              class="hub-row"
+              aria-label="缓存到本地"
+              data-testid="hub-download-btn"
+              :disabled="downloadPending"
+              @click="openSidebar('download', undefined, true)"
+            >
+              <span>缓存到本地</span>
+              <span class="hub-meta">{{ downloadPending ? '添加中' : '视频 / 音频' }}</span>
+              <ChevronRight />
+            </button>
+            <button
+              type="button"
+              class="hub-row"
               aria-label="媒体信息"
               data-testid="hub-media-info"
               @click="openSidebar('info', undefined, true)"
             >
               <span>媒体信息</span>
-              <span class="hub-meta">{{ streamInfo?.audioQuality === 30251 ? 'Hi-Res FLAC' : session.qualityLabel }}</span>
+              <span class="hub-meta">{{ streamInfo?.offline ? '本地缓存' : streamInfo?.audioQuality === 30251 ? 'Hi-Res FLAC' : session.qualityLabel }}</span>
               <ChevronRight />
             </button>
           </div>
@@ -2279,6 +2379,89 @@ onBeforeUnmount(() => {
             :quality-label="session.qualityLabel"
             :audio-quality-label="activeAudioQualityLabel"
           />
+
+          <div
+            v-else-if="sidebar === 'display'"
+            class="display-settings-panel"
+            data-testid="display-settings-panel"
+          >
+            <div class="display-block">
+              <p class="display-section-label">画面比例</p>
+              <div class="aspect-ratio-bar" role="radiogroup" aria-label="画面比例">
+                <button
+                  v-for="opt in ASPECT_RATIO_OPTIONS"
+                  :key="opt.value"
+                  type="button"
+                  role="radio"
+                  class="aspect-ratio-option"
+                  :class="{ 'is-active': aspectRatio === opt.value }"
+                  :aria-checked="aspectRatio === opt.value"
+                  data-testid="aspect-ratio-option"
+                  @click="emit('aspectRatio', opt.value)"
+                >
+                  {{ opt.label }}
+                </button>
+              </div>
+            </div>
+
+            <label class="display-switch-row">
+              <span class="display-switch-label">
+                <span>水平镜像</span>
+                <small class="display-hint">仅翻转视频画面，不倒置弹幕与字幕</small>
+              </span>
+              <UiSwitch
+                :model-value="mirrorHorizontal"
+                aria-label="水平镜像"
+                data-testid="mirror-horizontal-switch"
+                @update:model-value="emit('mirrorHorizontal', $event)"
+              />
+            </label>
+          </div>
+
+          <div
+            v-else-if="sidebar === 'download'"
+            class="download-panel"
+            data-testid="download-panel"
+          >
+            <div class="display-block">
+              <p class="display-section-label">选择清晰度</p>
+              <div class="download-quality-list" role="radiogroup" aria-label="缓存画质">
+                <button
+                  v-for="q in downloadQualityOptions"
+                  :key="q.value"
+                  type="button"
+                  role="radio"
+                  class="download-quality-option"
+                  :class="{ 'is-active': selectedDownloadQuality === q.value }"
+                  :aria-checked="selectedDownloadQuality === q.value"
+                  @click="selectedDownloadQuality = q.value"
+                >
+                  {{ q.label }}
+                </button>
+              </div>
+            </div>
+
+            <div class="download-actions">
+              <button
+                type="button"
+                class="download-action-btn is-primary"
+                :disabled="downloadPending"
+                data-testid="download-video-btn"
+                @click="triggerOfflineDownload('video')"
+              >
+                缓存完整视频
+              </button>
+              <button
+                type="button"
+                class="download-action-btn"
+                :disabled="downloadPending"
+                data-testid="download-audio-btn"
+                @click="triggerOfflineDownload('audio')"
+              >
+                仅缓存音频
+              </button>
+            </div>
+          </div>
 
           <div v-else class="player-options" role="listbox" :aria-label="title">
             <button
@@ -3563,6 +3746,193 @@ onBeforeUnmount(() => {
   .pip-top,
   .pip-controls {
     transition: none;
+  }
+}
+
+.hub-key-hint {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.display-settings-panel,
+.download-panel {
+  display: grid;
+  gap: 1.15rem;
+  min-width: 0;
+}
+
+.display-block {
+  display: grid;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.display-section-label {
+  font-size: 0.74rem;
+  font-weight: 550;
+  color: var(--muted);
+  letter-spacing: 0.04em;
+}
+
+.aspect-ratio-bar {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.aspect-ratio-option {
+  position: relative;
+  flex: 1 1 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  min-height: 2.5rem;
+  padding: 0.4rem 0.2rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-weight: 450;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
+}
+
+.aspect-ratio-option:hover {
+  color: var(--ink);
+}
+
+.aspect-ratio-option:active {
+  background: var(--soft);
+  opacity: 0.72;
+}
+
+.aspect-ratio-option.is-active {
+  color: var(--ink);
+  font-weight: 550;
+}
+
+.aspect-ratio-option::after {
+  content: '';
+  position: absolute;
+  left: 0.15rem;
+  right: 0.15rem;
+  bottom: -1px;
+  height: 1.5px;
+  background: var(--ink);
+  transform: scaleX(0);
+  transition: transform var(--motion-duration) var(--motion-easing);
+}
+
+.aspect-ratio-option.is-active::after {
+  transform: scaleX(1);
+}
+
+.display-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  min-height: 3rem;
+  padding: 0.45rem 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 0.84rem;
+  cursor: pointer;
+}
+
+.display-switch-label {
+  display: grid;
+  gap: 0.15rem;
+  min-width: 0;
+}
+
+.display-hint {
+  font-size: 0.72rem;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.download-quality-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.85rem;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 0.25rem;
+}
+
+.download-quality-option {
+  position: relative;
+  min-height: 2.5rem;
+  padding: 0.35rem 0.15rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.8rem;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.download-quality-option.is-active {
+  color: var(--ink);
+  font-weight: 550;
+}
+
+.download-quality-option.is-active::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -0.25rem;
+  height: 1.5px;
+  background: var(--ink);
+}
+
+.download-actions {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.download-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 2.5rem;
+  padding: 0.5rem 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: var(--ui-radius, 0.25rem);
+  background: transparent;
+  color: var(--ink);
+  font-size: 0.84rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
+}
+
+.download-action-btn.is-primary {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: var(--surface);
+}
+
+.download-action-btn:active:not(:disabled) {
+  opacity: 0.74;
+}
+
+@media (hover: none), (max-width: 600px) {
+  .hub-key-hint {
+    display: none;
+  }
+
+  .aspect-ratio-option,
+  .download-quality-option,
+  .download-action-btn {
+    min-height: 2.75rem;
   }
 }
 </style>

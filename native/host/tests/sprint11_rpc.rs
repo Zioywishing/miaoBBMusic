@@ -72,6 +72,7 @@ impl SourceAdapter for Sprint11MockSource {
                 danmaku_count: Some(120),
                 pubdate: Some(1_700_000_000),
                 rcmd_reason: None,
+                editorial_note: None,
             },
             description: "desc".into(),
             parts: vec![VideoPart {

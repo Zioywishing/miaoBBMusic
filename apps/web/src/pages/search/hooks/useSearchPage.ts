@@ -6,7 +6,7 @@ import { useHistoryStore } from '@/stores/history'
 import { useSettingsStore } from '@/stores/settings'
 import { AppError, type SearchDuration, type SearchOrder, type SearchTab } from '@/types/app'
 import type { SearchPageViewModel } from '@/pages/search/types'
-import { buildVideoJumpRoute, parseBilibiliVideoInput } from '@/utils/bilibiliUrl'
+import { buildVideoJumpRoute, parseBilibiliLiveInput, parseBilibiliVideoInput } from '@/utils/bilibiliUrl'
 
 const SUGGEST_DEBOUNCE_MS = 200
 
@@ -20,6 +20,7 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
   const suggestOpen = ref(false)
   const activeSuggestionIndex = ref(-1)
   const quickJump = computed(() => parseBilibiliVideoInput(query.value))
+  const liveQuickJump = computed(() => (quickJump.value ? null : parseBilibiliLiveInput(query.value)))
   const followPendingMid = ref('')
   const followError = ref('')
   const followRequiresLogin = ref(false)
@@ -237,6 +238,11 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
     submitForm() {
       if (quickJump.value?.isUrl) {
         actions.openQuickJump()
+        return Promise.resolve()
+      }
+      if (liveQuickJump.value?.isUrl) {
+        dismissSuggestions()
+        navigate(`/live/${liveQuickJump.value.roomId}`)
         return Promise.resolve()
       }
       if (suggestOpen.value && activeSuggestionIndex.value >= 0) {

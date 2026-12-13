@@ -43,7 +43,7 @@ describe('HistoryPage', () => {
 
     expect(normalizeTimestampMs(todaySec)).toBe(todaySec * 1000)
     expect(normalizeTimestampMs(yesterdayMs)).toBe(yesterdayMs)
-    expect(page.vm.value.groups.map((g) => g.label)).toEqual(['今天', '昨天', '更早'])
+    expect(page.vm.value.groups.map((g) => g.label)).toEqual(['今天', '昨天', '本周'])
     expect(page.vm.value.groups[0]!.items[0]).toMatchObject({ positionLabel: '看到 02:15', progressPercent: 68 })
     expect(page.vm.value.groups[1]!.items[0]).toMatchObject({ positionLabel: '已看完', progressPercent: 100 })
 
@@ -151,7 +151,7 @@ describe('CloudHistoryPage', () => {
 
     await page.actions.load()
     expect(page.vm.value.totalCount).toBe(4)
-    expect(page.vm.value.groups.map((g) => g.label)).toEqual(['今天', '昨天', '更早'])
+    expect(page.vm.value.groups.map((g) => g.label)).toEqual(['今天', '昨天', '本周'])
 
     const wrapper = mount(CloudHistoryView, {
       props: {

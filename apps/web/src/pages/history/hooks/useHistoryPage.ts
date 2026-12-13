@@ -3,6 +3,7 @@ import type { NativeServices } from '@/services/NativeServices'
 import { useHistoryStore } from '@/stores/history'
 import { useMediaStore } from '@/stores/media'
 import type { HistoryGroupView, HistoryPageViewModel, HistoryVideoView } from '@/pages/history/types'
+import { groupHistoryByDate, normalizeHistoryTimestampMs } from '@/utils/historyGroups'
 
 export function normalizeTimestampMs(value: number): number {
   if (!Number.isFinite(value) || value <= 0) return 0
@@ -107,42 +108,31 @@ export function useHistoryPage(services: NativeServices, navigate: (path: string
         )
       : sorted
 
-    const now = new Date()
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
-    const startOfYesterday = startOfToday - 86_400_000
-
-    const buckets: Record<HistoryGroupView['key'], HistoryVideoView[]> = {
-      today: [],
-      yesterday: [],
-      earlier: [],
-    }
-
-    for (const item of filtered) {
-      const ts = normalizeTimestampMs(item.watchedAt)
-      const groupKey: HistoryGroupView['key'] =
-        ts >= startOfToday ? 'today' : ts >= startOfYesterday ? 'yesterday' : 'earlier'
-      const progressPercent = item.durationMs > 0
-        ? Math.min(100, Math.max(0, Math.round((item.positionMs / item.durationMs) * 100)))
-        : 0
-
-      buckets[groupKey].push({
-        videoId: item.videoId,
-        partId: item.partId,
-        title: item.title,
-        authorName: item.authorName,
-        authorId: item.authorId ?? undefined,
-        coverUrl: item.coverId,
-        durationLabel: formatDuration(item.durationMs),
-        progressPercent,
-        positionLabel: formatPositionLabel(item.positionMs, item.durationMs),
-        watchedTimeLabel: formatWatchedTime(ts, groupKey),
-      })
-    }
-
-    const groups: HistoryGroupView[] = []
-    if (buckets.today.length) groups.push({ key: 'today', label: '今天', items: buckets.today })
-    if (buckets.yesterday.length) groups.push({ key: 'yesterday', label: '昨天', items: buckets.yesterday })
-    if (buckets.earlier.length) groups.push({ key: 'earlier', label: '更早', items: buckets.earlier })
+    const groups: HistoryGroupView[] = groupHistoryByDate(
+      filtered,
+      (item) => normalizeHistoryTimestampMs(item.watchedAt),
+    ).map((group) => ({
+      key: group.key,
+      label: group.label,
+      items: group.items.map<HistoryVideoView>((item) => {
+        const ts = normalizeHistoryTimestampMs(item.watchedAt)
+        const progressPercent = item.durationMs > 0
+          ? Math.min(100, Math.max(0, Math.round((item.positionMs / item.durationMs) * 100)))
+          : 0
+        return {
+          videoId: item.videoId,
+          partId: item.partId,
+          title: item.title,
+          authorName: item.authorName,
+          authorId: item.authorId ?? undefined,
+          coverUrl: item.coverId,
+          durationLabel: formatDuration(item.durationMs),
+          progressPercent,
+          positionLabel: formatPositionLabel(item.positionMs, item.durationMs),
+          watchedTimeLabel: formatWatchedTime(ts, group.key),
+        }
+      }),
+    }))
 
     return {
       loading: loading.value,

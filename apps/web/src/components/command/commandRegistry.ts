@@ -1,6 +1,6 @@
 import type { SleepTimerMode, SleepTimerPreset } from '@/stores/sleepTimer'
 import type { AudioScene, ThemeMode } from '@/types/app'
-import { buildVideoJumpRoute, parseBilibiliVideoInput } from '@/utils/bilibiliUrl'
+import { buildVideoJumpRoute, parseBilibiliLiveInput, parseBilibiliVideoInput } from '@/utils/bilibiliUrl'
 
 export type CommandGroupId = 'jump' | 'search' | 'navigation' | 'playback' | 'appearance'
 
@@ -28,6 +28,8 @@ export type CommandIconKey =
   | 'sliders'
   | 'info'
   | 'bell'
+  | 'tv'
+  | 'download'
 
 export interface CommandItem {
   id: string
@@ -82,6 +84,7 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
   const items: CommandItem[] = []
   const trimmed = ctx.query.trim()
   const parsedVideo = trimmed ? parseBilibiliVideoInput(trimmed) : null
+  const parsedLive = !parsedVideo && trimmed ? parseBilibiliLiveInput(trimmed) : null
 
   if (parsedVideo) {
     items.push({
@@ -93,6 +96,17 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
       icon: 'arrow-up-right',
       hint: 'Enter 直达',
       run: () => ctx.navigate(buildVideoJumpRoute(parsedVideo)),
+    })
+  } else if (parsedLive) {
+    items.push({
+      id: 'jump:bilibili-live',
+      group: 'jump',
+      groupLabel: '直达直播间',
+      title: parsedLive.label,
+      keywords: [String(parsedLive.roomId), 'live', '直播', trimmed],
+      icon: 'tv',
+      hint: 'Enter 直达',
+      run: () => ctx.navigate(`/live/${parsedLive.roomId}`),
     })
   }
 
@@ -107,6 +121,28 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
       hint: ctx.currentPath === '/home' ? '当前' : undefined,
       active: ctx.currentPath === '/home',
       run: () => ctx.navigate('/home'),
+    },
+    {
+      id: 'nav:ranking',
+      group: 'navigation',
+      groupLabel: '页面',
+      title: '打开全站排行榜',
+      keywords: ['ranking', 'rank', 'chart', 'hot', 'precious', '排行榜', '全站榜', '分区榜', '入站必刷', '榜单'],
+      icon: 'flame',
+      hint: ctx.currentPath === '/ranking' ? '当前' : '14 榜',
+      active: ctx.currentPath === '/ranking',
+      run: () => ctx.navigate('/ranking'),
+    },
+    {
+      id: 'nav:live',
+      group: 'navigation',
+      groupLabel: '页面',
+      title: '打开直播广场',
+      keywords: ['live', 'zhibo', 'stream', 'room', '直播', '直播广场', '直播间'],
+      icon: 'tv',
+      hint: ctx.currentPath === '/live' ? '当前' : undefined,
+      active: ctx.currentPath === '/live',
+      run: () => ctx.navigate('/live'),
     },
     {
       id: 'nav:chart-music',
@@ -220,6 +256,17 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
       hint: ctx.currentPath === '/messages' ? '当前' : undefined,
       active: ctx.currentPath === '/messages',
       run: () => ctx.navigate('/messages'),
+    },
+    {
+      id: 'nav:downloads',
+      group: 'navigation',
+      groupLabel: '页面',
+      title: '打开离线缓存',
+      keywords: ['downloads', 'offline', 'cache', 'huancun', '离线', '缓存', '下载', '离线缓存'],
+      icon: 'download',
+      hint: ctx.currentPath === '/downloads' ? '当前' : undefined,
+      active: ctx.currentPath === '/downloads',
+      run: () => ctx.navigate('/downloads'),
     },
     {
       id: 'nav:plugins',

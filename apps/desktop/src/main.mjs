@@ -234,6 +234,10 @@ ipcMain.handle('miao-native-request', async (event, method, payload = {}) => {
     return textFileDialogs.saveTextFile(payload)
   }
 
+  if (method === 'system.saveBinaryFile') {
+    return textFileDialogs.saveBinaryFile(payload)
+  }
+
   if (method === 'system.openTextFile') {
     return textFileDialogs.openTextFile(payload)
   }

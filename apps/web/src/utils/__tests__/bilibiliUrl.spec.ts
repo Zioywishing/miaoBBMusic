@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import {
   buildBilibiliShareUrl,
+  buildLiveRoomRoute,
   buildVideoJumpRoute,
+  parseBilibiliLiveInput,
   formatTimestampClock,
   parseBilibiliVideoInput,
   parseTimestampSeconds,
@@ -81,5 +83,32 @@ describe('bilibiliUrl', () => {
     expect(buildBilibiliShareUrl('BV1xx411c7mD', 1, 0)).toBe('https://www.bilibili.com/video/BV1xx411c7mD')
     expect(buildBilibiliShareUrl('BV1xx411c7mD', 1, 83.9)).toBe('https://www.bilibili.com/video/BV1xx411c7mD?t=83')
     expect(buildBilibiliShareUrl('BV1xx411c7mD', 3, 125)).toBe('https://www.bilibili.com/video/BV1xx411c7mD?p=3&t=125')
+  })
+  it('parses live.bilibili.com room URLs including /h5/ and query params, and rejects invalid inputs', () => {
+    const r1 = parseBilibiliLiveInput('https://live.bilibili.com/21452505?broadcast_type=0')
+    expect(r1).toEqual({
+      roomId: 21452505,
+      label: '进入直播间 21452505',
+      isUrl: true,
+    })
+    expect(buildLiveRoomRoute(r1!)).toEqual({ path: '/live/21452505' })
+
+    expect(parseBilibiliLiveInput('http://live.bilibili.com/h5/12345/')).toMatchObject({
+      roomId: 12345,
+      isUrl: true,
+    })
+    expect(parseBilibiliLiveInput('live.bilibili.com/666')).toMatchObject({
+      roomId: 666,
+      isUrl: true,
+    })
+    expect(parseBilibiliLiveInput('来看现场直播 https://live.bilibili.com/98765?from=share')).toMatchObject({
+      roomId: 98765,
+      isUrl: true,
+    })
+
+    expect(parseBilibiliLiveInput('https://live.bilibili.com/0')).toBeNull()
+    expect(parseBilibiliLiveInput('https://live.bilibili.com/p/eden/area-tags')).toBeNull()
+    expect(parseBilibiliLiveInput('https://www.bilibili.com/video/BV1xx411c7mD')).toBeNull()
+    expect(parseBilibiliLiveInput('https://example.com/21452505')).toBeNull()
   })
 })

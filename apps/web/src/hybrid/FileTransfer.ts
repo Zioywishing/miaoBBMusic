@@ -151,3 +151,91 @@ export async function openTextFile(
     input.click()
   })
 }
+
+export const MAX_BINARY_FILE_BYTES = 25 * 1024 * 1024
+
+export interface SaveBinaryFileOptions {
+  suggestedName: string
+  blob: Blob
+  mimeType?: string
+  filters?: SystemFileFilter[]
+}
+
+export interface SaveBinaryFileResult {
+  saved: boolean
+  canceled?: boolean
+  unsupported?: boolean
+}
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000
+  const chunks: string[] = []
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize)
+    chunks.push(String.fromCharCode(...slice))
+  }
+  return btoa(chunks.join(''))
+}
+
+async function blobToBase64(blob: Blob): Promise<string> {
+  const buffer = await blob.arrayBuffer()
+  return uint8ArrayToBase64(new Uint8Array(buffer))
+}
+
+function isAndroidWebView(): boolean {
+  if (typeof navigator === 'undefined') return false
+  const ua = navigator.userAgent || ''
+  return /Android/i.test(ua) && /\bwv\b|; wv\)/i.test(ua)
+}
+
+export async function saveBinaryFile(
+  services: NativeServices,
+  options: SaveBinaryFileOptions,
+): Promise<SaveBinaryFileResult> {
+  const blob = options.blob
+  if (!blob || blob.size <= 0) {
+    return { saved: false, canceled: true }
+  }
+  if (blob.size > MAX_BINARY_FILE_BYTES) {
+    throw new AppError('FILE_TOO_LARGE', false, '导出文件不能超过 25 MB')
+  }
+
+  const mimeType = options.mimeType || blob.type || 'application/octet-stream'
+  const base64 = await blobToBase64(blob)
+  const nativeResult = await services.system.saveBinaryFile({
+    suggestedName: options.suggestedName,
+    base64,
+    mimeType,
+    filters: options.filters,
+  })
+  if (nativeResult.supported !== false) {
+    return {
+      saved: Boolean(nativeResult.saved),
+      canceled: Boolean(nativeResult.canceled),
+    }
+  }
+
+  // Raw Android WebView silently drops `<a download>` on blob: URLs; never show a fake saved toast (UXO #3).
+  if (
+    typeof document === 'undefined'
+    || typeof URL === 'undefined'
+    || typeof URL.createObjectURL !== 'function'
+    || isAndroidWebView()
+  ) {
+    return { saved: false, canceled: false, unsupported: true }
+  }
+
+  const url = URL.createObjectURL(blob)
+  try {
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = options.suggestedName
+    anchor.style.display = 'none'
+    document.body.appendChild(anchor)
+    anchor.click()
+    anchor.remove()
+    return { saved: true }
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 1_000)
+  }
+}

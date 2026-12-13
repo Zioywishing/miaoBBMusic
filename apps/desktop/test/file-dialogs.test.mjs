@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   createTextFileDialogHandlers,
+  HARD_MAX_BINARY_FILE_BYTES,
   HARD_MAX_TEXT_FILE_BYTES,
 } from '../src/file-dialogs.mjs'
 
@@ -114,3 +115,76 @@ test('openTextFile reads UTF-8 file, handles cancel, and rejects files exceeding
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('saveBinaryFile writes decoded PNG bytes, handles cancel, and enforces 25MB cap', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'miaobb-binary-dialogs-'))
+  try {
+    const outPath = join(dir, 'BV1TEST_01-23.png')
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02])
+    let showSaveCalls = 0
+    let lastSaveOpts = null
+    const handlers = createTextFileDialogHandlers({
+      dialog: {
+        async showSaveDialog(opts) {
+          showSaveCalls += 1
+          lastSaveOpts = opts
+          return { canceled: false, filePath: outPath }
+        },
+        async showOpenDialog() {
+          return { canceled: true, filePaths: [] }
+        },
+      },
+      fsPromises: { readFile, stat, writeFile },
+    })
+
+    const saved = await handlers.saveBinaryFile({
+      suggestedName: 'BV1TEST_01-23.png',
+      base64: `data:image/png;base64,${pngBytes.toString('base64')}`,
+      mimeType: 'image/png',
+      filters: [{ name: 'PNG 图片', extensions: ['.png'] }],
+    })
+    assert.deepEqual(saved, { saved: true, canceled: false, supported: true })
+    assert.equal(lastSaveOpts.defaultPath, 'BV1TEST_01-23.png')
+    assert.deepEqual(lastSaveOpts.filters, [{ name: 'PNG 图片', extensions: ['png'] }])
+    assert.deepEqual(await readFile(outPath), pngBytes)
+
+    // Oversized > 25MB rejects cleanly BEFORE opening dialog
+    const beforeCalls = showSaveCalls
+    const oversizedBase64 = 'A'.repeat(Math.ceil(((HARD_MAX_BINARY_FILE_BYTES + 32) * 4) / 3))
+    await assert.rejects(
+      () => handlers.saveBinaryFile({ suggestedName: 'huge.png', base64: oversizedBase64, mimeType: 'image/png' }),
+      (err) => err.code === 'FILE_TOO_LARGE',
+    )
+    assert.equal(showSaveCalls, beforeCalls)
+
+    // Invalid payloads rejected
+    await assert.rejects(
+      () => handlers.saveBinaryFile({ suggestedName: 'bad.png', base64: '!!!not-base64!!!' }),
+      (err) => err.code === 'INVALID_PAYLOAD',
+    )
+
+    // Cancel path
+    const canceledHandlers = createTextFileDialogHandlers({
+      dialog: {
+        async showSaveDialog() {
+          return { canceled: true }
+        },
+        async showOpenDialog() {
+          return { canceled: true, filePaths: [] }
+        },
+      },
+      fsPromises: { readFile, stat, writeFile },
+    })
+    assert.deepEqual(
+      await canceledHandlers.saveBinaryFile({
+        suggestedName: 'x.png',
+        base64: pngBytes.toString('base64'),
+        mimeType: 'image/png',
+      }),
+      { saved: false, canceled: true, supported: true },
+    )
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+

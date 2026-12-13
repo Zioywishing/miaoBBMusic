@@ -1,16 +1,28 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useServices } from '@/services/context'
 
-const props = defineProps<{
-  epoch: number
-  outputGeneration?: number
-  width?: number
-  height?: number
-  posterUrl?: string
-  fullscreen?: boolean
-  sessionKey?: string
-}>()
+export type VideoAspectRatio = 'fit' | 'fill' | '16:9' | '4:3'
+
+const props = withDefaults(
+  defineProps<{
+    epoch: number
+    outputGeneration?: number
+    width?: number
+    height?: number
+    posterUrl?: string
+    fullscreen?: boolean
+    sessionKey?: string
+    aspectRatio?: VideoAspectRatio
+    mirrorHorizontal?: boolean
+    audioOnly?: boolean
+  }>(),
+  {
+    aspectRatio: 'fit',
+    mirrorHorizontal: false,
+    audioOnly: false,
+  },
+)
 defineEmits<{ error: [error: unknown] }>()
 
 const services = useServices()
@@ -18,6 +30,19 @@ const canvas = ref<HTMLCanvasElement>()
 const painted = ref(false)
 let mounted = false
 let attached = false
+
+const canvasAspectClass = computed(() => {
+  switch (props.aspectRatio) {
+    case 'fill':
+      return 'aspect-fill'
+    case '16:9':
+      return 'aspect-16-9'
+    case '4:3':
+      return 'aspect-4-3'
+    default:
+      return 'aspect-fit'
+  }
+})
 
 // The pipeline sets intrinsic dimensions immediately before drawing its first
 // frame. Keep the poster until that draw, rather than exposing an empty canvas.
@@ -69,15 +94,99 @@ onBeforeUnmount(() => {
 })
 </script>
 <template>
-  <div class="web-video-surface" :class="{ fullscreen }" :data-frame-ready="painted" data-player-media aria-label="视频画面">
-    <canvas ref="canvas" width="0" height="0" />
-    <img v-if="posterUrl" class="video-poster" :class="{ 'is-painted': painted }" :src="posterUrl" alt="" aria-hidden="true" />
+  <div
+    class="web-video-surface"
+    :class="{ fullscreen, 'is-audio-only': audioOnly }"
+    :data-frame-ready="painted"
+    data-player-media
+    aria-label="视频画面"
+  >
+    <canvas
+      ref="canvas"
+      width="0"
+      height="0"
+      :class="[canvasAspectClass, { 'is-mirrored': mirrorHorizontal }]"
+      :data-aspect-ratio="aspectRatio"
+      :data-mirrored="mirrorHorizontal ? 'true' : 'false'"
+    />
+    <img
+      v-if="posterUrl"
+      class="video-poster"
+      :class="{ 'is-painted': painted && !audioOnly }"
+      :src="posterUrl"
+      alt=""
+      aria-hidden="true"
+    />
   </div>
 </template>
 <style scoped>
-.web-video-surface { position: absolute; inset: 0; background: #000; }
-canvas { display: block; width: 100%; height: 100%; object-fit: contain; }
-.video-poster { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; opacity: 1; transition: opacity var(--motion-duration) var(--motion-easing); }
-.video-poster.is-painted { opacity: 0; }
-.fullscreen .video-poster { object-fit: contain; }
+.web-video-surface {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  background: #000;
+}
+
+canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+canvas.aspect-fit {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+canvas.aspect-fill {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+canvas.aspect-16-9 {
+  aspect-ratio: 16 / 9;
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: fill;
+}
+
+canvas.aspect-4-3 {
+  aspect-ratio: 4 / 3;
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: fill;
+}
+
+canvas.is-mirrored {
+  transform: scaleX(-1);
+}
+
+.video-poster {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+  opacity: 1;
+  transition: opacity var(--motion-duration) var(--motion-easing);
+}
+
+.video-poster.is-painted {
+  opacity: 0;
+}
+
+.fullscreen .video-poster,
+.is-audio-only .video-poster {
+  object-fit: contain;
+}
 </style>

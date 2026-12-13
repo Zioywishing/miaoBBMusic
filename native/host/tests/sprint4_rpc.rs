@@ -48,6 +48,7 @@ fn sample_summary(bvid: &str, aid: u64, title: &str) -> VideoSummary {
         danmaku_count: Some(90),
         pubdate: Some(1_700_000_000),
         rcmd_reason: None,
+        editorial_note: None,
     }
 }
 
