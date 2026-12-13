@@ -5559,6 +5559,169 @@ async fn space_relations_followings_followers_search_name_and_privacy_codes() {
 }
 
 #[tokio::test]
+async fn cloud_history_real_integer_kid_null_covers_and_numeric_has_more_deserialize_cleanly() {
+    use serde_json::json;
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/history/cursor"))
+        .and(query_param("type", "all"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "message": "0",
+            "data": {
+                "cursor": {
+                    "max": 21452505,
+                    "view_at": 1730000100,
+                    "business": "live",
+                    "ps": 20
+                },
+                "list": [
+                    {
+                        "title": "真机实测投稿视频",
+                        "cover": null,
+                        "covers": [null, "//i0.hdslb.com/a.jpg"],
+                        "author_name": "今春杪",
+                        "author_mid": 40870994,
+                        "duration": 240,
+                        "progress": 60,
+                        "view_at": 1730000300,
+                        "badge": null,
+                        "show_title": null,
+                        "live_status": null,
+                        "kid": 1145141919,
+                        "history": {
+                            "oid": 1145141919,
+                            "epid": 0,
+                            "bvid": "BV1RealKid001",
+                            "cid": 555001,
+                            "business": "archive"
+                        }
+                    },
+                    {
+                        "title": "人生一串",
+                        "cover": null,
+                        "covers": ["//i0.hdslb.com/pgc.jpg"],
+                        "author_name": null,
+                        "author_mid": 0,
+                        "duration": 1800,
+                        "progress": -1,
+                        "view_at": 1730000200,
+                        "badge": "纪录片",
+                        "show_title": "第1集",
+                        "live_status": 0,
+                        "kid": 24439,
+                        "history": {
+                            "oid": 24439,
+                            "epid": 216794,
+                            "bvid": "",
+                            "cid": 99001,
+                            "business": "pgc"
+                        }
+                    },
+                    {
+                        "title": "深夜音乐直播间",
+                        "cover": "//i0.hdslb.com/live.jpg",
+                        "covers": null,
+                        "author_name": "现场主播",
+                        "author_mid": 10001,
+                        "duration": 0,
+                        "progress": 0,
+                        "view_at": 1730000100,
+                        "badge": "直播",
+                        "show_title": "",
+                        "live_status": 1,
+                        "kid": 21452505,
+                        "history": {
+                            "oid": 21452505,
+                            "epid": 0,
+                            "bvid": "",
+                            "cid": 0,
+                            "business": "live"
+                        }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/history/search"))
+        .and(query_param("keyword", "音乐"))
+        .and(query_param("pn", "1"))
+        .and(query_param("business", "all"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "message": "0",
+            "data": {
+                "has_more": 1,
+                "page": { "pn": 1, "ps": 20, "total": 42 },
+                "list": [
+                    {
+                        "title": "深夜<em class=\"keyword\">音乐</em>现场 &amp; 不插电",
+                        "cover": null,
+                        "covers": [null, "//i0.hdslb.com/search_hit.jpg"],
+                        "author_name": "音乐现场",
+                        "author_mid": 10001,
+                        "duration": 300,
+                        "progress": 120,
+                        "view_at": 1730000400,
+                        "badge": null,
+                        "show_title": null,
+                        "live_status": 0,
+                        "kid": 1145141919,
+                        "history": {
+                            "oid": 1145141919,
+                            "epid": 0,
+                            "bvid": "BV1RealKid001",
+                            "cid": 555001,
+                            "business": "archive"
+                        }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let authed = BilibiliClient::for_test_with_session(
+        server.uri(),
+        Some("SESSDATA=demo; bili_jct=csrf_tok; DedeUserID=40870994"),
+    )
+    .unwrap();
+
+    let cursor_page = authed
+        .cloud_history_list_filtered("all", None, None, None, 20)
+        .await
+        .unwrap();
+    assert_eq!(cursor_page.items.len(), 3);
+    assert_eq!(cursor_page.items[0].business, "archive");
+    assert_eq!(cursor_page.items[0].kid, "archive_1145141919");
+    assert_eq!(cursor_page.items[0].cover_url, "https://i0.hdslb.com/a.jpg");
+    assert_eq!(cursor_page.items[1].business, "pgc");
+    assert_eq!(cursor_page.items[1].kid, "pgc_24439");
+    assert_eq!(cursor_page.items[1].video_id, "ep216794");
+    assert!(cursor_page.items[1].finished);
+    assert_eq!(cursor_page.items[2].business, "live");
+    assert_eq!(cursor_page.items[2].kid, "live_21452505");
+    assert_eq!(cursor_page.items[2].room_id, Some(21452505));
+
+    let search_page = authed
+        .cloud_history_search("音乐", "all", 1, 20)
+        .await
+        .unwrap();
+    assert!(search_page.has_more);
+    assert_eq!(search_page.items.len(), 1);
+    assert_eq!(search_page.items[0].kid, "archive_1145141919");
+    assert_eq!(search_page.items[0].title, "深夜音乐现场 & 不插电");
+    assert!(!search_page.items[0].title.contains("<em"));
+    assert_eq!(search_page.items[0].cover_url, "https://i0.hdslb.com/search_hit.jpg");
+}
+
+#[tokio::test]
 #[ignore = "hits live read-only public Bilibili endpoints for Sprint 17 verification"]
 async fn live_smoke_sprint17_live_search_areas_and_relations_readonly() {
     let client = BilibiliClient::new().unwrap();

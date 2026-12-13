@@ -7926,7 +7926,7 @@ struct RawCloudHistoryCursor {
     max: u64,
     #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     view_at: u64,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     business: String,
 }
 
@@ -7934,7 +7934,7 @@ struct RawCloudHistoryCursor {
 struct RawCloudHistorySearchData {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     list: Vec<RawCloudHistoryItem>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_bool_lenient")]
     has_more: Option<bool>,
     #[serde(default)]
     page: Option<RawCloudHistorySearchPageMeta>,
@@ -7950,13 +7950,13 @@ struct RawCloudHistorySearchPageMeta {
 
 #[derive(Deserialize)]
 struct RawCloudHistoryItem {
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     title: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     cover: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    covers: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_opt_string_vec_lenient")]
+    covers: Vec<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     author_name: String,
     #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     author_mid: String,
@@ -7966,13 +7966,13 @@ struct RawCloudHistoryItem {
     progress: i64,
     #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     view_at: u64,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     badge: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     show_title: String,
     #[serde(default, deserialize_with = "deserialize_i32_lenient")]
     live_status: i32,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     kid: String,
     #[serde(default)]
     history: Option<RawCloudHistoryMeta>,
@@ -7984,12 +7984,30 @@ struct RawCloudHistoryMeta {
     oid: u64,
     #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     epid: u64,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     bvid: String,
     #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     cid: u64,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     business: String,
+}
+
+fn format_history_kid(biz: &str, raw_kid: &str, fallback_id: u64) -> String {
+    let trimmed = raw_kid.trim();
+    let prefix = format!("{biz}_");
+    if let Some(rest) = trimmed.strip_prefix(&prefix)
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return trimmed.to_owned();
+    }
+    if !trimmed.is_empty()
+        && trimmed != "0"
+        && trimmed.bytes().all(|b| b.is_ascii_digit())
+    {
+        return format!("{prefix}{trimmed}");
+    }
+    format!("{prefix}{fallback_id}")
 }
 
 fn map_cloud_history_item(raw: RawCloudHistoryItem, clean_html: bool) -> Option<CloudHistoryItem> {
@@ -8005,7 +8023,12 @@ fn map_cloud_history_item(raw: RawCloudHistoryItem, clean_html: bool) -> Option<
         raw.title.trim().to_owned()
     };
     let cover_url = non_empty_trimmed(&raw.cover)
-        .or_else(|| raw.covers.iter().find_map(|c| non_empty_trimmed(c)))
+        .or_else(|| {
+            raw.covers
+                .iter()
+                .filter_map(|c| c.as_deref())
+                .find_map(non_empty_trimmed)
+        })
         .map(normalize_image_url)
         .unwrap_or_default();
     let author_id = (!raw.author_mid.trim().is_empty() && raw.author_mid.trim() != "0")
@@ -8022,8 +8045,7 @@ fn map_cloud_history_item(raw: RawCloudHistoryItem, clean_html: bool) -> Option<
             } else {
                 format!("av{}", meta.oid)
             };
-            let kid = non_empty_trimmed(&raw.kid)
-                .unwrap_or_else(|| format!("archive_{}", meta.oid));
+            let kid = format_history_kid("archive", &raw.kid, meta.oid);
             let duration_ms = raw.duration.saturating_mul(1_000);
             let (position_ms, progress_percent, finished) =
                 compute_watch_progress(raw.progress, duration_ms);
@@ -8057,8 +8079,7 @@ fn map_cloud_history_item(raw: RawCloudHistoryItem, clean_html: bool) -> Option<
             let video_id = ep_id
                 .map(|id| format!("ep{id}"))
                 .or_else(|| season_id.map(|id| format!("ss{id}")))?;
-            let kid = non_empty_trimmed(&raw.kid)
-                .unwrap_or_else(|| format!("pgc_{}", meta.oid));
+            let kid = format_history_kid("pgc", &raw.kid, meta.oid);
             let duration_ms = raw.duration.saturating_mul(1_000);
             let (position_ms, progress_percent, finished) =
                 compute_watch_progress(raw.progress, duration_ms);
@@ -8088,8 +8109,7 @@ fn map_cloud_history_item(raw: RawCloudHistoryItem, clean_html: bool) -> Option<
         }
         "live" => {
             let room_id = (meta.oid > 0).then_some(meta.oid)?;
-            let kid = non_empty_trimmed(&raw.kid)
-                .unwrap_or_else(|| format!("live_{room_id}"));
+            let kid = format_history_kid("live", &raw.kid, room_id);
             let live_status = if raw.live_status == 1 { 1 } else { 0 };
             let badge = non_empty_trimmed(&raw.badge).or_else(|| {
                 Some(if live_status == 1 {
@@ -9237,6 +9257,36 @@ where
     D: Deserializer<'de>,
 {
     Ok(value_to_bool(Option::<Value>::deserialize(deserializer)?))
+}
+
+fn deserialize_opt_bool_lenient<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        other => Ok(Some(value_to_bool(other))),
+    }
+}
+
+fn deserialize_opt_string_vec_lenient<'de, D>(
+    deserializer: D,
+) -> Result<Vec<Option<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    match value {
+        Some(Value::Array(items)) => Ok(items
+            .into_iter()
+            .map(|entry| match entry {
+                Value::String(s) => Some(s),
+                _ => None,
+            })
+            .collect()),
+        _ => Ok(Vec::new()),
+    }
 }
 
 #[derive(Deserialize)]
