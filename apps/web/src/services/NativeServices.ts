@@ -29,7 +29,11 @@ import type {
   MessagesPageDto,
   MessagesUnreadDto,
   MessageTargetDto,
+  PgcFollowItemDto,
+  PgcFollowTypeDto,
   PgcMetaDto,
+  ResolvedShortLinkDto,
+  SearchPgcItemDto,
   PracticeBookmarkDto,
   SavedQueueStateDto,
   SearchUserItemDto,
@@ -78,7 +82,11 @@ import {
   type PreferredVideoQuality,
   type PgcMeta,
   type PlayerSession,
+  type ResolvedShortLink,
   type SearchDuration,
+  type SearchPgcItem,
+  type SearchPgcPage,
+  type SearchPgcType,
   type SearchOrder,
   type SearchResultModel,
   type SearchUserItem,
@@ -97,6 +105,11 @@ import {
   type VideoTag,
 } from '@/types/app'
 import type {
+  PgcFollowItem,
+  PgcFollowPage,
+  PgcFollowType,
+} from '@/types/pgcFollow'
+import type {
   CloudFavoriteCreateInput,
   CloudFavoriteDealResult,
   CloudFavoriteEditInput,
@@ -110,6 +123,7 @@ import type {
   CommentModel,
   CommentRepliesPageModel,
   CommentSort,
+  CommentTargetInput,
   CommentsPageModel,
 } from '@/types/comments'
 import {
@@ -533,6 +547,64 @@ function mapDynamicFeedItem(dto: DynamicFeedItemDto): DynamicFeedItem {
     likeCount: Math.max(0, Number(dto.likeCount) || 0),
     liked: Boolean(dto.liked),
     orig: dto.orig ? mapDynamicOrigin(dto.orig) : null,
+    commentIdStr: typeof dto.commentIdStr === 'string' && dto.commentIdStr.trim() ? dto.commentIdStr.trim() : null,
+    commentType: typeof dto.commentType === 'number' && Number.isFinite(dto.commentType) && dto.commentType > 0 ? Math.floor(dto.commentType) : null,
+  }
+}
+
+function mapSearchPgcItem(dto: SearchPgcItemDto): SearchPgcItem {
+  return {
+    seasonId: Number(dto.seasonId) || 0,
+    mediaId: Number(dto.mediaId) || 0,
+    title: dto.title ?? '',
+    orgTitle: dto.orgTitle ?? '',
+    coverId: dto.coverResourceId ?? '',
+    seasonType: Number(dto.seasonType) || 0,
+    seasonTypeName: dto.seasonTypeName ?? '',
+    areas: dto.areas ?? '',
+    styles: Array.isArray(dto.styles) ? dto.styles.filter((s): s is string => typeof s === 'string' && s.length > 0) : [],
+    pubtime: Math.max(0, Number(dto.pubtime) || 0),
+    indexShow: dto.indexShow ?? '',
+    epCount: Math.max(0, Number(dto.epCount) || 0),
+    score: dto.score ?? null,
+    scoreUsers: Math.max(0, Number(dto.scoreUsers) || 0),
+    desc: dto.desc ?? '',
+    badge: dto.badge ?? null,
+  }
+}
+
+function mapPgcFollowItem(dto: PgcFollowItemDto): PgcFollowItem {
+  return {
+    seasonId: Number(dto.seasonId) || 0,
+    mediaId: Number(dto.mediaId) || 0,
+    title: dto.title ?? '',
+    coverId: dto.coverResourceId ?? '',
+    seasonType: Number(dto.seasonType) || 0,
+    seasonTypeName: dto.seasonTypeName ?? '',
+    areas: Array.isArray(dto.areas) ? dto.areas.filter((s): s is string => typeof s === 'string' && s.length > 0) : [],
+    badge: dto.badge ?? null,
+    isFinish: Boolean(dto.isFinish),
+    totalCount: typeof dto.totalCount === 'number' && Number.isFinite(dto.totalCount) ? dto.totalCount : 0,
+    indexShow: dto.indexShow ?? '',
+    progress: dto.progress ?? '',
+    firstEpId: typeof dto.firstEpId === 'number' && dto.firstEpId > 0 ? dto.firstEpId : null,
+  }
+}
+
+function mapResolvedShortLink(dto: ResolvedShortLinkDto): ResolvedShortLink {
+  const kind = dto.targetKind === 'video' || dto.targetKind === 'pgc' || dto.targetKind === 'live' || dto.targetKind === 'space'
+    ? dto.targetKind
+    : 'unsupported'
+  return {
+    resolvedUrl: dto.resolvedUrl ?? '',
+    targetKind: kind,
+    videoId: dto.videoId ?? null,
+    epId: typeof dto.epId === 'number' && dto.epId > 0 ? dto.epId : null,
+    seasonId: typeof dto.seasonId === 'number' && dto.seasonId > 0 ? dto.seasonId : null,
+    roomId: typeof dto.roomId === 'number' && dto.roomId > 0 ? dto.roomId : null,
+    mid: dto.mid ?? null,
+    page: typeof dto.page === 'number' && dto.page > 0 ? dto.page : null,
+    startSeconds: typeof dto.startSeconds === 'number' && dto.startSeconds >= 0 ? dto.startSeconds : null,
   }
 }
 
@@ -1325,6 +1397,21 @@ export class NativeServices {
           hasMore: dto.hasMore,
         }
       }),
+    searchPgc: (input: { keyword: string; searchType: SearchPgcType; page?: number }): Promise<SearchPgcPage> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('search.pgc', {
+          keyword: input.keyword,
+          searchType: input.searchType,
+          ...(input.page !== undefined ? { page: input.page } : {}),
+        })
+        return {
+          searchType: dto.searchType === 'media_ft' ? 'media_ft' : 'media_bangumi',
+          items: (dto.items ?? []).map(mapSearchPgcItem),
+          page: dto.page,
+          total: dto.total,
+          hasMore: Boolean(dto.hasMore),
+        }
+      }),
     getVideo: (videoId: string): Promise<VideoDetailModel> =>
       this.#call(async () => mapDetail(await this.#transport.request('video.getDetail', { videoId }))),
     detail: (videoId: string): Promise<VideoDetailModel> =>
@@ -1383,14 +1470,40 @@ export class NativeServices {
   readonly pgc = {
     follow: (input: { seasonId: number; follow: boolean }): Promise<{ seasonId: number; following: boolean }> =>
       this.#call(() => this.#transport.request('pgc.follow', input)),
+    followList: (input: { followType?: PgcFollowType; page?: number; pageSize?: number } = {}): Promise<PgcFollowPage> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('pgc.followList', {
+          ...(input.followType !== undefined ? { followType: input.followType as PgcFollowTypeDto } : {}),
+          ...(input.page !== undefined ? { page: input.page } : {}),
+          ...(input.pageSize !== undefined ? { pageSize: input.pageSize } : {}),
+        })
+        return {
+          followType: dto.followType === 2 ? 2 : 1,
+          items: (dto.items ?? []).map(mapPgcFollowItem),
+          page: dto.page,
+          pageSize: dto.pageSize,
+          total: dto.total,
+          hasMore: Boolean(dto.hasMore),
+        }
+      }),
+  }
+
+  readonly link = {
+    resolveShort: (input: string | { url: string }): Promise<ResolvedShortLink> =>
+      this.#call(async () => {
+        const url = typeof input === 'string' ? input : input.url
+        return mapResolvedShortLink(await this.#transport.request('link.resolveShort', { url }))
+      }),
   }
 
   readonly comments = {
-    list: (params: { videoId?: string; aid?: number; sort?: CommentSort; next?: number; offset?: string }): Promise<CommentsPageModel> =>
+    list: (params: CommentTargetInput & { sort?: CommentSort; next?: number; offset?: string }): Promise<CommentsPageModel> =>
       this.#call(async () => {
         const dto = await this.#transport.request('comments.list', params)
         return {
           aid: dto.aid,
+          ...(dto.oidStr !== undefined ? { oidStr: dto.oidStr } : {}),
+          ...(dto.replyType !== undefined ? { replyType: dto.replyType } : {}),
           total: dto.total,
           next: dto.next,
           nextOffset: dto.nextOffset ?? null,
@@ -1399,11 +1512,13 @@ export class NativeServices {
           items: dto.items.map(mapComment),
         }
       }),
-    replies: (params: { videoId?: string; aid?: number; root: number; page?: number; pageSize?: number }): Promise<CommentRepliesPageModel> =>
+    replies: (params: CommentTargetInput & { root: number; page?: number; pageSize?: number }): Promise<CommentRepliesPageModel> =>
       this.#call(async () => {
         const dto = await this.#transport.request('comments.replies', params)
         return {
           aid: dto.aid,
+          ...(dto.oidStr !== undefined ? { oidStr: dto.oidStr } : {}),
+          ...(dto.replyType !== undefined ? { replyType: dto.replyType } : {}),
           root: dto.root ? mapComment(dto.root) : null,
           items: dto.items.map(mapComment),
           page: dto.page,
@@ -1412,11 +1527,14 @@ export class NativeServices {
           hasMore: dto.hasMore,
         }
       }),
-    post: (params: { videoId?: string; aid?: number; message: string; root?: number; parent?: number }): Promise<CommentModel> =>
+    post: (params: CommentTargetInput & { message: string; root?: number; parent?: number }): Promise<CommentModel> =>
       this.#call(async () => mapComment((await this.#transport.request('comments.post', params)).comment)),
-    like: (params: { videoId?: string; aid?: number; rpid: number; liked: boolean }): Promise<{ rpid: number; liked: boolean }> =>
-      this.#call(() => this.#transport.request('comments.like', params)),
-    delete: (params: { videoId?: string; aid?: number; rpid: number }): Promise<{ aid: number; rpid: number; deleted: boolean }> =>
+    like: (params: CommentTargetInput & { rpid: number; liked: boolean }): Promise<{ rpid: number; liked: boolean }> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('comments.like', params)
+        return { rpid: dto.rpid, liked: dto.liked }
+      }),
+    delete: (params: CommentTargetInput & { rpid: number }): Promise<{ aid: number; rpid: number; deleted: boolean; oidStr?: string; replyType?: number }> =>
       this.#call(() => this.#transport.request('comments.delete', params)),
   }
 

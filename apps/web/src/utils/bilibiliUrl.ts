@@ -1,3 +1,5 @@
+import type { ResolvedShortLink } from '@/types/app'
+
 export interface ParsedBilibiliVideoInput {
   videoId: string
   idKind: 'bvid' | 'aid' | 'ep' | 'ss'
@@ -307,4 +309,102 @@ export function buildLiveRoomRoute(parsed: ParsedBilibiliLiveInput): { path: str
   return {
     path: `/live/${parsed.roomId}`,
   }
+}
+
+export interface ParsedBilibiliShortLink {
+  url: string
+  displayHostPath: string
+  label: string
+  isUrl: true
+}
+
+const ALLOWED_SHORT_LINK_HOSTS = new Set(['b23.tv', 'www.b23.tv', 'bili2233.cn'])
+const HTTP_URL_CANDIDATE_RE = /https?:\/\/[^\s<>「」『』【】（）()]+/gi
+const SCHEMELESS_SHORT_LINK_RE = /^(?:www\.)?(?:b23\.tv|bili2233\.cn)\/[0-9A-Za-z._~/-]+(?:\?[^\s#]*)?(?:#[^\s#]*)?$/i
+const TRAILING_PROSE_PUNCT_RE = /[.,!?;:'"’”)\]】）》，。！？；]+$/
+
+function validateShortLinkCandidate(candidate: string): ParsedBilibiliShortLink | null {
+  const cleaned = candidate.replace(TRAILING_PROSE_PUNCT_RE, '')
+  if (!cleaned) return null
+  try {
+    const parsed = new URL(cleaned)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    if (parsed.username || parsed.password) return null
+    if (parsed.port && parsed.port !== '80' && parsed.port !== '443') return null
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, '')
+    if (!ALLOWED_SHORT_LINK_HOSTS.has(host)) return null
+    const cleanPath = parsed.pathname.replace(/\/+$/, '')
+    if (!cleanPath || cleanPath === '/') return null
+    const displayHost = host === 'www.b23.tv' ? 'b23.tv' : host
+    const displayHostPath = `${displayHost}${cleanPath}`
+    return {
+      url: parsed.href,
+      displayHostPath,
+      label: `解析并打开 B 站短链 ${displayHostPath}`,
+      isUrl: true,
+    }
+  } catch {
+    return null
+  }
+}
+
+export function parseBilibiliShortLinkInput(raw: string): ParsedBilibiliShortLink | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+
+  HTTP_URL_CANDIDATE_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = HTTP_URL_CANDIDATE_RE.exec(trimmed)) !== null) {
+    const validated = validateShortLinkCandidate(match[0])
+    if (validated) return validated
+  }
+
+  if (SCHEMELESS_SHORT_LINK_RE.test(trimmed)) {
+    return validateShortLinkCandidate(`https://${trimmed}`)
+  }
+
+  return null
+}
+
+export const extractBilibiliShortLink = parseBilibiliShortLinkInput
+
+export function buildResolvedLinkRoute(resolved: ResolvedShortLink): {
+  path: string
+  query?: Record<string, string>
+} | null {
+  const query: Record<string, string> = {}
+  if (typeof resolved.startSeconds === 'number' && Number.isFinite(resolved.startSeconds) && Math.floor(resolved.startSeconds) > 0) {
+    query.t = String(Math.floor(resolved.startSeconds))
+  }
+
+  if (resolved.targetKind === 'video') {
+    const videoId = resolved.videoId?.trim()
+    if (!videoId) return null
+    if (typeof resolved.page === 'number' && Number.isFinite(resolved.page) && Math.floor(resolved.page) > 1) {
+      query.p = String(Math.floor(resolved.page))
+    }
+    return Object.keys(query).length ? { path: `/video/${encodeURIComponent(videoId)}`, query } : { path: `/video/${encodeURIComponent(videoId)}` }
+  }
+
+  if (resolved.targetKind === 'pgc') {
+    const epId = typeof resolved.epId === 'number' && Number.isSafeInteger(resolved.epId) && resolved.epId > 0 ? resolved.epId : null
+    const seasonId = typeof resolved.seasonId === 'number' && Number.isSafeInteger(resolved.seasonId) && resolved.seasonId > 0 ? resolved.seasonId : null
+    const pgcId = epId ? `ep${epId}` : seasonId ? `ss${seasonId}` : ''
+    if (!pgcId) return null
+    return Object.keys(query).length ? { path: `/video/${pgcId}`, query } : { path: `/video/${pgcId}` }
+  }
+
+  if (resolved.targetKind === 'live') {
+    const roomId = typeof resolved.roomId === 'number' && Number.isSafeInteger(resolved.roomId) && resolved.roomId > 0 ? resolved.roomId : null
+    if (!roomId) return null
+    return { path: `/live/${roomId}` }
+  }
+
+  if (resolved.targetKind === 'space') {
+    const mid = resolved.mid?.trim()
+    if (!mid) return null
+    return { path: `/space/${encodeURIComponent(mid)}` }
+  }
+
+  return null
 }

@@ -38,6 +38,7 @@ const emit = defineEmits<{
   openVideoId: [videoId: string]
   openUser: [mid: string]
   openComments: [videoId: string]
+  openDynamicComments: [item: DynamicFeedItem]
   like: [item: DynamicFeedItem]
   previewImages: [payload: DynamicImagePreviewPayload]
 }>()
@@ -113,7 +114,45 @@ const origSegments = computed(() => {
 const primaryImageGridClass = computed(() => resolveImageGridClass(props.item.images.length))
 const origImageGridClass = computed(() => resolveImageGridClass(props.item.orig?.images.length ?? 0))
 
-const commentTargetVideoId = computed(() => props.item.video?.videoId ?? props.item.orig?.video?.videoId ?? '')
+const isPureVideoDynamic = computed(
+  () =>
+    props.item.kind === 'av' &&
+    Boolean(props.item.video?.videoId) &&
+    (props.item.commentType === 1 || props.item.commentType == null),
+)
+
+const dynamicCommentOid = computed(() => {
+  const explicit = props.item.commentIdStr?.trim() ?? ''
+  if (explicit) return explicit
+  if (
+    (props.item.kind === 'forward' || props.item.kind === 'word') &&
+    /^\d+$/.test(props.item.id.trim())
+  ) {
+    return props.item.id.trim()
+  }
+  return ''
+})
+
+const dynamicCommentType = computed<number | null>(() => {
+  if (typeof props.item.commentType === 'number' && Number.isFinite(props.item.commentType) && props.item.commentType > 0) {
+    return Math.floor(props.item.commentType)
+  }
+  if (
+    (props.item.kind === 'forward' || props.item.kind === 'word') &&
+    /^\d+$/.test(props.item.id.trim())
+  ) {
+    return 17
+  }
+  return null
+})
+
+const canOpenDynamicCommentDrawer = computed(
+  () => !isPureVideoDynamic.value && Boolean(dynamicCommentOid.value && dynamicCommentType.value),
+)
+
+const canOpenComments = computed(
+  () => isPureVideoDynamic.value || canOpenDynamicCommentDrawer.value,
+)
 
 function resolveImageGridClass(count: number): string {
   if (count <= 1) return 'is-single'
@@ -141,8 +180,12 @@ function handlePreviewImages(images: DynamicImage[], index: number, event: Mouse
 }
 
 function handleOpenComments() {
-  if (commentTargetVideoId.value) {
-    emit('openComments', commentTargetVideoId.value)
+  if (isPureVideoDynamic.value && props.item.video?.videoId) {
+    emit('openComments', props.item.video.videoId)
+    return
+  }
+  if (canOpenDynamicCommentDrawer.value) {
+    emit('openDynamicComments', props.item)
   }
 }
 
@@ -455,7 +498,7 @@ function buildVideoMeta(video: VideoCardModel): string {
         </button>
 
         <button
-          v-if="commentTargetVideoId"
+          v-if="canOpenComments"
           type="button"
           class="footer-btn"
           aria-label="查看评论"

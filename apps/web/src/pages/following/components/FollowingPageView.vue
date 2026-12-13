@@ -1,8 +1,11 @@
 <script setup lang="ts">
-import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
+import { computed, getCurrentInstance, inject, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
 import { Users } from '@lucide/vue'
 import type { DynamicVideoOpenPayload } from '@/components/dynamic/DynamicFeedCard.vue'
-import DynamicFeedList from '@/components/dynamic/DynamicFeedList.vue'
+import DynamicFeedList, {
+  DYNAMIC_COMMENT_COUNT_ADJUST_KEY,
+  type DynamicCommentCountDeltaPayload,
+} from '@/components/dynamic/DynamicFeedList.vue'
 import VideoTile from '@/components/media/VideoTile.vue'
 import { EditorialTabs, UiButton, UiSkeleton, UiSpinner } from '@/components/ui'
 import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
@@ -31,12 +34,22 @@ const emit = defineEmits<{
   openVideo: [videoId: string]
   openDynamicVideo: [payload: DynamicVideoOpenPayload]
   openComments: [videoId: string]
+  commentCountDelta: [payload: DynamicCommentCountDeltaPayload]
   openUser: [mid: string]
   likeDynamic: [item: DynamicFeedItem]
   goLogin: []
 }>()
 
 const brokenAvatars = ref<Record<string, boolean>>({})
+const instance = getCurrentInstance()
+const injectedAdjustCommentCount = inject(DYNAMIC_COMMENT_COUNT_ADJUST_KEY, null)
+
+function handleCommentCountDelta(payload: DynamicCommentCountDeltaPayload) {
+  emit('commentCountDelta', payload)
+  if (!instance?.vnode.props?.onCommentCountDelta) {
+    injectedAdjustCommentCount?.(payload)
+  }
+}
 
 const isVideoGrid = computed(() => props.model.feedType === 'video')
 const hasItems = computed(() =>
@@ -204,6 +217,7 @@ onBeforeUnmount(unbindReclick)
             @open-video-id="emit('openVideo', $event)"
             @open-user="emit('openUser', $event)"
             @open-comments="emit('openComments', $event)"
+            @comment-count-delta="handleCommentCountDelta"
             @like="emit('likeDynamic', $event)"
             @retry="emit('retry')"
           >

@@ -22,7 +22,8 @@ use crate::domain::catalog::{
     FollowingVideoItem, HotSearchItem, InteractResult, LiveDanmuHost, LiveDanmuInfo, LivePlayInfo,
     LiveQualityOption, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MediaStream, MessageItem,
     MessageTarget,
-    MessagesPage, MessagesUnread, PgcMeta, PlayStreams, SearchPage, SearchUserItem, SearchUsersPage,
+    MessagesPage, MessagesUnread, PgcFollowItem, PgcFollowPage, PgcMeta, PlayStreams,
+    ResolvedShortLink, SearchPage, SearchPgcItem, SearchPgcPage, SearchUserItem, SearchUsersPage,
     SpaceCollectionArchivesPage, SpaceCollectionSummary, SpaceCollectionsPage, SpaceProfile,
     SpaceVideosPage, SubtitleCue, SubtitleTrack, SubtitleTracksPage, VideoChapter,
     VideoChaptersPage, VideoDetail, VideoPart, VideoRelation, VideoSeason, VideoSeasonEpisode,
@@ -90,6 +91,10 @@ pub enum BilibiliError {
     NotAuthenticated,
     #[error("subtitle URL is not an allowed HTTPS Bilibili CDN URL")]
     InvalidSubtitleUrl,
+    #[error("invalid short link: {0}")]
+    InvalidShortLink(String),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,6 +144,7 @@ struct PlaybackHintsCache {
 pub struct BilibiliClient {
     client: Client,
     subtitle_client: Client,
+    redirect_client: Client,
     cookies: Arc<Jar>,
     api_origin: String,
     passport_origin: String,
@@ -256,9 +262,15 @@ impl BilibiliClient {
                 }
             }))
             .build()?;
+        let redirect_client = webpki_client_builder()
+            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(5))
+            .build()?;
         Ok(Self {
             client,
             subtitle_client,
+            redirect_client,
             cookies,
             api_origin,
             passport_origin,
@@ -604,6 +616,228 @@ impl BilibiliClient {
             items,
             page,
             total: data.num_results,
+            has_more,
+        })
+    }
+
+    pub async fn search_pgc(
+        &self,
+        keyword: &str,
+        search_type: &str,
+        page: u32,
+        signer: &WbiSigner,
+    ) -> Result<SearchPgcPage, BilibiliError> {
+        let search_type = match search_type.trim() {
+            "media_bangumi" => "media_bangumi",
+            "media_ft" => "media_ft",
+            other => {
+                return Err(BilibiliError::InvalidInput(format!(
+                    "unsupported PGC search_type: {other}"
+                )));
+            }
+        };
+        let keyword = keyword.trim();
+        let page = page.max(1);
+        if keyword.is_empty() {
+            return Ok(SearchPgcPage {
+                search_type: search_type.to_owned(),
+                items: Vec::new(),
+                page,
+                total: 0,
+                has_more: false,
+            });
+        }
+        self.ensure_buvid3().await;
+
+        let page_value = page.to_string();
+        let wbi_attempt: Result<SearchPgcData, BilibiliError> = async {
+            let timestamp = unix_timestamp()?;
+            let signed = signer.sign_at(
+                &[
+                    ("keyword", keyword),
+                    ("page", &page_value),
+                    ("search_type", search_type),
+                ],
+                timestamp,
+            );
+            let response: ApiResponse<SearchPgcData> = self
+                .client
+                .get(self.api_url("/x/web-interface/wbi/search/type"))
+                .header(REFERER, "https://search.bilibili.com/")
+                .query(&parse_signed_query(&signed))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            Ok(response.optional_data()?.unwrap_or_default())
+        }
+        .await;
+
+        let needs_fallback = match &wbi_attempt {
+            Ok(data) => {
+                let has_voucher = data
+                    .v_voucher
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|v| !v.is_empty());
+                has_voucher || (data.result.is_empty() && data.num_results == 0)
+            }
+            Err(_) => true,
+        };
+
+        let data = if needs_fallback {
+            let legacy_attempt: Result<SearchPgcData, BilibiliError> = async {
+                let response: ApiResponse<SearchPgcData> = self
+                    .client
+                    .get(self.api_url("/x/web-interface/search/type"))
+                    .header(REFERER, "https://search.bilibili.com/")
+                    .query(&[
+                        ("search_type", search_type),
+                        ("keyword", keyword),
+                        ("page", &page_value),
+                    ])
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                Ok(response.optional_data()?.unwrap_or_default())
+            }
+            .await;
+            match legacy_attempt {
+                Ok(legacy) => legacy,
+                Err(legacy_err) => match wbi_attempt {
+                    Ok(wbi_data) => wbi_data,
+                    Err(_) => return Err(legacy_err),
+                },
+            }
+        } else {
+            wbi_attempt?
+        };
+
+        let items: Vec<SearchPgcItem> = data
+            .result
+            .into_iter()
+            .filter(|raw| raw.season_id > 0)
+            .map(map_search_pgc_item)
+            .collect();
+        let has_more = if data.num_pages > 0 {
+            u64::from(page) < data.num_pages && !items.is_empty()
+        } else {
+            u64::from(page) * 20 < data.num_results && !items.is_empty()
+        };
+        Ok(SearchPgcPage {
+            search_type: search_type.to_owned(),
+            items,
+            page,
+            total: data.num_results,
+            has_more,
+        })
+    }
+
+    pub async fn resolve_short_link(
+        &self,
+        raw_url: &str,
+    ) -> Result<ResolvedShortLink, BilibiliError> {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            return Err(BilibiliError::InvalidShortLink("短链不能为空".into()));
+        }
+        let parsed = reqwest::Url::parse(trimmed)
+            .map_err(|_| BilibiliError::InvalidShortLink("短链格式无效".into()))?;
+        let test_origin = self.allowed_subtitle_test_origin.as_ref();
+        validate_short_link_entry_with_test(&parsed, test_origin)?;
+
+        let mut current = parsed;
+        for _hop in 0..3 {
+            let head_resp = self.redirect_client.head(current.clone()).send().await?;
+            let resp = if matches!(head_resp.status().as_u16(), 403 | 405 | 501) {
+                drop(head_resp);
+                self.redirect_client.get(current.clone()).send().await?
+            } else {
+                head_resp
+            };
+            let status = resp.status();
+            if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+                let location = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        BilibiliError::InvalidShortLink("短链重定向缺少目标地址".into())
+                    })?;
+                let next = current.join(location).map_err(|_| {
+                    BilibiliError::InvalidShortLink("短链重定向目标格式无效".into())
+                })?;
+                validate_hop_url_with_test(&next, test_origin)?;
+                current = next;
+                if !is_short_link_hop_host(&current, test_origin) {
+                    return Ok(classify_bilibili_url(&current));
+                }
+                continue;
+            }
+            if status.is_success() {
+                return Ok(classify_bilibili_url(&current));
+            }
+            return Err(BilibiliError::InvalidShortLink(format!(
+                "短链解析失败（HTTP {}）",
+                status.as_u16()
+            )));
+        }
+        Err(BilibiliError::InvalidShortLink("短链重定向次数过多".into()))
+    }
+
+    pub async fn pgc_follow_list(
+        &self,
+        vmid: &str,
+        follow_type: u8,
+        page: u32,
+        page_size: u32,
+    ) -> Result<PgcFollowPage, BilibiliError> {
+        let vmid = vmid.trim();
+        if vmid.is_empty() {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        if !matches!(follow_type, 1 | 2) {
+            return Err(BilibiliError::InvalidInput(format!(
+                "follow_type must be 1 or 2, got {follow_type}"
+            )));
+        }
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 30);
+        let response: ApiResponse<RawPgcFollowData> = self
+            .client
+            .get(self.api_url("/x/space/bangumi/follow/list"))
+            .header(REFERER, format!("https://space.bilibili.com/{vmid}/bangumi"))
+            .query(&[
+                ("vmid", vmid.to_owned()),
+                ("type", follow_type.to_string()),
+                ("pn", page.to_string()),
+                ("ps", page_size.to_string()),
+            ])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.optional_data()?.unwrap_or_default();
+        let items: Vec<PgcFollowItem> = data
+            .list
+            .into_iter()
+            .filter(|raw| raw.season_id > 0)
+            .map(map_pgc_follow_item)
+            .collect();
+        let has_more =
+            u64::from(page) * u64::from(page_size) < data.total && !items.is_empty();
+        Ok(PgcFollowPage {
+            follow_type,
+            items,
+            page,
+            page_size,
+            total: data.total,
             has_more,
         })
     }
@@ -2220,30 +2454,49 @@ impl BilibiliClient {
         next: u64,
         offset: Option<&str>,
     ) -> Result<CommentsPage, BilibiliError> {
+        self.comments_main_typed(aid, 1, sort, next, offset).await
+    }
+
+    pub async fn comments_main_typed(
+        &self,
+        oid: u64,
+        reply_type: u32,
+        sort: &str,
+        next: u64,
+        offset: Option<&str>,
+    ) -> Result<CommentsPage, BilibiliError> {
+        let reply_type = validate_reply_type(reply_type)?;
         let mode = match sort {
             "time" | "latest" | "2" => "2",
             _ => "3",
         };
-        let wbi_result = self.fetch_comments_wbi_main(aid, mode, offset).await;
+        let wbi_result = self
+            .fetch_comments_wbi_main(oid, reply_type, mode, offset)
+            .await;
         match wbi_result {
             Ok(page) => Ok(page),
-            Err(_) => self.fetch_comments_legacy_main(aid, mode, next).await,
+            Err(_) => {
+                self.fetch_comments_legacy_main(oid, reply_type, mode, next)
+                    .await
+            }
         }
     }
 
     async fn fetch_comments_wbi_main(
         &self,
-        aid: u64,
+        oid: u64,
+        reply_type: u32,
         mode: &str,
         offset: Option<&str>,
     ) -> Result<CommentsPage, BilibiliError> {
         let signer = self.get_wbi_signer().await?;
-        let oid = aid.to_string();
+        let oid_str = oid.to_string();
+        let type_str = reply_type.to_string();
         let pagination_str = serde_json::json!({ "offset": offset.unwrap_or("") }).to_string();
         let signed = signer.sign_at(
             &[
-                ("oid", &oid),
-                ("type", "1"),
+                ("oid", &oid_str),
+                ("type", &type_str),
                 ("mode", mode),
                 ("plat", "1"),
                 ("seek_rpid", ""),
@@ -2261,12 +2514,13 @@ impl BilibiliClient {
             .json()
             .await?;
         let data = response.data()?;
-        Ok(map_reply_main_page(aid, data))
+        Ok(map_reply_main_page(oid, reply_type, data))
     }
 
     async fn fetch_comments_legacy_main(
         &self,
-        aid: u64,
+        oid: u64,
+        reply_type: u32,
         mode: &str,
         next: u64,
     ) -> Result<CommentsPage, BilibiliError> {
@@ -2274,8 +2528,8 @@ impl BilibiliClient {
             .client
             .get(self.api_url("/x/v2/reply/main"))
             .query(&[
-                ("oid", aid.to_string()),
-                ("type", "1".into()),
+                ("oid", oid.to_string()),
+                ("type", reply_type.to_string()),
                 ("mode", mode.to_owned()),
                 ("next", next.to_string()),
             ])
@@ -2285,7 +2539,7 @@ impl BilibiliClient {
             .json()
             .await?;
         let data = response.data()?;
-        Ok(map_reply_main_page(aid, data))
+        Ok(map_reply_main_page(oid, reply_type, data))
     }
 
     pub async fn comments_replies(
@@ -2295,14 +2549,27 @@ impl BilibiliClient {
         page: u32,
         page_size: u32,
     ) -> Result<CommentRepliesPage, BilibiliError> {
+        self.comments_replies_typed(aid, 1, root, page, page_size)
+            .await
+    }
+
+    pub async fn comments_replies_typed(
+        &self,
+        oid: u64,
+        reply_type: u32,
+        root: u64,
+        page: u32,
+        page_size: u32,
+    ) -> Result<CommentRepliesPage, BilibiliError> {
+        let reply_type = validate_reply_type(reply_type)?;
         let page = page.max(1);
         let page_size = page_size.clamp(1, 50);
         let response: ApiResponse<ReplySubData> = self
             .client
             .get(self.api_url("/x/v2/reply/reply"))
             .query(&[
-                ("oid", aid.to_string()),
-                ("type", "1".into()),
+                ("oid", oid.to_string()),
+                ("type", reply_type.to_string()),
                 ("root", root.to_string()),
                 ("pn", page.to_string()),
                 ("ps", page_size.to_string()),
@@ -2329,7 +2596,7 @@ impl BilibiliClient {
             .collect();
         let has_more = u64::from(page) * u64::from(page_size) < total && !items.is_empty();
         Ok(CommentRepliesPage {
-            aid,
+            aid: oid,
             root: root_item,
             items,
             page,
@@ -2346,10 +2613,22 @@ impl BilibiliClient {
         root: Option<u64>,
         parent: Option<u64>,
     ) -> Result<CommentItem, BilibiliError> {
+        self.post_comment_typed(aid, 1, message, root, parent).await
+    }
+
+    pub async fn post_comment_typed(
+        &self,
+        oid: u64,
+        reply_type: u32,
+        message: &str,
+        root: Option<u64>,
+        parent: Option<u64>,
+    ) -> Result<CommentItem, BilibiliError> {
+        let reply_type = validate_reply_type(reply_type)?;
         let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
         let mut params = vec![
-            ("oid", aid.to_string()),
-            ("type", "1".into()),
+            ("oid", oid.to_string()),
+            ("type", reply_type.to_string()),
             ("message", message.to_owned()),
             ("plat", "1".into()),
             ("csrf", csrf),
@@ -2394,10 +2673,21 @@ impl BilibiliClient {
         rpid: u64,
         liked: bool,
     ) -> Result<(), BilibiliError> {
+        self.like_comment_typed(aid, 1, rpid, liked).await
+    }
+
+    pub async fn like_comment_typed(
+        &self,
+        oid: u64,
+        reply_type: u32,
+        rpid: u64,
+        liked: bool,
+    ) -> Result<(), BilibiliError> {
+        let reply_type = validate_reply_type(reply_type)?;
         let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
         let params = vec![
-            ("oid", aid.to_string()),
-            ("type", "1".into()),
+            ("oid", oid.to_string()),
+            ("type", reply_type.to_string()),
             ("rpid", rpid.to_string()),
             ("action", if liked { "1" } else { "0" }.into()),
             ("csrf", csrf),
@@ -3494,10 +3784,20 @@ impl BilibiliClient {
     }
 
     pub async fn delete_comment(&self, aid: u64, rpid: u64) -> Result<(), BilibiliError> {
+        self.delete_comment_typed(aid, 1, rpid).await
+    }
+
+    pub async fn delete_comment_typed(
+        &self,
+        oid: u64,
+        reply_type: u32,
+        rpid: u64,
+    ) -> Result<(), BilibiliError> {
+        let reply_type = validate_reply_type(reply_type)?;
         let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
         let params = vec![
-            ("type", "1".to_owned()),
-            ("oid", aid.to_string()),
+            ("type", reply_type.to_string()),
+            ("oid", oid.to_string()),
             ("rpid", rpid.to_string()),
             ("csrf", csrf),
         ];
@@ -4994,6 +5294,7 @@ fn decode_xml_entities(input: &str) -> String {
                 "gt" => Some('>'),
                 "quot" => Some('"'),
                 "apos" => Some('\''),
+                "nbsp" => Some(' '),
                 _ if entity.starts_with("#x") || entity.starts_with("#X") => {
                     u32::from_str_radix(&entity[2..], 16)
                         .ok()
@@ -5952,7 +6253,7 @@ fn map_hot_search(data: SearchSquareData) -> Vec<HotSearchItem> {
         .collect()
 }
 
-fn map_reply_main_page(aid: u64, data: ReplyMainData) -> CommentsPage {
+fn map_reply_main_page(oid: u64, reply_type: u32, data: ReplyMainData) -> CommentsPage {
     let upper_mid = data
         .upper
         .as_ref()
@@ -5982,7 +6283,9 @@ fn map_reply_main_page(aid: u64, data: ReplyMainData) -> CommentsPage {
         .map(|c| c.is_end)
         .unwrap_or_else(|| items.is_empty());
     CommentsPage {
-        aid,
+        aid: oid,
+        oid_str: oid.to_string(),
+        reply_type,
         total,
         next,
         next_offset,
@@ -6845,12 +7148,22 @@ struct DynamicFeedData {
     has_more: bool,
 }
 
+#[derive(Default, Deserialize)]
+struct RawDynamicBasic {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    comment_id_str: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    comment_type: u64,
+}
+
 #[derive(Deserialize)]
 struct RawDynamicItem {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     id_str: String,
     #[serde(rename = "type", default, deserialize_with = "deserialize_null_default")]
     dyn_type: String,
+    #[serde(default)]
+    basic: Option<RawDynamicBasic>,
     #[serde(default)]
     modules: Option<RawDynamicModules>,
     #[serde(default)]
@@ -7767,6 +8080,32 @@ fn map_rich_dynamic_item(raw: RawDynamicItem) -> Option<DynamicFeedItem> {
     } else {
         return None;
     };
+    let (comment_id_str, comment_type) = {
+        let basic_oid = raw
+            .basic
+            .as_ref()
+            .map(|b| b.comment_id_str.trim().to_owned())
+            .filter(|s| !s.is_empty() && s.bytes().all(|byte| byte.is_ascii_digit()));
+        let basic_type = raw
+            .basic
+            .as_ref()
+            .map(|b| b.comment_type)
+            .filter(|&t| (1..=64).contains(&t))
+            .map(|t| t as u32);
+        if let (Some(oid), Some(rtype)) = (basic_oid, basic_type) {
+            (Some(oid), Some(rtype))
+        } else if matches!(kind, "forward" | "word")
+            && id.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            (Some(id.clone()), Some(17))
+        } else if kind == "av"
+            && let Some(aid) = video.as_ref().and_then(|v| v.aid).filter(|&a| a > 0)
+        {
+            (Some(aid.to_string()), Some(1))
+        } else {
+            (None, None)
+        }
+    };
     Some(DynamicFeedItem {
         id,
         kind: kind.into(),
@@ -7785,6 +8124,8 @@ fn map_rich_dynamic_item(raw: RawDynamicItem) -> Option<DynamicFeedItem> {
         like_count: stat.like.as_ref().map_or(0, |s| s.count),
         liked: stat.like.as_ref().is_some_and(|s| s.status),
         orig,
+        comment_id_str,
+        comment_type,
     })
 }
 
@@ -8523,4 +8864,543 @@ struct CloudFavCollectedRaw {
 struct CloudFavCollectedUpper {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     name: String,
+}
+
+
+fn validate_reply_type(reply_type: u32) -> Result<u32, BilibiliError> {
+    if (1..=64).contains(&reply_type) {
+        Ok(reply_type)
+    } else {
+        Err(BilibiliError::InvalidInput(format!(
+            "reply_type out of range 1..=64: {reply_type}"
+        )))
+    }
+}
+
+fn clean_search_html(raw: &str) -> String {
+    decode_xml_entities(&strip_html(raw)).trim().to_owned()
+}
+
+fn same_origin_url(url: &reqwest::Url, origin: &reqwest::Url) -> bool {
+    url.scheme() == origin.scheme()
+        && url.host_str() == origin.host_str()
+        && url.port_or_known_default() == origin.port_or_known_default()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+fn validate_common_short_link_parts(url: &reqwest::Url) -> Result<String, BilibiliError> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(BilibiliError::InvalidShortLink("仅支持 http/https 短链".into()));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(BilibiliError::InvalidShortLink("禁止携带认证信息的链接".into()));
+    }
+    if let Some(port) = url.port()
+        && !matches!(port, 80 | 443)
+    {
+        return Err(BilibiliError::InvalidShortLink("不允许非标准端口".into()));
+    }
+    match url.host() {
+        Some(url::Host::Domain(domain)) => {
+            let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+            if normalized.is_empty() || normalized == "localhost" {
+                return Err(BilibiliError::InvalidShortLink("禁止访问本地或空主机".into()));
+            }
+            Ok(normalized)
+        }
+        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) | None => {
+            Err(BilibiliError::InvalidShortLink("禁止访问 IP 地址链接".into()))
+        }
+    }
+}
+
+pub fn validate_short_link_entry(url: &reqwest::Url) -> Result<(), BilibiliError> {
+    let host = validate_common_short_link_parts(url)?;
+    if matches!(host.as_str(), "b23.tv" | "www.b23.tv" | "bili2233.cn") {
+        Ok(())
+    } else {
+        Err(BilibiliError::InvalidShortLink(format!(
+            "仅支持 b23.tv / bili2233.cn 短链（拒绝 {host}）"
+        )))
+    }
+}
+
+pub fn validate_hop_url(url: &reqwest::Url) -> Result<(), BilibiliError> {
+    let host = validate_common_short_link_parts(url)?;
+    let allowed = matches!(
+        host.as_str(),
+        "b23.tv" | "www.b23.tv" | "bili2233.cn" | "bilibili.com"
+    ) || host.ends_with(".bilibili.com");
+    if allowed {
+        Ok(())
+    } else {
+        Err(BilibiliError::InvalidShortLink(format!(
+            "短链跳转目标不在 B 站白名单内（拒绝 {host}）"
+        )))
+    }
+}
+
+fn validate_short_link_entry_with_test(
+    url: &reqwest::Url,
+    test_origin: Option<&reqwest::Url>,
+) -> Result<(), BilibiliError> {
+    if let Some(origin) = test_origin
+        && same_origin_url(url, origin)
+    {
+        return Ok(());
+    }
+    validate_short_link_entry(url)
+}
+
+fn validate_hop_url_with_test(
+    url: &reqwest::Url,
+    test_origin: Option<&reqwest::Url>,
+) -> Result<(), BilibiliError> {
+    if let Some(origin) = test_origin
+        && same_origin_url(url, origin)
+    {
+        return Ok(());
+    }
+    validate_hop_url(url)
+}
+
+fn is_short_link_hop_host(url: &reqwest::Url, test_origin: Option<&reqwest::Url>) -> bool {
+    if let Some(origin) = test_origin
+        && same_origin_url(url, origin)
+    {
+        return true;
+    }
+    url.host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .is_some_and(|h| matches!(h.as_str(), "b23.tv" | "www.b23.tv" | "bili2233.cn"))
+}
+
+fn parse_time_param_seconds(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(sec) = trimmed.parse::<u64>() {
+        return Some(sec);
+    }
+    if let Ok(sec_f) = trimmed.parse::<f64>()
+        && sec_f.is_finite()
+        && sec_f >= 0.0
+    {
+        return Some(sec_f.floor() as u64);
+    }
+    // Support 1h2m3s / 1m23s / 45s
+    let mut total: u64 = 0;
+    let mut current: u64 = 0;
+    let mut any_unit = false;
+    let mut has_digits = false;
+    for ch in trimmed.chars() {
+        if let Some(d) = ch.to_digit(10) {
+            current = current.saturating_mul(10).saturating_add(u64::from(d));
+            has_digits = true;
+        } else {
+            if !has_digits {
+                return None;
+            }
+            match ch {
+                'h' => total = total.saturating_add(current.saturating_mul(3600)),
+                'm' => total = total.saturating_add(current.saturating_mul(60)),
+                's' => total = total.saturating_add(current),
+                _ => return None,
+            }
+            current = 0;
+            has_digits = false;
+            any_unit = true;
+        }
+    }
+    if has_digits && any_unit {
+        total = total.saturating_add(current);
+    } else if has_digits {
+        return None;
+    }
+    any_unit.then_some(total)
+}
+
+pub fn classify_bilibili_url(final_url: &reqwest::Url) -> ResolvedShortLink {
+    let mut page: Option<u32> = None;
+    let mut start_seconds: Option<u64> = None;
+    for (k, v) in final_url.query_pairs() {
+        match k.as_ref() {
+            "p" => {
+                if page.is_none() {
+                    page = v.trim().parse::<u32>().ok().filter(|&n| n > 0);
+                }
+            }
+            "t" => {
+                if start_seconds.is_none() {
+                    start_seconds = parse_time_param_seconds(&v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut clean = final_url.clone();
+    clean.set_fragment(None);
+    clean.set_query(None);
+    {
+        let mut qp = clean.query_pairs_mut();
+        if let Some(p) = page {
+            qp.append_pair("p", &p.to_string());
+        }
+        if let Some(t) = start_seconds {
+            qp.append_pair("t", &t.to_string());
+        }
+    }
+    if clean.query().is_some_and(str::is_empty) {
+        clean.set_query(None);
+    }
+    let resolved_url = clean.to_string();
+
+    let host = final_url
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .unwrap_or_default();
+    let segments: Vec<&str> = final_url
+        .path_segments()
+        .map(|iter| iter.filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+
+    // 1. Live room: live.bilibili.com/{room_id} or /h5/{room_id} or /blanc/{room_id}
+    if host == "live.bilibili.com" {
+        let room_str = match segments.as_slice() {
+            [first, ..] if first.bytes().all(|b| b.is_ascii_digit()) => Some(*first),
+            ["h5" | "blanc", second, ..] if second.bytes().all(|b| b.is_ascii_digit()) => {
+                Some(*second)
+            }
+            _ => None,
+        };
+        if let Some(room_id) = room_str.and_then(|s| s.parse::<u64>().ok()).filter(|&v| v > 0) {
+            return ResolvedShortLink {
+                resolved_url,
+                target_kind: "live".into(),
+                video_id: None,
+                ep_id: None,
+                season_id: None,
+                room_id: Some(room_id),
+                mid: None,
+                page: None,
+                start_seconds: None,
+            };
+        }
+    }
+
+    // 2. Space: space.bilibili.com/{mid} or m.bilibili.com/space/{mid}
+    if host == "space.bilibili.com" {
+        if let Some(first) = segments.first()
+            && !first.starts_with('0')
+            && first.bytes().all(|b| b.is_ascii_digit())
+        {
+            return ResolvedShortLink {
+                resolved_url,
+                target_kind: "space".into(),
+                video_id: None,
+                ep_id: None,
+                season_id: None,
+                room_id: None,
+                mid: Some((*first).to_owned()),
+                page: None,
+                start_seconds: None,
+            };
+        }
+    } else if host == "m.bilibili.com"
+        && segments.len() >= 2
+        && segments[0].eq_ignore_ascii_case("space")
+        && !segments[1].starts_with('0')
+        && segments[1].bytes().all(|b| b.is_ascii_digit())
+    {
+        return ResolvedShortLink {
+            resolved_url,
+            target_kind: "space".into(),
+            video_id: None,
+            ep_id: None,
+            season_id: None,
+            room_id: None,
+            mid: Some(segments[1].to_owned()),
+            page: None,
+            start_seconds: None,
+        };
+    }
+
+    // 3. Video: /video/(BV1...|av...)
+    if segments.len() >= 2 && segments[0].eq_ignore_ascii_case("video") {
+        let candidate = segments[1];
+        let is_valid_bvid = candidate.len() >= 12
+            && candidate.len() <= 14
+            && candidate.starts_with("BV1")
+            && candidate[3..].bytes().all(|b| b.is_ascii_alphanumeric());
+        let valid_av = parse_av_id(candidate)
+            .filter(|digits| !digits.starts_with('0'))
+            .map(|digits| format!("av{digits}"));
+        if is_valid_bvid || valid_av.is_some() {
+            let video_id = if is_valid_bvid {
+                candidate.to_owned()
+            } else {
+                valid_av.unwrap()
+            };
+            return ResolvedShortLink {
+                resolved_url,
+                target_kind: "video".into(),
+                video_id: Some(video_id),
+                ep_id: None,
+                season_id: None,
+                room_id: None,
+                mid: None,
+                page,
+                start_seconds,
+            };
+        }
+    }
+
+    // 4. PGC: /bangumi/play/(ep...|ss...)
+    if segments.len() >= 3
+        && segments[0].eq_ignore_ascii_case("bangumi")
+        && segments[1].eq_ignore_ascii_case("play")
+    {
+        let token = segments[2];
+        if let Some(ep_id) = parse_pgc_ep_id(token) {
+            return ResolvedShortLink {
+                resolved_url,
+                target_kind: "pgc".into(),
+                video_id: None,
+                ep_id: Some(ep_id),
+                season_id: None,
+                room_id: None,
+                mid: None,
+                page: None,
+                start_seconds,
+            };
+        }
+        if let Some(season_id) = parse_pgc_season_id(token) {
+            return ResolvedShortLink {
+                resolved_url,
+                target_kind: "pgc".into(),
+                video_id: None,
+                ep_id: None,
+                season_id: Some(season_id),
+                room_id: None,
+                mid: None,
+                page: None,
+                start_seconds,
+            };
+        }
+    }
+
+    ResolvedShortLink {
+        resolved_url,
+        target_kind: "unsupported".into(),
+        video_id: None,
+        ep_id: None,
+        season_id: None,
+        room_id: None,
+        mid: None,
+        page: None,
+        start_seconds: None,
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct SearchPgcData {
+    #[serde(default)]
+    v_voucher: Option<String>,
+    #[serde(rename = "numResults", default, deserialize_with = "deserialize_u64_lenient")]
+    num_results: u64,
+    #[serde(rename = "numPages", default, deserialize_with = "deserialize_u64_lenient")]
+    num_pages: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    result: Vec<RawSearchPgcItem>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawSearchPgcBadge {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    text: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawSearchPgcScore {
+    #[serde(default, deserialize_with = "deserialize_f64_lenient")]
+    score: f64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    user_count: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct RawSearchPgcItem {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    season_id: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    media_id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    org_title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    cover: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    season_type: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    season_type_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    areas: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    styles: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    pubtime: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    index_show: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    ep_size: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    eps: Vec<Value>,
+    #[serde(default)]
+    media_score: Option<RawSearchPgcScore>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    desc: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    badges: Vec<RawSearchPgcBadge>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    angle_title: String,
+}
+
+fn map_search_pgc_item(raw: RawSearchPgcItem) -> SearchPgcItem {
+    let ep_count = (raw.ep_size as u32).max(raw.eps.len() as u32);
+    let mut index_show = clean_search_html(&raw.index_show);
+    if index_show.is_empty() && ep_count > 0 {
+        index_show = format!("共{ep_count}集");
+    }
+    let styles: Vec<String> = raw
+        .styles
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(2)
+        .map(str::to_owned)
+        .collect();
+    let (score, score_users) = match raw.media_score {
+        Some(ms) if ms.score.is_finite() && ms.score > 0.0 => {
+            (Some(format!("{:.1}", ms.score)), ms.user_count)
+        }
+        Some(ms) => (None, ms.user_count),
+        None => (None, 0),
+    };
+    let badge = raw
+        .badges
+        .into_iter()
+        .find_map(|b| non_empty_trimmed(&b.text))
+        .or_else(|| non_empty_trimmed(&raw.angle_title));
+    SearchPgcItem {
+        season_id: raw.season_id,
+        media_id: raw.media_id,
+        title: clean_search_html(&raw.title),
+        org_title: clean_search_html(&raw.org_title),
+        cover_url: normalize_image_url(raw.cover),
+        season_type: raw.season_type as u32,
+        season_type_name: raw.season_type_name.trim().to_owned(),
+        areas: raw.areas.trim().to_owned(),
+        styles,
+        pubtime: raw.pubtime,
+        index_show,
+        ep_count,
+        score,
+        score_users,
+        desc: clean_search_html(&raw.desc),
+        badge,
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct RawPgcFollowData {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    list: Vec<RawPgcFollowItem>,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    total: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct RawPgcFollowArea {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawPgcFollowNewEp {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    index_show: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawPgcFollowFirstEp {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    id: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct RawPgcFollowItem {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    season_id: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    media_id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    cover: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    season_type: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    season_type_name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    areas: Vec<RawPgcFollowArea>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    badge: String,
+    #[serde(default, deserialize_with = "deserialize_i32_lenient")]
+    is_finish: i32,
+    #[serde(default, deserialize_with = "deserialize_i64_lenient")]
+    total_count: i64,
+    #[serde(default)]
+    new_ep: Option<RawPgcFollowNewEp>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    progress: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    first_ep: u64,
+    #[serde(default)]
+    first_ep_info: Option<RawPgcFollowFirstEp>,
+}
+
+fn map_pgc_follow_item(raw: RawPgcFollowItem) -> PgcFollowItem {
+    let areas: Vec<String> = raw
+        .areas
+        .into_iter()
+        .filter_map(|area| non_empty_trimmed(&area.name))
+        .collect();
+    let first_ep_id = raw
+        .first_ep_info
+        .map(|info| info.id)
+        .filter(|&v| v > 0)
+        .or_else(|| (raw.first_ep > 0).then_some(raw.first_ep));
+    let index_show = raw
+        .new_ep
+        .and_then(|ep| non_empty_trimmed(&ep.index_show))
+        .unwrap_or_default();
+    PgcFollowItem {
+        season_id: raw.season_id,
+        media_id: raw.media_id,
+        title: raw.title.trim().to_owned(),
+        cover_url: normalize_image_url(raw.cover),
+        season_type: raw.season_type as u32,
+        season_type_name: raw.season_type_name.trim().to_owned(),
+        areas,
+        badge: non_empty_trimmed(&raw.badge),
+        is_finish: raw.is_finish == 1,
+        total_count: raw.total_count,
+        index_show,
+        progress: raw.progress.trim().to_owned(),
+        first_ep_id,
+    }
 }

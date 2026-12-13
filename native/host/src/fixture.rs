@@ -10,14 +10,16 @@ use miaobb_native_core::domain::catalog::{
     FollowingVideoItem, HotSearchItem, InteractResult, LiveDanmuHost, LiveDanmuInfo, LivePlayInfo,
     LiveQualityOption, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MessageItem, MessageTarget,
     MessagesPage,
-    MessagesUnread, PgcMeta, SearchPage, SearchUserItem, SearchUsersPage,
+    MessagesUnread, PgcFollowItem, PgcFollowPage, PgcMeta, ResolvedShortLink, SearchPage,
+    SearchPgcItem, SearchPgcPage, SearchUserItem, SearchUsersPage,
     SpaceCollectionArchivesPage, SpaceCollectionSummary, SpaceCollectionsPage, SpaceProfile,
     SpaceVideosPage, SubtitleCue, SubtitleTrack, SubtitleTracksPage, VideoChapter, VideoDetail,
     VideoPart, VideoRelation, VideoSeason, VideoSeasonEpisode, VideoSeasonSection, VideoShotData,
     VideoStats, VideoSummary, VideoTag, WatchLaterItem, WatchLaterPage,
 };
 use miaobb_native_core::infrastructure::bilibili::{
-    BilibiliError, QrLogin, parse_pgc_ep_id, parse_pgc_season_id,
+    BilibiliError, QrLogin, classify_bilibili_url, parse_pgc_ep_id, parse_pgc_season_id,
+    validate_short_link_entry,
 };
 
 use crate::source::{
@@ -29,6 +31,7 @@ use crate::source::{
 pub struct FixtureSource {
     media: Option<std::path::PathBuf>,
     pgc_following: Mutex<HashSet<u64>>,
+    pgc_unfollowed: Mutex<HashSet<u64>>,
     cloud_folders: Mutex<Vec<CloudFavoriteFolder>>,
     next_cloud_folder_id: Mutex<u64>,
 }
@@ -40,6 +43,7 @@ impl FixtureSource {
         Self {
             media,
             pgc_following: Mutex::new(HashSet::new()),
+            pgc_unfollowed: Mutex::new(HashSet::new()),
             cloud_folders: Mutex::new(vec![
                 CloudFavoriteFolder {
                     id: 3_709_891_227,
@@ -659,12 +663,221 @@ impl SourceAdapter for FixtureSource {
 
     async fn pgc_follow(&self, season_id: u64, follow: bool) -> Result<bool, SourceError> {
         let mut set = self.pgc_following.lock().unwrap();
+        let mut unfollowed = self.pgc_unfollowed.lock().unwrap();
         if follow {
             set.insert(season_id);
+            unfollowed.remove(&season_id);
         } else {
             set.remove(&season_id);
+            unfollowed.insert(season_id);
         }
         Ok(follow)
+    }
+
+    async fn pgc_follow_list(
+        &self,
+        _vmid: &str,
+        follow_type: u8,
+        page: u32,
+        page_size: u32,
+    ) -> Result<PgcFollowPage, SourceError> {
+        if !matches!(follow_type, 1 | 2) {
+            return Err(SourceError::Bilibili(BilibiliError::InvalidInput(format!(
+                "invalid follow_type: {follow_type}"
+            ))));
+        }
+        let unfollowed = self.pgc_unfollowed.lock().unwrap().clone();
+        let all: Vec<PgcFollowItem> = if follow_type == 1 {
+            vec![
+                PgcFollowItem {
+                    season_id: 23_850,
+                    media_id: 100_850,
+                    title: "经典番剧".into(),
+                    cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                    season_type: 1,
+                    season_type_name: "番剧".into(),
+                    areas: vec!["日本".into()],
+                    badge: Some("会员".into()),
+                    is_finish: true,
+                    total_count: 12,
+                    index_show: "全12话".into(),
+                    progress: "看到第3话 05:12".into(),
+                    first_ep_id: Some(199_612),
+                },
+                PgcFollowItem {
+                    season_id: 99_900,
+                    media_id: 99_900,
+                    title: "怀旧经典老番".into(),
+                    cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                    season_type: 1,
+                    season_type_name: "番剧".into(),
+                    areas: vec!["日本".into()],
+                    badge: None,
+                    is_finish: true,
+                    total_count: 24,
+                    index_show: "全24话".into(),
+                    progress: String::new(),
+                    first_ep_id: Some(999_001),
+                },
+            ]
+        } else {
+            vec![PgcFollowItem {
+                season_id: 24_439,
+                media_id: 102_392,
+                title: "人生一串".into(),
+                cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                season_type: 3,
+                season_type_name: "纪录片".into(),
+                areas: vec!["中国大陆".into()],
+                badge: Some("出品".into()),
+                is_finish: true,
+                total_count: 6,
+                index_show: "全6集".into(),
+                progress: "看到第2集 12:34".into(),
+                first_ep_id: Some(216_794),
+            }]
+        }
+        .into_iter()
+        .filter(|item| !unfollowed.contains(&item.season_id))
+        .collect();
+        let page = page.max(1);
+        let page_size = page_size.clamp(1, 30);
+        let total = all.len() as u64;
+        let start = ((page - 1) * page_size) as usize;
+        let items: Vec<PgcFollowItem> = all
+            .into_iter()
+            .skip(start)
+            .take(page_size as usize)
+            .collect();
+        let has_more = u64::from(page) * u64::from(page_size) < total && !items.is_empty();
+        Ok(PgcFollowPage {
+            follow_type,
+            items,
+            page,
+            page_size,
+            total,
+            has_more,
+        })
+    }
+
+    async fn search_pgc(
+        &self,
+        keyword: &str,
+        search_type: &str,
+        page: u32,
+    ) -> Result<SearchPgcPage, SourceError> {
+        if !matches!(search_type, "media_bangumi" | "media_ft") {
+            return Err(SourceError::Bilibili(BilibiliError::InvalidInput(format!(
+                "unsupported search_type: {search_type}"
+            ))));
+        }
+        let needle = keyword.trim().to_lowercase();
+        let catalog = if search_type == "media_bangumi" {
+            vec![
+                SearchPgcItem {
+                    season_id: 23_850,
+                    media_id: 100_850,
+                    title: "经典番剧".into(),
+                    org_title: "Classic Anime".into(),
+                    cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                    season_type: 1,
+                    season_type_name: "番剧".into(),
+                    areas: "日本".into(),
+                    styles: vec!["奇幻".into(), "冒险".into()],
+                    pubtime: 1_520_000_000,
+                    index_show: "全12话".into(),
+                    ep_count: 12,
+                    score: Some("9.5".into()),
+                    score_users: 42_000,
+                    desc: "Fixture 番剧搜索样例。".into(),
+                    badge: Some("会员专享".into()),
+                },
+                SearchPgcItem {
+                    season_id: 28_747,
+                    media_id: 28_229_233,
+                    title: "凡人修仙传".into(),
+                    org_title: "".into(),
+                    cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                    season_type: 4,
+                    season_type_name: "国创".into(),
+                    areas: "中国大陆".into(),
+                    styles: vec!["小说改".into(), "玄幻".into()],
+                    pubtime: 1_595_692_800,
+                    index_show: "更新至第120话".into(),
+                    ep_count: 120,
+                    score: Some("9.7".into()),
+                    score_users: 280_000,
+                    desc: "看机智的凡人小子韩立如何稳健发展、步步为营。".into(),
+                    badge: Some("出品".into()),
+                },
+            ]
+        } else {
+            vec![SearchPgcItem {
+                season_id: 24_439,
+                media_id: 102_392,
+                title: "人生一串".into(),
+                org_title: "The Story of Chuaner".into(),
+                cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                season_type: 3,
+                season_type_name: "纪录片".into(),
+                areas: "中国大陆".into(),
+                styles: vec!["美食".into(), "社会".into()],
+                pubtime: 1_529_492_400,
+                index_show: "全6集".into(),
+                ep_count: 6,
+                score: Some("9.8".into()),
+                score_users: 150_000,
+                desc: "市井烟火气，最抚凡人心。".into(),
+                badge: Some("出品".into()),
+            }]
+        };
+        let filtered: Vec<SearchPgcItem> = if needle.is_empty() {
+            catalog
+        } else {
+            let matched: Vec<_> = catalog
+                .iter()
+                .filter(|item| {
+                    item.title.to_lowercase().contains(&needle)
+                        || item.org_title.to_lowercase().contains(&needle)
+                        || item.desc.to_lowercase().contains(&needle)
+                })
+                .cloned()
+                .collect();
+            if matched.is_empty() { catalog } else { matched }
+        };
+        let total = filtered.len() as u64;
+        Ok(SearchPgcPage {
+            search_type: search_type.to_owned(),
+            items: if page <= 1 { filtered } else { Vec::new() },
+            page: page.max(1),
+            total,
+            has_more: false,
+        })
+    }
+
+    async fn resolve_short_link(&self, raw_url: &str) -> Result<ResolvedShortLink, SourceError> {
+        let parsed = reqwest::Url::parse(raw_url.trim())
+            .map_err(|_| SourceError::Bilibili(BilibiliError::InvalidShortLink("短链格式无效".into())))?;
+        validate_short_link_entry(&parsed)?;
+        let seg = parsed
+            .path_segments()
+            .and_then(|mut s| s.find(|part| !part.is_empty()))
+            .unwrap_or("");
+        let target_str = if seg.eq_ignore_ascii_case("ep216794") {
+            "https://www.bilibili.com/bangumi/play/ep216794?t=83&spm_id_from=333"
+        } else if seg.eq_ignore_ascii_case("ss24439") {
+            "https://www.bilibili.com/bangumi/play/ss24439?vd_source=abc"
+        } else if seg.eq_ignore_ascii_case("live12345") {
+            "https://live.bilibili.com/12345?share_source=copy"
+        } else if seg.eq_ignore_ascii_case("space946974") {
+            "https://space.bilibili.com/946974?from=search"
+        } else if seg.eq_ignore_ascii_case("cheese123") {
+            "https://www.bilibili.com/cheese/play/ep12345"
+        } else {
+            "https://www.bilibili.com/video/BV1FIXTURE001?p=2&t=45&vd_source=track"
+        };
+        let target = reqwest::Url::parse(target_str).expect("valid fixture url");
+        Ok(classify_bilibili_url(&target))
     }
 
     async fn download_audio(
@@ -732,11 +945,49 @@ impl SourceAdapter for FixtureSource {
         item.replies_preview = vec![sub_reply];
         Ok(CommentsPage {
             aid,
+            oid_str: aid.to_string(),
+            reply_type: 1,
             total: 2,
             next: next + 1,
             next_offset: None,
             is_end: true,
             pinned: Some(pinned),
+            items: vec![item],
+        })
+    }
+
+    async fn comments_main_typed(
+        &self,
+        oid: u64,
+        reply_type: u32,
+        sort: &str,
+        next: u64,
+        offset: Option<&str>,
+    ) -> Result<CommentsPage, SourceError> {
+        if reply_type == 1 {
+            return self.comments_main(oid, sort, next, offset).await;
+        }
+        let mut item = fixture_comment(
+            910_001,
+            0,
+            &format!("动态评论区测试（type={reply_type}, oid={oid}）[doge]"),
+            false,
+        );
+        item.emotes = vec![CommentEmote {
+            text: "[doge]".into(),
+            url: "https://i0.hdslb.com/bfs/emote/doge.png".into(),
+            size: 1,
+        }];
+        item.pictures = vec!["https://i0.hdslb.com/bfs/new_dyn/fixture-draw-1.jpg".into()];
+        Ok(CommentsPage {
+            aid: oid,
+            oid_str: oid.to_string(),
+            reply_type,
+            total: 1,
+            next: next + 1,
+            next_offset: None,
+            is_end: true,
+            pinned: None,
             items: vec![item],
         })
     }
@@ -2107,6 +2358,8 @@ fn fixture_rich_dynamics(host_mid: Option<&str>, feed_type: &str) -> DynamicFeed
             like_count: 188,
             liked: false,
             orig: None,
+            comment_id_str: Some("100001".into()),
+            comment_type: Some(1),
         },
         DynamicFeedItem {
             id: "dyn-draw-2".into(),
@@ -2141,6 +2394,8 @@ fn fixture_rich_dynamics(host_mid: Option<&str>, feed_type: &str) -> DynamicFeed
             like_count: 92,
             liked: true,
             orig: None,
+            comment_id_str: Some("300011".into()),
+            comment_type: Some(11),
         },
         DynamicFeedItem {
             id: "dyn-fwd-3".into(),
@@ -2171,6 +2426,8 @@ fn fixture_rich_dynamics(host_mid: Option<&str>, feed_type: &str) -> DynamicFeed
                 video: None,
                 images: Vec::new(),
             })),
+            comment_id_str: Some("1029384756192837465".into()),
+            comment_type: Some(17),
         },
         DynamicFeedItem {
             id: "dyn-word-4".into(),
@@ -2190,6 +2447,8 @@ fn fixture_rich_dynamics(host_mid: Option<&str>, feed_type: &str) -> DynamicFeed
             like_count: 77,
             liked: false,
             orig: None,
+            comment_id_str: Some("1029384756192837466".into()),
+            comment_type: Some(17),
         },
     ];
     let items = all

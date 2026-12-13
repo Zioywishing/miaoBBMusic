@@ -1,4 +1,4 @@
-export type FavoritesTab = 'local' | 'cloud' | 'watch-later'
+export type FavoritesTab = 'local' | 'cloud' | 'watch-later' | 'pgc-follow'
 export type LocalFavoriteSortKey = 'added' | 'title' | 'author' | 'duration'
 
 export interface FavoriteNodeView {
@@ -112,5 +112,34 @@ export interface WatchLaterViewModel {
   removingId: string
   errorMessage: string | null
   authExpired: boolean
+  notice: string
+}
+
+export interface PgcFollowCardView {
+  seasonId: number
+  mediaId: number
+  title: string
+  coverUrl: string
+  seasonTypeName: string
+  badge: string | null
+  metaLabel: string
+  progressLabel: string
+  hasProgress: boolean
+  removing: boolean
+}
+
+export interface PgcFollowViewModel {
+  loggedIn: boolean
+  authExpired: boolean
+  followType: 1 | 2
+  status: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
+  items: PgcFollowCardView[]
+  total: number
+  hasMore: boolean
+  refreshing: boolean
+  loadingMore: boolean
+  errorMessage: string | null
+  loadMoreError: string | null
+  actionError: string | null
   notice: string
 }

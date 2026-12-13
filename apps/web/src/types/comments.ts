@@ -30,8 +30,17 @@ export interface CommentModel {
   repliesPreview: CommentModel[]
 }
 
+export interface CommentTargetInput {
+  videoId?: string
+  aid?: number
+  oidStr?: string
+  replyType?: number
+}
+
 export interface CommentsPageModel {
   aid: number
+  oidStr?: string
+  replyType?: number
   total: number
   next: number
   nextOffset: string | null
@@ -42,6 +51,8 @@ export interface CommentsPageModel {
 
 export interface CommentRepliesPageModel {
   aid: number
+  oidStr?: string
+  replyType?: number
   root: CommentModel | null
   items: CommentModel[]
   page: number

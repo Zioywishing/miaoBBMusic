@@ -4,7 +4,8 @@ use miaobb_native_core::domain::catalog::{
     CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest,
     DanmakuSendResult, DynamicFeedItem, DynamicFeedPage, FeedPage, FollowingFeedPage, FollowingUp,
     HotSearchItem, InteractResult, LiveDanmuInfo, LivePlayInfo, LiveRoomDetail, LiveRoomsPage,
-    MessagesPage, MessagesUnread, SearchPage, SearchUsersPage,
+    MessagesPage, MessagesUnread, PgcFollowPage, ResolvedShortLink, SearchPage, SearchPgcPage,
+    SearchUsersPage,
     SpaceCollectionArchivesPage, SpaceCollectionsPage, SpaceProfile, SpaceVideosPage, SubtitleCue,
     SubtitleTracksPage, VideoChaptersPage, VideoDetail, VideoShotData, VideoSummary, VideoTag,
     WatchLaterPage,
@@ -253,6 +254,34 @@ pub trait SourceAdapter: Send + Sync {
     async fn pgc_follow(&self, _season_id: u64, _follow: bool) -> Result<bool, SourceError> {
         Err(SourceError::NotAuthenticated)
     }
+    async fn pgc_follow_list(
+        &self,
+        _vmid: &str,
+        _follow_type: u8,
+        _page: u32,
+        _page_size: u32,
+    ) -> Result<PgcFollowPage, SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn search_pgc(
+        &self,
+        _keyword: &str,
+        search_type: &str,
+        page: u32,
+    ) -> Result<SearchPgcPage, SourceError> {
+        Ok(SearchPgcPage {
+            search_type: search_type.to_owned(),
+            items: Vec::new(),
+            page,
+            total: 0,
+            has_more: false,
+        })
+    }
+    async fn resolve_short_link(&self, _raw_url: &str) -> Result<ResolvedShortLink, SourceError> {
+        Err(SourceError::Bilibili(BilibiliError::InvalidShortLink(
+            "short link resolver unavailable".into(),
+        )))
+    }
     async fn download_audio(
         &self,
         video_id: &str,
@@ -306,6 +335,57 @@ pub trait SourceAdapter: Send + Sync {
         parent: Option<u64>,
     ) -> Result<CommentItem, SourceError>;
     async fn like_comment(&self, aid: u64, rpid: u64, liked: bool) -> Result<(), SourceError>;
+    async fn comments_main_typed(
+        &self,
+        oid: u64,
+        reply_type: u32,
+        sort: &str,
+        next: u64,
+        offset: Option<&str>,
+    ) -> Result<CommentsPage, SourceError> {
+        let mut page = self.comments_main(oid, sort, next, offset).await?;
+        page.aid = oid;
+        page.oid_str = oid.to_string();
+        page.reply_type = reply_type;
+        Ok(page)
+    }
+    async fn comments_replies_typed(
+        &self,
+        oid: u64,
+        _reply_type: u32,
+        root: u64,
+        page: u32,
+        page_size: u32,
+    ) -> Result<CommentRepliesPage, SourceError> {
+        self.comments_replies(oid, root, page, page_size).await
+    }
+    async fn post_comment_typed(
+        &self,
+        oid: u64,
+        _reply_type: u32,
+        message: &str,
+        root: Option<u64>,
+        parent: Option<u64>,
+    ) -> Result<CommentItem, SourceError> {
+        self.post_comment(oid, message, root, parent).await
+    }
+    async fn like_comment_typed(
+        &self,
+        oid: u64,
+        _reply_type: u32,
+        rpid: u64,
+        liked: bool,
+    ) -> Result<(), SourceError> {
+        self.like_comment(oid, rpid, liked).await
+    }
+    async fn delete_comment_typed(
+        &self,
+        oid: u64,
+        _reply_type: u32,
+        rpid: u64,
+    ) -> Result<(), SourceError> {
+        self.delete_comment(oid, rpid).await
+    }
     async fn interact_video(
         &self,
         video_id: &str,
@@ -482,6 +562,8 @@ pub trait SourceAdapter: Send + Sync {
                     text: String::new(),
                     emotes: Vec::new(),
                     title: None,
+                    comment_id_str: entry.summary.aid.filter(|&a| a > 0).map(|a| a.to_string()),
+                    comment_type: entry.summary.aid.filter(|&a| a > 0).map(|_| 1),
                     video: Some(entry.summary),
                     images: Vec::new(),
                     forward_count: 0,
@@ -922,6 +1004,36 @@ impl SourceAdapter for BilibiliSource {
         Ok(self.client.pgc_follow(season_id, follow).await?)
     }
 
+    async fn pgc_follow_list(
+        &self,
+        vmid: &str,
+        follow_type: u8,
+        page: u32,
+        page_size: u32,
+    ) -> Result<PgcFollowPage, SourceError> {
+        Ok(self
+            .client
+            .pgc_follow_list(vmid, follow_type, page, page_size)
+            .await?)
+    }
+
+    async fn search_pgc(
+        &self,
+        keyword: &str,
+        search_type: &str,
+        page: u32,
+    ) -> Result<SearchPgcPage, SourceError> {
+        let signer = self.client.get_wbi_signer().await?;
+        Ok(self
+            .client
+            .search_pgc(keyword, search_type, page, &signer)
+            .await?)
+    }
+
+    async fn resolve_short_link(&self, raw_url: &str) -> Result<ResolvedShortLink, SourceError> {
+        Ok(self.client.resolve_short_link(raw_url).await?)
+    }
+
     async fn download_audio(
         &self,
         video_id: &str,
@@ -1040,6 +1152,70 @@ impl SourceAdapter for BilibiliSource {
 
     async fn like_comment(&self, aid: u64, rpid: u64, liked: bool) -> Result<(), SourceError> {
         Ok(self.client.like_comment(aid, rpid, liked).await?)
+    }
+
+    async fn comments_main_typed(
+        &self,
+        oid: u64,
+        reply_type: u32,
+        sort: &str,
+        next: u64,
+        offset: Option<&str>,
+    ) -> Result<CommentsPage, SourceError> {
+        Ok(self
+            .client
+            .comments_main_typed(oid, reply_type, sort, next, offset)
+            .await?)
+    }
+
+    async fn comments_replies_typed(
+        &self,
+        oid: u64,
+        reply_type: u32,
+        root: u64,
+        page: u32,
+        page_size: u32,
+    ) -> Result<CommentRepliesPage, SourceError> {
+        Ok(self
+            .client
+            .comments_replies_typed(oid, reply_type, root, page, page_size)
+            .await?)
+    }
+
+    async fn post_comment_typed(
+        &self,
+        oid: u64,
+        reply_type: u32,
+        message: &str,
+        root: Option<u64>,
+        parent: Option<u64>,
+    ) -> Result<CommentItem, SourceError> {
+        Ok(self
+            .client
+            .post_comment_typed(oid, reply_type, message, root, parent)
+            .await?)
+    }
+
+    async fn like_comment_typed(
+        &self,
+        oid: u64,
+        reply_type: u32,
+        rpid: u64,
+        liked: bool,
+    ) -> Result<(), SourceError> {
+        Ok(self
+            .client
+            .like_comment_typed(oid, reply_type, rpid, liked)
+            .await?)
+    }
+
+    async fn delete_comment_typed(
+        &self,
+        oid: u64,
+        reply_type: u32,
+        rpid: u64,
+    ) -> Result<(), SourceError> {
+        Ok(self.client.delete_comment_typed(oid, reply_type, rpid).await?)
     }
 
     async fn interact_video(

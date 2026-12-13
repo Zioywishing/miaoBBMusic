@@ -215,6 +215,20 @@ onMounted(() => {
   }
 })
 
+function onDialogCancel() {
+  const el = panel.value
+  if (el?.querySelector('.ui-popover-content')) return
+  const escTs = Number(el?.dataset.popoverEscTs ?? '0')
+  if (escTs > 0 && Date.now() - escTs < 80) {
+    if (el) delete el.dataset.popoverEscTs
+    return
+  }
+  if (el && el.dataset.popoverEscTs !== undefined) {
+    delete el.dataset.popoverEscTs
+  }
+  emit('close')
+}
+
 onBeforeUnmount(() => {
   const element = panel.value
   if (element) {
@@ -239,7 +253,7 @@ onBeforeUnmount(() => {
     aria-modal="true"
     :aria-label="title"
     :class="{ 'is-swipe-dismiss': swipeDismiss }"
-    @cancel.prevent="emit('close')"
+    @cancel.prevent="onDialogCancel"
     @click="event => { if (event.target === panel) emit('close') }"
     @pointerdown="onPointerDown"
     @pointermove="onPointerMove"

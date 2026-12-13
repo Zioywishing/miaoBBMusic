@@ -1,8 +1,11 @@
 <script setup lang="ts">
-import { ref, watch, type ComponentPublicInstance } from 'vue'
+import { getCurrentInstance, inject, ref, watch, type ComponentPublicInstance } from 'vue'
 import { ArrowLeft, ListPlus, Play, Search, User, UserCheck, UserPlus, X } from '@lucide/vue'
 import type { DynamicVideoOpenPayload } from '@/components/dynamic/DynamicFeedCard.vue'
-import DynamicFeedList from '@/components/dynamic/DynamicFeedList.vue'
+import DynamicFeedList, {
+  DYNAMIC_COMMENT_COUNT_ADJUST_KEY,
+  type DynamicCommentCountDeltaPayload,
+} from '@/components/dynamic/DynamicFeedList.vue'
 import VideoTile from '@/components/media/VideoTile.vue'
 import { EditorialTabs, UiButton, UiIconButton, UiSkeleton, UiSpinner, UiTextField } from '@/components/ui'
 import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
@@ -44,6 +47,7 @@ const emit = defineEmits<{
   openVideo: [videoId: string]
   openDynamicVideo: [payload: DynamicVideoOpenPayload]
   openDynamicComments: [videoId: string]
+  commentCountDelta: [payload: DynamicCommentCountDeltaPayload]
   openUser: [mid: string]
   retryCollections: []
   loadMoreCollections: []
@@ -61,6 +65,15 @@ const emit = defineEmits<{
 }>()
 
 const avatarBroken = ref(false)
+const instance = getCurrentInstance()
+const injectedAdjustCommentCount = inject(DYNAMIC_COMMENT_COUNT_ADJUST_KEY, null)
+
+function handleCommentCountDelta(payload: DynamicCommentCountDeltaPayload) {
+  emit('commentCountDelta', payload)
+  if (!instance?.vnode.props?.onCommentCountDelta) {
+    injectedAdjustCommentCount?.(payload)
+  }
+}
 const brokenCovers = ref<Record<string, boolean>>({})
 
 watch(() => props.model.profile?.avatarUrl, () => { avatarBroken.value = false })
@@ -526,6 +539,7 @@ const infinite = useInfiniteScroll({
           @open-video-id="emit('openVideo', $event)"
           @open-user="emit('openUser', $event)"
           @open-comments="emit('openDynamicComments', $event)"
+          @comment-count-delta="handleCommentCountDelta"
           @like="emit('likeDynamic', $event)"
           @retry="emit('retryDynamics')"
         >

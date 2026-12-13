@@ -255,6 +255,8 @@ impl SourceAdapter for Sprint11MockSource {
                 location: Some("IP属地：上海".into()),
                 replies_preview: Vec::new(),
             }],
+            oid_str: aid.to_string(),
+            reply_type: 1,
         })
     }
 

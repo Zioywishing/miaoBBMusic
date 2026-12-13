@@ -1,26 +1,86 @@
 import { computed, getCurrentInstance, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
 import type { NativeServices } from '@/services/NativeServices'
-import { useCatalogStore } from '@/stores/catalog'
 import { useBlocklistStore } from '@/stores/blocklist'
+import { useCatalogStore, type SearchPgcTab } from '@/stores/catalog'
 import { useHistoryStore } from '@/stores/history'
+import { useMediaStore } from '@/stores/media'
 import { useSettingsStore } from '@/stores/settings'
-import { AppError, type SearchDuration, type SearchOrder, type SearchTab } from '@/types/app'
-import type { SearchPageViewModel } from '@/pages/search/types'
-import { buildVideoJumpRoute, parseBilibiliLiveInput, parseBilibiliVideoInput } from '@/utils/bilibiliUrl'
+import {
+  AppError,
+  type SearchDuration,
+  type SearchOrder,
+  type SearchPgcItem,
+  type SearchPgcType,
+  type SearchTab,
+} from '@/types/app'
+import type { SearchPageViewModel, SearchPgcCardView } from '@/pages/search/types'
+import {
+  buildResolvedLinkRoute,
+  buildVideoJumpRoute,
+  parseBilibiliLiveInput,
+  parseBilibiliShortLinkInput,
+  parseBilibiliVideoInput,
+} from '@/utils/bilibiliUrl'
 
 const SUGGEST_DEBOUNCE_MS = 200
+
+function toSearchPgcType(tab: SearchPgcTab): SearchPgcType {
+  return tab === 'ft' ? 'media_ft' : 'media_bangumi'
+}
+
+function formatPgcYear(pubtime: number): string {
+  if (!Number.isFinite(pubtime) || pubtime <= 0) return ''
+  const year = new Date(pubtime * 1_000).getUTCFullYear()
+  return year >= 1900 && year <= 2100 ? String(year) : ''
+}
+
+function formatPgcMetaLine(item: SearchPgcItem): string {
+  const styles = item.styles
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .slice(0, 2)
+    .join('/')
+  return [
+    item.seasonTypeName.trim(),
+    formatPgcYear(item.pubtime),
+    item.areas.trim(),
+    styles,
+  ]
+    .filter(Boolean)
+    .join(' · ')
+}
+
+function mapPgcCard(item: SearchPgcItem): SearchPgcCardView {
+  const indexShow = item.indexShow.trim() || (item.epCount > 0 ? `共 ${item.epCount} 集` : '')
+  return {
+    seasonId: item.seasonId,
+    title: item.title,
+    coverUrl: item.coverId,
+    metaLine: formatPgcMetaLine(item),
+    indexShow,
+    score: item.score && item.score.trim() ? item.score.trim() : null,
+    desc: item.desc.trim(),
+    badge: item.badge && item.badge.trim() ? item.badge.trim() : null,
+  }
+}
 
 export function useSearchPage(services: NativeServices, navigate: (path: string) => void) {
   const store = useCatalogStore()
   const historyStore = useHistoryStore()
   const blocklistStore = useBlocklistStore()
   const settingsStore = useSettingsStore()
+  const mediaStore = useMediaStore()
+
   const query = ref(store.keyword)
   const suggestions = ref<string[]>([])
   const suggestOpen = ref(false)
   const activeSuggestionIndex = ref(-1)
   const quickJump = computed(() => parseBilibiliVideoInput(query.value))
   const liveQuickJump = computed(() => (quickJump.value ? null : parseBilibiliLiveInput(query.value)))
+  const shortLink = computed(() => (quickJump.value || liveQuickJump.value ? null : parseBilibiliShortLinkInput(query.value)))
+  const shortLinkResolving = ref(false)
+  const shortLinkError = ref('')
+  const shortLinkCanRetry = ref(false)
   const followPendingMid = ref('')
   const followError = ref('')
   const followRequiresLogin = ref(false)
@@ -34,6 +94,9 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
   let inFlightVideoKey = ''
   let userRequestVersion = 0
   let inFlightUserKey = ''
+  const pgcRequestVersion: Record<SearchPgcTab, number> = { bangumi: 0, ft: 0 }
+  const inFlightPgcKey: Record<SearchPgcTab, string> = { bangumi: '', ft: '' }
+  let shortLinkToken = 0
 
   function clearSuggestTimer() {
     window.clearTimeout(suggestTimer)
@@ -52,15 +115,24 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
     activeSuggestionIndex.value = -1
   }
 
-  function recordSearchHistory(keyword: string) {
-    historyStore.addSearchHistory(keyword)
-    void services.searchMeta.addHistory(keyword)
-      .then((items) => { historyStore.setSearchHistory(items) })
-      .catch(() => undefined)
+  function resetShortLinkState() {
+    shortLinkToken += 1
+    shortLinkResolving.value = false
+    shortLinkError.value = ''
+    shortLinkCanRetry.value = false
   }
 
-  function resolveEffectiveKeyword(explicit?: string): string {
-    return (explicit ?? query.value).trim() || store.keyword.trim()
+  function resolveEffectiveKeyword(): string {
+    return query.value.trim() || store.keyword.trim()
+  }
+
+  function recordSearchHistory(keyword: string) {
+    const trimmed = keyword.trim()
+    if (!trimmed) return
+    historyStore.addSearchHistory(trimmed)
+    void services.searchMeta.addHistory(trimmed)
+      .then((items) => { historyStore.setSearchHistory(items) })
+      .catch(() => undefined)
   }
 
   async function runVideos(append: boolean, explicitKeyword?: string) {
@@ -135,14 +207,54 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
     }
   }
 
+  async function runPgc(tab: SearchPgcTab, append: boolean, explicitKeyword?: string) {
+    const keyword = (explicitKeyword ?? query.value).trim()
+    if (!keyword) return
+    const bucket = store.pgcBuckets[tab]
+    if (append && !bucket.hasMore) return
+
+    const nextPage = append ? Math.max(1, bucket.page) + 1 : 1
+    const requestKey = `${tab}|${keyword}|${nextPage}`
+    if (bucket.status === 'loading' && inFlightPgcKey[tab] === requestKey) return
+    if (append && bucket.status === 'loading') return
+
+    if (!append) {
+      dismissSuggestions()
+      recordSearchHistory(keyword)
+    }
+
+    const version = ++pgcRequestVersion[tab]
+    inFlightPgcKey[tab] = requestKey
+    store.beginPgc(tab, keyword, append)
+
+    try {
+      const result = await services.catalog.searchPgc({
+        keyword,
+        searchType: toSearchPgcType(tab),
+        page: nextPage,
+      })
+      if (version !== pgcRequestVersion[tab]) return
+      store.completePgc(tab, result.items, result.page, result.total, result.hasMore, append)
+    } catch (error) {
+      if (version !== pgcRequestVersion[tab]) return
+      const appError = error instanceof AppError ? error : new AppError('UNEXPECTED_ERROR', true)
+      store.failPgc(tab, appError.code, appError.canRetry)
+    } finally {
+      if (version === pgcRequestVersion[tab]) inFlightPgcKey[tab] = ''
+    }
+  }
+
   function runActive(append: boolean) {
-    return store.activeTab === 'user' ? runUsers(append) : runVideos(append)
+    if (store.activeTab === 'user') return runUsers(append)
+    if (store.activeTab === 'bangumi') return runPgc('bangumi', append)
+    if (store.activeTab === 'ft') return runPgc('ft', append)
+    return runVideos(append)
   }
 
   function scheduleSuggest(raw: string) {
     clearSuggestTimer()
     const trimmed = raw.trim()
-    if (!trimmed) {
+    if (!trimmed || parseBilibiliVideoInput(trimmed) || parseBilibiliLiveInput(trimmed) || parseBilibiliShortLinkInput(trimmed)) {
       suggestToken += 1
       suggestions.value = []
       suggestOpen.value = false
@@ -181,12 +293,14 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
     setQuery(value: string) {
       query.value = value
       activeSuggestionIndex.value = -1
+      resetShortLinkState()
       scheduleSuggest(value)
     },
     clearQuery() {
       query.value = ''
       suggestions.value = []
       dismissSuggestions()
+      resetShortLinkState()
       store.$patch({
         keyword: '',
         status: 'idle',
@@ -203,10 +317,17 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
         userCanRetry: false,
         userKeyword: '',
       })
+      store.resetPgcBuckets()
     },
     focusInput() {
       suggestDismissed = false
-      if (query.value.trim() && suggestions.value.length > 0) {
+      if (
+        query.value.trim()
+        && suggestions.value.length > 0
+        && !quickJump.value
+        && !liveQuickJump.value
+        && !shortLink.value
+      ) {
         suggestOpen.value = true
       }
     },
@@ -224,6 +345,7 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
       const trimmed = keyword.trim()
       if (!trimmed) return Promise.resolve()
       query.value = trimmed
+      resetShortLinkState()
       dismissSuggestions()
       return runActive(false)
     },
@@ -235,15 +357,62 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
       const params = new URLSearchParams(routeTarget.query).toString()
       navigate(params ? `${routeTarget.path}?${params}` : routeTarget.path)
     },
+    openLiveQuickJump() {
+      const parsed = liveQuickJump.value
+      if (!parsed) return
+      dismissSuggestions()
+      navigate(`/live/${parsed.roomId}`)
+    },
+    async resolveShortLink() {
+      const parsed = shortLink.value
+      if (!parsed || shortLinkResolving.value) return
+      dismissSuggestions()
+      const token = ++shortLinkToken
+      shortLinkResolving.value = true
+      shortLinkError.value = ''
+      shortLinkCanRetry.value = false
+
+      try {
+        const resolved = await services.link.resolveShort(parsed.url)
+        if (token !== shortLinkToken) return
+        const routeTarget = buildResolvedLinkRoute(resolved)
+        if (!routeTarget) {
+          shortLinkError.value = '该短链指向暂不支持的 B 站页面'
+          shortLinkCanRetry.value = false
+          return
+        }
+        const params = routeTarget.query ? new URLSearchParams(routeTarget.query).toString() : ''
+        navigate(params ? `${routeTarget.path}?${params}` : routeTarget.path)
+      } catch (error) {
+        if (token !== shortLinkToken) return
+        const appError = error instanceof AppError ? error : new AppError('UNEXPECTED_ERROR', true)
+        if (appError.code === 'INVALID_REQUEST') {
+          shortLinkError.value =
+            appError.message && appError.message !== 'INVALID_REQUEST'
+              ? appError.message
+              : '仅支持解析 B 站官方短链'
+          shortLinkCanRetry.value = false
+        } else {
+          shortLinkError.value = '短链已失效或解析超时'
+          shortLinkCanRetry.value = true
+        }
+      } finally {
+        if (token === shortLinkToken) {
+          shortLinkResolving.value = false
+        }
+      }
+    },
     submitForm() {
       if (quickJump.value?.isUrl) {
         actions.openQuickJump()
         return Promise.resolve()
       }
       if (liveQuickJump.value?.isUrl) {
-        dismissSuggestions()
-        navigate(`/live/${liveQuickJump.value.roomId}`)
+        actions.openLiveQuickJump()
         return Promise.resolve()
+      }
+      if (shortLink.value) {
+        return actions.resolveShortLink()
       }
       if (suggestOpen.value && activeSuggestionIndex.value >= 0) {
         const chosen = suggestions.value[activeSuggestionIndex.value]
@@ -261,6 +430,13 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
       if (tab === 'user') {
         if (store.userKeyword !== keyword || store.userStatus === 'idle' || store.userStatus === 'error') {
           return runUsers(false, keyword)
+        }
+        return Promise.resolve()
+      }
+      if (tab === 'bangumi' || tab === 'ft') {
+        const bucket = store.pgcBuckets[tab]
+        if (bucket.keyword !== keyword || bucket.status === 'idle' || bucket.status === 'error') {
+          return runPgc(tab, false, keyword)
         }
         return Promise.resolve()
       }
@@ -350,10 +526,32 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
       if (store.activeTab === 'user') {
         return store.userNextCursor ? runUsers(true) : Promise.resolve()
       }
+      if (store.activeTab === 'bangumi') {
+        return store.pgcBuckets.bangumi.hasMore ? runPgc('bangumi', true) : Promise.resolve()
+      }
+      if (store.activeTab === 'ft') {
+        return store.pgcBuckets.ft.hasMore ? runPgc('ft', true) : Promise.resolve()
+      }
       return store.nextCursor ? runVideos(true) : Promise.resolve()
     },
     openVideo(videoId: string) {
       navigate(`/video/${videoId}`)
+    },
+    openPgc(seasonId: number) {
+      if (!Number.isSafeInteger(seasonId) || seasonId <= 0) return
+      const found =
+        store.pgcBuckets.bangumi.items.find((item) => item.seasonId === seasonId)
+        ?? store.pgcBuckets.ft.items.find((item) => item.seasonId === seasonId)
+      const mediaKey = `ss${seasonId}`
+      if (found) {
+        mediaStore.remember({
+          mediaKey,
+          title: found.title,
+          authorName: found.seasonTypeName || '番剧',
+          coverUrl: found.coverId,
+        })
+      }
+      navigate(`/video/${mediaKey}`)
     },
     openSpace(mid: string) {
       navigate(`/space/${encodeURIComponent(mid)}`)
@@ -376,74 +574,95 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
     onBeforeUnmount(disconnect)
   }
 
-  const vm = computed<SearchPageViewModel>(() => ({
-    query: query.value,
-    quickJump: quickJump.value,
-    activeTab: store.activeTab,
-    order: store.order,
-    duration: store.duration,
-    hasActiveFilters: store.order !== 'totalrank' || store.duration !== 0,
-    showSearchDiscovery: settingsStore.settings.showSearchDiscovery,
-    status: store.status,
-    videos: store.videos
-      .filter((video) => !blocklistStore.isVideoBlocked(video))
-      .map((video) => ({
-      videoId: video.videoId,
-      title: video.title,
-      authorName: video.authorName,
-      authorId: video.authorId ?? undefined,
-      coverUrl: video.coverId,
-      durationLabel: formatDuration(video.durationMs),
-      playCountLabel: formatCount(video.plays),
-      danmakuLabel: typeof video.danmakuCount === 'number' && video.danmakuCount > 0
-        ? formatCount(video.danmakuCount)
-        : undefined,
-      rcmdReason: video.rcmdReason ?? undefined,
-      tone: video.tone,
-    })),
-    totalLabel: store.total ? `${store.total} 个结果` : '',
-    hasMore: Boolean(store.nextCursor),
-    errorCode: store.errorCode,
-    canRetry: store.canRetry,
-    userStatus: store.userStatus,
-    users: store.users
-      .filter((user) => !blocklistStore.isUpBlocked(user.mid))
-      .map((user) => ({
-      mid: user.mid,
-      name: user.name,
-      avatarUrl: user.avatarId,
-      initial: (user.name.trim()[0] ?? 'U').toUpperCase(),
-      sign: user.sign.trim() || '暂无简介',
-      level: user.level,
-      fansLabel: formatCount(user.fans),
-      videosLabel: formatCount(user.videos),
-      officialDesc: user.officialDesc,
-      isLive: user.isLive,
-      isFollowing: user.isFollowing,
-    })),
-    userTotalLabel: store.userTotal ? `${store.userTotal} 位 UP 主` : '',
-    userHasMore: Boolean(store.userNextCursor),
-    userErrorCode: store.userErrorCode,
-    userCanRetry: store.userCanRetry,
-    followPendingMid: followPendingMid.value,
-    followError: followError.value,
-    followRequiresLogin: followRequiresLogin.value,
-    searchHistory: historyStore.searchHistory,
-    hotSearch: historyStore.hotSearch,
-    suggestions: suggestions.value,
-    suggestOpen: suggestOpen.value,
-    activeSuggestionIndex: activeSuggestionIndex.value,
-  }))
+  const vm = computed<SearchPageViewModel>(() => {
+    const bangumiBucket = store.pgcBuckets.bangumi
+    const ftBucket = store.pgcBuckets.ft
+    return {
+      query: query.value,
+      quickJump: quickJump.value,
+      liveQuickJump: liveQuickJump.value,
+      shortLink: shortLink.value,
+      shortLinkResolving: shortLinkResolving.value,
+      shortLinkError: shortLinkError.value,
+      shortLinkCanRetry: shortLinkCanRetry.value,
+      activeTab: store.activeTab,
+      order: store.order,
+      duration: store.duration,
+      hasActiveFilters: store.order !== 'totalrank' || store.duration !== 0,
+      showSearchDiscovery: settingsStore.settings.showSearchDiscovery,
+      status: store.status,
+      videos: store.videos
+        .filter((video) => !blocklistStore.isVideoBlocked(video))
+        .map((video) => ({
+          videoId: video.videoId,
+          title: video.title,
+          authorName: video.authorName,
+          authorId: video.authorId ?? undefined,
+          coverUrl: video.coverId,
+          durationLabel: formatDuration(video.durationMs),
+          playCountLabel: formatCount(video.plays),
+          danmakuLabel: typeof video.danmakuCount === 'number' && video.danmakuCount > 0
+            ? formatCount(video.danmakuCount)
+            : undefined,
+          rcmdReason: video.rcmdReason ?? undefined,
+          tone: video.tone,
+        })),
+      totalLabel: store.total ? `${store.total} 个结果` : '',
+      hasMore: Boolean(store.nextCursor),
+      errorCode: store.errorCode,
+      canRetry: store.canRetry,
+      bangumiStatus: bangumiBucket.status,
+      bangumiItems: bangumiBucket.items.map(mapPgcCard),
+      bangumiTotalLabel: bangumiBucket.total ? `${bangumiBucket.total} 部番剧` : '',
+      bangumiHasMore: bangumiBucket.hasMore,
+      bangumiErrorCode: bangumiBucket.errorCode,
+      bangumiCanRetry: bangumiBucket.canRetry,
+      ftStatus: ftBucket.status,
+      ftItems: ftBucket.items.map(mapPgcCard),
+      ftTotalLabel: ftBucket.total ? `${ftBucket.total} 部影视` : '',
+      ftHasMore: ftBucket.hasMore,
+      ftErrorCode: ftBucket.errorCode,
+      ftCanRetry: ftBucket.canRetry,
+      userStatus: store.userStatus,
+      users: store.users
+        .filter((user) => !blocklistStore.isUpBlocked(user.mid))
+        .map((user) => ({
+          mid: user.mid,
+          name: user.name,
+          avatarUrl: user.avatarId,
+          initial: (user.name.trim()[0] ?? 'U').toUpperCase(),
+          sign: user.sign.trim() || '暂无简介',
+          level: user.level,
+          fansLabel: formatCount(user.fans),
+          videosLabel: formatCount(user.videos),
+          officialDesc: user.officialDesc,
+          isLive: user.isLive,
+          isFollowing: user.isFollowing,
+        })),
+      userTotalLabel: store.userTotal ? `${store.userTotal} 位 UP 主` : '',
+      userHasMore: Boolean(store.userNextCursor),
+      userErrorCode: store.userErrorCode,
+      userCanRetry: store.userCanRetry,
+      followPendingMid: followPendingMid.value,
+      followError: followError.value,
+      followRequiresLogin: followRequiresLogin.value,
+      searchHistory: historyStore.searchHistory,
+      hotSearch: historyStore.hotSearch,
+      suggestions: suggestions.value,
+      suggestOpen: suggestOpen.value,
+      activeSuggestionIndex: activeSuggestionIndex.value,
+    }
+  })
 
   return { vm, actions }
 }
 
-function formatDuration(value: number): string {
-  const minutes = Math.floor(value / 60_000)
-  return `${String(minutes).padStart(2, '0')}:${String(Math.floor(value % 60_000 / 1_000)).padStart(2, '0')}`
+function formatDuration(value: number) {
+  const seconds = Math.floor(value / 1_000)
+  return `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`
 }
 
-function formatCount(value: number): string {
+function formatCount(value: number) {
   if (!Number.isFinite(value) || value < 0) return '0'
   if (value >= 100_000_000) return `${(value / 100_000_000).toFixed(1)}亿`
   if (value >= 10_000) return `${(value / 10_000).toFixed(1)}万`

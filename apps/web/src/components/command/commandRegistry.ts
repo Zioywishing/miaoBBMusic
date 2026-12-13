@@ -1,6 +1,11 @@
 import type { SleepTimerMode, SleepTimerPreset } from '@/stores/sleepTimer'
 import type { ThemeMode } from '@/types/app'
-import { buildVideoJumpRoute, parseBilibiliLiveInput, parseBilibiliVideoInput } from '@/utils/bilibiliUrl'
+import {
+  buildVideoJumpRoute,
+  parseBilibiliLiveInput,
+  parseBilibiliShortLinkInput,
+  parseBilibiliVideoInput,
+} from '@/utils/bilibiliUrl'
 
 export type CommandGroupId = 'jump' | 'search' | 'navigation' | 'playback' | 'appearance'
 
@@ -30,6 +35,7 @@ export type CommandIconKey =
   | 'bell'
   | 'tv'
   | 'download'
+  | 'link'
 
 export interface CommandItem {
   id: string
@@ -40,6 +46,8 @@ export interface CommandItem {
   icon: CommandIconKey
   hint?: string
   active?: boolean
+  keepOpen?: boolean
+  busy?: boolean
   run: () => void | Promise<void>
 }
 
@@ -71,6 +79,8 @@ export interface CommandContext {
   openShortcuts?: () => void
   activeAudioNodeCount?: number
   bypassAudioChain?: () => void | Promise<void>
+  shortLinkResolving?: boolean
+  resolveShortLink?: (url: string) => void | Promise<void>
 }
 
 export interface CommandGroup {
@@ -84,6 +94,7 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
   const trimmed = ctx.query.trim()
   const parsedVideo = trimmed ? parseBilibiliVideoInput(trimmed) : null
   const parsedLive = !parsedVideo && trimmed ? parseBilibiliLiveInput(trimmed) : null
+  const parsedShortLink = !parsedVideo && !parsedLive && trimmed ? parseBilibiliShortLinkInput(trimmed) : null
 
   if (parsedVideo) {
     items.push({
@@ -106,6 +117,19 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
       icon: 'tv',
       hint: 'Enter 直达',
       run: () => ctx.navigate(`/live/${parsedLive.roomId}`),
+    })
+  } else if (parsedShortLink) {
+    items.push({
+      id: 'jump:bilibili-short-link',
+      group: 'jump',
+      groupLabel: '直达短链',
+      title: ctx.shortLinkResolving ? '正在解析 B 站短链…' : parsedShortLink.label,
+      keywords: ['b23', 'b23.tv', 'bili2233', '短链', trimmed],
+      icon: 'link',
+      hint: ctx.shortLinkResolving ? '解析中' : 'Enter 直达',
+      keepOpen: true,
+      busy: Boolean(ctx.shortLinkResolving),
+      run: () => ctx.resolveShortLink?.(parsedShortLink.url),
     })
   }
 
@@ -204,6 +228,15 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
       keywords: ['watch', 'later', 'toview', '稍后再看', '待看'],
       icon: 'clock',
       run: () => ctx.navigate({ path: '/favorites', query: { tab: 'watch-later' } }),
+    },
+    {
+      id: 'nav:pgc-follow',
+      group: 'navigation',
+      groupLabel: '页面',
+      title: '前往追番追剧',
+      keywords: ['pgc', 'bangumi', 'anime', 'cinema', 'follow', '追番', '追剧', '番剧', '影视', '纪录片'],
+      icon: 'tv',
+      run: () => ctx.navigate({ path: '/favorites', query: { tab: 'pgc-follow' } }),
     },
     {
       id: 'nav:messages',

@@ -10,7 +10,8 @@ export type MobileNavPosition = 'auto' | 'bottom' | 'top'
 export type PracticeStudioTab = 'plugins' | 'loop' | 'lyrics' | 'sleep'
 export type PreferredVideoQuality = 'auto' | '2160p' | '1080p60' | '1080p' | '720p' | '480p'
 export type PreferredAudioQuality = 'auto' | 'flac' | 'high' | 'standard'
-export type SearchTab = 'video' | 'user'
+export type SearchTab = 'video' | 'bangumi' | 'ft' | 'user'
+export type SearchPgcType = 'media_bangumi' | 'media_ft'
 export type SearchOrder = 'totalrank' | 'click' | 'pubdate' | 'dm' | 'stow'
 export type SearchVideoOrder = SearchOrder
 export type SearchDuration = 0 | 1 | 2 | 3 | 4
@@ -173,6 +174,47 @@ export interface SearchUsersPageModel {
   total: number
   nextCursor: string
   hasMore: boolean
+}
+
+export interface SearchPgcItem {
+  seasonId: number
+  mediaId: number
+  title: string
+  orgTitle: string
+  coverId: string
+  seasonType: number
+  seasonTypeName: string
+  areas: string
+  styles: string[]
+  pubtime: number
+  indexShow: string
+  epCount: number
+  score: string | null
+  scoreUsers: number
+  desc: string
+  badge: string | null
+}
+
+export interface SearchPgcPage {
+  searchType: SearchPgcType
+  items: SearchPgcItem[]
+  page: number
+  total: number
+  hasMore: boolean
+}
+
+export type ResolvedShortLinkKind = 'video' | 'pgc' | 'live' | 'space' | 'unsupported'
+
+export interface ResolvedShortLink {
+  resolvedUrl: string
+  targetKind: ResolvedShortLinkKind
+  videoId?: string | null
+  epId?: number | null
+  seasonId?: number | null
+  roomId?: number | null
+  mid?: string | null
+  page?: number | null
+  startSeconds?: number | null
 }
 
 export interface FavoriteTreeNode {

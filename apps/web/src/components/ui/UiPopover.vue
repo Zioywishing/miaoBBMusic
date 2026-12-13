@@ -174,12 +174,33 @@ function onResize() {
 }
 
 let openListenersAttached = false
+let attachedHostDialog: HTMLDialogElement | null = null
+
+function onEscape(event: KeyboardEvent) {
+  if (!open.value || event.key !== 'Escape') return
+  event.preventDefault()
+  event.stopImmediatePropagation()
+  if (attachedHostDialog) {
+    attachedHostDialog.dataset.popoverEscTs = String(Date.now())
+  }
+  close(true)
+}
+
+function onDialogCancel(event: Event) {
+  if (!open.value) return
+  event.preventDefault()
+  event.stopImmediatePropagation()
+  close(true)
+}
 
 function attachOpenListeners() {
   if (openListenersAttached || typeof window === 'undefined') return
   openListenersAttached = true
   document.addEventListener('scroll', onScroll, { capture: true, passive: true })
   window.addEventListener('resize', onResize, { passive: true })
+  window.addEventListener('keydown', onEscape, { capture: true })
+  attachedHostDialog = root.value?.closest('dialog') ?? null
+  attachedHostDialog?.addEventListener('cancel', onDialogCancel, { capture: true })
 }
 
 function detachOpenListeners() {
@@ -187,6 +208,42 @@ function detachOpenListeners() {
   openListenersAttached = false
   document.removeEventListener('scroll', onScroll, { capture: true })
   window.removeEventListener('resize', onResize)
+  window.removeEventListener('keydown', onEscape, { capture: true })
+  attachedHostDialog?.removeEventListener('cancel', onDialogCancel, { capture: true })
+  attachedHostDialog = null
+}
+
+let repositionRafId: number | null = null
+let repositionTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearPendingReposition() {
+  if (repositionRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(repositionRafId)
+    repositionRafId = null
+  }
+  if (repositionTimer !== null) {
+    clearTimeout(repositionTimer)
+    repositionTimer = null
+  }
+}
+
+function reposition() {
+  if (!open.value) return
+  updatePosition()
+}
+
+function scheduleReposition() {
+  clearPendingReposition()
+  if (typeof requestAnimationFrame === 'function') {
+    repositionRafId = requestAnimationFrame(() => {
+      repositionRafId = null
+      if (open.value) updatePosition()
+    })
+  }
+  repositionTimer = setTimeout(() => {
+    repositionTimer = null
+    if (open.value) updatePosition()
+  }, 80)
 }
 
 watch(open, (isOpen) => {
@@ -194,20 +251,27 @@ watch(open, (isOpen) => {
     attachOpenListeners()
     void nextTick(() => {
       updatePosition()
+      scheduleReposition()
     })
   } else {
+    clearPendingReposition()
     detachOpenListeners()
   }
+})
+
+defineExpose({
+  reposition,
 })
 
 onMounted(() => document.addEventListener('pointerdown', outside))
 onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', outside)
+  clearPendingReposition()
   detachOpenListeners()
 })
 </script>
 <template>
-  <div ref="root" class="ui-popover" @keydown.esc.stop.prevent="close(true)">
+  <div ref="root" class="ui-popover">
     <button
       ref="triggerRef"
       type="button"

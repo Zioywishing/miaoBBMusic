@@ -5,9 +5,11 @@ import PageFrame from '@/components/app-shell/PageFrame.vue'
 import { EditorialTabs } from '@/components/ui'
 import CloudFavoritesView from '@/pages/favorites/components/CloudFavoritesView.vue'
 import FavoritesPageView from '@/pages/favorites/components/FavoritesPageView.vue'
+import PgcFollowView from '@/pages/favorites/components/PgcFollowView.vue'
 import WatchLaterView from '@/pages/favorites/components/WatchLaterView.vue'
 import { useCloudFavoritesPage } from '@/pages/favorites/hooks/useCloudFavoritesPage'
 import { useFavoritesPage } from '@/pages/favorites/hooks/useFavoritesPage'
+import { usePgcFollowPage } from '@/pages/favorites/hooks/usePgcFollowPage'
 import { useWatchLaterPage } from '@/pages/favorites/hooks/useWatchLaterPage'
 import type { FavoritesTab } from '@/pages/favorites/types'
 import { useServices } from '@/services/context'
@@ -16,13 +18,15 @@ defineOptions({ name: 'FavoritesPage' })
 
 const FAVORITES_TABS = [
   { value: 'local', label: '本地收藏' },
-  { value: 'cloud', label: 'B 站收藏夹' },
+  { value: 'cloud', label: 'B 站收藏' },
   { value: 'watch-later', label: '稍后再看' },
+  { value: 'pgc-follow', label: '追番追剧' },
 ]
 
 function parseTab(raw: unknown): FavoritesTab {
   if (raw === 'cloud') return 'cloud'
   if (raw === 'watch-later') return 'watch-later'
+  if (raw === 'pgc-follow' || raw === 'bangumi') return 'pgc-follow'
   return 'local'
 }
 
@@ -38,6 +42,9 @@ const cloud = useCloudFavoritesPage(services, (path) => {
   void router.push(path)
 })
 const watchLater = useWatchLaterPage(services, (path) => {
+  void router.push(path)
+})
+const pgcFollow = usePgcFollowPage(services, (path) => {
   void router.push(path)
 })
 
@@ -72,6 +79,8 @@ watch(
       void cloud.actions.loadFolders()
     } else if (tab === 'watch-later') {
       void watchLater.actions.load()
+    } else if (tab === 'pgc-follow') {
+      void pgcFollow.actions.ensureLoaded()
     }
   },
   { immediate: true },
@@ -92,6 +101,8 @@ onActivated(() => {
     void cloud.actions.loadFolders()
   } else if (activeTab.value === 'watch-later') {
     void watchLater.actions.load()
+  } else if (activeTab.value === 'pgc-follow') {
+    void pgcFollow.actions.ensureLoaded()
   }
 })
 
@@ -102,6 +113,7 @@ onDeactivated(() => {
   cloud.actions.closeDialogs()
   cloud.actions.clearNotice()
   watchLater.actions.clearNotice()
+  pgcFollow.actions.clearNotice()
 })
 </script>
 
@@ -202,6 +214,19 @@ onDeactivated(() => {
         @retry="watchLater.actions.retry"
         @go-login="watchLater.actions.goLogin"
       />
+
+      <PgcFollowView
+        v-if="activeTab === 'pgc-follow'"
+        :model="pgcFollow.vm.value"
+        :refresh-handler="pgcFollow.actions.refresh"
+        @select-type="pgcFollow.actions.selectType"
+        @open-season="pgcFollow.actions.openSeason"
+        @unfollow="pgcFollow.actions.unfollow"
+        @load-more="pgcFollow.actions.loadMore"
+        @retry="pgcFollow.actions.retry"
+        @go-discover="pgcFollow.actions.goDiscover"
+        @go-login="pgcFollow.actions.goLogin"
+      />
     </div>
   </PageFrame>
 </template>
@@ -217,9 +242,41 @@ onDeactivated(() => {
   display: flex;
   align-items: center;
   min-width: 0;
+  max-width: 100%;
 }
 
 .favorites-tabs {
   max-width: 100%;
+}
+
+@media (max-width: 420px) {
+  .favorites-tabs-bar :deep(.editorial-tabs.is-pill) {
+    gap: 0.15rem;
+    width: 100%;
+  }
+
+  .favorites-tabs-bar :deep(.editorial-tabs.is-pill .editorial-tab) {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 2.25rem;
+    padding: 0 0.4rem;
+    font-size: 0.78rem;
+  }
+}
+
+@media (max-width: 360px) {
+  .favorites-tabs-bar :deep(.editorial-tabs.is-pill) {
+    gap: 0.1rem;
+    padding: 0.15rem 0;
+    width: 100%;
+  }
+
+  .favorites-tabs-bar :deep(.editorial-tabs.is-pill .editorial-tab) {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 2.25rem;
+    padding: 0 0.18rem;
+    font-size: 0.72rem;
+  }
 }
 </style>

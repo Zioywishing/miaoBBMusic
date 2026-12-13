@@ -5,8 +5,14 @@ import PageFrame from '@/components/app-shell/PageFrame.vue'
 import SearchPageView from '@/pages/search/components/SearchPageView.vue'
 import { useSearchPage } from '@/pages/search/hooks/useSearchPage'
 import { useServices } from '@/services/context'
+import type { SearchTab } from '@/types/app'
 
 defineOptions({ name: 'SearchPage' })
+
+function parseSearchTabQuery(raw: unknown): SearchTab | '' {
+  if (raw === 'video' || raw === 'bangumi' || raw === 'ft' || raw === 'user') return raw
+  return ''
+}
 
 const route = useRoute()
 const router = useRouter()
@@ -17,7 +23,7 @@ let lastAppliedQueryKey = ''
 function applyRouteQuery() {
   if (route.path !== '/search') return
   const rawQ = typeof route.query.q === 'string' ? route.query.q.trim() : ''
-  const rawTab = route.query.tab === 'user' ? 'user' : route.query.tab === 'video' ? 'video' : ''
+  const rawTab = parseSearchTabQuery(route.query.tab)
   if (!rawQ && !rawTab) return
   const key = `${rawTab}|${rawQ}`
   if (key === lastAppliedQueryKey) return
@@ -45,7 +51,14 @@ let firstActivation = true
 onActivated(() => {
   if (firstActivation) { firstActivation = false; return }
   applyRouteQuery()
-  if (vm.value.status === 'idle' && vm.value.userStatus === 'idle') void actions.loadMeta()
+  if (
+    vm.value.status === 'idle'
+    && vm.value.bangumiStatus === 'idle'
+    && vm.value.ftStatus === 'idle'
+    && vm.value.userStatus === 'idle'
+  ) {
+    void actions.loadMeta()
+  }
 })
 </script>
 
@@ -62,7 +75,10 @@ onActivated(() => {
       @duration-change="actions.setDuration"
       @reset-filters="actions.resetFilters"
       @open-video="actions.openVideo"
+      @open-pgc="actions.openPgc"
       @open-quick-jump="actions.openQuickJump"
+      @open-live-jump="actions.openLiveQuickJump"
+      @resolve-short-link="actions.resolveShortLink"
       @open-space="actions.openSpace"
       @toggle-follow-user="actions.toggleFollowUser"
       @go-login="actions.goLogin"

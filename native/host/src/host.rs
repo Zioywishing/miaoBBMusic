@@ -342,7 +342,7 @@ impl NativeHost {
                 "capabilities": [
                     "auth", "search", "favorites", "settings", "plugins",
                     "web-media-pipeline", "feed", "comments", "danmaku", "space", "history",
-                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist", "rankings-14", "live-rooms", "cloud-heartbeat", "offline-downloads", "pgc-playback", "cloud-favorites-crud", "player-gestures"
+                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist", "rankings-14", "live-rooms", "cloud-heartbeat", "offline-downloads", "pgc-playback", "cloud-favorites-crud", "player-gestures", "pgc-search", "short-link-resolve", "pgc-follow-list", "dynamic-comments"
                 ],
             })),
             "app.getBootstrapSnapshot" => self.bootstrap(),
@@ -353,6 +353,8 @@ impl NativeHost {
             "auth.logout" => self.logout(),
             "search.videos" => self.search(&payload).await,
             "search.users" => self.search_users(&payload).await,
+            "search.pgc" => self.search_pgc(&payload).await,
+            "link.resolveShort" => self.resolve_short_link(&payload).await,
             "search.hot" => self.search_hot().await,
             "search.suggest" => self.search_suggest(&payload).await,
             "search.history.list" => self.search_history_list(),
@@ -395,6 +397,7 @@ impl NativeHost {
             "danmaku.list" => self.danmaku_list(&payload).await,
             "danmaku.send" | "danmaku.post" => self.danmaku_send(&payload).await,
             "pgc.follow" => self.pgc_follow(&payload).await,
+            "pgc.followList" => self.pgc_follow_list(&payload).await,
             "cloudFavorites.folders" | "fav.cloud.folders" => self.cloud_favorites_folders(&payload).await,
             "cloudFavorites.resources" | "fav.cloud.resources" => self.cloud_favorites_resources(&payload).await,
             "cloudFavorites.deal" | "fav.cloud.deal" => self.cloud_favorites_deal(&payload).await,
@@ -814,6 +817,120 @@ impl NativeHost {
             "seasonId": season_id,
             "following": following,
         }))
+    }
+
+    async fn pgc_follow_list(&self, payload: &Value) -> Result<Value, HostError> {
+        let mid = self.resolve_cloud_mid(payload).await?;
+        let follow_type = optional_u64_field(payload, "followType")
+            .or_else(|| optional_u64_field(payload, "type"))
+            .unwrap_or(1);
+        if !matches!(follow_type, 1 | 2) {
+            return Err(HostError::InvalidInput(
+                "followType 仅支持 1（追番）或 2（追剧）".into(),
+            ));
+        }
+        let page = optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32;
+        let page_size = optional_u64_field(payload, "pageSize")
+            .unwrap_or(15)
+            .clamp(1, 30) as u32;
+        let result = self
+            .source
+            .pgc_follow_list(&mid, follow_type as u8, page, page_size)
+            .await?;
+        let items: Vec<Value> = result
+            .items
+            .into_iter()
+            .map(|item| {
+                let cover = self.proxy_image(&item.cover_url);
+                json!({
+                    "seasonId": item.season_id,
+                    "mediaId": item.media_id,
+                    "title": item.title,
+                    "coverResourceId": cover,
+                    "seasonType": item.season_type,
+                    "seasonTypeName": item.season_type_name,
+                    "areas": item.areas,
+                    "badge": item.badge,
+                    "isFinish": item.is_finish,
+                    "totalCount": item.total_count,
+                    "indexShow": item.index_show,
+                    "progress": item.progress,
+                    "firstEpId": item.first_ep_id,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "followType": result.follow_type,
+            "items": items,
+            "page": result.page,
+            "pageSize": result.page_size,
+            "total": result.total,
+            "hasMore": result.has_more,
+        }))
+    }
+
+    async fn search_pgc(&self, payload: &Value) -> Result<Value, HostError> {
+        let keyword = payload
+            .get("keyword")
+            .or_else(|| payload.get("query"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let raw_type = payload
+            .get("searchType")
+            .or_else(|| payload.get("search_type"))
+            .and_then(Value::as_str)
+            .unwrap_or("media_bangumi")
+            .trim();
+        let search_type = match raw_type {
+            "media_bangumi" | "bangumi" => "media_bangumi",
+            "media_ft" | "ft" => "media_ft",
+            _ => {
+                return Err(HostError::InvalidInput(
+                    "searchType 仅支持 media_bangumi 或 media_ft".into(),
+                ));
+            }
+        };
+        let page = optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32;
+        let result = self.source.search_pgc(keyword, search_type, page).await?;
+        let items: Vec<Value> = result
+            .items
+            .into_iter()
+            .map(|item| {
+                let cover = self.proxy_image(&item.cover_url);
+                json!({
+                    "seasonId": item.season_id,
+                    "mediaId": item.media_id,
+                    "title": item.title,
+                    "orgTitle": item.org_title,
+                    "coverResourceId": cover,
+                    "seasonType": item.season_type,
+                    "seasonTypeName": item.season_type_name,
+                    "areas": item.areas,
+                    "styles": item.styles,
+                    "pubtime": item.pubtime,
+                    "indexShow": item.index_show,
+                    "epCount": item.ep_count,
+                    "score": item.score,
+                    "scoreUsers": item.score_users,
+                    "desc": item.desc,
+                    "badge": item.badge,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "searchType": result.search_type,
+            "items": items,
+            "page": result.page,
+            "total": result.total,
+            "hasMore": result.has_more,
+        }))
+    }
+
+    async fn resolve_short_link(&self, payload: &Value) -> Result<Value, HostError> {
+        let url = string_field(payload, "url")?.trim();
+        let resolved = self.source.resolve_short_link(url).await?;
+        serde_json::to_value(resolved).map_err(HostError::InvalidRequest)
     }
 
     async fn cloud_favorites_folders(&self, payload: &Value) -> Result<Value, HostError> {
@@ -1438,13 +1555,50 @@ impl NativeHost {
         }))
     }
 
+    async fn resolve_comment_target(&self, payload: &Value) -> Result<(u64, u32), HostError> {
+        let reply_type = optional_u64_field(payload, "replyType")
+            .or_else(|| optional_u64_field(payload, "type"))
+            .unwrap_or(1);
+        if !(1..=64).contains(&reply_type) {
+            return Err(HostError::InvalidInput(format!(
+                "无效的评论区类型 replyType: {reply_type}"
+            )));
+        }
+        let reply_type = reply_type as u32;
+        if let Some(raw_oid_str) = payload.get("oidStr").and_then(Value::as_str) {
+            let trimmed = raw_oid_str.trim();
+            if !trimmed.is_empty() {
+                let parsed = trimmed
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| HostError::InvalidInput("无效的评论对象 oidStr".into()))?;
+                return Ok((parsed, reply_type));
+            }
+        }
+        if let Some(oid) = optional_u64_field(payload, "oid").filter(|&v| v > 0) {
+            return Ok((oid, reply_type));
+        }
+        if reply_type == 1 {
+            let aid = self.resolve_aid(payload).await?;
+            return Ok((aid, 1));
+        }
+        Err(HostError::InvalidPayload)
+    }
+
     async fn comments_delete(&self, payload: &Value) -> Result<Value, HostError> {
-        let aid = self.resolve_aid(payload).await?;
+        let (oid, reply_type) = self.resolve_comment_target(payload).await?;
         let rpid = optional_u64_field(payload, "rpid")
             .filter(|&value| value > 0)
             .ok_or(HostError::InvalidPayload)?;
-        self.source.delete_comment(aid, rpid).await?;
-        Ok(json!({ "aid": aid, "rpid": rpid, "deleted": true }))
+        self.source.delete_comment_typed(oid, reply_type, rpid).await?;
+        Ok(json!({
+            "aid": oid,
+            "oidStr": oid.to_string(),
+            "replyType": reply_type,
+            "rpid": rpid,
+            "deleted": true,
+        }))
     }
 
     async fn following_feed(&self, payload: &Value) -> Result<Value, HostError> {
@@ -1534,6 +1688,8 @@ impl NativeHost {
                     like_count: 0,
                     liked: false,
                     orig: None,
+                    comment_id_str: entry.summary.aid.filter(|&a| a > 0).map(|a| a.to_string()),
+                    comment_type: entry.summary.aid.filter(|&a| a > 0).map(|_| 1),
                 };
                 self.dynamic_item_dto(&synth)
             })
@@ -2029,16 +2185,26 @@ impl NativeHost {
     }
 
     async fn comments_list(&self, payload: &Value) -> Result<Value, HostError> {
-        let aid = self.resolve_aid(payload).await?;
+        let (oid, reply_type) = self.resolve_comment_target(payload).await?;
         let sort = payload
             .get("sort")
             .and_then(Value::as_str)
             .unwrap_or("hot");
         let next = optional_u64_field(payload, "next").unwrap_or(0);
         let offset = payload.get("offset").and_then(Value::as_str);
-        let page = self.source.comments_main(aid, sort, next, offset).await?;
+        let page = self
+            .source
+            .comments_main_typed(oid, reply_type, sort, next, offset)
+            .await?;
+        let oid_str = if page.oid_str.is_empty() {
+            oid.to_string()
+        } else {
+            page.oid_str.clone()
+        };
         Ok(json!({
             "aid": page.aid,
+            "oidStr": oid_str,
+            "replyType": if page.reply_type == 0 { reply_type } else { page.reply_type },
             "total": page.total,
             "next": page.next,
             "nextOffset": page.next_offset,
@@ -2049,7 +2215,7 @@ impl NativeHost {
     }
 
     async fn comments_replies(&self, payload: &Value) -> Result<Value, HostError> {
-        let aid = self.resolve_aid(payload).await?;
+        let (oid, reply_type) = self.resolve_comment_target(payload).await?;
         let root = optional_u64_field(payload, "root")
             .filter(|&value| value > 0)
             .ok_or(HostError::InvalidPayload)?;
@@ -2059,10 +2225,12 @@ impl NativeHost {
             .clamp(1, 50) as u32;
         let result = self
             .source
-            .comments_replies(aid, root, page, page_size)
+            .comments_replies_typed(oid, reply_type, root, page, page_size)
             .await?;
         Ok(json!({
             "aid": result.aid,
+            "oidStr": oid.to_string(),
+            "replyType": reply_type,
             "root": result.root.as_ref().map(|item| self.comment_item_dto(item)),
             "items": result.items.iter().map(|item| self.comment_item_dto(item)).collect::<Vec<_>>(),
             "page": result.page,
@@ -2073,7 +2241,7 @@ impl NativeHost {
     }
 
     async fn comments_post(&self, payload: &Value) -> Result<Value, HostError> {
-        let aid = self.resolve_aid(payload).await?;
+        let (oid, reply_type) = self.resolve_comment_target(payload).await?;
         let message = string_field(payload, "message")?;
         if message.trim().is_empty() {
             return Err(HostError::InvalidPayload);
@@ -2082,13 +2250,17 @@ impl NativeHost {
         let parent = optional_u64_field(payload, "parent");
         let comment = self
             .source
-            .post_comment(aid, message, root, parent)
+            .post_comment_typed(oid, reply_type, message, root, parent)
             .await?;
-        Ok(json!({ "comment": self.comment_item_dto(&comment) }))
+        Ok(json!({
+            "comment": self.comment_item_dto(&comment),
+            "oidStr": oid.to_string(),
+            "replyType": reply_type,
+        }))
     }
 
     async fn comments_like(&self, payload: &Value) -> Result<Value, HostError> {
-        let aid = self.resolve_aid(payload).await?;
+        let (oid, reply_type) = self.resolve_comment_target(payload).await?;
         let rpid = optional_u64_field(payload, "rpid")
             .filter(|&value| value > 0)
             .ok_or(HostError::InvalidPayload)?;
@@ -2096,8 +2268,15 @@ impl NativeHost {
             .get("liked")
             .and_then(Value::as_bool)
             .ok_or(HostError::InvalidPayload)?;
-        self.source.like_comment(aid, rpid, liked).await?;
-        Ok(json!({ "rpid": rpid, "liked": liked }))
+        self.source
+            .like_comment_typed(oid, reply_type, rpid, liked)
+            .await?;
+        Ok(json!({
+            "rpid": rpid,
+            "liked": liked,
+            "oidStr": oid.to_string(),
+            "replyType": reply_type,
+        }))
     }
 
     async fn video_interact(&self, payload: &Value) -> Result<Value, HostError> {
@@ -2423,6 +2602,8 @@ impl NativeHost {
             "likeCount": item.like_count,
             "liked": item.liked,
             "orig": orig,
+            "commentIdStr": item.comment_id_str,
+            "commentType": item.comment_type,
         }))
     }
 
@@ -4126,7 +4307,7 @@ fn error_dto(error:&HostError)->HybridErrorDto {
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36703, .. }))=>("RATE_LIMITED","rate_limit",true,Some("retry")),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36704, .. }))=>("DANMAKU_DISABLED","validation",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36701 | 36702, .. }))=>("INVALID_REQUEST","validation",false,None),
-        HostError::Source(SourceError::Bilibili(BilibiliError::InvalidSubtitleUrl))=>("INVALID_REQUEST","validation",false,None),
+        HostError::Source(SourceError::Bilibili(BilibiliError::InvalidSubtitleUrl | BilibiliError::InvalidShortLink(_) | BilibiliError::InvalidInput(_)))=> ("INVALID_REQUEST","validation",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { message, .. })) if message.starts_with("PLAYBACK_CHEESE_UNSUPPORTED")=>("PLAYBACK_CHEESE_UNSUPPORTED","playback",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { message, .. })) if message.starts_with("PLAYBACK_PGC_UNSUPPORTED")=>("PLAYBACK_PGC_UNSUPPORTED","playback",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { message, .. })) if message.starts_with("PLAYBACK_VIP_OR_CHARGING_REQUIRED")=>("PLAYBACK_VIP_OR_CHARGING_REQUIRED","playback",false,None),

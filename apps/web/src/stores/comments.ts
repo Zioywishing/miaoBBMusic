@@ -9,6 +9,22 @@ import type {
 
 export const MAX_CACHED_COMMENT_VIDEOS = 20
 
+export function buildCommentCacheKey(
+  videoId: string,
+  oid?: string | null,
+  replyType?: number | null,
+): string {
+  const normalizedOid = oid?.trim() ?? ''
+  const typeNum =
+    typeof replyType === 'number' && Number.isFinite(replyType) && replyType > 0
+      ? Math.floor(replyType)
+      : 1
+  if (normalizedOid && typeNum !== 1) {
+    return `dyn:${typeNum}:${normalizedOid}`
+  }
+  return videoId
+}
+
 export type CommentsStatus = 'idle' | 'loading' | 'ready' | 'empty' | 'error'
 
 export interface CommentRemovalSnapshot {
@@ -35,6 +51,8 @@ export interface SubRepliesState {
 
 export interface VideoCommentsState {
   aid: number
+  oidStr: string | null
+  replyType: number
   sort: CommentSort
   total: number
   pinned: CommentModel | null
@@ -70,6 +88,8 @@ function freezeRawList(items: CommentModel[]): CommentModel[] {
 function createVideoComments(sort: CommentSort = 'hot'): VideoCommentsState {
   return {
     aid: 0,
+    oidStr: null,
+    replyType: 1,
     sort,
     total: 0,
     pinned: null,
@@ -218,6 +238,12 @@ export const useCommentsStore = defineStore('comments', {
     complete(videoId: string, page: CommentsPageModel, append = false) {
       const state = this.ensure(videoId)
       state.aid = page.aid
+      if (typeof page.oidStr === 'string' && page.oidStr.trim()) {
+        state.oidStr = page.oidStr.trim()
+      }
+      if (typeof page.replyType === 'number' && Number.isFinite(page.replyType) && page.replyType > 0) {
+        state.replyType = Math.floor(page.replyType)
+      }
       state.total = page.total
       if (!append) {
         state.pinned = page.pinned ? freezeRawComment(page.pinned) : null

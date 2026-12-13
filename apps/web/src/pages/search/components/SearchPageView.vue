@@ -1,16 +1,19 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { ArrowRight, ArrowUpRight, Clock, Flame, RotateCcw, Search, X } from '@lucide/vue'
+import { ArrowRight, ArrowUpRight, Clock, Flame, Link2, RotateCcw, Search, Tv, X } from '@lucide/vue'
 import VideoTile from '@/components/media/VideoTile.vue'
 import { EditorialTabs, UiButton, UiIconButton, UiSkeleton, UiSpinner, UiTextField } from '@/components/ui'
 import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
+import SearchPgcCard from '@/pages/search/components/SearchPgcCard.vue'
 import SearchUserCard from '@/pages/search/components/SearchUserCard.vue'
 import type { SearchPageViewModel } from '@/pages/search/types'
 import type { SearchDuration, SearchOrder, SearchTab } from '@/types/app'
-import { parseBilibiliLiveInput } from '@/utils/bilibiliUrl'
+import { parseBilibiliLiveInput, parseBilibiliShortLinkInput } from '@/utils/bilibiliUrl'
 
 const SEARCH_TABS = [
   { value: 'video', label: '视频' },
+  { value: 'bangumi', label: '番剧' },
+  { value: 'ft', label: '影视' },
   { value: 'user', label: 'UP 主' },
 ]
 
@@ -44,7 +47,10 @@ const emit = defineEmits<{
   durationChange: [duration: SearchDuration]
   resetFilters: []
   openVideo: [videoId: string]
+  openPgc: [seasonId: number]
   openQuickJump: []
+  openLiveJump: []
+  resolveShortLink: []
   openSpace: [mid: string]
   toggleFollowUser: [mid: string]
   goLogin: []
@@ -58,17 +64,54 @@ const emit = defineEmits<{
   moveSuggestion: [delta: 1 | -1]
 }>()
 
-const activeStatus = computed(() => (props.model.activeTab === 'user' ? props.model.userStatus : props.model.status))
+const activeStatus = computed(() => {
+  if (props.model.activeTab === 'user') return props.model.userStatus
+  if (props.model.activeTab === 'bangumi') return props.model.bangumiStatus
+  if (props.model.activeTab === 'ft') return props.model.ftStatus
+  return props.model.status
+})
+
 const isIdle = computed(() => activeStatus.value === 'idle')
 const showDiscovery = computed(() => Boolean(props.model.showSearchDiscovery))
 const showTypeTabs = computed(() => !isIdle.value || props.model.query.trim().length > 0)
-const activeHasMore = computed(() => (props.model.activeTab === 'user' ? props.model.userHasMore : props.model.hasMore))
+
+const activeHasMore = computed(() => {
+  if (props.model.activeTab === 'user') return props.model.userHasMore
+  if (props.model.activeTab === 'bangumi') return props.model.bangumiHasMore
+  if (props.model.activeTab === 'ft') return props.model.ftHasMore
+  return props.model.hasMore
+})
+
+const activePgcState = computed(() => {
+  if (props.model.activeTab === 'ft') {
+    return {
+      kindLabel: '影视',
+      status: props.model.ftStatus,
+      items: props.model.ftItems,
+      totalLabel: props.model.ftTotalLabel,
+      hasMore: props.model.ftHasMore,
+      canRetry: props.model.ftCanRetry,
+    }
+  }
+  return {
+    kindLabel: '番剧',
+    status: props.model.bangumiStatus,
+    items: props.model.bangumiItems,
+    totalLabel: props.model.bangumiTotalLabel,
+    hasMore: props.model.bangumiHasMore,
+    canRetry: props.model.bangumiCanRetry,
+  }
+})
+
 const showSuggestions = computed(
   () => Boolean(
     props.model.suggestOpen
     && props.model.suggestions.length
     && !props.model.quickJump
-    && !parseBilibiliLiveInput(props.model.query),
+    && !props.model.liveQuickJump
+    && !props.model.shortLink
+    && !parseBilibiliLiveInput(props.model.query)
+    && !parseBilibiliShortLinkInput(props.model.query),
   ),
 )
 
@@ -86,7 +129,9 @@ const infinite = useInfiniteScroll({
 
 function onTabChange(value: string | number) {
   infinite.resetAutoFills()
-  emit('tabChange', value === 'user' ? 'user' : 'video')
+  const next: SearchTab =
+    value === 'bangumi' || value === 'ft' || value === 'user' ? value : 'video'
+  emit('tabChange', next)
 }
 
 function onKeydown(event: KeyboardEvent) {
@@ -104,7 +149,7 @@ function onKeydown(event: KeyboardEvent) {
 }
 </script>
 <template>
-  <section :class="['search-page', { idle: isIdle, 'idle-zen': isIdle && !showDiscovery }]" aria-label="搜索视频与 UP 主">
+  <section :class="['search-page', { idle: isIdle, 'idle-zen': isIdle && !showDiscovery }]" aria-label="搜索视频、番剧、影视与 UP 主">
     <div class="search-position">
       <form class="search-field" role="search" @submit.prevent="emit('submit')">
         <Search class="search-lead-icon" aria-hidden="true" />
@@ -113,7 +158,7 @@ function onKeydown(event: KeyboardEvent) {
           :model-value="model.query"
           type="search"
           aria-label="搜索关键词"
-          placeholder="搜索视频或 UP 主"
+          placeholder="搜索视频、番剧、影视或粘贴链接"
           autocomplete="off"
           role="combobox"
           :aria-expanded="showSuggestions"
@@ -136,8 +181,8 @@ function onKeydown(event: KeyboardEvent) {
           class="icon-button submit-btn"
           type="submit"
           aria-label="搜索"
-          :disabled="activeStatus === 'loading'"
-          :aria-busy="activeStatus === 'loading'"
+          :disabled="activeStatus === 'loading' || Boolean(model.shortLinkResolving)"
+          :aria-busy="activeStatus === 'loading' || Boolean(model.shortLinkResolving)"
         >
           <ArrowRight />
         </UiIconButton>
@@ -154,6 +199,54 @@ function onKeydown(event: KeyboardEvent) {
         <span class="quick-jump-label">{{ model.quickJump.label }}</span>
         <span class="quick-jump-hint">{{ model.quickJump.isUrl ? 'Enter 直达' : '点击直达' }}</span>
       </button>
+
+      <button
+        v-else-if="model.liveQuickJump"
+        type="button"
+        class="quick-jump-row"
+        data-testid="search-live-jump"
+        @click="emit('openLiveJump')"
+      >
+        <Tv class="quick-jump-icon is-muted" aria-hidden="true" />
+        <span class="quick-jump-label">{{ model.liveQuickJump.label }}</span>
+        <span class="quick-jump-hint">Enter 直达</span>
+      </button>
+
+      <div v-else-if="model.shortLink" class="short-link-block">
+        <button
+          type="button"
+          class="quick-jump-row"
+          data-testid="search-short-link-jump"
+          :disabled="Boolean(model.shortLinkResolving)"
+          :aria-busy="Boolean(model.shortLinkResolving)"
+          @click="emit('resolveShortLink')"
+        >
+          <UiSpinner v-if="model.shortLinkResolving" class="quick-jump-spinner" />
+          <Link2 v-else class="quick-jump-icon is-muted" aria-hidden="true" />
+          <span class="quick-jump-label">
+            {{ model.shortLinkResolving ? '正在解析 B 站短链…' : model.shortLink.label }}
+          </span>
+          <span class="quick-jump-hint">{{ model.shortLinkResolving ? '解析中' : 'Enter 直达' }}</span>
+        </button>
+
+        <div
+          v-if="model.shortLinkError"
+          class="quick-jump-error"
+          role="alert"
+          data-testid="search-short-link-error"
+        >
+          <span>{{ model.shortLinkError }}</span>
+          <button
+            v-if="model.shortLinkCanRetry"
+            type="button"
+            class="quick-jump-retry"
+            data-testid="search-short-link-retry"
+            @click="emit('resolveShortLink')"
+          >
+            重试
+          </button>
+        </div>
+      </div>
 
       <div
         v-if="showSuggestions"
@@ -295,6 +388,63 @@ function onKeydown(event: KeyboardEvent) {
       <p v-else-if="model.videos.length" class="load-end">已浏览全部内容</p>
     </div>
 
+    <div
+      v-else-if="!isIdle && (model.activeTab === 'bangumi' || model.activeTab === 'ft')"
+      class="search-content"
+      :data-testid="`search-pgc-${model.activeTab}`"
+    >
+      <p class="search-status" role="status">
+        {{
+          activePgcState.status === 'loading'
+            ? `搜索${activePgcState.kindLabel}中…`
+            : activePgcState.status === 'error' && activePgcState.items.length
+              ? `暂时无法加载更多${activePgcState.kindLabel}，请重试`
+              : activePgcState.totalLabel
+        }}
+      </p>
+
+      <div v-if="activePgcState.status === 'error' && !activePgcState.items.length" class="empty-state" role="alert">
+        <p>暂时无法加载{{ activePgcState.kindLabel }}搜索结果</p>
+        <UiButton v-if="activePgcState.canRetry" @click="emit('retry')">重试</UiButton>
+      </div>
+      <div v-else-if="activePgcState.status === 'empty'" class="empty-state">
+        <p>没有找到相关{{ activePgcState.kindLabel }}</p>
+      </div>
+      <div
+        v-else
+        class="pgc-results"
+        :aria-label="`${activePgcState.kindLabel}搜索结果`"
+        :aria-busy="activePgcState.status === 'loading'"
+      >
+        <SearchPgcCard
+          v-for="item in activePgcState.items"
+          :key="item.seasonId"
+          :item="item"
+          @open="emit('openPgc', $event)"
+        />
+        <article
+          v-for="index in activePgcState.status === 'loading' ? 4 : 0"
+          :key="`pgc-pending-${index}`"
+          class="pgc-skeleton"
+        >
+          <UiSkeleton class="pgc-poster-skeleton" />
+          <div class="pgc-skeleton-lines">
+            <UiSkeleton :lines="3" />
+          </div>
+        </article>
+      </div>
+
+      <div v-if="activePgcState.status === 'error' && activePgcState.items.length && activePgcState.canRetry" class="load-error" role="alert">
+        <span>加载失败</span>
+        <button type="button" class="retry-inline" @click="emit('retry')">点击重试</button>
+      </div>
+      <div v-else-if="activePgcState.hasMore && activePgcState.status === 'loading' && activePgcState.items.length" class="load-loading" role="status" aria-label="正在加载更多">
+        <UiSpinner class="load-spinner" />
+      </div>
+      <div v-if="activePgcState.hasMore" :ref="infinite.setSentinel" class="infinite-sentinel" aria-hidden="true" data-testid="load-more-trigger" />
+      <p v-else-if="activePgcState.items.length" class="load-end">已浏览全部内容</p>
+    </div>
+
     <div v-else-if="!isIdle" class="search-content">
       <div v-if="model.followError" class="inline-banner" role="alert">
         <span>{{ model.followError }}</span>
@@ -341,7 +491,7 @@ function onKeydown(event: KeyboardEvent) {
 .search-page { position: relative; min-height: var(--page-height, calc(100svh - 10rem)); padding-top: 0; transition: padding-top var(--motion-duration) var(--motion-easing); }
 .search-page.idle { padding-top: clamp(.75rem, 6vh, 3rem); }
 .search-page.idle-zen { padding-top: clamp(4.5rem, 22vh, 10rem); }
-.search-position { position: relative; z-index: 10; width: 100%; max-width: 40rem; margin: 0 auto; display: grid; gap: .75rem; }
+.search-position { position: relative; z-index: 10; width: 100%; max-width: 40rem; min-width: 0; margin: 0 auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: .75rem; }
 .search-page.idle-zen .search-position { max-width: 36rem; }
 
 .search-field {
@@ -447,11 +597,26 @@ function onKeydown(event: KeyboardEvent) {
   }
 }
 
+.short-link-block {
+  position: relative;
+  z-index: 21;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .45rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .quick-jump-row {
+  position: relative;
+  z-index: 21;
   display: flex;
   align-items: center;
   gap: .6rem;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   min-height: 2.75rem;
   padding: .5rem .9rem;
   border: 1px solid var(--border-subtle, var(--line));
@@ -461,14 +626,18 @@ function onKeydown(event: KeyboardEvent) {
   color: var(--ink);
   font-size: .84rem;
   text-align: left;
+  cursor: pointer;
   transition: background var(--motion-duration) var(--motion-easing), border-color var(--motion-duration) var(--motion-easing);
 }
-.quick-jump-row:hover {
+.quick-jump-row:hover:not(:disabled) {
   background: var(--surface-2, var(--soft));
   border-color: var(--border-strong, var(--line));
 }
-.quick-jump-row:active { opacity: .8; }
+.quick-jump-row:active:not(:disabled) { opacity: .8; }
+.quick-jump-row:disabled { opacity: .78; cursor: default; }
 .quick-jump-icon { width: .95rem; height: .95rem; color: var(--accent, var(--ink)); flex-shrink: 0; }
+.quick-jump-icon.is-muted { color: var(--ink-secondary, var(--muted)); }
+.quick-jump-spinner { width: .875rem; height: .875rem; border-width: 1.5px; color: var(--muted); flex-shrink: 0; }
 .quick-jump-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
 .quick-jump-hint {
   padding: .15rem .55rem;
@@ -480,8 +649,48 @@ function onKeydown(event: KeyboardEvent) {
   flex-shrink: 0;
 }
 
-.search-type-row { display: flex; justify-content: flex-start; width: 100%; }
+.quick-jump-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .65rem;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  padding: .55rem .85rem;
+  border-radius: var(--radius-sm, 10px);
+  background: var(--danger-soft);
+  border: 1px solid color-mix(in srgb, var(--danger) 24%, transparent);
+  color: var(--danger);
+  font-size: var(--text-meta, .8125rem);
+  line-height: 1.45;
+}
+.quick-jump-error > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.quick-jump-retry {
+  flex-shrink: 0;
+  min-height: 2rem;
+  padding: 0 .65rem;
+  border: 1px solid color-mix(in srgb, var(--danger) 28%, transparent);
+  border-radius: var(--radius-pill, 999px);
+  background: transparent;
+  color: var(--danger);
+  font: inherit;
+  font-size: var(--text-micro, .75rem);
+  font-weight: 500;
+  cursor: pointer;
+}
+.quick-jump-retry:hover { background: color-mix(in srgb, var(--danger) 10%, transparent); }
+
+.search-type-row { display: flex; justify-content: flex-start; width: 100%; min-width: 0; }
 .search-type-tabs { width: 100%; }
+.search-type-tabs :deep(.editorial-tab) {
+  padding: 0 .9rem;
+  font-size: .85rem;
+}
 
 .suggest-panel {
   position: absolute;
@@ -689,10 +898,35 @@ function onKeydown(event: KeyboardEvent) {
 
 .result-skeleton { display: grid; gap: .625rem; min-width: 0; align-content: start; }
 .results { display: grid; grid-template-columns: repeat(auto-fill, minmax(15.5rem, 1fr)); gap: 1.5rem 1.125rem; contain: layout style; }
-.results > :deep(.video-tile) { content-visibility: auto; contain-intrinsic-size: auto 16rem; overflow-clip-margin: 6px; }
+
+.pgc-results {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: .95rem;
+  contain: layout style;
+}
+.pgc-skeleton {
+  display: grid;
+  grid-template-columns: 5.5rem minmax(0, 1fr);
+  align-items: start;
+  gap: .95rem;
+  padding: .85rem;
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-sm);
+}
+.pgc-poster-skeleton {
+  width: 100%;
+  aspect-ratio: 3 / 4;
+  border-radius: var(--radius-sm, 10px);
+}
+.pgc-skeleton-lines {
+  min-width: 0;
+  padding-top: .15rem;
+}
 
 .users-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; contain: layout style; }
-.users-grid > :deep(.user-card) { content-visibility: auto; contain-intrinsic-size: auto 6.5rem; overflow-clip-margin: 6px; }
 .user-skeleton {
   display: flex;
   align-items: center;
@@ -723,8 +957,20 @@ function onKeydown(event: KeyboardEvent) {
 .retry-inline:active { opacity: .78; }
 .load-end { padding: 1.5rem 0 .5rem; color: var(--muted-2, var(--muted)); font-size: .75rem; text-align: center; }
 
+@media (max-width: 1023px) {
+  .pgc-results {
+    grid-template-columns: repeat(auto-fill, minmax(21rem, 1fr));
+    gap: .85rem;
+  }
+}
 @media (max-width: 719px) {
   .users-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 680px) {
+  .pgc-results {
+    grid-template-columns: 1fr;
+    gap: .75rem;
+  }
 }
 @media (max-width: 600px) {
   .search-page.idle { padding-top: .5rem; }
@@ -737,10 +983,24 @@ function onKeydown(event: KeyboardEvent) {
   .filter-panel { padding: .6rem .7rem; }
   .filter-pill { min-height: 2.25rem; }
   .results { grid-template-columns: 1fr; gap: 1rem; }
-  .results > :deep(.video-tile) { contain-intrinsic-size: auto 5.5rem; }
   .result-skeleton { grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; align-items: start; }
   .search-input,
   .search-field :deep(input) { font-size: 1rem; }
   .retry-inline { min-height: 2.75rem; }
+}
+@media (max-width: 420px) {
+  .search-type-tabs {
+    gap: .25rem;
+  }
+  .search-type-tabs :deep(.editorial-tab) {
+    padding: 0 .65rem;
+    font-size: .8125rem;
+    min-height: 2.25rem;
+  }
+  .pgc-skeleton {
+    grid-template-columns: 4.5rem minmax(0, 1fr);
+    gap: .75rem;
+    padding: .7rem;
+  }
 }
 </style>

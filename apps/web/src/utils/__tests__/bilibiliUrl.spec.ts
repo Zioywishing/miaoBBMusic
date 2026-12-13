@@ -6,6 +6,9 @@ import {
   parseBilibiliLiveInput,
   formatTimestampClock,
   parseBilibiliVideoInput,
+  buildResolvedLinkRoute,
+  extractBilibiliShortLink,
+  parseBilibiliShortLinkInput,
   parsePgcEpId,
   parseTimestampSeconds,
 } from '@/utils/bilibiliUrl'
@@ -177,5 +180,91 @@ describe('bilibiliUrl', () => {
     expect(buildBilibiliShareUrl('ss24439', 1, 0)).toBe('https://www.bilibili.com/bangumi/play/ss24439')
     expect(buildBilibiliShareUrl('BV16s411j727', 2, 0, 216794)).toBe('https://www.bilibili.com/bangumi/play/ep216794')
     expect(buildBilibiliShareUrl('BV16s411j727', 2, 95, 216794)).toBe('https://www.bilibili.com/bangumi/play/ep216794?t=95')
+  })
+
+  it('extracts official b23.tv / bili2233.cn short links from share text and strictly rejects spoofed domains (Sprint 16)', () => {
+    const share = parseBilibiliShortLinkInput('【人生一串】 https://b23.tv/ss24439?share_source=copy_web】')
+    expect(share).toEqual({
+      url: 'https://b23.tv/ss24439?share_source=copy_web',
+      displayHostPath: 'b23.tv/ss24439',
+      label: '解析并打开 B 站短链 b23.tv/ss24439',
+      isUrl: true,
+    })
+
+    expect(extractBilibiliShortLink('https://www.b23.tv/ep216794')).toMatchObject({
+      url: 'https://www.b23.tv/ep216794',
+      displayHostPath: 'b23.tv/ep216794',
+    })
+    expect(parseBilibiliShortLinkInput('https://bili2233.cn/abc1234')).toMatchObject({
+      url: 'https://bili2233.cn/abc1234',
+      displayHostPath: 'bili2233.cn/abc1234',
+    })
+    expect(parseBilibiliShortLinkInput('b23.tv/BV16s411j727')).toMatchObject({
+      url: 'https://b23.tv/BV16s411j727',
+      displayHostPath: 'b23.tv/BV16s411j727',
+    })
+
+    // Strict SSRF & domain spoof rejections
+    expect(parseBilibiliShortLinkInput('https://b23.tv.evil.com/abc')).toBeNull()
+    expect(parseBilibiliShortLinkInput('https://evilb23.tv/abc')).toBeNull()
+    expect(parseBilibiliShortLinkInput('https://b23.tv@evil.com/abc')).toBeNull()
+    expect(parseBilibiliShortLinkInput('https://user:pass@b23.tv/abc')).toBeNull()
+    expect(parseBilibiliShortLinkInput('https://b23.tv:8443/abc')).toBeNull()
+    expect(parseBilibiliShortLinkInput('http://127.0.0.1/abc')).toBeNull()
+    expect(parseBilibiliShortLinkInput('https://b23.tv/')).toBeNull()
+    expect(parseBilibiliShortLinkInput('javascript:alert(1)')).toBeNull()
+    expect(parseBilibiliShortLinkInput('普通搜索词')).toBeNull()
+  })
+
+  it('builds in-app routes from ResolvedShortLink and returns null for unsupported targets (Sprint 16)', () => {
+    expect(buildResolvedLinkRoute({
+      resolvedUrl: 'https://www.bilibili.com/video/BV16s411j727?p=2&t=83',
+      targetKind: 'video',
+      videoId: 'BV16s411j727',
+      page: 2,
+      startSeconds: 83,
+    })).toEqual({
+      path: '/video/BV16s411j727',
+      query: { p: '2', t: '83' },
+    })
+
+    expect(buildResolvedLinkRoute({
+      resolvedUrl: 'https://www.bilibili.com/bangumi/play/ep216794?t=83',
+      targetKind: 'pgc',
+      epId: 216794,
+      startSeconds: 83,
+    })).toEqual({
+      path: '/video/ep216794',
+      query: { t: '83' },
+    })
+
+    expect(buildResolvedLinkRoute({
+      resolvedUrl: 'https://www.bilibili.com/bangumi/play/ss24439',
+      targetKind: 'pgc',
+      seasonId: 24439,
+    })).toEqual({
+      path: '/video/ss24439',
+    })
+
+    expect(buildResolvedLinkRoute({
+      resolvedUrl: 'https://live.bilibili.com/7777',
+      targetKind: 'live',
+      roomId: 7777,
+    })).toEqual({
+      path: '/live/7777',
+    })
+
+    expect(buildResolvedLinkRoute({
+      resolvedUrl: 'https://space.bilibili.com/946974',
+      targetKind: 'space',
+      mid: '946974',
+    })).toEqual({
+      path: '/space/946974',
+    })
+
+    expect(buildResolvedLinkRoute({
+      resolvedUrl: 'https://www.bilibili.com/cheese/play/ep12345',
+      targetKind: 'unsupported',
+    })).toBeNull()
   })
 })
