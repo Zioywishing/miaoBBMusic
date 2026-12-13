@@ -147,6 +147,8 @@ impl SourceAdapter for Sprint10AuthedMockSource {
             is_end: true,
             pinned: None,
             items: Vec::new(),
+            oid_str: aid.to_string(),
+            reply_type: 1,
         })
     }
 

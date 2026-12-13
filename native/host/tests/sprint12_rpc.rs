@@ -153,6 +153,8 @@ impl SourceAdapter for Sprint12MockSource {
             is_end: true,
             pinned: None,
             items: Vec::new(),
+            oid_str: aid.to_string(),
+            reply_type: 1,
         })
     }
 
@@ -317,6 +319,8 @@ impl SourceAdapter for Sprint12MockSource {
                     like_count: 33,
                     liked: false,
                     orig: None,
+                    comment_id_str: None,
+                    comment_type: None,
                 },
                 DynamicFeedItem {
                     id: "d-fwd-2".into(),
@@ -347,6 +351,8 @@ impl SourceAdapter for Sprint12MockSource {
                         video: None,
                         images: Vec::new(),
                     })),
+                    comment_id_str: None,
+                    comment_type: None,
                 },
             ],
             offset: "cur-2".into(),
@@ -402,6 +408,8 @@ impl SourceAdapter for Sprint12MockSource {
                 like_count: 9,
                 liked: false,
                 orig: None,
+                comment_id_str: None,
+                comment_type: None,
             },
             DynamicFeedItem {
                 id: "fol-draw-2".into(),
@@ -425,6 +433,8 @@ impl SourceAdapter for Sprint12MockSource {
                 like_count: 11,
                 liked: false,
                 orig: None,
+                comment_id_str: None,
+                comment_type: None,
             },
         ];
         if feed_type == "draw" {

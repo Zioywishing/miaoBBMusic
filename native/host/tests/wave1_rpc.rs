@@ -181,6 +181,8 @@ impl SourceAdapter for MockSource {
                 location: Some("IP属地：北京".into()),
                 replies_preview: Vec::new(),
             }],
+            oid_str: aid.to_string(),
+            reply_type: 1,
         })
     }
 

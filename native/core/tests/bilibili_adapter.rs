@@ -4547,3 +4547,521 @@ async fn live_smoke_sprint15_pgc_real_bilibili_readonly() {
     let vip_play = client.get_pgc_play_url(199612, vip_cid, 80).await.unwrap();
     assert!(vip_play.is_preview, "unauthenticated ep199612 should be VIP preview");
 }
+
+
+#[tokio::test]
+async fn search_pgc_strips_html_entities_splits_styles_and_falls_back_on_v_voucher() {
+    use wiremock::matchers::{header, query_param};
+    let server = MockServer::start().await;
+
+    // 1. Seed buvid3 spi
+    Mock::given(method("GET"))
+        .and(path("/x/frontend/finger/spi"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "b_3": "MOCK-BUVID3-S16", "b_4": "MOCK-BUVID4-S16" }
+        })))
+        .mount(&server)
+        .await;
+
+    // 2. WBI search returns v_voucher risk control with empty result -> triggers automatic fallback!
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/wbi/search/type"))
+        .and(query_param("search_type", "media_bangumi"))
+        .and(header("referer", "https://search.bilibili.com/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "v_voucher": "voucher_mock_12345",
+                "numResults": 0,
+                "numPages": 0,
+                "result": []
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // 3. Fallback /x/web-interface/search/type returns full PGC results with <em> HTML & entities
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/search/type"))
+        .and(query_param("search_type", "media_bangumi"))
+        .and(query_param("keyword", "凡人"))
+        .and(header("referer", "https://search.bilibili.com/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "numResults": 25,
+                "numPages": 2,
+                "result": [
+                    {
+                        "season_id": 28747,
+                        "media_id": 28229233,
+                        "title": "<em class=\"keyword\">凡人</em>修仙传 &amp; &#39;序章&#39;",
+                        "org_title": "<em>Mortals</em> &quot;Journey&quot;",
+                        "cover": "//i0.hdslb.com/bfs/bangumi/fanren.jpg",
+                        "season_type": 4,
+                        "season_type_name": "国创",
+                        "areas": "中国大陆",
+                        "styles": "小说改/玄幻/热血/励志",
+                        "pubtime": 1595692800,
+                        "index_show": "更新至第120话",
+                        "ep_size": 120,
+                        "media_score": { "score": 9.7, "user_count": 280000 },
+                        "desc": "看&lt;em&gt;韩立&lt;/em&gt;步步为营",
+                        "badges": [{ "text": "出品" }]
+                    },
+                    {
+                        "season_id": 0,
+                        "title": "无效零ID需过滤"
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let signer = WbiSigner::new(
+        "7cd084941338484aae1ad9425b84077c",
+        "4932caff0ff746eab6f01bf8b70ac45",
+    );
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+
+    // Invalid search_type rejected cleanly
+    assert!(client.search_pgc("凡人", "video", 1, &signer).await.is_err());
+
+    let page = client
+        .search_pgc("凡人", "media_bangumi", 1, &signer)
+        .await
+        .unwrap();
+    assert_eq!(page.search_type, "media_bangumi");
+    assert_eq!(page.total, 25);
+    assert!(page.has_more);
+    assert_eq!(page.items.len(), 1);
+    let item = &page.items[0];
+    assert_eq!(item.season_id, 28747);
+    assert_eq!(item.title, "凡人修仙传 & '序章'");
+    assert!(!item.title.contains('<'));
+    assert_eq!(item.org_title, "Mortals \"Journey\"");
+    assert_eq!(item.cover_url, "https://i0.hdslb.com/bfs/bangumi/fanren.jpg");
+    assert_eq!(item.styles, vec!["小说改", "玄幻"]);
+    assert_eq!(item.score.as_deref(), Some("9.7"));
+    assert_eq!(item.score_users, 280000);
+    assert_eq!(item.badge.as_deref(), Some("出品"));
+    assert_eq!(item.desc, "看<em>韩立</em>步步为营");
+}
+
+#[tokio::test]
+async fn resolve_short_link_enforces_full_ssrf_matrix_and_cleans_tracking_params() {
+    use miaobb_native_core::infrastructure::bilibili::{
+        BilibiliError, classify_bilibili_url, validate_hop_url, validate_short_link_entry,
+    };
+
+    // 1. Production SSRF rejection matrix (zero network requests!)
+    let prod = BilibiliClient::new().unwrap();
+    let bad_urls = [
+        "https://b23.tv@evil.com/abc",
+        "https://user:pass@b23.tv/abc",
+        "https://b23.tv.evil.com/abc",
+        "https://evilb23.tv/abc",
+        "http://127.0.0.1/abc",
+        "http://[::1]/abc",
+        "http://localhost/abc",
+        "https://b23.tv:8443/abc",
+        "ftp://b23.tv/abc",
+        "https://www.bilibili.com/video/BV16s411j727",
+    ];
+    for bad in bad_urls {
+        let err = prod.resolve_short_link(bad).await.unwrap_err();
+        assert!(
+            matches!(err, BilibiliError::InvalidShortLink(_)),
+            "expected InvalidShortLink for {bad}, got {err:?}"
+        );
+    }
+
+    // Production entry & hop validators allow exact hosts
+    assert!(validate_short_link_entry(&reqwest::Url::parse("https://b23.tv/abc").unwrap()).is_ok());
+    assert!(validate_short_link_entry(&reqwest::Url::parse("https://www.b23.tv/abc").unwrap()).is_ok());
+    assert!(validate_short_link_entry(&reqwest::Url::parse("https://bili2233.cn/abc").unwrap()).is_ok());
+    assert!(validate_hop_url(&reqwest::Url::parse("https://www.bilibili.com/video/BV16s411j727").unwrap()).is_ok());
+    assert!(validate_hop_url(&reqwest::Url::parse("https://live.bilibili.com/12345").unwrap()).is_ok());
+    assert!(validate_hop_url(&reqwest::Url::parse("https://space.bilibili.com/946974").unwrap()).is_ok());
+    assert!(validate_hop_url(&reqwest::Url::parse("https://bilibili.com.evil.com/x").unwrap()).is_err());
+
+    // 2. Wiremock multi-hop redirect + HEAD 405 -> GET fallback + mid-chain SSRF block + >3 hops block
+    let server = MockServer::start().await;
+    // Hop 1: HEAD returns 405 -> falls back to GET -> 302 to Hop 2
+    Mock::given(method("HEAD"))
+        .and(path("/s1"))
+        .respond_with(ResponseTemplate::new(405))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/s1"))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("location", format!("{}/s2", server.uri())),
+        )
+        .mount(&server)
+        .await;
+    // Hop 2: HEAD returns 302 to final bilibili video with tracking params + p + t=1m23s
+    Mock::given(method("HEAD"))
+        .and(path("/s2"))
+        .respond_with(ResponseTemplate::new(302).insert_header(
+            "location",
+            "https://www.bilibili.com/video/BV16s411j727?p=2&t=1m23s&vd_source=secret&spm_id_from=333",
+        ))
+        .mount(&server)
+        .await;
+
+    // Mid-chain SSRF hop to external domain MUST be blocked
+    Mock::given(method("HEAD"))
+        .and(path("/evil-hop"))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("location", "https://evil.example.com/phish"),
+        )
+        .mount(&server)
+        .await;
+
+    // >3 hops loop MUST be blocked
+    Mock::given(method("HEAD"))
+        .and(path("/loop"))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("location", format!("{}/loop", server.uri())),
+        )
+        .mount(&server)
+        .await;
+
+    let test_client = BilibiliClient::for_test(server.uri()).unwrap();
+    let resolved = test_client
+        .resolve_short_link(&format!("{}/s1", server.uri()))
+        .await
+        .unwrap();
+    assert_eq!(resolved.target_kind, "video");
+    assert_eq!(resolved.video_id.as_deref(), Some("BV16s411j727"));
+    assert_eq!(resolved.page, Some(2));
+    assert_eq!(resolved.start_seconds, Some(83));
+    assert_eq!(
+        resolved.resolved_url,
+        "https://www.bilibili.com/video/BV16s411j727?p=2&t=83"
+    );
+    assert!(!resolved.resolved_url.contains("vd_source"));
+    assert!(!resolved.resolved_url.contains("spm_id_from"));
+
+    let evil_err = test_client
+        .resolve_short_link(&format!("{}/evil-hop", server.uri()))
+        .await
+        .unwrap_err();
+    assert!(matches!(evil_err, BilibiliError::InvalidShortLink(_)));
+
+    let loop_err = test_client
+        .resolve_short_link(&format!("{}/loop", server.uri()))
+        .await
+        .unwrap_err();
+    assert!(matches!(loop_err, BilibiliError::InvalidShortLink(_)));
+
+    // 3. classify_bilibili_url covers PGC ep/ss, live, space, cheese unsupported
+    let ep = classify_bilibili_url(
+        &reqwest::Url::parse("https://www.bilibili.com/bangumi/play/ep216794?t=42&share_source=copy").unwrap(),
+    );
+    assert_eq!(ep.target_kind, "pgc");
+    assert_eq!(ep.ep_id, Some(216794));
+    assert_eq!(ep.start_seconds, Some(42));
+    assert_eq!(ep.resolved_url, "https://www.bilibili.com/bangumi/play/ep216794?t=42");
+
+    let ss = classify_bilibili_url(
+        &reqwest::Url::parse("https://m.bilibili.com/bangumi/play/ss24439?vd_source=x").unwrap(),
+    );
+    assert_eq!(ss.target_kind, "pgc");
+    assert_eq!(ss.season_id, Some(24439));
+
+    let live = classify_bilibili_url(
+        &reqwest::Url::parse("https://live.bilibili.com/h5/12345?broadcast_type=0").unwrap(),
+    );
+    assert_eq!(live.target_kind, "live");
+    assert_eq!(live.room_id, Some(12345));
+
+    let space = classify_bilibili_url(
+        &reqwest::Url::parse("https://space.bilibili.com/946974/dynamic").unwrap(),
+    );
+    assert_eq!(space.target_kind, "space");
+    assert_eq!(space.mid.as_deref(), Some("946974"));
+
+    let cheese = classify_bilibili_url(
+        &reqwest::Url::parse("https://www.bilibili.com/cheese/play/ep12345").unwrap(),
+    );
+    assert_eq!(cheese.target_kind, "unsupported");
+}
+
+#[tokio::test]
+async fn pgc_follow_list_parses_areas_objects_progress_and_validates_type() {
+    use wiremock::matchers::{header, query_param};
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/space/bangumi/follow/list"))
+        .and(query_param("vmid", "10001"))
+        .and(query_param("type", "1"))
+        .and(query_param("pn", "1"))
+        .and(query_param("ps", "15"))
+        .and(header("referer", "https://space.bilibili.com/10001/bangumi"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "total": 20,
+                "list": [
+                    {
+                        "season_id": 28747,
+                        "media_id": 28229233,
+                        "title": "凡人修仙传",
+                        "cover": "http://i0.hdslb.com/bfs/bangumi/fanren.jpg",
+                        "season_type": 4,
+                        "season_type_name": "国创",
+                        "areas": [{ "id": 1, "name": "中国大陆" }],
+                        "badge": "出品",
+                        "is_finish": 0,
+                        "total_count": -1,
+                        "new_ep": { "index_show": "更新至第284话" },
+                        "progress": "看到第120话 08:15",
+                        "first_ep_info": { "id": 333111 }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    assert!(client.pgc_follow_list("10001", 3, 1, 15).await.is_err());
+
+    let page = client.pgc_follow_list("10001", 1, 1, 15).await.unwrap();
+    assert_eq!(page.follow_type, 1);
+    assert_eq!(page.total, 20);
+    assert!(page.has_more);
+    assert_eq!(page.items.len(), 1);
+    let item = &page.items[0];
+    assert_eq!(item.season_id, 28747);
+    assert_eq!(item.cover_url, "https://i0.hdslb.com/bfs/bangumi/fanren.jpg");
+    assert_eq!(item.areas, vec!["中国大陆"]);
+    assert_eq!(item.badge.as_deref(), Some("出品"));
+    assert!(!item.is_finish);
+    assert_eq!(item.total_count, -1);
+    assert_eq!(item.index_show, "更新至第284话");
+    assert_eq!(item.progress, "看到第120话 08:15");
+    assert_eq!(item.first_ep_id, Some(333111));
+}
+
+#[tokio::test]
+async fn dynamic_basic_comment_metadata_and_64bit_snowflake_typed_comments() {
+    use wiremock::matchers::{body_string_contains, query_param};
+    let server = MockServer::start().await;
+    let snowflake_oid_str = "1029384756192837465";
+    let snowflake_oid: u64 = snowflake_oid_str.parse().unwrap();
+
+    // Dynamic feed with basic.comment_id_str (19-digit snowflake!) & basic.comment_type
+    Mock::given(method("GET"))
+        .and(path("/x/polymer/web-dynamic/v1/feed/all"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "has_more": false,
+                "offset": "",
+                "items": [
+                    {
+                        "id_str": snowflake_oid_str,
+                        "type": "DYNAMIC_TYPE_FORWARD",
+                        "basic": {
+                            "comment_id_str": snowflake_oid_str,
+                            "comment_type": 17
+                        },
+                        "modules": {
+                            "module_author": { "mid": 1001, "name": "作者", "face": "https://i0.hdslb.com/a.jpg", "pub_ts": 1700000000, "pub_time": "1分钟前" },
+                            "module_dynamic": { "desc": { "text": "转发这条动态", "rich_text_nodes": [] } },
+                            "module_stat": { "comment": { "count": 5 }, "forward": { "count": 1 }, "like": { "count": 9, "status": false } }
+                        },
+                        "orig": {
+                            "id_str": "888888",
+                            "type": "DYNAMIC_TYPE_WORD",
+                            "modules": {
+                                "module_author": { "mid": 2002, "name": "原作者", "face": "" },
+                                "module_dynamic": { "desc": { "text": "原文内容", "rich_text_nodes": [] } }
+                            }
+                        }
+                    },
+                    {
+                        "id_str": "1029384756192837466",
+                        "type": "DYNAMIC_TYPE_WORD",
+                        "modules": {
+                            "module_author": { "mid": 1001, "name": "作者", "face": "https://i0.hdslb.com/a.jpg", "pub_ts": 1700000000, "pub_time": "2分钟前" },
+                            "module_dynamic": { "desc": { "text": "无 basic 兜底纯文字动态", "rich_text_nodes": [] } },
+                            "module_stat": { "comment": { "count": 2 } }
+                        }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // Typed comments (type=17, 19-digit oid!)
+    Mock::given(method("GET"))
+        .and(path("/x/v2/reply/main"))
+        .and(query_param("oid", snowflake_oid_str))
+        .and(query_param("type", "17"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "cursor": { "all_count": 1, "next": 0, "is_end": true },
+                "replies": [{
+                    "rpid": 555001,
+                    "root": 0,
+                    "parent": 0,
+                    "ctime": 1700000100,
+                    "like": 7,
+                    "action": 0,
+                    "rcount": 1,
+                    "member": { "mid": "2002", "uname": "评论者", "avatar": "https://i0.hdslb.com/c.jpg", "level_info": { "current_level": 5 } },
+                    "content": { "message": "动态评论精确命中19位雪花ID！" }
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/v2/reply/reply"))
+        .and(query_param("oid", snowflake_oid_str))
+        .and(query_param("type", "17"))
+        .and(query_param("root", "555001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "page": { "count": 1 },
+                "replies": [{
+                    "rpid": 555002,
+                    "root": 555001,
+                    "parent": 555001,
+                    "ctime": 1700000200,
+                    "like": 1,
+                    "member": { "mid": "3003", "uname": "回复者", "avatar": "https://i0.hdslb.com/r.jpg" },
+                    "content": { "message": "楼中楼回复" }
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/x/v2/reply/add"))
+        .and(body_string_contains(&format!("oid={snowflake_oid_str}")))
+        .and(body_string_contains("type=17"))
+        .and(body_string_contains("csrf=s16_csrf"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "rpid": 555999 }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/x/v2/reply/action"))
+        .and(body_string_contains(&format!("oid={snowflake_oid_str}")))
+        .and(body_string_contains("type=17"))
+        .and(body_string_contains("rpid=555001"))
+        .and(body_string_contains("action=1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": null
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/x/v2/reply/del"))
+        .and(body_string_contains(&format!("oid={snowflake_oid_str}")))
+        .and(body_string_contains("type=17"))
+        .and(body_string_contains("rpid=555999"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": null
+        })))
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test_with_session(
+        server.uri(),
+        Some("SESSDATA=ok; bili_jct=s16_csrf"),
+    )
+    .unwrap();
+
+    // 1. Dynamic feed extracts basic.comment_id_str + comment_type & falls back for word dynamic
+    let dyn_page = client.following_dynamic_feed("all", None, None).await.unwrap();
+    assert_eq!(dyn_page.items.len(), 2);
+    assert_eq!(dyn_page.items[0].comment_id_str.as_deref(), Some(snowflake_oid_str));
+    assert_eq!(dyn_page.items[0].comment_type, Some(17));
+    assert_eq!(dyn_page.items[1].comment_id_str.as_deref(), Some("1029384756192837466"));
+    assert_eq!(dyn_page.items[1].comment_type, Some(17));
+
+    // 2. All 5 typed comment endpoints preserve full 64-bit snowflake oid & type=17
+    let list = client
+        .comments_main_typed(snowflake_oid, 17, "hot", 0, None)
+        .await
+        .unwrap();
+    assert_eq!(list.oid_str, snowflake_oid_str);
+    assert_eq!(list.reply_type, 17);
+    assert_eq!(list.items.len(), 1);
+    assert_eq!(list.items[0].rpid, 555001);
+
+    let replies = client
+        .comments_replies_typed(snowflake_oid, 17, 555001, 1, 10)
+        .await
+        .unwrap();
+    assert_eq!(replies.items.len(), 1);
+    assert_eq!(replies.items[0].rpid, 555002);
+
+    let posted = client
+        .post_comment_typed(snowflake_oid, 17, "测试动态发评", None, None)
+        .await
+        .unwrap();
+    assert_eq!(posted.rpid, 555999);
+
+    client
+        .like_comment_typed(snowflake_oid, 17, 555001, true)
+        .await
+        .unwrap();
+    client
+        .delete_comment_typed(snowflake_oid, 17, 555999)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "hits live read-only public Bilibili PGC search endpoints for Sprint 16 verification"]
+async fn live_smoke_sprint16_search_pgc_real_bilibili_readonly() {
+    let client = BilibiliClient::new().unwrap();
+    let signer = client.get_wbi_signer().await.unwrap();
+
+    let ft = client
+        .search_pgc("人生一串", "media_ft", 1, &signer)
+        .await
+        .unwrap();
+    assert!(
+        !ft.items.is_empty(),
+        "live search_pgc(人生一串, media_ft) should return real items"
+    );
+    for item in &ft.items {
+        assert!(!item.title.contains("<em"), "HTML tag leaked in title: {}", item.title);
+        assert!(!item.title.contains("</em>"), "HTML tag leaked in title: {}", item.title);
+    }
+
+    let bangumi = client
+        .search_pgc("三体", "media_bangumi", 1, &signer)
+        .await
+        .unwrap();
+    assert!(
+        !bangumi.items.is_empty(),
+        "live search_pgc(三体, media_bangumi) should return real items"
+    );
+    for item in &bangumi.items {
+        assert!(!item.title.contains("<em"), "HTML tag leaked in title: {}", item.title);
+        assert!(!item.title.contains("</em>"), "HTML tag leaked in title: {}", item.title);
+    }
+}

@@ -163,6 +163,8 @@ pub struct CommentItem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommentsPage {
     pub aid: u64,
+    pub oid_str: String,
+    pub reply_type: u32,
     pub total: u64,
     pub next: u64,
     pub next_offset: Option<String>,
@@ -565,6 +567,8 @@ pub struct DynamicFeedItem {
     pub like_count: u64,
     pub liked: bool,
     pub orig: Option<Box<DynamicOriginItem>>,
+    pub comment_id_str: Option<String>,
+    pub comment_type: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -747,3 +751,106 @@ pub struct LiveDanmuInfo {
     pub hosts: Vec<LiveDanmuHost>,
 }
 
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchPgcItem {
+    pub season_id: u64,
+    #[serde(default)]
+    pub media_id: u64,
+    pub title: String,
+    #[serde(default)]
+    pub org_title: String,
+    pub cover_url: String,
+    #[serde(default)]
+    pub season_type: u32,
+    #[serde(default)]
+    pub season_type_name: String,
+    #[serde(default)]
+    pub areas: String,
+    #[serde(default)]
+    pub styles: Vec<String>,
+    #[serde(default)]
+    pub pubtime: u64,
+    #[serde(default)]
+    pub index_show: String,
+    #[serde(default)]
+    pub ep_count: u32,
+    #[serde(default)]
+    pub score: Option<String>,
+    #[serde(default)]
+    pub score_users: u64,
+    #[serde(default)]
+    pub desc: String,
+    #[serde(default)]
+    pub badge: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchPgcPage {
+    pub search_type: String,
+    pub items: Vec<SearchPgcItem>,
+    pub page: u32,
+    pub total: u64,
+    pub has_more: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedShortLink {
+    pub resolved_url: String,
+    /// "video" | "pgc" | "live" | "space" | "unsupported"
+    pub target_kind: String,
+    #[serde(default)]
+    pub video_id: Option<String>,
+    #[serde(default)]
+    pub ep_id: Option<u64>,
+    #[serde(default)]
+    pub season_id: Option<u64>,
+    #[serde(default)]
+    pub room_id: Option<u64>,
+    #[serde(default)]
+    pub mid: Option<String>,
+    #[serde(default)]
+    pub page: Option<u32>,
+    #[serde(default)]
+    pub start_seconds: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PgcFollowItem {
+    pub season_id: u64,
+    #[serde(default)]
+    pub media_id: u64,
+    pub title: String,
+    pub cover_url: String,
+    #[serde(default)]
+    pub season_type: u32,
+    #[serde(default)]
+    pub season_type_name: String,
+    #[serde(default)]
+    pub areas: Vec<String>,
+    #[serde(default)]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub is_finish: bool,
+    #[serde(default)]
+    pub total_count: i64,
+    #[serde(default)]
+    pub index_show: String,
+    #[serde(default)]
+    pub progress: String,
+    #[serde(default)]
+    pub first_ep_id: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PgcFollowPage {
+    pub follow_type: u8,
+    pub items: Vec<PgcFollowItem>,
+    pub page: u32,
+    pub page_size: u32,
+    pub total: u64,
+    pub has_more: bool,
+}

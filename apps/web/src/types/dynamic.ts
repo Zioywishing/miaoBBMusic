@@ -55,6 +55,8 @@ export interface DynamicFeedItem {
   likeCount: number
   liked: boolean
   orig: DynamicOriginItem | null
+  commentIdStr?: string | null
+  commentType?: number | null
 }
 
 export interface DynamicFeedPage {

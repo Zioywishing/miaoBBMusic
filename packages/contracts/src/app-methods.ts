@@ -243,6 +243,76 @@ export interface SearchUsersPageDto {
   hasMore: boolean
 }
 
+export type SearchPgcTypeDto = 'media_bangumi' | 'media_ft'
+
+export interface SearchPgcItemDto {
+  seasonId: number
+  mediaId: number
+  title: string
+  orgTitle: string
+  coverResourceId: string
+  seasonType: number
+  seasonTypeName: string
+  areas: string
+  styles: string[]
+  pubtime: number
+  indexShow: string
+  epCount: number
+  score: string | null
+  scoreUsers: number
+  desc: string
+  badge: string | null
+}
+
+export interface SearchPgcPageDto {
+  searchType: SearchPgcTypeDto
+  items: SearchPgcItemDto[]
+  page: number
+  total: number
+  hasMore: boolean
+}
+
+export type ResolvedShortLinkKindDto = 'video' | 'pgc' | 'live' | 'space' | 'unsupported'
+
+export interface ResolvedShortLinkDto {
+  resolvedUrl: string
+  targetKind: ResolvedShortLinkKindDto
+  videoId?: string | null
+  epId?: number | null
+  seasonId?: number | null
+  roomId?: number | null
+  mid?: string | null
+  page?: number | null
+  startSeconds?: number | null
+}
+
+export type PgcFollowTypeDto = 1 | 2
+
+export interface PgcFollowItemDto {
+  seasonId: number
+  mediaId: number
+  title: string
+  coverResourceId: string
+  seasonType: number
+  seasonTypeName: string
+  areas: string[]
+  badge: string | null
+  isFinish: boolean
+  totalCount: number
+  indexShow: string
+  progress: string
+  firstEpId: number | null
+}
+
+export interface PgcFollowPageDto {
+  followType: PgcFollowTypeDto
+  items: PgcFollowItemDto[]
+  page: number
+  pageSize: number
+  total: number
+  hasMore: boolean
+}
+
 export interface CloudFavoriteFolderDto {
   id: number
   fid: number
@@ -653,6 +723,8 @@ export interface DynamicFeedItemDto {
   likeCount: number
   liked: boolean
   orig?: DynamicOriginItemDto | null
+  commentIdStr?: string | null
+  commentType?: number | null
 }
 
 export interface DynamicFeedPageDto {
@@ -966,27 +1038,39 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
     request: { seasonId: number; follow: boolean }
     response: { seasonId: number; following: boolean }
   }
+  'pgc.followList': {
+    request: { followType?: PgcFollowTypeDto; page?: number; pageSize?: number }
+    response: PgcFollowPageDto
+  }
+  'search.pgc': {
+    request: { keyword: string; searchType: SearchPgcTypeDto; page?: number }
+    response: SearchPgcPageDto
+  }
+  'link.resolveShort': {
+    request: { url: string }
+    response: ResolvedShortLinkDto
+  }
 
   // Comments
   'comments.list': {
-    request: { videoId?: string; aid?: number; sort?: CommentSortDto; next?: number; offset?: string }
-    response: { aid: number; total: number; next: number; nextOffset: string | null; isEnd: boolean; pinned: CommentItemDto | null; items: CommentItemDto[] }
+    request: { videoId?: string; aid?: number; oidStr?: string; oid?: number | string; replyType?: number; sort?: CommentSortDto; next?: number; offset?: string }
+    response: { aid: number; oidStr?: string; replyType?: number; total: number; next: number; nextOffset: string | null; isEnd: boolean; pinned: CommentItemDto | null; items: CommentItemDto[] }
   }
   'comments.replies': {
-    request: { videoId?: string; aid?: number; root: number; page?: number; pageSize?: number }
-    response: { aid: number; root: CommentItemDto | null; items: CommentItemDto[]; page: number; pageSize: number; total: number; hasMore: boolean }
+    request: { videoId?: string; aid?: number; oidStr?: string; oid?: number | string; replyType?: number; root: number; page?: number; pageSize?: number }
+    response: { aid: number; oidStr?: string; replyType?: number; root: CommentItemDto | null; items: CommentItemDto[]; page: number; pageSize: number; total: number; hasMore: boolean }
   }
   'comments.post': {
-    request: { videoId?: string; aid?: number; message: string; root?: number; parent?: number }
-    response: { comment: CommentItemDto }
+    request: { videoId?: string; aid?: number; oidStr?: string; oid?: number | string; replyType?: number; message: string; root?: number; parent?: number }
+    response: { comment: CommentItemDto; oidStr?: string; replyType?: number }
   }
   'comments.like': {
-    request: { videoId?: string; aid?: number; rpid: number; liked: boolean }
-    response: { rpid: number; liked: boolean }
+    request: { videoId?: string; aid?: number; oidStr?: string; oid?: number | string; replyType?: number; rpid: number; liked: boolean }
+    response: { rpid: number; liked: boolean; oidStr?: string; replyType?: number }
   }
   'comments.delete': {
-    request: { videoId?: string; aid?: number; rpid: number }
-    response: { aid: number; rpid: number; deleted: boolean }
+    request: { videoId?: string; aid?: number; oidStr?: string; oid?: number | string; replyType?: number; rpid: number }
+    response: { aid: number; oidStr?: string; replyType?: number; rpid: number; deleted: boolean }
   }
 
   // Following feed & UP portal

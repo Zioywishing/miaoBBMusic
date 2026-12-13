@@ -21,7 +21,10 @@ import type {
   SpaceCollectionSummaryDto,
   NativeMethod,
   NativeMethodMap,
+  PgcFollowItemDto,
   PracticeBookmarkDto,
+  ResolvedShortLinkDto,
+  SearchPgcItemDto,
   SavedQueueStateDto,
   RequestOf,
   ResponseOf,
@@ -363,8 +366,9 @@ export class MockNativeTransport implements NativeTransport {
   readonly #stats = new Map<string, VideoStatsDto>()
   readonly #followingMids = new Set<string>()
   readonly #pgcFollowing = new Set<number>()
+  readonly #pgcUnfollowed = new Set<number>()
   #nextCloudFolderId = 3_709_891_300
-  readonly #comments = new Map<number, CommentItemDto[]>()
+  readonly #comments = new Map<string, CommentItemDto[]>()
   readonly #sentDanmaku = new Map<number, DanmakuItemDto[]>()
   readonly #cloudFolders: MockCloudFolderState[] = [
     {
@@ -674,7 +678,7 @@ export class MockNativeTransport implements NativeTransport {
   async #dispatch<M extends NativeMethod>(method: M, payload: NativeMethodMap[M]['request']): Promise<NativeMethodMap[M]['response']> {
     switch (method) {
       case 'system.handshake':
-        return { selectedProtocolVersion: 1, platform: this.#snapshot.platform, capabilities: ['auth', 'search', 'favorites', 'native-media-pipeline', 'plugins', 'settings', 'pgc-playback', 'cloud-favorites-crud', 'player-gestures'] } as NativeMethodMap[M]['response']
+        return { selectedProtocolVersion: 1, platform: this.#snapshot.platform, capabilities: ['auth', 'search', 'favorites', 'native-media-pipeline', 'plugins', 'settings', 'pgc-playback', 'cloud-favorites-crud', 'player-gestures', 'pgc-search', 'short-link-resolve', 'pgc-follow-list', 'dynamic-comments'] } as NativeMethodMap[M]['response']
       case 'app.getCoreSnapshot':
         return this.#snapshot as NativeMethodMap[M]['response']
       case 'storage.getUsage':
@@ -723,6 +727,12 @@ export class MockNativeTransport implements NativeTransport {
         return this.#cloudFavoritesDelete(payload as NativeMethodMap['cloudFavorites.delete']['request']) as NativeMethodMap[M]['response']
       case 'pgc.follow':
         return this.#pgcFollow(payload as NativeMethodMap['pgc.follow']['request']) as NativeMethodMap[M]['response']
+      case 'pgc.followList':
+        return this.#pgcFollowList(payload as NativeMethodMap['pgc.followList']['request']) as NativeMethodMap[M]['response']
+      case 'search.pgc':
+        return this.#searchPgc(payload as NativeMethodMap['search.pgc']['request']) as NativeMethodMap[M]['response']
+      case 'link.resolveShort':
+        return this.#resolveShortLink(payload as NativeMethodMap['link.resolveShort']['request']) as NativeMethodMap[M]['response']
       case 'media.resolve':
         return this.#mediaResolve(payload as NativeMethodMap['media.resolve']['request']) as NativeMethodMap[M]['response']
       case 'settings.update':
@@ -1453,10 +1463,207 @@ export class MockNativeTransport implements NativeTransport {
     }
     if (payload.follow) {
       this.#pgcFollowing.add(payload.seasonId)
+      this.#pgcUnfollowed.delete(payload.seasonId)
     } else {
       this.#pgcFollowing.delete(payload.seasonId)
+      this.#pgcUnfollowed.add(payload.seasonId)
     }
     return { seasonId: payload.seasonId, following: Boolean(payload.follow) }
+  }
+
+  #pgcFollowList(payload: NativeMethodMap['pgc.followList']['request']): NativeMethodMap['pgc.followList']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const followType = payload.followType === 2 ? 2 : 1
+    const page = Math.max(1, payload.page ?? 1)
+    const pageSize = Math.min(30, Math.max(1, payload.pageSize ?? 15))
+    const all: PgcFollowItemDto[] = (followType === 1
+      ? [
+          {
+            seasonId: 23850,
+            mediaId: 100850,
+            title: '经典番剧',
+            coverResourceId: 'mock-cover-2',
+            seasonType: 1,
+            seasonTypeName: '番剧',
+            areas: ['日本'],
+            badge: '会员',
+            isFinish: true,
+            totalCount: 12,
+            indexShow: '全12话',
+            progress: '看到第3话 05:12',
+            firstEpId: 199612,
+          },
+          {
+            seasonId: 28747,
+            mediaId: 28229233,
+            title: '凡人修仙传',
+            coverResourceId: 'mock-cover-3',
+            seasonType: 4,
+            seasonTypeName: '国创',
+            areas: ['中国大陆'],
+            badge: '出品',
+            isFinish: false,
+            totalCount: -1,
+            indexShow: '更新至第284话',
+            progress: '看到第120话 08:15',
+            firstEpId: 333111,
+          },
+        ]
+      : [
+          {
+            seasonId: 24439,
+            mediaId: 102392,
+            title: '人生一串',
+            coverResourceId: 'mock-cover-1',
+            seasonType: 3,
+            seasonTypeName: '纪录片',
+            areas: ['中国大陆'],
+            badge: '出品',
+            isFinish: true,
+            totalCount: 6,
+            indexShow: '全6集',
+            progress: '看到第2集 12:34',
+            firstEpId: 216794,
+          },
+        ]).filter((item) => !this.#pgcUnfollowed.has(item.seasonId))
+    const start = (page - 1) * pageSize
+    const items = all.slice(start, start + pageSize)
+    return {
+      followType,
+      items,
+      page,
+      pageSize,
+      total: all.length,
+      hasMore: start + items.length < all.length,
+    }
+  }
+
+  #searchPgc(payload: NativeMethodMap['search.pgc']['request']): NativeMethodMap['search.pgc']['response'] {
+    if (payload.searchType !== 'media_bangumi' && payload.searchType !== 'media_ft') {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    const page = Math.max(1, payload.page ?? 1)
+    const needle = (payload.keyword ?? '').trim().toLowerCase()
+    const catalog: SearchPgcItemDto[] = payload.searchType === 'media_bangumi'
+      ? [
+          {
+            seasonId: 28747,
+            mediaId: 28229233,
+            title: '凡人修仙传',
+            orgTitle: 'A Record of a Mortal Journey to Immortality',
+            coverResourceId: 'mock-cover-3',
+            seasonType: 4,
+            seasonTypeName: '国创',
+            areas: '中国大陆',
+            styles: ['小说改', '玄幻'],
+            pubtime: 1_595_692_800,
+            indexShow: '更新至第120话',
+            epCount: 120,
+            score: '9.7',
+            scoreUsers: 280_000,
+            desc: '看机智的凡人小子韩立如何稳健发展、步步为营。',
+            badge: '出品',
+          },
+          {
+            seasonId: 23850,
+            mediaId: 100850,
+            title: '经典番剧',
+            orgTitle: 'Classic Anime',
+            coverResourceId: 'mock-cover-2',
+            seasonType: 1,
+            seasonTypeName: '番剧',
+            areas: '日本',
+            styles: ['奇幻', '冒险'],
+            pubtime: 1_520_000_000,
+            indexShow: '全12话',
+            epCount: 12,
+            score: '9.5',
+            scoreUsers: 42_000,
+            desc: '高分口碑番剧。',
+            badge: '会员专享',
+          },
+        ]
+      : [
+          {
+            seasonId: 24439,
+            mediaId: 102392,
+            title: '人生一串',
+            orgTitle: 'The Story of Chuaner',
+            coverResourceId: 'mock-cover-1',
+            seasonType: 3,
+            seasonTypeName: '纪录片',
+            areas: '中国大陆',
+            styles: ['美食', '社会'],
+            pubtime: 1_529_492_400,
+            indexShow: '全6集',
+            epCount: 6,
+            score: '9.8',
+            scoreUsers: 150_000,
+            desc: '市井烟火气，最抚凡人心。',
+            badge: '出品',
+          },
+        ]
+    const matched = needle
+      ? catalog.filter((item) =>
+          item.title.toLowerCase().includes(needle)
+          || item.orgTitle.toLowerCase().includes(needle)
+          || item.desc.toLowerCase().includes(needle))
+      : catalog
+    const items = page === 1 ? (matched.length > 0 ? matched : catalog) : []
+    return {
+      searchType: payload.searchType,
+      items,
+      page,
+      total: matched.length > 0 ? matched.length : catalog.length,
+      hasMore: false,
+    }
+  }
+
+  #resolveShortLink(payload: NativeMethodMap['link.resolveShort']['request']): ResolvedShortLinkDto {
+    const raw = (payload.url ?? '').trim()
+    let parsed: URL
+    try {
+      parsed = new URL(raw)
+    } catch {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, '')
+    if (
+      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+      || parsed.username
+      || parsed.password
+      || (parsed.port && parsed.port !== '80' && parsed.port !== '443')
+      || !['b23.tv', 'www.b23.tv', 'bili2233.cn'].includes(host)
+    ) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    const seg = parsed.pathname.replace(/^\/+/, '').split('/')[0] ?? ''
+    if (/^ep216794$/i.test(seg)) {
+      return { resolvedUrl: 'https://www.bilibili.com/bangumi/play/ep216794?t=83', targetKind: 'pgc', epId: 216794, startSeconds: 83 }
+    }
+    if (/^ss24439$/i.test(seg)) {
+      return { resolvedUrl: 'https://www.bilibili.com/bangumi/play/ss24439', targetKind: 'pgc', seasonId: 24439 }
+    }
+    if (/^live\d+$/i.test(seg)) {
+      const roomId = Number(seg.slice(4)) || 12345
+      return { resolvedUrl: `https://live.bilibili.com/${roomId}`, targetKind: 'live', roomId }
+    }
+    if (/^space\d+$/i.test(seg)) {
+      const mid = seg.slice(5) || '946974'
+      return { resolvedUrl: `https://space.bilibili.com/${mid}`, targetKind: 'space', mid }
+    }
+    if (/^cheese/i.test(seg)) {
+      return { resolvedUrl: 'https://www.bilibili.com/cheese/play/ep12345', targetKind: 'unsupported' }
+    }
+    return {
+      resolvedUrl: 'https://www.bilibili.com/video/BV1MOCK001?p=2&t=45',
+      targetKind: 'video',
+      videoId: 'BV1MOCK001',
+      page: 2,
+      startSeconds: 45,
+    }
   }
 
   #mediaResolve(payload: NativeMethodMap['media.resolve']['request']): NativeMethodMap['media.resolve']['response'] {
@@ -1767,18 +1974,84 @@ export class MockNativeTransport implements NativeTransport {
     return 100_001
   }
 
-  #ensureComments(aid: number): CommentItemDto[] {
-    let list = this.#comments.get(aid)
+  #resolveCommentTarget(payload: { videoId?: string; aid?: number; oidStr?: string; oid?: number | string; replyType?: number }): { aid: number; oidStr: string; replyType: number; key: string } {
+    const replyType = typeof payload.replyType === 'number' && Number.isFinite(payload.replyType) && payload.replyType >= 1 && payload.replyType <= 64
+      ? Math.floor(payload.replyType)
+      : 1
+    if (typeof payload.oidStr === 'string' && /^\d+$/.test(payload.oidStr.trim())) {
+      const oidStr = payload.oidStr.trim()
+      const aid = Number(oidStr)
+      return { aid: Number.isSafeInteger(aid) ? aid : 0, oidStr, replyType, key: `${replyType}:${oidStr}` }
+    }
+    if (payload.oid !== undefined && /^\d+$/.test(String(payload.oid).trim())) {
+      const oidStr = String(payload.oid).trim()
+      const aid = Number(oidStr)
+      return { aid: Number.isSafeInteger(aid) ? aid : 0, oidStr, replyType, key: `${replyType}:${oidStr}` }
+    }
+    const aid = this.#resolveAid(payload)
+    const oidStr = String(aid)
+    return { aid, oidStr, replyType, key: `${replyType}:${oidStr}` }
+  }
+
+  #ensureComments(target: { aid: number; oidStr: string; replyType: number; key: string }): CommentItemDto[] {
+    let list = this.#comments.get(target.key)
     if (!list) {
-      list = defaultCommentsForAid(aid)
-      this.#comments.set(aid, list)
+      if (target.replyType !== 1) {
+        list = [
+          {
+            rpid: 880_001,
+            root: 0,
+            parent: 0,
+            memberMid: 'user-2',
+            memberName: '深夜乐评人',
+            memberAvatar: 'mock-avatar-2',
+            memberLevel: 6,
+            isUp: false,
+            isPinned: false,
+            message: `动态真实评论样例 (type=${target.replyType}, oid=${target.oidStr}) [doge]`,
+            emotes: [{ text: '[doge]', url: MOCK_DYNAMIC_EMOTE_DOGE, size: 1 }],
+            pictures: [mockPhotoDataUri('评论配图 · 01', '#262626')],
+            likeCount: 18,
+            liked: false,
+            upLiked: false,
+            replyCount: 1,
+            ctime: Math.floor(Date.now() / 1000) - 600,
+            location: 'IP属地：上海',
+            repliesPreview: [
+              {
+                rpid: 880_002,
+                root: 880_001,
+                parent: 880_001,
+                memberMid: 'user-1',
+                memberName: '喵春',
+                memberAvatar: 'mock-avatar-1',
+                memberLevel: 5,
+                isUp: false,
+                isPinned: false,
+                message: '附议，这条动态现场超赞！',
+                emotes: [],
+                pictures: [],
+                likeCount: 3,
+                liked: false,
+                replyCount: 0,
+                ctime: Math.floor(Date.now() / 1000) - 300,
+                location: 'IP属地：本地',
+                repliesPreview: [],
+              },
+            ],
+          },
+        ]
+      } else {
+        list = defaultCommentsForAid(target.aid)
+      }
+      this.#comments.set(target.key, list)
     }
     return list
   }
 
   #commentsList(payload: NativeMethodMap['comments.list']['request']): NativeMethodMap['comments.list']['response'] {
-    const aid = this.#resolveAid(payload)
-    const all = this.#ensureComments(aid)
+    const target = this.#resolveCommentTarget(payload)
+    const all = this.#ensureComments(target)
     const pinned = all.find((item) => item.isPinned) ?? null
     const normal = all.filter((item) => !item.isPinned)
     const sorted = [...normal].sort((a, b) => (payload.sort === 'time' ? b.ctime - a.ctime : b.likeCount - a.likeCount))
@@ -1788,7 +2061,9 @@ export class MockNativeTransport implements NativeTransport {
     const next = offset + slice.length
     const isEnd = next >= sorted.length
     return {
-      aid,
+      aid: target.aid,
+      oidStr: target.oidStr,
+      replyType: target.replyType,
       total: all.length,
       next,
       nextOffset: isEnd ? null : String(next),
@@ -1799,8 +2074,8 @@ export class MockNativeTransport implements NativeTransport {
   }
 
   #commentsReplies(payload: NativeMethodMap['comments.replies']['request']): NativeMethodMap['comments.replies']['response'] {
-    const aid = this.#resolveAid(payload)
-    const all = this.#ensureComments(aid)
+    const target = this.#resolveCommentTarget(payload)
+    const all = this.#ensureComments(target)
     const root = all.find((item) => item.rpid === payload.root) ?? null
     const page = Math.max(1, payload.page ?? 1)
     const pageSize = Math.max(1, payload.pageSize ?? 10)
@@ -1808,7 +2083,9 @@ export class MockNativeTransport implements NativeTransport {
     const start = (page - 1) * pageSize
     const items = replies.slice(start, start + pageSize)
     return {
-      aid,
+      aid: target.aid,
+      oidStr: target.oidStr,
+      replyType: target.replyType,
       root,
       items,
       page,
@@ -1821,8 +2098,8 @@ export class MockNativeTransport implements NativeTransport {
   #commentsPost(payload: NativeMethodMap['comments.post']['request']): NativeMethodMap['comments.post']['response'] {
     const message = payload.message.trim()
     if (!message) throw hybridError('COMMENT_EMPTY', 'validation', false)
-    const aid = this.#resolveAid(payload)
-    const all = this.#ensureComments(aid)
+    const target = this.#resolveCommentTarget(payload)
+    const all = this.#ensureComments(target)
     const root = payload.root ?? 0
     const parent = payload.parent ?? root
     const user = this.#snapshot.auth.user
@@ -1847,20 +2124,20 @@ export class MockNativeTransport implements NativeTransport {
       repliesPreview: [],
     }
     if (root > 0) {
-      const target = all.find((item) => item.rpid === root)
-      if (target) {
-        target.repliesPreview.push(comment)
-        target.replyCount += 1
+      const parentComment = all.find((item) => item.rpid === root)
+      if (parentComment) {
+        parentComment.repliesPreview.push(comment)
+        parentComment.replyCount += 1
       }
     } else {
       all.unshift(comment)
     }
-    return { comment }
+    return { comment, oidStr: target.oidStr, replyType: target.replyType }
   }
 
   #commentsLike(payload: NativeMethodMap['comments.like']['request']): NativeMethodMap['comments.like']['response'] {
-    const aid = this.#resolveAid(payload)
-    const all = this.#ensureComments(aid)
+    const target = this.#resolveCommentTarget(payload)
+    const all = this.#ensureComments(target)
     const update = (item: CommentItemDto): boolean => {
       if (item.rpid === payload.rpid) {
         if (item.liked !== payload.liked) {
@@ -1872,29 +2149,29 @@ export class MockNativeTransport implements NativeTransport {
       return item.repliesPreview.some(update)
     }
     all.some(update)
-    return { rpid: payload.rpid, liked: payload.liked }
+    return { rpid: payload.rpid, liked: payload.liked, oidStr: target.oidStr, replyType: target.replyType }
   }
 
   #commentsDelete(payload: NativeMethodMap['comments.delete']['request']): NativeMethodMap['comments.delete']['response'] {
     if (this.#snapshot.auth.status !== 'authenticated') {
       throw hybridError('AUTH_REQUIRED', 'auth', false)
     }
-    const aid = this.#resolveAid(payload)
-    const all = this.#ensureComments(aid)
+    const target = this.#resolveCommentTarget(payload)
+    const all = this.#ensureComments(target)
     const topIndex = all.findIndex((item) => item.rpid === payload.rpid)
     if (topIndex >= 0) {
       all.splice(topIndex, 1)
-      return { aid, rpid: payload.rpid, deleted: true }
+      return { aid: target.aid, oidStr: target.oidStr, replyType: target.replyType, rpid: payload.rpid, deleted: true }
     }
     for (const parent of all) {
       const replyIndex = parent.repliesPreview.findIndex((item) => item.rpid === payload.rpid)
       if (replyIndex >= 0) {
         parent.repliesPreview.splice(replyIndex, 1)
         parent.replyCount = Math.max(0, parent.replyCount - 1)
-        return { aid, rpid: payload.rpid, deleted: true }
+        return { aid: target.aid, oidStr: target.oidStr, replyType: target.replyType, rpid: payload.rpid, deleted: true }
       }
     }
-    return { aid, rpid: payload.rpid, deleted: true }
+    return { aid: target.aid, oidStr: target.oidStr, replyType: target.replyType, rpid: payload.rpid, deleted: true }
   }
 
   #followingPortal(): NativeMethodMap['following.portal']['response'] {
@@ -1934,6 +2211,8 @@ export class MockNativeTransport implements NativeTransport {
         likeCount: 1_240,
         liked: false,
         orig: null,
+        commentIdStr: String(VIDEO_FIXTURES[0]!.aid ?? 100_001),
+        commentType: 1,
       },
       {
         id: 'dyn-draw-1',
@@ -1958,6 +2237,8 @@ export class MockNativeTransport implements NativeTransport {
         likeCount: 865,
         liked: false,
         orig: null,
+        commentIdStr: '300011',
+        commentType: 11,
       },
       {
         id: 'dyn-fwd-1',
@@ -1988,6 +2269,8 @@ export class MockNativeTransport implements NativeTransport {
           video: VIDEO_FIXTURES[1]!,
           images: [],
         },
+        commentIdStr: '1029384756192837465',
+        commentType: 17,
       },
       {
         id: 'dyn-word-1',
@@ -2014,6 +2297,8 @@ export class MockNativeTransport implements NativeTransport {
         likeCount: 530,
         liked: false,
         orig: null,
+        commentIdStr: '1029384756192837466',
+        commentType: 17,
       },
       {
         id: 'dyn-fwd-deleted-1',
@@ -2044,6 +2329,8 @@ export class MockNativeTransport implements NativeTransport {
           video: null,
           images: [],
         },
+        commentIdStr: '1029384756192837467',
+        commentType: 17,
       },
       {
         id: 'dyn-av-3',
