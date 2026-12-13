@@ -1,6 +1,9 @@
+import type { CloudHistoryBusiness, CloudHistoryFilterType } from '@/types/history'
 import type { HistoryDateGroupKey } from '@/utils/historyGroups'
 
 export type HistoryTab = 'local' | 'cloud'
+
+export type { CloudHistoryBusiness, CloudHistoryFilterType }
 
 export interface HistoryVideoView {
   videoId: string
@@ -36,6 +39,9 @@ export interface HistoryPageViewModel {
 }
 
 export interface CloudHistoryVideoView {
+  key: string
+  kid: string
+  business: CloudHistoryBusiness
   videoId: string
   aid: number
   partId: string | null
@@ -48,6 +54,13 @@ export interface CloudHistoryVideoView {
   finished: boolean
   positionLabel: string
   watchedTimeLabel: string
+  epId: number | null
+  seasonId: number | null
+  roomId: number | null
+  liveStatus: number | null
+  badge: string | null
+  showTitle: string | null
+  pgcSubtitle: string
 }
 
 export interface CloudHistoryGroupView {
@@ -56,9 +69,12 @@ export interface CloudHistoryGroupView {
   items: CloudHistoryVideoView[]
 }
 
+export type CloudHistoryViewStatus = 'idle' | 'loading' | 'ready' | 'empty' | 'error'
+
 export interface CloudHistoryViewModel {
   loggedIn: boolean
-  status: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
+  status: CloudHistoryViewStatus
+  filterType: CloudHistoryFilterType
   groups: CloudHistoryGroupView[]
   totalCount: number
   hasMore: boolean
@@ -67,4 +83,18 @@ export interface CloudHistoryViewModel {
   removingId: string
   errorMessage: string | null
   authExpired: boolean
+  searchQuery: string
+  activeSearchKeyword: string
+  isSearchMode: boolean
+  searchStatus: CloudHistoryViewStatus
+  searchItems: CloudHistoryVideoView[]
+  searchHasMore: boolean
+  searchLoadingMore: boolean
+  searchError: string | null
+  shadowPaused: boolean
+  shadowPending: boolean
+  clearDialogOpen: boolean
+  clearing: boolean
+  clearError: string | null
+  notice: string
 }

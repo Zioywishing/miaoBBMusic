@@ -1,7 +1,8 @@
 import type { DynamicFeedItem, SpaceCollectionKind } from '@/types/dynamic'
-import type { SpaceVideoOrder } from '@/types/space'
+import type { SpaceRelationTab, SpaceRelationUser, SpaceVideoOrder } from '@/types/space'
 
 export type SpaceTab = 'videos' | 'collections' | 'dynamics'
+export type SpaceRelationStatus = 'idle' | 'loading' | 'ready' | 'empty' | 'error'
 
 export interface SpaceProfileView {
   mid: string
@@ -53,8 +54,41 @@ export interface SpaceCollectionDetailView {
   error: string | null
 }
 
+export interface SpaceRelationBucketView {
+  items: SpaceRelationUser[]
+  page: number
+  total: number
+  hasMore: boolean
+  loading: boolean
+  loadingMore: boolean
+  status: SpaceRelationStatus
+  error: string | null
+  requiresLogin: boolean
+  privacyHidden: boolean
+  limitedByPrivacy: boolean
+  loaded: boolean
+}
+
+export interface SpaceRelationsViewModel {
+  open: boolean
+  activeTab: SpaceRelationTab
+  isSelf: boolean
+  currentUserMid: string | null
+  ownerName: string
+  followingCountLabel: string
+  fansCountLabel: string
+  searchKeyword: string
+  appliedKeyword: string
+  followings: SpaceRelationBucketView
+  followers: SpaceRelationBucketView
+  togglingMids: ReadonlySet<string>
+  feedback: string
+  feedbackRequiresLogin: boolean
+}
+
 export interface SpacePageViewModel {
   mid: string
+  isSelf: boolean
   activeTab: SpaceTab
   profileStatus: 'loading' | 'ready' | 'error'
   profile: SpaceProfileView | null

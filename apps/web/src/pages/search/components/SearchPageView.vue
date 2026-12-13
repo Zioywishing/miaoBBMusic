@@ -4,6 +4,7 @@ import { ArrowRight, ArrowUpRight, Clock, Flame, Link2, RotateCcw, Search, Tv, X
 import VideoTile from '@/components/media/VideoTile.vue'
 import { EditorialTabs, UiButton, UiIconButton, UiSkeleton, UiSpinner, UiTextField } from '@/components/ui'
 import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
+import SearchLiveCard from '@/pages/search/components/SearchLiveCard.vue'
 import SearchPgcCard from '@/pages/search/components/SearchPgcCard.vue'
 import SearchUserCard from '@/pages/search/components/SearchUserCard.vue'
 import type { SearchPageViewModel } from '@/pages/search/types'
@@ -14,6 +15,7 @@ const SEARCH_TABS = [
   { value: 'video', label: '视频' },
   { value: 'bangumi', label: '番剧' },
   { value: 'ft', label: '影视' },
+  { value: 'live', label: '直播' },
   { value: 'user', label: 'UP 主' },
 ]
 
@@ -48,6 +50,7 @@ const emit = defineEmits<{
   resetFilters: []
   openVideo: [videoId: string]
   openPgc: [seasonId: number]
+  openLiveRoom: [roomId: number]
   openQuickJump: []
   openLiveJump: []
   resolveShortLink: []
@@ -68,6 +71,7 @@ const activeStatus = computed(() => {
   if (props.model.activeTab === 'user') return props.model.userStatus
   if (props.model.activeTab === 'bangumi') return props.model.bangumiStatus
   if (props.model.activeTab === 'ft') return props.model.ftStatus
+  if (props.model.activeTab === 'live') return props.model.liveStatus
   return props.model.status
 })
 
@@ -79,6 +83,7 @@ const activeHasMore = computed(() => {
   if (props.model.activeTab === 'user') return props.model.userHasMore
   if (props.model.activeTab === 'bangumi') return props.model.bangumiHasMore
   if (props.model.activeTab === 'ft') return props.model.ftHasMore
+  if (props.model.activeTab === 'live') return props.model.liveHasMore
   return props.model.hasMore
 })
 
@@ -130,7 +135,7 @@ const infinite = useInfiniteScroll({
 function onTabChange(value: string | number) {
   infinite.resetAutoFills()
   const next: SearchTab =
-    value === 'bangumi' || value === 'ft' || value === 'user' ? value : 'video'
+    value === 'bangumi' || value === 'ft' || value === 'live' || value === 'user' ? value : 'video'
   emit('tabChange', next)
 }
 
@@ -443,6 +448,41 @@ function onKeydown(event: KeyboardEvent) {
       </div>
       <div v-if="activePgcState.hasMore" :ref="infinite.setSentinel" class="infinite-sentinel" aria-hidden="true" data-testid="load-more-trigger" />
       <p v-else-if="activePgcState.items.length" class="load-end">已浏览全部内容</p>
+    </div>
+
+    <div v-else-if="!isIdle && model.activeTab === 'live'" class="search-content" data-testid="search-live-results">
+      <p class="search-status" role="status">{{ model.liveStatus === 'loading' ? '搜索直播间中…' : model.liveStatus === 'error' && model.liveItems.length ? '暂时无法加载更多直播间，请重试' : model.liveTotalLabel }}</p>
+
+      <div v-if="model.liveStatus === 'error' && !model.liveItems.length" class="empty-state" role="alert">
+        <p>暂时无法加载直播搜索结果</p>
+        <UiButton v-if="model.liveCanRetry" @click="emit('retry')">重试</UiButton>
+      </div>
+      <div v-else-if="model.liveStatus === 'empty' || (model.liveStatus === 'ready' && !model.liveItems.length && !model.liveHasMore)" class="empty-state">
+        <p>没有找到相关直播间</p>
+      </div>
+      <div v-else class="results" aria-label="直播搜索结果" :aria-busy="model.liveStatus === 'loading'">
+        <SearchLiveCard
+          v-for="room in model.liveItems"
+          :key="room.roomId"
+          :room="room"
+          @open="emit('openLiveRoom', $event)"
+          @open-space="emit('openSpace', $event)"
+        />
+        <article v-for="index in model.liveStatus === 'loading' ? 8 : 0" :key="`live-pending-${index}`" class="result-skeleton">
+          <UiSkeleton cover />
+          <UiSkeleton :lines="2" />
+        </article>
+      </div>
+
+      <div v-if="model.liveStatus === 'error' && model.liveItems.length && model.liveCanRetry" class="load-error" role="alert">
+        <span>加载失败</span>
+        <button type="button" class="retry-inline" @click="emit('retry')">点击重试</button>
+      </div>
+      <div v-else-if="model.liveHasMore && model.liveStatus === 'loading' && model.liveItems.length" class="load-loading" role="status" aria-label="正在加载更多">
+        <UiSpinner class="load-spinner" />
+      </div>
+      <div v-if="model.liveHasMore" :ref="infinite.setSentinel" class="infinite-sentinel" aria-hidden="true" data-testid="load-more-trigger" />
+      <p v-else-if="model.liveItems.length" class="load-end">已浏览全部内容</p>
     </div>
 
     <div v-else-if="!isIdle" class="search-content">
@@ -989,18 +1029,34 @@ function onKeydown(event: KeyboardEvent) {
   .retry-inline { min-height: 2.75rem; }
 }
 @media (max-width: 420px) {
-  .search-type-tabs {
-    gap: .25rem;
+  .search-type-row :deep(.editorial-tabs.is-pill) {
+    width: 100%;
+    gap: .15rem;
   }
-  .search-type-tabs :deep(.editorial-tab) {
-    padding: 0 .65rem;
-    font-size: .8125rem;
-    min-height: 2.25rem;
+  .search-type-row :deep(.editorial-tabs.is-pill .editorial-tab) {
+    flex: 1 1 auto;
+    min-width: max-content;
+    padding: 0 .5rem;
+    font-size: .78rem;
+    min-height: 2.375rem;
   }
   .pgc-skeleton {
     grid-template-columns: 4.5rem minmax(0, 1fr);
     gap: .75rem;
     padding: .7rem;
+  }
+}
+@media (max-width: 360px) {
+  .search-type-row :deep(.editorial-tabs.is-pill) {
+    width: 100%;
+    gap: .125rem;
+  }
+  .search-type-row :deep(.editorial-tabs.is-pill .editorial-tab) {
+    flex: 1 1 auto;
+    min-width: max-content;
+    padding: 0 .45rem;
+    font-size: .75rem;
+    min-height: 2.375rem;
   }
 }
 </style>

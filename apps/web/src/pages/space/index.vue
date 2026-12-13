@@ -4,14 +4,26 @@ import { useRouter } from 'vue-router'
 import { navigateBack } from '@/app/navigation/back'
 import PageFrame from '@/components/app-shell/PageFrame.vue'
 import SpacePageView from '@/pages/space/components/SpacePageView.vue'
+import SpaceRelationsDrawer from '@/pages/space/components/SpaceRelationsDrawer.vue'
 import { useSpacePage } from '@/pages/space/hooks/useSpacePage'
+import { useSpaceRelations } from '@/pages/space/hooks/useSpaceRelations'
 import { useServices } from '@/services/context'
 
 defineOptions({ name: 'SpacePage' })
 
 const props = defineProps<{ mid: string }>()
 const router = useRouter()
-const { vm, actions } = useSpacePage(useServices(), toRef(props, 'mid'), (to) => { void router.push(to) })
+const services = useServices()
+const midRef = toRef(props, 'mid')
+const { vm, actions } = useSpacePage(services, midRef, (to) => { void router.push(to) })
+const relations = useSpaceRelations({
+  services,
+  mid: () => vm.value.profile?.mid || midRef.value,
+  ownerName: () => vm.value.profile?.name || '',
+  followingCountLabel: () => vm.value.profile?.followingCountLabel || '',
+  fansCountLabel: () => vm.value.profile?.fansLabel || '',
+  onSelfFollowingDelta: (delta) => actions.adjustFollowingCount(delta),
+})
 
 onMounted(() => { void actions.load() })
 </script>
@@ -26,6 +38,7 @@ onMounted(() => { void actions.load() })
       @retry-profile="actions.retryProfile"
       @retry-videos="actions.retryVideos"
       @toggle-follow="actions.toggleFollow"
+      @open-relations="relations.actions.open"
       @unblock-up="actions.unblockUp"
       @order-change="actions.setOrder"
       @keyword-change="actions.setKeyword"
@@ -48,6 +61,20 @@ onMounted(() => { void actions.load() })
       @retry-dynamics="actions.retryDynamics"
       @load-more-dynamics="actions.loadMoreDynamics"
       @like-dynamic="actions.toggleDynamicLike"
+      @go-login="actions.goLogin"
+    />
+
+    <SpaceRelationsDrawer
+      :model="relations.vm.value"
+      @close="relations.actions.close"
+      @tab-change="relations.actions.selectTab"
+      @search-input="relations.actions.setSearchKeyword"
+      @submit-search="relations.actions.submitSearch"
+      @clear-search="relations.actions.clearSearch"
+      @load-more="relations.actions.loadMore"
+      @retry="relations.actions.retry"
+      @toggle-follow="relations.actions.toggleUserFollow"
+      @open-user="actions.openUser"
       @go-login="actions.goLogin"
     />
   </PageFrame>

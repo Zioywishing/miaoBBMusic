@@ -12,7 +12,7 @@ import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
 import { usePullToRefresh } from '@/composables/usePullToRefresh'
 import type { SpaceCollectionCardView, SpacePageViewModel, SpaceTab } from '@/pages/space/types'
 import type { DynamicFeedItem } from '@/types/dynamic'
-import type { SpaceVideoOrder } from '@/types/space'
+import type { SpaceRelationTab, SpaceVideoOrder } from '@/types/space'
 
 const SPACE_TABS = [
   { value: 'videos', label: '投稿' },
@@ -38,6 +38,7 @@ const emit = defineEmits<{
   retryProfile: []
   retryVideos: []
   toggleFollow: []
+  openRelations: [tab: SpaceRelationTab]
   unblockUp: []
   orderChange: [order: SpaceVideoOrder]
   keywordChange: [value: string]
@@ -198,11 +199,29 @@ const infinite = useInfiniteScroll({
             <h1>{{ model.profile.name }}</h1>
             <p v-if="model.profile.sign" class="bio">{{ model.profile.sign }}</p>
             <p class="stats-inline" data-testid="space-stats-inline">
-              <span>粉丝 {{ model.profile.fansLabel }}</span>
-              <span aria-hidden="true">·</span>
-              <span>关注 {{ model.profile.followingCountLabel }}</span>
-              <span aria-hidden="true">·</span>
-              <span>获赞 {{ model.profile.likeNumLabel }}</span>
+              <button
+                type="button"
+                class="stat-trigger"
+                data-testid="space-fans-trigger"
+                :aria-label="`查看粉丝列表，共 ${model.profile.fansLabel} 位粉丝`"
+                @click="emit('openRelations', 'followers')"
+              >
+                <span class="stat-label">粉丝</span>
+                <span class="stat-value">{{ model.profile.fansLabel }}</span>
+              </button>
+              <span class="stat-dot" aria-hidden="true">·</span>
+              <button
+                type="button"
+                class="stat-trigger"
+                data-testid="space-following-trigger"
+                :aria-label="`查看关注列表，共关注 ${model.profile.followingCountLabel} 位 UP 主`"
+                @click="emit('openRelations', 'followings')"
+              >
+                <span class="stat-label">关注</span>
+                <span class="stat-value">{{ model.profile.followingCountLabel }}</span>
+              </button>
+              <span class="stat-dot" aria-hidden="true">·</span>
+              <span class="stat-static">获赞 <span class="stat-value-static">{{ model.profile.likeNumLabel }}</span></span>
             </p>
           </div>
 
@@ -557,7 +576,7 @@ const infinite = useInfiniteScroll({
 </template>
 
 <style scoped>
-.space-page { display: grid; gap: 1.25rem; align-content: start; min-width: 0; }
+.space-page { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.25rem; align-content: start; min-width: 0; }
 .space-nav { display: flex; align-items: center; gap: .5rem; }
 .space-back-btn { padding: .35rem .8rem .35rem .55rem; min-height: 2.25rem; border-radius: var(--radius-pill, 999px); }
 
@@ -587,7 +606,59 @@ const infinite = useInfiniteScroll({
 .profile-info { display: grid; gap: .3rem; min-width: 0; }
 .profile-info h1 { font-size: 1.25rem; font-weight: 650; letter-spacing: -.02em; line-height: 1.3; }
 .bio { font-size: .84rem; color: var(--muted); line-height: 1.55; overflow-wrap: anywhere; }
-.stats-inline { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin: .1rem 0 0; font-size: .8rem; color: var(--muted-2, var(--muted)); font-variant-numeric: tabular-nums; }
+.stats-inline { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; margin: .1rem 0 0; font-size: .8rem; color: var(--muted-2, var(--muted)); font-variant-numeric: tabular-nums; }
+.stat-trigger {
+  position: relative;
+  display: inline-flex;
+  align-items: baseline;
+  gap: .25rem;
+  min-height: 0;
+  padding: .125rem .35rem;
+  margin: -.125rem -.35rem;
+  border: 0;
+  border-radius: var(--radius-xs, 6px);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    color var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing);
+}
+.stat-value {
+  font-weight: 600;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.stat-value-static {
+  font-weight: 550;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.stat-trigger:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+.stat-trigger:hover .stat-label {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.stat-trigger:active {
+  opacity: .78;
+}
+.stat-trigger:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+@media (max-width: 600px), (pointer: coarse) {
+  .stat-trigger::after {
+    content: '';
+    position: absolute;
+    inset: -.75rem 0;
+  }
+}
 .profile-actions { flex-shrink: 0; }
 .follow-btn { min-height: 2.375rem; min-width: 5.5rem; padding: .4rem 1.05rem; }
 .follow-message,

@@ -10,7 +10,7 @@ import type { SearchTab } from '@/types/app'
 defineOptions({ name: 'SearchPage' })
 
 function parseSearchTabQuery(raw: unknown): SearchTab | '' {
-  if (raw === 'video' || raw === 'bangumi' || raw === 'ft' || raw === 'user') return raw
+  if (raw === 'video' || raw === 'bangumi' || raw === 'ft' || raw === 'live' || raw === 'user') return raw
   return ''
 }
 
@@ -55,6 +55,7 @@ onActivated(() => {
     vm.value.status === 'idle'
     && vm.value.bangumiStatus === 'idle'
     && vm.value.ftStatus === 'idle'
+    && vm.value.liveStatus === 'idle'
     && vm.value.userStatus === 'idle'
   ) {
     void actions.loadMeta()
@@ -76,6 +77,7 @@ onActivated(() => {
       @reset-filters="actions.resetFilters"
       @open-video="actions.openVideo"
       @open-pgc="actions.openPgc"
+      @open-live-room="actions.openLiveRoom"
       @open-quick-jump="actions.openQuickJump"
       @open-live-jump="actions.openLiveQuickJump"
       @resolve-short-link="actions.resolveShortLink"

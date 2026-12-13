@@ -98,6 +98,12 @@ describe('Enhanced Search', () => {
       ftHasMore: false,
       ftErrorCode: null,
       ftCanRetry: false,
+      liveStatus: 'idle' as const,
+      liveItems: [],
+      liveTotalLabel: '',
+      liveHasMore: false,
+      liveErrorCode: null,
+      liveCanRetry: false,
       userStatus: 'idle' as const,
       users: [],
       userTotalLabel: '',
@@ -129,7 +135,7 @@ describe('Enhanced Search', () => {
     await wrapper.setProps({
       model: { ...baseModel, query: '周杰伦', showSearchDiscovery: true, suggestOpen: true },
     })
-    expect(wrapper.findAll('[role="tab"]').map((t) => t.text())).toEqual(['视频', '番剧', '影视', 'UP 主'])
+    expect(wrapper.findAll('[role="tab"]').map((t) => t.text())).toEqual(['视频', '番剧', '影视', '直播', 'UP 主'])
     expect(wrapper.find('[data-testid="search-idle"]').exists()).toBe(true)
     expect(wrapper.text()).toContain('搜索历史')
     expect(wrapper.text()).toContain('夜曲')

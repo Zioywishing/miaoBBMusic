@@ -97,8 +97,9 @@ describe('CommandPalette, EditorialTabs & MiniPlayerBar v2', () => {
       sleepTimerMode: 'countdown',
       sleepTimerFormatted: '14:52',
     })
-    expect(activeItems.at(-2)!.id).toBe('search:video')
-    expect(activeItems.at(-1)!.id).toBe('search:user')
+    expect(activeItems.at(-3)!.id).toBe('search:video')
+    expect(activeItems.at(-2)!.id).toBe('search:user')
+    expect(activeItems.at(-1)!.id).toBe('search:live')
     expect(activeItems.some((item) => item.id === 'playback:toggle' && item.title === '暂停播放')).toBe(true)
     expect(activeItems.some((item) => item.id === 'playback:sleep-off')).toBe(true)
     // UXO #6: danmaku/subtitle commands hidden when showDanmaku/showSubtitles are false
@@ -111,14 +112,14 @@ describe('CommandPalette, EditorialTabs & MiniPlayerBar v2', () => {
     // S3-UXO-3: exact built-in command matches ALWAYS rank at index 0 above generic search fallbacks
     const darkItems = buildCommandItems({ ...baseCtx, query: '深色' })
     const darkRanked = filterCommands(darkItems, '深色')
-    expect(darkRanked.map((item) => item.id)).toEqual(['theme:dark', 'search:video', 'search:user'])
+    expect(darkRanked.map((item) => item.id)).toEqual(['theme:dark', 'search:video', 'search:user', 'search:live'])
 
     const homeItems = buildCommandItems({ ...baseCtx, query: '首页' })
     const homeRanked = filterCommands(homeItems, '首页')
-    expect(homeRanked.map((item) => item.id)).toEqual(['nav:home', 'search:video', 'search:user'])
+    expect(homeRanked.map((item) => item.id)).toEqual(['nav:home', 'search:video', 'search:user', 'search:live'])
 
     const queryOnlyRanked = filterCommands(activeItems, '周杰伦')
-    expect(queryOnlyRanked.map((item) => item.id)).toEqual(['search:video', 'search:user'])
+    expect(queryOnlyRanked.map((item) => item.id)).toEqual(['search:video', 'search:user', 'search:live'])
   })
 
   it('toggles via Ctrl+K, isolates shortcuts, runs live search, theme switch, and playback commands', async () => {

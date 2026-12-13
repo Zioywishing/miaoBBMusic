@@ -588,6 +588,13 @@ export function useSpacePage(
           : entry,
       )
     },
+    adjustFollowingCount(delta: number) {
+      if (!profile.value || !delta) return
+      profile.value = {
+        ...profile.value,
+        followingCount: Math.max(0, profile.value.followingCount + delta),
+      }
+    },
     openUser(mid: string) {
       const trimmed = mid.trim()
       if (!trimmed || trimmed === midRef.value.trim()) return
@@ -682,8 +689,16 @@ export function useSpacePage(
         }
       : null
 
+    const targetMid = (p?.mid || midRef.value).trim()
+    const isSelf = Boolean(
+      authStore.status === 'authenticated' &&
+        authStore.user?.userId &&
+        authStore.user.userId.trim() === targetMid,
+    )
+
     return {
       mid: midRef.value,
+      isSelf,
       activeTab: activeTab.value,
       profileStatus: profileStatus.value,
       profile: profileView,

@@ -31,6 +31,7 @@ watch(() => authStore.status, () => {
       :refresh-handler="actions.refresh"
       :load-more-handler="actions.loadMore"
       @select-tab="actions.selectTab"
+      @select-area="actions.selectArea"
       @refresh="actions.refresh"
       @load-more="actions.loadMore"
       @retry="actions.retry"

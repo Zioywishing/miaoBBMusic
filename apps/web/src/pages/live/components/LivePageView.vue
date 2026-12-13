@@ -19,6 +19,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   selectTab: [tab: LiveHubTab]
+  selectArea: [areaId: number]
   refresh: []
   loadMore: []
   retry: []
@@ -65,6 +66,12 @@ function onTabChange(value: string | number) {
     emit('selectTab', next)
   }
 }
+
+function onAreaSelect(areaId: number) {
+  if (areaId === props.model.activeAreaId) return
+  infinite.resetAutoFills()
+  emit('selectArea', areaId)
+}
 </script>
 
 <template>
@@ -98,6 +105,30 @@ function onTabChange(value: string | number) {
         />
       </div>
 
+      <div
+        v-if="model.activeTab === 'popular' && model.areas.length > 0"
+        class="live-area-rail"
+        role="tablist"
+        aria-label="直播分区"
+        data-testid="live-area-rail"
+        data-no-pull-refresh="true"
+      >
+        <button
+          v-for="area in model.areas"
+          :key="area.id"
+          type="button"
+          role="tab"
+          class="live-area-pill"
+          :class="{ 'is-active': model.activeAreaId === area.id }"
+          :aria-selected="model.activeAreaId === area.id"
+          :data-area-id="area.id"
+          data-testid="live-area-pill"
+          @click="onAreaSelect(area.id)"
+        >
+          {{ area.name }}
+        </button>
+      </div>
+
       <div v-if="model.requiresLogin" class="guest-gate" data-testid="live-login-gate">
         <div class="guest-card">
           <Tv class="guest-icon" aria-hidden="true" />
@@ -127,7 +158,7 @@ function onTabChange(value: string | number) {
       </div>
 
       <div v-else-if="model.status === 'empty' && model.rooms.length === 0" class="empty-state">
-        <p>{{ model.activeTab === 'followed' ? '关注的主播当前均未开播' : '暂时没有推荐直播' }}</p>
+        <p>{{ model.activeTab === 'followed' ? '关注的主播当前均未开播' : model.activeAreaId > 0 ? '当前分区暂时没有直播' : '暂时没有推荐直播' }}</p>
       </div>
 
       <template v-else>
@@ -206,6 +237,7 @@ function onTabChange(value: string | number) {
 .live-page {
   position: relative;
   min-width: 0;
+  max-width: 100%;
 }
 
 .pull-indicator {
@@ -262,9 +294,83 @@ function onTabChange(value: string | number) {
 
 .live-content {
   display: grid;
-  gap: 1.25rem;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
   align-content: start;
   min-width: 0;
+}
+
+.live-area-rail {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  min-width: 0;
+  max-width: 100%;
+  height: 2.25rem;
+  padding-right: 2rem;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  white-space: nowrap;
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 2rem), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 2rem), transparent 100%);
+}
+
+.live-area-rail::-webkit-scrollbar {
+  display: none;
+}
+
+.live-area-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 2rem;
+  padding: 0 0.875rem;
+  border-radius: var(--radius-pill, 999px);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-2);
+  color: var(--ink-secondary);
+  font: inherit;
+  font-size: var(--text-meta, 0.8125rem);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    color var(--motion-duration) var(--motion-easing),
+    border-color var(--motion-duration) var(--motion-easing);
+}
+
+.live-area-pill:hover:not(.is-active) {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+
+.live-area-pill.is-active {
+  background: var(--cta-bg);
+  color: var(--cta-ink);
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.live-area-pill:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+@media (max-width: 600px), (pointer: coarse) {
+  .live-area-rail {
+    height: 2.5rem;
+  }
+
+  .live-area-pill {
+    height: 2.125rem;
+    padding: 0 0.8rem;
+    font-size: 0.8rem;
+  }
 }
 
 .live-tabs-wrap {

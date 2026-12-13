@@ -13,7 +13,7 @@ import {
   type SearchPgcType,
   type SearchTab,
 } from '@/types/app'
-import type { SearchPageViewModel, SearchPgcCardView } from '@/pages/search/types'
+import type { SearchLiveCardView, SearchPageViewModel, SearchPgcCardView } from '@/pages/search/types'
 import {
   buildResolvedLinkRoute,
   buildVideoJumpRoute,
@@ -96,6 +96,8 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
   let inFlightUserKey = ''
   const pgcRequestVersion: Record<SearchPgcTab, number> = { bangumi: 0, ft: 0 }
   const inFlightPgcKey: Record<SearchPgcTab, string> = { bangumi: '', ft: '' }
+  let liveRequestVersion = 0
+  let inFlightLiveKey = ''
   let shortLinkToken = 0
 
   function clearSuggestTimer() {
@@ -244,10 +246,44 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
     }
   }
 
+  async function runLive(append: boolean, explicitKeyword?: string) {
+    const keyword = (explicitKeyword ?? query.value).trim()
+    if (!keyword) return
+    const bucket = store.liveSearch
+    if (append && !bucket.hasMore) return
+
+    const nextPage = append ? Math.max(1, bucket.page) + 1 : 1
+    const requestKey = `${keyword}|${nextPage}`
+    if (bucket.status === 'loading' && inFlightLiveKey === requestKey) return
+    if (append && bucket.status === 'loading') return
+
+    if (!append) {
+      dismissSuggestions()
+      recordSearchHistory(keyword)
+    }
+
+    const version = ++liveRequestVersion
+    inFlightLiveKey = requestKey
+    store.beginLiveSearch(keyword, append)
+
+    try {
+      const result = await services.catalog.searchLive({ keyword, page: nextPage })
+      if (version !== liveRequestVersion) return
+      store.completeLiveSearch(result.items, result.page, result.total, result.hasMore, append)
+    } catch (error) {
+      if (version !== liveRequestVersion) return
+      const appError = error instanceof AppError ? error : new AppError('UNEXPECTED_ERROR', true)
+      store.failLiveSearch(appError.code, appError.canRetry)
+    } finally {
+      if (version === liveRequestVersion) inFlightLiveKey = ''
+    }
+  }
+
   function runActive(append: boolean) {
     if (store.activeTab === 'user') return runUsers(append)
     if (store.activeTab === 'bangumi') return runPgc('bangumi', append)
     if (store.activeTab === 'ft') return runPgc('ft', append)
+    if (store.activeTab === 'live') return runLive(append)
     return runVideos(append)
   }
 
@@ -318,6 +354,9 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
         userKeyword: '',
       })
       store.resetPgcBuckets()
+      liveRequestVersion += 1
+      inFlightLiveKey = ''
+      store.clearLiveSearch()
     },
     focusInput() {
       suggestDismissed = false
@@ -440,6 +479,13 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
         }
         return Promise.resolve()
       }
+      if (tab === 'live') {
+        const bucket = store.liveSearch
+        if (bucket.keyword !== keyword || bucket.status === 'idle' || bucket.status === 'error') {
+          return runLive(false, keyword)
+        }
+        return Promise.resolve()
+      }
       const expectedSig = `${keyword}|${store.order}|${store.duration}`
       if (store.videoSignature !== expectedSig || store.status === 'idle' || store.status === 'error') {
         return runVideos(false, keyword)
@@ -532,6 +578,9 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
       if (store.activeTab === 'ft') {
         return store.pgcBuckets.ft.hasMore ? runPgc('ft', true) : Promise.resolve()
       }
+      if (store.activeTab === 'live') {
+        return store.liveSearch.hasMore ? runLive(true) : Promise.resolve()
+      }
       return store.nextCursor ? runVideos(true) : Promise.resolve()
     },
     openVideo(videoId: string) {
@@ -552,6 +601,10 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
         })
       }
       navigate(`/video/${mediaKey}`)
+    },
+    openLiveRoom(roomId: number) {
+      if (!Number.isSafeInteger(roomId) || roomId <= 0) return
+      navigate(`/live/${roomId}`)
     },
     openSpace(mid: string) {
       navigate(`/space/${encodeURIComponent(mid)}`)
@@ -577,6 +630,20 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
   const vm = computed<SearchPageViewModel>(() => {
     const bangumiBucket = store.pgcBuckets.bangumi
     const ftBucket = store.pgcBuckets.ft
+    const liveBucket = store.liveSearch
+    const liveItems: SearchLiveCardView[] = liveBucket.items
+      .filter((item) => !blocklistStore.isUpBlocked(item.uid) && !blocklistStore.isTextBlocked(item.title))
+      .map((item) => ({
+        roomId: item.roomId,
+        uid: item.uid,
+        title: item.title,
+        uname: item.uname,
+        avatarUrl: item.avatarUrl,
+        coverUrl: item.coverUrl,
+        onlineLabel: `${formatCount(item.online)}人气`,
+        cateName: item.cateName,
+        liveStatus: item.liveStatus,
+      }))
     return {
       query: query.value,
       quickJump: quickJump.value,
@@ -623,6 +690,12 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
       ftHasMore: ftBucket.hasMore,
       ftErrorCode: ftBucket.errorCode,
       ftCanRetry: ftBucket.canRetry,
+      liveStatus: liveBucket.status,
+      liveItems,
+      liveTotalLabel: liveBucket.total ? `${liveBucket.total} 个直播间` : '',
+      liveHasMore: liveBucket.hasMore,
+      liveErrorCode: liveBucket.errorCode,
+      liveCanRetry: liveBucket.canRetry,
       userStatus: store.userStatus,
       users: store.users
         .filter((user) => !blocklistStore.isUpBlocked(user.mid))
