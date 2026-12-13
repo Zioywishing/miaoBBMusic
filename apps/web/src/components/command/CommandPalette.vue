@@ -455,11 +455,15 @@ dialog.command-dialog > .dialog-body > header {
 <style scoped>
 .command-palette {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr);
+  width: 100%;
+  min-width: 0;
   max-height: min(36rem, 82dvh);
 }
 
 .command-search {
+  min-width: 0;
   padding: 0.75rem 0.85rem;
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -519,6 +523,8 @@ dialog.command-dialog > .dialog-body > header {
 }
 
 .command-list {
+  min-width: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
   max-height: min(30.5rem, calc(82dvh - 4.5rem));
@@ -528,6 +534,8 @@ dialog.command-dialog > .dialog-body > header {
 
 .command-group {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 0.125rem;
 }
 
@@ -550,6 +558,9 @@ dialog.command-dialog > .dialog-body > header {
   justify-content: flex-start;
   gap: 0.7rem;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   min-height: 2.5rem;
   padding: 0.45rem 0.7rem;
   border: 0;
@@ -579,6 +590,9 @@ dialog.command-dialog > .dialog-body > header {
 }
 
 .command-inline-error {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   margin: 0.5rem 0 0;
   padding: 0.45rem 0.75rem;
   border-radius: var(--radius-sm, 10px);
@@ -623,6 +637,7 @@ dialog.command-dialog > .dialog-body > header {
 
 .command-row-hint {
   flex-shrink: 0;
+  white-space: nowrap;
   font-size: var(--text-micro, 0.75rem);
   color: var(--muted);
   font-variant-numeric: tabular-nums;

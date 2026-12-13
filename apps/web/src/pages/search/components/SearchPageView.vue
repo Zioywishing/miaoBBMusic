@@ -491,7 +491,7 @@ function onKeydown(event: KeyboardEvent) {
 .search-page { position: relative; min-height: var(--page-height, calc(100svh - 10rem)); padding-top: 0; transition: padding-top var(--motion-duration) var(--motion-easing); }
 .search-page.idle { padding-top: clamp(.75rem, 6vh, 3rem); }
 .search-page.idle-zen { padding-top: clamp(4.5rem, 22vh, 10rem); }
-.search-position { position: relative; z-index: 10; width: 100%; max-width: 40rem; margin: 0 auto; display: grid; gap: .75rem; }
+.search-position { position: relative; z-index: 10; width: 100%; max-width: 40rem; min-width: 0; margin: 0 auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: .75rem; }
 .search-page.idle-zen .search-position { max-width: 36rem; }
 
 .search-field {
@@ -601,8 +601,10 @@ function onKeydown(event: KeyboardEvent) {
   position: relative;
   z-index: 21;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: .45rem;
   min-width: 0;
+  max-width: 100%;
 }
 
 .quick-jump-row {
@@ -612,6 +614,9 @@ function onKeydown(event: KeyboardEvent) {
   align-items: center;
   gap: .6rem;
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   min-height: 2.75rem;
   padding: .5rem .9rem;
   border: 1px solid var(--border-subtle, var(--line));
@@ -649,6 +654,9 @@ function onKeydown(event: KeyboardEvent) {
   align-items: center;
   justify-content: space-between;
   gap: .65rem;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   padding: .55rem .85rem;
   border-radius: var(--radius-sm, 10px);
   background: var(--danger-soft);
@@ -656,6 +664,11 @@ function onKeydown(event: KeyboardEvent) {
   color: var(--danger);
   font-size: var(--text-meta, .8125rem);
   line-height: 1.45;
+}
+.quick-jump-error > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .quick-jump-retry {
   flex-shrink: 0;

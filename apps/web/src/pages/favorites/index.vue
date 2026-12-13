@@ -263,4 +263,20 @@ onDeactivated(() => {
     font-size: 0.78rem;
   }
 }
+
+@media (max-width: 360px) {
+  .favorites-tabs-bar :deep(.editorial-tabs.is-pill) {
+    gap: 0.1rem;
+    padding: 0.15rem 0;
+    width: 100%;
+  }
+
+  .favorites-tabs-bar :deep(.editorial-tabs.is-pill .editorial-tab) {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 2.25rem;
+    padding: 0 0.18rem;
+    font-size: 0.72rem;
+  }
+}
 </style>

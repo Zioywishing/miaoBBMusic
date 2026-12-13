@@ -174,12 +174,33 @@ function onResize() {
 }
 
 let openListenersAttached = false
+let attachedHostDialog: HTMLDialogElement | null = null
+
+function onEscape(event: KeyboardEvent) {
+  if (!open.value || event.key !== 'Escape') return
+  event.preventDefault()
+  event.stopImmediatePropagation()
+  if (attachedHostDialog) {
+    attachedHostDialog.dataset.popoverEscTs = String(Date.now())
+  }
+  close(true)
+}
+
+function onDialogCancel(event: Event) {
+  if (!open.value) return
+  event.preventDefault()
+  event.stopImmediatePropagation()
+  close(true)
+}
 
 function attachOpenListeners() {
   if (openListenersAttached || typeof window === 'undefined') return
   openListenersAttached = true
   document.addEventListener('scroll', onScroll, { capture: true, passive: true })
   window.addEventListener('resize', onResize, { passive: true })
+  window.addEventListener('keydown', onEscape, { capture: true })
+  attachedHostDialog = root.value?.closest('dialog') ?? null
+  attachedHostDialog?.addEventListener('cancel', onDialogCancel, { capture: true })
 }
 
 function detachOpenListeners() {
@@ -187,6 +208,9 @@ function detachOpenListeners() {
   openListenersAttached = false
   document.removeEventListener('scroll', onScroll, { capture: true })
   window.removeEventListener('resize', onResize)
+  window.removeEventListener('keydown', onEscape, { capture: true })
+  attachedHostDialog?.removeEventListener('cancel', onDialogCancel, { capture: true })
+  attachedHostDialog = null
 }
 
 watch(open, (isOpen) => {

@@ -316,13 +316,26 @@ describe('Sprint 16 Pillar 3: Dynamic comments drawer, 64-bit oidStr & Top-Layer
     expect(wrapper.find('[data-testid="comment-lightbox"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="dynamic-comments-drawer"]').exists()).toBe(true)
 
-    // 2. Open Emoji UiPopover inside UiDrawer -> Escape closes ONLY popover, keeping UiDrawer open!
+    // 2. Open Emoji UiPopover inside UiDrawer -> native <dialog> cancel (Chromium CloseWatcher) closes ONLY popover, keeping UiDrawer open!
     const emojiTrigger = wrapper.get('[aria-label="选择表情"]')
     await emojiTrigger.trigger('click')
     await flushPromises()
     expect(wrapper.find('.ui-popover-content').exists()).toBe(true)
 
-    await wrapper.get('.ui-popover').trigger('keydown', { key: 'Escape' })
+    const drawerDialogEl = wrapper.get('[data-testid="dynamic-comments-drawer"]').element as HTMLDialogElement
+    const cancelEv = new Event('cancel', { cancelable: true })
+    drawerDialogEl.dispatchEvent(cancelEv)
+    await flushPromises()
+    expect(cancelEv.defaultPrevented).toBe(true)
+    expect(wrapper.find('.ui-popover-content').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="dynamic-comments-drawer"]').exists()).toBe(true)
+
+    // Re-open Emoji UiPopover and verify window capture Escape + paired CloseWatcher cancel ALSO keep UiDrawer open!
+    await emojiTrigger.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.ui-popover-content').exists()).toBe(true)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }))
+    drawerDialogEl.dispatchEvent(new Event('cancel', { cancelable: true }))
     await flushPromises()
     expect(wrapper.find('.ui-popover-content').exists()).toBe(false)
     expect(wrapper.find('[data-testid="dynamic-comments-drawer"]').exists()).toBe(true)
