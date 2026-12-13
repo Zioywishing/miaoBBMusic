@@ -16,6 +16,29 @@ export type SearchOrder = 'totalrank' | 'click' | 'pubdate' | 'dm' | 'stow'
 export type SearchVideoOrder = SearchOrder
 export type SearchDuration = 0 | 1 | 2 | 3 | 4
 export type SearchVideoDuration = SearchDuration
+export type SearchTid = 0 | 1 | 4 | 36 | 188 | 3 | 160 | 211 | 181 | 177 | 119 | 129 | 234 | 223
+
+export interface SearchVideoTidOption {
+  readonly id: SearchTid
+  readonly label: string
+}
+
+export const SEARCH_VIDEO_TIDS: readonly SearchVideoTidOption[] = Object.freeze([
+  { id: 0, label: '全部' },
+  { id: 1, label: '动画' },
+  { id: 4, label: '游戏' },
+  { id: 36, label: '知识' },
+  { id: 188, label: '科技' },
+  { id: 3, label: '音乐' },
+  { id: 160, label: '生活' },
+  { id: 211, label: '美食' },
+  { id: 181, label: '影视' },
+  { id: 177, label: '纪录片' },
+  { id: 119, label: '鬼畜' },
+  { id: 129, label: '舞蹈' },
+  { id: 234, label: '运动' },
+  { id: 223, label: '汽车' },
+])
 
 
 

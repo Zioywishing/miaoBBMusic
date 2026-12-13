@@ -1,7 +1,7 @@
 import type { DynamicFeedItem, SpaceCollectionKind } from '@/types/dynamic'
 import type { SpaceRelationTab, SpaceRelationUser, SpaceVideoOrder } from '@/types/space'
 
-export type SpaceTab = 'videos' | 'collections' | 'dynamics'
+export type SpaceTab = 'videos' | 'collections' | 'favorites' | 'dynamics'
 export type SpaceRelationStatus = 'idle' | 'loading' | 'ready' | 'empty' | 'error'
 
 export interface SpaceProfileView {
@@ -47,6 +47,33 @@ export interface SpaceCollectionDetailView {
   title: string
   description: string
   total: number
+  status: 'loading' | 'ready' | 'empty' | 'error'
+  items: SpaceVideoView[]
+  hasMore: boolean
+  loadingMore: boolean
+  error: string | null
+}
+
+export interface SpaceFavoriteFolderCardView {
+  id: number
+  mid: string
+  title: string
+  intro: string
+  coverUrl: string
+  mediaCount: number
+  isSubscribed: boolean
+}
+
+export interface SpaceFavoriteDetailView {
+  id: number
+  mid: string
+  title: string
+  intro: string
+  mediaCount: number
+  isSubscribed: boolean
+  subscribePending: boolean
+  subscribeFeedback: string
+  subscribeRequiresLogin: boolean
   status: 'loading' | 'ready' | 'empty' | 'error'
   items: SpaceVideoView[]
   hasMore: boolean
@@ -114,6 +141,14 @@ export interface SpacePageViewModel {
   collectionsError: string | null
   activeCollection: SpaceCollectionDetailView | null
   collectionFeedback: string
+  favoritesStatus: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
+  favorites: SpaceFavoriteFolderCardView[]
+  favoritesHasMore: boolean
+  favoritesLoadingMore: boolean
+  favoritesPrivacyHidden: boolean
+  favoritesError: string | null
+  activeFavorite: SpaceFavoriteDetailView | null
+  favoriteFeedback: string
   dynamicsStatus: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
   dynamics: DynamicFeedItem[]
   dynamicsHasMore: boolean

@@ -360,6 +360,8 @@ impl SourceAdapter for Sprint2MockSource {
         _keyword: Option<&str>,
     ) -> Result<CloudFavoriteResourcesPage, SourceError> {
         Ok(CloudFavoriteResourcesPage {
+            intro: None,
+            is_subscribed: false,
             folder_id,
             title: "默认收藏夹".into(),
             cover_url: Some("https://i0.hdslb.com/bfs/archive/f1.jpg".into()),

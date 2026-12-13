@@ -490,6 +490,8 @@ impl SourceAdapter for Sprint12MockSource {
                 source_excerpt: Some("原评论".into()),
                 time: 1_700_000_000,
                 target: Some(MessageTarget {
+                    oid_str: Some("100001".into()),
+                    reply_type: Some(1),
                     kind: "video".into(),
                     bvid: Some("BV1GJ411x7h7".into()),
                     aid: Some(80433022),
@@ -589,6 +591,8 @@ impl SourceAdapter for Sprint12MockSource {
         _keyword: Option<&str>,
     ) -> Result<CloudFavoriteResourcesPage, SourceError> {
         Ok(CloudFavoriteResourcesPage {
+            intro: None,
+            is_subscribed: false,
             folder_id,
             title: String::new(),
             cover_url: None,

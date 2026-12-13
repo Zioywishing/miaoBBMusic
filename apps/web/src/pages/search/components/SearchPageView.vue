@@ -8,7 +8,7 @@ import SearchLiveCard from '@/pages/search/components/SearchLiveCard.vue'
 import SearchPgcCard from '@/pages/search/components/SearchPgcCard.vue'
 import SearchUserCard from '@/pages/search/components/SearchUserCard.vue'
 import type { SearchPageViewModel } from '@/pages/search/types'
-import type { SearchDuration, SearchOrder, SearchTab } from '@/types/app'
+import { SEARCH_VIDEO_TIDS, type SearchDuration, type SearchOrder, type SearchTab, type SearchTid } from '@/types/app'
 import { parseBilibiliLiveInput, parseBilibiliShortLinkInput } from '@/utils/bilibiliUrl'
 
 const SEARCH_TABS = [
@@ -47,6 +47,7 @@ const emit = defineEmits<{
   tabChange: [tab: SearchTab]
   orderChange: [order: SearchOrder]
   durationChange: [duration: SearchDuration]
+  tidChange: [tid: SearchTid]
   resetFilters: []
   openVideo: [videoId: string]
   openPgc: [seasonId: number]
@@ -351,9 +352,32 @@ function onKeydown(event: KeyboardEvent) {
               @click="emit('durationChange', item.value)"
             >{{ item.label }}</button>
           </div>
+        </div>
+        <div class="filter-row filter-row-tid">
+          <span class="filter-label">分区</span>
+          <div
+            class="filter-pills tid-pills"
+            role="group"
+            aria-label="视频分区"
+            data-testid="search-tid-rail"
+            data-no-pull-refresh="true"
+          >
+            <button
+              v-for="item in SEARCH_VIDEO_TIDS"
+              :key="item.id"
+              type="button"
+              class="filter-pill"
+              :class="{ active: model.tid === item.id }"
+              :aria-pressed="model.tid === item.id"
+              data-testid="search-tid-pill"
+              :data-tid="item.id"
+              @click="emit('tidChange', item.id)"
+            >{{ item.label }}</button>
+          </div>
           <UiButton
             v-if="model.hasActiveFilters"
             class="text-button reset-filter-btn"
+            data-testid="search-reset-filters"
             @click="emit('resetFilters')"
           >
             <RotateCcw aria-hidden="true" />
@@ -856,10 +880,17 @@ function onKeydown(event: KeyboardEvent) {
 .hot-rank.top { color: var(--accent, var(--ink)); font-weight: 700; }
 .hot-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-.search-content { margin-top: 1.25rem; display: grid; gap: .85rem; }
+.search-content {
+  margin-top: 1.25rem;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .85rem;
+  min-width: 0;
+}
 
 .filter-panel {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: .45rem;
   padding: .65rem .85rem;
   border-radius: var(--radius-md, .75rem);
@@ -872,6 +903,12 @@ function onKeydown(event: KeyboardEvent) {
 .filter-label { font-size: .76rem; font-weight: 500; color: var(--muted); flex-shrink: 0; width: 2.25rem; }
 .filter-pills { display: flex; align-items: center; gap: .25rem; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
 .filter-pills::-webkit-scrollbar { display: none; }
+.tid-pills {
+  padding-right: 1.75rem;
+  overscroll-behavior-x: contain;
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.75rem), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.75rem), transparent 100%);
+}
 .filter-pill {
   min-height: 2rem;
   padding: 0 .75rem;
@@ -937,13 +974,13 @@ function onKeydown(event: KeyboardEvent) {
 }
 
 .result-skeleton { display: grid; gap: .625rem; min-width: 0; align-content: start; }
-.results { display: grid; grid-template-columns: repeat(auto-fill, minmax(15.5rem, 1fr)); gap: 1.5rem 1.125rem; contain: layout style; }
+.results { display: grid; grid-template-columns: repeat(auto-fill, minmax(15.5rem, 1fr)); gap: 1.5rem 1.125rem; contain: style; }
 
 .pgc-results {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: .95rem;
-  contain: layout style;
+  contain: style;
 }
 .pgc-skeleton {
   display: grid;
@@ -966,7 +1003,7 @@ function onKeydown(event: KeyboardEvent) {
   padding-top: .15rem;
 }
 
-.users-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; contain: layout style; }
+.users-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .75rem; contain: style; }
 .user-skeleton {
   display: flex;
   align-items: center;
@@ -1027,6 +1064,17 @@ function onKeydown(event: KeyboardEvent) {
   .search-input,
   .search-field :deep(input) { font-size: 1rem; }
   .retry-inline { min-height: 2.75rem; }
+}
+@media (max-width: 480px) {
+  .filter-row-tid {
+    flex-wrap: wrap;
+  }
+  .filter-row-tid .tid-pills {
+    flex: 1 1 calc(100% - 2.9rem);
+  }
+  .filter-row-tid .reset-filter-btn {
+    margin-left: 2.9rem;
+  }
 }
 @media (max-width: 420px) {
   .search-type-row :deep(.editorial-tabs.is-pill) {

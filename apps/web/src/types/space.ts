@@ -1,4 +1,5 @@
 import type { VideoCardModel } from '@/types/app'
+import type { CloudFavoriteFolder } from '@/types/cloudFavorites'
 
 export type SpaceVideoOrder = 'pubdate' | 'click' | 'stow'
 
@@ -44,4 +45,12 @@ export interface SpaceRelationsPage {
   hasMore: boolean
   privacyHidden: boolean
   limitedByPrivacy: boolean
+}
+
+export interface SpaceFavoriteFoldersPage {
+  items: CloudFavoriteFolder[]
+  page: number
+  total: number
+  hasMore: boolean
+  privacyHidden: boolean
 }

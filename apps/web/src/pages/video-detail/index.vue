@@ -43,6 +43,33 @@ const requestedStartMs = computed<number | null>(() => {
   const sec = parseTimestampSeconds(raw.trim())
   return sec !== null && sec > 0 ? sec * 1_000 : null
 })
+function parsePositiveIntQuery(raw: unknown): number | null {
+  const single = Array.isArray(raw) ? raw[0] : raw
+  if (typeof single !== 'string') return null
+  const trimmed = single.trim()
+  if (!/^[1-9]\d*$/.test(trimmed)) return null
+  const parsed = Number(trimmed)
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null
+}
+
+const focusRpid = computed<number | null>(() => {
+  if (route.params.videoId !== props.videoId) return null
+  return parsePositiveIntQuery(route.query.rpid)
+})
+const focusRootRpid = computed<number | null>(() => {
+  if (route.params.videoId !== props.videoId) return null
+  return parsePositiveIntQuery(route.query.root)
+})
+
+function clearCommentFocusQuery() {
+  if (route.params.videoId !== props.videoId) return
+  if (route.query.rpid === undefined && route.query.root === undefined) return
+  const nextQuery = { ...route.query }
+  delete nextQuery.rpid
+  delete nextQuery.root
+  void router.replace({ path: route.path, query: nextQuery })
+}
+
 const wantFullscreen = computed(
   () => route.params.videoId === props.videoId && route.query.fs === '1',
 )
@@ -336,6 +363,8 @@ function openTagSearch(tagName: string) {
       :resume-position-ms="vm.resumePositionMs"
       :resume-label="vm.resumeLabel"
       :active-part-id="vm.activePartId"
+      :focus-rpid="focusRpid"
+      :focus-root-rpid="focusRootRpid"
       @back="navigateBack(router)"
       @retry="actions.load"
       @retry-play="actions.retryAutoplay"
@@ -358,6 +387,7 @@ function openTagSearch(tagName: string) {
       @request-tags="actions.loadTags"
       @search-tag="openTagSearch"
       @relation-change="actions.syncRelation"
+      @clear-focus-comment="clearCommentFocusQuery"
       @pgc-follow-change="actions.syncPgcFollow"
     />
   </PageFrame>

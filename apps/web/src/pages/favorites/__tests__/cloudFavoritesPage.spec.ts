@@ -862,4 +862,75 @@ describe('Sprint 15 Pillar 3: Cloud Favorites Full CRUD, Ownership Isolation & S
     expect(delSpy).not.toHaveBeenCalled()
     expect(dealSpy).not.toHaveBeenCalled()
   })
+
+  it('supports collected folder unsubscribe via ⋯ popover with Cancel-focused confirmation dialog, atomic failure rollback, and markStale() cross-page refresh', async () => {
+    const transport = new MockNativeTransport({ jobTickMs: 1, includeCollectedCloudFolders: true })
+    const services = new NativeServices(transport, mockWebPipeline)
+    await useAppBootstrap(services).start()
+
+    const page = useCloudFavoritesPage(services, vi.fn())
+    await page.actions.loadFolders()
+    const collected = page.vm.value.collectedFolders[0]!
+    expect(collected).toBeDefined()
+
+    // Created folder MUST NOT show unsubscribe item inside ⋯ popover
+    const createdWrapper = mount(CloudFavoritesView, {
+      props: { model: page.vm.value, loadMoreTrigger: () => undefined },
+    })
+    await createdWrapper.get('[data-testid="cloud-fav-more-popover"] button').trigger('click')
+    expect(createdWrapper.find('[data-testid="cloud-fav-unsubscribe-btn"]').exists()).toBe(false)
+    createdWrapper.unmount()
+
+    // Select collected folder -> ⋯ popover shows danger 取消订阅
+    await page.actions.selectFolder(collected.id)
+    const wrapper = mount(CloudFavoritesView, {
+      attachTo: document.body,
+      props: { model: page.vm.value, loadMoreTrigger: () => undefined },
+    })
+    await wrapper.get('[data-testid="cloud-fav-more-popover"] button').trigger('click')
+    const unsubBtn = wrapper.get('[data-testid="cloud-fav-unsubscribe-btn"]')
+    expect(unsubBtn.text()).toContain('取消订阅')
+    await unsubBtn.trigger('click')
+    expect(wrapper.emitted('openUnsubscribe')).toHaveLength(1)
+
+    // Open confirmation dialog -> default focus MUST lock on 取消 button (preventing accidental Enter unsubscribe)
+    page.actions.openUnsubscribeDialog()
+    await wrapper.setProps({ model: page.vm.value })
+    await nextTick()
+    const dialog = wrapper.get('[data-testid="cloud-fav-unsubscribe-dialog"]')
+    expect(dialog.text()).toContain(`确定取消订阅「${collected.title}」吗`)
+    const cancelBtn = dialog.get('[data-testid="cloud-fav-unsubscribe-cancel"]').element
+    expect(document.activeElement).toBe(cancelBtn)
+
+    // Failed unsubscribe rolls back folder atomically and displays error
+    const unsubSpy = vi.spyOn(services.cloudFavorites, 'unsubscribe')
+    unsubSpy.mockRejectedValueOnce(new AppError('NETWORK_ERROR', true, '退订网络超时'))
+    await page.actions.confirmUnsubscribeFolder()
+    await wrapper.setProps({ model: page.vm.value })
+    expect(page.vm.value.collectedFolders.some((f) => f.id === collected.id)).toBe(true)
+    expect(page.vm.value.selectedFolderId).toBe(collected.id)
+    expect(wrapper.get('[data-testid="cloud-fav-unsubscribe-error"]').text()).toContain('退订网络超时')
+
+    // Successful unsubscribe removes folder, switches to next available folder, and closes dialog
+    await page.actions.confirmUnsubscribeFolder()
+    await wrapper.setProps({ model: page.vm.value })
+    expect(unsubSpy).toHaveBeenLastCalledWith(collected.id)
+    expect(page.vm.value.collectedFolders.some((f) => f.id === collected.id)).toBe(false)
+    expect(page.vm.value.selectedFolderId).not.toBe(collected.id)
+    expect(page.vm.value.unsubscribeDialog.open).toBe(false)
+    expect(page.vm.value.notice).toContain(`已取消订阅「${collected.title}」`)
+    wrapper.unmount()
+
+    // Cross-page markStale() triggers fresh folders reload on next loadFolders() and clears stale flag
+    const cloudStore = useCloudFavoriteStore()
+    const foldersSpy = vi.spyOn(services.cloudFavorites, 'folders')
+    await page.actions.loadFolders()
+    expect(foldersSpy).not.toHaveBeenCalled()
+
+    cloudStore.markStale()
+    expect(cloudStore.stale).toBe(true)
+    await page.actions.loadFolders()
+    expect(foldersSpy).toHaveBeenCalledTimes(1)
+    expect(cloudStore.stale).toBe(false)
+  })
 })

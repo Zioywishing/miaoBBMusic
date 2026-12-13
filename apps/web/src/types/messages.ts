@@ -13,6 +13,8 @@ export interface MessageTarget {
   kind: MessageTargetKind
   bvid: string | null
   aid: number | null
+  oidStr?: string | null
+  replyType?: number | null
   rpid: number | null
   rootRpid: number | null
   title: string

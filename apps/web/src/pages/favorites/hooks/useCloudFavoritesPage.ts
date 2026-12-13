@@ -59,6 +59,14 @@ export interface CloudDeleteDialogState {
   error: string
 }
 
+export interface CloudUnsubscribeDialogState {
+  open: boolean
+  folderId: number | null
+  title: string
+  pending: boolean
+  error: string
+}
+
 export interface CloudFavoritesViewModel {
   loggedIn: boolean
   foldersStatus: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
@@ -87,6 +95,7 @@ export interface CloudFavoritesViewModel {
   noticeIsError: boolean
   folderDialog: CloudFolderDialogState
   deleteDialog: CloudDeleteDialogState
+  unsubscribeDialog: CloudUnsubscribeDialogState
   importDialogOpen: boolean
   importMode: 'new' | 'existing'
   importFolderName: string
@@ -156,6 +165,16 @@ function createInitialDeleteDialog(): CloudDeleteDialogState {
   }
 }
 
+function createInitialUnsubscribeDialog(): CloudUnsubscribeDialogState {
+  return {
+    open: false,
+    folderId: null,
+    title: '',
+    pending: false,
+    error: '',
+  }
+}
+
 export function useCloudFavoritesPage(services: NativeServices, navigate: (path: string) => void) {
   const authStore = useAuthStore()
   const cloudStore = useCloudFavoriteStore()
@@ -176,6 +195,7 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
 
   const folderDialog = ref<CloudFolderDialogState>(createInitialFolderDialog())
   const deleteDialog = ref<CloudDeleteDialogState>(createInitialDeleteDialog())
+  const unsubscribeDialog = ref<CloudUnsubscribeDialogState>(createInitialUnsubscribeDialog())
 
   const importDialogOpen = ref(false)
   const importMode = ref<'new' | 'existing'>('new')
@@ -297,7 +317,8 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
   const actions = {
     async loadFolders(force = false) {
       if (authStore.status !== 'authenticated') return
-      if (!force && cloudStore.foldersStatus === 'ready' && cloudStore.folders.length > 0) {
+      const shouldRefresh = force || cloudStore.stale
+      if (!shouldRefresh && cloudStore.foldersStatus === 'ready' && cloudStore.folders.length > 0) {
         const current = cloudStore.selectedFolder
         if (current) {
           const bucket = cloudStore.bucket(current.id)
@@ -309,7 +330,9 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
       }
       const token = ++foldersToken
       foldersAuthExpired.value = false
-      cloudStore.beginFolders()
+      if (force || cloudStore.foldersStatus !== 'ready' || cloudStore.folders.length === 0) {
+        cloudStore.beginFolders()
+      }
       try {
         const result = await services.cloudFavorites.folders()
         if (token !== foldersToken) return
@@ -613,6 +636,60 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
         deleteDialog.value = { ...deleteDialog.value, pending: false, error: message }
       }
     },
+    openUnsubscribeDialog(folderId?: number) {
+      if (authStore.status !== 'authenticated' || unsubscribeDialog.value.pending) return
+      const target = folderId !== undefined
+        ? cloudStore.folders.find((item) => item.id === folderId) ?? null
+        : cloudStore.selectedFolder
+      if (!target || (target.ownership ?? 'created') !== 'collected') return
+      unsubscribeDialog.value = {
+        open: true,
+        folderId: target.id,
+        title: target.title,
+        pending: false,
+        error: '',
+      }
+    },
+    closeUnsubscribeDialog() {
+      if (unsubscribeDialog.value.pending) return
+      unsubscribeDialog.value = { ...unsubscribeDialog.value, open: false, error: '' }
+    },
+    async confirmUnsubscribeFolder() {
+      const dialog = unsubscribeDialog.value
+      if (!dialog.open || dialog.pending || dialog.folderId === null) return
+      const target = cloudStore.folders.find((item) => item.id === dialog.folderId) ?? null
+      if (!target || (target.ownership ?? 'created') !== 'collected') {
+        unsubscribeDialog.value = { ...dialog, error: '该收藏夹不支持取消订阅' }
+        return
+      }
+
+      unsubscribeDialog.value = { ...dialog, pending: true, error: '' }
+      const targetTitle = target.title
+      const snapshot = cloudStore.removeFolderLocal(target.id)
+      try {
+        await services.cloudFavorites.unsubscribe(target.id)
+        clearSearchTimer()
+        searchQuery.value = ''
+        unsubscribeDialog.value = createInitialUnsubscribeDialog()
+        setNotice(`已取消订阅「${targetTitle}」`)
+        const nextSelected = cloudStore.selectedFolder
+        if (nextSelected) {
+          const nextBucket = cloudStore.bucket(nextSelected.id)
+          if (!nextBucket || nextBucket.status === 'idle' || nextBucket.status === 'error') {
+            await loadFolderResources(nextSelected.id, 'initial', '')
+          }
+        } else {
+          mobileDetailOpen.value = false
+        }
+      } catch (error) {
+        if (snapshot) {
+          cloudStore.restoreFolderLocal(snapshot)
+        }
+        const message = formatMutationError(error, '取消订阅失败，请重试')
+        unsubscribeDialog.value = { ...unsubscribeDialog.value, pending: false, error: message }
+        setNotice(message, true)
+      }
+    },
     async removeVideoFromFolder(video: CloudVideoView) {
       const folder = cloudStore.selectedFolder
       if (!folder || (folder.ownership ?? 'created') === 'collected') return
@@ -649,6 +726,9 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
       }
       if (!deleteDialog.value.pending) {
         deleteDialog.value = { ...deleteDialog.value, open: false, error: '' }
+      }
+      if (!unsubscribeDialog.value.pending) {
+        unsubscribeDialog.value = { ...unsubscribeDialog.value, open: false, error: '' }
       }
     },
     openImportDialog() {
@@ -858,6 +938,7 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
         foldersAuthExpired.value = false
         folderDialog.value = createInitialFolderDialog()
         deleteDialog.value = createInitialDeleteDialog()
+        unsubscribeDialog.value = createInitialUnsubscribeDialog()
         removingVideoKey.value = ''
       }
     },
@@ -942,6 +1023,7 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
       noticeIsError: noticeIsError.value,
       folderDialog: folderDialog.value,
       deleteDialog: deleteDialog.value,
+      unsubscribeDialog: unsubscribeDialog.value,
       importDialogOpen: importDialogOpen.value,
       importMode: importMode.value,
       importFolderName: importFolderName.value,

@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import { Play, RotateCcw } from '@lucide/vue'
 import VideoTile from '@/components/media/VideoTile.vue'
-import { UiButton, UiSkeleton, UiSpinner } from '@/components/ui'
+import { UiButton, UiSelect, UiSkeleton, UiSpinner, type UiOption } from '@/components/ui'
 import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
 import { usePullToRefresh } from '@/composables/usePullToRefresh'
 import type { RankingPageViewModel } from '@/pages/ranking/hooks/useRankingPage'
@@ -19,12 +19,53 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   selectBoard: [board: RankingBoardId]
+  selectWeeklyIssue: [issueNumber: number]
   refresh: []
   loadMore: []
   retry: []
   openVideo: [videoId: string]
   playChart: []
 }>()
+
+function extractIssueDateSpan(name: string): string {
+  const match = name.match(/\d{2}\.\d{2}\s*-\s*\d{2}\.\d{2}/)
+  return match ? match[0].replace(/\s*-\s*/, ' - ') : ''
+}
+
+const showWeeklyIssuePicker = computed(() =>
+  props.model.activeBoard === 'weekly' && props.model.weeklyIssues.length > 0,
+)
+
+const weeklySelectItems = computed<UiOption[]>(() =>
+  props.model.weeklyIssues.map((issue) => {
+    const detail = (issue.subject || issue.name || '').trim()
+    const label = detail ? `第 ${issue.number} 期 · ${detail}` : `第 ${issue.number} 期`
+    return { value: issue.number, label }
+  }),
+)
+
+const activeWeeklyValue = computed<number | string>(() =>
+  props.model.selectedWeeklyNumber ?? props.model.weeklyIssues[0]?.number ?? '',
+)
+
+const selectedWeeklyIssue = computed(() => {
+  if (!showWeeklyIssuePicker.value) return null
+  const num = props.model.selectedWeeklyNumber
+  if (num) {
+    return props.model.weeklyIssues.find((issue) => issue.number === num) ?? null
+  }
+  return props.model.weeklyIssues[0] ?? null
+})
+
+const weeklyMetaLine = computed(() => {
+  const parts: string[] = []
+  const dateSpan = extractIssueDateSpan(selectedWeeklyIssue.value?.name ?? '')
+  if (dateSpan) parts.push(dateSpan)
+  if (props.model.items.length > 0) {
+    parts.push(`共 ${props.model.items.length} 个视频`)
+  }
+  return parts.join(' · ')
+})
 
 const summaryLine = computed(() => {
   const parts: string[] = [props.model.chartLabel || props.model.activeBoardLabel]
@@ -62,6 +103,13 @@ const infinite = useInfiniteScroll({
 function onSelectBoard(board: RankingBoardId) {
   infinite.resetAutoFills()
   emit('selectBoard', board)
+}
+
+function onSelectWeeklyIssue(raw: string | number) {
+  const parsed = typeof raw === 'number' ? raw : Number.parseInt(String(raw), 10)
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) return
+  infinite.resetAutoFills()
+  emit('selectWeeklyIssue', parsed)
 }
 </script>
 
@@ -137,7 +185,18 @@ function onSelectBoard(board: RankingBoardId) {
       </div>
 
       <div class="ranking-meta-row">
-        <p class="ranking-summary" data-testid="ranking-summary">{{ summaryLine }}</p>
+        <div v-if="showWeeklyIssuePicker" class="weekly-issue-picker" data-testid="ranking-weekly-issue-picker">
+          <UiSelect
+            class="weekly-issue-select"
+            aria-label="选择每周必看期数"
+            data-testid="ranking-weekly-issue-select"
+            :model-value="activeWeeklyValue"
+            :items="weeklySelectItems"
+            @change="onSelectWeeklyIssue"
+          />
+          <p v-if="weeklyMetaLine" class="weekly-issue-meta" data-testid="ranking-summary">{{ weeklyMetaLine }}</p>
+        </div>
+        <p v-else class="ranking-summary" data-testid="ranking-summary">{{ summaryLine }}</p>
       </div>
 
       <div
@@ -206,7 +265,13 @@ function onSelectBoard(board: RankingBoardId) {
 .pull-label { font-size: .72rem; color: var(--muted); }
 .pull-indicator.is-armed .pull-label { color: var(--ink); }
 
-.ranking-content { display: grid; gap: 1.125rem; align-content: start; min-width: 0; }
+.ranking-content {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.125rem;
+  align-content: start;
+  min-width: 0;
+}
 
 .ranking-subbar {
   display: flex;
@@ -300,7 +365,45 @@ function onSelectBoard(board: RankingBoardId) {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: .5rem .75rem;
   padding: 0 .2rem;
+  min-width: 0;
+}
+.weekly-issue-picker {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .45rem .65rem;
+  min-width: 0;
+  max-width: 100%;
+}
+.weekly-issue-select {
+  width: auto;
+  min-width: min(11.5rem, 100%);
+  max-width: min(22rem, 100%);
+}
+.weekly-issue-select :deep(.ui-select-trigger) {
+  min-height: 2.125rem;
+  padding: .3rem .8rem;
+  font-size: var(--text-meta, .8125rem);
+  font-variant-numeric: tabular-nums;
+}
+.weekly-issue-select :deep(.ui-select-menu) {
+  max-height: min(20rem, 50dvh);
+  overflow-y: auto;
+}
+.weekly-issue-select :deep(.ui-select-option) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.weekly-issue-meta {
+  margin: 0;
+  font-size: .78rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .ranking-summary {
   margin: 0;
@@ -313,7 +416,7 @@ function onSelectBoard(board: RankingBoardId) {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(15.25rem, 1fr));
   gap: 1.5rem 1.125rem;
-  contain: layout style;
+  contain: style;
 }
 .ranking-skeleton {
   display: grid;
@@ -383,6 +486,20 @@ function onSelectBoard(board: RankingBoardId) {
 
 @media (max-width: 600px) {
   .ranking-content { gap: 1rem; }
+  .weekly-issue-picker {
+    width: 100%;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: .35rem;
+  }
+  .weekly-issue-select {
+    width: 100%;
+    max-width: 100%;
+  }
+  .weekly-issue-select :deep(.ui-select-trigger) {
+    min-height: 2.5rem;
+    width: 100%;
+  }
   .ranking-grid { grid-template-columns: 1fr; gap: 1rem; }
   .ranking-skeleton { grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; align-items: start; }
   .retry-inline { min-height: 2.75rem; }

@@ -275,16 +275,46 @@ pub struct CloudFavoriteVideo {
     pub fav_time: Option<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CloudFavoriteResourcesPage {
     pub folder_id: u64,
     pub title: String,
+    pub intro: Option<String>,
     pub cover_url: Option<String>,
     pub media_count: u64,
+    pub is_subscribed: bool,
     pub items: Vec<CloudFavoriteVideo>,
     pub page: u32,
     pub page_size: u32,
     pub has_more: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpaceFavoriteFoldersPage {
+    #[serde(default)]
+    pub items: Vec<CloudFavoriteFolder>,
+    #[serde(default)]
+    pub page: u32,
+    #[serde(default)]
+    pub total: u64,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub privacy_hidden: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WeeklySeriesIssue {
+    #[serde(default)]
+    pub number: u32,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub label: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -643,6 +673,8 @@ pub struct MessageTarget {
     pub kind: String, // "video" | "dynamic" | "other"
     pub bvid: Option<String>,
     pub aid: Option<u64>,
+    pub oid_str: Option<String>,
+    pub reply_type: Option<u32>,
     pub rpid: Option<u64>,
     pub root_rpid: Option<u64>,
     pub title: String,

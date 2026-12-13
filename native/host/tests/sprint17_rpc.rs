@@ -492,6 +492,8 @@ impl SourceAdapter for Sprint17MockSource {
         _keyword: Option<&str>,
     ) -> Result<CloudFavoriteResourcesPage, SourceError> {
         Ok(CloudFavoriteResourcesPage {
+            intro: None,
+            is_subscribed: false,
             folder_id,
             title: String::new(),
             cover_url: None,

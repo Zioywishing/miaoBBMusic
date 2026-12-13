@@ -385,12 +385,29 @@ export interface CloudFavoriteVideoDto extends VideoSummaryDto {
 export interface CloudFavoriteResourcesPageDto {
   folderId: number
   title: string
+  intro?: string | null
   coverResourceId: string | null
   mediaCount: number
+  isSubscribed?: boolean
   items: CloudFavoriteVideoDto[]
   page: number
   pageSize: number
   hasMore: boolean
+}
+
+export interface SpaceFavoriteFoldersPageDto {
+  items: CloudFavoriteFolderDto[]
+  page: number
+  total: number
+  hasMore: boolean
+  privacyHidden: boolean
+}
+
+export interface WeeklySeriesIssueDto {
+  number: number
+  subject: string
+  name: string
+  label: string
 }
 
 export interface CloudFavoriteDealResponseDto {
@@ -825,6 +842,8 @@ export interface MessageTargetDto {
   kind: MessageTargetKindDto | string
   bvid?: string | null
   aid?: number | null
+  oidStr?: string | null
+  replyType?: number | null
   rpid?: number | null
   rootRpid?: number | null
   title: string
@@ -1028,6 +1047,7 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
       cursor: string
       order?: SearchVideoOrderDto
       duration?: SearchVideoDurationDto
+      tid?: number
     }
     response: EnrichedSearchPageDto
   }
@@ -1068,8 +1088,12 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
     response: FeedPageDto
   }
   'feed.ranking': {
-    request: { board: RankingBoardIdDto; page?: number }
+    request: { board: RankingBoardIdDto; page?: number; weeklyNumber?: number }
     response: FeedPageDto
+  }
+  'feed.weeklyIssues': {
+    request: Record<string, never>
+    response: { items: WeeklySeriesIssueDto[] }
   }
   'video.related': {
     request: { videoId: string }
@@ -1104,6 +1128,22 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'cloudFavorites.delete': {
     request: { folderId: number; ownership?: 'created' | 'collected'; isDefault?: boolean }
     response: { deleted: boolean; folderId: number }
+  }
+  'cloudFavorites.subscribe': {
+    request: { folderId: number }
+    response: { subscribed: boolean }
+  }
+  'cloudFavorites.unsubscribe': {
+    request: { folderId: number }
+    response: { unsubscribed: boolean }
+  }
+  'fav.cloud.subscribe': {
+    request: { folderId: number }
+    response: { subscribed: boolean }
+  }
+  'fav.cloud.unsubscribe': {
+    request: { folderId: number }
+    response: { unsubscribed: boolean }
   }
 
   // PGC (Bangumi / Documentary / Movie / Drama)
@@ -1210,6 +1250,10 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'space.followers': {
     request: { mid: string; page?: number; pageSize?: number }
     response: SpaceRelationsPageDto
+  }
+  'space.favorites': {
+    request: { mid: string; page?: number; pageSize?: number }
+    response: SpaceFavoriteFoldersPageDto
   }
 
   // Messages Inbox (Law 5 Default-OFF)
