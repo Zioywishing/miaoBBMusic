@@ -336,11 +336,17 @@ function onStageFocusOut(event: FocusEvent) {
 }
 
 function onStageKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape' && (qualityMenuOpen.value || lineMenuOpen.value)) {
+  if (event.key !== 'Escape') return
+  if (qualityMenuOpen.value || lineMenuOpen.value) {
     event.stopPropagation()
     qualityMenuOpen.value = false
     lineMenuOpen.value = false
     scheduleHide()
+    return
+  }
+  if (props.model.fullscreen) {
+    event.stopPropagation()
+    emit('toggleFullscreen')
   }
 }
 
@@ -897,22 +903,34 @@ function chooseQuality(qn: number) {
   position: fixed;
   inset: 0;
   z-index: 60;
+  height: 100dvh;
+  max-height: 100dvh;
+  grid-template-rows: minmax(0, 1fr);
+  overflow: hidden;
   background: #000000;
   gap: 0;
 }
 
 .live-room-page.is-fullscreen .room-layout {
   grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   gap: 0;
   max-width: none;
   width: 100%;
   height: 100%;
+  max-height: 100%;
+  min-height: 0;
+  overflow: hidden;
   padding: 0;
 }
 
 .live-room-page.is-fullscreen .room-stage-col {
+  grid-template-rows: minmax(0, 1fr);
   width: 100%;
   height: 100%;
+  max-height: 100%;
+  min-height: 0;
+  overflow: hidden;
   gap: 0;
 }
 
@@ -921,11 +939,21 @@ function chooseQuality(qn: number) {
   top: auto;
   width: 100%;
   height: 100%;
-  max-height: none;
+  max-height: 100%;
+  min-height: 0;
   aspect-ratio: auto;
+  overflow: hidden;
   border: 0;
   border-radius: 0;
   box-shadow: none;
+}
+
+.live-room-page.is-fullscreen .live-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
 }
 
 .room-topbar {

@@ -462,15 +462,19 @@ export function useLiveRoomPage(
       danmakuEnabled.value = !danmakuEnabled.value
     },
     async toggleFullscreen() {
-      if (typeof services.player?.fullscreen !== 'function') return
       const next = !fullscreen.value
-      try {
-        const res = await services.player.fullscreen(next)
-        fullscreen.value = Boolean(res.fullscreen)
-        playerStore.setLiveFullscreen(fullscreen.value)
-      } catch {
-        // Ignore host fullscreen rejection
+      if (typeof services.player?.fullscreen !== 'function') {
+        fullscreen.value = next
+        playerStore.setLiveFullscreen(next)
+        return
       }
+      try {
+        const res = await services.player.fullscreen(next, !next)
+        fullscreen.value = res.locked ? next : Boolean(res.fullscreen)
+      } catch {
+        fullscreen.value = next
+      }
+      playerStore.setLiveFullscreen(fullscreen.value)
     },
     setChatDraft(value: string) {
       chatDraft.value = value

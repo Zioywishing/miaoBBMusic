@@ -13,6 +13,7 @@ import {
 import { NativeServices } from '@/services/NativeServices'
 import { useAuthStore } from '@/stores/auth'
 import { useBlocklistStore } from '@/stores/blocklist'
+import { usePlayerStore } from '@/stores/player'
 import { useSettingsStore } from '@/stores/settings'
 import { mockWebPipeline } from '@test/mockWebPipeline'
 import { MockNativeTransport } from '@test/MockNativeTransport'
@@ -500,6 +501,33 @@ describe('Sprint 19 Pillar 1: Live Room Multi-CDN, Real Follow, Uptime, Gestures
     expect(switchLineSpy).toHaveBeenCalledWith(1)
 
     wrapper.unmount()
+    room.actions.cleanup()
+  })
+
+  it('exits live fullscreen cleanly on Android locked host where fullscreen() always returns { fullscreen: true, locked: true } (Gate 4 Blocker #1)', async () => {
+    const { services } = await setup()
+    const playerStore = usePlayerStore()
+    const fullscreenSpy = vi
+      .spyOn(services.player, 'fullscreen')
+      .mockResolvedValue({ fullscreen: true, locked: true })
+
+    const room = useLiveRoomPage(services, 21452505, () => undefined, {
+      webSocketCtor: FakeLiveSocket as unknown as LiveDanmakuClientOptions['webSocketCtor'],
+    })
+    await room.actions.load()
+
+    // 1st toggle -> enter fullscreen
+    await room.actions.toggleFullscreen()
+    expect(fullscreenSpy).toHaveBeenNthCalledWith(1, true, false)
+    expect(room.vm.value.fullscreen).toBe(true)
+    expect(playerStore.liveFullscreen).toBe(true)
+
+    // 2nd toggle -> MUST exit fullscreen even though Android host replies { fullscreen: true, locked: true }
+    await room.actions.toggleFullscreen()
+    expect(fullscreenSpy).toHaveBeenNthCalledWith(2, false, true)
+    expect(room.vm.value.fullscreen).toBe(false)
+    expect(playerStore.liveFullscreen).toBe(false)
+
     room.actions.cleanup()
   })
 })
