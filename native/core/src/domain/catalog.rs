@@ -608,10 +608,104 @@ pub struct DynamicImage {
     pub height: u32,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DynamicLiveCard {
+    #[serde(default)]
+    pub room_id: u64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub cover_url: String,
+    #[serde(default)]
+    pub area_name: String,
+    #[serde(default)]
+    pub live_status: i32,
+    #[serde(default)]
+    pub online: u64,
+    #[serde(default)]
+    pub watched_text: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DynamicPgcCard {
+    #[serde(default)]
+    pub ep_id: Option<u64>,
+    #[serde(default)]
+    pub season_id: Option<u64>,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub cover_url: String,
+    #[serde(default)]
+    pub badge: String,
+    #[serde(default)]
+    pub play_text: String,
+    #[serde(default)]
+    pub duration_text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum DynamicArticleBlock {
+    Heading {
+        text: String,
+    },
+    Paragraph {
+        text: String,
+    },
+    Quote {
+        text: String,
+    },
+    List {
+        ordered: bool,
+        items: Vec<String>,
+    },
+    Image {
+        url: String,
+        width: u32,
+        height: u32,
+        caption: Option<String>,
+    },
+    Code {
+        lang: String,
+        content: String,
+    },
+    Divider,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DynamicArticleDetail {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub author_mid: String,
+    #[serde(default)]
+    pub author_name: String,
+    #[serde(default)]
+    pub author_avatar_url: String,
+    #[serde(default)]
+    pub pub_time_label: String,
+    #[serde(default)]
+    pub blocks: Vec<DynamicArticleBlock>,
+    #[serde(default)]
+    pub comment_id_str: Option<String>,
+    #[serde(default)]
+    pub comment_type: Option<u32>,
+    #[serde(default)]
+    pub comment_count: u64,
+    #[serde(default)]
+    pub like_count: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DynamicFeedItem {
     pub id: String,
-    /// "av" | "draw" | "forward" | "word"
+    /// "av" | "draw" | "forward" | "word" | "live" | "pgc"
     pub kind: String,
     pub author_mid: String,
     pub author_name: String,
@@ -623,6 +717,9 @@ pub struct DynamicFeedItem {
     pub title: Option<String>,
     pub video: Option<VideoSummary>,
     pub images: Vec<DynamicImage>,
+    pub live: Option<DynamicLiveCard>,
+    pub pgc: Option<DynamicPgcCard>,
+    pub has_full_article: bool,
     pub forward_count: u64,
     pub comment_count: u64,
     pub like_count: u64,
@@ -644,6 +741,9 @@ pub struct DynamicOriginItem {
     pub emotes: Vec<CommentEmote>,
     pub video: Option<VideoSummary>,
     pub images: Vec<DynamicImage>,
+    pub live: Option<DynamicLiveCard>,
+    pub pgc: Option<DynamicPgcCard>,
+    pub has_full_article: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -765,6 +865,10 @@ pub struct LiveRoomDetail {
     pub live_status: u8,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub live_start_ts: Option<u64>,
+    #[serde(default)]
+    pub following: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

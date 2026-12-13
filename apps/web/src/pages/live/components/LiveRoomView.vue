@@ -3,6 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   ArrowDown,
   ArrowLeft,
+  ChevronDown,
+  ChevronUp,
   Maximize,
   MessageSquare,
   Minimize,
@@ -10,6 +12,7 @@ import {
   Play,
   RotateCw,
   Send,
+  Sun,
   User,
   UserCheck,
   UserPlus,
@@ -21,6 +24,23 @@ import { UiButton, UiIconButton, UiSkeleton, UiSpinner } from '@/components/ui'
 import type { LiveRoomViewModel } from '@/pages/live/hooks/useLiveRoomPage'
 
 const CONTROLS_IDLE_MS = 2500
+const GESTURE_EDGE_GUARD_PX = 28
+const GESTURE_MOVE_THRESHOLD_PX = 12
+const GESTURE_AXIS_RATIO = 1.25
+const GESTURE_HUD_FADE_MS = 400
+const MIN_STAGE_BRIGHTNESS = 0.15
+
+type LiveGestureMode = 'idle' | 'pending' | 'brightness' | 'volume'
+
+interface LiveGestureStart {
+  pointerId: number
+  x: number
+  y: number
+  startVolume: number
+  startBrightness: number
+  stageHeight: number
+  relX: number
+}
 
 const props = defineProps<{
   model: LiveRoomViewModel
@@ -32,6 +52,7 @@ const emit = defineEmits<{
   retry: []
   togglePause: []
   reloadStream: []
+  switchLine: [index: number]
   selectQuality: [qn: number]
   setVolume: [volume: number]
   toggleMute: []
@@ -50,20 +71,37 @@ const stageRef = ref<HTMLElement | null>(null)
 const pinnedToBottom = ref(true)
 const avatarBroken = ref(false)
 const qualityMenuOpen = ref(false)
+const lineMenuOpen = ref(false)
+const descExpanded = ref(false)
 const controlsVisible = ref(true)
 const controlsFocused = ref(false)
+const stageBrightness = ref(1)
+const gestureMode = ref<LiveGestureMode>('idle')
+const gestureHud = ref<{ kind: 'brightness' | 'volume'; percent: number } | null>(null)
 
 let hideTimer: ReturnType<typeof setTimeout> | null = null
+let gestureHudTimer: ReturnType<typeof setTimeout> | null = null
+let gestureStart: LiveGestureStart | null = null
+let gestureCapturedPointerId: number | null = null
+let suppressVideoClickUntil = 0
+let lastEmittedGestureVolume = -1
+const activePointers = new Set<number>()
 
 const effectiveVolume = computed(() => (props.model.muted ? 0 : Math.max(0, Math.min(1, props.model.volume))))
 const volumeFillPercent = computed(() => `${Math.round(effectiveVolume.value * 100)}%`)
+const trimmedDescription = computed(() => (props.model.detail?.description ?? '').trim())
+const stageDimmerOpacity = computed(() =>
+  props.model.fullscreen
+    ? Math.max(0, Math.min(0.78, (1 - stageBrightness.value) * 0.78))
+    : 0,
+)
 
 const shouldKeepControlsVisible = computed(
   () =>
     !props.model.isLive
     || props.model.paused
-    || Boolean(props.model.streamError)
     || qualityMenuOpen.value
+    || lineMenuOpen.value
     || controlsFocused.value,
 )
 
@@ -92,8 +130,188 @@ function revealControls() {
   scheduleHide()
 }
 
-function onStagePointerMove() {
-  revealControls()
+function clearGestureHudTimer() {
+  if (gestureHudTimer !== null) {
+    clearTimeout(gestureHudTimer)
+    gestureHudTimer = null
+  }
+}
+
+function scheduleGestureHudFade() {
+  clearGestureHudTimer()
+  gestureHudTimer = setTimeout(() => {
+    gestureHud.value = null
+    gestureHudTimer = null
+  }, GESTURE_HUD_FADE_MS)
+}
+
+function releaseStageGestureCapture(pointerId?: number) {
+  const targetId = pointerId ?? gestureCapturedPointerId
+  if (targetId === null) return
+  if (gestureCapturedPointerId === targetId) {
+    gestureCapturedPointerId = null
+  }
+  const el = stageRef.value
+  if (el && typeof el.releasePointerCapture === 'function') {
+    try {
+      if (typeof el.hasPointerCapture !== 'function' || el.hasPointerCapture(targetId)) {
+        el.releasePointerCapture(targetId)
+      }
+    } catch {
+      // Ignore synthetic PointerEvent capture mismatch
+    }
+  }
+}
+
+function cancelStageGesture(hideHud = false) {
+  releaseStageGestureCapture()
+  gestureStart = null
+  gestureMode.value = 'idle'
+  lastEmittedGestureVolume = -1
+  if (hideHud) {
+    clearGestureHudTimer()
+    gestureHud.value = null
+  } else if (gestureHud.value) {
+    scheduleGestureHudFade()
+  }
+}
+
+function isInEdgeGuard(clientX: number, clientY: number, rect: DOMRect | null): boolean {
+  if (!rect || rect.width <= 0 || rect.height <= 0) return false
+  return (
+    clientX - rect.left < GESTURE_EDGE_GUARD_PX
+    || rect.right - clientX < GESTURE_EDGE_GUARD_PX
+    || clientY - rect.top < GESTURE_EDGE_GUARD_PX
+    || rect.bottom - clientY < GESTURE_EDGE_GUARD_PX
+  )
+}
+
+function onStagePointerDown(event: PointerEvent) {
+  if (event.pointerType !== 'touch' && event.pointerType !== 'pen') return
+  activePointers.add(event.pointerId)
+  if (activePointers.size > 1) {
+    cancelStageGesture(true)
+    return
+  }
+  if (
+    !props.model.fullscreen
+    || !props.model.enablePlayerGestures
+    || !props.model.isLive
+    || Boolean(props.model.streamError)
+  ) {
+    return
+  }
+  const target = event.target as Element | null
+  if (target?.closest('.live-controls, .stage-offline-overlay, button, input, a, [role="menu"]')) {
+    return
+  }
+  const rect = stageRef.value?.getBoundingClientRect() ?? null
+  if (isInEdgeGuard(event.clientX, event.clientY, rect)) {
+    return
+  }
+
+  clearGestureHudTimer()
+  const stageHeight =
+    rect && rect.height > 0
+      ? rect.height
+      : typeof window !== 'undefined' && window.innerHeight > 0
+        ? window.innerHeight
+        : 360
+  const relX =
+    rect && rect.width > 0
+      ? Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width))
+      : 0.5
+  gestureMode.value = 'pending'
+  gestureStart = {
+    pointerId: event.pointerId,
+    x: event.clientX,
+    y: event.clientY,
+    startVolume: effectiveVolume.value,
+    startBrightness: stageBrightness.value,
+    stageHeight,
+    relX,
+  }
+  lastEmittedGestureVolume = -1
+}
+
+function onStagePointerMove(event: PointerEvent) {
+  if (event.pointerType === 'mouse') {
+    revealControls()
+    return
+  }
+
+  if (!gestureStart || event.pointerId !== gestureStart.pointerId) {
+    revealControls()
+    return
+  }
+
+  const dx = event.clientX - gestureStart.x
+  const dy = event.clientY - gestureStart.y
+
+  if (gestureMode.value === 'pending') {
+    if (Math.hypot(dx, dy) <= GESTURE_MOVE_THRESHOLD_PX) return
+    // Live streams have NO horizontal seek: only vertical brightness (left) / volume (right)
+    if (Math.abs(dy) >= Math.abs(dx) * GESTURE_AXIS_RATIO) {
+      gestureMode.value = gestureStart.relX < 0.5 ? 'brightness' : 'volume'
+      suppressVideoClickUntil = Date.now() + 400
+      lineMenuOpen.value = false
+      qualityMenuOpen.value = false
+      const el = stageRef.value
+      if (el && typeof el.setPointerCapture === 'function') {
+        try {
+          el.setPointerCapture(event.pointerId)
+          gestureCapturedPointerId = event.pointerId
+        } catch {
+          // Ignore synthetic PointerEvent capture rejection
+        }
+      }
+    } else {
+      cancelStageGesture(false)
+      return
+    }
+  }
+
+  const dragDistance = Math.max(140, gestureStart.stageHeight * 0.65)
+  const deltaRatio = -dy / dragDistance
+
+  if (gestureMode.value === 'brightness') {
+    const next = Math.max(MIN_STAGE_BRIGHTNESS, Math.min(1, gestureStart.startBrightness + deltaRatio))
+    stageBrightness.value = next
+    gestureHud.value = { kind: 'brightness', percent: Math.round(next * 100) }
+  } else if (gestureMode.value === 'volume') {
+    const next = Math.max(0, Math.min(1, gestureStart.startVolume + deltaRatio))
+    const rounded = Math.round(next * 100) / 100
+    gestureHud.value = { kind: 'volume', percent: Math.round(rounded * 100) }
+    if (Math.abs(rounded - lastEmittedGestureVolume) >= 0.01) {
+      lastEmittedGestureVolume = rounded
+      emit('setVolume', rounded)
+    }
+  }
+}
+
+function onStagePointerUp(event: PointerEvent) {
+  activePointers.delete(event.pointerId)
+  if (!gestureStart || event.pointerId !== gestureStart.pointerId) return
+  const wasActiveDrag = gestureMode.value === 'brightness' || gestureMode.value === 'volume'
+  if (wasActiveDrag) {
+    suppressVideoClickUntil = Date.now() + 350
+  }
+  cancelStageGesture(!wasActiveDrag)
+}
+
+function onStagePointerCancel(event: PointerEvent) {
+  activePointers.delete(event.pointerId)
+  if (!gestureStart || event.pointerId !== gestureStart.pointerId) return
+  cancelStageGesture(false)
+}
+
+function onStageLostPointerCapture(event: PointerEvent) {
+  // Sprint 15 S15-UX1-01 guard: ignore bubbled child capture loss (e.g. volume slider)
+  if (event.target !== event.currentTarget) return
+  if (gestureCapturedPointerId !== null && event.pointerId === gestureCapturedPointerId) {
+    activePointers.delete(event.pointerId)
+    cancelStageGesture(false)
+  }
 }
 
 function onStagePointerLeave(event: PointerEvent) {
@@ -113,12 +331,50 @@ function onStageFocusOut(event: FocusEvent) {
   if (nextTarget instanceof Node && stageRef.value?.contains(nextTarget)) return
   controlsFocused.value = false
   qualityMenuOpen.value = false
+  lineMenuOpen.value = false
+  scheduleHide()
+}
+
+function onStageKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Escape') return
+  if (qualityMenuOpen.value || lineMenuOpen.value) {
+    event.stopPropagation()
+    qualityMenuOpen.value = false
+    lineMenuOpen.value = false
+    scheduleHide()
+    return
+  }
+  if (props.model.fullscreen) {
+    event.stopPropagation()
+    emit('toggleFullscreen')
+  }
+}
+
+function toggleLineMenu() {
+  const next = !lineMenuOpen.value
+  lineMenuOpen.value = next
+  if (next) qualityMenuOpen.value = false
+  revealControls()
+}
+
+function toggleQualityMenu() {
+  const next = !qualityMenuOpen.value
+  qualityMenuOpen.value = next
+  if (next) lineMenuOpen.value = false
+  revealControls()
+}
+
+function chooseLine(index: number) {
+  lineMenuOpen.value = false
+  emit('switchLine', index)
   scheduleHide()
 }
 
 function onVideoClick() {
-  if (qualityMenuOpen.value) {
+  if (Date.now() < suppressVideoClickUntil) return
+  if (qualityMenuOpen.value || lineMenuOpen.value) {
     qualityMenuOpen.value = false
+    lineMenuOpen.value = false
     scheduleHide()
     return
   }
@@ -136,6 +392,21 @@ watch(videoRef, (el) => {
 
 watch(() => props.model.detail?.avatarUrl, () => {
   avatarBroken.value = false
+})
+
+watch(() => props.model.roomId, () => {
+  descExpanded.value = false
+  lineMenuOpen.value = false
+  qualityMenuOpen.value = false
+  stageBrightness.value = 1
+  cancelStageGesture(true)
+})
+
+watch(() => props.model.fullscreen, (isFs) => {
+  if (!isFs) {
+    stageBrightness.value = 1
+    cancelStageGesture(true)
+  }
 })
 
 watch(shouldKeepControlsVisible, (keep) => {
@@ -164,6 +435,8 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   clearHideTimer()
+  cancelStageGesture(true)
+  activePointers.clear()
 })
 
 function onChatScroll() {
@@ -216,12 +489,17 @@ function chooseQuality(qn: number) {
         <div
           ref="stageRef"
           class="stage-box"
-          :class="{ 'controls-hidden': !controlsShown }"
+          :class="{ 'controls-hidden': !controlsShown, 'gestures-active': model.fullscreen && model.enablePlayerGestures }"
           data-testid="live-stage-box"
+          @pointerdown="onStagePointerDown"
           @pointermove="onStagePointerMove"
+          @pointerup="onStagePointerUp"
+          @pointercancel="onStagePointerCancel"
+          @lostpointercapture.self="onStageLostPointerCapture"
           @pointerleave="onStagePointerLeave"
           @focusin="onStageFocusIn"
           @focusout="onStageFocusOut"
+          @keydown="onStageKeydown"
         >
           <template v-if="model.isLive">
             <video
@@ -242,18 +520,60 @@ function chooseQuality(qn: number) {
               :latest-sent="model.latestOverlayItem"
             />
 
+            <div
+              v-if="model.fullscreen && stageDimmerOpacity > 0"
+              class="stage-brightness-dimmer"
+              :style="{ opacity: stageDimmerOpacity }"
+              aria-hidden="true"
+              data-testid="live-brightness-dimmer"
+            />
+
             <div v-if="model.playerState === 'loading' || model.playerState === 'buffering'" class="stage-center-status">
               <UiSpinner />
             </div>
 
-            <div v-else-if="model.streamError" class="stage-offline-overlay" role="alert">
+            <div v-else-if="model.streamError" class="stage-offline-overlay" role="alert" data-testid="live-stream-error">
               <p>{{ model.streamError }}</p>
-              <button type="button" class="stage-action-btn" @click="emit('reloadStream')">刷新流</button>
+              <div class="offline-actions">
+                <button
+                  v-if="model.nextFallbackLine"
+                  type="button"
+                  class="stage-action-btn"
+                  data-testid="live-error-switch-line"
+                  @click="emit('switchLine', model.nextFallbackLine.index)"
+                >
+                  切换至{{ model.nextFallbackLine.label }}
+                </button>
+                <button
+                  type="button"
+                  :class="model.nextFallbackLine ? 'stage-link-btn' : 'stage-action-btn'"
+                  data-testid="live-error-reload"
+                  @click="emit('reloadStream')"
+                >
+                  刷新流
+                </button>
+              </div>
+            </div>
+
+            <div
+              v-if="model.fullscreen && gestureHud"
+              class="live-gesture-hud"
+              role="status"
+              aria-live="polite"
+              data-testid="live-gesture-hud"
+            >
+              <Sun v-if="gestureHud.kind === 'brightness'" class="hud-icon" aria-hidden="true" />
+              <VolumeX v-else-if="gestureHud.percent === 0" class="hud-icon" aria-hidden="true" />
+              <Volume2 v-else class="hud-icon" aria-hidden="true" />
+              <span class="hud-track" aria-hidden="true">
+                <span class="hud-fill" :style="{ width: `${gestureHud.percent}%` }" />
+              </span>
+              <span class="hud-value">{{ gestureHud.percent }}%</span>
             </div>
 
             <div
               class="live-controls"
-              :class="{ 'is-hidden': !controlsShown }"
+              :class="{ 'is-hidden': !controlsShown || Boolean(model.streamError) || !model.isLive }"
               role="toolbar"
               aria-label="直播控制栏"
               @pointerdown.stop="revealControls"
@@ -317,13 +637,41 @@ function chooseQuality(qn: number) {
                   <MessageSquare aria-hidden="true" />
                 </button>
 
+                <div v-if="model.lines.length > 1" class="line-wrap quality-wrap" data-testid="live-line-switcher">
+                  <button
+                    type="button"
+                    class="ctrl-text-btn"
+                    aria-label="直播线路"
+                    :aria-expanded="lineMenuOpen"
+                    data-testid="live-line-btn"
+                    @click="toggleLineMenu"
+                  >
+                    {{ model.currentLineLabel }}
+                  </button>
+                  <div v-if="lineMenuOpen" class="quality-menu line-menu" role="menu" data-testid="live-line-menu">
+                    <button
+                      v-for="line in model.lines"
+                      :key="line.sourceId"
+                      type="button"
+                      role="menuitemradio"
+                      class="quality-opt"
+                      :class="{ 'is-active': line.index === model.currentLineIndex }"
+                      :aria-checked="line.index === model.currentLineIndex"
+                      :data-testid="`live-line-opt-${line.index}`"
+                      @click="chooseLine(line.index)"
+                    >
+                      {{ line.label }}
+                    </button>
+                  </div>
+                </div>
+
                 <div v-if="model.acceptQn.length > 0" class="quality-wrap">
                   <button
                     type="button"
                     class="ctrl-text-btn"
                     aria-label="直播画质"
                     :aria-expanded="qualityMenuOpen"
-                    @click="qualityMenuOpen = !qualityMenuOpen"
+                    @click="toggleQualityMenu"
                   >
                     {{ currentQualityLabel() }}
                   </button>
@@ -393,6 +741,10 @@ function chooseQuality(qn: number) {
                 <span class="meta-sep" aria-hidden="true">·</span>
                 <span>{{ model.detail.areaName }}</span>
               </template>
+              <template v-if="model.isLive && model.uptimeLabel">
+                <span class="meta-sep" aria-hidden="true">·</span>
+                <span class="live-uptime" data-testid="live-uptime">已播 {{ model.uptimeLabel }}</span>
+              </template>
             </p>
           </div>
 
@@ -407,6 +759,28 @@ function chooseQuality(qn: number) {
             <span>{{ model.following ? '已关注' : '关注' }}</span>
           </UiButton>
         </header>
+
+        <div
+          v-if="!model.fullscreen && trimmedDescription"
+          class="room-desc-card"
+          :class="{ 'is-expanded': descExpanded }"
+          data-testid="live-room-description"
+        >
+          <div class="room-desc-row">
+            <p class="room-desc-text">{{ trimmedDescription }}</p>
+            <button
+              type="button"
+              class="room-desc-toggle"
+              :aria-expanded="descExpanded"
+              data-testid="live-desc-toggle"
+              @click="descExpanded = !descExpanded"
+            >
+              <span>{{ descExpanded ? '收起' : '展开' }}</span>
+              <ChevronUp v-if="descExpanded" class="desc-chevron" aria-hidden="true" />
+              <ChevronDown v-else class="desc-chevron" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
       </div>
 
       <!-- Right / Bottom Elevated Live Chat Panel -->
@@ -445,15 +819,27 @@ function chooseQuality(qn: number) {
             <p v-if="model.messages.length === 0" class="chat-empty">
               {{ model.isLive ? '等待新的弹幕消息…' : '开播后实时弹幕将在此显示' }}
             </p>
-            <div
-              v-for="msg in model.messages"
-              :key="msg.id"
-              class="chat-row"
-              data-testid="live-chat-row"
-            >
-              <span class="chat-user">{{ msg.uname }}</span>
-              <span class="chat-text">{{ msg.text }}</span>
-            </div>
+            <template v-for="msg in model.messages" :key="msg.id">
+              <div
+                v-if="msg.kind === 'superchat'"
+                class="chat-sc-card"
+                data-testid="live-chat-sc"
+              >
+                <div class="chat-sc-head">
+                  <span class="chat-sc-author">{{ msg.uname }}</span>
+                  <span class="chat-sc-price">¥{{ msg.price ?? 0 }}</span>
+                </div>
+                <p class="chat-sc-body">{{ msg.text }}</p>
+              </div>
+              <div
+                v-else
+                class="chat-row"
+                data-testid="live-chat-row"
+              >
+                <span class="chat-user">{{ msg.uname }}</span>
+                <span class="chat-text">{{ msg.text }}</span>
+              </div>
+            </template>
           </div>
 
           <button
@@ -508,6 +894,7 @@ function chooseQuality(qn: number) {
 <style scoped>
 .live-room-page {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.75rem;
   min-width: 0;
 }
@@ -516,22 +903,34 @@ function chooseQuality(qn: number) {
   position: fixed;
   inset: 0;
   z-index: 60;
+  height: 100dvh;
+  max-height: 100dvh;
+  grid-template-rows: minmax(0, 1fr);
+  overflow: hidden;
   background: #000000;
   gap: 0;
 }
 
 .live-room-page.is-fullscreen .room-layout {
   grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   gap: 0;
   max-width: none;
   width: 100%;
   height: 100%;
+  max-height: 100%;
+  min-height: 0;
+  overflow: hidden;
   padding: 0;
 }
 
 .live-room-page.is-fullscreen .room-stage-col {
+  grid-template-rows: minmax(0, 1fr);
   width: 100%;
   height: 100%;
+  max-height: 100%;
+  min-height: 0;
+  overflow: hidden;
   gap: 0;
 }
 
@@ -540,11 +939,21 @@ function chooseQuality(qn: number) {
   top: auto;
   width: 100%;
   height: 100%;
-  max-height: none;
+  max-height: 100%;
+  min-height: 0;
   aspect-ratio: auto;
+  overflow: hidden;
   border: 0;
   border-radius: 0;
   box-shadow: none;
+}
+
+.live-room-page.is-fullscreen .live-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
 }
 
 .room-topbar {
@@ -570,13 +979,17 @@ function chooseQuality(qn: number) {
 
 .room-loading {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1rem;
+  min-width: 0;
 }
 
 .room-error {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   justify-items: center;
   gap: 0.85rem;
+  min-width: 0;
   padding: 2.5rem 1.25rem;
   border-radius: var(--radius-lg, 16px);
   border: 1px solid var(--border-subtle);
@@ -595,6 +1008,7 @@ function chooseQuality(qn: number) {
 
 .room-stage-col {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.875rem;
   min-width: 0;
 }
@@ -609,11 +1023,17 @@ function chooseQuality(qn: number) {
   overflow: hidden;
 }
 
+.stage-box.gestures-active {
+  touch-action: none;
+}
+
 .stage-box.controls-hidden .live-video {
   cursor: none;
 }
 
 .live-video {
+  position: relative;
+  z-index: 0;
   display: block;
   width: 100%;
   height: 100%;
@@ -621,9 +1041,22 @@ function chooseQuality(qn: number) {
   background: #0B0C0F;
 }
 
+.stage-box :deep(.danmaku-overlay) {
+  z-index: 1;
+}
+
+.stage-brightness-dimmer {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  background: #000;
+  pointer-events: none;
+}
+
 .stage-center-status {
   position: absolute;
   inset: 0;
+  z-index: 3;
   display: grid;
   place-items: center;
   color: #F2F3F5;
@@ -633,6 +1066,7 @@ function chooseQuality(qn: number) {
 .stage-offline-overlay {
   position: absolute;
   inset: 0;
+  z-index: 7;
   display: grid;
   justify-items: center;
   align-content: center;
@@ -642,6 +1076,55 @@ function chooseQuality(qn: number) {
   color: #F2F3F5;
   text-align: center;
   font-size: var(--text-body, 0.875rem);
+}
+
+.live-gesture-hud {
+  position: absolute;
+  top: clamp(3.5rem, 30%, 40%);
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  min-width: 9.5rem;
+  padding: 0.625rem 0.9rem;
+  border-radius: var(--radius-md, 12px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(22, 23, 28, 0.88);
+  color: #F2F3F5;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48);
+  pointer-events: none;
+}
+
+.hud-icon {
+  width: 1rem;
+  height: 1rem;
+  flex-shrink: 0;
+  color: #F2F3F5;
+}
+
+.hud-track {
+  flex: 1 1 auto;
+  height: 4px;
+  border-radius: var(--radius-pill, 999px);
+  background: rgba(255, 255, 255, 0.2);
+  overflow: hidden;
+}
+
+.hud-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: #F2F3F5;
+}
+
+.hud-value {
+  min-width: 2.5rem;
+  text-align: right;
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+  color: #F2F3F5;
 }
 
 .stage-offline-overlay p {
@@ -708,7 +1191,7 @@ function chooseQuality(qn: number) {
   left: 0;
   right: 0;
   bottom: 0;
-  z-index: 4;
+  z-index: 6;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -882,8 +1365,12 @@ function chooseQuality(qn: number) {
   right: 0;
   bottom: calc(100% + 0.5rem);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.125rem;
   min-width: 6rem;
+  max-height: min(16rem, 60dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 0.25rem;
   border: 1px solid rgba(255, 255, 255, 0.13);
   border-radius: var(--radius-md, 12px);
@@ -957,6 +1444,7 @@ function chooseQuality(qn: number) {
 
 .anchor-meta {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.2rem;
   min-width: 0;
 }
@@ -1285,6 +1773,138 @@ function chooseQuality(qn: number) {
   outline-offset: 2px;
 }
 
+
+.live-uptime {
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.room-desc-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.4rem;
+  min-width: 0;
+  padding: 0.625rem 0.9rem;
+  border-radius: var(--radius-md, 12px);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-sm);
+}
+
+.room-desc-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.625rem;
+  min-width: 0;
+}
+
+.room-desc-text {
+  margin: 0;
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--text-meta, 0.8125rem);
+  line-height: 1.5;
+  color: var(--muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 1;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.room-desc-card.is-expanded .room-desc-text {
+  display: block;
+  -webkit-line-clamp: unset;
+  line-height: 1.6;
+  color: var(--ink-secondary);
+  white-space: pre-wrap;
+}
+
+.room-desc-toggle {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  min-height: 1.75rem;
+  padding: 0.15rem 0.45rem;
+  border: 0;
+  border-radius: var(--radius-pill, 999px);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: var(--text-micro, 0.75rem);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color var(--motion-duration) var(--motion-easing), background var(--motion-duration) var(--motion-easing);
+}
+
+.room-desc-toggle:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.room-desc-toggle:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.desc-chevron {
+  width: 0.875rem;
+  height: 0.875rem;
+}
+
+/* Read-Only SUPER_CHAT_MESSAGE Card (Design System v3.0 restrained monochrome + 2px accent hairline) */
+.chat-sc-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.3rem;
+  margin: 0.25rem 0;
+  padding: 0.55rem 0.7rem;
+  border-radius: var(--radius-sm, 10px);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  box-shadow: inset 2px 0 0 var(--accent);
+  min-width: 0;
+}
+
+.chat-sc-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.chat-sc-author {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.chat-sc-price {
+  font-size: var(--text-micro, 0.75rem);
+  font-weight: 600;
+  color: var(--accent-ink, var(--accent));
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.chat-sc-body {
+  margin: 0;
+  font-size: var(--text-meta, 0.8125rem);
+  line-height: 1.5;
+  color: var(--ink-secondary);
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 999px) {
   .room-layout {
     grid-template-columns: minmax(0, 1fr);
@@ -1316,7 +1936,7 @@ function chooseQuality(qn: number) {
 }
 
 @media (max-width: 600px), (pointer: coarse) {
-  .volume-control {
+  .volume-slider {
     display: none;
   }
 
@@ -1339,9 +1959,57 @@ function chooseQuality(qn: number) {
   }
 }
 
-@media (max-width: 420px) {
+@media (max-width: 480px) {
+  .volume-slider {
+    display: none;
+  }
+
+  .stage-offline-overlay {
+    padding: 1rem;
+    gap: 0.625rem;
+  }
+
   .live-controls {
     gap: 0.2rem;
+    padding: 1.5rem 0.45rem 0.35rem;
+  }
+
+  .ctrl-text-btn {
+    min-height: 2rem;
+    padding: 0 0.4rem;
+    font-size: 0.72rem;
+  }
+
+  .live-room-page:not(.is-fullscreen) .quality-menu {
+    max-height: 7.5rem;
+  }
+}
+
+@media (max-width: 420px) {
+  .anchor-strip {
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 0.625rem 0.75rem;
+    padding: 0.75rem 0.85rem;
+  }
+
+  .anchor-follow-btn {
+    grid-column: 1 / -1;
+    width: 100%;
+  }
+
+  .anchor-sub {
+    column-gap: 0.65rem;
+    row-gap: 0.2rem;
+  }
+
+  .anchor-sub .meta-sep {
+    display: none;
+  }
+}
+
+@media (max-width: 380px) {
+  .live-controls {
+    gap: 0.125rem;
     padding: 1.5rem 0.35rem 0.35rem;
   }
 
@@ -1350,24 +2018,21 @@ function chooseQuality(qn: number) {
     gap: 0.125rem;
   }
 
+  .live-status-label {
+    display: none;
+  }
+
   .ctrl-btn {
-    width: 2.25rem;
-    min-width: 2.25rem;
-    height: 2.25rem;
-    min-height: 2.25rem;
+    width: 1.875rem;
+    min-width: 1.875rem;
+    height: 1.875rem;
+    min-height: 1.875rem;
   }
 
   .ctrl-text-btn {
-    min-height: 2.25rem;
-    padding: 0 0.5rem;
+    min-height: 1.875rem;
+    padding: 0 0.35rem;
     font-size: 0.72rem;
-  }
-
-  .live-status-label {
-    margin-left: 0.125rem;
-    padding: 0.15rem 0.45rem;
-    gap: 0.25rem;
-    font-size: 0.7rem;
   }
 }
 

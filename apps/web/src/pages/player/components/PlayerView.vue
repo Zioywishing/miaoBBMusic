@@ -43,8 +43,16 @@ import SleepTimerPanel from '@/components/player/SleepTimerPanel.vue'
 import SubtitleOverlay from '@/components/player/SubtitleOverlay.vue'
 import SubtitleLyricsPanel from '@/components/subtitles/SubtitleLyricsPanel.vue'
 import { UiSlider, UiSwitch } from '@/components/ui'
+import { getActivePinia } from 'pinia'
 import { usePlayerShortcuts } from '@/pages/player/hooks/usePlayerShortcuts'
+import {
+  buildBatchDownloadCandidates,
+  MAX_BATCH_DOWNLOAD,
+  type BatchDownloadCandidate,
+  type BatchDownloadSelectionItem,
+} from '@/pages/player/hooks/useWebPlayerPage'
 import type { AutoNextTarget, PlayerSessionView } from '@/pages/player/types'
+import { useDownloadsStore } from '@/stores/downloads'
 import type { SleepTimerMode, SleepTimerPreset } from '@/stores/sleepTimer'
 import { findActiveChapterIndex, type SubtitleLoadStatus } from '@/stores/subtitles'
 import type { MediaStreamInfo } from '@contracts/player'
@@ -154,6 +162,8 @@ const props = withDefaults(
     mirrorHorizontal?: boolean
     audioOnly?: boolean
     downloadPending?: boolean
+    downloadCandidates?: BatchDownloadCandidate[]
+    downloadFeedback?: string
     enablePlayerGestures?: boolean
     isPreview?: boolean
   }>(),
@@ -170,6 +180,7 @@ const props = withDefaults(
     mirrorHorizontal: false,
     audioOnly: false,
     downloadPending: false,
+    downloadFeedback: '',
     enablePlayerGestures: true,
     isPreview: false,
     playbackRates: () => [0.5, 0.75, 1, 1.25, 1.5, 2],
@@ -293,7 +304,9 @@ const emit = defineEmits<{
   captureScreenshot: []
   aspectRatio: [value: VideoAspectRatio]
   mirrorHorizontal: [value: boolean]
+  openDownloadPanel: []
   startDownload: [mode: OfflineDownloadMode, quality?: number]
+  startBatchDownload: [items: BatchDownloadSelectionItem[], mode: OfflineDownloadMode, quality?: number]
 }>()
 
 type Panel =
@@ -562,6 +575,136 @@ const downloadQualityOptions = computed(() => {
 function triggerHubScreenshot() {
   closeSidebar()
   emit('captureScreenshot')
+}
+
+const resolvedDownloadCandidates = computed<BatchDownloadCandidate[]>(() => {
+  if (props.downloadCandidates !== undefined) return props.downloadCandidates
+  if (props.parts.length <= 1 && (!props.season || props.season.sections.length === 0)) return []
+  const activePinia = getActivePinia()
+  const downloadsStore = activePinia ? useDownloadsStore(activePinia) : null
+  return buildBatchDownloadCandidates({
+    session: props.session,
+    parts: props.parts,
+    season: props.season,
+    findDownload: (videoId, partId) => downloadsStore?.findByVideoPart(videoId, partId) ?? null,
+  })
+})
+
+const isBatchDownload = computed(() => resolvedDownloadCandidates.value.length > 1)
+const batchDownloadMode = ref<OfflineDownloadMode>('video')
+const selectedBatchKeys = ref<Set<string>>(new Set())
+const batchLimitNotice = ref('')
+
+const selectableBatchCandidates = computed(() =>
+  resolvedDownloadCandidates.value.filter((item) => item.status === 'none' || item.status === 'failed'),
+)
+
+const selectedBatchItems = computed(() =>
+  resolvedDownloadCandidates.value.filter(
+    (item) => (item.status === 'none' || item.status === 'failed') && selectedBatchKeys.value.has(item.key),
+  ),
+)
+
+const selectedBatchCount = computed(() => selectedBatchItems.value.length)
+const maxSelectableBatchCount = computed(() => Math.min(selectableBatchCandidates.value.length, MAX_BATCH_DOWNLOAD))
+const allSelectableBatchSelected = computed(
+  () => maxSelectableBatchCount.value > 0 && selectedBatchCount.value >= maxSelectableBatchCount.value,
+)
+
+const batchFooterNotice = computed(() => {
+  if (props.downloadFeedback) return props.downloadFeedback
+  if (batchLimitNotice.value) return batchLimitNotice.value
+  if (selectableBatchCandidates.value.length > MAX_BATCH_DOWNLOAD) {
+    return `单批最多同时缓存 ${MAX_BATCH_DOWNLOAD} 集`
+  }
+  return ''
+})
+
+function initBatchSelection() {
+  batchLimitNotice.value = ''
+  const current = resolvedDownloadCandidates.value.find(
+    (item) => item.isCurrent && (item.status === 'none' || item.status === 'failed'),
+  )
+  selectedBatchKeys.value = current ? new Set([current.key]) : new Set()
+}
+
+watch(sidebar, (next) => {
+  if (next === 'download') {
+    emit('openDownloadPanel')
+    initBatchSelection()
+  }
+})
+
+watch(
+  resolvedDownloadCandidates,
+  (list) => {
+    if (selectedBatchKeys.value.size === 0) return
+    const selectableKeySet = new Set(
+      list.filter((item) => item.status === 'none' || item.status === 'failed').map((item) => item.key),
+    )
+    let changed = false
+    const next = new Set<string>()
+    for (const key of selectedBatchKeys.value) {
+      if (selectableKeySet.has(key)) next.add(key)
+      else changed = true
+    }
+    if (changed) selectedBatchKeys.value = next
+  },
+)
+
+function toggleBatchItem(item: BatchDownloadCandidate) {
+  if (props.downloadPending || item.status === 'completed' || item.status === 'active') return
+  const next = new Set(selectedBatchKeys.value)
+  if (next.has(item.key)) {
+    next.delete(item.key)
+    batchLimitNotice.value = ''
+    selectedBatchKeys.value = next
+    return
+  }
+  if (next.size >= MAX_BATCH_DOWNLOAD) {
+    batchLimitNotice.value = `单批最多选择 ${MAX_BATCH_DOWNLOAD} 集`
+    return
+  }
+  next.add(item.key)
+  batchLimitNotice.value = ''
+  selectedBatchKeys.value = next
+}
+
+function toggleSelectAllBatch() {
+  if (props.downloadPending || selectableBatchCandidates.value.length === 0) return
+  if (allSelectableBatchSelected.value) {
+    selectedBatchKeys.value = new Set()
+    batchLimitNotice.value = ''
+    return
+  }
+  const picked = selectableBatchCandidates.value.slice(0, MAX_BATCH_DOWNLOAD)
+  selectedBatchKeys.value = new Set(picked.map((item) => item.key))
+  batchLimitNotice.value =
+    selectableBatchCandidates.value.length > MAX_BATCH_DOWNLOAD
+      ? `已选前 ${MAX_BATCH_DOWNLOAD} 集（单批上限 ${MAX_BATCH_DOWNLOAD} 集）`
+      : ''
+}
+
+function submitBatchDownload() {
+  if (props.downloadPending || selectedBatchItems.value.length === 0) return
+  const payload: BatchDownloadSelectionItem[] = selectedBatchItems.value
+    .slice(0, MAX_BATCH_DOWNLOAD)
+    .map((item) => ({
+      videoId: item.videoId,
+      partId: item.partId,
+      title: item.title,
+      partTitle: item.partTitle,
+      coverUrl: item.coverUrl,
+      durationMs: item.durationMs,
+    }))
+  selectedBatchKeys.value = new Set()
+  batchLimitNotice.value = ''
+  emit(
+    'startBatchDownload',
+    payload,
+    batchDownloadMode.value,
+    batchDownloadMode.value === 'video' ? selectedDownloadQuality.value : undefined,
+  )
 }
 
 function triggerOfflineDownload(mode: OfflineDownloadMode) {
@@ -2422,7 +2565,7 @@ onBeforeUnmount(() => {
           v-if="sidebar && !desktopMini"
           ref="panel"
           class="plugin-panel"
-          :class="{ 'is-sheet': useBottomSheet }"
+          :class="{ 'is-sheet': useBottomSheet, 'is-batch-panel': sidebar === 'download' && isBatchDownload }"
           role="dialog"
           :aria-label="title"
           @pointerdown.stop
@@ -2825,7 +2968,7 @@ onBeforeUnmount(() => {
           </div>
 
           <div
-            v-else-if="sidebar === 'download'"
+            v-else-if="sidebar === 'download' && !isBatchDownload"
             class="download-panel"
             data-testid="download-panel"
           >
@@ -2866,6 +3009,120 @@ onBeforeUnmount(() => {
               >
                 仅缓存音频
               </button>
+            </div>
+          </div>
+
+          <div
+            v-else-if="sidebar === 'download'"
+            class="download-panel is-batch"
+            data-testid="download-panel"
+            data-batch="true"
+          >
+            <div class="batch-dl-head">
+              <div class="aspect-ratio-bar" role="radiogroup" aria-label="缓存模式">
+                <button
+                  type="button"
+                  role="radio"
+                  class="aspect-ratio-option"
+                  :class="{ 'is-active': batchDownloadMode === 'video' }"
+                  :aria-checked="batchDownloadMode === 'video'"
+                  data-testid="batch-dl-mode-video"
+                  @click="batchDownloadMode = 'video'"
+                >
+                  视频
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  class="aspect-ratio-option"
+                  :class="{ 'is-active': batchDownloadMode === 'audio' }"
+                  :aria-checked="batchDownloadMode === 'audio'"
+                  data-testid="batch-dl-mode-audio"
+                  @click="batchDownloadMode = 'audio'"
+                >
+                  仅音频
+                </button>
+              </div>
+
+              <div v-if="batchDownloadMode === 'video'" class="download-quality-list" role="radiogroup" aria-label="缓存画质">
+                <button
+                  v-for="q in downloadQualityOptions"
+                  :key="q.value"
+                  type="button"
+                  role="radio"
+                  class="download-quality-option"
+                  :class="{ 'is-active': selectedDownloadQuality === q.value }"
+                  :aria-checked="selectedDownloadQuality === q.value"
+                  @click="selectedDownloadQuality = q.value"
+                >
+                  {{ q.label }}
+                </button>
+              </div>
+
+              <div class="batch-dl-toolbar">
+                <button
+                  type="button"
+                  class="batch-dl-select-all"
+                  :disabled="selectableBatchCandidates.length === 0 || downloadPending"
+                  data-testid="batch-dl-select-all"
+                  @click="toggleSelectAllBatch"
+                >
+                  {{ allSelectableBatchSelected ? '取消全选' : '全选未缓存' }}
+                </button>
+                <span class="batch-dl-counter" data-testid="batch-dl-counter">
+                  已选 {{ selectedBatchCount }} / {{ MAX_BATCH_DOWNLOAD }}
+                </span>
+              </div>
+            </div>
+
+            <div class="batch-dl-list" role="group" aria-label="选择要缓存的分集" data-testid="batch-dl-list">
+              <button
+                v-for="item in resolvedDownloadCandidates"
+                :key="item.key"
+                type="button"
+                role="checkbox"
+                class="batch-dl-item"
+                :class="{
+                  'is-selected': (item.status === 'none' || item.status === 'failed') && selectedBatchKeys.has(item.key),
+                  'is-disabled': item.status === 'completed' || item.status === 'active',
+                }"
+                :aria-checked="(item.status === 'none' || item.status === 'failed') && selectedBatchKeys.has(item.key)"
+                :disabled="item.status === 'completed' || item.status === 'active' || downloadPending"
+                data-testid="batch-dl-item"
+                :data-item-key="item.key"
+                :data-status="item.status"
+                @click="toggleBatchItem(item)"
+              >
+                <span
+                  class="batch-dl-checkbox"
+                  :class="{ 'is-checked': (item.status === 'none' || item.status === 'failed') && selectedBatchKeys.has(item.key) }"
+                  aria-hidden="true"
+                >
+                  <Check
+                    v-if="(item.status === 'none' || item.status === 'failed') && selectedBatchKeys.has(item.key)"
+                    class="batch-dl-check-icon"
+                  />
+                </span>
+                <span class="batch-dl-title">{{ item.displayTitle }}</span>
+                <span v-if="item.status === 'completed'" class="batch-dl-badge is-completed">已缓存</span>
+                <span v-else-if="item.status === 'active'" class="batch-dl-badge is-active">下载中</span>
+                <span v-else class="batch-dl-duration">{{ formatTime(item.durationMs) }}</span>
+              </button>
+            </div>
+
+            <div class="batch-dl-footer">
+              <button
+                type="button"
+                class="download-action-btn is-primary"
+                :disabled="selectedBatchCount === 0 || downloadPending"
+                data-testid="batch-dl-submit"
+                @click="submitBatchDownload"
+              >
+                {{ downloadPending ? '正在加入队列…' : `开始缓存 (${selectedBatchCount})` }}
+              </button>
+              <p v-if="batchFooterNotice" class="batch-dl-notice" role="status" data-testid="batch-dl-notice">
+                {{ batchFooterNotice }}
+              </p>
             </div>
           </div>
 
@@ -3426,7 +3683,9 @@ onBeforeUnmount(() => {
 .cue-loop-btn:focus-visible,
 .aspect-ratio-option:focus-visible,
 .download-quality-option:focus-visible,
-.download-action-btn:focus-visible {
+.download-action-btn:focus-visible,
+.batch-dl-select-all:focus-visible,
+.batch-dl-item:focus-visible {
   outline: 2px solid rgba(255, 255, 255, 0.78);
   outline-offset: 2px;
 }
@@ -3891,6 +4150,30 @@ onBeforeUnmount(() => {
   margin: 0 auto 0.65rem;
   border-radius: var(--radius-pill, 999px);
   background: rgba(255, 255, 255, 0.24);
+}
+
+.plugin-panel.is-batch-panel {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  max-height: 100%;
+  padding: 0.75rem 1rem 0.85rem;
+}
+
+.plugin-panel.is-sheet.is-batch-panel {
+  height: min(74dvh, 34rem);
+  max-height: 78dvh;
+  padding: 0.5rem 0.9rem max(0.75rem, env(safe-area-inset-bottom));
+}
+
+.plugin-panel.is-batch-panel .sheet-handle {
+  flex-shrink: 0;
+  margin-bottom: 0.4rem;
+}
+
+.plugin-panel.is-batch-panel .plugin-header {
+  flex-shrink: 0;
+  margin-bottom: 0.5rem;
 }
 
 .plugin-header {
@@ -4781,6 +5064,215 @@ onBeforeUnmount(() => {
   opacity: 0.78;
 }
 
+.download-panel.is-batch {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.batch-dl-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.45rem;
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.download-panel.is-batch .aspect-ratio-option {
+  min-height: 2rem;
+  padding: 0.2rem 0.25rem;
+}
+
+.download-panel.is-batch .download-quality-option {
+  min-height: 1.95rem;
+  padding: 0.2rem 0.65rem;
+}
+
+.batch-dl-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-top: 0;
+  min-width: 0;
+}
+
+.batch-dl-select-all {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2rem;
+  padding: 0 0.35rem;
+  border: 0;
+  border-radius: var(--radius-xs, 6px);
+  background: transparent;
+  color: var(--ink-secondary);
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing);
+}
+
+.batch-dl-select-all:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.batch-dl-select-all:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.batch-dl-counter {
+  font-size: 0.75rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.batch-dl-list {
+  flex: 1 1 auto;
+  min-height: 4.5rem;
+  max-height: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 0.2rem;
+  padding: 0.25rem;
+  border-radius: var(--radius-sm, 10px);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.batch-dl-item {
+  display: grid;
+  grid-template-columns: 1.125rem minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.55rem;
+  width: 100%;
+  min-width: 0;
+  min-height: 2.625rem;
+  padding: 0.45rem 0.6rem;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    box-shadow var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing);
+}
+
+.batch-dl-item:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.batch-dl-item.is-selected {
+  background: var(--surface-1);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+.batch-dl-item.is-disabled,
+.batch-dl-item:disabled {
+  opacity: 0.52;
+  cursor: default;
+}
+
+.batch-dl-checkbox {
+  display: grid;
+  place-items: center;
+  width: 1.125rem;
+  height: 1.125rem;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--cta-ink);
+  flex-shrink: 0;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    border-color var(--motion-duration) var(--motion-easing);
+}
+
+.batch-dl-checkbox.is-checked {
+  border-color: transparent;
+  background: var(--cta-bg);
+}
+
+.batch-dl-check-icon {
+  width: 0.75rem;
+  height: 0.75rem;
+  stroke-width: 2.6;
+}
+
+.batch-dl-title {
+  font-size: 0.8125rem;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.batch-dl-duration {
+  font-size: 0.72rem;
+  color: var(--ink-tertiary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.batch-dl-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.12rem 0.45rem;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  font-size: 0.7rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.batch-dl-badge.is-completed {
+  color: var(--muted);
+}
+
+.batch-dl-badge.is-active {
+  color: var(--ink-secondary);
+}
+
+.batch-dl-footer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.35rem;
+  flex-shrink: 0;
+  padding-top: 0.45rem;
+  border-top: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.batch-dl-notice {
+  margin: 0;
+  font-size: 0.75rem;
+  line-height: 1.4;
+  color: var(--muted);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 600px) {
   .overlay-controls {
     padding-top: 0.5rem;
@@ -4817,8 +5309,25 @@ onBeforeUnmount(() => {
 
   .aspect-ratio-option,
   .download-quality-option,
-  .download-action-btn {
+  .download-action-btn,
+  .batch-dl-item {
     min-height: 2.75rem;
+  }
+
+  .download-panel.is-batch .aspect-ratio-option {
+    min-height: 2.25rem;
+  }
+
+  .download-panel.is-batch .download-quality-option {
+    min-height: 2.125rem;
+  }
+
+  .download-panel.is-batch .download-action-btn {
+    min-height: 2.5rem;
+  }
+
+  .batch-dl-select-all {
+    min-height: 2.25rem;
   }
 }
 </style>

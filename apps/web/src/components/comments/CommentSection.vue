@@ -16,7 +16,7 @@ export function formatSubReplyMessage(raw: string, target: CommentReplyRequest):
 <script setup lang="ts">
 import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
 import { routerKey } from 'vue-router'
-import { CornerDownRight, Info, RotateCcw, SendHorizontal, Smile, X } from '@lucide/vue'
+import { CornerDownRight, Info, MessageSquareOff, RotateCcw, SendHorizontal, Smile, X } from '@lucide/vue'
 import ImageGalleryLightbox from '@/components/media/ImageGalleryLightbox.vue'
 import CommentItem, {
   type CommentImagePreviewRequest,
@@ -35,6 +35,7 @@ import { useBlocklistStore } from '@/stores/blocklist'
 import { buildCommentCacheKey, type SubRepliesState, useCommentsStore } from '@/stores/comments'
 import { useSettingsStore } from '@/stores/settings'
 import { AppError } from '@/types/app'
+import { humanizeAppError, isTerminalCommentError } from '@/utils/errorMessage'
 import type { CommentModel, CommentSort, CommentTargetInput } from '@/types/comments'
 
 const QUICK_EMOJIS = [
@@ -100,6 +101,7 @@ const posting = ref(false)
 const postError = ref('')
 const loadingMore = ref(false)
 const loadMoreError = ref('')
+const terminalError = ref(false)
 const actionNotice = ref('')
 const actionNoticeNeedsLogin = ref(false)
 const replyTarget = ref<CommentReplyRequest | null>(null)
@@ -256,6 +258,14 @@ const filteredComments = computed<CommentModel[]>(() => {
 const hasComments = computed(() => displayComments.value.length > 0)
 const isInitialLoading = computed(() => Boolean(props.deferLoad) || (status.value === 'loading' && !hasComments.value))
 const isInitialError = computed(() => status.value === 'error' && !hasComments.value)
+const isTerminalState = computed(
+  () =>
+    isInitialError.value
+    && (terminalError.value || isTerminalCommentError(commentsState.value?.error ?? '')),
+)
+const displayInitialError = computed(() =>
+  humanizeAppError(commentsState.value?.error ?? '', '评论加载失败，请稍后重试。'),
+)
 const isEmpty = computed(
   () => (status.value === 'empty' || status.value === 'ready') && !hasComments.value,
 )
@@ -364,6 +374,7 @@ async function loadComments(sort: CommentSort = currentSort.value, append = fals
   } else {
     loadingMore.value = false
     loadMoreError.value = ''
+    terminalError.value = false
     expandedRoots.value = {}
     replyTarget.value = null
     replyDraft.value = ''
@@ -379,16 +390,16 @@ async function loadComments(sort: CommentSort = currentSort.value, append = fals
       offset: append ? (state.nextOffset ?? undefined) : undefined,
     })
     if (disposed || intent !== listIntent || key !== cacheKey.value) return
+    terminalError.value = false
     commentsStore.complete(key, page, append)
   } catch (caught) {
     if (disposed || intent !== listIntent || key !== cacheKey.value) return
-    const msg =
-      caught instanceof AppError && caught.message && caught.message !== caught.code
-        ? caught.message
-        : '评论加载失败，请重试。'
+    const terminal = !append && isTerminalCommentError(caught)
+    const msg = humanizeAppError(caught, '评论加载失败，请稍后重试。')
     if (append) {
       loadMoreError.value = msg
     } else {
+      terminalError.value = terminal
       commentsStore.fail(key, msg)
     }
   } finally {
@@ -477,8 +488,9 @@ function getVisibleVerticalBounds(container: HTMLElement | null): { top: number;
   const vh = typeof window !== 'undefined' ? window.innerHeight : 0
   let top = 0
   let bottom = vh
+  let cRect: DOMRect | null = null
   if (container) {
-    const cRect = container.getBoundingClientRect()
+    cRect = container.getBoundingClientRect()
     top = Math.max(0, cRect.top)
     bottom = vh > 0 ? Math.min(vh, cRect.bottom) : cRect.bottom
   }
@@ -487,8 +499,21 @@ function getVisibleVerticalBounds(container: HTMLElement | null): { top: number;
     const sticky = document.querySelector<HTMLElement>('.detail-page .media-sticky-shell, .detail-page .media-entry')
     if (sticky) {
       const sRect = sticky.getBoundingClientRect()
-      if (sRect.height > 0 && sRect.top <= top + 16 && sRect.bottom > top && sRect.bottom < bottom - 80) {
-        top = sRect.bottom + 8
+      const overlapsHorizontally =
+        !cRect || (sRect.width > 0 && sRect.right > cRect.left && sRect.left < cRect.right)
+      const stickyStyle =
+        typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+          ? window.getComputedStyle(sticky)
+          : null
+      if (sRect.height > 0 && overlapsHorizontally && stickyStyle?.position === 'sticky') {
+        const stickyTopOffset = Math.max(0, Number.parseFloat(stickyStyle.top) || 0)
+        const effectiveBottom =
+          sRect.top <= top + 16
+            ? sRect.bottom + 8
+            : top + stickyTopOffset + sRect.height + 8
+        if (effectiveBottom > top && effectiveBottom < bottom - 80) {
+          top = effectiveBottom
+        }
       }
     }
   }
@@ -511,14 +536,26 @@ function scrollElementNearest(el: HTMLElement, container?: HTMLElement | null, b
   const behavior: ScrollBehavior = reduced ? 'auto' : 'smooth'
   if (container && bounds && typeof container.scrollTo === 'function' && typeof el.getBoundingClientRect === 'function') {
     const rect = el.getBoundingClientRect()
-    if (rect.height > 0 && rect.top < bounds.top) {
-      const nextTop = Math.max(0, container.scrollTop + (rect.top - bounds.top))
-      try {
-        container.scrollTo({ top: nextTop, behavior })
-        return
-      } catch {
-        container.scrollTop = nextTop
-        return
+    if (rect.height > 0) {
+      let nextTop: number | null = null
+      if (rect.top < bounds.top) {
+        nextTop = Math.max(0, container.scrollTop + (rect.top - bounds.top))
+      } else if (rect.bottom > bounds.bottom) {
+        const revealBottomDelta = rect.bottom - (bounds.bottom - 8)
+        const maxSafeDelta = Math.max(0, rect.top - bounds.top)
+        const delta = Math.min(revealBottomDelta, maxSafeDelta)
+        if (delta > 0) {
+          nextTop = Math.max(0, container.scrollTop + delta)
+        }
+      }
+      if (nextTop !== null) {
+        try {
+          container.scrollTo({ top: nextTop, behavior })
+          return
+        } catch {
+          container.scrollTop = nextTop
+          return
+        }
       }
     }
   }
@@ -1058,6 +1095,7 @@ watch(
       replyTarget.value = null
       replyDraft.value = ''
       replyError.value = ''
+      terminalError.value = false
       expandedRoots.value = {}
       dismissedFocusSignature.value = ''
       resetLocatedState()
@@ -1161,12 +1199,12 @@ onBeforeUnmount(() => {
     aria-label="评论区"
   >
     <header
-      v-if="!hideHeading || (!hideSort && !commentsDisabled)"
+      v-if="!hideHeading || (!hideSort && !commentsDisabled && !isTerminalState)"
       class="section-header"
       :class="{ 'is-compact': hideHeading }"
     >
-      <h2 v-if="!hideHeading">评论 <span v-if="!commentsDisabled" class="count">{{ totalCountLabel }}</span></h2>
-      <div v-if="!hideSort && !commentsDisabled" class="header-controls">
+      <h2 v-if="!hideHeading">评论 <span v-if="!commentsDisabled && !isTerminalState" class="count">{{ totalCountLabel }}</span></h2>
+      <div v-if="!hideSort && !commentsDisabled && !isTerminalState" class="header-controls">
         <div class="sort-tabs" role="tablist" aria-label="评论排序">
           <template v-for="(option, idx) in SORT_OPTIONS" :key="option.value">
             <span v-if="idx > 0" class="sort-sep" aria-hidden="true">/</span>
@@ -1190,6 +1228,7 @@ onBeforeUnmount(() => {
     </UiEmptyState>
 
     <template v-else>
+    <template v-if="!isTerminalState">
     <form
       v-if="isAuthenticated"
       ref="composerFormRef"
@@ -1253,6 +1292,7 @@ onBeforeUnmount(() => {
       <span>登录后即可发表评论、点赞和回复</span>
       <UiButton class="text-button login-cta" @click="goToLogin">去登录</UiButton>
     </div>
+    </template>
 
     <div v-if="actionNotice" class="action-notice" role="status">
       <span>{{ actionNotice }}</span>
@@ -1374,8 +1414,18 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div v-else-if="isInitialError" class="error-state" role="alert">
-      <p>{{ commentsState?.error ?? '评论加载失败，请重试。' }}</p>
+    <div
+      v-else-if="isTerminalState"
+      class="comments-terminal-state"
+      role="status"
+      data-testid="comments-terminal-state"
+    >
+      <MessageSquareOff class="terminal-icon" aria-hidden="true" />
+      <p class="terminal-message">{{ displayInitialError }}</p>
+    </div>
+
+    <div v-else-if="isInitialError" class="error-state" role="alert" data-testid="comments-error-state">
+      <p>{{ displayInitialError }}</p>
       <UiButton @click="loadComments(currentSort, false)">
         <RotateCcw />
         <span>重试</span>
@@ -1903,6 +1953,30 @@ onBeforeUnmount(() => {
   color: var(--muted);
   font-size: var(--text-body, .875rem);
   text-align: center;
+}
+
+.comments-terminal-state {
+  display: grid;
+  justify-items: center;
+  gap: .55rem;
+  padding: 2rem 1.25rem;
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  text-align: center;
+}
+
+.terminal-icon {
+  width: 1.375rem;
+  height: 1.375rem;
+  color: var(--ink-tertiary, var(--muted));
+}
+
+.terminal-message {
+  margin: 0;
+  font-size: var(--text-body, .875rem);
+  color: var(--muted);
+  line-height: 1.5;
 }
 
 .comment-list {

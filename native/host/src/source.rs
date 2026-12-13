@@ -3,7 +3,8 @@ use miaobb_native_core::domain::catalog::{
     CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudHistoryPage,
     CloudHistorySearchPage,
     CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest,
-    DanmakuSendResult, DynamicFeedItem, DynamicFeedPage, FeedPage, FollowingFeedPage, FollowingUp,
+    DanmakuSendResult, DynamicArticleDetail, DynamicFeedItem, DynamicFeedPage, FeedPage,
+    FollowingFeedPage, FollowingUp,
     HotSearchItem, InteractResult, LiveDanmuInfo, LivePlayInfo, LiveParentArea, LiveRoomDetail, LiveRoomsPage,
     MessagesPage, MessagesUnread, PgcFollowPage, ResolvedShortLink, SearchLiveRoomsPage, SearchPage, SearchPgcPage,
     SearchUsersPage,
@@ -595,6 +596,9 @@ pub trait SourceAdapter: Send + Sync {
                     comment_type: entry.summary.aid.filter(|&a| a > 0).map(|_| 1),
                     video: Some(entry.summary),
                     images: Vec::new(),
+                    live: None,
+                    pgc: None,
+                    has_full_article: false,
                     forward_count: 0,
                     comment_count: 0,
                     like_count: 0,
@@ -611,6 +615,12 @@ pub trait SourceAdapter: Send + Sync {
     }
     async fn dynamic_like(&self, _dynamic_id: &str, _like: bool) -> Result<(), SourceError> {
         Err(SourceError::NotAuthenticated)
+    }
+    async fn dynamic_detail(&self, _dynamic_id: &str) -> Result<DynamicArticleDetail, SourceError> {
+        Err(SourceError::Bilibili(BilibiliError::Api {
+            code: -404,
+            message: "原动态已不存在".into(),
+        }))
     }
     async fn messages_unread(&self) -> Result<MessagesUnread, SourceError> {
         Err(SourceError::NotAuthenticated)
@@ -1619,6 +1629,10 @@ impl SourceAdapter for BilibiliSource {
 
     async fn dynamic_like(&self, dynamic_id: &str, like: bool) -> Result<(), SourceError> {
         Ok(self.client.dynamic_like(dynamic_id, like).await?)
+    }
+
+    async fn dynamic_detail(&self, dynamic_id: &str) -> Result<DynamicArticleDetail, SourceError> {
+        Ok(self.client.dynamic_detail(dynamic_id).await?)
     }
 
     async fn messages_unread(&self) -> Result<MessagesUnread, SourceError> {

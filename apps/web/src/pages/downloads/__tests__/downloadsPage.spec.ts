@@ -10,6 +10,7 @@ import DownloadsPageView from '@/pages/downloads/components/DownloadsPageView.vu
 import { useDownloadsPage } from '@/pages/downloads/hooks/useDownloadsPage'
 import { NativeServices } from '@/services/NativeServices'
 import { useDownloadsStore } from '@/stores/downloads'
+import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 
 async function createTestRouter(initialPath = '/home') {
@@ -200,5 +201,94 @@ describe('Sprint 13 Offline Downloads Manager (/downloads) & Law 5 Shell / Ctrl+
     await page.actions.clearAll()
     expect(page.vm.value.totalItemsCount).toBe(0)
     page.actions.stop()
+  })
+
+  it('Sprint 19 Pillar 3: renders 全部连播 strictly on completed tab with >= 2 items, queues all completed offline records, and supports multi-P single-tap continuity', async () => {
+    const transport = new MockNativeTransport({ jobTickMs: 1 })
+    const services = new NativeServices(transport, mockWebPipeline)
+    const visited: Array<string | { path: string; query?: Record<string, string> }> = []
+    const page = useDownloadsPage(services, (to) => visited.push(to))
+    const dlStore = useDownloadsStore()
+    const queueStore = useQueueStore()
+
+    const mkCompleted = (id: string, videoId: string, partId: string, title: string, partTitle: string) => ({
+      id,
+      videoId,
+      bvid: videoId,
+      aid: 1001,
+      partId,
+      partTitle,
+      title,
+      authorName: '离线作者',
+      authorId: '88',
+      coverUrl: `cover-${id}`,
+      durationMs: 180_000,
+      mode: 'video' as const,
+      quality: 80,
+      qualityLabel: '1080P',
+      audioQuality: 30280,
+      status: 'completed' as const,
+      downloadedBytes: 10_000_000,
+      totalBytes: 10_000_000,
+      speedBytesPerSec: 0,
+      error: null,
+      createdAt: 1000,
+      updatedAt: 2000,
+      completedAt: 2000,
+    })
+
+    // 1 completed item -> 0 DOM for 全部连播
+    dlStore.applySnapshot({
+      items: [mkCompleted('c1', 'BV1OFF01', 'p1', '单曲离线', 'P1')],
+      totalBytes: 10_000_000,
+      quotaBytes: 2 * 1024 * 1024 * 1024,
+    })
+    const singleWrapper = mount(DownloadsPageView, { props: { model: page.vm.value } })
+    expect(singleWrapper.find('[data-testid="downloads-play-all-btn"]').exists()).toBe(false)
+    singleWrapper.unmount()
+
+    // 3 completed items (including 2 parts of same video + 1 PGC episode)
+    dlStore.applySnapshot({
+      items: [
+        mkCompleted('c1', 'BV1MULTI', 'cid-1', '多P现场', 'P1 序曲'),
+        mkCompleted('c2', 'BV1MULTI', 'cid-2', '多P现场', 'P2 终章'),
+        mkCompleted('c3', 'ep199612', 'cid-ep1', '番剧第1话', '第1话'),
+      ],
+      totalBytes: 30_000_000,
+      quotaBytes: 2 * 1024 * 1024 * 1024,
+    })
+
+    // Active tab -> strictly 0 DOM for 全部连播 even when completedCount >= 2
+    page.actions.selectTab('active')
+    const activeTabWrapper = mount(DownloadsPageView, { props: { model: page.vm.value } })
+    expect(activeTabWrapper.find('[data-testid="downloads-play-all-btn"]').exists()).toBe(false)
+    activeTabWrapper.unmount()
+
+    // Completed tab with >= 2 items -> renders 全部连播 button & emits playAllCompleted
+    page.actions.selectTab('completed')
+    const readyWrapper = mount(DownloadsPageView, { props: { model: page.vm.value } })
+    const playAllBtn = readyWrapper.find('[data-testid="downloads-play-all-btn"]')
+    expect(playAllBtn.exists()).toBe(true)
+    expect(playAllBtn.text()).toContain('全部连播')
+    await playAllBtn.trigger('click')
+    expect(readyWrapper.emitted('playAllCompleted')).toHaveLength(1)
+    readyWrapper.unmount()
+
+    // Calling playAllCompleted replaces queueStore with all 3 completed items and plays #1
+    page.actions.playAllCompleted()
+    expect(queueStore.items).toHaveLength(3)
+    expect(queueStore.items.map((item) => `${item.videoId}:${item.partId}`)).toEqual([
+      'BV1MULTI:cid-1',
+      'BV1MULTI:cid-2',
+      'ep199612:cid-ep1',
+    ])
+    expect(queueStore.currentIndex).toBe(0)
+    expect(visited[0]).toEqual({ path: '/video/BV1MULTI', query: { part: 'cid-1' } })
+
+    // Single-tap playOffline on P2 of multi-P video replaces queue with its 2 completed parts starting at index 1
+    page.actions.playOffline(dlStore.completedItems[1]!)
+    expect(queueStore.items.map((item) => item.partId)).toEqual(['cid-1', 'cid-2'])
+    expect(queueStore.currentIndex).toBe(1)
+    expect(visited[1]).toEqual({ path: '/video/BV1MULTI', query: { part: 'cid-2' } })
   })
 })

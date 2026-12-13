@@ -430,6 +430,9 @@ impl SourceAdapter for Sprint16MockSource {
     ) -> Result<DynamicFeedPage, SourceError> {
         Ok(DynamicFeedPage {
             items: vec![DynamicFeedItem {
+                live: None,
+                pgc: None,
+                has_full_article: false,
                 id: "1029384756192837465".into(),
                 kind: "forward".into(),
                 author_mid: "10001".into(),

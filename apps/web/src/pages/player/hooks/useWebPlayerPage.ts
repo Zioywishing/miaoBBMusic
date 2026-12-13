@@ -11,7 +11,8 @@ import type { MobileMediaCommand } from '@/hybrid/MobileHost'
 import type { VideoAspectRatio } from '@/components/media/WebVideoSurface.vue'
 import { useSleepTimerController } from '@/pages/player/hooks/useSleepTimerController'
 import type { AutoNextTarget } from '@/pages/player/types'
-import type { OfflineDownloadMode } from '@/types/downloads'
+import type { OfflineDownloadMode, OfflineDownloadRecord } from '@/types/downloads'
+import { humanizeAppError } from '@/utils/errorMessage'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { useDownloadsStore } from '@/stores/downloads'
@@ -110,6 +111,155 @@ export function findAdjacentSeasonEpisode(
   return flat[idx + delta] ?? null
 }
 
+export const MAX_BATCH_DOWNLOAD = 30
+export const BATCH_DOWNLOAD_STEP_DELAY_MS = 120
+
+export interface BatchDownloadCandidate {
+  key: string
+  videoId: string
+  partId: string
+  title: string
+  partTitle?: string
+  displayTitle: string
+  coverUrl?: string
+  durationMs: number
+  isCurrent: boolean
+  status: 'none' | 'completed' | 'active' | 'failed'
+}
+
+export interface BatchDownloadSelectionItem {
+  videoId: string
+  partId: string
+  title: string
+  partTitle?: string
+  coverUrl?: string
+  durationMs: number
+}
+
+export interface BatchDownloadResultSummary {
+  requested: number
+  succeeded: number
+  failed: number
+  quotaExceeded: number
+  message: string
+}
+
+function toDownloadCandidateStatus(record: OfflineDownloadRecord | null | undefined): BatchDownloadCandidate['status'] {
+  if (!record) return 'none'
+  if (record.status === 'completed') return 'completed'
+  if (record.status === 'queued' || record.status === 'downloading' || record.status === 'paused') {
+    return 'active'
+  }
+  return 'failed'
+}
+
+function isQuotaExceededError(caught: unknown): boolean {
+  const chunks: string[] = []
+  if (caught instanceof AppError) {
+    chunks.push(caught.code, caught.message)
+  } else if (caught instanceof Error) {
+    chunks.push(caught.message)
+  } else if (typeof caught === 'string') {
+    chunks.push(caught)
+  }
+  const lowered = chunks.join(' ').toLowerCase()
+  return (
+    lowered.includes('quota')
+    || lowered.includes('配额')
+    || lowered.includes('存储空间不足')
+    || lowered.includes('空间不足')
+  )
+}
+
+export function buildBatchDownloadCandidates(input: {
+  session: { videoId: string; partId: string; title: string } | null | undefined
+  parts: readonly VideoPartModel[]
+  season: VideoSeason | null | undefined
+  posterUrl?: string
+  findDownload: (videoId: string, partId?: string | null) => OfflineDownloadRecord | null
+}): BatchDownloadCandidate[] {
+  const { session, parts, season, posterUrl = '', findDownload } = input
+  if (!session) return []
+
+  // Priority 1: Multi-P video (parts.length > 1)
+  if (parts.length > 1) {
+    return parts.map((part, index) => {
+      const prefix = `P${index + 1}`
+      const rawLabel = part.label.trim()
+      const displayTitle = rawLabel
+        ? (rawLabel.toUpperCase().startsWith(prefix) ? rawLabel : `${prefix} · ${rawLabel}`)
+        : prefix
+      const record = findDownload(session.videoId, part.partId)
+      return {
+        key: `${session.videoId}::${part.partId}`,
+        videoId: session.videoId,
+        partId: part.partId,
+        title: session.title,
+        partTitle: rawLabel || prefix,
+        displayTitle,
+        coverUrl: posterUrl || undefined,
+        durationMs: part.durationMs,
+        isCurrent: part.partId === session.partId,
+        status: toDownloadCandidateStatus(record),
+      }
+    })
+  }
+
+  // Priority 2: UGC 合集 or PGC 剧集 (seasonEpisodes.length > 1)
+  if (season && season.sections.length > 0) {
+    let episodes: VideoSeasonEpisode[] = []
+    const isPgcSeason =
+      /^epd+$/i.test(session.videoId)
+      || season.sections.some((section) => section.episodes.some((ep) => Boolean(ep.isPgc)))
+
+    if (isPgcSeason) {
+      const activeSection = season.sections.find((section) =>
+        section.episodes.some((ep) => ep.videoId === session.videoId),
+      )
+      if (activeSection && activeSection.episodes.length > 1) {
+        episodes = activeSection.episodes
+      }
+    }
+    if (episodes.length <= 1) {
+      episodes = season.sections.flatMap((section) => section.episodes)
+    }
+
+    const seen = new Set<string>()
+    const deduped: VideoSeasonEpisode[] = []
+    for (const ep of episodes) {
+      const key = `${ep.videoId}::${ep.partId || ''}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      deduped.push(ep)
+    }
+
+    if (deduped.length > 1) {
+      return deduped.map((ep, index) => {
+        const key = `${ep.videoId}::${ep.partId || ''}`
+        const title = ep.title.trim() || `第 ${index + 1} 集`
+        const record = findDownload(ep.videoId, ep.partId || undefined)
+        return {
+          key,
+          videoId: ep.videoId,
+          partId: ep.partId || '',
+          title,
+          partTitle: title,
+          displayTitle: title,
+          coverUrl: ep.coverId || posterUrl || undefined,
+          durationMs: ep.durationMs,
+          isCurrent:
+            ep.videoId === session.videoId
+            && (!ep.partId || !session.partId || ep.partId === session.partId),
+          status: toDownloadCandidateStatus(record),
+        }
+      })
+    }
+  }
+
+  // Single-P with no multi-episode season -> strictly empty (0 batch UI!)
+  return []
+}
+
 export interface UseWebPlayerPageOptions {
   posterUrl?: () => string
   parts?: () => VideoPartModel[]
@@ -158,6 +308,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   const aspectRatio = ref<VideoAspectRatio>('fit')
   const mirrorHorizontal = ref(false)
   const downloadPending = ref(false)
+  const downloadFeedback = ref('')
   let lastCloudHeartbeatAt = 0
   let lastCloudHeartbeatSec = -1
   let lastCloudHeartbeatKey = ''
@@ -1960,10 +2111,21 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
         showHudToast('保存截图失败，请重试', 2_000)
       }
     },
+    async ensureDownloadsLoaded() {
+      downloadFeedback.value = ''
+      if (downloadsStore.loaded || typeof services.downloads?.list !== 'function') return
+      try {
+        const snap = await services.downloads.list()
+        downloadsStore.applySnapshot(snap)
+      } catch {
+        // Non-fatal: panel still works with empty local state
+      }
+    },
     async startOfflineDownload(mode: OfflineDownloadMode, quality?: number) {
       const session = store.session
       if (!session || downloadPending.value || typeof services.downloads?.start !== 'function') return
       downloadPending.value = true
+      downloadFeedback.value = ''
       try {
         const detail = store.videoContext?.videoId === session.videoId ? store.videoContext.detail : null
         const part = currentParts().find((p) => p.partId === session.partId)
@@ -1984,10 +2146,113 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
         })
         downloadsStore.upsertRecord(record)
         showHudToast('已加入离线缓存队列', 1_800)
-      } catch {
-        showHudToast('加入离线缓存失败，请重试', 2_000)
+      } catch (caught) {
+        const msg = humanizeAppError(caught, '加入离线缓存失败，请重试')
+        downloadFeedback.value = msg
+        showHudToast(msg, 2_200)
       } finally {
         downloadPending.value = false
+      }
+    },
+    async startBatchOfflineDownload(
+      items: readonly BatchDownloadSelectionItem[],
+      mode: OfflineDownloadMode,
+      quality?: number,
+      batchOptions?: { stepDelayMs?: number },
+    ): Promise<BatchDownloadResultSummary | null> {
+      const session = store.session
+      if (!session || downloadPending.value || typeof services.downloads?.start !== 'function') return null
+
+      const seen = new Set<string>()
+      const eligible: BatchDownloadSelectionItem[] = []
+      for (const item of items) {
+        const key = `${item.videoId}::${item.partId || ''}`
+        if (!item.videoId || seen.has(key)) continue
+        seen.add(key)
+        const existing = downloadsStore.findByVideoPart(item.videoId, item.partId || undefined)
+        const existingStatus = toDownloadCandidateStatus(existing)
+        if (existingStatus === 'completed' || existingStatus === 'active') continue
+        eligible.push(item)
+        if (eligible.length >= MAX_BATCH_DOWNLOAD) break
+      }
+
+      if (eligible.length === 0) {
+        const msg = '所选分集已缓存或正在下载中'
+        downloadFeedback.value = msg
+        showHudToast(msg, 2_000)
+        return null
+      }
+
+      const detail = store.videoContext?.videoId === session.videoId ? store.videoContext.detail : null
+      const fallbackCover = store.videoContext?.videoId === session.videoId ? store.videoContext.posterUrl : ''
+      const delayMs = batchOptions?.stepDelayMs ?? BATCH_DOWNLOAD_STEP_DELAY_MS
+
+      downloadPending.value = true
+      downloadFeedback.value = ''
+
+      let succeeded = 0
+      let failed = 0
+      let quotaExceeded = 0
+      let lastFailureReason = ''
+
+      try {
+        for (let index = 0; index < eligible.length; index += 1) {
+          if (index > 0 && delayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, delayMs))
+          }
+          const item = eligible[index]!
+          try {
+            const record = await services.downloads.start({
+              videoId: item.videoId,
+              partId: item.partId,
+              mode,
+              ...(mode === 'video'
+                ? { quality: quality ?? session.quality ?? 80 }
+                : {}),
+              ...(selection.value?.audioQuality ? { audioQuality: selection.value.audioQuality } : {}),
+              title: item.title || session.title,
+              partTitle: item.partTitle,
+              authorName: session.authorName,
+              authorId: detail?.authorId ?? null,
+              coverUrl: item.coverUrl || fallbackCover,
+              durationMs: item.durationMs,
+            })
+            downloadsStore.upsertRecord(record)
+            succeeded += 1
+          } catch (caught) {
+            if (isQuotaExceededError(caught)) {
+              quotaExceeded = eligible.length - index
+              break
+            }
+            failed += 1
+            lastFailureReason = humanizeAppError(caught, '部分分集暂无法缓存')
+          }
+        }
+      } finally {
+        downloadPending.value = false
+      }
+
+      let message = ''
+      if (quotaExceeded > 0) {
+        message = succeeded > 0
+          ? `已加入 ${succeeded} 集，剩余 ${quotaExceeded} 集因存储空间不足未添加`
+          : '存储空间不足，未能加入缓存队列'
+      } else if (failed > 0 && succeeded > 0) {
+        message = `已入队 ${succeeded} 集，${failed} 集无法缓存`
+      } else if (failed > 0 && succeeded === 0) {
+        message = lastFailureReason || '所选分集暂无法缓存，请重试'
+      } else {
+        message = `已将 ${succeeded} 集加入离线缓存队列`
+      }
+
+      downloadFeedback.value = message
+      showHudToast(message, 2_600)
+      return {
+        requested: eligible.length,
+        succeeded,
+        failed,
+        quotaExceeded,
+        message,
       }
     },
     report,
@@ -2442,6 +2707,14 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       ),
       enablePlayerGestures: settingsStore.enablePlayerGestures,
       downloadPending: downloadPending.value,
+      downloadFeedback: downloadFeedback.value,
+      downloadCandidates: buildBatchDownloadCandidates({
+        session: store.session,
+        parts: currentParts(),
+        season: currentSeason(),
+        posterUrl: store.session && store.videoContext?.videoId === store.session.videoId ? store.videoContext.posterUrl : '',
+        findDownload: (videoId, partId) => downloadsStore.findByVideoPart(videoId, partId),
+      }),
       playbackRates: PLAYBACK_RATES,
       playbackRateLabel: `${Number(rate.value.toFixed(2))}×`,
       bufferedMs: bufferedMs.value,

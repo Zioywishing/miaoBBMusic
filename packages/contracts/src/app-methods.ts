@@ -735,7 +735,7 @@ export interface StorageUsageDto {
 
 export type SpaceCollectionKindDto = 'season' | 'series'
 export type DynamicFeedTypeDto = 'all' | 'video' | 'draw'
-export type DynamicItemKindDto = 'av' | 'draw' | 'forward' | 'word'
+export type DynamicItemKindDto = 'av' | 'draw' | 'forward' | 'word' | 'live' | 'pgc'
 export type MessageKindDto = 'reply' | 'at' | 'like' | 'system'
 export type MessageTargetKindDto = 'video' | 'dynamic' | 'other'
 
@@ -776,6 +776,49 @@ export interface DynamicImageDto {
   height?: number
 }
 
+export interface DynamicLiveCardDto {
+  roomId: number
+  title: string
+  coverUrl: string
+  areaName: string
+  liveStatus: number
+  online: number
+  watchedText: string
+}
+
+export interface DynamicPgcCardDto {
+  epId?: number | null
+  seasonId?: number | null
+  title: string
+  coverUrl: string
+  badge: string
+  playText: string
+  durationText: string
+}
+
+export type DynamicArticleBlockDto =
+  | { kind: 'heading'; text: string }
+  | { kind: 'paragraph'; text: string }
+  | { kind: 'quote'; text: string }
+  | { kind: 'list'; ordered: boolean; items: string[] }
+  | { kind: 'image'; url: string; width: number; height: number; caption?: string | null }
+  | { kind: 'code'; lang: string; content: string }
+  | { kind: 'divider' }
+
+export interface DynamicArticleDetailDto {
+  id: string
+  title: string
+  authorMid: string
+  authorName: string
+  authorAvatarUrl: string
+  pubTimeLabel: string
+  blocks: DynamicArticleBlockDto[]
+  commentIdStr?: string | null
+  commentType?: number | null
+  commentCount: number
+  likeCount: number
+}
+
 export interface DynamicOriginItemDto {
   deleted: boolean
   deletedReason?: string | null
@@ -787,6 +830,9 @@ export interface DynamicOriginItemDto {
   emotes?: CommentEmoteDto[]
   video?: VideoSummaryDto | null
   images?: DynamicImageDto[]
+  live?: DynamicLiveCardDto | null
+  pgc?: DynamicPgcCardDto | null
+  hasFullArticle?: boolean
 }
 
 export interface DynamicFeedItemDto {
@@ -803,6 +849,9 @@ export interface DynamicFeedItemDto {
   title?: string | null
   video?: VideoSummaryDto | null
   images?: DynamicImageDto[]
+  live?: DynamicLiveCardDto | null
+  pgc?: DynamicPgcCardDto | null
+  hasFullArticle?: boolean
   forwardCount: number
   commentCount: number
   likeCount: number
@@ -961,11 +1010,20 @@ export interface LiveRoomDetailDto {
   online: number
   liveStatus: number
   description: string
+  liveStartTs?: number | null
+  following?: boolean | null
 }
 
 export interface LiveQualityOptionDto {
   qn: number
   label: string
+}
+
+export interface LivePlayLineDto {
+  index: number
+  label: string
+  sourceId: string
+  streamUrl: string
 }
 
 export interface LivePlayInfoDto {
@@ -975,6 +1033,7 @@ export interface LivePlayInfoDto {
   acceptQn: LiveQualityOptionDto[]
   streamKind: LiveStreamKindDto | string
   streamUrl: string
+  lines?: LivePlayLineDto[]
 }
 
 export interface LiveDanmuHostDto {
@@ -1202,6 +1261,10 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'dynamic.like': {
     request: { dynamicId: string; like: boolean }
     response: DynamicLikeResponseDto
+  }
+  'dynamic.detail': {
+    request: { dynamicId: string }
+    response: DynamicArticleDetailDto
   }
 
   // Watch Later (Bilibili toview)
@@ -1512,8 +1575,8 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
     response: LivePlayInfoDto
   }
   'live.releasePlay': {
-    request: { sourceId: string }
-    response: { released: boolean }
+    request: { sourceId?: string; sourceIds?: string[] }
+    response: { released: boolean; releasedCount?: number }
   }
   'live.danmuInfo': {
     request: { roomId: number }

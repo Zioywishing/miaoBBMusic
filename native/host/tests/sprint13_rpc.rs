@@ -239,6 +239,8 @@ impl SourceAdapter for Sprint13MockSource {
 
     async fn live_room_detail(&self, room_id: u64) -> Result<LiveRoomDetail, SourceError> {
         Ok(LiveRoomDetail {
+            live_start_ts: None,
+            following: None,
             room_id,
             short_id: 101,
             uid: "946974".into(),

@@ -37,11 +37,20 @@ export interface LiveRoomDetail {
   online: number
   liveStatus: number
   description: string
+  liveStartTs?: number | null
+  following?: boolean | null
 }
 
 export interface LiveQualityOption {
   qn: number
   label: string
+}
+
+export interface LivePlayLine {
+  index: number
+  label: string
+  sourceId: string
+  streamUrl: string
 }
 
 export interface LivePlayInfo {
@@ -51,6 +60,7 @@ export interface LivePlayInfo {
   acceptQn: LiveQualityOption[]
   streamKind: LiveStreamKind
   streamUrl: string
+  lines?: LivePlayLine[]
 }
 
 export interface LiveDanmuHost {
@@ -70,11 +80,12 @@ export interface LiveDanmuInfo {
 
 export interface LiveChatMessage {
   id: string
-  kind: 'danmaku' | 'system'
+  kind: 'danmaku' | 'system' | 'superchat'
   uid: string
   uname: string
   text: string
   color: string
   timestamp: number
   isSelf?: boolean
+  price?: number
 }

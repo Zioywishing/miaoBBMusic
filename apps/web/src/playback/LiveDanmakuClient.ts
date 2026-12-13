@@ -155,6 +155,47 @@ export function parseLiveCommand(payload: unknown): ParsedLiveEvent | null {
     }
   }
 
+  if (cmd === 'SUPER_CHAT_MESSAGE' || cmd === 'SUPER_CHAT_MESSAGE_JPN') {
+    const data = record.data as Record<string, unknown> | undefined
+    if (!data || typeof data !== 'object') return null
+    const text = typeof data.message === 'string' ? data.message.trim() : ''
+    if (!text) return null
+    const userInfo = data.user_info as Record<string, unknown> | undefined
+    const rawUid = data.uid ?? userInfo?.uid
+    const uid = rawUid !== undefined && rawUid !== null ? String(rawUid) : '0'
+    const uname =
+      typeof userInfo?.uname === 'string' && userInfo.uname.trim()
+        ? userInfo.uname.trim()
+        : '观众'
+    const rawPrice = Number(data.price ?? 0)
+    const price = Number.isFinite(rawPrice) ? Math.max(0, Math.round(rawPrice)) : 0
+    const rawTs = Number(data.ts ?? data.start_time ?? 0)
+    const timestamp =
+      Number.isFinite(rawTs) && rawTs > 0
+        ? rawTs < 1_000_000_000_000
+          ? rawTs * 1000
+          : rawTs
+        : Date.now()
+    const rawId =
+      data.id !== undefined && data.id !== null && String(data.id).trim()
+        ? String(data.id).trim()
+        : ''
+    chatMsgSeq += 1
+    return {
+      type: 'danmaku',
+      message: {
+        id: rawId ? `live-sc-${rawId}` : `live-sc-${timestamp}-${chatMsgSeq}`,
+        kind: 'superchat',
+        uid,
+        uname,
+        text,
+        color: '',
+        timestamp,
+        price,
+      },
+    }
+  }
+
   if (cmd === 'ONLINE_RANK_COUNT') {
     const data = record.data as Record<string, unknown> | undefined
     const count = typeof data?.count === 'number' && Number.isFinite(data.count) ? Math.max(0, Math.floor(data.count)) : null
