@@ -178,7 +178,7 @@ import { RANKING_BOARD_IDS, type RankingBoardId, type RankingFeedPageModel } fro
 
 const VALID_THEME_MODES = new Set<ThemeMode>(['system', 'light', 'dark'])
 const VALID_PLAY_MODES = new Set<PlayMode>(['order', 'single', 'loop', 'shuffle'])
-const VALID_FEED_CATEGORIES = new Set<FeedCategory>(['rcmd', 'popular', 'weekly', 'rank_music', 'rank_cover', 'music', 'cover', 'performance', 'live'])
+const VALID_FEED_CATEGORIES = new Set<FeedCategory>(['rcmd', 'popular', 'rank_anime', 'rank_game', 'rank_knowledge', 'rank_tech', 'music', 'rank_life'])
 const VALID_MOBILE_NAV_POSITIONS = new Set<MobileNavPosition>(['auto', 'bottom', 'top'])
 const VALID_VIDEO_QUALITY_PREFS = new Set<PreferredVideoQuality>(['auto', '2160p', '1080p60', '1080p', '720p', '480p'])
 const VALID_AUDIO_QUALITY_PREFS = new Set<PreferredAudioQuality>(['auto', 'flac', 'high', 'standard'])
@@ -420,8 +420,9 @@ function mapSettings(dto: SettingsDto): AppSettings {
     showCommentBadges: typeof dto.showCommentBadges === 'boolean' ? dto.showCommentBadges : false,
     showResumePrompt: typeof dto.showResumePrompt === 'boolean' ? dto.showResumePrompt : false,
     showFollowingNav: typeof dto.showFollowingNav === 'boolean' ? dto.showFollowingNav : false,
-    lastFeedCategory: dto.lastFeedCategory !== undefined && VALID_FEED_CATEGORIES.has(dto.lastFeedCategory)
-      ? dto.lastFeedCategory
+    showRankingNav: typeof dto.showRankingNav === 'boolean' ? dto.showRankingNav : false,
+    lastFeedCategory: dto.lastFeedCategory !== undefined && VALID_FEED_CATEGORIES.has(dto.lastFeedCategory as FeedCategory)
+      ? (dto.lastFeedCategory as FeedCategory)
       : 'rcmd',
     mobileNavPosition: dto.mobileNavPosition !== undefined && VALID_MOBILE_NAV_POSITIONS.has(dto.mobileNavPosition)
       ? dto.mobileNavPosition

@@ -109,6 +109,38 @@ describe('HistoryPage', () => {
     expect(wrapper.text()).toContain('今天')
     expect(wrapper.text()).toContain('看到 02:00')
     expect(wrapper.find('.cover-progress-fill').attributes('style')).toContain('50%')
+    // CUT-05: no duplicate <h1>观看历史</h1> on HistoryPageView
+    expect(wrapper.find('h1').exists()).toBe(false)
+    // REF-01: local search bar hidden when totalCount < 10 and keyword is empty
+    expect(wrapper.find('[data-testid="local-history-search"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('shows local history search bar only when totalCount >= 10 or keyword is non-empty (REF-01)', async () => {
+    const pinia = createPinia()
+    const baseModel = {
+      loading: false,
+      loaded: true,
+      keyword: '',
+      totalCount: 9,
+      filteredCount: 9,
+      groups: [],
+      clearDialogOpen: false,
+      clearing: false,
+      removingId: '',
+      errorMessage: null,
+      message: '',
+    }
+    const wrapper = mount(HistoryPageView, {
+      global: { plugins: [pinia] },
+      props: { model: baseModel },
+    })
+    expect(wrapper.find('[data-testid="local-history-search"]').exists()).toBe(false)
+    await wrapper.setProps({ model: { ...baseModel, totalCount: 10, filteredCount: 10 } })
+    expect(wrapper.find('[data-testid="local-history-search"]').exists()).toBe(true)
+    await wrapper.setProps({ model: { ...baseModel, totalCount: 3, filteredCount: 0, keyword: 'test' } })
+    expect(wrapper.find('[data-testid="local-history-search"]').exists()).toBe(true)
+    wrapper.unmount()
   })
 })
 

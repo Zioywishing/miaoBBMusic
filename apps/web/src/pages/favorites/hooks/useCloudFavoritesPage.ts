@@ -40,6 +40,7 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
   const loadingMoreFolderId = ref<number | null>(null)
   const refreshingFolderId = ref<number | null>(null)
   const searchingFolderId = ref<number | null>(null)
+  const loadMoreError = ref<string | null>(null)
   const searchQuery = ref('')
   const notice = ref('')
 
@@ -105,6 +106,7 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
     ) {
       cloudStore.beginResources(folderId, false, keyword)
     }
+    loadMoreError.value = null
     if (mode === 'refresh') refreshingFolderId.value = folderId
     if (mode === 'search') searchingFolderId.value = folderId
     if (mode === 'append') loadingMoreFolderId.value = folderId
@@ -125,7 +127,7 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
         ? '登录状态已失效，请重新登录'
         : '暂时无法加载收藏夹内容，请重试'
       if (mode === 'append' && existing && existing.items.length > 0) {
-        notice.value = text
+        loadMoreError.value = text
       } else {
         cloudStore.failResources(folderId, text)
       }
@@ -549,6 +551,7 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
       mobileDetailOpen: mobileDetailOpen.value,
       resourcesStatus: bucket?.status ?? 'idle',
       resourcesError: bucket?.error ?? null,
+      loadMoreError: loadMoreError.value,
       videos,
       validCount,
       hasMore: bucket?.hasMore ?? false,

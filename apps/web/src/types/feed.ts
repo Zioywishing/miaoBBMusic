@@ -3,15 +3,12 @@ import type { VideoCardModel } from '@/types/app'
 export type FeedCategory =
   | 'rcmd'
   | 'popular'
-  | 'weekly'
-  | 'rank_music'
-  | 'rank_cover'
+  | 'rank_anime'
+  | 'rank_game'
+  | 'rank_knowledge'
+  | 'rank_tech'
   | 'music'
-  | 'cover'
-  | 'performance'
-  | 'live'
-
-export type ChartFeedCategory = 'popular' | 'weekly' | 'rank_music' | 'rank_cover'
+  | 'rank_life'
 
 export interface FeedCategoryOption {
   readonly id: FeedCategory
@@ -21,17 +18,12 @@ export interface FeedCategoryOption {
 export const FEED_CATEGORIES: readonly FeedCategoryOption[] = [
   { id: 'rcmd', label: '推荐' },
   { id: 'popular', label: '热门' },
+  { id: 'rank_anime', label: '动画' },
+  { id: 'rank_game', label: '游戏' },
+  { id: 'rank_knowledge', label: '知识' },
+  { id: 'rank_tech', label: '科技' },
   { id: 'music', label: '音乐' },
-  { id: 'cover', label: '翻唱' },
-  { id: 'performance', label: '演奏' },
-  { id: 'live', label: '现场' },
-]
-
-export const CHART_SUBCATEGORIES: readonly { readonly id: ChartFeedCategory; readonly label: string }[] = [
-  { id: 'popular', label: '全站热门' },
-  { id: 'weekly', label: '每周必看' },
-  { id: 'rank_music', label: '音乐榜' },
-  { id: 'rank_cover', label: '翻唱榜' },
+  { id: 'rank_life', label: '生活' },
 ]
 
 export interface FeedPageModel {

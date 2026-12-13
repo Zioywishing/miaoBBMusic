@@ -56,7 +56,7 @@ const mediaPlayerRef = ref<InstanceType<typeof MediaPlayer> | null>(null)
 const playerBridge = computed<MediaPlayerBridge | null>(
   () => mediaPlayerRef.value as unknown as MediaPlayerBridge | null,
 )
-const immersive = computed(() => player.expanded || player.desktopMiniMode)
+const immersive = computed(() => player.expanded || player.desktopMiniMode || player.liveFullscreen)
 const dormantDismissed = ref(false)
 
 watch(
@@ -271,22 +271,6 @@ function handleMiniClearQueue() {
     return
   }
   queueStore.clear()
-}
-
-function handleMiniStartRadio() {
-  if (player.session) {
-    playerBridge.value?.startSimilarRadio?.()
-    return
-  }
-  openMiniPlayerVideo()
-}
-
-function handleMiniStopRadio() {
-  if (player.session && playerBridge.value?.stopSimilarRadio) {
-    playerBridge.value.stopSimilarRadio()
-    return
-  }
-  queueStore.stopRadio()
 }
 
 function handleToggleAudioFocus() {
@@ -560,16 +544,14 @@ onBeforeUnmount(() => {
             @toggle-auto-next="handleMiniToggleAutoNext"
             @clear-queue="handleMiniClearQueue"
             @select-sleep-timer="handleSelectSleepTimer"
-            @start-radio="handleMiniStartRadio"
-            @stop-radio="handleMiniStopRadio"
           />
         </Transition>
       </template>
     </AppShell>
 
     <CommandPalette
-      :on-toggle-playback="() => playerBridge?.togglePlayback?.()"
-      :on-play-next="() => playerBridge?.playNext?.()"
+      :on-toggle-playback="() => { if (!player.liveActive) playerBridge?.togglePlayback?.() }"
+      :on-play-next="() => { if (!player.liveActive) playerBridge?.playNext?.() }"
       :on-toggle-audio-focus="handleToggleAudioFocus"
       :on-toggle-danmaku="handleToggleDanmaku"
       :on-toggle-subtitles="handleToggleSubtitles"
@@ -603,11 +585,11 @@ onBeforeUnmount(() => {
 :root { --bottom-nav-offset: 0px; --mini-player-offset: 0px; --bottom-chrome-offset: 0px; }
 :root:has(.shell.has-mini-player) { --mini-player-offset: calc(3.5rem + env(safe-area-inset-bottom, 0px)); --bottom-chrome-offset: var(--mini-player-offset); }
 @media (max-width: 600px) {
-  :root:has(.shell.nav-mode-auto.has-bottom-nav) { --bottom-nav-offset: calc(3.25rem + env(safe-area-inset-bottom, 0px)); --bottom-chrome-offset: var(--bottom-nav-offset); }
+  :root:has(.shell.nav-mode-auto.has-bottom-nav) { --bottom-nav-offset: calc(3.5rem + env(safe-area-inset-bottom, 0px)); --bottom-chrome-offset: var(--bottom-nav-offset); }
   :root:has(.shell.nav-mode-auto.has-bottom-nav.has-mini-player) { --mini-player-offset: 3.5rem; --bottom-chrome-offset: calc(var(--bottom-nav-offset) + var(--mini-player-offset)); }
 }
 @media (max-width: 750px) {
-  :root:has(.shell.nav-mode-bottom.has-bottom-nav) { --bottom-nav-offset: calc(3.25rem + env(safe-area-inset-bottom, 0px)); --bottom-chrome-offset: var(--bottom-nav-offset); }
+  :root:has(.shell.nav-mode-bottom.has-bottom-nav) { --bottom-nav-offset: calc(3.5rem + env(safe-area-inset-bottom, 0px)); --bottom-chrome-offset: var(--bottom-nav-offset); }
   :root:has(.shell.nav-mode-bottom.has-bottom-nav.has-mini-player) { --mini-player-offset: 3.5rem; --bottom-chrome-offset: calc(var(--bottom-nav-offset) + var(--mini-player-offset)); }
 }
 :root:has(.shell.immersive) { background: #000; }

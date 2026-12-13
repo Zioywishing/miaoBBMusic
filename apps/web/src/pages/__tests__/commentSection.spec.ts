@@ -374,12 +374,15 @@ describe('CommentSection and Watch Page Sprint 3.5 minimalism components', () =>
     const moreBtn = wrapper.get('button[aria-label="更多互动操作"]')
     expect(wrapper.find('[data-testid="interact-more-menu"]').exists()).toBe(false)
 
-    // Open ··· menu -> shows 一键三连, 加入播放队列, 复制 BV 号
+    // Open ··· menu -> shows 一键三连, 加入播放队列, 加入稍后再看, 复制视频链接 (REF-03: no 仅复制 BV 号 / 相似电台)
     await moreBtn.trigger('click')
     const menu = wrapper.get('[data-testid="interact-more-menu"]')
     expect(menu.text()).toContain('一键三连')
     expect(menu.text()).toContain('加入播放队列')
-    expect(menu.text()).toContain('复制 BV 号（BV1MOCK001）')
+    expect(menu.text()).toContain('加入稍后再看')
+    expect(menu.text()).toContain('复制视频链接')
+    expect(menu.find('[data-testid="interact-copy-bvid"]').exists()).toBe(false)
+    expect(menu.find('[data-testid="interact-radio-toggle"]').exists()).toBe(false)
 
     // Escape closes menu & restores focus to ···
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
@@ -393,12 +396,12 @@ describe('CommentSection and Watch Page Sprint 3.5 minimalism components', () =>
     await flushPromises()
     expect(wrapper.find('[data-testid="interact-more-menu"]').exists()).toBe(false)
 
-    // Copy BV from ··· menu
+    // Copy video link from ··· menu (REF-03)
     await moreBtn.trigger('click')
-    await wrapper.get('[role="menuitem"][aria-label="复制 BV 号"]').trigger('click')
+    await wrapper.get('[data-testid="interact-copy-link"]').trigger('click')
     await flushPromises()
-    expect(writeText).toHaveBeenCalledWith('BV1MOCK001')
-    expect(wrapper.text()).toContain('已复制 BV1MOCK001')
+    expect(writeText).toHaveBeenCalledWith('https://www.bilibili.com/video/BV1MOCK001')
+    expect(wrapper.text()).toContain('已复制视频链接')
 
     // Add to queue from ··· menu
     await moreBtn.trigger('click')
@@ -1175,28 +1178,21 @@ describe('VideoDetailView Zen Collapse, dynamic tabs, lightbox, and coin dialog'
     expect(writeText).toHaveBeenCalledWith('https://www.bilibili.com/video/BV1miao0001?p=2&t=83')
     expect(wrapper.text()).toContain('已复制 01:23 进度链接')
 
-    // Start & stop Similar Radio from unified ··· popover
+    // CUT-12 & REF-03: Similar Radio & Copy-BV-Only are absent; clean 5-item overflow menu
     await wrapper.get('[aria-label="更多互动操作"]').trigger('click')
-    await wrapper.get('[data-testid="interact-radio-toggle"]').trigger('click')
-    await flushPromises()
-    expect(queueStore.radioActive).toBe(true)
-    expect(queueStore.items.length).toBeGreaterThan(1)
-
-    await wrapper.get('[aria-label="更多互动操作"]').trigger('click')
-    expect(wrapper.get('[data-testid="interact-radio-toggle"]').text()).toContain('退出相似电台')
-    await wrapper.get('[data-testid="interact-radio-toggle"]').trigger('click')
-    await flushPromises()
-    expect(queueStore.radioActive).toBe(false)
+    expect(wrapper.find('[data-testid="interact-radio-toggle"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="interact-copy-bvid"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-testid="interact-more-menu"] [role="menuitem"]')).toHaveLength(5)
   })
 
-  it('filters comments client-side via borderless 只看 UP 主 toggle (including sub-replies) and shows P1 keyword filter at >= 20 items (Sprint 6)', async () => {
+  it('omits fake client-side pagination filters (CUT-01/CUT-02) and supports hideHeading inside tabs (CUT-06)', async () => {
     const { pinia, services, router } = await createTestContext()
-    const makeItem = (rpid: number, overrides: Record<string, unknown> = {}) => ({
+    const makeItem = (rpid: number) => ({
       rpid,
       root: 0,
       parent: 0,
       memberMid: `mid-${rpid}`,
-      memberName: `听众${rpid}`,
+      memberName: `用户${rpid}`,
       memberAvatar: '',
       memberLevel: 4,
       message: `普通评论内容 ${rpid}`,
@@ -1204,37 +1200,27 @@ describe('VideoDetailView Zen Collapse, dynamic tabs, lightbox, and coin dialog'
       likeCount: rpid,
       liked: false,
       replyCount: 0,
-      isUp: false,
+      isUp: rpid === 6002,
       isPinned: false,
       location: '',
       emotes: {},
       pictures: [],
       repliesPreview: [],
-      ...overrides,
     })
 
-    const items = Array.from({ length: 20 }, (_, i) => makeItem(6000 + i))
-    items[2] = makeItem(6002, { memberMid: 'up-777', memberName: '主唱UP', isUp: true, message: '谢谢大家来听现场！' })
-    items[5] = makeItem(6005, {
-      message: '请问吉他降半音吗？',
-      replyCount: 1,
-      repliesPreview: [
-        makeItem(6900, { root: 6005, parent: 6005, memberMid: 'up-777', memberName: '主唱UP', isUp: false, message: '是的降了半音' }),
-      ],
-    })
-
-    const listSpy = vi.spyOn(services.comments, 'list').mockResolvedValue({
-      aid: 200001,
-      total: 128_000,
+    const items = Array.from({ length: 22 }, (_, i) => makeItem(6000 + i))
+    vi.spyOn(services.comments, 'list').mockResolvedValue({
+      aid: 99001,
+      total: 3200,
       next: 2,
-      nextOffset: 'cursor-2',
+      nextOffset: null,
       isEnd: false,
       pinned: null,
       items,
     })
 
     const wrapper = mount(CommentSection, {
-      props: { videoId: 'video-up-filter', aid: 200001, authorMid: 'up-777' },
+      props: { videoId: 'BV1cut01test', aid: 99001, authorMid: 'up-777', hideHeading: true },
       global: {
         plugins: [pinia, router],
         provide: { [SERVICES_KEY as symbol]: services },
@@ -1242,26 +1228,13 @@ describe('VideoDetailView Zen Collapse, dynamic tabs, lightbox, and coin dialog'
     })
     await flushPromises()
 
-    // Compact count formatting for 320px header fit
-    expect(wrapper.get('.section-header .count').text()).toBe('12.8万')
-    expect(wrapper.findAll('.comment-item:not(.is-sub)')).toHaveLength(20)
-    // P1 keyword filter appears when >= 20 loaded comments
-    expect(wrapper.find('[data-testid="comment-keyword-filter"]').exists()).toBe(true)
+    expect(wrapper.findAll('.comment-item:not(.is-sub)')).toHaveLength(22)
+    expect(wrapper.find('[data-testid="comment-up-only-toggle"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="comment-keyword-filter"]').exists()).toBe(false)
+    expect(wrapper.find('.section-header h2').exists()).toBe(false)
+    expect(wrapper.findAll('[role="tab"]').map((el) => el.text())).toEqual(['按热度', '按时间'])
 
-    // Toggle 只看 UP 主 -> keeps root UP comment (6002) AND thread with UP reply (6005), 0 extra API calls!
-    await wrapper.get('[data-testid="comment-up-only-toggle"]').trigger('click')
-    expect(listSpy).toHaveBeenCalledTimes(1)
-    expect(wrapper.get('[data-testid="comment-up-only-toggle"]').attributes('aria-pressed')).toBe('true')
-    const keptRpids = wrapper.findAll('.comment-item:not(.is-sub)').map((el) => el.attributes('data-rpid'))
-    expect(keptRpids).toEqual(['6002', '6005'])
-
-    // Combine with P1 keyword filter
-    await wrapper.get('[data-testid="comment-keyword-filter"]').setValue('半音')
-    expect(wrapper.findAll('.comment-item:not(.is-sub)').map((el) => el.attributes('data-rpid'))).toEqual(['6005'])
-
-    // No match shows calm empty notice while preserving 加载更多评论!
-    await wrapper.get('[data-testid="comment-keyword-filter"]').setValue('不存在的关键词')
-    expect(wrapper.find('[data-testid="comment-filter-empty"]').exists()).toBe(true)
-    expect(wrapper.find('.load-more-btn').exists()).toBe(true)
+    await wrapper.setProps({ hideHeading: false })
+    expect(wrapper.get('.section-header h2').text()).toContain('评论')
   })
 })

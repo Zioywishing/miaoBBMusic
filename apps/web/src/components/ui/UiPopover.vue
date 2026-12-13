@@ -1,11 +1,268 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
-defineProps<{ label: string }>()
-const root = ref<HTMLElement>(), open = ref(false)
-function close() { open.value = false; root.value?.querySelector('button')?.focus({ preventScroll: true }) }
-function outside(event: PointerEvent) { if (!root.value?.contains(event.target as Node)) open.value = false }
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+
+const VIEWPORT_MARGIN_PX = 8
+const ANCHOR_GAP_PX = 6
+
+const props = withDefaults(
+  defineProps<{
+    label: string
+    align?: 'left' | 'right' | 'auto'
+  }>(),
+  {
+    align: 'auto',
+  },
+)
+
+const root = ref<HTMLElement | null>(null)
+const triggerRef = ref<HTMLButtonElement | null>(null)
+const contentRef = ref<HTMLElement | null>(null)
+const open = ref(false)
+const posLeft = ref(VIEWPORT_MARGIN_PX)
+const posTop = ref(VIEWPORT_MARGIN_PX)
+const posMaxHeight = ref<number | null>(null)
+const posOrigin = ref('top right')
+
+const contentStyle = computed(() => ({
+  left: `${Math.round(posLeft.value)}px`,
+  top: `${Math.round(posTop.value)}px`,
+  maxHeight: posMaxHeight.value ? `${Math.round(posMaxHeight.value)}px` : undefined,
+  transformOrigin: posOrigin.value,
+}))
+
+function readTopChromeClearance(triggerEl: HTMLElement): number {
+  if (typeof document === 'undefined' || typeof getComputedStyle !== 'function') return VIEWPORT_MARGIN_PX
+  if (triggerEl.closest('dialog, .player-view.is-fullscreen')) return VIEWPORT_MARGIN_PX
+  const topbar = document.querySelector<HTMLElement>('.shell:not(.immersive) > .topbar')
+  if (!topbar) return VIEWPORT_MARGIN_PX
+  const style = getComputedStyle(topbar)
+  if (style.display === 'none' || style.visibility === 'hidden') return VIEWPORT_MARGIN_PX
+  const rect = topbar.getBoundingClientRect()
+  if (rect.height > 0 && rect.bottom > 0) {
+    return Math.max(VIEWPORT_MARGIN_PX, Math.round(rect.bottom) + VIEWPORT_MARGIN_PX)
+  }
+  return VIEWPORT_MARGIN_PX
+}
+
+function readBottomChromeClearance(triggerEl: HTMLElement, vh: number): number {
+  if (typeof document === 'undefined' || typeof getComputedStyle !== 'function') return 0
+  if (triggerEl.closest('dialog, .player-view.is-fullscreen')) return 0
+  let clearance = 0
+  const chromeSelectors = [
+    '[data-testid="mini-player-bar"]',
+    '.mini-player-bar',
+    '[data-testid="phone-bottom-nav"]:not(.is-hidden)',
+  ]
+  for (const selector of chromeSelectors) {
+    const el = document.querySelector<HTMLElement>(selector)
+    if (!el) continue
+    const style = getComputedStyle(el)
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue
+    const rect = el.getBoundingClientRect()
+    if (rect.height > 0 && rect.top < vh) {
+      clearance = Math.max(clearance, Math.max(0, vh - rect.top))
+    }
+  }
+  const host = document.querySelector<HTMLElement>('.shell') ?? document.documentElement
+  const raw = getComputedStyle(host).getPropertyValue('--bottom-chrome-offset').trim()
+  if (raw && raw !== '0' && raw !== '0px') {
+    if (/^-?\d+(\.\d+)?px$/i.test(raw)) {
+      const direct = Number.parseFloat(raw)
+      if (Number.isFinite(direct) && direct > 0) clearance = Math.max(clearance, direct)
+    } else if (document.body) {
+      const probe = document.createElement('div')
+      probe.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;height:var(--bottom-chrome-offset,0px);top:-9999px;'
+      const mountHost = host === document.documentElement ? document.body : host
+      mountHost.appendChild(probe)
+      const px = Number.parseFloat(getComputedStyle(probe).height) || 0
+      probe.remove()
+      if (Number.isFinite(px) && px > 0) clearance = Math.max(clearance, px)
+    }
+  }
+  return Math.min(clearance, Math.max(0, vh - 120))
+}
+
+function updatePosition() {
+  if (!open.value || typeof window === 'undefined') return
+  const triggerEl = triggerRef.value
+  const popEl = contentRef.value
+  if (!triggerEl || !popEl) return
+
+  const triggerRect = triggerEl.getBoundingClientRect()
+  const popRect = popEl.getBoundingClientRect()
+  const vw = window.innerWidth || 1024
+  const vh = window.innerHeight || 768
+
+  const popWidth = popRect.width > 0 ? popRect.width : 152
+  const popHeight = popRect.height > 0 ? popRect.height : 120
+
+  let left: number
+  let originX = 'right'
+  if (props.align === 'left') {
+    left = triggerRect.left
+    originX = 'left'
+  } else if (props.align === 'right') {
+    left = triggerRect.right - popWidth
+    originX = 'right'
+  } else {
+    const rightAlignedLeft = triggerRect.right - popWidth
+    const leftAlignedRight = triggerRect.left + popWidth
+    if (rightAlignedLeft >= VIEWPORT_MARGIN_PX) {
+      left = rightAlignedLeft
+      originX = 'right'
+    } else if (leftAlignedRight <= vw - VIEWPORT_MARGIN_PX) {
+      left = triggerRect.left
+      originX = 'left'
+    } else {
+      left = rightAlignedLeft
+      originX = 'center'
+    }
+  }
+
+  const maxLeft = Math.max(VIEWPORT_MARGIN_PX, vw - popWidth - VIEWPORT_MARGIN_PX)
+  left = Math.min(Math.max(VIEWPORT_MARGIN_PX, left), maxLeft)
+
+  const topMin = readTopChromeClearance(triggerEl)
+  const bottomClearance = readBottomChromeClearance(triggerEl, vh)
+  const usableBottom = Math.max(topMin + 40, vh - bottomClearance - VIEWPORT_MARGIN_PX)
+
+  const spaceBelow = usableBottom - triggerRect.bottom - ANCHOR_GAP_PX
+  const spaceAbove = triggerRect.top - topMin - ANCHOR_GAP_PX
+  const flipUp = spaceBelow < popHeight && spaceAbove > spaceBelow
+
+  let top = flipUp
+    ? triggerRect.top - popHeight - ANCHOR_GAP_PX
+    : triggerRect.bottom + ANCHOR_GAP_PX
+
+  const maxAvailableHeight = Math.max(80, flipUp ? spaceAbove : Math.max(spaceBelow, usableBottom - topMin))
+  const clampedHeight = Math.min(popHeight, maxAvailableHeight)
+  const maxTop = Math.max(topMin, usableBottom - clampedHeight)
+  top = Math.min(Math.max(topMin, top), maxTop)
+
+  posLeft.value = left
+  posTop.value = top
+  posMaxHeight.value = Math.max(80, usableBottom - topMin)
+  posOrigin.value = `${flipUp ? 'bottom' : 'top'} ${originX}`
+}
+
+function close(restoreFocus = true) {
+  if (!open.value) return
+  open.value = false
+  if (restoreFocus) {
+    triggerRef.value?.focus({ preventScroll: true })
+  }
+}
+
+function outside(event: PointerEvent) {
+  if (!open.value) return
+  if (!root.value?.contains(event.target as Node)) {
+    open.value = false
+  }
+}
+
+function onScroll(event: Event) {
+  if (!open.value) return
+  if (contentRef.value && event.target instanceof Node && contentRef.value.contains(event.target)) {
+    return
+  }
+  open.value = false
+}
+
+function onResize() {
+  if (!open.value) return
+  open.value = false
+}
+
+let openListenersAttached = false
+
+function attachOpenListeners() {
+  if (openListenersAttached || typeof window === 'undefined') return
+  openListenersAttached = true
+  document.addEventListener('scroll', onScroll, { capture: true, passive: true })
+  window.addEventListener('resize', onResize, { passive: true })
+}
+
+function detachOpenListeners() {
+  if (!openListenersAttached || typeof window === 'undefined') return
+  openListenersAttached = false
+  document.removeEventListener('scroll', onScroll, { capture: true })
+  window.removeEventListener('resize', onResize)
+}
+
+watch(open, (isOpen) => {
+  if (isOpen) {
+    attachOpenListeners()
+    void nextTick(() => {
+      updatePosition()
+    })
+  } else {
+    detachOpenListeners()
+  }
+})
+
 onMounted(() => document.addEventListener('pointerdown', outside))
-onBeforeUnmount(() => document.removeEventListener('pointerdown', outside))
+onBeforeUnmount(() => {
+  document.removeEventListener('pointerdown', outside)
+  detachOpenListeners()
+})
 </script>
-<template><div ref="root" class="ui-popover" @keydown.esc.stop.prevent="close"><button type="button" class="ui-icon-button" :aria-label="label" :aria-expanded="open" @click="open = !open"><slot name="trigger">{{ label }}</slot></button><Transition name="popover-motion"><div v-if="open" class="ui-popover-content" @click="close"><slot /></div></Transition></div></template>
-<style scoped>.ui-popover{position:relative}.ui-popover-content{position:absolute;z-index:10;top:100%;right:0;min-width:8rem;padding:.25rem;border:1px solid var(--line);border-radius:var(--ui-radius);background:var(--surface);color:var(--ink)}.ui-popover-content :deep(button){width:100%;justify-content:flex-start;border:0}</style>
+<template>
+  <div ref="root" class="ui-popover" @keydown.esc.stop.prevent="close(true)">
+    <button
+      ref="triggerRef"
+      type="button"
+      class="ui-icon-button"
+      :aria-label="label"
+      :aria-expanded="open"
+      @click="open = !open"
+    >
+      <slot name="trigger">{{ label }}</slot>
+    </button>
+    <Transition name="popover-motion">
+      <div
+        v-if="open"
+        ref="contentRef"
+        class="ui-popover-content"
+        :style="contentStyle"
+        @click="close(true)"
+      >
+        <slot />
+      </div>
+    </Transition>
+  </div>
+</template>
+<style scoped>
+.ui-popover {
+  position: relative;
+}
+
+.ui-popover-content {
+  position: fixed;
+  z-index: 60;
+  min-width: 9.5rem;
+  max-width: calc(100vw - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0.25rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-3);
+  color: var(--ink);
+  box-shadow: var(--shadow-md);
+}
+
+.ui-popover-content :deep(button) {
+  width: 100%;
+  min-height: 2.35rem;
+  padding: 0.45rem 0.7rem;
+  justify-content: flex-start;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink);
+}
+
+.ui-popover-content :deep(button:hover:not(:disabled)) {
+  background: var(--surface-hover);
+}
+</style>

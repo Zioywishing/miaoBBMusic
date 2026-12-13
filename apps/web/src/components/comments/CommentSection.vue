@@ -16,7 +16,7 @@ export function formatSubReplyMessage(raw: string, target: CommentReplyRequest):
 <script setup lang="ts">
 import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
 import { routerKey } from 'vue-router'
-import { RotateCcw, Search, Smile, X } from '@lucide/vue'
+import { RotateCcw, SendHorizontal, Smile } from '@lucide/vue'
 import ImageGalleryLightbox from '@/components/media/ImageGalleryLightbox.vue'
 import CommentItem, {
   type CommentImagePreviewRequest,
@@ -60,6 +60,8 @@ const props = defineProps<{
   videoId: string
   aid?: number | null
   authorMid?: string | null
+  hideHeading?: boolean
+  hideSort?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -96,8 +98,6 @@ const lightboxOpen = ref(false)
 const lightboxImages = ref<string[]>([])
 const lightboxIndex = ref(0)
 const lightboxReturnFocusEl = ref<HTMLElement | null>(null)
-const upOnly = ref(false)
-const keywordFilter = ref('')
 
 let listIntent = 0
 let disposed = false
@@ -145,23 +145,6 @@ const displayComments = computed<CommentModel[]>(() => {
   return result
 })
 
-const normalizedAuthorMid = computed(() => (props.authorMid ?? '').trim())
-const normalizedKeyword = computed(() => keywordFilter.value.trim().toLowerCase())
-const showKeywordFilter = computed(() => displayComments.value.length >= 20)
-
-function isCommentFromUp(comment: CommentModel): boolean {
-  if (comment.isUp) return true
-  const mid = normalizedAuthorMid.value
-  return Boolean(mid && comment.memberMid === mid)
-}
-
-function matchesKeyword(comment: CommentModel, keyword: string): boolean {
-  return (
-    comment.message.toLowerCase().includes(keyword) ||
-    comment.memberName.toLowerCase().includes(keyword)
-  )
-}
-
 function sanitizeRepliesPreview(item: CommentModel): CommentModel {
   if (!item.repliesPreview.length) return item
   const visible = item.repliesPreview.filter((reply) => !blocklistStore.isCommentBlocked(reply))
@@ -177,29 +160,11 @@ function getFilteredSubReplies(rootRpid: number) {
   return { ...state, items: visible }
 }
 
-const filteredComments = computed<CommentModel[]>(() => {
-  let list = displayComments.value
+const filteredComments = computed<CommentModel[]>(() =>
+  displayComments.value
     .filter((item) => !blocklistStore.isCommentBlocked(item))
-    .map(sanitizeRepliesPreview)
-  if (upOnly.value) {
-    list = list.filter((item) => {
-      if (isCommentFromUp(item)) return true
-      if (item.repliesPreview.some(isCommentFromUp)) return true
-      const loadedReplies = getFilteredSubReplies(item.rpid)?.items
-      return Boolean(loadedReplies?.some(isCommentFromUp))
-    })
-  }
-  const kw = normalizedKeyword.value
-  if (kw) {
-    list = list.filter((item) => {
-      if (matchesKeyword(item, kw)) return true
-      if (item.repliesPreview.some((reply) => matchesKeyword(reply, kw))) return true
-      const loadedReplies = getFilteredSubReplies(item.rpid)?.items
-      return Boolean(loadedReplies?.some((reply) => matchesKeyword(reply, kw)))
-    })
-  }
-  return list
-})
+    .map(sanitizeRepliesPreview),
+)
 
 const hasComments = computed(() => displayComments.value.length > 0)
 const isInitialLoading = computed(() => status.value === 'loading' && !hasComments.value)
@@ -230,7 +195,30 @@ function openVideoRef(targetVideoId: string) {
   void router?.push(`/video/${encodeURIComponent(id)}`)
 }
 
-function handleComposerFocusIn() {
+let emojiPointerActive = false
+
+function onEmojiPointerDown() {
+  emojiPointerActive = true
+}
+
+function onEmojiPointerCancel() {
+  emojiPointerActive = false
+}
+
+function onEmojiAreaClick() {
+  emojiPointerActive = false
+  composerFocused.value = true
+  void nextTick(() => {
+    const form = composerFormRef.value
+    if (form && typeof document !== 'undefined' && !form.contains(document.activeElement)) {
+      composerRef.value?.focus({ preventScroll: true })
+    }
+  })
+}
+
+function handleComposerFocusIn(event: FocusEvent) {
+  const target = event.target as HTMLElement | null
+  if (emojiPointerActive && target?.closest('.emoji-popover')) return
   composerFocused.value = true
 }
 
@@ -595,8 +583,6 @@ watch(
       replyError.value = ''
       expandedRoots.value = {}
       closeLightbox(false)
-      upOnly.value = false
-      keywordFilter.value = ''
     }
     if (!id || !enabled) {
       disconnectObserver()
@@ -648,7 +634,12 @@ onDeactivated(() => {
   }
 })
 
+defineExpose({
+  setSort: handleSortChange,
+})
+
 onBeforeUnmount(() => {
+  emojiPointerActive = false
   disposed = true
   active = false
   listIntent++
@@ -661,35 +652,34 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section v-if="showComments" class="comment-section" aria-label="评论区">
-    <header class="section-header">
-      <h2>评论 <span class="count">{{ totalCountLabel }}</span></h2>
-      <div class="header-controls">
+  <section
+    v-if="showComments"
+    class="comment-section"
+    :class="{ 'is-tab-embedded': hideHeading }"
+    aria-label="评论区"
+  >
+    <header
+      v-if="!hideHeading || !hideSort"
+      class="section-header"
+      :class="{ 'is-compact': hideHeading }"
+    >
+      <h2 v-if="!hideHeading">评论 <span class="count">{{ totalCountLabel }}</span></h2>
+      <div v-if="!hideSort" class="header-controls">
         <div class="sort-tabs" role="tablist" aria-label="评论排序">
-          <button
-            v-for="option in SORT_OPTIONS"
-            :key="option.value"
-            type="button"
-            role="tab"
-            class="sort-tab"
-            :class="{ 'is-active': currentSort === option.value }"
-            :aria-selected="currentSort === option.value"
-            @click="handleSortChange(option.value)"
-          >
-            {{ option.label }}
-          </button>
+          <template v-for="(option, idx) in SORT_OPTIONS" :key="option.value">
+            <span v-if="idx > 0" class="sort-sep" aria-hidden="true">/</span>
+            <button
+              type="button"
+              role="tab"
+              class="sort-tab"
+              :class="{ 'is-active': currentSort === option.value }"
+              :aria-selected="currentSort === option.value"
+              @click="handleSortChange(option.value)"
+            >
+              {{ option.label }}
+            </button>
+          </template>
         </div>
-        <span class="controls-divider" aria-hidden="true" />
-        <button
-          type="button"
-          class="sort-tab up-only-tab"
-          :class="{ 'is-active': upOnly }"
-          :aria-pressed="upOnly"
-          data-testid="comment-up-only-toggle"
-          @click="upOnly = !upOnly"
-        >
-          只看 UP 主
-        </button>
       </div>
     </header>
 
@@ -715,7 +705,14 @@ onBeforeUnmount(() => {
         @keydown.meta.enter.prevent="submitComment"
       />
       <div class="composer-bar">
-        <UiPopover label="选择表情" class="emoji-popover">
+        <span
+          class="emoji-popover-wrap"
+          @pointerdown.capture="onEmojiPointerDown"
+          @pointercancel="onEmojiPointerCancel"
+          @mousedown.prevent
+          @click="onEmojiAreaClick"
+        >
+        <UiPopover label="选择表情" align="left" class="emoji-popover">
           <template #trigger><Smile /></template>
           <div class="emoji-grid" role="group" aria-label="快捷表情">
             <button
@@ -729,13 +726,17 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </UiPopover>
+        </span>
         <UiButton
           type="submit"
           class="primary submit-btn"
+          :class="{ 'is-compact-send': !isComposerExpanded }"
+          aria-label="发送评论"
           :loading="posting"
           :disabled="!hasDraftContent || posting"
         >
-          发送
+          <SendHorizontal v-if="!isComposerExpanded" aria-hidden="true" />
+          <span v-else>发送</span>
         </UiButton>
       </div>
       <UiInlineMessage v-if="postError" error>{{ postError }}</UiInlineMessage>
@@ -775,31 +776,6 @@ onBeforeUnmount(() => {
     </UiEmptyState>
 
     <div v-else class="comment-list">
-      <div v-if="showKeywordFilter" class="comment-filter-bar">
-        <Search class="filter-icon" aria-hidden="true" />
-        <input
-          v-model="keywordFilter"
-          type="search"
-          class="comment-filter-input"
-          placeholder="筛选已加载评论…"
-          aria-label="筛选已加载评论"
-          data-testid="comment-keyword-filter"
-        />
-        <button
-          v-if="keywordFilter"
-          type="button"
-          class="filter-clear-btn"
-          aria-label="清空评论筛选"
-          @click="keywordFilter = ''"
-        >
-          <X />
-        </button>
-      </div>
-
-      <p v-if="filteredComments.length === 0" class="filter-empty" data-testid="comment-filter-empty">
-        {{ upOnly && !normalizedKeyword ? '已加载评论中暂无 UP 主发言' : '已加载评论中暂无匹配结果' }}
-      </p>
-
       <CommentItem
         v-for="item in filteredComments"
         :key="item.rpid"
@@ -863,8 +839,12 @@ onBeforeUnmount(() => {
 <style scoped>
 .comment-section {
   display: grid;
-  gap: .85rem;
-  margin-top: 1.5rem;
+  gap: .75rem;
+  margin-top: 1.25rem;
+}
+
+.comment-section.is-tab-embedded {
+  margin-top: 0;
 }
 
 .section-header {
@@ -872,21 +852,31 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: .75rem;
-  border-bottom: 1px solid var(--line);
+  gap: .5rem;
+  padding-bottom: .35rem;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.section-header.is-compact {
+  justify-content: flex-end;
+  margin: -.2rem 0 -.25rem;
+  padding: 0;
+  border-bottom: 0;
 }
 
 .section-header h2 {
   display: inline-flex;
   align-items: baseline;
   gap: .4rem;
-  font-size: .95rem;
+  margin: 0;
+  font-size: var(--text-section, .9375rem);
   font-weight: 600;
+  color: var(--ink);
 }
 
 .section-header .count {
-  font-size: .8rem;
-  font-weight: 400;
+  font-size: var(--text-meta, .8125rem);
+  font-weight: 450;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
@@ -894,136 +884,157 @@ onBeforeUnmount(() => {
 .header-controls {
   display: flex;
   align-items: center;
-  gap: .85rem;
-  flex-shrink: 0;
-}
-
-.controls-divider {
-  width: 1px;
-  height: .85rem;
-  background: var(--line);
   flex-shrink: 0;
 }
 
 .sort-tabs {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: .85rem;
+  gap: .2rem;
+}
+
+.sort-sep {
+  font-size: .75rem;
+  color: var(--ink-tertiary);
+  user-select: none;
 }
 
 .sort-tab {
   position: relative;
   display: inline-flex;
   align-items: center;
-  min-height: 2.5rem;
-  padding: .45rem 0;
+  min-height: 2rem;
+  padding: .25rem .35rem;
   border: 0;
-  border-radius: 0;
+  border-radius: var(--radius-xs, 6px);
   background: transparent;
   color: var(--muted);
-  font-size: .82rem;
+  font-size: .78rem;
   font-weight: 450;
   white-space: nowrap;
-  transition: color var(--motion-duration) var(--motion-easing);
+  cursor: pointer;
+  transition:
+    color var(--motion-duration) var(--motion-easing),
+    background var(--motion-duration) var(--motion-easing);
 }
 
 .sort-tab:hover {
-  background: transparent;
+  background: var(--surface-2);
   color: var(--ink);
 }
 
 .sort-tab:active:not(:disabled) {
-  background: var(--soft);
-  opacity: .78;
+  opacity: .76;
 }
 
 .sort-tab.is-active {
   color: var(--ink);
-  font-weight: 550;
+  font-weight: 600;
 }
 
-.sort-tab::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: -1px;
-  height: 1.5px;
-  background: var(--ink);
-  transform: scaleX(0);
-  transform-origin: center;
-  transition: transform var(--motion-duration) var(--motion-easing);
-}
-
-.sort-tab.is-active::after {
-  transform: scaleX(1);
-}
-
+/* ── Rounded Pill Composer (v3.0 — Zero bare underline inputs) ─────── */
 .composer {
-  display: grid;
-  gap: 0;
+  display: flex;
+  align-items: center;
+  gap: .35rem;
+  min-height: 2.5rem;
+  padding: .2rem .35rem .2rem .95rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
+  transition:
+    border-color var(--motion-duration) var(--motion-easing),
+    background var(--motion-duration) var(--motion-easing),
+    border-radius var(--motion-duration) var(--motion-easing),
+    padding var(--motion-duration) var(--motion-easing);
+}
+
+.composer:hover {
+  border-color: var(--border-strong);
+}
+
+.composer:focus-within,
+.composer.is-expanded {
+  flex-direction: column;
+  align-items: stretch;
+  gap: .35rem;
+  padding: .65rem .75rem .5rem .9rem;
+  border-radius: 14px;
+  border-color: var(--border-strong);
+  background: var(--surface-2);
 }
 
 .composer-input {
-  display: block;
+  flex: 1 1 auto;
+  align-self: center;
   width: 100%;
   min-width: 0;
-  min-height: 2.6rem;
-  padding: .6rem 0;
+  min-height: 2.25rem;
+  padding: .45rem 0;
   border: 0;
-  border-bottom: 1px solid var(--line);
   border-radius: 0;
   background: transparent;
   color: var(--ink);
   font: inherit;
-  font-size: .88rem;
-  line-height: 1.55;
+  font-size: var(--text-body, .875rem);
+  line-height: 1.4;
   resize: none;
-  transition: border-color var(--motion-duration) var(--motion-easing);
+  overflow-y: auto;
+}
+
+.composer.is-expanded .composer-input {
+  min-height: 3rem;
+  padding: .1rem 0;
+}
+
+.composer-input::placeholder {
+  color: var(--ink-tertiary);
 }
 
 .composer-input:focus {
   outline: none;
-  border-bottom-color: var(--ink);
-}
-
-.composer:focus-within .composer-input,
-.composer.has-content .composer-input,
-.composer.is-expanded .composer-input {
-  min-height: 3.75rem;
-  resize: vertical;
-  border-bottom-color: var(--ink);
 }
 
 .composer-bar {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: .75rem;
-  max-height: 0;
-  opacity: 0;
-  overflow: hidden;
-  margin-top: 0;
-  transition: max-height var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing), margin-top var(--motion-duration) var(--motion-easing);
+  justify-content: flex-end;
+  gap: .25rem;
+  flex-shrink: 0;
 }
 
-.composer:focus-within .composer-bar,
-.composer.has-content .composer-bar,
 .composer.is-expanded .composer-bar {
-  max-height: 4.5rem;
-  opacity: 1;
-  overflow: visible;
-  margin-top: .55rem;
+  display: flex;
+  justify-content: space-between;
+  padding-top: .4rem;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.emoji-popover-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
 }
 
 .emoji-popover :deep(.ui-popover-content) {
-  left: 0;
-  right: auto;
-  min-width: 15.5rem;
-  padding: .45rem;
+  min-width: min(14.5rem, calc(100vw - 2.5rem));
 }
 
-.emoji-grid {
+.emoji-popover :deep(button.ui-icon-button) {
+  width: 2rem;
+  min-width: 2rem;
+  min-height: 2rem;
+  padding: .3rem;
+  border-radius: var(--radius-pill, 999px);
+  color: var(--muted);
+}
+
+.emoji-popover :deep(button.ui-icon-button:hover) {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.emoji-popover :deep(.emoji-grid) {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: .25rem;
@@ -1034,23 +1045,44 @@ onBeforeUnmount(() => {
   min-height: 2.25rem;
   padding: .25rem .4rem;
   border: 1px solid transparent;
-  border-radius: var(--ui-radius, .25rem);
+  border-radius: 8px;
   background: transparent;
   color: var(--ink);
   font-size: .76rem;
   justify-content: center;
   text-align: center;
+  cursor: pointer;
 }
 
 .emoji-popover :deep(.emoji-option:hover) {
-  background: var(--soft);
-  border-color: var(--line);
+  background: var(--surface-hover);
+  border-color: var(--border-subtle);
 }
 
 .submit-btn {
-  font-size: .84rem;
-  min-height: 2.5rem;
-  padding: .35rem .95rem;
+  min-height: 2rem;
+  padding: .25rem .9rem;
+  border-radius: var(--radius-pill, 999px);
+  font-size: var(--text-meta, .8125rem);
+}
+
+.submit-btn.is-compact-send {
+  width: 2rem;
+  min-width: 2rem;
+  min-height: 2rem;
+  padding: 0;
+  background: transparent;
+  color: var(--muted);
+}
+
+.submit-btn.is-compact-send:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.submit-btn.is-compact-send svg {
+  width: .95rem;
+  height: .95rem;
 }
 
 .login-prompt {
@@ -1058,17 +1090,18 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: .75rem;
-  padding: .5rem 0;
-  border-bottom: 1px solid var(--line);
-  background: transparent;
+  gap: .65rem;
+  padding: .55rem .85rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-2);
   color: var(--muted);
-  font-size: .84rem;
+  font-size: var(--text-meta, .8125rem);
 }
 
 .login-cta {
-  min-height: 2.5rem;
-  padding: .35rem .45rem;
+  min-height: 2.125rem;
+  padding: .3rem .8rem;
   color: var(--ink);
   font-weight: 550;
 }
@@ -1079,19 +1112,20 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: .6rem;
-  padding: .45rem 0;
-  border-bottom: 1px solid var(--line);
-  background: transparent;
-  color: var(--muted);
-  font-size: .8rem;
+  padding: .5rem .8rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm, 10px);
+  background: var(--surface-2);
+  color: var(--ink-secondary);
+  font-size: var(--text-meta, .8125rem);
 }
 
 .notice-login-btn {
-  min-height: 2.5rem;
-  padding: .25rem .45rem;
+  min-height: 2.125rem;
+  padding: .25rem .65rem;
   color: var(--ink);
   font-weight: 550;
-  font-size: .8rem;
+  font-size: var(--text-meta, .8125rem);
 }
 
 .skeleton-list {
@@ -1100,10 +1134,10 @@ onBeforeUnmount(() => {
 
 .skeleton-row {
   display: grid;
-  grid-template-columns: 2.25rem minmax(0, 1fr);
-  gap: .75rem;
-  padding: 1rem 0;
-  border-bottom: 1px solid var(--line);
+  grid-template-columns: 2rem minmax(0, 1fr);
+  gap: .65rem;
+  padding: .85rem 0;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .skeleton-avatar :deep(.ui-skeleton-line) {
@@ -1120,81 +1154,7 @@ onBeforeUnmount(() => {
   gap: .75rem;
   padding: 2rem 1rem;
   color: var(--muted);
-  font-size: .85rem;
-  text-align: center;
-}
-
-.comment-filter-bar {
-  display: flex;
-  align-items: center;
-  gap: .45rem;
-  border-bottom: 1px solid var(--line);
-  padding-bottom: .15rem;
-  margin-bottom: .25rem;
-}
-
-.comment-filter-bar:focus-within {
-  border-bottom-color: var(--ink);
-}
-
-.filter-icon {
-  width: .88rem;
-  height: .88rem;
-  color: var(--muted);
-  flex-shrink: 0;
-}
-
-.comment-filter-input {
-  flex: 1;
-  min-width: 0;
-  min-height: 2.5rem;
-  padding: .35rem 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  color: var(--ink);
-  font: inherit;
-  font-size: .82rem;
-}
-
-.comment-filter-input:focus {
-  outline: none;
-}
-
-.comment-filter-input::placeholder {
-  color: var(--muted);
-}
-
-.filter-clear-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 2.5rem;
-  min-width: 2.5rem;
-  min-height: 2.5rem;
-  padding: 0;
-  border: 0;
-  border-radius: var(--ui-radius, .25rem);
-  background: transparent;
-  color: var(--muted);
-  cursor: pointer;
-}
-
-.filter-clear-btn:hover {
-  background: var(--soft);
-  color: var(--ink);
-}
-
-.filter-clear-btn svg {
-  width: .85rem;
-  height: .85rem;
-}
-
-.filter-empty {
-  margin: 0;
-  padding: 1.75rem 0;
-  color: var(--muted);
-  font-size: .84rem;
+  font-size: var(--text-body, .875rem);
   text-align: center;
 }
 
@@ -1221,63 +1181,47 @@ onBeforeUnmount(() => {
 .load-more-row {
   display: flex;
   justify-content: center;
-  padding-top: 1rem;
+  padding-top: .75rem;
 }
 
 .load-more-btn {
-  min-height: 2.5rem;
-  padding: .4rem 1rem;
-  color: var(--ink);
+  min-height: 2.375rem;
+  padding: .35rem 1.1rem;
+  color: var(--ink-secondary);
 }
 
 .list-end {
-  padding-top: 1rem;
-  color: var(--muted);
-  font-size: .78rem;
+  padding-top: .85rem;
+  color: var(--ink-tertiary);
+  font-size: var(--text-micro, .75rem);
   text-align: center;
 }
 
-@media (max-width: 600px) {
+@media (max-width: 600px), (pointer: coarse) {
   .sort-tab,
-  .submit-btn,
   .login-cta,
   .notice-login-btn,
-  .comment-filter-input,
-  .filter-clear-btn {
+  .load-more-btn {
+    min-height: 2.5rem;
+  }
+
+  .composer:not(.is-expanded) {
     min-height: 2.75rem;
   }
 
-  .filter-clear-btn {
-    width: 2.75rem;
-    min-width: 2.75rem;
+  .composer.is-expanded .submit-btn {
+    min-height: 2.5rem;
+  }
+
+  .emoji-popover :deep(button.ui-icon-button),
+  .submit-btn.is-compact-send {
+    width: 2.5rem;
+    min-width: 2.5rem;
+    min-height: 2.5rem;
   }
 
   .comment-list > :deep(.comment-item) {
     contain-intrinsic-size: auto 7.5rem;
-  }
-}
-
-@media (max-width: 360px) {
-  .section-header {
-    gap: .4rem;
-  }
-
-  .section-header h2 {
-    font-size: .86rem;
-    gap: .25rem;
-  }
-
-  .section-header .count {
-    font-size: .74rem;
-  }
-
-  .header-controls,
-  .sort-tabs {
-    gap: .5rem;
-  }
-
-  .sort-tab {
-    font-size: .78rem;
   }
 }
 </style>

@@ -1,6 +1,6 @@
 import { defineComponent } from 'vue'
 import { mount } from '@vue/test-utils'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   SHORTCUT_GROUPS,
   usePlayerShortcuts,
@@ -164,11 +164,19 @@ describe('usePlayerShortcuts', () => {
     wrapper.unmount()
   })
 
-  it('ignores events originating from inputs, textareas, selects, contenteditable elements, and open dialogs', () => {
+  afterEach(() => {
+    document.body.replaceChildren()
+  })
+
+  it('ignores events originating from inputs, textareas, selects, contenteditable elements, open dialogs, and Space on interactive controls (UX1-06)', () => {
     const togglePlay = vi.fn()
+    const toggleMute = vi.fn()
+    const captureScreenshot = vi.fn()
     const { wrapper } = mountShortcuts({
       active: () => true,
       togglePlay,
+      toggleMute,
+      captureScreenshot,
     })
 
     const container = document.createElement('div')
@@ -179,18 +187,28 @@ describe('usePlayerShortcuts', () => {
       <div id="ce" contenteditable="true"><span id="ce-child"></span></div>
       <div id="ce-false" contenteditable="false"><button id="ce-false-btn"></button></div>
       <dialog id="dlg" open><button id="dlg-btn"></button></dialog>
+      <div id="plain-div"></div>
       <button id="plain-btn"></button>
     `
     document.body.appendChild(container)
 
-    for (const id of ['in', 'ta', 'sel', 'ce', 'ce-child', 'dlg-btn']) {
+    // Any open <dialog open> suppresses single-key shortcuts globally (even dispatched on window/body)
+    for (const id of ['in', 'ta', 'sel', 'ce', 'ce-child', 'dlg-btn', 'plain-div']) {
       const el = container.querySelector(`#${id}`)!
       expect(dispatchKey(el, ' ').defaultPrevented).toBe(false)
     }
+    expect(dispatchKey(window, 'm').defaultPrevented).toBe(false)
+    expect(dispatchKey(window, 's').defaultPrevented).toBe(false)
+    expect(togglePlay).not.toHaveBeenCalled()
+    expect(toggleMute).not.toHaveBeenCalled()
+    expect(captureScreenshot).not.toHaveBeenCalled()
+
+    // Close dialog: Space on focused <button> still yields to native button activation, while non-interactive elements & 'k' fire shortcuts
+    container.querySelector('#dlg')!.remove()
+    expect(dispatchKey(container.querySelector('#plain-btn')!, ' ').defaultPrevented).toBe(false)
     expect(togglePlay).not.toHaveBeenCalled()
 
-    // Non-editable elements and contenteditable="false" still fire shortcuts
-    expect(dispatchKey(container.querySelector('#plain-btn')!, ' ').defaultPrevented).toBe(true)
+    expect(dispatchKey(container.querySelector('#plain-div')!, ' ').defaultPrevented).toBe(true)
     expect(dispatchKey(container.querySelector('#ce-false-btn')!, 'k').defaultPrevented).toBe(true)
     expect(togglePlay).toHaveBeenCalledTimes(2)
 

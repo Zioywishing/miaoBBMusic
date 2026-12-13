@@ -122,20 +122,24 @@ function handleCloseLightbox() {
 
 <style scoped>
 .dynamic-feed-list {
-  width: min(100%, 44rem);
+  width: min(100%, 46rem);
   margin: 0 auto;
   min-width: 0;
 }
 
 .skeleton-stream {
   display: grid;
+  gap: .75rem;
 }
 
 .skeleton-card {
   display: grid;
   gap: .75rem;
-  padding: 1.05rem 0;
-  border-bottom: 1px solid var(--line);
+  padding: 1rem 1.25rem;
+  border-radius: var(--radius-lg, 1rem);
+  background: var(--surface-1, var(--surface));
+  border: 1px solid var(--border-subtle, var(--line));
+  box-shadow: var(--shadow-sm);
 }
 
 .skeleton-head {
@@ -160,6 +164,7 @@ function handleCloseLightbox() {
 
 .feed-stream {
   display: grid;
+  gap: .75rem;
   min-width: 0;
 }
 
@@ -167,8 +172,15 @@ function handleCloseLightbox() {
 .stream-end {
   margin: 0;
   padding: 1.25rem 0 .75rem;
-  color: var(--muted);
-  font-size: .78rem;
+  color: var(--muted-2, var(--muted));
+  font-size: .76rem;
   text-align: center;
+}
+
+@media (max-width: 600px) {
+  .skeleton-card {
+    padding: .9rem 1rem;
+    border-radius: var(--radius-md, .75rem);
+  }
 }
 </style>

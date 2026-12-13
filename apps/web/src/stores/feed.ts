@@ -30,13 +30,12 @@ function createInitialBuckets(): Record<FeedCategory, FeedBucket> {
   return {
     rcmd: createEmptyBucket(),
     popular: createEmptyBucket(),
-    weekly: createEmptyBucket(),
-    rank_music: createEmptyBucket(),
-    rank_cover: createEmptyBucket(),
+    rank_anime: createEmptyBucket(),
+    rank_game: createEmptyBucket(),
+    rank_knowledge: createEmptyBucket(),
+    rank_tech: createEmptyBucket(),
     music: createEmptyBucket(),
-    cover: createEmptyBucket(),
-    performance: createEmptyBucket(),
-    live: createEmptyBucket(),
+    rank_life: createEmptyBucket(),
   }
 }
 
@@ -49,8 +48,8 @@ export const useFeedStore = defineStore('feed', {
     buckets: createInitialBuckets(),
   }),
   getters: {
-    current: (state): FeedBucket => state.buckets[state.activeCategory],
-    bucket: (state) => (category: FeedCategory): FeedBucket => state.buckets[category],
+    current: (state): FeedBucket => state.buckets[state.activeCategory] ?? state.buckets.rcmd,
+    bucket: (state) => (category: FeedCategory): FeedBucket => state.buckets[category] ?? state.buckets.rcmd,
   },
   actions: {
     setCategory(category: FeedCategory) {

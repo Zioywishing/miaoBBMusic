@@ -673,7 +673,7 @@ async function handleImportLocalLyrics() {
   try {
     const picked = await openTextFile(services, {
       accept: '.lrc,.srt,text/plain',
-      filters: [{ name: '歌词文件', extensions: ['lrc', 'srt'] }],
+      filters: [{ name: '字幕文件', extensions: ['lrc', 'srt'] }],
       maxBytes: MAX_SUBTITLE_FILE_BYTES,
       tooLargeCode: 'SUBTITLE_TOO_LARGE',
       tooLargeMessage: '字幕文件不能超过 1 MB',
@@ -684,8 +684,8 @@ async function handleImportLocalLyrics() {
       picked.filename,
       effectiveDurationMs.value > 0 ? effectiveDurationMs.value : undefined,
     )
-    const fallbackLabel = (picked.filename ?? '外挂歌词').replace(/\.(lrc|srt|txt)$/i, '').trim()
-    const label = parsed.title?.trim() || fallbackLabel || '外挂歌词'
+    const fallbackLabel = (picked.filename ?? '外挂字幕').replace(/\.(lrc|srt|txt)$/i, '').trim()
+    const label = parsed.title?.trim() || fallbackLabel || '外挂字幕'
     const saved = await services.subtitles.saveLocal({
       videoId: props.videoId,
       partId: props.partId || undefined,
@@ -700,7 +700,7 @@ async function handleImportLocalLyrics() {
     if (caught instanceof SubtitleParseError || caught instanceof AppError) {
       standaloneLocalError.value = caught.message
     } else {
-      standaloneLocalError.value = '无法解析歌词文件，请检查 UTF-8 .lrc / .srt 格式'
+      standaloneLocalError.value = '无法解析字幕文件，请检查 UTF-8 .srt / .lrc 格式'
     }
   } finally {
     localFileBusy.value = false
@@ -728,11 +728,11 @@ async function handleExportLrc() {
       suggestedName,
       content,
       mimeType: 'text/plain;charset=utf-8',
-      filters: [{ name: 'LRC 歌词', extensions: ['lrc'] }],
+      filters: [{ name: 'SRT / VTT / ASS / LRC 字幕', extensions: ['lrc'] }],
     })
     emit('exportLrc')
   } catch {
-    standaloneLocalError.value = '导出 .lrc 失败，请重试'
+    standaloneLocalError.value = '导出字幕失败，请重试'
   } finally {
     localFileBusy.value = false
   }
@@ -758,7 +758,7 @@ async function handleRemoveLocalLyrics() {
     }
     emit('removeLocalLyrics')
   } catch {
-    standaloneLocalError.value = '移除本地歌词失败，请重试'
+    standaloneLocalError.value = '移除本地字幕失败，请重试'
   } finally {
     localFileBusy.value = false
   }
@@ -888,7 +888,7 @@ onBeforeUnmount(() => {
   <section
     class="subtitle-lyrics-panel"
     :class="{ 'is-compact': compact }"
-    aria-label="字幕与歌词"
+    aria-label="字幕"
   >
     <header v-if="effectiveTracks.length > 0" class="lyrics-header">
       <div class="track-tabs" role="tablist" aria-label="选择字幕轨道">
@@ -981,30 +981,30 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="lyrics-file-btn"
-          aria-label="导入本地歌词"
+          aria-label="导入本地字幕"
           data-testid="import-local-lyrics-btn"
           :disabled="localFileBusy"
           @click="handleImportLocalLyrics"
         >
-          导入歌词
+          导入字幕
         </button>
         <button
           v-if="cues.length > 0"
           type="button"
           class="lyrics-file-btn"
-          aria-label="导出 .lrc 歌词"
+          aria-label="导出字幕"
           data-testid="export-lrc-btn"
           :disabled="localFileBusy"
           @click="handleExportLrc"
         >
-          导出 .lrc
+          导出字幕
         </button>
       </div>
       <button
         v-if="effectiveHasLocalLyrics"
         type="button"
         class="lyrics-file-btn is-danger"
-        aria-label="移除本地歌词"
+        aria-label="移除本地字幕"
         data-testid="remove-local-lyrics-btn"
         :disabled="localFileBusy"
         @click="handleRemoveLocalLyrics"
@@ -1027,7 +1027,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div v-else-if="showLoginCta" class="lyrics-state" data-testid="subtitles-login-cta">
-      <p class="state-copy">登录后加载官方 / AI 字幕与歌词</p>
+      <p class="state-copy">登录后加载官方 / AI 字幕</p>
       <div class="state-actions">
         <UiButton class="primary" @click="handleGoLogin">去登录</UiButton>
         <button
@@ -1038,7 +1038,7 @@ onBeforeUnmount(() => {
           :disabled="localFileBusy"
           @click="handleImportLocalLyrics"
         >
-          导入本地歌词 (.lrc / .srt)
+          导入本地字幕 (.srt / .lrc)
         </button>
       </div>
     </div>
@@ -1061,7 +1061,7 @@ onBeforeUnmount(() => {
         :disabled="localFileBusy"
         @click="handleImportLocalLyrics"
       >
-        导入本地歌词 (.lrc / .srt)
+        导入本地字幕 (.srt / .lrc)
       </button>
     </div>
 
@@ -1080,7 +1080,7 @@ onBeforeUnmount(() => {
         :disabled="localFileBusy"
         @click="handleImportLocalLyrics"
       >
-        导入本地歌词 (.lrc / .srt)
+        导入本地字幕 (.srt / .lrc)
       </button>
     </div>
 
@@ -1095,8 +1095,8 @@ onBeforeUnmount(() => {
           v-model="searchQuery"
           type="text"
           class="lyrics-search-input"
-          placeholder="搜歌词…"
-          aria-label="搜歌词"
+          placeholder="搜索字幕…"
+          aria-label="搜索字幕"
           data-testid="lyrics-search-input"
           @keydown="handleSearchKeydown"
         />
@@ -1111,7 +1111,7 @@ onBeforeUnmount(() => {
           v-if="searchQuery.length > 0"
           type="button"
           class="lyrics-search-clear"
-          aria-label="清空歌词搜索"
+          aria-label="清空字幕搜索"
           data-testid="lyrics-search-clear"
           @click="clearSearch"
         >
@@ -1124,7 +1124,7 @@ onBeforeUnmount(() => {
         class="lyrics-no-match"
         data-testid="lyrics-no-match"
       >
-        未找到包含「{{ searchQuery.trim() }}」的歌词
+        未找到包含「{{ searchQuery.trim() }}」的字幕
       </div>
 
       <div
@@ -1132,7 +1132,7 @@ onBeforeUnmount(() => {
         ref="listRef"
         class="lyrics-list"
         role="list"
-        aria-label="字幕歌词列表"
+        aria-label="字幕列表"
         @scroll.passive="handleListScroll"
         @wheel.passive="markManualScroll"
         @touchstart.passive="markManualScroll"
@@ -1210,27 +1210,27 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.subtitle-lyrics-panel {
+.lyrics-panel {
   display: grid;
-  gap: .65rem;
+  gap: .625rem;
   min-width: 0;
+  color: var(--ink);
 }
 
 .lyrics-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: .75rem;
-  border-bottom: 1px solid var(--line);
-  padding-bottom: .45rem;
-  margin-bottom: .35rem;
+  gap: .5rem;
   min-width: 0;
+  padding-bottom: .45rem;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .track-tabs {
   display: flex;
   align-items: center;
-  gap: 1rem;
+  gap: .3rem;
   min-width: 0;
   overflow-x: auto;
   scrollbar-width: none;
@@ -1244,50 +1244,35 @@ onBeforeUnmount(() => {
   position: relative;
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  min-height: 2.5rem;
-  padding: .45rem .05rem;
+  min-height: 2rem;
+  padding: .28rem .75rem;
   border: 0;
-  border-radius: 0;
+  border-radius: var(--radius-pill, 999px);
   background: transparent;
   color: var(--muted);
-  font-size: .82rem;
-  font-weight: 450;
+  font-size: var(--text-meta, .8125rem);
+  font-weight: 500;
   white-space: nowrap;
   flex-shrink: 0;
-  transition: color var(--motion-duration) var(--motion-easing);
+  cursor: pointer;
+  transition:
+    color var(--motion-duration) var(--motion-easing),
+    background var(--motion-duration) var(--motion-easing);
 }
 
 .track-tab:hover {
-  background: transparent;
+  background: var(--surface-2);
   color: var(--ink);
 }
 
 .track-tab:active:not(:disabled) {
-  background: var(--soft);
-  opacity: .78;
+  opacity: .76;
 }
 
 .track-tab.is-active {
+  background: var(--surface-2);
   color: var(--ink);
-  font-weight: 550;
-}
-
-.track-tab::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 1.5px;
-  background: var(--ink);
-  transform: scaleX(0);
-  transform-origin: center;
-  transition: transform var(--motion-duration) var(--motion-easing);
-}
-
-.track-tab.is-active::after {
-  transform: scaleX(1);
+  font-weight: 600;
 }
 
 .cue-counter {
@@ -1302,14 +1287,14 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: .25rem .75rem;
+  gap: .35rem .75rem;
   min-width: 0;
-  padding-bottom: .35rem;
-  border-bottom: 1px solid var(--line);
+  padding-bottom: .4rem;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .tools-label {
-  font-size: .74rem;
+  font-size: var(--text-micro, .75rem);
   color: var(--muted);
   white-space: nowrap;
   flex-shrink: 0;
@@ -1325,15 +1310,15 @@ onBeforeUnmount(() => {
 .secondary-select {
   min-width: 5.5rem;
   max-width: 10.5rem;
-  min-height: 2.5rem;
-  font-size: .78rem;
+  min-height: 2.125rem;
+  font-size: var(--text-micro, .75rem);
   color-scheme: inherit;
 }
 
 .offset-controls {
   display: inline-flex;
   align-items: center;
-  gap: .15rem;
+  gap: .2rem;
   flex-shrink: 0;
 }
 
@@ -1342,23 +1327,56 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 2.25rem;
-  min-height: 2.5rem;
-  padding: 0 .35rem;
-  border: 0;
-  border-radius: var(--ui-radius, .25rem);
-  background: transparent;
-  color: var(--muted);
+  min-width: 2rem;
+  min-height: 2rem;
+  padding: 0 .45rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
+  color: var(--ink-secondary);
   font: inherit;
-  font-size: .78rem;
+  font-size: var(--text-micro, .75rem);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   cursor: pointer;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    border-color var(--motion-duration) var(--motion-easing),
+    color var(--motion-duration) var(--motion-easing);
 }
 
 .offset-btn {
-  font-size: .92rem;
+  font-size: .9rem;
   font-weight: 500;
+}
+
+.offset-btn:hover:not(:disabled),
+.offset-readout-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+
+.offset-btn:active:not(:disabled),
+.offset-readout-btn:active:not(:disabled) {
+  opacity: .76;
+}
+
+.offset-btn:disabled,
+.offset-readout-btn:disabled {
+  opacity: .38;
+  cursor: default;
+}
+
+.offset-readout-btn {
+  min-width: 3.1rem;
+}
+
+.offset-readout-btn.is-shifted {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-ink);
+  font-weight: 600;
 }
 
 .lyrics-file-bar {
@@ -1367,14 +1385,14 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: .5rem;
   min-width: 0;
-  padding: .1rem 0;
-  border-bottom: 1px solid var(--line);
+  padding-bottom: .35rem;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .lyrics-file-actions {
   display: inline-flex;
   align-items: center;
-  gap: .85rem;
+  gap: .4rem;
   min-width: 0;
 }
 
@@ -1382,30 +1400,41 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 2.5rem;
-  padding: 0 .2rem;
-  border: 0;
-  border-radius: var(--ui-radius, .25rem);
-  background: transparent;
-  color: var(--muted);
+  min-height: 2rem;
+  padding: .2rem .65rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
+  color: var(--ink-secondary);
   font: inherit;
-  font-size: .76rem;
+  font-size: var(--text-micro, .75rem);
   white-space: nowrap;
   cursor: pointer;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    border-color var(--motion-duration) var(--motion-easing),
+    color var(--motion-duration) var(--motion-easing);
 }
 
 .lyrics-file-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
   color: var(--ink);
-  background: var(--soft);
 }
 
 .lyrics-file-btn:active:not(:disabled) {
-  background: var(--soft);
-  opacity: .72;
+  opacity: .76;
+}
+
+.lyrics-file-btn.is-danger {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
 }
 
 .lyrics-file-btn.is-danger:hover:not(:disabled) {
-  color: var(--error, #b44137);
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 .lyrics-file-btn:disabled {
@@ -1415,109 +1444,73 @@ onBeforeUnmount(() => {
 
 .lyrics-file-error {
   margin: 0;
-  padding: .15rem 0;
-  color: var(--error, #b44137);
-  font-size: .75rem;
+  padding: .4rem .7rem;
+  border-radius: var(--radius-sm, 10px);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: var(--text-micro, .75rem);
   line-height: 1.45;
-}
-
-.state-actions {
-  display: grid;
-  justify-items: center;
-  gap: .5rem;
-}
-
-.empty-import-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 2.5rem;
-  padding: .35rem .75rem;
-  border: 1px solid var(--line);
-  border-radius: var(--ui-radius, .25rem);
-  background: transparent;
-  color: var(--ink);
-  font: inherit;
-  font-size: .78rem;
-  cursor: pointer;
-}
-
-.empty-import-btn:hover:not(:disabled) {
-  background: var(--soft);
-}
-
-.empty-import-btn:active:not(:disabled) {
-  opacity: .72;
-}
-
-.offset-btn:hover:not(:disabled),
-.offset-readout-btn:hover:not(:disabled) {
-  background: var(--soft);
-  color: var(--ink);
-}
-
-.offset-btn:active:not(:disabled),
-.offset-readout-btn:active:not(:disabled) {
-  background: var(--soft);
-  opacity: .72;
-}
-
-.offset-btn:disabled {
-  opacity: .32;
-  cursor: default;
-}
-
-.offset-readout-btn {
-  min-width: 3rem;
-}
-
-.offset-readout-btn.is-shifted {
-  color: var(--ink);
-  font-weight: 600;
-  text-decoration: underline;
-  text-underline-offset: .22em;
-}
-
-.offset-readout-btn:disabled {
-  cursor: default;
-}
-
-.cue-text-secondary {
-  display: block;
-  margin-top: .14rem;
-  font-size: .74rem;
-  font-weight: 400;
-  line-height: 1.45;
-  color: var(--muted);
-  overflow-wrap: anywhere;
 }
 
 .lyrics-skeletons {
   display: grid;
-  gap: .95rem;
+  gap: .85rem;
   padding: .6rem 0;
 }
 
 .lyrics-state {
   display: grid;
   justify-items: center;
-  align-content: center;
-  gap: .85rem;
-  padding: 2.25rem 1rem;
+  gap: .75rem;
+  padding: 2rem 1rem;
   text-align: center;
 }
 
 .state-copy {
-  font-size: .84rem;
+  margin: 0;
   color: var(--muted);
-  line-height: 1.6;
+  font-size: var(--text-meta, .8125rem);
+  line-height: 1.55;
+}
+
+.state-actions {
+  display: grid;
+  justify-items: center;
+  gap: .55rem;
+}
+
+.empty-import-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.25rem;
+  padding: .35rem .9rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--text-meta, .8125rem);
+  cursor: pointer;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    border-color var(--motion-duration) var(--motion-easing);
+}
+
+.empty-import-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+
+.empty-import-btn:active:not(:disabled) {
+  opacity: .76;
 }
 
 .enable-btn {
+  min-height: 2.25rem;
+  padding: .35rem .9rem;
   color: var(--ink);
   font-weight: 550;
-  min-height: 2.5rem;
-  padding: .4rem .8rem;
 }
 
 .lyrics-stage {
@@ -1525,24 +1518,31 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
+/* ── Rounded Surface-2 Pill Search Bar (Zero bare underline inputs) ── */
 .lyrics-search-row {
   display: flex;
   align-items: center;
   gap: .4rem;
   min-width: 0;
-  padding: .1rem 0;
-  margin-bottom: .35rem;
-  border-bottom: 1px solid var(--line);
-  transition: border-color var(--motion-duration) var(--motion-easing);
+  min-height: 2.25rem;
+  margin-bottom: .5rem;
+  padding: 0 .25rem 0 .8rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
+  transition:
+    border-color var(--motion-duration) var(--motion-easing),
+    background var(--motion-duration) var(--motion-easing);
 }
 
 .lyrics-search-row:focus-within {
-  border-bottom-color: var(--ink);
+  border-color: var(--focus);
+  background: var(--surface-1);
 }
 
 .lyrics-search-icon {
-  width: .9rem;
-  height: .9rem;
+  width: .88rem;
+  height: .88rem;
   color: var(--muted);
   flex-shrink: 0;
 }
@@ -1550,14 +1550,14 @@ onBeforeUnmount(() => {
 .lyrics-search-input {
   flex: 1;
   min-width: 0;
-  min-height: 2.5rem;
-  padding: .35rem 0;
+  min-height: 2.125rem;
+  padding: .25rem 0;
   border: 0;
   border-radius: 0;
   background: transparent;
   color: var(--ink);
   font: inherit;
-  font-size: .82rem;
+  font-size: var(--text-meta, .8125rem);
 }
 
 .lyrics-search-input:focus {
@@ -1565,7 +1565,7 @@ onBeforeUnmount(() => {
 }
 
 .lyrics-search-input::placeholder {
-  color: var(--muted);
+  color: var(--ink-tertiary);
 }
 
 .lyrics-match-count {
@@ -1580,12 +1580,12 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 2.5rem;
-  min-width: 2.5rem;
-  min-height: 2.5rem;
+  width: 2rem;
+  min-width: 2rem;
+  min-height: 2rem;
   padding: 0;
   border: 0;
-  border-radius: var(--ui-radius, .25rem);
+  border-radius: var(--radius-pill, 999px);
   background: transparent;
   color: var(--muted);
   cursor: pointer;
@@ -1593,37 +1593,32 @@ onBeforeUnmount(() => {
 }
 
 .lyrics-search-clear:hover {
-  background: var(--soft);
+  background: var(--surface-hover);
   color: var(--ink);
 }
 
-.lyrics-search-clear:active {
-  background: var(--soft);
-  opacity: .72;
-}
-
 .lyrics-search-clear svg {
-  width: .88rem;
-  height: .88rem;
+  width: .85rem;
+  height: .85rem;
 }
 
 .lyrics-no-match {
   padding: 1.5rem .5rem;
   text-align: center;
-  font-size: .8rem;
+  font-size: var(--text-meta, .8125rem);
   color: var(--muted);
 }
 
 .is-match {
-  color: var(--ink);
-  font-weight: 650;
+  color: var(--accent-ink);
+  font-weight: 600;
   text-decoration: underline;
   text-underline-offset: .2em;
 }
 
 .lyrics-list {
   display: grid;
-  gap: .15rem;
+  gap: .2rem;
   max-height: min(28rem, calc(100svh - 14rem));
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -1641,31 +1636,35 @@ onBeforeUnmount(() => {
   max-height: min(22rem, 62dvh);
 }
 
+/* ── Rounded 10px Synced Subtitle Rows ────────────────────────────── */
 .lyric-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: .35rem;
-  border-left: 2px solid transparent;
-  border-radius: 0 var(--ui-radius, .25rem) var(--ui-radius, .25rem) 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm, 10px);
   contain: layout style;
   content-visibility: auto;
   contain-intrinsic-size: auto 2.75rem;
   overflow-clip-margin: 6px;
-  transition: background var(--motion-duration) var(--motion-easing), border-color var(--motion-duration) var(--motion-easing);
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    border-color var(--motion-duration) var(--motion-easing);
 }
 
 .lyric-row:hover {
-  background: var(--soft);
+  background: var(--surface-2);
 }
 
 .lyric-row.is-active {
-  border-left-color: var(--ink);
-  background: var(--soft);
+  background: var(--surface-2);
+  border-color: var(--border-subtle);
 }
 
 .lyric-row.is-looping {
-  border-left-color: var(--ink);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
 }
 
 .lyric-line-btn {
@@ -1676,14 +1675,15 @@ onBeforeUnmount(() => {
   gap: .5rem;
   width: 100%;
   min-height: 2.5rem;
-  padding: .5rem .4rem .5rem .65rem;
+  padding: .48rem .4rem .48rem .7rem;
   border: 0;
-  border-radius: 0;
+  border-radius: var(--radius-sm, 10px);
   background: transparent;
   color: var(--muted);
-  font-size: .85rem;
+  font-size: .84375rem;
   line-height: 1.55;
   text-align: left;
+  cursor: pointer;
 }
 
 .lyric-line-btn:hover {
@@ -1692,12 +1692,16 @@ onBeforeUnmount(() => {
 }
 
 .lyric-line-btn:active:not(:disabled) {
-  background: var(--soft);
-  opacity: .78;
+  opacity: .76;
 }
 
 .lyric-row.is-active .lyric-line-btn {
   color: var(--ink);
+  font-weight: 600;
+}
+
+.lyric-row.is-active .cue-time {
+  color: var(--accent);
   font-weight: 600;
 }
 
@@ -1722,32 +1726,48 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
 }
 
+.cue-text-secondary {
+  display: block;
+  margin-top: .14rem;
+  font-size: var(--text-micro, .75rem);
+  font-weight: 400;
+  line-height: 1.45;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
 .loop-tag {
-  font-size: .7rem;
-  font-weight: 550;
-  color: var(--ink);
-  letter-spacing: .02em;
+  padding: .05rem .4rem;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--accent-soft);
+  font-size: .6875rem;
+  font-weight: 600;
+  color: var(--accent-ink);
 }
 
 .loop-line-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 2.75rem;
-  width: 2.75rem;
-  min-height: 2.75rem;
-  padding: .5rem;
+  min-width: 2.375rem;
+  width: 2.375rem;
+  min-height: 2.375rem;
+  padding: .4rem;
   border: 0;
-  border-radius: var(--ui-radius, .25rem);
+  border-radius: var(--radius-pill, 999px);
   background: transparent;
   color: var(--muted);
   opacity: 0;
-  transition: opacity var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing), background var(--motion-duration) var(--motion-easing);
+  cursor: pointer;
+  transition:
+    opacity var(--motion-duration) var(--motion-easing),
+    color var(--motion-duration) var(--motion-easing),
+    background var(--motion-duration) var(--motion-easing);
 }
 
 .loop-line-btn svg {
-  width: .95rem;
-  height: .95rem;
+  width: .92rem;
+  height: .92rem;
 }
 
 .lyric-row:hover .loop-line-btn,
@@ -1758,18 +1778,13 @@ onBeforeUnmount(() => {
 }
 
 .loop-line-btn:hover {
-  background: transparent;
+  background: var(--surface-hover);
   color: var(--ink);
   opacity: 1;
 }
 
-.loop-line-btn:active:not(:disabled) {
-  background: var(--soft);
-  opacity: .78;
-}
-
 .loop-line-btn.is-looping {
-  color: var(--ink);
+  color: var(--accent);
   opacity: 1;
 }
 
@@ -1792,23 +1807,20 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: .35rem;
-  min-height: 2.5rem;
-  padding: .35rem .8rem;
-  border: 1px solid var(--line);
-  border-radius: var(--ui-radius, .25rem);
-  background: var(--surface);
+  min-height: 2.25rem;
+  padding: .35rem .85rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-3);
   color: var(--ink);
-  font-size: .78rem;
-  font-weight: 500;
+  font-size: var(--text-micro, .75rem);
+  font-weight: 550;
+  box-shadow: var(--shadow-md);
+  cursor: pointer;
 }
 
 .return-current-btn:hover {
-  background: var(--soft);
-}
-
-.return-current-btn:active:not(:disabled) {
-  background: var(--soft);
-  opacity: .78;
+  background: var(--surface-hover);
 }
 
 .return-current-btn svg {
@@ -1816,21 +1828,24 @@ onBeforeUnmount(() => {
   height: .85rem;
 }
 
-@media (max-width: 600px) {
+@media (max-width: 600px), (pointer: coarse) {
   .track-tab,
   .lyric-line-btn,
   .return-current-btn,
+  .lyrics-search-row,
   .lyrics-search-input,
   .lyrics-search-clear,
   .secondary-select,
   .offset-btn,
   .offset-readout-btn,
   .lyrics-file-btn,
-  .empty-import-btn {
+  .empty-import-btn,
+  .loop-line-btn {
     min-height: 2.75rem;
   }
 
-  .lyrics-search-clear {
+  .lyrics-search-clear,
+  .loop-line-btn {
     width: 2.75rem;
     min-width: 2.75rem;
   }

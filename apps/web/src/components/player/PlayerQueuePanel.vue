@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ArrowDown, ArrowUp, GripVertical, ListPlus, Radio, Repeat, Repeat1, Search, Shuffle, Trash2, X } from '@lucide/vue'
+import { ArrowDown, ArrowUp, GripVertical, ListPlus, Repeat, Repeat1, Search, Shuffle, Trash2, X } from '@lucide/vue'
 import { UiButton, UiIconButton, UiSelect, UiSwitch, type UiOption } from '@/components/ui'
 import { findActiveChapterIndex } from '@/stores/subtitles'
 import type { VideoPartModel, VideoSeason, VideoSeasonEpisode } from '@/types/app'
@@ -19,7 +19,6 @@ const props = withDefaults(
     currentQueueIndex: number
     playMode: PlayMode
     autoNext: boolean
-    radioActive?: boolean
     showVideoChapters?: boolean
     chapters?: VideoChapter[]
     positionMs?: number
@@ -31,7 +30,6 @@ const props = withDefaults(
     season: null,
     activeVideoId: '',
     parts: () => [],
-    radioActive: undefined,
     showVideoChapters: false,
     chapters: () => [],
     positionMs: 0,
@@ -53,39 +51,11 @@ const emit = defineEmits<{
   enqueueSeason: [season: VideoSeason]
   seek: [ms: number]
   toggleChapterLoop: [chapter: VideoChapter]
-  startRadio: []
-  stopRadio: []
 }>()
-
-const isRadioActive = computed(() => Boolean(props.radioActive))
-const canStartRadio = computed(() =>
-  Boolean(
-    props.activeVideoId ||
-      props.queueItems[props.currentQueueIndex]?.videoId ||
-      props.queueItems[0]?.videoId,
-  ),
-)
-
-function handleStartRadio() {
-  emit('startRadio')
-}
-
-function handleStopRadio() {
-  emit('stopRadio')
-}
 
 const seasonListRef = ref<HTMLElement>()
 const activeTab = ref<QueueSubTab>('season')
 const selectedSectionId = ref<number>(0)
-
-watch(
-  () => isRadioActive.value,
-  (next, prev) => {
-    if (!prev && next) {
-      activeTab.value = 'queue'
-    }
-  },
-)
 
 const allSeasonEpisodes = computed<VideoSeasonEpisode[]>(() =>
   props.season?.sections.flatMap((section) => section.episodes) ?? [],
@@ -573,32 +543,6 @@ onBeforeUnmount(() => {
       </label>
     </header>
 
-    <div v-if="isRadioActive" class="radio-banner" data-testid="player-radio-banner">
-      <span class="radio-banner-copy">
-        <Radio class="radio-icon is-active" aria-hidden="true" />
-        <span>相似电台 · 自动续播相关推荐</span>
-      </span>
-      <button
-        type="button"
-        class="radio-stop-btn"
-        aria-label="退出电台"
-        @click="handleStopRadio"
-      >
-        退出电台
-      </button>
-    </div>
-    <div v-else-if="canStartRadio" class="radio-entry-row">
-      <button
-        type="button"
-        class="radio-trigger-btn"
-        aria-label="开启相似电台"
-        @click="handleStartRadio"
-      >
-        <Radio class="radio-icon" aria-hidden="true" />
-        <span>开启相似电台</span>
-      </button>
-    </div>
-
     <nav v-if="showSubTabs" class="sub-tabs" role="tablist" aria-label="选集与队列切换">
       <button
         v-for="tab in subTabs"
@@ -914,7 +858,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .queue-panel {
   display: grid;
-  gap: 0.85rem;
+  gap: 0.875rem;
   color: var(--ink);
 }
 
@@ -923,14 +867,18 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
-  padding-bottom: 0.75rem;
-  border-bottom: 1px solid var(--line);
+  padding: 0.35rem 0.75rem 0.35rem 0.45rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-2);
 }
 
 .mode-btn {
-  min-height: 2.5rem;
-  padding: 0.35rem 0.65rem;
-  font-size: 0.78rem;
+  min-height: 2.125rem;
+  padding: 0.25rem 0.75rem;
+  font-size: var(--text-meta, 0.8125rem);
+  background: var(--surface-1);
+  border-color: var(--border-subtle);
 }
 
 .mode-icon {
@@ -941,63 +889,98 @@ onBeforeUnmount(() => {
 .autonext-toggle {
   display: inline-flex;
   align-items: center;
-  gap: 0.45rem;
-  font-size: 0.78rem;
-  color: var(--muted);
+  gap: 0.5rem;
+  font-size: var(--text-meta, 0.8125rem);
+  color: var(--ink-secondary);
 }
 
 .sub-tabs {
   display: flex;
   align-items: center;
-  gap: 1.1rem;
-  border-bottom: 1px solid var(--line);
+  gap: 0.2rem;
+  padding: 0.2rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
 }
 
 .sub-tab {
+  flex: 1 1 auto;
   display: inline-flex;
   align-items: center;
-  gap: 0.2rem;
-  min-height: 2.5rem;
-  padding: 0.35rem 0;
-  border: 0;
-  border-bottom: 2px solid transparent;
-  margin-bottom: -1px;
+  justify-content: center;
+  gap: 0.25rem;
+  min-width: 0;
+  min-height: 2.125rem;
+  padding: 0.25rem 0.65rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill, 999px);
   background: transparent;
   color: var(--muted);
   font: inherit;
-  font-size: 0.8rem;
+  font-size: var(--text-meta, 0.8125rem);
+  font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    color var(--motion-duration) var(--motion-easing),
+    border-color var(--motion-duration) var(--motion-easing);
 }
 
-.sub-tab:hover {
+.sub-tab:hover:not(.active) {
   color: var(--ink);
 }
 
 .sub-tab.active {
+  background: var(--surface-1);
+  border-color: var(--border-subtle);
   color: var(--ink);
   font-weight: 600;
-  border-bottom-color: var(--ink);
+  box-shadow: var(--shadow-sm);
+}
+
+:global(:root[data-appearance="dark"]) .sub-tab.active,
+:global(.plugin-panel) .sub-tab.active {
+  background: var(--surface-3);
+  border-color: var(--border-strong);
+  box-shadow: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  :global(:root[data-appearance="system"]) .sub-tab.active {
+    background: var(--surface-3);
+    border-color: var(--border-strong);
+    box-shadow: none;
+  }
 }
 
 .sub-tab:active {
-  opacity: 0.72;
+  opacity: 0.78;
 }
 
 .sub-tab-count {
+  font-size: var(--text-micro, 0.75rem);
   font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+
+.sub-tab.active .sub-tab-count {
+  color: var(--ink-secondary);
 }
 
 .section-block {
   display: grid;
-  gap: 0.45rem;
+  gap: 0.5rem;
 }
 
 .season-head {
   display: grid;
-  gap: 0.45rem;
-  padding-bottom: 0.55rem;
-  border-bottom: 1px solid var(--line);
+  gap: 0.5rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-2);
 }
 
 .season-title-row {
@@ -1013,8 +996,8 @@ onBeforeUnmount(() => {
   min-width: 0;
   flex: 1;
   color: var(--ink);
-  font-size: 0.88rem;
-  font-weight: 550;
+  font-size: var(--text-body, 0.875rem);
+  font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1023,7 +1006,7 @@ onBeforeUnmount(() => {
 .season-pos {
   flex-shrink: 0;
   color: var(--muted);
-  font-size: 0.75rem;
+  font-size: var(--text-micro, 0.75rem);
   font-variant-numeric: tabular-nums;
 }
 
@@ -1038,8 +1021,8 @@ onBeforeUnmount(() => {
 .section-select {
   flex: 1;
   min-width: 0;
-  font-size: 0.8rem;
-  color: var(--muted);
+  font-size: var(--text-meta, 0.8125rem);
+  color: var(--ink);
 }
 
 .enqueue-season-btn {
@@ -1048,25 +1031,27 @@ onBeforeUnmount(() => {
   gap: 0.35rem;
   flex-shrink: 0;
   margin-left: auto;
-  min-height: 2.5rem;
-  padding: 0 0.45rem;
-  border: 0;
-  border-radius: 0.25rem;
-  background: transparent;
-  color: var(--muted);
+  min-height: 2.125rem;
+  padding: 0 0.75rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-1);
+  color: var(--ink);
   font: inherit;
-  font-size: 0.78rem;
+  font-size: var(--text-micro, 0.75rem);
+  font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
+  transition: background var(--motion-duration) var(--motion-easing), border-color var(--motion-duration) var(--motion-easing);
 }
 
 .enqueue-season-btn:hover {
-  color: var(--ink);
-  background: var(--soft);
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
 }
 
 .enqueue-season-btn:active {
-  opacity: 0.72;
+  opacity: 0.76;
 }
 
 .enqueue-icon {
@@ -1079,28 +1064,34 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
+  padding: 0 0.2rem;
 }
 
 .section-title {
   margin: 0;
   color: var(--muted);
-  font-size: 0.76rem;
+  font-size: var(--text-micro, 0.75rem);
   font-weight: 500;
+  font-variant-numeric: tabular-nums;
 }
 
 .clear-link {
   border: 0;
+  border-radius: var(--radius-pill, 999px);
   background: transparent;
   color: var(--muted);
   font: inherit;
-  font-size: 0.74rem;
+  font-size: var(--text-micro, 0.75rem);
+  font-weight: 500;
   cursor: pointer;
-  min-height: 2.5rem;
-  padding: 0 0.35rem;
+  min-height: 2rem;
+  padding: 0 0.65rem;
+  transition: background var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing);
 }
 
 .clear-link:hover {
-  color: var(--ink);
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 .list-filter-row {
@@ -1108,19 +1099,20 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 0.4rem;
   min-width: 0;
-  padding: 0.1rem 0;
-  margin-bottom: 0.25rem;
-  border-bottom: 1px solid var(--line);
-  transition: border-color var(--motion-duration, 150ms) var(--motion-easing, ease);
+  padding: 0 0.2rem 0 0.85rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
+  transition: border-color var(--motion-duration) var(--motion-easing);
 }
 
 .list-filter-row:focus-within {
-  border-bottom-color: var(--ink);
+  border-color: var(--border-strong);
 }
 
 .list-filter-icon {
-  width: 0.88rem;
-  height: 0.88rem;
+  width: 0.9rem;
+  height: 0.9rem;
   color: var(--muted);
   flex-shrink: 0;
 }
@@ -1128,14 +1120,13 @@ onBeforeUnmount(() => {
 .list-filter-input {
   flex: 1;
   min-width: 0;
-  min-height: 2.5rem;
-  padding: 0.3rem 0;
+  min-height: 2.25rem;
+  padding: 0.25rem 0;
   border: 0;
-  border-radius: 0;
   background: transparent;
   color: var(--ink);
   font: inherit;
-  font-size: 0.8rem;
+  font-size: var(--text-meta, 0.8125rem);
 }
 
 .list-filter-input:focus {
@@ -1143,33 +1134,33 @@ onBeforeUnmount(() => {
 }
 
 .list-filter-input::placeholder {
-  color: var(--muted);
+  color: var(--ink-tertiary, var(--muted));
 }
 
 .list-filter-clear {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 2.5rem;
-  min-width: 2.5rem;
-  min-height: 2.5rem;
+  width: 2rem;
+  min-width: 2rem;
+  min-height: 2rem;
   padding: 0;
   border: 0;
-  border-radius: 0.25rem;
+  border-radius: var(--radius-pill, 999px);
   background: transparent;
   color: var(--muted);
   cursor: pointer;
   flex-shrink: 0;
+  transition: background var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing);
 }
 
 .list-filter-clear:hover {
-  background: var(--soft);
+  background: var(--surface-hover);
   color: var(--ink);
 }
 
 .list-filter-clear:active {
-  background: var(--soft);
-  opacity: 0.72;
+  opacity: 0.74;
 }
 
 .list-filter-clear svg {
@@ -1181,52 +1172,57 @@ onBeforeUnmount(() => {
   margin: 0;
   padding: 1.25rem 0;
   color: var(--muted);
-  font-size: 0.8rem;
+  font-size: var(--text-meta, 0.8125rem);
   text-align: center;
 }
 
 .empty-tip {
   margin: 0;
-  padding: 1rem 0;
+  padding: 1rem 0.85rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-2);
   color: var(--muted);
-  font-size: 0.8rem;
+  font-size: var(--text-meta, 0.8125rem);
+  text-align: center;
 }
 
 .item-list {
   display: grid;
+  gap: 0.2rem;
 }
 
 .season-row {
   display: grid;
-  grid-template-columns: 1.65rem minmax(0, 1fr) auto;
+  grid-template-columns: 1.75rem minmax(0, 1fr) auto;
   align-items: center;
   gap: 0.5rem;
   width: 100%;
-  min-height: 3rem;
-  padding: 0.45rem 0.5rem;
-  border: 0;
-  border-bottom: 1px solid var(--line);
-  border-left: 2px solid transparent;
+  min-height: 2.875rem;
+  padding: 0.45rem 0.7rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm, 10px);
   background: transparent;
   color: var(--ink);
   font: inherit;
-  font-size: 0.83rem;
+  font-size: var(--text-meta, 0.8125rem);
   text-align: left;
   cursor: pointer;
+  transition: background var(--motion-duration) var(--motion-easing), border-color var(--motion-duration) var(--motion-easing);
 }
 
 .season-row:hover {
-  background: var(--soft);
+  background: var(--surface-2);
 }
 
 .season-row.active {
-  border-left-color: var(--ink);
-  background: var(--soft);
+  background: var(--surface-2);
+  border-color: var(--border-strong);
   font-weight: 600;
 }
 
 .season-row:active {
-  opacity: 0.72;
+  opacity: 0.76;
 }
 
 .list-row {
@@ -1234,34 +1230,36 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 0.55rem;
   width: 100%;
-  min-height: 3rem;
-  padding: 0.45rem 0.4rem;
-  border: 0;
-  border-bottom: 1px solid var(--line);
+  min-height: 2.875rem;
+  padding: 0.45rem 0.7rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm, 10px);
   background: transparent;
   color: var(--ink);
   font: inherit;
-  font-size: 0.82rem;
+  font-size: var(--text-meta, 0.8125rem);
   text-align: left;
   cursor: pointer;
+  transition: background var(--motion-duration) var(--motion-easing), border-color var(--motion-duration) var(--motion-easing);
 }
 
 .list-row:hover {
-  background: var(--soft);
+  background: var(--surface-2);
 }
 
 .list-row.active {
-  background: var(--soft);
+  background: var(--surface-2);
+  border-color: var(--border-strong);
   font-weight: 600;
 }
 
 .list-row:active {
-  opacity: 0.72;
+  opacity: 0.76;
 }
 
 .row-index {
   color: var(--muted);
-  font-size: 0.74rem;
+  font-size: var(--text-micro, 0.75rem);
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
 }
@@ -1276,7 +1274,7 @@ onBeforeUnmount(() => {
 
 .row-duration {
   color: var(--muted);
-  font-size: 0.74rem;
+  font-size: var(--text-micro, 0.75rem);
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
 }
@@ -1284,12 +1282,24 @@ onBeforeUnmount(() => {
 .queue-row {
   display: flex;
   align-items: center;
-  gap: 0.25rem;
-  border-bottom: 1px solid var(--line);
+  gap: 0.2rem;
+  padding: 0.125rem 0.25rem 0.125rem 0.35rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm, 10px);
+  transition: background var(--motion-duration) var(--motion-easing), border-color var(--motion-duration) var(--motion-easing);
+}
+
+.queue-row:hover {
+  background: var(--surface-2);
 }
 
 .queue-row.active {
-  background: var(--soft);
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+}
+
+.queue-row.active .row-title {
+  font-weight: 600;
 }
 
 .queue-select {
@@ -1297,9 +1307,10 @@ onBeforeUnmount(() => {
   min-width: 0;
   display: flex;
   align-items: center;
-  min-height: 3.25rem;
-  padding: 0.45rem 0.4rem;
+  min-height: 3rem;
+  padding: 0.35rem 0.4rem;
   border: 0;
+  border-radius: 8px;
   background: transparent;
   color: inherit;
   font: inherit;
@@ -1316,7 +1327,7 @@ onBeforeUnmount(() => {
 
 .row-sub {
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: var(--text-micro, 0.75rem);
   font-variant-numeric: tabular-nums;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1324,7 +1335,16 @@ onBeforeUnmount(() => {
 }
 
 .remove-btn {
+  width: 2.25rem;
+  min-width: 2.25rem;
+  min-height: 2.25rem;
+  border-radius: var(--radius-pill, 999px);
   color: var(--muted);
+}
+
+.remove-btn:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 .remove-btn svg {
@@ -1335,34 +1355,37 @@ onBeforeUnmount(() => {
 .section-actions {
   display: inline-flex;
   align-items: center;
-  gap: 0.35rem;
+  gap: 0.25rem;
 }
 
 .reorder-toggle-btn {
-  border: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill, 999px);
   background: transparent;
   color: var(--muted);
   font: inherit;
-  font-size: 0.76rem;
+  font-size: var(--text-micro, 0.75rem);
+  font-weight: 500;
   cursor: pointer;
-  min-height: 2.5rem;
-  padding: 0 0.35rem;
+  min-height: 2rem;
+  padding: 0 0.65rem;
   white-space: nowrap;
+  transition: background var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing);
 }
 
 .reorder-toggle-btn:hover {
+  background: var(--surface-2);
   color: var(--ink);
 }
 
 .reorder-toggle-btn.is-active {
-  color: var(--ink);
+  background: var(--cta-bg);
+  color: var(--cta-ink);
   font-weight: 600;
-  text-decoration: underline;
-  text-underline-offset: 0.2em;
 }
 
 .reorder-toggle-btn:active {
-  opacity: 0.72;
+  opacity: 0.78;
 }
 
 .queue-row.is-dragging {
@@ -1370,11 +1393,11 @@ onBeforeUnmount(() => {
 }
 
 .queue-row.is-drop-before {
-  box-shadow: inset 0 2px 0 0 var(--ink);
+  box-shadow: inset 0 2px 0 0 var(--cta-bg);
 }
 
 .queue-row.is-drop-after {
-  box-shadow: inset 0 -2px 0 0 var(--ink);
+  box-shadow: inset 0 -2px 0 0 var(--cta-bg);
 }
 
 .drag-handle {
@@ -1414,20 +1437,21 @@ onBeforeUnmount(() => {
 .reorder-controls {
   display: inline-flex;
   align-items: center;
-  gap: 0.1rem;
+  gap: 0.125rem;
   flex-shrink: 0;
 }
 
 .reorder-step-btn {
-  width: 2.5rem;
-  min-width: 2.5rem;
-  min-height: 2.5rem;
+  width: 2.25rem;
+  min-width: 2.25rem;
+  min-height: 2.25rem;
+  border-radius: var(--radius-pill, 999px);
   color: var(--ink);
 }
 
 .reorder-step-btn:active:not(:disabled) {
-  background: var(--soft);
-  opacity: 0.72;
+  background: var(--surface-hover);
+  opacity: 0.74;
 }
 
 .reorder-step-btn:disabled {
@@ -1439,117 +1463,24 @@ onBeforeUnmount(() => {
   height: 0.95rem;
 }
 
-.radio-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-  padding: 0.35rem 0;
-  border-bottom: 1px solid var(--line);
-}
-
-.radio-banner-copy {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4rem;
-  min-width: 0;
-  font-size: 0.78rem;
-  color: var(--muted);
-}
-
-.radio-banner-copy span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.radio-icon {
-  width: 0.9rem;
-  height: 0.9rem;
-  flex-shrink: 0;
-  color: var(--muted);
-}
-
-.radio-icon.is-active {
-  color: var(--ink);
-}
-
-.radio-stop-btn {
-  flex-shrink: 0;
-  min-height: 2.5rem;
-  padding: 0.25rem 0.4rem;
-  border: 0;
-  border-radius: 0.25rem;
-  background: transparent;
-  color: var(--ink);
-  font: inherit;
-  font-size: 0.78rem;
-  text-decoration: underline;
-  text-underline-offset: 0.2em;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.radio-stop-btn:hover {
-  background: var(--soft);
-}
-
-.radio-stop-btn:active {
-  opacity: 0.72;
-}
-
-.radio-entry-row {
-  display: flex;
-  align-items: center;
-  border-bottom: 1px solid var(--line);
-  padding-bottom: 0.25rem;
-}
-
-.radio-trigger-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.45rem;
-  min-height: 2.5rem;
-  padding: 0.25rem 0.45rem;
-  margin-left: -0.45rem;
-  border: 0;
-  border-radius: 0.25rem;
-  background: transparent;
-  color: var(--muted);
-  font: inherit;
-  font-size: 0.8rem;
-  cursor: pointer;
-}
-
-.radio-trigger-btn:hover:not(:disabled) {
-  background: var(--soft);
-  color: var(--ink);
-}
-
-.radio-trigger-btn:hover:not(:disabled) .radio-icon {
-  color: var(--ink);
-}
-
-.radio-trigger-btn:active:not(:disabled) {
-  background: var(--soft);
-  opacity: 0.72;
-}
-
 .chapter-row {
   display: flex;
   align-items: center;
   gap: 0.2rem;
-  border-bottom: 1px solid var(--line);
-  border-left: 2px solid transparent;
+  padding: 0.125rem 0.25rem 0.125rem 0.35rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm, 10px);
+  transition: background var(--motion-duration) var(--motion-easing), border-color var(--motion-duration) var(--motion-easing);
+}
+
+.chapter-row:hover {
+  background: var(--surface-2);
 }
 
 .chapter-row.active,
 .chapter-row.is-looping {
-  border-left-color: var(--ink);
-}
-
-.chapter-row.active {
-  background: var(--soft);
+  background: var(--surface-2);
+  border-color: var(--border-strong);
 }
 
 .chapter-select {
@@ -1558,13 +1489,14 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 0.55rem;
-  min-height: 3rem;
-  padding: 0.45rem 0.4rem;
+  min-height: 2.75rem;
+  padding: 0.35rem 0.4rem;
   border: 0;
+  border-radius: 8px;
   background: transparent;
   color: var(--ink);
   font: inherit;
-  font-size: 0.83rem;
+  font-size: var(--text-meta, 0.8125rem);
   text-align: left;
   cursor: pointer;
 }
@@ -1573,31 +1505,27 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 
-.chapter-select:hover {
-  background: var(--soft);
-}
-
 .chapter-select:active {
-  opacity: 0.72;
+  opacity: 0.74;
 }
 
 .chapter-loop-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 2.5rem;
-  height: 2.5rem;
-  min-width: 2.5rem;
-  min-height: 2.5rem;
+  width: 2.25rem;
+  height: 2.25rem;
+  min-width: 2.25rem;
+  min-height: 2.25rem;
   padding: 0;
   border: 0;
-  border-radius: 0.25rem;
+  border-radius: var(--radius-pill, 999px);
   background: transparent;
   color: var(--muted);
-  opacity: 0.38;
+  opacity: 0.42;
   cursor: pointer;
   flex-shrink: 0;
-  transition: opacity var(--motion-duration, 150ms) var(--motion-easing, ease), color var(--motion-duration, 150ms) var(--motion-easing, ease);
+  transition: opacity var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing), background var(--motion-duration) var(--motion-easing);
 }
 
 .chapter-row:hover .chapter-loop-btn,
@@ -1609,11 +1537,11 @@ onBeforeUnmount(() => {
 .chapter-loop-btn:hover,
 .chapter-loop-btn.is-looping {
   color: var(--ink);
-  background: var(--soft);
+  background: var(--surface-hover);
 }
 
 .chapter-loop-btn:active {
-  opacity: 0.72;
+  opacity: 0.74;
 }
 
 .chapter-loop-btn svg {
@@ -1621,9 +1549,23 @@ onBeforeUnmount(() => {
   height: 0.92rem;
 }
 
+.sub-tab:focus-visible,
+.enqueue-season-btn:focus-visible,
+.clear-link:focus-visible,
+.reorder-toggle-btn:focus-visible,
+.list-filter-clear:focus-visible,
+.season-row:focus-visible,
+.list-row:focus-visible,
+.queue-select:focus-visible,
+.chapter-select:focus-visible,
+.chapter-loop-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
 @media (hover: none), (pointer: coarse) {
   .chapter-loop-btn {
-    opacity: 0.55;
+    opacity: 0.62;
   }
 
   .chapter-loop-btn.is-looping {
@@ -1632,13 +1574,9 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 380px) {
-  .sub-tabs {
-    gap: 0.65rem;
-  }
-
   .sub-tab {
-    flex: 1 1 auto;
-    font-size: 0.78rem;
+    padding: 0.25rem 0.4rem;
+    font-size: var(--text-micro, 0.75rem);
   }
 
   .sub-tab-count {
@@ -1646,13 +1584,12 @@ onBeforeUnmount(() => {
   }
 }
 
-@media (max-width: 600px) {
+@media (max-width: 600px), (pointer: coarse) {
   .sub-tab,
-  .radio-stop-btn,
-  .radio-trigger-btn,
   .reorder-toggle-btn,
-  .clear-link {
-    min-height: 2.75rem;
+  .clear-link,
+  .enqueue-season-btn {
+    min-height: 2.5rem;
   }
 
   .list-filter-input {
@@ -1661,22 +1598,17 @@ onBeforeUnmount(() => {
 
   .reorder-step-btn,
   .remove-btn,
-  .list-filter-clear {
+  .list-filter-clear,
+  .chapter-loop-btn {
     width: 2.75rem;
+    height: 2.75rem;
     min-width: 2.75rem;
     min-height: 2.75rem;
   }
 
   .season-row,
   .chapter-select {
-    min-height: 3.25rem;
-  }
-
-  .chapter-loop-btn {
-    width: 2.75rem;
-    height: 2.75rem;
-    min-width: 2.75rem;
-    min-height: 2.75rem;
+    min-height: 3.125rem;
   }
 }
 </style>

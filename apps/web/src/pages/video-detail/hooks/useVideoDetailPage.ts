@@ -1,4 +1,4 @@
-import { computed, getCurrentScope, onScopeDispose, ref, toValue, watch, type MaybeRefOrGetter } from 'vue'
+import { computed, getCurrentInstance, getCurrentScope, onBeforeUnmount, onDeactivated, onScopeDispose, ref, toValue, watch, type MaybeRefOrGetter } from 'vue'
 import type { NativeServices } from '@/services/NativeServices'
 import type {
   FavoriteTreeNode,
@@ -62,15 +62,41 @@ export function useVideoDetailPage(
   let tagsIntent = 0
   let disposed = false
   let autoplayAttempted = false
+  let createdSessionId: string | null = null
+  let historyHydratePromise: Promise<void> | null = null
+
+  function cancelPendingPlayback() {
+    loadIntent++
+    relatedIntent++
+    playIntent++
+    subtitlesIntent++
+    tagsIntent++
+    const hadInFlightPlay = Boolean(playPending.value)
+    autoplayAttempted = false
+    playPending.value = ''
+    playbackStarted.value = false
+    favoriteDialogOpen.value = false
+    const id = toValue(videoId)
+    const currentSession = playerStore.session
+    if (
+      currentSession &&
+      currentSession.videoId === id &&
+      (createdSessionId === currentSession.sessionId || hadInFlightPlay) &&
+      (playerStore.opening || !currentSession.playing)
+    ) {
+      playerStore.playbackIntent = false
+    }
+  }
+
+  if (getCurrentInstance()) {
+    onDeactivated(cancelPendingPlayback)
+    onBeforeUnmount(cancelPendingPlayback)
+  }
 
   if (getCurrentScope()) {
     onScopeDispose(() => {
       disposed = true
-      loadIntent++
-      relatedIntent++
-      playIntent++
-      subtitlesIntent++
-      tagsIntent++
+      cancelPendingPlayback()
     })
   }
 
@@ -111,10 +137,10 @@ export function useVideoDetailPage(
   )
 
   watch(
-    () => settingsStore.showResumePrompt,
+    () => settingsStore.settings.resumePlayback || settingsStore.showResumePrompt,
     (enabled) => {
       if (disposed || !enabled) return
-      hydrateHistoryIfNeeded()
+      void hydrateHistoryIfNeeded()
     },
   )
 
@@ -230,9 +256,16 @@ export function useVideoDetailPage(
     }
   }
 
-  function hydrateHistoryIfNeeded() {
-    if (!settingsStore.showResumePrompt || historyStore.loaded || typeof services.history?.list !== 'function') return
-    void services.history
+  function hydrateHistoryIfNeeded(): Promise<void> {
+    if (
+      (!settingsStore.settings.resumePlayback && !settingsStore.showResumePrompt)
+      || historyStore.loaded
+      || typeof services.history?.list !== 'function'
+    ) {
+      return Promise.resolve()
+    }
+    if (historyHydratePromise) return historyHydratePromise
+    const pending = services.history
       .list()
       .then((items) => {
         if (!disposed && !historyStore.loaded) {
@@ -240,6 +273,13 @@ export function useVideoDetailPage(
         }
       })
       .catch(() => undefined)
+      .finally(() => {
+        if (historyHydratePromise === pending) {
+          historyHydratePromise = null
+        }
+      })
+    historyHydratePromise = pending
+    return pending
   }
 
   async function load() {
@@ -259,7 +299,7 @@ export function useVideoDetailPage(
       deepLinkOverriddenVideoId.value = null
     }
     void loadRelated()
-    hydrateHistoryIfNeeded()
+    void hydrateHistoryIfNeeded()
     try {
       const result = await services.catalog.getVideo(id)
       if (disposed || intent !== loadIntent || id !== toValue(videoId)) return
@@ -304,12 +344,13 @@ export function useVideoDetailPage(
     message.value = ''
     try {
       const session = await services.playback.create({ videoId: id, partId }, detail.value ?? undefined)
-      if (disposed || intent !== playIntent || id !== toValue(videoId)) return
+      if (disposed || intent !== playIntent || id !== toValue(videoId) || playerStore.liveActive) return
       if (typeof startPositionMs === 'number' && Number.isFinite(startPositionMs) && startPositionMs > 0) {
         const maxStart = session.durationMs > 1_000 ? session.durationMs - 1_000 : session.durationMs
         session.positionMs = maxStart > 0 ? Math.min(Math.floor(startPositionMs), maxStart) : Math.floor(startPositionMs)
         deepLinkOverriddenVideoId.value = id
       }
+      createdSessionId = session.sessionId
       playerStore.replace(session)
       playbackStarted.value = true
       if (!queueStore.setCurrentByVideo(id, partId)) {
@@ -329,7 +370,7 @@ export function useVideoDetailPage(
   }
 
   async function autoplay() {
-    if (disposed || autoplayAttempted || playbackStarted.value || playPending.value || status.value !== 'ready') return
+    if (disposed || playerStore.liveActive || autoplayAttempted || playbackStarted.value || playPending.value || status.value !== 'ready') return
     const parts = detail.value?.parts ?? []
     const requestedPartId = toValue(preferredPartId)
     const rawPartNumber = toValue(deepLink?.preferredPartNumber)
@@ -375,7 +416,28 @@ export function useVideoDetailPage(
         queueStore.setCurrentByVideo(id)
       }
     } else {
-      await play(part.partId, startMs)
+      let targetPartId = part.partId
+      let targetStartMs = startMs
+      if (targetStartMs === null && !hasExplicitPart && settingsStore.settings.resumePlayback) {
+        const intentSnapshot = playIntent
+        if (!historyStore.loaded) {
+          await hydrateHistoryIfNeeded()
+          if (disposed || id !== toValue(videoId) || playIntent !== intentSnapshot) return
+        }
+        const progress = historyStore.getProgress(id)
+        if (progress && progress.positionMs > 5_000) {
+          const totalDurationMs = detail.value?.durationMs || 0
+          const nearEnd = totalDurationMs > 15_000 && progress.positionMs >= totalDurationMs - 5_000
+          if (!nearEnd) {
+            if (progress.partId && parts.some((candidate) => candidate.partId === progress.partId)) {
+              targetPartId = progress.partId
+            }
+            targetStartMs = progress.positionMs
+            dismissedResumeVideoId.value = id
+          }
+        }
+      }
+      await play(targetPartId, targetStartMs)
     }
     if (hasDeepLink && !disposed && id === toValue(videoId)) {
       deepLink?.onDeepLinkConsumed?.()
@@ -551,13 +613,7 @@ export function useVideoDetailPage(
         autoplayAttempted = false
         return autoplay()
       },
-      deactivate: () => {
-        playIntent++
-        autoplayAttempted = false
-        playPending.value = ''
-        playbackStarted.value = false
-        favoriteDialogOpen.value = false
-      },
+      deactivate: cancelPendingPlayback,
       resume: () => {
         if (playerStore.session?.videoId === toValue(videoId)) playbackStarted.value = true
       },

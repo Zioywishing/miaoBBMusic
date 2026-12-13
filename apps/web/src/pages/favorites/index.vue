@@ -147,7 +147,6 @@ onDeactivated(() => {
         @open-video="router.push(`/video/${$event}`)"
         @play-all="actions.playAll"
         @enqueue-all="actions.enqueueAll"
-        @export-m3u8="actions.exportM3u8"
         @export-json="actions.exportJson"
         @import-json="actions.importJson"
         @local-query-change="actions.setLocalQuery"
@@ -158,7 +157,6 @@ onDeactivated(() => {
       <CloudFavoritesView
         v-if="activeTab === 'cloud'"
         :model="cloud.vm.value"
-        :load-more-trigger="cloud.actions.setLoadMoreTrigger"
         @go-login="cloud.actions.goLogin"
         @reload-folders="cloud.actions.loadFolders(true)"
         @select-folder="cloud.actions.selectFolder"
@@ -197,7 +195,19 @@ onDeactivated(() => {
 </template>
 
 <style scoped>
-.favorites-shell { display: grid; gap: 1.5rem; align-content: start; }
-.favorites-tabs-bar { min-width: 0; }
-.favorites-tabs { width: 100%; }
+.favorites-shell {
+  display: grid;
+  gap: 1.25rem;
+  align-content: start;
+}
+
+.favorites-tabs-bar {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.favorites-tabs {
+  max-width: 100%;
+}
 </style>

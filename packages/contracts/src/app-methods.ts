@@ -11,7 +11,7 @@ import type { MediaStreamInfo, WebPlayerMethods } from './player'
 
 export type ThemeModeDto = 'system' | 'light' | 'dark'
 export type PlayModeDto = 'order' | 'single' | 'loop' | 'shuffle'
-export type FeedCategoryDto = 'rcmd' | 'popular' | 'weekly' | 'rank_music' | 'rank_cover' | 'music' | 'cover' | 'performance' | 'live'
+export type FeedCategoryDto = 'rcmd' | 'popular' | 'rank_anime' | 'rank_game' | 'rank_knowledge' | 'rank_tech' | 'music' | 'rank_life' | 'weekly' | 'rank_music' | 'rank_cover' | 'cover' | 'performance' | 'live'
 export type MobileNavPositionDto = 'auto' | 'bottom' | 'top'
 export type PreferredVideoQualityDto = 'auto' | '2160p' | '1080p60' | '1080p' | '720p' | '480p'
 export type PreferredAudioQualityDto = 'auto' | 'flac' | 'high' | 'standard'
@@ -52,6 +52,7 @@ export interface SettingsDto extends BaseSettingsDto {
   showCommentBadges?: boolean
   showResumePrompt?: boolean
   showFollowingNav?: boolean
+  showRankingNav?: boolean
   lastFeedCategory?: FeedCategoryDto
   mobileNavPosition?: MobileNavPositionDto
   preferredVideoQuality?: PreferredVideoQualityDto
@@ -82,6 +83,7 @@ export interface SettingsPatchDto extends BaseSettingsPatchDto {
   showCommentBadges?: boolean | null
   showResumePrompt?: boolean | null
   showFollowingNav?: boolean | null
+  showRankingNav?: boolean | null
   lastFeedCategory?: FeedCategoryDto | null
   mobileNavPosition?: MobileNavPositionDto | null
   preferredVideoQuality?: PreferredVideoQualityDto | null

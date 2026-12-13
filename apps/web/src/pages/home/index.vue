@@ -57,14 +57,6 @@ function onSelectCategory(category: FeedCategory) {
   }
 }
 
-function onExitChart() {
-  void actions.exitChartView()
-  if (route.query.category) {
-    const nextQuery = { ...route.query }
-    delete nextQuery.category
-    void router.replace({ query: nextQuery })
-  }
-}
 </script>
 <template>
   <PageFrame wide :ready="vm.status !== 'loading' || vm.videos.length > 0">
@@ -73,8 +65,6 @@ function onExitChart() {
       :refresh-handler="actions.refresh"
       :load-more-handler="actions.loadMore"
       @select-category="onSelectCategory"
-      @play-chart="actions.playChart"
-      @exit-chart="onExitChart"
       @refresh="actions.refresh"
       @load-more="actions.loadMore"
       @retry="actions.retry"

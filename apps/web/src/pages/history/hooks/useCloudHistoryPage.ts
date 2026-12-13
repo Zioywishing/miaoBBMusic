@@ -60,7 +60,6 @@ export function useCloudHistoryPage(services: NativeServices, navigate: (path: s
   const refreshing = ref(false)
   const removingId = ref('')
   const actionError = ref<string | null>(null)
-  const keyword = ref('')
 
   let inFlight = false
   let requestToken = 0
@@ -130,12 +129,6 @@ export function useCloudHistoryPage(services: NativeServices, navigate: (path: s
 
   const actions = {
     load: () => requestPage('initial'),
-    setKeyword(value: string) {
-      keyword.value = value
-    },
-    clearKeyword() {
-      keyword.value = ''
-    },
     refresh: () => requestPage('refresh'),
     loadMore: () => requestPage('append'),
     retry: () => requestPage(historyStore.cloudItems.length > 0 ? 'append' : 'refresh'),
@@ -198,20 +191,12 @@ export function useCloudHistoryPage(services: NativeServices, navigate: (path: s
 
   const vm = computed<CloudHistoryViewModel>(() => {
     const loggedIn = authStore.status === 'authenticated' && !historyStore.cloudAuthRequired
-    const query = keyword.value.trim().toLowerCase()
     const sorted = [...historyStore.cloudItems].sort(
       (a, b) => normalizeHistoryTimestampMs(b.watchedAt) - normalizeHistoryTimestampMs(a.watchedAt),
     )
-    const filtered = query
-      ? sorted.filter(
-          (item) =>
-            item.title.toLowerCase().includes(query) ||
-            item.authorName.toLowerCase().includes(query),
-        )
-      : sorted
 
     const groups: CloudHistoryGroupView[] = groupHistoryByDate(
-      filtered,
+      sorted,
       (item) => normalizeHistoryTimestampMs(item.watchedAt),
     ).map((group) => ({
       key: group.key,
@@ -241,8 +226,6 @@ export function useCloudHistoryPage(services: NativeServices, navigate: (path: s
     return {
       loggedIn,
       status: loggedIn ? historyStore.cloudStatus : 'idle',
-      keyword: keyword.value,
-      filteredCount: filtered.length,
       groups,
       totalCount: sorted.length,
       hasMore: historyStore.cloudHasMore,

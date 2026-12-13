@@ -5,7 +5,6 @@ import { afterEach, expect, it, vi } from 'vitest'
 import MiniPlayerBar from '@/components/media/MiniPlayerBar.vue'
 import LoopPanel from '@/components/player/LoopPanel.vue'
 import PlayerQueuePanel from '@/components/player/PlayerQueuePanel.vue'
-import PracticeStudioPanel from '@/components/player/PracticeStudioPanel.vue'
 import WatchQueuePanel from '@/components/video/WatchQueuePanel.vue'
 import PlayerView from '@/pages/player/components/PlayerView.vue'
 import { useWebPlayerPage } from '@/pages/player/hooks/useWebPlayerPage'
@@ -304,7 +303,7 @@ it('drills into Danmaku, Loop+Bookmarks, SleepTimer, Subtitles, Queue, and 6-spe
 
   // Subtitles & Lyrics panel
   await view.get('[aria-label="返回设置列表"]').trigger('click')
-  await view.get('[aria-label="字幕与歌词"]').trigger('click')
+  await view.get('[aria-label="字幕"]').trigger('click')
   await view.get('.cue-seek-btn').trigger('click')
   expect(view.emitted('seek')).toEqual([[8000]])
   await view.get('.cue-loop-btn').trigger('click')
@@ -579,7 +578,7 @@ it('renders pure Frame-05 minimalism by default: zero floating ?/纯听, zero da
   // Hub hides danmaku & subtitle rows by default while keeping 纯听省电模式 1-tap accessible
   await view.get('[aria-label="播放器设置"]').trigger('click')
   expect(view.find('[aria-label="弹幕设置"]').exists()).toBe(false)
-  expect(view.find('[aria-label="字幕与歌词"]').exists()).toBe(false)
+  expect(view.find('[aria-label="字幕"]').exists()).toBe(false)
   expect(view.find('[aria-label="纯听省电模式"]').exists()).toBe(true)
 
   // Toggling showDanmaku & showSubtitles ON dynamically restores controls and Hub rows
@@ -587,7 +586,7 @@ it('renders pure Frame-05 minimalism by default: zero floating ?/纯听, zero da
   expect(view.find('[aria-label="开关弹幕"]').exists()).toBe(true)
   expect(view.find('[aria-label="开关字幕"]').exists()).toBe(true)
   expect(view.find('[aria-label="弹幕设置"]').exists()).toBe(true)
-  expect(view.find('[aria-label="字幕与歌词"]').exists()).toBe(true)
+  expect(view.find('[aria-label="字幕"]').exists()).toBe(true)
 
   view.unmount()
 })
@@ -763,12 +762,11 @@ it('renders ugc_season section switcher and episodes inside PlayerQueuePanel whi
   view.unmount()
 })
 
-it('renders Similar Radio controls inside PlayerQueuePanel and inline · 电台 indicator in MiniPlayerBar (Sprint 6)', async () => {
+it('omits Similar Radio controls in PlayerQueuePanel and · 电台 badge in MiniPlayerBar while keeping neutral copy (CUT-12 & REF-04)', async () => {
   const view = mount(PlayerView, {
     props: {
       ...props,
       embedded: true,
-      radioActive: false,
       queueItems: [
         { videoId: 'video-1', partId: 'part-1', title: '晴天 Live', authorName: '深夜现场', durationMs: 180_000 },
       ],
@@ -778,19 +776,13 @@ it('renders Similar Radio controls inside PlayerQueuePanel and inline · 电台 
   })
 
   await view.get('[aria-label="播放器设置"]').trigger('click')
+  // CUT-04: no redundant 扩展与工具 wrapper row
+  expect(view.find('button[aria-label="扩展与工具"]').exists()).toBe(false)
   await view.get('[aria-label="播放队列"]').trigger('click')
-  expect(view.find('[aria-label="开启相似电台"]').exists()).toBe(true)
-  await view.get('[aria-label="开启相似电台"]').trigger('click')
-  expect(view.emitted('startRadio')).toHaveLength(1)
-
-  await view.setProps({ radioActive: true })
-  expect(view.find('[data-testid="player-radio-banner"]').exists()).toBe(true)
-  expect(view.get('[data-testid="player-radio-banner"]').text()).toContain('相似电台 · 自动续播相关推荐')
-  await view.get('[aria-label="退出电台"]').trigger('click')
-  expect(view.emitted('stopRadio')).toHaveLength(1)
+  expect(view.find('[aria-label="开启相似电台"]').exists()).toBe(false)
+  expect(view.find('[data-testid="player-radio-banner"]').exists()).toBe(false)
   view.unmount()
 
-  // UXO #4: MiniPlayerBar shows plain inline · 电台 beside author
   const mini = mount(MiniPlayerBar, {
     props: {
       session: {
@@ -798,18 +790,19 @@ it('renders Similar Radio controls inside PlayerQueuePanel and inline · 电台 
         videoId: 'video-1',
         partId: 'part-1',
         title: '深夜木吉他独奏',
-        authorName: '很长的音乐现场创作者名字测试截断效果',
+        authorName: '创作者测试',
         durationMs: 180_000,
         positionMs: 42_000,
         playing: true,
         quality: 80,
       },
-      radioActive: true,
+      canNext: true,
       sleepTimerMode: 'countdown',
       sleepTimerFormatted: '14:52',
     },
   })
-  expect(mini.find('.mini-radio-meta').text()).toBe('· 电台')
+  expect(mini.find('.mini-radio-meta').exists()).toBe(false)
+  expect(mini.find('[aria-label="下一个"]').exists()).toBe(true)
   expect(mini.find('.mini-sleep-meta').text()).toContain('14:52')
   mini.unmount()
 })
@@ -986,49 +979,16 @@ it('renders dormant restored MiniPlayerBar without sleep button and forwards @mo
   proto.close = origClose
 })
 
-it('renders SubtitleLyricsPanel quick-search inside PracticeStudioPanel and PlayerView subtitles drawer with 2-stage Escape (Sprint 7 S7-UXO-1 & Blocker #1)', async () => {
+it('renders SubtitleLyricsPanel quick-search inside PlayerView subtitles drawer with 2-stage Escape (Sprint 7 S7-UXO-1 & Blocker #1)', async () => {
   const cues20 = Array.from({ length: 20 }, (_, i) => ({
     index: i,
     fromMs: (i + 1) * 3_000,
     toMs: (i + 1) * 3_000 + 2_500,
-    text: i % 5 === 0 ? `星光照亮第 ${i + 1} 句` : `普通歌词行 ${i + 1}`,
+    text: i % 5 === 0 ? `星光照亮第 ${i + 1} 句` : `普通字幕行 ${i + 1}`,
   }))
   const tracks = [
     { id: 'tr-zh', lan: 'zh-CN', lanDoc: '中文', isAi: false, subtitleUrl: 'https://mock/zh.json' },
   ]
-
-  // 1. PracticeStudioPanel lyrics tab: 0 DOM when cues < 15; live search when >= 15
-  const studio = mount(PracticeStudioPanel, {
-    props: {
-      modelValue: 'lyrics',
-      showSubtitles: true,
-      loopA: null,
-      loopB: null,
-      loopCount: 0,
-      positionMs: 3_500,
-      durationMs: 120_000,
-      rate: 1,
-      subtitleTracks: tracks,
-      subtitleCues: cues20.slice(0, 14),
-      subtitleActiveTrackId: 'tr-zh',
-      subtitleStatus: 'ready',
-      subtitleCuesStatus: 'ready',
-      subtitleEnabled: true,
-      activeCueIndex: 0,
-    },
-  })
-  expect(studio.find('[data-testid="lyrics-search-row"]').exists()).toBe(false)
-
-  await studio.setProps({ subtitleCues: cues20 })
-  expect(studio.find('[data-testid="lyrics-search-row"]').exists()).toBe(true)
-  await studio.get('[data-testid="lyrics-search-input"]').setValue('星光')
-  expect(studio.get('[data-testid="lyrics-match-count"]').text()).toBe('4/20')
-  expect(studio.findAll('.is-match')).toHaveLength(4)
-  await studio.get('.cue-seek-btn').trigger('click')
-  expect(studio.emitted('seek')?.[0]).toEqual([3_000])
-  await studio.get('.cue-loop-btn').trigger('click')
-  expect(studio.emitted('toggleCueLoop')?.[0]?.[0]).toMatchObject({ index: 0 })
-  studio.unmount()
 
   // 2. PlayerView sidebar === subtitles: 1st Escape clears query without closing drawer; 2nd Escape closes drawer
   const view = mount(PlayerView, {
@@ -1049,7 +1009,7 @@ it('renders SubtitleLyricsPanel quick-search inside PracticeStudioPanel and Play
   })
 
   await view.get('[aria-label="播放器设置"]').trigger('click')
-  await view.get('[aria-label="字幕与歌词"]').trigger('click')
+  await view.get('[aria-label="字幕"]').trigger('click')
   expect(view.find('aside.plugin-panel').exists()).toBe(true)
   expect(view.find('[data-testid="lyrics-search-row"]').exists()).toBe(true)
 
@@ -1251,9 +1211,12 @@ it('gates SleepTimerPanel end-of-queue by queueLength in PlayerView and determin
     playing: true,
     quality: 80,
   })
-  queueStore.startRadio(
-    { videoId: 'BV1t1', partId: 'p1', title: 'Track 1', authorName: 'UP', durationMs: 60_000 },
-    [{ videoId: 'BV1t2', partId: 'p2', title: 'Track 2', authorName: 'UP', durationMs: 60_000 }],
+  queueStore.setQueue(
+    [
+      { videoId: 'BV1t1', partId: 'p1', title: 'Track 1', authorName: 'UP', durationMs: 60_000 },
+      { videoId: 'BV1t2', partId: 'p2', title: 'Track 2', authorName: 'UP', durationMs: 60_000 },
+    ],
+    0,
   )
   queueStore.setPlayMode('loop')
   queueStore.setAutoNext(false)
@@ -1340,5 +1303,33 @@ it('gates SleepTimerPanel end-of-queue by queueLength in PlayerView and determin
   } finally {
     host.unmount()
     vi.useRealTimers()
+  }
+})
+
+it('does not hijack Space on focused Hub/control buttons, shifts HUD toast with has-sidebar, and wires ? shortcut (UX1-06, UX1-08, UX1-09)', async () => {
+  const openShortcutsSpy = vi.fn()
+  window.addEventListener('miaomusic:open-shortcuts', openShortcutsSpy)
+  const view = mount(PlayerView, {
+    props: { ...props, embedded: true, fullscreen: false },
+    global: { stubs: { WebVideoSurface: true } },
+    attachTo: document.body,
+  })
+  try {
+    // Space on a focused player control button must NOT hijack VOD toggle
+    await view.get('[aria-label="静音"]').trigger('keydown', { key: ' ' })
+    expect(view.emitted('toggle')).toBeUndefined()
+
+    // Opening Hub adds has-sidebar (for HUD toast shift) and Space on a Hub row must NOT hijack VOD toggle
+    await view.get('[aria-label="播放器设置"]').trigger('click')
+    expect(view.classes()).toContain('has-sidebar')
+    await view.get('[aria-label="分辨率"]').trigger('keydown', { key: ' ' })
+    expect(view.emitted('toggle')).toBeUndefined()
+
+    // Pressing ? dispatches miaomusic:open-shortcuts
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: '?', shiftKey: true, bubbles: true, cancelable: true }))
+    expect(openShortcutsSpy).toHaveBeenCalledTimes(1)
+  } finally {
+    window.removeEventListener('miaomusic:open-shortcuts', openShortcutsSpy)
+    view.unmount()
   }
 })

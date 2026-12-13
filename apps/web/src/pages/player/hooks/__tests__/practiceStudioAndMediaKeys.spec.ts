@@ -5,7 +5,6 @@ import { createPinia, setActivePinia } from 'pinia'
 import { defineComponent, h } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
-import PracticeStudioPanel from '@/components/player/PracticeStudioPanel.vue'
 import { useHomePage } from '@/pages/home/hooks/useHomePage'
 import PlayerView from '@/pages/player/components/PlayerView.vue'
 import { useWebPlayerPage } from '@/pages/player/hooks/useWebPlayerPage'
@@ -56,49 +55,6 @@ afterEach(() => {
 })
 
 describe('Sprint 5 Dev 3: Plugin-Agnostic Practice Studio, Desktop PiP, Media Keys & Page Polish', () => {
-  it('renders plugin-agnostic PracticeStudioPanel tabs (plugins|loop|lyrics|sleep) and hides lyrics when showSubtitles is false (Law 1 & Law 5)', async () => {
-    const view = mount(PracticeStudioPanel, {
-      props: {
-        modelValue: 'plugins',
-        showSubtitles: false,
-        activePluginCount: 1,
-        loopA: 10_000,
-        loopB: 25_000,
-        loopCount: 2,
-        positionMs: 15_000,
-        durationMs: 180_000,
-        rate: 1,
-        sleepMode: 'countdown',
-        sleepPreset: 15,
-        sleepFormattedRemaining: '14:50',
-      },
-      slots: {
-        plugins: '<div data-testid="dynamic-plugin-list">人声分离 · 均衡器与声场</div>',
-      },
-    })
-
-    // Strictly plugin-agnostic: NO hardcoded EQ tab, hides 歌词 when showSubtitles === false
-    const tabsOff = view.findAll('[role="tab"]').map((el) => el.text())
-    expect(tabsOff).toEqual(['插件', '循环', '定时'])
-    expect(view.text()).toContain('人声分离 · 均衡器与声场')
-    expect(view.find('[data-studio-tab="plugins"] .tab-dot').exists()).toBe(true)
-    expect(view.find('[data-studio-tab="loop"] .tab-dot').exists()).toBe(true)
-    expect(view.find('[data-studio-tab="sleep"] .tab-dot').exists()).toBe(true)
-
-    // Turning showSubtitles ON dynamically reveals 歌词 as the 4th symmetrical 2-char tab
-    await view.setProps({ showSubtitles: true, subtitleEnabled: true, subtitleActiveTrackId: 'zh' })
-    const tabsOn = view.findAll('[role="tab"]').map((el) => el.text())
-    expect(tabsOn).toEqual(['插件', '循环', '歌词', '定时'])
-    await view.get('[data-studio-tab="lyrics"]').trigger('click')
-    expect(view.emitted('update:modelValue')?.[0]).toEqual(['lyrics'])
-
-    // Turning showSubtitles back OFF while on lyrics falls back cleanly to plugins
-    await view.setProps({ modelValue: 'lyrics', showSubtitles: false })
-    expect(view.emitted('update:modelValue')?.slice(-1)[0]).toEqual(['plugins'])
-
-    view.unmount()
-  })
-
   it('keeps A/B/X/ArrowLeft/ArrowRight shortcuts unblocked inside .plugin-panel (UXO #6), enables fullscreen Split-View, and renders dark-anchored A-B capsule (UXO #7)', async () => {
     const view = mount(PlayerView, {
       props: {
@@ -116,15 +72,14 @@ describe('Sprint 5 Dev 3: Plugin-Agnostic Practice Studio, Desktop PiP, Media Ke
       attachTo: document.body,
     })
 
-    // Dark-anchored stage A-B capsule renders with clear button & opens PracticeStudioPanel on 'loop'
+    // Dark-anchored stage A-B capsule renders with clear button & opens LoopPanel directly (CUT-04)
     const abPill = view.get('.ab-stage-pill')
     expect(abPill.classes()).toContain('is-fullscreen-pill')
     expect(abPill.text()).toContain('A-B')
     expect(abPill.text()).toContain('×3')
     await view.get('[aria-label="管理区间循环"]').trigger('click')
-    expect(view.get('[role="dialog"]').attributes('aria-label')).toBe('扩展与工具')
+    expect(view.get('[role="dialog"]').attributes('aria-label')).toBe('区间循环与书签')
     expect(view.classes()).toContain('has-split-panel')
-    expect(view.emitted('updateStudioTab')?.slice(-1)[0]).toEqual(['loop'])
 
     // UXO Amendment #6: dispatch A/B/X/ArrowLeft/ArrowRight directly INSIDE aside.plugin-panel
     const insideButton = view.get('aside.plugin-panel button')
@@ -311,7 +266,7 @@ describe('Sprint 5 Dev 3: Plugin-Agnostic Practice Studio, Desktop PiP, Media Ke
       expect(mediaSessionMock.metadata).toMatchObject({
         title: '晴天',
         artist: '周杰伦',
-        album: 'MiaoMusic',
+        album: 'MiaoBili',
         artwork: [{ src: 'https://example.com/cover.jpg' }],
       })
       expect(handlers.get('play')).toBeTypeOf('function')
@@ -382,10 +337,10 @@ describe('Sprint 5 Dev 3: Plugin-Agnostic Practice Studio, Desktop PiP, Media Ke
     expect(homeWithCats.vm.value.activeCategory).toBe('music')
 
     // Switching category persists via services.settings.update (persisted via SQLite settings)
-    await homeWithCats.actions.selectCategory('live')
-    expect(homeWithCats.vm.value.activeCategory).toBe('live')
-    expect(settingsStore.settings.lastFeedCategory).toBe('live')
-    expect(updateSpy).toHaveBeenCalledWith({ lastFeedCategory: 'live' })
+    await homeWithCats.actions.selectCategory('popular')
+    expect(homeWithCats.vm.value.activeCategory).toBe('popular')
+    expect(settingsStore.settings.lastFeedCategory).toBe('popular')
+    expect(updateSpy).toHaveBeenCalledWith({ lastFeedCategory: 'popular' })
 
     // SpacePage formats pubdateLabel and hides repeated UP author name on VideoTile
     const spacePage = useSpacePage(services, '10001', vi.fn())

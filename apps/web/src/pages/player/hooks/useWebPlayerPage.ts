@@ -24,7 +24,6 @@ import { useSleepTimerStore, type SleepTimerPreset } from '@/stores/sleepTimer'
 import { findActiveCueIndex, pickPreferredTrack, useSubtitlesStore } from '@/stores/subtitles'
 import {
   AppError,
-  type PracticeStudioTab,
   type PreferredAudioQuality,
   type PreferredVideoQuality,
   type VideoCardModel,
@@ -255,7 +254,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     systemMedia.metadata = new MediaMetadata({
       title: session.title,
       artist: session.authorName,
-      album: 'MiaoMusic',
+      album: 'MiaoBili',
       artwork: poster ? [{ src: poster }] : [],
     })
   }
@@ -712,93 +711,6 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     }
   }
 
-  let radioRefilling = false
-  let lastRadioRefillAnchor = ''
-
-  function toRadioQueueItem(card: VideoCardModel): QueueItem {
-    return {
-      videoId: card.videoId,
-      partId: '',
-      title: card.title,
-      authorName: card.authorName,
-      authorId: card.authorId ?? null,
-      coverId: card.coverId,
-      durationMs: card.durationMs,
-    }
-  }
-
-  async function refillRadioIfNeeded(force = false) {
-    if (!mounted || !queueStore.radioActive || radioRefilling) return
-    if (sleepTimerStore.mode === 'end-of-queue') return
-    if (typeof services.catalog?.related !== 'function') return
-    const remaining =
-      queueStore.currentIndex >= 0
-        ? Math.max(0, queueStore.items.length - 1 - queueStore.currentIndex)
-        : queueStore.items.length
-    if (!force && remaining > 2) return
-
-    const anchorItem = queueStore.items[queueStore.items.length - 1] ?? queueStore.currentItem
-    const anchorVideoId = anchorItem?.videoId || store.session?.videoId || ''
-    if (!anchorVideoId) return
-
-    const refillKey = `${anchorVideoId}:${queueStore.items.length}`
-    if (!force && lastRadioRefillAnchor === refillKey) return
-
-    radioRefilling = true
-    lastRadioRefillAnchor = refillKey
-    try {
-      const related = await services.catalog.related(anchorVideoId)
-      if (!mounted || !queueStore.radioActive) return
-      const added = queueStore.appendRadioItems(related.map(toRadioQueueItem))
-      if (added > 0) {
-        lastRadioRefillAnchor = ''
-      }
-    } catch {
-      // Silent refill failure: never interrupt playback
-    } finally {
-      radioRefilling = false
-    }
-  }
-
-  async function startSimilarRadio() {
-    const session = store.session
-    const currentQueue = queueStore.currentItem
-    const seedVideoId = session?.videoId || currentQueue?.videoId || ''
-    if (!seedVideoId) return
-
-    const seedItem: QueueItem = {
-      videoId: seedVideoId,
-      partId: session?.partId || currentQueue?.partId || '',
-      title: session?.title || currentQueue?.title || seedVideoId,
-      authorName: session?.authorName || currentQueue?.authorName || '',
-      authorId: store.videoContext?.detail?.authorId ?? currentQueue?.authorId ?? null,
-      coverId:
-        (store.videoContext?.videoId === seedVideoId ? store.videoContext.posterUrl : undefined) ??
-        currentQueue?.coverId,
-      durationMs: session?.durationMs || currentQueue?.durationMs || 0,
-    }
-
-    let related: VideoCardModel[] = []
-    if (typeof services.catalog?.related === 'function') {
-      try {
-        related = await services.catalog.related(seedVideoId)
-      } catch {
-        related = []
-      }
-    }
-    if (!mounted) return
-
-    lastRadioRefillAnchor = ''
-    queueStore.startRadio(seedItem, related.map(toRadioQueueItem))
-    showHudToast('相似电台已开启')
-  }
-
-  function stopSimilarRadio() {
-    if (!queueStore.radioActive) return
-    queueStore.stopRadio()
-    lastRadioRefillAnchor = ''
-    showHudToast('已退出相似电台')
-  }
 
   function clearLoopState(toast = true) {
     loopA.value = null
@@ -1067,7 +979,8 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     cancelAutoNext()
     clearTimeout(poll)
     opening.value = true
-    wanted.value = store.playbackIntent
+    store.syncRuntime({ opening: true })
+    wanted.value = store.playbackIntent && !store.liveActive
     message.value = ''
     snapshot.value = undefined
     if (queueStore.items.length > 0) {
@@ -1096,16 +1009,28 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
         acknowledged = await services.player.seek(appliedPosition)
         accept(acknowledged)
       }
-      while (mounted && current === generation && acknowledged.desired !== (wanted.value ? 'playing' : 'paused')) {
-        acknowledged = await (wanted.value ? services.player.play() : services.player.pause())
+      const shouldPlay = () => wanted.value && store.playbackIntent && !store.liveActive
+      if (!shouldPlay()) {
+        wanted.value = false
+        store.playbackIntent = false
+      }
+      while (mounted && current === generation && acknowledged.desired !== (shouldPlay() ? 'playing' : 'paused')) {
+        const targetPlay = shouldPlay()
+        acknowledged = await (targetPlay ? services.player.play() : services.player.pause())
         accept(acknowledged)
+        if (!shouldPlay()) {
+          wanted.value = false
+          store.playbackIntent = false
+        }
       }
       if (current !== generation) return
       opening.value = false
+      store.syncRuntime({ opening: false })
       void observe(current)
     } catch (error) {
       if (current === generation) {
         opening.value = false
+        store.syncRuntime({ opening: false })
         void report(error)
       }
     }
@@ -1160,6 +1085,11 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   const actions = {
     togglePlayback() {
       cancelAutoNext()
+      if (store.liveActive && !wanted.value) {
+        wanted.value = false
+        store.playbackIntent = false
+        return
+      }
       wanted.value = !wanted.value
       store.playbackIntent = wanted.value
       if (!wanted.value) {
@@ -1609,7 +1539,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       try {
         const picked = await openTextFile(services, {
           accept: '.lrc,.srt,text/plain',
-          filters: [{ name: '歌词文件', extensions: ['lrc', 'srt'] }],
+          filters: [{ name: '字幕文件', extensions: ['lrc', 'srt'] }],
           maxBytes: MAX_SUBTITLE_FILE_BYTES,
           tooLargeCode: 'SUBTITLE_TOO_LARGE',
           tooLargeMessage: '字幕文件不能超过 1 MB',
@@ -1620,8 +1550,8 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
           picked.filename,
           currentDurationMs() > 0 ? currentDurationMs() : undefined,
         )
-        const fallbackLabel = (picked.filename ?? '外挂歌词').replace(/\.(lrc|srt|txt)$/i, '').trim()
-        const label = parsed.title?.trim() || fallbackLabel || '外挂歌词'
+        const fallbackLabel = (picked.filename ?? '外挂字幕').replace(/\.(lrc|srt|txt)$/i, '').trim()
+        const label = parsed.title?.trim() || fallbackLabel || '外挂字幕'
         const saved = await services.subtitles.saveLocal({
           videoId: session.videoId,
           partId: session.partId || undefined,
@@ -1632,12 +1562,12 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
         })
         subtitlesActive.value = true
         subtitlesStore.setLocalLyrics(saved, { activate: true })
-        showHudToast(`已导入本地歌词：${saved.label}`)
+        showHudToast(`已导入本地字幕：${saved.label}`)
       } catch (caught) {
         if (caught instanceof SubtitleParseError || caught instanceof AppError) {
           localLyricsError.value = caught.message
         } else {
-          localLyricsError.value = '无法解析歌词文件，请检查 UTF-8 .lrc / .srt 格式'
+          localLyricsError.value = '无法解析字幕文件，请检查 UTF-8 .srt / .lrc 格式'
         }
       }
     },
@@ -1658,10 +1588,10 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
           suggestedName: `${safeName}.lrc`,
           content,
           mimeType: 'text/plain;charset=utf-8',
-          filters: [{ name: 'LRC 歌词', extensions: ['lrc'] }],
+          filters: [{ name: '字幕文件', extensions: ['lrc'] }],
         })
         if (res.saved && !res.canceled) {
-          showHudToast('已导出 .lrc 歌词')
+          showHudToast('已导出字幕')
         }
       } catch {
         localLyricsError.value = '导出 .lrc 失败，请重试'
@@ -1681,9 +1611,9 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
         if (fallbackTrack && subtitlesStore.cuesStatus === 'idle') {
           void loadSubtitleCues(fallbackTrack)
         }
-        showHudToast('已移除本地歌词')
+        showHudToast('已移除本地字幕')
       } catch {
-        localLyricsError.value = '移除本地歌词失败，请重试'
+        localLyricsError.value = '移除本地字幕失败，请重试'
       }
     },
     retrySubtitles() {
@@ -1744,8 +1674,6 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     clearQueue() {
       queueStore.clear()
     },
-    startSimilarRadio,
-    stopSimilarRadio,
     cyclePlayMode() {
       const mode = queueStore.cyclePlayMode()
       settingsStore.patch({ playMode: mode })
@@ -1930,9 +1858,6 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
         store.expanded = false
       }
     },
-    setStudioTab(tab: PracticeStudioTab) {
-      store.setLastStudioTab(tab)
-    },
     setAspectRatio(next: VideoAspectRatio) {
       aspectRatio.value = next
     },
@@ -2024,6 +1949,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     if (command === 'toggle') {
       actions.togglePlayback()
     } else if (command === 'play') {
+      if (store.liveActive) return
       cancelAutoNext()
       wanted.value = true
       store.playbackIntent = true
@@ -2116,6 +2042,35 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       .then(() => bind())
       .catch(report)
   })
+
+  watch(
+    () => store.playbackIntent,
+    (next) => {
+      if (wanted.value === next) return
+      wanted.value = next
+      if (!next) {
+        cancelAutoNext()
+        actions.setBoostRate(false)
+        if (mounted && !opening.value && snapshot.value?.desired === 'playing') {
+          void action(() => services.player.pause())
+        }
+      }
+    },
+  )
+
+  watch(
+    () => store.liveActive,
+    (active) => {
+      if (!active) return
+      cancelAutoNext()
+      actions.setBoostRate(false)
+      wanted.value = false
+      store.playbackIntent = false
+      if (mounted && !opening.value && snapshot.value?.desired === 'playing') {
+        void action(() => services.player.pause())
+      }
+    },
+  )
 
   watch(() => store.session?.sessionId, () => {
     actions.setBoostRate(false)
@@ -2336,6 +2291,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
         : null,
     )
     store.syncRuntime({
+      opening: opening.value,
       buffering: playbackBuffering.value,
       playbackError: message.value,
       loopActive: loopA.value !== null && loopB.value !== null,
@@ -2376,18 +2332,6 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     void services.player.stop().finally(() => services.player.detachVideo()).catch(() => {})
   })
 
-  watch(
-    () => [queueStore.radioActive, queueStore.currentIndex, queueStore.items.length, store.session?.videoId] as const,
-    ([active]) => {
-      if (!active) {
-        lastRadioRefillAnchor = ''
-        return
-      }
-      void refillRadioIfNeeded()
-    },
-    { immediate: true },
-  )
-
   return {
     actions,
     vm: computed(() => ({
@@ -2414,7 +2358,6 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       fullscreen: store.expanded,
       desktopMiniMode: store.desktopMiniMode,
       desktopMiniSupported: appStore.platform === 'desktop',
-      lastStudioTab: store.lastStudioTab,
       qualityPending: opening.value,
       playbackBuffering: playbackBuffering.value,
       waitReason: snapshot.value?.waitReason ?? undefined,
@@ -2453,7 +2396,6 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       currentQueueIndex: queueStore.currentIndex,
       playMode: queueStore.playMode,
       autoNext: queueStore.autoNext,
-      radioActive: queueStore.radioActive,
       autoNextTarget: autoNextTarget.value,
       autoNextSeconds: autoNextSeconds.value,
       canPrev: canPrev.value,
@@ -2461,7 +2403,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       hudToast: hudToast.value,
       audioFocusMode: store.audioFocusMode,
       activePluginCount: nodes.value.length,
-      vocalActive: nodes.value.some((n) => n.pluginId === 'org.miaobb.separation'),
+      vocalActive: nodes.value.length > 0,
       subtitleTracks: subtitlesStore.tracks,
       subtitleCues: subtitlesStore.cues,
       subtitleActiveTrackId: subtitlesStore.activeTrackId,

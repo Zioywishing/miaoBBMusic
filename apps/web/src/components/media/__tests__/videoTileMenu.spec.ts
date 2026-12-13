@@ -171,15 +171,15 @@ describe('Singleton VideoTileContextMenu + VideoTile', () => {
 
       const triggers = wrapper.findAll('.tile-menu-btn')
 
-      // 1. 下一首播放 -> calls queueStore.insertNext right after currentIndex (index 1)
+      // 1. 下一个播放 -> calls queueStore.insertNext right after currentIndex (index 1)
       await triggers[0]!.trigger('click')
       await flushPromises()
       const playNextBtn = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'))
-        .find((el) => el.textContent?.includes('下一首播放'))!
+        .find((el) => el.textContent?.includes('下一个播放'))!
       playNextBtn.click()
       await flushPromises()
       expect(queueStore.items.map((i) => i.videoId)).toEqual(['current-0', 'video-1', 'later-9'])
-      expect(document.body.querySelector('[data-testid="tile-menu-toast"]')?.textContent).toContain('已设为下一首播放')
+      expect(document.body.querySelector('[data-testid="tile-menu-toast"]')?.textContent).toContain('已设为下一个播放')
 
       // 2. 加入播放队列 -> appends to tail
       await triggers[1]!.trigger('click')

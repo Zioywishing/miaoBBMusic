@@ -163,30 +163,6 @@ export function useFavoritesPage(
       queueStore.enqueueAll(items)
       notice.value = `已加入 ${items.length} 个视频到播放队列`
     },
-    async exportM3u8() {
-      if (pending.value) return
-      pending.value = 'export-m3u8'
-      message.value = ''
-      notice.value = ''
-      try {
-        const result = await services.library.exportM3u8(selectedNodeId.value)
-        const saved = await saveTextFile(services, {
-          suggestedName: result.filename,
-          content: result.content,
-          mimeType: result.mimeType,
-          filters: [{ name: 'M3U8 歌单', extensions: ['m3u8'] }],
-        })
-        if (saved.saved) {
-          notice.value = `已导出 ${result.count} 个视频到 ${result.filename}`
-        }
-      } catch (error) {
-        message.value = error instanceof AppError && error.message !== error.code
-          ? error.message
-          : '导出 M3U8 歌单失败，请重试。'
-      } finally {
-        pending.value = ''
-      }
-    },
     async exportJson() {
       if (pending.value) return
       pending.value = 'export-json'
@@ -198,7 +174,7 @@ export function useFavoritesPage(
           suggestedName: result.filename,
           content: result.content,
           mimeType: result.mimeType,
-          filters: [{ name: 'MiaoMusic 备份', extensions: ['json'] }],
+          filters: [{ name: 'MiaoBili 备份', extensions: ['json'] }],
         })
         if (saved.saved) {
           notice.value = `已导出备份（${result.stats.folders} 个收藏夹、${result.stats.videos} 个视频、${result.stats.bookmarks} 条书签）`
@@ -218,8 +194,8 @@ export function useFavoritesPage(
       notice.value = ''
       try {
         const file = await openTextFile(services, {
-          accept: '.json,.miaomusic.json,application/json',
-          filters: [{ name: 'MiaoMusic 备份', extensions: ['json'] }],
+          accept: '.json,.miaobili.json,.miaomusic.json,application/json',
+          filters: [{ name: 'MiaoBili 备份', extensions: ['json'] }],
         })
         if (file.canceled || file.content === undefined) return
         const result = await services.library.importJson({ content: file.content, mode: 'merge' })
@@ -227,7 +203,7 @@ export function useFavoritesPage(
         notice.value = `已导入 ${result.importedFolders} 个收藏夹、${result.importedVideos} 个视频、${result.importedBookmarks} 条片段书签${dupPart}`
       } catch (error) {
         if (error instanceof AppError && error.code === 'INVALID_BACKUP_FORMAT') {
-          message.value = '备份文件格式无效，请选择 MiaoMusic 导出的 JSON 备份文件。'
+          message.value = '备份文件格式无效，请选择 MiaoBili 导出的 JSON 备份文件。'
         } else if (error instanceof AppError && error.code === 'BACKUP_TOO_LARGE') {
           message.value = '备份文件超过 5 MB 限制，无法导入。'
         } else {

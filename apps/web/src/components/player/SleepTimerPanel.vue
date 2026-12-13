@@ -75,7 +75,7 @@ const visiblePresets = computed(() => {
 <style scoped>
 .sleep-timer-panel {
   display: grid;
-  gap: 0.25rem;
+  gap: 0.75rem;
   color: var(--ink);
 }
 
@@ -84,41 +84,46 @@ const visiblePresets = computed(() => {
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
-  padding: 0.35rem 0 0.75rem;
-  border-bottom: 1px solid var(--line);
+  padding: 0.55rem 0.75rem 0.55rem 0.875rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-2);
 }
 
 .sleep-status-text {
-  font-size: 0.82rem;
+  font-size: var(--text-meta, 0.8125rem);
+  font-weight: 500;
   color: var(--ink);
   font-variant-numeric: tabular-nums;
 }
 
 .sleep-cancel-btn {
-  min-height: 2.5rem;
-  padding: 0.25rem 0.5rem;
-  border: 0;
-  border-radius: var(--ui-radius, 0.25rem);
-  background: transparent;
-  color: var(--muted);
+  min-height: 2rem;
+  padding: 0.2rem 0.75rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-1);
+  color: var(--ink);
   font: inherit;
-  font-size: 0.78rem;
+  font-size: var(--text-micro, 0.75rem);
+  font-weight: 500;
   cursor: pointer;
   flex-shrink: 0;
+  transition: background var(--motion-duration) var(--motion-easing), border-color var(--motion-duration) var(--motion-easing);
 }
 
 .sleep-cancel-btn:hover {
-  background: var(--soft);
-  color: var(--ink);
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
 }
 
 .sleep-cancel-btn:active:not(:disabled) {
-  background: var(--soft);
   opacity: 0.78;
 }
 
 .sleep-option-list {
   display: grid;
+  gap: 0.25rem;
 }
 
 .sleep-option {
@@ -127,30 +132,35 @@ const visiblePresets = computed(() => {
   justify-content: space-between;
   gap: 0.75rem;
   width: 100%;
-  min-height: 3rem;
-  padding: 0.5rem 0.25rem;
-  border: 0;
-  border-bottom: 1px solid var(--line);
-  border-radius: 0;
+  min-height: 2.875rem;
+  padding: 0.55rem 0.875rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm, 10px);
   background: transparent;
-  color: var(--muted);
+  color: var(--ink-secondary);
   font: inherit;
-  font-size: 0.85rem;
+  font-size: var(--text-body, 0.875rem);
   text-align: left;
   cursor: pointer;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    border-color var(--motion-duration) var(--motion-easing),
+    color var(--motion-duration) var(--motion-easing);
 }
 
 .sleep-option:hover {
-  background: var(--soft);
+  background: var(--surface-2);
   color: var(--ink);
 }
 
 .sleep-option:active:not(:disabled) {
-  background: var(--soft);
-  opacity: 0.78;
+  background: var(--surface-hover);
+  opacity: 0.82;
 }
 
 .sleep-option.active {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
   color: var(--ink);
   font-weight: 600;
 }
@@ -164,12 +174,17 @@ const visiblePresets = computed(() => {
 .sleep-check {
   width: 1rem;
   height: 1rem;
+  color: var(--ink);
   flex-shrink: 0;
 }
 
-@media (max-width: 600px) {
+@media (max-width: 600px), (pointer: coarse) {
   .sleep-cancel-btn {
-    min-height: 2.75rem;
+    min-height: 2.5rem;
+  }
+
+  .sleep-option {
+    min-height: 3rem;
   }
 }
 </style>

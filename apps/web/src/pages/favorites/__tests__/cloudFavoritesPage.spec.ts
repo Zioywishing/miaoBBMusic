@@ -76,6 +76,8 @@ describe('CloudFavoritesPage', () => {
       },
     })
     expect(wrapper.find('[data-testid="invalid-cloud-video"]').text()).toContain('已失效')
+    // CUT-10: ZERO manual 加载更多 button; infinite scroll sentinel handles pagination
+    expect(wrapper.findAll('button').some((btn) => btn.text().includes('加载更多'))).toBe(false)
     wrapper.unmount()
 
     // Enqueue All skips invalid video
@@ -309,7 +311,8 @@ describe('Local Favorites Portability (UXO #1 Root Popover + M3U8/JSON)', () => 
     await popoverTrigger.trigger('click')
     expect(wrapper.find('[aria-label="重命名收藏夹"]').exists()).toBe(false)
     expect(wrapper.find('[aria-label="删除收藏夹"]').exists()).toBe(false)
-    expect(wrapper.find('[aria-label="导出当前歌单"]').exists()).toBe(true)
+    // CUT-11: legacy music .m3u8 export removed; pure JSON backup remains
+    expect(wrapper.find('[aria-label="导出当前歌单"]').exists()).toBe(false)
     expect(wrapper.find('[aria-label="导出全部备份"]').exists()).toBe(true)
     expect(wrapper.find('[aria-label="导入备份"]').exists()).toBe(true)
     wrapper.unmount()

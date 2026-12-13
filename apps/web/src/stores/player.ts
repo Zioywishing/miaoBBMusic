@@ -2,7 +2,6 @@ import { markRaw } from 'vue'
 import { defineStore } from 'pinia'
 import type {
   PlayerSession,
-  PracticeStudioTab,
   VideoCardModel,
   VideoDetailModel,
   VideoPartModel,
@@ -19,6 +18,7 @@ export interface PlayerVideoContext {
 }
 
 export interface PlayerRuntimeMirror {
+  opening?: boolean
   buffering?: boolean
   playbackError?: string
   loopActive?: boolean
@@ -39,13 +39,15 @@ export const usePlayerStore = defineStore('player', {
     dockHost: HTMLElement | null
     videoContext: PlayerVideoContext | null
     pendingAutoExpand: boolean
+    opening: boolean
     buffering: boolean
     playbackError: string
     loopActive: boolean
     canPrev: boolean
     canNext: boolean
     desktopMiniMode: boolean
-    lastStudioTab: PracticeStudioTab
+    liveActive: boolean
+    liveFullscreen: boolean
   } => ({
     session: null,
     playbackIntent: false,
@@ -58,13 +60,15 @@ export const usePlayerStore = defineStore('player', {
     dockHost: null,
     videoContext: null,
     pendingAutoExpand: false,
+    opening: false,
     buffering: false,
     playbackError: '',
     loopActive: false,
     canPrev: false,
     canNext: false,
     desktopMiniMode: false,
-    lastStudioTab: 'plugins',
+    liveActive: false,
+    liveFullscreen: false,
   }),
   actions: {
     replace(session: PlayerSession | null) {
@@ -79,6 +83,7 @@ export const usePlayerStore = defineStore('player', {
         this.dockHost = null
         this.videoContext = null
         this.pendingAutoExpand = false
+        this.opening = false
         this.buffering = false
         this.playbackError = ''
         this.loopActive = false
@@ -102,8 +107,14 @@ export const usePlayerStore = defineStore('player', {
     setDesktopMiniMode(enabled: boolean) {
       this.desktopMiniMode = Boolean(enabled)
     },
-    setLastStudioTab(tab: PracticeStudioTab) {
-      this.lastStudioTab = tab
+    setLiveActive(active: boolean) {
+      this.liveActive = Boolean(active)
+      if (!this.liveActive) {
+        this.liveFullscreen = false
+      }
+    },
+    setLiveFullscreen(fullscreen: boolean) {
+      this.liveFullscreen = Boolean(fullscreen)
     },
     setDockTarget(videoId: string, element: HTMLElement) {
       this.dockVideoId = videoId
@@ -127,6 +138,7 @@ export const usePlayerStore = defineStore('player', {
       return true
     },
     syncRuntime(patch: PlayerRuntimeMirror) {
+      if (patch.opening !== undefined) this.opening = patch.opening
       if (patch.buffering !== undefined) this.buffering = patch.buffering
       if (patch.playbackError !== undefined) this.playbackError = patch.playbackError
       if (patch.loopActive !== undefined) this.loopActive = patch.loopActive

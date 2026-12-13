@@ -482,15 +482,18 @@ function buildVideoMeta(video: VideoCardModel): string {
 <style scoped>
 .dynamic-card {
   display: grid;
-  gap: .5rem;
-  padding: 1.05rem 0;
-  border-bottom: 1px solid var(--line);
+  gap: .65rem;
+  padding: 1rem 1.25rem;
+  border-radius: var(--radius-lg, 1rem);
+  background: var(--surface-1, var(--surface));
+  border: 1px solid var(--border-subtle, var(--line));
+  box-shadow: var(--shadow-sm);
 }
 
 .card-header {
   display: flex;
   align-items: center;
-  gap: .65rem;
+  gap: .7rem;
   min-width: 0;
 }
 
@@ -498,12 +501,12 @@ function buildVideoMeta(video: VideoCardModel): string {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 2.25rem;
-  height: 2.25rem;
+  width: 2.375rem;
+  height: 2.375rem;
   padding: 0;
-  border: 1px solid var(--line);
+  border: 1px solid var(--border-subtle, var(--line));
   border-radius: 50%;
-  background: var(--soft);
+  background: var(--surface-2, var(--soft));
   color: var(--ink);
   overflow: hidden;
   flex-shrink: 0;
@@ -522,7 +525,7 @@ function buildVideoMeta(video: VideoCardModel): string {
 }
 
 .avatar-fallback {
-  font-size: .82rem;
+  font-size: .84rem;
   font-weight: 600;
   color: var(--muted);
 }
@@ -531,19 +534,19 @@ function buildVideoMeta(video: VideoCardModel): string {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: .35rem;
+  gap: .15rem .45rem;
   min-width: 0;
 }
 
 .author-name {
-  min-height: 2.5rem;
+  min-height: 2.25rem;
   padding: 0;
   border: 0;
   background: transparent;
   color: var(--ink);
   font: inherit;
-  font-size: .88rem;
-  font-weight: 550;
+  font-size: .9rem;
+  font-weight: 600;
   cursor: pointer;
   text-align: left;
 }
@@ -557,25 +560,25 @@ function buildVideoMeta(video: VideoCardModel): string {
 }
 
 .pub-time {
-  color: var(--muted);
-  font-size: .78rem;
+  color: var(--muted-2, var(--muted));
+  font-size: .76rem;
   font-variant-numeric: tabular-nums;
 }
 
 .card-content {
   display: grid;
-  gap: .6rem;
+  gap: .7rem;
   min-width: 0;
 }
 
 .card-content.is-indented {
-  padding-left: 2.9rem;
+  padding-left: 3.075rem;
 }
 
 .opus-title {
   margin: 0;
   color: var(--ink);
-  font-size: .94rem;
+  font-size: .95rem;
   font-weight: 600;
   line-height: 1.45;
   user-select: text;
@@ -626,7 +629,7 @@ function buildVideoMeta(video: VideoCardModel): string {
 }
 
 .seg-mention {
-  color: var(--ink);
+  color: var(--accent, var(--ink));
   font-weight: 500;
 }
 
@@ -636,7 +639,7 @@ function buildVideoMeta(video: VideoCardModel): string {
   padding: 0;
   border: 0;
   background: transparent;
-  color: var(--ink);
+  color: var(--accent, var(--ink));
   font: inherit;
   text-decoration: underline;
   text-underline-offset: 2px;
@@ -645,71 +648,79 @@ function buildVideoMeta(video: VideoCardModel): string {
 
 .rich-ref-btn:hover,
 .rich-ext-link:hover {
-  opacity: .75;
+  opacity: .8;
 }
 
 .expand-text-btn {
   justify-self: start;
   display: inline-flex;
   align-items: center;
-  min-height: 2.5rem;
-  padding: 0 .15rem;
+  min-height: 2.25rem;
+  padding: 0 .65rem;
+  margin-left: -.65rem;
   border: 0;
+  border-radius: var(--radius-pill, 999px);
   background: transparent;
   color: var(--muted);
   font: inherit;
   font-size: .82rem;
+  font-weight: 500;
   cursor: pointer;
+  transition: background var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing);
 }
 
 .expand-text-btn:hover {
+  background: var(--surface-2, var(--soft));
   color: var(--ink);
 }
 
 .expand-text-btn:active {
-  opacity: .72;
+  opacity: .75;
 }
 
 .video-attachment {
   display: grid;
-  grid-template-columns: 14rem minmax(0, 1fr);
+  grid-template-columns: 13.5rem minmax(0, 1fr);
   gap: .85rem;
-  align-items: start;
+  align-items: center;
   width: 100%;
-  padding: 0;
-  border: 0;
-  background: transparent;
+  padding: .625rem;
+  border: 1px solid var(--border-subtle, var(--line));
+  background: var(--surface-2, var(--soft));
   color: inherit;
   text-align: left;
   cursor: pointer;
-  border-radius: var(--ui-radius, .25rem);
-  transition: opacity var(--motion-duration, 160ms) var(--motion-easing, ease);
+  border-radius: var(--radius-md, .75rem);
+  transition:
+    background var(--motion-duration, 160ms) var(--motion-easing, ease),
+    border-color var(--motion-duration, 160ms) var(--motion-easing, ease),
+    opacity var(--motion-duration, 160ms) var(--motion-easing, ease);
 }
 
-.video-attachment:hover .video-title {
-  text-decoration: underline;
+.video-attachment:hover {
+  border-color: var(--border-strong, var(--line));
 }
 
 .video-attachment:active {
-  opacity: .78;
+  opacity: .82;
 }
 
 .video-cover {
   display: block;
   width: 100%;
   aspect-ratio: 16 / 9;
-  border-radius: var(--ui-radius, .25rem);
+  border-radius: var(--radius-sm, .5rem);
   overflow: hidden;
-  background: var(--soft);
-  border: 1px solid var(--line);
+  background: var(--surface-3, var(--soft));
+  box-shadow: inset 0 0 0 1px var(--border-inner, var(--line));
 }
 
 .video-info {
   display: grid;
   gap: .35rem;
-  align-content: start;
+  align-content: center;
   min-width: 0;
-  padding-top: .1rem;
+  padding-right: .25rem;
 }
 
 .video-title {
@@ -725,13 +736,13 @@ function buildVideoMeta(video: VideoCardModel): string {
 
 .video-meta {
   color: var(--muted);
-  font-size: .78rem;
+  font-size: .76rem;
   font-variant-numeric: tabular-nums;
 }
 
 .image-grid {
   display: grid;
-  gap: .35rem;
+  gap: .4rem;
 }
 
 .image-grid.is-single {
@@ -753,9 +764,9 @@ function buildVideoMeta(video: VideoCardModel): string {
   display: block;
   width: 100%;
   padding: 0;
-  border: 1px solid var(--line);
-  border-radius: var(--ui-radius, .25rem);
-  background: var(--soft);
+  border: 1px solid var(--border-inner, var(--line));
+  border-radius: var(--radius-md, .75rem);
+  background: var(--surface-2, var(--soft));
   overflow: hidden;
   cursor: zoom-in;
 }
@@ -770,6 +781,13 @@ function buildVideoMeta(video: VideoCardModel): string {
   width: 100%;
   height: 100%;
   object-fit: cover;
+  transition: transform var(--motion-duration, 160ms) var(--motion-easing, ease);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .grid-image-btn:hover .grid-image {
+    transform: scale(1.02);
+  }
 }
 
 .image-grid.is-single .grid-image {
@@ -777,16 +795,22 @@ function buildVideoMeta(video: VideoCardModel): string {
 }
 
 .grid-image-btn:active {
-  opacity: .8;
+  opacity: .84;
 }
 
 .forward-quote {
   display: grid;
-  gap: .5rem;
+  gap: .55rem;
   margin-top: .1rem;
-  padding-left: .85rem;
-  border-left: 1.5px solid var(--line);
+  padding: .85rem 1rem;
+  border-radius: var(--radius-md, .75rem);
+  background: var(--surface-2, var(--soft));
+  border: 1px solid var(--border-subtle, var(--line));
   min-width: 0;
+}
+
+.forward-quote .video-attachment {
+  background: var(--surface-1, var(--surface));
 }
 
 .orig-author {
@@ -794,15 +818,14 @@ function buildVideoMeta(video: VideoCardModel): string {
   padding: 0;
   border: 0;
   background: transparent;
-  color: var(--muted);
+  color: var(--ink);
   font: inherit;
   font-size: .82rem;
-  font-weight: 550;
+  font-weight: 600;
   cursor: pointer;
 }
 
 .orig-author:hover:not(:disabled) {
-  color: var(--ink);
   text-decoration: underline;
 }
 
@@ -820,8 +843,8 @@ function buildVideoMeta(video: VideoCardModel): string {
 .card-footer {
   display: flex;
   align-items: center;
-  gap: .95rem;
-  margin-top: .1rem;
+  gap: .35rem;
+  margin-top: .15rem;
 }
 
 .footer-btn,
@@ -829,35 +852,45 @@ function buildVideoMeta(video: VideoCardModel): string {
   display: inline-flex;
   align-items: center;
   gap: .35rem;
-  min-height: 2.5rem;
-  padding: 0 .35rem;
-  border: 0;
-  border-radius: var(--ui-radius, .25rem);
+  min-height: 2rem;
+  padding: 0 .7rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill, 999px);
   background: transparent;
   color: var(--muted);
   font: inherit;
   font-size: .8rem;
   font-variant-numeric: tabular-nums;
+  transition:
+    background var(--motion-duration, 160ms) var(--motion-easing, ease),
+    color var(--motion-duration, 160ms) var(--motion-easing, ease),
+    border-color var(--motion-duration, 160ms) var(--motion-easing, ease),
+    opacity var(--motion-duration, 160ms) var(--motion-easing, ease);
 }
 
 .footer-btn {
-  margin-left: -.35rem;
   cursor: pointer;
 }
 
 .footer-btn:hover:not(:disabled) {
   color: var(--ink);
-  background: var(--soft);
+  background: var(--surface-2, var(--soft));
 }
 
 .footer-btn:active:not(:disabled) {
-  background: var(--soft);
+  background: var(--surface-2, var(--soft));
   opacity: .78;
 }
 
 .footer-btn.is-active {
+  background: var(--accent-soft, var(--surface-2));
   color: var(--ink);
+  border-color: transparent;
   font-weight: 550;
+}
+
+.footer-btn.is-active svg {
+  color: var(--accent, var(--ink));
 }
 
 .footer-btn:disabled {
@@ -873,9 +906,14 @@ function buildVideoMeta(video: VideoCardModel): string {
 }
 
 @media (max-width: 600px) {
+  .dynamic-card {
+    padding: .9rem 1rem;
+    border-radius: var(--radius-md, .75rem);
+  }
+
   .avatar-btn {
-    width: 2rem;
-    height: 2rem;
+    width: 2.125rem;
+    height: 2.125rem;
   }
 
   .card-content.is-indented {
@@ -886,14 +924,20 @@ function buildVideoMeta(video: VideoCardModel): string {
   .expand-text-btn,
   .footer-btn,
   .footer-stat {
-    min-height: 2.75rem;
+    min-height: 2.5rem;
   }
 }
 
 @media (max-width: 480px) {
   .video-attachment {
     grid-template-columns: minmax(0, 1fr);
-    gap: .5rem;
+    gap: .55rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .grid-image {
+    transition: none;
   }
 }
 </style>

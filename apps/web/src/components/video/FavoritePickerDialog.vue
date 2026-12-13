@@ -239,6 +239,7 @@ function onClose() {
 <template>
   <Transition name="dialog-motion">
     <UiDialog v-if="open" title="收藏到" @close="onClose">
+      <div class="fav-picker">
       <div class="picker-sections">
         <section class="picker-section" aria-label="本地收藏夹">
           <h3 class="section-heading">
@@ -322,28 +323,170 @@ function onClose() {
         <UiButton :disabled="submitting" @click="onClose">取消</UiButton>
         <UiButton class="primary" :loading="submitting" @click="onSubmit">完成</UiButton>
       </footer>
+      </div>
     </UiDialog>
   </Transition>
 </template>
 
 <style scoped>
-.picker-sections { display: grid; gap: 1.15rem; }
-.picker-section { display: grid; gap: .5rem; padding-top: 1rem; border-top: 1px solid var(--line); }
-.picker-section:first-child { padding-top: 0; border-top: 0; }
-.section-heading { display: inline-flex; align-items: center; gap: .45rem; font-size: .78rem; font-weight: 500; color: var(--muted); }
-.section-icon { width: .88rem; height: .88rem; }
-.folder-list { display: grid; gap: .1rem; max-height: 12.5rem; overflow-y: auto; }
-.folder-row { display: flex; align-items: center; gap: .55rem; min-height: 2.75rem; padding: .2rem .35rem; border-radius: .25rem; cursor: pointer; font-size: .85rem; transition: background var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing); }
-.folder-row:hover { background: var(--soft); }
-.folder-row:active { background: var(--soft); opacity: .78; }
-.folder-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
-.private-lock { width: .78rem; height: .78rem; color: var(--muted); flex-shrink: 0; }
-.folder-count { font-size: .75rem; color: var(--muted); font-variant-numeric: tabular-nums; flex-shrink: 0; }
-.cloud-skeletons { display: grid; gap: .5rem; }
-.cloud-inline-state { display: flex; align-items: center; justify-content: space-between; gap: .75rem; padding: .5rem 0; font-size: .8rem; color: var(--muted); }
-.cloud-inline-state.is-error { color: var(--error, #b44137); }
-.inline-actions { display: flex; align-items: center; gap: .5rem; flex-shrink: 0; }
-.section-empty { font-size: .8rem; color: var(--muted); padding: .25rem 0; }
-.section-message { font-size: .78rem; color: var(--muted); }
-.dialog-actions { display: flex; justify-content: flex-end; gap: .5rem; margin-top: 1.5rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+.fav-picker {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(85dvh - 6.25rem);
+  min-height: 0;
+}
+
+.picker-sections {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: grid;
+  gap: 1rem;
+  padding-right: .15rem;
+}
+
+.picker-section {
+  display: grid;
+  gap: .5rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.picker-section:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.section-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: .45rem;
+  margin: 0;
+  font-size: var(--text-meta, .8125rem);
+  font-weight: 550;
+  color: var(--muted);
+}
+
+.section-icon {
+  width: .9rem;
+  height: .9rem;
+}
+
+.folder-list {
+  display: grid;
+  gap: .2rem;
+  max-height: min(11rem, 26dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.folder-row {
+  display: flex;
+  align-items: center;
+  gap: .6rem;
+  min-height: 2.75rem;
+  padding: .3rem .65rem;
+  border-radius: var(--radius-sm, 10px);
+  cursor: pointer;
+  font-size: var(--text-body, .875rem);
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing);
+}
+
+.folder-row:hover {
+  background: var(--surface-2);
+}
+
+.folder-row:active {
+  background: var(--surface-hover);
+  opacity: .8;
+}
+
+.folder-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+  font-weight: 450;
+}
+
+.private-lock {
+  width: .8rem;
+  height: .8rem;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.folder-count {
+  padding: .1rem .5rem;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
+  font-size: .72rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.cloud-skeletons {
+  display: grid;
+  gap: .5rem;
+}
+
+.cloud-inline-state {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+  padding: .6rem .75rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm, 10px);
+  background: var(--surface-2);
+  font-size: var(--text-meta, .8125rem);
+  color: var(--muted);
+}
+
+.cloud-inline-state p {
+  margin: 0;
+}
+
+.cloud-inline-state.is-error {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.inline-actions {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+  flex-shrink: 0;
+}
+
+.section-empty {
+  margin: 0;
+  padding: .35rem .25rem;
+  font-size: var(--text-meta, .8125rem);
+  color: var(--muted);
+}
+
+.section-message {
+  margin: 0;
+  font-size: var(--text-micro, .75rem);
+  color: var(--muted);
+}
+
+.dialog-actions {
+  flex-shrink: 0;
+  display: flex;
+  justify-content: flex-end;
+  gap: .5rem;
+  margin-top: .85rem;
+  padding-top: .85rem;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--surface-3);
+}
 </style>

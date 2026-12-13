@@ -86,7 +86,7 @@ function onSelectBoard(board: RankingBoardId) {
     </div>
 
     <div class="ranking-content" :style="pull.contentStyle.value">
-      <div class="board-strip-wrap">
+      <div class="ranking-subbar">
         <div
           class="board-strip"
           role="tablist"
@@ -124,10 +124,7 @@ function onSelectBoard(board: RankingBoardId) {
             {{ board.label }}
           </button>
         </div>
-      </div>
 
-      <div class="ranking-toolbar">
-        <p class="ranking-summary" data-testid="ranking-summary">{{ summaryLine }}</p>
         <UiButton
           v-if="model.items.length > 0"
           class="primary play-chart-btn"
@@ -137,6 +134,10 @@ function onSelectBoard(board: RankingBoardId) {
           <Play aria-hidden="true" />
           <span>播放榜单</span>
         </UiButton>
+      </div>
+
+      <div class="ranking-meta-row">
+        <p class="ranking-summary" data-testid="ranking-summary">{{ summaryLine }}</p>
       </div>
 
       <div
@@ -199,24 +200,41 @@ function onSelectBoard(board: RankingBoardId) {
 .ranking-page { position: relative; min-width: 0; }
 .pull-indicator { position: absolute; top: -2.25rem; left: 0; right: 0; height: 2rem; display: flex; align-items: center; justify-content: center; gap: .5rem; pointer-events: none; opacity: 0; transition: opacity var(--motion-duration) var(--motion-easing); }
 .pull-indicator.is-visible { opacity: 1; }
-.pull-track { display: block; width: 3rem; height: 1.5px; background: var(--line); overflow: hidden; }
+.pull-track { display: block; width: 3rem; height: 2px; border-radius: var(--radius-pill, 999px); background: var(--border-subtle, var(--line)); overflow: hidden; }
 .pull-fill { display: block; width: 100%; height: 100%; background: var(--ink); transform-origin: center; }
 .pull-spinner { width: .875rem; height: .875rem; border-width: 1.5px; color: var(--muted); }
 .pull-label { font-size: .72rem; color: var(--muted); }
 .pull-indicator.is-armed .pull-label { color: var(--ink); }
 
-.ranking-content { display: grid; gap: 1.25rem; align-content: start; min-width: 0; }
-.board-strip-wrap { border-bottom: 1px solid var(--line); min-width: 0; max-width: 100%; }
+.ranking-content { display: grid; gap: 1.125rem; align-content: start; min-width: 0; }
+
+.ranking-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
+  min-width: 0;
+  padding: .5rem .625rem;
+  border-radius: var(--radius-lg, 1rem);
+  background: var(--surface-1, var(--surface));
+  border: 1px solid var(--border-subtle, var(--line));
+  box-shadow: var(--shadow-sm);
+}
+
 .board-strip {
   display: flex;
   align-items: center;
-  gap: 1.15rem;
+  gap: .25rem;
+  flex: 1 1 auto;
   min-width: 0;
   max-width: 100%;
+  padding-right: 1.75rem;
   overflow-x: auto;
   overscroll-behavior-x: contain;
   scrollbar-width: none;
   white-space: nowrap;
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 2rem), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 2rem), transparent 100%);
 }
 .board-strip::-webkit-scrollbar { display: none; }
 
@@ -224,48 +242,65 @@ function onSelectBoard(board: RankingBoardId) {
   position: relative;
   display: inline-flex;
   align-items: center;
-  min-height: 2.5rem;
-  padding: .45rem .05rem;
+  justify-content: center;
+  min-height: 2.25rem;
+  padding: 0 .875rem;
   border: 0;
-  border-radius: 0;
+  border-radius: var(--radius-pill, 999px);
   background: transparent;
   color: var(--muted);
-  font-size: .86rem;
-  font-weight: 450;
+  font-size: .84rem;
+  font-weight: 500;
   white-space: nowrap;
   flex-shrink: 0;
-  transition: color var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
+  transition:
+    color var(--motion-duration) var(--motion-easing),
+    background var(--motion-duration) var(--motion-easing),
+    box-shadow var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing);
 }
-.board-tab:hover { background: transparent; color: var(--ink); }
-.board-tab:active { background: var(--soft); opacity: .78; }
-.board-tab.is-active { color: var(--ink); font-weight: 600; }
-.board-tab::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 1.5px;
-  background: var(--ink);
-  transform: scaleX(0);
-  transform-origin: center;
-  transition: transform var(--motion-duration) var(--motion-easing);
+.board-tab:hover {
+  background: var(--surface-hover, var(--soft));
+  color: var(--ink);
 }
-.board-tab.is-active::after { transform: scaleX(1); }
+.board-tab:active { opacity: .78; }
+.board-tab.is-active {
+  background: var(--surface-2, var(--soft));
+  color: var(--ink);
+  font-weight: 600;
+}
+
+:global(:root[data-appearance="dark"]) .board-tab.is-active {
+  background: var(--surface-3, #272932);
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
+}
+@media (prefers-color-scheme: dark) {
+  :global(:root[data-appearance="system"]) .board-tab.is-active {
+    background: var(--surface-3, #272932);
+    box-shadow: inset 0 0 0 1px var(--border-subtle);
+  }
+}
 
 .board-divider {
   width: 1px;
-  height: .75rem;
-  background: var(--line);
+  height: .95rem;
+  margin: 0 .25rem;
+  background: var(--border-subtle, var(--line));
   flex-shrink: 0;
 }
 
-.ranking-toolbar {
+.play-chart-btn {
+  flex-shrink: 0;
+  min-height: 2.25rem;
+  padding: .4rem 1.05rem;
+  font-size: .82rem;
+}
+
+.ranking-meta-row {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: .75rem;
+  padding: 0 .2rem;
 }
 .ranking-summary {
   margin: 0;
@@ -273,41 +308,39 @@ function onSelectBoard(board: RankingBoardId) {
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
-.play-chart-btn { min-height: 2.5rem; }
 
 .ranking-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(15.25rem, 1fr));
-  gap: 2rem 1.25rem;
+  gap: 1.5rem 1.125rem;
   contain: layout style;
-}
-.ranking-grid > :deep(.video-tile) {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 16rem;
-  overflow-clip-margin: 6px;
 }
 .ranking-skeleton {
   display: grid;
-  gap: .6rem;
+  gap: .625rem;
   min-width: 0;
   align-content: start;
 }
+
 .editorial-note {
   margin: .15rem 0 0;
   font-size: .74rem;
   line-height: 1.45;
-  color: var(--muted);
+  color: var(--muted-2, var(--muted));
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   overflow: hidden;
 }
 
-.ranking-error {
+.ranking-error,
+.empty-state {
   display: grid;
   justify-items: center;
+  align-content: center;
   gap: .85rem;
-  padding: 2.5rem 1rem;
+  min-height: 14rem;
+  padding: 2rem 1rem;
   color: var(--muted);
   font-size: .86rem;
   text-align: center;
@@ -316,23 +349,47 @@ function onSelectBoard(board: RankingBoardId) {
 .infinite-sentinel { height: 1px; width: 100%; pointer-events: none; }
 .stream-loading { display: flex; align-items: center; justify-content: center; height: 2rem; padding: .5rem 0; }
 .stream-spinner { width: .875rem; height: .875rem; border-width: 1.5px; color: var(--muted); opacity: .75; }
-.stream-error { display: flex; align-items: center; justify-content: center; gap: .35rem; min-height: 2.75rem; font-size: .78rem; color: var(--muted); }
-.retry-inline { min-height: 2.75rem; padding: 0 .35rem; border: 0; background: transparent; color: var(--ink); font-size: .78rem; text-decoration: underline; text-underline-offset: .25em; }
-.retry-inline:hover { background: transparent; opacity: .78; }
-.retry-inline:active { background: var(--soft); opacity: .72; }
-.stream-end { text-align: center; padding: 1.25rem 0 .5rem; font-size: .74rem; color: var(--muted); }
+.stream-error { display: flex; align-items: center; justify-content: center; gap: .5rem; min-height: 2.75rem; font-size: .8rem; color: var(--muted); }
+.retry-inline {
+  min-height: 2.25rem;
+  padding: 0 .75rem;
+  border: 1px solid var(--border-subtle, var(--line));
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-1, transparent);
+  color: var(--ink);
+  font-size: .78rem;
+  font-weight: 500;
+}
+.retry-inline:hover { background: var(--surface-2, var(--soft)); border-color: var(--border-strong, var(--line)); }
+.retry-inline:active { opacity: .78; }
+.stream-end { text-align: center; padding: 1.5rem 0 .5rem; font-size: .75rem; color: var(--muted-2, var(--muted)); }
+
+@media (max-width: 640px) {
+  .ranking-subbar {
+    flex-wrap: wrap;
+    padding: .5rem;
+    gap: .5rem;
+    border-radius: var(--radius-md, .75rem);
+  }
+  .board-strip {
+    width: 100%;
+  }
+  .board-tab { min-height: 2.5rem; padding: 0 .75rem; font-size: .82rem; }
+  .play-chart-btn {
+    min-height: 2.5rem;
+    width: 100%;
+  }
+}
 
 @media (max-width: 600px) {
-  .board-tab,
-  .play-chart-btn { min-height: 2.75rem; }
-  .ranking-grid { grid-template-columns: 1fr; gap: 1.25rem; }
-  .ranking-grid > :deep(.video-tile) { contain-intrinsic-size: auto 5.5rem; }
+  .ranking-content { gap: 1rem; }
+  .ranking-grid { grid-template-columns: 1fr; gap: 1rem; }
   .ranking-skeleton { grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; align-items: start; }
+  .retry-inline { min-height: 2.75rem; }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .pull-indicator { position: static; height: auto; }
   .pull-indicator.is-visible { padding-bottom: .5rem; }
-  .board-tab::after { transition: none; }
 }
 </style>

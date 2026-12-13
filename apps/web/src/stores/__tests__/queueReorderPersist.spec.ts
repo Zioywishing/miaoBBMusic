@@ -78,10 +78,9 @@ describe('queue reorder & opt-in persistence (Sprint 7)', () => {
     expect(queue.currentIndex).toBe(1)
   })
 
-  it('hydrateSaved caps at 100 items, clamps index, stops radio, and does not bump revision', () => {
+  it('hydrateSaved caps at 100 items, clamps index, and does not bump revision', () => {
     const queue = useQueueStore()
-    queue.startRadio(makeItem(0), [makeItem(1)])
-    expect(queue.radioActive).toBe(true)
+    queue.setQueue([makeItem(0), makeItem(1)], 0)
     const revBefore = queue.revision
 
     const many = Array.from({ length: 120 }, (_, i) => makeItem(i))
@@ -94,7 +93,6 @@ describe('queue reorder & opt-in persistence (Sprint 7)', () => {
     expect(queue.items).toHaveLength(MAX_SAVED_QUEUE_ITEMS)
     expect(queue.currentIndex).toBe(MAX_SAVED_QUEUE_ITEMS - 1)
     expect(queue.playMode).toBe('loop')
-    expect(queue.radioActive).toBe(false)
     expect(queue.revision).toBe(revBefore)
 
     const saved = queue.toSavedState()

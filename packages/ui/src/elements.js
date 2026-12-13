@@ -3,6 +3,47 @@ let sequence = 0
 const duration = element => { const raw = getComputedStyle(element).getPropertyValue('--motion-duration').trim(); return (parseFloat(raw) || 0) * (raw.endsWith('ms') ? 1 : 1000) }
 const flag = (element, name) => element.hasAttribute(name) && element.getAttribute(name) !== 'false'
 function inputLabel(host, control) { control.setAttribute('aria-label', host.getAttribute('aria-label') || host.getAttribute('label') || ''); }
+function readSelectTopClearance(host) {
+  if (typeof document === 'undefined' || typeof getComputedStyle !== 'function') return 8
+  if (host.closest?.('dialog, .player-view.is-fullscreen')) return 8
+  const topbar = document.querySelector('.shell:not(.immersive) > .topbar')
+  if (!topbar) return 8
+  const style = getComputedStyle(topbar)
+  if (style.display === 'none' || style.visibility === 'hidden') return 8
+  const rect = topbar.getBoundingClientRect()
+  if (rect.height > 0 && rect.bottom > 0) return Math.max(56, Math.round(rect.bottom) + 8)
+  return 8
+}
+function readSelectBottomClearance(host, vh) {
+  if (typeof document === 'undefined' || typeof getComputedStyle !== 'function') return 0
+  if (host.closest?.('dialog, .player-view.is-fullscreen')) return 0
+  let clearance = 0
+  for (const selector of ['[data-testid="mini-player-bar"]', '.mini-player-bar', '[data-testid="phone-bottom-nav"]:not(.is-hidden)']) {
+    const el = document.querySelector(selector)
+    if (!el) continue
+    const style = getComputedStyle(el)
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') continue
+    const rect = el.getBoundingClientRect()
+    if (rect.height > 0 && rect.top < vh) clearance = Math.max(clearance, Math.max(0, vh - rect.top))
+  }
+  const chromeHost = document.querySelector('.shell') || document.documentElement
+  const raw = getComputedStyle(chromeHost).getPropertyValue('--bottom-chrome-offset').trim()
+  if (raw && raw !== '0' && raw !== '0px') {
+    if (/^-?\d+(\.\d+)?px$/i.test(raw)) {
+      const direct = Number.parseFloat(raw)
+      if (Number.isFinite(direct) && direct > 0) clearance = Math.max(clearance, direct)
+    } else if (document.body) {
+      const probe = document.createElement('div')
+      probe.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;height:var(--bottom-chrome-offset,0px);top:-9999px;'
+      const mountHost = chromeHost === document.documentElement ? document.body : chromeHost
+      mountHost.appendChild(probe)
+      const px = Number.parseFloat(getComputedStyle(probe).height) || 0
+      probe.remove()
+      if (Number.isFinite(px) && px > 0) clearance = Math.max(clearance, px)
+    }
+  }
+  return Math.min(clearance, Math.max(0, vh - 120))
+}
 class Toggle extends HTMLElement {
   static observedAttributes = ['checked', 'disabled', 'aria-label', 'label']
   connectedCallback() {
@@ -41,7 +82,7 @@ class Slider extends HTMLElement {
 }
 class Select extends HTMLElement {
   static observedAttributes = ['value', 'disabled', 'aria-label', 'placeholder']
-  _items = []; active = 0; opened = false
+  _items = []; active = 0; opened = false; scrollBound = false
   connectedCallback() {
     if (!this.button) {
       this._items = this._items.length ? this._items : [...this.querySelectorAll('option')].map(option => ({ value: option.value, label: option.textContent, disabled: option.disabled }))
@@ -54,13 +95,33 @@ class Select extends HTMLElement {
       this.button.addEventListener('keydown', event => this.keydown(event))
       this.append(this.button, this.menu)
       this.outside = event => { if (!this.contains(event.target)) this.close() }
+      this.onScroll = event => {
+        if (!this.opened) return
+        if (event.target instanceof Node && this.menu?.contains(event.target)) return
+        this.close()
+      }
       this.reposition = () => { if (this.opened) this.position() }
     }
     document.addEventListener('pointerdown', this.outside)
-    window.addEventListener('resize', this.reposition); document.addEventListener('scroll', this.reposition, true)
+    window.addEventListener('resize', this.reposition)
     this.update()
   }
-  disconnectedCallback() { document.removeEventListener('pointerdown', this.outside); window.removeEventListener('resize', this.reposition); document.removeEventListener('scroll', this.reposition, true); this.close() }
+  disconnectedCallback() {
+    document.removeEventListener('pointerdown', this.outside)
+    window.removeEventListener('resize', this.reposition)
+    this.unbindScroll()
+    this.close()
+  }
+  bindScroll() {
+    if (this.scrollBound) return
+    this.scrollBound = true
+    document.addEventListener('scroll', this.onScroll, { capture: true, passive: true })
+  }
+  unbindScroll() {
+    if (!this.scrollBound) return
+    this.scrollBound = false
+    document.removeEventListener('scroll', this.onScroll, { capture: true })
+  }
   attributeChangedCallback() { this.update() }
   get value() { return this.getAttribute('value') ?? '' } set value(value) { this.setAttribute('value', String(value)) }
   get disabled() { return flag(this, 'disabled') } set disabled(value) { this.toggleAttribute('disabled', Boolean(value)) }
@@ -79,20 +140,51 @@ class Select extends HTMLElement {
     this.button.setAttribute('aria-expanded', String(this.opened)); if (this.disabled) this.close()
   }
   position() {
-    const box = this.button.getBoundingClientRect(), gap = 6, below = innerHeight - box.bottom - gap, above = box.top - gap
-    const upwards = below < Math.min(240, this._items.length * 40 + 8) && above > below
+    const box = this.button.getBoundingClientRect()
+    const gap = 6
+    const margin = 8
+    const vw = window.innerWidth || 1024
+    const vh = window.innerHeight || 768
+    const topMin = readSelectTopClearance(this)
+    const bottomClearance = readSelectBottomClearance(this, vh)
+    const usableBottom = Math.max(topMin + 40, vh - bottomClearance - margin)
+    const below = Math.max(0, usableBottom - box.bottom - gap)
+    const above = Math.max(0, box.top - topMin - gap)
+    const needed = Math.min(240, this._items.length * 40 + 8)
+    const upwards = below < needed && above > below
     const height = Math.max(32, Math.min(240, upwards ? above : below))
-    Object.assign(this.menu.style, { left: `${Math.max(4, Math.min(box.left, innerWidth - Math.max(box.width, 144) - 4))}px`, width: `${Math.min(innerWidth - 8, Math.max(box.width, 144))}px`, maxHeight: `${height}px`, top: upwards ? 'auto' : `${box.bottom + gap}px`, bottom: upwards ? `${innerHeight - box.top + gap}px` : 'auto' })
+    const width = Math.min(Math.max(0, vw - margin * 2), Math.max(box.width, 144))
+    const left = Math.max(margin, Math.min(box.left, vw - width - margin))
+    if (upwards) {
+      const rawBottom = vh - box.top + gap
+      const maxBottom = Math.max(bottomClearance + margin, vh - topMin - height)
+      const bottom = Math.max(bottomClearance + margin, Math.min(rawBottom, maxBottom))
+      Object.assign(this.menu.style, { left: `${left}px`, width: `${width}px`, maxHeight: `${height}px`, top: 'auto', bottom: `${bottom}px` })
+    } else {
+      const maxTop = Math.max(topMin, usableBottom - height)
+      const top = Math.max(topMin, Math.min(box.bottom + gap, maxTop))
+      Object.assign(this.menu.style, { left: `${left}px`, width: `${width}px`, maxHeight: `${height}px`, top: `${top}px`, bottom: 'auto' })
+    }
   }
-  highlight() { [...this.menu.children].forEach((item, index) => item.classList.toggle('is-active', index === this.active)); this.button.setAttribute('aria-activedescendant', `${this.menu.id}-${this.active}`); this.menu.children[this.active]?.scrollIntoView?.({ block: 'nearest' }) }
+  highlight() {
+    [...this.menu.children].forEach((item, index) => item.classList.toggle('is-active', index === this.active))
+    this.button.setAttribute('aria-activedescendant', `${this.menu.id}-${this.active}`)
+    const option = this.menu.children[this.active]
+    if (option && this.menu.scrollHeight > this.menu.clientHeight) {
+      const top = option.offsetTop
+      const bottom = top + option.offsetHeight
+      if (top < this.menu.scrollTop) this.menu.scrollTop = top
+      else if (bottom > this.menu.scrollTop + this.menu.clientHeight) this.menu.scrollTop = bottom - this.menu.clientHeight
+    }
+  }
   open() {
     if (this.disabled || !this._items.some(item => !item.disabled)) return
     this.opened = true; this.active = Math.max(0, this._items.findIndex(item => String(item.value) === this.value && !item.disabled)); if (this._items[this.active]?.disabled) this.active = this._items.findIndex(item => !item.disabled)
-    clearTimeout(this.closeTimer); this.menu.inert = false; this.menu.hidden = false; this.position(); this.button.setAttribute('aria-expanded', 'true')
+    clearTimeout(this.closeTimer); this.menu.inert = false; this.menu.hidden = false; this.position(); this.bindScroll(); this.button.setAttribute('aria-expanded', 'true')
     requestAnimationFrame(() => { if (this.opened) { this.menu.classList.add('is-open'); this.highlight() } })
   }
   close() {
-    this.opened = false; if (!this.menu) return
+    this.opened = false; this.unbindScroll(); if (!this.menu) return
     clearTimeout(this.closeTimer); this.menu.classList.remove('is-open'); this.menu.inert = true
     this.button.setAttribute('aria-expanded', 'false'); this.button.removeAttribute('aria-activedescendant')
     const time = this.isConnected ? duration(this) : 0

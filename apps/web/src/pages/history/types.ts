@@ -59,8 +59,6 @@ export interface CloudHistoryGroupView {
 export interface CloudHistoryViewModel {
   loggedIn: boolean
   status: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
-  keyword?: string
-  filteredCount?: number
   groups: CloudHistoryGroupView[]
   totalCount: number
   hasMore: boolean

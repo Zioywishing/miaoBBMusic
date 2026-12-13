@@ -6,6 +6,7 @@ import {expect,it,vi} from 'vitest'
 import MediaInfoPanel from '@/components/player/MediaInfoPanel.vue'
 import PlayerPluginList from '@/components/PlayerPluginList.vue'
 import {audioQualityRank,findAdjacentSeasonEpisode,useWebPlayerPage} from '@/pages/player/hooks/useWebPlayerPage'
+import {useVideoDetailPage} from '@/pages/video-detail/hooks/useVideoDetailPage'
 import {SERVICES_KEY} from '@/services/context'
 import {usePlayerStore} from '@/stores/player'
 import {useSettingsStore} from '@/stores/settings'
@@ -727,125 +728,6 @@ it('enforces Law 5 autoPlayNext default OFF and runs 4-tier Auto-Next (Queue -> 
   }
 })
 
-it('seeds Similar Radio, silently auto-refills when remaining <= 2 tracks, and stops cleanly (Sprint 6)', async () => {
-  vi.useFakeTimers()
-  const pinia = createPinia()
-  setActivePinia(pinia)
-  const store = usePlayerStore(pinia)
-  const queueStore = useQueueStore(pinia)
-  store.replace({
-    sessionId: 's-radio',
-    videoId: 'seed-1',
-    partId: 'seed-p1',
-    title: '种子曲目',
-    authorName: '深夜乐队',
-    durationMs: 180_000,
-    positionMs: 0,
-    playing: true,
-    quality: 80,
-  })
-  store.setVideoContext({
-    videoId: 'seed-1',
-    posterUrl: '/seed.jpg',
-    parts: [{ partId: 'seed-p1', label: 'P1', durationMs: 180_000 }],
-    season: null,
-    nextRelated: null,
-    detail: null,
-  })
-
-  const relatedMock = vi.fn(async (videoId: string) => {
-    if (videoId === 'seed-1') {
-      return [
-        { videoId: 'rad-2', bvid: 'BV2', title: '相关曲目 2', authorName: 'UP2', durationMs: 120_000, plays: 100, coverId: '/c2.jpg', tone: 'neutral' },
-        { videoId: 'rad-3', bvid: 'BV3', title: '相关曲目 3', authorName: 'UP3', durationMs: 120_000, plays: 100, coverId: '/c3.jpg', tone: 'neutral' },
-        { videoId: 'rad-4', bvid: 'BV4', title: '相关曲目 4', authorName: 'UP4', durationMs: 120_000, plays: 100, coverId: '/c4.jpg', tone: 'neutral' },
-      ]
-    }
-    return [
-      { videoId: 'rad-3', bvid: 'BV3', title: '重复曲目 3', authorName: 'UP3', durationMs: 120_000, plays: 100, coverId: '/c3.jpg', tone: 'neutral' },
-      { videoId: 'rad-5', bvid: 'BV5', title: '续播曲目 5', authorName: 'UP5', durationMs: 120_000, plays: 100, coverId: '/c5.jpg', tone: 'neutral' },
-      { videoId: 'rad-6', bvid: 'BV6', title: '续播曲目 6', authorName: 'UP6', durationMs: 120_000, plays: 100, coverId: '/c6.jpg', tone: 'neutral' },
-    ]
-  })
-
-  const snap = {
-    epoch: 1,
-    outputGeneration: 1,
-    state: 'playing',
-    desired: 'playing',
-    positionMs: 10_000,
-    durationMs: 180_000,
-    volume: 1,
-    rate: 1,
-    bufferedMs: 30_000,
-    nodes: [],
-    edges: null,
-    graphRevision: 0,
-  }
-  const services = {
-    player: {
-      open: vi.fn(async () => snap),
-      snapshot: vi.fn(async () => snap),
-      play: vi.fn(async () => snap),
-      pause: vi.fn(async () => snap),
-      seek: vi.fn(async () => snap),
-      volume: vi.fn(async () => snap),
-      rate: vi.fn(async () => snap),
-      stop: vi.fn(async () => snap),
-      visibility: vi.fn(async () => ({ visible: true })),
-      fullscreen: vi.fn(async () => ({ fullscreen: false })),
-      attachVideo: vi.fn(async () => ({ attached: true })),
-      detachVideo: vi.fn(async () => ({ attached: false })),
-      graph: vi.fn(async () => ({ nodes: [], edges: null, graphRevision: 0, source: null, resolvedGraph: null })),
-    },
-    catalog: {
-      related: relatedMock,
-    },
-    settings: {
-      update: vi.fn(async (patch: Record<string, unknown>) => patch),
-    },
-    events: { subscribe: () => () => {} },
-  } as any
-
-  const onNavigateVideo = vi.fn()
-  let page!: ReturnType<typeof useWebPlayerPage>
-  const Host = defineComponent({
-    setup() {
-      page = useWebPlayerPage(services, { onNavigateVideo })
-      return () => null
-    },
-  })
-  const view = mount(Host, { global: { plugins: [pinia] } })
-  try {
-    await vi.advanceTimersByTimeAsync(10)
-    await page.actions.startSimilarRadio()
-    await vi.advanceTimersByTimeAsync(10)
-
-    expect(queueStore.radioActive).toBe(true)
-    expect(queueStore.autoNext).toBe(true)
-    expect(queueStore.items.map((item) => item.videoId)).toEqual(['seed-1', 'rad-2', 'rad-3', 'rad-4'])
-    expect(relatedMock).toHaveBeenCalledTimes(1)
-    expect(relatedMock).toHaveBeenCalledWith('seed-1')
-
-    // Advance once -> currentIndex = 1, remaining = 2 -> triggers silent auto-refill anchored on last track (rad-4)!
-    page.actions.playNext()
-    await vi.advanceTimersByTimeAsync(20)
-    expect(relatedMock).toHaveBeenCalledTimes(2)
-    expect(relatedMock).toHaveBeenLastCalledWith('rad-4')
-    // Deduplicates rad-3 and appends rad-5, rad-6
-    expect(queueStore.items.map((item) => item.videoId)).toEqual(['seed-1', 'rad-2', 'rad-3', 'rad-4', 'rad-5', 'rad-6'])
-
-    // Stopping radio clears radioActive cleanly and stops future refills
-    page.actions.stopSimilarRadio()
-    expect(queueStore.radioActive).toBe(false)
-    queueStore.currentIndex = queueStore.items.length - 1
-    await vi.advanceTimersByTimeAsync(20)
-    expect(relatedMock).toHaveBeenCalledTimes(2)
-  } finally {
-    view.unmount()
-    vi.useRealTimers()
-  }
-})
 
 
 it('applies Sprint 7 quality prefs, ranks 30251 FLAC above 30280 AAC, rounds 0.05x rates, triggers one-time FLAC fallback toast, and renders MediaInfoPanel & plugin chain', async () => {
@@ -1031,6 +913,7 @@ it('applies Sprint 7 quality prefs, ranks 30251 FLAC above 30280 AAC, rounds 0.0
     })
     await router.push('/player')
     await router.isReady()
+    const applyNodesSpy = vi.fn(async () => {})
     const listWrapper = mount(PlayerPluginList, {
       global: {
         plugins: [router],
@@ -1038,15 +921,123 @@ it('applies Sprint 7 quality prefs, ranks 30251 FLAC above 30280 AAC, rounds 0.0
       },
       props: {
         nodes: page.vm.value.nodes,
-        applyNodes: vi.fn(async () => {}),
+        applyNodes: applyNodesSpy,
       },
     })
     await vi.advanceTimersByTimeAsync(10)
     await nextTick()
     expect(listWrapper.get('[data-testid="plugin-chain-footer"]').text()).toBe('当前处理链：人声分离 → 空间混响')
+    // CUT-14: zero audio scene CRUD chrome; one-click bypass -> restore works cleanly
+    expect(listWrapper.find('[data-testid="scene-add-btn"]').exists()).toBe(false)
+    expect(listWrapper.find('[data-testid="scene-save-form"]').exists()).toBe(false)
+    await listWrapper.get('[data-testid="plugin-bypass-btn"]').trigger('click')
+    await nextTick()
+    expect(applyNodesSpy).toHaveBeenCalledWith([])
+    await listWrapper.setProps({ nodes: [] })
+    await listWrapper.get('[data-testid="plugin-restore-btn"]').trigger('click')
+    await nextTick()
+    expect(applyNodesSpy).toHaveBeenLastCalledWith(page.vm.value.nodes)
     listWrapper.unmount()
   } finally {
     view.unmount()
     vi.useRealTimers()
   }
+})
+
+it('does not call services.player.play() when liveActive or external playbackIntent=false flips mid-open (UX1-01)', async () => {
+  vi.useFakeTimers()
+  setActivePinia(createPinia())
+  const store = usePlayerStore()
+  store.replace({
+    sessionId: 'vod-race',
+    videoId: 'BV1race',
+    partId: 'p1',
+    title: 'Race Video',
+    authorName: 'Author',
+    durationMs: 60_000,
+    positionMs: 0,
+    playing: false,
+    quality: 80,
+  })
+  const base = { state: 'paused', desired: 'paused', epoch: 1, graphRevision: 1, positionMs: 0, durationMs: 60_000, volume: 1, rate: 1, nodes: [], edges: null, error: null }
+  let resolveOpen!: (val: typeof base) => void
+  const playSpy = vi.fn(async () => ({ ...base, state: 'playing', desired: 'playing' }))
+  const pauseSpy = vi.fn(async () => ({ ...base, state: 'paused', desired: 'paused' }))
+  const player = {
+    fullscreen: vi.fn(async (fullscreen: boolean) => ({ fullscreen })),
+    graph: async () => ({ nodes: [], edges: null }),
+    attachVideo: async () => {},
+    detachVideo: async () => {},
+    pause: pauseSpy,
+    open: vi.fn(() => new Promise<typeof base>((resolve) => { resolveOpen = resolve })),
+    play: playSpy,
+    snapshot: vi.fn(async () => base),
+    stop: async () => ({ ...base, state: 'idle', desired: 'paused' }),
+  }
+  const services = { player } as unknown as NativeServices
+  const view = mount(defineComponent({ setup() { const page = useWebPlayerPage(services); return () => h('div', String(page.vm.value.desiredPlaying)) } }))
+  try {
+    await vi.advanceTimersByTimeAsync(1)
+    expect(player.open).toHaveBeenCalledTimes(1)
+    expect(store.opening).toBe(true)
+
+    // User enters Live Room while VOD open() is still in flight
+    store.setLiveActive(true)
+    store.playbackIntent = false
+    await nextTick()
+
+    // VOD open() resolves late -> MUST NOT call play()!
+    resolveOpen(base)
+    await vi.advanceTimersByTimeAsync(5)
+    expect(playSpy).not.toHaveBeenCalled()
+    expect(store.playbackIntent).toBe(false)
+    expect(store.opening).toBe(false)
+  } finally {
+    view.unmount()
+    vi.useRealTimers()
+  }
+})
+
+it('cancels pending autoplay and clears playbackIntent on 40ms back-abort while opening (UX1-10)', async () => {
+  setActivePinia(createPinia())
+  const store = usePlayerStore()
+  const detail = {
+    videoId: 'BV1abort',
+    bvid: 'BV1abort',
+    title: 'Fast Abort Video',
+    coverId: '',
+    authorName: 'UP',
+    plays: 100,
+    durationMs: 60_000,
+    tone: 'neutral',
+    description: '',
+    parts: [{ partId: 'cid-1', label: 'P1', durationMs: 60_000 }],
+  }
+  const services = {
+    catalog: { getVideo: vi.fn(async () => detail) },
+    playback: {
+      create: vi.fn(async () => ({
+        sessionId: 'sess-abort',
+        videoId: 'BV1abort',
+        partId: 'cid-1',
+        title: detail.title,
+        authorName: detail.authorName,
+        durationMs: 60_000,
+        positionMs: 0,
+        playing: false,
+        quality: 80,
+      })),
+    },
+  } as unknown as NativeServices
+
+  const page = useVideoDetailPage(services, () => 'BV1abort', () => undefined)
+  await page.actions.load()
+  await page.actions.autoplay()
+  expect(store.session?.sessionId).toBe('sess-abort')
+  expect(store.playbackIntent).toBe(true)
+
+  // Simulate open() still in flight when user hits Back after 40ms
+  store.syncRuntime({ opening: true })
+  page.actions.deactivate()
+  expect(store.playbackIntent).toBe(false)
 })

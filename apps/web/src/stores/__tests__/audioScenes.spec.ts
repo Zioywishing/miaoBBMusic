@@ -144,7 +144,6 @@ describe('Audio Chain Scenes store & Law 1 plugin-agnostic invariants', () => {
     store.setItems([scene])
     expect(store.hasScenes).toBe(true)
 
-    const applyAudioScene = vi.fn()
     const bypassAudioChain = vi.fn()
     const items = buildCommandItems({
       query: '',
@@ -167,19 +166,14 @@ describe('Audio Chain Scenes store & Law 1 plugin-agnostic invariants', () => {
       toggleSubtitles: vi.fn(),
       selectSleepTimer: vi.fn(),
       openPlugins: vi.fn(),
-      audioScenes: store.items,
       activeAudioNodeCount: 1,
-      applyAudioScene,
       bypassAudioChain,
     })
 
-    const sceneCmd = filterCommands(items, '深夜听歌')[0]!
-    expect(sceneCmd.id).toBe('playback:scene:scene-night')
-    expect(sceneCmd.title).toBe('声效场景：深夜听歌')
-    void sceneCmd.run()
-    expect(applyAudioScene).toHaveBeenCalledWith(scene)
+    // CUT-14: audio scenes are not exposed in CommandPalette; neutral bypass remains
+    expect(items.some((cmd) => cmd.id.startsWith('playback:scene:'))).toBe(false)
 
-    const bypassCmd = filterCommands(items, '全部直通')[0]!
+    const bypassCmd = filterCommands(items, '直通')[0]!
     expect(bypassCmd.id).toBe('playback:scene-bypass')
     void bypassCmd.run()
     expect(bypassAudioChain).toHaveBeenCalledTimes(1)

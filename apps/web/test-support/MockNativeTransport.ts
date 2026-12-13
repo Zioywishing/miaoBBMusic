@@ -613,6 +613,7 @@ export class MockNativeTransport implements NativeTransport {
         showCommentBadges: false,
         showResumePrompt: false,
         showFollowingNav: false,
+        showRankingNav: false,
         lastFeedCategory: 'rcmd',
         mobileNavPosition: 'auto',
         preferredVideoQuality: 'auto',
@@ -959,13 +960,20 @@ export class MockNativeTransport implements NativeTransport {
     else if (patch.showResumePrompt === null) next.showResumePrompt = false
     if (typeof patch.showFollowingNav === 'boolean') next.showFollowingNav = patch.showFollowingNav
     else if (patch.showFollowingNav === null) next.showFollowingNav = false
+    if (typeof patch.showRankingNav === 'boolean') next.showRankingNav = patch.showRankingNav
+    else if (patch.showRankingNav === null) next.showRankingNav = false
     if (
       patch.lastFeedCategory === 'rcmd'
       || patch.lastFeedCategory === 'popular'
+      || patch.lastFeedCategory === 'rank_anime'
+      || patch.lastFeedCategory === 'rank_game'
+      || patch.lastFeedCategory === 'rank_knowledge'
+      || patch.lastFeedCategory === 'rank_tech'
+      || patch.lastFeedCategory === 'music'
+      || patch.lastFeedCategory === 'rank_life'
       || patch.lastFeedCategory === 'weekly'
       || patch.lastFeedCategory === 'rank_music'
       || patch.lastFeedCategory === 'rank_cover'
-      || patch.lastFeedCategory === 'music'
       || patch.lastFeedCategory === 'cover'
       || patch.lastFeedCategory === 'performance'
       || patch.lastFeedCategory === 'live'
@@ -1220,10 +1228,15 @@ export class MockNativeTransport implements NativeTransport {
     const offsets: Record<string, number> = {
       rcmd: 0,
       popular: 2,
+      rank_anime: 1,
+      rank_game: 3,
+      rank_knowledge: 5,
+      rank_tech: 7,
+      music: 4,
+      rank_life: 9,
       weekly: 1,
       rank_music: 3,
       rank_cover: 5,
-      music: 4,
       cover: 6,
       performance: 8,
       live: 10,

@@ -1,5 +1,5 @@
 import type { SleepTimerMode, SleepTimerPreset } from '@/stores/sleepTimer'
-import type { AudioScene, ThemeMode } from '@/types/app'
+import type { ThemeMode } from '@/types/app'
 import { buildVideoJumpRoute, parseBilibiliLiveInput, parseBilibiliVideoInput } from '@/utils/bilibiliUrl'
 
 export type CommandGroupId = 'jump' | 'search' | 'navigation' | 'playback' | 'appearance'
@@ -46,6 +46,7 @@ export interface CommandItem {
 export interface CommandContext {
   query: string
   currentPath: string
+  isLiveRoute?: boolean
   themeMode: ThemeMode
   hasSession: boolean
   playing: boolean
@@ -68,9 +69,7 @@ export interface CommandContext {
   selectSleepTimer: (preset: SleepTimerPreset) => void
   openPlugins: () => void
   openShortcuts?: () => void
-  audioScenes?: readonly AudioScene[]
   activeAudioNodeCount?: number
-  applyAudioScene?: (scene: AudioScene) => void | Promise<void>
   bypassAudioChain?: () => void | Promise<void>
 }
 
@@ -143,46 +142,6 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
       hint: ctx.currentPath === '/live' ? '当前' : undefined,
       active: ctx.currentPath === '/live',
       run: () => ctx.navigate('/live'),
-    },
-    {
-      id: 'nav:chart-music',
-      group: 'navigation',
-      groupLabel: '页面',
-      title: '打开音乐榜',
-      keywords: ['chart', 'rank', 'music', '音乐榜', '排行榜', '榜单'],
-      icon: 'flame',
-      hint: '榜单',
-      run: () => ctx.navigate({ path: '/home', query: { category: 'rank_music' } }),
-    },
-    {
-      id: 'nav:chart-weekly',
-      group: 'navigation',
-      groupLabel: '页面',
-      title: '打开每周必看',
-      keywords: ['chart', 'weekly', '每周必看', '必看', '榜单'],
-      icon: 'flame',
-      hint: '榜单',
-      run: () => ctx.navigate({ path: '/home', query: { category: 'weekly' } }),
-    },
-    {
-      id: 'nav:chart-cover',
-      group: 'navigation',
-      groupLabel: '页面',
-      title: '打开翻唱榜',
-      keywords: ['chart', 'cover', '翻唱榜', '翻唱', '榜单'],
-      icon: 'flame',
-      hint: '榜单',
-      run: () => ctx.navigate({ path: '/home', query: { category: 'rank_cover' } }),
-    },
-    {
-      id: 'nav:chart-popular',
-      group: 'navigation',
-      groupLabel: '页面',
-      title: '打开全站热门',
-      keywords: ['chart', 'popular', 'hot', '全站热门', '热门', '榜单'],
-      icon: 'flame',
-      hint: '榜单',
-      run: () => ctx.navigate({ path: '/home', query: { category: 'popular' } }),
     },
     {
       id: 'nav:following',
@@ -273,7 +232,7 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
       group: 'navigation',
       groupLabel: '页面',
       title: '打开插件管理',
-      keywords: ['plugins', 'chajian', 'eq', 'equalizer', '均衡器', '人声分离', '音效'],
+      keywords: ['plugins', 'chajian', 'extension', '插件', '扩展'],
       icon: 'puzzle',
       hint: ctx.currentPath === '/plugins' ? '当前' : undefined,
       active: ctx.currentPath === '/plugins',
@@ -311,28 +270,32 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
     },
   )
 
-  if (ctx.hasSession) {
-    items.push({
-      id: 'playback:toggle',
-      group: 'playback',
-      groupLabel: '播放与工具',
-      title: ctx.playing ? '暂停播放' : '继续播放',
-      keywords: ['play', 'pause', 'toggle', '播放', '暂停'],
-      icon: ctx.playing ? 'pause' : 'play',
-      hint: 'Space',
-      run: () => ctx.togglePlayback(),
-    })
+  const onLiveRoomRoute = Boolean(ctx.isLiveRoute || ctx.currentPath?.startsWith('/live/'))
 
-    if (ctx.canNext) {
+  if (ctx.hasSession) {
+    if (!onLiveRoomRoute) {
       items.push({
-        id: 'playback:next',
+        id: 'playback:toggle',
         group: 'playback',
         groupLabel: '播放与工具',
-        title: '播放下一首',
-        keywords: ['next', 'skip', '下一首', '切歌'],
-        icon: 'next',
-        run: () => ctx.playNext(),
+        title: ctx.playing ? '暂停播放' : '继续播放',
+        keywords: ['play', 'pause', 'toggle', '播放', '暂停'],
+        icon: ctx.playing ? 'pause' : 'play',
+        hint: 'Space',
+        run: () => ctx.togglePlayback(),
       })
+
+      if (ctx.canNext) {
+        items.push({
+          id: 'playback:next',
+          group: 'playback',
+          groupLabel: '播放与工具',
+          title: '播放下一个',
+          keywords: ['next', 'skip', '下一个', '下一条'],
+          icon: 'next',
+          run: () => ctx.playNext(),
+        })
+      }
     }
 
     items.push({
@@ -365,8 +328,8 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
         id: 'playback:subtitles',
         group: 'playback',
         groupLabel: '播放与工具',
-        title: ctx.subtitleEnabled ? '关闭 CC 字幕' : '开启 CC 字幕',
-        keywords: ['subtitle', 'captions', 'cc', '字幕', '歌词'],
+        title: ctx.subtitleEnabled ? '关闭视频字幕' : '开启视频字幕',
+        keywords: ['subtitle', 'captions', 'cc', '字幕'],
         icon: 'captions',
         hint: ctx.subtitleEnabled ? '已开启' : '已关闭',
         run: () => ctx.toggleSubtitles(),
@@ -452,26 +415,11 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
         id: 'playback:scene-bypass',
         group: 'playback',
         groupLabel: '播放与工具',
-        title: '全部直通（关闭所有音效插件）',
-        keywords: ['bypass', 'direct', 'scene', 'audio', '直通', '全部直通', '场景', '关闭音效'],
+        title: '全部停用（直通音频输出）',
+        keywords: ['bypass', 'direct', 'plugin', '直通', '全部停用', '停用插件'],
         icon: 'sliders',
         run: () => ctx.bypassAudioChain?.(),
       })
-    }
-
-    if (ctx.applyAudioScene && ctx.audioScenes && ctx.audioScenes.length > 0) {
-      for (const scene of ctx.audioScenes) {
-        items.push({
-          id: `playback:scene:${scene.id}`,
-          group: 'playback',
-          groupLabel: '播放与工具',
-          title: `声效场景：${scene.name}`,
-          keywords: ['scene', 'audio', 'preset', '声效', '场景', scene.name],
-          icon: 'sliders',
-          hint: `${scene.nodes.length} 个插件`,
-          run: () => ctx.applyAudioScene?.(scene),
-        })
-      }
     }
   }
 

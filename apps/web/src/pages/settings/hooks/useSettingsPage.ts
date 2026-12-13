@@ -237,7 +237,7 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
           suggestedName: result.filename,
           content: result.content,
           mimeType: result.mimeType,
-          filters: [{ name: 'MiaoMusic 备份', extensions: ['json'] }],
+          filters: [{ name: 'MiaoBili 备份', extensions: ['json'] }],
         })
         if (saved.saved) {
           backupMessage.value = `已导出备份（${result.stats.folders} 个收藏夹、${result.stats.videos} 个视频、${result.stats.bookmarks} 条书签）`
@@ -258,8 +258,8 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
       backupError.value = false
       try {
         const file = await openTextFile(services, {
-          accept: '.json,.miaomusic.json,application/json',
-          filters: [{ name: 'MiaoMusic 备份', extensions: ['json'] }],
+          accept: '.json,.miaobili.json,.miaomusic.json,application/json',
+          filters: [{ name: 'MiaoBili 备份', extensions: ['json'] }],
         })
         if (file.canceled || file.content === undefined) return
         const result = await services.library.importJson({ content: file.content, mode: 'merge' })
@@ -268,7 +268,7 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
       } catch (error) {
         backupError.value = true
         if (error instanceof AppError && error.code === 'INVALID_BACKUP_FORMAT') {
-          backupMessage.value = '备份文件格式无效，请选择 MiaoMusic 导出的 JSON 文件。'
+          backupMessage.value = '备份文件格式无效，请选择 MiaoBili 导出的 JSON 文件。'
         } else if (error instanceof AppError && error.code === 'BACKUP_TOO_LARGE') {
           backupMessage.value = '备份文件超过 5 MB 上限，无法导入。'
         } else {
@@ -363,6 +363,7 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
         showCommentBadges: s.showCommentBadges,
         showResumePrompt: s.showResumePrompt,
         showFollowingNav: s.showFollowingNav,
+        showRankingNav: s.showRankingNav,
         showMessagesNav: s.showMessagesNav,
         showLiveNav: s.showLiveNav,
         showDownloadsNav: s.showDownloadsNav,

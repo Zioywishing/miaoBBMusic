@@ -31,6 +31,10 @@ async function createTestRouter(initialPath = '/home') {
       { path: '/search', component: { template: '<div />' } },
       { path: '/history', component: { template: '<div />' } },
       { path: '/favorites', component: { template: '<div />' } },
+      { path: '/ranking', component: { template: '<div />' } },
+      { path: '/live', component: { template: '<div />' } },
+      { path: '/downloads', component: { template: '<div />' } },
+      { path: '/messages', component: { template: '<div />' } },
       { path: '/settings', component: { template: '<div />' } },
       { path: '/login', component: { template: '<div />' } },
       { path: '/space/:mid', component: { template: '<div />' } },
@@ -261,6 +265,132 @@ describe('Phone Thumb Shell, Auth Deduplication, MiniPlayer Swipe & Drawer Swipe
 
     await wrapper.setProps({ immersive: true })
     expect(wrapper.find('[data-testid="session-expiry-banner"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps /ranking hidden by default (Law 5) and renders Desktop + Phone topbar triggers when showRankingNav is enabled (REF-02)', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const router = await createTestRouter('/home')
+    const settingsStore = useSettingsStore(pinia)
+
+    const wrapper = mount(AppShell, {
+      global: { plugins: [pinia, router] },
+    })
+
+    expect(wrapper.find('[data-testid="topnav-ranking-link"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="topbar-ranking-link"]').exists()).toBe(false)
+
+    settingsStore.setSwitch('showRankingNav', true)
+    await nextTick()
+
+    expect(wrapper.find('[data-testid="topnav-ranking-link"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="topbar-ranking-link"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="topbar-more-optins"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-testid="phone-bottom-nav"] a.bottom-tab').length).toBeLessThanOrEqual(5)
+    wrapper.unmount()
+  })
+
+  it('folds >= 2 optional mobile topbar entries into a single 更多入口 popover with unread dot and closes on Escape / route change (S3-01)', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const router = await createTestRouter('/home')
+    const settingsStore = useSettingsStore(pinia)
+
+    settingsStore.setSwitch('showFollowingNav', true)
+    settingsStore.setSwitch('showRankingNav', true)
+    settingsStore.setSwitch('showLiveNav', true)
+    settingsStore.setSwitch('showDownloadsNav', true)
+    settingsStore.setSwitch('showMessagesNav', true)
+
+    const wrapper = mount(AppShell, {
+      global: { plugins: [pinia, router] },
+      props: {
+        mobileNavPosition: 'auto',
+        unreadMessagesCount: 3,
+      },
+    })
+
+    // Single compact trigger in .utilities + desktop messages icon marked folded for mobile
+    const trigger = wrapper.find('[data-testid="topbar-more-optins"]')
+    expect(trigger.exists()).toBe(true)
+    expect(trigger.attributes('aria-expanded')).toBe('false')
+    expect(wrapper.find('[data-testid="topbar-more-unread-dot"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="topbar-messages-link"]').classes()).toContain('is-folded-mobile')
+    expect(wrapper.findAll('.mobile-optin-link')).toHaveLength(0)
+
+    const menu = wrapper.find('[data-testid="topbar-more-menu"]')
+    expect(menu.exists()).toBe(true)
+    expect(menu.attributes('aria-hidden')).toBe('true')
+    expect(menu.find('[data-testid="topbar-ranking-link"]').exists()).toBe(true)
+    expect(menu.find('[data-testid="topbar-live-link"]').exists()).toBe(true)
+    expect(menu.find('[data-testid="topbar-downloads-link"]').exists()).toBe(true)
+    expect(menu.find('[data-testid="mobile-more-messages-link"]').text()).toContain('消息中心')
+    expect(menu.find('.mobile-more-badge').text()).toBe('3')
+
+    // Open menu -> Escape closes it
+    await trigger.trigger('click')
+    expect(trigger.attributes('aria-expanded')).toBe('true')
+    expect(menu.attributes('aria-hidden')).toBe('false')
+
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await nextTick()
+    expect(trigger.attributes('aria-expanded')).toBe('false')
+
+    // Open menu -> route navigation closes it automatically
+    await trigger.trigger('click')
+    expect(trigger.attributes('aria-expanded')).toBe('true')
+    await router.push('/ranking')
+    await nextTick()
+    expect(trigger.attributes('aria-expanded')).toBe('false')
+    expect(trigger.classes()).toContain('is-active')
+
+    wrapper.unmount()
+  })
+
+  it('keeps auth link mounted in nav-mode-top and hides inactive 返回播放 via .unavailable (S3-02, S3-03)', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const router = await createTestRouter('/home')
+    const settingsStore = useSettingsStore(pinia)
+    settingsStore.setSwitch('showRankingNav', true)
+    settingsStore.setSwitch('showLiveNav', true)
+    settingsStore.setSwitch('showDownloadsNav', true)
+
+    const wrapper = mount(AppShell, {
+      global: { plugins: [pinia, router] },
+      props: {
+        hasPlayer: false,
+        mobileNavPosition: 'top',
+        authenticated: true,
+        userName: 'MiaoUser',
+        userId: '10001',
+      },
+    })
+
+    expect(wrapper.classes()).toContain('nav-mode-top')
+    expect(wrapper.find('[data-testid="topbar-auth-link"]').exists()).toBe(true)
+    expect(wrapper.find('a[aria-label="返回播放"]').classes()).toContain('unavailable')
+
+    // Simulate horizontal overflow on .top-nav and verify fade-mask classes toggle reactively
+    const topNav = wrapper.find('.top-nav').element as HTMLElement
+    Object.defineProperty(topNav, 'clientWidth', { configurable: true, value: 200 })
+    Object.defineProperty(topNav, 'scrollWidth', { configurable: true, value: 360 })
+    topNav.scrollLeft = 0
+    await wrapper.find('.top-nav').trigger('scroll')
+    expect(wrapper.find('.top-nav').classes()).toContain('is-overflow-right')
+    expect(wrapper.find('.top-nav').classes()).not.toContain('is-overflow-left')
+
+    topNav.scrollLeft = 80
+    await wrapper.find('.top-nav').trigger('scroll')
+    expect(wrapper.find('.top-nav').classes()).toContain('is-overflow-left')
+    expect(wrapper.find('.top-nav').classes()).toContain('is-overflow-right')
+
+    topNav.scrollLeft = 160
+    await wrapper.find('.top-nav').trigger('scroll')
+    expect(wrapper.find('.top-nav').classes()).toContain('is-overflow-left')
+    expect(wrapper.find('.top-nav').classes()).not.toContain('is-overflow-right')
+
     wrapper.unmount()
   })
 })

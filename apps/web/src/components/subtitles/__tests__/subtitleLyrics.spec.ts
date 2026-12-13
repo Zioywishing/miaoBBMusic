@@ -198,7 +198,7 @@ describe('SubtitleLyricsPanel', () => {
 
     await flushPromises()
     expect(guestView.find('[data-testid="subtitles-login-cta"]').exists()).toBe(true)
-    expect(guestView.text()).toContain('登录后加载官方 / AI 字幕与歌词')
+    expect(guestView.text()).toContain('登录后加载官方 / AI 字幕')
     await guestView.get('[data-testid="subtitles-login-cta"] button').trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/login')

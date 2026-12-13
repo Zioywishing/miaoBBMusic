@@ -327,25 +327,26 @@ describe('NativeServices', () => {
     reqSpy.mockRestore()
 
     const updated = await services.settings.update({
-      lastFeedCategory: 'cover',
+      lastFeedCategory: 'rank_anime',
       mobileNavPosition: 'top',
+      showRankingNav: true,
     })
-    expect(updated.lastFeedCategory).toBe('cover')
+    expect(updated.lastFeedCategory).toBe('rank_anime')
     expect(updated.mobileNavPosition).toBe('top')
+    expect(updated.showRankingNav).toBe(true)
   })
 
-  it('supports Sprint 6 music charts, library export/import, system file transfer, and synthetic auth.expired events', async () => {
+  it('supports general Bilibili feed partitions, library export/import, system file transfer, and synthetic auth.expired events', async () => {
     const transport = new MockNativeTransport()
     const services = new NativeServices(transport)
 
-    const weekly = await services.feed.recommended('weekly', 1, 1)
-    expect(weekly.category).toBe('weekly')
-    expect(weekly.chartLabel).toContain('期')
-    expect(weekly.items.length).toBeGreaterThanOrEqual(6)
+    const anime = await services.feed.recommended('rank_anime', 1, 1)
+    expect(anime.category).toBe('rank_anime')
+    expect(anime.items.length).toBeGreaterThanOrEqual(6)
 
-    const rankCover = await services.feed.recommended('rank_cover', 1, 1)
-    expect(rankCover.category).toBe('rank_cover')
-    expect(rankCover.chartLabel).toBeTruthy()
+    const popular = await services.feed.recommended('popular', 1, 1)
+    expect(popular.category).toBe('popular')
+    expect(popular.items.length).toBeGreaterThanOrEqual(6)
 
     const exported = await services.library.exportJson()
     expect(exported.mimeType).toBe('application/json')

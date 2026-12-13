@@ -45,7 +45,7 @@ interface ActiveFixedBullet {
   isSelf: boolean
 }
 
-const FONT_FAMILY = 'system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif'
+const FONT_FAMILY = '"PingFang SC", "HarmonyOS Sans SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, -apple-system, sans-serif'
 const SEEK_BACKWARD_THRESHOLD_MS = 300
 const SEEK_FORWARD_THRESHOLD_MS = 1200
 const SPAWN_WINDOW_BACK_MS = 250
@@ -356,9 +356,19 @@ function advanceState(dtSec: number) {
 function drawSelfBorder(x: number, y: number, width: number, fontPx: number) {
   if (!ctx) return
   ctx.save()
-  ctx.lineWidth = 1
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)'
-  ctx.strokeRect(x - 6, y - 3, width + 12, fontPx + 6)
+  ctx.lineWidth = 1.25
+  ctx.strokeStyle = 'rgba(242, 243, 245, 0.88)'
+  const bx = x - 8
+  const by = y - 3
+  const bw = width + 16
+  const bh = fontPx + 6
+  if (typeof ctx.roundRect === 'function') {
+    ctx.beginPath()
+    ctx.roundRect(bx, by, bw, bh, bh / 2)
+    ctx.stroke()
+  } else {
+    ctx.strokeRect(bx, by, bw, bh)
+  }
   ctx.restore()
 }
 
