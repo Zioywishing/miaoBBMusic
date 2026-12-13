@@ -1047,9 +1047,13 @@ const infinite = useInfiniteScroll({
 /* Collections grid */
 .collection-card {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-content: stretch;
+  justify-items: stretch;
   gap: .6rem;
   align-content: start;
   width: 100%;
+  min-width: 0;
   padding: 0;
   border: 0;
   background: transparent;
@@ -1098,7 +1102,7 @@ const infinite = useInfiniteScroll({
 .collection-sub { font-size: .76rem; color: var(--muted); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Collection detail drill-down */
-.collection-detail { display: grid; gap: 1rem; min-width: 0; }
+.collection-detail { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; min-width: 0; }
 .collection-back-btn {
   justify-self: start;
   display: inline-flex;
@@ -1124,6 +1128,8 @@ const infinite = useInfiniteScroll({
   align-items: center;
   justify-content: space-between;
   gap: .85rem 1.25rem;
+  min-width: 0;
+  max-width: 100%;
   padding: 1.15rem 1.25rem;
   border-radius: var(--radius-lg, 1rem);
   background: var(--surface-1, var(--surface));
@@ -1134,7 +1140,7 @@ const infinite = useInfiniteScroll({
 .collection-detail-meta h2 { font-size: 1.05rem; font-weight: 600; line-height: 1.35; }
 .collection-detail-sub { font-size: .78rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 .collection-detail-desc { font-size: .82rem; color: var(--muted); line-height: 1.5; }
-.collection-detail-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; flex-shrink: 0; }
+.collection-detail-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; flex: 0 1 auto; min-width: 0; max-width: 100%; }
 .collection-action-btn { min-height: 2.375rem; }
 .collection-enqueue-btn {
   display: inline-flex;
@@ -1216,6 +1222,9 @@ const infinite = useInfiniteScroll({
 
 .space-fav-card {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-content: stretch;
+  justify-items: stretch;
   gap: .6rem;
   align-content: start;
   width: 100%;
@@ -1404,6 +1413,7 @@ const infinite = useInfiniteScroll({
   .collection-action-btn,
   .collection-enqueue-btn,
   .space-fav-subscribe-btn { min-height: 2.75rem; }
+  .collection-detail-actions { width: 100%; flex: 1 1 100%; }
   .videos-controls { gap: .6rem; }
   .order-tabs { width: 100%; }
   .space-search { flex: 1 1 100%; max-width: none; min-height: 2.625rem; }

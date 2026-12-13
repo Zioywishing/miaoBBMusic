@@ -261,4 +261,41 @@ describe('Sprint 18 Pillar 3 — Ranking Weekly Past Issues Selector (/ranking?b
     expect(page.vm.value.status).toBe('ready')
     expect(page.vm.value.items[0]!.videoId).toBe('BV1W369OK')
   })
+
+  it('does not fall back to the latest issue date span when an unknown issue number like 99999 is requested (S18-UX1-01)', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const transport = new MockNativeTransport({ jobTickMs: 1 })
+    const services = new NativeServices(transport, mockWebPipeline)
+    vi.spyOn(services.feed, 'weeklyIssues').mockResolvedValueOnce([
+      { number: 371, label: '第371期', name: '2026第371期 05.01 - 05.07', subject: '最新一期主题' },
+      { number: 370, label: '第370期', name: '2026第370期 04.24 - 04.30', subject: '上期主题' },
+    ])
+    vi.spyOn(services.feed, 'ranking').mockRejectedValueOnce(new Error('WEEKLY_ISSUE_NOT_FOUND'))
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/ranking', component: RankingPage },
+        { path: '/video/:id', component: { template: '<div />' } },
+      ],
+    })
+    await router.push('/ranking?board=weekly&issue=99999')
+    await router.isReady()
+
+    const wrapper = mount(RankingPage, {
+      attachTo: document.body,
+      global: {
+        plugins: [pinia, router],
+        provide: { [SERVICES_KEY as symbol]: services },
+      },
+    })
+    await flushPromises()
+
+    expect(wrapper.find('[role="alert"]').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('05.01 - 05.07')
+    const summary = wrapper.find('[data-testid="ranking-summary"]')
+    expect(summary.exists() ? summary.text() : '').not.toContain('05.01 - 05.07')
+    wrapper.unmount()
+  })
 })

@@ -460,23 +460,100 @@ function resetLocatedState() {
   resolvedFocusSignature.value = ''
 }
 
-function triggerHighlightAndScroll(rpid: number) {
+function findScrollContainer(el: HTMLElement | null): HTMLElement | null {
+  if (!el || typeof window === 'undefined' || typeof getComputedStyle !== 'function') return null
+  let parent = el.parentElement
+  while (parent && parent !== document.body && parent !== document.documentElement) {
+    const overflowY = getComputedStyle(parent).overflowY
+    if ((overflowY === 'auto' || overflowY === 'scroll') && parent.clientHeight > 0) {
+      return parent
+    }
+    parent = parent.parentElement
+  }
+  return null
+}
+
+function getVisibleVerticalBounds(container: HTMLElement | null): { top: number; bottom: number } {
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 0
+  let top = 0
+  let bottom = vh
+  if (container) {
+    const cRect = container.getBoundingClientRect()
+    top = Math.max(0, cRect.top)
+    bottom = vh > 0 ? Math.min(vh, cRect.bottom) : cRect.bottom
+  }
+  const insideDrawer = Boolean(container?.closest('.modal-body, dialog.ui-drawer'))
+  if (!insideDrawer && typeof document !== 'undefined') {
+    const sticky = document.querySelector<HTMLElement>('.detail-page .media-sticky-shell, .detail-page .media-entry')
+    if (sticky) {
+      const sRect = sticky.getBoundingClientRect()
+      if (sRect.height > 0 && sRect.top <= 4 && sRect.bottom > top && sRect.bottom < bottom - 80) {
+        top = sRect.bottom + 8
+      }
+    }
+  }
+  return { top, bottom }
+}
+
+function isElementVisibleInBounds(el: HTMLElement, bounds: { top: number; bottom: number }): boolean {
+  if (typeof el.getBoundingClientRect !== 'function') return false
+  const rect = el.getBoundingClientRect()
+  if (rect.height === 0 && rect.width === 0) return false
+  if (bounds.bottom <= bounds.top) return false
+  return rect.top >= bounds.top + 4 && rect.bottom <= bounds.bottom - 4
+}
+
+function scrollElementNearest(el: HTMLElement) {
+  if (typeof el.scrollIntoView !== 'function') return
+  const reduced =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  try {
+    el.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'nearest' })
+  } catch {
+    el.scrollIntoView({ block: 'nearest' })
+  }
+}
+
+function triggerHighlightAndScroll(rpid: number, mode: 'inline' | 'located' = 'inline') {
   clearHighlightTimer()
   activeHighlightRpid.value = rpid
   void nextTick(() => {
     if (disposed || !active) return
     const targetEl = sectionRef.value?.querySelector<HTMLElement>(`[data-comment-rpid="${rpid}"]`)
-    if (targetEl && typeof targetEl.scrollIntoView === 'function') {
-      const reduced =
-        typeof window !== 'undefined' &&
-        typeof window.matchMedia === 'function' &&
-        window.matchMedia('(prefers-reduced-motion: reduce)').matches
-      try {
-        targetEl.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' })
-      } catch {
-        targetEl.scrollIntoView({ block: 'center' })
+    const cardEl =
+      mode === 'located'
+        ? sectionRef.value?.querySelector<HTMLElement>('[data-testid="located-comment-card"]')
+        : null
+
+    if (mode === 'located' && cardEl) {
+      const container = findScrollContainer(cardEl)
+      const bounds = getVisibleVerticalBounds(container)
+      const headEl = cardEl.querySelector<HTMLElement>('.located-comment-head') ?? cardEl
+      const headVisible = isElementVisibleInBounds(headEl, bounds)
+      const targetVisible = targetEl ? isElementVisibleInBounds(targetEl, bounds) : headVisible
+      if (headVisible && targetVisible) return
+
+      if (targetEl && typeof cardEl.getBoundingClientRect === 'function' && typeof targetEl.getBoundingClientRect === 'function') {
+        const cardRect = cardEl.getBoundingClientRect()
+        const targetRect = targetEl.getBoundingClientRect()
+        const visibleHeight = bounds.bottom - bounds.top
+        const span = targetRect.bottom - cardRect.top
+        if (visibleHeight <= 0 || span <= Math.max(0, visibleHeight - 16)) {
+          scrollElementNearest(cardEl)
+          return
+        }
       }
+      scrollElementNearest(targetEl ?? cardEl)
+      return
     }
+
+    if (!targetEl) return
+    const container = findScrollContainer(targetEl)
+    const bounds = getVisibleVerticalBounds(container)
+    if (isElementVisibleInBounds(targetEl, bounds)) return
+    scrollElementNearest(targetEl)
   })
   focusHighlightTimer = setTimeout(() => {
     activeHighlightRpid.value = null
@@ -570,7 +647,7 @@ async function resolveFocusedComment() {
         }
       }
     }
-    triggerHighlightAndScroll(rpid)
+    triggerHighlightAndScroll(rpid, 'inline')
     return
   }
 
@@ -611,7 +688,7 @@ async function resolveFocusedComment() {
     locatedExpanded.value = true
     locatedState.value = 'ready'
     resolvedFocusSignature.value = sig
-    triggerHighlightAndScroll(rpid)
+    triggerHighlightAndScroll(rpid, 'located')
   } catch (caught) {
     if (disposed || version !== focusRequestVersion || key !== cacheKey.value || sig !== focusSignature.value) {
       return
@@ -1372,6 +1449,7 @@ onBeforeUnmount(() => {
   grid-template-columns: minmax(0, 1fr);
   min-width: 0;
   margin-bottom: 0.35rem;
+  scroll-margin-top: 0.75rem;
   background: var(--surface-1);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md, 12px);

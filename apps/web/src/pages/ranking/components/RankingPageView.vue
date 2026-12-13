@@ -51,11 +51,10 @@ const activeWeeklyValue = computed<number | string>(() =>
 const selectedWeeklyIssue = computed(() => {
   if (!showWeeklyIssuePicker.value) return null
   const num = props.model.selectedWeeklyNumber
-  return (
-    (num ? props.model.weeklyIssues.find((issue) => issue.number === num) : null)
-    ?? props.model.weeklyIssues[0]
-    ?? null
-  )
+  if (num) {
+    return props.model.weeklyIssues.find((issue) => issue.number === num) ?? null
+  }
+  return props.model.weeklyIssues[0] ?? null
 })
 
 const weeklyMetaLine = computed(() => {
