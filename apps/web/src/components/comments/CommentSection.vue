@@ -85,6 +85,7 @@ const router = inject(routerKey, undefined)
 
 const composerFormRef = ref<HTMLFormElement | null>(null)
 const composerRef = ref<HTMLTextAreaElement | null>(null)
+const emojiPopoverRef = ref<{ reposition: () => void } | null>(null)
 const loadMoreSentinel = ref<HTMLElement | null>(null)
 const draft = ref('')
 const composerFocused = ref(false)
@@ -248,6 +249,7 @@ function onEmojiAreaClick() {
     if (form && typeof document !== 'undefined' && !form.contains(document.activeElement)) {
       composerRef.value?.focus({ preventScroll: true })
     }
+    emojiPopoverRef.value?.reposition()
   })
 }
 
@@ -758,7 +760,7 @@ onBeforeUnmount(() => {
           @mousedown.prevent
           @click="onEmojiAreaClick"
         >
-        <UiPopover label="选择表情" align="left" class="emoji-popover">
+        <UiPopover ref="emojiPopoverRef" label="选择表情" align="left" class="emoji-popover">
           <template #trigger><Smile /></template>
           <div class="emoji-grid" role="group" aria-label="快捷表情">
             <button
@@ -1090,12 +1092,13 @@ onBeforeUnmount(() => {
 .emoji-popover :deep(.emoji-option) {
   width: 100%;
   min-height: 2.25rem;
-  padding: .25rem .4rem;
+  padding: .3rem .2rem;
   border: 1px solid transparent;
   border-radius: 8px;
   background: transparent;
   color: var(--ink);
-  font-size: .76rem;
+  font-size: .74rem;
+  white-space: nowrap;
   justify-content: center;
   text-align: center;
   cursor: pointer;

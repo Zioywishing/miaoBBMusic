@@ -213,25 +213,65 @@ function detachOpenListeners() {
   attachedHostDialog = null
 }
 
+let repositionRafId: number | null = null
+let repositionTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearPendingReposition() {
+  if (repositionRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(repositionRafId)
+    repositionRafId = null
+  }
+  if (repositionTimer !== null) {
+    clearTimeout(repositionTimer)
+    repositionTimer = null
+  }
+}
+
+function reposition() {
+  if (!open.value) return
+  updatePosition()
+}
+
+function scheduleReposition() {
+  clearPendingReposition()
+  if (typeof requestAnimationFrame === 'function') {
+    repositionRafId = requestAnimationFrame(() => {
+      repositionRafId = null
+      if (open.value) updatePosition()
+    })
+  }
+  repositionTimer = setTimeout(() => {
+    repositionTimer = null
+    if (open.value) updatePosition()
+  }, 80)
+}
+
 watch(open, (isOpen) => {
   if (isOpen) {
     attachOpenListeners()
     void nextTick(() => {
       updatePosition()
+      scheduleReposition()
     })
   } else {
+    clearPendingReposition()
     detachOpenListeners()
   }
+})
+
+defineExpose({
+  reposition,
 })
 
 onMounted(() => document.addEventListener('pointerdown', outside))
 onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', outside)
+  clearPendingReposition()
   detachOpenListeners()
 })
 </script>
 <template>
-  <div ref="root" class="ui-popover" @keydown.esc.stop.prevent="close(true)">
+  <div ref="root" class="ui-popover">
     <button
       ref="triggerRef"
       type="button"
