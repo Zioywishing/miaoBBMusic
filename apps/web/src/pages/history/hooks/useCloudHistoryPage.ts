@@ -151,6 +151,14 @@ export function useCloudHistoryPage(services: NativeServices, navigate: (path: s
     }
   }
 
+  function clearNotice() {
+    notice.value = ''
+    if (noticeTimer !== null) {
+      clearTimeout(noticeTimer)
+      noticeTimer = null
+    }
+  }
+
   function showNotice(text: string) {
     notice.value = text
     if (noticeTimer !== null) clearTimeout(noticeTimer)
@@ -553,8 +561,13 @@ export function useCloudHistoryPage(services: NativeServices, navigate: (path: s
 
       try {
         const result = await services.history.cloudShadowSet({ paused: next })
-        historyStore.setCloudShadow(Boolean(result.paused))
-        showNotice(result.paused ? '已暂停记录 B 站云端历史' : '已恢复记录 B 站云端历史')
+        const isPaused = Boolean(result.paused)
+        historyStore.setCloudShadow(isPaused)
+        if (isPaused) {
+          clearNotice()
+        } else {
+          showNotice('已恢复记录 B 站云端观看历史')
+        }
       } catch (error) {
         historyStore.setCloudShadow(previous)
         if (isAuthError(error)) {

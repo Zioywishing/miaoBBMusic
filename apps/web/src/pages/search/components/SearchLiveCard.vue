@@ -93,7 +93,7 @@ function openAnchor() {
         </span>
         <template v-if="room.liveStatus === 1">
           <span class="meta-sep" aria-hidden="true">·</span>
-          <span>{{ room.onlineLabel }}</span>
+          <span class="live-online">{{ room.onlineLabel }}</span>
         </template>
         <template v-if="room.cateName">
           <span class="meta-sep" aria-hidden="true">·</span>
@@ -171,6 +171,7 @@ function openAnchor() {
 
 .live-search-caption {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.25rem;
   min-width: 0;
 }
@@ -271,12 +272,23 @@ function openAnchor() {
   box-shadow: 0 0 0 2px var(--live-soft);
 }
 
+.live-status-text {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .live-status-text.is-live {
   color: var(--ink-secondary);
   font-weight: 500;
 }
 
+.live-online {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .meta-sep {
+  flex-shrink: 0;
   opacity: 0.6;
 }
 
@@ -297,6 +309,15 @@ function openAnchor() {
   .live-cover-btn,
   .live-search-cover {
     border-radius: var(--radius-sm, 8px);
+  }
+}
+
+@media (max-width: 420px) {
+  .live-search-meta {
+    flex-wrap: nowrap;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
   }
 }
 

@@ -183,7 +183,7 @@ const infinite = useInfiniteScroll({
       </div>
 
       <template v-else>
-        <div class="profile-main">
+        <div class="profile-main" :class="{ 'is-self': model.isSelf }">
           <div class="avatar-wrap">
             <img
               v-if="model.profile.avatarUrl && !avatarBroken"
@@ -225,7 +225,7 @@ const infinite = useInfiniteScroll({
             </p>
           </div>
 
-          <div class="profile-actions">
+          <div v-if="!model.isSelf" class="profile-actions">
             <UiButton
               class="follow-btn"
               :class="{ primary: !model.profile.following }"
@@ -590,6 +590,7 @@ const infinite = useInfiniteScroll({
   box-shadow: var(--shadow-sm);
 }
 .profile-main { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 1.25rem; }
+.profile-main.is-self { grid-template-columns: auto minmax(0, 1fr); }
 .avatar-wrap {
   width: 4rem;
   height: 4rem;
@@ -653,10 +654,34 @@ const infinite = useInfiniteScroll({
   outline-offset: 2px;
 }
 @media (max-width: 600px), (pointer: coarse) {
+  .stats-inline {
+    row-gap: .75rem;
+    column-gap: .45rem;
+  }
+  .stat-trigger {
+    min-height: 1.75rem;
+    align-items: center;
+    margin: 0 -.35rem;
+  }
+  .stat-static {
+    display: inline-flex;
+    align-items: center;
+    gap: .25rem;
+    min-height: 1.75rem;
+  }
   .stat-trigger::after {
     content: '';
     position: absolute;
-    inset: -.75rem 0;
+    inset: -.5rem 0;
+  }
+}
+@media (max-width: 420px) {
+  .stats-inline {
+    column-gap: .75rem;
+    row-gap: .75rem;
+  }
+  .stat-dot {
+    display: none;
   }
 }
 .profile-actions { flex-shrink: 0; }

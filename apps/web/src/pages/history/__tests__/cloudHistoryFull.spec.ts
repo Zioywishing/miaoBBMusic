@@ -410,9 +410,11 @@ describe('Sprint 17 Pillar 1: Full Cloud History (types, server search, shadow, 
     })
     await nextTick()
 
-    // Paused banner appears with 恢复记录 button
+    // Paused banner appears with 恢复记录 button and does NOT render a duplicate notice banner (S17-UX1-02)
     const banner = wrapper.get('[data-testid="cloud-history-shadow-banner"]')
     expect(banner.text()).toContain('已暂停记录 B 站云端观看历史')
+    expect(cloud.vm.value.notice).toBe('')
+    expect(wrapper.find('[data-testid="cloud-history-notice"]').exists()).toBe(false)
 
     // Rollback on cloudShadowSet failure when resuming
     shadowSetSpy.mockRejectedValueOnce(new Error('shadow failed'))
@@ -423,12 +425,16 @@ describe('Sprint 17 Pillar 1: Full Cloud History (types, server search, shadow, 
     })
     expect(cloud.vm.value.shadowPaused).toBe(true)
 
-    // Successful resume hides paused banner completely (0 DOM)
+    // Successful resume hides paused banner completely (0 DOM) and shows recovery notice
     shadowSetSpy.mockResolvedValueOnce({ paused: false })
     await wrapper.get('[data-testid="cloud-history-resume-shadow-btn"]').trigger('click')
-    await vi.waitFor(() => expect(cloud.vm.value.shadowPaused).toBe(false))
+    await vi.waitFor(() => {
+      expect(cloud.vm.value.shadowPaused).toBe(false)
+      expect(cloud.vm.value.shadowPending).toBe(false)
+    })
     await nextTick()
     expect(wrapper.find('[data-testid="cloud-history-shadow-banner"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="cloud-history-notice"]').text()).toContain('已恢复记录 B 站云端观看历史')
 
     // Open clear dialog from popover -> Cancel button MUST receive default focus
     if (!wrapper.find('[data-testid="cloud-history-clear-trigger"]').exists()) {

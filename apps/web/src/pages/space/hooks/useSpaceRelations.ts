@@ -310,6 +310,12 @@ export function useSpaceRelations(options: UseSpaceRelationsOptions) {
     close() {
       isOpen.value = false
       clearDebounce()
+      searchKeyword.value = ''
+      if (appliedKeyword.value !== '') {
+        appliedKeyword.value = ''
+        followingsToken += 1
+        followings.value = createEmptyBucket()
+      }
       feedback.value = ''
       feedbackRequiresLogin.value = false
     },

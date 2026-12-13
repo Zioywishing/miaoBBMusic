@@ -90,6 +90,7 @@ describe('Sprint 17 Pillar 3: Space Following / Followers Relations Drawer & Sel
     const followingsSpy = vi.spyOn(services.space, 'followings')
     const followersSpy = vi.spyOn(services.space, 'followers')
 
+    expect(wrapper.find('.profile-actions').exists()).toBe(true)
     const stats = wrapper.get('[data-testid="space-stats-inline"]')
     const fansTrigger = stats.get('[data-testid="space-fans-trigger"]')
     const followTrigger = stats.get('[data-testid="space-following-trigger"]')
@@ -156,6 +157,9 @@ describe('Sprint 17 Pillar 3: Space Following / Followers Relations Drawer & Sel
       privacyHidden: false,
       limitedByPrivacy: false,
     })
+
+    // S17-UX2-01: self space header MUST NOT render follow action button (0 DOM)
+    expect(wrapper.find('.profile-actions').exists()).toBe(false)
 
     const initialFollowText = wrapper.get('[data-testid="space-following-trigger"]').text()
     expect(initialFollowText).toContain('42')
@@ -331,5 +335,57 @@ describe('Sprint 17 Pillar 3: Space Following / Followers Relations Drawer & Sel
     expect(guestHost.router.currentRoute.value.path).toBe('/login')
     expect(guestHost.wrapper.find('[data-testid="space-relations-drawer"]').exists()).toBe(false)
     guestHost.wrapper.unmount()
+  })
+
+  it('clears search state on drawer close+reopen (S17-UX2-04) and allows fast 2nd Escape to close drawer after clearing search (S17-UX2-03)', async () => {
+    vi.useFakeTimers()
+    const { wrapper, services } = await mountSpaceHost('10001', { currentUserMid: '10001' })
+    const followingsSpy = vi.spyOn(services.space, 'followings')
+
+    await wrapper.get('[data-testid="space-following-trigger"]').trigger('click')
+    await flushPromises()
+    expect(followingsSpy).toHaveBeenCalledTimes(1)
+
+    // Perform server search
+    const searchInput = wrapper.get('[data-testid="relations-search-input"]')
+    await searchInput.setValue('吉他')
+    vi.advanceTimersByTime(360)
+    await flushPromises()
+    expect(followingsSpy).toHaveBeenCalledTimes(2)
+    expect(followingsSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mid: '10001', keyword: '吉他', page: 1 }),
+    )
+
+    // Close drawer via close button -> must clear search keyword & reset filtered bucket
+    await wrapper.get('[data-testid="space-relations-drawer"] [aria-label="关闭"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="space-relations-drawer"]').exists()).toBe(false)
+
+    // Reopen drawer -> search input is empty AND full list (without keyword) is reloaded!
+    await wrapper.get('[data-testid="space-following-trigger"]').trigger('click')
+    await flushPromises()
+    expect(followingsSpy).toHaveBeenCalledTimes(3)
+    const lastCallArg = followingsSpy.mock.calls[2]?.[0]
+    expect(lastCallArg).toEqual(expect.objectContaining({ mid: '10001', page: 1 }))
+    expect(lastCallArg?.keyword).toBeUndefined()
+    const reopenedInput = wrapper.get('[data-testid="relations-search-input"]')
+    expect((reopenedInput.element as HTMLInputElement).value).toBe('')
+
+    // S17-UX2-03: Type search, press Escape (1st Escape prevented cancel -> keyup clears stale popoverEscTs), then fast 2nd Escape (< 40ms) closes drawer!
+    await reopenedInput.setValue('民谣')
+    await reopenedInput.trigger('keydown', { key: 'Escape' })
+    const dialogEl = wrapper.get('[data-testid="space-relations-drawer"]').element as HTMLDialogElement
+    dialogEl.dispatchEvent(new KeyboardEvent('keyup', { key: 'Escape', bubbles: true }))
+    vi.advanceTimersByTime(20)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="space-relations-drawer"]').exists()).toBe(true)
+    expect((reopenedInput.element as HTMLInputElement).value).toBe('')
+
+    // Fast 2nd Escape fires native cancel on <dialog> -> drawer MUST close immediately!
+    dialogEl.dispatchEvent(new Event('cancel', { cancelable: true }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="space-relations-drawer"]').exists()).toBe(false)
+
+    wrapper.unmount()
   })
 })

@@ -208,10 +208,10 @@ function onAreaSelect(areaId: number) {
                 </button>
                 <span v-else class="anchor-name">{{ room.uname }}</span>
                 <span class="meta-sep" aria-hidden="true">·</span>
-                <span>{{ room.onlineLabel }}</span>
+                <span class="live-online">{{ room.onlineLabel }}</span>
                 <template v-if="room.areaName">
                   <span class="meta-sep" aria-hidden="true">·</span>
-                  <span>{{ room.areaName }}</span>
+                  <span class="live-area">{{ room.areaName }}</span>
                 </template>
               </div>
             </div>
@@ -494,6 +494,7 @@ function onAreaSelect(areaId: number) {
 
 .live-caption {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.25rem;
   min-width: 0;
 }
@@ -548,11 +549,27 @@ function onAreaSelect(areaId: number) {
 }
 
 .meta-sep {
+  flex-shrink: 0;
   color: var(--ink-tertiary);
 }
 
+.live-online {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.live-area {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .anchor-link {
-  display: inline;
+  display: inline-block;
+  min-width: 0;
+  max-width: 100%;
   min-height: 0;
   padding: 0;
   border: 0;
@@ -561,6 +578,9 @@ function onAreaSelect(areaId: number) {
   color: var(--muted);
   font: inherit;
   cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   transition: color var(--motion-duration) var(--motion-easing);
 }
 
@@ -570,6 +590,7 @@ function onAreaSelect(areaId: number) {
 
 .anchor-name {
   min-width: 0;
+  flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -680,6 +701,19 @@ function onAreaSelect(areaId: number) {
 
   .retry-inline {
     min-height: 2.75rem;
+  }
+}
+
+@media (max-width: 420px) {
+  .live-meta-row {
+    flex-wrap: nowrap;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+  }
+
+  .anchor-link {
+    flex: 0 1 auto;
   }
 }
 

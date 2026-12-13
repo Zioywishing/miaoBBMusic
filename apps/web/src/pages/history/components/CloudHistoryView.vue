@@ -979,9 +979,10 @@ function onTileOpen(item: CloudHistoryVideoView) {
   flex-wrap: wrap;
   gap: 0.65rem;
   padding: 0.65rem 0.95rem;
-  background: var(--surface-2);
+  background: var(--surface-1);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md, 12px);
+  box-shadow: var(--shadow-sm);
   font-size: var(--text-meta, 0.8125rem);
   color: var(--ink);
 }
@@ -1161,7 +1162,7 @@ function onTileOpen(item: CloudHistoryVideoView) {
   grid-template-columns: repeat(auto-fill, minmax(13.5rem, 1fr));
   gap: 1.75rem 1.25rem;
   min-width: 0;
-  contain: layout style;
+  contain: style;
 }
 
 .history-skeleton {
@@ -1193,7 +1194,7 @@ function onTileOpen(item: CloudHistoryVideoView) {
   display: flex;
   flex-direction: column;
   cursor: pointer;
-  contain: layout style;
+  contain: style;
   transition: opacity var(--motion-duration) var(--motion-easing);
 }
 
