@@ -89,6 +89,21 @@ export function findAdjacentSeasonEpisode(
   delta: -1 | 1,
 ): VideoSeasonEpisode | null {
   if (!season || !currentVideoId) return null
+  // PGC seasons keep auto-next / prev strictly within the active section so main episodes never jump into trailers/PVs.
+  for (const section of season.sections) {
+    const sectionIdx = section.episodes.findIndex((ep) => ep.videoId === currentVideoId)
+    if (sectionIdx >= 0) {
+      const currentEp = section.episodes[sectionIdx]!
+      const isPgcSection =
+        Boolean(currentEp.isPgc)
+        || /^ep\d+$/i.test(currentVideoId)
+        || section.episodes.some((ep) => Boolean(ep.isPgc))
+      if (isPgcSection) {
+        return section.episodes[sectionIdx + delta] ?? null
+      }
+      break
+    }
+  }
   const flat = season.sections.flatMap((section) => section.episodes)
   const idx = flat.findIndex((ep) => ep.videoId === currentVideoId)
   if (idx < 0) return null
@@ -831,6 +846,21 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   let generation = 0
   let operationRevision = 0
   let poll: ReturnType<typeof setTimeout> | undefined
+  let previewToastedKey = ''
+
+  function resolveSessionEpId(videoId: string): number | undefined {
+    const epMatch = /^ep(\d+)$/i.exec(videoId.trim())
+    if (epMatch) {
+      const parsed = Number(epMatch[1])
+      if (Number.isSafeInteger(parsed) && parsed > 0) return parsed
+    }
+    const ctx = store.videoContext
+    const ctxEpId = ctx && ctx.videoId === videoId ? ctx.detail?.pgc?.epId : undefined
+    if (typeof ctxEpId === 'number' && Number.isSafeInteger(ctxEpId) && ctxEpId > 0) {
+      return ctxEpId
+    }
+    return undefined
+  }
 
   function accept(value: WebPlayerSnapshot) {
     const recovered = !!snapshot.value?.error && !value.error
@@ -861,6 +891,13 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     }
     if (value.error) message.value = userMessage(value.error)
     else if (recovered) message.value = ''
+    if (value.isPreview && session) {
+      const previewKey = `${session.videoId}:${session.partId}`
+      if (previewToastedKey !== previewKey) {
+        previewToastedKey = previewKey
+        showHudToast('大会员专享，当前试看前段', 3_000)
+      }
+    }
 
     if (Number.isFinite(value.positionMs) && value.positionMs > 0) {
       lastKnownPositionMs = value.positionMs
@@ -915,6 +952,15 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     }
     if (raw.includes('PLAYBACK_VIP_OR_CHARGING_REQUIRED')) {
       return '该视频需大会员或充电专属观看。'
+    }
+    if (raw.includes('PLAYBACK_PGC_VIP_ONLY')) {
+      return '该剧集为大会员专享，暂无法播放。'
+    }
+    if (raw.includes('PLAYBACK_PGC_UNAVAILABLE')) {
+      return '该剧集暂无可用播放流，请稍后重试。'
+    }
+    if (raw.includes('UNSUPPORTED_CHEESE_COURSE')) {
+      return '课堂内容暂不支持站内播放。'
     }
     if (raw.includes('PLAYBACK_PGC_UNSUPPORTED')) {
       return '番剧或影视剧集暂不支持站内直接播放。'
@@ -993,7 +1039,8 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       if (!mounted || current !== generation) return
       await services.player.pause()
       if (!mounted || current !== generation) return
-      const result = await services.player.open({ videoId: session.videoId, partId: session.partId, quality: resolvedQuality, audioQuality: resolvedAudioQuality, positionMs, autoplay: false, nodes: nodes.value, edges: edges.value })
+      const epId = resolveSessionEpId(session.videoId)
+      const result = await services.player.open({ videoId: session.videoId, partId: session.partId, ...(epId !== undefined ? { epId } : {}), quality: resolvedQuality, audioQuality: resolvedAudioQuality, positionMs, autoplay: false, nodes: nodes.value, edges: edges.value })
       if (!mounted || current !== generation) return
       if (result.selection) {
         selection.value = result.selection
@@ -1126,6 +1173,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       return bind(store.session?.positionMs ?? 0, store.session?.quality ?? 80, value)
     },
     setVolume(value: number) {
+      if (!Number.isFinite(value)) return Promise.resolve(false)
       sleepTimer.onManualVolumeChange()
       const clamped = Math.max(0, Math.min(1, value))
       if (clamped > 0) lastNonZeroVolume = clamped
@@ -2373,6 +2421,11 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       mirrorHorizontal: mirrorHorizontal.value,
       audioOnly: isSnapshotAudioOnly(),
       offlineSource: isSnapshotOffline(),
+      isPreview: Boolean(
+        snapshot.value?.isPreview
+        || (store.videoContext?.videoId === store.session?.videoId && store.videoContext?.detail?.pgc?.isPreview),
+      ),
+      enablePlayerGestures: settingsStore.enablePlayerGestures,
       downloadPending: downloadPending.value,
       playbackRates: PLAYBACK_RATES,
       playbackRateLabel: `${Number(rate.value.toFixed(2))}×`,

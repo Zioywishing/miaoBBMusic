@@ -53,8 +53,11 @@ export interface WebPipelineSnapshot extends WebPlayerSnapshot {
 }
 
 export class WebPipeline {
+  private static readonly PLUGINS_LIST_CACHE_TTL_MS = 2_000
   readonly host: HostCall
   private readonly now: () => number
+  private pluginsListInFlight: Promise<{ items: any[] }> | null = null
+  private pluginsListCache: { items: any[]; expiresAt: number } | null = null
   private worker?: Worker; private sequence = 0; private pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void }>()
   private audio?: AudioContext; private output?: AudioWorkletNode; private video: VideoEntry[] = []; private canvas?: HTMLCanvasElement; private raf = 0
   private intentRevision = 0
@@ -145,6 +148,7 @@ export class WebPipeline {
     this.onlineRecoveryInFlight = false
     this.refreshingEpoch = undefined
     this.healthyPlaySinceMs = null
+    this.invalidatePluginsListCache()
   }
 
   private resetRefreshBudget() {
@@ -176,6 +180,7 @@ export class WebPipeline {
       this.streamInfo = refreshed.streamInfo ?? this.streamInfo
       this.value.streamInfo = this.streamInfo
     }
+    this.value.isPreview = Boolean(refreshed.isPreview)
   }
 
   private presentedContextTime() {
@@ -237,6 +242,7 @@ export class WebPipeline {
       streamInfo: mergedStreamInfo,
       offline,
       audioOnly,
+      isPreview: this.isPreview,
     } as WebPipelineSnapshot
     if (this.diagnostics) v.diagnostics = { videoQueue: this.video.length, audioContext: this.audio?.state, currentTime: this.audio?.currentTime, outputTimestamp: this.audio?.getOutputTimestamp(), baseLatency: this.audio?.baseLatency, outputLatency: this.audio?.outputLatency, submittedFrames: this.submitted }
     return v
@@ -248,6 +254,45 @@ export class WebPipeline {
 
   get isAudioOnly(): boolean {
     return Boolean(this.source?.audioOnly || (this.source && !this.source.videoUrl && this.source.audioUrl))
+  }
+
+  get isPreview(): boolean {
+    return Boolean(this.source?.isPreview)
+  }
+
+  invalidatePluginsListCache() {
+    this.pluginsListCache = null
+    this.pluginsListInFlight = null
+  }
+
+  private async listPluginsCached(): Promise<{ items: any[] }> {
+    const now = this.now()
+    if (this.pluginsListCache && now < this.pluginsListCache.expiresAt) {
+      return { items: [...this.pluginsListCache.items] }
+    }
+    if (this.pluginsListInFlight) {
+      const res = await this.pluginsListInFlight
+      return { items: [...res.items] }
+    }
+    const request = Promise.resolve(this.host('plugins.list')).then(
+      (res) => {
+        const items = Array.isArray(res?.items) ? [...res.items] : []
+        if (this.pluginsListInFlight === request) {
+          this.pluginsListInFlight = null
+          this.pluginsListCache = { items, expiresAt: this.now() + WebPipeline.PLUGINS_LIST_CACHE_TTL_MS }
+        }
+        return { items }
+      },
+      (err) => {
+        if (this.pluginsListInFlight === request) {
+          this.pluginsListInFlight = null
+        }
+        throw err
+      },
+    )
+    this.pluginsListInFlight = request
+    const res = await request
+    return { items: [...res.items] }
   }
 
   private effectiveHorizon() {
@@ -334,6 +379,7 @@ export class WebPipeline {
     this.source = fallbackSource
     this.value.contentIdentity = fallbackSource.contentIdentity
     this.value.durationMs = fallbackSource.durationMs
+    this.value.isPreview = Boolean(fallbackSource.isPreview)
     const baseInfo: MediaStreamInfo = fallbackSource.streamInfo
       ? { ...fallbackSource.streamInfo }
       : {
@@ -371,6 +417,7 @@ export class WebPipeline {
     this.source = fallbackSource
     this.value.contentIdentity = fallbackSource.contentIdentity
     this.value.durationMs = fallbackSource.durationMs
+    this.value.isPreview = Boolean(fallbackSource.isPreview)
     this.streamInfo = fallbackSource.streamInfo ?? this.streamInfo
     this.value.streamInfo = this.streamInfo
     await this.restart(position)
@@ -670,16 +717,22 @@ export class WebPipeline {
       this.value.reconnectCount = 0
       this.value.error = null
       const allowFlac = p.allowFlac === false ? false : await this.supportsFlacAudio()
-      const resolvePayload = { ...p, allowFlac }
+      const normalizedEpId = typeof p.epId === 'number' && Number.isFinite(p.epId) && p.epId > 0
+        ? Math.trunc(p.epId)
+        : undefined
+      const resolvePayload: Record<string, unknown> = { ...p, allowFlac }
+      if (normalizedEpId !== undefined) resolvePayload.epId = normalizedEpId
+      else delete resolvePayload.epId
       const nodes: ProcessingNodeSelection[] = (p.nodes ?? this.value.nodes ?? []).map((n: ProcessingNodeSelection) => ({ ...n, instanceId: n.instanceId ?? crypto.randomUUID() }))
       const preference = nodeTopology(nodes); const prepared = await this.rpc('prepare', { nodes, edges: p.edges ?? null, source: resolvePayload }); this.preferredTopology = preference; this.resolvedGraph = prepared.resolvedGraph; nodes.splice(0, nodes.length, ...prepared.nodes)
       const source = await this.host('media.resolve', resolvePayload), previous = this.source
       const { _intentRevision, ...opened } = resolvePayload
-      this.opening = opened
+      this.opening = opened as unknown as WebPlayerOpen
       this.source = source
       this.submitted = 0
       this.streamInfo = source.streamInfo ?? null
       this.value.streamInfo = this.streamInfo
+      this.value.isPreview = Boolean(source.isPreview)
       this.value.contentIdentity = source.contentIdentity
       this.value.durationMs = source.durationMs
       if (this.isAudioOnly) { this.value.videoWidth = 0; this.value.videoHeight = 0 }
@@ -765,14 +818,14 @@ export class WebPipeline {
       else { const prepared = await this.rpc('prepare', { nodes, edges, source: this.opening }); this.resolvedGraph = prepared.resolvedGraph; nodes.splice(0, nodes.length, ...prepared.nodes); if (this.source) await this.restart(this.position()) }
       this.preferredTopology = preference; this.value.nodes = nodes; this.value.edges = edges; this.value.graphRevision!++; this.value.graphState = 'ready'
     }
-    if (method === 'player.stop') { this.refreshingEpoch = undefined; this.onlineRecoveryInFlight = false; this.resetRefreshBudget(); this.value.reconnectCount = 0; this.value.error = null; this.clock.position = this.position(); this.clock.time = this.audio?.currentTime ?? 0; this.value.epoch++; this.timeline.reset(this.clock.position); this.output?.port.postMessage({ type: 'reset', epoch: this.value.epoch, position: this.clock.position }); this.videoPendingResume = false; this.videoCatchingUp = false; this.value.desired = 'paused'; this.value.state = 'idle'; this.clock.playing = false; this.sendControl(); this.clearVideo(); if (this.worker) await this.rpc('stop'); if (this.source) await this.host('media.release', { sourceId: this.source.sourceId }); this.source = undefined; this.opening = undefined; this.streamInfo = null; this.value.streamInfo = null; this.flacFallbackTried = false; this.flacFallbackInFlight = false; this.hevcFallbackTried = false; this.hevcFallbackInFlight = false }
+    if (method === 'player.stop') { this.refreshingEpoch = undefined; this.onlineRecoveryInFlight = false; this.resetRefreshBudget(); this.value.reconnectCount = 0; this.value.error = null; this.clock.position = this.position(); this.clock.time = this.audio?.currentTime ?? 0; this.value.epoch++; this.timeline.reset(this.clock.position); this.output?.port.postMessage({ type: 'reset', epoch: this.value.epoch, position: this.clock.position }); this.videoPendingResume = false; this.videoCatchingUp = false; this.value.desired = 'paused'; this.value.state = 'idle'; this.clock.playing = false; this.sendControl(); this.clearVideo(); if (this.worker) await this.rpc('stop'); if (this.source) await this.host('media.release', { sourceId: this.source.sourceId }); this.source = undefined; this.opening = undefined; this.streamInfo = null; this.value.streamInfo = null; this.value.isPreview = false; this.flacFallbackTried = false; this.flacFallbackInFlight = false; this.hevcFallbackTried = false; this.hevcFallbackInFlight = false }
     if (method === 'player.reportOutputFailure') this.fail(p.error)
     return this.snapshot()
   }
 
   async activate(topic: string) {
     try {
-      const { items } = await this.host('plugins.list')
+      const { items } = await this.listPluginsCached()
       for (const item of items) {
         if (!item.enabled || !item.manifest.backgroundTasks?.some((task: { triggers: string[] }) => task.triggers.includes(topic))) continue
         await this.initialize(); await this.rpc('activate', { pluginId: item.manifest.id, topic })
@@ -803,13 +856,25 @@ export class WebPipeline {
   }
 
   async mutatePlugin(method: string, payload: Record<string, unknown>) {
-    if (method === 'plugins.setEnabled' && payload.enabled === true) { const result = await this.host(method, payload); void this.activate('startup'); return result }
+    if (method === 'plugins.setEnabled' && payload.enabled === true) {
+      this.invalidatePluginsListCache()
+      let result: any
+      try {
+        result = await this.host(method, payload)
+      } finally {
+        this.invalidatePluginsListCache()
+      }
+      void this.activate('startup')
+      return result
+    }
     const run = this.control.then(async () => {
       this.resetRefreshBudget()
       const position = this.position(), desired = this.value.desired, intent = this.intentRevision
       this.clearVideo(); this.value.epoch++; this.clock.position = position; this.timeline.reset(position); this.value.state = desired === 'playing' ? 'buffering' : this.value.state === 'idle' ? 'idle' : 'paused'; this.output?.port.postMessage({ type: 'reset', epoch: this.value.epoch, position })
       if (this.worker) await this.rpc('unload', { pluginId: payload.id })
+      this.invalidatePluginsListCache()
       const result = await this.host(method, payload)
+      this.invalidatePluginsListCache()
       if (method === 'plugins.uninstall' && payload.deleteData === true) await deletePluginStorage(String(payload.id))
       const nodes = this.value.nodes?.filter(n => n.pluginId !== payload.id || method === 'plugins.activatePending') ?? []
       if (this.worker) { const prepared = await this.rpc('prepare', { nodes, edges: null, source: this.opening }); this.resolvedGraph = prepared.resolvedGraph; nodes.splice(0, nodes.length, ...prepared.nodes) } this.value.nodes = nodes; this.value.edges = null; this.value.graphRevision!++

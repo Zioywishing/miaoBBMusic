@@ -11,6 +11,7 @@ import { findActiveChapterIndex, type SubtitleLoopRange } from '@/stores/subtitl
 import type { VideoSeasonEpisodeModel, VideoSeasonModel } from '@/types/app'
 import type { PlayMode, QueueItem } from '@/types/queue'
 import type { VideoChapter } from '@/types/subtitles'
+import { parsePgcEpId } from '@/utils/bilibiliUrl'
 
 export interface WatchPartItem {
   partId: string
@@ -25,6 +26,8 @@ const props = withDefaults(
     videoId: string
     parts: WatchPartItem[]
     season?: VideoSeasonModel | null
+    activePgcEpId?: number | null
+    isPgc?: boolean
     chapters?: VideoChapter[]
     showVideoChapters?: boolean
     positionMs?: number
@@ -39,6 +42,8 @@ const props = withDefaults(
   }>(),
   {
     season: null,
+    activePgcEpId: null,
+    isPgc: false,
     chapters: () => [],
     showVideoChapters: false,
     positionMs: 0,
@@ -136,15 +141,36 @@ const effectiveTab = computed<PanelTab>(() => {
   return props.parts.length > 0 ? 'parts' : 'queue'
 })
 
+const isPgcSeason = computed(
+  () => props.isPgc || flattenedEpisodes.value.some((ep) => Boolean(ep.isPgc)),
+)
+
+function isEpisodeActive(episode: VideoSeasonEpisodeModel): boolean {
+  if (props.activePgcEpId && props.activePgcEpId > 0 && episode.epId === props.activePgcEpId) {
+    return true
+  }
+  const routeEpId = parsePgcEpId(props.videoId)
+  if (routeEpId !== null && episode.epId === routeEpId) {
+    return true
+  }
+  return Boolean(episode.videoId && episode.videoId === props.videoId)
+}
+
+function formatEpisodeBadge(badge?: string | null): string {
+  const trimmed = badge?.trim() ?? ''
+  if (!trimmed) return ''
+  return trimmed.length > 4 ? trimmed.slice(0, 4) : trimmed
+}
+
 watch(
-  [() => props.season, () => props.videoId] as const,
-  ([season, id]) => {
+  [() => props.season, () => props.videoId, () => props.activePgcEpId] as const,
+  ([season]) => {
     if (!season || !season.sections.length) {
       selectedSectionId.value = 0
       return
     }
     const matchingSection = season.sections.find((section) =>
-      section.episodes.some((ep) => ep.videoId === id),
+      section.episodes.some((ep) => isEpisodeActive(ep)),
     )
     selectedSectionId.value = (matchingSection ?? season.sections[0]!).sectionId
   },
@@ -170,7 +196,7 @@ const visibleEpisodes = computed<VideoSeasonEpisodeModel[]>(
 )
 
 const activeSeasonGlobalIndex = computed(() =>
-  flattenedEpisodes.value.findIndex((ep) => ep.videoId === props.videoId),
+  flattenedEpisodes.value.findIndex((ep) => isEpisodeActive(ep)),
 )
 
 const seasonPositionLabel = computed(() => {
@@ -237,9 +263,10 @@ function handleSelectSection(value: string | number) {
 }
 
 function handleSelectEpisode(episode: VideoSeasonEpisodeModel) {
+  const mediaKey = episode.isPgc && episode.epId > 0 ? `ep${episode.epId}` : episode.videoId
   if (episode.coverId) {
     mediaStore.remember({
-      mediaKey: episode.videoId,
+      mediaKey,
       title: episode.title,
       authorName: props.authorName,
       coverUrl: episode.coverId,
@@ -249,10 +276,12 @@ function handleSelectEpisode(episode: VideoSeasonEpisodeModel) {
 }
 
 function handleEnqueueSeason() {
-  const episodes = flattenedEpisodes.value
+  const episodes = isPgcSeason.value
+    ? (activeSection.value?.episodes ?? flattenedEpisodes.value)
+    : flattenedEpisodes.value
   if (!episodes.length) return
   const items: QueueItem[] = episodes.map((ep) => ({
-    videoId: ep.videoId,
+    videoId: ep.isPgc && ep.epId > 0 ? `ep${ep.epId}` : ep.videoId,
     partId: ep.partId,
     title: ep.title,
     authorName: props.authorName,
@@ -260,7 +289,7 @@ function handleEnqueueSeason() {
     durationMs: ep.durationMs,
   }))
   queueStore.enqueueAll(items)
-  seasonQueueFeedback.value = `已将合集 ${episodes.length} 集加入队列`
+  seasonQueueFeedback.value = `已将${isPgcSeason.value ? '选集' : '合集'} ${episodes.length} 集加入队列`
   if (seasonFeedbackTimer) clearTimeout(seasonFeedbackTimer)
   seasonFeedbackTimer = setTimeout(() => {
     seasonQueueFeedback.value = ''
@@ -589,7 +618,7 @@ onBeforeUnmount(() => {
           :aria-selected="activeTab === 'season'"
           @click="activeTab = 'season'"
         >
-          合集 <span class="tab-count">{{ totalSeasonCount }}</span>
+          {{ isPgcSeason ? '选集' : '合集' }} <span class="tab-count">{{ totalSeasonCount }}</span>
         </button>
         <button
           v-if="hasMultipart"
@@ -757,14 +786,23 @@ onBeforeUnmount(() => {
           :key="`${episode.epId}-${episode.videoId}`"
           type="button"
           class="season-row"
-          :class="{ active: episode.videoId === videoId }"
-          :aria-label="`播放合集 ${episode.title}`"
-          :aria-current="episode.videoId === videoId ? 'true' : undefined"
+          :class="{ active: isEpisodeActive(episode) }"
+          :aria-label="`播放${isPgcSeason ? '剧集' : '合集'} ${episode.title}`"
+          :aria-current="isEpisodeActive(episode) ? 'true' : undefined"
           @click="handleSelectEpisode(episode)"
         >
           <span class="row-index">{{ formatEpisodeIndex(originalIndex) }}</span>
           <span class="row-title" :title="episode.title">{{ episode.title }}</span>
-          <span v-if="episode.durationMs > 0" class="row-time">{{ formatDuration(episode.durationMs) }}</span>
+          <span v-if="formatEpisodeBadge(episode.badge) || episode.durationMs > 0" class="row-tail">
+            <span
+              v-if="formatEpisodeBadge(episode.badge)"
+              class="episode-badge"
+              data-testid="episode-badge"
+            >
+              {{ formatEpisodeBadge(episode.badge) }}
+            </span>
+            <span v-if="episode.durationMs > 0" class="row-time">{{ formatDuration(episode.durationMs) }}</span>
+          </span>
         </button>
       </div>
     </div>
@@ -1254,6 +1292,33 @@ onBeforeUnmount(() => {
 .chapter-row.active .row-index {
   color: var(--accent);
   font-weight: 600;
+}
+
+.row-tail {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  flex-shrink: 0;
+}
+
+.episode-badge {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: .08rem .4rem;
+  border-radius: var(--radius-xs, 6px);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  color: var(--muted);
+  font-size: .6875rem;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.season-row.active .episode-badge {
+  background: var(--surface-1);
+  color: var(--ink-secondary);
 }
 
 .row-index {

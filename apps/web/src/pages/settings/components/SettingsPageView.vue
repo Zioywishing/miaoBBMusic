@@ -63,6 +63,7 @@ const props = withDefaults(defineProps<{
   showDanmaku?: boolean
   showSubtitles?: boolean
   enableMiniPlayer?: boolean
+  enablePlayerGestures?: boolean
   showComments?: boolean
   showRelated?: boolean
   showCommentBadges?: boolean
@@ -96,6 +97,7 @@ const props = withDefaults(defineProps<{
   showDanmaku: false,
   showSubtitles: false,
   enableMiniPlayer: true,
+  enablePlayerGestures: true,
   showComments: true,
   showRelated: true,
   showCommentBadges: false,
@@ -555,6 +557,21 @@ defineExpose({ scrollToDiagnostics })
             :disabled="isSwitchPending('enableMiniPlayer')"
             :aria-busy="isSwitchPending('enableMiniPlayer')"
             @change="value => toggleSwitch('enableMiniPlayer', value)"
+          />
+        </label>
+
+        <label class="setting-row is-toggle">
+          <span class="setting-label">
+            <span class="setting-title">播放器触控手势</span>
+            <small class="setting-hint">触屏观影时支持横滑调进度，全屏支持左滑亮度与右滑音量，不影响桌面鼠标与边缘返回</small>
+          </span>
+          <UiSwitch
+            aria-label="播放器触控手势"
+            data-testid="settings-player-gestures"
+            :model-value="enablePlayerGestures"
+            :disabled="isSwitchPending('enablePlayerGestures')"
+            :aria-busy="isSwitchPending('enablePlayerGestures')"
+            @change="value => toggleSwitch('enablePlayerGestures', value)"
           />
         </label>
 

@@ -22,6 +22,7 @@ const URL_PREFIX = /^https?:\/\/[^\s\u3000-\u303F\u4E00-\u9FFF\uFF00-\uFFEF<>"'�
 const TRAILING_PUNCT_RE = /[.,;:!?\]】》」』，。；：！？]+$/
 const BILI_HOST_RE = /^(?:www\.|m\.)?bilibili\.com$/i
 const BILI_VIDEO_PATH_RE = /^\/video\/(BV1[0-9A-Za-z]{9}|av[1-9]\d{3,11})(?:\/|$)/i
+const BILI_BANGUMI_PATH_RE = /^\/bangumi\/play\/(ep[1-9]\d*|ss[1-9]\d*)(?:\/|$)/i
 const STANDALONE_BV_RE = /^(BV1[0-9A-Za-z]{9})(?![0-9A-Za-z_])/
 const STANDALONE_AV_RE = /^(av[1-9]\d{3,11})(?![0-9A-Za-z_])/i
 const THREE_PART_TIMESTAMP = /^(\d{1,2})[:：](\d{2})[:：](\d{2})/
@@ -105,6 +106,14 @@ function matchUrl(
     const videoMatch = BILI_VIDEO_PATH_RE.exec(parsed.pathname)
     if (videoMatch && videoMatch[1]) {
       const videoId = normalizeBilibiliId(videoMatch[1])
+      return {
+        rawLength: candidate.length,
+        segment: { type: 'videoRef', text: videoId, videoId },
+      }
+    }
+    const bangumiMatch = BILI_BANGUMI_PATH_RE.exec(parsed.pathname)
+    if (bangumiMatch && bangumiMatch[1]) {
+      const videoId = normalizeBilibiliId(bangumiMatch[1])
       return {
         rawLength: candidate.length,
         segment: { type: 'videoRef', text: videoId, videoId },

@@ -174,4 +174,46 @@ describe('Step 3A: cloudFavorites store, catalog store, and FavoritePickerDialog
     await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/login'))
     wrapper.unmount()
   })
+
+  it('defensively filters out collected (subscribed) folders from the cloud picker list', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const transport = new MockNativeTransport({ jobTickMs: 1, includeCollectedCloudFolders: true })
+    const services = new NativeServices(transport, mockWebPipeline)
+    await useAppBootstrap(services).start()
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/', component: { template: '<div />' } }, { path: '/login', component: { template: '<div />' } }],
+    })
+    await router.push('/')
+    await router.isReady()
+
+    // Even if backend/mock ever returned a collected folder, FavoritePickerDialog MUST filter it out
+    vi.spyOn(services.cloudFavorites, 'folders').mockResolvedValueOnce({
+      mid: 'user-1',
+      folders: [
+        { id: 101, fid: 1, mid: 'user-1', title: '默认收藏夹', intro: null, coverId: null, mediaCount: 4, attr: 0, isPrivate: false, isDefault: true, favState: false, ownership: 'created' },
+        { id: 901, fid: 9, mid: 'other-1', title: '公开古典音乐收藏', intro: null, coverId: null, mediaCount: 2, attr: 0, isPrivate: false, isDefault: false, favState: true, ownership: 'collected', ownerName: '古典乐策展人' },
+      ],
+    })
+
+    const wrapper = mount(FavoritePickerDialog, {
+      attachTo: document.body,
+      global: {
+        plugins: [pinia, router],
+        provide: { [SERVICES_KEY as symbol]: services },
+      },
+      props: {
+        open: true,
+        videoId: 'video-1',
+        aid: 100_001,
+        favoriteFolders: [{ nodeId: 'root', label: '本地收藏', depth: 0 }],
+        localCheckedIds: [],
+      },
+    })
+
+    await vi.waitFor(() => expect(wrapper.text()).toContain('默认收藏夹'))
+    expect(wrapper.text()).not.toContain('公开古典音乐收藏')
+    wrapper.unmount()
+  })
 })

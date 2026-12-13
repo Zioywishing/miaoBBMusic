@@ -1,3 +1,13 @@
+<script lang="ts">
+import { ref as vueRef } from 'vue'
+
+const sessionStageBrightness = vueRef(1)
+
+export function resetSessionStageBrightness() {
+  sessionStageBrightness.value = 1
+}
+</script>
+
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
@@ -16,6 +26,7 @@ import {
   Play,
   SkipBack,
   SkipForward,
+  Sun,
   Volume2,
   VolumeX,
   X,
@@ -143,6 +154,8 @@ const props = withDefaults(
     mirrorHorizontal?: boolean
     audioOnly?: boolean
     downloadPending?: boolean
+    enablePlayerGestures?: boolean
+    isPreview?: boolean
   }>(),
   {
     desiredPlaying: false,
@@ -157,6 +170,8 @@ const props = withDefaults(
     mirrorHorizontal: false,
     audioOnly: false,
     downloadPending: false,
+    enablePlayerGestures: true,
+    isPreview: false,
     playbackRates: () => [0.5, 0.75, 1, 1.25, 1.5, 2],
     bufferedMs: 0,
     activePluginCount: 0,
@@ -323,8 +338,43 @@ let localToastTimer: ReturnType<typeof setTimeout> | undefined
 let seekPendingTimer: ReturnType<typeof setTimeout> | undefined
 let dragReleaseTimer: ReturnType<typeof setTimeout> | undefined
 
+type StageGestureMode = 'idle' | 'pending' | 'seek' | 'volume' | 'brightness' | 'boost'
+
+interface StageGestureHudState {
+  mode: 'seek' | 'volume' | 'brightness'
+  targetMs?: number
+  deltaMs?: number
+  durationMs?: number
+  ratio?: number
+  value?: number
+  percent?: number
+}
+
+interface StageGestureStart {
+  pointerId: number
+  x: number
+  y: number
+  startPosMs: number
+  startVolume: number
+  startBrightness: number
+  stageWidth: number
+  stageHeight: number
+  relX: number
+}
+
 const LONG_PRESS_DELAY_MS = 350
 const LONG_PRESS_MOVE_LIMIT_PX = 12
+const GESTURE_EDGE_GUARD_PX = 28
+const GESTURE_AXIS_RATIO = 1.25
+const GESTURE_HUD_FADE_MS = 400
+const MIN_STAGE_BRIGHTNESS = 0.15
+
+const stageBrightness = sessionStageBrightness
+const stageDimmerOpacity = computed(() =>
+  Math.max(0, Math.min(0.78, (1 - stageBrightness.value) * 0.78)),
+)
+const gestureMode = ref<StageGestureMode>('idle')
+const gestureHud = ref<StageGestureHudState | null>(null)
 
 let touchStart: { x: number; y: number; wasVisible: boolean } | null = null
 let lastTouchTapTime = 0
@@ -336,6 +386,10 @@ let longPressOrigin: { x: number; y: number } | null = null
 let localBoostActive = false
 let suppressClickUntil = 0
 let boostWindowBound = false
+let gestureStart: StageGestureStart | null = null
+let gestureCapturedPointerId: number | null = null
+let gestureHudTimer: ReturnType<typeof setTimeout> | undefined
+let lastGestureEmittedVolume = -1
 
 const playing = computed(() => props.desiredPlaying)
 const useBottomSheet = computed(
@@ -561,8 +615,23 @@ function scheduleHide() {
   }, props.desktopMini ? 1800 : 2400)
 }
 
-function reveal() {
+function reveal(event?: Event) {
   if (props.boostActive || localBoostActive) return
+  if (
+    gestureMode.value === 'seek'
+    || gestureMode.value === 'volume'
+    || gestureMode.value === 'brightness'
+  ) {
+    return
+  }
+  if (
+    event
+    && event.type === 'pointermove'
+    && 'pointerType' in event
+    && ((event as PointerEvent).pointerType === 'touch' || (event as PointerEvent).pointerType === 'pen')
+  ) {
+    return
+  }
   visible.value = true
   scheduleHide()
 }
@@ -666,6 +735,74 @@ function ensureVideoshotRequested() {
 const isCompactScrubThumb = computed(() => {
   if (containerWidth.value > 0) return containerWidth.value <= 600
   return typeof window !== 'undefined' && window.innerWidth <= 600
+})
+
+const isCompactGestureThumb = computed(() => containerHeight.value > 0 && containerHeight.value <= 259)
+
+function formatGestureClock(ms: number): string {
+  const safeSec = Math.max(0, Math.floor(ms / 1000))
+  const hours = Math.floor(safeSec / 3600)
+  const mins = Math.floor((safeSec % 3600) / 60)
+  const secs = safeSec % 60
+  if (hours > 0) {
+    return `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+}
+
+function formatSignedDelta(deltaMs: number): string {
+  const roundedSec = Math.round(deltaMs / 1000)
+  if (roundedSec === 0) return '±00:00'
+  const sign = roundedSec > 0 ? '+' : '-'
+  const absSec = Math.abs(roundedSec)
+  const mins = Math.floor(absSec / 60)
+  const secs = absSec % 60
+  return `${sign}${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+}
+
+const gestureSeekPreview = computed<{
+  targetLabel: string
+  durationLabel: string
+  deltaLabel: string
+  ratio: number
+  tile: VideoshotSpriteTile | null
+  thumbReady: boolean
+  preloadUrl: string | null
+  spriteStyle: Record<string, string>
+} | null>(() => {
+  const hud = gestureHud.value
+  if (!hud || hud.mode !== 'seek') return null
+  const targetMs = hud.targetMs ?? 0
+  const durationMs = hud.durationMs ?? props.session.durationMs
+  const deltaMs = hud.deltaMs ?? 0
+  const rawTile = durationMs > 0 ? resolveVideoshotTile(props.videoshot, targetMs, durationMs) : null
+  const tile = rawTile && !failedSheets.value[rawTile.sheetUrl] ? rawTile : null
+  const thumbReady = Boolean(tile && loadedSheets.value[tile.sheetUrl])
+  const preloadUrl = tile && !thumbReady ? tile.sheetUrl : null
+  const frameW = isCompactGestureThumb.value ? 112 : 160
+  const frameH = isCompactGestureThumb.value ? 63 : 90
+  const rowPitch =
+    tile && tile.imgXSize > 0 && tile.imgYSize > 0
+      ? Math.round((frameW * tile.imgYSize) / tile.imgXSize)
+      : frameH
+  const spriteStyle: Record<string, string> = tile
+    ? {
+        width: `${tile.imgXLen * 100}%`,
+        height: 'auto',
+        maxWidth: 'none',
+        transform: `translate3d(-${tile.col * frameW}px, -${tile.row * rowPitch}px, 0)`,
+      }
+    : {}
+  return {
+    targetLabel: formatGestureClock(targetMs),
+    durationLabel: formatGestureClock(durationMs),
+    deltaLabel: formatSignedDelta(deltaMs),
+    ratio: durationMs > 0 ? Math.max(0, Math.min(1, targetMs / durationMs)) : 0,
+    tile,
+    thumbReady,
+    preloadUrl,
+    spriteStyle,
+  }
 })
 
 const scrubPreview = computed<{
@@ -845,14 +982,165 @@ function attachBoostWindowListeners() {
   }
 }
 
-function endLongPress(suppressFollowup = true): boolean {
+function isInEdgeGuard(clientX: number, clientY: number, rect?: DOMRect | null): boolean {
+  if (typeof window !== 'undefined') {
+    if (
+      window.innerWidth > GESTURE_EDGE_GUARD_PX * 2
+      && (clientX <= GESTURE_EDGE_GUARD_PX || clientX >= window.innerWidth - GESTURE_EDGE_GUARD_PX)
+    ) {
+      return true
+    }
+    if (
+      window.innerHeight > GESTURE_EDGE_GUARD_PX * 2
+      && (clientY <= GESTURE_EDGE_GUARD_PX || clientY >= window.innerHeight - GESTURE_EDGE_GUARD_PX)
+    ) {
+      return true
+    }
+  }
+  if (rect) {
+    if (
+      rect.width > GESTURE_EDGE_GUARD_PX * 2
+      && (clientX - rect.left <= GESTURE_EDGE_GUARD_PX || rect.right - clientX <= GESTURE_EDGE_GUARD_PX)
+    ) {
+      return true
+    }
+    if (
+      rect.height > GESTURE_EDGE_GUARD_PX * 2
+      && (clientY - rect.top <= GESTURE_EDGE_GUARD_PX || rect.bottom - clientY <= GESTURE_EDGE_GUARD_PX)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function releaseGestureCapture() {
+  if (gestureCapturedPointerId === null) return
+  const pid = gestureCapturedPointerId
+  gestureCapturedPointerId = null
+  try {
+    stageSurface.value?.releasePointerCapture?.(pid)
+  } catch {}
+}
+
+function clearGestureHudTimer() {
+  clearTimeout(gestureHudTimer)
+  gestureHudTimer = undefined
+}
+
+function scheduleGestureHudFade() {
+  clearGestureHudTimer()
+  gestureHudTimer = setTimeout(() => {
+    gestureHud.value = null
+    gestureHudTimer = undefined
+  }, GESTURE_HUD_FADE_MS)
+}
+
+function applyGestureUpdate(mode: 'seek' | 'volume' | 'brightness', clientX: number, clientY: number) {
+  const start = gestureStart
+  if (!start) return
+  if (mode === 'seek') {
+    const dur = props.session.durationMs
+    if (dur <= 0) return
+    const dx = clientX - start.x
+    const spanMs = Math.min(180_000, Math.max(45_000, Math.round(dur * 0.25)))
+    const targetMs = Math.round(Math.max(0, Math.min(dur, start.startPosMs + (dx / start.stageWidth) * spanMs)))
+    gestureHud.value = {
+      mode: 'seek',
+      targetMs,
+      deltaMs: targetMs - start.startPosMs,
+      durationMs: dur,
+      ratio: dur > 0 ? targetMs / dur : 0,
+    }
+    return
+  }
+  if (mode === 'volume') {
+    const dy = clientY - start.y
+    const nextVol = Math.max(0, Math.min(1, start.startVolume - dy / (start.stageHeight * 0.6)))
+    const normalized = Math.round(nextVol * 1000) / 1000
+    gestureHud.value = {
+      mode: 'volume',
+      value: normalized,
+      percent: Math.round(normalized * 100),
+    }
+    if (
+      lastGestureEmittedVolume < 0
+      || Math.abs(normalized - lastGestureEmittedVolume) >= 0.005
+      || normalized === 0
+      || normalized === 1
+    ) {
+      lastGestureEmittedVolume = normalized
+      emit('volume', normalized)
+    }
+    return
+  }
+  const dy = clientY - start.y
+  const nextBrightness = Math.max(
+    MIN_STAGE_BRIGHTNESS,
+    Math.min(1, start.startBrightness - dy / (start.stageHeight * 0.6)),
+  )
+  stageBrightness.value = nextBrightness
+  gestureHud.value = {
+    mode: 'brightness',
+    value: nextBrightness,
+    percent: Math.round(nextBrightness * 100),
+  }
+}
+
+function finishSlideGesture(commitSeek: boolean, suppressFollowup = true): boolean {
+  const activeMode = gestureMode.value
+  const wasSlide = activeMode === 'seek' || activeMode === 'volume' || activeMode === 'brightness'
+  if (!wasSlide) {
+    if (activeMode === 'pending') {
+      gestureMode.value = 'idle'
+      gestureStart = null
+      lastGestureEmittedVolume = -1
+    }
+    releaseGestureCapture()
+    return false
+  }
+  if (commitSeek && activeMode === 'seek' && gestureHud.value?.mode === 'seek' && typeof gestureHud.value.targetMs === 'number') {
+    emit('seek', gestureHud.value.targetMs)
+  }
+  releaseGestureCapture()
+  gestureMode.value = 'idle'
+  gestureStart = null
+  lastGestureEmittedVolume = -1
   clearTimeout(longPressTimer)
   longPressTimer = undefined
   longPressPointerId = null
   longPressOrigin = null
   detachBoostWindowListeners()
+  if (suppressFollowup) {
+    suppressClickUntil = Date.now() + 450
+    lastTouchTime = Date.now()
+    touchStart = null
+    lastTouchTapTime = 0
+    clearTimeout(tapTimer)
+    tapTimer = undefined
+  }
+  if (commitSeek) {
+    scheduleGestureHudFade()
+  } else {
+    clearGestureHudTimer()
+    gestureHud.value = null
+  }
+  return true
+}
+
+function endLongPress(suppressFollowup = true): boolean {
+  clearTimeout(longPressTimer)
+  longPressTimer = undefined
+  longPressPointerId = null
+  longPressOrigin = null
+  if (gestureMode.value === 'idle' || gestureMode.value === 'boost') {
+    detachBoostWindowListeners()
+  }
   if (localBoostActive) {
     localBoostActive = false
+    if (gestureMode.value === 'boost') {
+      gestureMode.value = 'idle'
+    }
     if (suppressFollowup) {
       suppressClickUntil = Date.now() + 450
       touchStart = null
@@ -866,8 +1154,27 @@ function endLongPress(suppressFollowup = true): boolean {
   return false
 }
 
+function cancelStageGesture(suppressFollowup = true) {
+  finishSlideGesture(false, suppressFollowup)
+  gestureMode.value = 'idle'
+  gestureStart = null
+  lastGestureEmittedVolume = -1
+  endLongPress(suppressFollowup)
+  detachBoostWindowListeners()
+  touchStart = null
+}
+
 function onBoostWindowRelease(event: PointerEvent) {
   activePointers.delete(event.pointerId)
+  if (gestureStart && event.pointerId === gestureStart.pointerId) {
+    if (event.type === 'pointerup') {
+      const handled = finishSlideGesture(true, true)
+      if (handled) return
+    } else {
+      cancelStageGesture(true)
+      return
+    }
+  }
   if (longPressPointerId === event.pointerId || localBoostActive) {
     endLongPress(true)
   }
@@ -875,45 +1182,90 @@ function onBoostWindowRelease(event: PointerEvent) {
 
 function onBoostWindowAbort() {
   activePointers.clear()
-  endLongPress(true)
+  cancelStageGesture(true)
 }
 
 function onBoostVisibilityChange() {
   if (typeof document !== 'undefined' && document.hidden) {
     activePointers.clear()
-    endLongPress(true)
+    cancelStageGesture(true)
   }
 }
 
 function onWindowBlur() {
   if (seekPhase.value !== 'idle') cancelSeek()
-  if (localBoostActive || longPressTimer !== undefined) {
+  if (
+    localBoostActive
+    || longPressTimer !== undefined
+    || gestureMode.value !== 'idle'
+  ) {
     activePointers.clear()
-    endLongPress(true)
+    cancelStageGesture(true)
   }
 }
 
 function onStagePointerDown(event: PointerEvent) {
   activePointers.add(event.pointerId)
   if (activePointers.size > 1) {
-    endLongPress(true)
-    touchStart = null
+    cancelStageGesture(true)
     return
   }
 
-  if (event.pointerType === 'touch') {
+  const target = event.target as Element | null
+  if (target?.closest('.overlay-controls, .overlay-top, button, input, a, [role="dialog"], .plugin-panel')) {
+    return
+  }
+
+  const isMouse = event.pointerType === 'mouse'
+  const rect = stageSurface.value?.getBoundingClientRect() ?? null
+
+  if (!isMouse) {
+    // 28px four-edge system gesture moat (Android edge-back & notification shade)
+    if (isInEdgeGuard(event.clientX, event.clientY, rect)) {
+      return
+    }
     lastTouchTime = Date.now()
     touchStart = { x: event.clientX, y: event.clientY, wasVisible: showControls.value }
+  } else if (event.button !== 0) {
+    return
   }
 
-  if (!playing.value || sidebar.value || props.desktopMini || props.covered || props.audioFocusMode) {
+  if (sidebar.value || props.desktopMini || props.covered || props.audioFocusMode) {
     return
   }
-  if (event.pointerType === 'mouse' && event.button !== 0) return
-  const target = event.target as Element | null
-  if (target?.closest('.overlay-controls, .overlay-top, button, input, a, [role="dialog"]')) {
-    return
+
+  if (!isMouse && props.enablePlayerGestures) {
+    clearGestureHudTimer()
+    const stageWidth =
+      rect && rect.width > 0
+        ? rect.width
+        : typeof window !== 'undefined' && window.innerWidth > 0
+          ? window.innerWidth
+          : 360
+    const stageHeight =
+      rect && rect.height > 0
+        ? rect.height
+        : typeof window !== 'undefined' && window.innerHeight > 0
+          ? window.innerHeight
+          : 202
+    const relX = rect && rect.width > 0 ? Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)) : 0.5
+    gestureMode.value = 'pending'
+    gestureStart = {
+      pointerId: event.pointerId,
+      x: event.clientX,
+      y: event.clientY,
+      startPosMs: position.value,
+      startVolume: props.volume,
+      startBrightness: stageBrightness.value,
+      stageWidth,
+      stageHeight,
+      relX,
+    }
+    lastGestureEmittedVolume = -1
+    attachBoostWindowListeners()
   }
+
+  if (!playing.value) return
 
   clearTimeout(longPressTimer)
   longPressPointerId = event.pointerId
@@ -921,10 +1273,15 @@ function onStagePointerDown(event: PointerEvent) {
   attachBoostWindowListeners()
   longPressTimer = setTimeout(() => {
     longPressTimer = undefined
+    if (gestureMode.value === 'seek' || gestureMode.value === 'volume' || gestureMode.value === 'brightness') {
+      return
+    }
     clearTimeout(tapTimer)
     tapTimer = undefined
     touchStart = null
     lastTouchTapTime = 0
+    gestureStart = null
+    gestureMode.value = 'boost'
     localBoostActive = true
     suppressClickUntil = Date.now() + 450
     emit('boost', true)
@@ -932,18 +1289,101 @@ function onStagePointerDown(event: PointerEvent) {
 }
 
 function onStagePointerMove(event: PointerEvent) {
-  if (!localBoostActive && longPressOrigin && event.pointerId === longPressPointerId) {
-    if (Math.hypot(event.clientX - longPressOrigin.x, event.clientY - longPressOrigin.y) > LONG_PRESS_MOVE_LIMIT_PX) {
-      endLongPress(false)
+  if (localBoostActive || gestureMode.value === 'boost') return
+
+  if (event.pointerType === 'mouse') {
+    if (longPressOrigin && event.pointerId === longPressPointerId) {
+      if (Math.hypot(event.clientX - longPressOrigin.x, event.clientY - longPressOrigin.y) > LONG_PRESS_MOVE_LIMIT_PX) {
+        endLongPress(false)
+      }
     }
+    return
+  }
+
+  // Handle touch/pen long-press move cancel when gestures are disabled
+  if (!gestureStart || event.pointerId !== gestureStart.pointerId) {
+    if (longPressOrigin && event.pointerId === longPressPointerId) {
+      if (Math.hypot(event.clientX - longPressOrigin.x, event.clientY - longPressOrigin.y) > LONG_PRESS_MOVE_LIMIT_PX) {
+        endLongPress(false)
+      }
+    }
+    return
+  }
+
+  if (gestureMode.value === 'pending') {
+    const dx = event.clientX - gestureStart.x
+    const dy = event.clientY - gestureStart.y
+    if (Math.hypot(dx, dy) <= LONG_PRESS_MOVE_LIMIT_PX) return
+
+    // Axis lock threshold reached: immediately cancel long-press & single/double-tap
+    clearTimeout(longPressTimer)
+    longPressTimer = undefined
+    longPressPointerId = null
+    longPressOrigin = null
+    clearTimeout(tapTimer)
+    tapTimer = undefined
+    touchStart = null
+    lastTouchTapTime = 0
+
+    const absDx = Math.abs(dx)
+    const absDy = Math.abs(dy)
+    if (absDx >= absDy * GESTURE_AXIS_RATIO && props.session.durationMs > 0) {
+      gestureMode.value = 'seek'
+      ensureVideoshotRequested()
+      try {
+        stageSurface.value?.setPointerCapture?.(event.pointerId)
+        gestureCapturedPointerId = event.pointerId
+      } catch {}
+      applyGestureUpdate('seek', event.clientX, event.clientY)
+      return
+    }
+    if (props.fullscreen && absDy >= absDx * GESTURE_AXIS_RATIO) {
+      const nextMode: 'brightness' | 'volume' = gestureStart.relX < 0.5 ? 'brightness' : 'volume'
+      gestureMode.value = nextMode
+      try {
+        stageSurface.value?.setPointerCapture?.(event.pointerId)
+        gestureCapturedPointerId = event.pointerId
+      } catch {}
+      applyGestureUpdate(nextMode, event.clientX, event.clientY)
+      return
+    }
+
+    // Non-fullscreen vertical drag or ambiguous diagonal -> release to native pan-y scroll
+    gestureMode.value = 'idle'
+    gestureStart = null
+    lastGestureEmittedVolume = -1
+    detachBoostWindowListeners()
+    return
+  }
+
+  if (gestureMode.value === 'seek' || gestureMode.value === 'volume' || gestureMode.value === 'brightness') {
+    applyGestureUpdate(gestureMode.value, event.clientX, event.clientY)
   }
 }
 
 function onStagePointerUp(event: PointerEvent) {
   activePointers.delete(event.pointerId)
+
+  if (
+    gestureStart
+    && event.pointerId === gestureStart.pointerId
+    && (gestureMode.value === 'seek' || gestureMode.value === 'volume' || gestureMode.value === 'brightness')
+  ) {
+    finishSlideGesture(true, true)
+    return
+  }
+
+  if (gestureStart && event.pointerId === gestureStart.pointerId && gestureMode.value === 'pending') {
+    gestureMode.value = 'idle'
+    gestureStart = null
+    lastGestureEmittedVolume = -1
+  }
+
   if (longPressPointerId === event.pointerId || localBoostActive) {
     const wasBoosting = endLongPress(true)
     if (wasBoosting) return
+  } else if (gestureMode.value === 'idle') {
+    detachBoostWindowListeners()
   }
 
   if (event.pointerType !== 'touch' || !touchStart) return
@@ -1002,14 +1442,26 @@ function onStagePointerUp(event: PointerEvent) {
 
 function onStagePointerCancel(event: PointerEvent) {
   activePointers.delete(event.pointerId)
-  if (longPressPointerId === event.pointerId || localBoostActive) {
-    endLongPress(true)
+  if (
+    (gestureStart && event.pointerId === gestureStart.pointerId)
+    || gestureMode.value !== 'idle'
+    || longPressPointerId === event.pointerId
+    || localBoostActive
+  ) {
+    cancelStageGesture(true)
   }
   touchStart = null
 }
 
 function onStageContextMenu(event: MouseEvent) {
-  if (localBoostActive || longPressTimer !== undefined || props.boostActive) {
+  if (
+    localBoostActive
+    || longPressTimer !== undefined
+    || props.boostActive
+    || gestureMode.value === 'seek'
+    || gestureMode.value === 'volume'
+    || gestureMode.value === 'brightness'
+  ) {
     event.preventDefault()
   }
 }
@@ -1356,6 +1808,15 @@ onMounted(() => {
   scheduleHide()
 })
 
+watch(
+  () => Boolean(sidebar.value || props.covered || props.desktopMini || props.audioFocusMode),
+  (blocked) => {
+    if (blocked && gestureMode.value !== 'idle') {
+      cancelStageGesture(false)
+    }
+  },
+)
+
 onBeforeUnmount(() => {
   resizeObserver?.disconnect()
   window.removeEventListener('pointerup', onWindowPointerEnd)
@@ -1365,7 +1826,8 @@ onBeforeUnmount(() => {
   clearTimeout(hideTimer)
   clearTimeout(tapTimer)
   clearTimeout(localToastTimer)
-  endLongPress(false)
+  clearGestureHudTimer()
+  cancelStageGesture(false)
   activePointers.clear()
   clearSeekTimers()
   removeBack()
@@ -1455,6 +1917,13 @@ onBeforeUnmount(() => {
         :show-controls="showControls"
         :composer-inline-visible="false"
         :compact="desktopMini"
+      />
+      <div
+        v-if="stageBrightness < 0.999 && !audioFocusMode"
+        class="stage-brightness-dimmer"
+        data-testid="stage-brightness-dimmer"
+        :style="{ opacity: stageDimmerOpacity.toFixed(3) }"
+        aria-hidden="true"
       />
     </div>
 
@@ -1559,6 +2028,80 @@ onBeforeUnmount(() => {
       >
         <span class="ff-chevrons" aria-hidden="true">▸▸</span>
         <span>2.0× 快进中</span>
+      </div>
+    </Transition>
+
+    <Transition name="fade">
+      <div
+        v-if="gestureHud && !boostActive"
+        class="gesture-hud"
+        :class="{
+          'is-seek': gestureHud.mode === 'seek',
+          'has-thumb': gestureHud.mode === 'seek' && Boolean(gestureSeekPreview?.thumbReady),
+          'is-meter': gestureHud.mode === 'volume' || gestureHud.mode === 'brightness',
+          'is-volume': gestureHud.mode === 'volume',
+          'is-brightness': gestureHud.mode === 'brightness',
+        }"
+        :data-gesture-mode="gestureHud.mode"
+        data-testid="gesture-hud"
+        role="status"
+        aria-live="polite"
+      >
+        <template v-if="gestureHud.mode === 'seek' && gestureSeekPreview">
+          <img
+            v-if="gestureSeekPreview.preloadUrl"
+            class="scrub-preload-img"
+            :src="gestureSeekPreview.preloadUrl"
+            alt=""
+            aria-hidden="true"
+            @load="markSheetLoaded(gestureSeekPreview.preloadUrl)"
+            @error="markSheetFailed(gestureSeekPreview.preloadUrl)"
+          />
+          <template v-if="gestureSeekPreview.thumbReady && gestureSeekPreview.tile">
+            <div class="gesture-seek-thumb" data-testid="gesture-seek-thumb" aria-hidden="true">
+              <img
+                class="gesture-seek-sprite"
+                :src="gestureSeekPreview.tile.sheetUrl"
+                :style="gestureSeekPreview.spriteStyle"
+                alt=""
+                @error="markSheetFailed(gestureSeekPreview.tile.sheetUrl)"
+              />
+            </div>
+            <div class="gesture-seek-meta">
+              <span class="gesture-seek-time">
+                <strong class="gesture-seek-current">{{ gestureSeekPreview.targetLabel }}</strong>
+                <span class="gesture-seek-total"> / {{ gestureSeekPreview.durationLabel }}</span>
+              </span>
+              <span class="gesture-seek-delta">{{ gestureSeekPreview.deltaLabel }}</span>
+            </div>
+          </template>
+          <template v-else>
+            <div class="gesture-seek-compact-delta">{{ gestureSeekPreview.deltaLabel }}</div>
+            <div class="gesture-seek-compact-time">
+              <strong class="gesture-seek-current">{{ gestureSeekPreview.targetLabel }}</strong>
+              <span class="gesture-seek-total"> / {{ gestureSeekPreview.durationLabel }}</span>
+            </div>
+            <div class="gesture-seek-bar" aria-hidden="true">
+              <span
+                class="gesture-seek-bar-fill"
+                :style="{ '--meter-ratio': gestureSeekPreview.ratio.toFixed(4) }"
+              />
+            </div>
+          </template>
+        </template>
+
+        <template v-else-if="gestureHud.mode === 'volume' || gestureHud.mode === 'brightness'">
+          <Sun v-if="gestureHud.mode === 'brightness'" class="gesture-meter-icon" aria-hidden="true" />
+          <VolumeX v-else-if="(gestureHud.percent ?? 0) === 0" class="gesture-meter-icon" aria-hidden="true" />
+          <Volume2 v-else class="gesture-meter-icon" aria-hidden="true" />
+          <div class="gesture-meter-track" aria-hidden="true">
+            <span
+              class="gesture-meter-fill"
+              :style="{ '--meter-ratio': (gestureHud.value ?? 0).toFixed(4) }"
+            />
+          </div>
+          <span class="gesture-meter-value">{{ gestureHud.percent ?? 0 }}%</span>
+        </template>
       </div>
     </Transition>
 
@@ -2397,6 +2940,20 @@ onBeforeUnmount(() => {
 .stage-surface {
   position: absolute;
   inset: 0;
+  touch-action: pan-y;
+}
+
+.player-page.is-fullscreen .stage-surface {
+  touch-action: none;
+}
+
+.stage-brightness-dimmer {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  background: #000000;
+  pointer-events: none;
+  will-change: opacity;
 }
 
 .controls-hidden .stage-surface {
@@ -2874,7 +3431,7 @@ onBeforeUnmount(() => {
 .center-play {
   position: absolute;
   inset: 0;
-  z-index: 2;
+  z-index: 3;
   margin: auto;
   width: 3.75rem;
   height: 3.75rem;
@@ -2974,6 +3531,170 @@ onBeforeUnmount(() => {
 .player-page.has-sidebar .hud-toast {
   left: calc((100% - min(22rem, 88%)) / 2);
   max-width: calc(100% - min(22rem, 88%) - 1rem);
+}
+
+/* Cinema Touch Gesture HUD Capsule (z-index: 5, opaque dark surface with zero blur filter) */
+.gesture-hud {
+  position: absolute;
+  top: clamp(3.5rem, 30%, 40%);
+  left: 50%;
+  z-index: 5;
+  transform: translate(-50%, -50%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: var(--radius-md, 12px);
+  background: rgba(22, 23, 28, 0.88);
+  color: #F2F3F5;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.48), 0 2px 6px rgba(0, 0, 0, 0.32);
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  user-select: none;
+  will-change: opacity;
+}
+
+.player-page.has-sidebar .gesture-hud {
+  left: calc((100% - min(22rem, 88%)) / 2);
+  max-width: calc(100% - min(22rem, 88%) - 1rem);
+}
+
+.gesture-hud.is-seek {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 10.5rem;
+  padding: 0.6rem 1rem;
+  gap: 0.2rem;
+}
+
+.gesture-hud.is-seek.has-thumb {
+  align-items: stretch;
+  min-width: auto;
+  padding: 6px;
+  gap: 0;
+}
+
+.gesture-seek-thumb {
+  position: relative;
+  width: 160px;
+  height: 90px;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #0B0C0F;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+.gesture-seek-sprite {
+  display: block;
+  pointer-events: none;
+  will-change: transform;
+}
+
+.gesture-seek-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.45rem 0.4rem 0.2rem;
+  white-space: nowrap;
+}
+
+.gesture-seek-time {
+  font-size: 0.75rem;
+}
+
+.gesture-seek-current {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: #F2F3F5;
+}
+
+.gesture-seek-total {
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: rgba(242, 243, 245, 0.62);
+}
+
+.gesture-seek-delta {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: rgba(242, 243, 245, 0.88);
+}
+
+.gesture-seek-compact-delta {
+  font-size: 0.9375rem;
+  font-weight: 650;
+  line-height: 1.25;
+  color: #F2F3F5;
+}
+
+.gesture-seek-compact-time {
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: rgba(242, 243, 245, 0.68);
+  white-space: nowrap;
+}
+
+.gesture-seek-bar {
+  width: 100%;
+  height: 3px;
+  margin-top: 0.35rem;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  overflow: hidden;
+}
+
+.gesture-seek-bar-fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  background: #EDEEF0;
+  transform-origin: left center;
+  transform: scaleX(var(--meter-ratio, 0));
+  will-change: transform;
+}
+
+.gesture-hud.is-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.65rem;
+  min-width: 11.25rem;
+  height: 2.75rem;
+  padding: 0 0.9rem;
+}
+
+.gesture-meter-icon {
+  width: 1rem;
+  height: 1rem;
+  flex-shrink: 0;
+  color: #F2F3F5;
+}
+
+.gesture-meter-track {
+  flex: 1 1 auto;
+  min-width: 5.5rem;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.18);
+  overflow: hidden;
+}
+
+.gesture-meter-fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  background: #EDEEF0;
+  transform-origin: left center;
+  transform: scaleX(var(--meter-ratio, 0));
+  will-change: transform;
+}
+
+.gesture-meter-value {
+  min-width: 2.4rem;
+  text-align: right;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: #F2F3F5;
 }
 
 .playback-wait,
@@ -3578,12 +4299,45 @@ onBeforeUnmount(() => {
   }
 }
 
+/* Compact embedded phone stage (<= 259px tall): keep gesture HUD clear of 63px bottom controls */
+@container player (max-height: 259px) {
+  .gesture-hud {
+    top: 40%;
+  }
+
+  .gesture-seek-thumb {
+    width: 112px;
+    height: 63px;
+    border-radius: 6px;
+  }
+}
+
 /* Short paused phone stage (<= 240px tall): lift center play cleanly above lifted subtitles */
 @container player (max-height: 240px) {
   .center-play {
     width: 3rem;
     height: 3rem;
     transform: translateY(-0.55rem);
+  }
+}
+
+/* Ultra-compact 320x180 phone stage (<= 195px tall): hide videoshot thumb so 0px clipping occurs */
+@container player (max-height: 195px) {
+  .gesture-hud {
+    top: 38%;
+  }
+
+  .gesture-hud.is-seek.has-thumb {
+    padding: 0.45rem 0.85rem;
+    min-width: 9.75rem;
+  }
+
+  .gesture-hud.is-seek .gesture-seek-thumb {
+    display: none;
+  }
+
+  .gesture-hud.is-seek .gesture-seek-meta {
+    padding: 0;
   }
 }
 
@@ -3800,7 +4554,8 @@ onBeforeUnmount(() => {
     grid-template-columns: minmax(0, 1fr) 22.5rem;
   }
 
-  .player-page.is-fullscreen.has-split-panel .hud-toast {
+  .player-page.is-fullscreen.has-split-panel .hud-toast,
+  .player-page.is-fullscreen.has-split-panel .gesture-hud {
     left: 50%;
     max-width: calc(100% - 2rem);
   }

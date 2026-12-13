@@ -210,6 +210,7 @@ export type FeatureSwitchKey =
   | 'showLiveNav'
   | 'showDownloadsNav'
   | 'syncCloudHistory'
+  | 'enablePlayerGestures'
 
 export interface AppSettings {
   resumePlayback: boolean

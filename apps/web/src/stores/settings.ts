@@ -23,6 +23,7 @@ export const DEFAULT_FEATURE_SWITCHES: Readonly<Record<FeatureSwitchKey, boolean
   showLiveNav: false,
   showDownloadsNav: false,
   syncCloudHistory: true,
+  enablePlayerGestures: true,
 })
 
 function cloneDanmaku(source?: Partial<DanmakuSettings>): DanmakuSettings {
@@ -64,6 +65,7 @@ export function createDefaultSettings(): AppSettings {
     showLiveNav: DEFAULT_FEATURE_SWITCHES.showLiveNav,
     showDownloadsNav: DEFAULT_FEATURE_SWITCHES.showDownloadsNav,
     syncCloudHistory: DEFAULT_FEATURE_SWITCHES.syncCloudHistory,
+    enablePlayerGestures: DEFAULT_FEATURE_SWITCHES.enablePlayerGestures,
   }
 }
 
@@ -240,6 +242,7 @@ export function normalizeSettings(
     showLiveNav: typeof input.showLiveNav === 'boolean' ? input.showLiveNav : base.showLiveNav,
     showDownloadsNav: typeof input.showDownloadsNav === 'boolean' ? input.showDownloadsNav : base.showDownloadsNav,
     syncCloudHistory: typeof input.syncCloudHistory === 'boolean' ? input.syncCloudHistory : base.syncCloudHistory,
+    enablePlayerGestures: typeof input.enablePlayerGestures === 'boolean' ? input.enablePlayerGestures : (base.enablePlayerGestures ?? true),
   }
 }
 
@@ -268,6 +271,7 @@ export const useSettingsStore = defineStore('settings', {
     showLiveNav: (state): boolean => state.settings.showLiveNav,
     showDownloadsNav: (state): boolean => state.settings.showDownloadsNav,
     syncCloudHistory: (state): boolean => state.settings.syncCloudHistory,
+    enablePlayerGestures: (state): boolean => state.settings.enablePlayerGestures ?? true,
   },
   actions: {
     hydrate(settings: Partial<AppSettings>) {

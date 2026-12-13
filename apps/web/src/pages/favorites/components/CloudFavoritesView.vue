@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, type ComponentPublicInstance } from 'vue'
-import { ArrowLeft, Cloud, Download, Folder, ListPlus, Lock, Play, RefreshCw, Search, X } from '@lucide/vue'
+import { ArrowLeft, Cloud, Download, Folder, ListPlus, Lock, MoreHorizontal, Pencil, Play, Plus, RefreshCw, Search, Trash2, X } from '@lucide/vue'
 import VideoTile from '@/components/media/VideoTile.vue'
-import { EditorialTabs, UiButton, UiDialog, UiIconButton, UiProgress, UiSelect, UiSkeleton, UiSpinner, UiTextField } from '@/components/ui'
+import { EditorialTabs, UiButton, UiDialog, UiIconButton, UiPopover, UiProgress, UiSelect, UiSkeleton, UiSpinner, UiTextField } from '@/components/ui'
 import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
-import type { CloudFavoritesViewModel } from '@/pages/favorites/types'
+import CloudFolderDialog from '@/pages/favorites/components/CloudFolderDialog.vue'
+import type { CloudFavoritesViewModel, CloudVideoView } from '@/pages/favorites/hooks/useCloudFavoritesPage'
 
 const IMPORT_MODES = [
   { value: 'new', label: '新建本地文件夹' },
@@ -28,6 +29,17 @@ const emit = defineEmits<{
   playAll: []
   enqueueAll: []
   openVideo: [videoId: string]
+  openCreate: []
+  openEdit: []
+  closeFolderDialog: []
+  folderTitleChange: [value: string]
+  folderIntroChange: [value: string]
+  folderPrivateChange: [value: boolean]
+  submitFolderDialog: []
+  openDelete: []
+  closeDeleteDialog: []
+  confirmDeleteFolder: []
+  removeVideo: [video: CloudVideoView]
   openImport: []
   closeImport: []
   cancelImport: []
@@ -39,6 +51,8 @@ const emit = defineEmits<{
 }>()
 
 const brokenCovers = ref<Record<number, boolean>>({})
+
+const isSelectedCreated = computed(() => props.model.selectedFolder?.ownership === 'created')
 
 const localSelectItems = computed(() =>
   props.model.localFolderOptions.map((item) => ({ value: item.nodeId, label: item.label })),
@@ -54,6 +68,10 @@ const importStatusText = computed(() => {
   }
   return `正在导入 ${progress.done} / ${progress.total}…`
 })
+
+function videoKey(video: CloudVideoView): string {
+  return video.bvid || video.videoId || (video.aid && video.aid > 0 ? `aid-${video.aid}` : '')
+}
 
 function markCoverBroken(folderId: number) {
   brokenCovers.value = { ...brokenCovers.value, [folderId]: true }
@@ -114,20 +132,38 @@ const infinite = useInfiniteScroll({
 
     <div v-else-if="model.foldersStatus === 'empty'" class="empty-state">
       <p>还没有创建 B 站收藏夹</p>
-      <UiButton @click="emit('reloadFolders')">刷新</UiButton>
+      <div class="error-actions">
+        <UiButton class="primary" data-testid="cloud-fav-empty-create-btn" @click="emit('openCreate')">新建收藏夹</UiButton>
+        <UiButton @click="emit('reloadFolders')">刷新</UiButton>
+      </div>
     </div>
 
     <div v-else class="cloud-layout" :class="{ 'mobile-detail': model.mobileDetailOpen }">
       <aside class="folder-rail" aria-label="云端收藏夹列表">
         <div class="rail-header">
-          <span class="rail-title">我的收藏夹 ({{ model.folders.length }})</span>
-          <UiIconButton class="rail-refresh" aria-label="刷新云端收藏夹列表" @click="emit('reloadFolders')">
-            <RefreshCw />
-          </UiIconButton>
+          <span class="rail-title">我的收藏夹 ({{ model.createdFolders.length }})</span>
+          <div class="rail-header-actions">
+            <UiIconButton
+              v-if="model.loggedIn"
+              class="rail-action-btn"
+              aria-label="新建 B 站收藏夹"
+              data-testid="cloud-fav-create-btn"
+              @click="emit('openCreate')"
+            >
+              <Plus />
+            </UiIconButton>
+            <UiIconButton
+              class="rail-action-btn"
+              aria-label="刷新云端收藏夹列表"
+              @click="emit('reloadFolders')"
+            >
+              <RefreshCw />
+            </UiIconButton>
+          </div>
         </div>
-        <div class="rail-list" role="list">
+        <div class="rail-list" role="list" data-testid="cloud-fav-created-list">
           <button
-            v-for="folder in model.folders"
+            v-for="folder in model.createdFolders"
             :key="folder.id"
             type="button"
             class="folder-item"
@@ -154,6 +190,41 @@ const infinite = useInfiniteScroll({
             </span>
           </button>
         </div>
+
+        <template v-if="model.collectedFolders.length > 0">
+          <div class="rail-sub-header" data-testid="cloud-fav-collected-header">
+            <span>订阅的收藏夹 ({{ model.collectedFolders.length }})</span>
+          </div>
+          <div class="rail-list" role="list" data-testid="cloud-fav-collected-list">
+            <button
+              v-for="folder in model.collectedFolders"
+              :key="folder.id"
+              type="button"
+              class="folder-item"
+              :class="{ active: folder.id === model.selectedFolderId }"
+              :aria-current="folder.id === model.selectedFolderId ? 'true' : undefined"
+              @click="emit('selectFolder', folder.id)"
+            >
+              <span class="folder-thumb" aria-hidden="true">
+                <img
+                  v-if="folder.coverUrl && !brokenCovers[folder.id]"
+                  :src="folder.coverUrl"
+                  alt=""
+                  loading="lazy"
+                  @error="markCoverBroken(folder.id)"
+                />
+                <Folder v-else class="thumb-fallback" />
+              </span>
+              <span class="folder-meta">
+                <strong class="folder-title">{{ folder.title }}</strong>
+                <span class="folder-sub">
+                  <span>{{ folder.mediaCount }} 个视频</span>
+                  <Lock v-if="folder.isPrivate" class="private-lock" aria-label="私密收藏夹" title="私密收藏夹" />
+                </span>
+              </span>
+            </button>
+          </div>
+        </template>
       </aside>
 
       <div class="folder-detail" aria-label="收藏夹内容">
@@ -170,7 +241,10 @@ const infinite = useInfiniteScroll({
               <h2>{{ model.selectedFolder.title }}</h2>
               <Lock v-if="model.selectedFolder.isPrivate" class="private-lock" aria-label="私密收藏夹" title="私密收藏夹" />
             </div>
-            <p class="detail-subtitle">共 {{ model.selectedFolder.mediaCount }} 个视频</p>
+            <p class="detail-subtitle">
+              共 {{ model.selectedFolder.mediaCount }} 个视频<template v-if="model.selectedFolder.ownership === 'collected'"> · 订阅<template v-if="model.selectedFolder.ownerName"> · {{ model.selectedFolder.ownerName }}</template></template>
+            </p>
+            <p v-if="model.selectedFolder.intro" class="detail-intro">{{ model.selectedFolder.intro }}</p>
           </div>
 
           <div class="detail-actions">
@@ -190,22 +264,57 @@ const infinite = useInfiniteScroll({
               <ListPlus aria-hidden="true" />
               <span>加入队列</span>
             </UiButton>
-            <UiButton
-              class="text-button ghost-action"
-              :disabled="!model.selectedFolder.mediaCount || model.importProgress.active"
-              @click="emit('openImport')"
+
+            <UiPopover
+              class="cloud-more-popover"
+              label="收藏夹更多操作"
+              align="right"
+              data-testid="cloud-fav-more-popover"
             >
-              <Download aria-hidden="true" />
-              <span>导入到本地</span>
-            </UiButton>
-            <UiIconButton
-              class="icon-button"
-              aria-label="刷新当前收藏夹"
-              :disabled="model.refreshing"
-              @click="emit('refreshFolder')"
-            >
-              <RefreshCw />
-            </UiIconButton>
+              <template #trigger>
+                <MoreHorizontal aria-hidden="true" />
+              </template>
+              <UiButton
+                class="popover-menu-item"
+                aria-label="导入到本地"
+                :disabled="!model.selectedFolder.mediaCount || model.importProgress.active"
+                @click="emit('openImport')"
+              >
+                <Download aria-hidden="true" />
+                <span>导入到本地</span>
+              </UiButton>
+              <UiButton
+                class="popover-menu-item"
+                aria-label="刷新收藏夹"
+                :disabled="model.refreshing"
+                @click="emit('refreshFolder')"
+              >
+                <RefreshCw aria-hidden="true" />
+                <span>刷新收藏夹</span>
+              </UiButton>
+              <template v-if="isSelectedCreated">
+                <hr class="popover-divider" />
+                <UiButton
+                  class="popover-menu-item"
+                  aria-label="编辑收藏夹"
+                  data-testid="cloud-fav-edit-btn"
+                  @click="emit('openEdit')"
+                >
+                  <Pencil aria-hidden="true" />
+                  <span>编辑收藏夹</span>
+                </UiButton>
+                <UiButton
+                  v-if="!model.selectedFolder.isDefault"
+                  class="popover-menu-item is-danger"
+                  aria-label="删除收藏夹"
+                  data-testid="cloud-fav-delete-btn"
+                  @click="emit('openDelete')"
+                >
+                  <Trash2 aria-hidden="true" />
+                  <span>删除收藏夹</span>
+                </UiButton>
+              </template>
+            </UiPopover>
           </div>
         </header>
 
@@ -232,7 +341,14 @@ const infinite = useInfiniteScroll({
           </button>
         </div>
 
-        <p v-if="model.notice" class="notice-banner" role="status">{{ model.notice }}</p>
+        <p
+          v-if="model.notice"
+          class="notice-banner"
+          :class="{ 'is-error': model.noticeIsError }"
+          :role="model.noticeIsError ? 'alert' : 'status'"
+        >
+          {{ model.notice }}
+        </p>
 
         <div v-if="model.resourcesStatus === 'loading' && !model.videos.length" class="cloud-grid" aria-busy="true" aria-label="正在加载收藏夹视频">
           <article v-for="idx in 6" :key="`res-skel-${idx}`" class="cloud-skeleton">
@@ -256,10 +372,11 @@ const infinite = useInfiniteScroll({
 
         <template v-else-if="model.videos.length">
           <div class="cloud-grid" :aria-busy="model.refreshing || model.loadingMore" aria-label="云端收藏夹视频列表">
-            <template v-for="video in model.videos" :key="video.videoId">
+            <template v-for="video in model.videos" :key="videoKey(video)">
               <article
                 v-if="video.invalid"
                 class="invalid-tile"
+                :class="{ 'is-removing': model.removingVideoKey === videoKey(video) }"
                 aria-disabled="true"
                 data-testid="invalid-cloud-video"
               >
@@ -267,16 +384,32 @@ const infinite = useInfiniteScroll({
                   <span class="invalid-label">已失效</span>
                 </div>
                 <div class="invalid-caption">
-                  <strong>{{ video.title }}</strong>
+                  <div class="invalid-caption-head">
+                    <strong class="invalid-title">{{ video.title }}</strong>
+                    <button
+                      v-if="isSelectedCreated"
+                      type="button"
+                      class="invalid-remove-btn"
+                      :disabled="Boolean(model.removingVideoKey)"
+                      :aria-label="`移出失效视频 ${video.title}`"
+                      data-testid="invalid-cloud-remove-btn"
+                      @click="emit('removeVideo', video)"
+                    >
+                      <X aria-hidden="true" />
+                    </button>
+                  </div>
                   <small>{{ video.authorName }}</small>
                 </div>
               </article>
               <VideoTile
                 v-else
+                :class="{ 'is-removing': model.removingVideoKey === videoKey(video) }"
                 :video="video"
                 :play-count-label="video.playCountLabel"
                 :author-id="video.authorId"
+                :menu-remove-label="isSelectedCreated ? '移出此收藏夹' : ''"
                 @open="emit('openVideo', $event)"
+                @menu-remove="emit('removeVideo', video)"
               />
             </template>
           </div>
@@ -293,6 +426,18 @@ const infinite = useInfiniteScroll({
         </template>
       </div>
     </div>
+
+    <CloudFolderDialog
+      :folder-dialog="model.folderDialog"
+      :delete-dialog="model.deleteDialog"
+      @close-folder="emit('closeFolderDialog')"
+      @update-title="emit('folderTitleChange', $event)"
+      @update-intro="emit('folderIntroChange', $event)"
+      @update-private="emit('folderPrivateChange', $event)"
+      @submit-folder="emit('submitFolderDialog')"
+      @close-delete="emit('closeDeleteDialog')"
+      @confirm-delete="emit('confirmDeleteFolder')"
+    />
 
     <Transition name="dialog-motion">
       <UiDialog v-if="model.importDialogOpen" title="导入到本地收藏夹" @close="emit('closeImport')">
@@ -464,17 +609,43 @@ const infinite = useInfiniteScroll({
   font-variant-numeric: tabular-nums;
 }
 
-.rail-refresh {
-  width: 2.25rem;
-  min-width: 2.25rem;
-  min-height: 2.25rem;
-  padding: 0.35rem;
+.rail-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  flex-shrink: 0;
+}
+
+.rail-action-btn {
+  width: 2rem;
+  min-width: 2rem;
+  min-height: 2rem;
+  padding: 0.3rem;
+  border-radius: var(--radius-pill, 999px);
   color: var(--muted);
 }
 
-.rail-refresh svg {
+.rail-action-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.rail-action-btn svg {
   width: 0.92rem;
   height: 0.92rem;
+}
+
+.rail-sub-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 0.5rem;
+  padding: 0.75rem 0.25rem 0.25rem;
+  border-top: 1px solid var(--border-subtle);
+  font-size: var(--text-micro, 0.75rem);
+  font-weight: 500;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .rail-skeletons {
@@ -615,6 +786,7 @@ const infinite = useInfiniteScroll({
   display: grid;
   gap: 0.2rem;
   min-width: 0;
+  flex: 1 1 12rem;
 }
 
 .detail-title-row {
@@ -626,7 +798,7 @@ const infinite = useInfiniteScroll({
 
 .detail-title-row h2 {
   margin: 0;
-  font-size: var(--text-section, 0.9375rem);
+  font-size: 1rem;
   font-weight: 600;
   color: var(--ink);
   overflow: hidden;
@@ -634,23 +806,42 @@ const infinite = useInfiniteScroll({
   white-space: nowrap;
 }
 
+.detail-title-row .private-lock {
+  width: 0.875rem;
+  height: 0.875rem;
+}
+
 .detail-subtitle {
+  margin: 0;
   font-size: var(--text-micro, 0.75rem);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
 
+.detail-intro {
+  margin: 0.15rem 0 0;
+  font-size: var(--text-meta, 0.8125rem);
+  line-height: 1.5;
+  color: var(--ink-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
 .detail-actions {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 0.45rem;
+  flex-shrink: 0;
 }
 
 .action-btn {
   min-height: var(--ui-control-height, 2.25rem);
   font-size: var(--text-meta, 0.8125rem);
   padding: 0.35rem 0.95rem;
+  white-space: nowrap;
 }
 
 .ghost-action {
@@ -658,12 +849,46 @@ const infinite = useInfiniteScroll({
   font-size: var(--text-meta, 0.8125rem);
   padding: 0.35rem 0.75rem;
   color: var(--ink-secondary);
+  white-space: nowrap;
 }
 
 .action-btn svg,
 .ghost-action svg {
   width: 0.9rem;
   height: 0.9rem;
+  flex-shrink: 0;
+}
+
+.cloud-more-popover :deep(.ui-popover-content) {
+  min-width: 10.5rem;
+}
+
+.popover-menu-item {
+  gap: 0.55rem;
+  font-size: var(--text-meta, 0.8125rem);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.popover-menu-item svg {
+  width: 0.92rem;
+  height: 0.92rem;
+  flex-shrink: 0;
+}
+
+.cloud-more-popover :deep(.popover-menu-item.is-danger) {
+  color: var(--danger);
+}
+
+.cloud-more-popover :deep(.popover-menu-item.is-danger:hover:not(:disabled)) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.popover-divider {
+  margin: 0.25rem 0.35rem;
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .cloud-filter-row {
@@ -766,6 +991,7 @@ const infinite = useInfiniteScroll({
 }
 
 .notice-banner {
+  margin: 0;
   padding: 0.65rem 1rem;
   border-radius: var(--radius-md, 12px);
   background: var(--surface-1);
@@ -775,6 +1001,13 @@ const infinite = useInfiniteScroll({
   color: var(--ink);
 }
 
+.notice-banner.is-error {
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 30%, transparent);
+  color: var(--danger);
+  box-shadow: none;
+}
+
 .cloud-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(13.5rem, 1fr));
@@ -782,11 +1015,10 @@ const infinite = useInfiniteScroll({
   contain: layout style;
 }
 
-.cloud-grid > :deep(.video-tile),
-.cloud-grid > .invalid-tile {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 16rem;
-  overflow-clip-margin: 6px;
+:deep(.video-tile.is-removing),
+.invalid-tile.is-removing {
+  opacity: 0.42;
+  pointer-events: none;
 }
 
 .cloud-skeleton {
@@ -800,8 +1032,9 @@ const infinite = useInfiniteScroll({
   display: flex;
   flex-direction: column;
   min-width: 0;
-  opacity: 0.65;
+  opacity: 0.72;
   cursor: default;
+  transition: opacity var(--motion-duration) var(--motion-easing);
 }
 
 .invalid-cover {
@@ -832,13 +1065,61 @@ const infinite = useInfiniteScroll({
   min-width: 0;
 }
 
-.invalid-caption strong {
+.invalid-caption-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.invalid-title {
   font-size: var(--text-body, 0.875rem);
   font-weight: 500;
+  line-height: 1.45;
   color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.invalid-remove-btn {
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  min-width: 2rem;
+  min-height: 2rem;
+  margin: -0.2rem -0.25rem 0 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill, 999px);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    color var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing);
+}
+
+.invalid-remove-btn:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.invalid-remove-btn:active:not(:disabled) {
+  opacity: 0.78;
+}
+
+.invalid-remove-btn:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.invalid-remove-btn svg {
+  width: 0.92rem;
+  height: 0.92rem;
 }
 
 .invalid-caption small {
@@ -950,6 +1231,11 @@ const infinite = useInfiniteScroll({
 }
 
 @media (max-width: 600px) {
+  .rail-action-btn {
+    width: 2.5rem;
+    min-width: 2.5rem;
+    min-height: 2.5rem;
+  }
   .detail-header {
     padding: 0.8rem 0.9rem;
   }
@@ -962,7 +1248,7 @@ const infinite = useInfiniteScroll({
   .filter-input,
   .clear-filter-link,
   .retry-inline {
-    min-height: 2.65rem;
+    min-height: 2.5rem;
   }
   .filter-clear-btn {
     width: 2.25rem;
@@ -971,10 +1257,6 @@ const infinite = useInfiniteScroll({
   .cloud-grid {
     grid-template-columns: 1fr;
     gap: 1.15rem;
-  }
-  .cloud-grid > :deep(.video-tile),
-  .cloud-grid > .invalid-tile {
-    contain-intrinsic-size: auto 5.5rem;
   }
   .cloud-skeleton {
     grid-template-columns: 7.5rem minmax(0, 1fr);
@@ -992,6 +1274,26 @@ const infinite = useInfiniteScroll({
   }
   .invalid-caption {
     padding-top: 0;
+  }
+  .invalid-remove-btn {
+    width: 2.75rem;
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+    margin: -0.45rem -0.5rem 0 0;
+  }
+}
+
+@media (max-width: 380px) {
+  .detail-actions {
+    gap: 0.35rem;
+  }
+  .action-btn {
+    padding: 0.35rem 0.85rem;
+    font-size: 0.8125rem;
+  }
+  .ghost-action {
+    padding: 0.35rem 0.7rem;
+    font-size: 0.8125rem;
   }
 }
 </style>

@@ -99,6 +99,7 @@ onDeactivated(() => {
   actions.closeCreate()
   actions.closeDelete()
   actions.clearNotice()
+  cloud.actions.closeDialogs()
   cloud.actions.clearNotice()
   watchLater.actions.clearNotice()
 })
@@ -168,6 +169,17 @@ onDeactivated(() => {
         @play-all="cloud.actions.playAll"
         @enqueue-all="cloud.actions.enqueueAll"
         @open-video="cloud.actions.openVideo"
+        @open-create="cloud.actions.openCreateDialog"
+        @open-edit="cloud.actions.openEditDialog"
+        @close-folder-dialog="cloud.actions.closeFolderDialog"
+        @folder-title-change="cloud.actions.setFolderDialogTitle"
+        @folder-intro-change="cloud.actions.setFolderDialogIntro"
+        @folder-private-change="cloud.actions.setFolderDialogPrivate"
+        @submit-folder-dialog="cloud.actions.submitFolderDialog"
+        @open-delete="cloud.actions.openDeleteDialog"
+        @close-delete-dialog="cloud.actions.closeDeleteDialog"
+        @confirm-delete-folder="cloud.actions.confirmDeleteFolder"
+        @remove-video="cloud.actions.removeVideoFromFolder"
         @open-import="cloud.actions.openImportDialog"
         @close-import="cloud.actions.closeImportDialog"
         @cancel-import="cloud.actions.cancelImport"

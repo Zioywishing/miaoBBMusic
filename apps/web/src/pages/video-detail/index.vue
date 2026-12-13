@@ -235,7 +235,11 @@ function openQueueItem(item: QueueItem, index: number) {
   if (index >= 0 && index < queueStore.items.length) {
     queueStore.currentIndex = index
   }
-  if (item.videoId === props.videoId) {
+  const currentPgcId = vm.value.detail?.pgc?.epId ? `ep${vm.value.detail.pgc.epId}` : ''
+  if (
+    item.videoId.toLowerCase() === props.videoId.toLowerCase() ||
+    (currentPgcId && item.videoId.toLowerCase() === currentPgcId.toLowerCase())
+  ) {
     const targetPartId = item.partId || vm.value.detail?.parts[0]?.partId
     if (targetPartId) void actions.play(targetPartId)
     return
@@ -255,6 +259,26 @@ function openQueueItem(item: QueueItem, index: number) {
 }
 
 function openSeasonEpisode(episode: VideoSeasonEpisodeModel) {
+  if (episode.isPgc && episode.epId > 0) {
+    const targetId = `ep${episode.epId}`
+    const currentEpId = vm.value.detail?.pgc?.epId ?? null
+    if (currentEpId === episode.epId || targetId.toLowerCase() === props.videoId.toLowerCase()) {
+      if (episode.partId) void actions.play(episode.partId)
+      return
+    }
+    if (episode.coverId) {
+      mediaStore.remember({
+        mediaKey: targetId,
+        title: episode.title,
+        authorName: vm.value.detail?.authorName ?? '',
+        coverUrl: episode.coverId,
+      })
+    }
+    void router.replace({
+      path: `/video/${encodeURIComponent(targetId)}`,
+    })
+    return
+  }
   if (episode.videoId === props.videoId) {
     if (episode.partId) void actions.play(episode.partId)
     return
@@ -293,6 +317,9 @@ function openTagSearch(tagName: string) {
       :preview="vm.preview"
       :play-pending="vm.playPending"
       :play-error="vm.playError"
+      :play-error-kind="vm.playErrorKind"
+      :play-error-retryable="vm.playErrorRetryable"
+      :load-error-kind="vm.loadErrorKind"
       :favorite-pending="vm.favoritePending"
       :message="vm.message"
       :expanded="player.expanded"
@@ -331,6 +358,7 @@ function openTagSearch(tagName: string) {
       @request-tags="actions.loadTags"
       @search-tag="openTagSearch"
       @relation-change="actions.syncRelation"
+      @pgc-follow-change="actions.syncPgcFollow"
     />
   </PageFrame>
 </template>

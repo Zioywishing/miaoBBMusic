@@ -153,7 +153,9 @@ describe('Enhanced Settings (Sprint 3.5 4-Group User-Control Hub)', () => {
     expect(wrapper.text()).toContain('启动时恢复上次播放队列')
     expect(wrapper.find('[data-testid="settings-video-quality"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="settings-audio-quality"]').exists()).toBe(true)
-    expect(wrapper.findAll('m-switch')).toHaveLength(18)
+    expect(wrapper.text()).toContain('播放器触控手势')
+    expect(wrapper.find('[data-testid="settings-player-gestures"]').exists()).toBe(true)
+    expect(wrapper.findAll('m-switch')).toHaveLength(19)
 
     // REF-02: disabling showComments dims & disables showCommentBadges child row
     await wrapper.setProps({ showComments: false })
