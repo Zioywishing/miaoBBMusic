@@ -487,7 +487,7 @@ function getVisibleVerticalBounds(container: HTMLElement | null): { top: number;
     const sticky = document.querySelector<HTMLElement>('.detail-page .media-sticky-shell, .detail-page .media-entry')
     if (sticky) {
       const sRect = sticky.getBoundingClientRect()
-      if (sRect.height > 0 && sRect.top <= 4 && sRect.bottom > top && sRect.bottom < bottom - 80) {
+      if (sRect.height > 0 && sRect.top <= top + 16 && sRect.bottom > top && sRect.bottom < bottom - 80) {
         top = sRect.bottom + 8
       }
     }
@@ -503,14 +503,28 @@ function isElementVisibleInBounds(el: HTMLElement, bounds: { top: number; bottom
   return rect.top >= bounds.top + 4 && rect.bottom <= bounds.bottom - 4
 }
 
-function scrollElementNearest(el: HTMLElement) {
-  if (typeof el.scrollIntoView !== 'function') return
+function scrollElementNearest(el: HTMLElement, container?: HTMLElement | null, bounds?: { top: number; bottom: number }) {
   const reduced =
     typeof window !== 'undefined' &&
     typeof window.matchMedia === 'function' &&
     window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  const behavior: ScrollBehavior = reduced ? 'auto' : 'smooth'
+  if (container && bounds && typeof container.scrollTo === 'function' && typeof el.getBoundingClientRect === 'function') {
+    const rect = el.getBoundingClientRect()
+    if (rect.height > 0 && rect.top < bounds.top) {
+      const nextTop = Math.max(0, container.scrollTop + (rect.top - bounds.top))
+      try {
+        container.scrollTo({ top: nextTop, behavior })
+        return
+      } catch {
+        container.scrollTop = nextTop
+        return
+      }
+    }
+  }
+  if (typeof el.scrollIntoView !== 'function') return
   try {
-    el.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'nearest' })
+    el.scrollIntoView({ behavior, block: 'nearest' })
   } catch {
     el.scrollIntoView({ block: 'nearest' })
   }
@@ -541,7 +555,7 @@ function triggerHighlightAndScroll(rpid: number, mode: 'inline' | 'located' = 'i
         const visibleHeight = bounds.bottom - bounds.top
         const span = targetRect.bottom - cardRect.top
         if (visibleHeight <= 0 || span <= Math.max(0, visibleHeight - 16)) {
-          scrollElementNearest(cardEl)
+          scrollElementNearest(cardEl, container, bounds)
           return
         }
       }
