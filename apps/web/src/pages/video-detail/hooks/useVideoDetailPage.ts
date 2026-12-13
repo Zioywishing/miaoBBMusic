@@ -7,6 +7,7 @@ import type {
   VideoPartModel,
   VideoRelationModel,
   VideoStatsModel,
+  VideoTag,
 } from '@/types/app'
 import type { FavoriteFolderOption, VideoDetailViewModel } from '@/pages/video-detail/types'
 import { useFavoriteStore } from '@/stores/favorites'
@@ -47,6 +48,8 @@ export function useVideoDetailPage(
   const status = ref<'loading' | 'ready' | 'error'>('loading')
   const related = ref<VideoCardModel[]>([])
   const relatedStatus = ref<'loading' | 'ready' | 'error'>('loading')
+  const tags = ref<VideoTag[]>([])
+  const tagsByVideo = new Map<string, VideoTag[]>()
   const favoriteDialogOpen = ref(false)
   const selectedFavoriteNodeId = ref(favoriteStore.tree.nodeId)
   const dismissedResumeVideoId = ref<string | null>(null)
@@ -56,6 +59,7 @@ export function useVideoDetailPage(
   let relatedIntent = 0
   let playIntent = 0
   let subtitlesIntent = 0
+  let tagsIntent = 0
   let disposed = false
   let autoplayAttempted = false
 
@@ -66,6 +70,7 @@ export function useVideoDetailPage(
       relatedIntent++
       playIntent++
       subtitlesIntent++
+      tagsIntent++
     })
   }
 
@@ -130,6 +135,52 @@ export function useVideoDetailPage(
     } catch {
       if (!disposed && intent === relatedIntent && id === toValue(videoId)) {
         relatedStatus.value = 'error'
+      }
+    }
+  }
+
+  async function loadTags() {
+    const id = toValue(videoId)
+    if (!id || typeof services.catalog?.tags !== 'function') {
+      tags.value = []
+      return
+    }
+    const cached = tagsByVideo.get(id)
+    if (cached) {
+      tagsByVideo.delete(id)
+      tagsByVideo.set(id, cached)
+      tags.value = cached
+      return
+    }
+    const intent = ++tagsIntent
+    try {
+      const raw = await services.catalog.tags({
+        videoId: id,
+        bvid: detail.value?.bvid,
+        aid: detail.value?.aid ?? undefined,
+      })
+      if (disposed || intent !== tagsIntent || id !== toValue(videoId)) return
+      const seen = new Set<string>()
+      const clean: VideoTag[] = []
+      for (const item of raw ?? []) {
+        const name = item?.tagName?.trim() ?? ''
+        if (!name) continue
+        const key = name.toLowerCase()
+        if (seen.has(key)) continue
+        seen.add(key)
+        clean.push({ tagId: item.tagId, tagName: name })
+        if (clean.length >= 12) break
+      }
+      tagsByVideo.delete(id)
+      tagsByVideo.set(id, clean)
+      if (tagsByVideo.size > 32) {
+        const oldest = tagsByVideo.keys().next().value
+        if (oldest !== undefined) tagsByVideo.delete(oldest)
+      }
+      tags.value = clean
+    } catch {
+      if (!disposed && intent === tagsIntent && id === toValue(videoId)) {
+        tags.value = []
       }
     }
   }
@@ -199,6 +250,8 @@ export function useVideoDetailPage(
     playbackStarted.value = false
     playPending.value = ''
     status.value = 'loading'
+    tagsIntent++
+    tags.value = tagsByVideo.get(id) ?? []
     if (dismissedResumeVideoId.value !== null && dismissedResumeVideoId.value !== id) {
       dismissedResumeVideoId.value = null
     }
@@ -481,6 +534,7 @@ export function useVideoDetailPage(
         alreadyFavorite: containsVideo(favoriteStore.tree, id),
         related: related.value,
         relatedStatus: relatedStatus.value,
+        tags: tags.value,
         nextRelated: related.value[0] ?? null,
         resumePositionMs,
         resumeLabel: resumePositionMs !== null ? formatTimestamp(resumePositionMs) : '',
@@ -490,6 +544,7 @@ export function useVideoDetailPage(
     actions: {
       load,
       loadRelated,
+      loadTags,
       play,
       autoplay,
       retryAutoplay: () => {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { WebPipeline } from '@/playback/WebPipeline'
+import { FLAC_STREAMINFO_48K_STEREO, WebPipeline } from '@/playback/WebPipeline'
 import { mockWebPipeline } from '@test/mockWebPipeline'
 
 interface FakeNode {
@@ -589,7 +589,7 @@ describe('WebPipeline pure playback core, visibility, and ended guard', () => {
 
     // Memoized: AudioDecoder.isConfigSupported probed ONLY once across multiple opens
     expect(isConfigSupported).toHaveBeenCalledTimes(1)
-    expect(isConfigSupported).toHaveBeenCalledWith({ codec: 'flac', sampleRate: 48000, numberOfChannels: 2 })
+    expect(isConfigSupported).toHaveBeenCalledWith({ codec: 'flac', sampleRate: 48000, numberOfChannels: 2, description: FLAC_STREAMINFO_48K_STEREO })
     expect(resolvedPayloads[0]?.allowFlac).toBe(true)
     expect(resolvedPayloads[1]?.allowFlac).toBe(true)
     expect(opened1.streamInfo).toMatchObject({
@@ -673,5 +673,106 @@ describe('WebPipeline pure playback core, visibility, and ended guard', () => {
     expect(snap.state).not.toBe('error')
     expect(snap.streamInfo?.audioQuality).toBe(30280)
     expect(snap.streamInfo?.audioFallbackReason).toBe('flac-to-aac')
+  })
+
+  it('passes valid 42-byte fLaC STREAMINFO description to AudioDecoder.isConfigSupported', async () => {
+    installWebMediaMocks()
+    const isConfigSupported = vi.fn(async (cfg: AudioDecoderConfig) => ({
+      supported: cfg.codec === 'flac' && cfg.description instanceof Uint8Array && cfg.description.byteLength === 42,
+      config: cfg,
+    }))
+    vi.stubGlobal('AudioDecoder', { isConfigSupported })
+
+    const resolvePayloads: Array<Record<string, unknown>> = []
+    const host = {
+      request: vi.fn(async (method: string, payload?: Record<string, unknown>) => {
+        if (method === 'plugins.list') return { items: [] }
+        if (method === 'media.resolve') {
+          resolvePayloads.push(payload ?? {})
+          return {
+            sourceId: 'src-flac-ok',
+            videoUrl: 'https://example.invalid/v.m4s',
+            audioUrl: 'https://example.invalid/flac.m4s',
+            durationMs: 120_000,
+            contentIdentity: { videoId: 'v-flac-desc' },
+            selection: { videoQuality: 80, audioQuality: 30251, videoQualities: [80], audioQualities: [30251] },
+          }
+        }
+        return {}
+      }),
+    }
+
+    const pipeline = new WebPipeline(host)
+    await pipeline.request('player.open', { videoId: 'v-flac-desc', partId: 'p1', quality: 80, autoplay: false })
+
+    expect(isConfigSupported).toHaveBeenCalledTimes(1)
+    const arg = isConfigSupported.mock.calls[0]?.[0]
+    expect(arg?.codec).toBe('flac')
+    expect(arg?.description).toBe(FLAC_STREAMINFO_48K_STEREO)
+    expect(FLAC_STREAMINFO_48K_STEREO.byteLength).toBe(42)
+    expect(Array.from(FLAC_STREAMINFO_48K_STEREO.slice(0, 4))).toEqual([0x66, 0x4c, 0x61, 0x43])
+    expect(resolvePayloads[0]?.allowFlac).toBe(true)
+    pipeline.dispose()
+  })
+
+  it('auto-falls back once with allowHevc: false when an HEVC stream fails VideoDecoder before first rendered frame', async () => {
+    const mocks = installWebMediaMocks()
+    const resolveCalls: Array<Record<string, unknown>> = []
+    const released: string[] = []
+    const host = {
+      request: vi.fn(async (method: string, payload?: Record<string, unknown>) => {
+        if (method === 'plugins.list') return { items: [] }
+        if (method === 'media.resolve') {
+          resolveCalls.push(payload ?? {})
+          const isFallback = payload?.allowHevc === false
+          return {
+            sourceId: isFallback ? 'src-avc' : 'src-hevc',
+            videoUrl: isFallback ? 'https://example.invalid/avc.m4s' : 'https://example.invalid/hevc.m4s',
+            audioUrl: 'https://example.invalid/a.m4s',
+            durationMs: 120_000,
+            contentIdentity: { videoId: 'v-hevc' },
+            selection: { videoQuality: 80, audioQuality: 30280, videoQualities: [80], audioQualities: [30280] },
+            streamInfo: {
+              videoQuality: 80,
+              videoCodec: isFallback ? 'avc1.640028' : 'hev1.1.6.L120.90',
+              videoCodecLabel: isFallback ? 'H.264' : 'HEVC',
+              videoWidth: 1920,
+              videoHeight: 1080,
+              fps: 60,
+              videoBitrateKbps: 4000,
+              audioQuality: 30280,
+              audioCodec: 'mp4a.40.2',
+              audioCodecLabel: 'AAC',
+              audioBitrateKbps: 192,
+            },
+          }
+        }
+        if (method === 'media.release') {
+          released.push(String(payload?.sourceId ?? ''))
+          return { released: true }
+        }
+        return {}
+      }),
+    }
+
+    const pipeline = new WebPipeline(host)
+    const opened = await pipeline.request('player.open', { videoId: 'v-hevc', partId: 'p1', quality: 80, autoplay: true })
+    const worker = mocks.createdWorkers[0]!
+
+    worker.onmessage?.({
+      data: {
+        type: 'failure',
+        epoch: opened.epoch,
+        error: 'VideoDecoder error: Unsupported configuration for hev1.1.6.L120.90',
+      },
+    })
+
+    await vi.waitFor(() => expect(resolveCalls).toHaveLength(2))
+    expect(resolveCalls[1]).toMatchObject({ allowHevc: false })
+    await vi.waitFor(() => expect(released).toContain('src-hevc'))
+    const snap = pipeline.snapshot()
+    expect(snap.state).not.toBe('error')
+    expect(snap.streamInfo?.videoCodec).toBe('avc1.640028')
+    pipeline.dispose()
   })
 })

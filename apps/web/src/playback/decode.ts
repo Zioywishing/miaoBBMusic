@@ -15,12 +15,40 @@ export async function* audioFrames(input: Input, start: number, blockFrames: num
       if (signal?.aborted) return
       if (!inputRate) { inputRate=sample.sampleRate;rawStart=Math.round(sample.timestamp*inputRate);converter=new SincResampler(inputRate,targetRate) }
       if (sample.sampleRate!==inputRate||![1,2].includes(sample.numberOfChannels))throw Error('UNSUPPORTED_AUDIO_LAYOUT_CHANGE')
-      const incoming=Math.round(sample.timestamp*inputRate)
-      if (raw.length&&Math.abs(incoming-(rawStart+raw.length/2))>2)throw Error('AUDIO_TIMESTAMP_GAP')
-      const source=new Float32Array(sample.numberOfFrames*sample.numberOfChannels);sample.copyTo(source,{planeIndex:0,format:'f32'})
-      const joined=new Float32Array(raw.length+sample.numberOfFrames*2);joined.set(raw)
-      if(sample.numberOfChannels===2)joined.set(source,raw.length);else for(let i=0;i<sample.numberOfFrames;i++)joined[raw.length+i*2]=joined[raw.length+i*2+1]=source[i]!
-      if(!raw.length)rawStart=incoming;raw=joined
+      const incoming = Math.round(sample.timestamp * inputRate)
+      const expected = rawStart + raw.length / 2
+      const gap = raw.length ? incoming - expected : 0
+      const maxFatalGap = Math.max(24000, Math.round(inputRate * 0.5))
+      if (raw.length && Math.abs(gap) > maxFatalGap) throw Error('AUDIO_TIMESTAMP_GAP')
+      const source = new Float32Array(sample.numberOfFrames * sample.numberOfChannels)
+      sample.copyTo(source, { planeIndex: 0, format: 'f32' })
+      let skipFrames = 0
+      let padFrames = 0
+      if (raw.length && Math.abs(gap) > 2) {
+        if (gap > 0) {
+          padFrames = gap
+        } else {
+          skipFrames = -gap
+        }
+      }
+      const copyFrames = Math.max(0, sample.numberOfFrames - skipFrames)
+      if (copyFrames === 0 && padFrames === 0) {
+        // Duplicate/overlapped AAC priming packet already covered on sample grid.
+      } else {
+        const joined = new Float32Array(raw.length + (padFrames + copyFrames) * 2)
+        joined.set(raw)
+        const dstOffset = raw.length + padFrames * 2
+        if (sample.numberOfChannels === 2) {
+          joined.set(skipFrames ? source.subarray(skipFrames * 2) : source, dstOffset)
+        } else {
+          for (let i = 0; i < copyFrames; i++) {
+            const v = source[skipFrames + i]!
+            joined[dstOffset + i * 2] = joined[dstOffset + i * 2 + 1] = v
+          }
+        }
+        if (!raw.length) rawStart = incoming
+        raw = joined
+      }
       const lookahead=inputRate===targetRate?0:converter!.radius
       while((firstFrame+total)/targetRate<endTimestamp){
         const position=(firstFrame+total)*inputRate/targetRate-rawStart;if(position>=raw.length/2-lookahead)break

@@ -3,13 +3,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use miaobb_native_core::domain::catalog::{
     CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudFavoriteVideo,
-    CloudHistoryItem, CloudHistoryPage, CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem,
-    DanmakuSendRequest, DanmakuSendResult, FeedPage, FollowingFeedPage, FollowingUp,
-    FollowingVideoItem, HotSearchItem, InteractResult, SearchPage, SearchUserItem, SearchUsersPage,
-    SpaceProfile, SpaceVideosPage, SubtitleCue, SubtitleTrack, SubtitleTracksPage, VideoChapter,
-    VideoDetail,
-    VideoPart, VideoRelation, VideoSeason, VideoSeasonEpisode, VideoSeasonSection, VideoStats,
-    VideoSummary, WatchLaterItem, WatchLaterPage,
+    CloudHistoryItem, CloudHistoryPage, CommentEmote, CommentItem, CommentRepliesPage,
+    CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, FeedPage, FollowingFeedPage,
+    FollowingUp, FollowingVideoItem, HotSearchItem, InteractResult, SearchPage, SearchUserItem,
+    SearchUsersPage, SpaceProfile, SpaceVideosPage, SubtitleCue, SubtitleTrack, SubtitleTracksPage,
+    VideoChapter, VideoDetail, VideoPart, VideoRelation, VideoSeason, VideoSeasonEpisode,
+    VideoSeasonSection, VideoShotData, VideoStats, VideoSummary, VideoTag, WatchLaterItem,
+    WatchLaterPage,
 };
 use miaobb_native_core::infrastructure::bilibili::QrLogin;
 
@@ -58,6 +58,7 @@ fn fixture_comment(rpid: u64, root: u64, message: &str, is_pinned: bool) -> Comm
         pictures: Vec::new(),
         like_count: 42,
         liked: false,
+        up_liked: false,
         reply_count: if root == 0 { 1 } else { 0 },
         ctime: 1_700_000_000,
         location: Some("IP属地：上海".into()),
@@ -150,6 +151,7 @@ impl SourceAdapter for FixtureSource {
         {
             return Ok(PlayableStream {
                 url: String::new(),
+                backup_urls: Vec::new(),
                 content_type: "video/mp4".into(),
                 cookie_header: None,
                 bytes: Some(std::fs::read(path)?),
@@ -158,6 +160,7 @@ impl SourceAdapter for FixtureSource {
         }
         Ok(PlayableStream {
             url: String::new(),
+            backup_urls: Vec::new(),
             content_type: "audio/wav".into(),
             cookie_header: None,
             bytes: Some(fixture_wav()),
@@ -299,7 +302,17 @@ impl SourceAdapter for FixtureSource {
         _offset: Option<&str>,
     ) -> Result<CommentsPage, SourceError> {
         let pinned = fixture_comment(900_001, 0, "欢迎来到现场音乐评论区", true);
-        let item = fixture_comment(900_002, 0, "这段吉他独奏太好听了！", false);
+        let mut sub_reply = fixture_comment(900_003, 900_002, "同感，循环了一整晚", false);
+        sub_reply.member_mid = "10002".into();
+        sub_reply.member_name = "吉他听众".into();
+        let mut item = fixture_comment(900_002, 0, "这段吉他独奏太好听了！[doge]", false);
+        item.up_liked = true;
+        item.emotes = vec![CommentEmote {
+            text: "[doge]".into(),
+            url: "https://i0.hdslb.com/bfs/emote/doge.png".into(),
+            size: 1,
+        }];
+        item.replies_preview = vec![sub_reply];
         Ok(CommentsPage {
             aid,
             total: 2,
@@ -351,6 +364,7 @@ impl SourceAdapter for FixtureSource {
             pictures: Vec::new(),
             like_count: 0,
             liked: false,
+            up_liked: false,
             reply_count: 0,
             ctime: 1_700_000_100,
             location: None,
@@ -785,6 +799,52 @@ impl SourceAdapter for FixtureSource {
                 Vec::new()
             },
         })
+    }
+
+    async fn video_videoshot(
+        &self,
+        _bvid: Option<&str>,
+        _aid: Option<u64>,
+        cid: u64,
+    ) -> Result<VideoShotData, SourceError> {
+        if cid == 1000 {
+            Ok(VideoShotData {
+                available: true,
+                img_x_len: 10,
+                img_y_len: 10,
+                img_x_size: 160,
+                img_y_size: 90,
+                images: vec!["https://i0.hdslb.com/bfs/videoshot/fixture-1000.jpg".into()],
+                index: vec![0, 20, 40, 60, 90, 120, 150, 180, 210, 230],
+            })
+        } else {
+            Ok(VideoShotData::default())
+        }
+    }
+
+    async fn video_tags(
+        &self,
+        _bvid: Option<&str>,
+        _aid: Option<u64>,
+    ) -> Result<Vec<VideoTag>, SourceError> {
+        Ok(vec![
+            VideoTag {
+                tag_id: 1001,
+                tag_name: "原创音乐".into(),
+            },
+            VideoTag {
+                tag_id: 1002,
+                tag_name: "现场Live".into(),
+            },
+            VideoTag {
+                tag_id: 1003,
+                tag_name: "吉他指弹".into(),
+            },
+            VideoTag {
+                tag_id: 1004,
+                tag_name: "高清MV".into(),
+            },
+        ])
     }
 
     async fn fetch_subtitle_cues(&self, url: &str) -> Result<Vec<SubtitleCue>, SourceError> {

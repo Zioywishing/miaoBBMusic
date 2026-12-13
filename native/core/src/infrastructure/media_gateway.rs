@@ -1,5 +1,6 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path as FilePath, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use axum::Router;
@@ -21,6 +22,7 @@ use uuid::Uuid;
 use crate::infrastructure::http::webpki_client_builder;
 
 const DEFAULT_MAX_ENTRIES: usize = 4096;
+const CHROME_DESKTOP_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
 #[derive(Debug, Error)]
 pub enum MediaGatewayError {
@@ -50,7 +52,8 @@ enum MediaSource {
     File(PathBuf),
     Bytes(Arc<Vec<u8>>),
     Remote {
-        url: String,
+        urls: Vec<String>,
+        active_index: Arc<AtomicUsize>,
         cookie_header: Option<HeaderValue>,
         headers: Option<HeaderMap>,
     },
@@ -180,7 +183,7 @@ impl NativeMediaGateway {
             listener: Mutex::new(Some(listener)),
             registry: RwLock::new(MediaRegistry::new(max_entries)),
             remote_client: webpki_client_builder()
-                .user_agent("Mozilla/5.0 miaoBBMusic/0.1")
+                .user_agent(CHROME_DESKTOP_USER_AGENT)
                 .referer(true)
                 .redirect(reqwest::redirect::Policy::custom(|attempt| {
                     if attempt.previous().len() < 10 && permits_secure_media_url(attempt.url()) {
@@ -242,7 +245,13 @@ impl NativeMediaGateway {
         let registry = self.registry.read().expect("media registry poisoned");
         let entry = registry.entries.get(token)?;
         match &entry.source {
-            MediaSource::Remote { url, .. } => Some(url.clone()),
+            MediaSource::Remote { urls, active_index, .. } => {
+                if urls.is_empty() {
+                    return None;
+                }
+                let idx = active_index.load(Ordering::Relaxed) % urls.len();
+                urls.get(idx).or_else(|| urls.first()).cloned()
+            }
             _ => None,
         }
     }
@@ -269,8 +278,13 @@ impl NativeMediaGateway {
         let mut request = self
             .remote_client
             .get(url)
-            .header("Referer", "https://www.bilibili.com/");
-        if let Some(cookie_header) = cookie_header {
+            .header("Referer", "https://www.bilibili.com/")
+            .header("Origin", "https://www.bilibili.com");
+        if let Some(cookie_header) = cookie_header
+            && reqwest::Url::parse(url)
+                .ok()
+                .is_some_and(|parsed| permits_bilibili_cookie(&parsed))
+        {
             request = request.header(reqwest::header::COOKIE, cookie_header.clone());
         }
         if let Some(range) = range {
@@ -316,19 +330,53 @@ impl NativeMediaGateway {
         content_type: &str,
         cookie_header: Option<&str>,
     ) -> Result<String, MediaGatewayError> {
-        let parsed = reqwest::Url::parse(url).map_err(|_| MediaGatewayError::InvalidMediaPath)?;
-        if !permits_secure_media_url(&parsed) {
+        self.register_remote_with_fallbacks(&[url.to_owned()], content_type, cookie_header)
+    }
+
+    pub fn register_remote_with_fallbacks(
+        &self,
+        urls: &[String],
+        content_type: &str,
+        cookie_header: Option<&str>,
+    ) -> Result<String, MediaGatewayError> {
+        let mut valid_urls = Vec::with_capacity(urls.len());
+        let mut seen = HashSet::new();
+        let mut any_bilibili_host = false;
+        for raw in urls {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+                continue;
+            };
+            if !permits_secure_media_url(&parsed) {
+                continue;
+            }
+            if seen.insert(trimmed.to_owned()) {
+                if permits_bilibili_cookie(&parsed) {
+                    any_bilibili_host = true;
+                }
+                valid_urls.push(trimmed.to_owned());
+            }
+        }
+        if valid_urls.is_empty() {
             return Err(MediaGatewayError::InvalidMediaPath);
         }
         let cookie_header = cookie_header
-            .filter(|_| permits_bilibili_cookie(&parsed))
+            .filter(|_| any_bilibili_host)
             .map(HeaderValue::from_str)
             .transpose()
             .map_err(|_| MediaGatewayError::InvalidContentType)?;
         let content_type = HeaderValue::from_str(content_type)
             .map_err(|_| MediaGatewayError::InvalidContentType)?;
+        let key_url = if valid_urls.len() == 1 {
+            valid_urls[0].clone()
+        } else {
+            valid_urls.join("\n")
+        };
         let remote_key: RemoteKey = (
-            url.to_owned(),
+            key_url,
             cookie_header
                 .as_ref()
                 .and_then(|value| value.to_str().ok())
@@ -345,7 +393,8 @@ impl NativeMediaGateway {
         registry.insert(
             token.clone(),
             MediaSource::Remote {
-                url: url.to_owned(),
+                urls: valid_urls,
+                active_index: Arc::new(AtomicUsize::new(0)),
                 cookie_header,
                 headers: None,
             },
@@ -369,7 +418,8 @@ impl NativeMediaGateway {
         }
         self.register_source(
             MediaSource::Remote {
-                url: url.into(),
+                urls: vec![url.into()],
+                active_index: Arc::new(AtomicUsize::new(0)),
                 cookie_header: None,
                 headers: Some(headers),
             },
@@ -409,6 +459,10 @@ impl NativeMediaGateway {
     }
 }
 
+fn should_failover_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 403 | 404 | 410 | 412) || status.is_server_error()
+}
+
 fn host_matches(host: &str, domain: &str) -> bool {
     host == domain || host.ends_with(&format!(".{domain}"))
 }
@@ -442,24 +496,51 @@ async fn serve_media(
         return response(StatusCode::NOT_FOUND, Body::empty(), &[], None);
     };
     if let MediaSource::Remote {
-        url,
+        urls,
+        active_index,
         cookie_header,
         headers,
     } = &entry.source
     {
-        let request = if let Some(headers) = headers {
-            let mut headers = headers.clone();
-            if let Some(range) = request_headers.get(RANGE) {
-                headers.insert(RANGE, range.clone());
+        if urls.is_empty() {
+            return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
+        }
+        let start_idx = active_index.load(Ordering::Relaxed) % urls.len();
+        let mut chosen: Option<(usize, reqwest::Response)> = None;
+        for offset in 0..urls.len() {
+            let idx = (start_idx + offset) % urls.len();
+            let candidate_url = &urls[idx];
+            let request = if let Some(headers) = headers {
+                let mut headers = headers.clone();
+                if let Some(range) = request_headers.get(RANGE) {
+                    headers.insert(RANGE, range.clone());
+                }
+                gateway.remote_client.get(candidate_url).headers(headers)
+            } else {
+                gateway.remote_request(
+                    candidate_url,
+                    cookie_header.as_ref(),
+                    request_headers.get(RANGE),
+                )
+            };
+            let Ok(upstream) = request.send().await else {
+                continue;
+            };
+            let status = upstream.status();
+            let has_more_candidates = offset + 1 < urls.len();
+            if should_failover_status(status) && has_more_candidates {
+                continue;
             }
-            gateway.remote_client.get(url).headers(headers)
-        } else {
-            gateway.remote_request(url, cookie_header.as_ref(), request_headers.get(RANGE))
-        };
-        let Ok(upstream) = request.send().await else {
+            chosen = Some((idx, upstream));
+            break;
+        }
+        let Some((winning_idx, upstream)) = chosen else {
             return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
         };
         let status = upstream.status();
+        if status.is_success() {
+            active_index.store(winning_idx, Ordering::Relaxed);
+        }
         let headers = upstream.headers().clone();
         let etag = headers
             .get(reqwest::header::ETAG)
@@ -638,7 +719,7 @@ fn parse_byte_range(value: &str, total: u64) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reqwest::header::{COOKIE, REFERER};
+    use reqwest::header::{COOKIE, ORIGIN, REFERER};
 
     #[tokio::test]
     async fn remote_media_request_keeps_the_native_bilibili_session_private() {
@@ -653,6 +734,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(request.headers()[REFERER], "https://www.bilibili.com/");
+        assert_eq!(request.headers()[ORIGIN], "https://www.bilibili.com");
         assert_eq!(request.headers()[COOKIE], "SESSDATA=secret");
     }
 
@@ -686,5 +768,169 @@ mod tests {
         assert!(!permits_secure_media_url(
             &reqwest::Url::parse("http://api.bilibili.com/video").unwrap()
         ));
+    }
+
+    #[tokio::test]
+    async fn remote_gateway_fails_over_on_403_and_sticks_to_healthy_backup_mirror() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let primary_hits = Arc::new(AtomicUsize::new(0));
+        let backup_hits = Arc::new(AtomicUsize::new(0));
+
+        let primary_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let primary_addr = primary_listener.local_addr().unwrap();
+        let primary_hits_task = primary_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = primary_listener.accept().await {
+                primary_hits_task.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nopenresty",
+                    )
+                    .await;
+            }
+        });
+
+        let backup_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let backup_addr = backup_listener.local_addr().unwrap();
+        let backup_hits_task = backup_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = backup_listener.accept().await {
+                backup_hits_task.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-5/12\r\nContent-Length: 6\r\nConnection: close\r\n\r\nBACKUP",
+                    )
+                    .await;
+            }
+        });
+
+        let gateway = Arc::new(NativeMediaGateway::bind_local().await.unwrap());
+        let media_url = gateway
+            .register_source(
+                MediaSource::Remote {
+                    urls: vec![
+                        format!("http://{primary_addr}/flaky-mcdn.m4s"),
+                        format!("http://{backup_addr}/healthy-upos.m4s"),
+                    ],
+                    active_index: Arc::new(AtomicUsize::new(0)),
+                    cookie_header: None,
+                    headers: None,
+                },
+                "video/mp4",
+                None,
+            )
+            .unwrap();
+        let server = gateway.clone();
+        tokio::spawn(async move {
+            let _ = server.serve().await;
+        });
+
+        let client = reqwest::Client::new();
+        let first = client
+            .get(&media_url)
+            .header(RANGE, "bytes=0-5")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            first.headers()[CONTENT_RANGE],
+            "bytes 0-5/12"
+        );
+        assert_eq!(first.bytes().await.unwrap().as_ref(), b"BACKUP");
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(backup_hits.load(Ordering::SeqCst), 1);
+
+        // Second Range request MUST jump directly to the sticky healthy backup without hitting primary again!
+        let second = client
+            .get(&media_url)
+            .header(RANGE, "bytes=0-5")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(second.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(second.bytes().await.unwrap().as_ref(), b"BACKUP");
+        assert_eq!(primary_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(backup_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn remote_gateway_fails_over_on_502_and_dropped_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let bad_502_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let bad_502_addr = bad_502_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = bad_502_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let drop_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let drop_addr = drop_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((socket, _)) = drop_listener.accept().await {
+                drop(socket);
+            }
+        });
+
+        let ok_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = ok_listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: audio/mp4\r\nContent-Length: 4\r\nConnection: close\r\n\r\nOKAY",
+                    )
+                    .await;
+            }
+        });
+
+        let gateway = Arc::new(NativeMediaGateway::bind_local().await.unwrap());
+        let media_url = gateway
+            .register_source(
+                MediaSource::Remote {
+                    urls: vec![
+                        format!("http://{bad_502_addr}/pcdn-502.m4s"),
+                        format!("http://{drop_addr}/pcdn-drop.m4s"),
+                        format!("http://{ok_addr}/mirror-ok.m4s"),
+                    ],
+                    active_index: Arc::new(AtomicUsize::new(0)),
+                    cookie_header: None,
+                    headers: None,
+                },
+                "audio/mp4",
+                None,
+            )
+            .unwrap();
+        let server = gateway.clone();
+        tokio::spawn(async move {
+            let _ = server.serve().await;
+        });
+
+        let resp = reqwest::Client::new().get(&media_url).send().await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), b"OKAY");
     }
 }

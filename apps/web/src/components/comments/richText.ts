@@ -1,11 +1,12 @@
 export interface CommentEmoteInfo {
   text: string
   url: string
+  size?: 1 | 2
 }
 
 export type CommentSegment =
   | { type: 'text'; text: string }
-  | { type: 'emote'; text: string; url: string }
+  | { type: 'emote'; text: string; url: string; size?: 1 | 2 }
   | { type: 'mention'; text: string; name: string }
   | { type: 'timestamp'; text: string; ms: number }
   | { type: 'videoRef'; text: string; videoId: string }
@@ -189,7 +190,7 @@ function matchEmote(
   content: string,
   pos: number,
   emotes?: Record<string, CommentEmoteInfo>,
-): { rawLength: number; text: string; url: string } | null {
+): { rawLength: number; text: string; url: string; size?: 1 | 2 } | null {
   if (!emotes || content[pos] !== '[') return null
   let end = pos + 1
   while (end < content.length) {
@@ -200,10 +201,12 @@ function matchEmote(
       if (Object.prototype.hasOwnProperty.call(emotes, token)) {
         const info = emotes[token]
         if (info && typeof info.url === 'string' && info.url.length > 0) {
+          const size: 1 | 2 | undefined = info.size === 2 ? 2 : info.size === 1 ? 1 : undefined
           return {
             rawLength: token.length,
             text: info.text || token,
             url: info.url,
+            ...(size !== undefined ? { size } : {}),
           }
         }
       }
@@ -262,7 +265,12 @@ export function parseCommentRichText(
     if (ch === '[') {
       const emote = matchEmote(content, pos, emotes)
       if (emote) {
-        segments.push({ type: 'emote', text: emote.text, url: emote.url })
+        segments.push({
+          type: 'emote',
+          text: emote.text,
+          url: emote.url,
+          ...(emote.size !== undefined ? { size: emote.size } : {}),
+        })
         pos += emote.rawLength
         continue
       }

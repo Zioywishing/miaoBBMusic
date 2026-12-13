@@ -251,6 +251,7 @@ export interface CloudFavoriteDealResponseDto {
 export interface CommentEmoteDto {
   text: string
   url: string
+  size?: number
 }
 
 export interface CommentItemDto {
@@ -268,6 +269,7 @@ export interface CommentItemDto {
   pictures: string[]
   likeCount: number
   liked: boolean
+  upLiked?: boolean
   replyCount: number
   ctime: number
   location: string | null
@@ -334,6 +336,25 @@ export interface VideoChapterDto {
 export interface VideoChaptersResponseDto {
   cid: number
   chapters: VideoChapterDto[]
+}
+
+export interface VideoShotDataDto {
+  available: boolean
+  imgXLen: number
+  imgYLen: number
+  imgXSize: number
+  imgYSize: number
+  images: string[]
+  index: number[]
+}
+
+export interface VideoTagDto {
+  tagId: number
+  tagName: string
+}
+
+export interface VideoTagsResponseDto {
+  tags: VideoTagDto[]
 }
 
 export interface SubtitleTracksResponseDto {
@@ -567,7 +588,7 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'queue.getSaved': { request: Record<string, never>; response: SavedQueueStateDto }
   'queue.save': { request: SavedQueueStateDto; response: { savedCount: number } }
   'queue.clearSaved': { request: Record<string, never>; response: { cleared: boolean } }
-  'media.resolve': { request: { videoId: string; partId: string; quality?: number; audioQuality?: number; allowFlac?: boolean }; response: { sourceId: string; videoUrl: string; audioUrl: string; durationMs: number; contentIdentity: unknown; selection?: { videoQuality: number; audioQuality: number; videoQualities: number[]; audioQualities: number[] }; streamInfo?: MediaStreamInfo | null } }
+  'media.resolve': { request: { videoId: string; partId: string; quality?: number; audioQuality?: number; allowFlac?: boolean; allowHevc?: boolean }; response: { sourceId: string; videoUrl: string; audioUrl: string; durationMs: number; contentIdentity: unknown; selection?: { videoQuality: number; audioQuality: number; videoQualities: number[]; audioQualities: number[] }; streamInfo?: MediaStreamInfo | null } }
   'media.release': { request: { sourceId: string }; response: { released: boolean } }
   'app.getBootstrapSnapshot': { request: Record<string, never>; response: CoreSnapshotDto & { storage: StorageUsageDto } }
   'app.getCoreSnapshot': { request: Record<string, never>; response: CoreSnapshotDto }
@@ -689,6 +710,14 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'video.chapters': {
     request: { videoId?: string; bvid?: string; aid?: number; cid: number | string; partId?: string }
     response: VideoChaptersResponseDto
+  }
+  'video.videoshot': {
+    request: { videoId?: string; bvid?: string; aid?: number; cid: number | string }
+    response: VideoShotDataDto
+  }
+  'video.tags': {
+    request: { videoId?: string; bvid?: string; aid?: number }
+    response: VideoTagsResponseDto
   }
   'subtitles.list': {
     request: { videoId?: string; bvid?: string; aid?: number; cid?: number | string; partId?: string }

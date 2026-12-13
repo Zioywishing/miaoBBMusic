@@ -18,7 +18,7 @@ function theme() {
 const documentHtml = computed(() => {
   if (!initialTheme.value) return ''
   const doc = new DOMParser().parseFromString(props.html, 'text/html'), style = doc.createElement('style')
-  style.textContent = `${tokens}\n${styles}\n:root{${Object.entries(initialTheme.value).map(([key, value]) => `${key}:${value}`).join(';')}}body{display:flow-root;margin:0;color:var(--ink);background:transparent;font-family:inherit;line-height:1.5;font-size:.85rem}h1,h2,h3,p{margin:0}h2,h3{font-size:.9rem;font-weight:550}button,input,select{font:inherit;color:inherit}button:focus-visible,a:focus-visible{outline:2px solid var(--focus);outline-offset:3px}body :focus-visible{outline-offset:-2px}`
+  style.textContent = `${tokens}\n${styles}\n:root{${Object.entries(initialTheme.value).map(([key, value]) => `${key}:${value}`).join(';')}}*,*::before,*::after{-webkit-tap-highlight-color:transparent}body{display:flow-root;margin:0;color:var(--ink);background:transparent;font-family:inherit;line-height:1.5;font-size:.85rem}h1,h2,h3,p{margin:0}h2,h3{font-size:.9rem;font-weight:550}button,input,select{font:inherit;color:inherit}button:focus-visible,a:focus-visible{outline:2px solid var(--focus);outline-offset:3px}body :focus-visible{outline-offset:-2px}`
   // Keep legacy panel controls styled while authors migrate to shared elements.
   doc.querySelectorAll('button').forEach(button => button.classList.add('ui-button'))
   doc.querySelectorAll('input[type="text"],input[type="search"],textarea').forEach(input => input.classList.add('ui-field'))

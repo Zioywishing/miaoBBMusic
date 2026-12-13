@@ -145,6 +145,7 @@ impl SourceAdapter for Sprint4MockSource {
     ) -> Result<PlayableStream, SourceError> {
         Ok(PlayableStream {
             url: String::new(),
+            backup_urls: Vec::new(),
             content_type: "audio/wav".into(),
             cookie_header: None,
             bytes: Some(vec![0; 64]),

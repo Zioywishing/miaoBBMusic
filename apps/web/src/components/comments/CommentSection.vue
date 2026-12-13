@@ -1,3 +1,18 @@
+<script lang="ts">
+import type { CommentReplyRequest } from '@/components/comments/CommentItem.vue'
+
+export function formatSubReplyMessage(raw: string, target: CommentReplyRequest): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  const name = target.memberName.trim()
+  if (!name || target.parent === target.root) return trimmed
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const alreadyPrefixed = new RegExp(`^回复\\s*@${escaped}\\s*[:：]`).test(trimmed)
+  if (alreadyPrefixed) return trimmed
+  return `回复 @${name} :${trimmed}`
+}
+</script>
+
 <script setup lang="ts">
 import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, ref, watch } from 'vue'
 import { routerKey } from 'vue-router'
@@ -5,7 +20,6 @@ import { ChevronLeft, ChevronRight, RotateCcw, Search, Smile, X, ZoomIn, ZoomOut
 import { registerBackHandler } from '@/app/navigation/back'
 import CommentItem, {
   type CommentImagePreviewRequest,
-  type CommentReplyRequest,
 } from '@/components/comments/CommentItem.vue'
 import {
   UiButton,
@@ -447,14 +461,15 @@ function cancelReply() {
 
 async function submitReply() {
   const target = replyTarget.value
-  const message = replyDraft.value.trim()
-  if (!target || !message || replyPosting.value) return
+  const raw = replyDraft.value.trim()
+  if (!target || !raw || replyPosting.value) return
   if (!isAuthenticated.value) {
     actionNotice.value = '登录后即可发表评论、点赞和回复'
     actionNoticeNeedsLogin.value = true
     return
   }
 
+  const message = formatSubReplyMessage(raw, target)
   const id = props.videoId
   replyPosting.value = true
   replyError.value = ''

@@ -37,7 +37,7 @@ describe('diagnostics formatting & adversarial redaction (UXO #4)', () => {
     }
 
     const text = formatDiagnosticSummary(summary, { theme: 'dark', viewport: '1440×900' })
-    expect(text).toContain('MiaoMusic v1.0.0')
+    expect(text).toContain('MiaoBili v1.0.0')
     expect(text).toContain('Desktop · Electron')
     expect(text).toContain('外观模式: dark')
     expect(text).toContain('视口尺寸: 1440×900')

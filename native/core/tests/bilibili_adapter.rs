@@ -2469,3 +2469,463 @@ async fn player_v2_parses_type_2_chapters_deduplicates_cache_and_isolates_auth_s
         .unwrap();
     assert_eq!(authed_chapters.chapters.len(), 2);
 }
+
+#[tokio::test]
+async fn video_videoshot_normalizes_protocol_strips_double_zero_degrades_gracefully_and_caches_16() {
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/player/videoshot"))
+        .and(query_param("bvid", "BV1SHOT0001"))
+        .and(query_param("cid", "137649199"))
+        .and(query_param("index", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "img_x_len": 0,
+                "img_y_len": 10,
+                "img_x_size": 0,
+                "img_y_size": 90,
+                "image": [
+                    "//i0.hdslb.com/bfs/videoshot/137649199.jpg",
+                    "http://i1.hdslb.com/bfs/videoshot/137649199-1.jpg",
+                    ""
+                ],
+                "index": [0, 0, 5, 11, 17, 23]
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/player/videoshot"))
+        .and(query_param("cid", "200001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": -404,
+            "message": "not found",
+            "data": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/player/videoshot"))
+        .and(query_param("cid", "200002"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "img_x_len": 10,
+                "img_y_len": 10,
+                "img_x_size": 160,
+                "img_y_size": 90,
+                "image": [],
+                "index": []
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    let shot = client
+        .video_videoshot(Some("BV1SHOT0001"), None, 137649199)
+        .await
+        .unwrap();
+    assert!(shot.available);
+    assert_eq!(shot.img_x_len, 10);
+    assert_eq!(shot.img_y_len, 10);
+    assert_eq!(shot.img_x_size, 160);
+    assert_eq!(shot.img_y_size, 90);
+    assert_eq!(
+        shot.images,
+        vec![
+            "https://i0.hdslb.com/bfs/videoshot/137649199.jpg",
+            "https://i1.hdslb.com/bfs/videoshot/137649199-1.jpg",
+        ]
+    );
+    // Redundant leading `0` sentinel stripped cleanly: [0, 0, 5, 11, 17, 23] -> [0, 5, 11, 17, 23]
+    assert_eq!(shot.index, vec![0, 5, 11, 17, 23]);
+
+    // Second call hits 16-entry cache (mock expects strictly 1 request!)
+    let cached = client
+        .video_videoshot(Some("BV1SHOT0001"), None, 137649199)
+        .await
+        .unwrap();
+    assert_eq!(cached, shot);
+
+    // Non-zero code and empty images both degrade cleanly to available = false
+    let err_shot = client
+        .video_videoshot(Some("BV1ERR"), None, 200001)
+        .await
+        .unwrap();
+    assert!(!err_shot.available);
+    assert!(err_shot.images.is_empty());
+
+    let empty_shot = client
+        .video_videoshot(None, Some(80433022), 200002)
+        .await
+        .unwrap();
+    assert!(!empty_shot.available);
+
+    // Verify bounded 16-entry FIFO eviction: fill 16 distinct cids to evict cid 137649199
+    let evict_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/player/videoshot"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "img_x_len": 10,
+                "img_y_len": 10,
+                "img_x_size": 160,
+                "img_y_size": 90,
+                "image": ["//i0.hdslb.com/bfs/videoshot/evict.jpg"],
+                "index": [0, 10]
+            }
+        })))
+        .expect(18)
+        .mount(&evict_server)
+        .await;
+    let evict_client = BilibiliClient::for_test(evict_server.uri()).unwrap();
+    for cid in 1_u64..=17 {
+        let s = evict_client
+            .video_videoshot(Some("BV1EVICT"), None, cid)
+            .await
+            .unwrap();
+        assert!(s.available);
+    }
+    // cid 1 was evicted when cid 17 was inserted, so fetching cid 1 triggers the 18th HTTP call;
+    // cid 17 is still cached so fetching cid 17 triggers 0 HTTP calls!
+    evict_client
+        .video_videoshot(Some("BV1EVICT"), None, 1)
+        .await
+        .unwrap();
+    evict_client
+        .video_videoshot(Some("BV1EVICT"), None, 17)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn video_tags_dedups_case_insensitively_caps_at_12_caches_and_degrades_on_error() {
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    let mut raw_tags = vec![
+        serde_json::json!({ "tag_id": 1, "tag_name": "  " }),
+        serde_json::json!({ "tag_id": 2, "tag_name": "Live" }),
+        serde_json::json!({ "tag_id": 3, "tag_name": "live" }),
+        serde_json::json!({ "tag_id": 4, "tag_name": "原创音乐" }),
+    ];
+    for idx in 5..=20 {
+        raw_tags.push(serde_json::json!({
+            "tag_id": idx,
+            "tag_name": format!("Tag{idx}")
+        }));
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/x/tag/archive/tags"))
+        .and(query_param("bvid", "BV1TAGS0001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": raw_tags
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/tag/archive/tags"))
+        .and(query_param("aid", "99999"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": -404,
+            "message": "missing",
+            "data": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    let tags = client.video_tags(Some("BV1TAGS0001"), None).await.unwrap();
+    assert_eq!(tags.len(), 12);
+    assert_eq!(tags[0].tag_id, 2);
+    assert_eq!(tags[0].tag_name, "Live");
+    assert_eq!(tags[1].tag_id, 4);
+    assert_eq!(tags[1].tag_name, "原创音乐");
+    assert_eq!(tags[2].tag_name, "Tag5");
+
+    // Second fetch hits 32-entry cache (strictly 1 HTTP request!)
+    let cached = client.video_tags(Some("BV1TAGS0001"), None).await.unwrap();
+    assert_eq!(cached, tags);
+
+    // Non-zero API code degrades cleanly to empty vec
+    let empty = client.video_tags(None, Some(99999)).await.unwrap();
+    assert!(empty.is_empty());
+}
+
+#[tokio::test]
+async fn comments_parse_up_action_like_and_emote_meta_size() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/nav"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "isLogin": false,
+                "wbi_img": {
+                    "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                    "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf8b70ac45.png"
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/v2/reply/wbi/main"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "upper": { "mid": 888 },
+                "cursor": { "all_count": 2, "is_end": true, "next": 0 },
+                "replies": [
+                    {
+                        "rpid": 1001,
+                        "root": 0,
+                        "parent": 0,
+                        "like": 55,
+                        "action": 0,
+                        "rcount": 0,
+                        "ctime": 1700000000,
+                        "up_action": { "like": true, "reply": false },
+                        "member": {
+                            "mid": "2001",
+                            "uname": "乐迷",
+                            "avatar": "//i0.hdslb.com/bfs/face/u1.jpg",
+                            "level_info": { "current_level": 6 }
+                        },
+                        "content": {
+                            "message": "[doge][大表情][异常大小]",
+                            "emote": {
+                                "[doge]": {
+                                    "text": "[doge]",
+                                    "url": "//i0.hdslb.com/bfs/emote/doge.png",
+                                    "meta": { "size": 1 }
+                                },
+                                "[大表情]": {
+                                    "text": "[大表情]",
+                                    "url": "//i0.hdslb.com/bfs/emote/big.png",
+                                    "meta": { "size": 2 }
+                                },
+                                "[异常大小]": {
+                                    "text": "[异常大小]",
+                                    "url": "//i0.hdslb.com/bfs/emote/odd.png",
+                                    "meta": { "size": 9 }
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "rpid": 1002,
+                        "root": 0,
+                        "parent": 0,
+                        "like": 1,
+                        "action": 0,
+                        "rcount": 0,
+                        "ctime": 1700000005,
+                        "member": {
+                            "mid": "2002",
+                            "uname": "路人",
+                            "avatar": "https://i0.hdslb.com/bfs/face/u2.jpg"
+                        },
+                        "content": {
+                            "message": "没有up_action字段"
+                        }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    let page = client.comments_main(80433022, "hot", 0, None).await.unwrap();
+    assert_eq!(page.items.len(), 2);
+    assert!(page.items[0].up_liked);
+    assert!(!page.items[1].up_liked);
+
+    let find_size = |name: &str| {
+        page.items[0]
+            .emotes
+            .iter()
+            .find(|e| e.text == name)
+            .map(|e| e.size)
+    };
+    assert_eq!(find_size("[doge]"), Some(1));
+    assert_eq!(find_size("[大表情]"), Some(2));
+    assert_eq!(find_size("[异常大小]"), Some(1));
+}
+
+#[tokio::test]
+async fn get_play_url_passes_try_look_falls_back_to_durl_and_classifies_errors() {
+    use miaobb_native_core::infrastructure::bilibili::{BilibiliError, ResolvedPlayUrl};
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    // 1. Progressive durl fallback when dash is absent (with try_look=1)
+    Mock::given(method("GET"))
+        .and(path("/x/player/wbi/playurl"))
+        .and(query_param("bvid", "BV1DURL0001"))
+        .and(query_param("try_look", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "quality": 64,
+                "dash": null,
+                "durl": [
+                    {
+                        "url": "https://upos-sz-mirrorcos.bilivideo.com/fallback.mp4",
+                        "backup_url": ["https://upos-sz-mirrorali.bilivideo.com/fallback.mp4"]
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // 2. Region restricted (-10403)
+    Mock::given(method("GET"))
+        .and(path("/x/player/wbi/playurl"))
+        .and(query_param("bvid", "BV1REGION01"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": -10403,
+            "message": "抱歉您所在地区不可观看"
+        })))
+        .mount(&server)
+        .await;
+
+    // 3. PGC video discovered via get_video_detail redirect_url -> playurl error surfaces PLAYBACK_PGC_UNSUPPORTED
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/wbi/view"))
+        .and(query_param("bvid", "BV1PGC00001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "bvid": "BV1PGC00001",
+                "aid": 555001,
+                "title": "番剧正片",
+                "pic": "https://i0.hdslb.com/pgc.jpg",
+                "duration": 1440,
+                "redirect_url": "https://www.bilibili.com/bangumi/play/ep123456",
+                "stat": { "view": 1000 },
+                "owner": { "name": "哔哩哔哩番剧" },
+                "pages": [{ "cid": 777001, "page": 1, "part": "第1话", "duration": 1440 }]
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/player/wbi/playurl"))
+        .and(query_param("bvid", "BV1PGC00001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": -404,
+            "message": "啥都木有"
+        })))
+        .mount(&server)
+        .await;
+
+    // 4. Charging/upower exclusive video discovered via get_video_detail -> PLAYBACK_VIP_OR_CHARGING_REQUIRED
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/wbi/view"))
+        .and(query_param("bvid", "BV1CHARGE01"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "bvid": "BV1CHARGE01",
+                "aid": 555002,
+                "title": "充电专属视频",
+                "pic": "https://i0.hdslb.com/charge.jpg",
+                "duration": 300,
+                "is_upower_exclusive": true,
+                "stat": { "view": 500 },
+                "owner": { "name": "UP主" },
+                "pages": [{ "cid": 777002, "page": 1, "part": "正片", "duration": 300 }]
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/x/player/wbi/playurl"))
+        .and(query_param("bvid", "BV1CHARGE01"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "dash": null, "durl": [] }
+        })))
+        .mount(&server)
+        .await;
+
+    let signer = WbiSigner::new(
+        "7cd084941338484aae1ad9425b84077c",
+        "4932caff0ff746eab6f01bf8b70ac45",
+    );
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+
+    // Progressive fallback works cleanly without hard error!
+    let resolved = client
+        .get_play_url("BV1DURL0001", 101, 80, &signer)
+        .await
+        .unwrap();
+    match resolved {
+        ResolvedPlayUrl::Progressive(stream) => {
+            assert_eq!(stream.quality, 64);
+            assert_eq!(stream.url, "https://upos-sz-mirrorcos.bilivideo.com/fallback.mp4");
+            assert_eq!(stream.backup_urls.len(), 1);
+        }
+        other => panic!("expected Progressive fallback, got {other:?}"),
+    }
+
+    // Region restricted prefix
+    let err = client
+        .get_play_url("BV1REGION01", 102, 80, &signer)
+        .await
+        .unwrap_err();
+    match err {
+        BilibiliError::Api { code: -10403, message } => {
+            assert!(message.starts_with("PLAYBACK_REGION_RESTRICTED"), "got: {message}");
+        }
+        other => panic!("unexpected err: {other:?}"),
+    }
+
+    // PGC hint enriches -404 -> PLAYBACK_PGC_UNSUPPORTED
+    client.get_video_detail("BV1PGC00001", &signer).await.unwrap();
+    let pgc_err = client
+        .get_play_url("BV1PGC00001", 777001, 80, &signer)
+        .await
+        .unwrap_err();
+    match pgc_err {
+        BilibiliError::Api { message, .. } => {
+            assert!(message.starts_with("PLAYBACK_PGC_UNSUPPORTED"), "got: {message}");
+        }
+        other => panic!("unexpected pgc err: {other:?}"),
+    }
+
+    // Upower/charging hint enriches missing streams -> PLAYBACK_VIP_OR_CHARGING_REQUIRED
+    client.get_video_detail("BV1CHARGE01", &signer).await.unwrap();
+    let charge_err = client
+        .get_play_url("BV1CHARGE01", 777002, 80, &signer)
+        .await
+        .unwrap_err();
+    match charge_err {
+        BilibiliError::Api { message, .. } => {
+            assert!(
+                message.starts_with("PLAYBACK_VIP_OR_CHARGING_REQUIRED"),
+                "got: {message}"
+            );
+        }
+        other => panic!("unexpected charge err: {other:?}"),
+    }
+}
+

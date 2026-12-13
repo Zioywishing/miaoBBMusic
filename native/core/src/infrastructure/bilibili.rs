@@ -22,8 +22,8 @@ use crate::domain::catalog::{
     SearchPage, SearchUserItem, SearchUsersPage, SpaceProfile, SpaceVideosPage, SubtitleCue,
     SubtitleTrack, SubtitleTracksPage, VideoChapter, VideoChaptersPage, VideoDetail, VideoPart,
     VideoRelation, VideoSeason,
-    VideoSeasonEpisode, VideoSeasonSection, VideoStats, VideoSummary, WatchLaterItem,
-    WatchLaterPage,
+    VideoSeasonEpisode, VideoSeasonSection, VideoShotData, VideoStats, VideoSummary, VideoTag,
+    WatchLaterItem, WatchLaterPage,
 };
 use crate::infrastructure::http::webpki_client_builder;
 
@@ -33,6 +33,12 @@ const DEFAULT_SUGGEST_ORIGIN: &str = "https://s.search.bilibili.com";
 const WBI_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const PLAYER_V2_CACHE_TTL: Duration = Duration::from_secs(300);
 const PLAYER_V2_CACHE_MAX_ENTRIES: usize = 32;
+const VIDEOSHOT_CACHE_TTL: Duration = Duration::from_secs(1800);
+const VIDEOSHOT_CACHE_MAX_ENTRIES: usize = 16;
+const VIDEO_TAGS_CACHE_TTL: Duration = Duration::from_secs(1800);
+const VIDEO_TAGS_CACHE_MAX_ENTRIES: usize = 32;
+const MAX_VIDEO_TAGS: usize = 12;
+const PLAYBACK_HINTS_MAX_ENTRIES: usize = 64;
 const MAX_DANMAKU_ITEMS: usize = 3000;
 const MIXIN_KEY_ORDER: [usize; 64] = [
     46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19, 29,
@@ -79,10 +85,34 @@ pub enum BilibiliError {
     InvalidSubtitleUrl,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedPlayUrl {
+    Dash(PlayStreams),
+    Progressive(MediaStream),
+}
+
 #[derive(Default)]
 struct PlayerV2Cache {
     entries: HashMap<(u64, bool), (Instant, SubtitleTracksPage)>,
     order: VecDeque<(u64, bool)>,
+}
+
+#[derive(Default)]
+struct VideoShotCache {
+    entries: HashMap<u64, (Instant, VideoShotData)>,
+    order: VecDeque<u64>,
+}
+
+#[derive(Default)]
+struct VideoTagsCache {
+    entries: HashMap<String, (Instant, Vec<VideoTag>)>,
+    order: VecDeque<String>,
+}
+
+#[derive(Default)]
+struct PlaybackHintsCache {
+    entries: HashMap<String, &'static str>,
+    order: VecDeque<String>,
 }
 
 pub struct BilibiliClient {
@@ -95,6 +125,9 @@ pub struct BilibiliClient {
     allowed_subtitle_test_origin: Option<reqwest::Url>,
     wbi_cache: Mutex<Option<(Instant, WbiSigner)>>,
     player_v2_cache: Mutex<PlayerV2Cache>,
+    videoshot_cache: Mutex<VideoShotCache>,
+    video_tags_cache: Mutex<VideoTagsCache>,
+    playback_hints: Mutex<PlaybackHintsCache>,
     buvid_seeded: AtomicBool,
 }
 
@@ -186,6 +219,9 @@ impl BilibiliClient {
             allowed_subtitle_test_origin,
             wbi_cache: Mutex::new(None),
             player_v2_cache: Mutex::new(PlayerV2Cache::default()),
+            videoshot_cache: Mutex::new(VideoShotCache::default()),
+            video_tags_cache: Mutex::new(VideoTagsCache::default()),
+            playback_hints: Mutex::new(PlaybackHintsCache::default()),
             buvid_seeded: AtomicBool::new(false),
         })
     }
@@ -559,7 +595,12 @@ impl BilibiliClient {
             .error_for_status()?
             .json()
             .await?;
+        if response.code != 0 {
+            return Err(map_playback_api_error(response.code, response.message, None));
+        }
         let data = response.data()?;
+        let restriction_hint = detect_view_playback_hint(&data.redirect_url, data.is_upower_exclusive);
+        self.record_playback_hint(&data.bvid, data.aid, restriction_hint);
         let author_id = data
             .owner
             .mid
@@ -615,13 +656,52 @@ impl BilibiliClient {
         })
     }
 
-    pub async fn get_play_streams(
+    fn record_playback_hint(&self, bvid: &str, aid: Option<u64>, hint: Option<&'static str>) {
+        let key = bvid.trim().to_owned();
+        if key.is_empty() {
+            return;
+        }
+        let Ok(mut cache) = self.playback_hints.lock() else {
+            return;
+        };
+        let mut keys = vec![key];
+        if let Some(aid) = aid.filter(|&v| v > 0) {
+            keys.push(format!("av{aid}"));
+        }
+        for k in keys {
+            if let Some(code) = hint {
+                if !cache.entries.contains_key(&k) {
+                    while cache.entries.len() >= PLAYBACK_HINTS_MAX_ENTRIES {
+                        let Some(oldest) = cache.order.pop_front() else {
+                            break;
+                        };
+                        cache.entries.remove(&oldest);
+                    }
+                    cache.order.push_back(k.clone());
+                }
+                cache.entries.insert(k, code);
+            } else {
+                cache.entries.remove(&k);
+            }
+        }
+    }
+
+    fn lookup_playback_hint(&self, bvid: &str) -> Option<&'static str> {
+        let trimmed = bvid.trim();
+        let cache = self.playback_hints.lock().ok()?;
+        cache.entries.get(trimmed).copied().or_else(|| {
+            parse_av_id(trimmed)
+                .and_then(|aid| cache.entries.get(&format!("av{aid}")).copied())
+        })
+    }
+
+    pub async fn get_play_url(
         &self,
         bvid: &str,
         cid: u64,
         quality: u32,
         signer: &WbiSigner,
-    ) -> Result<PlayStreams, BilibiliError> {
+    ) -> Result<ResolvedPlayUrl, BilibiliError> {
         let cid_value = cid.to_string();
         let quality_value = quality.to_string();
         let id_param = if let Some(aid) = parse_av_id(bvid) {
@@ -636,6 +716,7 @@ impl BilibiliClient {
                 ("fnval", "4048"),
                 ("fourk", "1"),
                 ("qn", &quality_value),
+                ("try_look", "1"),
             ],
             unix_timestamp()?,
         );
@@ -648,33 +729,75 @@ impl BilibiliClient {
             .error_for_status()?
             .json()
             .await?;
-        let dash = response.data()?.dash.ok_or(BilibiliError::Api {
-            code: -1,
-            message: "DASH streams are missing".into(),
-        })?;
-        let mut audio: Vec<MediaStream> = dash.audio.into_iter().map(MediaStream::from).collect();
-        // Ingest Hi-Res lossless stereo FLAC (30251) when present; intentionally ignore `dash.dolby`
-        // so multi-channel E-AC-3/AC-3 never leaks into WebCodecs stereo decoding.
-        if let Some(flac) = dash.flac
-            && let Some(mut flac_audio) = flac.audio
-            && !flac_audio.resolved_base_url().trim().is_empty()
-        {
-            if flac_audio.id == 0 {
-                flac_audio.id = 30251;
-            }
-            if flac_audio.codecs.trim().is_empty() {
-                flac_audio.codecs = "fLaC".into();
-            }
-            if flac_audio.mime_type.trim().is_empty() && flac_audio.mime_type_snake.trim().is_empty()
-            {
-                flac_audio.mime_type = "audio/mp4".into();
-            }
-            audio.push(MediaStream::from(flac_audio));
+        let hint = self.lookup_playback_hint(bvid);
+        if response.code != 0 {
+            return Err(map_playback_api_error(response.code, response.message, hint));
         }
-        Ok(PlayStreams {
-            video: dash.video.into_iter().map(MediaStream::from).collect(),
-            audio,
-        })
+        let data = response
+            .data
+            .ok_or_else(|| map_missing_stream_error(hint, "DASH streams are missing"))?;
+        let actual_quality = if data.quality == 0 {
+            quality
+        } else {
+            data.quality
+        };
+        if let Some(dash) = data.dash {
+            let mut audio: Vec<MediaStream> = dash.audio.into_iter().map(MediaStream::from).collect();
+            // Ingest Hi-Res lossless stereo FLAC (30251) when present; intentionally ignore `dash.dolby`
+            // so multi-channel E-AC-3/AC-3 never leaks into WebCodecs stereo decoding.
+            if let Some(flac) = dash.flac
+                && let Some(mut flac_audio) = flac.audio
+                && !flac_audio.resolved_base_url().trim().is_empty()
+            {
+                if flac_audio.id == 0 {
+                    flac_audio.id = 30251;
+                }
+                if flac_audio.codecs.trim().is_empty() {
+                    flac_audio.codecs = "fLaC".into();
+                }
+                if flac_audio.mime_type.trim().is_empty()
+                    && flac_audio.mime_type_snake.trim().is_empty()
+                {
+                    flac_audio.mime_type = "audio/mp4".into();
+                }
+                audio.push(MediaStream::from(flac_audio));
+            }
+            let video: Vec<MediaStream> = dash.video.into_iter().map(MediaStream::from).collect();
+            if !video.is_empty() && !audio.is_empty() {
+                return Ok(ResolvedPlayUrl::Dash(PlayStreams { video, audio }));
+            }
+        }
+        if let Some(stream) = data
+            .durl
+            .into_iter()
+            .find(|item| !item.url.trim().is_empty())
+        {
+            return Ok(ResolvedPlayUrl::Progressive(MediaStream {
+                quality: actual_quality,
+                url: stream.url,
+                backup_urls: stream.backup_url,
+                codecs: String::new(),
+                mime_type: "video/mp4".into(),
+                ..Default::default()
+            }));
+        }
+        Err(map_missing_stream_error(hint, "DASH streams are missing"))
+    }
+
+    pub async fn get_play_streams(
+        &self,
+        bvid: &str,
+        cid: u64,
+        quality: u32,
+        signer: &WbiSigner,
+    ) -> Result<PlayStreams, BilibiliError> {
+        match self.get_play_url(bvid, cid, quality, signer).await? {
+            ResolvedPlayUrl::Dash(streams) => Ok(streams),
+            ResolvedPlayUrl::Progressive(stream) => Ok(PlayStreams {
+                video: vec![stream],
+                audio: Vec::new(),
+            }),
+        }
     }
 
     pub async fn get_progressive_stream(
@@ -697,6 +820,7 @@ impl BilibiliClient {
                 ("cid", &cid_value),
                 ("fnval", "0"),
                 ("qn", &quality_value),
+                ("try_look", "1"),
             ],
             unix_timestamp()?,
         );
@@ -709,21 +833,29 @@ impl BilibiliClient {
             .error_for_status()?
             .json()
             .await?;
-        let data = response.data()?;
+        let hint = self.lookup_playback_hint(bvid);
+        if response.code != 0 {
+            return Err(map_playback_api_error(response.code, response.message, hint));
+        }
+        let data = response
+            .data
+            .ok_or_else(|| map_missing_stream_error(hint, "progressive stream is missing"))?;
         let actual_quality = if data.quality == 0 {
             quality
         } else {
             data.quality
         };
-        let stream = data.durl.into_iter().next().ok_or(BilibiliError::Api {
-            code: -1,
-            message: "progressive stream is missing".into(),
-        })?;
+        let stream = data
+            .durl
+            .into_iter()
+            .find(|item| !item.url.trim().is_empty())
+            .ok_or_else(|| map_missing_stream_error(hint, "progressive stream is missing"))?;
         Ok(MediaStream {
             quality: actual_quality,
             url: stream.url,
             backup_urls: stream.backup_url,
             codecs: String::new(),
+            mime_type: "video/mp4".into(),
             ..Default::default()
         })
     }
@@ -1499,6 +1631,7 @@ impl BilibiliClient {
             pictures: Vec::new(),
             like_count: 0,
             liked: false,
+            up_liked: false,
             reply_count: 0,
             ctime: unix_timestamp().unwrap_or(0),
             location: None,
@@ -2249,6 +2382,175 @@ impl BilibiliClient {
         })
     }
 
+    pub async fn video_videoshot(
+        &self,
+        bvid: Option<&str>,
+        aid: Option<u64>,
+        cid: u64,
+    ) -> Result<VideoShotData, BilibiliError> {
+        if cid == 0 {
+            return Ok(VideoShotData::default());
+        }
+        if let Ok(cache) = self.videoshot_cache.lock()
+            && let Some((cached_at, cached)) = cache.entries.get(&cid)
+            && cached_at.elapsed() < VIDEOSHOT_CACHE_TTL
+        {
+            return Ok(cached.clone());
+        }
+
+        let bvid_trimmed = bvid.map(str::trim).filter(|value| !value.is_empty());
+        let mut params: Vec<(&str, String)> = vec![
+            ("cid", cid.to_string()),
+            ("index", "1".into()),
+        ];
+        if let Some(raw_bvid) = bvid_trimmed {
+            if let Some(av_digits) = parse_av_id(raw_bvid) {
+                params.push(("aid", av_digits.to_owned()));
+            } else {
+                params.push(("bvid", raw_bvid.to_owned()));
+            }
+        } else if let Some(aid) = aid.filter(|&value| value > 0) {
+            params.push(("aid", aid.to_string()));
+        } else {
+            return Ok(VideoShotData::default());
+        }
+
+        let response: ApiResponse<Value> = self
+            .client
+            .get(self.api_url("/x/player/videoshot"))
+            .query(&params)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        let result = if response.code == 0 {
+            response
+                .data
+                .and_then(|val| serde_json::from_value::<RawVideoshotData>(val).ok())
+                .map(|raw| {
+                    let images: Vec<String> = raw
+                        .image
+                        .into_iter()
+                        .map(normalize_image_url)
+                        .filter(|url| !url.is_empty())
+                        .collect();
+                    if images.is_empty() {
+                        return VideoShotData::default();
+                    }
+                    let mut index = raw.index;
+                    if index.len() >= 2 && index[0] == 0 && index[1] == 0 {
+                        index.remove(0);
+                    }
+                    VideoShotData {
+                        available: true,
+                        img_x_len: if raw.img_x_len > 0 { raw.img_x_len } else { 10 },
+                        img_y_len: if raw.img_y_len > 0 { raw.img_y_len } else { 10 },
+                        img_x_size: if raw.img_x_size > 0 { raw.img_x_size } else { 160 },
+                        img_y_size: if raw.img_y_size > 0 { raw.img_y_size } else { 90 },
+                        images,
+                        index,
+                    }
+                })
+                .unwrap_or_default()
+        } else {
+            VideoShotData::default()
+        };
+
+        if let Ok(mut cache) = self.videoshot_cache.lock() {
+            if !cache.entries.contains_key(&cid) {
+                while cache.entries.len() >= VIDEOSHOT_CACHE_MAX_ENTRIES {
+                    let Some(oldest) = cache.order.pop_front() else {
+                        break;
+                    };
+                    cache.entries.remove(&oldest);
+                }
+                cache.order.push_back(cid);
+            }
+            cache.entries.insert(cid, (Instant::now(), result.clone()));
+        }
+        Ok(result)
+    }
+
+    pub async fn video_tags(
+        &self,
+        bvid: Option<&str>,
+        aid: Option<u64>,
+    ) -> Result<Vec<VideoTag>, BilibiliError> {
+        let bvid_trimmed = bvid.map(str::trim).filter(|value| !value.is_empty());
+        let (param_key, param_val, cache_key) = if let Some(raw_bvid) = bvid_trimmed {
+            if let Some(av_digits) = parse_av_id(raw_bvid) {
+                ("aid", av_digits.to_owned(), format!("aid:{av_digits}"))
+            } else {
+                ("bvid", raw_bvid.to_owned(), format!("bvid:{raw_bvid}"))
+            }
+        } else if let Some(aid) = aid.filter(|&value| value > 0) {
+            let aid_str = aid.to_string();
+            ("aid", aid_str.clone(), format!("aid:{aid_str}"))
+        } else {
+            return Ok(Vec::new());
+        };
+
+        if let Ok(cache) = self.video_tags_cache.lock()
+            && let Some((cached_at, cached)) = cache.entries.get(&cache_key)
+            && cached_at.elapsed() < VIDEO_TAGS_CACHE_TTL
+        {
+            return Ok(cached.clone());
+        }
+
+        let response: ApiResponse<Value> = self
+            .client
+            .get(self.api_url("/x/tag/archive/tags"))
+            .query(&[(param_key, param_val)])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        let tags = if response.code == 0 {
+            let raw_tags: Vec<RawVideoTag> = response
+                .data
+                .and_then(|val| serde_json::from_value::<Vec<RawVideoTag>>(val).ok())
+                .unwrap_or_default();
+            let mut seen = HashSet::new();
+            let mut deduped = Vec::with_capacity(raw_tags.len().min(MAX_VIDEO_TAGS));
+            for raw in raw_tags {
+                let name = raw.tag_name.trim();
+                if name.is_empty() {
+                    continue;
+                }
+                if seen.insert(name.to_lowercase()) {
+                    deduped.push(VideoTag {
+                        tag_id: raw.tag_id,
+                        tag_name: name.to_owned(),
+                    });
+                    if deduped.len() >= MAX_VIDEO_TAGS {
+                        break;
+                    }
+                }
+            }
+            deduped
+        } else {
+            Vec::new()
+        };
+
+        if let Ok(mut cache) = self.video_tags_cache.lock() {
+            if !cache.entries.contains_key(&cache_key) {
+                while cache.entries.len() >= VIDEO_TAGS_CACHE_MAX_ENTRIES {
+                    let Some(oldest) = cache.order.pop_front() else {
+                        break;
+                    };
+                    cache.entries.remove(&oldest);
+                }
+                cache.order.push_back(cache_key.clone());
+            }
+            cache.entries.insert(cache_key, (Instant::now(), tags.clone()));
+        }
+        Ok(tags)
+    }
+
     pub async fn fetch_subtitle_cues(&self, raw_url: &str) -> Result<Vec<SubtitleCue>, BilibiliError> {
         let candidate = normalize_subtitle_fetch_url(raw_url);
         let parsed =
@@ -2923,6 +3225,10 @@ struct ViewData {
     pages: Vec<ViewPage>,
     #[serde(default)]
     ugc_season: Option<RawUgcSeason>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    redirect_url: String,
+    #[serde(default)]
+    is_upower_exclusive: bool,
 }
 
 #[derive(Deserialize)]
@@ -3400,8 +3706,16 @@ struct RawReply {
     content: Option<RawReplyContent>,
     #[serde(default)]
     reply_control: Option<RawReplyControl>,
+    #[serde(default)]
+    up_action: Option<RawReplyUpAction>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     replies: Vec<RawReply>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawReplyUpAction {
+    #[serde(default)]
+    like: bool,
 }
 
 #[derive(Deserialize)]
@@ -3438,6 +3752,38 @@ struct RawReplyEmote {
     text: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     url: String,
+    #[serde(default)]
+    meta: Option<RawReplyEmoteMeta>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawReplyEmoteMeta {
+    #[serde(default)]
+    size: u8,
+}
+
+#[derive(Deserialize, Default)]
+struct RawVideoshotData {
+    #[serde(default)]
+    img_x_len: u32,
+    #[serde(default)]
+    img_y_len: u32,
+    #[serde(default)]
+    img_x_size: u32,
+    #[serde(default)]
+    img_y_size: u32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    image: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    index: Vec<u32>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawVideoTag {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    tag_id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    tag_name: String,
 }
 
 #[derive(Deserialize)]
@@ -3656,7 +4002,11 @@ fn map_raw_reply(reply: RawReply, upper_mid: Option<&str>, is_pinned: bool) -> C
                     } else {
                         emote.text
                     };
-                    Some(CommentEmote { text, url })
+                    let size = match emote.meta.map(|meta| meta.size) {
+                        Some(2) => 2,
+                        _ => 1,
+                    };
+                    Some(CommentEmote { text, url, size })
                 })
                 .collect();
             emotes.sort_by(|a, b| a.text.cmp(&b.text));
@@ -3677,6 +4027,7 @@ fn map_raw_reply(reply: RawReply, upper_mid: Option<&str>, is_pinned: bool) -> C
         .and_then(|control| control.location)
         .map(|loc| loc.trim().to_owned())
         .filter(|loc| !loc.is_empty());
+    let up_liked = reply.up_action.map(|action| action.like).unwrap_or(false);
     let replies_preview = reply
         .replies
         .into_iter()
@@ -3697,6 +4048,7 @@ fn map_raw_reply(reply: RawReply, upper_mid: Option<&str>, is_pinned: bool) -> C
         pictures,
         like_count: reply.like,
         liked: reply.action == 1,
+        up_liked,
         reply_count: reply.rcount.max(reply.count),
         ctime: reply.ctime,
         location,
@@ -4748,3 +5100,76 @@ fn map_cloud_history_item(raw: RawCloudHistoryItem) -> Option<CloudHistoryItem> 
         watched_at: raw.view_at,
     })
 }
+
+fn detect_view_playback_hint(redirect_url: &str, is_upower_exclusive: bool) -> Option<&'static str> {
+    let lower = redirect_url.trim().to_ascii_lowercase();
+    if lower.contains("/bangumi/play/") || lower.contains("/cheese/play/") {
+        return Some("PLAYBACK_PGC_UNSUPPORTED");
+    }
+    if is_upower_exclusive {
+        return Some("PLAYBACK_VIP_OR_CHARGING_REQUIRED");
+    }
+    None
+}
+
+fn map_playback_api_error(code: i64, message: String, hint: Option<&'static str>) -> BilibiliError {
+    if code == -101 {
+        return BilibiliError::NotAuthenticated;
+    }
+    let trimmed = message.trim();
+    if let Some(prefix) = hint
+        && matches!(code, -404 | -10403 | 62002 | 62004 | 87007 | 87008 | -10400 | 10002)
+    {
+        return BilibiliError::Api {
+            code,
+            message: if trimmed.is_empty() {
+                prefix.to_owned()
+            } else {
+                format!("{prefix}: {trimmed}")
+            },
+        };
+    }
+    let prefix = if code == -10403 {
+        Some("PLAYBACK_REGION_RESTRICTED")
+    } else if matches!(code, 87007 | 87008 | -10400 | 10002)
+        || trimmed.contains("充电")
+        || trimmed.contains("大会员")
+        || trimmed.contains("付费")
+        || trimmed.contains("专属")
+    {
+        Some("PLAYBACK_VIP_OR_CHARGING_REQUIRED")
+    } else if trimmed.contains("番剧")
+        || trimmed.contains("影视")
+        || trimmed.contains("课程")
+        || trimmed.to_ascii_uppercase().contains("PGC")
+    {
+        Some("PLAYBACK_PGC_UNSUPPORTED")
+    } else if matches!(code, -404 | 62002 | 62004) {
+        Some("PLAYBACK_VIDEO_UNAVAILABLE")
+    } else {
+        None
+    };
+    let formatted = match prefix {
+        Some(tag) if !trimmed.starts_with(tag) => {
+            if trimmed.is_empty() {
+                tag.to_owned()
+            } else {
+                format!("{tag}: {trimmed}")
+            }
+        }
+        _ => message,
+    };
+    BilibiliError::Api {
+        code,
+        message: formatted,
+    }
+}
+
+fn map_missing_stream_error(hint: Option<&'static str>, fallback: &str) -> BilibiliError {
+    let prefix = hint.unwrap_or("PLAYBACK_VIDEO_UNAVAILABLE");
+    BilibiliError::Api {
+        code: -1,
+        message: format!("{prefix}: {fallback}"),
+    }
+}
+

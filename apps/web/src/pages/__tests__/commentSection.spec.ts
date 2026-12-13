@@ -706,7 +706,7 @@ describe('VideoDetailView Zen Collapse, dynamic tabs, lightbox, and coin dialog'
       activePartId: 'p1',
     }
 
-    // Desktop (>= 1000px) with defaults: NO resume banner, NO right-rail tab bar (showSubtitles === false)
+    // Desktop (>= 1000px) with defaults: NO resume banner; sticky right rail defaults to 评论 alongside 相关与选集
     vi.stubGlobal('matchMedia', mockMatchMedia(true))
     const desktopView = mount(VideoDetailView, {
       props: multiPartProps,
@@ -720,7 +720,11 @@ describe('VideoDetailView Zen Collapse, dynamic tabs, lightbox, and coin dialog'
 
     expect(desktopView.find('.watch-grid.is-desktop').exists()).toBe(true)
     expect(desktopView.find('aside.watch-side').exists()).toBe(true)
-    expect(desktopView.find('.side-tab-bar').exists()).toBe(false)
+    expect(desktopView.findAll('.side-tab-bar button[role="tab"]').map((tab) => tab.text())).toEqual([
+      '评论3',
+      '相关与选集',
+    ])
+    expect(desktopView.find('aside.watch-side .comment-section').exists()).toBe(true)
     expect(desktopView.find('.resume-banner').exists()).toBe(false)
     expect(desktopView.find('.media-entry').attributes('data-media-key')).toBe('video-1')
     expect(desktopView.find('.media-entry').attributes('data-media-kind')).toBe('detail')
@@ -734,8 +738,8 @@ describe('VideoDetailView Zen Collapse, dynamic tabs, lightbox, and coin dialog'
     expect(desktopView.emitted('resumeWatch')).toHaveLength(1)
 
     const sideTabs = desktopView.findAll('.side-tab-bar button[role="tab"]')
-    expect(sideTabs.map((tab) => tab.text())).toEqual(['相关与选集', '字幕'])
-    await sideTabs[1]!.trigger('click')
+    expect(sideTabs.map((tab) => tab.text())).toEqual(['评论3', '相关与选集', '字幕'])
+    await sideTabs[2]!.trigger('click')
     await flushPromises()
     expect(desktopView.find('.subtitle-lyrics-panel').exists()).toBe(true)
     desktopView.unmount()

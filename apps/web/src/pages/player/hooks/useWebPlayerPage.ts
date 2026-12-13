@@ -24,7 +24,7 @@ import {
   type VideoCardModel,
   type VideoPartModel,
   type VideoSeason,
-  type VideoSeasonEpisode,
+  type VideoSeasonEpisode, type VideoShotData,
 } from '@/types/app'
 import type { PracticeBookmark } from '@/types/bookmarks'
 import type { DanmakuMode, DanmakuOverlayItem, DanmakuSettings } from '@/types/danmaku'
@@ -129,6 +129,11 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   const snapshot = ref<WebPlayerSnapshot>()
   const volume = ref(1)
   const rate = ref(1)
+  const boostActive = ref(false)
+  let savedRateBeforeBoost: number | null = null
+  const videoshot = ref<VideoShotData | null>(null)
+  const videoshotCache = new Map<string, VideoShotData>()
+  let videoshotToken = 0
   const message = ref('')
   const opening = ref(false)
   const wanted = ref(store.playbackIntent)
@@ -893,12 +898,37 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   }
 
   function userMessage(error: unknown) {
-    const code = error instanceof Error ? error.message : String(error)
-    return code.includes('PLUGIN_ORDER_CONFLICT')
-      ? '插件的处理顺序存在冲突，请调整后重试。'
-      : code.includes('GRAPH_') || code.includes('PLUGIN_PLAN_')
-        ? '这些播放效果暂时无法组合，请调整后重试。'
-        : '暂时无法播放，请重试。'
+    const errCode = typeof error === 'object' && error !== null && 'code' in error ? String((error as { code?: unknown }).code ?? '') : ''
+    const errMsg = error instanceof Error ? error.message : String(error)
+    const raw = `${errCode} ${errMsg}`
+    if (raw.includes('PLUGIN_ORDER_CONFLICT')) {
+      return '插件的处理顺序存在冲突，请调整后重试。'
+    }
+    if (raw.includes('GRAPH_') || raw.includes('PLUGIN_PLAN_')) {
+      return '这些播放效果暂时无法组合，请调整后重试。'
+    }
+    if (raw.includes('PLAYBACK_VIP_OR_CHARGING_REQUIRED')) {
+      return '该视频需大会员或充电专属观看。'
+    }
+    if (raw.includes('PLAYBACK_PGC_UNSUPPORTED')) {
+      return '番剧或影视剧集暂不支持站内直接播放。'
+    }
+    if (raw.includes('PLAYBACK_REGION_RESTRICTED')) {
+      return '该视频受地区版权限制，当前无法播放。'
+    }
+    if (raw.includes('PLAYBACK_VIDEO_UNAVAILABLE')) {
+      return '该视频已失效或已被 UP 主删除。'
+    }
+    if (/MEDIA_HTTP_STATUS:(?:403|410)\b/.test(raw)) {
+      return '视频流链接已失效或节点拒绝访问，请点击重试刷新节点。'
+    }
+    if (/MEDIA_HTTP_STATUS:5\d{2}\b|NetworkError|ERR_NETWORK|Load failed|Failed to [f]etch/i.test(raw)) {
+      return '视频节点连接异常，请点击重试。'
+    }
+    if (/UnsupportedCodec/i.test(raw)) {
+      return '当前设备暂不支持该视频的音视频编码格式。'
+    }
+    return '暂时无法播放，请重试。'
   }
 
   async function report(error: unknown) {
@@ -1020,6 +1050,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       }
     },
     async pausePlayback() {
+      actions.setBoostRate(false)
       cancelAutoNext()
       wanted.value = false
       store.playbackIntent = false
@@ -1036,7 +1067,10 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       cancelAutoNext()
       wanted.value = !wanted.value
       store.playbackIntent = wanted.value
-      if (!wanted.value) saveWatchHistory(true)
+      if (!wanted.value) {
+        actions.setBoostRate(false)
+        saveWatchHistory(true)
+      }
       if (!opening.value) {
         if (wanted.value && snapshot.value?.state === 'idle') void bind(0)
         else void action(() => (wanted.value ? services.player.play() : services.player.pause()))
@@ -1099,11 +1133,75 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       return actions.setPlaybackRate(PLAYBACK_RATES[nextIndex]!)
     },
     setPlaybackRate(value: number) {
+      savedRateBeforeBoost = null
+      boostActive.value = false
       const clamped = Math.round(Math.max(0.5, Math.min(2, value)) * 100) / 100
       rate.value = clamped
       if (store.session) store.session.rate = clamped
       showHudToast(`倍速 ${Number(clamped.toFixed(2))}×`)
       return action(() => services.player.rate(clamped))
+    },
+    setBoostRate(active: boolean) {
+      if (active) {
+        if (boostActive.value || !store.session || !wanted.value) return
+        savedRateBeforeBoost = rate.value
+        boostActive.value = true
+        if (rate.value < 2) {
+          rate.value = 2
+          store.session.rate = 2
+          return action(() => services.player.rate(2))
+        }
+        return
+      }
+      if (!boostActive.value) return
+      const restore = savedRateBeforeBoost
+      savedRateBeforeBoost = null
+      boostActive.value = false
+      if (restore !== null && Math.abs(rate.value - restore) > 0.001) {
+        rate.value = restore
+        if (store.session) store.session.rate = restore
+        return action(() => services.player.rate(restore))
+      }
+    },
+    async requestVideoshot() {
+      const session = store.session
+      if (!session || !session.partId || typeof services.catalog?.videoshot !== 'function') return
+      const cacheKey = `${session.videoId}::${session.partId}`
+      const cached = videoshotCache.get(cacheKey)
+      if (cached) {
+        videoshot.value = cached.available ? cached : null
+        return
+      }
+      const token = ++videoshotToken
+      try {
+        const res = await services.catalog.videoshot({
+          videoId: session.videoId,
+          cid: session.partId,
+        })
+        if (videoshotCache.size >= 16) {
+          const oldest = videoshotCache.keys().next().value
+          if (oldest !== undefined) videoshotCache.delete(oldest)
+        }
+        videoshotCache.set(cacheKey, res)
+        if (!mounted || token !== videoshotToken) return
+        if (store.session?.videoId === session.videoId && store.session?.partId === session.partId) {
+          videoshot.value = res.available ? res : null
+        }
+      } catch {
+        const empty: VideoShotData = {
+          available: false,
+          imgXLen: 0,
+          imgYLen: 0,
+          imgXSize: 0,
+          imgYSize: 0,
+          images: [],
+          index: [],
+        }
+        videoshotCache.set(cacheKey, empty)
+        if (mounted && token === videoshotToken) {
+          videoshot.value = null
+        }
+      }
     },
     setVisibility(visible: boolean) {
       if (typeof services.player?.visibility === 'function') {
@@ -1767,6 +1865,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       }
     } else if (command === 'pause' || command === 'pauseNoisy') {
       cancelAutoNext()
+      actions.setBoostRate(false)
       const wasPlaying = wanted.value
       wanted.value = false
       store.playbackIntent = false
@@ -1778,6 +1877,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
         showHudToast('音频设备已断开，已暂停', 2_200)
       }
     } else if (command === 'stop') {
+      actions.setBoostRate(false)
       cancelAutoNext()
       wanted.value = false
       store.playbackIntent = false
@@ -1848,6 +1948,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   })
 
   watch(() => store.session?.sessionId, () => {
+    actions.setBoostRate(false)
     selection.value = undefined
     flacFallbackNotified = false
     clearLoopState(false)
@@ -1859,6 +1960,14 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       void bind()
     }
   })
+
+  watch(
+    () => `${store.session?.videoId ?? ''}::${store.session?.partId ?? ''}`,
+    () => {
+      videoshotToken++
+      videoshot.value = null
+    },
+  )
 
   watch(
     () => [store.session?.videoId, store.session?.partId] as const,
@@ -2059,6 +2168,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
   })
 
   onUnmounted(() => {
+    actions.setBoostRate(false)
     saveWatchHistory(true)
     mounted = false
     generation++
@@ -2136,6 +2246,8 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
       volume: volume.value,
       volumeLabel: `${Math.round(volume.value * 100)}%`,
       rate: rate.value,
+      boostActive: boostActive.value,
+      videoshot: videoshot.value,
       playbackRates: PLAYBACK_RATES,
       playbackRateLabel: `${Number(rate.value.toFixed(2))}×`,
       bufferedMs: bufferedMs.value,

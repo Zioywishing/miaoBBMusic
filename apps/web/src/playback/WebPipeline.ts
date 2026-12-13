@@ -7,6 +7,20 @@ type VideoEntry = { frame: VideoFrame; id: number; timestamp: number; epoch: num
 const nodeTopology = (nodes: ProcessingNodeSelection[]) => JSON.stringify(nodes.map(({ parameters, ...node }) => node))
 type HostCall = (method: string, payload?: Record<string, unknown>) => Promise<any>
 
+// Minimal valid 42-byte fLaC STREAMINFO (48kHz, stereo, 16-bit, 4096 block) required by Chromium WebCodecs AudioDecoder.isConfigSupported.
+export const FLAC_STREAMINFO_48K_STEREO = new Uint8Array([
+  0x66, 0x4c, 0x61, 0x43, // "fLaC"
+  0x80, 0x00, 0x00, 0x22, // last metadata block (STREAMINFO), length = 34
+  0x10, 0x00, 0x10, 0x00, // min/max block size = 4096
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // min/max frame size = 0
+  0x0b, 0xb8, 0x02, 0xf0, 0x00, 0x00, 0x00, 0x00, // 48000 Hz, 2ch, 16-bit, 0 total samples
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // 16-byte MD5 = 0
+])
+
+const HEVC_CODEC_RE = /^(?:hev1|hvc1)(?:\.|$)/i
+const HEVC_DECODE_ERROR_RE = /VideoDecoder|hevc|hvc1|hev1|VIDEO_DECOD|Unsupported configuration|Codec is not supported/i
+
 export const REFRESH_WINDOW_MS = 60_000
 export const REFRESH_MAX_PER_WINDOW = 2
 export const HEALTHY_PLAY_RESET_MS = 30_000
@@ -43,6 +57,9 @@ export class WebPipeline {
   private flacSupport?: Promise<boolean>
   private flacFallbackTried = false
   private flacFallbackInFlight = false
+  private hevcFallbackTried = false
+  private hevcFallbackInFlight = false
+  private openedRenderedFrames = 0
   private streamInfo: MediaStreamInfo | null = null
   private timeline = new PresentationClock()
   private outputState = 'paused'
@@ -160,7 +177,7 @@ export class WebPipeline {
 
   snapshot() {
     const presented = this.timeline.sample(this.presentedContextTime())
-    const recovering = this.refreshingEpoch !== undefined || this.onlineRecoveryInFlight
+    const recovering = this.refreshingEpoch !== undefined || this.onlineRecoveryInFlight || this.flacFallbackInFlight || this.hevcFallbackInFlight
     const state = recovering
       ? 'buffering'
       : ['idle', 'error', 'ended'].includes(this.value.state)
@@ -253,6 +270,7 @@ export class WebPipeline {
           codec: 'flac',
           sampleRate: 48000,
           numberOfChannels: 2,
+          description: FLAC_STREAMINFO_48K_STEREO,
         })
         return Boolean(result?.supported)
       } catch {
@@ -298,6 +316,28 @@ export class WebPipeline {
     }
   }
 
+  private async fallbackFromHevc(position: number, expectedEpoch?: number) {
+    if (!this.opening || !this.source) return
+    this.hevcFallbackTried = true
+    const previous = this.source
+    const fallbackOpen = { ...this.opening, allowHevc: false } as WebPlayerOpen & { allowHevc?: boolean }
+    const fallbackSource = await this.host('media.resolve', fallbackOpen as unknown as Record<string, unknown>)
+    if (expectedEpoch !== undefined && this.value.epoch !== expectedEpoch) {
+      await this.host('media.release', { sourceId: fallbackSource.sourceId }).catch(() => {})
+      return
+    }
+    this.opening = fallbackOpen
+    this.source = fallbackSource
+    this.value.contentIdentity = fallbackSource.contentIdentity
+    this.value.durationMs = fallbackSource.durationMs
+    this.streamInfo = fallbackSource.streamInfo ?? this.streamInfo
+    this.value.streamInfo = this.streamInfo
+    await this.restart(position)
+    if (previous?.sourceId) {
+      await this.host('media.release', { sourceId: previous.sourceId }).catch(() => {})
+    }
+  }
+
   private async initialize() {
     if (!this.worker) {
       this.worker = new Worker(new URL('./pipeline.worker.ts', import.meta.url), { type: 'module' })
@@ -307,7 +347,7 @@ export class WebPipeline {
         if (d.type === 'plugin-event') { window.dispatchEvent(new CustomEvent('miaobb:plugin-event', { detail: d })); return }
         if (d.epoch !== this.value.epoch) { d.frame?.close(); return }
         if (d.type === 'failure') {
-          if (this.refreshingEpoch === d.epoch || this.flacFallbackInFlight || this.onlineRecoveryInFlight) return
+          if (this.refreshingEpoch === d.epoch || this.flacFallbackInFlight || this.hevcFallbackInFlight || this.onlineRecoveryInFlight) return
           const errText = String(d.error ?? '')
           if (
             this.source?.selection?.audioQuality === 30251
@@ -322,6 +362,21 @@ export class WebPipeline {
             void this.fallbackFromFlac(this.position(), targetEpoch)
               .catch((error) => { if (this.value.epoch === targetEpoch) this.fail(String(error)) })
               .finally(() => { this.flacFallbackInFlight = false })
+            return
+          }
+          if (
+            HEVC_CODEC_RE.test(this.streamInfo?.videoCodec ?? '')
+            && this.value.renderedFrames === this.openedRenderedFrames
+            && this.opening
+            && !this.hevcFallbackTried
+            && HEVC_DECODE_ERROR_RE.test(errText)
+          ) {
+            this.hevcFallbackTried = true
+            this.hevcFallbackInFlight = true
+            const targetEpoch = d.epoch
+            void this.fallbackFromHevc(this.position(), targetEpoch)
+              .catch((error) => { if (this.value.epoch === targetEpoch) this.fail(String(error)) })
+              .finally(() => { this.hevcFallbackInFlight = false })
             return
           }
           if (this.source && this.opening && isRecoverableStreamError(errText)) {
@@ -551,6 +606,9 @@ export class WebPipeline {
       this.onlineRecoveryInFlight = false
       this.flacFallbackTried = false
       this.flacFallbackInFlight = false
+      this.hevcFallbackTried = false
+      this.hevcFallbackInFlight = false
+      this.openedRenderedFrames = this.value.renderedFrames
       this.value.reconnectCount = 0
       this.value.error = null
       const allowFlac = p.allowFlac === false ? false : await this.supportsFlacAudio()
@@ -580,6 +638,12 @@ export class WebPipeline {
           && /UNSUPPORTED_AUDIO|flac|AudioDecoder|AUDIO_TRACK/i.test(String(error))
         ) {
           await this.fallbackFromFlac(startSec)
+        } else if (
+          HEVC_CODEC_RE.test(this.streamInfo?.videoCodec ?? '')
+          && !this.hevcFallbackTried
+          && HEVC_DECODE_ERROR_RE.test(String(error))
+        ) {
+          await this.fallbackFromHevc(startSec)
         } else {
           throw error
         }
@@ -642,7 +706,7 @@ export class WebPipeline {
       else { const prepared = await this.rpc('prepare', { nodes, edges, source: this.opening }); this.resolvedGraph = prepared.resolvedGraph; nodes.splice(0, nodes.length, ...prepared.nodes); if (this.source) await this.restart(this.position()) }
       this.preferredTopology = preference; this.value.nodes = nodes; this.value.edges = edges; this.value.graphRevision!++; this.value.graphState = 'ready'
     }
-    if (method === 'player.stop') { this.refreshingEpoch = undefined; this.onlineRecoveryInFlight = false; this.resetRefreshBudget(); this.value.reconnectCount = 0; this.value.error = null; this.clock.position = this.position(); this.clock.time = this.audio?.currentTime ?? 0; this.value.epoch++; this.timeline.reset(this.clock.position); this.output?.port.postMessage({ type: 'reset', epoch: this.value.epoch, position: this.clock.position }); this.videoPendingResume = false; this.videoCatchingUp = false; this.value.desired = 'paused'; this.value.state = 'idle'; this.clock.playing = false; this.sendControl(); this.clearVideo(); if (this.worker) await this.rpc('stop'); if (this.source) await this.host('media.release', { sourceId: this.source.sourceId }); this.source = undefined; this.opening = undefined; this.streamInfo = null; this.value.streamInfo = null; this.flacFallbackTried = false; this.flacFallbackInFlight = false }
+    if (method === 'player.stop') { this.refreshingEpoch = undefined; this.onlineRecoveryInFlight = false; this.resetRefreshBudget(); this.value.reconnectCount = 0; this.value.error = null; this.clock.position = this.position(); this.clock.time = this.audio?.currentTime ?? 0; this.value.epoch++; this.timeline.reset(this.clock.position); this.output?.port.postMessage({ type: 'reset', epoch: this.value.epoch, position: this.clock.position }); this.videoPendingResume = false; this.videoCatchingUp = false; this.value.desired = 'paused'; this.value.state = 'idle'; this.clock.playing = false; this.sendControl(); this.clearVideo(); if (this.worker) await this.rpc('stop'); if (this.source) await this.host('media.release', { sourceId: this.source.sourceId }); this.source = undefined; this.opening = undefined; this.streamInfo = null; this.value.streamInfo = null; this.flacFallbackTried = false; this.flacFallbackInFlight = false; this.hevcFallbackTried = false; this.hevcFallbackInFlight = false }
     if (method === 'player.reportOutputFailure') this.fail(p.error)
     return this.snapshot()
   }

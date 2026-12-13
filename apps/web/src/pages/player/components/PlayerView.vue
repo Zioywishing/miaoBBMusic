@@ -38,7 +38,8 @@ import type { AutoNextTarget, PlayerSessionView } from '@/pages/player/types'
 import type { SleepTimerMode, SleepTimerPreset } from '@/stores/sleepTimer'
 import { findActiveChapterIndex, type SubtitleLoadStatus } from '@/stores/subtitles'
 import type { MediaStreamInfo } from '@contracts/player'
-import type { PracticeStudioTab, VideoPartModel, VideoSeason, VideoSeasonEpisode } from '@/types/app'
+import type { PracticeStudioTab, VideoPartModel, VideoSeason, VideoSeasonEpisode, VideoShotData } from '@/types/app'
+import { resolveVideoshotTile, type VideoshotSpriteTile } from '@/utils/videoshot'
 import type { PracticeBookmark } from '@/types/bookmarks'
 import {
   DEFAULT_DANMAKU_SETTINGS,
@@ -80,6 +81,8 @@ const props = withDefaults(
     volume: number
     volumeLabel: string
     rate?: number
+    boostActive?: boolean
+    videoshot?: VideoShotData | null
     playbackRates?: readonly number[]
     playbackRateLabel: string
     bufferedMs?: number
@@ -147,6 +150,8 @@ const props = withDefaults(
     desktopMiniSupported: false,
     studioTab: 'plugins',
     rate: 1,
+    boostActive: false,
+    videoshot: null,
     playbackRates: () => [0.5, 0.75, 1, 1.25, 1.5, 2],
     bufferedMs: 0,
     activePluginCount: 0,
@@ -267,6 +272,8 @@ const emit = defineEmits<{
   prevTrack: []
   confirmAutoNext: []
   cancelAutoNext: []
+  boost: [active: boolean]
+  requestVideoshot: []
 }>()
 
 type Panel =
@@ -297,6 +304,7 @@ const composerFocused = ref(false)
 const pipHovered = ref(false)
 const pipFocused = ref(false)
 const containerHeight = ref(0)
+const containerWidth = ref(0)
 const activeStudioTab = ref<PracticeStudioTab>(props.studioTab)
 const seekDraft = ref<number | null>(null)
 const seekPhase = ref<'idle' | 'dragging' | 'pending'>('idle')
@@ -310,9 +318,19 @@ let localToastTimer: ReturnType<typeof setTimeout> | undefined
 let seekPendingTimer: ReturnType<typeof setTimeout> | undefined
 let dragReleaseTimer: ReturnType<typeof setTimeout> | undefined
 
+const LONG_PRESS_DELAY_MS = 350
+const LONG_PRESS_MOVE_LIMIT_PX = 12
+
 let touchStart: { x: number; y: number; wasVisible: boolean } | null = null
 let lastTouchTapTime = 0
 let lastTouchTime = 0
+const activePointers = new Set<number>()
+let longPressTimer: ReturnType<typeof setTimeout> | undefined
+let longPressPointerId: number | null = null
+let longPressOrigin: { x: number; y: number } | null = null
+let localBoostActive = false
+let suppressClickUntil = 0
+let boostWindowBound = false
 
 const playing = computed(() => props.desiredPlaying)
 const useBottomSheet = computed(
@@ -515,6 +533,7 @@ function scheduleHide() {
 }
 
 function reveal() {
+  if (props.boostActive || localBoostActive) return
   visible.value = true
   scheduleHide()
 }
@@ -614,12 +633,45 @@ const chapterTicks = computed(() => {
   return ticks
 })
 
-const chapterPreview = computed<{
+const loadedSheets = ref<Record<string, true>>({})
+const failedSheets = ref<Record<string, true>>({})
+let requestedVideoshotKey = ''
+
+function markSheetLoaded(url: string) {
+  if (!url || loadedSheets.value[url]) return
+  loadedSheets.value = { ...loadedSheets.value, [url]: true }
+}
+
+function markSheetFailed(url: string) {
+  if (!url || failedSheets.value[url]) return
+  failedSheets.value = { ...failedSheets.value, [url]: true }
+}
+
+function ensureVideoshotRequested() {
+  if (props.desktopMini || props.session.durationMs <= 0) return
+  const key = `${props.session.videoId}::${props.session.partId}`
+  if (!key || requestedVideoshotKey === key) return
+  requestedVideoshotKey = key
+  emit('requestVideoshot')
+}
+
+const isCompactScrubThumb = computed(() => {
+  if (containerWidth.value > 0) return containerWidth.value <= 600
+  return typeof window !== 'undefined' && window.innerWidth <= 600
+})
+
+const scrubPreview = computed<{
+  ms: number
   timeLabel: string
-  title: string
+  chapterTitle: string | null
+  caption: string
+  tile: VideoshotSpriteTile | null
+  thumbReady: boolean
+  preloadUrl: string | null
+  spriteStyle: Record<string, string>
   style: Record<string, string>
 } | null>(() => {
-  if (!props.showVideoChapters || !props.chapters.length || props.session.durationMs <= 0) return null
+  if (props.desktopMini || props.session.durationMs <= 0) return null
   let ms: number | null = null
   let ratio = 0
   if (seekPhase.value === 'dragging' && seekDraft.value !== null) {
@@ -630,25 +682,72 @@ const chapterPreview = computed<{
     ratio = timelineHover.value.ratio
   }
   if (ms === null) return null
-  const idx = findActiveChapterIndex(props.chapters, ms)
-  if (idx < 0) return null
-  const chapter = props.chapters[idx]!
-  const style: Record<string, string> =
-    ratio < 0.18
-      ? { left: '0.5rem', transform: 'none' }
-      : ratio > 0.82
-        ? { right: '0.5rem', left: 'auto', transform: 'none' }
-        : { left: `${(ratio * 100).toFixed(2)}%`, transform: 'translateX(-50%)' }
+
+  const chapterIdx =
+    props.showVideoChapters && props.chapters.length > 0
+      ? findActiveChapterIndex(props.chapters, ms)
+      : -1
+  const chapterTitle = chapterIdx >= 0 ? props.chapters[chapterIdx]!.title : null
+  const rawTile = resolveVideoshotTile(props.videoshot, ms, props.session.durationMs)
+  const tile = rawTile && !failedSheets.value[rawTile.sheetUrl] ? rawTile : null
+  const thumbReady = Boolean(tile && loadedSheets.value[tile.sheetUrl])
+  const preloadUrl = tile && !thumbReady ? tile.sheetUrl : null
+
+  // If neither thumbnail nor chapter is available and user is only hovering (not dragging), skip empty tooltip unless videoshot exists
+  if (!chapterTitle && !tile && seekPhase.value !== 'dragging') {
+    // Still render quiet timestamp readout on hover when duration is valid
+  }
+
+  const frameW = isCompactScrubThumb.value ? 128 : 160
+  const frameH = isCompactScrubThumb.value ? 72 : 90
+  const rowPitch =
+    tile && tile.imgXSize > 0 && tile.imgYSize > 0
+      ? Math.round((frameW * tile.imgYSize) / tile.imgXSize)
+      : frameH
+  // UXO #2: width = imgXLen * 100%, height = auto + pixel translate3d so partial final sheets NEVER stretch!
+  const spriteStyle: Record<string, string> = tile
+    ? {
+        width: `${tile.imgXLen * 100}%`,
+        height: 'auto',
+        maxWidth: 'none',
+        transform: `translate3d(-${tile.col * frameW}px, -${tile.row * rowPitch}px, 0)`,
+      }
+    : {}
+
+  const trackWidth = timelineRef.value?.getBoundingClientRect().width ?? 0
+  let style: Record<string, string>
+  if (trackWidth > 0) {
+    const halfWidth = (thumbReady ? frameW : 88) / 2 + 4
+    const minLeft = Math.min(trackWidth / 2, halfWidth + 8)
+    const maxLeft = Math.max(minLeft, trackWidth - halfWidth - 8)
+    const clamped = Math.max(minLeft, Math.min(maxLeft, ratio * trackWidth))
+    style = { left: `${clamped.toFixed(1)}px`, transform: 'translateX(-50%)' }
+  } else {
+    style =
+      ratio < 0.18
+        ? { left: '0.5rem', transform: 'none' }
+        : ratio > 0.82
+          ? { right: '0.5rem', left: 'auto', transform: 'none' }
+          : { left: `${(ratio * 100).toFixed(2)}%`, transform: 'translateX(-50%)' }
+  }
+
+  const timeLabel = formatTime(ms)
   return {
-    timeLabel: formatTime(ms),
-    title: chapter.title,
+    ms,
+    timeLabel,
+    chapterTitle,
+    caption: chapterTitle ? `${timeLabel} · ${chapterTitle}` : timeLabel,
+    tile,
+    thumbReady,
+    preloadUrl,
+    spriteStyle,
     style,
   }
 })
 
 function onTimelinePointerMove(event: PointerEvent) {
   if (event.pointerType === 'touch') return
-  if (!props.showVideoChapters || !props.chapters.length || props.session.durationMs <= 0) {
+  if (props.desktopMini || props.session.durationMs <= 0) {
     timelineHover.value = null
     return
   }
@@ -656,6 +755,7 @@ function onTimelinePointerMove(event: PointerEvent) {
   if (!el) return
   const rect = el.getBoundingClientRect()
   if (rect.width <= 0) return
+  ensureVideoshotRequested()
   const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width))
   timelineHover.value = {
     ms: Math.round(ratio * props.session.durationMs),
@@ -677,6 +777,7 @@ function beginSeek() {
   clearSeekTimers()
   seekPhase.value = 'dragging'
   seekDraft.value = props.session.positionMs
+  ensureVideoshotRequested()
   reveal()
 }
 
@@ -684,6 +785,7 @@ function previewSeek(event: Event) {
   const value = Number((event.target as HTMLInputElement).value)
   seekDraft.value = value
   if (seekPhase.value === 'idle') seekPhase.value = 'dragging'
+  ensureVideoshotRequested()
   reveal()
 }
 
@@ -713,18 +815,129 @@ function onWindowPointerEnd() {
   }, 80)
 }
 
+function detachBoostWindowListeners() {
+  if (!boostWindowBound) return
+  boostWindowBound = false
+  window.removeEventListener('pointerup', onBoostWindowRelease)
+  window.removeEventListener('pointercancel', onBoostWindowRelease)
+  window.removeEventListener('blur', onBoostWindowAbort)
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', onBoostVisibilityChange)
+  }
+}
+
+function attachBoostWindowListeners() {
+  if (boostWindowBound) return
+  boostWindowBound = true
+  window.addEventListener('pointerup', onBoostWindowRelease)
+  window.addEventListener('pointercancel', onBoostWindowRelease)
+  window.addEventListener('blur', onBoostWindowAbort)
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onBoostVisibilityChange)
+  }
+}
+
+function endLongPress(suppressFollowup = true): boolean {
+  clearTimeout(longPressTimer)
+  longPressTimer = undefined
+  longPressPointerId = null
+  longPressOrigin = null
+  detachBoostWindowListeners()
+  if (localBoostActive) {
+    localBoostActive = false
+    if (suppressFollowup) {
+      suppressClickUntil = Date.now() + 450
+      touchStart = null
+      lastTouchTapTime = 0
+      clearTimeout(tapTimer)
+      tapTimer = undefined
+    }
+    emit('boost', false)
+    return true
+  }
+  return false
+}
+
+function onBoostWindowRelease(event: PointerEvent) {
+  activePointers.delete(event.pointerId)
+  if (longPressPointerId === event.pointerId || localBoostActive) {
+    endLongPress(true)
+  }
+}
+
+function onBoostWindowAbort() {
+  activePointers.clear()
+  endLongPress(true)
+}
+
+function onBoostVisibilityChange() {
+  if (typeof document !== 'undefined' && document.hidden) {
+    activePointers.clear()
+    endLongPress(true)
+  }
+}
+
 function onWindowBlur() {
   if (seekPhase.value !== 'idle') cancelSeek()
+  if (localBoostActive || longPressTimer !== undefined) {
+    activePointers.clear()
+    endLongPress(true)
+  }
 }
 
 function onStagePointerDown(event: PointerEvent) {
+  activePointers.add(event.pointerId)
+  if (activePointers.size > 1) {
+    endLongPress(true)
+    touchStart = null
+    return
+  }
+
   if (event.pointerType === 'touch') {
     lastTouchTime = Date.now()
     touchStart = { x: event.clientX, y: event.clientY, wasVisible: showControls.value }
   }
+
+  if (!playing.value || sidebar.value || props.desktopMini || props.covered || props.audioFocusMode) {
+    return
+  }
+  if (event.pointerType === 'mouse' && event.button !== 0) return
+  const target = event.target as Element | null
+  if (target?.closest('.overlay-controls, .overlay-top, button, input, a, [role="dialog"]')) {
+    return
+  }
+
+  clearTimeout(longPressTimer)
+  longPressPointerId = event.pointerId
+  longPressOrigin = { x: event.clientX, y: event.clientY }
+  attachBoostWindowListeners()
+  longPressTimer = setTimeout(() => {
+    longPressTimer = undefined
+    clearTimeout(tapTimer)
+    tapTimer = undefined
+    touchStart = null
+    lastTouchTapTime = 0
+    localBoostActive = true
+    suppressClickUntil = Date.now() + 450
+    emit('boost', true)
+  }, LONG_PRESS_DELAY_MS)
+}
+
+function onStagePointerMove(event: PointerEvent) {
+  if (!localBoostActive && longPressOrigin && event.pointerId === longPressPointerId) {
+    if (Math.hypot(event.clientX - longPressOrigin.x, event.clientY - longPressOrigin.y) > LONG_PRESS_MOVE_LIMIT_PX) {
+      endLongPress(false)
+    }
+  }
 }
 
 function onStagePointerUp(event: PointerEvent) {
+  activePointers.delete(event.pointerId)
+  if (longPressPointerId === event.pointerId || localBoostActive) {
+    const wasBoosting = endLongPress(true)
+    if (wasBoosting) return
+  }
+
   if (event.pointerType !== 'touch' || !touchStart) return
   const start = touchStart
   touchStart = null
@@ -779,8 +992,22 @@ function onStagePointerUp(event: PointerEvent) {
   }, 240)
 }
 
+function onStagePointerCancel(event: PointerEvent) {
+  activePointers.delete(event.pointerId)
+  if (longPressPointerId === event.pointerId || localBoostActive) {
+    endLongPress(true)
+  }
+  touchStart = null
+}
+
+function onStageContextMenu(event: MouseEvent) {
+  if (localBoostActive || longPressTimer !== undefined || props.boostActive) {
+    event.preventDefault()
+  }
+}
+
 function onStageClick() {
-  if (Date.now() - lastTouchTime < 450) return
+  if (Date.now() < suppressClickUntil || Date.now() - lastTouchTime < 450) return
   if (sidebar.value) {
     closeSidebar(false)
     return
@@ -790,7 +1017,7 @@ function onStageClick() {
 }
 
 function onStageDoubleClick() {
-  if (Date.now() - lastTouchTime < 450) return
+  if (Date.now() < suppressClickUntil || Date.now() - lastTouchTime < 450) return
   emit('fullscreen')
 }
 
@@ -875,6 +1102,12 @@ usePlayerShortcuts({
   },
   prevTrack: () => {
     if (props.canPrev) emit('prevTrack')
+  },
+  setBoost: (active) => {
+    if (active && (!playing.value || sidebar.value || props.desktopMini || props.covered || props.audioFocusMode)) {
+      return
+    }
+    emit('boost', active)
   },
 })
 
@@ -974,7 +1207,29 @@ watch([playing, sidebar, () => props.playbackBuffering, () => props.playbackErro
   if (showControls.value) scheduleHide()
 })
 
-watch(() => props.session.sessionId, () => cancelSeek())
+watch(
+  () => `${props.session.sessionId}::${props.session.videoId}::${props.session.partId}`,
+  () => {
+    cancelSeek()
+    endLongPress(false)
+    timelineHover.value = null
+    requestedVideoshotKey = ''
+    loadedSheets.value = {}
+    failedSheets.value = {}
+  },
+)
+
+watch(
+  [playing, sidebar, () => props.covered, () => props.desktopMini, () => props.audioFocusMode],
+  ([isPlaying, panelOpen, isCovered, isMini, isAudioFocus]) => {
+    if (!isPlaying || panelOpen || isCovered || isMini || isAudioFocus) {
+      const ended = endLongPress(false)
+      if (!ended && props.boostActive) {
+        emit('boost', false)
+      }
+    }
+  },
+)
 watch(() => props.playbackError, (error) => {
   if (error) cancelSeek()
 })
@@ -1056,11 +1311,13 @@ onMounted(() => {
   if (root.value) {
     const rect = root.value.getBoundingClientRect()
     containerHeight.value = rect.height
+    containerWidth.value = rect.width
     if (typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver((entries) => {
         const entry = entries[0]
         if (entry) {
           containerHeight.value = entry.contentRect.height
+          containerWidth.value = entry.contentRect.width
         }
       })
       resizeObserver.observe(root.value)
@@ -1082,6 +1339,8 @@ onBeforeUnmount(() => {
   clearTimeout(hideTimer)
   clearTimeout(tapTimer)
   clearTimeout(localToastTimer)
+  endLongPress(false)
+  activePointers.clear()
   clearSeekTimers()
   removeBack()
 })
@@ -1097,6 +1356,7 @@ onBeforeUnmount(() => {
       'is-desktop-mini': desktopMini,
       'has-split-panel': fullscreen && !!sidebar && !desktopMini && !useBottomSheet,
       'controls-hidden': !showControls,
+      'is-boosting': boostActive,
     }"
     :data-media-key="session.videoId"
     data-media-kind="player"
@@ -1115,7 +1375,11 @@ onBeforeUnmount(() => {
       ref="stageSurface"
       class="stage-surface"
       @pointerdown="onStagePointerDown"
+      @pointermove="onStagePointerMove"
       @pointerup="onStagePointerUp"
+      @pointercancel="onStagePointerCancel"
+      @lostpointercapture="onStagePointerCancel"
+      @contextmenu="onStageContextMenu"
       @click="onStageClick"
       @dblclick="onStageDoubleClick"
     >
@@ -1256,6 +1520,19 @@ onBeforeUnmount(() => {
     </div>
 
     <Transition name="fade">
+      <div
+        v-if="boostActive"
+        class="fast-forward-pill"
+        data-testid="boost-pill"
+        role="status"
+        aria-live="polite"
+      >
+        <span class="ff-chevrons" aria-hidden="true">▸▸</span>
+        <span>2.0× 快进中</span>
+      </div>
+    </Transition>
+
+    <Transition name="fade">
       <div v-if="activeHudToast" class="hud-toast" role="status" aria-live="polite">
         {{ activeHudToast }}
       </div>
@@ -1371,13 +1648,34 @@ onBeforeUnmount(() => {
         @pointerleave="onTimelinePointerLeave"
       >
         <div
-          v-if="chapterPreview"
-          class="timeline-chapter-preview"
-          data-testid="timeline-chapter-preview"
-          :style="chapterPreview.style"
+          v-if="scrubPreview"
+          class="timeline-scrub-preview"
+          :class="{ 'has-thumb': scrubPreview.thumbReady }"
+          data-testid="timeline-scrub-preview"
+          :style="scrubPreview.style"
           aria-hidden="true"
         >
-          {{ chapterPreview.timeLabel }} · {{ chapterPreview.title }}
+          <img
+            v-if="scrubPreview.preloadUrl"
+            class="scrub-sheet-preload"
+            :src="scrubPreview.preloadUrl"
+            alt=""
+            @load="markSheetLoaded(scrubPreview.preloadUrl)"
+            @error="markSheetFailed(scrubPreview.preloadUrl)"
+          />
+          <div v-if="scrubPreview.thumbReady && scrubPreview.tile" class="scrub-thumb-frame" data-testid="scrub-thumb-frame">
+            <img
+              class="scrub-thumb-sprite"
+              :src="scrubPreview.tile.sheetUrl"
+              :style="scrubPreview.spriteStyle"
+              alt=""
+              @error="markSheetFailed(scrubPreview.tile.sheetUrl)"
+            />
+          </div>
+          <span
+            class="scrub-preview-caption"
+            :data-testid="scrubPreview.chapterTitle ? 'timeline-chapter-preview' : 'timeline-time-preview'"
+          >{{ scrubPreview.caption }}</span>
         </div>
         <div class="timeline-track" aria-hidden="true">
           <div v-if="bufferedPercent > 0" class="timeline-buffered" />
@@ -2196,23 +2494,71 @@ onBeforeUnmount(() => {
   pointer-events: none;
 }
 
-.timeline-chapter-preview {
+.timeline-scrub-preview {
   position: absolute;
-  bottom: calc(100% + 0.35rem);
+  bottom: calc(100% + 0.4rem);
   z-index: 4;
-  max-width: min(14rem, 72%);
+  display: grid;
+  justify-items: center;
+  gap: 0.28rem;
+  max-width: min(14rem, 78%);
   padding: 0.2rem 0.55rem;
   border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 0.25rem;
-  background: rgba(14, 14, 14, 0.86);
+  background: rgba(14, 14, 14, 0.88);
   color: #f5f5f5;
   font-size: 0.74rem;
   font-variant-numeric: tabular-nums;
   line-height: 1.35;
+  pointer-events: none;
+}
+
+.timeline-scrub-preview.has-thumb {
+  padding: 0.25rem;
+  max-width: none;
+}
+
+.scrub-sheet-preload {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.scrub-thumb-frame {
+  position: relative;
+  width: 160px;
+  height: 90px;
+  overflow: hidden;
+  border-radius: 0.2rem;
+  background: #0a0a0a;
+}
+
+.scrub-thumb-sprite {
+  display: block;
+  max-width: none;
+  height: auto;
+  will-change: transform;
+}
+
+.scrub-preview-caption {
+  max-width: 10rem;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  pointer-events: none;
+  padding: 0 0.25rem;
+}
+
+@media (max-width: 600px) {
+  .scrub-thumb-frame {
+    width: 128px;
+    height: 72px;
+  }
+
+  .scrub-preview-caption {
+    max-width: 8rem;
+  }
 }
 
 .timeline-loop-range {
@@ -2413,6 +2759,50 @@ onBeforeUnmount(() => {
   width: 1.5rem;
   height: 1.5rem;
   transform: translateX(1px);
+}
+
+.player-page.is-boosting .overlay-top,
+.player-page.is-boosting .hud-toast {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.fast-forward-pill {
+  position: absolute;
+  top: max(0.85rem, env(safe-area-inset-top));
+  left: 50%;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  transform: translateX(-50%);
+  padding: 0.32rem 0.75rem;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+  background: rgba(14, 14, 14, 0.84);
+  color: #f5f5f5;
+  font-size: 0.78rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.ff-chevrons {
+  letter-spacing: -0.05em;
+  animation: ff-pulse 0.9s ease-in-out infinite;
+}
+
+@keyframes ff-pulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ff-chevrons {
+    animation: none;
+    opacity: 0.9;
+  }
 }
 
 .hud-toast {

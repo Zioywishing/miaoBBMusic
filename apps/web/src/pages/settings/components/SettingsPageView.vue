@@ -6,7 +6,7 @@ import { UiAccordion, UiButton, UiSelect, UiSkeleton, UiSwitch } from '@/compone
 import { SHORTCUT_GROUPS } from '@/pages/player/hooks/usePlayerShortcuts'
 import type { StorageRowView } from '@/pages/settings/types'
 import type { DiagnosticsSummary, FeatureSwitchKey, MobileNavPosition, PreferredAudioQuality, PreferredVideoQuality, ThemeMode } from '@/types/app'
-import { formatInstalledPluginsLine, formatLocalDataOverview, formatPlatformLabel } from '@/utils/diagnostics'
+import { formatAppDisplayName, formatInstalledPluginsLine, formatLocalDataOverview, formatPlatformLabel } from '@/utils/diagnostics'
 
 const THEME_OPTIONS: ReadonlyArray<{ value: ThemeMode; label: string }> = [
   { value: 'system', label: '跟随系统' },
@@ -574,7 +574,7 @@ defineExpose({ scrollToDiagnostics })
               <dl class="diag-list">
                 <div class="diag-item">
                   <dt>应用版本</dt>
-                  <dd>{{ diagnosticsSummary.appName }} v{{ diagnosticsSummary.appVersion }}</dd>
+                  <dd>{{ formatAppDisplayName(diagnosticsSummary.appName) }} v{{ diagnosticsSummary.appVersion }}</dd>
                 </div>
                 <div class="diag-item">
                   <dt>运行平台</dt>

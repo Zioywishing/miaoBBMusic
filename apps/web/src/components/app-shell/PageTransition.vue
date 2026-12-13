@@ -28,6 +28,8 @@ function beforeEnter(element: Element) {
   const opacity = page.dataset.pagePath === paintedPath ? '1' : startingOpacity.get(page) ?? (leaves.has(page) ? getComputedStyle(page).opacity || page.style.opacity || '1' : '0')
   startingOpacity.set(page, opacity)
   leaves.delete(page)
+  const savedTop = Number(page.dataset.savedScrollTop)
+  if (Number.isFinite(savedTop) && savedTop >= 0) page.scrollTop = savedTop
   page.style.opacity = opacity
   page.style.zIndex = '2'
   page.inert = true
@@ -65,28 +67,52 @@ function enter(element: Element, done: () => void) {
     const easing = style.getPropertyValue('--motion-easing').trim() || 'ease'
     if (!duration || typeof page.animate !== 'function') { complete(); return }
     page.inert = false
+    const savedTop = Number(page.dataset.savedScrollTop)
+    if (Number.isFinite(savedTop) && savedTop >= 0 && page.scrollTop !== savedTop) {
+      page.scrollTop = savedTop
+    }
     const returning = page.dataset.pagePath === paintedPath
-    if (returning) page.style.zIndex = '1'
     const previous = [...leaves.keys()].at(-1)
-    if (previous && !returning) media = mediaTransition(previous, page, { duration: duration * 2, easing, fill: 'both' })
-    const total = media ? duration * 2 : duration
     const depth = Number(page.dataset.pageDepth ?? 0) - Number(previous?.dataset.pageDepth ?? 0)
+    const isBack = depth < 0
+    if (returning || isBack) page.style.zIndex = '1'
+    if (previous && !returning) media = mediaTransition(previous, page, { duration: duration * 2, easing: 'cubic-bezier(0.22, 1, 0.36, 1)', fill: 'both' })
+    const total = media ? duration * 2 : duration
     const direction = depth ? Math.sign(depth) : Math.sign(Number(page.dataset.pageOrder ?? 0) - Number(previous?.dataset.pageOrder ?? 0)) || 1
     const body = page.querySelector<HTMLElement>('.page-body')
-    if (body && !returning && !page.classList.contains('is-immersive')) effects.push(body.animate([
-      { opacity: 0, transform: media ? `translateY(${direction * 10}px)` : `translateX(${direction * 18}px)` },
-      { opacity: 1, transform: 'none' },
-    ], { duration: total, easing, fill: 'both' }))
-    for (const previous of leaves.keys()) {
-      if (returning) previous.style.zIndex = '2'
-      if (returning || previous.classList.contains('is-immersive')) exitAnimations.set(previous, previous.animate([{ opacity: getComputedStyle(previous).opacity }, { opacity: 0 }], { duration, easing, fill: 'forwards' }))
-      const previousBody = previous.querySelector<HTMLElement>('.page-body')
-      if (previousBody && !previous.classList.contains('is-immersive')) effects.push(previousBody.animate([
-        { opacity: 1, transform: 'none' },
-        { opacity: 0, transform: media ? `translateY(${-direction * 6}px)` : `translateX(${-direction * 12}px)` },
-      ], { duration: total, easing, fill: 'both' }))
+    if (body && !returning && !page.classList.contains('is-immersive')) {
+      if (media) {
+        if (!isBack) {
+          effects.push(body.animate([{ opacity: 0, transform: 'none' }, { opacity: 1, transform: 'none' }], { duration: total, easing, fill: 'both' }))
+        }
+      } else {
+        effects.push(body.animate([
+          { opacity: 0, transform: `translateX(${direction * 18}px)` },
+          { opacity: 1, transform: 'none' },
+        ], { duration: total, easing, fill: 'both' }))
+      }
     }
-    animation = page.animate([{ opacity: startingOpacity.get(page) ?? '0' }, { opacity: 1, offset: media ? .65 : 1 }, { opacity: 1 }], { duration: total, easing, fill: 'forwards' })
+    for (const outgoing of leaves.keys()) {
+      if (returning || isBack) outgoing.style.zIndex = '2'
+      if (returning || isBack || outgoing.classList.contains('is-immersive')) {
+        exitAnimations.set(outgoing, outgoing.animate([{ opacity: getComputedStyle(outgoing).opacity }, { opacity: 0 }], { duration: media ? total : duration, easing, fill: 'forwards' }))
+      }
+      const previousBody = outgoing.querySelector<HTMLElement>('.page-body')
+      if (previousBody && !outgoing.classList.contains('is-immersive')) {
+        effects.push(previousBody.animate(
+          media
+            ? [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'none' }]
+            : [{ opacity: 1, transform: 'none' }, { opacity: 0, transform: `translateX(${-direction * 12}px)` }],
+          { duration: total, easing, fill: 'both' },
+        ))
+      }
+    }
+    if (isBack) {
+      page.style.opacity = '1'
+      animation = page.animate([{ opacity: 1 }, { opacity: 1 }], { duration: total, easing, fill: 'forwards' })
+    } else {
+      animation = page.animate([{ opacity: startingOpacity.get(page) ?? '0' }, { opacity: 1, offset: media ? .65 : 1 }, { opacity: 1 }], { duration: total, easing, fill: 'forwards' })
+    }
     startingOpacity.delete(page)
     animation.onfinish = complete
   }

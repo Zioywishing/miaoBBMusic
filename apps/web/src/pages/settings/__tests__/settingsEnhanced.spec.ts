@@ -233,7 +233,7 @@ describe('Enhanced Settings (Sprint 3.5 4-Group User-Control Hub)', () => {
 
     await page.actions.copyDiagnostics()
     expect(writeText).toHaveBeenCalledTimes(1)
-    expect(writeText.mock.calls[0]![0]).toContain('MiaoMusic v1.0.0')
+    expect(writeText.mock.calls[0]![0]).toContain('MiaoBili v1.0.0')
     expect(page.vm.value.diagnosticsCopyState).toBe('copied')
 
     const wrapper = mount(SettingsPageView, {
@@ -250,7 +250,7 @@ describe('Enhanced Settings (Sprint 3.5 4-Group User-Control Hub)', () => {
       },
     })
     expect(wrapper.find('[data-testid="settings-diagnostics-section"]').exists()).toBe(true)
-    expect(wrapper.text()).toContain('MiaoMusic v1.0.0')
+    expect(wrapper.text()).toContain('MiaoBili v1.0.0')
     expect(wrapper.text()).toContain('已复制脱敏摘要')
     wrapper.unmount()
   })

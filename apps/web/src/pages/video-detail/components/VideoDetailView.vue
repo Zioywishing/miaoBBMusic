@@ -21,13 +21,13 @@ import type { MediaPreview } from '@/stores/media'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { useSubtitlesStore, type SubtitleLoopRange } from '@/stores/subtitles'
-import type { VideoCardModel, VideoRelationModel, VideoSeasonEpisodeModel, VideoStatsModel } from '@/types/app'
+import type { VideoCardModel, VideoRelationModel, VideoSeasonEpisodeModel, VideoStatsModel, VideoTag } from '@/types/app'
 import { usePlayerStore } from '@/stores/player'
 import type { QueueItem } from '@/types/queue'
 import type { VideoChapter } from '@/types/subtitles'
 
 type MobileTabId = 'info' | 'comments' | 'queue' | 'subtitles'
-type DesktopSideTabId = 'browse' | 'subtitles'
+type DesktopSideTabId = 'comments' | 'browse' | 'subtitles'
 
 const props = withDefaults(
   defineProps<{
@@ -48,6 +48,7 @@ const props = withDefaults(
     alreadyFavorite: boolean
     related: VideoCardModel[]
     relatedStatus: 'loading' | 'ready' | 'error'
+    tags?: VideoTag[]
     resumePositionMs?: number | null
     resumeLabel?: string
     activePartId?: string
@@ -62,6 +63,7 @@ const props = withDefaults(
     message: '',
     localCheckedIds: () => [],
     selectedFavoriteNodeId: '',
+    tags: () => [],
     resumePositionMs: null,
     resumeLabel: '',
     activePartId: '',
@@ -89,6 +91,8 @@ const emit = defineEmits<{
   openQueueItem: [item: QueueItem, index: number]
   selectSeasonEpisode: [episode: VideoSeasonEpisodeModel]
   openSpace: [mid: string]
+  requestTags: []
+  searchTag: [tagName: string]
   relationChange: [relation: VideoRelationModel, stats: VideoStatsModel | null]
 }>()
 
@@ -101,7 +105,9 @@ const playerStore = usePlayerStore()
 const mediaEntryRef = ref<HTMLElement | null>(null)
 const stageHostRef = ref<HTMLElement | null>(null)
 const mobileTab = ref<MobileTabId>('info')
-const desktopSideTab = ref<DesktopSideTabId>('browse')
+const desktopSideTab = ref<DesktopSideTabId>('comments')
+const descriptionOpen = ref(false)
+const tagsRequestedForVideo = ref(false)
 
 const mediaQuery =
   typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -142,7 +148,9 @@ watch(
   () => props.videoId,
   () => {
     mobileTab.value = 'info'
-    desktopSideTab.value = 'browse'
+    desktopSideTab.value = resolveDefaultDesktopTab()
+    descriptionOpen.value = false
+    tagsRequestedForVideo.value = false
   },
 )
 
@@ -208,6 +216,31 @@ function handleDescriptionVideoRef(targetVideoId: string) {
   emit('openVideoRef', id)
 }
 
+const visibleTags = computed<VideoTag[]>(() => {
+  const seen = new Set<string>()
+  const result: VideoTag[] = []
+  for (const tag of props.tags ?? []) {
+    const name = tag?.tagName?.trim() ?? ''
+    if (!name) continue
+    const key = name.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    result.push({ tagId: tag.tagId, tagName: name })
+    if (result.length >= 12) break
+  }
+  return result
+})
+
+const hasDescriptionAccordion = computed(() => Boolean(props.detail))
+
+function handleDescriptionToggle(open: boolean) {
+  descriptionOpen.value = Boolean(open)
+  if (descriptionOpen.value && !tagsRequestedForVideo.value) {
+    tagsRequestedForVideo.value = true
+    emit('requestTags')
+  }
+}
+
 const isMultipart = computed(() => (props.detail?.parts.length ?? 0) > 1)
 const activePartNumber = computed(() => {
   const parts = props.detail?.parts ?? []
@@ -222,13 +255,20 @@ const hasPartsOrQueue = computed(
   () => hasChapters.value || hasSeason.value || isMultipart.value || queueStore.items.length > 0,
 )
 const hasDesktopBrowseContent = computed(() => showRelated.value || hasPartsOrQueue.value)
-const hasDesktopSide = computed(() => showSubtitles.value || hasDesktopBrowseContent.value)
+const hasDesktopSide = computed(
+  () => showComments.value || showSubtitles.value || hasDesktopBrowseContent.value,
+)
 const isZenDesktop = computed(() => isDesktop.value && !hasDesktopSide.value)
-const showDesktopSideTabs = computed(() => showSubtitles.value && hasDesktopBrowseContent.value)
 
 const commentTotal = computed(
   () => commentsStore.byVideo[props.videoId]?.total ?? props.detail?.stats?.reply ?? 0,
 )
+
+function resolveDefaultDesktopTab(): DesktopSideTabId {
+  if (showComments.value) return 'comments'
+  if (hasDesktopBrowseContent.value) return 'browse'
+  return 'subtitles'
+}
 
 const queueTabLabel = computed(() => {
   if (hasChapters.value && !hasSeason.value && !isMultipart.value) return '章节'
@@ -273,13 +313,41 @@ watch(
   { immediate: true },
 )
 
+const desktopSideTabs = computed<
+  Array<{ value: DesktopSideTabId; label: string; countLabel?: string; dot?: boolean }>
+>(() => {
+  const tabs: Array<{ value: DesktopSideTabId; label: string; countLabel?: string; dot?: boolean }> = []
+  if (showComments.value) {
+    tabs.push({
+      value: 'comments',
+      label: '评论',
+      countLabel: commentTotal.value > 0 ? formatCompactTabCount(commentTotal.value) : '',
+    })
+  }
+  if (hasDesktopBrowseContent.value) {
+    tabs.push({
+      value: 'browse',
+      label: hasPartsOrQueue.value ? '相关与选集' : '相关',
+    })
+  }
+  if (showSubtitles.value) {
+    tabs.push({
+      value: 'subtitles',
+      label: '字幕',
+      dot: hasSubtitleTracks.value,
+    })
+  }
+  return tabs
+})
+
+const showDesktopSideTabs = computed(() => desktopSideTabs.value.length > 1)
+
 watch(
-  [showSubtitles, hasDesktopBrowseContent] as const,
-  ([subtitles, browse]) => {
-    if (!subtitles) {
-      desktopSideTab.value = 'browse'
-    } else if (!browse) {
-      desktopSideTab.value = 'subtitles'
+  desktopSideTabs,
+  (tabs) => {
+    if (tabs.length === 0) return
+    if (!tabs.some((tab) => tab.value === desktopSideTab.value)) {
+      desktopSideTab.value = tabs[0]!.value
     }
   },
   { immediate: true },
@@ -335,7 +403,7 @@ function handleTimestampSeek(ms: number) {
             v-if="presentation"
             class="cover"
             presentation="detail"
-            :media-key="presentation.videoId"
+            media-key=""
             :src="presentation.coverUrl"
             :alt="presentation.title"
             :aria-busy="!!playPending"
@@ -413,42 +481,60 @@ function handleTimestampSeek(ms: number) {
 
         <template v-if="isDesktop">
           <UiSkeleton v-if="status === 'loading'" class="detail-content-skeleton" :lines="4" />
-          <UiAccordion v-else-if="detail?.description" class="description" label="简介">
-            <p class="description-body" data-testid="description-body">
-              <template v-for="(seg, idx) in descriptionSegments" :key="idx">
+          <UiAccordion
+            v-else-if="hasDescriptionAccordion"
+            class="description"
+            label="简介"
+            :open="descriptionOpen"
+            @toggle="handleDescriptionToggle"
+          >
+            <div class="description-panel">
+              <p v-if="detail?.description" class="description-body" data-testid="description-body">
+                <template v-for="(seg, idx) in descriptionSegments" :key="idx">
+                  <button
+                    v-if="seg.type === 'timestamp'"
+                    type="button"
+                    class="rich-inline-btn is-timestamp"
+                    :aria-label="`跳转到 ${seg.text}`"
+                    @click="handleTimestampSeek(seg.ms)"
+                  >{{ seg.text }}</button>
+                  <button
+                    v-else-if="seg.type === 'videoRef'"
+                    type="button"
+                    class="rich-inline-btn is-video-ref"
+                    :aria-label="`打开视频 ${seg.videoId}`"
+                    @click="handleDescriptionVideoRef(seg.videoId)"
+                  >{{ seg.text }}</button>
+                  <a
+                    v-else-if="seg.type === 'link'"
+                    class="rich-inline-link"
+                    :href="seg.href"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >{{ seg.text }}</a>
+                  <template v-else>{{ seg.text }}</template>
+                </template>
+              </p>
+              <div
+                v-if="descriptionOpen && visibleTags.length > 0"
+                class="video-tags"
+                :class="{ 'is-solo': !detail?.description }"
+                data-testid="video-tags"
+              >
                 <button
-                  v-if="seg.type === 'timestamp'"
+                  v-for="tag in visibleTags"
+                  :key="`${tag.tagId}-${tag.tagName}`"
                   type="button"
-                  class="rich-inline-btn is-timestamp"
-                  :aria-label="`跳转到 ${seg.text}`"
-                  @click="handleTimestampSeek(seg.ms)"
-                >{{ seg.text }}</button>
-                <button
-                  v-else-if="seg.type === 'videoRef'"
-                  type="button"
-                  class="rich-inline-btn is-video-ref"
-                  :aria-label="`打开视频 ${seg.videoId}`"
-                  @click="handleDescriptionVideoRef(seg.videoId)"
-                >{{ seg.text }}</button>
-                <a
-                  v-else-if="seg.type === 'link'"
-                  class="rich-inline-link"
-                  :href="seg.href"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >{{ seg.text }}</a>
-                <template v-else>{{ seg.text }}</template>
-              </template>
-            </p>
+                  class="video-tag-link"
+                  :aria-label="`搜索标签 ${tag.tagName}`"
+                  @click="emit('searchTag', tag.tagName)"
+                >
+                  <span class="video-tag-hash" aria-hidden="true">#</span>
+                  <span class="video-tag-text">{{ tag.tagName }}</span>
+                </button>
+              </div>
+            </div>
           </UiAccordion>
-
-          <CommentSection
-            v-if="showComments"
-            :video-id="videoId"
-            :aid="detail?.aid ?? null"
-            :author-mid="detail?.authorId ?? null"
-            @seek="handleTimestampSeek"
-          />
         </template>
 
         <div v-else class="mobile-tabs">
@@ -476,33 +562,59 @@ function handleTimestampSeek(ms: number) {
 
           <div v-if="mobileTab === 'info'" class="mobile-tab-panel">
             <UiSkeleton v-if="status === 'loading'" class="detail-content-skeleton" :lines="3" />
-            <UiAccordion v-else-if="detail?.description" class="description" label="简介">
-              <p class="description-body" data-testid="description-body">
-                <template v-for="(seg, idx) in descriptionSegments" :key="idx">
+            <UiAccordion
+              v-else-if="hasDescriptionAccordion"
+              class="description"
+              label="简介"
+              :open="descriptionOpen"
+              @toggle="handleDescriptionToggle"
+            >
+              <div class="description-panel">
+                <p v-if="detail?.description" class="description-body" data-testid="description-body">
+                  <template v-for="(seg, idx) in descriptionSegments" :key="idx">
+                    <button
+                      v-if="seg.type === 'timestamp'"
+                      type="button"
+                      class="rich-inline-btn is-timestamp"
+                      :aria-label="`跳转到 ${seg.text}`"
+                      @click="handleTimestampSeek(seg.ms)"
+                    >{{ seg.text }}</button>
+                    <button
+                      v-else-if="seg.type === 'videoRef'"
+                      type="button"
+                      class="rich-inline-btn is-video-ref"
+                      :aria-label="`打开视频 ${seg.videoId}`"
+                      @click="handleDescriptionVideoRef(seg.videoId)"
+                    >{{ seg.text }}</button>
+                    <a
+                      v-else-if="seg.type === 'link'"
+                      class="rich-inline-link"
+                      :href="seg.href"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >{{ seg.text }}</a>
+                    <template v-else>{{ seg.text }}</template>
+                  </template>
+                </p>
+                <div
+                  v-if="descriptionOpen && visibleTags.length > 0"
+                  class="video-tags"
+                  :class="{ 'is-solo': !detail?.description }"
+                  data-testid="video-tags"
+                >
                   <button
-                    v-if="seg.type === 'timestamp'"
+                    v-for="tag in visibleTags"
+                    :key="`${tag.tagId}-${tag.tagName}`"
                     type="button"
-                    class="rich-inline-btn is-timestamp"
-                    :aria-label="`跳转到 ${seg.text}`"
-                    @click="handleTimestampSeek(seg.ms)"
-                  >{{ seg.text }}</button>
-                  <button
-                    v-else-if="seg.type === 'videoRef'"
-                    type="button"
-                    class="rich-inline-btn is-video-ref"
-                    :aria-label="`打开视频 ${seg.videoId}`"
-                    @click="handleDescriptionVideoRef(seg.videoId)"
-                  >{{ seg.text }}</button>
-                  <a
-                    v-else-if="seg.type === 'link'"
-                    class="rich-inline-link"
-                    :href="seg.href"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >{{ seg.text }}</a>
-                  <template v-else>{{ seg.text }}</template>
-                </template>
-              </p>
+                    class="video-tag-link"
+                    :aria-label="`搜索标签 ${tag.tagName}`"
+                    @click="emit('searchTag', tag.tagName)"
+                  >
+                    <span class="video-tag-hash" aria-hidden="true">#</span>
+                    <span class="video-tag-text">{{ tag.tagName }}</span>
+                  </button>
+                </div>
+              </div>
             </UiAccordion>
 
             <RelatedVideosList
@@ -566,7 +678,7 @@ function handleTimestampSeek(ms: number) {
       <aside
         v-if="isDesktop && hasDesktopSide"
         class="watch-side"
-        aria-label="播放列表、相关推荐与字幕"
+        aria-label="评论、播放列表、相关推荐与字幕"
       >
         <div
           v-if="showDesktopSideTabs"
@@ -575,72 +687,75 @@ function handleTimestampSeek(ms: number) {
           aria-label="右侧栏切换"
         >
           <button
+            v-for="tab in desktopSideTabs"
+            :key="tab.value"
             type="button"
             role="tab"
             class="side-tab"
-            :class="{ 'is-active': desktopSideTab === 'browse' }"
-            :aria-selected="desktopSideTab === 'browse'"
-            @click="desktopSideTab = 'browse'"
+            :class="{ 'is-active': desktopSideTab === tab.value }"
+            :aria-selected="desktopSideTab === tab.value"
+            @click="desktopSideTab = tab.value"
           >
-            相关与选集
-          </button>
-          <button
-            type="button"
-            role="tab"
-            class="side-tab"
-            :class="{ 'is-active': desktopSideTab === 'subtitles' }"
-            :aria-selected="desktopSideTab === 'subtitles'"
-            @click="desktopSideTab = 'subtitles'"
-          >
-            <span>字幕</span>
-            <span v-if="hasSubtitleTracks" class="tab-dot" aria-hidden="true" />
+            <span>{{ tab.label }}</span>
+            <span v-if="tab.countLabel" class="tab-count">{{ tab.countLabel }}</span>
+            <span v-if="tab.dot" class="tab-dot" aria-hidden="true" />
           </button>
         </div>
 
-        <template v-if="desktopSideTab === 'browse' && hasDesktopBrowseContent">
-          <WatchQueuePanel
-            v-if="detail && hasPartsOrQueue"
+        <div class="watch-side-scroll" data-testid="watch-side-scroll">
+          <CommentSection
+            v-if="desktopSideTab === 'comments' && showComments"
             :video-id="videoId"
-            :parts="detail.parts"
-            :season="detail.season ?? null"
-            :chapters="activeChapters"
-            :show-video-chapters="showVideoChapters"
-            :position-ms="activeWatchPositionMs"
-            :duration-ms="activeWatchDurationMs"
-            :active-loop="subtitlesStore.activeLoopRange"
-            :author-name="detail.authorName"
-            :video-title="detail.title"
-            :cover-url="detail.coverUrl"
-            :active-part-id="activePartId"
-            :play-pending="playPending"
-            @play-part="emit('play', $event)"
-            @open-queue-item="(item, index) => emit('openQueueItem', item, index)"
-            @select-season-episode="emit('selectSeasonEpisode', $event)"
+            :aid="detail?.aid ?? null"
+            :author-mid="detail?.authorId ?? null"
             @seek="handleTimestampSeek"
-            @toggle-chapter-loop="handleToggleChapterLoop"
           />
 
-          <RelatedVideosList
-            v-if="showRelated"
-            :items="related"
-            :status="relatedStatus"
-            @retry="emit('retryRelated')"
-            @open-video="emit('openVideo', $event)"
-            @open-space="emit('openSpace', $event)"
-          />
-        </template>
+          <template v-else-if="desktopSideTab === 'browse' && hasDesktopBrowseContent">
+            <WatchQueuePanel
+              v-if="detail && hasPartsOrQueue"
+              :video-id="videoId"
+              :parts="detail.parts"
+              :season="detail.season ?? null"
+              :chapters="activeChapters"
+              :show-video-chapters="showVideoChapters"
+              :position-ms="activeWatchPositionMs"
+              :duration-ms="activeWatchDurationMs"
+              :active-loop="subtitlesStore.activeLoopRange"
+              :author-name="detail.authorName"
+              :video-title="detail.title"
+              :cover-url="detail.coverUrl"
+              :active-part-id="activePartId"
+              :play-pending="playPending"
+              @play-part="emit('play', $event)"
+              @open-queue-item="(item, index) => emit('openQueueItem', item, index)"
+              @select-season-episode="emit('selectSeasonEpisode', $event)"
+              @seek="handleTimestampSeek"
+              @toggle-chapter-loop="handleToggleChapterLoop"
+            />
 
-        <SubtitleLyricsPanel
-          v-else-if="showSubtitles"
-          :video-id="videoId"
-          :bvid="detail?.bvid"
-          :aid="detail?.aid ?? null"
-          :part-id="activePartId"
-          :video-title="detail?.title ?? ''"
-          :author-name="detail?.authorName ?? ''"
-          @seek="handleTimestampSeek"
-          @loop-line="emit('loopLine', $event)"
-        />
+            <RelatedVideosList
+              v-if="showRelated"
+              :items="related"
+              :status="relatedStatus"
+              @retry="emit('retryRelated')"
+              @open-video="emit('openVideo', $event)"
+              @open-space="emit('openSpace', $event)"
+            />
+          </template>
+
+          <SubtitleLyricsPanel
+            v-else-if="showSubtitles"
+            :video-id="videoId"
+            :bvid="detail?.bvid"
+            :aid="detail?.aid ?? null"
+            :part-id="activePartId"
+            :video-title="detail?.title ?? ''"
+            :author-name="detail?.authorName ?? ''"
+            @seek="handleTimestampSeek"
+            @loop-line="emit('loopLine', $event)"
+          />
+        </div>
       </aside>
     </div>
 
@@ -684,8 +799,8 @@ function handleTimestampSeek(ms: number) {
 
 .watch-grid.is-desktop {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 22rem;
-  gap: 2rem;
+  grid-template-columns: minmax(0, 1fr) clamp(20rem, 30vw, 24rem);
+  gap: clamp(1.25rem, 2vw, 2rem);
   align-items: start;
 }
 
@@ -706,14 +821,37 @@ function handleTimestampSeek(ms: number) {
 }
 
 .watch-side {
+  position: sticky;
+  top: 0;
+  align-self: start;
   min-width: 0;
-  display: grid;
+  max-height: calc(100svh - var(--bar-height, 3.25rem) - 2.5rem);
+  display: flex;
+  flex-direction: column;
+  gap: .75rem;
+  overflow: hidden;
+}
+
+.watch-side-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: .25rem;
+  display: flex;
+  flex-direction: column;
   gap: 1.25rem;
+}
+
+.watch-side-scroll > :deep(.comment-section),
+.mobile-tab-panel > :deep(.comment-section) {
+  margin-top: 0;
 }
 
 .side-tab-bar {
   display: flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 1.35rem;
   border-bottom: 1px solid var(--line);
 }
@@ -768,13 +906,15 @@ function handleTimestampSeek(ms: number) {
 }
 
 .media-entry {
-  position: relative;
+  position: sticky;
+  top: 0;
+  z-index: 20;
   display: flow-root;
   width: 100%;
   aspect-ratio: 16 / 9;
   overflow: clip;
   border-radius: .25rem;
-  background: var(--soft);
+  background: var(--surface);
 }
 
 .media-entry > :deep(.ui-skeleton) {
@@ -1005,8 +1145,107 @@ function handleTimestampSeek(ms: number) {
   outline-offset: 2px;
 }
 
+.description-panel {
+  display: block;
+  min-width: 0;
+}
+
+.video-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .15rem .9rem;
+  margin-top: .85rem;
+  padding-top: .55rem;
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+
+.video-tags.is-solo {
+  margin-top: .4rem;
+  padding-top: 0;
+  border-top: 0;
+}
+
+.video-tag-link {
+  display: inline-flex;
+  align-items: center;
+  gap: .15rem;
+  max-width: 100%;
+  min-height: 2.5rem;
+  padding: .25rem .15rem;
+  border: 0;
+  border-radius: .18rem;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: .78rem;
+  font-weight: 450;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+  transition: color var(--motion-duration) var(--motion-easing),
+    background var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing);
+}
+
+.video-tag-hash {
+  opacity: .65;
+  flex-shrink: 0;
+}
+
+.video-tag-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.video-tag-link:hover {
+  color: var(--ink);
+  background: transparent;
+}
+
+.video-tag-link:hover .video-tag-text {
+  text-decoration: underline;
+  text-decoration-color: var(--ink);
+  text-underline-offset: .22em;
+}
+
+.video-tag-link:active {
+  background: var(--soft);
+  color: var(--ink);
+  opacity: .76;
+}
+
+.video-tag-link:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+@media (max-width: 999px) {
+  .detail-topbar {
+    padding-top: .35rem;
+    margin-bottom: .35rem;
+  }
+
+  .back {
+    margin: 0;
+  }
+
+  .media-entry {
+    max-height: 44svh;
+    border-radius: 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .cover {
+    border-radius: 0;
+  }
+}
+
 @media (max-width: 600px), (pointer: coarse) {
-  .description-body {
+  .description .description-body {
     line-height: 2.05;
   }
 
@@ -1120,6 +1359,15 @@ function handleTimestampSeek(ms: number) {
 @media (max-width: 600px) {
   .video-title {
     font-size: 1.05rem;
+  }
+
+  .video-tags {
+    gap: .1rem .75rem;
+  }
+
+  .video-tag-link {
+    min-height: 2.75rem;
+    padding: .3rem .2rem;
   }
 
   .resume-btn,

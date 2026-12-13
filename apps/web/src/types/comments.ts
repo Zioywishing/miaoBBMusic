@@ -1,6 +1,12 @@
 export type CommentSort = 'hot' | 'time'
 
-export type CommentEmoteMap = Record<string, { text: string; url: string }>
+export interface CommentEmote {
+  text: string
+  url: string
+  size?: 1 | 2
+}
+
+export type CommentEmoteMap = Record<string, CommentEmote>
 
 export interface CommentModel {
   rpid: number
@@ -17,6 +23,7 @@ export interface CommentModel {
   pictures: string[]
   likeCount: number
   liked: boolean
+  upLiked?: boolean
   replyCount: number
   ctime: number
   location: string | null

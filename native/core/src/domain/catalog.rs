@@ -94,13 +94,19 @@ pub struct FeedPage {
     pub chart_label: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+fn default_emote_size() -> u8 {
+    1
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommentEmote {
     pub text: String,
     pub url: String,
+    #[serde(default = "default_emote_size")]
+    pub size: u8,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommentItem {
     pub rpid: u64,
     pub root: u64,
@@ -116,6 +122,8 @@ pub struct CommentItem {
     pub pictures: Vec<String>,
     pub like_count: u64,
     pub liked: bool,
+    #[serde(default)]
+    pub up_liked: bool,
     pub reply_count: u64,
     pub ctime: u64,
     pub location: Option<String>,
@@ -416,4 +424,23 @@ pub struct CloudHistoryPage {
     pub max: u64,
     pub view_at: u64,
     pub has_more: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoShotData {
+    pub available: bool,
+    pub img_x_len: u32,
+    pub img_y_len: u32,
+    pub img_x_size: u32,
+    pub img_y_size: u32,
+    pub images: Vec<String>,
+    pub index: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoTag {
+    pub tag_id: u64,
+    pub tag_name: String,
 }

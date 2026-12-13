@@ -134,13 +134,22 @@ impl NativeHost {
         let quality=payload["quality"].as_u64().unwrap_or(80) as u32;
         let audio_quality=payload["audioQuality"].as_u64().map(|v|v as u32);
         let allow_flac=payload["allowFlac"].as_bool().unwrap_or(true);
-        let streams=self.source.playback_sources_with_options(video_id,part_id,quality,audio_quality,allow_flac).await?;
+        let allow_hevc=payload.get("allowHevc").or_else(||payload.get("allow_hevc")).and_then(Value::as_bool).unwrap_or(true);
+        let streams=self.source.playback_sources_with_codecs(video_id,part_id,quality,audio_quality,allow_flac,allow_hevc).await?;
         let cached=self.state.lock().expect("state lock poisoned").videos.get(video_id).cloned();
         let detail=match cached {Some(detail)=>detail,None=>self.source.detail(video_id).await?};
         let duration=detail.parts.iter().find(|p|p.cid.to_string()==part_id).map(|p|p.duration_ms).unwrap_or(detail.summary.duration_ms);
         let register=|stream:crate::source::PlayableStream| {
-            match stream.bytes {Some(bytes)=>self.gateway.register_bytes(bytes,&stream.content_type),None=>self.gateway.register_remote(&stream.url,&stream.content_type,stream.cookie_header.as_deref())}
-                .map_err(|e|HostError::Media(e.to_string()))
+            match stream.bytes {
+                Some(bytes)=>self.gateway.register_bytes(bytes,&stream.content_type),
+                None=>{
+                    let mut urls=Vec::with_capacity(1+stream.backup_urls.len());
+                    urls.push(stream.url);
+                    urls.extend(stream.backup_urls);
+                    self.gateway.register_remote_with_fallbacks(&urls,&stream.content_type,stream.cookie_header.as_deref())
+                }
+            }
+            .map_err(|e|HostError::Media(e.to_string()))
         };
         let descriptor=|stream:&crate::source::PlayableStream|json!({"path":reqwest::Url::parse(&stream.url).ok().map(|url|url.path().to_owned()),"codecIdentity":"source-path","verification":"unverified"});
         let upstream=json!({"video":descriptor(&streams.video),"audio":streams.audio.as_ref().map(&descriptor)});
@@ -225,7 +234,7 @@ impl NativeHost {
                 "capabilities": [
                     "auth", "search", "favorites", "settings", "plugins",
                     "web-media-pipeline", "feed", "comments", "danmaku", "space", "history",
-                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics"
+                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags"
                 ],
             })),
             "app.getBootstrapSnapshot" => self.bootstrap(),
@@ -247,6 +256,8 @@ impl NativeHost {
             "video.related" => self.video_related(&payload).await,
             "video.interact" => self.video_interact(&payload).await,
             "video.chapters" => self.video_chapters(&payload).await,
+            "video.videoshot" => self.video_videoshot(&payload).await,
+            "video.tags" => self.video_tags(&payload).await,
             "comments.list" => self.comments_list(&payload).await,
             "comments.replies" => self.comments_replies(&payload).await,
             "comments.post" => self.comments_post(&payload).await,
@@ -881,6 +892,50 @@ impl NativeHost {
             "cid": page.cid,
             "chapters": chapters,
         }))
+    }
+
+    async fn video_videoshot(&self, payload: &Value) -> Result<Value, HostError> {
+        let (bvid, aid, cid) = self.resolve_player_v2_target(payload)?;
+        let mut shot = self.source.video_videoshot(bvid, aid, cid).await?;
+        if shot.available {
+            shot.images = shot
+                .images
+                .into_iter()
+                .map(|url| self.proxy_image(&url))
+                .filter(|url| !url.is_empty())
+                .collect();
+            if shot.images.is_empty() {
+                shot.available = false;
+            }
+        } else {
+            shot.images.clear();
+        }
+        Ok(json!(shot))
+    }
+
+    async fn video_tags(&self, payload: &Value) -> Result<Value, HostError> {
+        let bvid = payload
+            .get("bvid")
+            .or_else(|| payload.get("videoId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let mut aid = optional_u64_field(payload, "aid").filter(|&value| value > 0);
+        if aid.is_none()
+            && let Some(vid) = bvid
+        {
+            let state = self.state.lock().expect("state lock poisoned");
+            aid = state
+                .videos
+                .get(vid)
+                .and_then(|detail| detail.aid.or(detail.summary.aid))
+                .or_else(|| state.video_aids.get(vid).copied());
+        }
+        if bvid.is_none() && aid.is_none() {
+            return Err(HostError::InvalidPayload);
+        }
+        let tags = self.source.video_tags(bvid, aid).await?;
+        Ok(json!({ "tags": tags }))
     }
 
     fn subtitles_local_get(&self, payload: &Value) -> Result<Value, HostError> {
@@ -1788,7 +1843,8 @@ impl NativeHost {
             .iter()
             .filter_map(|emote| {
                 let url = self.proxy_image(&emote.url);
-                (!url.is_empty()).then(|| json!({ "text": emote.text, "url": url }))
+                let size = if emote.size == 2 { 2 } else { 1 };
+                (!url.is_empty()).then(|| json!({ "text": emote.text, "url": url, "size": size }))
             })
             .collect();
         let pictures: Vec<String> = item
@@ -1817,6 +1873,7 @@ impl NativeHost {
             "pictures": pictures,
             "likeCount": item.like_count,
             "liked": item.liked,
+            "upLiked": item.up_liked,
             "replyCount": item.reply_count,
             "ctime": item.ctime,
             "location": item.location,
@@ -2349,7 +2406,7 @@ impl NativeHost {
             safe_platform.as_str()
         };
         Ok(json!({
-            "appName": "MiaoMusic",
+            "appName": "MiaoBili",
             "appVersion": "1.0.0",
             "platform": platform,
             "arch": std::env::consts::ARCH,
@@ -2697,6 +2754,10 @@ fn error_dto(error:&HostError)->HybridErrorDto {
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36704, .. }))=>("DANMAKU_DISABLED","validation",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36701 | 36702, .. }))=>("INVALID_REQUEST","validation",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::InvalidSubtitleUrl))=>("INVALID_REQUEST","validation",false,None),
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { message, .. })) if message.starts_with("PLAYBACK_PGC_UNSUPPORTED")=>("PLAYBACK_PGC_UNSUPPORTED","playback",false,None),
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { message, .. })) if message.starts_with("PLAYBACK_VIP_OR_CHARGING_REQUIRED")=>("PLAYBACK_VIP_OR_CHARGING_REQUIRED","playback",false,None),
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { message, .. })) if message.starts_with("PLAYBACK_REGION_RESTRICTED")=>("PLAYBACK_REGION_RESTRICTED","playback",false,None),
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { message, .. })) if message.starts_with("PLAYBACK_VIDEO_UNAVAILABLE")=>("PLAYBACK_VIDEO_UNAVAILABLE","playback",false,None),
         HostError::Source(_)=>("SOURCE_ERROR","source",true,Some("retry")),
         HostError::Storage(_)|HostError::Favorite(_)=>("STORAGE_ERROR","storage",false,None),
         HostError::Media(_)=>("MEDIA_ERROR","media",true,Some("retry")),

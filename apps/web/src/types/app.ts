@@ -335,3 +335,18 @@ export interface DiagnosticsSummary {
   counts: DiagnosticsCounts
   plugins: DiagnosticPluginEntry[]
 }
+
+export interface VideoShotData {
+  available: boolean
+  imgXLen: number
+  imgYLen: number
+  imgXSize: number
+  imgYSize: number
+  images: string[]
+  index: number[]
+}
+
+export interface VideoTag {
+  tagId: number
+  tagName: string
+}

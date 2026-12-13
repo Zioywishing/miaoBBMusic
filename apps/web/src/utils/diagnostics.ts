@@ -52,12 +52,20 @@ export function redactDiagnosticText(raw: string): string {
   return out
 }
 
+export const APP_DISPLAY_NAME = 'MiaoBili'
+
+export function formatAppDisplayName(appName?: string): string {
+  const trimmed = appName?.trim() ?? ''
+  if (!trimmed || trimmed === 'MiaoMusic') return APP_DISPLAY_NAME
+  return trimmed
+}
+
 export function formatDiagnosticSummary(
   summary: DiagnosticsSummary,
   runtime: DiagnosticRuntimeContext = {},
 ): string {
   const lines: string[] = [
-    `应用版本: ${summary.appName || 'MiaoMusic'} v${summary.appVersion || '1.0.0'}`,
+    `应用版本: ${formatAppDisplayName(summary.appName)} v${summary.appVersion || '1.0.0'}`,
     `运行平台: ${formatPlatformLabel(summary.platform)}`,
   ]
   if (runtime.theme) {

@@ -19,6 +19,7 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
       { keys: ['J', 'L'], label: '快退 / 快进 10 秒' },
       { keys: ['0–9'], label: '跳转至 0%–90% 进度' },
       { keys: ['[', ']'], label: '降低 / 提高播放速度' },
+      { keys: ['长按 →'], label: '2.0× 倍速快进（松手恢复）' },
     ],
   },
   {
@@ -74,6 +75,7 @@ export interface PlayerShortcutOptions {
   nextTrack?: () => void
   prevTrack?: () => void
   toggleHelp?: () => void
+  setBoost?: (active: boolean) => void
 }
 
 function isEditableOrDialogTarget(target: EventTarget | null): boolean {
@@ -144,22 +146,65 @@ function resolveAction(event: KeyboardEvent, options: PlayerShortcutOptions): ((
 }
 
 export function usePlayerShortcuts(options: PlayerShortcutOptions): () => void {
+  let arrowRightBoosting = false
+
+  const releaseArrowRightBoost = () => {
+    if (!arrowRightBoosting) return
+    arrowRightBoosting = false
+    options.setBoost?.(false)
+  }
+
   const onKeyDown = (event: KeyboardEvent) => {
     if (!options.active() || event.defaultPrevented) return
     if (event.metaKey || event.ctrlKey || event.altKey) return
     if (isEditableOrDialogTarget(event.target)) return
+    if (event.key === 'ArrowRight' && event.repeat && options.setBoost) {
+      event.preventDefault()
+      if (!arrowRightBoosting) {
+        arrowRightBoosting = true
+        options.setBoost(true)
+      }
+      return
+    }
     const action = resolveAction(event, options)
     if (!action) return
     event.preventDefault()
     action()
   }
 
+  const onKeyUp = (event: KeyboardEvent) => {
+    if (event.key === 'ArrowRight') {
+      releaseArrowRightBoost()
+    }
+  }
+
+  const onWindowBlur = () => {
+    releaseArrowRightBoost()
+  }
+
+  const onVisibilityChange = () => {
+    if (typeof document !== 'undefined' && document.hidden) {
+      releaseArrowRightBoost()
+    }
+  }
+
   const dispose = () => {
+    releaseArrowRightBoost()
     window.removeEventListener('keydown', onKeyDown)
+    window.removeEventListener('keyup', onKeyUp)
+    window.removeEventListener('blur', onWindowBlur)
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
   }
 
   onMounted(() => {
     window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('blur', onWindowBlur)
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange)
+    }
   })
   onBeforeUnmount(dispose)
 

@@ -206,6 +206,30 @@ function normalizeDanmakuColor(color?: string | number): string {
   return '#ffffff'
 }
 
+const MOCK_VIDEOSHOT_SPRITE =
+  'data:image/svg+xml,' +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900">' +
+      '<rect width="1600" height="900" fill="#1c1c1c"/>' +
+      '<rect x="16" y="16" width="128" height="58" fill="#3a3a3a"/>' +
+      '<rect x="176" y="16" width="128" height="58" fill="#4f4f4f"/>' +
+      '<rect x="336" y="16" width="128" height="58" fill="#636363"/>' +
+      '<rect x="496" y="16" width="128" height="58" fill="#777777"/>' +
+      '<rect x="656" y="16" width="128" height="58" fill="#525252"/>' +
+      '<rect x="816" y="16" width="128" height="58" fill="#686868"/>' +
+      '<rect x="976" y="16" width="128" height="58" fill="#444444"/>' +
+      '<rect x="1136" y="16" width="128" height="58" fill="#5b5b5b"/>' +
+      '<rect x="1296" y="16" width="128" height="58" fill="#707070"/>' +
+      '<rect x="1456" y="16" width="128" height="58" fill="#828282"/>' +
+    '</svg>',
+  )
+
+const MOCK_DOGE_EMOTE =
+  'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"%3E%3Ccircle cx="12" cy="12" r="10" fill="%23d4a359"/%3E%3Ccircle cx="9" cy="10" r="1.5" fill="%23111"/%3E%3Ccircle cx="15" cy="10" r="1.5" fill="%23111"/%3E%3Cpath d="M9 15c1.5 1.2 4.5 1.2 6 0" stroke="%23111" stroke-width="1.5" fill="none"/%3E%3C/svg%3E'
+
+const MOCK_LARGE_EMOTE =
+  'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48"%3E%3Crect x="4" y="4" width="40" height="40" rx="8" fill="%232a2a2a"/%3E%3Ctext x="24" y="29" text-anchor="middle" fill="%23f5f5f5" font-size="14"%3E%E5%A6%99%3C/text%3E%3C/svg%3E'
+
 function defaultCommentsForAid(aid: number): CommentItemDto[] {
   const baseRpid = aid * 100
   const reply1: CommentItemDto = {
@@ -223,6 +247,7 @@ function defaultCommentsForAid(aid: number): CommentItemDto[] {
     pictures: [],
     likeCount: 18,
     liked: false,
+    upLiked: false,
     replyCount: 0,
     ctime: 1_710_002_000,
     location: 'IP属地：上海',
@@ -240,10 +265,11 @@ function defaultCommentsForAid(aid: number): CommentItemDto[] {
       isUp: true,
       isPinned: true,
       message: '感谢大家收看现场版，空降：01:23 副歌高能 [doge]',
-      emotes: [{ text: '[doge]', url: 'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/%3E' }],
+      emotes: [{ text: '[doge]', url: MOCK_DOGE_EMOTE, size: 1 }],
       pictures: [],
       likeCount: 320,
       liked: false,
+      upLiked: true,
       replyCount: 1,
       ctime: 1_710_001_000,
       location: 'IP属地：北京',
@@ -259,11 +285,12 @@ function defaultCommentsForAid(aid: number): CommentItemDto[] {
       memberLevel: 4,
       isUp: false,
       isPinned: false,
-      message: '02:05 乐队合奏进来的瞬间起鸡皮疙瘩了',
-      emotes: [],
+      message: '02:05 乐队合奏进来的瞬间起鸡皮疙瘩了 [热词系列_妙啊]',
+      emotes: [{ text: '[热词系列_妙啊]', url: MOCK_LARGE_EMOTE, size: 2 }],
       pictures: [],
       likeCount: 128,
       liked: false,
+      upLiked: true,
       replyCount: 0,
       ctime: 1_710_003_000,
       location: 'IP属地：广东',
@@ -279,11 +306,12 @@ function defaultCommentsForAid(aid: number): CommentItemDto[] {
       memberLevel: 5,
       isUp: false,
       isPinned: false,
-      message: '开了人声分离跟唱体验绝佳，循环了一晚上',
+      message: '现场混音层次感极佳，循环了一晚上',
       emotes: [],
       pictures: [],
       likeCount: 64,
       liked: false,
+      upLiked: false,
       replyCount: 0,
       ctime: 1_710_004_000,
       location: 'IP属地：浙江',
@@ -669,6 +697,10 @@ export class MockNativeTransport implements NativeTransport {
         return this.#danmakuSend(payload as NativeMethodMap['danmaku.send']['request']) as NativeMethodMap[M]['response']
       case 'video.chapters':
         return this.#videoChapters(payload as NativeMethodMap['video.chapters']['request']) as NativeMethodMap[M]['response']
+      case 'video.videoshot':
+        return this.#videoVideoshot(payload as NativeMethodMap['video.videoshot']['request']) as NativeMethodMap[M]['response']
+      case 'video.tags':
+        return this.#videoTags(payload as NativeMethodMap['video.tags']['request']) as NativeMethodMap[M]['response']
       case 'subtitles.list':
         return this.#subtitlesList(payload as NativeMethodMap['subtitles.list']['request']) as NativeMethodMap[M]['response']
       case 'subtitles.fetch':
@@ -1602,6 +1634,41 @@ export class MockNativeTransport implements NativeTransport {
     return {
       cid,
       chapters: this.#chaptersFor(payload, cid),
+    }
+  }
+
+  #videoVideoshot(payload: NativeMethodMap['video.videoshot']['request']): NativeMethodMap['video.videoshot']['response'] {
+    const cid = this.#resolveCid(payload)
+    if (cid === 999_999) {
+      return {
+        available: false,
+        imgXLen: 10,
+        imgYLen: 10,
+        imgXSize: 160,
+        imgYSize: 90,
+        images: [],
+        index: [],
+      }
+    }
+    return {
+      available: true,
+      imgXLen: 10,
+      imgYLen: 10,
+      imgXSize: 160,
+      imgYSize: 90,
+      images: [MOCK_VIDEOSHOT_SPRITE],
+      index: [0, 20, 40, 60, 90, 120, 150, 180, 210, 230],
+    }
+  }
+
+  #videoTags(_payload: NativeMethodMap['video.tags']['request']): NativeMethodMap['video.tags']['response'] {
+    return {
+      tags: [
+        { tagId: 1001, tagName: '原创音乐' },
+        { tagId: 1002, tagName: '现场Live' },
+        { tagId: 1003, tagName: '吉他指弹' },
+        { tagId: 1004, tagName: '高清MV' },
+      ],
     }
   }
 

@@ -4,10 +4,10 @@ use miaobb_native_core::domain::catalog::{
     CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest,
     DanmakuSendResult, FeedPage, FollowingFeedPage, FollowingUp, HotSearchItem, InteractResult,
     SearchPage, SearchUsersPage, SpaceProfile, SpaceVideosPage, SubtitleCue, SubtitleTracksPage,
-    VideoChaptersPage, VideoDetail, VideoSummary, WatchLaterPage,
+    VideoChaptersPage, VideoDetail, VideoShotData, VideoSummary, VideoTag, WatchLaterPage,
 };
 use miaobb_native_core::infrastructure::bilibili::{
-    BilibiliClient, BilibiliError, LoginPollState, QrLogin,
+    BilibiliClient, BilibiliError, LoginPollState, QrLogin, ResolvedPlayUrl,
 };
 use miaobb_native_core::infrastructure::http::webpki_client_builder;
 use miaobb_native_core::infrastructure::media_gateway::{
@@ -39,10 +39,46 @@ pub enum LoginState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlayableStream {
     pub url: String,
+    pub backup_urls: Vec<String>,
     pub content_type: String,
     pub cookie_header: Option<String>,
     pub bytes: Option<Vec<u8>>,
     pub quality: u32,
+}
+
+fn cdn_host_priority(url: &str) -> u8 {
+    let Some(host) = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(|h| h.to_ascii_lowercase()))
+    else {
+        return 1;
+    };
+    let is_flaky_pcdn = host.contains("mcdn") || host.contains("szbdyd") || host.contains("bcache");
+    if is_flaky_pcdn {
+        return 2;
+    }
+    if host.contains("upos-") {
+        return 0;
+    }
+    1
+}
+
+/// Orders candidate CDN URLs so official UPOS mirrors run first, neutral hosts second,
+/// and flaky PCDN/MCDN (`mcdn`, `szbdyd`, `bcache`) nodes serve only as last-resort fallbacks.
+pub fn prioritize_cdn_urls(base_url: &str, backup_urls: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut candidates = Vec::with_capacity(1 + backup_urls.len());
+    for raw in std::iter::once(base_url).chain(backup_urls.iter().map(String::as_str)) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_owned()) {
+            candidates.push(trimmed.to_owned());
+        }
+    }
+    candidates.sort_by_key(|url| cdn_host_priority(url));
+    candidates
 }
 
 pub const AUDIO_QUALITY_FLAC: u32 = 30251;
@@ -173,6 +209,19 @@ pub trait SourceAdapter: Send + Sync {
         self.playback_sources(video_id, part_id, quality, audio_quality)
             .await
     }
+    async fn playback_sources_with_codecs(
+        &self,
+        video_id: &str,
+        part_id: &str,
+        quality: u32,
+        audio_quality: Option<u32>,
+        allow_flac: bool,
+        allow_hevc: bool,
+    ) -> Result<PlaybackSources, SourceError> {
+        let _ = allow_hevc;
+        self.playback_sources_with_options(video_id, part_id, quality, audio_quality, allow_flac)
+            .await
+    }
     async fn download_audio(
         &self,
         video_id: &str,
@@ -296,6 +345,21 @@ pub trait SourceAdapter: Send + Sync {
             chapters: page.chapters,
         })
     }
+    async fn video_videoshot(
+        &self,
+        _bvid: Option<&str>,
+        _aid: Option<u64>,
+        _cid: u64,
+    ) -> Result<VideoShotData, SourceError> {
+        Ok(VideoShotData::default())
+    }
+    async fn video_tags(
+        &self,
+        _bvid: Option<&str>,
+        _aid: Option<u64>,
+    ) -> Result<Vec<VideoTag>, SourceError> {
+        Ok(Vec::new())
+    }
     async fn fetch_subtitle_cues(&self, url: &str) -> Result<Vec<SubtitleCue>, SourceError>;
     async fn delete_comment(&self, aid: u64, rpid: u64) -> Result<(), SourceError>;
     async fn following_feed(
@@ -388,12 +452,21 @@ impl BilibiliSource {
             .client
             .get_progressive_stream(video_id, cid, quality, &signer)
             .await?;
-        let cookie_header = reqwest::Url::parse(&stream.url)
-            .ok()
-            .filter(permits_bilibili_cookie)
-            .and_then(|_| self.session());
+        let ordered = prioritize_cdn_urls(&stream.url, &stream.backup_urls);
+        let primary_url = ordered.first().cloned().unwrap_or(stream.url);
+        let backup_urls = ordered.into_iter().skip(1).collect::<Vec<_>>();
+        let cookie_header = std::iter::once(&primary_url)
+            .chain(backup_urls.iter())
+            .any(|candidate| {
+                reqwest::Url::parse(candidate)
+                    .ok()
+                    .is_some_and(|parsed| permits_bilibili_cookie(&parsed))
+            })
+            .then(|| self.session())
+            .flatten();
         Ok(PlayableStream {
-            url: stream.url,
+            url: primary_url,
+            backup_urls,
             content_type: "video/mp4".into(),
             cookie_header,
             bytes: None,
@@ -475,65 +548,124 @@ impl SourceAdapter for BilibiliSource {
         audio_quality: Option<u32>,
         allow_flac: bool,
     ) -> Result<PlaybackSources, SourceError> {
+        self.playback_sources_with_codecs(video_id, part_id, quality, audio_quality, allow_flac, true)
+            .await
+    }
+
+    async fn playback_sources_with_codecs(
+        &self,
+        video_id: &str,
+        part_id: &str,
+        quality: u32,
+        audio_quality: Option<u32>,
+        allow_flac: bool,
+        allow_hevc: bool,
+    ) -> Result<PlaybackSources, SourceError> {
         let cid = part_id
             .parse::<u64>()
             .map_err(|_| SourceError::PartNotFound)?;
         let signer = self.client.get_wbi_signer().await?;
-        let streams = self
-            .client
-            .get_play_streams(video_id, cid, quality, &signer)
-            .await?;
-        let mut selection = miaobb_contracts::generated::MediaQualitySelection {
-            video_qualities: streams
-                .video
-                .iter()
-                .filter(|s| supported_video_codec(&s.codecs))
-                .map(|s| s.quality)
-                .collect(),
-            audio_qualities: streams
-                .audio
-                .iter()
-                .filter(|s| supported_audio_codec(&s.codecs, s.quality, allow_flac))
-                .map(|s| s.quality)
-                .collect(),
-            ..Default::default()
-        };
-        selection.video_qualities.sort_unstable();
-        selection.video_qualities.dedup();
-        selection
-            .audio_qualities
-            .sort_unstable_by_key(|&q| audio_quality_rank(q));
-        selection.audio_qualities.dedup();
-        let (video, audio) =
-            select_playback_tracks_with_options(streams, quality, audio_quality, allow_flac)?;
-        selection.video_quality = video.quality;
-        selection.audio_quality = audio.quality;
-        let stream_info = Some(build_stream_info(&video, &audio));
         let wrap = |stream: miaobb_native_core::domain::catalog::MediaStream,
                     default_content_type: &str| {
-            let cookie_header = reqwest::Url::parse(&stream.url)
-                .ok()
-                .filter(permits_bilibili_cookie)
-                .and_then(|_| self.session());
+            let ordered = prioritize_cdn_urls(&stream.url, &stream.backup_urls);
+            let primary_url = ordered.first().cloned().unwrap_or(stream.url);
+            let backup_urls = ordered.into_iter().skip(1).collect::<Vec<_>>();
+            let cookie_header = std::iter::once(&primary_url)
+                .chain(backup_urls.iter())
+                .any(|candidate| {
+                    reqwest::Url::parse(candidate)
+                        .ok()
+                        .is_some_and(|parsed| permits_bilibili_cookie(&parsed))
+                })
+                .then(|| self.session())
+                .flatten();
             let content_type = if stream.mime_type.trim().is_empty() {
                 default_content_type.to_owned()
             } else {
                 stream.mime_type
             };
             PlayableStream {
-                url: stream.url,
+                url: primary_url,
+                backup_urls,
                 content_type,
                 cookie_header,
                 bytes: None,
                 quality: stream.quality,
             }
         };
-        Ok(PlaybackSources {
-            video: wrap(video, "video/mp4"),
-            audio: Some(wrap(audio, "audio/mp4")),
-            selection,
-            stream_info,
-        })
+        let wrap_progressive = |stream: miaobb_native_core::domain::catalog::MediaStream| {
+            let q = stream.quality;
+            PlaybackSources {
+                video: wrap(stream, "video/mp4"),
+                audio: None,
+                selection: miaobb_contracts::generated::MediaQualitySelection {
+                    video_quality: q,
+                    video_qualities: vec![q],
+                    ..Default::default()
+                },
+                stream_info: None,
+            }
+        };
+        match self
+            .client
+            .get_play_url(video_id, cid, quality, &signer)
+            .await?
+        {
+            ResolvedPlayUrl::Progressive(stream) => Ok(wrap_progressive(stream)),
+            ResolvedPlayUrl::Dash(streams) => {
+                let mut selection = miaobb_contracts::generated::MediaQualitySelection {
+                    video_qualities: streams
+                        .video
+                        .iter()
+                        .filter(|s| supported_video_codec_with_options(&s.codecs, allow_hevc))
+                        .map(|s| s.quality)
+                        .collect(),
+                    audio_qualities: streams
+                        .audio
+                        .iter()
+                        .filter(|s| supported_audio_codec(&s.codecs, s.quality, allow_flac))
+                        .map(|s| s.quality)
+                        .collect(),
+                    ..Default::default()
+                };
+                selection.video_qualities.sort_unstable();
+                selection.video_qualities.dedup();
+                selection
+                    .audio_qualities
+                    .sort_unstable_by_key(|&q| audio_quality_rank(q));
+                selection.audio_qualities.dedup();
+                match select_playback_tracks_with_codecs(
+                    streams,
+                    quality,
+                    audio_quality,
+                    allow_flac,
+                    allow_hevc,
+                ) {
+                    Ok((video, audio)) => {
+                        selection.video_quality = video.quality;
+                        selection.audio_quality = audio.quality;
+                        let stream_info = Some(build_stream_info(&video, &audio));
+                        Ok(PlaybackSources {
+                            video: wrap(video, "video/mp4"),
+                            audio: Some(wrap(audio, "audio/mp4")),
+                            selection,
+                            stream_info,
+                        })
+                    }
+                    Err(SourceError::UnsupportedCodec) => {
+                        match self
+                            .client
+                            .get_progressive_stream(video_id, cid, quality, &signer)
+                            .await
+                        {
+                            Ok(progressive) => Ok(wrap_progressive(progressive)),
+                            Err(_) => Err(SourceError::UnsupportedCodec),
+                        }
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        }
     }
 
     async fn download_audio(
@@ -599,10 +731,7 @@ impl SourceAdapter for BilibiliSource {
             .max_by_key(|stream| (audio_quality_rank(stream.quality), u8::from(stream.codecs == "mp4a.40.2")))
             .ok_or(SourceError::UnsupportedCodec)?;
         let session = self.session();
-        let urls: Vec<_> = std::iter::once(stream.url)
-            .chain(stream.backup_urls)
-            .take(3)
-            .collect();
+        let urls = prioritize_cdn_urls(&stream.url, &stream.backup_urls);
         download_audio_urls(&urls, path, observer, |url| {
             media_download_request(&self.download_client, url, session.as_deref())
         })
@@ -780,6 +909,23 @@ impl SourceAdapter for BilibiliSource {
         Ok(self.client.video_chapters(bvid, aid, cid).await?)
     }
 
+    async fn video_videoshot(
+        &self,
+        bvid: Option<&str>,
+        aid: Option<u64>,
+        cid: u64,
+    ) -> Result<VideoShotData, SourceError> {
+        Ok(self.client.video_videoshot(bvid, aid, cid).await?)
+    }
+
+    async fn video_tags(
+        &self,
+        bvid: Option<&str>,
+        aid: Option<u64>,
+    ) -> Result<Vec<VideoTag>, SourceError> {
+        Ok(self.client.video_tags(bvid, aid).await?)
+    }
+
     async fn fetch_subtitle_cues(&self, url: &str) -> Result<Vec<SubtitleCue>, SourceError> {
         Ok(self.client.fetch_subtitle_cues(url).await?)
     }
@@ -932,8 +1078,11 @@ async fn download_response_to(
     result
 }
 
-fn supported_video_codec(codec: &str) -> bool {
-    codec.starts_with("avc1.") || codec.starts_with("hev1.") || codec.starts_with("hvc1.")
+fn supported_video_codec_with_options(codec: &str, allow_hevc: bool) -> bool {
+    if codec.starts_with("avc1.") {
+        return true;
+    }
+    allow_hevc && (codec.starts_with("hev1.") || codec.starts_with("hvc1."))
 }
 
 fn is_flac_codec(codec: &str) -> bool {
@@ -1014,6 +1163,7 @@ fn select_playback_tracks(
     select_playback_tracks_with_options(streams, quality, audio_quality, true)
 }
 
+#[cfg(test)]
 fn select_playback_tracks_with_options(
     streams: miaobb_native_core::domain::catalog::PlayStreams,
     quality: u32,
@@ -1026,10 +1176,26 @@ fn select_playback_tracks_with_options(
     ),
     SourceError,
 > {
+    select_playback_tracks_with_codecs(streams, quality, audio_quality, allow_flac, true)
+}
+
+fn select_playback_tracks_with_codecs(
+    streams: miaobb_native_core::domain::catalog::PlayStreams,
+    quality: u32,
+    audio_quality: Option<u32>,
+    allow_flac: bool,
+    allow_hevc: bool,
+) -> Result<
+    (
+        miaobb_native_core::domain::catalog::MediaStream,
+        miaobb_native_core::domain::catalog::MediaStream,
+    ),
+    SourceError,
+> {
     let mut video: Vec<_> = streams
         .video
         .into_iter()
-        .filter(|s| supported_video_codec(&s.codecs))
+        .filter(|s| supported_video_codec_with_options(&s.codecs, allow_hevc))
         .collect();
     video.sort_by_key(|s| (s.quality, u8::from(s.codecs.starts_with("avc1.")), s.bandwidth));
     if video.is_empty() {
@@ -1415,5 +1581,72 @@ mod tests {
         assert_eq!(super::parse_frame_rate("0"), None);
         assert_eq!(super::parse_frame_rate("30/0"), None);
         assert_eq!(super::parse_frame_rate(""), None);
+    }
+
+    #[test]
+    fn allow_hevc_false_excludes_hevc_and_falls_back_to_avc1() {
+        use miaobb_native_core::domain::catalog::{MediaStream, PlayStreams};
+        let stream = |quality, codecs: &str| MediaStream {
+            quality,
+            codecs: codecs.into(),
+            url: format!("https://example.com/{quality}/{codecs}"),
+            ..Default::default()
+        };
+        let streams = PlayStreams {
+            video: vec![
+                stream(120, "hev1.1.6.L150"),
+                stream(80, "hvc1.1.6.L120"),
+                stream(80, "avc1.640028"),
+                stream(64, "avc1.64001f"),
+            ],
+            audio: vec![stream(30280, "mp4a.40.2")],
+        };
+        let (v_hevc, _) = super::select_playback_tracks_with_codecs(
+            streams.clone(),
+            120,
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(v_hevc.quality, 120);
+        assert!(v_hevc.codecs.starts_with("hev1."));
+
+        let (v_avc, _) = super::select_playback_tracks_with_codecs(
+            streams,
+            120,
+            None,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(v_avc.quality, 80);
+        assert_eq!(v_avc.codecs, "avc1.640028");
+    }
+
+    #[test]
+    fn prioritize_cdn_urls_ranks_upos_first_and_pcdn_mcdn_last() {
+        let ordered = super::prioritize_cdn_urls(
+            "https://xy123.mcdn.bilivideo.cn:4483/v1/resource/video.m4s",
+            &[
+                "https://123-45.szbdyd.com/pcdn/video.m4s".into(),
+                "https://cdn.example.com/neutral/video.m4s".into(),
+                "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/video.m4s".into(),
+                "https://cn-gdgz-ct-01-01.bcache.bilivideo.com/video.m4s".into(),
+                "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/video.m4s".into(),
+                "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/video.m4s".into(),
+            ],
+        );
+        assert_eq!(
+            ordered,
+            vec![
+                "https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/video.m4s",
+                "https://upos-sz-mirrorali.bilivideo.com/upgcxcode/video.m4s",
+                "https://cdn.example.com/neutral/video.m4s",
+                "https://xy123.mcdn.bilivideo.cn:4483/v1/resource/video.m4s",
+                "https://123-45.szbdyd.com/pcdn/video.m4s",
+                "https://cn-gdgz-ct-01-01.bcache.bilivideo.com/video.m4s",
+            ]
+        );
     }
 }

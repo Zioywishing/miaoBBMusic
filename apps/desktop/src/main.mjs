@@ -41,7 +41,7 @@ app.setPath(
       .find((path) => existsSync(path)) ??
     join(app.getPath('appData'), 'miaobbmusic-desktop'),
 )
-app.setName('MiaoMusic')
+app.setName('MiaoBili')
 
 const fullscreenOrigins = new WeakMap()
 const miniModeSnapshots = new WeakMap()
@@ -119,7 +119,8 @@ function createWindow() {
     minWidth: MIN_WINDOW_WIDTH,
     minHeight: MIN_WINDOW_HEIGHT,
     show: process.env.MIAOBB_WINDOW_VISIBLE !== 'false',
-    title: 'MiaoMusic',
+    title: 'MiaoBili',
+    ...(existsSync(join(currentDirectory, '../build/icon.png')) ? { icon: join(currentDirectory, '../build/icon.png') } : {}),
     backgroundColor,
     webPreferences: {
       preload: join(currentDirectory, 'preload.cjs'),
@@ -241,7 +242,7 @@ ipcMain.handle('miao-native-request', async (event, method, payload = {}) => {
     const selected = await dialog.showOpenDialog({
       title: '导入 Web 插件',
       properties: ['openFile'],
-      filters: [{ name: 'MiaoMusic 插件', extensions: ['mbplugin'] }],
+      filters: [{ name: 'MiaoBili 插件', extensions: ['mbplugin'] }],
     })
     return { path: selected.canceled ? null : (selected.filePaths[0] ?? null) }
   }

@@ -92,6 +92,7 @@ impl SourceAdapter for Sprint10AuthedMockSource {
     ) -> Result<PlayableStream, SourceError> {
         Ok(PlayableStream {
             url: String::new(),
+            backup_urls: Vec::new(),
             content_type: "audio/wav".into(),
             cookie_header: None,
             bytes: Some(vec![0, 1, 2, 3]),
@@ -442,7 +443,7 @@ async fn sprint10_diagnostics_summary_is_strictly_allowlisted_with_zero_secret_o
         .dispatch("diagnostics.summary", json!({}))
         .await
         .unwrap();
-    assert_eq!(summary["appName"], "MiaoMusic");
+    assert_eq!(summary["appName"], "MiaoBili");
     assert_eq!(summary["appVersion"], "1.0.0");
     assert_eq!(summary["platform"], "desktop");
     assert!(!summary["arch"].as_str().unwrap().is_empty());

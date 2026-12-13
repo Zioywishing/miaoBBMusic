@@ -277,10 +277,16 @@ function openSpace(mid: string) {
   if (!mid) return
   void router.push(`/space/${encodeURIComponent(mid)}`)
 }
+
+function openTagSearch(tagName: string) {
+  const q = tagName.trim()
+  if (!q) return
+  void router.push({ path: '/search', query: { q } })
+}
 </script>
 
 <template>
-  <PageFrame wide :ready="vm.status !== 'loading'">
+  <PageFrame wide :watch-page="true" :ready="vm.status !== 'loading'">
     <VideoDetailView
       :video-id="props.videoId"
       :status="vm.status"
@@ -299,6 +305,7 @@ function openSpace(mid: string) {
       :already-favorite="vm.alreadyFavorite"
       :related="vm.related"
       :related-status="vm.relatedStatus"
+      :tags="vm.tags"
       :resume-position-ms="vm.resumePositionMs"
       :resume-label="vm.resumeLabel"
       :active-part-id="vm.activePartId"
@@ -321,6 +328,8 @@ function openSpace(mid: string) {
       @open-queue-item="openQueueItem"
       @select-season-episode="openSeasonEpisode"
       @open-space="openSpace"
+      @request-tags="actions.loadTags"
+      @search-tag="openTagSearch"
       @relation-change="actions.syncRelation"
     />
   </PageFrame>

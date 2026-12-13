@@ -23,6 +23,8 @@ import type {
   StoredLocalLyricsDto,
   VideoChapterDto,
   VideoDetailDto,
+  VideoShotDataDto,
+  VideoTagDto,
   VideoSeasonDto,
   VideoSummaryDto,
   WatchHistoryItemDto,
@@ -69,6 +71,8 @@ import {
   type VideoInteractInput,
   type VideoInteractResult,
   type VideoSeason,
+  type VideoShotData,
+  type VideoTag,
 } from '@/types/app'
 import type {
   CloudFavoriteDealResult,
@@ -379,7 +383,11 @@ function mapComment(dto: CommentItemDto): CommentModel {
   const emotes: CommentEmoteMap = {}
   for (const emote of dto.emotes ?? []) {
     if (emote?.text && emote.url) {
-      emotes[emote.text] = { text: emote.text, url: emote.url }
+      emotes[emote.text] = {
+        text: emote.text,
+        url: emote.url,
+        size: emote.size === 2 ? 2 : 1,
+      }
     }
   }
   return {
@@ -397,11 +405,60 @@ function mapComment(dto: CommentItemDto): CommentModel {
     pictures: [...(dto.pictures ?? [])],
     likeCount: dto.likeCount,
     liked: dto.liked,
+    upLiked: Boolean(dto.upLiked),
     replyCount: dto.replyCount,
     ctime: dto.ctime,
     location: dto.location ?? null,
     repliesPreview: (dto.repliesPreview ?? []).map(mapComment),
   }
+}
+
+const EMPTY_VIDEOSHOT: VideoShotData = {
+  available: false,
+  imgXLen: 10,
+  imgYLen: 10,
+  imgXSize: 160,
+  imgYSize: 90,
+  images: [],
+  index: [],
+}
+
+function mapVideoshot(dto: VideoShotDataDto | null | undefined): VideoShotData {
+  if (!dto || typeof dto !== 'object') {
+    return { ...EMPTY_VIDEOSHOT, images: [], index: [] }
+  }
+  const images = Array.isArray(dto.images)
+    ? dto.images.filter((url): url is string => typeof url === 'string' && url.length > 0)
+    : []
+  const index = Array.isArray(dto.index)
+    ? dto.index.filter((sec): sec is number => typeof sec === 'number' && Number.isFinite(sec) && sec >= 0)
+    : []
+  const imgXLen = typeof dto.imgXLen === 'number' && Number.isFinite(dto.imgXLen) && dto.imgXLen > 0 ? Math.floor(dto.imgXLen) : 10
+  const imgYLen = typeof dto.imgYLen === 'number' && Number.isFinite(dto.imgYLen) && dto.imgYLen > 0 ? Math.floor(dto.imgYLen) : 10
+  const imgXSize = typeof dto.imgXSize === 'number' && Number.isFinite(dto.imgXSize) && dto.imgXSize > 0 ? Math.floor(dto.imgXSize) : 160
+  const imgYSize = typeof dto.imgYSize === 'number' && Number.isFinite(dto.imgYSize) && dto.imgYSize > 0 ? Math.floor(dto.imgYSize) : 90
+  return {
+    available: Boolean(dto.available) && images.length > 0,
+    imgXLen,
+    imgYLen,
+    imgXSize,
+    imgYSize,
+    images,
+    index,
+  }
+}
+
+function mapVideoTags(tags: readonly VideoTagDto[] | null | undefined): VideoTag[] {
+  if (!Array.isArray(tags)) return []
+  const out: VideoTag[] = []
+  for (const tag of tags) {
+    if (!tag || typeof tag.tagName !== 'string') continue
+    const tagName = tag.tagName.trim()
+    if (!tagName) continue
+    const tagId = typeof tag.tagId === 'number' && Number.isFinite(tag.tagId) ? tag.tagId : 0
+    out.push({ tagId, tagName })
+  }
+  return out
 }
 
 function mapHistoryItem(dto: WatchHistoryItemDto): WatchHistoryItem {
@@ -671,7 +728,16 @@ export class NativeServices {
     uninstall: (id: string, deleteData = false) => this.webPipeline.mutatePlugin('plugins.uninstall', { id, deleteData }),
   }
 
-  readonly storage = { usage: () => this.#call(() => this.#transport.request('storage.getUsage', {})) }
+  readonly storage = {
+    usage: () =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('storage.getUsage', {})
+        return {
+          mediaCacheBytes: typeof dto?.mediaCacheBytes === 'number' && Number.isFinite(dto.mediaCacheBytes) ? dto.mediaCacheBytes : 0,
+          totalBytes: typeof dto?.totalBytes === 'number' && Number.isFinite(dto.totalBytes) ? dto.totalBytes : 0,
+        }
+      }),
+  }
 
   readonly auth = {
     startQrLogin: () => this.#mutate('auth.changed', () => this.#transport.request('auth.startQrLogin', {})),
@@ -736,6 +802,10 @@ export class NativeServices {
           chapters: (dto.chapters ?? []).map(mapChapter),
         }
       }),
+    videoshot: (input: { videoId?: string; bvid?: string; aid?: number; cid: number | string }): Promise<VideoShotData> =>
+      this.#call(async () => mapVideoshot(await this.#transport.request('video.videoshot', input))),
+    tags: (input: { videoId?: string; bvid?: string; aid?: number }): Promise<VideoTag[]> =>
+      this.#call(async () => mapVideoTags((await this.#transport.request('video.tags', input))?.tags)),
   }
 
   readonly cloudFavorites = {

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { ChevronDown, ChevronUp, MessageSquare, ThumbsUp } from '@lucide/vue'
+import { ChevronDown, ChevronUp, Heart, MessageSquare, ThumbsUp } from '@lucide/vue'
 import { parseCommentRichText } from '@/components/comments/richText'
 import { copyTextToClipboard } from '@/utils/clipboard'
 import { UiButton, UiInlineMessage, UiSkeleton } from '@/components/ui'
@@ -25,6 +25,7 @@ const props = withDefaults(
   defineProps<{
     comment: CommentModel
     isSubReply?: boolean
+    rootRpid?: number
     subReplies?: SubRepliesState | null
     expanded?: boolean
     activeReplyParent?: number | null
@@ -38,6 +39,7 @@ const props = withDefaults(
   }>(),
   {
     isSubReply: false,
+    rootRpid: 0,
     subReplies: null,
     expanded: false,
     activeReplyParent: null,
@@ -66,6 +68,21 @@ const emit = defineEmits<{
 }>()
 
 const avatarBroken = ref(false)
+const brokenEmotes = ref<Set<string>>(new Set())
+
+function markEmoteBroken(url: string) {
+  if (!url || brokenEmotes.value.has(url)) return
+  const next = new Set(brokenEmotes.value)
+  next.add(url)
+  brokenEmotes.value = next
+}
+
+watch(
+  () => props.comment.rpid,
+  () => {
+    brokenEmotes.value = new Set()
+  },
+)
 const copyState = ref<'idle' | 'copied' | 'failed'>('idle')
 let copyTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -157,8 +174,11 @@ function handleConfirmDelete() {
 }
 
 function triggerReply() {
+  const resolvedRoot = props.isSubReply
+    ? (props.comment.root || props.rootRpid || props.comment.rpid)
+    : props.comment.rpid
   emit('reply', {
-    root: props.isSubReply ? props.comment.root : props.comment.rpid,
+    root: resolvedRoot,
     parent: props.comment.rpid,
     memberName: props.comment.memberName,
   })
@@ -240,15 +260,20 @@ function formatRelativeTime(ctime: number): string {
       <p class="comment-message">
         <template v-for="(segment, index) in segments" :key="index">
           <span v-if="segment.type === 'text'" class="seg-text">{{ segment.text }}</span>
-          <img
-            v-else-if="segment.type === 'emote'"
-            class="seg-emote"
-            :src="segment.url"
-            :alt="segment.text"
-            :title="segment.text"
-            loading="lazy"
-            decoding="async"
-          />
+          <template v-else-if="segment.type === 'emote'">
+            <img
+              v-if="!brokenEmotes.has(segment.url)"
+              class="seg-emote"
+              :class="{ 'is-large': segment.size === 2 }"
+              :src="segment.url"
+              :alt="segment.text"
+              :title="segment.text"
+              loading="lazy"
+              decoding="async"
+              @error="markEmoteBroken(segment.url)"
+            />
+            <span v-else class="seg-emote-fallback">{{ segment.text }}</span>
+          </template>
           <span v-else-if="segment.type === 'mention'" class="seg-mention">{{ segment.text }}</span>
           <button
             v-else-if="segment.type === 'timestamp'"
@@ -284,6 +309,15 @@ function formatRelativeTime(ctime: number): string {
           <img :src="pic" alt="评论图片" loading="lazy" decoding="async" />
         </button>
       </div>
+
+      <p
+        v-if="comment.upLiked"
+        class="up-liked-note"
+        data-testid="comment-up-liked"
+      >
+        <Heart class="up-liked-icon" aria-hidden="true" />
+        <span>UP 觉得很赞</span>
+      </p>
 
       <footer class="comment-meta">
         <span v-if="relativeTimeLabel" class="meta-text">{{ relativeTimeLabel }}</span>
@@ -361,16 +395,18 @@ function formatRelativeTime(ctime: number): string {
         class="reply-composer"
         @submit.prevent="emit('submitReply')"
       >
+        <p class="reply-context-hint" data-testid="reply-context-hint">回复 @{{ comment.memberName }}</p>
         <textarea
           class="reply-textarea"
           rows="2"
           :value="replyDraft"
-          :placeholder="`回复 @${comment.memberName}：`"
+          placeholder="写下你的回复…"
           :aria-label="`回复 ${comment.memberName}`"
           :disabled="replyPosting"
           @input="onReplyInput"
-          @keydown.ctrl.enter.prevent="emit('submitReply')"
-          @keydown.meta.enter.prevent="emit('submitReply')"
+          @keydown.escape.stop.prevent="emit('cancelReply')"
+          @keydown.ctrl.enter.stop.prevent="emit('submitReply')"
+          @keydown.meta.enter.stop.prevent="emit('submitReply')"
         />
         <UiInlineMessage v-if="replyError" error>{{ replyError }}</UiInlineMessage>
         <div class="reply-composer-actions">
@@ -392,6 +428,7 @@ function formatRelativeTime(ctime: number): string {
           :key="sub.rpid"
           :comment="sub"
           is-sub-reply
+          :root-rpid="comment.rpid"
           :active-reply-parent="activeReplyParent"
           :reply-draft="replyDraft"
           :reply-posting="replyPosting"
@@ -583,10 +620,22 @@ function formatRelativeTime(ctime: number): string {
 
 .seg-emote {
   display: inline-block;
-  height: 1.35em;
   width: auto;
-  vertical-align: middle;
+  height: 1.35em;
+  max-width: 3.5rem;
+  max-height: 2.25rem;
+  object-fit: contain;
+  vertical-align: -0.22em;
   margin: 0 .1em;
+}
+
+.seg-emote.is-large {
+  height: 2.15rem;
+}
+
+.seg-emote-fallback {
+  color: var(--muted);
+  font-size: .92em;
 }
 
 .seg-mention {
@@ -653,7 +702,7 @@ function formatRelativeTime(ctime: number): string {
 }
 
 .copy-btn {
-  min-width: 3.2em;
+  min-width: 4.5em;
   justify-content: center;
 }
 
@@ -689,6 +738,24 @@ function formatRelativeTime(ctime: number): string {
   width: 100%;
   height: 100%;
   object-fit: cover;
+}
+
+.up-liked-note {
+  display: inline-flex;
+  align-items: center;
+  gap: .25rem;
+  margin-top: -.05rem;
+  color: var(--muted);
+  font-size: .72rem;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.up-liked-icon {
+  width: .72rem;
+  height: .72rem;
+  flex-shrink: 0;
+  opacity: .85;
 }
 
 .comment-meta {
@@ -745,6 +812,16 @@ function formatRelativeTime(ctime: number): string {
   gap: .45rem;
   margin-top: .35rem;
   padding: .25rem 0;
+  min-width: 0;
+}
+
+.reply-context-hint {
+  font-size: .74rem;
+  color: var(--muted);
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .reply-textarea {
@@ -883,8 +960,40 @@ function formatRelativeTime(ctime: number): string {
 }
 
 @media (max-width: 600px) {
+  .comment-item {
+    grid-template-columns: 2rem minmax(0, 1fr);
+    gap: .6rem;
+  }
+
+  .avatar-btn {
+    width: 2rem;
+    height: 2rem;
+    min-height: 2rem;
+  }
+
+  .avatar-btn.is-sub {
+    width: 1.625rem;
+    height: 1.625rem;
+    min-height: 1.625rem;
+  }
+
+  .sub-replies {
+    margin-left: 0;
+    padding-left: .65rem;
+  }
+
   .action-btn,
-  .sub-toggle-btn {
+  .sub-toggle-btn,
+  .sub-action-btn {
+    min-height: 2.75rem;
+  }
+
+  .reply-composer-actions {
+    flex-wrap: wrap;
+    gap: .4rem;
+  }
+
+  .reply-composer-actions :deep(button) {
     min-height: 2.75rem;
   }
 }

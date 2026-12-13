@@ -569,7 +569,10 @@ onBeforeUnmount(() => {
 body { margin: 0; }
 html, body, #app { min-width: 320px; height: 100%; overflow: hidden; }
 button, input, select { font: inherit; }
-button, a, input, select, summary { -webkit-tap-highlight-color: transparent; }
+*, *::before, *::after { -webkit-tap-highlight-color: transparent; }
+html, body { -webkit-touch-callout: none; }
+button, a, nav, header, [role="tab"], [role="button"], .video-tile, .media-entry { user-select: none; -webkit-user-select: none; }
+input, textarea, .comment-text, .description-body, .diag-value { user-select: text; -webkit-user-select: text; }
 button { display: inline-flex; justify-content: center; align-items: center; gap: .45rem; min-height: 2.5rem; padding: .4rem .9rem; border: 1px solid var(--line); border-radius: .25rem; background: var(--surface); color: var(--ink); cursor: pointer; }
 button:hover { background: var(--soft); }
 button:active:not(:disabled) { background: var(--soft); opacity: .78; }

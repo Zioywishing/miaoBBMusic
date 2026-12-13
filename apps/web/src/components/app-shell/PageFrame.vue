@@ -7,7 +7,7 @@ export const PAGE_SCROLLER_KEY: InjectionKey<Ref<HTMLElement | undefined>> = Sym
 import { onActivated, provide, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 
-withDefaults(defineProps<{ immersive?: boolean; wide?: boolean; ready?: boolean }>(), { ready: true })
+withDefaults(defineProps<{ immersive?: boolean; wide?: boolean; watchPage?: boolean; ready?: boolean }>(), { ready: true })
 const route = useRoute()
 const path = route.path
 const depth = route.meta.motionDepth ?? 0
@@ -16,12 +16,21 @@ const scroller = ref<HTMLElement>()
 provide(PAGE_SCROLLER_KEY, scroller)
 
 let scrollTop = 0
+function rememberScroll() {
+  const top = scroller.value?.scrollTop ?? 0
+  scrollTop = top
+  if (scroller.value) scroller.value.dataset.savedScrollTop = String(top)
+}
 watch(() => route.path, (_next, previous) => {
-  if (previous === path) scrollTop = scroller.value?.scrollTop ?? 0
+  if (previous === path) rememberScroll()
 }, { flush: 'sync' })
-onActivated(() => { if (scroller.value) scroller.value.scrollTop = scrollTop })
+onActivated(() => {
+  if (scroller.value && scroller.value.scrollTop !== scrollTop) {
+    scroller.value.scrollTop = scrollTop
+  }
+})
 </script>
-<template><div ref="scroller" class="page-frame" :class="{ 'is-immersive': immersive, 'is-wide': wide }" :data-page-ready="ready" :data-page-path="path" :data-page-depth="depth" :data-page-order="order"><div class="page-body"><slot /></div></div></template>
+<template><div ref="scroller" class="page-frame" :class="{ 'is-immersive': immersive, 'is-wide': wide, 'is-watch-page': watchPage }" :data-page-ready="ready" :data-page-path="path" :data-page-depth="depth" :data-page-order="order" @scroll.passive="rememberScroll"><div class="page-body"><slot /></div></div></template>
 <style scoped>
 .page-frame { position: absolute; inset: 0; overflow: auto; overscroll-behavior: contain; overscroll-behavior-y: contain; scrollbar-gutter: stable both-edges; padding: 1.5rem 2.5rem calc(3.5rem + var(--bottom-chrome-offset, var(--mini-player-offset, 0px))); background: var(--surface); --page-height: calc(100svh - var(--bar-height) - 5rem); }
 .page-body { width: min(100%, 61rem); min-height: var(--page-height); margin: 0 auto; }
@@ -39,5 +48,8 @@ onActivated(() => { if (scroller.value) scroller.value.scrollTop = scrollTop })
 @media (max-width: 420px) {
   .page-frame { padding: 1rem .85rem calc(2rem + var(--bottom-chrome-offset, var(--mini-player-offset, 0px))); }
   .page-frame.is-immersive { padding: 0; }
+}
+@media (max-width: 999px) {
+  .page-frame.is-watch-page { padding-top: 0; }
 }
 </style>

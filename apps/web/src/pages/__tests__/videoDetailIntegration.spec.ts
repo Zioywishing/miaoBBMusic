@@ -487,6 +487,13 @@ describe('VideoDetailPage <-> Persistent Global MediaPlayer integration', () => 
     const { wrapper, router, pinia } = await mountAppHost('/video/video-1')
     try {
       await vi.waitFor(() => {
+        expect(wrapper.findAll('.side-tab-bar button[role="tab"]').length).toBeGreaterThanOrEqual(2)
+      })
+      const browseTab = wrapper
+        .findAll('.side-tab-bar button[role="tab"]')
+        .find((btn) => btn.text().includes('相关'))
+      if (browseTab) await browseTab.trigger('click')
+      await vi.waitFor(() => {
         expect(wrapper.find('.season-title').exists()).toBe(true)
       })
       expect(wrapper.get('.season-title').text()).toContain('周杰伦经典现场精选合集')

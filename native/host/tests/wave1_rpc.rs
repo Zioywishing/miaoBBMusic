@@ -102,6 +102,7 @@ impl SourceAdapter for MockSource {
     ) -> Result<PlayableStream, SourceError> {
         Ok(PlayableStream {
             url: String::new(),
+            backup_urls: Vec::new(),
             content_type: "audio/wav".into(),
             cookie_header: None,
             bytes: Some(vec![0; 64]),
@@ -166,10 +167,12 @@ impl SourceAdapter for MockSource {
                 emotes: vec![CommentEmote {
                     text: "[doge]".into(),
                     url: "https://i0.hdslb.com/bfs/emote/doge.png".into(),
+                    size: 1,
                 }],
                 pictures: vec!["https://i0.hdslb.com/bfs/new_dyn/pic.webp".into()],
                 like_count: 99,
                 liked: false,
+                up_liked: false,
                 reply_count: 1,
                 ctime: 1_700_000_000,
                 location: Some("IP属地：北京".into()),
@@ -203,6 +206,7 @@ impl SourceAdapter for MockSource {
                 pictures: Vec::new(),
                 like_count: 2,
                 liked: false,
+                up_liked: false,
                 reply_count: 0,
                 ctime: 1_700_000_010,
                 location: None,
@@ -237,6 +241,7 @@ impl SourceAdapter for MockSource {
             pictures: Vec::new(),
             like_count: 0,
             liked: false,
+            up_liked: false,
             reply_count: 0,
             ctime: 1_700_000_020,
             location: None,
