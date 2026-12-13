@@ -342,7 +342,7 @@ impl NativeHost {
                 "capabilities": [
                     "auth", "search", "favorites", "settings", "plugins",
                     "web-media-pipeline", "feed", "comments", "danmaku", "space", "history",
-                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist", "rankings-14", "live-rooms", "cloud-heartbeat", "offline-downloads", "pgc-playback", "cloud-favorites-crud", "player-gestures", "pgc-search", "short-link-resolve", "pgc-follow-list", "dynamic-comments"
+                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist", "rankings-14", "live-rooms", "cloud-heartbeat", "offline-downloads", "pgc-playback", "cloud-favorites-crud", "player-gestures", "pgc-search", "short-link-resolve", "pgc-follow-list", "dynamic-comments", "cloud-history-full", "live-search", "live-areas", "space-relations"
                 ],
             })),
             "app.getBootstrapSnapshot" => self.bootstrap(),
@@ -354,6 +354,7 @@ impl NativeHost {
             "search.videos" => self.search(&payload).await,
             "search.users" => self.search_users(&payload).await,
             "search.pgc" => self.search_pgc(&payload).await,
+            "search.live" => self.search_live(&payload).await,
             "link.resolveShort" => self.resolve_short_link(&payload).await,
             "search.hot" => self.search_hot().await,
             "search.suggest" => self.search_suggest(&payload).await,
@@ -363,6 +364,7 @@ impl NativeHost {
             "search.history.clear" => self.search_history_clear(),
             "feed.recommended" | "feed.home" => self.feed_recommended(&payload).await,
             "feed.ranking" => self.feed_ranking(&payload).await,
+            "live.areas" => self.live_areas().await,
             "live.popular" => self.live_popular(&payload).await,
             "live.followed" => self.live_followed(&payload).await,
             "live.roomDetail" => self.live_room_detail(&payload).await,
@@ -394,6 +396,9 @@ impl NativeHost {
             "space.collections" => self.space_collections(&payload).await,
             "space.collectionArchives" => self.space_collection_archives(&payload).await,
             "space.dynamics" => self.space_dynamics(&payload).await,
+            "space.followings" | "space.searchFollowings" => self.space_followings(&payload).await,
+            "space.followers" => self.space_followers(&payload).await,
+            "space.relations" => self.space_relations(&payload).await,
             "danmaku.list" => self.danmaku_list(&payload).await,
             "danmaku.send" | "danmaku.post" => self.danmaku_send(&payload).await,
             "pgc.follow" => self.pgc_follow(&payload).await,
@@ -431,7 +436,11 @@ impl NativeHost {
             "watchLater.remove" | "toview.remove" => self.watch_later_remove(&payload).await,
             "watchLater.clearViewed" | "toview.clearWatched" => self.watch_later_clear_viewed().await,
             "history.cloudList" | "history.cloud.list" => self.history_cloud_list(&payload).await,
+            "history.cloudSearch" | "history.cloud.search" => self.history_cloud_search(&payload).await,
             "history.cloudRemove" | "history.cloud.remove" => self.history_cloud_remove(&payload).await,
+            "history.cloudClear" | "history.cloud.clear" => self.history_cloud_clear().await,
+            "history.cloudShadowGet" | "history.cloud.shadowGet" => self.history_cloud_shadow_get().await,
+            "history.cloudShadowSet" | "history.cloud.shadowSet" => self.history_cloud_shadow_set(&payload).await,
             "history.list" => self.history_list(),
             "history.upsert" => self.history_upsert(&payload),
             "history.remove" => self.history_remove(&payload),
@@ -2000,70 +2009,291 @@ impl NativeHost {
         Ok(json!({ "cleared": true }))
     }
 
+    fn cloud_history_item_dto(&self, item: &miaobb_native_core::domain::catalog::CloudHistoryItem) -> Value {
+        let cover = self.proxy_image(&item.cover_url);
+        let business = if item.business.trim().is_empty() {
+            "archive"
+        } else {
+            item.business.as_str()
+        };
+        let kid = if item.kid.trim().is_empty() {
+            if business == "live" {
+                format!("live_{}", item.room_id.unwrap_or(0))
+            } else {
+                format!("{business}_{}", item.aid)
+            }
+        } else {
+            item.kid.clone()
+        };
+        json!({
+            "videoId": item.video_id,
+            "aid": item.aid,
+            "business": business,
+            "kid": kid,
+            "partId": item.part_id,
+            "title": item.title,
+            "authorName": item.author_name,
+            "authorId": item.author_id,
+            "coverResourceId": cover,
+            "durationMs": item.duration_ms,
+            "positionMs": item.position_ms,
+            "progressPercent": item.progress_percent,
+            "finished": item.finished,
+            "watchedAt": item.watched_at,
+            "epId": item.ep_id,
+            "seasonId": item.season_id,
+            "roomId": item.room_id,
+            "liveStatus": item.live_status,
+            "badge": item.badge,
+            "showTitle": item.show_title,
+        })
+    }
+
+    fn cache_cloud_history_items(&self, items: &[miaobb_native_core::domain::catalog::CloudHistoryItem]) {
+        let mut state = self.state.lock().expect("state lock poisoned");
+        if state.video_aids.len() > 2048 {
+            state.video_aids.clear();
+        }
+        if state.cover_urls.len() > 2048 {
+            state.cover_urls.clear();
+        }
+        for item in items {
+            if !item.video_id.is_empty() {
+                if item.aid > 0 {
+                    state.video_aids.insert(item.video_id.clone(), item.aid);
+                }
+                if !item.cover_url.is_empty() {
+                    state
+                        .cover_urls
+                        .insert(item.video_id.clone(), item.cover_url.clone());
+                }
+            }
+        }
+    }
+
     async fn history_cloud_list(&self, payload: &Value) -> Result<Value, HostError> {
+        let history_type = payload
+            .get("type")
+            .or_else(|| payload.get("business"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("all");
         let max = optional_u64_field(payload, "max").filter(|&value| value > 0);
         let view_at = optional_u64_field(payload, "viewAt").filter(|&value| value > 0);
+        let cursor_business = payload
+            .get("cursorBusiness")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let page_size = optional_u64_field(payload, "pageSize")
             .unwrap_or(20)
             .clamp(1, 30) as u32;
         let page = self
             .source
-            .cloud_history_list(max, view_at, page_size)
+            .cloud_history_list_filtered(history_type, max, view_at, cursor_business, page_size)
             .await?;
-        {
-            let mut state = self.state.lock().expect("state lock poisoned");
-            if state.video_aids.len() > 2048 {
-                state.video_aids.clear();
-            }
-            if state.cover_urls.len() > 2048 {
-                state.cover_urls.clear();
-            }
-            for item in &page.items {
-                if !item.video_id.is_empty() {
-                    if item.aid > 0 {
-                        state.video_aids.insert(item.video_id.clone(), item.aid);
-                    }
-                    if !item.cover_url.is_empty() {
-                        state
-                            .cover_urls
-                            .insert(item.video_id.clone(), item.cover_url.clone());
-                    }
-                }
-            }
-        }
+        self.cache_cloud_history_items(&page.items);
         let items: Vec<Value> = page
             .items
             .iter()
-            .map(|item| {
-                let cover = self.proxy_image(&item.cover_url);
-                json!({
-                    "videoId": item.video_id,
-                    "aid": item.aid,
-                    "partId": item.part_id,
-                    "title": item.title,
-                    "authorName": item.author_name,
-                    "authorId": item.author_id,
-                    "coverResourceId": cover,
-                    "durationMs": item.duration_ms,
-                    "positionMs": item.position_ms,
-                    "progressPercent": item.progress_percent,
-                    "finished": item.finished,
-                    "watchedAt": item.watched_at,
-                })
-            })
+            .map(|item| self.cloud_history_item_dto(item))
             .collect();
         Ok(json!({
             "items": items,
             "max": page.max,
             "viewAt": page.view_at,
+            "cursorBusiness": page.cursor_business,
             "hasMore": page.has_more,
         }))
     }
 
+    async fn history_cloud_search(&self, payload: &Value) -> Result<Value, HostError> {
+        let keyword = payload
+            .get("keyword")
+            .or_else(|| payload.get("query"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if keyword.is_empty() {
+            return Err(HostError::InvalidInput("搜索关键词不能为空".into()));
+        }
+        let business = payload
+            .get("business")
+            .or_else(|| payload.get("type"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("all");
+        let page = optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32;
+        let page_size = optional_u64_field(payload, "pageSize")
+            .unwrap_or(20)
+            .clamp(1, 30) as u32;
+        let result = self
+            .source
+            .cloud_history_search(keyword, business, page, page_size)
+            .await?;
+        self.cache_cloud_history_items(&result.items);
+        let items: Vec<Value> = result
+            .items
+            .iter()
+            .map(|item| self.cloud_history_item_dto(item))
+            .collect();
+        Ok(json!({
+            "keyword": result.keyword,
+            "business": result.business,
+            "items": items,
+            "page": result.page,
+            "hasMore": result.has_more,
+        }))
+    }
+
     async fn history_cloud_remove(&self, payload: &Value) -> Result<Value, HostError> {
+        if let Some(kid) = payload
+            .get("kid")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.source.cloud_history_remove_kid(kid).await?;
+            return Ok(json!({ "removed": true }));
+        }
         let aid = self.resolve_aid(payload).await?;
         self.source.cloud_history_remove(aid).await?;
         Ok(json!({ "removed": true }))
+    }
+
+    async fn history_cloud_clear(&self) -> Result<Value, HostError> {
+        self.source.cloud_history_clear().await?;
+        Ok(json!({ "cleared": true }))
+    }
+
+    async fn history_cloud_shadow_get(&self) -> Result<Value, HostError> {
+        let paused = self.source.cloud_history_shadow_get().await?;
+        Ok(json!({ "paused": paused }))
+    }
+
+    async fn history_cloud_shadow_set(&self, payload: &Value) -> Result<Value, HostError> {
+        let paused = payload
+            .get("paused")
+            .or_else(|| payload.get("switch"))
+            .and_then(Value::as_bool)
+            .ok_or(HostError::InvalidPayload)?;
+        let result = self.source.cloud_history_shadow_set(paused).await?;
+        Ok(json!({ "paused": result }))
+    }
+
+    async fn search_live(&self, payload: &Value) -> Result<Value, HostError> {
+        let keyword = payload
+            .get("keyword")
+            .or_else(|| payload.get("query"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let page = optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32;
+        let result = self.source.search_live_rooms(keyword, page).await?;
+        let items: Vec<Value> = result
+            .items
+            .into_iter()
+            .map(|room| {
+                let avatar = self.proxy_image(&room.avatar_url);
+                let cover = self.proxy_image(&room.cover_url);
+                json!({
+                    "roomId": room.room_id,
+                    "uid": room.uid,
+                    "title": room.title,
+                    "uname": room.uname,
+                    "avatarUrl": avatar,
+                    "avatarResourceId": avatar,
+                    "coverUrl": cover,
+                    "coverResourceId": cover,
+                    "online": room.online,
+                    "cateName": room.cate_name,
+                    "liveStatus": room.live_status,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "items": items,
+            "page": result.page,
+            "total": result.total,
+            "hasMore": result.has_more,
+        }))
+    }
+
+    fn space_relations_page_dto(&self, page: miaobb_native_core::domain::catalog::SpaceRelationsPage) -> Value {
+        let items: Vec<Value> = page
+            .items
+            .into_iter()
+            .map(|user| {
+                let avatar = self.proxy_image(&user.avatar_url);
+                json!({
+                    "mid": user.mid,
+                    "name": user.name,
+                    "avatarResourceId": avatar,
+                    "avatarUrl": avatar,
+                    "sign": user.sign,
+                    "following": user.following,
+                    "mutual": user.mutual,
+                    "mtime": user.mtime,
+                })
+            })
+            .collect();
+        json!({
+            "items": items,
+            "page": page.page,
+            "total": page.total,
+            "hasMore": page.has_more,
+            "privacyHidden": page.privacy_hidden,
+            "limitedByPrivacy": page.limited_by_privacy,
+        })
+    }
+
+    async fn space_followings(&self, payload: &Value) -> Result<Value, HostError> {
+        let mid = optional_string_or_u64(payload, "mid")
+            .ok_or(HostError::InvalidPayload)?;
+        let page = optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32;
+        let page_size = optional_u64_field(payload, "pageSize")
+            .unwrap_or(20)
+            .clamp(1, 50) as u32;
+        let keyword = payload
+            .get("keyword")
+            .or_else(|| payload.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let result = self
+            .source
+            .space_followings(&mid, page, page_size, keyword)
+            .await?;
+        Ok(self.space_relations_page_dto(result))
+    }
+
+    async fn space_followers(&self, payload: &Value) -> Result<Value, HostError> {
+        let mid = optional_string_or_u64(payload, "mid")
+            .ok_or(HostError::InvalidPayload)?;
+        let page = optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32;
+        let page_size = optional_u64_field(payload, "pageSize")
+            .unwrap_or(20)
+            .clamp(1, 50) as u32;
+        let result = self
+            .source
+            .space_followers(&mid, page, page_size)
+            .await?;
+        Ok(self.space_relations_page_dto(result))
+    }
+
+    async fn space_relations(&self, payload: &Value) -> Result<Value, HostError> {
+        let kind = payload
+            .get("kind")
+            .or_else(|| payload.get("tab"))
+            .and_then(Value::as_str)
+            .unwrap_or("followings");
+        if kind == "followers" {
+            self.space_followers(payload).await
+        } else {
+            self.space_followings(payload).await
+        }
     }
 
     async fn search_hot(&self) -> Result<Value, HostError> {
@@ -2991,9 +3221,24 @@ impl NativeHost {
         })
     }
 
+    async fn live_areas(&self) -> Result<Value, HostError> {
+        let areas = self.source.live_areas().await?;
+        let items: Vec<Value> = areas
+            .into_iter()
+            .map(|area| json!({ "id": area.id, "name": area.name }))
+            .collect();
+        Ok(json!({ "items": items }))
+    }
+
     async fn live_popular(&self, payload: &Value) -> Result<Value, HostError> {
         let page = optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32;
-        let result = self.source.live_popular(page).await?;
+        let parent_area_id = optional_u64_field(payload, "parentAreaId")
+            .or_else(|| optional_u64_field(payload, "parent_area_id"))
+            .unwrap_or(0) as u32;
+        let result = self
+            .source
+            .live_popular_by_area(page, parent_area_id)
+            .await?;
         let items: Vec<Value> = result
             .items
             .iter()
@@ -4304,6 +4549,7 @@ fn error_dto(error:&HostError)->HybridErrorDto {
     let (code,category,retryable,action)=match error {
         HostError::InvalidRequest(_)|HostError::InvalidPayload|HostError::InvalidInput(_)=> ("INVALID_REQUEST","validation",false,None),
         HostError::Source(SourceError::NotAuthenticated)|HostError::Source(SourceError::Bilibili(BilibiliError::NotAuthenticated))=>("AUTH_REQUIRED","auth",false,Some("login")),
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 22115, .. }))=>("RELATION_PRIVACY_RESTRICTED","permission",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36703, .. }))=>("RATE_LIMITED","rate_limit",true,Some("retry")),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36704, .. }))=>("DANMAKU_DISABLED","validation",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36701 | 36702, .. }))=>("INVALID_REQUEST","validation",false,None),

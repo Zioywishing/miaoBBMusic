@@ -5,6 +5,7 @@ import type {
   AudioSceneNodeDto,
   CloudFavoriteFolderDto,
   CloudFavoriteVideoDto,
+  CloudHistoryFilterTypeDto,
   CloudHistoryItemDto,
   CommentEmoteDto,
   CommentItemDto,
@@ -20,6 +21,7 @@ import type {
   FollowingVideoItemDto,
   HotSearchItemDto,
   LiveDanmuInfoDto,
+  LiveParentAreaDto,
   LivePlayInfoDto,
   LiveRoomDetailDto,
   LiveRoomSummaryDto,
@@ -33,6 +35,7 @@ import type {
   PgcFollowTypeDto,
   PgcMetaDto,
   ResolvedShortLinkDto,
+  SearchLiveRoomDto,
   SearchPgcItemDto,
   PracticeBookmarkDto,
   SavedQueueStateDto,
@@ -41,6 +44,7 @@ import type {
   SettingsPatchDto,
   SpaceCollectionSummaryDto,
   SpaceProfileDto,
+  SpaceRelationUserDto,
   StoredLocalLyricsDto,
   VideoChapterDto,
   VideoDetailDto,
@@ -84,6 +88,8 @@ import {
   type PlayerSession,
   type ResolvedShortLink,
   type SearchDuration,
+  type SearchLiveRoomItem,
+  type SearchLiveRoomsPage,
   type SearchPgcItem,
   type SearchPgcPage,
   type SearchPgcType,
@@ -137,8 +143,12 @@ import {
 import type { FeedCategory, FeedPageModel } from '@/types/feed'
 import type { FollowingFeedPageModel, FollowingUp, FollowingVideoItem } from '@/types/following'
 import type {
+  CloudHistoryBusiness,
+  CloudHistoryFilterType,
   CloudHistoryItem,
   CloudHistoryPageModel,
+  CloudHistorySearchPageModel,
+  CloudHistoryShadowResult,
   HotSearchItem,
   WatchHistoryItem,
   WatchHistoryUpsertInput,
@@ -156,7 +166,7 @@ import type {
 import type { WatchLaterItem, WatchLaterListModel } from '@/types/watchLater'
 import type { PlayMode, SavedQueueState } from '@/types/queue'
 import type { PracticeBookmark, PracticeBookmarkSaveInput } from '@/types/bookmarks'
-import type { SpaceProfileModel, SpaceVideoOrder, SpaceVideosPageModel } from '@/types/space'
+import type { SpaceProfileModel, SpaceRelationsPage, SpaceRelationUser, SpaceVideoOrder, SpaceVideosPageModel } from '@/types/space'
 import type { LocalLyricsEntry, LocalLyricsSaveInput, SubtitleFetchModel, SubtitleTracksModel, VideoChapter, VideoChaptersModel } from '@/types/subtitles'
 import type { ContentBlocklist } from '@/types/blocklist'
 import type {
@@ -187,6 +197,7 @@ import {
 } from '@/types/downloads'
 import type {
   LiveDanmuInfo,
+  LiveParentArea,
   LivePlayInfo,
   LiveRoomDetail,
   LiveRoomsPage,
@@ -307,10 +318,27 @@ function mapWatchLaterItem(dto: WatchLaterItemDto): WatchLaterItem {
   }
 }
 
+function mapCloudHistoryBusiness(raw?: string): CloudHistoryBusiness {
+  if (raw === 'pgc' || raw === 'live' || raw === 'archive') return raw
+  return 'archive'
+}
+
+function mapCloudHistoryFilterType(raw?: string): CloudHistoryFilterType {
+  if (raw === 'archive' || raw === 'pgc' || raw === 'live') return raw
+  return 'all'
+}
+
 function mapCloudHistoryItem(dto: CloudHistoryItemDto): CloudHistoryItem {
+  const business = mapCloudHistoryBusiness(dto.business)
+  const fallbackKid =
+    business === 'live'
+      ? `live_${dto.roomId ?? 0}`
+      : `${business}_${dto.aid ?? 0}`
   return {
     videoId: dto.videoId,
     aid: dto.aid,
+    business,
+    kid: dto.kid && dto.kid.length > 0 ? dto.kid : fallbackKid,
     partId: dto.partId ?? null,
     title: dto.title,
     authorName: dto.authorName,
@@ -321,6 +349,12 @@ function mapCloudHistoryItem(dto: CloudHistoryItemDto): CloudHistoryItem {
     progressPercent: dto.progressPercent,
     finished: Boolean(dto.finished),
     watchedAt: dto.watchedAt,
+    epId: dto.epId ?? null,
+    seasonId: dto.seasonId ?? null,
+    roomId: dto.roomId ?? null,
+    liveStatus: dto.liveStatus ?? null,
+    badge: dto.badge ?? null,
+    showTitle: dto.showTitle ?? null,
   }
 }
 
@@ -549,6 +583,39 @@ function mapDynamicFeedItem(dto: DynamicFeedItemDto): DynamicFeedItem {
     orig: dto.orig ? mapDynamicOrigin(dto.orig) : null,
     commentIdStr: typeof dto.commentIdStr === 'string' && dto.commentIdStr.trim() ? dto.commentIdStr.trim() : null,
     commentType: typeof dto.commentType === 'number' && Number.isFinite(dto.commentType) && dto.commentType > 0 ? Math.floor(dto.commentType) : null,
+  }
+}
+
+function mapSearchLiveRoom(dto: SearchLiveRoomDto): SearchLiveRoomItem {
+  return {
+    roomId: Number(dto.roomId) || 0,
+    uid: String(dto.uid ?? ''),
+    title: dto.title ?? '',
+    uname: dto.uname ?? '',
+    avatarUrl: dto.avatarResourceId || dto.avatarUrl || '',
+    coverUrl: dto.coverResourceId || dto.coverUrl || '',
+    online: Math.max(0, Number(dto.online) || 0),
+    cateName: dto.cateName ?? '',
+    liveStatus: Number(dto.liveStatus) || 0,
+  }
+}
+
+function mapLiveParentArea(dto: LiveParentAreaDto): LiveParentArea {
+  return {
+    id: Number(dto.id) || 0,
+    name: dto.name ?? '',
+  }
+}
+
+function mapSpaceRelationUser(dto: SpaceRelationUserDto): SpaceRelationUser {
+  return {
+    mid: String(dto.mid ?? ''),
+    name: dto.name ?? '',
+    avatarId: dto.avatarResourceId || dto.avatarUrl || '',
+    sign: dto.sign ?? '',
+    following: Boolean(dto.following),
+    mutual: Boolean(dto.mutual),
+    mtime: Math.max(0, Number(dto.mtime) || 0),
   }
 }
 
@@ -1299,15 +1366,26 @@ export class NativeServices {
   }
 
   readonly live = {
-    popular: (page = 1): Promise<LiveRoomsPage> =>
+    areas: (): Promise<LiveParentArea[]> =>
       this.#call(async () => {
-        const dto = await this.#transport.request('live.popular', { page })
+        const dto = await this.#transport.request('live.areas', {})
+        return (dto.items ?? []).map(mapLiveParentArea)
+      }),
+    popular: (input: number | { page?: number; parentAreaId?: number } = 1): Promise<LiveRoomsPage> => {
+      const page = typeof input === 'number' ? input : (input?.page ?? 1)
+      const parentAreaId = typeof input === 'number' ? undefined : input?.parentAreaId
+      return this.#call(async () => {
+        const dto = await this.#transport.request('live.popular', {
+          page,
+          ...(parentAreaId !== undefined ? { parentAreaId } : {}),
+        })
         return {
           items: (dto.items ?? []).map(mapLiveRoomSummary),
           page: dto.page ?? page,
           hasMore: Boolean(dto.hasMore),
         }
-      }),
+      })
+    },
     followed: (page = 1): Promise<LiveRoomsPage> =>
       this.#call(async () => {
         const dto = await this.#transport.request('live.followed', { page })
@@ -1409,6 +1487,19 @@ export class NativeServices {
           items: (dto.items ?? []).map(mapSearchPgcItem),
           page: dto.page,
           total: dto.total,
+          hasMore: Boolean(dto.hasMore),
+        }
+      }),
+    searchLive: (input: { keyword: string; page?: number }): Promise<SearchLiveRoomsPage> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('search.live', {
+          keyword: input.keyword,
+          ...(input.page !== undefined ? { page: input.page } : {}),
+        })
+        return {
+          items: (dto.items ?? []).map(mapSearchLiveRoom),
+          page: dto.page ?? (input.page ?? 1),
+          total: dto.total ?? 0,
           hasMore: Boolean(dto.hasMore),
         }
       }),
@@ -1630,6 +1721,30 @@ export class NativeServices {
           hasMore: Boolean(dto.hasMore),
         }
       }),
+    followings: (params: { mid: string; page?: number; pageSize?: number; keyword?: string }): Promise<SpaceRelationsPage> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('space.followings', params)
+        return {
+          items: (dto.items ?? []).map(mapSpaceRelationUser),
+          page: dto.page ?? (params.page ?? 1),
+          total: dto.total ?? 0,
+          hasMore: Boolean(dto.hasMore),
+          privacyHidden: Boolean(dto.privacyHidden),
+          limitedByPrivacy: Boolean(dto.limitedByPrivacy),
+        }
+      }),
+    followers: (params: { mid: string; page?: number; pageSize?: number }): Promise<SpaceRelationsPage> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('space.followers', params)
+        return {
+          items: (dto.items ?? []).map(mapSpaceRelationUser),
+          page: dto.page ?? (params.page ?? 1),
+          total: dto.total ?? 0,
+          hasMore: Boolean(dto.hasMore),
+          privacyHidden: Boolean(dto.privacyHidden),
+          limitedByPrivacy: Boolean(dto.limitedByPrivacy),
+        }
+      }),
   }
 
   readonly messages = {
@@ -1845,18 +1960,66 @@ export class NativeServices {
       this.#call(async () => (await this.#transport.request('history.remove', { videoId })).items.map(mapHistoryItem)),
     clear: (): Promise<WatchHistoryItem[]> =>
       this.#call(async () => (await this.#transport.request('history.clear', {})).items.map(mapHistoryItem)),
-    cloudList: (input: { max?: number; viewAt?: number; pageSize?: number } = {}): Promise<CloudHistoryPageModel> =>
+    cloudList: (input: {
+      type?: CloudHistoryFilterType
+      max?: number
+      viewAt?: number
+      cursorBusiness?: string
+      pageSize?: number
+    } = {}): Promise<CloudHistoryPageModel> =>
       this.#call(async () => {
-        const dto = await this.#transport.request('history.cloudList', input)
+        const dto = await this.#transport.request('history.cloudList', {
+          ...(input.type !== undefined ? { type: input.type as CloudHistoryFilterTypeDto } : {}),
+          ...(input.max !== undefined ? { max: input.max } : {}),
+          ...(input.viewAt !== undefined ? { viewAt: input.viewAt } : {}),
+          ...(input.cursorBusiness !== undefined ? { cursorBusiness: input.cursorBusiness } : {}),
+          ...(input.pageSize !== undefined ? { pageSize: input.pageSize } : {}),
+        })
         return {
-          items: dto.items.map(mapCloudHistoryItem),
-          max: dto.max,
-          viewAt: dto.viewAt,
+          items: (dto.items ?? []).map(mapCloudHistoryItem),
+          max: dto.max ?? 0,
+          viewAt: dto.viewAt ?? 0,
+          cursorBusiness: dto.cursorBusiness ?? '',
           hasMore: Boolean(dto.hasMore),
         }
       }),
-    cloudRemove: (input: { videoId?: string; aid?: number }): Promise<{ removed: boolean }> =>
+    cloudSearch: (input: {
+      keyword: string
+      business?: CloudHistoryFilterType
+      page?: number
+      pageSize?: number
+    }): Promise<CloudHistorySearchPageModel> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('history.cloudSearch', {
+          keyword: input.keyword,
+          ...(input.business !== undefined ? { business: input.business as CloudHistoryFilterTypeDto } : {}),
+          ...(input.page !== undefined ? { page: input.page } : {}),
+          ...(input.pageSize !== undefined ? { pageSize: input.pageSize } : {}),
+        })
+        return {
+          keyword: dto.keyword ?? input.keyword,
+          business: mapCloudHistoryFilterType(dto.business),
+          items: (dto.items ?? []).map(mapCloudHistoryItem),
+          page: dto.page ?? (input.page ?? 1),
+          hasMore: Boolean(dto.hasMore),
+        }
+      }),
+    cloudRemove: (input: { kid?: string; videoId?: string; aid?: number }): Promise<{ removed: boolean }> =>
       this.#call(() => this.#transport.request('history.cloudRemove', input)),
+    cloudClear: (): Promise<{ cleared: boolean }> =>
+      this.#call(() => this.#transport.request('history.cloudClear', {})),
+    cloudShadowGet: (): Promise<CloudHistoryShadowResult> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('history.cloudShadowGet', {})
+        return { paused: Boolean(dto.paused) }
+      }),
+    cloudShadowSet: (input: { paused: boolean } | boolean): Promise<CloudHistoryShadowResult> => {
+      const paused = typeof input === 'boolean' ? input : Boolean(input.paused)
+      return this.#call(async () => {
+        const dto = await this.#transport.request('history.cloudShadowSet', { paused })
+        return { paused: Boolean(dto.paused) }
+      })
+    },
     reportProgress: (input: {
       videoId: string
       aid?: number

@@ -16,16 +16,19 @@ use thiserror::Error;
 
 use crate::domain::catalog::{
     CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudFavoriteVideo,
-    CloudHistoryItem, CloudHistoryPage, CommentEmote, CommentItem, CommentRepliesPage,
+    CloudHistoryItem, CloudHistoryPage, CloudHistorySearchPage, CommentEmote, CommentItem,
+    CommentRepliesPage,
     CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, DynamicFeedItem,
     DynamicFeedPage, DynamicImage, DynamicOriginItem, FeedPage, FollowingFeedPage, FollowingUp,
     FollowingVideoItem, HotSearchItem, InteractResult, LiveDanmuHost, LiveDanmuInfo, LivePlayInfo,
-    LiveQualityOption, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MediaStream, MessageItem,
+    LiveParentArea, LiveQualityOption, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MediaStream,
+    MessageItem,
     MessageTarget,
     MessagesPage, MessagesUnread, PgcFollowItem, PgcFollowPage, PgcMeta, PlayStreams,
-    ResolvedShortLink, SearchPage, SearchPgcItem, SearchPgcPage, SearchUserItem, SearchUsersPage,
-    SpaceCollectionArchivesPage, SpaceCollectionSummary, SpaceCollectionsPage, SpaceProfile,
-    SpaceVideosPage, SubtitleCue, SubtitleTrack, SubtitleTracksPage, VideoChapter,
+    ResolvedShortLink, SearchLiveRoomItem, SearchLiveRoomsPage, SearchPage, SearchPgcItem,
+    SearchPgcPage, SearchUserItem, SearchUsersPage, SpaceCollectionArchivesPage,
+    SpaceCollectionSummary, SpaceCollectionsPage, SpaceProfile, SpaceRelationUser,
+    SpaceRelationsPage, SpaceVideosPage, SubtitleCue, SubtitleTrack, SubtitleTracksPage, VideoChapter,
     VideoChaptersPage, VideoDetail, VideoPart, VideoRelation, VideoSeason, VideoSeasonEpisode,
     VideoSeasonSection, VideoShotData, VideoStats, VideoSummary, VideoTag, WatchLaterItem,
     WatchLaterPage,
@@ -43,6 +46,7 @@ const PLAYER_V2_CACHE_MAX_ENTRIES: usize = 32;
 const VIDEOSHOT_CACHE_TTL: Duration = Duration::from_secs(1800);
 const VIDEOSHOT_CACHE_MAX_ENTRIES: usize = 16;
 const VIDEO_TAGS_CACHE_TTL: Duration = Duration::from_secs(1800);
+const LIVE_AREAS_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const VIDEO_TAGS_CACHE_MAX_ENTRIES: usize = 32;
 const MAX_VIDEO_TAGS: usize = 12;
 const PLAYBACK_HINTS_MAX_ENTRIES: usize = 64;
@@ -158,6 +162,7 @@ pub struct BilibiliClient {
     video_tags_cache: Mutex<VideoTagsCache>,
     playback_hints: Mutex<PlaybackHintsCache>,
     pgc_ep_map: Mutex<PgcEpMapCache>,
+    live_areas_cache: Mutex<Option<(Instant, Vec<LiveParentArea>)>>,
     buvid_seeded: AtomicBool,
 }
 
@@ -284,6 +289,7 @@ impl BilibiliClient {
             video_tags_cache: Mutex::new(VideoTagsCache::default()),
             playback_hints: Mutex::new(PlaybackHintsCache::default()),
             pgc_ep_map: Mutex::new(PgcEpMapCache::default()),
+            live_areas_cache: Mutex::new(None),
             buvid_seeded: AtomicBool::new(false),
         })
     }
@@ -729,6 +735,115 @@ impl BilibiliClient {
         };
         Ok(SearchPgcPage {
             search_type: search_type.to_owned(),
+            items,
+            page,
+            total: data.num_results,
+            has_more,
+        })
+    }
+
+    pub async fn search_live_rooms(
+        &self,
+        keyword: &str,
+        page: u32,
+        signer: &WbiSigner,
+    ) -> Result<SearchLiveRoomsPage, BilibiliError> {
+        let keyword = keyword.trim();
+        let page = page.max(1);
+        if keyword.is_empty() {
+            return Ok(SearchLiveRoomsPage {
+                items: Vec::new(),
+                page,
+                total: 0,
+                has_more: false,
+            });
+        }
+        self.ensure_buvid3().await;
+
+        let page_value = page.to_string();
+        let wbi_attempt: Result<SearchLiveData, BilibiliError> = async {
+            let timestamp = unix_timestamp()?;
+            let signed = signer.sign_at(
+                &[
+                    ("keyword", keyword),
+                    ("page", &page_value),
+                    ("page_size", "20"),
+                    ("search_type", "live_room"),
+                ],
+                timestamp,
+            );
+            let response: ApiResponse<SearchLiveData> = self
+                .client
+                .get(self.api_url("/x/web-interface/wbi/search/type"))
+                .header(REFERER, "https://search.bilibili.com/")
+                .query(&parse_signed_query(&signed))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if matches!(response.code, -412 | -352) {
+                return Err(BilibiliError::Api {
+                    code: response.code,
+                    message: response.message,
+                });
+            }
+            Ok(response.optional_data()?.unwrap_or_default())
+        }
+        .await;
+
+        let needs_fallback = match &wbi_attempt {
+            Ok(data) => {
+                let has_voucher = data
+                    .v_voucher
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|v| !v.is_empty());
+                let raw_items = extract_search_live_raw_items(data.result.as_ref());
+                has_voucher || (raw_items.is_empty() && data.num_results == 0)
+            }
+            Err(_) => true,
+        };
+
+        let data = if needs_fallback {
+            let legacy_attempt: Result<SearchLiveData, BilibiliError> = async {
+                let response: ApiResponse<SearchLiveData> = self
+                    .client
+                    .get(self.api_url("/x/web-interface/search/type"))
+                    .header(REFERER, "https://search.bilibili.com/")
+                    .query(&[
+                        ("search_type", "live_room"),
+                        ("keyword", keyword),
+                        ("page", &page_value),
+                        ("page_size", "20"),
+                    ])
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                Ok(response.optional_data()?.unwrap_or_default())
+            }
+            .await;
+            match legacy_attempt {
+                Ok(legacy) => legacy,
+                Err(legacy_err) => match wbi_attempt {
+                    Ok(wbi_data) => wbi_data,
+                    Err(_) => return Err(legacy_err),
+                },
+            }
+        } else {
+            wbi_attempt?
+        };
+
+        let items: Vec<SearchLiveRoomItem> = extract_search_live_raw_items(data.result.as_ref())
+            .into_iter()
+            .filter(|raw| raw.roomid > 0)
+            .map(map_search_live_room_item)
+            .collect();
+        let has_more = (u64::from(page) < data.num_pages)
+            || (u64::from(page) * 20 < data.num_results && !items.is_empty());
+        Ok(SearchLiveRoomsPage {
             items,
             page,
             total: data.num_results,
@@ -3941,24 +4056,165 @@ impl BilibiliClient {
         view_at: Option<u64>,
         page_size: u32,
     ) -> Result<CloudHistoryPage, BilibiliError> {
+        self.cloud_history_list_filtered("archive", max, view_at, None, page_size)
+            .await
+    }
+
+    pub async fn cloud_history_list_filtered(
+        &self,
+        history_type: &str,
+        max: Option<u64>,
+        view_at: Option<u64>,
+        cursor_business: Option<&str>,
+        page_size: u32,
+    ) -> Result<CloudHistoryPage, BilibiliError> {
         if self.session().is_none() {
             return Err(BilibiliError::NotAuthenticated);
         }
+        let target_type = match history_type.trim() {
+            "archive" => "archive",
+            "pgc" => "pgc",
+            "live" => "live",
+            _ => "all",
+        };
         let ps = page_size.clamp(1, 30);
-        let mut query = vec![
-            ("business", "archive".to_owned()),
-            ("ps", ps.to_string()),
-        ];
-        if let Some(max) = max.filter(|&value| value > 0) {
-            query.push(("max", max.to_string()));
+        let mut cur_max = max.filter(|&v| v > 0);
+        let mut cur_view_at = view_at.filter(|&v| v > 0);
+        let mut cur_biz = cursor_business
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let mut items: Vec<CloudHistoryItem> = Vec::new();
+        let mut next_max: u64 = 0;
+        let mut next_view_at: u64 = 0;
+        let mut next_biz = String::new();
+        let mut has_more = false;
+
+        // Auto-backfill up to 2 extra pages (total <= 3 fetches) when filtering out
+        // unsupported/non-target items leaves a page empty while server still has_more.
+        for _attempt in 0..3 {
+            let api_type = match target_type {
+                "all" => "all",
+                "live" => "live",
+                _ => "archive",
+            };
+            let mut query = vec![("type", api_type.to_owned()), ("ps", ps.to_string())];
+            match target_type {
+                "all" => {
+                    if let Some(ref biz) = cur_biz {
+                        query.push(("business", biz.clone()));
+                    }
+                }
+                "archive" => {
+                    query.push((
+                        "business",
+                        cur_biz.clone().unwrap_or_else(|| "archive".to_owned()),
+                    ));
+                }
+                "pgc" => {
+                    query.push((
+                        "business",
+                        cur_biz.clone().unwrap_or_else(|| "pgc".to_owned()),
+                    ));
+                }
+                "live" => {
+                    query.push((
+                        "business",
+                        cur_biz.clone().unwrap_or_else(|| "live".to_owned()),
+                    ));
+                }
+                _ => {}
+            }
+            if let Some(m) = cur_max {
+                query.push(("max", m.to_string()));
+            }
+            if let Some(v) = cur_view_at {
+                query.push(("view_at", v.to_string()));
+            }
+            let response: ApiResponse<CloudHistoryData> = self
+                .client
+                .get(self.api_url("/x/web-interface/history/cursor"))
+                .query(&query)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let data = response.optional_data()?.unwrap_or_default();
+            let raw_len = data.list.len();
+            match data.cursor {
+                Some(cursor) => {
+                    next_max = cursor.max;
+                    next_view_at = cursor.view_at;
+                    next_biz = cursor.business;
+                }
+                None => {
+                    next_max = 0;
+                    next_view_at = 0;
+                    next_biz.clear();
+                }
+            }
+            for item in data
+                .list
+                .into_iter()
+                .filter_map(|raw| map_cloud_history_item(raw, false))
+            {
+                if target_type == "all" || item.business == target_type {
+                    items.push(item);
+                }
+            }
+            has_more = raw_len > 0 && (next_max > 0 || next_view_at > 0);
+            if !items.is_empty() || !has_more {
+                break;
+            }
+            if cur_max == Some(next_max) && cur_view_at == Some(next_view_at) {
+                break;
+            }
+            cur_max = (next_max > 0).then_some(next_max);
+            cur_view_at = (next_view_at > 0).then_some(next_view_at);
+            cur_biz = (!next_biz.trim().is_empty()).then(|| next_biz.clone());
         }
-        if let Some(view_at) = view_at.filter(|&value| value > 0) {
-            query.push(("view_at", view_at.to_string()));
+
+        Ok(CloudHistoryPage {
+            items,
+            max: next_max,
+            view_at: next_view_at,
+            cursor_business: next_biz,
+            has_more,
+        })
+    }
+
+    pub async fn cloud_history_search(
+        &self,
+        keyword: &str,
+        business: &str,
+        page: u32,
+        page_size: u32,
+    ) -> Result<CloudHistorySearchPage, BilibiliError> {
+        if self.session().is_none() {
+            return Err(BilibiliError::NotAuthenticated);
         }
-        let response: ApiResponse<CloudHistoryData> = self
+        let trimmed = keyword.trim();
+        if trimmed.is_empty() {
+            return Err(BilibiliError::InvalidInput("搜索关键词不能为空".into()));
+        }
+        let biz = match business.trim() {
+            "archive" => "archive",
+            "pgc" => "pgc",
+            "live" => "live",
+            _ => "all",
+        };
+        let pn = page.max(1);
+        let ps = page_size.clamp(1, 30);
+        let response: ApiResponse<RawCloudHistorySearchData> = self
             .client
-            .get(self.api_url("/x/web-interface/history/cursor"))
-            .query(&query)
+            .get(self.api_url("/x/web-interface/history/search"))
+            .query(&[
+                ("keyword", trimmed.to_owned()),
+                ("pn", pn.to_string()),
+                ("business", biz.to_owned()),
+            ])
             .send()
             .await?
             .error_for_status()?
@@ -3966,29 +4222,150 @@ impl BilibiliClient {
             .await?;
         let data = response.optional_data()?.unwrap_or_default();
         let raw_len = data.list.len();
-        let (next_max, next_view_at) = match data.cursor {
-            Some(cursor) => (cursor.max, cursor.view_at),
-            None => (0, 0),
-        };
         let items: Vec<CloudHistoryItem> = data
             .list
             .into_iter()
-            .filter_map(map_cloud_history_item)
+            .filter_map(|raw| map_cloud_history_item(raw, true))
+            .filter(|item| biz == "all" || item.business == biz)
             .collect();
-        let has_more = raw_len > 0 && (next_max > 0 || next_view_at > 0);
-        Ok(CloudHistoryPage {
+        let page_has_more = data.page.as_ref().is_some_and(|p| {
+            let eff_ps = if p.ps > 0 { p.ps } else { u64::from(ps) };
+            u64::from(pn) * eff_ps < p.total && raw_len > 0
+        });
+        let has_more = data
+            .has_more
+            .unwrap_or_else(|| page_has_more || raw_len >= ps as usize);
+        Ok(CloudHistorySearchPage {
+            keyword: trimmed.to_owned(),
+            business: biz.to_owned(),
             items,
-            max: next_max,
-            view_at: next_view_at,
+            page: pn,
             has_more,
         })
     }
 
     pub async fn cloud_history_remove(&self, aid: u64) -> Result<(), BilibiliError> {
+        self.cloud_history_remove_kid(&format!("archive_{aid}")).await
+    }
+
+    pub async fn cloud_history_remove_kid(&self, kid: &str) -> Result<(), BilibiliError> {
+        let normalized_kid = normalize_history_kid(kid)?;
         let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
-        let params = vec![("kid", format!("archive_{aid}")), ("csrf", csrf)];
+        let params = vec![("kid", normalized_kid), ("csrf", csrf)];
         let response: ApiResponse<Value> = self.post_form("/x/v2/history/delete", &params).await?;
         response.check_ok()
+    }
+
+    pub async fn cloud_history_clear(&self) -> Result<(), BilibiliError> {
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let params = vec![("csrf", csrf)];
+        let response: ApiResponse<Value> = self.post_form("/x/v2/history/clear", &params).await?;
+        response.check_ok()
+    }
+
+    pub async fn cloud_history_shadow_get(&self) -> Result<bool, BilibiliError> {
+        if self.session().is_none() {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        let response: ApiResponse<Value> = self
+            .client
+            .get(self.api_url("/x/v2/history/shadow"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.optional_data()?;
+        Ok(value_to_bool(data))
+    }
+
+    pub async fn cloud_history_shadow_set(&self, paused: bool) -> Result<bool, BilibiliError> {
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let params = vec![
+            ("switch", if paused { "true" } else { "false" }.to_owned()),
+            ("csrf", csrf),
+        ];
+        let response: ApiResponse<Value> =
+            self.post_form("/x/v2/history/shadow/set", &params).await?;
+        response.check_ok()?;
+        Ok(paused)
+    }
+
+    pub async fn space_followings(
+        &self,
+        mid: &str,
+        page: u32,
+        page_size: u32,
+        keyword: Option<&str>,
+    ) -> Result<SpaceRelationsPage, BilibiliError> {
+        let mid = validate_numeric_mid(mid)?;
+        let pn = page.max(1);
+        let ps = page_size.clamp(1, 50);
+        let referer = format!("https://space.bilibili.com/{mid}/fans/follow");
+        let kw = keyword.map(str::trim).filter(|s| !s.is_empty());
+        let response: ApiResponse<RawSpaceRelationsData> = if let Some(name) = kw {
+            if self.session().is_none() {
+                return Err(BilibiliError::NotAuthenticated);
+            }
+            self.client
+                .get(self.api_url("/x/relation/followings/search"))
+                .header(REFERER, referer)
+                .query(&[
+                    ("vmid", mid.to_owned()),
+                    ("name", name.to_owned()),
+                    ("pn", pn.to_string()),
+                    ("ps", ps.to_string()),
+                ])
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?
+        } else {
+            self.client
+                .get(self.api_url("/x/relation/followings"))
+                .header(REFERER, referer)
+                .query(&[
+                    ("vmid", mid.to_owned()),
+                    ("pn", pn.to_string()),
+                    ("ps", ps.to_string()),
+                    ("order", "desc".to_owned()),
+                    ("order_type", String::new()),
+                ])
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?
+        };
+        parse_space_relations_response(response, pn, ps, self.session().is_some())
+    }
+
+    pub async fn space_followers(
+        &self,
+        mid: &str,
+        page: u32,
+        page_size: u32,
+    ) -> Result<SpaceRelationsPage, BilibiliError> {
+        let mid = validate_numeric_mid(mid)?;
+        let pn = page.max(1);
+        let ps = page_size.clamp(1, 50);
+        let referer = format!("https://space.bilibili.com/{mid}/fans/fans");
+        let response: ApiResponse<RawSpaceRelationsData> = self
+            .client
+            .get(self.api_url("/x/relation/followers"))
+            .header(REFERER, referer)
+            .query(&[
+                ("vmid", mid.to_owned()),
+                ("pn", pn.to_string()),
+                ("ps", ps.to_string()),
+            ])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        parse_space_relations_response(response, pn, ps, self.session().is_some())
     }
 
     pub async fn space_collections(
@@ -4630,9 +5007,68 @@ impl BilibiliClient {
         })
     }
 
+    pub async fn live_areas(&self) -> Result<Vec<LiveParentArea>, BilibiliError> {
+        if let Ok(cache) = self.live_areas_cache.lock()
+            && let Some((fetched_at, areas)) = cache.as_ref()
+            && fetched_at.elapsed() < LIVE_AREAS_CACHE_TTL
+        {
+            return Ok(areas.clone());
+        }
+        self.ensure_buvid3().await;
+        let response: ApiResponse<RawLiveWebAreaListData> = self
+            .client
+            .get(self.live_url("/xlive/web-interface/v1/index/getWebAreaList"))
+            .header(REFERER, "https://live.bilibili.com/")
+            .header(ORIGIN, "https://live.bilibili.com")
+            .query(&[("source_id", "2")])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let data = response.optional_data()?.unwrap_or_default();
+        let areas: Vec<LiveParentArea> = data
+            .data
+            .into_iter()
+            .filter_map(|raw| {
+                let name = raw.name.trim().to_owned();
+                (raw.id > 0 && !name.is_empty()).then_some(LiveParentArea { id: raw.id as u32, name })
+            })
+            .collect();
+        if !areas.is_empty()
+            && let Ok(mut cache) = self.live_areas_cache.lock()
+        {
+            *cache = Some((Instant::now(), areas.clone()));
+        }
+        Ok(areas)
+    }
+
     pub async fn live_popular(&self, page: u32) -> Result<LiveRoomsPage, BilibiliError> {
+        self.live_popular_by_area(page, 0).await
+    }
+
+    pub async fn live_popular_by_area(
+        &self,
+        page: u32,
+        parent_area_id: u32,
+    ) -> Result<LiveRoomsPage, BilibiliError> {
         let page = page.max(1);
         self.ensure_buvid3().await;
+        let map_room = |r: RawLiveAreaRoomItem| {
+            let cover = first_non_empty_image([r.cover, r.user_cover, r.system_cover, r.keyframe]);
+            LiveRoomSummary {
+                room_id: r.roomid,
+                uid: r.uid,
+                title: strip_html(r.title.trim()),
+                uname: r.uname,
+                avatar_url: normalize_image_url(r.face),
+                cover_url: cover,
+                online: r.online,
+                area_name: r.area_name,
+                parent_area_name: r.parent_name,
+                live_status: 1,
+            }
+        };
         let primary = self
             .client
             .get(self.live_url("/room/v3/area/getRoomList"))
@@ -4640,7 +5076,7 @@ impl BilibiliClient {
             .header(ORIGIN, "https://live.bilibili.com")
             .query(&[
                 ("platform", "web".to_owned()),
-                ("parent_area_id", "0".to_owned()),
+                ("parent_area_id", parent_area_id.to_string()),
                 ("area_id", "0".to_owned()),
                 ("page", page.to_string()),
                 ("page_size", "20".to_owned()),
@@ -4648,6 +5084,27 @@ impl BilibiliClient {
             ])
             .send()
             .await;
+
+        // STRICT HONESTY RULE: when a specific parent_area_id > 0 is requested,
+        // NEVER silently fall back to site-wide `getMoreRecList`!
+        if parent_area_id > 0 {
+            let resp = primary?.error_for_status()?;
+            let parsed: ApiResponse<RawLiveAreaRoomListData> = resp.json().await?;
+            let data = parsed.optional_data()?.unwrap_or_default();
+            let items: Vec<LiveRoomSummary> = data
+                .list
+                .into_iter()
+                .filter(|r| r.roomid > 0)
+                .map(map_room)
+                .collect();
+            let has_more = !items.is_empty() && (data.has_more != 0 || items.len() >= 20);
+            return Ok(LiveRoomsPage {
+                items,
+                page,
+                has_more,
+            });
+        }
+
         if let Ok(resp) = primary
             && let Ok(resp) = resp.error_for_status()
             && let Ok(parsed) = resp.json::<ApiResponse<RawLiveAreaRoomListData>>().await
@@ -4658,21 +5115,7 @@ impl BilibiliClient {
                 .list
                 .into_iter()
                 .filter(|r| r.roomid > 0)
-                .map(|r| {
-                    let cover = first_non_empty_image([r.cover, r.user_cover, r.system_cover, r.keyframe]);
-                    LiveRoomSummary {
-                        room_id: r.roomid,
-                        uid: r.uid,
-                        title: strip_html(r.title.trim()),
-                        uname: r.uname,
-                        avatar_url: normalize_image_url(r.face),
-                        cover_url: cover,
-                        online: r.online,
-                        area_name: r.area_name,
-                        parent_area_name: r.parent_name,
-                        live_status: 1,
-                    }
-                })
+                .map(map_room)
                 .collect();
             let has_more = data.has_more != 0 || items.len() >= 20;
             return Ok(LiveRoomsPage {
@@ -7483,6 +7926,26 @@ struct RawCloudHistoryCursor {
     max: u64,
     #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     view_at: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    business: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawCloudHistorySearchData {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    list: Vec<RawCloudHistoryItem>,
+    #[serde(default)]
+    has_more: Option<bool>,
+    #[serde(default)]
+    page: Option<RawCloudHistorySearchPageMeta>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawCloudHistorySearchPageMeta {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    ps: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    total: u64,
 }
 
 #[derive(Deserialize)]
@@ -7491,6 +7954,8 @@ struct RawCloudHistoryItem {
     title: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     cover: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    covers: Vec<String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     author_name: String,
     #[serde(default, deserialize_with = "deserialize_string_or_u64")]
@@ -7501,6 +7966,14 @@ struct RawCloudHistoryItem {
     progress: i64,
     #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     view_at: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    badge: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    show_title: String,
+    #[serde(default, deserialize_with = "deserialize_i32_lenient")]
+    live_status: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    kid: String,
     #[serde(default)]
     history: Option<RawCloudHistoryMeta>,
 }
@@ -7509,6 +7982,8 @@ struct RawCloudHistoryItem {
 struct RawCloudHistoryMeta {
     #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     oid: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    epid: u64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     bvid: String,
     #[serde(default, deserialize_with = "deserialize_u64_lenient")]
@@ -7517,34 +7992,137 @@ struct RawCloudHistoryMeta {
     business: String,
 }
 
-fn map_cloud_history_item(raw: RawCloudHistoryItem) -> Option<CloudHistoryItem> {
+fn map_cloud_history_item(raw: RawCloudHistoryItem, clean_html: bool) -> Option<CloudHistoryItem> {
     let meta = raw.history?;
-    if !meta.business.is_empty() && meta.business != "archive" {
-        return None;
-    }
-    if meta.bvid.trim().is_empty() {
-        return None;
-    }
-    let duration_ms = raw.duration.saturating_mul(1_000);
-    let (position_ms, progress_percent, finished) =
-        compute_watch_progress(raw.progress, duration_ms);
+    let biz = if meta.business.trim().is_empty() {
+        "archive"
+    } else {
+        meta.business.trim()
+    };
+    let title = if clean_html {
+        clean_search_html(&raw.title)
+    } else {
+        raw.title.trim().to_owned()
+    };
+    let cover_url = non_empty_trimmed(&raw.cover)
+        .or_else(|| raw.covers.iter().find_map(|c| non_empty_trimmed(c)))
+        .map(normalize_image_url)
+        .unwrap_or_default();
     let author_id = (!raw.author_mid.trim().is_empty() && raw.author_mid.trim() != "0")
         .then_some(raw.author_mid);
-    let part_id = (meta.cid > 0).then(|| meta.cid.to_string());
-    Some(CloudHistoryItem {
-        video_id: meta.bvid,
-        aid: meta.oid,
-        part_id,
-        title: raw.title,
-        author_name: raw.author_name,
-        author_id,
-        cover_url: normalize_image_url(raw.cover),
-        duration_ms,
-        position_ms,
-        progress_percent,
-        finished,
-        watched_at: raw.view_at,
-    })
+
+    match biz {
+        "archive" => {
+            let bvid_trimmed = meta.bvid.trim();
+            if bvid_trimmed.is_empty() && meta.oid == 0 {
+                return None;
+            }
+            let video_id = if !bvid_trimmed.is_empty() {
+                bvid_trimmed.to_owned()
+            } else {
+                format!("av{}", meta.oid)
+            };
+            let kid = non_empty_trimmed(&raw.kid)
+                .unwrap_or_else(|| format!("archive_{}", meta.oid));
+            let duration_ms = raw.duration.saturating_mul(1_000);
+            let (position_ms, progress_percent, finished) =
+                compute_watch_progress(raw.progress, duration_ms);
+            let part_id = (meta.cid > 0).then(|| meta.cid.to_string());
+            Some(CloudHistoryItem {
+                video_id,
+                aid: meta.oid,
+                business: "archive".into(),
+                kid,
+                part_id,
+                title,
+                author_name: raw.author_name,
+                author_id,
+                cover_url,
+                duration_ms,
+                position_ms,
+                progress_percent,
+                finished,
+                watched_at: raw.view_at,
+                ep_id: None,
+                season_id: None,
+                room_id: None,
+                live_status: None,
+                badge: non_empty_trimmed(&raw.badge),
+                show_title: non_empty_trimmed(&raw.show_title),
+            })
+        }
+        "pgc" => {
+            let ep_id = (meta.epid > 0).then_some(meta.epid);
+            let season_id = (meta.oid > 0).then_some(meta.oid);
+            let video_id = ep_id
+                .map(|id| format!("ep{id}"))
+                .or_else(|| season_id.map(|id| format!("ss{id}")))?;
+            let kid = non_empty_trimmed(&raw.kid)
+                .unwrap_or_else(|| format!("pgc_{}", meta.oid));
+            let duration_ms = raw.duration.saturating_mul(1_000);
+            let (position_ms, progress_percent, finished) =
+                compute_watch_progress(raw.progress, duration_ms);
+            let part_id = (meta.cid > 0).then(|| meta.cid.to_string());
+            Some(CloudHistoryItem {
+                video_id,
+                aid: meta.oid,
+                business: "pgc".into(),
+                kid,
+                part_id,
+                title,
+                author_name: raw.author_name,
+                author_id,
+                cover_url,
+                duration_ms,
+                position_ms,
+                progress_percent,
+                finished,
+                watched_at: raw.view_at,
+                ep_id,
+                season_id,
+                room_id: None,
+                live_status: None,
+                badge: non_empty_trimmed(&raw.badge).or_else(|| Some("番剧".into())),
+                show_title: non_empty_trimmed(&raw.show_title),
+            })
+        }
+        "live" => {
+            let room_id = (meta.oid > 0).then_some(meta.oid)?;
+            let kid = non_empty_trimmed(&raw.kid)
+                .unwrap_or_else(|| format!("live_{room_id}"));
+            let live_status = if raw.live_status == 1 { 1 } else { 0 };
+            let badge = non_empty_trimmed(&raw.badge).or_else(|| {
+                Some(if live_status == 1 {
+                    "直播中".into()
+                } else {
+                    "未开播".into()
+                })
+            });
+            Some(CloudHistoryItem {
+                video_id: format!("live_{room_id}"),
+                aid: 0,
+                business: "live".into(),
+                kid,
+                part_id: None,
+                title,
+                author_name: raw.author_name,
+                author_id,
+                cover_url,
+                duration_ms: 0,
+                position_ms: 0,
+                progress_percent: 0,
+                finished: false,
+                watched_at: raw.view_at,
+                ep_id: None,
+                season_id: None,
+                room_id: Some(room_id),
+                live_status: Some(live_status),
+                badge,
+                show_title: None,
+            })
+        }
+        _ => None,
+    }
 }
 
 fn detect_view_playback_hint(redirect_url: &str, is_upower_exclusive: bool) -> Option<&'static str> {
@@ -8279,7 +8857,7 @@ struct PreciousFeedData {
 struct RawLiveAreaRoomListData {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     list: Vec<RawLiveAreaRoomItem>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_i64_lenient")]
     has_more: i64,
 }
 
@@ -9403,4 +9981,213 @@ fn map_pgc_follow_item(raw: RawPgcFollowItem) -> PgcFollowItem {
         progress: raw.progress.trim().to_owned(),
         first_ep_id,
     }
+}
+
+
+pub fn normalize_history_kid(raw: &str) -> Result<String, BilibiliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(BilibiliError::InvalidInput("历史记录 kid 不能为空".into()));
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let aid = trimmed
+            .parse::<u64>()
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or_else(|| BilibiliError::InvalidInput("无效的历史记录 aid".into()))?;
+        return Ok(format!("archive_{aid}"));
+    }
+    let Some((prefix, id_part)) = trimmed.split_once('_') else {
+        return Err(BilibiliError::InvalidInput(format!(
+            "无效的历史记录 kid 格式: {trimmed}"
+        )));
+    };
+    if matches!(prefix, "archive" | "pgc" | "live")
+        && !id_part.is_empty()
+        && id_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        Ok(format!("{prefix}_{id_part}"))
+    } else {
+        Err(BilibiliError::InvalidInput(format!(
+            "无效的历史记录 kid 格式: {trimmed}"
+        )))
+    }
+}
+
+fn validate_numeric_mid(mid: &str) -> Result<&str, BilibiliError> {
+    let trimmed = mid.trim();
+    if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        Ok(trimmed)
+    } else {
+        Err(BilibiliError::InvalidInput("无效的用户 mid".into()))
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct SearchLiveData {
+    #[serde(default)]
+    v_voucher: Option<String>,
+    #[serde(rename = "numResults", default, deserialize_with = "deserialize_u64_lenient")]
+    num_results: u64,
+    #[serde(rename = "numPages", default, deserialize_with = "deserialize_u64_lenient")]
+    num_pages: u64,
+    #[serde(default)]
+    result: Option<Value>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawSearchLiveRoomItem {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    roomid: u64,
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    uid: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    uname: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    uface: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    user_cover: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    cover: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    online: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    cate_name: String,
+    #[serde(default, deserialize_with = "deserialize_i32_lenient")]
+    live_status: i32,
+}
+
+fn extract_search_live_raw_items(result: Option<&Value>) -> Vec<RawSearchLiveRoomItem> {
+    let arr = match result {
+        Some(Value::Array(items)) => Some(items),
+        Some(Value::Object(map)) => map.get("live_room").and_then(Value::as_array),
+        _ => None,
+    };
+    arr.map(|items| {
+        items
+            .iter()
+            .filter_map(|v| serde_json::from_value::<RawSearchLiveRoomItem>(v.clone()).ok())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn map_search_live_room_item(raw: RawSearchLiveRoomItem) -> SearchLiveRoomItem {
+    let cover_raw = non_empty_trimmed(&raw.user_cover)
+        .or_else(|| non_empty_trimmed(&raw.cover))
+        .unwrap_or_default();
+    SearchLiveRoomItem {
+        room_id: raw.roomid,
+        uid: raw.uid,
+        title: clean_search_html(&raw.title),
+        uname: clean_search_html(&raw.uname),
+        avatar_url: normalize_image_url(raw.uface),
+        cover_url: normalize_image_url(cover_raw),
+        online: raw.online,
+        cate_name: clean_search_html(&raw.cate_name),
+        live_status: if raw.live_status == 1 { 1 } else { 0 },
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct RawLiveWebAreaListData {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    data: Vec<RawLiveParentAreaItem>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLiveParentAreaItem {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawSpaceRelationsData {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    list: Vec<RawSpaceRelationUser>,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    total: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct RawSpaceRelationUser {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    mid: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    uname: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    face: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    sign: String,
+    #[serde(default, deserialize_with = "deserialize_i32_lenient")]
+    attribute: i32,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    mtime: u64,
+}
+
+fn parse_space_relations_response(
+    response: ApiResponse<RawSpaceRelationsData>,
+    page: u32,
+    page_size: u32,
+    is_authed: bool,
+) -> Result<SpaceRelationsPage, BilibiliError> {
+    if response.code == 22115 {
+        return Ok(SpaceRelationsPage {
+            items: Vec::new(),
+            page,
+            total: 0,
+            has_more: false,
+            privacy_hidden: true,
+            limited_by_privacy: false,
+        });
+    }
+    if response.code == 22007 {
+        return Ok(SpaceRelationsPage {
+            items: Vec::new(),
+            page,
+            total: 0,
+            has_more: false,
+            privacy_hidden: false,
+            limited_by_privacy: true,
+        });
+    }
+    if response.code == -101 || (!is_authed && response.code == -352) {
+        return Err(BilibiliError::NotAuthenticated);
+    }
+    if response.code != 0 {
+        return Err(BilibiliError::Api {
+            code: response.code,
+            message: response.message,
+        });
+    }
+    let data = response.data.unwrap_or_default();
+    let items: Vec<SpaceRelationUser> = data
+        .list
+        .into_iter()
+        .filter(|raw| !raw.mid.trim().is_empty() && raw.mid.trim() != "0")
+        .map(|raw| SpaceRelationUser {
+            mid: raw.mid,
+            name: raw.uname,
+            avatar_url: normalize_image_url(raw.face),
+            sign: raw.sign.trim().to_owned(),
+            following: matches!(raw.attribute, 2 | 6),
+            mutual: raw.attribute == 6,
+            mtime: raw.mtime,
+        })
+        .collect();
+    let has_more = !items.is_empty()
+        && (u64::from(page) * u64::from(page_size) < data.total
+            || (data.total == 0 && items.len() >= page_size as usize));
+    Ok(SpaceRelationsPage {
+        items,
+        page,
+        total: data.total,
+        has_more,
+        privacy_hidden: false,
+        limited_by_privacy: false,
+    })
 }

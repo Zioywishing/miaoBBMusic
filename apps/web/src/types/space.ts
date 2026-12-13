@@ -24,3 +24,24 @@ export interface SpaceVideosPageModel {
   total: number
   hasMore: boolean
 }
+
+export type SpaceRelationTab = 'followings' | 'followers'
+
+export interface SpaceRelationUser {
+  mid: string
+  name: string
+  avatarId: string
+  sign: string
+  following: boolean
+  mutual: boolean
+  mtime: number
+}
+
+export interface SpaceRelationsPage {
+  items: SpaceRelationUser[]
+  page: number
+  total: number
+  hasMore: boolean
+  privacyHidden: boolean
+  limitedByPrivacy: boolean
+}

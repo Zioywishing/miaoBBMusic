@@ -1,5 +1,10 @@
 export type LiveStreamKind = 'hls-fmp4' | 'hls-ts' | 'flv'
 
+export interface LiveParentArea {
+  id: number
+  name: string
+}
+
 export interface LiveRoomSummary {
   roomId: number
   uid: string

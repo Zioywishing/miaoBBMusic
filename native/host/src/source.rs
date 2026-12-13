@@ -1,12 +1,13 @@
 use async_trait::async_trait;
 use miaobb_native_core::domain::catalog::{
     CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudHistoryPage,
+    CloudHistorySearchPage,
     CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest,
     DanmakuSendResult, DynamicFeedItem, DynamicFeedPage, FeedPage, FollowingFeedPage, FollowingUp,
-    HotSearchItem, InteractResult, LiveDanmuInfo, LivePlayInfo, LiveRoomDetail, LiveRoomsPage,
-    MessagesPage, MessagesUnread, PgcFollowPage, ResolvedShortLink, SearchPage, SearchPgcPage,
+    HotSearchItem, InteractResult, LiveDanmuInfo, LivePlayInfo, LiveParentArea, LiveRoomDetail, LiveRoomsPage,
+    MessagesPage, MessagesUnread, PgcFollowPage, ResolvedShortLink, SearchLiveRoomsPage, SearchPage, SearchPgcPage,
     SearchUsersPage,
-    SpaceCollectionArchivesPage, SpaceCollectionsPage, SpaceProfile, SpaceVideosPage, SubtitleCue,
+    SpaceCollectionArchivesPage, SpaceCollectionsPage, SpaceProfile, SpaceRelationsPage, SpaceVideosPage, SubtitleCue,
     SubtitleTracksPage, VideoChaptersPage, VideoDetail, VideoShotData, VideoSummary, VideoTag,
     WatchLaterPage,
 };
@@ -271,6 +272,18 @@ pub trait SourceAdapter: Send + Sync {
     ) -> Result<SearchPgcPage, SourceError> {
         Ok(SearchPgcPage {
             search_type: search_type.to_owned(),
+            items: Vec::new(),
+            page,
+            total: 0,
+            has_more: false,
+        })
+    }
+    async fn search_live_rooms(
+        &self,
+        _keyword: &str,
+        page: u32,
+    ) -> Result<SearchLiveRoomsPage, SourceError> {
+        Ok(SearchLiveRoomsPage {
             items: Vec::new(),
             page,
             total: 0,
@@ -613,12 +626,30 @@ pub trait SourceAdapter: Send + Sync {
     async fn ranking_board(&self, board: &str, page: u32) -> Result<FeedPage, SourceError> {
         self.recommended_feed(board, page, page).await
     }
+    async fn live_areas(&self) -> Result<Vec<LiveParentArea>, SourceError> {
+        Ok(Vec::new())
+    }
     async fn live_popular(&self, page: u32) -> Result<LiveRoomsPage, SourceError> {
         Ok(LiveRoomsPage {
             items: Vec::new(),
             page,
             has_more: false,
         })
+    }
+    async fn live_popular_by_area(
+        &self,
+        page: u32,
+        parent_area_id: u32,
+    ) -> Result<LiveRoomsPage, SourceError> {
+        if parent_area_id == 0 {
+            self.live_popular(page).await
+        } else {
+            Ok(LiveRoomsPage {
+                items: Vec::new(),
+                page,
+                has_more: false,
+            })
+        }
     }
     async fn live_followed(&self, _page: u32) -> Result<LiveRoomsPage, SourceError> {
         Err(SourceError::NotAuthenticated)
@@ -670,6 +701,74 @@ pub trait SourceAdapter: Send + Sync {
         page_size: u32,
     ) -> Result<CloudHistoryPage, SourceError>;
     async fn cloud_history_remove(&self, aid: u64) -> Result<(), SourceError>;
+    async fn cloud_history_list_filtered(
+        &self,
+        _history_type: &str,
+        max: Option<u64>,
+        view_at: Option<u64>,
+        _cursor_business: Option<&str>,
+        page_size: u32,
+    ) -> Result<CloudHistoryPage, SourceError> {
+        self.cloud_history_list(max, view_at, page_size).await
+    }
+    async fn cloud_history_search(
+        &self,
+        _keyword: &str,
+        _business: &str,
+        _page: u32,
+        _page_size: u32,
+    ) -> Result<CloudHistorySearchPage, SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn cloud_history_remove_kid(&self, kid: &str) -> Result<(), SourceError> {
+        let normalized = miaobb_native_core::infrastructure::bilibili::normalize_history_kid(kid)?;
+        if let Some(aid_str) = normalized.strip_prefix("archive_")
+            && let Ok(aid) = aid_str.parse::<u64>()
+        {
+            return self.cloud_history_remove(aid).await;
+        }
+        Ok(())
+    }
+    async fn cloud_history_clear(&self) -> Result<(), SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn cloud_history_shadow_get(&self) -> Result<bool, SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn cloud_history_shadow_set(&self, _paused: bool) -> Result<bool, SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn space_followings(
+        &self,
+        _mid: &str,
+        page: u32,
+        _page_size: u32,
+        _keyword: Option<&str>,
+    ) -> Result<SpaceRelationsPage, SourceError> {
+        Ok(SpaceRelationsPage {
+            items: Vec::new(),
+            page,
+            total: 0,
+            has_more: false,
+            privacy_hidden: false,
+            limited_by_privacy: false,
+        })
+    }
+    async fn space_followers(
+        &self,
+        _mid: &str,
+        page: u32,
+        _page_size: u32,
+    ) -> Result<SpaceRelationsPage, SourceError> {
+        Ok(SpaceRelationsPage {
+            items: Vec::new(),
+            page,
+            total: 0,
+            has_more: false,
+            privacy_hidden: false,
+            limited_by_privacy: false,
+        })
+    }
     fn session(&self) -> Option<String>;
     fn logout(&self);
 }
@@ -1028,6 +1127,15 @@ impl SourceAdapter for BilibiliSource {
             .client
             .search_pgc(keyword, search_type, page, &signer)
             .await?)
+    }
+
+    async fn search_live_rooms(
+        &self,
+        keyword: &str,
+        page: u32,
+    ) -> Result<SearchLiveRoomsPage, SourceError> {
+        let signer = self.client.get_wbi_signer().await?;
+        Ok(self.client.search_live_rooms(keyword, page, &signer).await?)
     }
 
     async fn resolve_short_link(&self, raw_url: &str) -> Result<ResolvedShortLink, SourceError> {
@@ -1488,8 +1596,23 @@ impl SourceAdapter for BilibiliSource {
         Ok(self.client.ranking_board(board, page).await?)
     }
 
+    async fn live_areas(&self) -> Result<Vec<LiveParentArea>, SourceError> {
+        Ok(self.client.live_areas().await?)
+    }
+
     async fn live_popular(&self, page: u32) -> Result<LiveRoomsPage, SourceError> {
         Ok(self.client.live_popular(page).await?)
+    }
+
+    async fn live_popular_by_area(
+        &self,
+        page: u32,
+        parent_area_id: u32,
+    ) -> Result<LiveRoomsPage, SourceError> {
+        Ok(self
+            .client
+            .live_popular_by_area(page, parent_area_id)
+            .await?)
     }
 
     async fn live_followed(&self, page: u32) -> Result<LiveRoomsPage, SourceError> {
@@ -1570,6 +1693,71 @@ impl SourceAdapter for BilibiliSource {
 
     async fn cloud_history_remove(&self, aid: u64) -> Result<(), SourceError> {
         Ok(self.client.cloud_history_remove(aid).await?)
+    }
+
+    async fn cloud_history_list_filtered(
+        &self,
+        history_type: &str,
+        max: Option<u64>,
+        view_at: Option<u64>,
+        cursor_business: Option<&str>,
+        page_size: u32,
+    ) -> Result<CloudHistoryPage, SourceError> {
+        Ok(self
+            .client
+            .cloud_history_list_filtered(history_type, max, view_at, cursor_business, page_size)
+            .await?)
+    }
+
+    async fn cloud_history_search(
+        &self,
+        keyword: &str,
+        business: &str,
+        page: u32,
+        page_size: u32,
+    ) -> Result<CloudHistorySearchPage, SourceError> {
+        Ok(self
+            .client
+            .cloud_history_search(keyword, business, page, page_size)
+            .await?)
+    }
+
+    async fn cloud_history_remove_kid(&self, kid: &str) -> Result<(), SourceError> {
+        Ok(self.client.cloud_history_remove_kid(kid).await?)
+    }
+
+    async fn cloud_history_clear(&self) -> Result<(), SourceError> {
+        Ok(self.client.cloud_history_clear().await?)
+    }
+
+    async fn cloud_history_shadow_get(&self) -> Result<bool, SourceError> {
+        Ok(self.client.cloud_history_shadow_get().await?)
+    }
+
+    async fn cloud_history_shadow_set(&self, paused: bool) -> Result<bool, SourceError> {
+        Ok(self.client.cloud_history_shadow_set(paused).await?)
+    }
+
+    async fn space_followings(
+        &self,
+        mid: &str,
+        page: u32,
+        page_size: u32,
+        keyword: Option<&str>,
+    ) -> Result<SpaceRelationsPage, SourceError> {
+        Ok(self
+            .client
+            .space_followings(mid, page, page_size, keyword)
+            .await?)
+    }
+
+    async fn space_followers(
+        &self,
+        mid: &str,
+        page: u32,
+        page_size: u32,
+    ) -> Result<SpaceRelationsPage, SourceError> {
+        Ok(self.client.space_followers(mid, page, page_size).await?)
     }
 
     fn session(&self) -> Option<String> {
