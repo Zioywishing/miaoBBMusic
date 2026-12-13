@@ -2,12 +2,38 @@ import { defineStore } from 'pinia'
 import type {
   SearchDuration,
   SearchOrder,
+  SearchPgcItem,
   SearchTab,
   SearchUserItem,
   VideoCardModel,
 } from '@/types/app'
 
 export type SearchStatus = 'idle' | 'loading' | 'ready' | 'empty' | 'error'
+export type SearchPgcTab = 'bangumi' | 'ft'
+
+export interface SearchPgcBucket {
+  items: SearchPgcItem[]
+  page: number
+  total: number
+  hasMore: boolean
+  status: SearchStatus
+  keyword: string
+  errorCode: string | null
+  canRetry: boolean
+}
+
+function createEmptyPgcBucket(): SearchPgcBucket {
+  return {
+    items: [],
+    page: 0,
+    total: 0,
+    hasMore: false,
+    status: 'idle',
+    keyword: '',
+    errorCode: null,
+    canRetry: false,
+  }
+}
 
 export const useCatalogStore = defineStore('catalog', {
   state: (): {
@@ -29,6 +55,7 @@ export const useCatalogStore = defineStore('catalog', {
     userErrorCode: string | null
     userCanRetry: boolean
     userKeyword: string
+    pgcBuckets: Record<SearchPgcTab, SearchPgcBucket>
   } => ({
     keyword: '',
     activeTab: 'video',
@@ -48,6 +75,10 @@ export const useCatalogStore = defineStore('catalog', {
     userErrorCode: null,
     userCanRetry: false,
     userKeyword: '',
+    pgcBuckets: {
+      bangumi: createEmptyPgcBucket(),
+      ft: createEmptyPgcBucket(),
+    },
   }),
   actions: {
     setActiveTab(tab: SearchTab) {
@@ -75,7 +106,7 @@ export const useCatalogStore = defineStore('catalog', {
       }
     },
     complete(videos: VideoCardModel[], nextCursor: string, total: number, append: boolean) {
-      this.videos = append ? [...this.videos, ...videos] : videos
+      this.videos = append ? [...this.videos, ...videos] : [...videos]
       this.nextCursor = nextCursor
       this.total = total
       this.videoSignature = `${this.keyword}|${this.order}|${this.duration}`
@@ -121,6 +152,50 @@ export const useCatalogStore = defineStore('catalog', {
       if (deltaFans !== 0) {
         target.fans = Math.max(0, target.fans + deltaFans)
       }
+    },
+    beginPgc(tab: SearchPgcTab, keyword: string, append: boolean) {
+      const bucket = this.pgcBuckets[tab]
+      this.keyword = keyword
+      bucket.keyword = keyword
+      bucket.status = 'loading'
+      bucket.errorCode = null
+      bucket.canRetry = false
+      if (!append) {
+        bucket.items = []
+        bucket.page = 0
+        bucket.total = 0
+        bucket.hasMore = false
+      }
+    },
+    completePgc(
+      tab: SearchPgcTab,
+      items: SearchPgcItem[],
+      page: number,
+      total: number,
+      hasMore: boolean,
+      append: boolean,
+    ) {
+      const bucket = this.pgcBuckets[tab]
+      if (append) {
+        const seen = new Set(bucket.items.map((item) => item.seasonId))
+        bucket.items = [...bucket.items, ...items.filter((item) => !seen.has(item.seasonId))]
+      } else {
+        bucket.items = [...items]
+      }
+      bucket.page = page
+      bucket.total = total
+      bucket.hasMore = hasMore
+      bucket.status = bucket.items.length ? 'ready' : 'empty'
+    },
+    failPgc(tab: SearchPgcTab, code: string, canRetry: boolean) {
+      const bucket = this.pgcBuckets[tab]
+      bucket.status = 'error'
+      bucket.errorCode = code
+      bucket.canRetry = canRetry
+    },
+    resetPgcBuckets() {
+      this.pgcBuckets.bangumi = createEmptyPgcBucket()
+      this.pgcBuckets.ft = createEmptyPgcBucket()
     },
   },
 })

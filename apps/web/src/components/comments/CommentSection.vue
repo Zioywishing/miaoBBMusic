@@ -31,10 +31,10 @@ import {
 import { useServices } from '@/services/context'
 import { useAuthStore } from '@/stores/auth'
 import { useBlocklistStore } from '@/stores/blocklist'
-import { useCommentsStore } from '@/stores/comments'
+import { buildCommentCacheKey, useCommentsStore } from '@/stores/comments'
 import { useSettingsStore } from '@/stores/settings'
 import { AppError } from '@/types/app'
-import type { CommentModel, CommentSort } from '@/types/comments'
+import type { CommentModel, CommentSort, CommentTargetInput } from '@/types/comments'
 
 const QUICK_EMOJIS = [
   '[doge]',
@@ -57,11 +57,14 @@ const SORT_OPTIONS: ReadonlyArray<{ value: CommentSort; label: string }> = [
 ]
 
 const props = defineProps<{
-  videoId: string
+  videoId?: string
   aid?: number | null
+  oid?: string | null
+  replyType?: number
   authorMid?: string | null
   hideHeading?: boolean
   hideSort?: boolean
+  forceShow?: boolean
   commentsDisabled?: boolean
   deferLoad?: boolean
 }>()
@@ -69,6 +72,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   seek: [ms: number]
   openVideo: [videoId: string]
+  commentCountDelta: [delta: number]
+  navigateAway: []
 }>()
 
 const services = useServices()
@@ -108,11 +113,22 @@ let active = true
 
 const isAuthenticated = computed(() => authStore.status === 'authenticated')
 const currentUserId = computed(() => (isAuthenticated.value ? authStore.user?.userId ?? null : null))
-const showComments = computed(() => settingsStore.showComments)
+const showComments = computed(() => Boolean(props.forceShow) || settingsStore.showComments)
 const showCommentBadges = computed(() => settingsStore.showCommentBadges)
 const hasDraftContent = computed(() => draft.value.trim().length > 0)
 const isComposerExpanded = computed(() => composerFocused.value || hasDraftContent.value)
-const commentsState = computed(() => commentsStore.byVideo[props.videoId] ?? null)
+const normalizedOid = computed(() => {
+  const raw = props.oid?.trim() ?? ''
+  return raw.length > 0 ? raw : null
+})
+const normalizedReplyType = computed(() => {
+  const raw = props.replyType
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 1
+})
+const cacheKey = computed(() =>
+  buildCommentCacheKey(props.videoId ?? '', normalizedOid.value, normalizedReplyType.value),
+)
+const commentsState = computed(() => commentsStore.byVideo[cacheKey.value] ?? null)
 const currentSort = computed<CommentSort>(() => commentsState.value?.sort ?? 'hot')
 const totalCount = computed(() => commentsState.value?.total ?? 0)
 const totalCountLabel = computed(() => {
@@ -128,6 +144,19 @@ const resolvedAid = computed(() => {
   const fromStore = commentsState.value?.aid ?? 0
   return fromStore > 0 ? fromStore : undefined
 })
+
+function buildTargetParams(): CommentTargetInput {
+  if (normalizedOid.value) {
+    return {
+      oidStr: normalizedOid.value,
+      replyType: normalizedReplyType.value,
+    }
+  }
+  return {
+    videoId: props.videoId ?? '',
+    aid: resolvedAid.value,
+  }
+}
 
 const displayComments = computed<CommentModel[]>(() => {
   const state = commentsState.value
@@ -182,17 +211,21 @@ const canLoadMore = computed(
 )
 
 function goToLogin() {
+  emit('navigateAway')
   void router?.push('/login')
 }
 
 function openUserSpace(mid: string) {
   if (!mid) return
+  emit('navigateAway')
   void router?.push(`/space/${encodeURIComponent(mid)}`)
 }
 
 function openVideoRef(targetVideoId: string) {
   const id = targetVideoId.trim()
-  if (!id || id.toLowerCase() === props.videoId.toLowerCase()) return
+  const currentVideoId = (props.videoId ?? '').trim()
+  if (!id || (currentVideoId && id.toLowerCase() === currentVideoId.toLowerCase())) return
+  emit('navigateAway')
   emit('openVideo', id)
   void router?.push(`/video/${encodeURIComponent(id)}`)
 }
@@ -262,9 +295,9 @@ function insertEmoji(token: string) {
 }
 
 async function loadComments(sort: CommentSort = currentSort.value, append = false) {
-  const id = props.videoId
-  if (!id || !settingsStore.showComments || props.commentsDisabled || props.deferLoad) return
-  const state = commentsStore.ensure(id)
+  const key = cacheKey.value
+  if (!key || !showComments.value || props.commentsDisabled || props.deferLoad) return
+  const state = commentsStore.ensure(key)
   if (append && (loadingMore.value || state.isEnd)) return
 
   const intent = ++listIntent
@@ -278,21 +311,20 @@ async function loadComments(sort: CommentSort = currentSort.value, append = fals
     replyTarget.value = null
     replyDraft.value = ''
     replyError.value = ''
-    commentsStore.begin(id, sort, false)
+    commentsStore.begin(key, sort, false)
   }
 
   try {
     const page = await services.comments.list({
-      videoId: id,
-      aid: resolvedAid.value,
+      ...buildTargetParams(),
       sort,
       next: append ? state.next : undefined,
       offset: append ? (state.nextOffset ?? undefined) : undefined,
     })
-    if (disposed || intent !== listIntent || id !== props.videoId) return
-    commentsStore.complete(id, page, append)
+    if (disposed || intent !== listIntent || key !== cacheKey.value) return
+    commentsStore.complete(key, page, append)
   } catch (caught) {
-    if (disposed || intent !== listIntent || id !== props.videoId) return
+    if (disposed || intent !== listIntent || key !== cacheKey.value) return
     const msg =
       caught instanceof AppError && caught.message && caught.message !== caught.code
         ? caught.message
@@ -300,7 +332,7 @@ async function loadComments(sort: CommentSort = currentSort.value, append = fals
     if (append) {
       loadMoreError.value = msg
     } else {
-      commentsStore.fail(id, msg)
+      commentsStore.fail(key, msg)
     }
   } finally {
     if (intent === listIntent) {
@@ -324,23 +356,24 @@ async function submitComment() {
     return
   }
 
-  const id = props.videoId
+  const key = cacheKey.value
+  if (!key) return
   posting.value = true
   postError.value = ''
   actionNotice.value = ''
   actionNoticeNeedsLogin.value = false
   try {
     const created = await services.comments.post({
-      videoId: id,
-      aid: resolvedAid.value,
+      ...buildTargetParams(),
       message,
     })
-    if (disposed || id !== props.videoId) return
-    commentsStore.prependPosted(id, created)
+    if (disposed || key !== cacheKey.value) return
+    commentsStore.prependPosted(key, created)
+    emit('commentCountDelta', 1)
     draft.value = ''
     if (composerRef.value) composerRef.value.style.height = ''
   } catch (caught) {
-    if (disposed || id !== props.videoId) return
+    if (disposed || key !== cacheKey.value) return
     if (caught instanceof AppError && caught.code === 'AUTH_REQUIRED') {
       actionNotice.value = '登录后即可发表评论、点赞和回复'
       actionNoticeNeedsLogin.value = true
@@ -361,22 +394,22 @@ async function handleLike(comment: CommentModel) {
   }
   if (likingRpids.value.has(comment.rpid)) return
 
-  const id = props.videoId
+  const key = cacheKey.value
+  if (!key) return
   const nextLiked = !comment.liked
   actionNotice.value = ''
   actionNoticeNeedsLogin.value = false
   likingRpids.value = new Set(likingRpids.value).add(comment.rpid)
-  commentsStore.toggleLikeOptimistic(id, comment.rpid, nextLiked)
+  commentsStore.toggleLikeOptimistic(key, comment.rpid, nextLiked)
 
   try {
     await services.comments.like({
-      videoId: id,
-      aid: resolvedAid.value,
+      ...buildTargetParams(),
       rpid: comment.rpid,
       liked: nextLiked,
     })
   } catch (caught) {
-    commentsStore.toggleLikeOptimistic(id, comment.rpid, !nextLiked)
+    commentsStore.toggleLikeOptimistic(key, comment.rpid, !nextLiked)
     if (caught instanceof AppError && caught.code === 'AUTH_REQUIRED') {
       actionNotice.value = '登录后即可发表评论、点赞和回复'
       actionNoticeNeedsLogin.value = true
@@ -401,11 +434,12 @@ async function handleDelete(comment: CommentModel) {
   if (String(comment.memberMid) !== String(currentUserId.value)) return
   if (deletingRpids.value.has(comment.rpid)) return
 
-  const id = props.videoId
+  const key = cacheKey.value
+  if (!key) return
   actionNotice.value = ''
   actionNoticeNeedsLogin.value = false
   deletingRpids.value = new Set(deletingRpids.value).add(comment.rpid)
-  const snapshot = commentsStore.removeComment(id, comment.rpid)
+  const snapshot = commentsStore.removeComment(key, comment.rpid)
   if (replyTarget.value?.parent === comment.rpid || replyTarget.value?.root === comment.rpid) {
     replyTarget.value = null
     replyDraft.value = ''
@@ -414,13 +448,13 @@ async function handleDelete(comment: CommentModel) {
 
   try {
     await services.comments.delete({
-      videoId: id,
-      aid: resolvedAid.value,
+      ...buildTargetParams(),
       rpid: comment.rpid,
     })
+    emit('commentCountDelta', -1)
   } catch (caught) {
     if (snapshot) {
-      commentsStore.restoreComment(id, snapshot)
+      commentsStore.restoreComment(key, snapshot)
     }
     if (caught instanceof AppError && caught.code === 'AUTH_REQUIRED') {
       actionNotice.value = '登录后即可发表评论、点赞和回复'
@@ -473,32 +507,33 @@ async function submitReply() {
   }
 
   const message = formatSubReplyMessage(raw, target)
-  const id = props.videoId
+  const key = cacheKey.value
+  if (!key) return
   replyPosting.value = true
   replyError.value = ''
   try {
     const created = await services.comments.post({
-      videoId: id,
-      aid: resolvedAid.value,
+      ...buildTargetParams(),
       message,
       root: target.root,
       parent: target.parent,
     })
-    if (disposed || id !== props.videoId) return
+    if (disposed || key !== cacheKey.value) return
     const rootComment = displayComments.value.find((item) => item.rpid === target.root)
     const needsExpand = Boolean(
       rootComment &&
         rootComment.repliesPreview.length >= 3 &&
         !expandedRoots.value[target.root],
     )
-    commentsStore.prependPosted(id, created)
+    commentsStore.prependPosted(key, created)
+    emit('commentCountDelta', 1)
     if (needsExpand) {
       handleExpandReplies(target.root)
     }
     replyTarget.value = null
     replyDraft.value = ''
   } catch (caught) {
-    if (disposed || id !== props.videoId) return
+    if (disposed || key !== cacheKey.value) return
     if (caught instanceof AppError && caught.code === 'AUTH_REQUIRED') {
       actionNotice.value = '登录后即可发表评论、点赞和回复'
       actionNoticeNeedsLogin.value = true
@@ -511,21 +546,21 @@ async function submitReply() {
 }
 
 async function loadRepliesPage(rootRpid: number, page: number, append: boolean) {
-  const id = props.videoId
-  commentsStore.beginReplies(id, rootRpid)
+  const key = cacheKey.value
+  if (!key) return
+  commentsStore.beginReplies(key, rootRpid)
   try {
     const result = await services.comments.replies({
-      videoId: id,
-      aid: resolvedAid.value,
+      ...buildTargetParams(),
       root: rootRpid,
       page,
       pageSize: 10,
     })
-    if (disposed || id !== props.videoId) return
-    commentsStore.completeReplies(id, rootRpid, result, append)
+    if (disposed || key !== cacheKey.value) return
+    commentsStore.completeReplies(key, rootRpid, result, append)
   } catch {
-    if (disposed || id !== props.videoId) return
-    commentsStore.failReplies(id, rootRpid, '加载回复失败，请重试。')
+    if (disposed || key !== cacheKey.value) return
+    commentsStore.failReplies(key, rootRpid, '加载回复失败，请重试。')
   }
 }
 
@@ -575,10 +610,10 @@ watch(loadMoreSentinel, () => {
 })
 
 watch(
-  [() => props.videoId, showComments, () => Boolean(props.commentsDisabled), () => Boolean(props.deferLoad)] as const,
-  ([id, enabled, disabled, deferred], prev) => {
-    const videoChanged = !prev || prev[0] !== id
-    if (videoChanged) {
+  [cacheKey, showComments, () => Boolean(props.commentsDisabled), () => Boolean(props.deferLoad)] as const,
+  ([key, enabled, disabled, deferred], prev) => {
+    const targetChanged = !prev || prev[0] !== key
+    if (targetChanged) {
       draft.value = ''
       composerFocused.value = false
       postError.value = ''
@@ -590,17 +625,17 @@ watch(
       expandedRoots.value = {}
       closeLightbox(false)
     }
-    if (!id || !enabled || disabled || deferred) {
+    if (!key || !enabled || disabled || deferred) {
       disconnectObserver()
-      if (commentsStore.activeVideoId === id) {
+      if (commentsStore.activeVideoId === key) {
         commentsStore.setActiveVideo(null)
       }
       return
     }
     if (active) {
-      commentsStore.setActiveVideo(id)
+      commentsStore.setActiveVideo(key)
     }
-    const existing = commentsStore.byVideo[id]
+    const existing = commentsStore.byVideo[key]
     if (!existing || existing.status === 'idle' || existing.status === 'error') {
       void loadComments(existing?.sort ?? 'hot', false)
     }
@@ -610,8 +645,8 @@ watch(
 
 onActivated(() => {
   active = true
-  if (props.videoId && showComments.value) {
-    commentsStore.setActiveVideo(props.videoId)
+  if (cacheKey.value && showComments.value) {
+    commentsStore.setActiveVideo(cacheKey.value)
   }
   setupObserver()
 })
@@ -635,7 +670,7 @@ onDeactivated(() => {
   active = false
   closeLightbox(false)
   disconnectObserver()
-  if (commentsStore.activeVideoId === props.videoId) {
+  if (commentsStore.activeVideoId === cacheKey.value) {
     commentsStore.setActiveVideo(null)
   }
 })
@@ -651,7 +686,7 @@ onBeforeUnmount(() => {
   listIntent++
   closeLightbox(false)
   disconnectObserver()
-  if (commentsStore.activeVideoId === props.videoId) {
+  if (commentsStore.activeVideoId === cacheKey.value) {
     commentsStore.setActiveVideo(null)
   }
 })
@@ -1234,6 +1269,28 @@ onBeforeUnmount(() => {
 
   .comment-list > :deep(.comment-item) {
     contain-intrinsic-size: auto 7.5rem;
+  }
+}
+
+@media (max-width: 420px) {
+  .emoji-popover :deep(.ui-popover-content) {
+    min-width: min(13.5rem, calc(100vw - 1.5rem));
+    max-width: calc(100vw - 1.5rem);
+  }
+
+  .emoji-popover :deep(.emoji-grid) {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    max-width: calc(100vw - 2rem);
+  }
+
+  .emoji-popover :deep(.emoji-option) {
+    padding: .25rem .2rem;
+    font-size: .72rem;
+  }
+
+  .composer:not(.is-expanded) {
+    padding: .2rem .25rem .2rem .75rem;
+    gap: .2rem;
   }
 }
 </style>

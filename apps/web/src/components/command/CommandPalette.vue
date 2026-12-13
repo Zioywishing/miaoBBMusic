@@ -14,6 +14,7 @@ import {
   Keyboard,
   Home,
   Info,
+  Link2,
   MessageSquare,
   Monitor,
   Moon,
@@ -30,6 +31,7 @@ import {
 } from '@lucide/vue'
 import { registerBackHandler } from '@/app/navigation/back'
 import ModalDialog from '@/components/ModalDialog.vue'
+import { UiSpinner } from '@/components/ui'
 import {
   buildCommandItems,
   filterCommands,
@@ -43,7 +45,8 @@ import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { useSleepTimerStore, type SleepTimerPreset } from '@/stores/sleepTimer'
 import { useSubtitlesStore } from '@/stores/subtitles'
-import type { AudioNodeSelection, AudioScene, ThemeMode } from '@/types/app'
+import { AppError, type AudioNodeSelection, type AudioScene, type ThemeMode } from '@/types/app'
+import { buildResolvedLinkRoute } from '@/utils/bilibiliUrl'
 
 const ICONS: Record<CommandIconKey, Component> = {
   search: Search,
@@ -71,6 +74,7 @@ const ICONS: Record<CommandIconKey, Component> = {
   bell: Bell,
   tv: Tv,
   download: Download,
+  link: Link2,
 }
 
 const props = withDefaults(
@@ -102,8 +106,11 @@ const subtitlesStore = useSubtitlesStore()
 const query = ref('')
 const selectedIndex = ref(0)
 const hoverSelectionUnlocked = ref(false)
+const shortLinkResolving = ref(false)
+const shortLinkError = ref('')
 const inputRef = ref<HTMLInputElement>()
 const listRef = ref<HTMLElement>()
+let shortLinkToken = 0
 
 const open = computed(() => playerStore.commandPaletteOpen)
 
@@ -157,6 +164,8 @@ const allItems = computed(() =>
     },
     activeAudioNodeCount: open.value ? (props.onGetActiveNodes?.().length ?? 0) : 0,
     bypassAudioChain: props.onBypassAudioChain,
+    shortLinkResolving: shortLinkResolving.value,
+    resolveShortLink,
   }),
 )
 
@@ -171,14 +180,56 @@ const flatIndexById = computed(() => {
   return map
 })
 
+function resetShortLinkState() {
+  shortLinkToken += 1
+  shortLinkResolving.value = false
+  shortLinkError.value = ''
+}
+
+async function resolveShortLink(url: string) {
+  if (shortLinkResolving.value) return
+  const token = ++shortLinkToken
+  shortLinkResolving.value = true
+  shortLinkError.value = ''
+
+  try {
+    const resolved = await services.link.resolveShort(url)
+    if (token !== shortLinkToken || !open.value) return
+    const routeTarget = buildResolvedLinkRoute(resolved)
+    if (!routeTarget) {
+      shortLinkError.value = '该短链指向暂不支持的 B 站页面'
+      return
+    }
+    closePalette()
+    void router.push(routeTarget)
+  } catch (error) {
+    if (token !== shortLinkToken || !open.value) return
+    const appError = error instanceof AppError ? error : new AppError('UNEXPECTED_ERROR', true)
+    if (appError.code === 'INVALID_REQUEST') {
+      shortLinkError.value =
+        appError.message && appError.message !== 'INVALID_REQUEST'
+          ? appError.message
+          : '仅支持解析 B 站官方短链'
+    } else {
+      shortLinkError.value = '短链已失效或解析超时'
+    }
+  } finally {
+    if (token === shortLinkToken) {
+      shortLinkResolving.value = false
+    }
+  }
+}
+
 function openPalette() {
   query.value = ''
   selectedIndex.value = 0
   hoverSelectionUnlocked.value = false
+  resetShortLinkState()
   playerStore.setCommandPaletteOpen(true)
 }
 
 function closePalette() {
+  resetShortLinkState()
   playerStore.setCommandPaletteOpen(false)
 }
 
@@ -200,7 +251,11 @@ function togglePalette() {
 }
 
 function executeItem(item: CommandItem | undefined) {
-  if (!item) return
+  if (!item || item.busy) return
+  if (item.keepOpen) {
+    void item.run()
+    return
+  }
   closePalette()
   void item.run()
 }
@@ -252,10 +307,14 @@ function onGlobalKeydown(event: KeyboardEvent) {
 }
 
 watch(open, (isOpen) => {
-  if (!isOpen) return
+  if (!isOpen) {
+    resetShortLinkState()
+    return
+  }
   query.value = ''
   selectedIndex.value = 0
   hoverSelectionUnlocked.value = false
+  resetShortLinkState()
   void nextTick(() => {
     inputRef.value?.focus({ preventScroll: true })
   })
@@ -264,6 +323,7 @@ watch(open, (isOpen) => {
 watch(query, () => {
   selectedIndex.value = 0
   hoverSelectionUnlocked.value = false
+  resetShortLinkState()
   scrollActiveIntoView()
 })
 
@@ -315,6 +375,14 @@ onBeforeUnmount(() => {
             />
             <kbd class="command-kbd">Esc</kbd>
           </div>
+          <p
+            v-if="shortLinkError"
+            class="command-inline-error"
+            role="alert"
+            data-testid="command-short-link-error"
+          >
+            {{ shortLinkError }}
+          </p>
         </div>
 
         <div
@@ -342,10 +410,13 @@ onBeforeUnmount(() => {
                 :class="{ 'is-selected': flatIndexById.get(item.id) === selectedIndex }"
                 :data-selected="flatIndexById.get(item.id) === selectedIndex ? 'true' : undefined"
                 :aria-selected="flatIndexById.get(item.id) === selectedIndex"
+                :aria-busy="item.busy || undefined"
+                :disabled="item.busy"
                 @mouseenter="onRowMouseEnter(item.id)"
                 @click="executeItem(item)"
               >
-                <component :is="ICONS[item.icon]" class="command-row-icon" aria-hidden="true" />
+                <UiSpinner v-if="item.busy" class="command-row-spinner" />
+                <component :is="ICONS[item.icon]" v-else class="command-row-icon" aria-hidden="true" />
                 <span class="command-row-title">{{ item.title }}</span>
                 <span v-if="item.hint" class="command-row-hint" :class="{ 'is-active': item.active }">
                   {{ item.hint }}
@@ -507,9 +578,28 @@ dialog.command-dialog > .dialog-body > header {
   opacity: 0.78;
 }
 
+.command-inline-error {
+  margin: 0.5rem 0 0;
+  padding: 0.45rem 0.75rem;
+  border-radius: var(--radius-sm, 10px);
+  background: var(--danger-soft);
+  border: 1px solid color-mix(in srgb, var(--danger) 24%, transparent);
+  color: var(--danger);
+  font-size: var(--text-micro, 0.75rem);
+  line-height: 1.45;
+}
+
 .command-row-icon {
   width: 1rem;
   height: 1rem;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.command-row-spinner {
+  width: 0.92rem;
+  height: 0.92rem;
+  border-width: 1.5px;
   color: var(--muted);
   flex-shrink: 0;
 }

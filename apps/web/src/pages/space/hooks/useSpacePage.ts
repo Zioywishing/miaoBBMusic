@@ -1,5 +1,9 @@
-import { computed, getCurrentInstance, isRef, onActivated, onBeforeUnmount, onDeactivated, ref, watch, type ComponentPublicInstance, type Ref } from 'vue'
+import { computed, getCurrentInstance, isRef, onActivated, onBeforeUnmount, onDeactivated, provide, ref, watch, type ComponentPublicInstance, type Ref } from 'vue'
 import type { DynamicVideoOpenPayload } from '@/components/dynamic/DynamicFeedCard.vue'
+import {
+  DYNAMIC_COMMENT_COUNT_ADJUST_KEY,
+  type DynamicCommentCountDeltaPayload,
+} from '@/components/dynamic/DynamicFeedList.vue'
 import type {
   SpaceCollectionCardView,
   SpaceCollectionDetailView,
@@ -576,6 +580,14 @@ export function useSpacePage(
     openDynamicComments(videoId: string) {
       navigate({ path: `/video/${encodeURIComponent(videoId)}`, query: { tab: 'comments' } })
     },
+    adjustCommentCount(payload: DynamicCommentCountDeltaPayload) {
+      if (!payload.dynamicId || !payload.delta) return
+      dynamics.value = dynamics.value.map((entry) =>
+        entry.id === payload.dynamicId
+          ? { ...entry, commentCount: Math.max(0, entry.commentCount + payload.delta) }
+          : entry,
+      )
+    },
     openUser(mid: string) {
       const trimmed = mid.trim()
       if (!trimmed || trimmed === midRef.value.trim()) return
@@ -707,6 +719,10 @@ export function useSpacePage(
       dynamicFeedback: dynamicFeedback.value,
     }
   })
+
+  if (getCurrentInstance()) {
+    provide(DYNAMIC_COMMENT_COUNT_ADJUST_KEY, actions.adjustCommentCount)
+  }
 
   return { vm, actions }
 }

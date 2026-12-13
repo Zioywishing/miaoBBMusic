@@ -22,6 +22,7 @@ import { useServices } from '@/services/context'
 import { useAuthStore } from '@/stores/auth'
 import { useSettingsStore } from '@/stores/settings'
 import { usePlayerStore } from '@/stores/player'
+import { usePgcFollowStore } from '@/stores/pgcFollow'
 import { useWatchLaterStore } from '@/stores/watchLater'
 import { AppError, type PgcMeta, type VideoRelationModel, type VideoStatsModel } from '@/types/app'
 import { buildBilibiliShareUrl, formatTimestampClock } from '@/utils/bilibiliUrl'
@@ -77,6 +78,7 @@ const services = useServices()
 const authStore = useAuthStore()
 const settingsStore = useSettingsStore()
 const watchLaterStore = useWatchLaterStore()
+const pgcFollowStore = usePgcFollowStore()
 const activePinia = (getCurrentInstance()?.appContext.config.globalProperties.$pinia as Pinia | undefined) ?? null
 const playerStore = activePinia ? usePlayerStore(activePinia) : null
 const router = inject(routerKey, undefined)
@@ -525,6 +527,7 @@ async function toggleFollow() {
         follow: next,
       })
       if (typeof result.following === 'boolean') following.value = result.following
+      pgcFollowStore.markStale()
       emit('pgcFollowChange', following.value)
       emitUpdatedState()
     } catch (caught) {

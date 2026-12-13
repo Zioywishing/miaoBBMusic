@@ -1,5 +1,9 @@
-import { computed, ref } from 'vue'
+import { computed, getCurrentInstance, provide, ref } from 'vue'
 import type { DynamicVideoOpenPayload } from '@/components/dynamic/DynamicFeedCard.vue'
+import {
+  DYNAMIC_COMMENT_COUNT_ADJUST_KEY,
+  type DynamicCommentCountDeltaPayload,
+} from '@/components/dynamic/DynamicFeedList.vue'
 import type { FollowingPageViewModel, FollowingUpView, FollowingVideoView } from '@/pages/following/types'
 import type { NativeServices } from '@/services/NativeServices'
 import { useAuthStore } from '@/stores/auth'
@@ -226,6 +230,14 @@ export function useFollowingPage(
     openComments(videoId: string) {
       navigate({ path: `/video/${encodeURIComponent(videoId)}`, query: { tab: 'comments' } })
     },
+    adjustCommentCount(payload: DynamicCommentCountDeltaPayload) {
+      if (!payload.dynamicId || !payload.delta) return
+      dynamics.value = dynamics.value.map((entry) =>
+        entry.id === payload.dynamicId
+          ? { ...entry, commentCount: Math.max(0, entry.commentCount + payload.delta) }
+          : entry,
+      )
+    },
     openUser(mid: string) {
       const trimmed = mid.trim()
       if (!trimmed) return
@@ -281,6 +293,10 @@ export function useFollowingPage(
       likeFeedback: likeFeedback.value,
     }
   })
+
+  if (getCurrentInstance()) {
+    provide(DYNAMIC_COMMENT_COUNT_ADJUST_KEY, actions.adjustCommentCount)
+  }
 
   return { vm, actions }
 }

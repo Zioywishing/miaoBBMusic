@@ -1,6 +1,10 @@
 import type { SearchDuration, SearchOrder, SearchTab } from '@/types/app'
 import type { HotSearchItem } from '@/types/history'
-import type { ParsedBilibiliVideoInput } from '@/utils/bilibiliUrl'
+import type {
+  ParsedBilibiliLiveInput,
+  ParsedBilibiliShortLink,
+  ParsedBilibiliVideoInput,
+} from '@/utils/bilibiliUrl'
 
 export interface SearchVideoView {
   videoId: string
@@ -29,9 +33,25 @@ export interface SearchUserView {
   isFollowing: boolean
 }
 
+export interface SearchPgcCardView {
+  seasonId: number
+  title: string
+  coverUrl: string
+  metaLine: string
+  indexShow: string
+  score: string | null
+  desc: string
+  badge: string | null
+}
+
 export interface SearchPageViewModel {
   query: string
   quickJump?: ParsedBilibiliVideoInput | null
+  liveQuickJump?: ParsedBilibiliLiveInput | null
+  shortLink?: ParsedBilibiliShortLink | null
+  shortLinkResolving?: boolean
+  shortLinkError?: string
+  shortLinkCanRetry?: boolean
   activeTab: SearchTab
   order: SearchOrder
   duration: SearchDuration
@@ -43,6 +63,18 @@ export interface SearchPageViewModel {
   hasMore: boolean
   errorCode: string | null
   canRetry: boolean
+  bangumiStatus: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
+  bangumiItems: SearchPgcCardView[]
+  bangumiTotalLabel: string
+  bangumiHasMore: boolean
+  bangumiErrorCode: string | null
+  bangumiCanRetry: boolean
+  ftStatus: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
+  ftItems: SearchPgcCardView[]
+  ftTotalLabel: string
+  ftHasMore: boolean
+  ftErrorCode: string | null
+  ftCanRetry: boolean
   userStatus: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
   users: SearchUserView[]
   userTotalLabel: string

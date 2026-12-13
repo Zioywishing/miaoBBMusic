@@ -1,17 +1,32 @@
+<script lang="ts">
+import type { InjectionKey } from 'vue'
+
+export interface DynamicCommentCountDeltaPayload {
+  dynamicId: string
+  delta: number
+}
+
+export const DYNAMIC_COMMENT_COUNT_ADJUST_KEY: InjectionKey<
+  (payload: DynamicCommentCountDeltaPayload) => void
+> = Symbol('dynamic-comment-count-adjust')
+</script>
+
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, getCurrentInstance, inject, onDeactivated, ref, watch } from 'vue'
+import { routeLocationKey } from 'vue-router'
 import { RotateCcw } from '@lucide/vue'
+import CommentSection from '@/components/comments/CommentSection.vue'
 import DynamicFeedCard, {
   type DynamicImagePreviewPayload,
   type DynamicVideoOpenPayload,
 } from '@/components/dynamic/DynamicFeedCard.vue'
 import ImageGalleryLightbox from '@/components/media/ImageGalleryLightbox.vue'
-import { UiButton, UiEmptyState, UiSkeleton } from '@/components/ui'
+import { UiButton, UiDrawer, UiEmptyState, UiSkeleton } from '@/components/ui'
 import type { DynamicFeedItem } from '@/types/dynamic'
 
 defineOptions({ name: 'DynamicFeedList' })
 
-withDefaults(
+const props = withDefaults(
   defineProps<{
     items: DynamicFeedItem[]
     loading?: boolean
@@ -38,14 +53,119 @@ const emit = defineEmits<{
   openVideoId: [videoId: string]
   openUser: [mid: string]
   openComments: [videoId: string]
+  commentCountDelta: [payload: DynamicCommentCountDeltaPayload]
   like: [item: DynamicFeedItem]
   retry: []
 }>()
+
+const instance = getCurrentInstance()
+const route = inject(routeLocationKey, null)
 
 const lightboxOpen = ref(false)
 const lightboxImages = ref<string[]>([])
 const lightboxIndex = ref(0)
 const lightboxTriggerEl = ref<HTMLElement | null>(null)
+
+const activeCommentId = ref<string | null>(null)
+const activeCommentSnapshot = ref<DynamicFeedItem | null>(null)
+const localCountDeltas = ref<Record<string, number>>({})
+
+watch(
+  () => props.items,
+  (nextItems, prevItems) => {
+    if (!Object.keys(localCountDeltas.value).length) return
+    const prevById = new Map((prevItems ?? []).map((item) => [item.id, item.commentCount]))
+    const cleaned: Record<string, number> = {}
+    for (const item of nextItems) {
+      const existing = localCountDeltas.value[item.id]
+      if (!existing) continue
+      const prevCount = prevById.get(item.id)
+      if (prevCount === undefined || prevCount === item.commentCount) {
+        cleaned[item.id] = existing
+      }
+    }
+    localCountDeltas.value = cleaned
+  },
+)
+
+const displayItems = computed<DynamicFeedItem[]>(() => {
+  const deltas = localCountDeltas.value
+  if (!Object.keys(deltas).length) return props.items
+  return props.items.map((item) => {
+    const delta = deltas[item.id]
+    if (!delta) return item
+    return {
+      ...item,
+      commentCount: Math.max(0, item.commentCount + delta),
+    }
+  })
+})
+
+const activeCommentItem = computed<DynamicFeedItem | null>(() => {
+  const id = activeCommentId.value
+  if (!id) return null
+  const live = displayItems.value.find((item) => item.id === id)
+  if (live) return live
+  const snap = activeCommentSnapshot.value
+  if (!snap || snap.id !== id) return null
+  const delta = localCountDeltas.value[id] ?? 0
+  return delta ? { ...snap, commentCount: Math.max(0, snap.commentCount + delta) } : snap
+})
+
+const activeCommentOid = computed(() => {
+  const item = activeCommentItem.value
+  if (!item) return ''
+  const explicit = item.commentIdStr?.trim() ?? ''
+  if (explicit) return explicit
+  if ((item.kind === 'forward' || item.kind === 'word') && /^\d+$/.test(item.id.trim())) {
+    return item.id.trim()
+  }
+  return ''
+})
+
+const activeCommentType = computed<number>(() => {
+  const item = activeCommentItem.value
+  if (!item) return 0
+  if (typeof item.commentType === 'number' && Number.isFinite(item.commentType) && item.commentType > 0) {
+    return Math.floor(item.commentType)
+  }
+  if ((item.kind === 'forward' || item.kind === 'word') && /^\d+$/.test(item.id.trim())) {
+    return 17
+  }
+  return 0
+})
+
+function formatDrawerCount(count: number): string {
+  if (count >= 100_000_000) return `${(count / 100_000_000).toFixed(1).replace(/\.0$/, '')}亿`
+  if (count >= 10_000) return `${(count / 10_000).toFixed(1).replace(/\.0$/, '')}万`
+  return String(count)
+}
+
+const drawerTitle = computed(() => {
+  const count = activeCommentItem.value?.commentCount ?? 0
+  return count > 0 ? `评论 · ${formatDrawerCount(count)}` : '评论'
+})
+
+function handleOpenDynamicComments(item: DynamicFeedItem) {
+  activeCommentId.value = item.id
+  activeCommentSnapshot.value = item
+}
+
+function closeCommentDrawer() {
+  activeCommentId.value = null
+  activeCommentSnapshot.value = null
+}
+
+function handleCommentCountDelta(delta: number) {
+  const id = activeCommentId.value
+  if (!id || !delta) return
+  const hasParentListener = Boolean(instance?.vnode.props?.onCommentCountDelta)
+  if (!hasParentListener) {
+    const next = (localCountDeltas.value[id] ?? 0) + delta
+    localCountDeltas.value = { ...localCountDeltas.value, [id]: next }
+  }
+  emit('commentCountDelta', { dynamicId: id, delta })
+}
 
 function handlePreviewImages(payload: DynamicImagePreviewPayload) {
   if (!payload.images.length) return
@@ -59,6 +179,22 @@ function handleCloseLightbox() {
   lightboxOpen.value = false
   lightboxTriggerEl.value = null
 }
+
+if (route) {
+  watch(
+    () => route.fullPath,
+    () => {
+      if (activeCommentId.value) {
+        closeCommentDrawer()
+      }
+    },
+  )
+}
+
+onDeactivated(() => {
+  closeCommentDrawer()
+  handleCloseLightbox()
+})
 </script>
 
 <template>
@@ -88,7 +224,7 @@ function handleCloseLightbox() {
 
     <div v-else class="feed-stream">
       <DynamicFeedCard
-        v-for="item in items"
+        v-for="item in displayItems"
         :key="item.id"
         :item="item"
         :liking="Boolean(likingIds?.has(item.id))"
@@ -97,6 +233,7 @@ function handleCloseLightbox() {
         @open-video-id="emit('openVideoId', $event)"
         @open-user="emit('openUser', $event)"
         @open-comments="emit('openComments', $event)"
+        @open-dynamic-comments="handleOpenDynamicComments"
         @like="emit('like', $event)"
         @preview-images="handlePreviewImages"
       />
@@ -106,6 +243,23 @@ function handleCloseLightbox() {
       <p v-if="loadingMore" class="stream-status" role="status">正在加载更多动态…</p>
       <p v-else-if="!hasMore" class="stream-end">已经到底了</p>
     </div>
+
+    <UiDrawer
+      v-if="activeCommentItem && activeCommentOid && activeCommentType > 0"
+      :title="drawerTitle"
+      data-testid="dynamic-comments-drawer"
+      @close="closeCommentDrawer"
+    >
+      <CommentSection
+        :oid="activeCommentOid"
+        :reply-type="activeCommentType"
+        :author-mid="activeCommentItem.authorMid || null"
+        hide-heading
+        force-show
+        @comment-count-delta="handleCommentCountDelta"
+        @navigate-away="closeCommentDrawer"
+      />
+    </UiDrawer>
 
     <ImageGalleryLightbox
       :images="lightboxImages"
@@ -127,9 +281,10 @@ function handleCloseLightbox() {
   min-width: 0;
 }
 
+.feed-stream,
 .skeleton-stream {
   display: grid;
-  gap: .75rem;
+  gap: .85rem;
 }
 
 .skeleton-card {
@@ -139,13 +294,12 @@ function handleCloseLightbox() {
   border-radius: var(--radius-lg, 1rem);
   background: var(--surface-1, var(--surface));
   border: 1px solid var(--border-subtle, var(--line));
-  box-shadow: var(--shadow-sm);
 }
 
 .skeleton-head {
   display: flex;
   align-items: center;
-  gap: .65rem;
+  gap: .75rem;
 }
 
 .skeleton-avatar :deep(.ui-skeleton-line) {
@@ -156,31 +310,18 @@ function handleCloseLightbox() {
   display: grid;
   justify-items: center;
   gap: .75rem;
-  padding: 2.5rem 1rem;
+  padding: 2.25rem 1rem;
   color: var(--muted);
-  font-size: .86rem;
+  font-size: var(--text-body, .875rem);
   text-align: center;
-}
-
-.feed-stream {
-  display: grid;
-  gap: .75rem;
-  min-width: 0;
 }
 
 .stream-status,
 .stream-end {
-  margin: 0;
-  padding: 1.25rem 0 .75rem;
-  color: var(--muted-2, var(--muted));
-  font-size: .76rem;
+  margin: .35rem 0 0;
+  padding: .65rem 0;
   text-align: center;
-}
-
-@media (max-width: 600px) {
-  .skeleton-card {
-    padding: .9rem 1rem;
-    border-radius: var(--radius-md, .75rem);
-  }
+  font-size: var(--text-micro, .75rem);
+  color: var(--ink-tertiary, var(--muted));
 }
 </style>

@@ -12,7 +12,7 @@ const emit = defineEmits<{ close: [] }>()
 dialog.ui-drawer[open] {
   inset: 0 0 0 auto;
   margin: 0;
-  width: min(24rem, 90vw);
+  width: min(26rem, 90vw);
   max-width: none;
   height: 100dvh;
   max-height: none;
@@ -28,7 +28,7 @@ dialog.ui-drawer[open] {
     inset: auto 0 0 0;
     width: 100%;
     max-width: none;
-    height: auto;
+    height: 82dvh;
     max-height: 82dvh;
     background: var(--surface-1);
     border: 1px solid var(--border-subtle);

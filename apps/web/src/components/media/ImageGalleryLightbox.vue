@@ -39,6 +39,7 @@ const validImages = computed(() =>
 )
 const isVisible = computed(() => props.open && validImages.value.length > 0)
 
+const dialogRef = ref<HTMLDialogElement | null>(null)
 const currentIndex = ref(0)
 const zoomed = ref(false)
 const pan = ref({ x: 0, y: 0 })
@@ -115,9 +116,38 @@ function restoreReturnFocus() {
   }
 }
 
+function openDialogElement() {
+  const el = dialogRef.value
+  if (!el || el.open) return
+  if (typeof el.showModal === 'function') {
+    try {
+      el.showModal()
+      return
+    } catch {
+      // Fallback for non-connected or test environments where showModal throws
+    }
+  }
+  el.setAttribute('open', '')
+}
+
+function closeDialogElement() {
+  const el = dialogRef.value
+  if (!el) return
+  if (typeof el.close === 'function' && el.open) {
+    try {
+      el.close()
+      return
+    } catch {
+      // Ignore close errors in test DOM
+    }
+  }
+  el.removeAttribute('open')
+}
+
 function requestClose(restoreFocus = true) {
   if (!isVisible.value && !keyListenerAttached) return
   detachKeyListener()
+  closeDialogElement()
   zoomed.value = false
   pan.value = { x: 0, y: 0 }
   resetGesture()
@@ -294,8 +324,21 @@ onDeactivated(() => {
   }
 })
 
+watch(
+  [isVisible, dialogRef] as const,
+  ([visible, el]) => {
+    if (visible && el) {
+      openDialogElement()
+    } else if (!visible) {
+      closeDialogElement()
+    }
+  },
+  { immediate: true, flush: 'post' },
+)
+
 onBeforeUnmount(() => {
   detachKeyListener()
+  closeDialogElement()
   removeBackHandler()
   capturedReturnEl = null
 })
@@ -303,13 +346,13 @@ onBeforeUnmount(() => {
 
 <template>
   <Transition name="dialog-motion">
-    <div
+    <dialog
       v-if="isVisible"
+      ref="dialogRef"
       class="gallery-lightbox"
-      role="dialog"
-      aria-modal="true"
       :aria-label="ariaLabel"
       :data-testid="testId"
+      @cancel.prevent.stop="requestClose(true)"
       @click="onBackdropClick"
     >
       <header class="lightbox-topbar" @click.stop>
@@ -389,20 +432,38 @@ onBeforeUnmount(() => {
           <ChevronRight aria-hidden="true" />
         </button>
       </div>
-    </div>
+    </dialog>
   </Transition>
 </template>
 
 <style scoped>
-.gallery-lightbox {
+dialog.gallery-lightbox {
   position: fixed;
   inset: 0;
-  z-index: 80;
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  width: 100vw;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
   background: rgba(8, 9, 12, 0.92);
   color: #F2F3F5;
   overscroll-behavior: contain;
+  overflow: hidden;
+}
+
+dialog.gallery-lightbox[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+dialog.gallery-lightbox:not([open]) {
+  display: none;
+}
+
+dialog.gallery-lightbox::backdrop {
+  background: transparent;
 }
 
 .lightbox-topbar {
