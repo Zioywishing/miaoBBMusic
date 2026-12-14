@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -13,11 +13,11 @@ use miaobb_native_core::domain::catalog::{
     LiveParentArea, LiveQualityOption, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MessageItem,
     MessageTarget,
     MessagesPage,
-    MessagesUnread, PgcFollowItem, PgcFollowPage, PgcMeta, ResolvedShortLink, SearchPage,
+    MessagesUnread, PgcFollowItem, PgcFollowPage, PgcMeta, RelationTag, ResolvedShortLink, SearchPage,
     SearchLiveRoomItem, SearchLiveRoomsPage, SearchPgcItem, SearchPgcPage, SearchUserItem,
     SearchUsersPage, SpaceCollectionArchivesPage, SpaceCollectionSummary, SpaceCollectionsPage,
     SpaceFavoriteFoldersPage, SpaceProfile, SpaceRelationUser, SpaceRelationsPage, SpaceVideosPage,
-    SubtitleCue, SubtitleTrack, SubtitleTracksPage, VideoChapter, VideoDetail, VideoPart,
+    SubtitleCue, SubtitleTrack, SubtitleTracksPage, VideoChapter, VideoCloudProgress, VideoDetail, VideoPart,
     VideoRelation, VideoSeason, VideoSeasonEpisode, VideoSeasonSection, VideoShotData, VideoStats,
     VideoSummary, VideoTag, WatchLaterItem, WatchLaterPage, WeeklySeriesIssue,
 };
@@ -42,6 +42,10 @@ pub struct FixtureSource {
     cloud_history_paused: Mutex<bool>,
     subscribed_folders: Mutex<HashSet<u64>>,
     watch_later_cleared: Mutex<bool>,
+    pgc_follow_status: Mutex<HashMap<u64, u8>>,
+    relation_tags: Mutex<Vec<RelationTag>>,
+    relation_user_tags: Mutex<HashMap<String, Vec<i64>>>,
+    next_relation_tag_id: Mutex<i64>,
 }
 
 impl FixtureSource {
@@ -104,6 +108,41 @@ impl FixtureSource {
             cloud_history_paused: Mutex::new(false),
             subscribed_folders: Mutex::new(HashSet::from([3_900_000_001])),
             watch_later_cleared: Mutex::new(false),
+            pgc_follow_status: Mutex::new(HashMap::from([
+                (23_850, 2),
+                (99_900, 3),
+                (24_439, 2),
+            ])),
+            relation_tags: Mutex::new(vec![
+                RelationTag {
+                    tag_id: -10,
+                    name: "特别关注".into(),
+                    count: 1,
+                    tip: "特别关注的好友".into(),
+                    is_special: true,
+                    is_default: false,
+                },
+                RelationTag {
+                    tag_id: 0,
+                    name: "默认分组".into(),
+                    count: 1,
+                    tip: String::new(),
+                    is_special: false,
+                    is_default: true,
+                },
+                RelationTag {
+                    tag_id: 101,
+                    name: "音乐现场".into(),
+                    count: 1,
+                    tip: String::new(),
+                    is_special: false,
+                    is_default: false,
+                },
+            ]),
+            relation_user_tags: Mutex::new(HashMap::from([
+                ("10001".into(), vec![-10, 101]),
+            ])),
+            next_relation_tag_id: Mutex::new(200),
         }
     }
 }
@@ -414,6 +453,10 @@ impl SourceAdapter for FixtureSource {
                         following,
                         is_preview: false,
                         can_interact: true,
+                        last_ep_id: Some(216_794),
+                        last_time_ms: Some(125_000),
+                        last_finished: false,
+                        follow_status: self.pgc_follow_status.lock().unwrap().get(&24_439).copied(),
                     }),
                 });
             }
@@ -495,6 +538,10 @@ impl SourceAdapter for FixtureSource {
                         following,
                         is_preview: true,
                         can_interact: true,
+                        last_ep_id: Some(199_612),
+                        last_time_ms: Some(90_000),
+                        last_finished: false,
+                        follow_status: self.pgc_follow_status.lock().unwrap().get(&23_850).copied(),
                     }),
                 });
             }
@@ -556,6 +603,10 @@ impl SourceAdapter for FixtureSource {
                     following,
                     is_preview: false,
                     can_interact: false,
+                    last_ep_id: Some(999_001),
+                    last_time_ms: None,
+                    last_finished: true,
+                    follow_status: self.pgc_follow_status.lock().unwrap().get(&99_900).copied(),
                 }),
             });
         }
@@ -782,8 +833,20 @@ impl SourceAdapter for FixtureSource {
 
     async fn pgc_follow_list(
         &self,
+        vmid: &str,
+        follow_type: u8,
+        page: u32,
+        page_size: u32,
+    ) -> Result<PgcFollowPage, SourceError> {
+        self.pgc_follow_list_filtered(vmid, follow_type, 0, page, page_size)
+            .await
+    }
+
+    async fn pgc_follow_list_filtered(
+        &self,
         _vmid: &str,
         follow_type: u8,
+        follow_status: u8,
         page: u32,
         page_size: u32,
     ) -> Result<PgcFollowPage, SourceError> {
@@ -792,7 +855,13 @@ impl SourceAdapter for FixtureSource {
                 "invalid follow_type: {follow_type}"
             ))));
         }
+        if !matches!(follow_status, 0..=3) {
+            return Err(SourceError::Bilibili(BilibiliError::InvalidInput(format!(
+                "invalid follow_status: {follow_status}"
+            ))));
+        }
         let unfollowed = self.pgc_unfollowed.lock().unwrap().clone();
+        let status_map = self.pgc_follow_status.lock().unwrap().clone();
         let all: Vec<PgcFollowItem> = if follow_type == 1 {
             vec![
                 PgcFollowItem {
@@ -809,6 +878,7 @@ impl SourceAdapter for FixtureSource {
                     index_show: "全12话".into(),
                     progress: "看到第3话 05:12".into(),
                     first_ep_id: Some(199_612),
+                    follow_status: *status_map.get(&23_850).unwrap_or(&2),
                 },
                 PgcFollowItem {
                     season_id: 99_900,
@@ -824,6 +894,7 @@ impl SourceAdapter for FixtureSource {
                     index_show: "全24话".into(),
                     progress: String::new(),
                     first_ep_id: Some(999_001),
+                    follow_status: *status_map.get(&99_900).unwrap_or(&3),
                 },
             ]
         } else {
@@ -841,10 +912,12 @@ impl SourceAdapter for FixtureSource {
                 index_show: "全6集".into(),
                 progress: "看到第2集 12:34".into(),
                 first_ep_id: Some(216_794),
+                follow_status: *status_map.get(&24_439).unwrap_or(&2),
             }]
         }
         .into_iter()
         .filter(|item| !unfollowed.contains(&item.season_id))
+        .filter(|item| follow_status == 0 || item.follow_status == follow_status)
         .collect();
         let page = page.max(1);
         let page_size = page_size.clamp(1, 30);
@@ -858,12 +931,225 @@ impl SourceAdapter for FixtureSource {
         let has_more = u64::from(page) * u64::from(page_size) < total && !items.is_empty();
         Ok(PgcFollowPage {
             follow_type,
+            follow_status,
             items,
             page,
             page_size,
             total,
             has_more,
         })
+    }
+
+    async fn pgc_follow_status_update(
+        &self,
+        season_id: u64,
+        status: u8,
+    ) -> Result<u8, SourceError> {
+        if season_id == 0 || !matches!(status, 1 | 2 | 3) {
+            return Err(SourceError::Bilibili(BilibiliError::InvalidInput(
+                "追番状态参数无效".into(),
+            )));
+        }
+        self.pgc_follow_status
+            .lock()
+            .unwrap()
+            .insert(season_id, status);
+        Ok(status)
+    }
+
+    async fn video_cloud_progress(
+        &self,
+        _bvid: Option<&str>,
+        _aid: Option<u64>,
+        cid: u64,
+    ) -> Result<Option<VideoCloudProgress>, SourceError> {
+        if cid == 0 {
+            return Ok(None);
+        }
+        Ok(Some(VideoCloudProgress {
+            position_ms: 88_000,
+            cid: Some(cid),
+            finished: false,
+        }))
+    }
+
+    async fn relation_tags(&self) -> Result<Vec<RelationTag>, SourceError> {
+        Ok(self.relation_tags.lock().unwrap().clone())
+    }
+
+    async fn relation_tag_members(
+        &self,
+        tag_id: i64,
+        page: u32,
+        page_size: u32,
+    ) -> Result<SpaceRelationsPage, SourceError> {
+        let user_tags = self.relation_user_tags.lock().unwrap().clone();
+        let all_users = vec![
+            SpaceRelationUser {
+                mid: "10001".into(),
+                name: "音乐现场".into(),
+                avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+                sign: "专注高品质现场录音".into(),
+                following: true,
+                mutual: true,
+                mtime: 1_700_050_000,
+            },
+            SpaceRelationUser {
+                mid: "10002".into(),
+                name: "城市留声机".into(),
+                avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+                sign: "复古旋律收藏".into(),
+                following: true,
+                mutual: false,
+                mtime: 1_700_040_000,
+            },
+        ];
+        let matched: Vec<SpaceRelationUser> = all_users
+            .into_iter()
+            .filter(|u| {
+                let assigned = user_tags.get(&u.mid);
+                if tag_id == 0 {
+                    assigned.is_none_or(|v| v.is_empty() || v.contains(&0))
+                } else {
+                    assigned.is_some_and(|v| v.contains(&tag_id))
+                }
+            })
+            .collect();
+        let pn = page.max(1);
+        let ps = page_size.clamp(1, 50);
+        let total = matched.len() as u64;
+        let start = ((pn - 1) * ps) as usize;
+        let items: Vec<_> = matched.into_iter().skip(start).take(ps as usize).collect();
+        let has_more = u64::from(pn) * u64::from(ps) < total && !items.is_empty();
+        Ok(SpaceRelationsPage {
+            items,
+            page: pn,
+            total,
+            has_more,
+            privacy_hidden: false,
+            limited_by_privacy: false,
+        })
+    }
+
+    async fn relation_user_tags(&self, fid: &str) -> Result<Vec<i64>, SourceError> {
+        let trimmed = fid.trim();
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(SourceError::Bilibili(BilibiliError::InvalidInput(
+                "无效的用户 mid".into(),
+            )));
+        }
+        Ok(self
+            .relation_user_tags
+            .lock()
+            .unwrap()
+            .get(trimmed)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn relation_set_user_tags(
+        &self,
+        fid: &str,
+        tag_ids: &[i64],
+    ) -> Result<Vec<i64>, SourceError> {
+        let trimmed = fid.trim();
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(SourceError::Bilibili(BilibiliError::InvalidInput(
+                "无效的用户 mid".into(),
+            )));
+        }
+        let mut normalized: Vec<i64> = Vec::new();
+        for &id in tag_ids {
+            if !normalized.contains(&id) {
+                normalized.push(id);
+            }
+        }
+        if normalized.len() > 1 && normalized.contains(&0) {
+            normalized.retain(|&id| id != 0);
+        }
+        if normalized.is_empty() {
+            normalized.push(0);
+        }
+        self.relation_user_tags
+            .lock()
+            .unwrap()
+            .insert(trimmed.to_owned(), normalized.clone());
+        Ok(normalized)
+    }
+
+    async fn relation_create_tag(&self, name: &str) -> Result<RelationTag, SourceError> {
+        let trimmed = name.trim();
+        let len = trimmed.chars().count();
+        if len == 0 || len > 16 {
+            return Err(SourceError::Bilibili(BilibiliError::InvalidInput(
+                "分组名称需为 1 至 16 个字符".into(),
+            )));
+        }
+        let mut tags = self.relation_tags.lock().unwrap();
+        if tags.iter().any(|t| t.name == trimmed) {
+            return Err(SourceError::Bilibili(BilibiliError::Api {
+                code: 22102,
+                message: "分组名已存在".into(),
+            }));
+        }
+        let mut next_id = self.next_relation_tag_id.lock().unwrap();
+        let id = *next_id;
+        *next_id += 1;
+        let tag = RelationTag {
+            tag_id: id,
+            name: trimmed.to_owned(),
+            count: 0,
+            tip: String::new(),
+            is_special: false,
+            is_default: false,
+        };
+        tags.push(tag.clone());
+        Ok(tag)
+    }
+
+    async fn relation_rename_tag(&self, tag_id: i64, name: &str) -> Result<(), SourceError> {
+        if tag_id <= 0 {
+            return Err(SourceError::Bilibili(BilibiliError::InvalidInput(
+                "系统分组不可重命名".into(),
+            )));
+        }
+        let trimmed = name.trim();
+        let len = trimmed.chars().count();
+        if len == 0 || len > 16 {
+            return Err(SourceError::Bilibili(BilibiliError::InvalidInput(
+                "分组名称需为 1 至 16 个字符".into(),
+            )));
+        }
+        let mut tags = self.relation_tags.lock().unwrap();
+        let Some(tag) = tags.iter_mut().find(|t| t.tag_id == tag_id) else {
+            return Err(SourceError::Bilibili(BilibiliError::Api {
+                code: 22101,
+                message: "分组不存在".into(),
+            }));
+        };
+        tag.name = trimmed.to_owned();
+        Ok(())
+    }
+
+    async fn relation_delete_tag(&self, tag_id: i64) -> Result<(), SourceError> {
+        if tag_id <= 0 {
+            return Err(SourceError::Bilibili(BilibiliError::InvalidInput(
+                "系统分组不可删除".into(),
+            )));
+        }
+        let mut tags = self.relation_tags.lock().unwrap();
+        let before = tags.len();
+        tags.retain(|t| t.tag_id != tag_id);
+        if tags.len() == before {
+            return Err(SourceError::Bilibili(BilibiliError::Api {
+                code: 22101,
+                message: "分组不存在".into(),
+            }));
+        }
+        for ids in self.relation_user_tags.lock().unwrap().values_mut() {
+            ids.retain(|&id| id != tag_id);
+        }
+        Ok(())
     }
 
     async fn search_pgc(

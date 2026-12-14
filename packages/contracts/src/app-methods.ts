@@ -230,6 +230,20 @@ export interface PgcMetaDto {
   following: boolean
   isPreview: boolean
   canInteract: boolean
+  lastEpId?: number | null
+  lastTimeMs?: number | null
+  lastFinished?: boolean
+  followStatus?: 1 | 2 | 3 | null
+}
+
+export interface VideoCloudProgressDto {
+  positionMs: number
+  cid: number | null
+  finished: boolean
+}
+
+export interface VideoCloudProgressResponseDto {
+  progress: VideoCloudProgressDto | null
 }
 
 export interface VideoDetailDto extends BaseVideoDetailDto {
@@ -337,6 +351,8 @@ export interface ResolvedShortLinkDto {
 }
 
 export type PgcFollowTypeDto = 1 | 2
+export type PgcFollowStatusDto = 1 | 2 | 3
+export type PgcFollowStatusFilterDto = 0 | 1 | 2 | 3
 
 export interface PgcFollowItemDto {
   seasonId: number
@@ -352,15 +368,26 @@ export interface PgcFollowItemDto {
   indexShow: string
   progress: string
   firstEpId: number | null
+  followStatus?: PgcFollowStatusFilterDto
 }
 
 export interface PgcFollowPageDto {
   followType: PgcFollowTypeDto
+  followStatus?: PgcFollowStatusFilterDto
   items: PgcFollowItemDto[]
   page: number
   pageSize: number
   total: number
   hasMore: boolean
+}
+
+export interface RelationTagDto {
+  tagId: number
+  name: string
+  count: number
+  tip: string
+  isSpecial: boolean
+  isDefault: boolean
 }
 
 export interface CloudFavoriteFolderDto {
@@ -1239,8 +1266,44 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
     response: { seasonId: number; following: boolean }
   }
   'pgc.followList': {
-    request: { followType?: PgcFollowTypeDto; page?: number; pageSize?: number }
+    request: { followType?: PgcFollowTypeDto; followStatus?: PgcFollowStatusFilterDto; page?: number; pageSize?: number }
     response: PgcFollowPageDto
+  }
+  'pgc.followStatusUpdate': {
+    request: { seasonId: number; status: PgcFollowStatusDto }
+    response: { seasonId: number; status: PgcFollowStatusDto }
+  }
+  'pgc.updateFollowStatus': {
+    request: { seasonId: number; status: PgcFollowStatusDto }
+    response: { seasonId: number; status: PgcFollowStatusDto }
+  }
+  'relation.tags': {
+    request: Record<string, never>
+    response: { items: RelationTagDto[] }
+  }
+  'relation.tagMembers': {
+    request: { tagId: number; page?: number; pageSize?: number }
+    response: SpaceRelationsPageDto
+  }
+  'relation.userTags': {
+    request: { fid: string }
+    response: { fid: string; tagIds: number[] }
+  }
+  'relation.setUserTags': {
+    request: { fid: string; tagIds: number[] }
+    response: { fid: string; tagIds: number[] }
+  }
+  'relation.createTag': {
+    request: { name: string }
+    response: RelationTagDto
+  }
+  'relation.renameTag': {
+    request: { tagId: number; name: string }
+    response: { updated: boolean }
+  }
+  'relation.deleteTag': {
+    request: { tagId: number }
+    response: { deleted: boolean }
   }
   'search.pgc': {
     request: { keyword: string; searchType: SearchPgcTypeDto; page?: number }
@@ -1424,6 +1487,10 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'video.chapters': {
     request: { videoId?: string; bvid?: string; aid?: number; cid: number | string; partId?: string }
     response: VideoChaptersResponseDto
+  }
+  'video.cloudProgress': {
+    request: { videoId?: string; bvid?: string; aid?: number; cid?: number | string; partId?: string }
+    response: VideoCloudProgressResponseDto
   }
   'video.videoshot': {
     request: { videoId?: string; bvid?: string; aid?: number; cid: number | string }

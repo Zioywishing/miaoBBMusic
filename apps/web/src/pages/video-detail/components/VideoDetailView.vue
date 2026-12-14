@@ -58,6 +58,7 @@ const props = withDefaults(
     tags?: VideoTag[]
     resumePositionMs?: number | null
     resumeLabel?: string
+    resumeToast?: string
     activePartId?: string
     focusRpid?: number | null
     focusRootRpid?: number | null
@@ -78,6 +79,7 @@ const props = withDefaults(
     tags: () => [],
     resumePositionMs: null,
     resumeLabel: '',
+    resumeToast: '',
     activePartId: '',
     focusRpid: null,
     focusRootRpid: null,
@@ -280,7 +282,9 @@ const hasCommentFocus = computed(() => Boolean(props.focusRpid || props.focusRoo
 const showComments = computed(() => settingsStore.showComments || hasCommentFocus.value)
 const showRelated = computed(() => settingsStore.showRelated)
 const showSubtitles = computed(() => settingsStore.showSubtitles)
-const showResumePrompt = computed(() => settingsStore.showResumePrompt)
+const showResumePrompt = computed(
+  () => !settingsStore.settings.resumePlayback || settingsStore.showResumePrompt,
+)
 const showVideoChapters = computed(() => settingsStore.showVideoChapters)
 const activeChapters = computed<VideoChapter[]>(() => {
   if (!showVideoChapters.value) return []
@@ -639,6 +643,17 @@ function handleTimestampSeek(ms: number) {
             class="media-stage-host"
             :class="{ 'is-docked': docked }"
           />
+          <Transition name="resume-toast-fade">
+            <div
+              v-if="resumeToast && !streamBlockNotice && !expanded"
+              class="stage-resume-toast"
+              role="status"
+              aria-live="polite"
+              data-testid="cloud-resume-toast"
+            >
+              {{ resumeToast }}
+            </div>
+          </Transition>
           <div
             v-if="streamBlockNotice"
             class="stage-error-overlay"
@@ -1425,6 +1440,45 @@ function handleTimestampSeek(ms: number) {
   flex-shrink: 0;
 }
 
+.stage-resume-toast {
+  position: absolute;
+  top: .75rem;
+  left: 50%;
+  z-index: 3;
+  transform: translateX(-50%);
+  max-width: calc(100% - 1.5rem);
+  padding: .35rem .85rem;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: var(--radius-pill, 999px);
+  background: rgba(22, 23, 28, 0.88);
+  color: #F2F3F5;
+  font-size: var(--text-micro, .75rem);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+.resume-toast-fade-enter-active,
+.resume-toast-fade-leave-active {
+  transition: opacity var(--motion-duration, 180ms) var(--motion-easing, ease);
+}
+
+.resume-toast-fade-enter-from,
+.resume-toast-fade-leave-to {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .resume-toast-fade-enter-active,
+  .resume-toast-fade-leave-active {
+    transition: none;
+  }
+}
+
 .stage-error-overlay {
   position: absolute;
   inset: 0;
@@ -1543,10 +1597,12 @@ function handleTimestampSeek(ms: number) {
 /* ── Elevated Compact Resume Prompt ───────────────────────────────── */
 .resume-banner {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
   gap: .5rem;
+  min-width: 0;
+  max-width: 100%;
   margin-top: .75rem;
   padding: .45rem .5rem .45rem .85rem;
   border: 1px solid var(--border-subtle);
@@ -1560,6 +1616,8 @@ function handleTimestampSeek(ms: number) {
   display: inline-flex;
   align-items: center;
   gap: .4rem;
+  min-width: 0;
+  flex: 1 1 auto;
   color: var(--ink-secondary);
   font-variant-numeric: tabular-nums;
 }
@@ -1568,12 +1626,21 @@ function handleTimestampSeek(ms: number) {
   width: .9rem;
   height: .9rem;
   color: var(--muted);
+  flex-shrink: 0;
+}
+
+.resume-info > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .resume-actions {
   display: inline-flex;
   align-items: center;
   gap: .25rem;
+  flex-shrink: 0;
 }
 
 .resume-btn {
@@ -1867,6 +1934,24 @@ function handleTimestampSeek(ms: number) {
   .resume-dismiss {
     width: 2.5rem;
     min-width: 2.5rem;
+  }
+}
+
+@media (max-width: 360px) {
+  .resume-banner {
+    padding: .4rem .4rem .4rem .55rem;
+    gap: .35rem;
+  }
+  .resume-info {
+    gap: .3rem;
+  }
+  .resume-btn {
+    padding: 0 .6rem;
+    font-size: .78rem;
+  }
+  .resume-dismiss {
+    width: 2.25rem;
+    min-width: 2.25rem;
   }
 }
 

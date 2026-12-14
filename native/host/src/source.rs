@@ -6,11 +6,11 @@ use miaobb_native_core::domain::catalog::{
     DanmakuSendResult, DynamicArticleDetail, DynamicFeedItem, DynamicFeedPage, FeedPage,
     FollowingFeedPage, FollowingUp,
     HotSearchItem, InteractResult, LiveDanmuInfo, LivePlayInfo, LiveParentArea, LiveRoomDetail, LiveRoomsPage,
-    MessagesPage, MessagesUnread, PgcFollowPage, ResolvedShortLink, SearchLiveRoomsPage, SearchPage, SearchPgcPage,
+    MessagesPage, MessagesUnread, PgcFollowPage, RelationTag, ResolvedShortLink, SearchLiveRoomsPage, SearchPage, SearchPgcPage,
     SearchUsersPage,
     SpaceCollectionArchivesPage, SpaceCollectionsPage, SpaceFavoriteFoldersPage, SpaceProfile,
     SpaceRelationsPage, SpaceVideosPage, SubtitleCue, SubtitleTracksPage, VideoChaptersPage,
-    VideoDetail, VideoShotData, VideoSummary, VideoTag, WatchLaterPage, WeeklySeriesIssue,
+    VideoCloudProgress, VideoDetail, VideoShotData, VideoSummary, VideoTag, WatchLaterPage, WeeklySeriesIssue,
 };
 use miaobb_native_core::infrastructure::bilibili::{
     BilibiliClient, BilibiliError, LoginPollState, QrLogin, ResolvedPlayUrl, parse_pgc_season_id,
@@ -263,6 +263,30 @@ pub trait SourceAdapter: Send + Sync {
         _page: u32,
         _page_size: u32,
     ) -> Result<PgcFollowPage, SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn pgc_follow_list_filtered(
+        &self,
+        vmid: &str,
+        follow_type: u8,
+        follow_status: u8,
+        page: u32,
+        page_size: u32,
+    ) -> Result<PgcFollowPage, SourceError> {
+        let mut res = self.pgc_follow_list(vmid, follow_type, page, page_size).await?;
+        res.follow_status = follow_status;
+        if matches!(follow_status, 1 | 2 | 3) {
+            res.items.retain(|item| item.follow_status == follow_status);
+            res.total = res.items.len() as u64;
+            res.has_more = false;
+        }
+        Ok(res)
+    }
+    async fn pgc_follow_status_update(
+        &self,
+        _season_id: u64,
+        _status: u8,
+    ) -> Result<u8, SourceError> {
         Err(SourceError::NotAuthenticated)
     }
     async fn search_pgc(
@@ -524,6 +548,48 @@ pub trait SourceAdapter: Send + Sync {
             cid: page.cid,
             chapters: page.chapters,
         })
+    }
+    async fn video_cloud_progress(
+        &self,
+        _bvid: Option<&str>,
+        _aid: Option<u64>,
+        _cid: u64,
+    ) -> Result<Option<VideoCloudProgress>, SourceError> {
+        Ok(None)
+    }
+    async fn relation_tags(&self) -> Result<Vec<RelationTag>, SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn relation_tag_members(
+        &self,
+        _tag_id: i64,
+        _page: u32,
+        _page_size: u32,
+    ) -> Result<SpaceRelationsPage, SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn relation_user_tags(&self, _fid: &str) -> Result<Vec<i64>, SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn relation_set_user_tags(
+        &self,
+        _fid: &str,
+        _tag_ids: &[i64],
+    ) -> Result<Vec<i64>, SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn relation_create_tag(&self, _name: &str) -> Result<RelationTag, SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn relation_rename_tag(
+        &self,
+        _tag_id: i64,
+        _name: &str,
+    ) -> Result<(), SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn relation_delete_tag(&self, _tag_id: i64) -> Result<(), SourceError> {
+        Err(SourceError::NotAuthenticated)
     }
     async fn video_videoshot(
         &self,
@@ -1189,6 +1255,28 @@ impl SourceAdapter for BilibiliSource {
             .await?)
     }
 
+    async fn pgc_follow_list_filtered(
+        &self,
+        vmid: &str,
+        follow_type: u8,
+        follow_status: u8,
+        page: u32,
+        page_size: u32,
+    ) -> Result<PgcFollowPage, SourceError> {
+        Ok(self
+            .client
+            .pgc_follow_list_filtered(vmid, follow_type, follow_status, page, page_size)
+            .await?)
+    }
+
+    async fn pgc_follow_status_update(
+        &self,
+        season_id: u64,
+        status: u8,
+    ) -> Result<u8, SourceError> {
+        Ok(self.client.pgc_follow_status_update(season_id, status).await?)
+    }
+
     async fn search_pgc(
         &self,
         keyword: &str,
@@ -1595,6 +1683,56 @@ impl SourceAdapter for BilibiliSource {
         cid: u64,
     ) -> Result<VideoChaptersPage, SourceError> {
         Ok(self.client.video_chapters(bvid, aid, cid).await?)
+    }
+
+    async fn video_cloud_progress(
+        &self,
+        bvid: Option<&str>,
+        aid: Option<u64>,
+        cid: u64,
+    ) -> Result<Option<VideoCloudProgress>, SourceError> {
+        Ok(self.client.video_cloud_progress(bvid, aid, cid).await?)
+    }
+
+    async fn relation_tags(&self) -> Result<Vec<RelationTag>, SourceError> {
+        Ok(self.client.relation_tags().await?)
+    }
+
+    async fn relation_tag_members(
+        &self,
+        tag_id: i64,
+        page: u32,
+        page_size: u32,
+    ) -> Result<SpaceRelationsPage, SourceError> {
+        Ok(self.client.relation_tag_members(tag_id, page, page_size).await?)
+    }
+
+    async fn relation_user_tags(&self, fid: &str) -> Result<Vec<i64>, SourceError> {
+        Ok(self.client.relation_user_tags(fid).await?)
+    }
+
+    async fn relation_set_user_tags(
+        &self,
+        fid: &str,
+        tag_ids: &[i64],
+    ) -> Result<Vec<i64>, SourceError> {
+        Ok(self.client.relation_set_user_tags(fid, tag_ids).await?)
+    }
+
+    async fn relation_create_tag(&self, name: &str) -> Result<RelationTag, SourceError> {
+        Ok(self.client.relation_create_tag(name).await?)
+    }
+
+    async fn relation_rename_tag(
+        &self,
+        tag_id: i64,
+        name: &str,
+    ) -> Result<(), SourceError> {
+        Ok(self.client.relation_rename_tag(tag_id, name).await?)
+    }
+
+    async fn relation_delete_tag(&self, tag_id: i64) -> Result<(), SourceError> {
+        Ok(self.client.relation_delete_tag(tag_id).await?)
     }
 
     async fn video_videoshot(

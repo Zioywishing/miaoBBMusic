@@ -74,6 +74,12 @@ export interface CloudResumeHint {
   positionMs: number
 }
 
+export interface VideoCloudProgress {
+  positionMs: number
+  cid: number | null
+  finished: boolean
+}
+
 export interface HotSearchItem {
   keyword: string
   showName: string

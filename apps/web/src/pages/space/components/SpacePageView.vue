@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { getCurrentInstance, inject, ref, watch, type ComponentPublicInstance } from 'vue'
-import { ArrowLeft, BookmarkCheck, BookmarkPlus, Folder, ListPlus, Lock, Play, Search, User, UserCheck, UserPlus, X } from '@lucide/vue'
+import { ArrowLeft, BookmarkCheck, BookmarkPlus, Folder, FolderCog, ListPlus, Lock, Play, Search, User, UserCheck, UserPlus, X } from '@lucide/vue'
 import type { DynamicVideoOpenPayload } from '@/components/dynamic/DynamicFeedCard.vue'
 import DynamicFeedList, {
   DYNAMIC_COMMENT_COUNT_ADJUST_KEY,
@@ -39,6 +39,7 @@ const emit = defineEmits<{
   retryProfile: []
   retryVideos: []
   toggleFollow: []
+  openFollowGroup: []
   openRelations: [tab: SpaceRelationTab]
   unblockUp: []
   orderChange: [order: SpaceVideoOrder]
@@ -264,6 +265,18 @@ const infinite = useInfiniteScroll({
               <UserCheck v-if="model.profile.following" />
               <UserPlus v-else />
               <span>{{ model.profile.following ? '已关注' : '关注' }}</span>
+            </UiButton>
+            <UiButton
+              v-if="model.isAuthenticated && model.profile.following"
+              class="space-group-btn"
+              aria-label="设置关注分组"
+              title="设置关注分组"
+              data-testid="space-follow-group-btn"
+              :disabled="model.followPending"
+              @click="emit('openFollowGroup')"
+            >
+              <FolderCog aria-hidden="true" />
+              <span>分组</span>
             </UiButton>
           </div>
         </div>
@@ -928,8 +941,34 @@ const infinite = useInfiniteScroll({
     display: none;
   }
 }
-.profile-actions { flex-shrink: 0; }
+.profile-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: .5rem;
+  flex-shrink: 0;
+}
 .follow-btn { min-height: 2.375rem; min-width: 5.5rem; padding: .4rem 1.05rem; }
+.space-group-btn {
+  min-height: 2.375rem;
+  min-width: 2.375rem;
+  padding: 0 .75rem;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  color: var(--ink-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.space-group-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+.space-group-btn svg {
+  width: .95rem;
+  height: .95rem;
+  flex-shrink: 0;
+}
 .follow-message,
 .blocked-banner {
   display: flex;
@@ -1402,8 +1441,19 @@ const infinite = useInfiniteScroll({
 @media (max-width: 680px) {
   .profile-header { padding: 1.1rem 1.15rem; }
   .profile-main { grid-template-columns: auto minmax(0, 1fr); gap: .85rem; }
-  .profile-actions { grid-column: 1 / -1; }
-  .profile-actions :deep(button) { width: 100%; }
+  .profile-actions {
+    grid-column: 1 / -1;
+    display: flex;
+    width: 100%;
+  }
+  .follow-btn {
+    flex: 1 1 auto;
+    min-height: 2.75rem;
+  }
+  .space-group-btn {
+    flex: 0 0 auto;
+    min-height: 2.75rem;
+  }
 }
 @media (max-width: 600px) {
   .avatar-wrap { width: 3.25rem; height: 3.25rem; }

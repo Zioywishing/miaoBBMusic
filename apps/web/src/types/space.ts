@@ -54,3 +54,12 @@ export interface SpaceFavoriteFoldersPage {
   hasMore: boolean
   privacyHidden: boolean
 }
+
+export interface RelationTag {
+  tagId: number
+  name: string
+  count: number
+  tip: string
+  isSpecial: boolean
+  isDefault: boolean
+}

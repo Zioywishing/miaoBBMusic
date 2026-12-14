@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onDeactivated, ref, watch } from 'vue'
 import { routeLocationKey } from 'vue-router'
-import { Lock, Search, X } from '@lucide/vue'
+import { FolderCog, Lock, Search, SlidersHorizontal, Star, X } from '@lucide/vue'
 import { EditorialTabs, UiButton, UiDrawer, UiSkeleton, UiSpinner, type EditorialTabItem } from '@/components/ui'
 import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
 import type { SpaceRelationBucketView, SpaceRelationsViewModel } from '@/pages/space/types'
@@ -21,6 +21,9 @@ const emit = defineEmits<{
   clearSearch: []
   loadMore: []
   retry: []
+  selectTag: [tagId: number | null]
+  openManageGroups: []
+  openAssignGroup: [user: SpaceRelationUser]
   toggleFollow: [user: SpaceRelationUser]
   openUser: [mid: string]
   goLogin: []
@@ -28,6 +31,7 @@ const emit = defineEmits<{
 
 const route = inject(routeLocationKey, null)
 const bodyAnchorRef = ref<HTMLElement | null>(null)
+const tagRailRef = ref<HTMLElement | null>(null)
 const scrollerEl = ref<HTMLElement | undefined>(undefined)
 const brokenAvatars = ref<Record<string, boolean>>({})
 
@@ -56,6 +60,24 @@ const activeBucket = computed<SpaceRelationBucketView>(() =>
 
 const showSelfSearch = computed(
   () => props.model.isSelf && props.model.activeTab === 'followings',
+)
+
+const showSelfGroups = computed(
+  () => props.model.isSelf && props.model.activeTab === 'followings',
+)
+
+const isSearchingAll = computed(
+  () => showSelfGroups.value && Boolean(props.model.appliedKeyword.trim()),
+)
+
+watch(isSearchingAll, (searching) => {
+  if (searching && tagRailRef.value) {
+    tagRailRef.value.scrollLeft = 0
+  }
+})
+
+const effectiveActiveTagId = computed<number | null>(() =>
+  isSearchingAll.value ? null : (props.model.activeTagId ?? null),
 )
 
 const privacyCopy = computed(() =>
@@ -221,6 +243,80 @@ function relationButtonLabel(user: SpaceRelationUser): string {
             <X aria-hidden="true" />
           </button>
         </div>
+
+        <p
+          v-if="isSearchingAll"
+          class="relations-search-scope-hint"
+          role="status"
+          data-testid="relations-search-scope-hint"
+        >
+          正在全部关注中搜索
+        </p>
+
+        <div
+          v-if="showSelfGroups"
+          class="relations-tag-bar"
+          :class="{ 'is-search-dimmed': isSearchingAll }"
+          data-testid="relations-tag-bar"
+        >
+          <div
+            v-if="model.tagsLoading && !(model.tags && model.tags.length > 0)"
+            class="relations-tag-skeletons"
+            aria-busy="true"
+          >
+            <UiSkeleton v-for="slot in 4" :key="slot" width="4.25rem" height="2rem" class="tag-pill-skeleton" />
+          </div>
+          <div v-else class="relations-tag-rail-wrap">
+            <div
+              ref="tagRailRef" class="relations-tag-rail"
+              role="tablist"
+              aria-label="关注分组筛选"
+              data-no-pull-refresh="true"
+              data-testid="relations-tag-rail"
+            >
+              <button
+                type="button"
+                role="tab"
+                class="relations-tag-pill"
+                :class="{ 'is-active': effectiveActiveTagId === null }"
+                :aria-selected="effectiveActiveTagId === null"
+                data-testid="relations-tag-pill-all"
+                @click="emit('selectTag', null)"
+              >
+                <span>全部关注</span>
+              </button>
+              <button
+                v-for="tag in (model.tags ?? [])"
+                :key="tag.tagId"
+                type="button"
+                role="tab"
+                class="relations-tag-pill"
+                :class="{ 'is-active': effectiveActiveTagId === tag.tagId }"
+                :aria-selected="effectiveActiveTagId === tag.tagId"
+                :data-testid="`relations-tag-pill-${tag.tagId}`"
+                @click="emit('selectTag', tag.tagId)"
+              >
+                <Star
+                  v-if="tag.isSpecial || tag.tagId === -10"
+                  class="tag-pill-star"
+                  aria-hidden="true"
+                />
+                <span>{{ tag.name }}</span>
+                <span class="tag-pill-count">{{ tag.count }}</span>
+              </button>
+            </div>
+          </div>
+          <button
+            type="button"
+            class="relations-manage-tags-btn"
+            aria-label="管理关注分组"
+            title="管理关注分组"
+            data-testid="relations-manage-tags-btn"
+            @click="emit('openManageGroups')"
+          >
+            <SlidersHorizontal aria-hidden="true" />
+          </button>
+        </div>
       </div>
 
       <div v-if="model.feedback" class="relations-feedback" role="status" data-testid="relations-feedback">
@@ -295,9 +391,11 @@ function relationButtonLabel(user: SpaceRelationUser): string {
           {{
             showSelfSearch && model.appliedKeyword
               ? `未找到名称含“${model.appliedKeyword}”的已关注 UP 主`
-              : model.activeTab === 'followings'
-                ? '暂无关注'
-                : '暂无粉丝'
+              : showSelfGroups && model.activeTagId !== null && model.activeTagId !== undefined
+                ? '该分组暂无关注的 UP 主'
+                : model.activeTab === 'followings'
+                  ? '暂无关注'
+                  : '暂无粉丝'
           }}
         </p>
         <UiButton
@@ -342,22 +440,34 @@ function relationButtonLabel(user: SpaceRelationUser): string {
               </span>
             </button>
 
-            <button
-              v-if="user.mid !== model.currentUserMid"
-              type="button"
-              class="relation-follow-btn"
-              :class="{
-                'is-following': user.following,
-                'is-mutual': user.following && user.mutual,
-              }"
-              :disabled="model.togglingMids.has(user.mid)"
-              :aria-pressed="user.following"
-              :aria-label="`${user.following ? '取消关注' : '关注'} ${user.name}`"
-              data-testid="relation-follow-btn"
-              @click="emit('toggleFollow', user)"
-            >
-              {{ relationButtonLabel(user) }}
-            </button>
+            <div v-if="user.mid !== model.currentUserMid" class="relation-row-actions">
+              <button
+                type="button"
+                class="relation-follow-btn"
+                :class="{
+                  'is-following': user.following,
+                  'is-mutual': user.following && user.mutual,
+                }"
+                :disabled="model.togglingMids.has(user.mid)"
+                :aria-pressed="user.following"
+                :aria-label="`${user.following ? '取消关注' : '关注'} ${user.name}`"
+                data-testid="relation-follow-btn"
+                @click="emit('toggleFollow', user)"
+              >
+                {{ relationButtonLabel(user) }}
+              </button>
+              <button
+                v-if="showSelfGroups && user.following"
+                type="button"
+                class="relation-group-btn"
+                aria-label="设置关注分组"
+                title="设置关注分组"
+                data-testid="relation-row-group-btn"
+                @click="emit('openAssignGroup', user)"
+              >
+                <FolderCog aria-hidden="true" />
+              </button>
+            </div>
           </li>
         </ul>
 
@@ -698,6 +808,200 @@ function relationButtonLabel(user: SpaceRelationUser): string {
   white-space: nowrap;
 }
 
+.relations-search-scope-hint {
+  margin: -0.2rem 0 0;
+  padding-left: 0.15rem;
+  font-size: 0.72rem;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.relations-tag-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+  transition: opacity var(--motion-duration) var(--motion-easing);
+}
+
+.relations-tag-bar.is-search-dimmed {
+  opacity: 0.52;
+}
+
+.relations-tag-skeletons {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.tag-pill-skeleton {
+  border-radius: var(--radius-pill, 999px);
+  flex: 0 0 auto;
+}
+
+.relations-tag-rail-wrap {
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.relations-tag-rail {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  padding: 0.1rem 1.5rem 0.1rem 0;
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.5rem), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.5rem), transparent 100%);
+}
+
+.relations-tag-rail::-webkit-scrollbar {
+  display: none;
+}
+
+.relations-tag-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  flex: 0 0 auto;
+  height: 2rem;
+  padding: 0 0.7rem;
+  border-radius: var(--radius-pill, 999px);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-2);
+  color: var(--ink-secondary);
+  font: inherit;
+  font-size: var(--text-micro, 0.75rem);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    color var(--motion-duration) var(--motion-easing),
+    border-color var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing);
+}
+
+.relations-tag-pill:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.relations-tag-pill.is-active {
+  background: var(--cta-bg);
+  color: var(--cta-ink);
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.relations-tag-pill:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.tag-pill-star {
+  width: 0.75rem;
+  height: 0.75rem;
+  flex-shrink: 0;
+}
+
+.tag-pill-count {
+  font-size: 0.7rem;
+  opacity: 0.72;
+  font-variant-numeric: tabular-nums;
+}
+
+.relations-manage-tags-btn {
+  display: grid;
+  place-items: center;
+  width: 2rem;
+  height: 2rem;
+  min-width: 2rem;
+  min-height: 2rem;
+  padding: 0;
+  border-radius: var(--radius-pill, 999px);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-2);
+  color: var(--ink-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    color var(--motion-duration) var(--motion-easing),
+    border-color var(--motion-duration) var(--motion-easing);
+}
+
+.relations-manage-tags-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+
+.relations-manage-tags-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.relations-manage-tags-btn svg {
+  width: 0.9rem;
+  height: 0.9rem;
+}
+
+.relation-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  flex-shrink: 0;
+}
+
+.relation-group-btn {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 2.125rem;
+  height: 2.125rem;
+  min-width: 2.125rem;
+  min-height: 2.125rem;
+  padding: 0;
+  border-radius: var(--radius-pill, 999px);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-2);
+  color: var(--ink-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    border-color var(--motion-duration) var(--motion-easing),
+    color var(--motion-duration) var(--motion-easing);
+}
+
+.relation-group-btn::after {
+  content: '';
+  position: absolute;
+  inset: -0.32rem;
+}
+
+.relation-group-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+
+.relation-group-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.relation-group-btn svg {
+  width: 0.9rem;
+  height: 0.9rem;
+}
+
 .relation-follow-btn {
   display: inline-flex;
   align-items: center;
@@ -806,6 +1110,18 @@ function relationButtonLabel(user: SpaceRelationUser): string {
     min-height: 2.625rem;
   }
 
+  .relations-tag-pill {
+    height: auto;
+    min-height: 2.25rem;
+  }
+
+  .relations-manage-tags-btn {
+    width: 2.25rem;
+    height: 2.25rem;
+    min-width: 2.25rem;
+    min-height: 2.25rem;
+  }
+
   .relation-follow-btn {
     min-height: 2.375rem;
   }
@@ -813,17 +1129,23 @@ function relationButtonLabel(user: SpaceRelationUser): string {
 
 @media (max-width: 360px) {
   .relation-user-row {
-    gap: 0.5rem;
-    padding: 0.65rem 0.2rem;
+    gap: 0.45rem;
+    padding: 0.6rem 0.2rem;
   }
 
   .user-identity-btn {
-    gap: 0.55rem;
+    grid-template-columns: 2.25rem minmax(0, 1fr);
+    gap: 0.5rem;
+  }
+
+  .user-avatar {
+    width: 2.25rem;
+    height: 2.25rem;
   }
 
   .relation-follow-btn {
-    padding: 0 0.6rem;
-    max-width: 4.75rem;
+    padding: 0 0.55rem;
+    max-width: 4.5rem;
   }
 }
 </style>

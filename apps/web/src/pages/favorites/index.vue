@@ -26,7 +26,7 @@ const FAVORITES_TABS = [
 function parseTab(raw: unknown): FavoritesTab {
   if (raw === 'cloud') return 'cloud'
   if (raw === 'watch-later') return 'watch-later'
-  if (raw === 'pgc-follow' || raw === 'bangumi') return 'pgc-follow'
+  if (raw === 'pgc-follow' || raw === 'bangumi' || raw === 'pgc') return 'pgc-follow'
   return 'local'
 }
 
@@ -233,6 +233,8 @@ onDeactivated(() => {
         :model="pgcFollow.vm.value"
         :refresh-handler="pgcFollow.actions.refresh"
         @select-type="pgcFollow.actions.selectType"
+        @select-status="pgcFollow.actions.selectStatus"
+        @update-status="pgcFollow.actions.updateFollowStatus"
         @open-season="pgcFollow.actions.openSeason"
         @unfollow="pgcFollow.actions.unfollow"
         @load-more="pgcFollow.actions.loadMore"

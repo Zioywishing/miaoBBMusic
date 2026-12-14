@@ -442,10 +442,10 @@ const pullFillStyle = computed(() => ({
 }
 
 .wl-more-popover :deep(.ui-icon-button) {
-  width: 2.25rem;
-  min-width: 2.25rem;
-  height: 2.25rem;
-  min-height: 2.25rem;
+  width: var(--ui-control-height, 2.25rem);
+  min-width: var(--ui-control-height, 2.25rem);
+  height: var(--ui-control-height, 2.25rem);
+  min-height: var(--ui-control-height, 2.25rem);
   padding: 0;
   border-radius: var(--radius-pill, 999px);
   border: 1px solid var(--border-subtle);
@@ -643,10 +643,10 @@ const pullFillStyle = computed(() => ({
     justify-content: space-between;
   }
   .wl-more-popover :deep(.ui-icon-button) {
-    width: 2.5rem;
-    min-width: 2.5rem;
-    height: 2.5rem;
-    min-height: 2.5rem;
+    width: 2.65rem;
+    min-width: 2.65rem;
+    height: 2.65rem;
+    min-height: 2.65rem;
   }
   .play-all-btn,
   .ghost-action,

@@ -18,6 +18,12 @@ const CODE_MESSAGES: Record<string, string> = {
   FAV_LIMIT_EXCEEDED: '目标收藏夹数量已达上限',
   WATCH_LATER_FULL: '稍后再看列表已达上限，请先清理部分视频',
 
+  // 关注分组
+  RELATION_TAG_NOT_FOUND: '该关注分组不存在',
+  RELATION_TAG_DUPLICATE: '分组名称已存在',
+  RELATION_TAG_LIMIT_EXCEEDED: '关注分组数量已达上限',
+  RELATION_TAG_INVALID_NAME: '分组名称不合法，请修改后重试',
+
   // 播放与直播媒体
   PLAYBACK_VIP_OR_CHARGING_REQUIRED: '需大会员或充电观看，暂无法播放或缓存',
   PLAYBACK_REGION_RESTRICTED: '因版权或地区限制，暂无法访问',
@@ -130,6 +136,21 @@ export function humanizeAppError(caught: unknown, fallback: string): string {
   }
   if (/\bcode\s*(90001|90003)\b/i.test(message)) {
     return '稍后再看列表已达上限，请先清理部分视频'
+  }
+  if (/\bcode\s*-401\b/i.test(message)) {
+    return '请先登录 B 站账号'
+  }
+  if (/\bcode\s*22101\b/i.test(message)) {
+    return '该关注分组不存在'
+  }
+  if (/\bcode\s*(22102|22106)\b/i.test(message)) {
+    return '分组名称已存在'
+  }
+  if (/\bcode\s*22103\b/i.test(message)) {
+    return '关注分组数量已达上限'
+  }
+  if (/\bcode\s*22104\b/i.test(message)) {
+    return '分组名称不合法，请修改后重试'
   }
   if (LIVE_MEDIA_CODE_RE.test(message) || /HLS_(?:PLAYLIST|INIT|SEG)_HTTP_|HLS_MSE_/i.test(message)) {
     return '直播流暂时中断，请尝试切换线路或刷新'

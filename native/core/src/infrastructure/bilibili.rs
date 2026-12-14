@@ -26,11 +26,11 @@ use crate::domain::catalog::{
     MessageItem,
     MessageTarget,
     MessagesPage, MessagesUnread, PgcFollowItem, PgcFollowPage, PgcMeta, PlayStreams,
-    ResolvedShortLink, SearchLiveRoomItem, SearchLiveRoomsPage, SearchPage, SearchPgcItem,
+    RelationTag, ResolvedShortLink, SearchLiveRoomItem, SearchLiveRoomsPage, SearchPage, SearchPgcItem,
     SearchPgcPage, SearchUserItem, SearchUsersPage, SpaceCollectionArchivesPage,
     SpaceCollectionSummary, SpaceCollectionsPage, SpaceFavoriteFoldersPage, SpaceProfile,
     SpaceRelationUser, SpaceRelationsPage, SpaceVideosPage, SubtitleCue, SubtitleTrack,
-    SubtitleTracksPage, VideoChapter, VideoChaptersPage, VideoDetail, VideoPart, VideoRelation,
+    SubtitleTracksPage, VideoChapter, VideoChaptersPage, VideoCloudProgress, VideoDetail, VideoPart, VideoRelation,
     VideoSeason, VideoSeasonEpisode, VideoSeasonSection, VideoShotData, VideoStats, VideoSummary,
     VideoTag, WatchLaterItem, WatchLaterPage, WeeklySeriesIssue,
 };
@@ -124,9 +124,15 @@ struct PgcEpMapCache {
     cid_order: VecDeque<u64>,
 }
 
+#[derive(Clone)]
+struct PlayerV2CacheEntry {
+    subtitles: SubtitleTracksPage,
+    cloud_progress: Option<VideoCloudProgress>,
+}
+
 #[derive(Default)]
 struct PlayerV2Cache {
-    entries: HashMap<(u64, bool), (Instant, SubtitleTracksPage)>,
+    entries: HashMap<(u64, bool), (Instant, PlayerV2CacheEntry)>,
     order: VecDeque<(u64, bool)>,
 }
 
@@ -998,6 +1004,18 @@ impl BilibiliClient {
         page: u32,
         page_size: u32,
     ) -> Result<PgcFollowPage, BilibiliError> {
+        self.pgc_follow_list_filtered(vmid, follow_type, 0, page, page_size)
+            .await
+    }
+
+    pub async fn pgc_follow_list_filtered(
+        &self,
+        vmid: &str,
+        follow_type: u8,
+        follow_status: u8,
+        page: u32,
+        page_size: u32,
+    ) -> Result<PgcFollowPage, BilibiliError> {
         let vmid = vmid.trim();
         if vmid.is_empty() {
             return Err(BilibiliError::NotAuthenticated);
@@ -1005,6 +1023,11 @@ impl BilibiliClient {
         if !matches!(follow_type, 1 | 2) {
             return Err(BilibiliError::InvalidInput(format!(
                 "follow_type must be 1 or 2, got {follow_type}"
+            )));
+        }
+        if !matches!(follow_status, 0..=3) {
+            return Err(BilibiliError::InvalidInput(format!(
+                "follow_status must be 0..=3, got {follow_status}"
             )));
         }
         let page = page.max(1);
@@ -1016,6 +1039,7 @@ impl BilibiliClient {
             .query(&[
                 ("vmid", vmid.to_owned()),
                 ("type", follow_type.to_string()),
+                ("follow_status", follow_status.to_string()),
                 ("pn", page.to_string()),
                 ("ps", page_size.to_string()),
             ])
@@ -1035,6 +1059,7 @@ impl BilibiliClient {
             u64::from(page) * u64::from(page_size) < data.total && !items.is_empty();
         Ok(PgcFollowPage {
             follow_type,
+            follow_status,
             items,
             page,
             page_size,
@@ -1263,8 +1288,28 @@ impl BilibiliClient {
             message: "PLAYBACK_VIDEO_UNAVAILABLE: 剧集信息不存在".into(),
         })?;
 
-        let last_ep_id = season
-            .user_status
+        let resolved_season_id = if season.season_id > 0 {
+            season.season_id
+        } else {
+            season_id.unwrap_or(0)
+        };
+        let live_user_status = if self.session().is_some() && resolved_season_id > 0 {
+            self.fetch_pgc_user_status(resolved_season_id).await
+        } else {
+            None
+        };
+        let merged_user_status: Option<RawPgcUserStatus> =
+            match (live_user_status, season.user_status.as_ref()) {
+                (Some(mut live), fallback) => {
+                    if live.progress.is_none() {
+                        live.progress = fallback.and_then(|u| u.progress.clone());
+                    }
+                    Some(live)
+                }
+                (None, fallback) => fallback.cloned(),
+            };
+
+        let last_ep_id = merged_user_status
             .as_ref()
             .and_then(|u| u.progress.as_ref())
             .map(|p| p.last_ep_id)
@@ -1502,8 +1547,7 @@ impl BilibiliClient {
         };
 
         let aid = (target.aid > 0).then_some(target.aid);
-        let following = season
-            .user_status
+        let following = merged_user_status
             .as_ref()
             .is_some_and(|status| status.follow == 1);
         let publish_status = season
@@ -1522,6 +1566,29 @@ impl BilibiliClient {
             .as_ref()
             .filter(|r| r.score.is_finite() && r.score > 0.0)
             .map(|r| format!("{:.1}", r.score));
+        let (last_ep_id, last_time_ms, last_finished) = merged_user_status
+            .as_ref()
+            .and_then(|status| status.progress.as_ref())
+            .map(|prog| {
+                let ep = (prog.last_ep_id > 0).then_some(prog.last_ep_id);
+                let finished = prog.last_time < 0;
+                let time_ms = if prog.last_time > 0 {
+                    Some((prog.last_time as u64).saturating_mul(1_000))
+                } else {
+                    None
+                };
+                (ep, time_ms, finished)
+            })
+            .unwrap_or((None, None, false));
+        let follow_status = if following {
+            merged_user_status
+                .as_ref()
+                .map(|status| status.follow_status)
+                .filter(|&v| matches!(v, 1 | 2 | 3))
+                .map(|v| v as u8)
+        } else {
+            None
+        };
         let pgc_meta = PgcMeta {
             season_id: season.season_id,
             ep_id: target.id,
@@ -1535,6 +1602,10 @@ impl BilibiliClient {
             following,
             is_preview: false,
             can_interact: aid.is_some(),
+            last_ep_id,
+            last_time_ms,
+            last_finished,
+            follow_status,
         };
         let description = if !season.evaluate.trim().is_empty() {
             season.evaluate.trim().to_owned()
@@ -1588,6 +1659,33 @@ impl BilibiliClient {
             season: video_season,
             pgc: Some(pgc_meta),
         })
+    }
+
+    async fn fetch_pgc_user_status(&self, season_id: u64) -> Option<RawPgcUserStatus> {
+        if season_id == 0 || self.session().is_none() {
+            return None;
+        }
+        let response: PgcApiResponse<RawPgcUserStatus> = self
+            .client
+            .get(self.api_url("/pgc/view/web/season/user/status"))
+            .header(
+                REFERER,
+                format!("https://www.bilibili.com/bangumi/play/ss{season_id}"),
+            )
+            .query(&[("season_id", season_id.to_string())])
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        if response.code != 0 {
+            return None;
+        }
+        response.result
     }
 
     pub async fn get_pgc_play_url(
@@ -1737,6 +1835,53 @@ impl BilibiliClient {
             });
         }
         Ok(follow)
+    }
+
+    pub async fn pgc_follow_status_update(
+        &self,
+        season_id: u64,
+        status: u8,
+    ) -> Result<u8, BilibiliError> {
+        if season_id == 0 {
+            return Err(BilibiliError::InvalidInput("season_id 无效".into()));
+        }
+        if !matches!(status, 1 | 2 | 3) {
+            return Err(BilibiliError::InvalidInput(format!(
+                "追番状态仅支持 1（想看）、2（在看）或 3（看过），收到 {status}"
+            )));
+        }
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let body = {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            ser.append_pair("season_id", &season_id.to_string());
+            ser.append_pair("status", &status.to_string());
+            ser.append_pair("csrf", &csrf);
+            ser.finish()
+        };
+        let response: PgcApiResponse<Value> = self
+            .client
+            .post(self.api_url("/pgc/web/follow/status/update"))
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(
+                REFERER,
+                format!("https://www.bilibili.com/bangumi/play/ss{season_id}"),
+            )
+            .body(body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if response.code == -101 || response.code == -401 {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        if response.code != 0 {
+            return Err(BilibiliError::Api {
+                code: response.code,
+                message: response.message,
+            });
+        }
+        Ok(status)
     }
 
     fn record_playback_hint(&self, bvid: &str, aid: Option<u64>, hint: Option<&'static str>) {
@@ -3956,26 +4101,26 @@ impl BilibiliClient {
         })
     }
 
-    async fn player_v2_meta(
+    async fn fetch_player_v2_cached(
         &self,
         bvid: Option<&str>,
         aid: Option<u64>,
         cid: u64,
-    ) -> Result<SubtitleTracksPage, BilibiliError> {
+    ) -> Result<PlayerV2CacheEntry, BilibiliError> {
         let bvid_trimmed = bvid.map(str::trim).filter(|value| !value.is_empty());
         let is_authenticated = self.session().is_some();
         let cache_key = (cid, is_authenticated);
         if let Ok(cache) = self.player_v2_cache.lock()
-            && let Some((cached_at, cached_page)) = cache.entries.get(&cache_key)
+            && let Some((cached_at, cached_entry)) = cache.entries.get(&cache_key)
             && cached_at.elapsed() < PLAYER_V2_CACHE_TTL
         {
-            let mut page = cached_page.clone();
-            if page.bvid.is_empty()
+            let mut entry = cached_entry.clone();
+            if entry.subtitles.bvid.is_empty()
                 && let Some(bvid) = bvid_trimmed
             {
-                page.bvid = bvid.to_owned();
+                entry.subtitles.bvid = bvid.to_owned();
             }
-            return Ok(page);
+            return Ok(entry);
         }
 
         let signer = self.get_wbi_signer().await?;
@@ -4063,12 +4208,30 @@ impl BilibiliClient {
             .collect();
         chapters.sort_by_key(|chapter| (chapter.from_ms, chapter.to_ms));
 
-        let page = SubtitleTracksPage {
-            bvid: bvid_trimmed.unwrap_or("").to_owned(),
-            cid,
-            need_login: data.need_login_subtitle,
-            tracks,
-            chapters,
+        let cloud_progress = if data.last_play_time < 0 {
+            Some(VideoCloudProgress {
+                position_ms: 0,
+                cid: (data.last_play_cid > 0).then_some(data.last_play_cid),
+                finished: true,
+            })
+        } else if data.last_play_time > 0 {
+            Some(VideoCloudProgress {
+                position_ms: data.last_play_time as u64,
+                cid: (data.last_play_cid > 0).then_some(data.last_play_cid),
+                finished: false,
+            })
+        } else {
+            None
+        };
+        let entry = PlayerV2CacheEntry {
+            subtitles: SubtitleTracksPage {
+                bvid: bvid_trimmed.unwrap_or("").to_owned(),
+                cid,
+                need_login: data.need_login_subtitle,
+                tracks,
+                chapters,
+            },
+            cloud_progress,
         };
         if let Ok(mut cache) = self.player_v2_cache.lock() {
             if !cache.entries.contains_key(&cache_key) {
@@ -4080,9 +4243,11 @@ impl BilibiliClient {
                 }
                 cache.order.push_back(cache_key);
             }
-            cache.entries.insert(cache_key, (Instant::now(), page.clone()));
+            cache
+                .entries
+                .insert(cache_key, (Instant::now(), entry.clone()));
         }
-        Ok(page)
+        Ok(entry)
     }
 
     pub async fn subtitle_tracks(
@@ -4091,7 +4256,7 @@ impl BilibiliClient {
         aid: Option<u64>,
         cid: u64,
     ) -> Result<SubtitleTracksPage, BilibiliError> {
-        self.player_v2_meta(bvid, aid, cid).await
+        Ok(self.fetch_player_v2_cached(bvid, aid, cid).await?.subtitles)
     }
 
     pub async fn video_chapters(
@@ -4100,11 +4265,24 @@ impl BilibiliClient {
         aid: Option<u64>,
         cid: u64,
     ) -> Result<VideoChaptersPage, BilibiliError> {
-        let meta = self.player_v2_meta(bvid, aid, cid).await?;
+        let meta = self.fetch_player_v2_cached(bvid, aid, cid).await?.subtitles;
         Ok(VideoChaptersPage {
             cid: meta.cid,
             chapters: meta.chapters,
         })
+    }
+
+    pub async fn video_cloud_progress(
+        &self,
+        bvid: Option<&str>,
+        aid: Option<u64>,
+        cid: u64,
+    ) -> Result<Option<VideoCloudProgress>, BilibiliError> {
+        if self.session().is_none() || cid == 0 {
+            return Ok(None);
+        }
+        let entry = self.fetch_player_v2_cached(bvid, aid, cid).await?;
+        Ok(entry.cloud_progress)
     }
 
     pub async fn video_videoshot(
@@ -6074,7 +6252,317 @@ impl BilibiliClient {
             .post_form("/x/click-interface/web/heartbeat", &params)
             .await?;
         response.check_ok()?;
+        if let Ok(mut cache) = self.player_v2_cache.lock() {
+            let mut to_remove: Vec<(u64, bool)> = vec![(cid, true)];
+            if !bvid_trimmed.is_empty() {
+                for (key, (_, entry)) in &cache.entries {
+                    if key.1
+                        && !entry.subtitles.bvid.is_empty()
+                        && entry.subtitles.bvid.eq_ignore_ascii_case(bvid_trimmed)
+                        && !to_remove.contains(key)
+                    {
+                        to_remove.push(*key);
+                    }
+                }
+            }
+            for key in &to_remove {
+                cache.entries.remove(key);
+            }
+            cache.order.retain(|key| !to_remove.contains(key));
+        }
         Ok(true)
+    }
+
+    pub async fn relation_tags(&self) -> Result<Vec<RelationTag>, BilibiliError> {
+        if self.session().is_none() {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        let response: ApiResponse<Vec<RawRelationTag>> = self
+            .client
+            .get(self.api_url("/x/relation/tags"))
+            .header(REFERER, "https://space.bilibili.com/")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if response.code == -101 {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        if response.code != 0 {
+            return Err(BilibiliError::Api {
+                code: response.code,
+                message: response.message,
+            });
+        }
+        let raw_tags = response.data.unwrap_or_default();
+        Ok(raw_tags
+            .into_iter()
+            .map(|raw| RelationTag {
+                tag_id: raw.tagid,
+                name: raw.name.trim().to_owned(),
+                count: raw.count,
+                tip: raw.tip.trim().to_owned(),
+                is_special: raw.tagid == -10,
+                is_default: raw.tagid == 0,
+            })
+            .collect())
+    }
+
+    pub async fn relation_tag_members(
+        &self,
+        tag_id: i64,
+        page: u32,
+        page_size: u32,
+    ) -> Result<SpaceRelationsPage, BilibiliError> {
+        if self.session().is_none() {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        let mid = self.resolve_self_mid().await?;
+        let pn = page.max(1);
+        let ps = page_size.clamp(1, 50);
+        let response: ApiResponse<Vec<RawSpaceRelationUser>> = self
+            .client
+            .get(self.api_url("/x/relation/tag"))
+            .header(REFERER, format!("https://space.bilibili.com/{mid}/fans/follow"))
+            .query(&[
+                ("mid", mid),
+                ("tagid", tag_id.to_string()),
+                ("pn", pn.to_string()),
+                ("ps", ps.to_string()),
+            ])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if response.code == -101 {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        if response.code != 0 {
+            return Err(BilibiliError::Api {
+                code: response.code,
+                message: response.message,
+            });
+        }
+        let raw_users = response.data.unwrap_or_default();
+        let items: Vec<SpaceRelationUser> = raw_users
+            .into_iter()
+            .filter(|raw| !raw.mid.trim().is_empty() && raw.mid.trim() != "0")
+            .map(|raw| SpaceRelationUser {
+                mid: raw.mid,
+                name: raw.uname,
+                avatar_url: normalize_image_url(raw.face),
+                sign: raw.sign.trim().to_owned(),
+                // `/x/relation/tag` exclusively queries the authenticated user's own
+                // following-group members and omits `attribute` on live responses.
+                following: true,
+                mutual: raw.attribute == 6,
+                mtime: raw.mtime,
+            })
+            .collect();
+        let has_more = items.len() >= ps as usize;
+        let total = if has_more {
+            0
+        } else {
+            u64::from(pn.saturating_sub(1)) * u64::from(ps) + items.len() as u64
+        };
+        Ok(SpaceRelationsPage {
+            items,
+            page: pn,
+            total,
+            has_more,
+            privacy_hidden: false,
+            limited_by_privacy: false,
+        })
+    }
+
+    pub async fn relation_user_tags(&self, fid: &str) -> Result<Vec<i64>, BilibiliError> {
+        let fid = validate_numeric_mid(fid)?;
+        if fid == "0" {
+            return Err(BilibiliError::InvalidInput("无效的用户 mid".into()));
+        }
+        if self.session().is_none() {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        let response: ApiResponse<Value> = self
+            .client
+            .get(self.api_url("/x/relation/tag/user"))
+            .header(REFERER, format!("https://space.bilibili.com/{fid}"))
+            .query(&[("fid", fid)])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if response.code == -101 {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        if response.code != 0 {
+            return Err(BilibiliError::Api {
+                code: response.code,
+                message: response.message,
+            });
+        }
+        let mut ids: Vec<i64> = Vec::new();
+        if let Some(Value::Object(map)) = response.data {
+            for key in map.keys() {
+                if let Ok(id) = key.trim().parse::<i64>()
+                    && !ids.contains(&id)
+                {
+                    ids.push(id);
+                }
+            }
+        }
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
+    pub async fn relation_set_user_tags(
+        &self,
+        fid: &str,
+        tag_ids: &[i64],
+    ) -> Result<Vec<i64>, BilibiliError> {
+        let fid = validate_numeric_mid(fid)?;
+        if fid == "0" {
+            return Err(BilibiliError::InvalidInput("无效的用户 mid".into()));
+        }
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let mut normalized: Vec<i64> = Vec::new();
+        for &id in tag_ids {
+            if !normalized.contains(&id) {
+                normalized.push(id);
+            }
+        }
+        if normalized.len() > 1 && normalized.contains(&0) {
+            normalized.retain(|&id| id != 0);
+        }
+        if normalized.is_empty() {
+            normalized.push(0);
+        }
+        let csv = normalized
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let params = vec![
+            ("fids", fid.to_owned()),
+            ("tagids", csv),
+            ("csrf", csrf),
+        ];
+        let response: ApiResponse<Value> = self
+            .post_form_with_referer(
+                "/x/relation/tags/addUsers",
+                &params,
+                Some(&format!("https://space.bilibili.com/{fid}")),
+            )
+            .await?;
+        match response.code {
+            0 => Ok(normalized),
+            -101 => Err(BilibiliError::NotAuthenticated),
+            code => Err(BilibiliError::Api {
+                code,
+                message: response.message,
+            }),
+        }
+    }
+
+    pub async fn relation_create_tag(&self, name: &str) -> Result<RelationTag, BilibiliError> {
+        let trimmed = name.trim();
+        let len = trimmed.chars().count();
+        if len == 0 || len > 16 {
+            return Err(BilibiliError::InvalidInput(
+                "分组名称需为 1 至 16 个字符".into(),
+            ));
+        }
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let params = vec![("tag", trimmed.to_owned()), ("csrf", csrf)];
+        let response: ApiResponse<RawRelationTagCreateData> = self
+            .post_form_with_referer(
+                "/x/relation/tag/create",
+                &params,
+                Some("https://space.bilibili.com/"),
+            )
+            .await?;
+        if response.code == -101 {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        if response.code != 0 {
+            return Err(BilibiliError::Api {
+                code: response.code,
+                message: response.message,
+            });
+        }
+        let data = response.data.unwrap_or_default();
+        Ok(RelationTag {
+            tag_id: data.tagid,
+            name: trimmed.to_owned(),
+            count: 0,
+            tip: String::new(),
+            is_special: false,
+            is_default: false,
+        })
+    }
+
+    pub async fn relation_rename_tag(
+        &self,
+        tag_id: i64,
+        name: &str,
+    ) -> Result<(), BilibiliError> {
+        if tag_id <= 0 {
+            return Err(BilibiliError::InvalidInput("系统分组不可重命名".into()));
+        }
+        let trimmed = name.trim();
+        let len = trimmed.chars().count();
+        if len == 0 || len > 16 {
+            return Err(BilibiliError::InvalidInput(
+                "分组名称需为 1 至 16 个字符".into(),
+            ));
+        }
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let params = vec![
+            ("tagid", tag_id.to_string()),
+            ("name", trimmed.to_owned()),
+            ("csrf", csrf),
+        ];
+        let response: ApiResponse<Value> = self
+            .post_form_with_referer(
+                "/x/relation/tag/update",
+                &params,
+                Some("https://space.bilibili.com/"),
+            )
+            .await?;
+        match response.code {
+            0 => Ok(()),
+            -101 => Err(BilibiliError::NotAuthenticated),
+            code => Err(BilibiliError::Api {
+                code,
+                message: response.message,
+            }),
+        }
+    }
+
+    pub async fn relation_delete_tag(&self, tag_id: i64) -> Result<(), BilibiliError> {
+        if tag_id <= 0 {
+            return Err(BilibiliError::InvalidInput("系统分组不可删除".into()));
+        }
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let params = vec![("tagid", tag_id.to_string()), ("csrf", csrf)];
+        let response: ApiResponse<Value> = self
+            .post_form_with_referer(
+                "/x/relation/tag/del",
+                &params,
+                Some("https://space.bilibili.com/"),
+            )
+            .await?;
+        match response.code {
+            0 => Ok(()),
+            -101 => Err(BilibiliError::NotAuthenticated),
+            code => Err(BilibiliError::Api {
+                code,
+                message: response.message,
+            }),
+        }
     }
 
     fn live_url(&self, path: &str) -> String {
@@ -7899,6 +8387,10 @@ struct PlayerV2Data {
     subtitle: Option<PlayerV2Subtitle>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     view_points: Vec<RawViewPoint>,
+    #[serde(default, deserialize_with = "deserialize_i64_lenient")]
+    last_play_time: i64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    last_play_cid: u64,
 }
 
 #[derive(Default, Deserialize)]
@@ -10708,18 +11200,22 @@ struct RawPgcUpInfo {
     avatar: String,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 struct RawPgcUserStatus {
     #[serde(default, deserialize_with = "deserialize_i32_lenient")]
     follow: i32,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    follow_status: u64,
     #[serde(default)]
     progress: Option<RawPgcProgress>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 struct RawPgcProgress {
     #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     last_ep_id: u64,
+    #[serde(default, deserialize_with = "deserialize_i64_lenient")]
+    last_time: i64,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -11323,6 +11819,8 @@ struct RawPgcFollowItem {
     first_ep: u64,
     #[serde(default)]
     first_ep_info: Option<RawPgcFollowFirstEp>,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    follow_status: u64,
 }
 
 fn map_pgc_follow_item(raw: RawPgcFollowItem) -> PgcFollowItem {
@@ -11354,6 +11852,11 @@ fn map_pgc_follow_item(raw: RawPgcFollowItem) -> PgcFollowItem {
         index_show,
         progress: raw.progress.trim().to_owned(),
         first_ep_id,
+        follow_status: if matches!(raw.follow_status, 1 | 2 | 3) {
+            raw.follow_status as u8
+        } else {
+            0
+        },
     }
 }
 
@@ -11485,6 +11988,24 @@ struct RawSpaceRelationsData {
     list: Vec<RawSpaceRelationUser>,
     #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     total: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct RawRelationTag {
+    #[serde(default, deserialize_with = "deserialize_i64_lenient")]
+    tagid: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    count: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    tip: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawRelationTagCreateData {
+    #[serde(default, deserialize_with = "deserialize_i64_lenient")]
+    tagid: i64,
 }
 
 #[derive(Default, Deserialize)]

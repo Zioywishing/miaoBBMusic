@@ -1,4 +1,6 @@
 export type PgcFollowType = 1 | 2
+export type PgcFollowStatus = 1 | 2 | 3
+export type PgcFollowStatusFilter = 0 | 1 | 2 | 3
 
 export interface PgcFollowItem {
   seasonId: number
@@ -14,10 +16,12 @@ export interface PgcFollowItem {
   indexShow: string
   progress: string
   firstEpId: number | null
+  followStatus?: PgcFollowStatusFilter
 }
 
 export interface PgcFollowPage {
   followType: PgcFollowType
+  followStatus?: PgcFollowStatusFilter
   items: PgcFollowItem[]
   page: number
   pageSize: number

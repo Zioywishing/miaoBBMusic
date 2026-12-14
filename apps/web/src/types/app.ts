@@ -156,6 +156,10 @@ export interface PgcMeta {
   following: boolean
   isPreview: boolean
   canInteract: boolean
+  lastEpId?: number | null
+  lastTimeMs?: number | null
+  lastFinished?: boolean
+  followStatus?: 1 | 2 | 3 | null
 }
 
 export interface VideoDetailModel extends VideoCardModel {

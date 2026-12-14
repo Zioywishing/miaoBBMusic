@@ -21,6 +21,10 @@ describe('errorMessage utilities (Sprint 19 + Sprint 20)', () => {
     expect(humanizeAppError(new AppError('HLS_MSE_APPEND_FAILED', true, 'raw'), '播放失败')).toBe('直播流暂时中断，请尝试切换线路或刷新')
     expect(humanizeAppError(new AppError('MEDIA_WORKER_FAILED', false, 'raw'), '播放失败')).toBe('播放引擎初始化失败，请重试')
     expect(humanizeAppError(new AppError('BOOTSTRAP_FAILED', false, 'raw'), '初始化失败')).toBe('应用初始化失败，请重启后重试')
+    expect(humanizeAppError(new AppError('RELATION_TAG_NOT_FOUND', false, 'raw'), '操作失败')).toBe('该关注分组不存在')
+    expect(humanizeAppError(new AppError('RELATION_TAG_DUPLICATE', false, 'raw'), '操作失败')).toBe('分组名称已存在')
+    expect(humanizeAppError(new AppError('RELATION_TAG_LIMIT_EXCEEDED', false, 'raw'), '操作失败')).toBe('关注分组数量已达上限')
+    expect(humanizeAppError(new AppError('RELATION_TAG_INVALID_NAME', false, 'raw'), '操作失败')).toBe('分组名称不合法，请修改后重试')
   })
 
   it('intercepts raw English/API error leaks, Bilibili numeric codes, and network errors', () => {
@@ -33,6 +37,12 @@ describe('errorMessage utilities (Sprint 19 + Sprint 20)', () => {
     expect(humanizeAppError(new Error('Bilibili returned API code 11201: dup'), '操作失败')).toBe('该视频已在目标收藏夹中')
     expect(humanizeAppError(new Error('Bilibili returned API code 11202: full'), '操作失败')).toBe('目标收藏夹数量已达上限')
     expect(humanizeAppError(new Error('Bilibili returned API code 90001: toview full'), '操作失败')).toBe('稍后再看列表已达上限，请先清理部分视频')
+    expect(humanizeAppError(new Error('Bilibili returned API code -401: unauthorized'), '操作失败')).toBe('请先登录 B 站账号')
+    expect(humanizeAppError(new Error('Bilibili returned API code 22101: missing'), '操作失败')).toBe('该关注分组不存在')
+    expect(humanizeAppError(new Error('Bilibili returned API code 22102: dup'), '操作失败')).toBe('分组名称已存在')
+    expect(humanizeAppError(new Error('Bilibili returned API code 22103: limit'), '操作失败')).toBe('关注分组数量已达上限')
+    expect(humanizeAppError(new Error('Bilibili returned API code 22104: invalid'), '操作失败')).toBe('分组名称不合法，请修改后重试')
+    expect(humanizeAppError(new Error('Bilibili returned API code 22106: dup2'), '操作失败')).toBe('分组名称已存在')
     expect(humanizeAppError(new Error('HLS_PLAYLIST_HTTP_404'), '直播失败')).toBe('直播流暂时中断，请尝试切换线路或刷新')
     expect(humanizeAppError(new Error('source error: upstream timeout'), '加载失败')).toBe('加载失败')
     expect(humanizeAppError(new Error('http error: 502 bad gateway'), '网络异常')).toBe('网络异常')
