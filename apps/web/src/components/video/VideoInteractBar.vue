@@ -124,6 +124,7 @@ const coinSelectLike = ref(true)
 const queuedFlash = ref(false)
 let queuedTimer: ReturnType<typeof setTimeout> | null = null
 let statusTimer: ReturnType<typeof setTimeout> | null = null
+let syncedPgcSeasonId: number | null = null
 
 function syncFromProps() {
   avatarBroken.value = false
@@ -131,9 +132,17 @@ function syncFromProps() {
   coined.value = props.relation?.coined ?? 0
   favorited.value = Boolean(props.relation?.favorited)
   following.value = props.pgc ? Boolean(props.pgc.following) : Boolean(props.relation?.following)
+  const nextSeasonId = props.pgc?.seasonId ?? null
+  const sameSeason = nextSeasonId !== null && nextSeasonId === syncedPgcSeasonId
+  syncedPgcSeasonId = nextSeasonId
   const rawStatus = props.pgc?.followStatus
-  localFollowStatus.value =
-    props.pgc?.following && (rawStatus === 1 || rawStatus === 2 || rawStatus === 3) ? rawStatus : 0
+  if (!props.pgc?.following) {
+    localFollowStatus.value = 0
+  } else if (rawStatus === 1 || rawStatus === 2 || rawStatus === 3) {
+    localFollowStatus.value = rawStatus
+  } else if (!sameSeason) {
+    localFollowStatus.value = 0
+  }
   likeCount.value = props.stats?.like ?? 0
   coinCount.value = props.stats?.coin ?? 0
   favoriteCount.value = props.stats?.favorite ?? 0

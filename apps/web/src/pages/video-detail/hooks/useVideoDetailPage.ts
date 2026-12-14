@@ -972,6 +972,7 @@ export function useVideoDetailPage(
       pgc: {
         ...detail.value.pgc,
         following,
+        followStatus: following ? (detail.value.pgc.followStatus ?? 2) : null,
       },
       relation: detail.value.relation
         ? { ...detail.value.relation, following }
