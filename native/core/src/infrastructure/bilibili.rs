@@ -1288,8 +1288,28 @@ impl BilibiliClient {
             message: "PLAYBACK_VIDEO_UNAVAILABLE: 剧集信息不存在".into(),
         })?;
 
-        let last_ep_id = season
-            .user_status
+        let resolved_season_id = if season.season_id > 0 {
+            season.season_id
+        } else {
+            season_id.unwrap_or(0)
+        };
+        let live_user_status = if self.session().is_some() && resolved_season_id > 0 {
+            self.fetch_pgc_user_status(resolved_season_id).await
+        } else {
+            None
+        };
+        let merged_user_status: Option<RawPgcUserStatus> =
+            match (live_user_status, season.user_status.as_ref()) {
+                (Some(mut live), fallback) => {
+                    if live.progress.is_none() {
+                        live.progress = fallback.and_then(|u| u.progress.clone());
+                    }
+                    Some(live)
+                }
+                (None, fallback) => fallback.cloned(),
+            };
+
+        let last_ep_id = merged_user_status
             .as_ref()
             .and_then(|u| u.progress.as_ref())
             .map(|p| p.last_ep_id)
@@ -1527,8 +1547,7 @@ impl BilibiliClient {
         };
 
         let aid = (target.aid > 0).then_some(target.aid);
-        let following = season
-            .user_status
+        let following = merged_user_status
             .as_ref()
             .is_some_and(|status| status.follow == 1);
         let publish_status = season
@@ -1547,8 +1566,7 @@ impl BilibiliClient {
             .as_ref()
             .filter(|r| r.score.is_finite() && r.score > 0.0)
             .map(|r| format!("{:.1}", r.score));
-        let (last_ep_id, last_time_ms, last_finished) = season
-            .user_status
+        let (last_ep_id, last_time_ms, last_finished) = merged_user_status
             .as_ref()
             .and_then(|status| status.progress.as_ref())
             .map(|prog| {
@@ -1562,12 +1580,15 @@ impl BilibiliClient {
                 (ep, time_ms, finished)
             })
             .unwrap_or((None, None, false));
-        let follow_status = season
-            .user_status
-            .as_ref()
-            .map(|status| status.follow_status)
-            .filter(|&v| matches!(v, 1 | 2 | 3))
-            .map(|v| v as u8);
+        let follow_status = if following {
+            merged_user_status
+                .as_ref()
+                .map(|status| status.follow_status)
+                .filter(|&v| matches!(v, 1 | 2 | 3))
+                .map(|v| v as u8)
+        } else {
+            None
+        };
         let pgc_meta = PgcMeta {
             season_id: season.season_id,
             ep_id: target.id,
@@ -1638,6 +1659,33 @@ impl BilibiliClient {
             season: video_season,
             pgc: Some(pgc_meta),
         })
+    }
+
+    async fn fetch_pgc_user_status(&self, season_id: u64) -> Option<RawPgcUserStatus> {
+        if season_id == 0 || self.session().is_none() {
+            return None;
+        }
+        let response: PgcApiResponse<RawPgcUserStatus> = self
+            .client
+            .get(self.api_url("/pgc/view/web/season/user/status"))
+            .header(
+                REFERER,
+                format!("https://www.bilibili.com/bangumi/play/ss{season_id}"),
+            )
+            .query(&[("season_id", season_id.to_string())])
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        if response.code != 0 {
+            return None;
+        }
+        response.result
     }
 
     pub async fn get_pgc_play_url(
@@ -6306,7 +6354,9 @@ impl BilibiliClient {
                 name: raw.uname,
                 avatar_url: normalize_image_url(raw.face),
                 sign: raw.sign.trim().to_owned(),
-                following: matches!(raw.attribute, 2 | 6),
+                // `/x/relation/tag` exclusively queries the authenticated user's own
+                // following-group members and omits `attribute` on live responses.
+                following: true,
                 mutual: raw.attribute == 6,
                 mtime: raw.mtime,
             })
@@ -11150,7 +11200,7 @@ struct RawPgcUpInfo {
     avatar: String,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 struct RawPgcUserStatus {
     #[serde(default, deserialize_with = "deserialize_i32_lenient")]
     follow: i32,
@@ -11160,7 +11210,7 @@ struct RawPgcUserStatus {
     progress: Option<RawPgcProgress>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 struct RawPgcProgress {
     #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     last_ep_id: u64,

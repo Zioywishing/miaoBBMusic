@@ -7389,6 +7389,13 @@ async fn sprint21_relation_tags_full_crud_members_and_system_tag_hard_guard() {
                     "sign": "Live",
                     "attribute": 6,
                     "mtime": 1700000001
+                },
+                {
+                    "mid": 10002,
+                    "uname": "无attribute真实成员",
+                    "face": "//i0.hdslb.com/u2.jpg",
+                    "sign": "Real Bilibili /x/relation/tag omits attribute",
+                    "mtime": 1700000002
                 }
             ]
         })))
@@ -7482,9 +7489,16 @@ async fn sprint21_relation_tags_full_crud_members_and_system_tag_hard_guard() {
     assert!(tags[1].is_default && !tags[1].is_special && tags[1].tag_id == 0);
 
     let members = authed.relation_tag_members(-10, 1, 20).await.unwrap();
-    assert_eq!(members.items.len(), 1);
+    assert_eq!(members.items.len(), 2);
     assert_eq!(members.items[0].mid, "10001");
+    assert!(members.items[0].following);
     assert!(members.items[0].mutual);
+    assert_eq!(members.items[1].mid, "10002");
+    assert!(
+        members.items[1].following,
+        "/x/relation/tag omits attribute on live Bilibili responses; group members must always be marked following=true"
+    );
+    assert!(!members.items[1].mutual);
 
     assert_eq!(authed.relation_user_tags("10001").await.unwrap(), vec![-10, 501]);
     assert!(authed.relation_user_tags("10002").await.unwrap().is_empty());
@@ -7497,6 +7511,240 @@ async fn sprint21_relation_tags_full_crud_members_and_system_tag_hard_guard() {
     assert_eq!(created.name, "新分组");
     authed.relation_rename_tag(777, "改名后").await.unwrap();
     authed.relation_delete_tag(777).await.unwrap();
+}
+
+#[tokio::test]
+async fn sprint21_pgc_detail_merges_authenticated_user_status_and_degrades_gracefully() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use wiremock::matchers::{header, query_param};
+    use wiremock::{Request, Respond};
+
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/nav"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "wbi_img": {
+                    "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                    "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // Case 1: CDN-cached `/pgc/view/web/season` returns zeroed user_status without progress,
+    // while authenticated `/pgc/view/web/season/user/status?season_id=34430` returns real follow & progress.
+    Mock::given(method("GET"))
+        .and(path("/pgc/view/web/season"))
+        .and(query_param("season_id", "34430"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "result": {
+                "season_id": 34430,
+                "media_id": 28229899,
+                "season_title": "咒术回战",
+                "type": 1,
+                "cover": "//i0.hdslb.com/jjk.jpg",
+                "user_status": {
+                    "area_limit": 0,
+                    "ban_area_show": 0,
+                    "follow": 0,
+                    "follow_status": 0,
+                    "login": 0,
+                    "pay": 0,
+                    "sponsor": 0
+                },
+                "episodes": [
+                    {
+                        "id": 374625,
+                        "aid": 111001,
+                        "bvid": "BV1JJK000001",
+                        "cid": 500001,
+                        "title": "1",
+                        "long_title": "两面宿傩",
+                        "duration": 1440000,
+                        "cover": "//i0.hdslb.com/ep1.jpg"
+                    },
+                    {
+                        "id": 374626,
+                        "aid": 111002,
+                        "bvid": "BV1JJK000002",
+                        "cid": 500002,
+                        "title": "2",
+                        "long_title": "为了自己",
+                        "duration": 1440000,
+                        "cover": "//i0.hdslb.com/ep2.jpg"
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    struct CountingUserStatusResponder(Arc<AtomicUsize>);
+    impl Respond for CountingUserStatusResponder {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "message": "success",
+                "result": {
+                    "area_limit": 0,
+                    "follow": 1,
+                    "follow_status": 2,
+                    "login": 1,
+                    "progress": {
+                        "last_ep_id": 374626,
+                        "last_ep_index": "第2话",
+                        "last_time": 248
+                    }
+                }
+            }))
+        }
+    }
+
+    let status_calls = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("GET"))
+        .and(path("/pgc/view/web/season/user/status"))
+        .and(query_param("season_id", "34430"))
+        .and(header("referer", "https://www.bilibili.com/bangumi/play/ss34430"))
+        .respond_with(CountingUserStatusResponder(status_calls.clone()))
+        .mount(&server)
+        .await;
+
+    // Case 2: Unfollowed user gets Bilibili placeholder `follow: 0, follow_status: 2` + finished progress (`last_time: -1`).
+    Mock::given(method("GET"))
+        .and(path("/pgc/view/web/season"))
+        .and(query_param("season_id", "34431"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "result": {
+                "season_id": 34431,
+                "media_id": 28229900,
+                "season_title": "未追番剧",
+                "type": 1,
+                "cover": "//i0.hdslb.com/unfollowed.jpg",
+                "episodes": [{
+                    "id": 374701,
+                    "aid": 111011,
+                    "bvid": "BV1UNF000001",
+                    "cid": 500011,
+                    "title": "1",
+                    "duration": 1200000,
+                    "cover": "//i0.hdslb.com/u1.jpg"
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/pgc/view/web/season/user/status"))
+        .and(query_param("season_id", "34431"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "message": "success",
+            "result": {
+                "follow": 0,
+                "follow_status": 2,
+                "login": 1,
+                "progress": {
+                    "last_ep_id": 374701,
+                    "last_time": -1
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // Case 3: `/pgc/view/web/season/user/status` returns HTTP 500 -> graceful degradation without blocking detail load.
+    Mock::given(method("GET"))
+        .and(path("/pgc/view/web/season"))
+        .and(query_param("season_id", "34432"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "result": {
+                "season_id": 34432,
+                "media_id": 28229901,
+                "season_title": "降级测试番",
+                "type": 1,
+                "cover": "//i0.hdslb.com/fallback.jpg",
+                "user_status": {
+                    "follow": 1,
+                    "follow_status": 3,
+                    "progress": {
+                        "last_ep_id": 374801,
+                        "last_time": 60
+                    }
+                },
+                "episodes": [{
+                    "id": 374801,
+                    "aid": 111021,
+                    "bvid": "BV1FBK000001",
+                    "cid": 500021,
+                    "title": "1",
+                    "duration": 1500000,
+                    "cover": "//i0.hdslb.com/f1.jpg"
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/pgc/view/web/season/user/status"))
+        .and(query_param("season_id", "34432"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    let authed = BilibiliClient::for_test_with_session(
+        server.uri(),
+        Some("SESSDATA=s21; bili_jct=csrf-s21; DedeUserID=40870994"),
+    )
+    .unwrap();
+    let signer = authed.get_wbi_signer().await.unwrap();
+
+    // Verify Case 1: merged authenticated status & automatic last_ep_id target selection
+    let d1 = authed.get_video_detail("ss34430", &signer).await.unwrap();
+    let p1 = d1.pgc.expect("pgc meta");
+    assert_eq!(status_calls.load(Ordering::SeqCst), 1);
+    assert!(p1.following);
+    assert_eq!(p1.follow_status, Some(2));
+    assert_eq!(p1.last_ep_id, Some(374_626));
+    assert_eq!(p1.last_time_ms, Some(248_000));
+    assert!(!p1.last_finished);
+    assert_eq!(p1.ep_id, 374_626);
+    assert!(d1.relation.expect("relation").following);
+
+    // Verify Case 2: unfollowed placeholder `follow_status: 2` maps to `None` while finished progress is preserved
+    let d2 = authed.get_video_detail("ss34431", &signer).await.unwrap();
+    let p2 = d2.pgc.expect("pgc meta");
+    assert!(!p2.following);
+    assert_eq!(p2.follow_status, None);
+    assert_eq!(p2.last_ep_id, Some(374_701));
+    assert_eq!(p2.last_time_ms, None);
+    assert!(p2.last_finished);
+
+    // Verify Case 3: HTTP 500 on user/status gracefully falls back to season.user_status
+    let d3 = authed.get_video_detail("ss34432", &signer).await.unwrap();
+    let p3 = d3.pgc.expect("pgc meta");
+    assert!(p3.following);
+    assert_eq!(p3.follow_status, Some(3));
+    assert_eq!(p3.last_ep_id, Some(374_801));
+    assert_eq!(p3.last_time_ms, Some(60_000));
+
+    // Verify Case 4: Guest does not call `/pgc/view/web/season/user/status`
+    let guest = BilibiliClient::for_test(server.uri()).unwrap();
+    let d4 = guest.get_video_detail("ss34430", &signer).await.unwrap();
+    let p4 = d4.pgc.expect("pgc meta");
+    assert_eq!(status_calls.load(Ordering::SeqCst), 1);
+    assert!(!p4.following);
+    assert_eq!(p4.follow_status, None);
 }
 
 #[tokio::test]
@@ -7536,4 +7784,20 @@ async fn live_smoke_sprint21_pgc_follow_status_filter_and_player_v2_readonly() {
         .await
         .unwrap();
     assert_eq!(subs.cid, 62131);
+
+    // 4. Live read-only check of `/pgc/view/web/season` + `/pgc/view/web/season/user/status?season_id=34430`
+    let probe_client = BilibiliClient::for_test_with_session(
+        "https://api.bilibili.com".to_string(),
+        Some("DedeUserID=0"),
+    )
+    .unwrap();
+    let signer = probe_client.get_wbi_signer().await.unwrap();
+    let pgc = probe_client
+        .get_video_detail("ss34430", &signer)
+        .await
+        .unwrap();
+    let meta = pgc.pgc.expect("pgc meta for ss34430");
+    assert_eq!(meta.season_id, 34_430);
+    assert!(!meta.following);
+    assert_eq!(meta.follow_status, None);
 }
