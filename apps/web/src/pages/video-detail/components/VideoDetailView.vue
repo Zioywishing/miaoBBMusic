@@ -30,7 +30,7 @@ import type { MediaPreview } from '@/stores/media'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { useSubtitlesStore, type SubtitleLoopRange } from '@/stores/subtitles'
-import type { VideoCardModel, VideoRelationModel, VideoSeasonEpisodeModel, VideoStatsModel, VideoTag } from '@/types/app'
+import type { PgcSeasonRef, VideoCardModel, VideoRelationModel, VideoSeasonEpisodeModel, VideoStaffMember, VideoStatsModel, VideoTag } from '@/types/app'
 import type { CommentSort } from '@/types/comments'
 import { usePlayerStore } from '@/stores/player'
 import type { QueueItem } from '@/types/queue'
@@ -114,6 +114,7 @@ const emit = defineEmits<{
   openVideoRef: [videoId: string]
   openQueueItem: [item: QueueItem, index: number]
   selectSeasonEpisode: [episode: VideoSeasonEpisodeModel]
+  selectPgcSeason: [season: PgcSeasonRef]
   openSpace: [mid: string]
   requestTags: []
   searchTag: [tagName: string]
@@ -141,6 +142,22 @@ const mobileTabScrollTop = ref<Partial<Record<MobileTabId, number>>>({})
 const desktopSideTab = ref<DesktopSideTabId>('comments')
 const descriptionOpen = ref(false)
 const tagsRequestedForVideo = ref(false)
+const brokenStaffAvatars = ref<Record<string, boolean>>({})
+
+const visibleStaff = computed<VideoStaffMember[]>(() => {
+  if (!props.detail || props.detail.pgc) return []
+  const list = props.detail.staff ?? []
+  return list.length > 1 ? list : []
+})
+
+function markStaffAvatarBroken(mid: string) {
+  if (!mid) return
+  brokenStaffAvatars.value = { ...brokenStaffAvatars.value, [mid]: true }
+}
+
+function staffInitial(name: string): string {
+  return (name.trim()[0] ?? 'U').toUpperCase()
+}
 
 const mediaQuery =
   typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -393,7 +410,10 @@ const activePartNumber = computed(() => {
   return idx >= 0 ? idx + 1 : 1
 })
 const hasSeason = computed(() =>
-  Boolean(props.detail?.season && props.detail.season.sections.some((section) => section.episodes.length > 0)),
+  Boolean(
+    (props.detail?.season && props.detail.season.sections.some((section) => section.episodes.length > 0))
+    || (props.detail?.pgc && (props.detail.pgc.seasons?.length ?? 0) > 1),
+  ),
 )
 const hasPartsOrQueue = computed(
   () => hasChapters.value || hasSeason.value || isMultipart.value || queueStore.items.length > 0,
@@ -559,6 +579,7 @@ watch(
     desktopSideTab.value = wantComments ? 'comments' : resolveDefaultDesktopTab()
     descriptionOpen.value = false
     tagsRequestedForVideo.value = false
+    brokenStaffAvatars.value = {}
   },
 )
 
@@ -715,6 +736,42 @@ function handleTimestampSeek(ms: number) {
             @relation-change="(rel, stats) => emit('relationChange', rel, stats)"
             @pgc-follow-change="emit('pgcFollowChange', $event)"
           />
+
+          <div
+            v-if="visibleStaff.length > 1"
+            class="video-staff-strip"
+            role="list"
+            aria-label="创作团队"
+            data-testid="video-staff-strip"
+            data-no-pull-refresh="true"
+          >
+            <button
+              v-for="member in visibleStaff"
+              :key="`${member.mid}-${member.title}`"
+              type="button"
+              role="listitem"
+              class="staff-chip"
+              data-testid="video-staff-item"
+              :aria-label="`查看 ${member.title || '成员'} ${member.name} 的空间`"
+              @click="emit('openSpace', member.mid)"
+            >
+              <span class="staff-avatar" aria-hidden="true">
+                <img
+                  v-if="member.avatarUrl && !brokenStaffAvatars[member.mid]"
+                  :src="member.avatarUrl"
+                  alt=""
+                  loading="lazy"
+                  decoding="async"
+                  @error="markStaffAvatarBroken(member.mid)"
+                />
+                <span v-else class="staff-initial">{{ staffInitial(member.name) }}</span>
+              </span>
+              <span class="staff-meta">
+                <span class="staff-name">{{ member.name }}</span>
+                <span v-if="member.title" class="staff-role">{{ member.title }}</span>
+              </span>
+            </button>
+          </div>
 
           <div
             v-if="isPgcPreview"
@@ -954,6 +1011,8 @@ function handleTimestampSeek(ms: number) {
               :season="detail?.season ?? null"
               :active-pgc-ep-id="detail?.pgc?.epId ?? null"
               :is-pgc="Boolean(detail?.pgc)"
+              :pgc-seasons="detail?.pgc?.seasons ?? []"
+              :active-pgc-season-id="detail?.pgc?.seasonId ?? null"
               :chapters="activeChapters"
               :show-video-chapters="showVideoChapters"
               :position-ms="activeWatchPositionMs"
@@ -968,6 +1027,7 @@ function handleTimestampSeek(ms: number) {
               @play-part="emit('play', $event)"
               @open-queue-item="(item, index) => emit('openQueueItem', item, index)"
               @select-season-episode="emit('selectSeasonEpisode', $event)"
+              @select-pgc-season="emit('selectPgcSeason', $event)"
               @seek="handleTimestampSeek"
               @toggle-chapter-loop="handleToggleChapterLoop"
             />
@@ -1069,6 +1129,8 @@ function handleTimestampSeek(ms: number) {
               :season="detail.season ?? null"
               :active-pgc-ep-id="detail.pgc?.epId ?? null"
               :is-pgc="Boolean(detail.pgc)"
+              :pgc-seasons="detail.pgc?.seasons ?? []"
+              :active-pgc-season-id="detail.pgc?.seasonId ?? null"
               :chapters="activeChapters"
               :show-video-chapters="showVideoChapters"
               :position-ms="activeWatchPositionMs"
@@ -1082,6 +1144,7 @@ function handleTimestampSeek(ms: number) {
               @play-part="emit('play', $event)"
               @open-queue-item="(item, index) => emit('openQueueItem', item, index)"
               @select-season-episode="emit('selectSeasonEpisode', $event)"
+              @select-pgc-season="emit('selectPgcSeason', $event)"
               @seek="handleTimestampSeek"
               @toggle-chapter-loop="handleToggleChapterLoop"
             />
@@ -1440,6 +1503,119 @@ function handleTimestampSeek(ms: number) {
 }
 
 /* ── PGC Restrained Trial Banner & Honest Error States (v3.0) ─────── */
+.video-staff-strip {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0.65rem 0 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  padding: 0.1rem 1.5rem 0.1rem 0;
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.5rem), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.5rem), transparent 100%);
+}
+
+.video-staff-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.staff-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex: 0 0 auto;
+  min-height: 2.5rem;
+  padding: 0.25rem 0.7rem 0.25rem 0.35rem;
+  border-radius: var(--radius-pill, 999px);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-sm);
+  color: inherit;
+  cursor: pointer;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    border-color var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing);
+}
+
+.staff-chip:hover {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+}
+
+.staff-chip:active {
+  opacity: 0.8;
+}
+
+.staff-chip:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.staff-avatar {
+  display: grid;
+  place-items: center;
+  width: 1.625rem;
+  height: 1.625rem;
+  border-radius: 50%;
+  overflow: hidden;
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--border-inner);
+  flex-shrink: 0;
+}
+
+.staff-avatar img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.staff-initial {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--muted);
+  line-height: 1;
+}
+
+.staff-meta {
+  display: grid;
+  gap: 0.04rem;
+  text-align: left;
+  min-width: 0;
+}
+
+.staff-name {
+  font-size: 0.78rem;
+  font-weight: 550;
+  line-height: 1.25;
+  color: var(--ink);
+  max-width: 6.5rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.staff-role {
+  font-size: 0.68rem;
+  font-weight: 450;
+  line-height: 1.2;
+  color: var(--muted);
+  max-width: 6.5rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 600px), (pointer: coarse) {
+  .staff-chip {
+    min-height: 2.75rem;
+  }
+}
+
 .pgc-trial-banner {
   display: flex;
   align-items: center;

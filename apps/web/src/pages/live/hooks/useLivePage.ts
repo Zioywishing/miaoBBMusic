@@ -3,13 +3,14 @@ import type { NativeServices } from '@/services/NativeServices'
 import { useAuthStore } from '@/stores/auth'
 import { useBlocklistStore } from '@/stores/blocklist'
 import { AppError } from '@/types/app'
-import type { LiveParentArea, LiveRoomSummary } from '@/types/live'
+import type { LiveParentArea, LiveRoomSummary, LiveSubArea } from '@/types/live'
 
 export type LiveHubTab = 'followed' | 'popular'
 export type LiveHubStatus = 'idle' | 'loading' | 'ready' | 'empty' | 'error'
 
-const MAX_AREA_CACHE = 16
-const ALL_AREA_OPTION: LiveParentArea = { id: 0, name: '全部' }
+const MAX_AREA_CACHE = 24
+const DEFAULT_BUCKET_KEY = '0:0'
+const ALL_AREA_OPTION: LiveParentArea = { id: 0, name: '全部', subAreas: [] }
 
 interface LiveBucket {
   status: LiveHubStatus
@@ -39,6 +40,16 @@ function createBucket(): LiveBucket {
   }
 }
 
+function normalizeAreaId(value: number): number {
+  return Math.max(0, Math.trunc(Number(value) || 0))
+}
+
+export function makeLiveAreaBucketKey(parentAreaId: number, subAreaId = 0): string {
+  const parent = normalizeAreaId(parentAreaId)
+  const sub = parent > 0 ? normalizeAreaId(subAreaId) : 0
+  return `${parent}:${sub}`
+}
+
 export interface LiveRoomCardView {
   roomId: number
   uid: string
@@ -55,6 +66,8 @@ export interface LivePageViewModel {
   requiresLogin: boolean
   areas: LiveParentArea[]
   activeAreaId: number
+  activeSubAreaId: number
+  activeSubAreas: LiveSubArea[]
   status: LiveHubStatus
   rooms: LiveRoomCardView[]
   hasMore: boolean
@@ -79,26 +92,31 @@ export function useLivePage(
   const areasLoaded = ref(false)
   let areasInFlight: Promise<void> | null = null
   const activeAreaId = ref<number>(0)
-  const areaBuckets = reactive<Record<number, LiveBucket>>({
-    0: createBucket(),
+  const activeSubAreaId = ref<number>(0)
+  const areaBuckets = reactive<Record<string, LiveBucket>>({
+    [DEFAULT_BUCKET_KEY]: createBucket(),
   })
-  const areaOrder: number[] = [0]
+  const areaOrder: string[] = [DEFAULT_BUCKET_KEY]
   let popularRequestVersion = 0
 
-  function touchAreaOrder(areaId: number) {
-    const idx = areaOrder.indexOf(areaId)
+  function touchAreaOrder(key: string) {
+    const idx = areaOrder.indexOf(key)
     if (idx >= 0) areaOrder.splice(idx, 1)
-    areaOrder.push(areaId)
+    areaOrder.push(key)
   }
 
-  function getAreaBucket(areaId: number): LiveBucket {
-    touchAreaOrder(areaId)
-    let bucket = areaBuckets[areaId]
+  function getAreaBucket(parentAreaId: number, subAreaId = 0): LiveBucket {
+    const key = makeLiveAreaBucketKey(parentAreaId, subAreaId)
+    const activeKey = makeLiveAreaBucketKey(activeAreaId.value, activeSubAreaId.value)
+    touchAreaOrder(key)
+    let bucket = areaBuckets[key]
     if (!bucket) {
       bucket = createBucket()
-      areaBuckets[areaId] = bucket
+      areaBuckets[key] = bucket
       while (areaOrder.length > MAX_AREA_CACHE) {
-        const candidate = areaOrder.find((id) => id !== 0 && id !== activeAreaId.value && id !== areaId)
+        const candidate = areaOrder.find(
+          (entry) => entry !== DEFAULT_BUCKET_KEY && entry !== activeKey && entry !== key,
+        )
         if (candidate === undefined) break
         const removeIdx = areaOrder.indexOf(candidate)
         if (removeIdx >= 0) areaOrder.splice(removeIdx, 1)
@@ -115,7 +133,20 @@ export function useLivePage(
 
     const request = services.live.areas()
       .then((list) => {
-        const valid = (list ?? []).filter((item) => item && item.id > 0 && item.name.trim().length > 0)
+        const valid: LiveParentArea[] = (list ?? [])
+          .filter((item) => item && item.id > 0 && item.name.trim().length > 0)
+          .map((item) => ({
+            id: item.id,
+            name: item.name.trim(),
+            subAreas: (item.subAreas ?? [])
+              .filter((sub) => sub && sub.id > 0 && sub.name.trim().length > 0)
+              .map((sub) => ({
+                id: sub.id,
+                parentId: sub.parentId || item.id,
+                name: sub.name.trim(),
+                hot: Boolean(sub.hot),
+              })),
+          }))
         if (valid.length > 0) {
           areas.value = [ALL_AREA_OPTION, ...valid]
         } else {
@@ -202,10 +233,13 @@ export function useLivePage(
   }
 
   async function requestPopularArea(
-    areaId: number,
+    parentAreaId: number,
+    subAreaId = 0,
     options: { append?: boolean; refresh?: boolean } = {},
   ) {
-    const bucket = getAreaBucket(areaId)
+    const parentId = normalizeAreaId(parentAreaId)
+    const subId = parentId > 0 ? normalizeAreaId(subAreaId) : 0
+    const bucket = getAreaBucket(parentId, subId)
     const append = Boolean(options.append)
     const refresh = Boolean(options.refresh)
     if (append && (bucket.loadingMore || !bucket.hasMore || bucket.status === 'loading')) return
@@ -230,7 +264,8 @@ export function useLivePage(
     try {
       const result = await services.live.popular({
         page: nextPage,
-        parentAreaId: areaId,
+        parentAreaId: parentId,
+        ...(subId > 0 ? { areaId: subId } : {}),
       })
       if (token !== bucket.token || version !== popularRequestVersion) return
       bucket.loaded = true
@@ -276,11 +311,12 @@ export function useLivePage(
         await requestFollowed()
         return
       }
-      const areaId = activeAreaId.value
-      const bucket = getAreaBucket(areaId)
+      const parentId = activeAreaId.value
+      const subId = parentId > 0 ? activeSubAreaId.value : 0
+      const bucket = getAreaBucket(parentId, subId)
       const tasks: Promise<void>[] = [ensureAreasLoaded()]
       if (!(bucket.loaded && bucket.items.length > 0) && bucket.status !== 'loading') {
-        tasks.push(requestPopularArea(areaId))
+        tasks.push(requestPopularArea(parentId, subId))
       }
       await Promise.all(tasks)
     },
@@ -293,48 +329,85 @@ export function useLivePage(
         }
         return
       }
-      const areaId = activeAreaId.value
-      const bucket = getAreaBucket(areaId)
+      const parentId = activeAreaId.value
+      const subId = parentId > 0 ? activeSubAreaId.value : 0
+      const bucket = getAreaBucket(parentId, subId)
       const tasks: Promise<void>[] = [ensureAreasLoaded()]
       if (!bucket.loaded && bucket.status !== 'loading') {
-        tasks.push(requestPopularArea(areaId))
+        tasks.push(requestPopularArea(parentId, subId))
       }
       await Promise.all(tasks)
     },
     async selectArea(areaId: number) {
-      const normalized = Math.max(0, Math.trunc(Number(areaId) || 0))
+      const normalized = normalizeAreaId(areaId)
       activeTab.value = 'popular'
-      const changed = activeAreaId.value !== normalized
+      const changed = activeAreaId.value !== normalized || activeSubAreaId.value !== 0
       activeAreaId.value = normalized
-      const bucket = getAreaBucket(normalized)
+      activeSubAreaId.value = 0
+      const bucket = getAreaBucket(normalized, 0)
       if (!changed && bucket.loaded && bucket.status !== 'error') return
       if (bucket.loaded && bucket.status !== 'error') {
         popularRequestVersion += 1
         return
       }
-      await requestPopularArea(normalized)
+      await requestPopularArea(normalized, 0)
+    },
+    async selectSubArea(subAreaId: number) {
+      const parentId = activeAreaId.value
+      if (parentId <= 0) return
+      const normalized = normalizeAreaId(subAreaId)
+      activeTab.value = 'popular'
+      const changed = activeSubAreaId.value !== normalized
+      activeSubAreaId.value = normalized
+      const bucket = getAreaBucket(parentId, normalized)
+      if (!changed && bucket.loaded && bucket.status !== 'error') return
+      if (bucket.loaded && bucket.status !== 'error') {
+        popularRequestVersion += 1
+        return
+      }
+      await requestPopularArea(parentId, normalized)
+    },
+    async applyAreaSelection(parentAreaId: number, subAreaId = 0) {
+      const parentId = normalizeAreaId(parentAreaId)
+      const subId = parentId > 0 ? normalizeAreaId(subAreaId) : 0
+      activeTab.value = 'popular'
+      const changed = activeAreaId.value !== parentId || activeSubAreaId.value !== subId
+      activeAreaId.value = parentId
+      activeSubAreaId.value = subId
+      const bucket = getAreaBucket(parentId, subId)
+      const tasks: Promise<void>[] = [ensureAreasLoaded()]
+      if (changed || !bucket.loaded || bucket.status === 'error') {
+        if (bucket.loaded && bucket.status !== 'error') {
+          popularRequestVersion += 1
+        } else {
+          tasks.push(requestPopularArea(parentId, subId))
+        }
+      }
+      await Promise.all(tasks)
     },
     async refresh() {
       if (activeTab.value === 'followed') {
         await requestFollowed({ refresh: true })
         return
       }
-      await requestPopularArea(activeAreaId.value, { refresh: true })
+      await requestPopularArea(activeAreaId.value, activeSubAreaId.value, { refresh: true })
     },
     async loadMore() {
       if (activeTab.value === 'followed') {
         await requestFollowed({ append: true })
         return
       }
-      await requestPopularArea(activeAreaId.value, { append: true })
+      await requestPopularArea(activeAreaId.value, activeSubAreaId.value, { append: true })
     },
     async retry() {
       if (activeTab.value === 'followed') {
         await requestFollowed({ refresh: followedBucket.items.length > 0 })
         return
       }
-      const bucket = getAreaBucket(activeAreaId.value)
-      await requestPopularArea(activeAreaId.value, { refresh: bucket.items.length > 0 })
+      const bucket = getAreaBucket(activeAreaId.value, activeSubAreaId.value)
+      await requestPopularArea(activeAreaId.value, activeSubAreaId.value, {
+        refresh: bucket.items.length > 0,
+      })
     },
     openRoom(roomId: number) {
       navigate(`/live/${roomId}`)
@@ -351,9 +424,13 @@ export function useLivePage(
 
   const vm = computed<LivePageViewModel>(() => {
     const tab = activeTab.value
-    const areaId = activeAreaId.value
-    const bucket = tab === 'followed' ? followedBucket : getAreaBucket(areaId)
+    const parentId = activeAreaId.value
+    const subId = parentId > 0 ? activeSubAreaId.value : 0
+    const bucketKey = makeLiveAreaBucketKey(parentId, subId)
+    const bucket = tab === 'followed' ? followedBucket : (areaBuckets[bucketKey] ?? getAreaBucket(parentId, subId))
     const requiresLogin = tab === 'followed' && (authStore.status !== 'authenticated' || followedAuthRequired.value)
+    const activeParent = parentId > 0 ? areas.value.find((area) => area.id === parentId) : undefined
+    const activeSubAreas: LiveSubArea[] = activeParent?.subAreas ? [...activeParent.subAreas] : []
     const rooms: LiveRoomCardView[] = bucket.items
       .filter((item) => !blocklistStore.isUpBlocked(item.uid) && !blocklistStore.isTextBlocked(item.title))
       .map((item) => ({
@@ -371,7 +448,9 @@ export function useLivePage(
       activeTab: tab,
       requiresLogin,
       areas: areas.value,
-      activeAreaId: areaId,
+      activeAreaId: parentId,
+      activeSubAreaId: subId,
+      activeSubAreas,
       status: bucket.status,
       rooms,
       hasMore: bucket.hasMore,

@@ -8,6 +8,8 @@ import type {
   SearchTab,
   SearchTid,
   SearchUserItem,
+  SearchUserOrder,
+  SearchUserType,
   VideoCardModel,
 } from '@/types/app'
 
@@ -77,6 +79,8 @@ export const useCatalogStore = defineStore('catalog', {
     errorCode: string | null
     canRetry: boolean
     videoSignature: string
+    userOrder: SearchUserOrder
+    userType: SearchUserType
     users: SearchUserItem[]
     userNextCursor: string
     userTotal: number
@@ -84,6 +88,7 @@ export const useCatalogStore = defineStore('catalog', {
     userErrorCode: string | null
     userCanRetry: boolean
     userKeyword: string
+    userSignature: string
     pgcBuckets: Record<SearchPgcTab, SearchPgcBucket>
     liveSearch: SearchLiveBucket
   } => ({
@@ -100,6 +105,8 @@ export const useCatalogStore = defineStore('catalog', {
     errorCode: null,
     canRetry: false,
     videoSignature: '',
+    userOrder: 'default',
+    userType: 0,
     users: [],
     userNextCursor: '',
     userTotal: 0,
@@ -107,6 +114,7 @@ export const useCatalogStore = defineStore('catalog', {
     userErrorCode: null,
     userCanRetry: false,
     userKeyword: '',
+    userSignature: '',
     pgcBuckets: {
       bangumi: createEmptyPgcBucket(),
       ft: createEmptyPgcBucket(),
@@ -134,6 +142,16 @@ export const useCatalogStore = defineStore('catalog', {
       this.duration = 0
       this.tid = 0
       this.pubtimeRange = 'all'
+    },
+    setUserOrder(order: SearchUserOrder) {
+      this.userOrder = order
+    },
+    setUserType(userType: SearchUserType) {
+      this.userType = userType
+    },
+    resetUserFilters() {
+      this.userOrder = 'default'
+      this.userType = 0
     },
     begin(keyword: string, append: boolean) {
       this.keyword = keyword
@@ -179,6 +197,7 @@ export const useCatalogStore = defineStore('catalog', {
       }
       this.userNextCursor = nextCursor
       this.userTotal = total
+      this.userSignature = `${this.userKeyword}|${this.userOrder}|${this.userType}`
       this.userStatus = this.users.length ? 'ready' : 'empty'
     },
     failUsers(code: string, canRetry: boolean) {

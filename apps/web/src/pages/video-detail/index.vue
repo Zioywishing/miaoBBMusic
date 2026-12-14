@@ -10,7 +10,7 @@ import { useMediaStore } from '@/stores/media'
 import { usePlayerStore } from '@/stores/player'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
-import type { VideoCardModel, VideoSeasonEpisodeModel } from '@/types/app'
+import type { PgcSeasonRef, VideoCardModel, VideoSeasonEpisodeModel } from '@/types/app'
 import type { QueueItem } from '@/types/queue'
 import { parseTimestampSeconds } from '@/utils/bilibiliUrl'
 
@@ -324,6 +324,25 @@ function openSeasonEpisode(episode: VideoSeasonEpisodeModel) {
   })
 }
 
+function openPgcSeason(season: PgcSeasonRef) {
+  if (!season.seasonId) return
+  const currentSeasonId = vm.value.detail?.pgc?.seasonId ?? null
+  if (currentSeasonId === season.seasonId) return
+  const targetId = `ss${season.seasonId}`
+  if (targetId.toLowerCase() === props.videoId.toLowerCase()) return
+  if (season.coverUrl || season.seasonTitle) {
+    mediaStore.remember({
+      mediaKey: targetId,
+      title: season.seasonTitle,
+      authorName: vm.value.detail?.authorName ?? '',
+      coverUrl: season.coverUrl,
+    })
+  }
+  void router.push({
+    path: `/video/${encodeURIComponent(targetId)}`,
+  })
+}
+
 function openSpace(mid: string) {
   if (!mid) return
   void router.push(`/space/${encodeURIComponent(mid)}`)
@@ -385,6 +404,7 @@ function openTagSearch(tagName: string) {
       @open-video-ref="openVideoRef"
       @open-queue-item="openQueueItem"
       @select-season-episode="openSeasonEpisode"
+      @select-pgc-season="openPgcSeason"
       @open-space="openSpace"
       @request-tags="actions.loadTags"
       @search-tag="openTagSearch"

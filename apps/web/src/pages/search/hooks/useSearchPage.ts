@@ -15,6 +15,8 @@ import {
   type SearchPgcType,
   type SearchTab,
   type SearchTid,
+  type SearchUserOrder,
+  type SearchUserType,
 } from '@/types/app'
 import { humanizeAppError } from '@/utils/errorMessage'
 import type { SearchLiveCardView, SearchPageViewModel, SearchPgcCardView } from '@/pages/search/types'
@@ -49,6 +51,30 @@ export function normalizeSearchTid(raw: unknown): SearchTid {
       const parsed = Number.parseInt(trimmed, 10)
       if (SEARCH_TID_SET.has(parsed)) return parsed as SearchTid
     }
+  }
+  return 0
+}
+
+export function normalizeSearchUserOrder(raw: unknown): SearchUserOrder {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (trimmed === 'fans' || trimmed === 'level') {
+      return trimmed
+    }
+  }
+  return 'default'
+}
+
+export function normalizeSearchUserType(raw: unknown): SearchUserType {
+  if (typeof raw === 'number' && Number.isInteger(raw)) {
+    if (raw === 1 || raw === 2 || raw === 3) return raw
+    return 0
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (trimmed === '1') return 1
+    if (trimmed === '2') return 2
+    if (trimmed === '3') return 3
   }
   return 0
 }
@@ -211,7 +237,10 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
     const cursor = append ? store.userNextCursor : ''
     if (append && !cursor) return
 
-    const requestKey = `${keyword}|${cursor}`
+    const userOrder = store.userOrder
+    const userType = store.userType
+    const page = cursor.startsWith('page-') ? Math.max(1, Number.parseInt(cursor.slice(5), 10) || 1) : 1
+    const requestKey = `${keyword}|${userOrder}|${userType}|${cursor || `page-${page}`}`
     if (store.userStatus === 'loading' && inFlightUserKey === requestKey) return
     if (append && store.userStatus === 'loading') return
 
@@ -220,7 +249,6 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
       recordSearchHistory(keyword)
     }
 
-    const page = cursor.startsWith('page-') ? Math.max(1, Number.parseInt(cursor.slice(5), 10) || 1) : 1
     const version = ++userRequestVersion
     inFlightUserKey = requestKey
     followError.value = ''
@@ -228,7 +256,13 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
     store.beginUsers(keyword, append)
 
     try {
-      const result = await services.catalog.searchUsers({ keyword, cursor: cursor || undefined, page })
+      const result = await services.catalog.searchUsers({
+        keyword,
+        cursor: cursor || undefined,
+        page,
+        ...(userOrder !== 'default' ? { order: userOrder } : {}),
+        ...(userType !== 0 ? { userType } : {}),
+      })
       if (version !== userRequestVersion) return
       store.completeUsers(result.items, result.nextCursor, result.total, append)
     } catch (error) {
@@ -376,6 +410,8 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
         total: 0,
         errorCode: null,
         canRetry: false,
+        userOrder: 'default',
+        userType: 0,
         userStatus: 'idle',
         users: [],
         userNextCursor: '',
@@ -383,7 +419,10 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
         userErrorCode: null,
         userCanRetry: false,
         userKeyword: '',
+        userSignature: '',
       })
+      userRequestVersion += 1
+      inFlightUserKey = ''
       store.resetPgcBuckets()
       liveRequestVersion += 1
       inFlightLiveKey = ''
@@ -487,15 +526,22 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
       }
       return runActive(false)
     },
-    setActiveTab(tab: SearchTab) {
+    setActiveTab(tab: SearchTab, options?: { run?: boolean }) {
       if (store.activeTab === tab) return Promise.resolve()
       store.setActiveTab(tab)
       followError.value = ''
       followRequiresLogin.value = false
+      if (options?.run === false) return Promise.resolve()
       const keyword = resolveEffectiveKeyword()
       if (!keyword) return Promise.resolve()
       if (tab === 'user') {
-        if (store.userKeyword !== keyword || store.userStatus === 'idle' || store.userStatus === 'error') {
+        const expectedUserSig = `${keyword}|${store.userOrder}|${store.userType}`
+        if (
+          store.userSignature !== expectedUserSig
+          || store.userKeyword !== keyword
+          || store.userStatus === 'idle'
+          || store.userStatus === 'error'
+        ) {
           return runUsers(false, keyword)
         }
         return Promise.resolve()
@@ -565,6 +611,34 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
       const keyword = resolveEffectiveKeyword()
       if (!keyword) return Promise.resolve()
       return runVideos(false, keyword)
+    },
+    setUserOrder(order: SearchUserOrder, options?: { run?: boolean }) {
+      const normalized = normalizeSearchUserOrder(order)
+      if (store.userOrder === normalized) return Promise.resolve()
+      store.setUserOrder(normalized)
+      if (options?.run === false) return Promise.resolve()
+      const keyword = resolveEffectiveKeyword()
+      if (!keyword || store.activeTab !== 'user') return Promise.resolve()
+      return runUsers(false, keyword)
+    },
+    setUserType(userType: SearchUserType, options?: { run?: boolean }) {
+      const normalized = normalizeSearchUserType(userType)
+      if (store.userType === normalized) return Promise.resolve()
+      store.setUserType(normalized)
+      if (options?.run === false) return Promise.resolve()
+      const keyword = resolveEffectiveKeyword()
+      if (!keyword || store.activeTab !== 'user') return Promise.resolve()
+      return runUsers(false, keyword)
+    },
+    resetUserFilters(options?: { run?: boolean }) {
+      if (store.userOrder === 'default' && store.userType === 0) {
+        return Promise.resolve()
+      }
+      store.resetUserFilters()
+      if (options?.run === false) return Promise.resolve()
+      const keyword = resolveEffectiveKeyword()
+      if (!keyword || store.activeTab !== 'user') return Promise.resolve()
+      return runUsers(false, keyword)
     },
     async toggleFollowUser(mid: string) {
       if (followPendingMid.value) return
@@ -755,6 +829,9 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
       liveHasMore: liveBucket.hasMore,
       liveErrorCode: liveBucket.errorCode,
       liveCanRetry: liveBucket.canRetry,
+      userOrder: store.userOrder,
+      userType: store.userType,
+      hasActiveUserFilters: store.userOrder !== 'default' || store.userType !== 0,
       userStatus: store.userStatus,
       users: store.users
         .filter((user) => !blocklistStore.isUpBlocked(user.mid))
