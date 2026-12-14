@@ -160,9 +160,16 @@ function outside(event: PointerEvent) {
   }
 }
 
+let openedAt = 0
+
 function onScroll(event: Event) {
   if (!open.value) return
   if (contentRef.value && event.target instanceof Node && contentRef.value.contains(event.target)) {
+    return
+  }
+  const now = typeof performance !== 'undefined' ? performance.now() : Date.now()
+  if (now - openedAt < 200) {
+    updatePosition()
     return
   }
   open.value = false
@@ -248,6 +255,7 @@ function scheduleReposition() {
 
 watch(open, (isOpen) => {
   if (isOpen) {
+    openedAt = typeof performance !== 'undefined' ? performance.now() : Date.now()
     attachOpenListeners()
     void nextTick(() => {
       updatePosition()

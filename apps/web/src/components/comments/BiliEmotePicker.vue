@@ -178,11 +178,12 @@ onMounted(() => {
   <div
     class="bili-emote-picker"
     data-testid="bili-emote-picker"
+    data-no-pull-refresh="true"
     @click.stop
     @mousedown.prevent
   >
     <template v-if="isLoading">
-      <div class="emote-grid-scroll">
+      <div class="emote-grid-scroll" data-no-pull-refresh="true">
         <div
           class="emote-skeleton-grid"
           data-testid="emote-loading-skeleton"
@@ -213,7 +214,7 @@ onMounted(() => {
     </template>
 
     <template v-else-if="isFallback">
-      <div class="emote-grid-scroll">
+      <div class="emote-grid-scroll" data-no-pull-refresh="true">
         <div
           class="emote-fallback-grid"
           data-testid="emote-fallback-grid"
@@ -251,7 +252,7 @@ onMounted(() => {
     </template>
 
     <template v-else-if="activePackage">
-      <div ref="scrollRef" class="emote-grid-scroll">
+      <div ref="scrollRef" class="emote-grid-scroll" data-no-pull-refresh="true">
         <section
           v-if="showRecentSection"
           class="emote-recent-section"

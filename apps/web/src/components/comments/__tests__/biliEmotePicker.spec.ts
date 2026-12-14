@@ -6,6 +6,8 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { mockWebPipeline } from '@test/mockWebPipeline'
 import { MockNativeTransport } from '@test/MockNativeTransport'
 import CommentSection from '@/components/comments/CommentSection.vue'
+import ModalDialog from '@/components/ModalDialog.vue'
+import { UiPopover } from '@/components/ui'
 import { SERVICES_KEY } from '@/services/context'
 import { NativeServices } from '@/services/NativeServices'
 import { useAuthStore } from '@/stores/auth'
@@ -318,6 +320,191 @@ describe('Sprint 23 Pillar 3: BiliEmotePicker official graphical emote panel (ma
     await trigger.trigger('click')
     await flushPromises()
     expect(emoteSpy).toHaveBeenCalledTimes(3)
+
+    wrapper.unmount()
+  })
+
+  it('S23-UI-01 / S23-UX2-01: toggles .is-replying on root comment-item for both root and nested sub-reply composers', async () => {
+    const { pinia, services, router } = await createTestContext(true)
+
+    const wrapper = mount(CommentSection, {
+      props: { videoId: 'video-1', aid: 100_001 },
+      global: {
+        plugins: [pinia, router],
+        provide: { [SERVICES_KEY as symbol]: services },
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    const rootItem = wrapper.get('.comment-list > article.comment-item')
+    expect(rootItem.classes()).not.toContain('is-replying')
+
+    // 1. Click reply on root comment -> root article receives .is-replying
+    const rootReplyBtn = rootItem.get(':scope > .comment-body > footer button[aria-label="回复评论"]')
+    await rootReplyBtn.trigger('click')
+    await nextTick()
+    expect(rootItem.classes()).toContain('is-replying')
+
+    // Cancel reply -> removes .is-replying
+    await rootItem.get('form.reply-composer button.text-button').trigger('click')
+    await nextTick()
+    expect(rootItem.classes()).not.toContain('is-replying')
+
+    // 2. Click reply on nested sub-reply -> ancestor root article ALSO receives .is-replying
+    const subItem = rootItem.get('.sub-replies article.comment-item.is-sub')
+    const subReplyBtn = subItem.get('button[aria-label="回复评论"]')
+    await subReplyBtn.trigger('click')
+    await nextTick()
+    expect(subItem.classes()).toContain('is-replying')
+    expect(rootItem.classes()).toContain('is-replying')
+
+    // Cancel nested reply -> clears .is-replying on both
+    await subItem.get('form.reply-composer button.text-button').trigger('click')
+    await nextTick()
+    expect(subItem.classes()).not.toContain('is-replying')
+    expect(rootItem.classes()).not.toContain('is-replying')
+
+    wrapper.unmount()
+  })
+
+  it('S23-UX2-02: marks BiliEmotePicker root and scroll container data-no-pull-refresh=true and prevents ModalDialog swipe-dismiss', async () => {
+    const { pinia, services, router } = await createTestContext(true)
+    const emoteSpy = vi.spyOn(services.comments, 'emotePanel')
+
+    // 1. Loading & Ready states carry data-no-pull-refresh="true" on root and scroll container
+    const wrapper = mount(CommentSection, {
+      props: { videoId: 'video-1', aid: 100_001 },
+      global: {
+        plugins: [pinia, router],
+        provide: { [SERVICES_KEY as symbol]: services },
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    await wrapper.get('button[aria-label="选择表情"]').trigger('click')
+    expect(wrapper.get('[data-testid="bili-emote-picker"]').attributes('data-no-pull-refresh')).toBe('true')
+    expect(wrapper.get('.emote-grid-scroll').attributes('data-no-pull-refresh')).toBe('true')
+
+    await flushPromises()
+    expect(wrapper.get('[data-testid="bili-emote-picker"]').attributes('data-no-pull-refresh')).toBe('true')
+    expect(wrapper.get('.emote-grid-scroll').attributes('data-no-pull-refresh')).toBe('true')
+    wrapper.unmount()
+
+    // 2. Fallback error state also carries data-no-pull-refresh="true"
+    const ctxErr = await createTestContext(true)
+    vi.spyOn(ctxErr.services.comments, 'emotePanel').mockRejectedValueOnce(
+      new AppError('NETWORK_OFFLINE', true, 'network failed'),
+    )
+    const errWrapper = mount(CommentSection, {
+      props: { videoId: 'video-1', aid: 100_001 },
+      global: {
+        plugins: [ctxErr.pinia, ctxErr.router],
+        provide: { [SERVICES_KEY as symbol]: ctxErr.services },
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    await errWrapper.get('button[aria-label="选择表情"]').trigger('click')
+    await flushPromises()
+    expect(errWrapper.get('[data-testid="bili-emote-picker"]').attributes('data-no-pull-refresh')).toBe('true')
+    expect(errWrapper.get('.emote-grid-scroll').attributes('data-no-pull-refresh')).toBe('true')
+    errWrapper.unmount()
+
+    // 3. ModalDialog swipe-dismiss ignores downward pointer drag starting inside .ui-popover-content / [data-no-pull-refresh],
+    //    while normal header handle drag still dismisses the drawer
+    const prevWidth = window.innerWidth
+    const dialogProto = HTMLDialogElement.prototype as unknown as Record<string, unknown>
+    const prevShowModal = dialogProto.showModal
+    const prevClose = dialogProto.close
+    dialogProto.showModal = function (this: HTMLDialogElement) {
+      this.setAttribute('open', '')
+    }
+    dialogProto.close = function (this: HTMLDialogElement) {
+      this.removeAttribute('open')
+    }
+    const dispatchPointer = (target: Element, type: string, clientX: number, clientY: number) => {
+      const evt = new MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY })
+      Object.defineProperty(evt, 'pointerId', { value: 1 })
+      Object.defineProperty(evt, 'pointerType', { value: 'touch' })
+      target.dispatchEvent(evt)
+    }
+    Object.defineProperty(window, 'innerWidth', { value: 390, configurable: true })
+    try {
+      const dialogWrapper = mount(ModalDialog, {
+        props: { title: '动态评论', swipeDismiss: true },
+        slots: {
+          default: '<div class="ui-popover-content"><div class="emote-grid-scroll" data-no-pull-refresh="true"><button type="button" class="drag-origin">[doge]</button></div></div>',
+        },
+        attachTo: document.body,
+      })
+      const origin = dialogWrapper.get('.drag-origin').element
+      dispatchPointer(origin, 'pointerdown', 120, 100)
+      dispatchPointer(origin, 'pointermove', 120, 220)
+      dispatchPointer(origin, 'pointerup', 120, 220)
+      await nextTick()
+      expect(dialogWrapper.emitted('close')).toBeFalsy()
+
+      // Sanity check: dragging the drawer handle itself still emits close
+      const handle = dialogWrapper.get('.drawer-handle').element
+      dispatchPointer(handle, 'pointerdown', 120, 40)
+      dispatchPointer(handle, 'pointermove', 120, 140)
+      dispatchPointer(handle, 'pointerup', 120, 140)
+      await nextTick()
+      expect(dialogWrapper.emitted('close')).toHaveLength(1)
+
+      dialogWrapper.unmount()
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { value: prevWidth, configurable: true })
+      if (prevShowModal !== undefined) {
+        dialogProto.showModal = prevShowModal
+      } else {
+        delete dialogProto.showModal
+      }
+      if (prevClose !== undefined) {
+        dialogProto.close = prevClose
+      } else {
+        delete dialogProto.close
+      }
+    }
+    expect(emoteSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('S23-UI-02: UiPopover ignores external scroll within 200ms open settle window and closes after 200ms', async () => {
+    let nowMs = 1_000
+    vi.spyOn(performance, 'now').mockImplementation(() => nowMs)
+
+    const wrapper = mount(UiPopover, {
+      props: { label: '选择表情', align: 'left' },
+      slots: {
+        trigger: '<span>😀</span>',
+        default: '<div data-testid="popover-inner">面板内容</div>',
+      },
+      attachTo: document.body,
+    })
+
+    await wrapper.get('button[aria-label="选择表情"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('[data-testid="popover-inner"]').exists()).toBe(true)
+
+    // External scroll at +28ms (within 200ms layout settle window) MUST NOT close popover
+    nowMs = 1_028
+    document.dispatchEvent(new Event('scroll', { bubbles: true }))
+    await nextTick()
+    expect(wrapper.find('[data-testid="popover-inner"]').exists()).toBe(true)
+
+    // External scroll at +199ms still within settle window -> stays open
+    nowMs = 1_199
+    document.dispatchEvent(new Event('scroll', { bubbles: true }))
+    await nextTick()
+    expect(wrapper.find('[data-testid="popover-inner"]').exists()).toBe(true)
+
+    // External scroll at +250ms (after 200ms settle window) -> closes cleanly
+    nowMs = 1_250
+    document.dispatchEvent(new Event('scroll', { bubbles: true }))
+    await nextTick()
+    expect(wrapper.find('[data-testid="popover-inner"]').exists()).toBe(false)
 
     wrapper.unmount()
   })

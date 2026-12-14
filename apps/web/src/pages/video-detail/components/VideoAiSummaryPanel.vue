@@ -170,6 +170,11 @@ function handleSeek(timestampSec: number) {
   overflow-wrap: anywhere;
 }
 
+.ai-summary-accordion :deep(.ui-accordion-trigger:hover) {
+  background: transparent;
+  color: var(--ink);
+}
+
 .ai-summary-accordion :deep(.ui-accordion-trigger::after) {
   content: '展开';
   font-size: var(--text-meta, 0.8125rem);

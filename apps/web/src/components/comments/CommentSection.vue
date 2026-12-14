@@ -1948,6 +1948,12 @@ onBeforeUnmount(() => {
   overflow-clip-margin: 6px;
 }
 
+.comment-list > :deep(.comment-item.is-replying),
+.comment-list > :deep(.comment-item:has(.reply-composer)),
+.comment-list > :deep(.comment-item:has(.ui-popover-content)) {
+  content-visibility: visible;
+}
+
 .load-more-error {
   display: flex;
   flex-wrap: wrap;

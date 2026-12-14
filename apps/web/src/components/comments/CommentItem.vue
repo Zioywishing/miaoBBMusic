@@ -208,6 +208,16 @@ const visibleReplies = computed<CommentModel[]>(() => {
   return props.comment.repliesPreview
 })
 
+const hasActiveReplyInThread = computed(
+  () =>
+    isReplyOpen.value
+    || (
+      !props.isSubReply
+      && props.activeReplyParent !== null
+      && visibleReplies.value.some((reply) => reply.rpid === props.activeReplyParent)
+    ),
+)
+
 const hasRepliesBox = computed(
   () =>
     !props.isSubReply &&
@@ -289,7 +299,7 @@ function formatRelativeTime(ctime: number): string {
 <template>
   <article
     class="comment-item"
-    :class="{ 'is-sub': isSubReply, 'is-focused': isFocused }"
+    :class="{ 'is-sub': isSubReply, 'is-focused': isFocused, 'is-replying': hasActiveReplyInThread }"
     :data-rpid="comment.rpid"
     :data-comment-rpid="comment.rpid"
   >

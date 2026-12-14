@@ -914,11 +914,32 @@ export function useVideoDetailPage(
 
   async function seekTo(ms: number) {
     const targetMs = Math.max(0, Math.floor(ms))
-    dismissedResumeVideoId.value = toValue(videoId)
+    const id = toValue(videoId)
+    dismissedResumeVideoId.value = id
+    const parts = detail.value?.parts ?? []
+    const targetPartId =
+      (playerStore.session?.videoId === id
+        ? playerStore.session.partId
+        : (playPending.value || resolveTargetPart(parts)?.partId || parts[0]?.partId || '')) ||
+      parts[0]?.partId ||
+      ''
+    const needsReopen =
+      Boolean(playError.value) ||
+      Boolean(playerStore.playbackError) ||
+      Boolean(playPending.value) ||
+      Boolean(playerStore.opening) ||
+      (playerStore.session !== null && playerStore.session.videoId !== id) ||
+      (playbackStarted.value && playerStore.session?.videoId !== id)
+    if (needsReopen && targetPartId) {
+      await play(targetPartId, targetMs)
+      return
+    }
     try {
       await services.player.seek(targetMs)
     } catch {
-      // Player might not be attached yet; ignore cleanly.
+      if (targetPartId) {
+        await play(targetPartId, targetMs)
+      }
     }
   }
 

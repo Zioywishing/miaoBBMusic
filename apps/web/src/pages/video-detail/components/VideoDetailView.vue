@@ -1730,6 +1730,11 @@ function handleTimestampSeek(ms: number) {
   overflow-wrap: anywhere;
 }
 
+.description :deep(.ui-accordion-trigger:hover) {
+  background: transparent;
+  color: var(--ink);
+}
+
 .description :deep(.ui-accordion-trigger::after) {
   content: '展开';
   font-size: var(--text-meta, .8125rem);

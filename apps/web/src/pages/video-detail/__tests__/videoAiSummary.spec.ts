@@ -163,7 +163,7 @@ describe('Sprint 23 Pillar 2 — Official AI Video Summary Lazy Accordion', () =
   it('lazy-loads only on expand (0 RPC while collapsed), renders available summary + outline, and seeks to ts * 1000', async () => {
     const ctx = createContext({ authenticated: true })
     const summarySpy = vi.spyOn(ctx.services.catalog, 'aiSummary')
-    const seekSpy = vi.spyOn(ctx.services.player, 'seek')
+    const seekSpy = vi.spyOn(ctx.services.player, 'seek').mockResolvedValue(undefined as never)
     const vid = ref('video-1')
     const page = useVideoDetailPage(ctx.services, vid, () => undefined)
 
@@ -199,7 +199,8 @@ describe('Sprint 23 Pillar 2 — Official AI Video Summary Lazy Accordion', () =
       expect(tsButtons.length).toBeGreaterThanOrEqual(4)
       expect(tsButtons.map((b) => b.text().trim())).toContain('01:04')
 
-      // Click 01:04 (64s) -> emits seek(64000) -> seekTo(64000)
+      // Attach active playback session first, then click 01:04 (64s) -> emits seek(64000) -> direct services.player.seek(64000)
+      await page.actions.play('video-1-part-1')
       const targetBtn = tsButtons.find((b) => b.text().trim() === '01:04')!
       await targetBtn.trigger('click')
       expect(wrapper.emitted('seek')).toEqual([[64_000]])
@@ -392,5 +393,73 @@ describe('Sprint 23 Pillar 2 — Official AI Video Summary Lazy Accordion', () =
     } finally {
       wrapper.unmount()
     }
+  })
+
+  it('S23-UX1-01: recovers via play(partId, targetMs) when initial stream failed or session belongs to another video, and seeks directly when cleanly attached', async () => {
+    const ctx = createContext({ authenticated: true })
+    const vid = ref('video-1')
+    const page = useVideoDetailPage(ctx.services, vid, () => undefined)
+    await page.actions.load()
+
+    const seekSpy = vi.spyOn(ctx.services.player, 'seek').mockResolvedValue(undefined as never)
+    const createSpy = vi.spyOn(ctx.services.playback, 'create')
+
+    // 1. Initial stream load failure -> playError is true, session unattached
+    createSpy.mockRejectedValueOnce(new Error('STREAM_INIT_FAILED'))
+    await page.actions.play('video-1-part-1')
+    expect(page.vm.value.playError).toBe(true)
+    createSpy.mockClear()
+
+    // Clicking AI summary timestamp recovers via play(partId, 64_000) instead of silent no-op!
+    await page.actions.seekTo(64_000)
+    expect(createSpy).toHaveBeenCalledTimes(1)
+    expect(createSpy).toHaveBeenCalledWith({ videoId: 'video-1', partId: 'video-1-part-1' }, expect.anything())
+    expect(page.vm.value.playError).toBe(false)
+    expect(ctx.playerStore.session?.videoId).toBe('video-1')
+    expect(ctx.playerStore.session?.positionMs).toBe(64_000)
+    expect(seekSpy).not.toHaveBeenCalled()
+
+    // 2. Cleanly attached (playing & paused): calls services.player.seek directly with 0 extra playback.create calls!
+    createSpy.mockClear()
+    await page.actions.seekTo(90_000)
+    expect(seekSpy).toHaveBeenCalledWith(90_000)
+    expect(createSpy).not.toHaveBeenCalled()
+
+    // Paused attached state still seeks directly without reopening/auto-playing
+    ctx.playerStore.replace({ ...ctx.playerStore.session!, playing: false })
+    seekSpy.mockClear()
+    await page.actions.seekTo(105_000)
+    expect(seekSpy).toHaveBeenCalledWith(105_000)
+    expect(createSpy).not.toHaveBeenCalled()
+    expect(ctx.playerStore.session?.playing).toBe(false)
+
+    // 3. Cross-video session (session belongs to another video): reopens current video at targetMs
+    ctx.playerStore.replace({
+      ...ctx.playerStore.session!,
+      videoId: 'video-2',
+      partId: 'video-2-part-1',
+    })
+    seekSpy.mockClear()
+    await page.actions.seekTo(128_000)
+    expect(createSpy).toHaveBeenCalledTimes(1)
+    expect(ctx.playerStore.session?.videoId).toBe('video-1')
+    expect(ctx.playerStore.session?.positionMs).toBe(128_000)
+    expect(seekSpy).not.toHaveBeenCalled()
+
+    // 4. Player playbackError present -> reopens cleanly via play(partId, targetMs)
+    ctx.playerStore.playbackError = 'DECODE_ERROR'
+    createSpy.mockClear()
+    await page.actions.seekTo(42_000)
+    expect(createSpy).toHaveBeenCalledTimes(1)
+    expect(ctx.playerStore.session?.positionMs).toBe(42_000)
+
+    // 5. If services.player.seek throws on an attached session, falls back cleanly to play(partId, targetMs)
+    ctx.playerStore.playbackError = ''
+    createSpy.mockClear()
+    seekSpy.mockRejectedValueOnce(new Error('NOT_ATTACHED'))
+    await page.actions.seekTo(55_000)
+    expect(seekSpy).toHaveBeenCalledWith(55_000)
+    expect(createSpy).toHaveBeenCalledTimes(1)
+    expect(ctx.playerStore.session?.positionMs).toBe(55_000)
   })
 })

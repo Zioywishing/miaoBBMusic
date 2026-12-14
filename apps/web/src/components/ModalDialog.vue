@@ -20,7 +20,7 @@ let startY = 0
 let lockedY = false
 let dragOffsetY = 0
 
-const INTERACTIVE_EXCLUDE_SELECTOR = 'input, textarea, select, iframe, m-slider, [role="slider"]'
+const INTERACTIVE_EXCLUDE_SELECTOR = 'input, textarea, select, iframe, m-slider, [role="slider"], .ui-popover-content, [data-no-pull-refresh]'
 
 function prefersReducedMotion(): boolean {
   return typeof window !== 'undefined'

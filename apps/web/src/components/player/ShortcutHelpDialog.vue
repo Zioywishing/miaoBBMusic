@@ -59,7 +59,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-:global(dialog.shortcut-help-dialog) {
+:global(dialog.modal.shortcut-help-dialog:not(.is-drawer)) {
   width: min(40rem, calc(100% - 2rem));
   max-height: 82dvh;
   background: var(--surface-3);
@@ -71,7 +71,7 @@ onBeforeUnmount(() => {
 .shortcut-groups {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1.25rem 1.5rem;
+  gap: 1.25rem 1.25rem;
   align-items: start;
 }
 
@@ -134,8 +134,9 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: flex-end;
   gap: 0.25rem;
-  flex-shrink: 0;
-  max-width: 56%;
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 64%;
 }
 
 .keycap {
@@ -143,16 +144,19 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: center;
   min-width: 1.6rem;
-  padding: 0.15rem 0.45rem;
+  max-width: 100%;
+  padding: 0.14rem 0.38rem;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-xs, 6px);
   background: var(--surface-1);
   color: var(--ink-secondary);
   font-family: var(--font-mono);
-  font-size: var(--text-micro, 0.75rem);
+  font-size: 0.71rem;
   font-weight: 500;
   line-height: 1.3;
-  white-space: nowrap;
+  white-space: normal;
+  text-align: center;
+  overflow-wrap: break-word;
 }
 
 :root[data-appearance="dark"] .keycap {
@@ -171,7 +175,7 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 639px) {
-  :global(dialog.shortcut-help-dialog) {
+  :global(dialog.modal.shortcut-help-dialog:not(.is-drawer)) {
     width: calc(100% - 1.5rem);
   }
 
@@ -180,8 +184,21 @@ onBeforeUnmount(() => {
     gap: 1rem;
   }
 
+  .shortcut-row {
+    flex-wrap: wrap;
+    row-gap: 0.35rem;
+  }
+
   .shortcut-keys {
-    max-width: 60%;
+    max-width: 100%;
+    margin-left: auto;
+  }
+}
+
+@media (max-width: 420px) {
+  .keycap {
+    padding: 0.14rem 0.36rem;
+    font-size: 0.7rem;
   }
 }
 </style>
