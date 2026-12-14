@@ -812,7 +812,7 @@ onBeforeUnmount(() => {
           :title="item.seasonTitle"
           @click="handleSelectPgcSeason(item)"
         >
-          {{ item.seasonTitle }}
+          <span class="pgc-season-label">{{ item.seasonTitle }}</span>
         </button>
       </nav>
 
@@ -1184,6 +1184,9 @@ onBeforeUnmount(() => {
 }
 
 .pgc-season-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex: 0 0 auto;
   max-width: 9.5rem;
   min-height: 2rem;
@@ -1194,14 +1197,21 @@ onBeforeUnmount(() => {
   color: var(--ink-secondary);
   font-size: 0.78rem;
   font-weight: 500;
-  white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
   cursor: pointer;
   transition:
     background var(--motion-duration) var(--motion-easing),
     border-color var(--motion-duration) var(--motion-easing),
     color var(--motion-duration) var(--motion-easing);
+}
+
+.pgc-season-label {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pgc-season-pill:hover:not(:disabled) {

@@ -526,7 +526,7 @@ function onKeydown(event: KeyboardEvent) {
       <div v-if="model.status === 'error' && !model.videos.length" class="empty-state" role="alert"><p>暂时无法加载搜索结果</p><UiButton v-if="model.canRetry" @click="emit('retry')">重试</UiButton></div>
       <div v-else-if="model.status === 'empty'" class="empty-state">
         <p>没有找到相关视频</p>
-        <UiButton v-if="model.hasActiveFilters" class="text-button" @click="emit('resetFilters')">重置筛选条件</UiButton>
+        <UiButton v-if="model.hasActiveFilters" @click="emit('resetFilters')">重置筛选条件</UiButton>
       </div>
       <div v-else class="results" aria-label="搜索结果" :aria-busy="model.status === 'loading'">
         <VideoTile
@@ -717,7 +717,7 @@ function onKeydown(event: KeyboardEvent) {
       </div>
       <div v-else-if="model.userStatus === 'empty'" class="empty-state">
         <p>{{ model.hasActiveUserFilters ? '当前筛选条件下没有找到相关 UP 主' : '没有找到相关 UP 主' }}</p>
-        <UiButton v-if="model.hasActiveUserFilters" class="text-button" @click="emit('resetUserFilters')">重置筛选条件</UiButton>
+        <UiButton v-if="model.hasActiveUserFilters" @click="emit('resetUserFilters')">重置筛选条件</UiButton>
       </div>
       <div v-else class="users-grid" aria-label="UP 主搜索结果" :aria-busy="model.userStatus === 'loading'">
         <SearchUserCard
