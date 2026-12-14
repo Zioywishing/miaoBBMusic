@@ -355,7 +355,7 @@ impl NativeHost {
                 "capabilities": [
                     "auth", "search", "favorites", "settings", "plugins",
                     "web-media-pipeline", "feed", "comments", "danmaku", "space", "history",
-                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist", "rankings-14", "live-rooms", "cloud-heartbeat", "offline-downloads", "pgc-playback", "cloud-favorites-crud", "player-gestures", "pgc-search", "short-link-resolve", "pgc-follow-list", "dynamic-comments", "cloud-history-full", "live-search", "live-areas", "space-relations", "message-focus", "space-favorites", "cloud-favorites-subscribe", "search-tids", "weekly-issues", "live-multi-line", "live-room-following", "dynamic-rich-cards", "dynamic-article-detail", "comment-terminal-errors", "pgc-offline-download", "live-nested-hls-proxy", "live-multi-format-lines", "live-quality-pref", "cloud-favorites-organize", "watch-later-clear-all", "cloud-video-progress", "pgc-follow-status", "relation-tags", "comment-mentions", "message-quick-reply", "pgc-timeline"
+                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist", "rankings-14", "live-rooms", "cloud-heartbeat", "offline-downloads", "pgc-playback", "cloud-favorites-crud", "player-gestures", "pgc-search", "short-link-resolve", "pgc-follow-list", "dynamic-comments", "cloud-history-full", "live-search", "live-areas", "space-relations", "message-focus", "space-favorites", "cloud-favorites-subscribe", "search-tids", "weekly-issues", "live-multi-line", "live-room-following", "dynamic-rich-cards", "dynamic-article-detail", "comment-terminal-errors", "pgc-offline-download", "live-nested-hls-proxy", "live-multi-format-lines", "live-quality-pref", "cloud-favorites-organize", "watch-later-clear-all", "cloud-video-progress", "pgc-follow-status", "relation-tags", "comment-mentions", "message-quick-reply", "pgc-timeline", "video-ai-summary", "comment-emote-panel"
                 ],
             })),
             "app.getBootstrapSnapshot" => self.bootstrap(),
@@ -400,6 +400,7 @@ impl NativeHost {
             "video.interact" => self.video_interact(&payload).await,
             "video.chapters" => self.video_chapters(&payload).await,
             "video.cloudProgress" => self.video_cloud_progress(&payload).await,
+            "video.aiSummary" => self.video_ai_summary(&payload).await,
             "video.videoshot" => self.video_videoshot(&payload).await,
             "video.tags" => self.video_tags(&payload).await,
             "comments.list" => self.comments_list(&payload).await,
@@ -448,6 +449,7 @@ impl NativeHost {
             "bookmarks.save" => self.bookmarks_save(&payload),
             "bookmarks.remove" | "bookmarks.delete" => self.bookmarks_remove(&payload),
             "comments.delete" => self.comments_delete(&payload).await,
+            "comments.emotePanel" => self.comments_emote_panel(&payload).await,
             "following.feed" | "feed.following" => self.following_feed(&payload).await,
             "following.portal" | "feed.followingUps" => self.following_portal().await,
             "dynamic.like" => self.dynamic_like(&payload).await,
@@ -1750,6 +1752,46 @@ impl NativeHost {
         Ok(json!({ "progress": progress }))
     }
 
+    async fn video_ai_summary(&self, payload: &Value) -> Result<Value, HostError> {
+        let bvid = payload
+            .get("bvid")
+            .or_else(|| payload.get("videoId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or(HostError::InvalidPayload)?;
+        let mut cid = optional_u64_field(payload, "cid")
+            .or_else(|| optional_u64_field(payload, "partId"))
+            .filter(|&value| value > 0);
+        let mut up_mid = optional_string_or_u64(payload, "upMid")
+            .or_else(|| optional_string_or_u64(payload, "up_mid"));
+        if cid.is_none() || up_mid.is_none() {
+            let state = self.state.lock().expect("state lock poisoned");
+            if let Some(detail) = state.videos.get(bvid) {
+                if cid.is_none() {
+                    cid = detail
+                        .parts
+                        .first()
+                        .map(|part| part.cid)
+                        .filter(|&value| value > 0);
+                }
+                if up_mid.is_none() {
+                    up_mid = detail
+                        .author_id
+                        .clone()
+                        .or_else(|| detail.summary.author_id.clone());
+                }
+            }
+        }
+        let cid = cid.ok_or(HostError::InvalidPayload)?;
+        let summary = self
+            .source
+            .video_ai_summary(bvid, cid, up_mid.as_deref())
+            .await?;
+        serde_json::to_value(summary)
+            .map_err(|err| HostError::InvalidInput(format!("AI 总结序列化失败: {err}")))
+    }
+
     async fn video_videoshot(&self, payload: &Value) -> Result<Value, HostError> {
         let (bvid, aid, cid) = self.resolve_player_v2_target(payload)?;
         let mut shot = self.source.video_videoshot(bvid, aid, cid).await?;
@@ -2034,6 +2076,25 @@ impl NativeHost {
             "rpid": rpid,
             "deleted": true,
         }))
+    }
+
+    async fn comments_emote_panel(&self, payload: &Value) -> Result<Value, HostError> {
+        let business = payload
+            .get("business")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("reply");
+        if !matches!(business, "reply" | "dynamic") {
+            return Err(HostError::InvalidInput(
+                "表情面板 business 仅支持 reply 或 dynamic".into(),
+            ));
+        }
+        // NOTE: Emote URLs are already normalized to HTTPS and intentionally NOT registered
+        // into NativeMediaGateway so heavy emote accounts never evict video covers/avatars.
+        let panel = self.source.comments_emote_panel(business).await?;
+        serde_json::to_value(panel)
+            .map_err(|err| HostError::InvalidInput(format!("表情面板序列化失败: {err}")))
     }
 
     async fn following_feed(&self, payload: &Value) -> Result<Value, HostError> {

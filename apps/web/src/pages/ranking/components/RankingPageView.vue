@@ -335,12 +335,12 @@ function onSelectWeeklyIssue(raw: string | number) {
   font-weight: 600;
 }
 
-:global(:root[data-appearance="dark"]) .board-tab.is-active {
+:root[data-appearance="dark"] .board-tab.is-active {
   background: var(--surface-3, #272932);
   box-shadow: inset 0 0 0 1px var(--border-subtle);
 }
 @media (prefers-color-scheme: dark) {
-  :global(:root[data-appearance="system"]) .board-tab.is-active {
+  :root[data-appearance="system"] .board-tab.is-active {
     background: var(--surface-3, #272932);
     box-shadow: inset 0 0 0 1px var(--border-subtle);
   }

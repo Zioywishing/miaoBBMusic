@@ -3,14 +3,14 @@ use miaobb_native_core::domain::catalog::{
     CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudHistoryPage,
     CloudHistorySearchPage,
     CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest,
-    DanmakuSendResult, DynamicArticleDetail, DynamicFeedItem, DynamicFeedPage, FeedPage,
+    DanmakuSendResult, DynamicArticleDetail, DynamicFeedItem, DynamicFeedPage, EmotePanelResult, FeedPage,
     FollowingFeedPage, FollowingUp,
     HotSearchItem, InteractResult, LiveDanmuInfo, LivePlayInfo, LiveParentArea, LiveRoomDetail, LiveRoomsPage,
     MessagesPage, MessagesUnread, PgcFollowPage, PgcTimelineResult, RelationTag, ResolvedShortLink, SearchLiveRoomsPage, SearchPage, SearchPgcPage,
     SearchUsersPage,
     SpaceCollectionArchivesPage, SpaceCollectionsPage, SpaceFavoriteFoldersPage, SpaceProfile,
     SpaceRelationsPage, SpaceVideosPage, SubtitleCue, SubtitleTracksPage, VideoChaptersPage,
-    VideoCloudProgress, VideoDetail, VideoShotData, VideoSummary, VideoTag, WatchLaterPage, WeeklySeriesIssue,
+    VideoAiSummary, VideoCloudProgress, VideoDetail, VideoShotData, VideoSummary, VideoTag, WatchLaterPage, WeeklySeriesIssue,
 };
 use miaobb_native_core::infrastructure::bilibili::{
     BilibiliClient, BilibiliError, LoginPollState, QrLogin, ResolvedPlayUrl, parse_pgc_season_id,
@@ -299,6 +299,27 @@ pub trait SourceAdapter: Send + Sync {
         Ok(PgcTimelineResult {
             timeline_type,
             days: Vec::new(),
+        })
+    }
+    async fn video_ai_summary(
+        &self,
+        _bvid: &str,
+        _cid: u64,
+        _up_mid: Option<&str>,
+    ) -> Result<VideoAiSummary, SourceError> {
+        Ok(VideoAiSummary {
+            status: "empty".into(),
+            summary: String::new(),
+            outline: Vec::new(),
+        })
+    }
+    async fn comments_emote_panel(
+        &self,
+        business: &str,
+    ) -> Result<EmotePanelResult, SourceError> {
+        Ok(EmotePanelResult {
+            business: business.to_owned(),
+            packages: Vec::new(),
         })
     }
     async fn search_pgc(
@@ -1300,6 +1321,22 @@ impl SourceAdapter for BilibiliSource {
             .client
             .pgc_timeline(timeline_type, before, after, force_refresh)
             .await?)
+    }
+
+    async fn video_ai_summary(
+        &self,
+        bvid: &str,
+        cid: u64,
+        up_mid: Option<&str>,
+    ) -> Result<VideoAiSummary, SourceError> {
+        Ok(self.client.video_ai_summary(bvid, cid, up_mid).await?)
+    }
+
+    async fn comments_emote_panel(
+        &self,
+        business: &str,
+    ) -> Result<EmotePanelResult, SourceError> {
+        Ok(self.client.comments_emote_panel(business).await?)
     }
 
     async fn search_pgc(

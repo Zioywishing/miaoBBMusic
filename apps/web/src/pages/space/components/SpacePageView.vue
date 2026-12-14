@@ -1025,11 +1025,11 @@ const infinite = useInfiniteScroll({
   border-color: var(--border-strong, var(--focus));
   background: var(--surface-1, var(--surface));
 }
-:global(:root[data-appearance="dark"]) .space-search:focus-within {
+:root[data-appearance="dark"] .space-search:focus-within {
   background: var(--surface-3, #272932);
 }
 @media (prefers-color-scheme: dark) {
-  :global(:root[data-appearance="system"]) .space-search:focus-within {
+  :root[data-appearance="system"] .space-search:focus-within {
     background: var(--surface-3, #272932);
   }
 }

@@ -969,15 +969,15 @@ onBeforeUnmount(() => {
   box-shadow: var(--shadow-sm);
 }
 
-:global(:root[data-appearance="dark"]) .sub-tab.active,
-:global(.plugin-panel) .sub-tab.active {
+:root[data-appearance="dark"] .sub-tab.active,
+.plugin-panel .sub-tab.active {
   background: var(--surface-3);
   border-color: var(--border-strong);
   box-shadow: none;
 }
 
 @media (prefers-color-scheme: dark) {
-  :global(:root[data-appearance="system"]) .sub-tab.active {
+  :root[data-appearance="system"] .sub-tab.active {
     background: var(--surface-3);
     border-color: var(--border-strong);
     box-shadow: none;

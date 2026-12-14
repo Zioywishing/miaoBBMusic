@@ -718,18 +718,18 @@ function onFollowingClick() {
   box-shadow: var(--shadow-sm);
 }
 
-:global(:root[data-appearance="dark"]) .top-nav {
+:root[data-appearance="dark"] .top-nav {
   background: var(--surface-1, #16171C);
 }
-:global(:root[data-appearance="dark"]) .top-nav a.router-link-active {
+:root[data-appearance="dark"] .top-nav a.router-link-active {
   background: var(--surface-2, #1F2128);
   box-shadow: inset 0 0 0 1px var(--border-subtle);
 }
 @media (prefers-color-scheme: dark) {
-  :global(:root[data-appearance="system"]) .top-nav {
+  :root[data-appearance="system"] .top-nav {
     background: var(--surface-1, #16171C);
   }
-  :global(:root[data-appearance="system"]) .top-nav a.router-link-active {
+  :root[data-appearance="system"] .top-nav a.router-link-active {
     background: var(--surface-2, #1F2128);
     box-shadow: inset 0 0 0 1px var(--border-subtle);
   }

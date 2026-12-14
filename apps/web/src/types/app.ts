@@ -503,3 +503,22 @@ export interface SpaceCollectionArchivesPage {
   total: number
   hasMore: boolean
 }
+
+export type VideoAiSummaryStatus = 'available' | 'empty' | 'unsupported'
+
+export interface AiSummaryPartOutline {
+  timestamp: number
+  content: string
+}
+
+export interface AiSummaryOutline {
+  title: string
+  timestamp: number
+  partOutline: AiSummaryPartOutline[]
+}
+
+export interface VideoAiSummary {
+  status: VideoAiSummaryStatus
+  summary: string
+  outline: AiSummaryOutline[]
+}

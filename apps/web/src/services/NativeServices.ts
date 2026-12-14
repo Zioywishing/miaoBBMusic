@@ -20,6 +20,10 @@ import type {
   DynamicLiveCardDto,
   DynamicOriginItemDto,
   DynamicPgcCardDto,
+  EmoteBusinessDto,
+  EmoteItemDto,
+  EmotePackageDto,
+  EmotePanelResultDto,
   EnrichedSearchPageDto,
   FollowingUpDto,
   FollowingVideoItemDto,
@@ -56,6 +60,7 @@ import type {
   SpaceProfileDto,
   SpaceRelationUserDto,
   StoredLocalLyricsDto,
+  VideoAiSummaryDto,
   VideoChapterDto,
   VideoDetailDto,
   VideoShotDataDto,
@@ -114,6 +119,8 @@ import {
   type SpaceCollectionsPage,
   type SpaceCollectionSummary,
   type ThemeMode,
+  type VideoAiSummary,
+  type VideoAiSummaryStatus,
   type VideoCardModel,
   type VideoDetailModel,
   type VideoInteractInput,
@@ -150,6 +157,10 @@ import type {
   CommentSort,
   CommentTargetInput,
   CommentsPageModel,
+  EmoteBusiness,
+  EmoteItem,
+  EmotePackage,
+  EmotePanelResult,
 } from '@/types/comments'
 import {
   DEFAULT_DANMAKU_SETTINGS,
@@ -1139,6 +1150,54 @@ function mapPgcTimelineEpisode(dto: PgcTimelineEpisodeDto): PgcTimelineEpisode {
   }
 }
 
+function mapVideoAiSummary(dto: VideoAiSummaryDto | null | undefined): VideoAiSummary {
+  const rawStatus = dto?.status
+  const status: VideoAiSummaryStatus =
+    rawStatus === 'available' || rawStatus === 'unsupported' ? rawStatus : 'empty'
+  return {
+    status,
+    summary: typeof dto?.summary === 'string' ? dto.summary : '',
+    outline: (dto?.outline ?? []).map((sec) => ({
+      title: sec.title ?? '',
+      timestamp: Math.max(0, Number(sec.timestamp) || 0),
+      partOutline: (sec.partOutline ?? []).map((pt) => ({
+        timestamp: Math.max(0, Number(pt.timestamp) || 0),
+        content: pt.content ?? '',
+      })),
+    })),
+  }
+}
+
+function mapEmotePanelItem(dto: EmoteItemDto): EmoteItem {
+  const url = typeof dto.url === 'string' && dto.url.trim().length > 0 ? dto.url.trim() : null
+  return {
+    id: Math.max(0, Number(dto.id) || 0),
+    text: dto.text ?? '',
+    url,
+    size: dto.size === 2 ? 2 : 1,
+    isText: Boolean(dto.isText || !url),
+  }
+}
+
+function mapEmotePackage(dto: EmotePackageDto): EmotePackage {
+  const iconUrl = typeof dto.iconUrl === 'string' && dto.iconUrl.trim().length > 0 ? dto.iconUrl.trim() : null
+  return {
+    id: Math.max(0, Number(dto.id) || 0),
+    name: dto.name ?? '',
+    iconUrl,
+    packageType: Math.max(0, Number(dto.packageType) || 0),
+    emotes: (dto.emotes ?? []).map(mapEmotePanelItem),
+  }
+}
+
+function mapEmotePanel(dto: EmotePanelResultDto | null | undefined): EmotePanelResult {
+  const business: EmoteBusiness = dto?.business === 'dynamic' ? 'dynamic' : 'reply'
+  return {
+    business,
+    packages: (dto?.packages ?? []).map(mapEmotePackage),
+  }
+}
+
 function mapPgcTimelineDay(dto: PgcTimelineDayDto): PgcTimelineDay {
   const dow = Math.min(7, Math.max(1, Math.floor(Number(dto.dayOfWeek) || 1)))
   return {
@@ -1779,6 +1838,14 @@ export class NativeServices {
           finished: Boolean(dto.progress.finished),
         }
       }),
+    aiSummary: (input: {
+      videoId?: string
+      bvid?: string
+      cid?: number | string
+      partId?: string
+      upMid?: string
+    }): Promise<VideoAiSummary> =>
+      this.#call(async () => mapVideoAiSummary(await this.#transport.request('video.aiSummary', input))),
   }
 
   readonly cloudFavorites = {
@@ -1959,6 +2026,14 @@ export class NativeServices {
       }),
     delete: (params: CommentTargetInput & { rpid: number }): Promise<{ aid: number; rpid: number; deleted: boolean; oidStr?: string; replyType?: number }> =>
       this.#call(() => this.#transport.request('comments.delete', params)),
+    emotePanel: (input?: EmoteBusiness | { business?: EmoteBusiness }): Promise<EmotePanelResult> =>
+      this.#call(async () => {
+        const business: EmoteBusinessDto =
+          typeof input === 'string'
+            ? (input === 'dynamic' ? 'dynamic' : 'reply')
+            : (input?.business === 'dynamic' ? 'dynamic' : 'reply')
+        return mapEmotePanel(await this.#transport.request('comments.emotePanel', { business }))
+      }),
   }
 
   readonly following = {

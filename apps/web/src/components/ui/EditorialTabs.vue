@@ -194,25 +194,25 @@ function onKeydown(event: KeyboardEvent, index: number) {
   box-shadow: var(--shadow-sm);
 }
 
-:global(:root[data-appearance="dark"]) .editorial-tabs.is-pill .editorial-tab.is-active {
+:root[data-appearance="dark"] .editorial-tabs.is-pill .editorial-tab.is-active {
   background: var(--surface-2);
   border-color: var(--border-subtle);
   box-shadow: none;
 }
 
-:global(:root[data-appearance="dark"]) .editorial-tabs.is-pill.is-stretch .editorial-tab.is-active {
+:root[data-appearance="dark"] .editorial-tabs.is-pill.is-stretch .editorial-tab.is-active {
   background: var(--surface-3);
   border-color: var(--border-strong);
 }
 
 @media (prefers-color-scheme: dark) {
-  :global(:root[data-appearance="system"]) .editorial-tabs.is-pill .editorial-tab.is-active {
+  :root[data-appearance="system"] .editorial-tabs.is-pill .editorial-tab.is-active {
     background: var(--surface-2);
     border-color: var(--border-subtle);
     box-shadow: none;
   }
 
-  :global(:root[data-appearance="system"]) .editorial-tabs.is-pill.is-stretch .editorial-tab.is-active {
+  :root[data-appearance="system"] .editorial-tabs.is-pill.is-stretch .editorial-tab.is-active {
     background: var(--surface-3);
     border-color: var(--border-strong);
   }

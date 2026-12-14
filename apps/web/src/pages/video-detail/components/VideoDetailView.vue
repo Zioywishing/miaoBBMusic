@@ -17,7 +17,13 @@ import FavoritePickerDialog from '@/components/video/FavoritePickerDialog.vue'
 import RelatedVideosList from '@/components/video/RelatedVideosList.vue'
 import VideoInteractBar from '@/components/video/VideoInteractBar.vue'
 import WatchQueuePanel from '@/components/video/WatchQueuePanel.vue'
-import type { FavoriteFolderOption, VideoDetailErrorKind, VideoDetailViewModel } from '@/pages/video-detail/types'
+import VideoAiSummaryPanel from '@/pages/video-detail/components/VideoAiSummaryPanel.vue'
+import type {
+  FavoriteFolderOption,
+  VideoAiSummaryState,
+  VideoDetailErrorKind,
+  VideoDetailViewModel,
+} from '@/pages/video-detail/types'
 import { useBlocklistStore } from '@/stores/blocklist'
 import { useCommentsStore } from '@/stores/comments'
 import type { MediaPreview } from '@/stores/media'
@@ -62,6 +68,7 @@ const props = withDefaults(
     activePartId?: string
     focusRpid?: number | null
     focusRootRpid?: number | null
+    aiSummary?: VideoAiSummaryState | null
   }>(),
   {
     preview: null,
@@ -83,6 +90,7 @@ const props = withDefaults(
     activePartId: '',
     focusRpid: null,
     focusRootRpid: null,
+    aiSummary: null,
   },
 )
 
@@ -112,6 +120,8 @@ const emit = defineEmits<{
   relationChange: [relation: VideoRelationModel, stats: VideoStatsModel | null]
   pgcFollowChange: [following: boolean]
   clearFocusComment: []
+  toggleAiSummary: [open: boolean]
+  retryAiSummary: []
 }>()
 
 const blocklistStore = useBlocklistStore()
@@ -808,6 +818,16 @@ function handleTimestampSeek(ms: number) {
               </div>
             </div>
           </UiAccordion>
+          <VideoAiSummaryPanel
+            v-if="status !== 'loading' && aiSummary?.visible"
+            :open="aiSummary.open"
+            :status="aiSummary.status"
+            :data="aiSummary.data"
+            :error-message="aiSummary.errorMessage"
+            @toggle="emit('toggleAiSummary', $event)"
+            @retry="emit('retryAiSummary')"
+            @seek="handleTimestampSeek"
+          />
         </template>
 
         <div v-else class="mobile-tabs">
@@ -889,6 +909,17 @@ function handleTimestampSeek(ms: number) {
                 </div>
               </div>
             </UiAccordion>
+
+            <VideoAiSummaryPanel
+              v-if="status !== 'loading' && aiSummary?.visible"
+              :open="aiSummary.open"
+              :status="aiSummary.status"
+              :data="aiSummary.data"
+              :error-message="aiSummary.errorMessage"
+              @toggle="emit('toggleAiSummary', $event)"
+              @retry="emit('retryAiSummary')"
+              @seek="handleTimestampSeek"
+            />
 
             <RelatedVideosList
               v-if="showRelated"
@@ -1697,6 +1728,11 @@ function handleTimestampSeek(ms: number) {
   line-height: 1.5;
   white-space: normal;
   overflow-wrap: anywhere;
+}
+
+.description :deep(.ui-accordion-trigger:hover) {
+  background: transparent;
+  color: var(--ink);
 }
 
 .description :deep(.ui-accordion-trigger::after) {

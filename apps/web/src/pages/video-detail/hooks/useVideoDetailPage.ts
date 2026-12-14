@@ -4,6 +4,7 @@ import {
   AppError,
   type FavoriteTreeNode,
   type PgcMeta,
+  type VideoAiSummary,
   type VideoCardModel,
   type VideoDetailModel,
   type VideoPartModel,
@@ -13,6 +14,8 @@ import {
 } from '@/types/app'
 import type {
   FavoriteFolderOption,
+  VideoAiSummaryPanelStatus,
+  VideoAiSummaryState,
   VideoDetailErrorKind,
   VideoDetailViewModel,
 } from '@/pages/video-detail/types'
@@ -25,6 +28,7 @@ import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { useSubtitlesStore } from '@/stores/subtitles'
 import type { CloudResumeHint, VideoCloudProgress } from '@/types/history'
+import { humanizeAppError } from '@/utils/errorMessage'
 import { normalizeHistoryTimestampMs } from '@/utils/historyGroups'
 
 const RESUME_MIN_MS = 5_000
@@ -86,6 +90,11 @@ export function useVideoDetailPage(
   const cloudProgress = ref<VideoCloudProgress | null>(null)
   const cloudProgressVideoId = ref<string | null>(null)
   const resumeToast = ref('')
+  const aiSummaryOpen = ref(false)
+  const aiSummaryStatus = ref<VideoAiSummaryPanelStatus>('idle')
+  const aiSummaryData = ref<VideoAiSummary | null>(null)
+  const aiSummaryError = ref<string | null>(null)
+  const aiSummaryKey = ref('')
 
   let loadIntent = 0
   let relatedIntent = 0
@@ -93,6 +102,7 @@ export function useVideoDetailPage(
   let subtitlesIntent = 0
   let tagsIntent = 0
   let cloudProgressIntent = 0
+  let aiSummaryIntent = 0
   let disposed = false
   let autoplayAttempted = false
   let createdSessionId: string | null = null
@@ -212,6 +222,9 @@ export function useVideoDetailPage(
     ] as const,
     ([enabled, syncEnabled, authStatus]) => {
       if (disposed) return
+      if (authStatus !== 'authenticated') {
+        resetAiSummary()
+      }
       if (!syncEnabled || authStatus !== 'authenticated') {
         cancelCloudProgressRequest()
         cloudProgress.value = null
@@ -631,6 +644,7 @@ export function useVideoDetailPage(
     status.value = 'loading'
     tagsIntent++
     tags.value = tagsByVideo.get(id) ?? []
+    resetAiSummary()
     if (dismissedResumeVideoId.value !== null && dismissedResumeVideoId.value !== id) {
       dismissedResumeVideoId.value = null
     }
@@ -900,11 +914,32 @@ export function useVideoDetailPage(
 
   async function seekTo(ms: number) {
     const targetMs = Math.max(0, Math.floor(ms))
-    dismissedResumeVideoId.value = toValue(videoId)
+    const id = toValue(videoId)
+    dismissedResumeVideoId.value = id
+    const parts = detail.value?.parts ?? []
+    const targetPartId =
+      (playerStore.session?.videoId === id
+        ? playerStore.session.partId
+        : (playPending.value || resolveTargetPart(parts)?.partId || parts[0]?.partId || '')) ||
+      parts[0]?.partId ||
+      ''
+    const needsReopen =
+      Boolean(playError.value) ||
+      Boolean(playerStore.playbackError) ||
+      Boolean(playPending.value) ||
+      Boolean(playerStore.opening) ||
+      (playerStore.session !== null && playerStore.session.videoId !== id) ||
+      (playbackStarted.value && playerStore.session?.videoId !== id)
+    if (needsReopen && targetPartId) {
+      await play(targetPartId, targetMs)
+      return
+    }
     try {
       await services.player.seek(targetMs)
     } catch {
-      // Player might not be attached yet; ignore cleanly.
+      if (targetPartId) {
+        await play(targetPartId, targetMs)
+      }
     }
   }
 
@@ -980,6 +1015,141 @@ export function useVideoDetailPage(
     }
   }
 
+  function resolveActivePartId(id: string, parts: VideoPartModel[]): string {
+    const preferredPart = resolveTargetPart(parts)
+    return playerStore.session?.videoId === id
+      ? playerStore.session.partId
+      : (playPending.value || preferredPart?.partId || parts[0]?.partId || '')
+  }
+
+  const activePartIdRef = computed(() => {
+    const id = toValue(videoId)
+    const parts: VideoPartModel[] = detail.value?.parts ?? []
+    return resolveActivePartId(id, parts)
+  })
+
+  function canShowAiSummary(id: string, currentDetail: VideoDetailModel | null, partId: string): boolean {
+    if (authStore.status !== 'authenticated') return false
+    if (!currentDetail || currentDetail.pgc) return false
+    const trimmedId = id.trim()
+    if (!trimmedId || /^(?:ep|ss)\d+$/i.test(trimmedId)) return false
+    const bvid = (currentDetail.bvid || '').trim()
+    if (!bvid) return false
+    return Boolean(partId.trim())
+  }
+
+  function resetAiSummary() {
+    aiSummaryIntent += 1
+    aiSummaryOpen.value = false
+    aiSummaryStatus.value = 'idle'
+    aiSummaryData.value = null
+    aiSummaryError.value = null
+    aiSummaryKey.value = ''
+  }
+
+  watch(
+    () => `${toValue(videoId)}::${activePartIdRef.value}`,
+    (nextKey, prevKey) => {
+      if (prevKey !== undefined && nextKey !== prevKey) {
+        resetAiSummary()
+      }
+    },
+  )
+
+  async function loadAiSummary(force = false) {
+    const id = toValue(videoId)
+    const currentDetail = detail.value
+    const partId = activePartIdRef.value
+    if (!canShowAiSummary(id, currentDetail, partId) || !currentDetail) return
+    if (typeof services.catalog?.aiSummary !== 'function') {
+      aiSummaryStatus.value = 'unsupported'
+      aiSummaryData.value = null
+      aiSummaryError.value = null
+      return
+    }
+    const key = `${id}::${partId}`
+    if (
+      !force &&
+      aiSummaryKey.value === key &&
+      (aiSummaryStatus.value === 'loading' ||
+        aiSummaryStatus.value === 'available' ||
+        aiSummaryStatus.value === 'empty' ||
+        aiSummaryStatus.value === 'unsupported')
+    ) {
+      return
+    }
+    const intent = ++aiSummaryIntent
+    aiSummaryKey.value = key
+    aiSummaryStatus.value = 'loading'
+    aiSummaryError.value = null
+
+    const trimmedPart = partId.trim()
+    const numericCid = /^\d+$/.test(trimmedPart) ? Number(trimmedPart) : undefined
+
+    try {
+      const result = await services.catalog.aiSummary({
+        bvid: currentDetail.bvid || undefined,
+        videoId: currentDetail.videoId,
+        ...(numericCid && numericCid > 0 ? { cid: numericCid } : {}),
+        partId: trimmedPart || undefined,
+        upMid: currentDetail.authorId || undefined,
+      })
+      if (
+        disposed ||
+        intent !== aiSummaryIntent ||
+        id !== toValue(videoId) ||
+        activePartIdRef.value !== partId
+      ) {
+        return
+      }
+      aiSummaryData.value = result
+      aiSummaryError.value = null
+      if (
+        result.status === 'available' &&
+        (result.summary.trim().length > 0 || result.outline.length > 0)
+      ) {
+        aiSummaryStatus.value = 'available'
+      } else if (result.status === 'unsupported') {
+        aiSummaryStatus.value = 'unsupported'
+      } else {
+        aiSummaryStatus.value = 'empty'
+      }
+    } catch (caught) {
+      if (
+        disposed ||
+        intent !== aiSummaryIntent ||
+        id !== toValue(videoId) ||
+        activePartIdRef.value !== partId
+      ) {
+        return
+      }
+      aiSummaryData.value = null
+      aiSummaryStatus.value = 'error'
+      aiSummaryError.value = humanizeAppError(caught, 'AI 视频总结加载失败，请稍后重试。')
+    }
+  }
+
+  function toggleAiSummary(nextOpen: boolean) {
+    const id = toValue(videoId)
+    const partId = activePartIdRef.value
+    if (!canShowAiSummary(id, detail.value, partId)) {
+      aiSummaryOpen.value = false
+      return
+    }
+    aiSummaryOpen.value = Boolean(nextOpen)
+    if (aiSummaryOpen.value) {
+      void loadAiSummary(false)
+    }
+  }
+
+  function retryAiSummary() {
+    const id = toValue(videoId)
+    const partId = activePartIdRef.value
+    if (!canShowAiSummary(id, detail.value, partId)) return
+    aiSummaryOpen.value = true
+    void loadAiSummary(true)
+  }
+
   return {
     vm: computed(() => {
       const id = toValue(videoId)
@@ -1044,6 +1214,13 @@ export function useVideoDetailPage(
         resumeLabel,
         resumeToast: resumeToast.value,
         activePartId,
+        aiSummary: {
+          visible: canShowAiSummary(id, detail.value, activePartId),
+          open: aiSummaryOpen.value,
+          status: aiSummaryStatus.value,
+          data: aiSummaryData.value,
+          errorMessage: aiSummaryError.value,
+        } satisfies VideoAiSummaryState,
       }
     }),
     actions: {
@@ -1082,6 +1259,8 @@ export function useVideoDetailPage(
       dismissResume,
       syncRelation,
       syncPgcFollow,
+      toggleAiSummary,
+      retryAiSummary,
     },
   }
 }

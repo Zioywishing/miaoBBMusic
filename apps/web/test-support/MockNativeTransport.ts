@@ -26,6 +26,8 @@ import type {
   PgcTimelineDayDto,
   PgcTimelineEpisodeDto,
   RelationTagDto,
+  EmotePackageDto,
+  VideoAiSummaryDto,
   VideoCloudProgressDto,
   PracticeBookmarkDto,
   ResolvedShortLinkDto,
@@ -429,6 +431,7 @@ export class MockNativeTransport implements NativeTransport {
   readonly #comments = new Map<string, CommentItemDto[]>()
   readonly #likedCommentKeys = new Map<string, boolean>()
   readonly #pgcTimelineFetches = new Map<number, number>()
+  readonly #aiSummaries = new Map<string, VideoAiSummaryDto>()
   readonly #sentDanmaku = new Map<number, DanmakuItemDto[]>()
   readonly #cloudFolders: MockCloudFolderState[] = [
     {
@@ -928,6 +931,8 @@ export class MockNativeTransport implements NativeTransport {
         return this.#commentsLike(payload as NativeMethodMap['comments.like']['request']) as NativeMethodMap[M]['response']
       case 'comments.delete':
         return this.#commentsDelete(payload as NativeMethodMap['comments.delete']['request']) as NativeMethodMap[M]['response']
+      case 'comments.emotePanel':
+        return this.#commentsEmotePanel(payload as NativeMethodMap['comments.emotePanel']['request']) as NativeMethodMap[M]['response']
       case 'following.feed':
         return this.#followingFeed(payload as NativeMethodMap['following.feed']['request']) as NativeMethodMap[M]['response']
       case 'following.portal':
@@ -991,6 +996,8 @@ export class MockNativeTransport implements NativeTransport {
         return this.#videoChapters(payload as NativeMethodMap['video.chapters']['request']) as NativeMethodMap[M]['response']
       case 'video.cloudProgress':
         return this.#videoCloudProgress(payload as NativeMethodMap['video.cloudProgress']['request']) as NativeMethodMap[M]['response']
+      case 'video.aiSummary':
+        return this.#videoAiSummary(payload as NativeMethodMap['video.aiSummary']['request']) as NativeMethodMap[M]['response']
       case 'video.videoshot':
         return this.#videoVideoshot(payload as NativeMethodMap['video.videoshot']['request']) as NativeMethodMap[M]['response']
       case 'video.tags':
@@ -1938,6 +1945,101 @@ export class MockNativeTransport implements NativeTransport {
     if (!key) return { progress: null }
     const saved = this.#cloudProgress.get(key)
     return { progress: saved ? { ...saved } : null }
+  }
+
+  setAiSummary(bvid: string, summary: VideoAiSummaryDto | null): void {
+    const key = bvid.trim()
+    if (!key) return
+    if (summary) {
+      this.#aiSummaries.set(key, clone(summary))
+    } else {
+      this.#aiSummaries.delete(key)
+    }
+  }
+
+  #videoAiSummary(payload: NativeMethodMap['video.aiSummary']['request']): NativeMethodMap['video.aiSummary']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const key = (payload.bvid ?? payload.videoId ?? '').trim()
+    if (!key || /^ep\d+$/i.test(key) || /^ss\d+$/i.test(key)) {
+      throw hybridError('INVALID_INPUT', 'validation', false)
+    }
+    const injected = this.#aiSummaries.get(key)
+    if (injected) return clone(injected)
+    if (key === 'BV1EMPTY00001' || key === 'video-empty') {
+      return { status: 'empty', summary: '', outline: [] }
+    }
+    if (key === 'BV1UNSUP00001' || key === 'video-unsupported') {
+      return { status: 'unsupported', summary: '', outline: [] }
+    }
+    return {
+      status: 'available',
+      summary: '本视频演示了不插电现场编曲的层次构建，涵盖木吉他分解和弦铺底、贝斯律动切入与副歌情绪推进。',
+      outline: [
+        {
+          title: '前奏与器乐铺陈',
+          timestamp: 18,
+          partOutline: [
+            { timestamp: 18, content: '原声吉他清音扫弦引入主旋律' },
+            { timestamp: 64, content: '贝斯与轻打击乐加入建立稳定节拍' },
+          ],
+        },
+        {
+          title: '副歌爆发与收尾设计',
+          timestamp: 128,
+          partOutline: [
+            { timestamp: 128, content: '全乐队合奏推向副歌高潮' },
+          ],
+        },
+      ],
+    }
+  }
+
+  #commentsEmotePanel(payload: NativeMethodMap['comments.emotePanel']['request']): NativeMethodMap['comments.emotePanel']['response'] {
+    const raw = (payload?.business ?? 'reply').trim()
+    const business = raw === '' ? 'reply' : raw
+    if (business !== 'reply' && business !== 'dynamic') {
+      throw hybridError('INVALID_INPUT', 'validation', false)
+    }
+    const packages: EmotePackageDto[] = [
+      {
+        id: 1,
+        name: '小黄脸',
+        iconUrl: MOCK_DOGE_EMOTE,
+        packageType: 1,
+        emotes: [
+          { id: 101, text: '[doge]', url: MOCK_DOGE_EMOTE, size: 1, isText: false },
+          { id: 102, text: '[妙啊]', url: MOCK_DOGE_EMOTE, size: 1, isText: false },
+          { id: 103, text: '[笑哭]', url: MOCK_DOGE_EMOTE, size: 1, isText: false },
+          { id: 104, text: '[鼓掌]', url: MOCK_DOGE_EMOTE, size: 1, isText: false },
+          { id: 105, text: '[星星眼]', url: MOCK_DOGE_EMOTE, size: 1, isText: false },
+        ],
+      },
+      {
+        id: 2,
+        name: '热词系列',
+        iconUrl: MOCK_LARGE_EMOTE,
+        packageType: 2,
+        emotes: [
+          { id: 201, text: '[热词系列_妙啊]', url: MOCK_LARGE_EMOTE, size: 2, isText: false },
+          { id: 202, text: '[热词系列_好家伙]', url: MOCK_LARGE_EMOTE, size: 2, isText: false },
+        ],
+      },
+      {
+        id: 4,
+        name: '颜文字',
+        iconUrl: null,
+        packageType: 4,
+        emotes: [
+          { id: 2185, text: '( ゜- ゜)つロ', url: null, size: 1, isText: true },
+          { id: 2186, text: '(⌒▽⌒)', url: null, size: 1, isText: true },
+          { id: 2187, text: '(￣▽￣)~*', url: null, size: 1, isText: true },
+          { id: 2188, text: '(=・ω・=)', url: null, size: 1, isText: true },
+        ],
+      },
+    ]
+    return { business, packages }
   }
 
   #relationTagsList(): NativeMethodMap['relation.tags']['response'] {
