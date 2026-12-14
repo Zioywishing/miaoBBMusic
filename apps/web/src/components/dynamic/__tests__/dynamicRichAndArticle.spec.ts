@@ -477,12 +477,15 @@ describe('Sprint 19 Pillar 2: Dynamic Rich Attachments, Full-Text Article Drawer
       })
       await nextTick()
 
-      // Single portrait image (1:2) preserves natural dimensions & aspect ratio (not forced 1:1)
+      // Single portrait image (1:2) reserves exact bounded width + aspect ratio before lazy decode (UXB-12, R2-S2-06)
       const grid = wrapper.get('[data-testid="dynamic-image-grid"]')
       expect(grid.classes()).toContain('is-single')
+      const thumbBtn = wrapper.get('[data-testid="dynamic-image-thumb"]')
+      expect(thumbBtn.attributes('style')).toContain('width: 10rem')
       const img = wrapper.get('[data-testid="dynamic-image-thumb"] img')
       expect(img.attributes('width')).toBe('500')
       expect(img.attributes('height')).toBe('1000')
+      expect(img.attributes('style')).toContain('width: 100%')
       expect(img.attributes('style')).toContain('aspect-ratio: 0.5')
 
       // Desktop wide layout: >220 chars fits in 4 lines -> scrollHeight === clientHeight -> NO 展开全文 no-op button
@@ -522,5 +525,88 @@ describe('Sprint 19 Pillar 2: Dynamic Rich Attachments, Full-Text Article Drawer
         vi.unstubAllGlobals()
       }
     }
+  })
+
+  it('reserves exact bounded box dimensions on single portrait, landscape, small, and forwarded images before decode (R2-S2-06)', async () => {
+    const makeSingleImageItem = (
+      id: string,
+      image: { url: string; width: number; height: number },
+    ): DynamicFeedItem => ({
+      id,
+      kind: 'draw',
+      authorMid: '10001',
+      authorName: '声场实验室',
+      authorAvatarUrl: '',
+      pubTs: 1_710_000_000,
+      pubTimeLabel: '刚刚',
+      text: '单图测试',
+      emotes: {},
+      images: [image],
+      video: null,
+      live: null,
+      pgc: null,
+      hasFullArticle: false,
+      title: null,
+      orig: null,
+      commentIdStr: id,
+      commentType: 11,
+      likeCount: 1,
+      commentCount: 0,
+      forwardCount: 0,
+      liked: false,
+    })
+
+    // 600x1200 portrait -> height-capped at 20rem => width 10rem, ratio 0.5 (160x320)
+    const portrait = mount(DynamicFeedCard, {
+      props: { item: makeSingleImageItem('dyn-p', { url: 'https://example.com/p.jpg', width: 600, height: 1200 }) },
+    })
+    expect(portrait.get('[data-testid="dynamic-image-thumb"]').attributes('style')).toContain('width: 10rem')
+    expect(portrait.get('[data-testid="dynamic-image-thumb"] img').attributes('style')).toContain('aspect-ratio: 0.5')
+    portrait.unmount()
+
+    // 1920x1080 landscape -> width-capped at 22rem, ratio 1.7778
+    const landscape = mount(DynamicFeedCard, {
+      props: { item: makeSingleImageItem('dyn-l', { url: 'https://example.com/l.jpg', width: 1920, height: 1080 }) },
+    })
+    expect(landscape.get('[data-testid="dynamic-image-thumb"]').attributes('style')).toContain('width: 22rem')
+    expect(landscape.get('[data-testid="dynamic-image-thumb"] img').attributes('style')).toContain('aspect-ratio: 1.7778')
+    landscape.unmount()
+
+    // 200x150 small image -> preserved at natural 12.5rem without upscaling
+    const small = mount(DynamicFeedCard, {
+      props: { item: makeSingleImageItem('dyn-s', { url: 'https://example.com/s.jpg', width: 200, height: 150 }) },
+    })
+    expect(small.get('[data-testid="dynamic-image-thumb"]').attributes('style')).toContain('width: 12.5rem')
+    expect(small.get('[data-testid="dynamic-image-thumb"] img').attributes('style')).toContain('aspect-ratio: 1.3333')
+    small.unmount()
+
+    // Forwarded card single portrait image also reserves bounded box
+    const forward = mount(DynamicFeedCard, {
+      props: {
+        item: {
+          ...makeSingleImageItem('dyn-f', { url: 'https://example.com/ignored.jpg', width: 0, height: 0 }),
+          kind: 'forward',
+          images: [],
+          orig: {
+            id: 'orig-1',
+            kind: 'draw',
+            authorMid: '10002',
+            authorName: '原作者',
+            text: '原动态',
+            emotes: {},
+            video: null,
+            images: [{ url: 'https://example.com/orig-p.jpg', width: 600, height: 1200 }],
+            live: null,
+            pgc: null,
+            hasFullArticle: false,
+            deleted: false,
+            deletedReason: null,
+          },
+        },
+      },
+    })
+    expect(forward.get('.image-grid.is-orig .grid-image-btn').attributes('style')).toContain('width: 10rem')
+    expect(forward.get('.image-grid.is-orig .grid-image').attributes('style')).toContain('aspect-ratio: 0.5')
+    forward.unmount()
   })
 })

@@ -80,7 +80,11 @@ const mobileOptinCount = computed(
 
 // On narrow phone bottom-nav mode, fold >= 2 optional topbar entries into a single
 // popover trigger so .utilities never exceeds 3 buttons ([更多] + [头像] + [设置]).
-const collapseMobileOptins = computed(() => mobileOptinCount.value >= 2)
+// In classic top-nav mode (mobileNavPosition === 'top'), .top-nav shares the single
+// topbar row with .utilities on phones, so fold opt-ins whenever >= 1 is enabled.
+const collapseMobileOptins = computed(() =>
+  props.mobileNavPosition === 'top' ? mobileOptinCount.value >= 1 : mobileOptinCount.value >= 2,
+)
 
 const isMobileOptinRoute = computed(
   () =>
@@ -311,6 +315,8 @@ function onFollowingClick() {
           :class="{
             'is-overflow-left': topNavOverflowLeft,
             'is-overflow-right': topNavOverflowRight,
+            'has-left-fade': topNavOverflowLeft,
+            'has-right-fade': topNavOverflowRight,
           }"
           aria-label="主导航"
           data-scroll-surface="x"
@@ -691,15 +697,18 @@ function onFollowingClick() {
   scrollbar-width: none;
 }
 .top-nav::-webkit-scrollbar { display: none; }
-.top-nav.is-overflow-right {
+.top-nav.is-overflow-right,
+.top-nav.has-right-fade {
   -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 1.5rem), transparent 100%);
   mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 1.5rem), transparent 100%);
 }
-.top-nav.is-overflow-left {
+.top-nav.is-overflow-left,
+.top-nav.has-left-fade {
   -webkit-mask-image: linear-gradient(to right, transparent 0, #000 1.5rem, #000 100%);
   mask-image: linear-gradient(to right, transparent 0, #000 1.5rem, #000 100%);
 }
-.top-nav.is-overflow-left.is-overflow-right {
+.top-nav.is-overflow-left.is-overflow-right,
+.top-nav.has-left-fade.has-right-fade {
   -webkit-mask-image: linear-gradient(to right, transparent 0, #000 1.25rem, #000 calc(100% - 1.25rem), transparent 100%);
   mask-image: linear-gradient(to right, transparent 0, #000 1.25rem, #000 calc(100% - 1.25rem), transparent 100%);
 }
@@ -1034,9 +1043,6 @@ function onFollowingClick() {
 
 @media (max-height: 760px) and (min-width: 751px) {
   .shell { --bar-height: 3.5rem; }
-  .shell.has-mini-player {
-    --mini-player-offset: calc(3.5rem + env(safe-area-inset-bottom, 0px));
-  }
 }
 @media (max-width: 960px) {
   .topbar-inner { padding: 0 1rem; gap: .5rem; }
@@ -1111,15 +1117,24 @@ function onFollowingClick() {
   .shell.nav-mode-top .topbar-inner { padding: 0 .65rem; gap: .35rem; }
   .shell.nav-mode-top .utilities { gap: .1rem; }
   .shell.nav-mode-top .top-nav { gap: .08rem; }
-  .shell.nav-mode-top .top-nav a { font-size: .78rem; min-width: 2rem; min-height: 2rem; padding: 0 .5rem; }
+  .shell.nav-mode-top .top-nav a { font-size: .78rem; min-width: 2rem; min-height: 2rem; padding: 0 .46rem; }
+}
+@media (max-width: 380px) {
+  .shell.nav-mode-top .topbar-inner { padding: 0 .35rem; gap: .25rem; }
+  .shell.nav-mode-top .utilities { gap: .0625rem; }
+  .shell.nav-mode-top .icon-link { width: 2.25rem; height: 2.75rem; }
+  .shell.nav-mode-top .top-nav { padding: .15rem; gap: .0625rem; }
+  .shell.nav-mode-top .top-nav a { font-size: .78rem; min-width: 0; padding: 0 .42rem; }
 }
 @media (max-width: 360px) {
   .shell.nav-mode-auto .topbar-inner,
   .shell.nav-mode-bottom .topbar-inner { padding: 0 .85rem; gap: .4rem; }
 }
 @media (max-width: 350px) {
-  .shell.nav-mode-top .topbar-inner { padding: 0 .5rem; gap: .25rem; }
-  .shell.nav-mode-top .top-nav a { font-size: .76rem; min-width: 1.9rem; padding: 0 .45rem; }
+  .shell.nav-mode-top .topbar-inner { padding: 0 .3rem; gap: .2rem; }
+  .shell.nav-mode-top .utilities { gap: 0; }
+  .shell.nav-mode-top .top-nav { padding: .125rem; gap: .05rem; }
+  .shell.nav-mode-top .top-nav a { font-size: .75rem; min-width: 0; padding: 0 .34rem; }
 }
 @media (prefers-reduced-motion: reduce) {
   .bottom-nav,

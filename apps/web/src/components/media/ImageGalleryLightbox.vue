@@ -55,6 +55,7 @@ let gestureAxis: 'none' | 'x' | 'y' | 'pan' = 'none'
 let suppressBackdropClick = false
 let keyListenerAttached = false
 let capturedReturnEl: HTMLElement | null = null
+let activeDialogEl: HTMLDialogElement | null = null
 
 const currentSrc = computed(() => validImages.value[currentIndex.value] ?? '')
 const count = computed(() => validImages.value.length)
@@ -108,22 +109,32 @@ function clampIndex(idx: number): number {
   return Math.max(0, Math.min(idx, max))
 }
 
+function isDialogStillModal(): boolean {
+  const el = dialogRef.value ?? activeDialogEl
+  return Boolean(el && el.isConnected && (el.open || el.hasAttribute('open')))
+}
+
 function restoreReturnFocus() {
   const el = capturedReturnEl
   if (!el || !el.isConnected) {
     capturedReturnEl = null
     return
   }
-  if (dialogRef.value?.isConnected && dialogRef.value.open) {
+  if (isDialogStillModal()) {
     return
   }
   capturedReturnEl = null
+  if (el.closest('[inert]')) {
+    return
+  }
   el.focus({ preventScroll: true })
 }
 
 function openDialogElement() {
   const el = dialogRef.value
-  if (!el || el.open) return
+  if (!el) return
+  activeDialogEl = el
+  if (el.open) return
   if (typeof el.showModal === 'function') {
     try {
       el.showModal()
@@ -135,18 +146,25 @@ function openDialogElement() {
   el.setAttribute('open', '')
 }
 
-function closeDialogElement() {
-  const el = dialogRef.value
+function closeDialogElement(targetEl?: Element | null) {
+  const el =
+    (targetEl instanceof HTMLDialogElement ? targetEl : null) ??
+    dialogRef.value ??
+    activeDialogEl
+  if (el && el === activeDialogEl) {
+    activeDialogEl = null
+  }
   if (!el) return
   if (typeof el.close === 'function' && el.open) {
     try {
       el.close()
-      return
     } catch {
       // Ignore close errors in test DOM
     }
   }
-  el.removeAttribute('open')
+  if (el.hasAttribute('open')) {
+    el.removeAttribute('open')
+  }
 }
 
 function requestClose(restoreFocus = true) {
@@ -159,14 +177,22 @@ function requestClose(restoreFocus = true) {
   emit('close')
   if (restoreFocus) {
     void nextTick(() => {
-      restoreReturnFocus()
+      // In real browsers, <Transition name="dialog-motion"> keeps activeDialogEl connected
+      // and modal-open during the ~160ms leave animation, so isDialogStillModal() stays true
+      // and focus restore cleanly waits for onAfterLeave(el). In test environments where
+      // <Transition> is stubbed, Vue removes the dialog immediately and @after-leave does not fire.
+      if (!isVisible.value && !isDialogStillModal()) {
+        activeDialogEl = null
+        restoreReturnFocus()
+      }
     })
   }
 }
 
-function onAfterLeave() {
+function onAfterLeave(el?: Element) {
   if (isVisible.value) return
-  closeDialogElement()
+  closeDialogElement(el)
+  activeDialogEl = null
   zoomed.value = false
   pan.value = { x: 0, y: 0 }
   resetGesture()
@@ -365,6 +391,8 @@ onDeactivated(() => {
   } else {
     detachKeyListener()
   }
+  closeDialogElement()
+  activeDialogEl = null
 })
 
 watch(
@@ -380,6 +408,7 @@ watch(
 onBeforeUnmount(() => {
   detachKeyListener()
   closeDialogElement()
+  activeDialogEl = null
   removeBackHandler()
   capturedReturnEl = null
 })

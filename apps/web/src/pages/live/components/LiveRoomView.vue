@@ -700,11 +700,7 @@ function chooseQuality(qn: number) {
               data-testid="live-brightness-dimmer"
             />
 
-            <div v-if="model.playerState === 'loading' || model.playerState === 'buffering'" class="stage-center-status">
-              <UiSpinner />
-            </div>
-
-            <div v-else-if="model.streamError" class="stage-offline-overlay" role="alert" data-testid="live-stream-error">
+            <div v-if="model.streamError" class="stage-offline-overlay" role="alert" data-testid="live-stream-error">
               <p>{{ model.streamError }}</p>
               <div class="offline-actions">
                 <button
@@ -725,6 +721,10 @@ function chooseQuality(qn: number) {
                   刷新流
                 </button>
               </div>
+            </div>
+
+            <div v-else-if="model.playerState === 'loading' || model.playerState === 'buffering'" class="stage-center-status">
+              <UiSpinner />
             </div>
 
             <div

@@ -379,17 +379,50 @@ describe('Phone Thumb Shell, Auth Deduplication, MiniPlayer Swipe & Drawer Swipe
     topNav.scrollLeft = 0
     await wrapper.find('.top-nav').trigger('scroll')
     expect(wrapper.find('.top-nav').classes()).toContain('is-overflow-right')
+    expect(wrapper.find('.top-nav').classes()).toContain('has-right-fade')
     expect(wrapper.find('.top-nav').classes()).not.toContain('is-overflow-left')
+    expect(wrapper.find('.top-nav').classes()).not.toContain('has-left-fade')
 
     topNav.scrollLeft = 80
     await wrapper.find('.top-nav').trigger('scroll')
     expect(wrapper.find('.top-nav').classes()).toContain('is-overflow-left')
+    expect(wrapper.find('.top-nav').classes()).toContain('has-left-fade')
     expect(wrapper.find('.top-nav').classes()).toContain('is-overflow-right')
+    expect(wrapper.find('.top-nav').classes()).toContain('has-right-fade')
 
     topNav.scrollLeft = 160
     await wrapper.find('.top-nav').trigger('scroll')
     expect(wrapper.find('.top-nav').classes()).toContain('is-overflow-left')
+    expect(wrapper.find('.top-nav').classes()).toContain('has-left-fade')
     expect(wrapper.find('.top-nav').classes()).not.toContain('is-overflow-right')
+    expect(wrapper.find('.top-nav').classes()).not.toContain('has-right-fade')
+
+    wrapper.unmount()
+  })
+
+  it('folds even a single opt-in entry into 更多入口 in nav-mode-top so narrow phones preserve all 5 core links (R2-S2-03)', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const router = await createTestRouter('/home')
+    const settingsStore = useSettingsStore(pinia)
+    settingsStore.setSwitch('showFollowingNav', true)
+    settingsStore.setSwitch('showRankingNav', true)
+
+    const wrapper = mount(AppShell, {
+      global: { plugins: [pinia, router] },
+      props: {
+        mobileNavPosition: 'top',
+      },
+    })
+
+    expect(wrapper.find('[data-testid="topbar-more-optins"]').exists()).toBe(true)
+    expect(wrapper.get('[data-testid="topnav-ranking-link"]').classes()).toContain('is-folded-mobile')
+    expect(wrapper.find('[data-testid="topbar-more-menu"] [data-testid="topbar-ranking-link"]').exists()).toBe(true)
+
+    // Turning off the single opt-in removes the 更多入口 trigger cleanly
+    settingsStore.setSwitch('showRankingNav', false)
+    await nextTick()
+    expect(wrapper.find('[data-testid="topbar-more-optins"]').exists()).toBe(false)
 
     wrapper.unmount()
   })

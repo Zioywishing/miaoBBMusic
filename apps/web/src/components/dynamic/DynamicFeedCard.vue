@@ -171,15 +171,44 @@ onBeforeUnmount(() => {
   detachBodyResizeObserver()
 })
 
-const SINGLE_IMAGE_MIN_RATIO = 0.5
-const SINGLE_IMAGE_MAX_RATIO = 2.5
+const SINGLE_IMAGE_MAX_WIDTH_REM = 22
+const SINGLE_IMAGE_MAX_HEIGHT_REM = 20
+const SINGLE_IMAGE_BASE_PX_PER_REM = 16
+const SINGLE_IMAGE_MIN_RATIO = 0.15
+const SINGLE_IMAGE_MAX_RATIO = 6
+
+function resolveSingleImageBox(img: DynamicImage): { widthRem: number; ratio: number } | null {
+  if (!(img.width > 0 && img.height > 0)) return null
+  const naturalWidthRem = img.width / SINGLE_IMAGE_BASE_PX_PER_REM
+  const naturalHeightRem = img.height / SINGLE_IMAGE_BASE_PX_PER_REM
+  const ratio = Math.min(
+    SINGLE_IMAGE_MAX_RATIO,
+    Math.max(SINGLE_IMAGE_MIN_RATIO, naturalWidthRem / naturalHeightRem),
+  )
+  const fittedWidthRem = Math.min(
+    SINGLE_IMAGE_MAX_WIDTH_REM,
+    Math.max(naturalWidthRem, naturalHeightRem * ratio),
+  )
+  const widthRem = Math.min(fittedWidthRem, SINGLE_IMAGE_MAX_HEIGHT_REM * ratio)
+  return {
+    widthRem: Number(widthRem.toFixed(4)),
+    ratio: Number(ratio.toFixed(4)),
+  }
+}
+
+function getSingleImageButtonStyle(img: DynamicImage): Record<string, string> | undefined {
+  const box = resolveSingleImageBox(img)
+  if (!box) return undefined
+  return { width: `${box.widthRem}rem` }
+}
 
 function getSingleImageStyle(img: DynamicImage): Record<string, string> | undefined {
-  if (img.width > 0 && img.height > 0) {
-    const clamped = Math.min(SINGLE_IMAGE_MAX_RATIO, Math.max(SINGLE_IMAGE_MIN_RATIO, img.width / img.height))
-    return { aspectRatio: String(Number(clamped.toFixed(4))) }
+  const box = resolveSingleImageBox(img)
+  if (!box) return undefined
+  return {
+    width: '100%',
+    aspectRatio: String(box.ratio),
   }
-  return undefined
 }
 
 const origSegments = computed(() => {
@@ -555,6 +584,7 @@ function buildVideoMeta(video: VideoCardModel): string {
           :key="`${img.url}-${idx}`"
           type="button"
           class="grid-image-btn"
+          :style="item.images.length === 1 ? getSingleImageButtonStyle(img) : undefined"
           :aria-label="`查看动态图片 ${idx + 1}`"
           data-testid="dynamic-image-thumb"
           @click="handlePreviewImages(item.images, idx, $event)"
@@ -732,6 +762,7 @@ function buildVideoMeta(video: VideoCardModel): string {
               :key="`${img.url}-${idx}`"
               type="button"
               class="grid-image-btn"
+              :style="item.orig.images.length === 1 ? getSingleImageButtonStyle(img) : undefined"
               :aria-label="`查看原动态图片 ${idx + 1}`"
               @click="handlePreviewImages(item.orig.images, idx, $event)"
             >
@@ -1109,6 +1140,7 @@ function buildVideoMeta(video: VideoCardModel): string {
 .image-grid.is-single .grid-image-btn {
   width: auto;
   max-width: 100%;
+  min-width: 0;
 }
 
 .image-grid.is-single .grid-image {

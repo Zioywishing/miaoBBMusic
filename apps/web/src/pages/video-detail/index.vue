@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onActivated, onBeforeUnmount, onDeactivated, ref, toRef, watch } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onUnmounted, ref, toRef, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { navigateBack } from '@/app/navigation/back'
 import PageFrame from '@/components/app-shell/PageFrame.vue'
@@ -25,6 +25,7 @@ const settingsStore = useSettingsStore()
 const videoId = toRef(props, 'videoId')
 const stageHost = ref<HTMLElement | null>(null)
 const routeActive = ref(true)
+const leavingDocked = ref(false)
 
 const preferredPartId = computed(() =>
   typeof route.query.part === 'string' && route.query.part.trim() ? route.query.part : null,
@@ -99,14 +100,56 @@ const { vm, actions } = useVideoDetailPage(
 
 const isDocked = computed(
   () =>
-    routeActive.value &&
-    route.meta.mediaEntry === true &&
-    route.params.videoId === props.videoId &&
+    !!stageHost.value &&
     player.session?.videoId === props.videoId &&
-    !!stageHost.value,
+    (leavingDocked.value ||
+      (routeActive.value &&
+        route.meta.mediaEntry === true &&
+        route.params.videoId === props.videoId)),
 )
 
+let deferredDockRelease: { videoId: string; host: HTMLElement } | null = null
+
+function releaseDockWhenDisconnected(targetVideoId: string, host: HTMLElement | null) {
+  if (!host || !host.isConnected) {
+    player.clearDockTarget(targetVideoId, host)
+    return
+  }
+
+  const pageFrame = host.closest<HTMLElement>('.page-frame')
+  const observeTarget = pageFrame?.parentElement ?? document.body
+  let observer: MutationObserver | null = null
+  let fallbackTimer: ReturnType<typeof setTimeout> | undefined
+
+  const finish = () => {
+    observer?.disconnect()
+    observer = null
+    if (fallbackTimer !== undefined) {
+      clearTimeout(fallbackTimer)
+      fallbackTimer = undefined
+    }
+    player.clearDockTarget(targetVideoId, host)
+  }
+
+  if (typeof MutationObserver !== 'undefined' && observeTarget) {
+    observer = new MutationObserver(() => {
+      if (!host.isConnected || player.dockHost !== host || player.dockVideoId !== targetVideoId) {
+        finish()
+      }
+    })
+    observer.observe(observeTarget, {
+      childList: true,
+      subtree: observeTarget === document.body,
+    })
+  }
+
+  fallbackTimer = setTimeout(finish, 900)
+}
+
 function handleStageHostChange(el: HTMLElement | null) {
+  if (leavingDocked.value && el === null) {
+    return
+  }
   if (stageHost.value && stageHost.value !== el) {
     player.clearDockTarget(props.videoId, stageHost.value)
   }
@@ -155,12 +198,14 @@ watch(
 watch(
   videoId,
   () => {
+    leavingDocked.value = false
     void actions.load()
   },
   { immediate: true },
 )
 
-function leavePage() {
+function finalizeLeave() {
+  leavingDocked.value = false
   routeActive.value = false
   player.clearDockTarget(props.videoId, stageHost.value)
   actions.deactivate()
@@ -169,25 +214,50 @@ function leavePage() {
   }
 }
 
-onDeactivated(leavePage)
+onDeactivated(finalizeLeave)
 onBeforeRouteLeave((to) => {
   if (to.meta.mediaEntry === true && to.params.videoId === props.videoId) return
-  leavePage()
+  const preserveDockForTransition =
+    isDocked.value &&
+    !player.expanded &&
+    settingsStore.enableMiniPlayer &&
+    !to.path.startsWith('/live/') &&
+    to.path !== '/login'
+  if (preserveDockForTransition) {
+    // Keep the docked live surface & data-media-live="true" intact while Vue <Transition>
+    // captures anchors and runs mediaTransition; finalizeLeave clears the dock once the
+    // departing page actually deactivates or unmounts.
+    actions.deactivate()
+    leavingDocked.value = true
+    routeActive.value = false
+    return
+  }
+  finalizeLeave()
 })
 onBeforeUnmount(() => {
-  routeActive.value = false
-  player.clearDockTarget(props.videoId, stageHost.value)
-  if (!settingsStore.enableMiniPlayer && player.session?.videoId === props.videoId) {
-    player.replace(null)
+  if (leavingDocked.value && stageHost.value) {
+    deferredDockRelease = { videoId: props.videoId, host: stageHost.value }
+    return
   }
+  finalizeLeave()
+})
+onUnmounted(() => {
+  if (!deferredDockRelease) return
+  const pending = deferredDockRelease
+  deferredDockRelease = null
+  leavingDocked.value = false
+  releaseDockWhenDisconnected(pending.videoId, pending.host)
 })
 
 function autoplay() {
-  if (route.meta.mediaEntry && route.params.videoId === props.videoId) void actions.autoplay()
+  if (routeActive.value && route.meta.mediaEntry && route.params.videoId === props.videoId) {
+    void actions.autoplay()
+  }
 }
 
 watch(() => [vm.value.status, route.params.videoId], autoplay, { immediate: true })
 onActivated(() => {
+  leavingDocked.value = false
   routeActive.value = true
   autoplay()
 })

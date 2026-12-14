@@ -6,6 +6,7 @@ import MiniPlayerBar from '@/components/media/MiniPlayerBar.vue'
 import LoopPanel from '@/components/player/LoopPanel.vue'
 import PlayerQueuePanel from '@/components/player/PlayerQueuePanel.vue'
 import WatchQueuePanel from '@/components/video/WatchQueuePanel.vue'
+import playerViewSource from '@/pages/player/components/PlayerView.vue?raw'
 import PlayerView from '@/pages/player/components/PlayerView.vue'
 import { useWebPlayerPage } from '@/pages/player/hooks/useWebPlayerPage'
 import type { PlayerSessionView } from '@/pages/player/types'
@@ -1434,6 +1435,62 @@ it('UXA-09 & UXA-12: hides embedded overlay-top and SubtitleOverlay while sideba
     expect(view.find('.subtitle-overlay').exists()).toBe(false)
     const sheet = document.body.querySelector('aside.plugin-panel.is-sheet.is-embedded-sheet')
     expect(sheet).not.toBeNull()
+  } finally {
+    rectSpy.mockRestore()
+    view.unmount()
+  }
+})
+
+it('R2-S1-03 & R2-S1-04: measures embedded stage bottom dynamically for 320x640 phone sheet clearance and fixes typeof window guard', async () => {
+  expect(playerViewSource).not.toMatch(/typeof\s+window\s*!==\s*undefined\b/)
+  expect(playerViewSource).toContain("typeof window !== 'undefined'")
+  expect(playerViewSource).toContain(
+    'max-height: min(62dvh, calc(100dvh - var(--embedded-stage-bottom, 18.5rem)));',
+  )
+
+  let stageBottom = 284.4
+  const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(() => ({
+    x: 0,
+    y: stageBottom - 180,
+    left: 0,
+    top: stageBottom - 180,
+    right: 320,
+    bottom: stageBottom,
+    width: 320,
+    height: 180,
+    toJSON: () => ({}),
+  }))
+
+  const view = mount(PlayerView, {
+    props: {
+      ...props,
+      embedded: true,
+      fullscreen: false,
+    },
+    global: { stubs: { WebVideoSurface: true } },
+    attachTo: document.body,
+  })
+  try {
+    await view.vm.$nextTick()
+    await view.get('[aria-label="播放器设置"]').trigger('click')
+    await view.vm.$nextTick()
+
+    const sheet = document.body.querySelector<HTMLElement>('aside.plugin-panel.is-sheet.is-embedded-sheet')
+    expect(sheet).not.toBeNull()
+    expect(sheet!.style.getPropertyValue('--embedded-stage-bottom')).toBe('285px')
+
+    // On viewport resize / topbar shift, --embedded-stage-bottom re-measures cleanly
+    stageBottom = 296
+    window.dispatchEvent(new Event('resize'))
+    await view.vm.$nextTick()
+    expect(sheet!.style.getPropertyValue('--embedded-stage-bottom')).toBe('296px')
+
+    // Fullscreen sheet omits --embedded-stage-bottom inline variable
+    await view.setProps({ fullscreen: true })
+    await view.vm.$nextTick()
+    const fsSheet = document.body.querySelector<HTMLElement>('aside.plugin-panel.is-sheet')
+    expect(fsSheet).not.toBeNull()
+    expect(fsSheet!.style.getPropertyValue('--embedded-stage-bottom')).toBe('')
   } finally {
     rectSpy.mockRestore()
     view.unmount()

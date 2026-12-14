@@ -11,6 +11,7 @@ import {
   LIVE_WS_OP_NOTIFICATION,
   type LiveDanmakuClientOptions,
 } from '@/playback/LiveDanmakuClient'
+import type { LiveStreamPlayerState } from '@/playback/LiveStreamPlayer'
 import { NativeServices } from '@/services/NativeServices'
 import { useAuthStore } from '@/stores/auth'
 import { useBlocklistStore } from '@/stores/blocklist'
@@ -873,5 +874,116 @@ describe('Sprint 19 Pillar 1: Live Room Multi-CDN, Real Follow, Uptime, Gestures
 
     wrapper.unmount()
     room.actions.cleanup()
+  })
+
+  it('transitions playerState to error on selectQuality() & reloadStream() failures and never masks live-stream-error behind loading spinner (R2-S1-02)', async () => {
+    const { services } = await setup()
+    const createdPlayers: Array<{
+      load: ReturnType<typeof vi.fn>
+      reload: ReturnType<typeof vi.fn>
+      destroy: ReturnType<typeof vi.fn>
+      emitState: (s: LiveStreamPlayerState) => void
+    }> = []
+
+    const room = useLiveRoomPage(services, 21452505, () => undefined, {
+      webSocketCtor: FakeLiveSocket as unknown as LiveDanmakuClientOptions['webSocketCtor'],
+      createStreamPlayer: (opts) => {
+        let state: LiveStreamPlayerState = 'idle'
+        const emitState = (next: LiveStreamPlayerState) => {
+          state = next
+          opts.onStateChange?.(next)
+        }
+        const player = {
+          get state() {
+            return state
+          },
+          hasActiveTimer: false,
+          load: vi.fn(async () => {
+            emitState('loading')
+          }),
+          reload: vi.fn(async () => {
+            emitState('loading')
+            throw new Error('reload boom')
+          }),
+          pause: vi.fn(),
+          play: vi.fn(async () => undefined),
+          destroy: vi.fn(),
+          emitState,
+        }
+        createdPlayers.push(player)
+        return player
+      },
+    })
+
+    const Host = defineComponent({
+      components: { LiveRoomView },
+      setup() {
+        return { room }
+      },
+      template: `<LiveRoomView :model="room.vm.value" :attach-video="room.actions.attachVideo" />`,
+    })
+
+    const wrapper = mount(Host, { attachTo: document.body })
+    try {
+      await room.actions.load()
+      await nextTick()
+      expect(room.vm.value.playerState).toBe('loading')
+      expect(wrapper.find('.stage-center-status').exists()).toBe(true)
+
+      // 1. selectQuality() rejects while playerState is 'loading' -> MUST transition to 'error' and show live-stream-error
+      vi.spyOn(services.live, 'playInfo').mockRejectedValueOnce(new Error('network error'))
+      await room.actions.selectQuality(400)
+      await nextTick()
+
+      expect(room.vm.value.playerState).toBe('error')
+      expect(room.vm.value.streamError).toBeTruthy()
+      expect(wrapper.find('[data-testid="live-stream-error"]').exists()).toBe(true)
+      expect(wrapper.find('.stage-center-status').exists()).toBe(false)
+
+      // 2. reloadStream() via startStream rejects -> MUST transition back to 'error' (not stuck in 'loading')
+      vi.spyOn(services.live, 'playInfo').mockRejectedValueOnce(new Error('reload playInfo failed'))
+      await room.actions.reloadStream()
+      await nextTick()
+
+      expect(room.vm.value.playerState).toBe('error')
+      expect(room.vm.value.streamError).toBeTruthy()
+      expect(wrapper.find('[data-testid="live-stream-error"]').exists()).toBe(true)
+      expect(wrapper.find('.stage-center-status').exists()).toBe(false)
+
+      // 3. Reload succeeds to recreate player, then livePlayer.reload() rejects -> MUST transition to 'error'
+      await room.actions.reloadStream()
+      await nextTick()
+      expect(createdPlayers.length).toBeGreaterThanOrEqual(2)
+      await room.actions.reloadStream()
+      await nextTick()
+
+      expect(room.vm.value.playerState).toBe('error')
+      expect(room.vm.value.streamError).toBeTruthy()
+      expect(wrapper.find('[data-testid="live-stream-error"]').exists()).toBe(true)
+      expect(wrapper.find('.stage-center-status').exists()).toBe(false)
+
+      // 4. Direct view guard: even if playerState === 'loading' alongside an active streamError, error overlay takes precedence over spinner
+      const directWrapper = mount(LiveRoomView, {
+        props: {
+          model: {
+            ...room.vm.value,
+            isLive: true,
+            playerState: 'loading',
+            streamError: '切换画质失败，请重试',
+          },
+          attachVideo: () => undefined,
+        },
+        attachTo: document.body,
+      })
+      try {
+        expect(directWrapper.find('[data-testid="live-stream-error"]').exists()).toBe(true)
+        expect(directWrapper.find('.stage-center-status').exists()).toBe(false)
+      } finally {
+        directWrapper.unmount()
+      }
+    } finally {
+      wrapper.unmount()
+      room.actions.cleanup()
+    }
   })
 })

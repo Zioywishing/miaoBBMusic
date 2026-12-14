@@ -393,4 +393,56 @@ describe('Singleton VideoTileContextMenu + VideoTile', () => {
       wrapper.unmount()
     }
   })
+
+  it('suppresses native browser contextmenu on open backdrop/menu and switches cleanly when right-clicking a second tile (R2-S2-05)', async () => {
+    const { wrapper, pinia } = await mountHost({ authenticated: false })
+    const tileMenu = useTileMenuStore(pinia)
+    const originalElementFromPoint = document.elementFromPoint
+
+    try {
+      const cards = wrapper.findAll('[data-testid="video-card"]')
+      expect(cards.length).toBeGreaterThanOrEqual(2)
+
+      // Open context menu on tile 1 via right-click
+      const firstCtx = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 120, clientY: 160 })
+      cards[0]!.element.dispatchEvent(firstCtx)
+      await flushPromises()
+      expect(firstCtx.defaultPrevented).toBe(true)
+      expect(tileMenu.active?.target.videoId).toBe('video-1')
+
+      // Right-clicking on the open menu itself suppresses native menu without closing
+      const menuEl = document.body.querySelector('[data-testid="tile-context-menu"]')!
+      const menuCtx = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 140, clientY: 180 })
+      menuEl.dispatchEvent(menuCtx)
+      await flushPromises()
+      expect(menuCtx.defaultPrevented).toBe(true)
+      expect(tileMenu.active?.target.videoId).toBe('video-1')
+
+      // Right-clicking backdrop over tile 2 suppresses native menu and opens tile 2 menu at pointer coords
+      const backdropEl = document.body.querySelector('[data-testid="tile-menu-backdrop"]')!
+      document.elementFromPoint = vi.fn(() => cards[1]!.element)
+      const secondCtx = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 420, clientY: 260 })
+      backdropEl.dispatchEvent(secondCtx)
+      await flushPromises()
+      expect(secondCtx.defaultPrevented).toBe(true)
+      expect(tileMenu.active?.target.videoId).toBe('video-2')
+      expect(tileMenu.active?.anchorRect.left).toBe(420)
+      expect(tileMenu.active?.anchorRect.top).toBe(260)
+
+      // Right-clicking backdrop over empty space suppresses native menu and closes cleanly
+      document.elementFromPoint = vi.fn(() => document.body)
+      const emptyCtx = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 20, clientY: 20 })
+      document.body.querySelector('[data-testid="tile-menu-backdrop"]')!.dispatchEvent(emptyCtx)
+      await flushPromises()
+      expect(emptyCtx.defaultPrevented).toBe(true)
+      expect(tileMenu.active).toBeNull()
+    } finally {
+      if (originalElementFromPoint) {
+        document.elementFromPoint = originalElementFromPoint
+      } else {
+        delete (document as { elementFromPoint?: unknown }).elementFromPoint
+      }
+      wrapper.unmount()
+    }
+  })
 })

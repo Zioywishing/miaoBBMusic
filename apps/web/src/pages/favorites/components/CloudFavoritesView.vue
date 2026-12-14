@@ -1311,7 +1311,6 @@ const infinite = useInfiniteScroll({
   display: flex;
   flex-direction: column;
   min-width: 0;
-  opacity: 0.84;
   cursor: default;
   transition: opacity var(--motion-duration) var(--motion-easing);
 }
@@ -1325,6 +1324,7 @@ const infinite = useInfiniteScroll({
   border-radius: var(--radius-md, 12px);
   background: var(--surface-2);
   box-shadow: inset 0 0 0 1px var(--border-inner);
+  opacity: 0.84;
 }
 
 .invalid-label {
@@ -1356,7 +1356,7 @@ const infinite = useInfiniteScroll({
   font-size: var(--text-body, 0.875rem);
   font-weight: 500;
   line-height: 1.45;
-  color: var(--muted);
+  color: var(--ink-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
