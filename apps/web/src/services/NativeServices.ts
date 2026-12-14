@@ -125,6 +125,7 @@ import type {
   CloudFavoriteCreateInput,
   CloudFavoriteDealResult,
   CloudFavoriteEditInput,
+  CloudFavoriteMoveCopyInput,
   CloudFavoriteFolder,
   CloudFavoriteOwnership,
   CloudFavoriteResourceItem,
@@ -223,6 +224,7 @@ const VALID_FEED_CATEGORIES = new Set<FeedCategory>(['rcmd', 'popular', 'rank_an
 const VALID_MOBILE_NAV_POSITIONS = new Set<MobileNavPosition>(['auto', 'bottom', 'top'])
 const VALID_VIDEO_QUALITY_PREFS = new Set<PreferredVideoQuality>(['auto', '2160p', '1080p60', '1080p', '720p', '480p'])
 const VALID_AUDIO_QUALITY_PREFS = new Set<PreferredAudioQuality>(['auto', 'flac', 'high', 'standard'])
+const VALID_LIVE_QUALITY_PREFS = new Set<number>([0, 80, 150, 250, 400, 10_000, 20_000, 25_000, 30_000])
 
 function mapVideo(dto: VideoSummaryDto): VideoCardModel {
   const video: VideoCardModel = {
@@ -521,6 +523,9 @@ function mapSettings(dto: SettingsDto): AppSettings {
     preferredAudioQuality: dto.preferredAudioQuality !== undefined && VALID_AUDIO_QUALITY_PREFS.has(dto.preferredAudioQuality)
       ? dto.preferredAudioQuality
       : 'auto',
+    preferredLiveQuality: typeof dto.preferredLiveQuality === 'number' && VALID_LIVE_QUALITY_PREFS.has(dto.preferredLiveQuality)
+      ? dto.preferredLiveQuality
+      : 0,
     restoreQueueOnLaunch: typeof dto.restoreQueueOnLaunch === 'boolean' ? dto.restoreQueueOnLaunch : false,
     showVideoChapters: typeof dto.showVideoChapters === 'boolean' ? dto.showVideoChapters : false,
     showMessagesNav: typeof dto.showMessagesNav === 'boolean' ? dto.showMessagesNav : false,
@@ -903,6 +908,7 @@ function normalizeLiveStreamKind(raw: string | undefined): LiveStreamKind {
 function mapLivePlayInfo(dto: LivePlayInfoDto): LivePlayInfo {
   const sourceId = dto.sourceId ?? ''
   const streamUrl = dto.streamUrl ?? ''
+  const fallbackKind = normalizeLiveStreamKind(dto.streamKind)
   const rawLines = Array.isArray(dto.lines) ? dto.lines : []
   const lines: LivePlayLine[] = rawLines.length > 0
     ? rawLines.map((line, idx) => ({
@@ -910,9 +916,11 @@ function mapLivePlayInfo(dto: LivePlayInfoDto): LivePlayInfo {
         label: line.label || (idx === 0 ? '主线' : `线路 ${idx + 1}`),
         sourceId: line.sourceId ?? '',
         streamUrl: line.streamUrl ?? '',
+        streamKind: line.streamKind ? normalizeLiveStreamKind(line.streamKind) : fallbackKind,
+        codec: typeof line.codec === 'string' && line.codec.trim() ? line.codec.trim() : 'avc',
       }))
     : (streamUrl
-        ? [{ index: 0, label: '主线', sourceId, streamUrl }]
+        ? [{ index: 0, label: '主线', sourceId, streamUrl, streamKind: fallbackKind, codec: 'avc' }]
         : [])
   return {
     sourceId,
@@ -1720,6 +1728,14 @@ export class NativeServices {
       const folderId = typeof input === 'number' ? input : input.folderId
       return this.#call(() => this.#transport.request('cloudFavorites.unsubscribe', { folderId }))
     },
+    cleanInvalid: (input: number | { folderId: number }): Promise<{ cleaned: boolean }> => {
+      const folderId = typeof input === 'number' ? input : input.folderId
+      return this.#call(() => this.#transport.request('fav.cloud.cleanInvalid', { folderId }))
+    },
+    moveResources: (input: CloudFavoriteMoveCopyInput): Promise<{ moved: boolean }> =>
+      this.#call(() => this.#transport.request('fav.cloud.moveResources', input)),
+    copyResources: (input: CloudFavoriteMoveCopyInput): Promise<{ copied: boolean }> =>
+      this.#call(() => this.#transport.request('fav.cloud.copyResources', input)),
   }
 
   readonly pgc = {
@@ -1830,6 +1846,8 @@ export class NativeServices {
       this.#call(() => this.#transport.request('watchLater.remove', input)),
     clearViewed: (): Promise<{ cleared: boolean }> =>
       this.#call(() => this.#transport.request('watchLater.clearViewed', {})),
+    clearAll: (): Promise<{ cleared: boolean }> =>
+      this.#call(() => this.#transport.request('watchLater.clearAll', {})),
   }
 
   readonly space = {

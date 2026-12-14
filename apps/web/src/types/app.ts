@@ -321,6 +321,7 @@ export interface AppSettings {
   mobileNavPosition: MobileNavPosition
   preferredVideoQuality: PreferredVideoQuality
   preferredAudioQuality: PreferredAudioQuality
+  preferredLiveQuality: number
   restoreQueueOnLaunch: boolean
   showVideoChapters: boolean
   showMessagesNav: boolean

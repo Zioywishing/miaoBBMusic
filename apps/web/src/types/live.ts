@@ -51,6 +51,8 @@ export interface LivePlayLine {
   label: string
   sourceId: string
   streamUrl: string
+  streamKind?: LiveStreamKind
+  codec?: string
 }
 
 export interface LivePlayInfo {

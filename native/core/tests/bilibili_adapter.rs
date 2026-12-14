@@ -6756,3 +6756,347 @@ async fn live_smoke_sprint19_live_time_multi_cdn_and_terminal_comment_readonly()
         "unexpected terminal comment error: {err:?}"
     );
 }
+
+
+#[tokio::test]
+async fn sprint20_live_play_info_retains_multi_format_candidates_in_priority_order() {
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/frontend/finger/spi"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "b_3": "buvid3-s20-live" }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/xlive/web-room/v2/index/getRoomPlayInfo"))
+        .and(query_param("room_id", "7734200"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "room_id": 7734200,
+                "playurl_info": {
+                    "playurl": {
+                        "g_qn_desc": [
+                            { "qn": 10000, "desc": "原画" },
+                            { "qn": 400, "desc": "蓝光" }
+                        ],
+                        "stream": [
+                            {
+                                "protocol_name": "http_stream",
+                                "format": [{
+                                    "format_name": "flv",
+                                    "codec": [
+                                        {
+                                            "codec_name": "avc",
+                                            "current_qn": 10000,
+                                            "accept_qn": [10000, 400],
+                                            "base_url": "/live/avc.flv",
+                                            "url_info": [{ "host": "https://flv-avc.bilivideo.com", "extra": "?k=1" }]
+                                        },
+                                        {
+                                            "codec_name": "hevc",
+                                            "current_qn": 10000,
+                                            "accept_qn": [10000, 400],
+                                            "base_url": "/live/hevc.flv",
+                                            "url_info": [{ "host": "https://flv-hevc.bilivideo.com", "extra": "?k=2" }]
+                                        }
+                                    ]
+                                }]
+                            },
+                            {
+                                "protocol_name": "http_hls",
+                                "format": [
+                                    {
+                                        "format_name": "ts",
+                                        "codec": [
+                                            {
+                                                "codec_name": "avc",
+                                                "current_qn": 10000,
+                                                "accept_qn": [10000, 400],
+                                                "base_url": "/live/ts_avc.m3u8",
+                                                "url_info": [
+                                                    { "host": "https://ts1.bilivideo.com", "extra": "?t=1" },
+                                                    { "host": "https://ts2.bilivideo.com", "extra": "?t=2" }
+                                                ]
+                                            },
+                                            {
+                                                "codec_name": "hevc",
+                                                "current_qn": 10000,
+                                                "accept_qn": [10000, 400],
+                                                "base_url": "/live/ts_hevc.m3u8",
+                                                "url_info": [{ "host": "https://ts-h.bilivideo.com", "extra": "?t=3" }]
+                                            }
+                                        ]
+                                    },
+                                    {
+                                        "format_name": "fmp4",
+                                        "codec": [
+                                            {
+                                                "codec_name": "hevc",
+                                                "current_qn": 10000,
+                                                "accept_qn": [10000, 400],
+                                                "base_url": "/live/fmp4_hevc.m3u8",
+                                                "url_info": [{ "host": "https://fmp4-h.bilivideo.com", "extra": "?f=3" }]
+                                            },
+                                            {
+                                                "codec_name": "avc",
+                                                "current_qn": 10000,
+                                                "accept_qn": [10000, 400],
+                                                "base_url": "/live/fmp4_avc.m3u8",
+                                                "url_info": [
+                                                    { "host": "https://gotcha204.bilivideo.com", "extra": "?f=1" },
+                                                    { "host": "https://gotcha209.bilivideo.com", "extra": "?f=2" }
+                                                ]
+                                            }
+                                        ]
+                                    }
+                                ]
+                            }
+                        ]
+                    }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    let info = client.live_play_info(7_734_200, Some(10_000)).await.unwrap();
+    assert_eq!(info.stream_kind, "hls-fmp4");
+    assert_eq!(info.urls.len(), 2);
+    assert_eq!(info.candidates.len(), 6);
+    let pairs: Vec<(&str, &str)> = info
+        .candidates
+        .iter()
+        .map(|c| (c.stream_kind.as_str(), c.codec.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("hls-fmp4", "avc"),
+            ("hls-ts", "avc"),
+            ("hls-fmp4", "hevc"),
+            ("hls-ts", "hevc"),
+            ("flv", "avc"),
+            ("flv", "hevc"),
+        ]
+    );
+    assert_eq!(info.candidates[1].urls.len(), 2);
+}
+
+#[tokio::test]
+async fn sprint20_cloud_fav_clean_move_copy_and_watch_later_clear_all() {
+    use miaobb_native_core::infrastructure::bilibili::BilibiliError;
+    use wiremock::matchers::{body_string_contains, header};
+
+    let server = MockServer::start().await;
+
+    // 1. Guest must fail with NotAuthenticated on all 4 write methods
+    let guest = BilibiliClient::for_test(server.uri()).unwrap();
+    assert!(matches!(
+        guest.cloud_favorite_clean_invalid(101).await,
+        Err(BilibiliError::NotAuthenticated)
+    ));
+    assert!(matches!(
+        guest.cloud_favorite_move_resources(101, 202, &[111]).await,
+        Err(BilibiliError::NotAuthenticated)
+    ));
+    assert!(matches!(
+        guest.cloud_favorite_copy_resources(101, 202, &[111]).await,
+        Err(BilibiliError::NotAuthenticated)
+    ));
+    assert!(matches!(
+        guest.watch_later_clear_all().await,
+        Err(BilibiliError::NotAuthenticated)
+    ));
+
+    // 2. Clean invalid POST form validation
+    Mock::given(method("POST"))
+        .and(path("/x/v3/fav/resource/clean"))
+        .and(header("referer", "https://space.bilibili.com/"))
+        .and(body_string_contains("media_id=3709891227"))
+        .and(body_string_contains("platform=web"))
+        .and(body_string_contains("csrf=csrf-s20"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "message": "0"
+        })))
+        .mount(&server)
+        .await;
+
+    // 3. Move resources POST with DedeUserID mid + resources={aid}:2
+    Mock::given(method("POST"))
+        .and(path("/x/v3/fav/resource/move"))
+        .and(header("referer", "https://space.bilibili.com/"))
+        .and(body_string_contains("resources=111%3A2%2C222%3A2"))
+        .and(body_string_contains("src_media_id=101"))
+        .and(body_string_contains("tar_media_id=202"))
+        .and(body_string_contains("mid=40870994"))
+        .and(body_string_contains("platform=web"))
+        .and(body_string_contains("csrf=csrf-s20"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "message": "0"
+        })))
+        .mount(&server)
+        .await;
+
+    // 4. Copy resources POST with /x/web-interface/nav fallback mid + 11201 error propagation
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/nav"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "isLogin": true, "mid": 998877, "uname": "测试号", "face": "" }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/x/v3/fav/resource/copy"))
+        .and(header("referer", "https://space.bilibili.com/"))
+        .and(body_string_contains("resources=333%3A2"))
+        .and(body_string_contains("src_media_id=101"))
+        .and(body_string_contains("tar_media_id=202"))
+        .and(body_string_contains("mid=998877"))
+        .and(body_string_contains("platform=web"))
+        .and(body_string_contains("csrf=csrf-s20"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 11201,
+            "message": "already in target folder"
+        })))
+        .mount(&server)
+        .await;
+
+    // 5. Watch later clear all POST
+    Mock::given(method("POST"))
+        .and(path("/x/v2/history/toview/clear"))
+        .and(header("referer", "https://www.bilibili.com/list/watchlater"))
+        .and(body_string_contains("csrf=csrf-s20"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "message": "0"
+        })))
+        .mount(&server)
+        .await;
+
+    let authed = BilibiliClient::for_test_with_session(
+        server.uri(),
+        Some("SESSDATA=sess-s20; bili_jct=csrf-s20; DedeUserID=40870994"),
+    )
+    .unwrap();
+
+    authed
+        .cloud_favorite_clean_invalid(3_709_891_227)
+        .await
+        .unwrap();
+    authed
+        .cloud_favorite_move_resources(101, 202, &[111, 111, 0, 222])
+        .await
+        .unwrap();
+    authed.watch_later_clear_all().await.unwrap();
+
+    // Validation guards: same folder, empty aids, >50 aids
+    assert!(matches!(
+        authed.cloud_favorite_move_resources(101, 101, &[111]).await,
+        Err(BilibiliError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        authed.cloud_favorite_move_resources(101, 202, &[]).await,
+        Err(BilibiliError::InvalidInput(_))
+    ));
+    let too_many: Vec<u64> = (1..=51).collect();
+    assert!(matches!(
+        authed.cloud_favorite_copy_resources(101, 202, &too_many).await,
+        Err(BilibiliError::InvalidInput(_))
+    ));
+
+    // Session without DedeUserID falls back to /x/web-interface/nav for mid and surfaces code 11201
+    let authed_no_uid = BilibiliClient::for_test_with_session(
+        server.uri(),
+        Some("SESSDATA=sess-s20; bili_jct=csrf-s20"),
+    )
+    .unwrap();
+    let copy_err = authed_no_uid
+        .cloud_favorite_copy_resources(101, 202, &[333])
+        .await
+        .unwrap_err();
+    assert!(matches!(copy_err, BilibiliError::Api { code: 11201, .. }));
+}
+
+#[tokio::test]
+#[ignore = "hits live read-only public Bilibili endpoints for Sprint 20 verification"]
+async fn live_smoke_sprint20_multi_format_live_play_and_nested_m3u8_readonly() {
+    use std::sync::Arc;
+    use miaobb_native_core::infrastructure::media_gateway::NativeMediaGateway;
+
+    let client = BilibiliClient::new().unwrap();
+
+    // Try room 7734200 first; fall back to first online popular room if 7734200 is offline
+    let mut target_room_id = 7_734_200u64;
+    let mut play = client.live_play_info(target_room_id, Some(10_000)).await.unwrap();
+    if play.urls.is_empty() {
+        let popular = client.live_popular(1).await.unwrap();
+        let active = popular
+            .items
+            .iter()
+            .find(|r| r.live_status == 1 && r.room_id > 0)
+            .expect("at least one active live room");
+        target_room_id = active.room_id;
+        play = client.live_play_info(target_room_id, Some(10_000)).await.unwrap();
+    }
+    println!(
+        "Sprint 20 live smoke room={} stream_kind={} urls={} candidates={:?}",
+        target_room_id,
+        play.stream_kind,
+        play.urls.len(),
+        play.candidates
+            .iter()
+            .map(|c| format!("{}/{}({})", c.stream_kind, c.codec, c.urls.len()))
+            .collect::<Vec<_>>()
+    );
+    assert!(!play.urls.is_empty(), "expected non-empty live URLs");
+    assert!(!play.candidates.is_empty(), "expected non-empty live candidates");
+
+    // Proxy first HLS candidate through NativeMediaGateway and verify recursive .m3u8 rewrite!
+    if let Some(hls_cand) = play.candidates.iter().find(|c| c.stream_kind.starts_with("hls")) {
+        let gateway = Arc::new(NativeMediaGateway::bind_local().await.unwrap());
+        let server = gateway.clone();
+        tokio::spawn(async move {
+            let _ = server.serve().await;
+        });
+        let proxied_pl = gateway.register_live_hls(&hls_cand.urls).unwrap();
+        let http = reqwest::Client::new();
+        let pl_resp = http.get(&proxied_pl).send().await.unwrap();
+        assert!(pl_resp.status().is_success(), "playlist status={}", pl_resp.status());
+        let pl_body = pl_resp.text().await.unwrap();
+        assert!(pl_body.trim_start().starts_with("#EXTM3U"));
+        let first_entry = pl_body
+            .lines()
+            .find(|l| l.starts_with("/live-hls/"))
+            .expect("rewritten /live-hls/ entry");
+        if pl_body.contains("#EXT-X-STREAM-INF") {
+            // Nested Master Playlist! Fetch child playlist and assert recursive rewrite!
+            let child_resp = http
+                .get(format!("{}{first_entry}", gateway.origin()))
+                .send()
+                .await
+                .unwrap();
+            assert!(child_resp.status().is_success());
+            let child_body = child_resp.text().await.unwrap();
+            assert!(child_body.trim_start().starts_with("#EXTM3U"));
+            let has_rewritten_seg = child_body.lines().any(|l| l.starts_with("/live-hls/"));
+            assert!(has_rewritten_seg, "nested child playlist must rewrite segments: {child_body}");
+            let has_raw_m4s = child_body
+                .lines()
+                .any(|l| !l.starts_with('#') && !l.trim().is_empty() && !l.starts_with("/live-hls/"));
+            assert!(!has_raw_m4s, "nested child playlist leaked unrewritten segment: {child_body}");
+            println!("Sprint 20 live smoke verified nested Master -> Child .m3u8 recursive rewrite!");
+        }
+        assert!(gateway.unregister_live_hls(&proxied_pl));
+    }
+}

@@ -59,6 +59,7 @@ export function createDefaultSettings(): AppSettings {
     mobileNavPosition: 'auto',
     preferredVideoQuality: 'auto',
     preferredAudioQuality: 'auto',
+    preferredLiveQuality: 0,
     restoreQueueOnLaunch: DEFAULT_FEATURE_SWITCHES.restoreQueueOnLaunch,
     showVideoChapters: DEFAULT_FEATURE_SWITCHES.showVideoChapters,
     showMessagesNav: DEFAULT_FEATURE_SWITCHES.showMessagesNav,
@@ -107,6 +108,16 @@ function normalizePreferredVideoQuality(value: unknown, fallback: PreferredVideo
 
 function normalizePreferredAudioQuality(value: unknown, fallback: PreferredAudioQuality): PreferredAudioQuality {
   if (value === 'auto' || value === 'flac' || value === 'high' || value === 'standard') {
+    return value
+  }
+  return fallback
+}
+
+const VALID_LIVE_QUALITY_PREFS = new Set([0, 80, 150, 250, 400, 10_000, 20_000, 25_000, 30_000])
+
+function normalizePreferredLiveQuality(value: unknown, fallback: number): number {
+  if (value === null) return 0
+  if (typeof value === 'number' && Number.isInteger(value) && VALID_LIVE_QUALITY_PREFS.has(value)) {
     return value
   }
   return fallback
@@ -236,6 +247,7 @@ export function normalizeSettings(
     mobileNavPosition: normalizeMobileNavPosition(input.mobileNavPosition, base.mobileNavPosition),
     preferredVideoQuality: normalizePreferredVideoQuality(input.preferredVideoQuality, base.preferredVideoQuality),
     preferredAudioQuality: normalizePreferredAudioQuality(input.preferredAudioQuality, base.preferredAudioQuality),
+    preferredLiveQuality: normalizePreferredLiveQuality(input.preferredLiveQuality, base.preferredLiveQuality),
     restoreQueueOnLaunch: typeof input.restoreQueueOnLaunch === 'boolean' ? input.restoreQueueOnLaunch : base.restoreQueueOnLaunch,
     showVideoChapters: typeof input.showVideoChapters === 'boolean' ? input.showVideoChapters : base.showVideoChapters,
     showMessagesNav: typeof input.showMessagesNav === 'boolean' ? input.showMessagesNav : base.showMessagesNav,
@@ -265,6 +277,7 @@ export const useSettingsStore = defineStore('settings', {
     mobileNavPosition: (state): MobileNavPosition => state.settings.mobileNavPosition,
     preferredVideoQuality: (state): PreferredVideoQuality => state.settings.preferredVideoQuality,
     preferredAudioQuality: (state): PreferredAudioQuality => state.settings.preferredAudioQuality,
+    preferredLiveQuality: (state): number => state.settings.preferredLiveQuality ?? 0,
     restoreQueueOnLaunch: (state): boolean => state.settings.restoreQueueOnLaunch,
     showVideoChapters: (state): boolean => state.settings.showVideoChapters,
     showMessagesNav: (state): boolean => state.settings.showMessagesNav,

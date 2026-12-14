@@ -9,7 +9,7 @@ use miaobb_native_core::domain::catalog::{
     CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, DynamicArticleBlock,
     DynamicArticleDetail, DynamicFeedItem, DynamicFeedPage, DynamicImage, DynamicLiveCard,
     DynamicOriginItem, DynamicPgcCard, FeedPage, FollowingFeedPage, FollowingUp,
-    FollowingVideoItem, HotSearchItem, InteractResult, LiveDanmuHost, LiveDanmuInfo, LivePlayInfo,
+    FollowingVideoItem, HotSearchItem, InteractResult, LiveDanmuHost, LiveDanmuInfo, LivePlayCandidate, LivePlayInfo,
     LiveParentArea, LiveQualityOption, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MessageItem,
     MessageTarget,
     MessagesPage,
@@ -41,6 +41,7 @@ pub struct FixtureSource {
     cloud_history: Mutex<Vec<CloudHistoryItem>>,
     cloud_history_paused: Mutex<bool>,
     subscribed_folders: Mutex<HashSet<u64>>,
+    watch_later_cleared: Mutex<bool>,
 }
 
 impl FixtureSource {
@@ -102,6 +103,7 @@ impl FixtureSource {
             cloud_history: Mutex::new(initial_fixture_cloud_history()),
             cloud_history_paused: Mutex::new(false),
             subscribed_folders: Mutex::new(HashSet::from([3_900_000_001])),
+            watch_later_cleared: Mutex::new(false),
         }
     }
 }
@@ -1616,6 +1618,60 @@ impl SourceAdapter for FixtureSource {
         Ok(())
     }
 
+    async fn cloud_favorite_clean_invalid(&self, folder_id: u64) -> Result<(), SourceError> {
+        if folder_id == 0 {
+            return Err(SourceError::Bilibili(BilibiliError::InvalidInput(
+                "收藏夹 ID 无效".into(),
+            )));
+        }
+        let mut folders = self.cloud_folders.lock().unwrap();
+        if let Some(folder) = folders.iter_mut().find(|f| f.id == folder_id) {
+            folder.media_count = folder.media_count.saturating_sub(1);
+        }
+        Ok(())
+    }
+
+    async fn cloud_favorite_move_resources(
+        &self,
+        src_folder_id: u64,
+        target_folder_id: u64,
+        aids: &[u64],
+    ) -> Result<(), SourceError> {
+        if src_folder_id == 0 || target_folder_id == 0 || src_folder_id == target_folder_id || aids.is_empty() {
+            return Err(SourceError::Bilibili(BilibiliError::InvalidInput(
+                "收藏夹移动参数无效".into(),
+            )));
+        }
+        let delta = aids.len() as u64;
+        let mut folders = self.cloud_folders.lock().unwrap();
+        if let Some(src) = folders.iter_mut().find(|f| f.id == src_folder_id) {
+            src.media_count = src.media_count.saturating_sub(delta);
+        }
+        if let Some(tar) = folders.iter_mut().find(|f| f.id == target_folder_id) {
+            tar.media_count = tar.media_count.saturating_add(delta);
+        }
+        Ok(())
+    }
+
+    async fn cloud_favorite_copy_resources(
+        &self,
+        src_folder_id: u64,
+        target_folder_id: u64,
+        aids: &[u64],
+    ) -> Result<(), SourceError> {
+        if src_folder_id == 0 || target_folder_id == 0 || src_folder_id == target_folder_id || aids.is_empty() {
+            return Err(SourceError::Bilibili(BilibiliError::InvalidInput(
+                "收藏夹复制参数无效".into(),
+            )));
+        }
+        let delta = aids.len() as u64;
+        let mut folders = self.cloud_folders.lock().unwrap();
+        if let Some(tar) = folders.iter_mut().find(|f| f.id == target_folder_id) {
+            tar.media_count = tar.media_count.saturating_add(delta);
+        }
+        Ok(())
+    }
+
     async fn space_favorite_folders(
         &self,
         mid: &str,
@@ -2354,11 +2410,66 @@ impl SourceAdapter for FixtureSource {
                 },
             ],
             stream_kind: "hls-fmp4".into(),
-            urls: vec![
-                format!("https://d1--cn-gotcha01.bilivideo.com/live-bvc/{room_id}/index.m3u8"),
-                format!("https://d1--cn-gotcha04.bilivideo.com/live-bvc/{room_id}/index.m3u8"),
-                format!("https://d1--cn-gotcha208b.bilivideo.com/live-bvc/{room_id}/index.m3u8"),
-            ],
+            urls: if room_id == 7_734_200 {
+                vec![
+                    format!("https://d1--cn-gotcha204-4.bilivideo.com/live-bvc/{room_id}/index.m3u8"),
+                    format!("https://d1--cn-gotcha209.bilivideo.com/live-bvc/{room_id}/index.m3u8"),
+                    format!("https://d1--cn-gotcha04.bilivideo.com/live-bvc/{room_id}/index.m3u8"),
+                    format!("https://d1--cn-gotcha208b.bilivideo.com/live-bvc/{room_id}/index.m3u8"),
+                ]
+            } else {
+                vec![
+                    format!("https://d1--cn-gotcha01.bilivideo.com/live-bvc/{room_id}/index.m3u8"),
+                    format!("https://d1--cn-gotcha04.bilivideo.com/live-bvc/{room_id}/index.m3u8"),
+                ]
+            },
+            candidates: if room_id == 7_734_200 {
+                vec![
+                    LivePlayCandidate {
+                        stream_kind: "hls-fmp4".into(),
+                        codec: "avc".into(),
+                        urls: vec![
+                            format!("https://d1--cn-gotcha204-4.bilivideo.com/live-bvc/{room_id}/index.m3u8"),
+                            format!("https://d1--cn-gotcha209.bilivideo.com/live-bvc/{room_id}/index.m3u8"),
+                            format!("https://d1--cn-gotcha04.bilivideo.com/live-bvc/{room_id}/index.m3u8"),
+                            format!("https://d1--cn-gotcha208b.bilivideo.com/live-bvc/{room_id}/index.m3u8"),
+                        ],
+                    },
+                    LivePlayCandidate {
+                        stream_kind: "hls-ts".into(),
+                        codec: "avc".into(),
+                        urls: vec![
+                            format!("https://d1--cn-gotcha01.bilivideo.com/live-bvc/{room_id}/ts.m3u8"),
+                            format!("https://d1--cn-gotcha02.bilivideo.com/live-bvc/{room_id}/ts.m3u8"),
+                        ],
+                    },
+                    LivePlayCandidate {
+                        stream_kind: "hls-fmp4".into(),
+                        codec: "hevc".into(),
+                        urls: vec![
+                            format!("https://d1--cn-gotcha03.bilivideo.com/live-bvc/{room_id}/hevc.m3u8"),
+                        ],
+                    },
+                ]
+            } else {
+                vec![
+                    LivePlayCandidate {
+                        stream_kind: "hls-fmp4".into(),
+                        codec: "avc".into(),
+                        urls: vec![
+                            format!("https://d1--cn-gotcha01.bilivideo.com/live-bvc/{room_id}/index.m3u8"),
+                            format!("https://d1--cn-gotcha04.bilivideo.com/live-bvc/{room_id}/index.m3u8"),
+                        ],
+                    },
+                    LivePlayCandidate {
+                        stream_kind: "hls-ts".into(),
+                        codec: "avc".into(),
+                        urls: vec![
+                            format!("https://d1--cn-gotcha208b.bilivideo.com/live-bvc/{room_id}/ts.m3u8"),
+                        ],
+                    },
+                ]
+            },
         })
     }
 
@@ -2416,6 +2527,12 @@ impl SourceAdapter for FixtureSource {
     }
 
     async fn watch_later_list(&self) -> Result<WatchLaterPage, SourceError> {
+        if *self.watch_later_cleared.lock().unwrap() {
+            return Ok(WatchLaterPage {
+                total: 0,
+                items: Vec::new(),
+            });
+        }
         let all = videos();
         let items = vec![
             WatchLaterItem {
@@ -2456,6 +2573,11 @@ impl SourceAdapter for FixtureSource {
     }
 
     async fn watch_later_clear_viewed(&self) -> Result<(), SourceError> {
+        Ok(())
+    }
+
+    async fn watch_later_clear_all(&self) -> Result<(), SourceError> {
+        *self.watch_later_cleared.lock().unwrap() = true;
         Ok(())
     }
 

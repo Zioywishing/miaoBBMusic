@@ -484,6 +484,25 @@ pub trait SourceAdapter: Send + Sync {
     async fn cloud_favorite_unsubscribe(&self, _folder_id: u64) -> Result<(), SourceError> {
         Err(SourceError::NotAuthenticated)
     }
+    async fn cloud_favorite_clean_invalid(&self, _folder_id: u64) -> Result<(), SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn cloud_favorite_move_resources(
+        &self,
+        _src_folder_id: u64,
+        _target_folder_id: u64,
+        _aids: &[u64],
+    ) -> Result<(), SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
+    async fn cloud_favorite_copy_resources(
+        &self,
+        _src_folder_id: u64,
+        _target_folder_id: u64,
+        _aids: &[u64],
+    ) -> Result<(), SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
     async fn send_danmaku(
         &self,
         request: &DanmakuSendRequest,
@@ -731,6 +750,9 @@ pub trait SourceAdapter: Send + Sync {
     ) -> Result<(), SourceError>;
     async fn watch_later_remove(&self, aid: u64) -> Result<(), SourceError>;
     async fn watch_later_clear_viewed(&self) -> Result<(), SourceError>;
+    async fn watch_later_clear_all(&self) -> Result<(), SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
     async fn cloud_history_list(
         &self,
         max: Option<u64>,
@@ -1522,6 +1544,34 @@ impl SourceAdapter for BilibiliSource {
         Ok(self.client.cloud_favorite_unsubscribe(folder_id).await?)
     }
 
+    async fn cloud_favorite_clean_invalid(&self, folder_id: u64) -> Result<(), SourceError> {
+        Ok(self.client.cloud_favorite_clean_invalid(folder_id).await?)
+    }
+
+    async fn cloud_favorite_move_resources(
+        &self,
+        src_folder_id: u64,
+        target_folder_id: u64,
+        aids: &[u64],
+    ) -> Result<(), SourceError> {
+        Ok(self
+            .client
+            .cloud_favorite_move_resources(src_folder_id, target_folder_id, aids)
+            .await?)
+    }
+
+    async fn cloud_favorite_copy_resources(
+        &self,
+        src_folder_id: u64,
+        target_folder_id: u64,
+        aids: &[u64],
+    ) -> Result<(), SourceError> {
+        Ok(self
+            .client
+            .cloud_favorite_copy_resources(src_folder_id, target_folder_id, aids)
+            .await?)
+    }
+
     async fn send_danmaku(
         &self,
         request: &DanmakuSendRequest,
@@ -1768,6 +1818,10 @@ impl SourceAdapter for BilibiliSource {
 
     async fn watch_later_clear_viewed(&self) -> Result<(), SourceError> {
         Ok(self.client.watch_later_clear_viewed().await?)
+    }
+
+    async fn watch_later_clear_all(&self) -> Result<(), SourceError> {
+        Ok(self.client.watch_later_clear_all().await?)
     }
 
     async fn cloud_history_list(

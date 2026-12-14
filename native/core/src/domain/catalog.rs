@@ -880,7 +880,18 @@ pub struct LiveQualityOption {
     pub label: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LivePlayCandidate {
+    /// "hls-fmp4" | "hls-ts" | "flv"
+    pub stream_kind: String,
+    /// "avc" | "hevc" | ...
+    pub codec: String,
+    pub urls: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LivePlayInfo {
     pub room_id: u64,
     pub current_qn: u32,
@@ -888,6 +899,8 @@ pub struct LivePlayInfo {
     /// "hls-fmp4" | "hls-ts" | "flv"
     pub stream_kind: String,
     pub urls: Vec<String>,
+    #[serde(default)]
+    pub candidates: Vec<LivePlayCandidate>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

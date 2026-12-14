@@ -272,6 +272,7 @@ impl SourceAdapter for Sprint13MockSource {
             urls: vec![
                 "https://d1--cn-gotcha01.bilivideo.com/live-bvc/mock.m3u8".into(),
             ],
+            candidates: Vec::new(),
         })
     }
 
