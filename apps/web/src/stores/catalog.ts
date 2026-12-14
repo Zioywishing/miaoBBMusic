@@ -3,6 +3,7 @@ import type {
   SearchDuration,
   SearchLiveRoomItem,
   SearchOrder,
+  SearchPubtimeRange,
   SearchPgcItem,
   SearchTab,
   SearchTid,
@@ -68,6 +69,7 @@ export const useCatalogStore = defineStore('catalog', {
     order: SearchOrder
     duration: SearchDuration
     tid: SearchTid
+    pubtimeRange: SearchPubtimeRange
     videos: VideoCardModel[]
     nextCursor: string
     total: number
@@ -90,6 +92,7 @@ export const useCatalogStore = defineStore('catalog', {
     order: 'totalrank',
     duration: 0,
     tid: 0,
+    pubtimeRange: 'all',
     videos: [],
     nextCursor: '',
     total: 0,
@@ -123,10 +126,14 @@ export const useCatalogStore = defineStore('catalog', {
     setTid(tid: SearchTid) {
       this.tid = tid
     },
+    setPubtimeRange(range: SearchPubtimeRange) {
+      this.pubtimeRange = range
+    },
     resetFilters() {
       this.order = 'totalrank'
       this.duration = 0
       this.tid = 0
+      this.pubtimeRange = 'all'
     },
     begin(keyword: string, append: boolean) {
       this.keyword = keyword
@@ -143,7 +150,7 @@ export const useCatalogStore = defineStore('catalog', {
       this.videos = append ? [...this.videos, ...videos] : [...videos]
       this.nextCursor = nextCursor
       this.total = total
-      this.videoSignature = `${this.keyword}|${this.order}|${this.duration}|${this.tid}`
+      this.videoSignature = `${this.keyword}|${this.order}|${this.duration}|${this.tid}|${this.pubtimeRange}`
       this.status = this.videos.length ? 'ready' : 'empty'
     },
     fail(code: string, canRetry: boolean) {

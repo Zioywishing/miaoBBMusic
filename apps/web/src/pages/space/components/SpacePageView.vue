@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { getCurrentInstance, inject, ref, watch, type ComponentPublicInstance } from 'vue'
+import { computed, getCurrentInstance, inject, ref, watch, type ComponentPublicInstance } from 'vue'
 import { ArrowLeft, BookmarkCheck, BookmarkPlus, Folder, FolderCog, ListPlus, Lock, Play, Search, User, UserCheck, UserPlus, X } from '@lucide/vue'
 import type { DynamicVideoOpenPayload } from '@/components/dynamic/DynamicFeedCard.vue'
 import DynamicFeedList, {
@@ -10,7 +10,13 @@ import VideoTile from '@/components/media/VideoTile.vue'
 import { EditorialTabs, UiButton, UiIconButton, UiSkeleton, UiSpinner, UiTextField } from '@/components/ui'
 import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
 import { usePullToRefresh } from '@/composables/usePullToRefresh'
-import type { SpaceCollectionCardView, SpaceFavoriteFolderCardView, SpacePageViewModel, SpaceTab } from '@/pages/space/types'
+import type {
+  SpaceCollectionCardView,
+  SpaceFavoriteFolderCardView,
+  SpacePageViewModel,
+  SpaceTab,
+  SpaceVideoCollectionBucketView,
+} from '@/pages/space/types'
 import type { DynamicFeedItem } from '@/types/dynamic'
 import type { SpaceRelationTab, SpaceVideoOrder } from '@/types/space'
 
@@ -19,6 +25,8 @@ const SPACE_TABS = [
   { value: 'collections', label: '合集' },
   { value: 'favorites', label: '收藏' },
   { value: 'dynamics', label: '动态' },
+  { value: 'coins', label: '投币' },
+  { value: 'likes', label: '点赞' },
 ]
 
 const ORDER_ITEMS = [
@@ -73,6 +81,8 @@ const emit = defineEmits<{
   retryDynamics: []
   loadMoreDynamics: []
   likeDynamic: [item: DynamicFeedItem]
+  retryCoins: []
+  retryLikes: []
   goLogin: []
 }>()
 
@@ -95,9 +105,36 @@ function markCoverBroken(key: string) {
   brokenCovers.value = { ...brokenCovers.value, [key]: true }
 }
 
+const EMPTY_VIDEO_COLLECTION: SpaceVideoCollectionBucketView = {
+  status: 'idle',
+  items: [],
+  privacyHidden: false,
+  requiresLogin: false,
+  error: null,
+}
+
+const activeVideoCollectionKind = computed<'coins' | 'likes' | null>(() => {
+  if (props.model.activeTab === 'coins') return 'coins'
+  if (props.model.activeTab === 'likes') return 'likes'
+  return null
+})
+
+const activeVideoCollection = computed<SpaceVideoCollectionBucketView>(() => {
+  if (props.model.activeTab === 'coins') return props.model.coins ?? EMPTY_VIDEO_COLLECTION
+  if (props.model.activeTab === 'likes') return props.model.likes ?? EMPTY_VIDEO_COLLECTION
+  return EMPTY_VIDEO_COLLECTION
+})
+
 function onTabChange(value: string | number) {
   const next = String(value)
-  if (next === 'videos' || next === 'collections' || next === 'favorites' || next === 'dynamics') {
+  if (
+    next === 'videos'
+    || next === 'collections'
+    || next === 'favorites'
+    || next === 'dynamics'
+    || next === 'coins'
+    || next === 'likes'
+  ) {
     infinite.resetAutoFills()
     emit('tabChange', next)
   }
@@ -301,7 +338,7 @@ const infinite = useInfiniteScroll({
       </template>
     </header>
 
-    <div class="space-primary-tabs-wrap">
+    <div class="space-primary-tabs-wrap" data-no-pull-refresh="true">
       <EditorialTabs
         class="space-primary-tabs"
         borderless
@@ -779,7 +816,7 @@ const infinite = useInfiniteScroll({
     </section>
 
     <!-- Tab 4: 动态 -->
-    <section v-else class="dynamics-section" aria-label="TA 的动态">
+    <section v-else-if="model.activeTab === 'dynamics'" class="dynamics-section" aria-label="TA 的动态">
       <div
         class="pull-indicator"
         :class="{ 'is-visible': pull.state.value !== 'idle', 'is-armed': pull.state.value === 'armed' }"
@@ -828,6 +865,106 @@ const infinite = useInfiniteScroll({
           </template>
         </DynamicFeedList>
       </div>
+    </section>
+
+    <!-- Tab 5 & 6: 投币 / 点赞 (official lazy video collections) -->
+    <section
+      v-else-if="activeVideoCollectionKind"
+      class="videos-section"
+      :aria-label="activeVideoCollectionKind === 'coins' ? '最近投币' : '最近点赞'"
+    >
+      <div
+        v-if="activeVideoCollection.status === 'loading' || activeVideoCollection.status === 'idle'"
+        class="space-grid"
+        aria-busy="true"
+        :aria-label="activeVideoCollectionKind === 'coins' ? '正在加载最近投币视频' : '正在加载最近点赞视频'"
+      >
+        <article v-for="index in 8" :key="`${activeVideoCollectionKind}-sk-${index}`" class="space-skeleton">
+          <UiSkeleton cover />
+          <UiSkeleton :lines="2" />
+        </article>
+      </div>
+
+      <div
+        v-else-if="activeVideoCollection.status === 'privacy' || activeVideoCollection.privacyHidden"
+        class="space-fav-privacy-card"
+        role="status"
+        :data-testid="`space-${activeVideoCollectionKind}-privacy`"
+      >
+        <Lock class="space-fav-privacy-icon" aria-hidden="true" />
+        <p class="space-fav-privacy-title">
+          {{ activeVideoCollectionKind === 'coins' ? '该用户已隐藏最近投币的视频' : '该用户已隐藏最近点赞的视频' }}
+        </p>
+        <p class="space-fav-privacy-hint">受对方空间隐私设置保护</p>
+      </div>
+
+      <div
+        v-else-if="activeVideoCollection.status === 'auth' || activeVideoCollection.requiresLogin"
+        class="space-fav-privacy-card"
+        role="status"
+        :data-testid="`space-${activeVideoCollectionKind}-login`"
+      >
+        <Lock class="space-fav-privacy-icon" aria-hidden="true" />
+        <p class="space-fav-privacy-title">
+          {{ activeVideoCollectionKind === 'coins' ? '登录后可查看最近投币的视频' : '登录后可查看最近点赞的视频' }}
+        </p>
+        <UiButton
+          class="primary space-collection-login-btn"
+          @click="emit('goLogin')"
+        >
+          去登录
+        </UiButton>
+      </div>
+
+      <div
+        v-else-if="activeVideoCollection.status === 'error'"
+        class="videos-error"
+        role="alert"
+        :data-testid="`space-${activeVideoCollectionKind}-error`"
+      >
+        <p>
+          {{
+            activeVideoCollection.error
+              || (activeVideoCollectionKind === 'coins' ? '暂时无法加载最近投币视频' : '暂时无法加载最近点赞视频')
+          }}
+        </p>
+        <UiButton @click="activeVideoCollectionKind === 'coins' ? emit('retryCoins') : emit('retryLikes')">
+          重试
+        </UiButton>
+      </div>
+
+      <div
+        v-else-if="activeVideoCollection.status === 'empty' || activeVideoCollection.items.length === 0"
+        class="empty-state"
+        :data-testid="`space-${activeVideoCollectionKind}-empty`"
+      >
+        <p v-if="model.isSelf">
+          {{ activeVideoCollectionKind === 'coins' ? '你近期还没有投币记录' : '你近期还没有点赞记录' }}
+        </p>
+        <p v-else>
+          {{ activeVideoCollectionKind === 'coins' ? '暂无公开的最近投币视频' : '暂无公开的最近点赞视频' }}
+        </p>
+      </div>
+
+      <template v-else>
+        <div
+          class="space-grid"
+          :data-testid="`space-${activeVideoCollectionKind}-grid`"
+          :aria-label="activeVideoCollectionKind === 'coins' ? '最近投币视频' : '最近点赞视频'"
+        >
+          <VideoTile
+            v-for="video in activeVideoCollection.items"
+            :key="video.videoId"
+            :video="video"
+            :author-id="video.authorId"
+            :play-count-label="video.playCountLabel"
+            @open="emit('openVideo', $event)"
+          />
+        </div>
+        <p class="space-end">
+          共 {{ activeVideoCollection.items.length }} 个{{ activeVideoCollectionKind === 'coins' ? '最近投币' : '最近点赞' }}视频
+        </p>
+      </template>
     </section>
   </section>
 </template>
@@ -1002,6 +1139,12 @@ const infinite = useInfiniteScroll({
 
 .space-primary-tabs-wrap { min-width: 0; }
 .space-primary-tabs { min-width: 0; }
+.space-primary-tabs-wrap :deep(.editorial-tabs) {
+  overscroll-behavior-x: contain;
+}
+.space-collection-login-btn {
+  margin-top: .4rem;
+}
 
 .videos-section,
 .collections-section { display: grid; gap: 1.125rem; min-width: 0; }
@@ -1456,6 +1599,13 @@ const infinite = useInfiniteScroll({
   }
 }
 @media (max-width: 600px) {
+  .space-primary-tabs-wrap :deep(.editorial-tabs.is-pill) {
+    gap: .25rem;
+  }
+  .space-primary-tabs-wrap :deep(.editorial-tabs.is-pill .editorial-tab) {
+    padding: 0 .65rem;
+    min-height: 2.75rem;
+  }
   .avatar-wrap { width: 3.25rem; height: 3.25rem; }
   .follow-btn,
   .inline-link-btn,
@@ -1480,15 +1630,20 @@ const infinite = useInfiniteScroll({
   .episode-row { grid-template-columns: 1.4rem 4.5rem minmax(0, 1fr) auto; gap: .5rem; }
   .episode-thumb { width: 4.5rem; height: 2.5rem; }
 }
-@media (max-width: 360px) {
+@media (max-width: 380px) {
   .space-primary-tabs-wrap :deep(.editorial-tabs.is-pill) {
     gap: .2rem;
+    padding-right: 1.5rem;
+    -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.5rem), transparent 100%);
+    mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.5rem), transparent 100%);
   }
   .space-primary-tabs-wrap :deep(.editorial-tabs.is-pill .editorial-tab) {
-    padding: 0 .65rem;
-    font-size: .78rem;
-    min-height: 2.25rem;
+    padding: 0 .6rem;
+    font-size: .8rem;
+    min-height: 2.75rem;
   }
+}
+@media (max-width: 360px) {
   .space-fav-card {
     grid-template-columns: 6.5rem minmax(0, 1fr);
     gap: .65rem;

@@ -1,7 +1,16 @@
 import type { DynamicFeedItem, SpaceCollectionKind } from '@/types/dynamic'
 import type { RelationTag, SpaceRelationTab, SpaceRelationUser, SpaceVideoOrder } from '@/types/space'
 
-export type SpaceTab = 'videos' | 'collections' | 'favorites' | 'dynamics'
+export type SpaceTab = 'videos' | 'collections' | 'favorites' | 'dynamics' | 'coins' | 'likes'
+export type SpaceVideoCollectionStatus = 'idle' | 'loading' | 'ready' | 'empty' | 'privacy' | 'auth' | 'error'
+
+export interface SpaceVideoCollectionBucketView {
+  status: SpaceVideoCollectionStatus
+  items: SpaceVideoView[]
+  privacyHidden: boolean
+  requiresLogin: boolean
+  error: string | null
+}
 export type SpaceRelationStatus = 'idle' | 'loading' | 'ready' | 'empty' | 'error'
 
 export interface SpaceProfileView {
@@ -181,4 +190,6 @@ export interface SpacePageViewModel {
   dynamicsError: string | null
   likingDynamicIds: ReadonlySet<string>
   dynamicFeedback: string
+  coins?: SpaceVideoCollectionBucketView
+  likes?: SpaceVideoCollectionBucketView
 }

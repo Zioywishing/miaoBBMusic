@@ -1,11 +1,12 @@
 import { defineStore } from 'pinia'
-import type { FollowingFeedPageModel, FollowingUp, FollowingVideoItem } from '@/types/following'
+import type { FollowingFeedPageModel, FollowingLiveUser, FollowingUp, FollowingVideoItem } from '@/types/following'
 
 export type FollowingStatus = 'idle' | 'loading' | 'ready' | 'empty' | 'error'
 
 export const useFollowingStore = defineStore('following', {
   state: (): {
     ups: FollowingUp[]
+    liveUsers: FollowingLiveUser[]
     portalLoaded: boolean
     selectedMid: string | null
     items: FollowingVideoItem[]
@@ -18,6 +19,7 @@ export const useFollowingStore = defineStore('following', {
     authRequired: boolean
   } => ({
     ups: [],
+    liveUsers: [],
     portalLoaded: false,
     selectedMid: null,
     items: [],
@@ -36,6 +38,14 @@ export const useFollowingStore = defineStore('following', {
   actions: {
     setUps(ups: FollowingUp[]) {
       this.ups = [...ups]
+      this.portalLoaded = true
+    },
+    setLiveUsers(liveUsers: FollowingLiveUser[]) {
+      this.liveUsers = [...liveUsers]
+    },
+    setPortal(ups: FollowingUp[], liveUsers: FollowingLiveUser[]) {
+      this.ups = [...ups]
+      this.liveUsers = [...liveUsers]
       this.portalLoaded = true
     },
     selectMid(mid: string | null) {
@@ -82,6 +92,7 @@ export const useFollowingStore = defineStore('following', {
     },
     reset() {
       this.ups = []
+      this.liveUsers = []
       this.portalLoaded = false
       this.selectedMid = null
       this.items = []

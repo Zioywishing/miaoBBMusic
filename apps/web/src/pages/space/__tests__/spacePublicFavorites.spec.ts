@@ -84,7 +84,7 @@ describe('Sprint 18 Pillar 2: Space 4th Tab Public Favorites & Subscribe Loop', 
 
     // 4 symmetric 2-character tabs: 投稿 | 合集 | 收藏 | 动态
     const primaryTabs = wrapper.findAll('.space-primary-tabs [role="tab"]')
-    expect(primaryTabs.map((el) => el.text())).toEqual(['投稿', '合集', '收藏', '动态'])
+    expect(primaryTabs.map((el) => el.text())).toEqual(['投稿', '合集', '收藏', '动态', '投币', '点赞'])
 
     // Strictly lazy: ZERO space.favorites requests while on default 投稿 tab
     expect(favSpy).not.toHaveBeenCalled()

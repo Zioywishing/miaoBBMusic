@@ -15,6 +15,9 @@ const { vm, actions } = useLiveRoomPage(
   useServices(),
   toRef(props, 'roomId'),
   (path) => { void router.push(path) },
+  {
+    replaceNavigate: (path) => { void router.replace(path) },
+  },
 )
 
 onMounted(() => { void actions.load() })
@@ -39,6 +42,11 @@ onMounted(() => { void actions.load() })
       @send-chat="actions.sendChat"
       @toggle-follow="actions.toggleFollow"
       @open-anchor-space="actions.openAnchorSpace"
+      @open-followed-drawer="actions.openFollowedDrawer"
+      @close-followed-drawer="actions.closeFollowedDrawer"
+      @refresh-followed-drawer="actions.refreshFollowedDrawer"
+      @load-more-followed-rooms="actions.loadMoreFollowedRooms"
+      @switch-followed-room="actions.switchFollowedRoom"
       @go-login="actions.goLogin"
     />
   </PageFrame>

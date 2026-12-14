@@ -3,6 +3,7 @@ import type {
   CloudFavoriteFolder,
   CloudFavoriteResourceItem,
   CloudFavoriteResourcesPageModel,
+  CloudFavoriteSortOrder,
 } from '@/types/cloudFavorites'
 
 export type CloudFavoriteStatus = 'idle' | 'loading' | 'ready' | 'empty' | 'error'
@@ -13,6 +14,7 @@ export interface CloudFolderResourcesBucket {
   coverId: string | null
   mediaCount: number
   keyword: string
+  sortOrder: CloudFavoriteSortOrder
   items: CloudFavoriteResourceItem[]
   page: number
   hasMore: boolean
@@ -46,12 +48,17 @@ function normalizeFolder(folder: CloudFavoriteFolder): CloudFavoriteFolder {
   }
 }
 
+function normalizeSortOrder(order?: string | null): CloudFavoriteSortOrder {
+  return order === 'view' || order === 'pubtime' ? order : 'mtime'
+}
+
 function createEmptyBucket(
   folderId: number,
   title = '',
   coverId: string | null = null,
   mediaCount = 0,
   keyword = '',
+  sortOrder: CloudFavoriteSortOrder = 'mtime',
 ): CloudFolderResourcesBucket {
   return {
     folderId,
@@ -59,6 +66,7 @@ function createEmptyBucket(
     coverId,
     mediaCount,
     keyword,
+    sortOrder,
     items: [],
     page: 0,
     hasMore: true,
@@ -75,6 +83,7 @@ export const useCloudFavoriteStore = defineStore('cloudFavorites', {
     foldersError: string | null
     stale: boolean
     selectedFolderId: number | null
+    sortOrder: CloudFavoriteSortOrder
     buckets: Record<number, CloudFolderResourcesBucket>
   } => ({
     mid: '',
@@ -83,6 +92,7 @@ export const useCloudFavoriteStore = defineStore('cloudFavorites', {
     foldersError: null,
     stale: false,
     selectedFolderId: null,
+    sortOrder: 'mtime',
     buckets: {},
   }),
   getters: {
@@ -111,6 +121,8 @@ export const useCloudFavoriteStore = defineStore('cloudFavorites', {
       this.stale = false
     },
     setFolders(mid: string, folders: CloudFavoriteFolder[]) {
+      const midChanged = Boolean(this.mid && mid && this.mid !== mid)
+      const prevSelected = this.selectedFolderId
       this.mid = mid
       this.folders = folders.map(normalizeFolder)
       this.foldersError = null
@@ -118,8 +130,15 @@ export const useCloudFavoriteStore = defineStore('cloudFavorites', {
       this.foldersStatus = this.folders.length > 0 ? 'ready' : 'empty'
       if (this.folders.length === 0) {
         this.selectedFolderId = null
+        this.sortOrder = 'mtime'
       } else if (this.selectedFolderId === null || !this.folders.some((folder) => folder.id === this.selectedFolderId)) {
         this.selectedFolderId = this.folders[0]!.id
+        if (prevSelected !== this.selectedFolderId) {
+          this.sortOrder = 'mtime'
+        }
+      }
+      if (midChanged) {
+        this.sortOrder = 'mtime'
       }
     },
     failFolders(error: string) {
@@ -127,7 +146,13 @@ export const useCloudFavoriteStore = defineStore('cloudFavorites', {
       this.foldersError = error
     },
     selectFolder(folderId: number | null) {
+      if (this.selectedFolderId !== folderId) {
+        this.sortOrder = 'mtime'
+      }
       this.selectedFolderId = folderId
+    },
+    setSortOrder(order: CloudFavoriteSortOrder) {
+      this.sortOrder = normalizeSortOrder(order)
     },
     upsertFolder(incoming: CloudFavoriteFolder) {
       const normalized = normalizeFolder(incoming)
@@ -219,19 +244,29 @@ export const useCloudFavoriteStore = defineStore('cloudFavorites', {
     removeFolder(folderId: number) {
       this.removeFolderLocal(folderId)
     },
-    beginResources(folderId: number, append = false, keyword?: string) {
+    beginResources(
+      folderId: number,
+      append = false,
+      keyword?: string,
+      order?: CloudFavoriteSortOrder,
+    ) {
       const folder = this.folders.find((item) => item.id === folderId)
+      const normalizedOrder = order ? normalizeSortOrder(order) : undefined
       const existing = this.buckets[folderId] ?? createEmptyBucket(
         folderId,
         folder?.title ?? '',
         folder?.coverId ?? null,
         folder?.mediaCount ?? 0,
         keyword?.trim() ?? '',
+        normalizedOrder ?? this.sortOrder,
       )
       existing.status = 'loading'
       existing.error = null
       if (keyword !== undefined) {
         existing.keyword = keyword.trim()
+      }
+      if (normalizedOrder !== undefined) {
+        existing.sortOrder = normalizedOrder
       }
       if (!append) {
         existing.items = []
@@ -240,14 +275,21 @@ export const useCloudFavoriteStore = defineStore('cloudFavorites', {
       }
       this.buckets[folderId] = existing
     },
-    completeResources(page: CloudFavoriteResourcesPageModel, append = false, keyword = '') {
+    completeResources(
+      page: CloudFavoriteResourcesPageModel,
+      append = false,
+      keyword = '',
+      order?: CloudFavoriteSortOrder,
+    ) {
       const trimmedKeyword = keyword.trim()
+      const resolvedOrder = order ? normalizeSortOrder(order) : this.sortOrder
       const existing = this.buckets[page.folderId] ?? createEmptyBucket(
         page.folderId,
         page.title,
         page.coverId,
         page.mediaCount,
         trimmedKeyword,
+        resolvedOrder,
       )
       if (append) {
         const seen = new Set(existing.items.map((item) => item.videoId || String(item.aid ?? '')))
@@ -264,6 +306,7 @@ export const useCloudFavoriteStore = defineStore('cloudFavorites', {
       existing.title = page.title || existing.title
       existing.coverId = page.coverId ?? existing.coverId
       existing.keyword = trimmedKeyword
+      existing.sortOrder = resolvedOrder
       if (!trimmedKeyword) {
         existing.mediaCount = page.mediaCount
       }
@@ -407,6 +450,7 @@ export const useCloudFavoriteStore = defineStore('cloudFavorites', {
       this.foldersError = null
       this.stale = false
       this.selectedFolderId = null
+      this.sortOrder = 'mtime'
       this.buckets = {}
     },
   },

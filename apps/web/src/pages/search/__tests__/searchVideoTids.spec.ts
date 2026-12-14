@@ -19,6 +19,7 @@ function createBaseModel(overrides: Partial<SearchPageViewModel> = {}): SearchPa
     order: 'totalrank',
     duration: 0,
     tid: 0,
+    pubtimeRange: 'all',
     hasActiveFilters: false,
     showSearchDiscovery: false,
     status: 'ready',

@@ -10,6 +10,7 @@ import {
   SEARCH_VIDEO_TIDS,
   type SearchDuration,
   type SearchOrder,
+  type SearchPubtimeRange,
   type SearchPgcItem,
   type SearchPgcType,
   type SearchTab,
@@ -27,6 +28,16 @@ import {
 
 const SUGGEST_DEBOUNCE_MS = 200
 const SEARCH_TID_SET = new Set<number>(SEARCH_VIDEO_TIDS.map((item) => item.id))
+
+export function normalizeSearchPubtimeRange(raw: unknown): SearchPubtimeRange {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (trimmed === '1d' || trimmed === '7d' || trimmed === '180d') {
+      return trimmed
+    }
+  }
+  return 'all'
+}
 
 export function normalizeSearchTid(raw: unknown): SearchTid {
   if (typeof raw === 'number' && Number.isInteger(raw) && SEARCH_TID_SET.has(raw)) {
@@ -161,7 +172,7 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
     const cursor = append ? store.nextCursor : ''
     if (append && !cursor) return
 
-    const requestKey = `${keyword}|${store.order}|${store.duration}|${store.tid}|${cursor}`
+    const requestKey = `${keyword}|${store.order}|${store.duration}|${store.tid}|${store.pubtimeRange}|${cursor}`
     if (store.status === 'loading' && inFlightVideoKey === requestKey) return
     if (append && store.status === 'loading') return
 
@@ -181,6 +192,7 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
         ...(store.order !== 'totalrank' ? { order: store.order } : {}),
         ...(store.duration !== 0 ? { duration: store.duration } : {}),
         ...(store.tid !== 0 ? { tid: store.tid } : {}),
+        ...(store.pubtimeRange !== 'all' ? { pubtimeRange: store.pubtimeRange } : {}),
       })
       if (version !== videoRequestVersion) return
       store.complete(result.videos, result.nextCursor, result.total, append)
@@ -502,7 +514,7 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
         }
         return Promise.resolve()
       }
-      const expectedSig = `${keyword}|${store.order}|${store.duration}|${store.tid}`
+      const expectedSig = `${keyword}|${store.order}|${store.duration}|${store.tid}|${store.pubtimeRange}`
       if (store.videoSignature !== expectedSig || store.status === 'idle' || store.status === 'error') {
         return runVideos(false, keyword)
       }
@@ -531,8 +543,24 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
       if (!keyword) return Promise.resolve()
       return runVideos(false, keyword)
     },
+    setPubtimeRange(range: SearchPubtimeRange, options?: { run?: boolean }) {
+      const normalized = normalizeSearchPubtimeRange(range)
+      if (store.pubtimeRange === normalized) return Promise.resolve()
+      store.setPubtimeRange(normalized)
+      if (options?.run === false) return Promise.resolve()
+      const keyword = resolveEffectiveKeyword()
+      if (!keyword) return Promise.resolve()
+      return runVideos(false, keyword)
+    },
     resetFilters() {
-      if (store.order === 'totalrank' && store.duration === 0 && store.tid === 0) return Promise.resolve()
+      if (
+        store.order === 'totalrank'
+        && store.duration === 0
+        && store.tid === 0
+        && store.pubtimeRange === 'all'
+      ) {
+        return Promise.resolve()
+      }
       store.resetFilters()
       const keyword = resolveEffectiveKeyword()
       if (!keyword) return Promise.resolve()
@@ -681,7 +709,12 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
       order: store.order,
       duration: store.duration,
       tid: store.tid,
-      hasActiveFilters: store.order !== 'totalrank' || store.duration !== 0 || store.tid !== 0,
+      pubtimeRange: store.pubtimeRange,
+      hasActiveFilters:
+        store.order !== 'totalrank'
+        || store.duration !== 0
+        || store.tid !== 0
+        || store.pubtimeRange !== 'all',
       showSearchDiscovery: settingsStore.settings.showSearchDiscovery,
       status: store.status,
       videos: store.videos

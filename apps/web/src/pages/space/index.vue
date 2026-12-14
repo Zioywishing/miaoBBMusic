@@ -1,18 +1,19 @@
 <script setup lang="ts">
-import { onMounted, toRef } from 'vue'
-import { useRouter } from 'vue-router'
+import { onMounted, toRef, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { navigateBack } from '@/app/navigation/back'
 import PageFrame from '@/components/app-shell/PageFrame.vue'
 import FollowGroupDialog from '@/pages/space/components/FollowGroupDialog.vue'
 import SpacePageView from '@/pages/space/components/SpacePageView.vue'
 import SpaceRelationsDrawer from '@/pages/space/components/SpaceRelationsDrawer.vue'
-import { useSpacePage } from '@/pages/space/hooks/useSpacePage'
+import { parseSpaceTab, useSpacePage } from '@/pages/space/hooks/useSpacePage'
 import { useSpaceRelations } from '@/pages/space/hooks/useSpaceRelations'
 import { useServices } from '@/services/context'
 
 defineOptions({ name: 'SpacePage' })
 
 const props = defineProps<{ mid: string }>()
+const route = useRoute()
 const router = useRouter()
 const services = useServices()
 const midRef = toRef(props, 'mid')
@@ -33,7 +34,28 @@ function handleOpenProfileFollowGroup() {
   void relations.actions.openAssignDialog({ mid: profile.mid, name: profile.name })
 }
 
-onMounted(() => { void actions.load() })
+function applyRouteTab(raw: unknown) {
+  const parsed = parseSpaceTab(raw)
+  if (parsed) {
+    actions.setTab(parsed)
+  }
+}
+
+watch(
+  () => route.query.tab,
+  (tab) => {
+    applyRouteTab(tab)
+  },
+)
+
+watch(midRef, () => {
+  applyRouteTab(route.query.tab)
+})
+
+onMounted(() => {
+  applyRouteTab(route.query.tab)
+  void actions.load()
+})
 </script>
 <template>
   <PageFrame wide :ready="vm.profileStatus !== 'loading'">
@@ -79,6 +101,8 @@ onMounted(() => { void actions.load() })
       @retry-dynamics="actions.retryDynamics"
       @load-more-dynamics="actions.loadMoreDynamics"
       @like-dynamic="actions.toggleDynamicLike"
+      @retry-coins="actions.retryCoins"
+      @retry-likes="actions.retryLikes"
       @go-login="actions.goLogin"
     />
 

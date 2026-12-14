@@ -3,9 +3,13 @@ import { onActivated, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import PageFrame from '@/components/app-shell/PageFrame.vue'
 import SearchPageView from '@/pages/search/components/SearchPageView.vue'
-import { normalizeSearchTid, useSearchPage } from '@/pages/search/hooks/useSearchPage'
+import {
+  normalizeSearchPubtimeRange,
+  normalizeSearchTid,
+  useSearchPage,
+} from '@/pages/search/hooks/useSearchPage'
 import { useServices } from '@/services/context'
-import type { SearchTab, SearchTid } from '@/types/app'
+import type { SearchPubtimeRange, SearchTab, SearchTid } from '@/types/app'
 
 defineOptions({ name: 'SearchPage' })
 
@@ -20,33 +24,49 @@ const { vm, actions } = useSearchPage(useServices(), (path) => { void router.pus
 
 let lastAppliedQueryKey = ''
 
-function syncTidQuery(tid: SearchTid) {
+function syncFilterQuery(patch: { tid?: SearchTid; pubtimeRange?: SearchPubtimeRange }) {
   if (route.path !== '/search') return
   const currentTid = normalizeSearchTid(route.query.tid)
   const hasRawTid = route.query.tid !== undefined && route.query.tid !== null && route.query.tid !== ''
-  if (currentTid === tid && (tid !== 0 || !hasRawTid)) return
+  const currentPubtime = normalizeSearchPubtimeRange(route.query.pubtime)
+  const hasRawPubtime = route.query.pubtime !== undefined && route.query.pubtime !== null && route.query.pubtime !== ''
+  const nextTid = patch.tid !== undefined ? patch.tid : currentTid
+  const nextPubtime = patch.pubtimeRange !== undefined ? patch.pubtimeRange : currentPubtime
+  const tidUnchanged = currentTid === nextTid && (nextTid !== 0 || !hasRawTid)
+  const pubtimeUnchanged = currentPubtime === nextPubtime && (nextPubtime !== 'all' || !hasRawPubtime)
+  if (tidUnchanged && pubtimeUnchanged) return
+
   const nextQuery: Record<string, string> = {}
   for (const [k, v] of Object.entries(route.query)) {
-    if (k === 'tid') continue
+    if (k === 'tid' || k === 'pubtime') continue
     if (typeof v === 'string') nextQuery[k] = v
   }
-  if (tid !== 0) {
-    nextQuery.tid = String(tid)
+  if (nextTid !== 0) {
+    nextQuery.tid = String(nextTid)
+  }
+  if (nextPubtime !== 'all') {
+    nextQuery.pubtime = nextPubtime
   }
   const rawQ = typeof nextQuery.q === 'string' ? nextQuery.q.trim() : ''
   const rawTab = parseSearchTabQuery(nextQuery.tab)
-  lastAppliedQueryKey = `${rawTab}|${rawQ}|${tid}`
+  lastAppliedQueryKey = `${rawTab}|${rawQ}|${nextTid}|${nextPubtime}`
   void router.replace({ path: '/search', query: nextQuery })
 }
 
 function handleTidChange(tid: SearchTid) {
   const normalized = normalizeSearchTid(tid)
-  syncTidQuery(normalized)
+  syncFilterQuery({ tid: normalized })
   void actions.setTid(normalized)
 }
 
+function handlePubtimeChange(range: SearchPubtimeRange) {
+  const normalized = normalizeSearchPubtimeRange(range)
+  syncFilterQuery({ pubtimeRange: normalized })
+  void actions.setPubtimeRange(normalized)
+}
+
 function handleResetFilters() {
-  syncTidQuery(0)
+  syncFilterQuery({ tid: 0, pubtimeRange: 'all' })
   void actions.resetFilters()
 }
 
@@ -56,13 +76,26 @@ function applyRouteQuery() {
   const rawTab = parseSearchTabQuery(route.query.tab)
   const hasTidQuery = route.query.tid !== undefined && route.query.tid !== null && route.query.tid !== ''
   const rawTid = normalizeSearchTid(route.query.tid)
-  if (!rawQ && !rawTab && !hasTidQuery && vm.value.tid === 0) return
-  const key = `${rawTab}|${rawQ}|${rawTid}`
+  const hasPubtimeQuery =
+    route.query.pubtime !== undefined && route.query.pubtime !== null && route.query.pubtime !== ''
+  const rawPubtime = normalizeSearchPubtimeRange(route.query.pubtime)
+  if (
+    !rawQ
+    && !rawTab
+    && !hasTidQuery
+    && !hasPubtimeQuery
+    && vm.value.tid === 0
+    && vm.value.pubtimeRange === 'all'
+  ) {
+    return
+  }
+  const key = `${rawTab}|${rawQ}|${rawTid}|${rawPubtime}`
   if (key === lastAppliedQueryKey) return
   lastAppliedQueryKey = key
 
   if (rawQ) {
     void actions.setTid(rawTid, { run: false })
+    void actions.setPubtimeRange(rawPubtime, { run: false })
     if (rawTab) {
       void actions.setActiveTab(rawTab)
     }
@@ -72,13 +105,26 @@ function applyRouteQuery() {
   if (rawTab) {
     void actions.setActiveTab(rawTab)
   }
-  if (hasTidQuery || vm.value.tid !== rawTid) {
+  const tidChanged = hasTidQuery || vm.value.tid !== rawTid
+  const pubtimeChanged = hasPubtimeQuery || vm.value.pubtimeRange !== rawPubtime
+  if (tidChanged && pubtimeChanged) {
+    void actions.setTid(rawTid, { run: false })
+    void actions.setPubtimeRange(rawPubtime)
+  } else if (tidChanged) {
     void actions.setTid(rawTid)
+  } else if (pubtimeChanged) {
+    void actions.setPubtimeRange(rawPubtime)
   }
 }
 
 watch(
-  () => [route.path, route.query.q, route.query.tab, route.query.tid],
+  [
+    () => route.path,
+    () => route.query.q,
+    () => route.query.tab,
+    () => route.query.tid,
+    () => route.query.pubtime,
+  ] as const,
   () => { applyRouteQuery() },
 )
 
@@ -114,6 +160,7 @@ onActivated(() => {
       @tab-change="actions.setActiveTab"
       @order-change="actions.setOrder"
       @duration-change="actions.setDuration"
+      @pubtime-change="handlePubtimeChange"
       @tid-change="handleTidChange"
       @reset-filters="handleResetFilters"
       @open-video="actions.openVideo"

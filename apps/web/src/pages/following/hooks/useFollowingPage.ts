@@ -4,9 +4,10 @@ import {
   DYNAMIC_COMMENT_COUNT_ADJUST_KEY,
   type DynamicCommentCountDeltaPayload,
 } from '@/components/dynamic/DynamicFeedList.vue'
-import type { FollowingPageViewModel, FollowingUpView, FollowingVideoView } from '@/pages/following/types'
+import type { FollowingLiveUserView, FollowingPageViewModel, FollowingUpView, FollowingVideoView } from '@/pages/following/types'
 import type { NativeServices } from '@/services/NativeServices'
 import { useAuthStore } from '@/stores/auth'
+import { useBlocklistStore } from '@/stores/blocklist'
 import { useFollowingStore } from '@/stores/following'
 import { useMediaStore } from '@/stores/media'
 import { AppError } from '@/types/app'
@@ -17,6 +18,7 @@ export function useFollowingPage(
   navigate: (to: string | { path: string; query?: Record<string, string> }) => void,
 ) {
   const authStore = useAuthStore()
+  const blocklistStore = useBlocklistStore()
   const store = useFollowingStore()
   const mediaStore = useMediaStore()
   const feedType = ref<DynamicFeedType>('all')
@@ -32,14 +34,29 @@ export function useFollowingPage(
     return authStore.status === 'authenticated' && !store.authRequired
   }
 
+  let portalToken = 0
+
   async function loadPortal() {
-    if (authStore.status !== 'authenticated') return
+    if (authStore.status !== 'authenticated') {
+      store.setLiveUsers([])
+      return
+    }
+    const token = ++portalToken
     try {
-      const ups = await services.following.portal()
-      store.setUps(ups)
+      if (typeof services.following.portalWithLive === 'function') {
+        const result = await services.following.portalWithLive()
+        if (token !== portalToken || authStore.status !== 'authenticated') return
+        store.setPortal(result.ups, result.liveUsers)
+      } else {
+        const ups = await services.following.portal()
+        if (token !== portalToken || authStore.status !== 'authenticated') return
+        store.setPortal(ups, [])
+      }
     } catch (error) {
+      if (token !== portalToken) return
       const appError = error instanceof AppError ? error : null
       if (appError?.code === 'AUTH_REQUIRED') {
+        store.setLiveUsers([])
         store.failFeed('登录后查看关注 UP 主的最新投稿', true)
       }
     }
@@ -243,6 +260,10 @@ export function useFollowingPage(
       if (!trimmed) return
       navigate(`/space/${encodeURIComponent(trimmed)}`)
     },
+    openLiveRoom(roomId: number) {
+      if (!Number.isSafeInteger(roomId) || roomId <= 0) return
+      navigate(`/live/${roomId}`)
+    },
     goLogin() {
       navigate('/login')
     },
@@ -256,6 +277,18 @@ export function useFollowingPage(
       initial: (up.name.trim()[0] ?? 'U').toUpperCase(),
       hasUpdate: up.hasUpdate,
     }))
+    const liveUsers: FollowingLiveUserView[] = isAuthenticated()
+      ? store.liveUsers
+          .filter((up) => up.roomId > 0 && !blocklistStore.isUpBlocked(up.mid))
+          .map((up) => ({
+            mid: up.mid,
+            name: up.name,
+            avatarUrl: up.avatarId,
+            initial: (up.name.trim()[0] ?? 'L').toUpperCase(),
+            roomId: up.roomId,
+            title: up.title.trim() || `${up.name} 的直播间`,
+          }))
+      : []
     const videos: FollowingVideoView[] = store.items.map((video) => ({
       dynamicId: video.dynamicId,
       videoId: video.videoId,
@@ -278,6 +311,7 @@ export function useFollowingPage(
     return {
       loggedIn: isAuthenticated(),
       ups,
+      liveUsers,
       selectedMid: store.selectedMid,
       selectedUpName: store.selectedUp?.name ?? '',
       feedType: feedType.value,
