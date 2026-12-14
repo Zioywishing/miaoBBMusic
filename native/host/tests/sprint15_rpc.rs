@@ -196,6 +196,10 @@ impl SourceAdapter for Sprint15MockSource {
                     following,
                     is_preview: false,
                     can_interact: true,
+                    last_ep_id: None,
+                    last_time_ms: None,
+                    last_finished: false,
+                    follow_status: None,
                 }),
             });
         }

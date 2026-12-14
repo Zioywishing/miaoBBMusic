@@ -7100,3 +7100,440 @@ async fn live_smoke_sprint20_multi_format_live_play_and_nested_m3u8_readonly() {
         assert!(gateway.unregister_live_hls(&proxied_pl));
     }
 }
+
+
+#[tokio::test]
+async fn sprint21_player_v2_cloud_progress_shared_cache_heartbeat_eviction_and_pgc_progress_status() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use wiremock::matchers::{body_string_contains, query_param};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/nav"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "isLogin": true,
+                "mid": 40870994,
+                "uname": "测试",
+                "face": "",
+                "wbi_img": {
+                    "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                    "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf8b70ac45.png"
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // 1. Guest short-circuits with 0 HTTP calls to /x/player/wbi/v2
+    let guest = BilibiliClient::for_test(server.uri()).unwrap();
+    assert_eq!(
+        guest
+            .video_cloud_progress(Some("BV1S21TEST01"), None, 21001)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // 2. Authed: first call returns last_play_time=95000 (ms), second (after heartbeat) returns -1000 (finished)
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let counter = call_count.clone();
+    Mock::given(method("GET"))
+        .and(path("/x/player/wbi/v2"))
+        .and(query_param("cid", "21001"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "code": 0,
+                    "data": {
+                        "last_play_time": 95000,
+                        "last_play_cid": "21002",
+                        "need_login_subtitle": false,
+                        "subtitle": { "subtitles": [] },
+                        "view_points": []
+                    }
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "code": 0,
+                    "data": {
+                        "last_play_time": -1000,
+                        "last_play_cid": 21001,
+                        "need_login_subtitle": false,
+                        "subtitle": { "subtitles": [] },
+                        "view_points": []
+                    }
+                }))
+            }
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/x/click-interface/web/heartbeat"))
+        .and(body_string_contains("cid=21002"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "message": "0"
+        })))
+        .mount(&server)
+        .await;
+
+    let authed = BilibiliClient::for_test_with_session(
+        server.uri(),
+        Some("SESSDATA=s21; bili_jct=csrf-s21; DedeUserID=40870994"),
+    )
+    .unwrap();
+
+    // Shared cache: subtitle_tracks + video_cloud_progress issue strictly 1 HTTP call
+    let _subs = authed
+        .subtitle_tracks(Some("BV1S21TEST01"), None, 21001)
+        .await
+        .unwrap();
+    let prog1 = authed
+        .video_cloud_progress(Some("BV1S21TEST01"), None, 21001)
+        .await
+        .unwrap()
+        .expect("cloud progress");
+    assert_eq!(call_count.load(Ordering::SeqCst), 1);
+    assert_eq!(prog1.position_ms, 95_000);
+    assert_eq!(prog1.cid, Some(21002));
+    assert!(!prog1.finished);
+
+    // Heartbeat on part 2 (cid=21002) with same bvid evicts cached cid=21001 entry too!
+    assert!(authed
+        .report_heartbeat("BV1S21TEST01", Some(1001), 21002, 180, true)
+        .await
+        .unwrap());
+    let prog2 = authed
+        .video_cloud_progress(Some("BV1S21TEST01"), None, 21001)
+        .await
+        .unwrap()
+        .expect("finished progress");
+    assert_eq!(call_count.load(Ordering::SeqCst), 2);
+    assert!(prog2.finished);
+    assert_eq!(prog2.position_ms, 0);
+
+    // 3. PGC detail parses progress.last_time (seconds -> ms, -1 -> finished) & user_status.follow_status
+    Mock::given(method("GET"))
+        .and(path("/pgc/view/web/season"))
+        .and(query_param("ep_id", "216794"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "result": {
+                "season_id": 24439,
+                "media_id": 102392,
+                "season_title": "人生一串",
+                "type": 3,
+                "cover": "//i0.hdslb.com/pgc.jpg",
+                "user_status": {
+                    "follow": 1,
+                    "follow_status": 2,
+                    "progress": {
+                        "last_ep_id": 216794,
+                        "last_time": 125
+                    }
+                },
+                "episodes": [{
+                    "id": 216794,
+                    "aid": 25951636,
+                    "bvid": "BV1Ws411V75v",
+                    "cid": 44308001,
+                    "title": "1",
+                    "long_title": "无肉不欢",
+                    "duration": 1869000,
+                    "cover": "//i0.hdslb.com/ep1.jpg"
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let signer = authed.get_wbi_signer().await.unwrap();
+    let pgc = authed.get_video_detail("ep216794", &signer).await.unwrap();
+    let meta = pgc.pgc.expect("pgc meta");
+    assert_eq!(meta.last_ep_id, Some(216_794));
+    assert_eq!(meta.last_time_ms, Some(125_000));
+    assert!(!meta.last_finished);
+    assert_eq!(meta.follow_status, Some(2));
+}
+
+#[tokio::test]
+async fn sprint21_pgc_follow_list_status_filter_and_status_update_401_auth() {
+    use miaobb_native_core::infrastructure::bilibili::BilibiliError;
+    use wiremock::matchers::{body_string_contains, header, query_param};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/space/bangumi/follow/list"))
+        .and(query_param("vmid", "40870994"))
+        .and(query_param("type", "1"))
+        .and(query_param("follow_status", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "total": 1,
+                "list": [{
+                    "season_id": 23850,
+                    "media_id": 100850,
+                    "title": "经典番剧",
+                    "cover": "//i0.hdslb.com/a.jpg",
+                    "season_type": 1,
+                    "season_type_name": "番剧",
+                    "areas": [{ "id": 2, "name": "日本" }],
+                    "follow_status": 2,
+                    "progress": "看到第3话 05:12",
+                    "first_ep": 199612
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/pgc/web/follow/status/update"))
+        .and(header("referer", "https://www.bilibili.com/bangumi/play/ss23850"))
+        .and(body_string_contains("season_id=23850"))
+        .and(body_string_contains("status=3"))
+        .and(body_string_contains("csrf=csrf-s21"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "message": "success"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/pgc/web/follow/status/update"))
+        .and(body_string_contains("season_id=99999"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": -401,
+            "message": "未授权"
+        })))
+        .mount(&server)
+        .await;
+
+    let authed = BilibiliClient::for_test_with_session(
+        server.uri(),
+        Some("SESSDATA=s21; bili_jct=csrf-s21; DedeUserID=40870994"),
+    )
+    .unwrap();
+
+    let page = authed
+        .pgc_follow_list_filtered("40870994", 1, 2, 1, 15)
+        .await
+        .unwrap();
+    assert_eq!(page.follow_status, 2);
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].follow_status, 2);
+
+    assert!(matches!(
+        authed.pgc_follow_list_filtered("40870994", 1, 4, 1, 15).await,
+        Err(BilibiliError::InvalidInput(_))
+    ));
+    assert_eq!(authed.pgc_follow_status_update(23_850, 3).await.unwrap(), 3);
+    assert!(matches!(
+        authed.pgc_follow_status_update(99_999, 1).await,
+        Err(BilibiliError::NotAuthenticated)
+    ));
+    assert!(matches!(
+        authed.pgc_follow_status_update(23_850, 0).await,
+        Err(BilibiliError::InvalidInput(_))
+    ));
+}
+
+#[tokio::test]
+async fn sprint21_relation_tags_full_crud_members_and_system_tag_hard_guard() {
+    use miaobb_native_core::infrastructure::bilibili::BilibiliError;
+    use wiremock::matchers::{body_string_contains, header, query_param};
+
+    let server = MockServer::start().await;
+
+    // Guest returns NotAuthenticated
+    let guest = BilibiliClient::for_test(server.uri()).unwrap();
+    assert!(matches!(guest.relation_tags().await, Err(BilibiliError::NotAuthenticated)));
+    assert!(matches!(guest.relation_tag_members(-10, 1, 20).await, Err(BilibiliError::NotAuthenticated)));
+    assert!(matches!(guest.relation_user_tags("10001").await, Err(BilibiliError::NotAuthenticated)));
+    assert!(matches!(guest.relation_set_user_tags("10001", &[-10]).await, Err(BilibiliError::NotAuthenticated)));
+    assert!(matches!(guest.relation_create_tag("音乐").await, Err(BilibiliError::NotAuthenticated)));
+
+    Mock::given(method("GET"))
+        .and(path("/x/relation/tags"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": [
+                { "tagid": -10, "name": "特别关注", "count": 2, "tip": "星标" },
+                { "tagid": 0, "name": "默认分组", "count": 10, "tip": "" },
+                { "tagid": 501, "name": "乐队现场", "count": 3, "tip": "" }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/relation/tag"))
+        .and(query_param("mid", "40870994"))
+        .and(query_param("tagid", "-10"))
+        .and(query_param("pn", "1"))
+        .and(query_param("ps", "20"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": [
+                {
+                    "mid": 10001,
+                    "uname": "音乐现场",
+                    "face": "//i0.hdslb.com/u1.jpg",
+                    "sign": "Live",
+                    "attribute": 6,
+                    "mtime": 1700000001
+                }
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/relation/tag/user"))
+        .and(query_param("fid", "10001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "501": "乐队现场", "-10": "特别关注" }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/relation/tag/user"))
+        .and(query_param("fid", "10002"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": []
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/x/relation/tags/addUsers"))
+        .and(body_string_contains("fids=10001"))
+        .and(body_string_contains("tagids=0"))
+        .and(body_string_contains("csrf=csrf-s21"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "message": "0"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/x/relation/tag/create"))
+        .and(header("referer", "https://space.bilibili.com/"))
+        .and(body_string_contains("tag=%E6%96%B0%E5%88%86%E7%BB%84"))
+        .and(body_string_contains("csrf=csrf-s21"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "tagid": 777 }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/x/relation/tag/update"))
+        .and(body_string_contains("tagid=777"))
+        .and(body_string_contains("name=%E6%94%B9%E5%90%8D%E5%90%8E"))
+        .and(body_string_contains("csrf=csrf-s21"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "message": "0"
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/x/relation/tag/del"))
+        .and(body_string_contains("tagid=777"))
+        .and(body_string_contains("csrf=csrf-s21"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "message": "0"
+        })))
+        .mount(&server)
+        .await;
+
+    let authed = BilibiliClient::for_test_with_session(
+        server.uri(),
+        Some("SESSDATA=s21; bili_jct=csrf-s21; DedeUserID=40870994"),
+    )
+    .unwrap();
+
+    // System tag hard guard: tag_id <= 0 rejected BEFORE any HTTP request
+    assert!(matches!(authed.relation_rename_tag(-10, "坏改").await, Err(BilibiliError::InvalidInput(_))));
+    assert!(matches!(authed.relation_rename_tag(0, "坏改").await, Err(BilibiliError::InvalidInput(_))));
+    assert!(matches!(authed.relation_delete_tag(-10).await, Err(BilibiliError::InvalidInput(_))));
+    assert!(matches!(authed.relation_delete_tag(0).await, Err(BilibiliError::InvalidInput(_))));
+    assert!(matches!(authed.relation_create_tag("   ").await, Err(BilibiliError::InvalidInput(_))));
+    assert!(matches!(authed.relation_create_tag("一二三四五六七八九十十一十二十三十四十五十六十七").await, Err(BilibiliError::InvalidInput(_))));
+
+    let tags = authed.relation_tags().await.unwrap();
+    assert_eq!(tags.len(), 3);
+    assert!(tags[0].is_special && !tags[0].is_default && tags[0].tag_id == -10);
+    assert!(tags[1].is_default && !tags[1].is_special && tags[1].tag_id == 0);
+
+    let members = authed.relation_tag_members(-10, 1, 20).await.unwrap();
+    assert_eq!(members.items.len(), 1);
+    assert_eq!(members.items[0].mid, "10001");
+    assert!(members.items[0].mutual);
+
+    assert_eq!(authed.relation_user_tags("10001").await.unwrap(), vec![-10, 501]);
+    assert!(authed.relation_user_tags("10002").await.unwrap().is_empty());
+
+    // Empty tag_ids normalizes to [0] (default group)
+    assert_eq!(authed.relation_set_user_tags("10001", &[]).await.unwrap(), vec![0]);
+
+    let created = authed.relation_create_tag("新分组").await.unwrap();
+    assert_eq!(created.tag_id, 777);
+    assert_eq!(created.name, "新分组");
+    authed.relation_rename_tag(777, "改名后").await.unwrap();
+    authed.relation_delete_tag(777).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "hits live read-only public Bilibili endpoints for Sprint 21 verification"]
+async fn live_smoke_sprint21_pgc_follow_status_filter_and_player_v2_readonly() {
+    let client = BilibiliClient::new().unwrap();
+
+    // 1. Live read-only verify /x/space/bangumi/follow/list?follow_status={0,2,3}
+    let all = client
+        .pgc_follow_list_filtered("12515683", 1, 0, 1, 5)
+        .await
+        .unwrap();
+    assert_eq!(all.follow_status, 0);
+    assert!(all.total > 0, "expected public user 12515683 to have bangumi follows");
+
+    let watching = client
+        .pgc_follow_list_filtered("12515683", 1, 2, 1, 5)
+        .await
+        .unwrap();
+    assert_eq!(watching.follow_status, 2);
+    for item in &watching.items {
+        assert_eq!(item.follow_status, 2);
+    }
+
+    // 2. Guest video_cloud_progress short-circuits cleanly to None (0 errors)
+    assert_eq!(
+        client
+            .video_cloud_progress(Some("BV1xx411c7mD"), None, 62131)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // 3. Player v2 real schema (including last_play_time & last_play_cid) deserializes cleanly
+    let subs = client
+        .subtitle_tracks(Some("BV1xx411c7mD"), None, 62131)
+        .await
+        .unwrap();
+    assert_eq!(subs.cid, 62131);
+}

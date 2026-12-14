@@ -23,6 +23,8 @@ import type {
   NativeMethod,
   NativeMethodMap,
   PgcFollowItemDto,
+  RelationTagDto,
+  VideoCloudProgressDto,
   PracticeBookmarkDto,
   ResolvedShortLinkDto,
   SearchLiveRoomDto,
@@ -372,6 +374,23 @@ export class MockNativeTransport implements NativeTransport {
   readonly #unfollowedMids = new Set<string>()
   readonly #pgcFollowing = new Set<number>()
   readonly #pgcUnfollowed = new Set<number>()
+  readonly #pgcFollowStatus = new Map<number, 1 | 2 | 3>([
+    [23850, 2],
+    [28747, 3],
+    [24439, 2],
+  ])
+  readonly #cloudProgress = new Map<string, VideoCloudProgressDto>()
+  #relationTags: Array<{ tagId: number; name: string; tip: string; isSpecial: boolean; isDefault: boolean }> = [
+    { tagId: -10, name: '特别关注', tip: '特别关注的好友', isSpecial: true, isDefault: false },
+    { tagId: 0, name: '默认分组', tip: '', isSpecial: false, isDefault: true },
+    { tagId: 101, name: '音乐现场', tip: '', isSpecial: false, isDefault: false },
+    { tagId: 102, name: '独立乐队', tip: '', isSpecial: false, isDefault: false },
+  ]
+  readonly #relationUserTags = new Map<string, number[]>([
+    ['10001', [-10, 101]],
+    ['10002', [102]],
+  ])
+  #nextRelationTagId = 200
   #nextCloudFolderId = 3_709_891_300
   readonly #subscribedFolderIds = new Set<number>([3_900_000_001])
   readonly #spacePublicFolders: MockCloudFolderState[] = [
@@ -748,7 +767,7 @@ export class MockNativeTransport implements NativeTransport {
   async #dispatch<M extends NativeMethod>(method: M, payload: NativeMethodMap[M]['request']): Promise<NativeMethodMap[M]['response']> {
     switch (method) {
       case 'system.handshake':
-        return { selectedProtocolVersion: 1, platform: this.#snapshot.platform, capabilities: ['auth', 'search', 'favorites', 'native-media-pipeline', 'plugins', 'settings', 'pgc-playback', 'cloud-favorites-crud', 'player-gestures', 'pgc-search', 'short-link-resolve', 'pgc-follow-list', 'dynamic-comments', 'cloud-history-full', 'live-search', 'live-areas', 'space-relations', 'message-focus', 'space-favorites', 'cloud-favorites-subscribe', 'search-tids', 'weekly-issues', 'live-multi-line', 'live-room-following', 'dynamic-rich-cards', 'dynamic-article-detail', 'comment-terminal-errors', 'pgc-offline-download', 'live-nested-hls-proxy', 'live-multi-format-lines', 'live-quality-pref', 'cloud-favorites-organize', 'watch-later-clear-all'] } as NativeMethodMap[M]['response']
+        return { selectedProtocolVersion: 1, platform: this.#snapshot.platform, capabilities: ['auth', 'search', 'favorites', 'native-media-pipeline', 'plugins', 'settings', 'pgc-playback', 'cloud-favorites-crud', 'player-gestures', 'pgc-search', 'short-link-resolve', 'pgc-follow-list', 'dynamic-comments', 'cloud-history-full', 'live-search', 'live-areas', 'space-relations', 'message-focus', 'space-favorites', 'cloud-favorites-subscribe', 'search-tids', 'weekly-issues', 'live-multi-line', 'live-room-following', 'dynamic-rich-cards', 'dynamic-article-detail', 'comment-terminal-errors', 'pgc-offline-download', 'live-nested-hls-proxy', 'live-multi-format-lines', 'live-quality-pref', 'cloud-favorites-organize', 'watch-later-clear-all', 'cloud-video-progress', 'pgc-follow-status', 'relation-tags'] } as NativeMethodMap[M]['response']
       case 'app.getCoreSnapshot':
         return this.#snapshot as NativeMethodMap[M]['response']
       case 'storage.getUsage':
@@ -814,6 +833,23 @@ export class MockNativeTransport implements NativeTransport {
         return this.#pgcFollow(payload as NativeMethodMap['pgc.follow']['request']) as NativeMethodMap[M]['response']
       case 'pgc.followList':
         return this.#pgcFollowList(payload as NativeMethodMap['pgc.followList']['request']) as NativeMethodMap[M]['response']
+      case 'pgc.followStatusUpdate':
+      case 'pgc.updateFollowStatus':
+        return this.#pgcFollowStatusUpdate(payload as NativeMethodMap['pgc.followStatusUpdate']['request']) as NativeMethodMap[M]['response']
+      case 'relation.tags':
+        return this.#relationTagsList() as NativeMethodMap[M]['response']
+      case 'relation.tagMembers':
+        return this.#relationTagMembers(payload as NativeMethodMap['relation.tagMembers']['request']) as NativeMethodMap[M]['response']
+      case 'relation.userTags':
+        return this.#relationUserTagsQuery(payload as NativeMethodMap['relation.userTags']['request']) as NativeMethodMap[M]['response']
+      case 'relation.setUserTags':
+        return this.#relationSetUserTags(payload as NativeMethodMap['relation.setUserTags']['request']) as NativeMethodMap[M]['response']
+      case 'relation.createTag':
+        return this.#relationCreateTag(payload as NativeMethodMap['relation.createTag']['request']) as NativeMethodMap[M]['response']
+      case 'relation.renameTag':
+        return this.#relationRenameTag(payload as NativeMethodMap['relation.renameTag']['request']) as NativeMethodMap[M]['response']
+      case 'relation.deleteTag':
+        return this.#relationDeleteTag(payload as NativeMethodMap['relation.deleteTag']['request']) as NativeMethodMap[M]['response']
       case 'search.pgc':
         return this.#searchPgc(payload as NativeMethodMap['search.pgc']['request']) as NativeMethodMap[M]['response']
       case 'search.live':
@@ -946,6 +982,8 @@ export class MockNativeTransport implements NativeTransport {
         return this.#danmakuSend(payload as NativeMethodMap['danmaku.send']['request']) as NativeMethodMap[M]['response']
       case 'video.chapters':
         return this.#videoChapters(payload as NativeMethodMap['video.chapters']['request']) as NativeMethodMap[M]['response']
+      case 'video.cloudProgress':
+        return this.#videoCloudProgress(payload as NativeMethodMap['video.cloudProgress']['request']) as NativeMethodMap[M]['response']
       case 'video.videoshot':
         return this.#videoVideoshot(payload as NativeMethodMap['video.videoshot']['request']) as NativeMethodMap[M]['response']
       case 'video.tags':
@@ -1447,6 +1485,10 @@ export class MockNativeTransport implements NativeTransport {
           following,
           isPreview: false,
           canInteract: true,
+          lastEpId: 216794,
+          lastTimeMs: 125_000,
+          lastFinished: false,
+          followStatus: following ? (this.#pgcFollowStatus.get(24439) ?? 2) : null,
         },
       }
     }
@@ -1498,6 +1540,10 @@ export class MockNativeTransport implements NativeTransport {
           following,
           isPreview: true,
           canInteract: true,
+          lastEpId: 199612,
+          lastTimeMs: 90_000,
+          lastFinished: false,
+          followStatus: following ? (this.#pgcFollowStatus.get(23850) ?? 2) : null,
         },
       }
     }
@@ -1535,6 +1581,10 @@ export class MockNativeTransport implements NativeTransport {
           following,
           isPreview: false,
           canInteract: false,
+          lastEpId: 999001,
+          lastTimeMs: null,
+          lastFinished: true,
+          followStatus: following ? (this.#pgcFollowStatus.get(99900) ?? 3) : null,
         },
       }
     }
@@ -1591,11 +1641,28 @@ export class MockNativeTransport implements NativeTransport {
     if (payload.follow) {
       this.#pgcFollowing.add(payload.seasonId)
       this.#pgcUnfollowed.delete(payload.seasonId)
+      if (!this.#pgcFollowStatus.has(payload.seasonId)) {
+        this.#pgcFollowStatus.set(payload.seasonId, 2)
+      }
     } else {
       this.#pgcFollowing.delete(payload.seasonId)
       this.#pgcUnfollowed.add(payload.seasonId)
+      this.#pgcFollowStatus.delete(payload.seasonId)
     }
     return { seasonId: payload.seasonId, following: Boolean(payload.follow) }
+  }
+
+  #pgcFollowStatusUpdate(payload: NativeMethodMap['pgc.followStatusUpdate']['request']): NativeMethodMap['pgc.followStatusUpdate']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    if (!payload.seasonId || payload.seasonId <= 0 || ![1, 2, 3].includes(payload.status)) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    this.#pgcFollowing.add(payload.seasonId)
+    this.#pgcUnfollowed.delete(payload.seasonId)
+    this.#pgcFollowStatus.set(payload.seasonId, payload.status)
+    return { seasonId: payload.seasonId, status: payload.status }
   }
 
   #pgcFollowList(payload: NativeMethodMap['pgc.followList']['request']): NativeMethodMap['pgc.followList']['response'] {
@@ -1603,6 +1670,9 @@ export class MockNativeTransport implements NativeTransport {
       throw hybridError('AUTH_REQUIRED', 'auth', false)
     }
     const followType = payload.followType === 2 ? 2 : 1
+    const followStatus = payload.followStatus === 1 || payload.followStatus === 2 || payload.followStatus === 3
+      ? payload.followStatus
+      : 0
     const page = Math.max(1, payload.page ?? 1)
     const pageSize = Math.min(30, Math.max(1, payload.pageSize ?? 15))
     const all: PgcFollowItemDto[] = (followType === 1
@@ -1621,6 +1691,7 @@ export class MockNativeTransport implements NativeTransport {
             indexShow: '全12话',
             progress: '看到第3话 05:12',
             firstEpId: 199612,
+            followStatus: this.#pgcFollowStatus.get(23850) ?? 2,
           },
           {
             seasonId: 28747,
@@ -1636,6 +1707,7 @@ export class MockNativeTransport implements NativeTransport {
             indexShow: '更新至第284话',
             progress: '看到第120话 08:15',
             firstEpId: 333111,
+            followStatus: this.#pgcFollowStatus.get(28747) ?? 3,
           },
         ]
       : [
@@ -1653,18 +1725,180 @@ export class MockNativeTransport implements NativeTransport {
             indexShow: '全6集',
             progress: '看到第2集 12:34',
             firstEpId: 216794,
+            followStatus: this.#pgcFollowStatus.get(24439) ?? 2,
           },
-        ]).filter((item) => !this.#pgcUnfollowed.has(item.seasonId))
+        ])
+      .filter((item) => !this.#pgcUnfollowed.has(item.seasonId))
+      .filter((item) => followStatus === 0 || item.followStatus === followStatus)
     const start = (page - 1) * pageSize
     const items = all.slice(start, start + pageSize)
     return {
       followType,
+      followStatus,
       items,
       page,
       pageSize,
       total: all.length,
       hasMore: start + items.length < all.length,
     }
+  }
+
+  setCloudProgress(videoId: string, progress: VideoCloudProgressDto | null): void {
+    if (progress) {
+      this.#cloudProgress.set(videoId, { ...progress })
+    } else {
+      this.#cloudProgress.delete(videoId)
+    }
+  }
+
+  #videoCloudProgress(payload: NativeMethodMap['video.cloudProgress']['request']): NativeMethodMap['video.cloudProgress']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      return { progress: null }
+    }
+    const key = (payload.videoId ?? payload.bvid ?? '').trim()
+    if (!key) return { progress: null }
+    const saved = this.#cloudProgress.get(key)
+    return { progress: saved ? { ...saved } : null }
+  }
+
+  #relationTagsList(): NativeMethodMap['relation.tags']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const selfMid = this.#snapshot.auth.user?.id ?? 'user-1'
+    const followings = this.#buildRelationUsers('followings', selfMid).filter((u) => u.following)
+    const items: RelationTagDto[] = this.#relationTags.map((tag) => {
+      const count = followings.filter((u) => {
+        const assigned = this.#relationUserTags.get(u.mid)
+        if (tag.tagId === 0) {
+          return !assigned || assigned.length === 0 || assigned.includes(0)
+        }
+        return Boolean(assigned?.includes(tag.tagId))
+      }).length
+      return { ...tag, count }
+    })
+    return { items }
+  }
+
+  #relationTagMembers(payload: NativeMethodMap['relation.tagMembers']['request']): NativeMethodMap['relation.tagMembers']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const tagId = Number(payload.tagId)
+    if (!Number.isInteger(tagId)) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    const page = Math.max(1, payload.page ?? 1)
+    const pageSize = Math.max(1, Math.min(50, payload.pageSize ?? 20))
+    const selfMid = this.#snapshot.auth.user?.id ?? 'user-1'
+    const followings = this.#buildRelationUsers('followings', selfMid).filter((u) => u.following)
+    const matched = followings.filter((u) => {
+      const assigned = this.#relationUserTags.get(u.mid)
+      if (tagId === 0) {
+        return !assigned || assigned.length === 0 || assigned.includes(0)
+      }
+      return Boolean(assigned?.includes(tagId))
+    })
+    const start = (page - 1) * pageSize
+    const items = matched.slice(start, start + pageSize)
+    return {
+      items,
+      page,
+      total: matched.length,
+      hasMore: start + items.length < matched.length,
+      privacyHidden: false,
+      limitedByPrivacy: false,
+    }
+  }
+
+  #relationUserTagsQuery(payload: NativeMethodMap['relation.userTags']['request']): NativeMethodMap['relation.userTags']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const fid = String(payload.fid ?? '').trim()
+    if (!/^[0-9]+$/.test(fid)) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    const existing = this.#relationUserTags.get(fid) ?? []
+    return { fid, tagIds: existing.filter((id) => id !== 0) }
+  }
+
+  #relationSetUserTags(payload: NativeMethodMap['relation.setUserTags']['request']): NativeMethodMap['relation.setUserTags']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const fid = String(payload.fid ?? '').trim()
+    if (!/^[0-9]+$/.test(fid)) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    let normalized = Array.from(new Set((payload.tagIds ?? []).filter((id) => Number.isInteger(id))))
+    if (normalized.length > 1 && normalized.includes(0)) {
+      normalized = normalized.filter((id) => id !== 0)
+    }
+    if (normalized.length === 0) {
+      normalized = [0]
+    }
+    this.#relationUserTags.set(fid, normalized)
+    return { fid, tagIds: normalized }
+  }
+
+  #relationCreateTag(payload: NativeMethodMap['relation.createTag']['request']): NativeMethodMap['relation.createTag']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const name = String(payload.name ?? '').trim()
+    const chars = Array.from(name).length
+    if (chars === 0 || chars > 16) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    if (this.#relationTags.some((t) => t.name === name)) {
+      throw hybridError('RELATION_TAG_DUPLICATE', 'conflict', false)
+    }
+    const tagId = this.#nextRelationTagId++
+    const created = { tagId, name, tip: '', isSpecial: false, isDefault: false }
+    this.#relationTags.push(created)
+    return { ...created, count: 0 }
+  }
+
+  #relationRenameTag(payload: NativeMethodMap['relation.renameTag']['request']): NativeMethodMap['relation.renameTag']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    if (!Number.isInteger(payload.tagId) || payload.tagId <= 0) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    const name = String(payload.name ?? '').trim()
+    const chars = Array.from(name).length
+    if (chars === 0 || chars > 16) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    const target = this.#relationTags.find((t) => t.tagId === payload.tagId)
+    if (!target) {
+      throw hybridError('RELATION_TAG_NOT_FOUND', 'not_found', false)
+    }
+    if (this.#relationTags.some((t) => t.tagId !== payload.tagId && t.name === name)) {
+      throw hybridError('RELATION_TAG_DUPLICATE', 'conflict', false)
+    }
+    target.name = name
+    return { updated: true }
+  }
+
+  #relationDeleteTag(payload: NativeMethodMap['relation.deleteTag']['request']): NativeMethodMap['relation.deleteTag']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    if (!Number.isInteger(payload.tagId) || payload.tagId <= 0) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    const idx = this.#relationTags.findIndex((t) => t.tagId === payload.tagId)
+    if (idx < 0) {
+      throw hybridError('RELATION_TAG_NOT_FOUND', 'not_found', false)
+    }
+    this.#relationTags.splice(idx, 1)
+    for (const [fid, ids] of this.#relationUserTags.entries()) {
+      this.#relationUserTags.set(fid, ids.filter((id) => id !== payload.tagId))
+    }
+    return { deleted: true }
   }
 
   #searchPgc(payload: NativeMethodMap['search.pgc']['request']): NativeMethodMap['search.pgc']['response'] {
@@ -4542,6 +4776,13 @@ export class MockNativeTransport implements NativeTransport {
       cid: payload.cid,
       playedTimeSec: payload.playedTimeSec,
       ended: Boolean(payload.ended),
+    }
+    const parsedCid = typeof payload.cid === 'number' ? payload.cid : Number.parseInt(String(payload.cid ?? ''), 10)
+    const cidVal = Number.isFinite(parsedCid) && parsedCid > 0 ? parsedCid : null
+    if (payload.ended) {
+      this.#cloudProgress.set(payload.videoId, { positionMs: 0, cid: cidVal, finished: true })
+    } else if (payload.playedTimeSec > 0) {
+      this.#cloudProgress.set(payload.videoId, { positionMs: Math.round(payload.playedTimeSec * 1000), cid: cidVal, finished: false })
     }
     return { reported: true }
   }

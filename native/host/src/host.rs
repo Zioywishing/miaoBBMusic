@@ -355,7 +355,7 @@ impl NativeHost {
                 "capabilities": [
                     "auth", "search", "favorites", "settings", "plugins",
                     "web-media-pipeline", "feed", "comments", "danmaku", "space", "history",
-                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist", "rankings-14", "live-rooms", "cloud-heartbeat", "offline-downloads", "pgc-playback", "cloud-favorites-crud", "player-gestures", "pgc-search", "short-link-resolve", "pgc-follow-list", "dynamic-comments", "cloud-history-full", "live-search", "live-areas", "space-relations", "message-focus", "space-favorites", "cloud-favorites-subscribe", "search-tids", "weekly-issues", "live-multi-line", "live-room-following", "dynamic-rich-cards", "dynamic-article-detail", "comment-terminal-errors", "pgc-offline-download", "live-nested-hls-proxy", "live-multi-format-lines", "live-quality-pref", "cloud-favorites-organize", "watch-later-clear-all"
+                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist", "rankings-14", "live-rooms", "cloud-heartbeat", "offline-downloads", "pgc-playback", "cloud-favorites-crud", "player-gestures", "pgc-search", "short-link-resolve", "pgc-follow-list", "dynamic-comments", "cloud-history-full", "live-search", "live-areas", "space-relations", "message-focus", "space-favorites", "cloud-favorites-subscribe", "search-tids", "weekly-issues", "live-multi-line", "live-room-following", "dynamic-rich-cards", "dynamic-article-detail", "comment-terminal-errors", "pgc-offline-download", "live-nested-hls-proxy", "live-multi-format-lines", "live-quality-pref", "cloud-favorites-organize", "watch-later-clear-all", "cloud-video-progress", "pgc-follow-status", "relation-tags"
                 ],
             })),
             "app.getBootstrapSnapshot" => self.bootstrap(),
@@ -399,6 +399,7 @@ impl NativeHost {
             "video.related" => self.video_related(&payload).await,
             "video.interact" => self.video_interact(&payload).await,
             "video.chapters" => self.video_chapters(&payload).await,
+            "video.cloudProgress" => self.video_cloud_progress(&payload).await,
             "video.videoshot" => self.video_videoshot(&payload).await,
             "video.tags" => self.video_tags(&payload).await,
             "comments.list" => self.comments_list(&payload).await,
@@ -418,6 +419,14 @@ impl NativeHost {
             "danmaku.send" | "danmaku.post" => self.danmaku_send(&payload).await,
             "pgc.follow" => self.pgc_follow(&payload).await,
             "pgc.followList" => self.pgc_follow_list(&payload).await,
+            "pgc.followStatusUpdate" | "pgc.updateFollowStatus" => self.pgc_follow_status_update(&payload).await,
+            "relation.tags" => self.relation_tags().await,
+            "relation.tagMembers" => self.relation_tag_members(&payload).await,
+            "relation.userTags" => self.relation_user_tags(&payload).await,
+            "relation.setUserTags" => self.relation_set_user_tags(&payload).await,
+            "relation.createTag" => self.relation_create_tag(&payload).await,
+            "relation.renameTag" => self.relation_rename_tag(&payload).await,
+            "relation.deleteTag" => self.relation_delete_tag(&payload).await,
             "cloudFavorites.folders" | "fav.cloud.folders" => self.cloud_favorites_folders(&payload).await,
             "cloudFavorites.resources" | "fav.cloud.resources" => self.cloud_favorites_resources(&payload).await,
             "cloudFavorites.deal" | "fav.cloud.deal" => self.cloud_favorites_deal(&payload).await,
@@ -840,6 +849,11 @@ impl NativeHost {
                     && pgc.season_id == season_id
                 {
                     pgc.following = following;
+                    if !following {
+                        pgc.follow_status = None;
+                    } else if pgc.follow_status.is_none() {
+                        pgc.follow_status = Some(2);
+                    }
                     if let Some(relation) = detail.relation.as_mut() {
                         relation.following = following;
                     }
@@ -862,13 +876,27 @@ impl NativeHost {
                 "followType 仅支持 1（追番）或 2（追剧）".into(),
             ));
         }
+        let follow_status = optional_u64_field(payload, "followStatus")
+            .or_else(|| optional_u64_field(payload, "follow_status"))
+            .unwrap_or(0);
+        if !matches!(follow_status, 0..=3) {
+            return Err(HostError::InvalidInput(
+                "followStatus 仅支持 0（全部）、1（想看）、2（在看）或 3（看过）".into(),
+            ));
+        }
         let page = optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32;
         let page_size = optional_u64_field(payload, "pageSize")
             .unwrap_or(15)
             .clamp(1, 30) as u32;
         let result = self
             .source
-            .pgc_follow_list(&mid, follow_type as u8, page, page_size)
+            .pgc_follow_list_filtered(
+                &mid,
+                follow_type as u8,
+                follow_status as u8,
+                page,
+                page_size,
+            )
             .await?;
         let items: Vec<Value> = result
             .items
@@ -889,17 +917,159 @@ impl NativeHost {
                     "indexShow": item.index_show,
                     "progress": item.progress,
                     "firstEpId": item.first_ep_id,
+                    "followStatus": item.follow_status,
                 })
             })
             .collect();
         Ok(json!({
             "followType": result.follow_type,
+            "followStatus": result.follow_status,
             "items": items,
             "page": result.page,
             "pageSize": result.page_size,
             "total": result.total,
             "hasMore": result.has_more,
         }))
+    }
+
+    async fn pgc_follow_status_update(&self, payload: &Value) -> Result<Value, HostError> {
+        let season_id = optional_u64_field(payload, "seasonId")
+            .or_else(|| optional_u64_field(payload, "season_id"))
+            .filter(|&v| v > 0)
+            .ok_or(HostError::InvalidPayload)?;
+        let status = optional_u64_field(payload, "status")
+            .ok_or(HostError::InvalidPayload)?;
+        if !matches!(status, 1 | 2 | 3) {
+            return Err(HostError::InvalidInput(
+                "追番状态仅支持 1（想看）、2（在看）或 3（看过）".into(),
+            ));
+        }
+        let updated = self
+            .source
+            .pgc_follow_status_update(season_id, status as u8)
+            .await?;
+        {
+            let mut state = self.state.lock().expect("state lock poisoned");
+            for detail in state.videos.values_mut() {
+                if let Some(pgc) = detail.pgc.as_mut()
+                    && pgc.season_id == season_id
+                {
+                    pgc.following = true;
+                    pgc.follow_status = Some(updated);
+                }
+            }
+        }
+        Ok(json!({
+            "seasonId": season_id,
+            "status": updated,
+        }))
+    }
+
+    async fn relation_tags(&self) -> Result<Value, HostError> {
+        let items = self.source.relation_tags().await?;
+        Ok(json!({ "items": items }))
+    }
+
+    async fn relation_tag_members(&self, payload: &Value) -> Result<Value, HostError> {
+        let tag_id = optional_i64_field(payload, "tagId")
+            .or_else(|| optional_i64_field(payload, "tag_id"))
+            .ok_or(HostError::InvalidPayload)?;
+        let page = optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32;
+        let page_size = optional_u64_field(payload, "pageSize")
+            .unwrap_or(20)
+            .clamp(1, 50) as u32;
+        let result = self
+            .source
+            .relation_tag_members(tag_id, page, page_size)
+            .await?;
+        Ok(self.space_relations_page_dto(result))
+    }
+
+    async fn relation_user_tags(&self, payload: &Value) -> Result<Value, HostError> {
+        let fid = optional_string_or_u64(payload, "fid")
+            .or_else(|| optional_string_or_u64(payload, "mid"))
+            .ok_or(HostError::InvalidPayload)?;
+        let tag_ids = self.source.relation_user_tags(&fid).await?;
+        Ok(json!({
+            "fid": fid,
+            "tagIds": tag_ids,
+        }))
+    }
+
+    async fn relation_set_user_tags(&self, payload: &Value) -> Result<Value, HostError> {
+        let fid = optional_string_or_u64(payload, "fid")
+            .or_else(|| optional_string_or_u64(payload, "mid"))
+            .ok_or(HostError::InvalidPayload)?;
+        let raw_tags = payload
+            .get("tagIds")
+            .or_else(|| payload.get("tag_ids"))
+            .and_then(Value::as_array)
+            .ok_or(HostError::InvalidPayload)?;
+        let mut tag_ids: Vec<i64> = Vec::new();
+        for entry in raw_tags {
+            if let Some(id) = entry
+                .as_i64()
+                .or_else(|| entry.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                && !tag_ids.contains(&id)
+            {
+                tag_ids.push(id);
+            }
+        }
+        let applied = self.source.relation_set_user_tags(&fid, &tag_ids).await?;
+        Ok(json!({
+            "fid": fid,
+            "tagIds": applied,
+        }))
+    }
+
+    async fn relation_create_tag(&self, payload: &Value) -> Result<Value, HostError> {
+        let name = payload
+            .get("name")
+            .or_else(|| payload.get("tag"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .ok_or(HostError::InvalidPayload)?;
+        let len = name.chars().count();
+        if len == 0 || len > 16 {
+            return Err(HostError::InvalidInput(
+                "分组名称需为 1 至 16 个字符".into(),
+            ));
+        }
+        let tag = self.source.relation_create_tag(name).await?;
+        Ok(json!(tag))
+    }
+
+    async fn relation_rename_tag(&self, payload: &Value) -> Result<Value, HostError> {
+        let tag_id = optional_i64_field(payload, "tagId")
+            .or_else(|| optional_i64_field(payload, "tag_id"))
+            .ok_or(HostError::InvalidPayload)?;
+        if tag_id <= 0 {
+            return Err(HostError::InvalidInput("系统分组不可重命名".into()));
+        }
+        let name = payload
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .ok_or(HostError::InvalidPayload)?;
+        let len = name.chars().count();
+        if len == 0 || len > 16 {
+            return Err(HostError::InvalidInput(
+                "分组名称需为 1 至 16 个字符".into(),
+            ));
+        }
+        self.source.relation_rename_tag(tag_id, name).await?;
+        Ok(json!({ "updated": true }))
+    }
+
+    async fn relation_delete_tag(&self, payload: &Value) -> Result<Value, HostError> {
+        let tag_id = optional_i64_field(payload, "tagId")
+            .or_else(|| optional_i64_field(payload, "tag_id"))
+            .ok_or(HostError::InvalidPayload)?;
+        if tag_id <= 0 {
+            return Err(HostError::InvalidInput("系统分组不可删除".into()));
+        }
+        self.source.relation_delete_tag(tag_id).await?;
+        Ok(json!({ "deleted": true }))
     }
 
     async fn search_pgc(&self, payload: &Value) -> Result<Value, HostError> {
@@ -1474,6 +1644,47 @@ impl NativeHost {
             "cid": page.cid,
             "chapters": chapters,
         }))
+    }
+
+    async fn video_cloud_progress(&self, payload: &Value) -> Result<Value, HostError> {
+        let bvid = payload
+            .get("bvid")
+            .or_else(|| payload.get("videoId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let mut aid = optional_u64_field(payload, "aid").filter(|&value| value > 0);
+        let mut cid = optional_u64_field(payload, "cid")
+            .or_else(|| optional_u64_field(payload, "partId"))
+            .filter(|&value| value > 0);
+        if let Some(vid) = bvid
+            && (aid.is_none() || cid.is_none())
+        {
+            let state = self.state.lock().expect("state lock poisoned");
+            if aid.is_none() {
+                aid = state
+                    .videos
+                    .get(vid)
+                    .and_then(|detail| detail.aid.or(detail.summary.aid))
+                    .or_else(|| state.video_aids.get(vid).copied());
+            }
+            if cid.is_none() {
+                cid = state
+                    .videos
+                    .get(vid)
+                    .and_then(|detail| detail.parts.first())
+                    .map(|part| part.cid)
+                    .filter(|&value| value > 0);
+            }
+        }
+        let Some(cid) = cid else {
+            return Ok(json!({ "progress": Value::Null }));
+        };
+        if bvid.is_none() && aid.is_none() {
+            return Err(HostError::InvalidPayload);
+        }
+        let progress = self.source.video_cloud_progress(bvid, aid, cid).await?;
+        Ok(json!({ "progress": progress }))
     }
 
     async fn video_videoshot(&self, payload: &Value) -> Result<Value, HostError> {
@@ -5031,6 +5242,10 @@ fn error_dto(error:&HostError)->HybridErrorDto {
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 11201, .. }))=>("FAV_ALREADY_EXISTS","conflict",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 11202, .. }))=>("FAV_LIMIT_EXCEEDED","validation",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 90001 | 90003, .. }))=>("WATCH_LATER_FULL","validation",false,None),
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 22101, .. }))=>("RELATION_TAG_NOT_FOUND","not_found",false,None),
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 22102 | 22106, .. }))=>("RELATION_TAG_DUPLICATE","conflict",false,None),
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 22103, .. }))=>("RELATION_TAG_LIMIT_EXCEEDED","validation",false,None),
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 22104, .. }))=>("RELATION_TAG_INVALID_NAME","validation",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36703, .. }))=>("RATE_LIMITED","rate_limit",true,Some("retry")),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36704, .. }))=>("DANMAKU_DISABLED","validation",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36701 | 36702, .. }))=>("INVALID_REQUEST","validation",false,None),
@@ -5075,6 +5290,13 @@ fn optional_u64_field(payload: &Value, name: &str) -> Option<u64> {
     value
         .as_u64()
         .or_else(|| value.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+fn optional_i64_field(payload: &Value, name: &str) -> Option<i64> {
+    let value = payload.get(name)?;
+    value
+        .as_i64()
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
 }
 
 fn optional_string_or_u64(payload: &Value, name: &str) -> Option<String> {

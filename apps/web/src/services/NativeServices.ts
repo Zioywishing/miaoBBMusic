@@ -36,7 +36,10 @@ import type {
   MessagesUnreadDto,
   MessageTargetDto,
   PgcFollowItemDto,
+  PgcFollowStatusDto,
+  PgcFollowStatusFilterDto,
   PgcFollowTypeDto,
+  RelationTagDto,
   PgcMetaDto,
   ResolvedShortLinkDto,
   SearchLiveRoomDto,
@@ -120,6 +123,8 @@ import type {
   PgcFollowItem,
   PgcFollowPage,
   PgcFollowType,
+  PgcFollowStatus,
+  PgcFollowStatusFilter,
 } from '@/types/pgcFollow'
 import type {
   CloudFavoriteCreateInput,
@@ -159,6 +164,7 @@ import type {
   HotSearchItem,
   WatchHistoryItem,
   WatchHistoryUpsertInput,
+  VideoCloudProgress,
 } from '@/types/history'
 import type {
   LibraryExportJsonResult,
@@ -173,7 +179,7 @@ import type {
 import type { WatchLaterItem, WatchLaterListModel } from '@/types/watchLater'
 import type { PlayMode, SavedQueueState } from '@/types/queue'
 import type { PracticeBookmark, PracticeBookmarkSaveInput } from '@/types/bookmarks'
-import type { SpaceFavoriteFoldersPage, SpaceProfileModel, SpaceRelationsPage, SpaceRelationUser, SpaceVideoOrder, SpaceVideosPageModel } from '@/types/space'
+import type { RelationTag, SpaceFavoriteFoldersPage, SpaceProfileModel, SpaceRelationsPage, SpaceRelationUser, SpaceVideoOrder, SpaceVideosPageModel } from '@/types/space'
 import type { LocalLyricsEntry, LocalLyricsSaveInput, SubtitleFetchModel, SubtitleTracksModel, VideoChapter, VideoChaptersModel } from '@/types/subtitles'
 import type { ContentBlocklist } from '@/types/blocklist'
 import type {
@@ -285,6 +291,10 @@ function mapPgcMeta(dto: PgcMetaDto): PgcMeta {
     following: Boolean(dto.following),
     isPreview: Boolean(dto.isPreview),
     canInteract: Boolean(dto.canInteract),
+    ...(dto.lastEpId !== undefined ? { lastEpId: typeof dto.lastEpId === 'number' && dto.lastEpId > 0 ? dto.lastEpId : null } : {}),
+    ...(dto.lastTimeMs !== undefined ? { lastTimeMs: typeof dto.lastTimeMs === 'number' && dto.lastTimeMs > 0 ? dto.lastTimeMs : null } : {}),
+    ...(dto.lastFinished !== undefined ? { lastFinished: Boolean(dto.lastFinished) } : {}),
+    ...(dto.followStatus !== undefined ? { followStatus: dto.followStatus === 1 || dto.followStatus === 2 || dto.followStatus === 3 ? dto.followStatus : null } : {}),
   }
 }
 
@@ -751,6 +761,26 @@ function mapPgcFollowItem(dto: PgcFollowItemDto): PgcFollowItem {
     indexShow: dto.indexShow ?? '',
     progress: dto.progress ?? '',
     firstEpId: typeof dto.firstEpId === 'number' && dto.firstEpId > 0 ? dto.firstEpId : null,
+    ...(dto.followStatus !== undefined
+      ? {
+          followStatus:
+            dto.followStatus === 1 || dto.followStatus === 2 || dto.followStatus === 3
+              ? dto.followStatus
+              : 0,
+        }
+      : {}),
+  }
+}
+
+function mapRelationTag(dto: RelationTagDto): RelationTag {
+  const tagId = Number(dto.tagId) || 0
+  return {
+    tagId,
+    name: dto.name ?? '',
+    count: Math.max(0, Number(dto.count) || 0),
+    tip: dto.tip ?? '',
+    isSpecial: Boolean(dto.isSpecial) || tagId === -10,
+    isDefault: Boolean(dto.isDefault) || tagId === 0,
   }
 }
 
@@ -1685,6 +1715,16 @@ export class NativeServices {
       this.#call(async () => mapVideoshot(await this.#transport.request('video.videoshot', input))),
     tags: (input: { videoId?: string; bvid?: string; aid?: number }): Promise<VideoTag[]> =>
       this.#call(async () => mapVideoTags((await this.#transport.request('video.tags', input))?.tags)),
+    cloudProgress: (input: { videoId?: string; bvid?: string; aid?: number; cid?: number | string; partId?: string }): Promise<VideoCloudProgress | null> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('video.cloudProgress', input)
+        if (!dto?.progress) return null
+        return {
+          positionMs: Math.max(0, Number(dto.progress.positionMs) || 0),
+          cid: typeof dto.progress.cid === 'number' && dto.progress.cid > 0 ? dto.progress.cid : null,
+          finished: Boolean(dto.progress.finished),
+        }
+      }),
   }
 
   readonly cloudFavorites = {
@@ -1741,15 +1781,19 @@ export class NativeServices {
   readonly pgc = {
     follow: (input: { seasonId: number; follow: boolean }): Promise<{ seasonId: number; following: boolean }> =>
       this.#call(() => this.#transport.request('pgc.follow', input)),
-    followList: (input: { followType?: PgcFollowType; page?: number; pageSize?: number } = {}): Promise<PgcFollowPage> =>
+    followList: (input: { followType?: PgcFollowType; followStatus?: PgcFollowStatusFilter; page?: number; pageSize?: number } = {}): Promise<PgcFollowPage> =>
       this.#call(async () => {
         const dto = await this.#transport.request('pgc.followList', {
           ...(input.followType !== undefined ? { followType: input.followType as PgcFollowTypeDto } : {}),
+          ...(input.followStatus !== undefined ? { followStatus: input.followStatus as PgcFollowStatusFilterDto } : {}),
           ...(input.page !== undefined ? { page: input.page } : {}),
           ...(input.pageSize !== undefined ? { pageSize: input.pageSize } : {}),
         })
+        const followStatus: PgcFollowStatusFilter =
+          dto.followStatus === 1 || dto.followStatus === 2 || dto.followStatus === 3 ? dto.followStatus : 0
         return {
           followType: dto.followType === 2 ? 2 : 1,
+          followStatus,
           items: (dto.items ?? []).map(mapPgcFollowItem),
           page: dto.page,
           pageSize: dto.pageSize,
@@ -1757,6 +1801,42 @@ export class NativeServices {
           hasMore: Boolean(dto.hasMore),
         }
       }),
+    updateFollowStatus: (input: { seasonId: number; status: PgcFollowStatus }): Promise<{ seasonId: number; status: PgcFollowStatus }> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('pgc.followStatusUpdate', {
+          seasonId: input.seasonId,
+          status: input.status as PgcFollowStatusDto,
+        })
+        const status: PgcFollowStatus = dto.status === 1 || dto.status === 3 ? dto.status : 2
+        return { seasonId: dto.seasonId, status }
+      }),
+  }
+
+  readonly relation = {
+    tags: (): Promise<RelationTag[]> =>
+      this.#call(async () => ((await this.#transport.request('relation.tags', {})).items ?? []).map(mapRelationTag)),
+    tagMembers: (input: { tagId: number; page?: number; pageSize?: number }): Promise<SpaceRelationsPage> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('relation.tagMembers', input)
+        return {
+          items: (dto.items ?? []).map(mapSpaceRelationUser),
+          page: dto.page ?? (input.page ?? 1),
+          total: dto.total ?? 0,
+          hasMore: Boolean(dto.hasMore),
+          privacyHidden: Boolean(dto.privacyHidden),
+          limitedByPrivacy: Boolean(dto.limitedByPrivacy),
+        }
+      }),
+    userTags: (fid: string): Promise<{ fid: string; tagIds: number[] }> =>
+      this.#call(() => this.#transport.request('relation.userTags', { fid })),
+    setUserTags: (input: { fid: string; tagIds: number[] }): Promise<{ fid: string; tagIds: number[] }> =>
+      this.#call(() => this.#transport.request('relation.setUserTags', input)),
+    createTag: (name: string): Promise<RelationTag> =>
+      this.#call(async () => mapRelationTag(await this.#transport.request('relation.createTag', { name }))),
+    renameTag: (input: { tagId: number; name: string }): Promise<{ updated: boolean }> =>
+      this.#call(() => this.#transport.request('relation.renameTag', input)),
+    deleteTag: (tagId: number): Promise<{ deleted: boolean }> =>
+      this.#call(() => this.#transport.request('relation.deleteTag', { tagId })),
   }
 
   readonly link = {

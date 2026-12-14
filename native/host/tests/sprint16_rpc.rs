@@ -153,6 +153,7 @@ impl SourceAdapter for Sprint16MockSource {
     ) -> Result<PgcFollowPage, SourceError> {
         Ok(PgcFollowPage {
             follow_type,
+            follow_status: 0,
             items: vec![PgcFollowItem {
                 season_id: if follow_type == 2 { 24_439 } else { 28_747 },
                 media_id: 102_392,
@@ -167,6 +168,7 @@ impl SourceAdapter for Sprint16MockSource {
                 index_show: if follow_type == 2 { "全6集" } else { "更新至第284话" }.into(),
                 progress: "看到第2集 12:34".into(),
                 first_ep_id: Some(216_794),
+                follow_status: 2,
             }],
             page,
             page_size,

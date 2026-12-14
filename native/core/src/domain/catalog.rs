@@ -78,6 +78,26 @@ pub struct PgcMeta {
     pub is_preview: bool,
     #[serde(default)]
     pub can_interact: bool,
+    #[serde(default)]
+    pub last_ep_id: Option<u64>,
+    #[serde(default)]
+    pub last_time_ms: Option<u64>,
+    #[serde(default)]
+    pub last_finished: bool,
+    /// 1=想看, 2=在看, 3=看过
+    #[serde(default)]
+    pub follow_status: Option<u8>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoCloudProgress {
+    #[serde(default)]
+    pub position_ms: u64,
+    #[serde(default)]
+    pub cid: Option<u64>,
+    #[serde(default)]
+    pub finished: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1023,16 +1043,39 @@ pub struct PgcFollowItem {
     pub progress: String,
     #[serde(default)]
     pub first_ep_id: Option<u64>,
+    /// 0=未知, 1=想看, 2=在看, 3=看过
+    #[serde(default)]
+    pub follow_status: u8,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PgcFollowPage {
     pub follow_type: u8,
+    /// 0=全部, 1=想看, 2=在看, 3=看过
+    pub follow_status: u8,
     pub items: Vec<PgcFollowItem>,
     pub page: u32,
     pub page_size: u32,
     pub total: u64,
     pub has_more: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelationTag {
+    /// -10=特别关注, 0=默认分组, >0=自定义分组
+    #[serde(default)]
+    pub tag_id: i64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub count: u64,
+    #[serde(default)]
+    pub tip: String,
+    #[serde(default)]
+    pub is_special: bool,
+    #[serde(default)]
+    pub is_default: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
