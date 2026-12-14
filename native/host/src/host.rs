@@ -296,7 +296,13 @@ impl NativeHost {
                     | "cloudFavorites.subscribe"
                     | "fav.cloud.subscribe"
                     | "cloudFavorites.unsubscribe"
-                    | "fav.cloud.unsubscribe" => Some("favorites"),
+                    | "fav.cloud.unsubscribe"
+                    | "cloudFavorites.cleanInvalid"
+                    | "fav.cloud.cleanInvalid"
+                    | "cloudFavorites.moveResources"
+                    | "fav.cloud.moveResources"
+                    | "cloudFavorites.copyResources"
+                    | "fav.cloud.copyResources" => Some("favorites"),
                     method if method.starts_with("plugins.") && !matches!(method,"plugins.call"|"plugins.list"|"plugins.panel"|"plugins.requireEnabled"|"plugins.checkUpdate"|"plugins.resolveNodes"|"plugins.resolveTask") => Some("plugins"),
                     _ => None,
                 };
@@ -349,7 +355,7 @@ impl NativeHost {
                 "capabilities": [
                     "auth", "search", "favorites", "settings", "plugins",
                     "web-media-pipeline", "feed", "comments", "danmaku", "space", "history",
-                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist", "rankings-14", "live-rooms", "cloud-heartbeat", "offline-downloads", "pgc-playback", "cloud-favorites-crud", "player-gestures", "pgc-search", "short-link-resolve", "pgc-follow-list", "dynamic-comments", "cloud-history-full", "live-search", "live-areas", "space-relations", "message-focus", "space-favorites", "cloud-favorites-subscribe", "search-tids", "weekly-issues", "live-multi-line", "live-room-following", "dynamic-rich-cards", "dynamic-article-detail", "comment-terminal-errors", "pgc-offline-download"
+                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist", "rankings-14", "live-rooms", "cloud-heartbeat", "offline-downloads", "pgc-playback", "cloud-favorites-crud", "player-gestures", "pgc-search", "short-link-resolve", "pgc-follow-list", "dynamic-comments", "cloud-history-full", "live-search", "live-areas", "space-relations", "message-focus", "space-favorites", "cloud-favorites-subscribe", "search-tids", "weekly-issues", "live-multi-line", "live-room-following", "dynamic-rich-cards", "dynamic-article-detail", "comment-terminal-errors", "pgc-offline-download", "live-nested-hls-proxy", "live-multi-format-lines", "live-quality-pref", "cloud-favorites-organize", "watch-later-clear-all"
                 ],
             })),
             "app.getBootstrapSnapshot" => self.bootstrap(),
@@ -420,6 +426,9 @@ impl NativeHost {
             "cloudFavorites.delete" | "fav.cloud.delete" => self.cloud_favorites_delete(&payload).await,
             "cloudFavorites.subscribe" | "fav.cloud.subscribe" => self.cloud_favorites_subscribe(&payload).await,
             "cloudFavorites.unsubscribe" | "fav.cloud.unsubscribe" => self.cloud_favorites_unsubscribe(&payload).await,
+            "cloudFavorites.cleanInvalid" | "fav.cloud.cleanInvalid" => self.cloud_favorites_clean_invalid(&payload).await,
+            "cloudFavorites.moveResources" | "fav.cloud.moveResources" => self.cloud_favorites_move_resources(&payload).await,
+            "cloudFavorites.copyResources" | "fav.cloud.copyResources" => self.cloud_favorites_copy_resources(&payload).await,
             "subtitles.list" | "subtitle.tracks" => self.subtitles_list(&payload).await,
             "subtitles.fetch" | "subtitle.fetch" => self.subtitles_fetch(&payload).await,
             "subtitles.local.get" => self.subtitles_local_get(&payload),
@@ -447,6 +456,7 @@ impl NativeHost {
             "watchLater.add" | "toview.add" => self.watch_later_add(&payload).await,
             "watchLater.remove" | "toview.remove" => self.watch_later_remove(&payload).await,
             "watchLater.clearViewed" | "toview.clearWatched" => self.watch_later_clear_viewed().await,
+            "watchLater.clearAll" | "toview.clearAll" => self.watch_later_clear_all().await,
             "history.cloudList" | "history.cloud.list" => self.history_cloud_list(&payload).await,
             "history.cloudSearch" | "history.cloud.search" => self.history_cloud_search(&payload).await,
             "history.cloudRemove" | "history.cloud.remove" => self.history_cloud_remove(&payload).await,
@@ -1177,6 +1187,85 @@ impl NativeHost {
             state.cloud_folder_meta.remove(&folder_id);
         }
         Ok(json!({ "unsubscribed": true }))
+    }
+
+    fn ensure_not_collected_folder(&self, folder_id: u64, msg: &str) -> Result<(), HostError> {
+        let is_collected = self
+            .state
+            .lock()
+            .expect("state lock poisoned")
+            .cloud_folder_meta
+            .get(&folder_id)
+            .is_some_and(|(ownership, _)| ownership == "collected");
+        if is_collected {
+            return Err(HostError::InvalidInput(msg.to_owned()));
+        }
+        Ok(())
+    }
+
+    async fn cloud_favorites_clean_invalid(&self, payload: &Value) -> Result<Value, HostError> {
+        let folder_id = optional_u64_field(payload, "folderId")
+            .or_else(|| optional_u64_field(payload, "mediaId"))
+            .filter(|&value| value > 0)
+            .ok_or(HostError::InvalidPayload)?;
+        self.ensure_not_collected_folder(folder_id, "订阅的他人收藏夹不支持清理失效视频")?;
+        self.source.cloud_favorite_clean_invalid(folder_id).await?;
+        Ok(json!({ "cleaned": true }))
+    }
+
+    fn parse_transfer_args(&self, payload: &Value) -> Result<(u64, u64, Vec<u64>), HostError> {
+        let src_folder_id = optional_u64_field(payload, "srcFolderId")
+            .or_else(|| optional_u64_field(payload, "srcMediaId"))
+            .filter(|&value| value > 0)
+            .ok_or(HostError::InvalidPayload)?;
+        let target_folder_id = optional_u64_field(payload, "targetFolderId")
+            .or_else(|| optional_u64_field(payload, "tarMediaId"))
+            .filter(|&value| value > 0)
+            .ok_or(HostError::InvalidPayload)?;
+        if src_folder_id == target_folder_id {
+            return Err(HostError::InvalidInput(
+                "源收藏夹与目标收藏夹不能相同".into(),
+            ));
+        }
+        self.ensure_not_collected_folder(src_folder_id, "订阅的他人收藏夹仅支持只读浏览")?;
+        self.ensure_not_collected_folder(target_folder_id, "不能将视频写入订阅的他人收藏夹")?;
+        let raw_aids = payload
+            .get("aids")
+            .and_then(Value::as_array)
+            .ok_or(HostError::InvalidPayload)?;
+        let mut seen = HashSet::new();
+        let mut aids = Vec::new();
+        for entry in raw_aids {
+            let aid = entry
+                .as_u64()
+                .or_else(|| entry.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                .unwrap_or(0);
+            if aid > 0 && seen.insert(aid) {
+                aids.push(aid);
+            }
+        }
+        if aids.is_empty() || aids.len() > 50 {
+            return Err(HostError::InvalidInput(
+                "请选择 1 至 50 个有效视频".into(),
+            ));
+        }
+        Ok((src_folder_id, target_folder_id, aids))
+    }
+
+    async fn cloud_favorites_move_resources(&self, payload: &Value) -> Result<Value, HostError> {
+        let (src_folder_id, target_folder_id, aids) = self.parse_transfer_args(payload)?;
+        self.source
+            .cloud_favorite_move_resources(src_folder_id, target_folder_id, &aids)
+            .await?;
+        Ok(json!({ "moved": true }))
+    }
+
+    async fn cloud_favorites_copy_resources(&self, payload: &Value) -> Result<Value, HostError> {
+        let (src_folder_id, target_folder_id, aids) = self.parse_transfer_args(payload)?;
+        self.source
+            .cloud_favorite_copy_resources(src_folder_id, target_folder_id, &aids)
+            .await?;
+        Ok(json!({ "copied": true }))
     }
 
     async fn space_favorites(&self, payload: &Value) -> Result<Value, HostError> {
@@ -2074,6 +2163,11 @@ impl NativeHost {
 
     async fn watch_later_clear_viewed(&self) -> Result<Value, HostError> {
         self.source.watch_later_clear_viewed().await?;
+        Ok(json!({ "cleared": true }))
+    }
+
+    async fn watch_later_clear_all(&self) -> Result<Value, HostError> {
+        self.source.watch_later_clear_all().await?;
         Ok(json!({ "cleared": true }))
     }
 
@@ -3488,20 +3582,100 @@ impl NativeHost {
     }
 
     async fn live_play_info(&self, payload: &Value) -> Result<Value, HostError> {
-        const MAX_LIVE_PLAY_LINES: usize = 4;
+        const MAX_PRIMARY_LIVE_LINES: usize = 4;
+        const MAX_COMPAT_LIVE_LINES: usize = 2;
+        const MAX_LIVE_PLAY_LINES: usize = 6;
         let room_id = optional_u64_field(payload, "roomId")
             .filter(|&v| v > 0)
             .ok_or(HostError::InvalidPayload)?;
         let qn = optional_u64_field(payload, "qn").map(|v| v as u32);
         let info = self.source.live_play_info(room_id, qn).await?;
 
-        let mut dedup_urls: Vec<String> = Vec::new();
-        for raw in info.urls {
-            let trimmed = raw.trim().to_owned();
-            if !trimmed.is_empty() && !dedup_urls.contains(&trimmed) {
-                dedup_urls.push(trimmed);
-                if dedup_urls.len() >= MAX_LIVE_PLAY_LINES {
-                    break;
+        struct PlannedLine {
+            stream_kind: String,
+            codec: String,
+            url: String,
+            is_compat: bool,
+        }
+
+        let candidates: Vec<miaobb_native_core::domain::catalog::LivePlayCandidate> =
+            if !info.candidates.is_empty() {
+                info.candidates.clone()
+            } else if !info.urls.is_empty() {
+                vec![miaobb_native_core::domain::catalog::LivePlayCandidate {
+                    stream_kind: info.stream_kind.clone(),
+                    codec: "avc".to_owned(),
+                    urls: info.urls.clone(),
+                }]
+            } else {
+                Vec::new()
+            };
+
+        let mut planned: Vec<PlannedLine> = Vec::new();
+        let mut seen_urls: HashSet<String> = HashSet::new();
+
+        if let Some(primary) = candidates.first() {
+            let primary_kind = if primary.stream_kind.trim().is_empty() {
+                info.stream_kind.clone()
+            } else {
+                primary.stream_kind.clone()
+            };
+            let primary_codec = if primary.codec.trim().is_empty() {
+                "avc".to_owned()
+            } else {
+                primary.codec.clone()
+            };
+            for raw in &primary.urls {
+                let trimmed = raw.trim().to_owned();
+                if !trimmed.is_empty() && seen_urls.insert(trimmed.clone()) {
+                    planned.push(PlannedLine {
+                        stream_kind: primary_kind.clone(),
+                        codec: primary_codec.clone(),
+                        url: trimmed,
+                        is_compat: false,
+                    });
+                    if planned.len() >= MAX_PRIMARY_LIVE_LINES {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if candidates.len() > 1 && planned.len() < MAX_LIVE_PLAY_LINES {
+            let mut compat_groups: Vec<&miaobb_native_core::domain::catalog::LivePlayCandidate> =
+                candidates.iter().skip(1).collect();
+            compat_groups.sort_by_key(|c| match (c.stream_kind.as_str(), c.codec.as_str()) {
+                ("hls-ts", "avc") => 0u8,
+                ("hls-fmp4", "hevc") | ("hls-fmp4", _) => 1u8,
+                ("hls-ts", _) => 2u8,
+                ("flv", "avc") => 3u8,
+                _ => 4u8,
+            });
+            let mut compat_added = 0usize;
+            for pass in 0..MAX_COMPAT_LIVE_LINES {
+                for cand in &compat_groups {
+                    if compat_added >= MAX_COMPAT_LIVE_LINES || planned.len() >= MAX_LIVE_PLAY_LINES
+                    {
+                        break;
+                    }
+                    let Some(raw) = cand.urls.get(pass) else {
+                        continue;
+                    };
+                    let trimmed = raw.trim().to_owned();
+                    if !trimmed.is_empty() && seen_urls.insert(trimmed.clone()) {
+                        let codec = if cand.codec.trim().is_empty() {
+                            "avc".to_owned()
+                        } else {
+                            cand.codec.clone()
+                        };
+                        planned.push(PlannedLine {
+                            stream_kind: cand.stream_kind.clone(),
+                            codec,
+                            url: trimmed,
+                            is_compat: true,
+                        });
+                        compat_added += 1;
+                    }
                 }
             }
         }
@@ -3509,20 +3683,22 @@ impl NativeHost {
         let mut lines: Vec<Value> = Vec::new();
         let mut all_proxied: Vec<String> = Vec::new();
         let mut line_registrations: Vec<(String, String)> = Vec::new();
-        let is_hls = info.stream_kind.starts_with("hls");
-        for (idx, url) in dedup_urls.into_iter().enumerate() {
+        for (idx, item) in planned.into_iter().enumerate() {
+            let is_hls = item.stream_kind.starts_with("hls");
             let proxied = if is_hls {
                 self.gateway
-                    .register_live_hls(&[url])
+                    .register_live_hls(&[item.url])
                     .map_err(|e| HostError::Media(e.to_string()))?
             } else {
                 self.gateway
-                    .register_remote_with_fallbacks(&[url], "video/x-flv", None)
+                    .register_remote_with_fallbacks(&[item.url], "video/x-flv", None)
                     .map_err(|e| HostError::Media(e.to_string()))?
             };
             let line_sid = Uuid::new_v4().to_string();
             let label = if idx == 0 {
                 "主线".to_owned()
+            } else if item.is_compat {
+                format!("兼容线路 {}", idx + 1)
             } else {
                 format!("线路 {}", idx + 1)
             };
@@ -3533,6 +3709,8 @@ impl NativeHost {
                 "label": label,
                 "sourceId": line_sid,
                 "streamUrl": proxied,
+                "streamKind": item.stream_kind,
+                "codec": item.codec,
             }));
         }
 
@@ -4496,6 +4674,10 @@ impl NativeHost {
                     if let Some(pref) = value.as_str().filter(|v| is_valid_audio_quality_pref(v)) {
                         settings.extra.insert(key.to_owned(), json!(pref));
                     }
+                } else if key == "preferredLiveQuality" {
+                    if let Some(qn) = value.as_u64().filter(|&v| is_valid_live_quality_pref(v)) {
+                        settings.extra.insert(key.to_owned(), json!(qn));
+                    }
                 } else if key == "danmaku" {
                     if let Some(incoming) = value.as_object() {
                         let mut merged = settings
@@ -4667,6 +4849,7 @@ const SETTINGS_EXTRA_KEYS: &[&str] = &[
     "mobileNavPosition",
     "preferredVideoQuality",
     "preferredAudioQuality",
+    "preferredLiveQuality",
     "restoreQueueOnLaunch",
     "showHomeCategories",
     "showSearchDiscovery",
@@ -4726,6 +4909,13 @@ fn is_valid_audio_quality_pref(value: &str) -> bool {
     matches!(value, "auto" | "flac" | "high" | "standard")
 }
 
+fn is_valid_live_quality_pref(value: u64) -> bool {
+    matches!(
+        value,
+        0 | 80 | 150 | 250 | 400 | 10_000 | 20_000 | 25_000 | 30_000
+    )
+}
+
 fn is_bool_settings_key(key: &str) -> bool {
     matches!(key, "autoNext" | "subtitleEnabled")
         || SETTINGS_FEATURE_DEFAULTS
@@ -4761,6 +4951,10 @@ fn settings_dto(settings: &AppSettings) -> Value {
                 if let Some(pref) = value.as_str().filter(|v| is_valid_audio_quality_pref(v)) {
                     object.insert(key.to_owned(), json!(pref));
                 }
+            } else if key == "preferredLiveQuality" {
+                if let Some(qn) = value.as_u64().filter(|&v| is_valid_live_quality_pref(v)) {
+                    object.insert(key.to_owned(), json!(qn));
+                }
             } else if key == "danmaku" {
                 if let Some(obj) = value.as_object() {
                     object.insert(key.to_owned(), sanitize_danmaku_object(obj));
@@ -4779,6 +4973,9 @@ fn settings_dto(settings: &AppSettings) -> Value {
     object
         .entry("preferredAudioQuality".to_owned())
         .or_insert_with(|| json!("auto"));
+    object
+        .entry("preferredLiveQuality".to_owned())
+        .or_insert_with(|| json!(0));
     // Resolve canonical defaults + legacy aliases for SQLite records predating Sprint 3.5.
     if !object.contains_key("autoPlayNext") {
         let resolved = settings
@@ -4831,6 +5028,9 @@ fn error_dto(error:&HostError)->HybridErrorDto {
         HostError::CommentsDisabled|HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 12002 | 12051 | 12052, .. }))=>("COMMENTS_DISABLED","permission",false,None),
         HostError::CommentNotFound|HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 12006 | 12022, .. }))=>("COMMENT_NOT_FOUND","not_found",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 22115, .. }))=>("RELATION_PRIVACY_RESTRICTED","permission",false,None),
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 11201, .. }))=>("FAV_ALREADY_EXISTS","conflict",false,None),
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 11202, .. }))=>("FAV_LIMIT_EXCEEDED","validation",false,None),
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 90001 | 90003, .. }))=>("WATCH_LATER_FULL","validation",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36703, .. }))=>("RATE_LIMITED","rate_limit",true,Some("retry")),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36704, .. }))=>("DANMAKU_DISABLED","validation",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36701 | 36702, .. }))=>("INVALID_REQUEST","validation",false,None),

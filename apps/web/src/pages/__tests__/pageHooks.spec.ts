@@ -424,7 +424,7 @@ describe('page hooks', () => {
     const page = useSearchPage(services, () => undefined)
     page.actions.setQuery('异常搜索')
     await page.actions.search()
-    expect(page.vm.value).toMatchObject({ status: 'error', errorCode: 'UNEXPECTED_ERROR', canRetry: false })
+    expect(page.vm.value).toMatchObject({ status: 'error', errorCode: 'UNEXPECTED_ERROR', canRetry: true })
   })
 
   it('formats small play counts without a ten-thousand suffix', async () => {

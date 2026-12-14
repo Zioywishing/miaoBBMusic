@@ -697,6 +697,7 @@ export class MockNativeTransport implements NativeTransport {
         mobileNavPosition: 'auto',
         preferredVideoQuality: 'auto',
         preferredAudioQuality: 'auto',
+        preferredLiveQuality: 0,
         restoreQueueOnLaunch: false,
         showVideoChapters: false,
         showMessagesNav: false,
@@ -747,7 +748,7 @@ export class MockNativeTransport implements NativeTransport {
   async #dispatch<M extends NativeMethod>(method: M, payload: NativeMethodMap[M]['request']): Promise<NativeMethodMap[M]['response']> {
     switch (method) {
       case 'system.handshake':
-        return { selectedProtocolVersion: 1, platform: this.#snapshot.platform, capabilities: ['auth', 'search', 'favorites', 'native-media-pipeline', 'plugins', 'settings', 'pgc-playback', 'cloud-favorites-crud', 'player-gestures', 'pgc-search', 'short-link-resolve', 'pgc-follow-list', 'dynamic-comments', 'cloud-history-full', 'live-search', 'live-areas', 'space-relations', 'message-focus', 'space-favorites', 'cloud-favorites-subscribe', 'search-tids', 'weekly-issues', 'live-multi-line', 'live-room-following', 'dynamic-rich-cards', 'dynamic-article-detail', 'comment-terminal-errors', 'pgc-offline-download'] } as NativeMethodMap[M]['response']
+        return { selectedProtocolVersion: 1, platform: this.#snapshot.platform, capabilities: ['auth', 'search', 'favorites', 'native-media-pipeline', 'plugins', 'settings', 'pgc-playback', 'cloud-favorites-crud', 'player-gestures', 'pgc-search', 'short-link-resolve', 'pgc-follow-list', 'dynamic-comments', 'cloud-history-full', 'live-search', 'live-areas', 'space-relations', 'message-focus', 'space-favorites', 'cloud-favorites-subscribe', 'search-tids', 'weekly-issues', 'live-multi-line', 'live-room-following', 'dynamic-rich-cards', 'dynamic-article-detail', 'comment-terminal-errors', 'pgc-offline-download', 'live-nested-hls-proxy', 'live-multi-format-lines', 'live-quality-pref', 'cloud-favorites-organize', 'watch-later-clear-all'] } as NativeMethodMap[M]['response']
       case 'app.getCoreSnapshot':
         return this.#snapshot as NativeMethodMap[M]['response']
       case 'storage.getUsage':
@@ -800,6 +801,15 @@ export class MockNativeTransport implements NativeTransport {
       case 'cloudFavorites.unsubscribe':
       case 'fav.cloud.unsubscribe':
         return this.#cloudFavoritesUnsubscribe(payload as NativeMethodMap['cloudFavorites.unsubscribe']['request']) as NativeMethodMap[M]['response']
+      case 'cloudFavorites.cleanInvalid':
+      case 'fav.cloud.cleanInvalid':
+        return this.#cloudFavoritesCleanInvalid(payload as NativeMethodMap['fav.cloud.cleanInvalid']['request']) as NativeMethodMap[M]['response']
+      case 'cloudFavorites.moveResources':
+      case 'fav.cloud.moveResources':
+        return this.#cloudFavoritesMoveResources(payload as NativeMethodMap['fav.cloud.moveResources']['request']) as NativeMethodMap[M]['response']
+      case 'cloudFavorites.copyResources':
+      case 'fav.cloud.copyResources':
+        return this.#cloudFavoritesCopyResources(payload as NativeMethodMap['fav.cloud.copyResources']['request']) as NativeMethodMap[M]['response']
       case 'pgc.follow':
         return this.#pgcFollow(payload as NativeMethodMap['pgc.follow']['request']) as NativeMethodMap[M]['response']
       case 'pgc.followList':
@@ -891,6 +901,9 @@ export class MockNativeTransport implements NativeTransport {
         return this.#watchLaterRemove(payload as NativeMethodMap['watchLater.remove']['request']) as NativeMethodMap[M]['response']
       case 'watchLater.clearViewed':
         return this.#watchLaterClearViewed() as NativeMethodMap[M]['response']
+      case 'watchLater.clearAll':
+      case 'toview.clearAll':
+        return this.#watchLaterClearAll() as NativeMethodMap[M]['response']
       case 'space.profile':
         return this.#spaceProfile(payload as NativeMethodMap['space.profile']['request']) as NativeMethodMap[M]['response']
       case 'space.videos':
@@ -1158,6 +1171,14 @@ export class MockNativeTransport implements NativeTransport {
       next.preferredAudioQuality = patch.preferredAudioQuality
     } else if (patch.preferredAudioQuality === null) {
       next.preferredAudioQuality = 'auto'
+    }
+    if (
+      typeof patch.preferredLiveQuality === 'number'
+      && [0, 80, 150, 250, 400, 10_000, 20_000, 25_000, 30_000].includes(patch.preferredLiveQuality)
+    ) {
+      next.preferredLiveQuality = patch.preferredLiveQuality
+    } else if (patch.preferredLiveQuality === null) {
+      next.preferredLiveQuality = 0
     }
     if (typeof patch.restoreQueueOnLaunch === 'boolean') {
       next.restoreQueueOnLaunch = patch.restoreQueueOnLaunch
@@ -2020,6 +2041,77 @@ export class MockNativeTransport implements NativeTransport {
     return { unsubscribed: true }
   }
 
+  #cloudFavoritesCleanInvalid(payload: NativeMethodMap['fav.cloud.cleanInvalid']['request']): NativeMethodMap['fav.cloud.cleanInvalid']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const folder = this.#cloudFolders.find((item) => item.id === payload.folderId)
+    if (!folder) throw hybridError('INVALID_REQUEST', 'validation', false)
+    if ((folder.ownership ?? 'created') === 'collected') {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    folder.includeInvalid = false
+    return { cleaned: true }
+  }
+
+  #cloudFavoritesMoveResources(payload: NativeMethodMap['fav.cloud.moveResources']['request']): NativeMethodMap['fav.cloud.moveResources']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const src = this.#cloudFolders.find((item) => item.id === payload.srcFolderId)
+    const tar = this.#cloudFolders.find((item) => item.id === payload.targetFolderId)
+    if (!src || !tar || src.id === tar.id) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    if ((src.ownership ?? 'created') === 'collected' || (tar.ownership ?? 'created') === 'collected') {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    const aids = (payload.aids ?? []).filter((a) => Number.isInteger(a) && a > 0)
+    if (aids.length === 0 || aids.length > 50) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    for (const aid of aids) {
+      const video = this.#findVideoByAidOrId({ aid })
+      const key = video?.id ?? `aid-${aid}`
+      src.videoIds = src.videoIds.filter((id) => id !== key)
+      if (!tar.videoIds.includes(key)) {
+        tar.videoIds.unshift(key)
+      }
+    }
+    return { moved: true }
+  }
+
+  #cloudFavoritesCopyResources(payload: NativeMethodMap['fav.cloud.copyResources']['request']): NativeMethodMap['fav.cloud.copyResources']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    const src = this.#cloudFolders.find((item) => item.id === payload.srcFolderId)
+    const tar = this.#cloudFolders.find((item) => item.id === payload.targetFolderId)
+    if (!src || !tar || src.id === tar.id) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    if ((src.ownership ?? 'created') === 'collected' || (tar.ownership ?? 'created') === 'collected') {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    const aids = (payload.aids ?? []).filter((a) => Number.isInteger(a) && a > 0)
+    if (aids.length === 0 || aids.length > 50) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    let added = 0
+    for (const aid of aids) {
+      const video = this.#findVideoByAidOrId({ aid })
+      const key = video?.id ?? `aid-${aid}`
+      if (!tar.videoIds.includes(key)) {
+        tar.videoIds.unshift(key)
+        added += 1
+      }
+    }
+    if (added === 0) {
+      throw hybridError('FAV_ALREADY_EXISTS', 'conflict', false)
+    }
+    return { copied: true }
+  }
+
   #spaceFavorites(payload: NativeMethodMap['space.favorites']['request']): NativeMethodMap['space.favorites']['response'] {
     const mid = String(payload.mid ?? '').trim()
     if (!/^[0-9]+$/.test(mid)) {
@@ -2729,6 +2821,14 @@ export class MockNativeTransport implements NativeTransport {
       throw hybridError('AUTH_REQUIRED', 'auth', false)
     }
     this.#watchLater = this.#watchLater.filter((item) => !item.watched)
+    return { cleared: true }
+  }
+
+  #watchLaterClearAll(): NativeMethodMap['watchLater.clearAll']['response'] {
+    if (this.#snapshot.auth.status !== 'authenticated') {
+      throw hybridError('AUTH_REQUIRED', 'auth', false)
+    }
+    this.#watchLater = []
     return { cleared: true }
   }
 
@@ -4347,15 +4447,31 @@ export class MockNativeTransport implements NativeTransport {
 
   #livePlayInfo(payload: NativeMethodMap['live.playInfo']['request']): NativeMethodMap['live.playInfo']['response'] {
     const seq = ++this.#livePlaySequence
-    const lineLabels = ['主线', '线路 2', '线路 3']
-    const lines = lineLabels.map((label, index) => {
+    const lineSpecs: Array<{ label: string; streamKind: 'hls-fmp4' | 'hls-ts'; codec: string }> =
+      payload.roomId === 7_734_200
+        ? [
+            { label: '主线', streamKind: 'hls-fmp4', codec: 'avc' },
+            { label: '线路 2', streamKind: 'hls-fmp4', codec: 'avc' },
+            { label: '线路 3', streamKind: 'hls-fmp4', codec: 'avc' },
+            { label: '线路 4', streamKind: 'hls-fmp4', codec: 'avc' },
+            { label: '兼容线路 5', streamKind: 'hls-ts', codec: 'avc' },
+            { label: '兼容线路 6', streamKind: 'hls-fmp4', codec: 'hevc' },
+          ]
+        : [
+            { label: '主线', streamKind: 'hls-fmp4', codec: 'avc' },
+            { label: '线路 2', streamKind: 'hls-fmp4', codec: 'avc' },
+            { label: '兼容线路 3', streamKind: 'hls-ts', codec: 'avc' },
+          ]
+    const lines = lineSpecs.map((spec, index) => {
       const id = index === 0 ? `mock-live-${seq}` : `mock-live-${seq}-cdn${index + 1}`
       this.#livePlaySources.add(id)
       return {
         index,
-        label,
+        label: spec.label,
         sourceId: id,
         streamUrl: `http://127.0.0.1:0/live-hls/${id}/playlist.m3u8`,
+        streamKind: spec.streamKind,
+        codec: spec.codec,
       }
     })
     const primary = lines[0]!

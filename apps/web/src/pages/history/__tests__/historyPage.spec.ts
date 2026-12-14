@@ -273,7 +273,8 @@ describe('CloudHistoryPage', () => {
     await page.actions.remove('video-1')
     expect(removeSpy).toHaveBeenCalledTimes(1)
     expect(page.vm.value.totalCount).toBe(2)
-    expect(page.vm.value.errorMessage).toContain('cloud fail')
+    expect(page.vm.value.errorMessage).toContain('删除云端历史失败')
+    expect(page.vm.value.errorMessage).not.toContain('cloud fail')
 
     // Successful cloudRemove
     removeSpy.mockResolvedValueOnce({ removed: true })

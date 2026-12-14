@@ -271,8 +271,15 @@ export interface UseWebPlayerPageOptions {
   onNavigateVideo?: (videoId: string, options?: { partId?: string; keepFullscreen?: boolean }) => void
 }
 
+function extractErrorDiagnostic(error: unknown): string {
+  // arch-allow-raw-error: internal classifier string (never rendered directly to UI)
+  if (error instanceof AppError) return `${error.code} ${error.message}`
+  if (error instanceof Error) return error.message
+  return String(error ?? '')
+}
+
 function mapDanmakuSendError(error: unknown): string {
-  const code = error instanceof AppError ? error.code : String(error instanceof Error ? error.message : error)
+  const code = error instanceof AppError ? error.code : extractErrorDiagnostic(error)
   if (code.includes('AUTH_REQUIRED') || code.includes('-101') || code.includes('AUTH_EXPIRED')) {
     return '请先登录 B 站账号'
   }
@@ -1100,8 +1107,7 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
 
   function userMessage(error: unknown) {
     const errCode = typeof error === 'object' && error !== null && 'code' in error ? String((error as { code?: unknown }).code ?? '') : ''
-    const errMsg = error instanceof Error ? error.message : String(error)
-    const raw = `${errCode} ${errMsg}`
+    const raw = `${errCode} ${extractErrorDiagnostic(error)}`
     if (raw.includes('PLUGIN_ORDER_CONFLICT')) {
       return '插件的处理顺序存在冲突，请调整后重试。'
     }
@@ -1138,13 +1144,13 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
     if (/UnsupportedCodec/i.test(raw)) {
       return '当前设备暂不支持该视频的音视频编码格式。'
     }
-    return '暂时无法播放，请重试。'
+    return humanizeAppError(error, '暂时无法播放，请重试。')
   }
 
   async function report(error: unknown) {
     const initial = userMessage(error)
     message.value = initial
-    const conflict = String(error instanceof Error ? error.message : error).match(/PLUGIN_ORDER_CONFLICT:([a-zA-Z0-9._,-]+)/)?.[1]
+    const conflict = extractErrorDiagnostic(error).match(/PLUGIN_ORDER_CONFLICT:([a-zA-Z0-9._,-]+)/)?.[1]
     if (!conflict) return
     try {
       const { items } = await services.plugins.list()
@@ -1775,11 +1781,10 @@ export function useWebPlayerPage(services: NativeServices, options: UseWebPlayer
         subtitlesStore.setLocalLyrics(saved, { activate: true })
         showHudToast(`已导入本地字幕：${saved.label}`)
       } catch (caught) {
-        if (caught instanceof SubtitleParseError || caught instanceof AppError) {
-          localLyricsError.value = caught.message
-        } else {
-          localLyricsError.value = '无法解析字幕文件，请检查 UTF-8 .srt / .lrc 格式'
-        }
+        localLyricsError.value =
+          caught instanceof SubtitleParseError
+            ? caught.message
+            : humanizeAppError(caught, '无法解析字幕文件，请检查 UTF-8 .srt / .lrc 格式')
       }
     },
     async exportLrc() {

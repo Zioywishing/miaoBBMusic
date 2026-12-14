@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch, type ComponentPublicInstance } from 'vue'
-import { ArrowLeft, BookmarkMinus, Cloud, Download, Folder, ListPlus, Lock, MoreHorizontal, Pencil, Play, Plus, RefreshCw, Search, Trash2, X } from '@lucide/vue'
+import { ArrowLeft, BookmarkMinus, Cloud, Download, Eraser, Folder, ListPlus, Lock, MoreHorizontal, Pencil, Play, Plus, RefreshCw, Search, Trash2, X } from '@lucide/vue'
 import VideoTile from '@/components/media/VideoTile.vue'
 import { EditorialTabs, UiButton, UiDialog, UiIconButton, UiPopover, UiProgress, UiSelect, UiSkeleton, UiSpinner, UiTextField } from '@/components/ui'
 import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
 import CloudFolderDialog from '@/pages/favorites/components/CloudFolderDialog.vue'
+import CloudFolderMoveDialog from '@/pages/favorites/components/CloudFolderMoveDialog.vue'
 import type { CloudFavoritesViewModel, CloudVideoView } from '@/pages/favorites/hooks/useCloudFavoritesPage'
 
 const IMPORT_MODES = [
@@ -42,6 +43,13 @@ const emit = defineEmits<{
   openUnsubscribe: []
   closeUnsubscribeDialog: []
   confirmUnsubscribe: []
+  openCleanInvalid: []
+  closeCleanInvalidDialog: []
+  confirmCleanInvalid: []
+  openMoveVideo: [video: CloudVideoView]
+  openCopyVideo: [video: CloudVideoView]
+  closeMoveCopyDialog: []
+  confirmMoveCopy: [targetFolderId: number]
   removeVideo: [video: CloudVideoView]
   openImport: []
   closeImport: []
@@ -55,18 +63,32 @@ const emit = defineEmits<{
 
 const brokenCovers = ref<Record<number, boolean>>({})
 const cancelUnsubBtnRef = ref<ComponentPublicInstance | HTMLElement | null>(null)
+const cancelCleanBtnRef = ref<ComponentPublicInstance | HTMLElement | null>(null)
 
 const isSelectedCreated = computed(() => props.model.selectedFolder?.ownership === 'created')
+const canOrganizeAcrossFolders = computed(
+  () => isSelectedCreated.value && props.model.createdFolders.length >= 2,
+)
+
+function focusCancelButton(raw: ComponentPublicInstance | HTMLElement | null) {
+  const btn = raw instanceof HTMLElement ? raw : (raw?.$el as HTMLElement | undefined)
+  btn?.focus({ preventScroll: true })
+}
 
 watch(
   () => props.model.unsubscribeDialog?.open,
   (isOpen) => {
     if (!isOpen) return
-    void nextTick(() => {
-      const raw = cancelUnsubBtnRef.value
-      const btn = raw instanceof HTMLElement ? raw : (raw?.$el as HTMLElement | undefined)
-      btn?.focus({ preventScroll: true })
-    })
+    void nextTick(() => focusCancelButton(cancelUnsubBtnRef.value))
+  },
+  { immediate: true },
+)
+
+watch(
+  () => props.model.cleanInvalidDialog?.open,
+  (isOpen) => {
+    if (!isOpen) return
+    void nextTick(() => focusCancelButton(cancelCleanBtnRef.value))
   },
   { immediate: true },
 )
@@ -321,6 +343,16 @@ const infinite = useInfiniteScroll({
                   <span>编辑收藏夹</span>
                 </UiButton>
                 <UiButton
+                  class="popover-menu-item"
+                  aria-label="清理失效视频"
+                  data-testid="cloud-fav-clean-invalid-btn"
+                  :disabled="!model.selectedFolder.mediaCount || Boolean(model.cleanInvalidDialog?.pending)"
+                  @click="emit('openCleanInvalid')"
+                >
+                  <Eraser aria-hidden="true" />
+                  <span>清理失效视频</span>
+                </UiButton>
+                <UiButton
                   v-if="!model.selectedFolder.isDefault"
                   class="popover-menu-item is-danger"
                   aria-label="删除收藏夹"
@@ -435,8 +467,12 @@ const infinite = useInfiniteScroll({
                 :video="video"
                 :play-count-label="video.playCountLabel"
                 :author-id="video.authorId"
+                :menu-move-label="canOrganizeAcrossFolders && video.aid && video.aid > 0 ? '移至其他收藏夹' : ''"
+                :menu-copy-label="canOrganizeAcrossFolders && video.aid && video.aid > 0 ? '复制到收藏夹' : ''"
                 :menu-remove-label="isSelectedCreated ? '移出此收藏夹' : ''"
                 @open="emit('openVideo', $event)"
+                @menu-move="emit('openMoveVideo', video)"
+                @menu-copy="emit('openCopyVideo', video)"
                 @menu-remove="emit('removeVideo', video)"
               />
             </template>
@@ -508,6 +544,56 @@ const infinite = useInfiniteScroll({
         </div>
       </UiDialog>
     </Transition>
+
+    <Transition name="dialog-motion">
+      <UiDialog
+        v-if="model.cleanInvalidDialog?.open"
+        title="清理失效视频"
+        data-testid="cloud-fav-clean-invalid-dialog"
+        @close="emit('closeCleanInvalidDialog')"
+      >
+        <div class="unsubscribe-confirm">
+          <p class="unsubscribe-confirm-copy">
+            将从「{{ model.cleanInvalidDialog.title }}」中永久移除全部已失效视频，此操作不可撤销。
+          </p>
+          <p
+            v-if="model.cleanInvalidDialog.error"
+            class="message error"
+            role="alert"
+            data-testid="cloud-fav-clean-invalid-error"
+          >
+            {{ model.cleanInvalidDialog.error }}
+          </p>
+          <div class="dialog-actions">
+            <UiButton
+              ref="cancelCleanBtnRef"
+              autofocus
+              data-testid="cloud-fav-clean-invalid-cancel"
+              :disabled="model.cleanInvalidDialog.pending"
+              @click="emit('closeCleanInvalidDialog')"
+            >
+              取消
+            </UiButton>
+            <UiButton
+              class="danger confirm-unsubscribe-btn"
+              data-testid="cloud-fav-clean-invalid-confirm"
+              :loading="model.cleanInvalidDialog.pending"
+              @click="emit('confirmCleanInvalid')"
+            >
+              确认清理
+            </UiButton>
+          </div>
+        </div>
+      </UiDialog>
+    </Transition>
+
+    <CloudFolderMoveDialog
+      v-if="model.moveCopyDialog"
+      :dialog="model.moveCopyDialog"
+      :folders="model.createdFolders"
+      @close="emit('closeMoveCopyDialog')"
+      @select-target="emit('confirmMoveCopy', $event)"
+    />
 
     <Transition name="dialog-motion">
       <UiDialog v-if="model.importDialogOpen" title="导入到本地收藏夹" @close="emit('closeImport')">

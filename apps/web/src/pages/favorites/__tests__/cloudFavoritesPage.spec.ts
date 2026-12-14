@@ -229,7 +229,8 @@ describe('WatchLaterPage', () => {
     await page.actions.remove('video-1')
     expect(removeSpy).toHaveBeenCalledTimes(1)
     expect(page.vm.value.videos).toHaveLength(4)
-    expect(page.vm.value.errorMessage).toContain('network fail')
+    expect(page.vm.value.errorMessage).toBe('移出稍后再看失败，请重试')
+    expect(page.vm.value.errorMessage).not.toContain('network fail')
 
     // Successful single removal
     removeSpy.mockRestore()

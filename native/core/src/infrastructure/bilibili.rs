@@ -21,7 +21,7 @@ use crate::domain::catalog::{
     CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, DynamicArticleBlock,
     DynamicArticleDetail, DynamicFeedItem, DynamicFeedPage, DynamicImage, DynamicLiveCard,
     DynamicOriginItem, DynamicPgcCard, FeedPage, FollowingFeedPage, FollowingUp,
-    FollowingVideoItem, HotSearchItem, InteractResult, LiveDanmuHost, LiveDanmuInfo, LivePlayInfo,
+    FollowingVideoItem, HotSearchItem, InteractResult, LiveDanmuHost, LiveDanmuInfo, LivePlayCandidate, LivePlayInfo,
     LiveParentArea, LiveQualityOption, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MediaStream,
     MessageItem,
     MessageTarget,
@@ -3686,6 +3686,138 @@ impl BilibiliClient {
         }
     }
 
+    async fn resolve_self_mid(&self) -> Result<String, BilibiliError> {
+        if let Some(mid) = self
+            .cookie_value("DedeUserID")
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty() && v != "0" && v.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Ok(mid);
+        }
+        let user = self
+            .current_user()
+            .await?
+            .ok_or(BilibiliError::NotAuthenticated)?;
+        let mid = user.id.trim();
+        if !mid.is_empty() && mid != "0" && mid.bytes().all(|b| b.is_ascii_digit()) {
+            Ok(mid.to_owned())
+        } else {
+            Err(BilibiliError::NotAuthenticated)
+        }
+    }
+
+    pub async fn cloud_favorite_clean_invalid(&self, folder_id: u64) -> Result<(), BilibiliError> {
+        if folder_id == 0 {
+            return Err(BilibiliError::InvalidInput("收藏夹 ID 无效".into()));
+        }
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let params = vec![
+            ("media_id", folder_id.to_string()),
+            ("platform", "web".to_owned()),
+            ("csrf", csrf),
+        ];
+        let response: ApiResponse<Value> = self
+            .post_form_with_referer(
+                "/x/v3/fav/resource/clean",
+                &params,
+                Some("https://space.bilibili.com/"),
+            )
+            .await?;
+        match response.code {
+            0 => Ok(()),
+            -101 => Err(BilibiliError::NotAuthenticated),
+            code => Err(BilibiliError::Api {
+                code,
+                message: response.message,
+            }),
+        }
+    }
+
+    async fn cloud_favorite_transfer_resources(
+        &self,
+        path: &str,
+        src_folder_id: u64,
+        target_folder_id: u64,
+        aids: &[u64],
+    ) -> Result<(), BilibiliError> {
+        if src_folder_id == 0 || target_folder_id == 0 {
+            return Err(BilibiliError::InvalidInput("收藏夹 ID 无效".into()));
+        }
+        if src_folder_id == target_folder_id {
+            return Err(BilibiliError::InvalidInput(
+                "源收藏夹与目标收藏夹不能相同".into(),
+            ));
+        }
+        let mut seen = HashSet::new();
+        let mut clean_aids = Vec::new();
+        for &aid in aids {
+            if aid > 0 && seen.insert(aid) {
+                clean_aids.push(aid);
+            }
+        }
+        if clean_aids.is_empty() || clean_aids.len() > 50 {
+            return Err(BilibiliError::InvalidInput(
+                "请选择 1 至 50 个有效视频".into(),
+            ));
+        }
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let mid = self.resolve_self_mid().await?;
+        let resources = clean_aids
+            .iter()
+            .map(|aid| format!("{aid}:2"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let params = vec![
+            ("resources", resources),
+            ("src_media_id", src_folder_id.to_string()),
+            ("tar_media_id", target_folder_id.to_string()),
+            ("mid", mid),
+            ("platform", "web".to_owned()),
+            ("csrf", csrf),
+        ];
+        let response: ApiResponse<Value> = self
+            .post_form_with_referer(path, &params, Some("https://space.bilibili.com/"))
+            .await?;
+        match response.code {
+            0 => Ok(()),
+            -101 => Err(BilibiliError::NotAuthenticated),
+            code => Err(BilibiliError::Api {
+                code,
+                message: response.message,
+            }),
+        }
+    }
+
+    pub async fn cloud_favorite_move_resources(
+        &self,
+        src_folder_id: u64,
+        target_folder_id: u64,
+        aids: &[u64],
+    ) -> Result<(), BilibiliError> {
+        self.cloud_favorite_transfer_resources(
+            "/x/v3/fav/resource/move",
+            src_folder_id,
+            target_folder_id,
+            aids,
+        )
+        .await
+    }
+
+    pub async fn cloud_favorite_copy_resources(
+        &self,
+        src_folder_id: u64,
+        target_folder_id: u64,
+        aids: &[u64],
+    ) -> Result<(), BilibiliError> {
+        self.cloud_favorite_transfer_resources(
+            "/x/v3/fav/resource/copy",
+            src_folder_id,
+            target_folder_id,
+            aids,
+        )
+        .await
+    }
+
     pub async fn cloud_favorite_deal(
         &self,
         aid: u64,
@@ -4313,6 +4445,26 @@ impl BilibiliClient {
             .post_form("/x/v2/history/toview/del", &params)
             .await?;
         response.check_ok()
+    }
+
+    pub async fn watch_later_clear_all(&self) -> Result<(), BilibiliError> {
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let params = vec![("csrf", csrf)];
+        let response: ApiResponse<Value> = self
+            .post_form_with_referer(
+                "/x/v2/history/toview/clear",
+                &params,
+                Some("https://www.bilibili.com/list/watchlater"),
+            )
+            .await?;
+        match response.code {
+            0 => Ok(()),
+            -101 => Err(BilibiliError::NotAuthenticated),
+            code => Err(BilibiliError::Api {
+                code,
+                message: response.message,
+            }),
+        }
     }
 
     pub async fn cloud_history_list(
@@ -5668,6 +5820,7 @@ impl BilibiliClient {
                 accept_qn: Vec::new(),
                 stream_kind: "hls-fmp4".into(),
                 urls: Vec::new(),
+                candidates: Vec::new(),
             });
         };
         let mut qn_labels: HashMap<u32, String> = HashMap::new();
@@ -5680,6 +5833,7 @@ impl BilibiliClient {
         struct Candidate {
             rank: u8,
             kind: &'static str,
+            codec: String,
             current_qn: u32,
             accept_qn: Vec<u32>,
             urls: Vec<String>,
@@ -5694,9 +5848,9 @@ impl BilibiliClient {
                     let (rank, kind) = match (proto.as_str(), fmt.as_str(), codec_name.as_str()) {
                         ("http_hls", "fmp4", "avc") => (0, "hls-fmp4"),
                         ("http_hls", "ts", "avc") => (1, "hls-ts"),
-                        ("http_stream", "flv", "avc") => (2, "flv"),
-                        ("http_hls", "fmp4", _) => (3, "hls-fmp4"),
-                        ("http_hls", "ts", _) => (4, "hls-ts"),
+                        ("http_hls", "fmp4", _) => (2, "hls-fmp4"),
+                        ("http_hls", "ts", _) => (3, "hls-ts"),
+                        ("http_stream", "flv", "avc") => (4, "flv"),
                         ("http_stream", "flv", _) => (5, "flv"),
                         _ => continue,
                     };
@@ -5712,29 +5866,55 @@ impl BilibiliClient {
                     if urls.is_empty() {
                         continue;
                     }
-                    candidates.push(Candidate {
-                        rank,
-                        kind,
-                        current_qn: codec.current_qn,
-                        accept_qn: codec.accept_qn,
-                        urls,
-                    });
+                    let normalized_codec = if codec_name.is_empty() {
+                        "avc".to_owned()
+                    } else {
+                        codec_name
+                    };
+                    if let Some(existing) = candidates
+                        .iter_mut()
+                        .find(|c| c.kind == kind && c.codec == normalized_codec)
+                    {
+                        for url in urls {
+                            if !existing.urls.contains(&url) {
+                                existing.urls.push(url);
+                            }
+                        }
+                    } else {
+                        candidates.push(Candidate {
+                            rank,
+                            kind,
+                            codec: normalized_codec,
+                            current_qn: codec.current_qn,
+                            accept_qn: codec.accept_qn,
+                            urls,
+                        });
+                    }
                 }
             }
         }
         candidates.sort_by_key(|c| c.rank);
-        let Some(best) = candidates.into_iter().next() else {
+        let Some(best) = candidates.first() else {
             return Ok(LivePlayInfo {
                 room_id: real_room_id,
                 current_qn: target_qn,
                 accept_qn: Vec::new(),
                 stream_kind: "hls-fmp4".into(),
                 urls: Vec::new(),
+                candidates: Vec::new(),
             });
         };
+        let best_current_qn = if best.current_qn > 0 {
+            best.current_qn
+        } else {
+            target_qn
+        };
+        let best_stream_kind = best.kind.to_owned();
+        let best_urls = best.urls.clone();
         let accept_qn: Vec<LiveQualityOption> = best
             .accept_qn
-            .into_iter()
+            .iter()
+            .copied()
             .map(|q| LiveQualityOption {
                 qn: q,
                 label: qn_labels
@@ -5743,12 +5923,21 @@ impl BilibiliClient {
                     .unwrap_or_else(|| default_live_qn_label(q).to_owned()),
             })
             .collect();
+        let exported_candidates: Vec<LivePlayCandidate> = candidates
+            .into_iter()
+            .map(|c| LivePlayCandidate {
+                stream_kind: c.kind.to_owned(),
+                codec: c.codec,
+                urls: c.urls,
+            })
+            .collect();
         Ok(LivePlayInfo {
             room_id: real_room_id,
-            current_qn: if best.current_qn > 0 { best.current_qn } else { target_qn },
+            current_qn: best_current_qn,
             accept_qn,
-            stream_kind: best.kind.into(),
-            urls: best.urls,
+            stream_kind: best_stream_kind,
+            urls: best_urls,
+            candidates: exported_candidates,
         })
     }
 

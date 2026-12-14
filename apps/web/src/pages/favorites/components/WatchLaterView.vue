@@ -1,13 +1,19 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import { CheckCheck, ListPlus, Play, X } from '@lucide/vue'
+import { computed, nextTick, ref, watch, type ComponentPublicInstance } from 'vue'
+import { CheckCheck, ListPlus, MoreHorizontal, Play, Trash2, X } from '@lucide/vue'
 import VideoTile from '@/components/media/VideoTile.vue'
-import { UiButton, UiSkeleton, UiSpinner } from '@/components/ui'
+import { UiButton, UiDialog, UiPopover, UiSkeleton, UiSpinner } from '@/components/ui'
 import { usePullToRefresh } from '@/composables/usePullToRefresh'
 import type { WatchLaterViewModel } from '@/pages/favorites/types'
 
+type WatchLaterModelProp = WatchLaterViewModel & {
+  clearingAll?: boolean
+  clearAllDialogOpen?: boolean
+  clearAllError?: string
+}
+
 const props = defineProps<{
-  model: WatchLaterViewModel
+  model: WatchLaterModelProp
   refreshHandler: () => Promise<void> | void
 }>()
 
@@ -17,9 +23,27 @@ const emit = defineEmits<{
   playAll: []
   enqueueAll: []
   clearViewed: []
+  openClearAll: []
+  closeClearAll: []
+  confirmClearAll: []
   retry: []
   goLogin: []
 }>()
+
+const cancelClearAllBtnRef = ref<ComponentPublicInstance | HTMLElement | null>(null)
+
+watch(
+  () => props.model.clearAllDialogOpen,
+  (isOpen) => {
+    if (!isOpen) return
+    void nextTick(() => {
+      const raw = cancelClearAllBtnRef.value
+      const btn = raw instanceof HTMLElement ? raw : (raw?.$el as HTMLElement | undefined)
+      btn?.focus({ preventScroll: true })
+    })
+  },
+  { immediate: true },
+)
 
 const pull = usePullToRefresh({
   onRefresh: () => props.refreshHandler(),
@@ -72,31 +96,55 @@ const pullFillStyle = computed(() => ({
         <header v-if="model.videos.length || model.status === 'ready'" class="wl-toolbar" data-testid="watch-later-toolbar">
           <span class="wl-count">共 {{ model.total }} 个视频</span>
           <div class="wl-actions">
-            <UiButton
-              class="primary play-all-btn"
-              :disabled="model.validCount === 0"
-              @click="emit('playAll')"
+            <div class="wl-actions-primary">
+              <UiButton
+                class="primary play-all-btn"
+                :disabled="model.validCount === 0"
+                @click="emit('playAll')"
+              >
+                <Play aria-hidden="true" />
+                <span>播放全部</span>
+              </UiButton>
+              <UiButton
+                class="text-button ghost-action"
+                :disabled="model.validCount === 0"
+                @click="emit('enqueueAll')"
+              >
+                <ListPlus aria-hidden="true" />
+                <span>加入队列</span>
+              </UiButton>
+            </div>
+            <UiPopover
+              v-if="model.total > 0"
+              class="wl-more-popover"
+              label="稍后再看更多操作"
+              align="right"
+              data-testid="watch-later-more-popover"
             >
-              <Play />
-              <span>播放全部</span>
-            </UiButton>
-            <UiButton
-              class="text-button ghost-action"
-              :disabled="model.validCount === 0"
-              @click="emit('enqueueAll')"
-            >
-              <ListPlus />
-              <span>加入队列</span>
-            </UiButton>
-            <UiButton
-              class="text-button ghost-action"
-              :disabled="model.watchedCount === 0 || model.clearingViewed"
-              :loading="model.clearingViewed"
-              @click="emit('clearViewed')"
-            >
-              <CheckCheck v-if="!model.clearingViewed" />
-              <span>清除已看完</span>
-            </UiButton>
+              <template #trigger>
+                <MoreHorizontal aria-hidden="true" />
+              </template>
+              <UiButton
+                class="popover-menu-item"
+                data-testid="watch-later-clear-viewed-btn"
+                :disabled="model.watchedCount === 0 || model.clearingViewed || Boolean(model.clearingAll)"
+                :loading="model.clearingViewed"
+                @click="emit('clearViewed')"
+              >
+                <CheckCheck v-if="!model.clearingViewed" aria-hidden="true" />
+                <span>清除已看完</span>
+              </UiButton>
+              <hr class="popover-divider" />
+              <UiButton
+                class="popover-menu-item is-danger"
+                data-testid="watch-later-clear-all-btn"
+                :disabled="model.total === 0 || Boolean(model.clearingAll) || model.clearingViewed"
+                @click="emit('openClearAll')"
+              >
+                <Trash2 aria-hidden="true" />
+                <span>清空稍后再看</span>
+              </UiButton>
+            </UiPopover>
           </div>
         </header>
 
@@ -109,7 +157,7 @@ const pullFillStyle = computed(() => ({
 
         <div v-else-if="model.status === 'error' && !model.videos.length" class="empty-state" role="alert">
           <p>{{ model.errorMessage || '稍后再看加载失败，请稍后重试。' }}</p>
-          <UiButton class="primary retry-btn" @click="emit('retry')">重试</UiButton>
+          <UiButton class="retry-btn" @click="emit('retry')">重试</UiButton>
         </div>
 
         <div v-else-if="model.videos.length" class="wl-grid">
@@ -161,6 +209,48 @@ const pullFillStyle = computed(() => ({
         </div>
       </template>
     </div>
+
+    <Transition name="dialog-motion">
+      <UiDialog
+        v-if="model.clearAllDialogOpen"
+        title="清空稍后再看"
+        data-testid="watch-later-clear-all-dialog"
+        @close="emit('closeClearAll')"
+      >
+        <div class="clear-all-confirm">
+          <p class="clear-all-copy">
+            确定清空全部 {{ model.total }} 个稍后再看视频吗？此操作将同步清空 B 站云端列表且不可撤销。
+          </p>
+          <p
+            v-if="model.clearAllError"
+            class="message error"
+            role="alert"
+            data-testid="watch-later-clear-all-error"
+          >
+            {{ model.clearAllError }}
+          </p>
+          <div class="dialog-actions">
+            <UiButton
+              ref="cancelClearAllBtnRef"
+              autofocus
+              data-testid="watch-later-clear-all-cancel"
+              :disabled="Boolean(model.clearingAll)"
+              @click="emit('closeClearAll')"
+            >
+              取消
+            </UiButton>
+            <UiButton
+              class="danger confirm-clear-all-btn"
+              data-testid="watch-later-clear-all-confirm"
+              :loading="Boolean(model.clearingAll)"
+              @click="emit('confirmClearAll')"
+            >
+              确认清空
+            </UiButton>
+          </div>
+        </div>
+      </UiDialog>
+    </Transition>
   </section>
 </template>
 
@@ -168,6 +258,7 @@ const pullFillStyle = computed(() => ({
 .watch-later-page {
   position: relative;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   align-content: start;
   min-width: 0;
 }
@@ -226,6 +317,7 @@ const pullFillStyle = computed(() => ({
 
 .watch-later-content {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1.25rem;
   align-content: start;
   min-width: 0;
@@ -320,10 +412,18 @@ const pullFillStyle = computed(() => ({
   min-width: 0;
 }
 
+.wl-actions-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
 .play-all-btn {
   min-height: var(--ui-control-height, 2.25rem);
   font-size: var(--text-meta, 0.8125rem);
   padding: 0.35rem 0.95rem;
+  white-space: nowrap;
 }
 
 .ghost-action {
@@ -331,19 +431,96 @@ const pullFillStyle = computed(() => ({
   font-size: var(--text-meta, 0.8125rem);
   padding: 0.35rem 0.75rem;
   color: var(--ink-secondary);
+  white-space: nowrap;
 }
 
 .play-all-btn svg,
 .ghost-action svg {
   width: 0.9rem;
   height: 0.9rem;
+  flex-shrink: 0;
+}
+
+.wl-more-popover :deep(.ui-icon-button) {
+  width: 2.25rem;
+  min-width: 2.25rem;
+  height: 2.25rem;
+  min-height: 2.25rem;
+  padding: 0;
+  border-radius: var(--radius-pill, 999px);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-2);
+  color: var(--ink-secondary);
+}
+
+.popover-menu-item {
+  gap: 0.55rem;
+  font-size: var(--text-meta, 0.8125rem);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.popover-menu-item svg {
+  width: 0.92rem;
+  height: 0.92rem;
+  flex-shrink: 0;
+}
+
+.wl-more-popover :deep(.popover-menu-item.is-danger) {
+  color: var(--danger);
+}
+
+.wl-more-popover :deep(.popover-menu-item.is-danger:hover:not(:disabled)) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.popover-divider {
+  margin: 0.25rem 0.35rem;
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.clear-all-confirm {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.9rem;
+  min-width: 0;
+}
+
+.clear-all-copy {
+  margin: 0;
+  font-size: var(--text-body, 0.875rem);
+  line-height: 1.6;
+  color: var(--ink-secondary);
+}
+
+.message.error {
+  margin: 0;
+  padding: 0.5rem 0.75rem;
+  border-radius: var(--radius-xs, 8px);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: var(--text-meta, 0.8125rem);
+  line-height: 1.45;
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.625rem;
+  margin-top: 0.25rem;
+}
+
+.confirm-clear-all-btn {
+  border: 1px solid color-mix(in srgb, var(--danger) 28%, transparent);
 }
 
 .wl-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(13.5rem, 1fr));
   gap: 1.35rem 1rem;
-  contain: layout style;
+  contain: style;
 }
 
 .wl-grid > :deep(.video-tile) {
@@ -463,6 +640,13 @@ const pullFillStyle = computed(() => ({
   }
   .wl-actions {
     width: 100%;
+    justify-content: space-between;
+  }
+  .wl-more-popover :deep(.ui-icon-button) {
+    width: 2.5rem;
+    min-width: 2.5rem;
+    height: 2.5rem;
+    min-height: 2.5rem;
   }
   .play-all-btn,
   .ghost-action,
@@ -501,15 +685,27 @@ const pullFillStyle = computed(() => ({
     gap: 0.6rem;
   }
   .wl-actions {
+    flex-wrap: nowrap;
+    gap: 0.3rem;
+  }
+  .wl-actions-primary {
     gap: 0.3rem;
   }
   .play-all-btn {
-    padding: 0.35rem 0.7rem;
-    font-size: 0.78rem;
+    padding: 0 0.65rem;
+    font-size: 0.75rem;
+    min-height: 2.375rem;
   }
   .ghost-action {
-    padding: 0.35rem 0.5rem;
-    font-size: 0.78rem;
+    padding: 0 0.5rem;
+    font-size: 0.75rem;
+    min-height: 2.375rem;
+  }
+  .wl-more-popover :deep(.ui-icon-button) {
+    width: 2.375rem;
+    min-width: 2.375rem;
+    height: 2.375rem;
+    min-height: 2.375rem;
   }
 }
 

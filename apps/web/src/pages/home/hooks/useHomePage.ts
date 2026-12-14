@@ -3,7 +3,8 @@ import type { NativeServices } from '@/services/NativeServices'
 import { useBlocklistStore } from '@/stores/blocklist'
 import { useFeedStore } from '@/stores/feed'
 import { useSettingsStore } from '@/stores/settings'
-import { AppError, type VideoCardModel } from '@/types/app'
+import type { VideoCardModel } from '@/types/app'
+import { humanizeAppError } from '@/utils/errorMessage'
 import { FEED_CATEGORIES, type FeedCategory, type FeedPageModel } from '@/types/feed'
 import type { HomePageViewModel, HomeVideoView } from '@/pages/home/types'
 
@@ -186,10 +187,7 @@ export function useHomePage(services: NativeServices, navigate: (path: string) =
       }
     } catch (error) {
       if (tokens.get(category) !== token) return
-      const appError = error instanceof AppError ? error : new AppError('UNEXPECTED_ERROR', true)
-      const text = appError.message && appError.message !== appError.code
-        ? appError.message
-        : '暂时无法加载推荐内容，请重试'
+      const text = humanizeAppError(error, '暂时无法加载推荐内容，请重试')
       if (mode === 'append' && store.bucket(category).items.length > 0) {
         loadMoreError.value = text
       } else if (store.bucket(category).items.length > 0) {

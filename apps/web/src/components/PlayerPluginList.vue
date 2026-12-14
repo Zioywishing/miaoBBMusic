@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ArrowDown, ArrowUp, ChevronRight } from '@lucide/vue'
 import { UiAccordion, UiIconButton, UiInlineMessage, UiSkeleton } from '@/components/ui'
 import { useServices } from '@/services/context'
+import { humanizeAppError } from '@/utils/errorMessage'
 import type { InstalledPlugin } from '@contracts/plugin-methods'
 import type { ProcessingNodeSelection } from '@contracts/player'
 
@@ -135,7 +136,7 @@ async function move(index: number, delta: number) {
       message.value = '已按插件的处理顺序要求排列。'
     }
   } catch (error) {
-    message.value = error instanceof Error ? error.message : '暂时无法调整顺序，请重试。'
+    message.value = humanizeAppError(error, '暂时无法调整顺序，请重试。')
   } finally {
     busy.value = false
   }

@@ -112,6 +112,11 @@ export const useWatchLaterStore = defineStore('watchLater', {
       this.setItems(kept, kept.length)
       return previous
     },
+    clearAllLocal(): WatchLaterItem[] {
+      const previous = [...this.items]
+      this.setItems([], 0)
+      return previous
+    },
     reset() {
       this.items = []
       this.total = 0

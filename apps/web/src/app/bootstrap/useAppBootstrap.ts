@@ -10,6 +10,7 @@ import { usePlayerStore } from '@/stores/player'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { useSubtitlesStore } from '@/stores/subtitles'
+import { humanizeAppError } from '@/utils/errorMessage'
 
 export function useAppBootstrap(services: NativeServices) {
   const appStore = useAppStore()
@@ -79,7 +80,7 @@ export function useAppBootstrap(services: NativeServices) {
       await refreshing
       error.value = null
     } catch (caught) {
-      error.value = caught instanceof Error ? caught.message : 'BOOTSTRAP_FAILED'
+      error.value = humanizeAppError(caught, '应用初始化失败，请重启后重试')
       throw caught
     } finally {
       refreshing = null

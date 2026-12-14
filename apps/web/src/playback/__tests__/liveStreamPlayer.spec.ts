@@ -172,6 +172,7 @@ describe('LiveStreamPlayer (Zero-Dep MSE & Native HLS)', () => {
 
     const video = document.createElement('video')
     Object.defineProperty(video, 'canPlayType', { value: vi.fn(() => ''), configurable: true })
+    Object.defineProperty(video, 'readyState', { value: 4, configurable: true })
     Object.defineProperty(video, 'play', { value: vi.fn(async () => undefined), configurable: true })
     Object.defineProperty(video, 'pause', { value: vi.fn(), configurable: true })
     Object.defineProperty(video, 'load', { value: vi.fn(), configurable: true })
@@ -232,6 +233,220 @@ describe('LiveStreamPlayer (Zero-Dep MSE & Native HLS)', () => {
     expect(video.src).toContain('/live-hls/tok/playlist.m3u8')
     expect(playSpy).toHaveBeenCalledTimes(1)
     player.destroy()
+  })
+
+  it('forces MSE fMP4 for hls-fmp4 even when Android WebView reports canPlayType(mpegurl) === maybe, and probes HEVC MIME for hevc codec', async () => {
+    const probedMimes: string[] = []
+    const createdMs: FakeMediaSource[] = []
+    class AndroidFakeMediaSource extends FakeMediaSource {
+      static override isTypeSupported = vi.fn((mime?: string) => {
+        if (mime) probedMimes.push(mime)
+        return true
+      })
+      constructor() {
+        super()
+        createdMs.push(this)
+      }
+    }
+    URL.createObjectURL = vi.fn(() => 'blob:android-mse-fmp4')
+    URL.revokeObjectURL = vi.fn()
+
+    const video = document.createElement('video')
+    // Simulate Android WebView false-positive canPlayType('application/vnd.apple.mpegurl') === 'maybe'
+    Object.defineProperty(video, 'canPlayType', { value: vi.fn(() => 'maybe'), configurable: true })
+    Object.defineProperty(video, 'play', { value: vi.fn(async () => undefined), configurable: true })
+    Object.defineProperty(video, 'pause', { value: vi.fn(), configurable: true })
+    Object.defineProperty(video, 'load', { value: vi.fn(), configurable: true })
+
+    const fetchMock = vi.fn(async () => new Response('#EXTM3U\n#EXT-X-TARGETDURATION:2\n', { status: 200 }))
+    const player = new LiveStreamPlayer({
+      video,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      mediaSourceCtor: AndroidFakeMediaSource as unknown as typeof MediaSource,
+    })
+
+    const loadP = player.open('http://127.0.0.1:9000/live-hls/tok/playlist.m3u8', {
+      streamKind: 'hls-fmp4',
+      codec: 'hevc',
+    })
+    expect(createdMs).toHaveLength(1)
+    expect(video.src).toBe('blob:android-mse-fmp4')
+    expect(probedMimes[0]).toMatch(/hvc1|hev1/i)
+    createdMs[0]!.open()
+    await loadP
+    player.destroy()
+  })
+
+  it('enforces 10s startup timeout on native hls-ts (cleared on playing) and emits LIVE_FORMAT_UNSUPPORTED on non-native desktop or flv', async () => {
+    vi.useFakeTimers()
+
+    // 1. Desktop Chromium (canPlayType === '') on hls-ts -> immediate LIVE_FORMAT_UNSUPPORTED (never feeds TS to MP4 MSE!)
+    const desktopVideo = document.createElement('video')
+    Object.defineProperty(desktopVideo, 'canPlayType', { value: vi.fn(() => ''), configurable: true })
+    Object.defineProperty(desktopVideo, 'play', { value: vi.fn(async () => undefined), configurable: true })
+    Object.defineProperty(desktopVideo, 'pause', { value: vi.fn(), configurable: true })
+    Object.defineProperty(desktopVideo, 'load', { value: vi.fn(), configurable: true })
+
+    const desktopErrors: Array<{ message: string; code?: string }> = []
+    const desktopPlayer = new LiveStreamPlayer({
+      video: desktopVideo,
+      mediaSourceCtor: FakeMediaSource as unknown as typeof MediaSource,
+      onError: (message, code) => desktopErrors.push({ message, code }),
+    })
+    await desktopPlayer.load('http://127.0.0.1:9000/live-hls/ts/playlist.m3u8', { streamKind: 'hls-ts' })
+    expect(desktopErrors).toHaveLength(1)
+    expect(desktopErrors[0]!.code).toBe('LIVE_FORMAT_UNSUPPORTED')
+    expect(desktopErrors[0]!.message).not.toMatch(/HLS_|MSE|fmp4|ts/i)
+
+    // FLV also emits LIVE_FORMAT_UNSUPPORTED immediately
+    await desktopPlayer.load('http://127.0.0.1:9000/live-flv/stream.flv', { streamKind: 'flv' })
+    expect(desktopErrors[1]!.code).toBe('LIVE_FORMAT_UNSUPPORTED')
+    desktopPlayer.destroy()
+
+    // 2. Native hls-ts -> 10s timeout emits LIVE_PLAYBACK_TIMEOUT and cleans up timer
+    const nativeVideo = document.createElement('video')
+    Object.defineProperty(nativeVideo, 'canPlayType', { value: vi.fn(() => 'maybe'), configurable: true })
+    Object.defineProperty(nativeVideo, 'play', { value: vi.fn(async () => undefined), configurable: true })
+    Object.defineProperty(nativeVideo, 'pause', { value: vi.fn(), configurable: true })
+    Object.defineProperty(nativeVideo, 'load', { value: vi.fn(), configurable: true })
+
+    const nativeErrors: Array<{ message: string; code?: string }> = []
+    const nativePlayer = new LiveStreamPlayer({
+      video: nativeVideo,
+      onError: (message, code) => nativeErrors.push({ message, code }),
+    })
+    await nativePlayer.load('http://127.0.0.1:9000/live-hls/ts/playlist.m3u8', { streamKind: 'hls-ts' })
+    expect(nativePlayer.hasActiveTimer).toBe(true)
+    await vi.advanceTimersByTimeAsync(9_999)
+    expect(nativeErrors).toHaveLength(0)
+    await vi.advanceTimersByTimeAsync(2)
+    expect(nativeErrors).toHaveLength(1)
+    expect(nativeErrors[0]!.code).toBe('LIVE_PLAYBACK_TIMEOUT')
+    expect(nativePlayer.hasActiveTimer).toBe(false)
+
+    // Receiving 'playing' before 10s clears timeout cleanly
+    await nativePlayer.load('http://127.0.0.1:9000/live-hls/ts/playlist.m3u8', { streamKind: 'hls-ts' })
+    nativeVideo.dispatchEvent(new Event('playing'))
+    expect(nativePlayer.hasActiveTimer).toBe(false)
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(nativeErrors).toHaveLength(1)
+    nativePlayer.destroy()
+  })
+
+  it('emits clean Chinese LIVE_STREAM_HTTP_ERROR without leaking raw HLS_PLAYLIST_HTTP_ tokens', async () => {
+    vi.useFakeTimers()
+    URL.createObjectURL = vi.fn(() => 'blob:err-ms')
+    URL.revokeObjectURL = vi.fn()
+    const createdMs: FakeMediaSource[] = []
+    class ErrFakeMs extends FakeMediaSource {
+      constructor() {
+        super()
+        createdMs.push(this)
+      }
+    }
+    const video = document.createElement('video')
+    Object.defineProperty(video, 'canPlayType', { value: vi.fn(() => ''), configurable: true })
+    Object.defineProperty(video, 'play', { value: vi.fn(async () => undefined), configurable: true })
+    Object.defineProperty(video, 'pause', { value: vi.fn(), configurable: true })
+    Object.defineProperty(video, 'load', { value: vi.fn(), configurable: true })
+
+    const errors: Array<{ message: string; code?: string }> = []
+    const player = new LiveStreamPlayer({
+      video,
+      fetchImpl: vi.fn(async () => new Response('Not Found', { status: 404 })) as unknown as typeof fetch,
+      mediaSourceCtor: ErrFakeMs as unknown as typeof MediaSource,
+      onError: (message, code) => errors.push({ message, code }),
+    })
+
+    const loadP = player.load('http://127.0.0.1:9000/live-hls/tok/playlist.m3u8', { streamKind: 'hls-fmp4' })
+    createdMs[0]!.open()
+    await loadP
+    await vi.advanceTimersByTimeAsync(20_000)
+
+    expect(errors).toHaveLength(1)
+    expect(errors[0]!.code).toBe('LIVE_STREAM_HTTP_ERROR')
+    expect(errors[0]!.message).not.toMatch(/HLS_PLAYLIST_HTTP_|HTTP_|Error:/i)
+    player.destroy()
+  })
+
+  it('never fakes playing when MSE appends undecodable segments (readyState === 0) and fires LIVE_PLAYBACK_TIMEOUT or LIVE_BUFFER_ERROR on video decode failure (S20-UX1-02)', async () => {
+    vi.useFakeTimers()
+    URL.createObjectURL = vi.fn(() => 'blob:corrupt-mse')
+    URL.revokeObjectURL = vi.fn()
+    const createdMs: FakeMediaSource[] = []
+    class CorruptFakeMs extends FakeMediaSource {
+      constructor() {
+        super()
+        createdMs.push(this)
+      }
+    }
+    const playlist = [
+      '#EXTM3U',
+      '#EXT-X-TARGETDURATION:2',
+      '#EXT-X-MAP:URI="seg/init.m4s"',
+      '#EXTINF:2.0,',
+      'seg/bad1.m4s',
+    ].join('\n')
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).endsWith('playlist.m3u8')) return new Response(playlist, { status: 200 })
+      return new Response(new Uint8Array([0xde, 0xad, 0xbe, 0xef]), { status: 200 })
+    })
+
+    // Case A: silent drop (readyState remains 0) -> never reports playing, fails on startup watchdog timeout
+    const videoA = document.createElement('video')
+    Object.defineProperty(videoA, 'canPlayType', { value: vi.fn(() => ''), configurable: true })
+    Object.defineProperty(videoA, 'readyState', { value: 0, configurable: true })
+    Object.defineProperty(videoA, 'play', { value: vi.fn(async () => undefined), configurable: true })
+    Object.defineProperty(videoA, 'pause', { value: vi.fn(), configurable: true })
+    Object.defineProperty(videoA, 'load', { value: vi.fn(), configurable: true })
+
+    const statesA: string[] = []
+    const errorsA: Array<{ message: string; code?: string }> = []
+    const playerA = new LiveStreamPlayer({
+      video: videoA,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      mediaSourceCtor: CorruptFakeMs as unknown as typeof MediaSource,
+      nativeStartupTimeoutMs: 6_000,
+      onStateChange: (st) => statesA.push(st),
+      onError: (message, code) => errorsA.push({ message, code }),
+    })
+
+    const loadA = playerA.load('http://127.0.0.1:9000/live-hls/bad/playlist.m3u8', { streamKind: 'hls-fmp4' })
+    createdMs[0]!.open()
+    await loadA
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(statesA).not.toContain('playing')
+    expect(errorsA).toHaveLength(0)
+
+    await vi.advanceTimersByTimeAsync(4_500)
+    expect(errorsA).toHaveLength(1)
+    expect(errorsA[0]!.code).toBe('LIVE_PLAYBACK_TIMEOUT')
+    expect(playerA.hasActiveTimer).toBe(false)
+    playerA.destroy()
+
+    // Case B: <video> error event during MSE decode -> immediate LIVE_BUFFER_ERROR & clean timer teardown
+    const videoB = document.createElement('video')
+    Object.defineProperty(videoB, 'canPlayType', { value: vi.fn(() => ''), configurable: true })
+    Object.defineProperty(videoB, 'readyState', { value: 0, configurable: true })
+    Object.defineProperty(videoB, 'play', { value: vi.fn(async () => undefined), configurable: true })
+    Object.defineProperty(videoB, 'pause', { value: vi.fn(), configurable: true })
+    Object.defineProperty(videoB, 'load', { value: vi.fn(), configurable: true })
+
+    const errorsB: Array<{ message: string; code?: string }> = []
+    const playerB = new LiveStreamPlayer({
+      video: videoB,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      mediaSourceCtor: CorruptFakeMs as unknown as typeof MediaSource,
+      onError: (message, code) => errorsB.push({ message, code }),
+    })
+    const loadB = playerB.load('http://127.0.0.1:9000/live-hls/bad2/playlist.m3u8', { streamKind: 'hls-fmp4' })
+    createdMs[1]!.open()
+    await loadB
+    videoB.dispatchEvent(new Event('error'))
+    expect(errorsB).toHaveLength(1)
+    expect(errorsB[0]!.code).toBe('LIVE_BUFFER_ERROR')
+    expect(playerB.hasActiveTimer).toBe(false)
+    playerB.destroy()
   })
 })
 

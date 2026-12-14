@@ -388,6 +388,15 @@ export const useCloudFavoriteStore = defineStore('cloudFavorites', {
         }
       }
     },
+    recordTargetAddition(targetFolderId: number, delta = 1) {
+      const folder = this.folders.find((item) => item.id === targetFolderId)
+      if (folder && delta !== 0) {
+        folder.mediaCount = Math.max(0, folder.mediaCount + delta)
+      }
+      if (this.buckets[targetFolderId]) {
+        delete this.buckets[targetFolderId]
+      }
+    },
     invalidateFolder(folderId: number) {
       delete this.buckets[folderId]
     },

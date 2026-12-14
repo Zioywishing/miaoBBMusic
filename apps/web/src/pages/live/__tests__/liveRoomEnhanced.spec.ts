@@ -530,4 +530,161 @@ describe('Sprint 19 Pillar 1: Live Room Multi-CDN, Real Follow, Uptime, Gestures
 
     room.actions.cleanup()
   })
+
+  it('executes 3-tier silent auto-failover (Tier 1 line -> Tier 2 max-1 quality downgrade without overwriting preferredLiveQuality -> Tier 3 humanized error) while keeping WS alive and releasing all 6 line sourceIds', async () => {
+    vi.useFakeTimers()
+    const { services } = await setup()
+    const settingsStore = useSettingsStore()
+    const settingsUpdateSpy = vi.spyOn(services.settings, 'update')
+    const playInfoSpy = vi.spyOn(services.live, 'playInfo')
+    const releaseSpy = vi.spyOn(services.live, 'releasePlay')
+
+    const createdPlayers: Array<{
+      loadedUrl: string
+      loadedOpts: { streamKind?: string; codec?: string } | undefined
+      triggerPlaying: () => void
+      triggerError: (msg: string, code?: 'LIVE_FORMAT_UNSUPPORTED' | 'LIVE_STREAM_HTTP_ERROR' | 'LIVE_PLAYBACK_TIMEOUT') => void
+    }> = []
+
+    const videoEl = document.createElement('video')
+    Object.defineProperty(videoEl, 'canPlayType', { value: vi.fn(() => ''), configurable: true })
+
+    // Room 7734200 returns 6 lines in MockNativeTransport (4 fmp4/avc + 1 hls-ts/avc + 1 fmp4/hevc)
+    const room = useLiveRoomPage(services, 7_734_200, () => undefined, {
+      webSocketCtor: FakeLiveSocket as unknown as LiveDanmakuClientOptions['webSocketCtor'],
+      createStreamPlayer: (opts) => {
+        const entry = {
+          loadedUrl: '',
+          loadedOpts: undefined as { streamKind?: string; codec?: string } | undefined,
+          triggerPlaying: () => opts.onStateChange?.('playing'),
+          triggerError: (
+            msg: string,
+            code?: 'LIVE_FORMAT_UNSUPPORTED' | 'LIVE_STREAM_HTTP_ERROR' | 'LIVE_PLAYBACK_TIMEOUT',
+          ) => opts.onError?.(msg, code),
+        }
+        createdPlayers.push(entry)
+        return {
+          state: 'loading',
+          hasActiveTimer: false,
+          async load(url, loadOpts) {
+            entry.loadedUrl = url
+            entry.loadedOpts = loadOpts
+          },
+          async reload() {},
+          pause() {},
+          async play() {},
+          destroy() {},
+        }
+      },
+    })
+    room.actions.attachVideo(videoEl)
+    await room.actions.load()
+
+    expect(room.vm.value.lines).toHaveLength(6)
+    // Zero protocol jargon exposed in UI labels
+    for (const line of room.vm.value.lines) {
+      expect(line.label).not.toMatch(/fmp4|hls|mse|avc|hevc|flv|ts/i)
+    }
+    const ws = FakeLiveSocket.instances[0]!
+    ws.open()
+    const firstSixIds = room.vm.value.lines.map((l) => l.sourceId)
+
+    const wrapper = mount(LiveRoomView, {
+      props: { model: room.vm.value, attachVideo: () => undefined },
+    })
+
+    // Tier 1: line 0 fails -> silently switches to line 1 (线路 2) with muted top capsule, 0 error overlay, 0 WS close
+    createdPlayers[0]!.triggerError('直播流暂时中断，请尝试切换线路或刷新', 'LIVE_STREAM_HTTP_ERROR')
+    await wrapper.setProps({ model: room.vm.value })
+    expect(room.vm.value.currentLineIndex).toBe(1)
+    expect(room.vm.value.streamError).toBe('')
+    expect(room.vm.value.autoSwitching).toBe(true)
+    expect(wrapper.get('[data-testid="live-auto-notice"]').text()).toContain('正在切换至线路 2')
+    expect(ws.closed).toBe(false)
+    expect(FakeLiveSocket.instances).toHaveLength(1)
+
+    // Exhaust remaining compatible lines at qn=10000 (lines 1, 2, 3, and 5; line 4 hls-ts skipped on non-native video!)
+    createdPlayers[createdPlayers.length - 1]!.triggerError('fail', 'LIVE_STREAM_HTTP_ERROR')
+    expect(room.vm.value.currentLineIndex).toBe(2)
+    createdPlayers[createdPlayers.length - 1]!.triggerError('fail', 'LIVE_STREAM_HTTP_ERROR')
+    expect(room.vm.value.currentLineIndex).toBe(3)
+    createdPlayers[createdPlayers.length - 1]!.triggerError('fail', 'LIVE_STREAM_HTTP_ERROR')
+    // Line 4 is hls-ts & canPlayType('') -> skipped directly to line 5 (兼容线路 6)!
+    expect(room.vm.value.currentLineIndex).toBe(5)
+
+    // Fail line 5 -> Tier 2: automatic quality downgrade ONCE from 10000 (原画) -> 400 (蓝光), releasing all 6 old sourceIds!
+    createdPlayers[createdPlayers.length - 1]!.triggerError('fail', 'LIVE_STREAM_HTTP_ERROR')
+    await vi.advanceTimersByTimeAsync(0)
+    await nextTick()
+
+    expect(playInfoSpy).toHaveBeenLastCalledWith(7_734_200, 400)
+    expect(room.vm.value.currentQn).toBe(400)
+    expect(room.vm.value.streamError).toBe('')
+    expect(room.vm.value.autoSwitchNotice).toContain('蓝光')
+    // Tier 2 MUST NOT overwrite user's preferredLiveQuality!
+    expect(settingsStore.preferredLiveQuality).toBe(0)
+    expect(settingsUpdateSpy).not.toHaveBeenCalled()
+    // All 6 old proxy handles released atomically
+    expect(releaseSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sourceIds: expect.arrayContaining(firstSixIds),
+      }),
+    )
+
+    // When downgraded stream starts playing -> 3s confirmation notice then auto-clears!
+    createdPlayers[createdPlayers.length - 1]!.triggerPlaying()
+    expect(room.vm.value.autoSwitching).toBe(false)
+    expect(room.vm.value.autoSwitchNotice).toBe('已自动切换至蓝光画质')
+    await vi.advanceTimersByTimeAsync(3_050)
+    expect(room.vm.value.autoSwitchNotice).toBe('')
+
+    // Fail all remaining lines on downgraded qn=400 -> Tier 3 terminal Chinese error (NO 2nd auto-downgrade!)
+    const playInfoCallsBeforeTier3 = playInfoSpy.mock.calls.length
+    for (let i = 0; i < 6 && !room.vm.value.streamError; i++) {
+      createdPlayers[createdPlayers.length - 1]!.triggerError('HLS_PLAYLIST_HTTP_502', 'LIVE_STREAM_HTTP_ERROR')
+      await vi.advanceTimersByTimeAsync(0)
+    }
+    expect(playInfoSpy.mock.calls.length).toBe(playInfoCallsBeforeTier3)
+    expect(room.vm.value.streamError).toBeTruthy()
+    expect(room.vm.value.streamError).not.toMatch(/HLS_PLAYLIST_HTTP_|HTTP_|Error:/i)
+    expect(ws.closed).toBe(false)
+
+    // Cleanup releases all 6 new sourceIds & leaves 0 active timers
+    const secondSixIds = room.vm.value.lines.map((l) => l.sourceId)
+    wrapper.unmount()
+    room.actions.cleanup()
+    expect(room.hasActiveTimers()).toBe(false)
+    expect(releaseSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        sourceIds: expect.arrayContaining(secondSixIds),
+      }),
+    )
+  })
+
+  it('persists preferredLiveQuality on manual selectQuality and reuses it as initial qn on subsequent room entry', async () => {
+    const { services } = await setup()
+    const settingsStore = useSettingsStore()
+    const settingsUpdateSpy = vi.spyOn(services.settings, 'update')
+    const playInfoSpy = vi.spyOn(services.live, 'playInfo')
+
+    const room1 = useLiveRoomPage(services, 21452505, () => undefined, {
+      webSocketCtor: FakeLiveSocket as unknown as LiveDanmakuClientOptions['webSocketCtor'],
+    })
+    await room1.actions.load()
+    expect(playInfoSpy).toHaveBeenLastCalledWith(21452505, undefined)
+
+    // Explicit manual switch -> persists preferredLiveQuality = 400
+    await room1.actions.selectQuality(400)
+    expect(settingsStore.preferredLiveQuality).toBe(400)
+    expect(settingsUpdateSpy).toHaveBeenCalledWith({ preferredLiveQuality: 400 })
+    room1.actions.cleanup()
+
+    // Entering next room reads preferredLiveQuality = 400 as initial qn
+    const room2 = useLiveRoomPage(services, 7_734_200, () => undefined, {
+      webSocketCtor: FakeLiveSocket as unknown as LiveDanmakuClientOptions['webSocketCtor'],
+    })
+    await room2.actions.load()
+    expect(playInfoSpy).toHaveBeenLastCalledWith(7_734_200, 400)
+    room2.actions.cleanup()
+  })
 })

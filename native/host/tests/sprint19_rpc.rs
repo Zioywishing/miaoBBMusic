@@ -394,6 +394,7 @@ impl SourceAdapter for Sprint19MockSource {
                 format!("https://cn-zjhz-cu-01-02.bilivideo.com/live/{room_id}/4.m3u8"),
                 format!("https://d1--cn-extra5.bilivideo.com/live/{room_id}/5.m3u8"),
             ],
+            candidates: Vec::new(),
         })
     }
     async fn search_hot(&self) -> Result<Vec<HotSearchItem>, SourceError> {

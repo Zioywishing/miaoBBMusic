@@ -1,4 +1,18 @@
+import type { LiveStreamKind } from '@/types/live'
+
 export type LiveStreamPlayerState = 'idle' | 'loading' | 'playing' | 'buffering' | 'ended' | 'error'
+
+export type LiveStreamErrorCode =
+  | 'LIVE_FORMAT_UNSUPPORTED'
+  | 'LIVE_STREAM_HTTP_ERROR'
+  | 'LIVE_BUFFER_ERROR'
+  | 'LIVE_PLAYBACK_TIMEOUT'
+  | 'LIVE_STREAM_INVALID'
+
+export interface LiveStreamLoadOptions {
+  streamKind?: LiveStreamKind
+  codec?: string
+}
 
 export interface HlsMediaSegment {
   uri: string
@@ -18,24 +32,98 @@ export interface ParsedHlsPlaylist {
 export interface LiveStreamPlayerOptions {
   video: HTMLVideoElement
   onStateChange?: (state: LiveStreamPlayerState) => void
-  onError?: (message: string) => void
+  onError?: (message: string, code?: LiveStreamErrorCode) => void
   fetchImpl?: typeof fetch
   mediaSourceCtor?: typeof MediaSource
   preferMse?: boolean
+  nativeStartupTimeoutMs?: number
 }
 
-const FMP4_MIME_CANDIDATES = [
+const FMP4_AVC_MIME_CANDIDATES = [
+  'video/mp4; codecs="avc1.64002a,mp4a.40.2"',
   'video/mp4; codecs="avc1.640028,mp4a.40.2"',
   'video/mp4; codecs="avc1.4d401f,mp4a.40.2"',
   'video/mp4; codecs="avc1.42E01E,mp4a.40.2"',
   'video/mp4',
 ] as const
 
+const FMP4_HEVC_MIME_CANDIDATES = [
+  'video/mp4; codecs="hvc1.1.6.L120.90,mp4a.40.2"',
+  'video/mp4; codecs="hev1.1.6.L120.90,mp4a.40.2"',
+  'video/mp4; codecs="hvc1.1.6.L93.B0,mp4a.40.2"',
+  'video/mp4; codecs="hev1.1.6.L93.B0,mp4a.40.2"',
+] as const
+
+const LIVE_ERROR_MESSAGES: Record<LiveStreamErrorCode, string> = {
+  LIVE_FORMAT_UNSUPPORTED: '当前线路格式暂不兼容，正在切换其他线路',
+  LIVE_STREAM_HTTP_ERROR: '直播流暂时中断，请尝试切换线路或刷新',
+  LIVE_BUFFER_ERROR: '直播流暂时中断，请尝试切换线路或刷新',
+  LIVE_PLAYBACK_TIMEOUT: '直播流连接超时，请刷新或切换线路',
+  LIVE_STREAM_INVALID: '直播流地址无效',
+}
+
 const MAX_SEEN_SEGMENTS = 256
 const BUFFER_BEHIND_MAX_SEC = 30
 const LIVE_DRIFT_CATCHUP_SEC = 8
 const LIVE_EDGE_TARGET_OFFSET_SEC = 2
 const MAX_CONSECUTIVE_ERRORS = 4
+const DEFAULT_NATIVE_STARTUP_TIMEOUT_MS = 10_000
+
+class LiveStreamInternalError extends Error {
+  readonly code: LiveStreamErrorCode
+  constructor(code: LiveStreamErrorCode) {
+    super(code)
+    this.code = code
+  }
+}
+
+export function canPlayNativeHls(video?: HTMLVideoElement | null): boolean {
+  let probe: HTMLVideoElement | null = video ?? null
+  if (!probe && typeof document !== 'undefined') {
+    try {
+      probe = document.createElement('video')
+    } catch {
+      probe = null
+    }
+  }
+  if (!probe || typeof probe.canPlayType !== 'function') return false
+  try {
+    return probe.canPlayType('application/vnd.apple.mpegurl') !== ''
+  } catch {
+    return false
+  }
+}
+
+export function resolveMseFmp4Mime(
+  codec?: string,
+  mediaSourceCtor?: typeof MediaSource,
+): string | null {
+  const MSCtor =
+    mediaSourceCtor ?? (typeof MediaSource !== 'undefined' ? MediaSource : undefined)
+  if (!MSCtor || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    return null
+  }
+  const normalizedCodec = (codec ?? '').trim().toLowerCase()
+  const isHevc = normalizedCodec.includes('hevc') || normalizedCodec.includes('h265') || normalizedCodec.includes('hvc')
+  const candidates = isHevc ? FMP4_HEVC_MIME_CANDIDATES : FMP4_AVC_MIME_CANDIDATES
+  for (const candidate of candidates) {
+    try {
+      if (typeof MSCtor.isTypeSupported !== 'function' || MSCtor.isTypeSupported(candidate)) {
+        return candidate
+      }
+    } catch {
+      // Ignore MIME probe errors and test next candidate
+    }
+  }
+  return null
+}
+
+export function isMseFmp4Supported(
+  codec?: string,
+  mediaSourceCtor?: typeof MediaSource,
+): boolean {
+  return resolveMseFmp4Mime(codec, mediaSourceCtor) !== null
+}
 
 function resolveUri(raw: string, baseUrl: string): string {
   try {
@@ -69,8 +157,8 @@ export function parseHlsMediaPlaylist(text: string, baseUrl: string): ParsedHlsP
         const parsed = Number.parseInt(line.slice('#EXT-X-MEDIA-SEQUENCE:'.length), 10)
         if (Number.isFinite(parsed) && parsed >= 0) mediaSequence = parsed
       } else if (line.startsWith('#EXT-X-MAP:')) {
-        const match = /URI=(?:"([^"]+)"|([^,\s]+))/i.exec(line)
-        const rawUri = match?.[1] ?? match?.[2] ?? ''
+        const match = /URI=(?:"([^"]+)"|'([^']+)'|([^,\s]+))/i.exec(line)
+        const rawUri = match?.[1] ?? match?.[2] ?? match?.[3] ?? ''
         if (rawUri) initUri = resolveUri(rawUri, baseUrl)
       } else if (line.startsWith('#EXTINF:')) {
         const rawDur = line.slice('#EXTINF:'.length).split(',')[0] ?? ''
@@ -109,33 +197,43 @@ export function parseHlsMediaPlaylist(text: string, baseUrl: string): ParsedHlsP
 export class LiveStreamPlayer {
   readonly #video: HTMLVideoElement
   readonly #onStateChange?: (state: LiveStreamPlayerState) => void
-  readonly #onError?: (message: string) => void
+  readonly #onError?: (message: string, code?: LiveStreamErrorCode) => void
   readonly #fetchImpl: typeof fetch
   readonly #mediaSourceCtor?: typeof MediaSource
   readonly #preferMse: boolean
+  readonly #nativeStartupTimeoutMs: number
 
   #state: LiveStreamPlayerState = 'idle'
   #disposed = false
   #generation = 0
   #playlistUrl = ''
-  #abort: AbortController | null = null
-  #pollTimer: ReturnType<typeof setTimeout> | null = null
+  #loadOptions: LiveStreamLoadOptions = { streamKind: 'hls-fmp4' }
   #mediaSource: MediaSource | null = null
   #sourceBuffer: SourceBuffer | null = null
   #objectUrl: string | null = null
+  #abort: AbortController | null = null
+  #pollTimer: ReturnType<typeof setTimeout> | null = null
+  #nativeTimeoutTimer: ReturnType<typeof setTimeout> | null = null
+  #nativeCleanup: (() => void) | null = null
   #seenSegments = new Set<string>()
   #lastInitUri: string | null = null
-  #userPaused = false
   #consecutiveErrors = 0
-  #nativeCleanup: (() => void) | null = null
+  #userPaused = false
+  #hasPlayedFirstFrame = false
+  #triedNativeFallback = false
 
   constructor(options: LiveStreamPlayerOptions) {
     this.#video = options.video
     this.#onStateChange = options.onStateChange
     this.#onError = options.onError
-    this.#fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init))
-    this.#mediaSourceCtor = options.mediaSourceCtor ?? (typeof MediaSource !== 'undefined' ? MediaSource : undefined)
+    this.#fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis)
+    this.#mediaSourceCtor =
+      options.mediaSourceCtor ?? (typeof MediaSource !== 'undefined' ? MediaSource : undefined)
     this.#preferMse = Boolean(options.preferMse)
+    this.#nativeStartupTimeoutMs = Math.max(
+      500,
+      options.nativeStartupTimeoutMs ?? DEFAULT_NATIVE_STARTUP_TIMEOUT_MS,
+    )
   }
 
   get state(): LiveStreamPlayerState {
@@ -143,13 +241,21 @@ export class LiveStreamPlayer {
   }
 
   get hasActiveTimer(): boolean {
-    return this.#pollTimer !== null
+    return this.#pollTimer !== null || this.#nativeTimeoutTimer !== null
   }
 
   #setState(next: LiveStreamPlayerState) {
     if (this.#state === next) return
     this.#state = next
     this.#onStateChange?.(next)
+  }
+
+  #fail(code: LiveStreamErrorCode) {
+    if (this.#disposed) return
+    this.#clearPollTimer()
+    this.#clearNativeTimeout()
+    this.#setState('error')
+    this.#onError?.(LIVE_ERROR_MESSAGES[code], code)
   }
 
   #clearPollTimer() {
@@ -159,9 +265,17 @@ export class LiveStreamPlayer {
     }
   }
 
+  #clearNativeTimeout() {
+    if (this.#nativeTimeoutTimer !== null) {
+      clearTimeout(this.#nativeTimeoutTimer)
+      this.#nativeTimeoutTimer = null
+    }
+  }
+
   #resetStream() {
     this.#generation += 1
     this.#clearPollTimer()
+    this.#clearNativeTimeout()
     if (this.#abort) {
       this.#abort.abort()
       this.#abort = null
@@ -214,36 +328,65 @@ export class LiveStreamPlayer {
     this.#seenSegments.clear()
     this.#lastInitUri = null
     this.#consecutiveErrors = 0
+    this.#hasPlayedFirstFrame = false
   }
 
-  async load(playlistUrl: string): Promise<void> {
+  async open(playlistUrl: string, options: LiveStreamLoadOptions = {}): Promise<void> {
+    await this.load(playlistUrl, options)
+  }
+
+  async load(playlistUrl: string, options: LiveStreamLoadOptions = {}): Promise<void> {
     if (this.#disposed) return
     this.#resetStream()
     this.#userPaused = false
+    this.#triedNativeFallback = false
     this.#playlistUrl = playlistUrl.trim()
+    const streamKind: LiveStreamKind = options.streamKind ?? 'hls-fmp4'
+    const codec = options.codec?.trim() || undefined
+    this.#loadOptions = { streamKind, codec }
+
     if (!this.#playlistUrl) {
-      this.#setState('error')
-      this.#onError?.('直播流地址无效')
+      this.#fail('LIVE_STREAM_INVALID')
       return
     }
     this.#setState('loading')
 
-    const canPlayNativeHls =
-      !this.#preferMse
-      && typeof this.#video.canPlayType === 'function'
-      && this.#video.canPlayType('application/vnd.apple.mpegurl') !== ''
+    const gen = this.#generation
 
-    if (canPlayNativeHls) {
-      this.#startNativeHls(this.#playlistUrl)
+    // FLV cannot be decoded directly by HTML5 <video> or MP4 MSE
+    if (streamKind === 'flv') {
+      this.#fail('LIVE_FORMAT_UNSUPPORTED')
       return
     }
 
-    await this.#startMse(this.#playlistUrl, this.#generation)
+    // HLS-TS: ONLY use native HLS (<video>) when supported; NEVER feed TS into MP4 SourceBuffer
+    if (streamKind === 'hls-ts') {
+      if (!this.#preferMse && canPlayNativeHls(this.#video)) {
+        this.#startNativeHls(this.#playlistUrl, gen)
+        return
+      }
+      this.#fail('LIVE_FORMAT_UNSUPPORTED')
+      return
+    }
+
+    // HLS-fMP4 (default): ALWAYS prefer MSE fMP4 when MediaSource supports it (bypasses Android WebView native HLS false-positive trap!)
+    const mime = resolveMseFmp4Mime(codec, this.#mediaSourceCtor)
+    if (mime) {
+      await this.#startMse(this.#playlistUrl, gen, mime)
+      return
+    }
+
+    if (!this.#preferMse && canPlayNativeHls(this.#video)) {
+      this.#startNativeHls(this.#playlistUrl, gen)
+      return
+    }
+
+    this.#fail('LIVE_FORMAT_UNSUPPORTED')
   }
 
   async reload(): Promise<void> {
     if (this.#disposed || !this.#playlistUrl) return
-    await this.load(this.#playlistUrl)
+    await this.load(this.#playlistUrl, this.#loadOptions)
   }
 
   pause(): void {
@@ -272,55 +415,85 @@ export class LiveStreamPlayer {
     this.#setState('idle')
   }
 
-  #startNativeHls(url: string) {
+  #tryNativeFallbackBeforeFirstFrame(url: string, gen: number): boolean {
+    if (
+      this.#disposed
+      || gen !== this.#generation
+      || this.#hasPlayedFirstFrame
+      || this.#triedNativeFallback
+      || this.#preferMse
+      || this.#loadOptions.streamKind !== 'hls-fmp4'
+      || !canPlayNativeHls(this.#video)
+    ) {
+      return false
+    }
+    this.#triedNativeFallback = true
+    this.#resetStream()
+    this.#setState('loading')
+    this.#startNativeHls(url, this.#generation)
+    return true
+  }
+
+  #startNativeHls(url: string, gen: number) {
+    const markStarted = () => {
+      if (this.#disposed || gen !== this.#generation) return
+      this.#hasPlayedFirstFrame = true
+      this.#clearNativeTimeout()
+    }
     const onPlaying = () => {
-      if (!this.#disposed) this.#setState('playing')
+      markStarted()
+      if (!this.#disposed && gen === this.#generation) this.#setState('playing')
+    }
+    const onCanPlay = () => {
+      markStarted()
+    }
+    const onLoadedData = () => {
+      markStarted()
     }
     const onWaiting = () => {
-      if (!this.#disposed) this.#setState('buffering')
+      if (!this.#disposed && gen === this.#generation) this.#setState('buffering')
     }
     const onEnded = () => {
-      if (!this.#disposed) this.#setState('ended')
+      this.#clearNativeTimeout()
+      if (!this.#disposed && gen === this.#generation) this.#setState('ended')
     }
     const onError = () => {
-      if (this.#disposed) return
-      this.#setState('error')
-      this.#onError?.('直播流播放失败，请尝试刷新流')
+      if (this.#disposed || gen !== this.#generation) return
+      this.#clearNativeTimeout()
+      this.#fail('LIVE_STREAM_HTTP_ERROR')
     }
 
     this.#video.addEventListener('playing', onPlaying)
+    this.#video.addEventListener('canplay', onCanPlay)
+    this.#video.addEventListener('loadeddata', onLoadedData)
     this.#video.addEventListener('waiting', onWaiting)
     this.#video.addEventListener('ended', onEnded)
     this.#video.addEventListener('error', onError)
     this.#nativeCleanup = () => {
       this.#video.removeEventListener('playing', onPlaying)
+      this.#video.removeEventListener('canplay', onCanPlay)
+      this.#video.removeEventListener('loadeddata', onLoadedData)
       this.#video.removeEventListener('waiting', onWaiting)
       this.#video.removeEventListener('ended', onEnded)
       this.#video.removeEventListener('error', onError)
     }
 
+    this.#clearNativeTimeout()
+    this.#nativeTimeoutTimer = setTimeout(() => {
+      this.#nativeTimeoutTimer = null
+      if (this.#disposed || gen !== this.#generation || this.#hasPlayedFirstFrame) return
+      this.#resetStream()
+      this.#fail('LIVE_PLAYBACK_TIMEOUT')
+    }, this.#nativeStartupTimeoutMs)
+
     this.#video.src = url
     void this.#video.play().catch(() => {})
   }
 
-  async #startMse(url: string, gen: number): Promise<void> {
+  async #startMse(url: string, gen: number, mime: string): Promise<void> {
     const MSCtor = this.#mediaSourceCtor
     if (!MSCtor || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
-      this.#setState('error')
-      this.#onError?.('当前浏览器不支持直播流 MSE 解码')
-      return
-    }
-
-    const mime = FMP4_MIME_CANDIDATES.find((candidate) => {
-      try {
-        return typeof MSCtor.isTypeSupported === 'function' ? MSCtor.isTypeSupported(candidate) : true
-      } catch {
-        return false
-      }
-    })
-    if (!mime) {
-      this.#setState('error')
-      this.#onError?.('当前浏览器不支持 fMP4 直播封装格式')
+      this.#fail('LIVE_FORMAT_UNSUPPORTED')
       return
     }
 
@@ -352,6 +525,59 @@ export class LiveStreamPlayer {
       abort.signal.addEventListener('abort', onAbort, { once: true })
     })
 
+    const markMseStarted = () => {
+      if (this.#disposed || gen !== this.#generation) return
+      this.#hasPlayedFirstFrame = true
+      this.#clearNativeTimeout()
+    }
+    const onMsePlaying = () => {
+      markMseStarted()
+      if (!this.#disposed && gen === this.#generation) this.#setState('playing')
+    }
+    const onMseCanPlay = () => {
+      markMseStarted()
+      if (!this.#disposed && gen === this.#generation && !this.#userPaused) {
+        this.#setState('playing')
+      }
+    }
+    const onMseLoadedData = () => {
+      markMseStarted()
+      if (!this.#disposed && gen === this.#generation && !this.#userPaused) {
+        this.#setState('playing')
+      }
+    }
+    const onMseWaiting = () => {
+      if (!this.#disposed && gen === this.#generation && this.#hasPlayedFirstFrame) {
+        this.#setState('buffering')
+      }
+    }
+    const onMseVideoError = () => {
+      if (this.#disposed || gen !== this.#generation) return
+      this.#resetStream()
+      this.#fail('LIVE_BUFFER_ERROR')
+    }
+
+    this.#video.addEventListener('playing', onMsePlaying)
+    this.#video.addEventListener('canplay', onMseCanPlay)
+    this.#video.addEventListener('loadeddata', onMseLoadedData)
+    this.#video.addEventListener('waiting', onMseWaiting)
+    this.#video.addEventListener('error', onMseVideoError)
+    this.#nativeCleanup = () => {
+      this.#video.removeEventListener('playing', onMsePlaying)
+      this.#video.removeEventListener('canplay', onMseCanPlay)
+      this.#video.removeEventListener('loadeddata', onMseLoadedData)
+      this.#video.removeEventListener('waiting', onMseWaiting)
+      this.#video.removeEventListener('error', onMseVideoError)
+    }
+
+    this.#clearNativeTimeout()
+    this.#nativeTimeoutTimer = setTimeout(() => {
+      this.#nativeTimeoutTimer = null
+      if (this.#disposed || gen !== this.#generation || this.#hasPlayedFirstFrame) return
+      this.#resetStream()
+      this.#fail('LIVE_PLAYBACK_TIMEOUT')
+    }, this.#nativeStartupTimeoutMs)
+
     this.#video.src = objectUrl
 
     try {
@@ -370,9 +596,9 @@ export class LiveStreamPlayer {
         // Some implementations keep mode read-only
       }
       this.#sourceBuffer = sb
-    } catch (error) {
-      this.#setState('error')
-      this.#onError?.(`初始化直播缓冲区失败：${String(error)}`)
+    } catch {
+      if (this.#tryNativeFallbackBeforeFirstFrame(url, gen)) return
+      this.#fail('LIVE_BUFFER_ERROR')
       return
     }
 
@@ -388,7 +614,7 @@ export class LiveStreamPlayer {
       }
       const onError = () => {
         cleanup()
-        reject(new Error('SOURCE_BUFFER_ERROR'))
+        reject(new LiveStreamInternalError('LIVE_BUFFER_ERROR'))
       }
       const onAbort = () => {
         cleanup()
@@ -409,7 +635,11 @@ export class LiveStreamPlayer {
     if (signal.aborted || this.#disposed) return
     await this.#waitSourceBufferIdle(sb, signal)
     if (signal.aborted || this.#disposed) return
-    sb.appendBuffer(bytes)
+    try {
+      sb.appendBuffer(bytes)
+    } catch {
+      throw new LiveStreamInternalError('LIVE_BUFFER_ERROR')
+    }
     await this.#waitSourceBufferIdle(sb, signal)
   }
 
@@ -463,7 +693,7 @@ export class LiveStreamPlayer {
 
     try {
       const res = await this.#fetchImpl(activeUrl, { signal, cache: 'no-store' })
-      if (!res.ok) throw new Error(`HLS_PLAYLIST_HTTP_${res.status}`)
+      if (!res.ok) throw new LiveStreamInternalError('LIVE_STREAM_HTTP_ERROR')
       const text = await res.text()
       if (this.#disposed || gen !== this.#generation || signal.aborted) return
 
@@ -479,7 +709,7 @@ export class LiveStreamPlayer {
 
       if (playlist.initUri && playlist.initUri !== this.#lastInitUri) {
         const initRes = await this.#fetchImpl(playlist.initUri, { signal })
-        if (!initRes.ok) throw new Error(`HLS_INIT_HTTP_${initRes.status}`)
+        if (!initRes.ok) throw new LiveStreamInternalError('LIVE_STREAM_HTTP_ERROR')
         const initBytes = await initRes.arrayBuffer()
         if (this.#disposed || gen !== this.#generation || signal.aborted) return
         await this.#appendBytes(sb, initBytes, signal)
@@ -491,7 +721,7 @@ export class LiveStreamPlayer {
         if (this.#disposed || gen !== this.#generation || signal.aborted) return
         if (this.#seenSegments.has(seg.uri)) continue
         const segRes = await this.#fetchImpl(seg.uri, { signal })
-        if (!segRes.ok) throw new Error(`HLS_SEG_HTTP_${segRes.status}`)
+        if (!segRes.ok) throw new LiveStreamInternalError('LIVE_STREAM_HTTP_ERROR')
         const segBytes = await segRes.arrayBuffer()
         if (this.#disposed || gen !== this.#generation || signal.aborted) return
         await this.#appendBytes(sb, segBytes, signal)
@@ -506,7 +736,16 @@ export class LiveStreamPlayer {
           void this.#video.play().catch(() => {})
         }
         if (!this.#disposed && gen === this.#generation) {
-          this.#setState('playing')
+          if (this.#video.error) {
+            this.#resetStream()
+            this.#fail('LIVE_BUFFER_ERROR')
+            return
+          }
+          if (this.#video.readyState >= 2) {
+            this.#hasPlayedFirstFrame = true
+            this.#clearNativeTimeout()
+            if (!this.#userPaused) this.#setState('playing')
+          }
         }
       }
 
@@ -524,12 +763,20 @@ export class LiveStreamPlayer {
         this.#setState('ended')
         return
       }
-    } catch (error) {
+    } catch (caught) {
       if (this.#disposed || gen !== this.#generation || signal.aborted) return
+      const errCode: LiveStreamErrorCode =
+        caught instanceof LiveStreamInternalError ? caught.code : 'LIVE_STREAM_HTTP_ERROR'
+      // Buffer decode failure before first frame -> immediate single fallback or structured failure (no pointless 4x retry)
+      if (errCode === 'LIVE_BUFFER_ERROR' && !this.#hasPlayedFirstFrame) {
+        if (this.#tryNativeFallbackBeforeFirstFrame(url, gen)) return
+        this.#fail('LIVE_BUFFER_ERROR')
+        return
+      }
       this.#consecutiveErrors += 1
       if (this.#consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
-        this.#setState('error')
-        this.#onError?.(`直播流中断：${error instanceof Error ? error.message : String(error)}`)
+        if (this.#tryNativeFallbackBeforeFirstFrame(url, gen)) return
+        this.#fail(errCode)
         return
       }
       this.#setState('buffering')

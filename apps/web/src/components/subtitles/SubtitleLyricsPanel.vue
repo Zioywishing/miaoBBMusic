@@ -21,6 +21,7 @@ import {
   type SubtitleLoopRange,
 } from '@/stores/subtitles'
 import { AppError } from '@/types/app'
+import { humanizeAppError } from '@/utils/errorMessage'
 import type { SubtitleCue, SubtitleTrack } from '@/types/subtitles'
 import {
   formatCuesToLrc,
@@ -697,11 +698,10 @@ async function handleImportLocalLyrics() {
     subtitlesStore.setLocalLyrics(saved, { activate: true })
     emit('importLocalLyrics')
   } catch (caught) {
-    if (caught instanceof SubtitleParseError || caught instanceof AppError) {
-      standaloneLocalError.value = caught.message
-    } else {
-      standaloneLocalError.value = '无法解析字幕文件，请检查 UTF-8 .srt / .lrc 格式'
-    }
+    standaloneLocalError.value =
+      caught instanceof SubtitleParseError
+        ? caught.message
+        : humanizeAppError(caught, '无法解析字幕文件，请检查 UTF-8 .srt / .lrc 格式')
   } finally {
     localFileBusy.value = false
   }

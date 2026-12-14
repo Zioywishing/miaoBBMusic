@@ -5,6 +5,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useMediaStore } from '@/stores/media'
 import { usePgcFollowStore } from '@/stores/pgcFollow'
 import { AppError } from '@/types/app'
+import { humanizeAppError } from '@/utils/errorMessage'
 import type { PgcFollowItem, PgcFollowType } from '@/types/pgcFollow'
 
 const PAGE_SIZE = 15
@@ -97,7 +98,7 @@ export function usePgcFollowPage(services: NativeServices, navigate: (path: stri
         pgcFollowStore.failLoad(
           followType,
           mode,
-          error instanceof Error && error.message ? error.message : `暂时无法加载${label}清单，请稍后重试。`,
+          humanizeAppError(error, `暂时无法加载${label}清单，请稍后重试。`),
           false,
         )
       }
@@ -137,7 +138,7 @@ export function usePgcFollowPage(services: NativeServices, navigate: (path: stri
         pgcFollowStore.failLoad(
           followType,
           'more',
-          error instanceof Error && error.message ? error.message : '加载更多失败，请重试。',
+          humanizeAppError(error, '加载更多失败，请重试。'),
           false,
         )
       }
@@ -175,7 +176,7 @@ export function usePgcFollowPage(services: NativeServices, navigate: (path: stri
       if (isAuthError(error)) {
         pgcFollowStore.failLoad(followType, 'refresh', '登录状态已失效，请重新登录 B 站账号。', true)
       } else {
-        actionError.value = `取消${verb}失败，请稍后重试。`
+        actionError.value = humanizeAppError(error, `取消${verb}失败，请稍后重试。`)
       }
     } finally {
       const next = { ...removingIds.value }

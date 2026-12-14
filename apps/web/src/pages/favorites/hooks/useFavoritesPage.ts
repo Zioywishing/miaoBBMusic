@@ -6,6 +6,7 @@ import { useFavoriteStore } from '@/stores/favorites'
 import { useMediaStore } from '@/stores/media'
 import { useQueueStore } from '@/stores/queue'
 import type { FavoriteTreeNode } from '@/types/app'
+import { humanizeAppError } from '@/utils/errorMessage'
 import type { LocalFavoriteSortKey } from '@/pages/favorites/types'
 import type { QueueItem } from '@/types/queue'
 
@@ -180,9 +181,7 @@ export function useFavoritesPage(
           notice.value = `已导出备份（${result.stats.folders} 个收藏夹、${result.stats.videos} 个视频、${result.stats.bookmarks} 条书签）`
         }
       } catch (error) {
-        message.value = error instanceof AppError && error.message !== error.code
-          ? error.message
-          : '导出备份失败，请重试。'
+        message.value = humanizeAppError(error, '导出备份失败，请重试。')
       } finally {
         pending.value = ''
       }

@@ -8,6 +8,7 @@ import { useSettingsStore } from '@/stores/settings'
 import { useStorageStore } from '@/stores/storage'
 import { useSubtitlesStore } from '@/stores/subtitles'
 import { AppError, type DiagnosticsSummary, type FeatureSwitchKey, type MobileNavPosition, type PreferredAudioQuality, type PreferredVideoQuality, type ThemeMode } from '@/types/app'
+import { humanizeAppError } from '@/utils/errorMessage'
 import { copyTextToClipboard } from '@/utils/clipboard'
 import { formatDiagnosticSummary } from '@/utils/diagnostics'
 
@@ -244,9 +245,7 @@ export function useSettingsPage(services: NativeServices, navigate: (path: strin
         }
       } catch (error) {
         backupError.value = true
-        backupMessage.value = error instanceof AppError && error.message !== error.code
-          ? error.message
-          : '导出备份失败，请重试。'
+        backupMessage.value = humanizeAppError(error, '导出备份失败，请重试。')
       } finally {
         backupBusy.value = ''
       }

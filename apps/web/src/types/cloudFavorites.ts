@@ -55,6 +55,12 @@ export interface CloudFavoriteResourcesPageModel {
   hasMore: boolean
 }
 
+export interface CloudFavoriteMoveCopyInput {
+  srcFolderId: number
+  targetFolderId: number
+  aids: number[]
+}
+
 export interface CloudFavoriteDealResult {
   aid: number
   addedFolderIds: number[]

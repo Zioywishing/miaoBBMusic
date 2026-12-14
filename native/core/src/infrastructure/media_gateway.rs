@@ -23,7 +23,8 @@ use crate::infrastructure::http::webpki_client_builder;
 
 const DEFAULT_MAX_ENTRIES: usize = 4096;
 const LIVE_HLS_MAX_SESSIONS: usize = 64;
-const LIVE_HLS_MAX_SEGMENTS_PER_TOKEN: usize = 64;
+const LIVE_HLS_MAX_SEGMENTS_PER_TOKEN: usize = 128;
+const LIVE_HLS_MAX_PLAYLIST_BYTES: usize = 512 * 1024;
 const CHROME_DESKTOP_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
 #[derive(Debug, Error)]
@@ -660,6 +661,32 @@ pub fn permits_bilibili_cookie(url: &reqwest::Url) -> bool {
         .is_some_and(|host| host_matches(host, "bilibili.com"))
 }
 
+fn find_hls_uri_attr(line: &str) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut search_from = 0;
+    while let Some(rel) = line[search_from..].find("URI=") {
+        let pos = search_from + rel;
+        let boundary_ok = pos == 0
+            || matches!(bytes[pos - 1], b':' | b',' | b' ' | b'\t');
+        if boundary_ok {
+            let val_start = pos + 4;
+            let rest = &line[val_start..];
+            if let Some(after_quote) = rest.strip_prefix('"') {
+                let end_rel = after_quote.find('"')?;
+                return Some((val_start + 1, val_start + 1 + end_rel));
+            }
+            if let Some(after_quote) = rest.strip_prefix('\'') {
+                let end_rel = after_quote.find('\'')?;
+                return Some((val_start + 1, val_start + 1 + end_rel));
+            }
+            let end_rel = rest.find(',').unwrap_or(rest.len());
+            return Some((val_start, val_start + end_rel));
+        }
+        search_from = pos + 4;
+    }
+    None
+}
+
 fn rewrite_hls_attr_uri(
     line: &str,
     token: &str,
@@ -667,13 +694,12 @@ fn rewrite_hls_attr_uri(
     allowlist: &mut LiveSegmentAllowlist,
     allow_insecure: bool,
 ) -> Option<String> {
-    let marker = "URI=\"";
-    let start = line.find(marker)?;
-    let uri_start = start + marker.len();
-    let rest = &line[uri_start..];
-    let end_rel = rest.find('"')?;
-    let raw_uri = &rest[..end_rel];
-    let resolved = base_url.join(raw_uri.trim()).ok()?;
+    let (uri_start, uri_end) = find_hls_uri_attr(line)?;
+    let raw_uri = line[uri_start..uri_end].trim();
+    if raw_uri.is_empty() {
+        return None;
+    }
+    let resolved = base_url.join(raw_uri).ok()?;
     let permitted = permits_secure_media_url(&resolved)
         || (allow_insecure && matches!(resolved.scheme(), "http" | "https"));
     if !permitted {
@@ -683,7 +709,7 @@ fn rewrite_hls_attr_uri(
     let rewritten = format!(
         "{}/live-hls/{token}/seg/{seg_id}{}",
         &line[..uri_start],
-        &rest[end_rel..]
+        &line[uri_end..]
     );
     Some(rewritten)
 }
@@ -703,10 +729,15 @@ fn rewrite_live_hls_playlist(
             continue;
         }
         if trimmed.starts_with("#EXT-X-MAP:") || trimmed.starts_with("#EXT-X-KEY:") {
-            if let Some(rewritten) =
-                rewrite_hls_attr_uri(trimmed, token, base_url, allowlist, allow_insecure)
-            {
-                output.push_str(&rewritten);
+            if find_hls_uri_attr(trimmed).is_some() {
+                if let Some(rewritten) =
+                    rewrite_hls_attr_uri(trimmed, token, base_url, allowlist, allow_insecure)
+                {
+                    output.push_str(&rewritten);
+                    output.push('\n');
+                }
+            } else {
+                output.push_str(trimmed);
                 output.push('\n');
             }
             continue;
@@ -726,6 +757,38 @@ fn rewrite_live_hls_playlist(
         }
     }
     output
+}
+
+async fn read_bounded_bytes(mut upstream: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
+    if upstream
+        .content_length()
+        .is_some_and(|len| len as usize > max_bytes)
+    {
+        return None;
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = upstream.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Some(buf)
+}
+
+fn build_hls_playlist_response(rewritten: String) -> Response<Body> {
+    let content_type = HeaderValue::from_static("application/vnd.apple.mpegurl");
+    let bytes = rewritten.into_bytes();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .header(ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+        .header(ACCESS_CONTROL_ALLOW_HEADERS, "Range")
+        .header(reqwest::header::CACHE_CONTROL, "no-store")
+        .header(CONTENT_TYPE, content_type)
+        .header(CONTENT_LENGTH, bytes.len().to_string())
+        .body(Body::from(bytes))
+        .expect("valid hls playlist response")
 }
 
 async fn serve_live_hls_playlist(
@@ -770,7 +833,10 @@ async fn serve_live_hls_playlist(
     }
     session.active_index.store(winning_idx, Ordering::Relaxed);
     let base_url = upstream.url().clone();
-    let Ok(playlist_text) = upstream.text().await else {
+    let Some(raw_bytes) = read_bounded_bytes(upstream, LIVE_HLS_MAX_PLAYLIST_BYTES).await else {
+        return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
+    };
+    let Ok(playlist_text) = String::from_utf8(raw_bytes) else {
         return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
     };
     #[cfg(test)]
@@ -781,18 +847,7 @@ async fn serve_live_hls_playlist(
         let mut allowlist = session.segments.write().expect("segment allowlist poisoned");
         rewrite_live_hls_playlist(&playlist_text, &token, &base_url, &mut allowlist, allow_insecure)
     };
-    let content_type = HeaderValue::from_static("application/vnd.apple.mpegurl");
-    let bytes = rewritten.into_bytes();
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .header(ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
-        .header(ACCESS_CONTROL_ALLOW_HEADERS, "Range")
-        .header(reqwest::header::CACHE_CONTROL, "no-store")
-        .header(CONTENT_TYPE, content_type)
-        .header(CONTENT_LENGTH, bytes.len().to_string())
-        .body(Body::from(bytes))
-        .expect("valid hls playlist response")
+    build_hls_playlist_response(rewritten)
 }
 
 async fn serve_live_hls_segment(
@@ -827,6 +882,61 @@ async fn serve_live_hls_segment(
     };
     let status = upstream.status();
     let headers = upstream.headers().clone();
+    let path_is_m3u8 = reqwest::Url::parse(&upstream_url)
+        .ok()
+        .is_some_and(|u| u.path().to_ascii_lowercase().ends_with(".m3u8"))
+        || upstream
+            .url()
+            .path()
+            .to_ascii_lowercase()
+            .ends_with(".m3u8");
+    let ct_is_m3u8 = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let lower = ct.to_ascii_lowercase();
+            lower.contains("mpegurl") || lower.contains("m3u")
+        });
+    if status.is_success() && (path_is_m3u8 || ct_is_m3u8) {
+        let base_url = upstream.url().clone();
+        let Some(raw_bytes) = read_bounded_bytes(upstream, LIVE_HLS_MAX_PLAYLIST_BYTES).await else {
+            return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
+        };
+        if let Ok(playlist_text) = String::from_utf8(raw_bytes.clone()) {
+            let trimmed = playlist_text.trim_start_matches('\u{feff}').trim_start();
+            if trimmed.starts_with("#EXTM3U") {
+                #[cfg(test)]
+                let allow_insecure = session.allow_insecure_for_test;
+                #[cfg(not(test))]
+                let allow_insecure = false;
+                let rewritten = {
+                    let mut allowlist =
+                        session.segments.write().expect("segment allowlist poisoned");
+                    rewrite_live_hls_playlist(
+                        &playlist_text,
+                        &token,
+                        &base_url,
+                        &mut allowlist,
+                        allow_insecure,
+                    )
+                };
+                return build_hls_playlist_response(rewritten);
+            }
+        }
+        let content_type = headers
+            .get(CONTENT_TYPE)
+            .cloned()
+            .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
+        return Response::builder()
+            .status(status)
+            .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(ACCESS_CONTROL_ALLOW_HEADERS, "Range")
+            .header(ACCESS_CONTROL_ALLOW_METHODS, "GET, HEAD, OPTIONS")
+            .header(CONTENT_TYPE, content_type)
+            .header(CONTENT_LENGTH, raw_bytes.len().to_string())
+            .body(Body::from(raw_bytes))
+            .expect("valid hls non-m3u8 buffered response");
+    }
     let content_type = headers
         .get(CONTENT_TYPE)
         .cloned()
@@ -1546,5 +1656,175 @@ mod tests {
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         assert_eq!(resp.bytes().await.unwrap().as_ref(), b"PGC!");
         assert_eq!(seen_referer.lock().unwrap().as_str(), pgc_ref);
+    }
+
+    #[tokio::test]
+    async fn live_hls_proxy_recursively_rewrites_nested_master_playlist_attr_quotes_and_caps_512kib() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Verify URI attribute rewriting with double quotes, single quotes, unquoted, METHOD=NONE & SSRF block
+        let mut unit_allowlist = LiveSegmentAllowlist::default();
+        let base = reqwest::Url::parse("https://d1--cn-gotcha209.bilivideo.com/live-bvc/sub/index.m3u8").unwrap();
+        let sample = concat!(
+            "#EXTM3U\n",
+            "#EXT-X-VERSION:7\n",
+            "#EXT-X-MAP:URI='h1794810433.m4s'\n",
+            "#EXT-X-KEY:METHOD=AES-128,URI=key.bin,IV=0x1\n",
+            "#EXT-X-KEY:METHOD=NONE\n",
+            "#EXT-X-MAP:URI=\"http://127.0.0.1/ssrf.m4s\"\n",
+            "#EXTINF:1.0,\n",
+            "529980219.m4s\n",
+        );
+        let rewritten_prod = rewrite_live_hls_playlist(sample, "tok1", &base, &mut unit_allowlist, false);
+        assert!(rewritten_prod.contains("#EXT-X-MAP:URI='/live-hls/tok1/seg/"), "{rewritten_prod}");
+        assert!(rewritten_prod.contains("#EXT-X-KEY:METHOD=AES-128,URI=/live-hls/tok1/seg/"), "{rewritten_prod}");
+        assert!(rewritten_prod.contains("#EXT-X-KEY:METHOD=NONE"), "{rewritten_prod}");
+        assert!(!rewritten_prod.contains("127.0.0.1"), "SSRF EXT-X-MAP must be stripped: {rewritten_prod}");
+
+        // 2. Verify LiveSegmentAllowlist capacity is 128
+        let mut cap_allowlist = LiveSegmentAllowlist::default();
+        let first_id = cap_allowlist.register_or_refresh("https://cdn.bilivideo.com/seg0.m4s".into());
+        for i in 1..128 {
+            cap_allowlist.register_or_refresh(format!("https://cdn.bilivideo.com/seg{i}.m4s"));
+        }
+        assert!(cap_allowlist.lookup(&first_id).is_some(), "128th entry should not evict 1st");
+        cap_allowlist.register_or_refresh("https://cdn.bilivideo.com/seg128.m4s".into());
+        assert!(cap_allowlist.lookup(&first_id).is_none(), "129th entry should evict oldest");
+
+        // 3. End-to-end nested Master -> Child Media Playlist + init/key/segment + >512KiB guard
+        let upstream = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = upstream.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let req_path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (ct, body): (&str, Vec<u8>) = match req_path {
+                        "/master/index.m3u8" => (
+                            "application/vnd.apple.mpegurl",
+                            format!(
+                                "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-STREAM-INF:BANDWIDTH=8000000\nhttp://{addr}/nested/child.m3u8\nhttp://{addr}/nested/oversized.m3u8\n"
+                            )
+                            .into_bytes(),
+                        ),
+                        "/nested/child.m3u8" => (
+                            "application/vnd.apple.mpegurl",
+                            concat!(
+                                "#EXTM3U\n",
+                                "#EXT-X-VERSION:7\n",
+                                "#EXT-X-MAP:URI=\"h1794810433.m4s\"\n",
+                                "#EXT-X-KEY:METHOD=AES-128,URI='aes.key'\n",
+                                "#EXTINF:1.0,\n",
+                                "529980219.m4s\n",
+                            )
+                            .as_bytes()
+                            .to_vec(),
+                        ),
+                        "/nested/oversized.m3u8" => {
+                            let mut big = b"#EXTM3U\n".to_vec();
+                            big.resize(LIVE_HLS_MAX_PLAYLIST_BYTES + 1024, b'A');
+                            ("application/vnd.apple.mpegurl", big)
+                        }
+                        "/nested/h1794810433.m4s" => ("video/mp4", b"INIT-FTYP-MOOV".to_vec()),
+                        "/nested/aes.key" => ("application/octet-stream", b"KEY16BYTES123456".to_vec()),
+                        "/nested/529980219.m4s" => ("video/mp4", b"MOOF-MDAT-SEG".to_vec()),
+                        _ => ("text/plain", b"NOT_FOUND".to_vec()),
+                    };
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+
+        let gateway = Arc::new(NativeMediaGateway::bind_local().await.unwrap());
+        let token = Uuid::new_v4().simple().to_string();
+        gateway
+            .live_hls
+            .write()
+            .unwrap()
+            .insert(
+                token.clone(),
+                LiveHlsSession {
+                    playlist_urls: vec![format!("http://{addr}/master/index.m3u8")],
+                    active_index: Arc::new(AtomicUsize::new(0)),
+                    segments: Arc::new(RwLock::new(LiveSegmentAllowlist::default())),
+                    allow_insecure_for_test: true,
+                },
+            );
+        let master_url = format!("{}/live-hls/{token}/playlist.m3u8", gateway.origin());
+        let server = gateway.clone();
+        tokio::spawn(async move {
+            let _ = server.serve().await;
+        });
+
+        let client = reqwest::Client::new();
+        let master_body = client.get(&master_url).send().await.unwrap().text().await.unwrap();
+        let child_paths: Vec<&str> = master_body
+            .lines()
+            .filter(|l| l.starts_with("/live-hls/"))
+            .collect();
+        assert_eq!(child_paths.len(), 2, "master should expose child & oversized m3u8: {master_body}");
+
+        // Child playlist must be recursively rewritten so init, key, and m4s all route through /live-hls/{token}/seg/...
+        let child_resp = client
+            .get(format!("{}{}", gateway.origin(), child_paths[0]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(child_resp.status(), reqwest::StatusCode::OK);
+        assert!(child_resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("mpegurl"));
+        let child_body = child_resp.text().await.unwrap();
+        assert!(!child_body.contains("h1794810433.m4s"), "child init must be rewritten: {child_body}");
+        assert!(!child_body.contains("aes.key"), "child key must be rewritten: {child_body}");
+        assert!(!child_body.contains("529980219.m4s"), "child seg must be rewritten: {child_body}");
+
+        let init_path = child_body
+            .lines()
+            .find_map(|l| l.strip_prefix("#EXT-X-MAP:URI=\"").and_then(|s| s.strip_suffix('"')))
+            .expect("rewritten EXT-X-MAP path");
+        let key_path = child_body
+            .lines()
+            .find_map(|l| l.split("URI='").nth(1).and_then(|s| s.strip_suffix('\'')))
+            .expect("rewritten EXT-X-KEY path");
+        let seg_path = child_body
+            .lines()
+            .find(|l| l.starts_with("/live-hls/"))
+            .expect("rewritten media segment path");
+
+        let init_bytes = client.get(format!("{}{init_path}", gateway.origin())).send().await.unwrap().bytes().await.unwrap();
+        assert_eq!(init_bytes.as_ref(), b"INIT-FTYP-MOOV");
+        let key_bytes = client.get(format!("{}{key_path}", gateway.origin())).send().await.unwrap().bytes().await.unwrap();
+        assert_eq!(key_bytes.as_ref(), b"KEY16BYTES123456");
+        let seg_bytes = client.get(format!("{}{seg_path}", gateway.origin())).send().await.unwrap().bytes().await.unwrap();
+        assert_eq!(seg_bytes.as_ref(), b"MOOF-MDAT-SEG");
+
+        // Oversized child playlist (> 512 KiB) must be rejected with 502 Bad Gateway
+        let oversized_resp = client
+            .get(format!("{}{}", gateway.origin(), child_paths[1]))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oversized_resp.status(), reqwest::StatusCode::BAD_GATEWAY);
     }
 }

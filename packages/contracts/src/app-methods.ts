@@ -57,6 +57,7 @@ export interface SettingsDto extends BaseSettingsDto {
   mobileNavPosition?: MobileNavPositionDto
   preferredVideoQuality?: PreferredVideoQualityDto
   preferredAudioQuality?: PreferredAudioQualityDto
+  preferredLiveQuality?: number
   restoreQueueOnLaunch?: boolean
   showVideoChapters?: boolean
   showMessagesNav?: boolean
@@ -89,6 +90,7 @@ export interface SettingsPatchDto extends BaseSettingsPatchDto {
   mobileNavPosition?: MobileNavPositionDto | null
   preferredVideoQuality?: PreferredVideoQualityDto | null
   preferredAudioQuality?: PreferredAudioQualityDto | null
+  preferredLiveQuality?: number | null
   restoreQueueOnLaunch?: boolean | null
   showVideoChapters?: boolean | null
   showMessagesNav?: boolean | null
@@ -1024,6 +1026,8 @@ export interface LivePlayLineDto {
   label: string
   sourceId: string
   streamUrl: string
+  streamKind?: LiveStreamKindDto | string
+  codec?: string
 }
 
 export interface LivePlayInfoDto {
@@ -1204,6 +1208,30 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
     request: { folderId: number }
     response: { unsubscribed: boolean }
   }
+  'cloudFavorites.cleanInvalid': {
+    request: { folderId: number }
+    response: { cleaned: boolean }
+  }
+  'fav.cloud.cleanInvalid': {
+    request: { folderId: number }
+    response: { cleaned: boolean }
+  }
+  'cloudFavorites.moveResources': {
+    request: { srcFolderId: number; targetFolderId: number; aids: number[] }
+    response: { moved: boolean }
+  }
+  'fav.cloud.moveResources': {
+    request: { srcFolderId: number; targetFolderId: number; aids: number[] }
+    response: { moved: boolean }
+  }
+  'cloudFavorites.copyResources': {
+    request: { srcFolderId: number; targetFolderId: number; aids: number[] }
+    response: { copied: boolean }
+  }
+  'fav.cloud.copyResources': {
+    request: { srcFolderId: number; targetFolderId: number; aids: number[] }
+    response: { copied: boolean }
+  }
 
   // PGC (Bangumi / Documentary / Movie / Drama)
   'pgc.follow': {
@@ -1281,6 +1309,14 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
     response: { removed: boolean }
   }
   'watchLater.clearViewed': {
+    request: Record<string, never>
+    response: { cleared: boolean }
+  }
+  'watchLater.clearAll': {
+    request: Record<string, never>
+    response: { cleared: boolean }
+  }
+  'toview.clearAll': {
     request: Record<string, never>
     response: { cleared: boolean }
   }

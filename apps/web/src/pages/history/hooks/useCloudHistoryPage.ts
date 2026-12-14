@@ -11,6 +11,7 @@ import { useAuthStore } from '@/stores/auth'
 import { getCloudHistoryItemKey, useHistoryStore } from '@/stores/history'
 import { useMediaStore } from '@/stores/media'
 import { AppError } from '@/types/app'
+import { humanizeAppError } from '@/utils/errorMessage'
 import type { CloudHistoryItem } from '@/types/history'
 import { groupHistoryByDate, normalizeHistoryTimestampMs } from '@/utils/historyGroups'
 
@@ -256,10 +257,10 @@ export function useCloudHistoryPage(services: NativeServices, navigate: (path: s
       if (isAuthError(error)) {
         historyStore.failCloudHistory('登录状态已失效，请重新登录 B 站账号。', true)
       } else if (mode === 'refresh' && historyStore.cloudItems.length > 0) {
-        actionError.value = error instanceof Error ? error.message : '云端历史刷新失败，请稍后重试。'
+        actionError.value = humanizeAppError(error, '云端历史刷新失败，请稍后重试。')
       } else {
         historyStore.failCloudHistory(
-          error instanceof Error ? error.message : '云端观看历史加载失败，请稍后重试。',
+          humanizeAppError(error, '云端观看历史加载失败，请稍后重试。'),
           false,
         )
       }
@@ -308,10 +309,10 @@ export function useCloudHistoryPage(services: NativeServices, navigate: (path: s
       if (isAuthError(error)) {
         historyStore.failCloudSearch('登录状态已失效，请重新登录 B 站账号。', true)
       } else if (mode === 'refresh' && historyStore.cloudSearchItems.length > 0) {
-        actionError.value = error instanceof Error ? error.message : '搜索刷新失败，请稍后重试。'
+        actionError.value = humanizeAppError(error, '搜索刷新失败，请稍后重试。')
       } else {
         historyStore.failCloudSearch(
-          error instanceof Error ? error.message : '云端历史搜索失败，请稍后重试。',
+          humanizeAppError(error, '云端历史搜索失败，请稍后重试。'),
           false,
         )
       }
@@ -546,7 +547,7 @@ export function useCloudHistoryPage(services: NativeServices, navigate: (path: s
         if (rollback) {
           historyStore.restoreCloudHistoryItem(rollback)
         }
-        actionError.value = error instanceof Error ? error.message : '删除云端历史失败，请重试。'
+        actionError.value = humanizeAppError(error, '删除云端历史失败，请重试。')
       } finally {
         removingId.value = ''
       }
@@ -573,7 +574,7 @@ export function useCloudHistoryPage(services: NativeServices, navigate: (path: s
         if (isAuthError(error)) {
           historyStore.failCloudHistory('登录状态已失效，请重新登录 B 站账号。', true)
         } else {
-          actionError.value = error instanceof Error ? error.message : '更新云端历史记录状态失败，请重试。'
+          actionError.value = humanizeAppError(error, '更新云端历史记录状态失败，请重试。')
         }
       } finally {
         shadowPending.value = false
@@ -604,7 +605,7 @@ export function useCloudHistoryPage(services: NativeServices, navigate: (path: s
           clearDialogOpen.value = false
           historyStore.failCloudHistory('登录状态已失效，请重新登录 B 站账号。', true)
         } else {
-          clearError.value = error instanceof Error ? error.message : '清空云端历史失败，请重试。'
+          clearError.value = humanizeAppError(error, '清空云端历史失败，请重试。')
         }
       } finally {
         clearing.value = false
