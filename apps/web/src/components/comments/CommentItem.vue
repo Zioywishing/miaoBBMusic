@@ -793,7 +793,7 @@ function formatRelativeTime(ctime: number): string {
   border: 0;
   border-radius: 3px;
   background: transparent;
-  color: #C23B65;
+  color: var(--accent-ink);
   font: inherit;
   font-weight: 550;
   line-height: inherit;
@@ -804,26 +804,6 @@ function formatRelativeTime(ctime: number): string {
   cursor: pointer;
   transition: color var(--motion-duration) var(--motion-easing),
     opacity var(--motion-duration) var(--motion-easing);
-}
-
-:global(:root[data-appearance="dark"]) .mention-jump {
-  color: #F49BB4;
-}
-
-:global(:root[data-appearance="light"]) .mention-jump {
-  color: #C23B65;
-}
-
-@media (prefers-color-scheme: dark) {
-  :global(:root[data-appearance="system"]) .mention-jump {
-    color: #F49BB4;
-  }
-}
-
-@media (prefers-color-scheme: light) {
-  :global(:root[data-appearance="system"]) .mention-jump {
-    color: #C23B65;
-  }
 }
 
 .mention-jump:hover {

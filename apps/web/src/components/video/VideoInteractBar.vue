@@ -359,8 +359,25 @@ function cancelTripleHold() {
   holdProgress.value = 0
 }
 
+let holdSuppressedPointerActive = false
+
+function armSuppressClickExpiry() {
+  clearSuppressClickTimer()
+  suppressClickTimer = setTimeout(() => {
+    suppressNextClick = false
+    holdSuppressedPointerActive = false
+    suppressClickTimer = null
+  }, HOLD_SUPPRESS_CLICK_MS)
+}
+
 function onHoldWindowBlur() {
+  const wasHolding = holdState.value === 'holding'
   cancelTripleHold()
+  if (wasHolding || holdSuppressedPointerActive) {
+    holdSuppressedPointerActive = false
+    suppressNextClick = true
+    armSuppressClickExpiry()
+  }
 }
 
 function canArmTripleHold(): boolean {
@@ -388,11 +405,8 @@ function completeTripleHold() {
   cancelTripleHold()
   if (!canArmTripleHold()) return
   suppressNextClick = true
+  holdSuppressedPointerActive = true
   clearSuppressClickTimer()
-  suppressClickTimer = setTimeout(() => {
-    suppressNextClick = false
-    suppressClickTimer = null
-  }, HOLD_SUPPRESS_CLICK_MS)
   tripleBurst.value = true
   clearTripleBurstTimer()
   tripleBurstTimer = setTimeout(() => {
@@ -403,6 +417,9 @@ function completeTripleHold() {
 }
 
 function onLikePointerDown(event: PointerEvent) {
+  suppressNextClick = false
+  holdSuppressedPointerActive = false
+  clearSuppressClickTimer()
   if (!canArmTripleHold()) return
   if (typeof event.button === 'number' && event.button !== 0 && event.pointerType !== 'touch') {
     return
@@ -446,7 +463,12 @@ function onLikePointerMove(event: PointerEvent) {
   const clientX = typeof event.clientX === 'number' ? event.clientX : holdStartX
   const clientY = typeof event.clientY === 'number' ? event.clientY : holdStartY
   if (Math.hypot(clientX - holdStartX, clientY - holdStartY) > HOLD_MOVE_CANCEL_PX) {
+    const wasHolding = holdState.value === 'holding'
     cancelTripleHold()
+    if (wasHolding) {
+      suppressNextClick = true
+      armSuppressClickExpiry()
+    }
   }
 }
 
@@ -454,22 +476,41 @@ function onLikePointerUp(event: PointerEvent) {
   if (holdPointerId !== null && typeof event.pointerId === 'number' && event.pointerId !== holdPointerId) {
     return
   }
+  const wasHolding = holdState.value === 'holding'
   cancelTripleHold()
+  if (wasHolding || holdSuppressedPointerActive) {
+    holdSuppressedPointerActive = false
+    suppressNextClick = true
+    armSuppressClickExpiry()
+  }
 }
 
 function onLikePointerCancel() {
+  const wasHolding = holdState.value === 'holding'
   cancelTripleHold()
+  if (wasHolding || holdSuppressedPointerActive) {
+    holdSuppressedPointerActive = false
+    suppressNextClick = true
+    armSuppressClickExpiry()
+  }
 }
 
 function onLikePointerLeave() {
+  const wasHolding = holdState.value === 'holding'
   if (holdState.value === 'arming' || holdState.value === 'holding') {
     cancelTripleHold()
+  }
+  if (wasHolding || holdSuppressedPointerActive) {
+    holdSuppressedPointerActive = false
+    suppressNextClick = true
+    armSuppressClickExpiry()
   }
 }
 
 function onLikeClick() {
   if (suppressNextClick) {
     suppressNextClick = false
+    holdSuppressedPointerActive = false
     clearSuppressClickTimer()
     return
   }

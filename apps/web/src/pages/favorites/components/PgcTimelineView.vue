@@ -74,7 +74,7 @@ function centerTodayButton() {
 }
 
 watch(
-  () => [props.model.timelineType, props.model.days.length] as const,
+  [() => props.model.timelineType, () => props.model.days.length],
   ([, count]) => {
     if (count > 0) {
       void nextTick(centerTodayButton)
@@ -474,21 +474,9 @@ function onDaysRailWheel(event: WheelEvent) {
 }
 
 .timeline-day-btn.is-active {
-  background: #181A1F;
+  background: var(--cta-bg);
   border-color: transparent;
-  color: #FFFFFF;
-}
-
-:global(:root[data-appearance="dark"]) .timeline-day-btn.is-active {
-  background: #EDEEF0;
-  color: #111216;
-}
-
-@media (prefers-color-scheme: dark) {
-  :global(:root[data-appearance="system"]) .timeline-day-btn.is-active {
-    background: #EDEEF0;
-    color: #111216;
-  }
+  color: var(--cta-ink);
 }
 
 .timeline-day-btn:focus-visible {
