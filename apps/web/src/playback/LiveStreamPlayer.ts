@@ -252,6 +252,8 @@ export class LiveStreamPlayer {
 
   #fail(code: LiveStreamErrorCode) {
     if (this.#disposed) return
+    this.#clearPollTimer()
+    this.#clearNativeTimeout()
     this.#setState('error')
     this.#onError?.(LIVE_ERROR_MESSAGES[code], code)
   }
@@ -523,6 +525,59 @@ export class LiveStreamPlayer {
       abort.signal.addEventListener('abort', onAbort, { once: true })
     })
 
+    const markMseStarted = () => {
+      if (this.#disposed || gen !== this.#generation) return
+      this.#hasPlayedFirstFrame = true
+      this.#clearNativeTimeout()
+    }
+    const onMsePlaying = () => {
+      markMseStarted()
+      if (!this.#disposed && gen === this.#generation) this.#setState('playing')
+    }
+    const onMseCanPlay = () => {
+      markMseStarted()
+      if (!this.#disposed && gen === this.#generation && !this.#userPaused) {
+        this.#setState('playing')
+      }
+    }
+    const onMseLoadedData = () => {
+      markMseStarted()
+      if (!this.#disposed && gen === this.#generation && !this.#userPaused) {
+        this.#setState('playing')
+      }
+    }
+    const onMseWaiting = () => {
+      if (!this.#disposed && gen === this.#generation && this.#hasPlayedFirstFrame) {
+        this.#setState('buffering')
+      }
+    }
+    const onMseVideoError = () => {
+      if (this.#disposed || gen !== this.#generation) return
+      this.#resetStream()
+      this.#fail('LIVE_BUFFER_ERROR')
+    }
+
+    this.#video.addEventListener('playing', onMsePlaying)
+    this.#video.addEventListener('canplay', onMseCanPlay)
+    this.#video.addEventListener('loadeddata', onMseLoadedData)
+    this.#video.addEventListener('waiting', onMseWaiting)
+    this.#video.addEventListener('error', onMseVideoError)
+    this.#nativeCleanup = () => {
+      this.#video.removeEventListener('playing', onMsePlaying)
+      this.#video.removeEventListener('canplay', onMseCanPlay)
+      this.#video.removeEventListener('loadeddata', onMseLoadedData)
+      this.#video.removeEventListener('waiting', onMseWaiting)
+      this.#video.removeEventListener('error', onMseVideoError)
+    }
+
+    this.#clearNativeTimeout()
+    this.#nativeTimeoutTimer = setTimeout(() => {
+      this.#nativeTimeoutTimer = null
+      if (this.#disposed || gen !== this.#generation || this.#hasPlayedFirstFrame) return
+      this.#resetStream()
+      this.#fail('LIVE_PLAYBACK_TIMEOUT')
+    }, this.#nativeStartupTimeoutMs)
+
     this.#video.src = objectUrl
 
     try {
@@ -681,8 +736,16 @@ export class LiveStreamPlayer {
           void this.#video.play().catch(() => {})
         }
         if (!this.#disposed && gen === this.#generation) {
-          this.#hasPlayedFirstFrame = true
-          this.#setState('playing')
+          if (this.#video.error) {
+            this.#resetStream()
+            this.#fail('LIVE_BUFFER_ERROR')
+            return
+          }
+          if (this.#video.readyState >= 2) {
+            this.#hasPlayedFirstFrame = true
+            this.#clearNativeTimeout()
+            if (!this.#userPaused) this.#setState('playing')
+          }
         }
       }
 

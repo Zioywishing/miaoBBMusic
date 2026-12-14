@@ -1420,7 +1420,7 @@ function chooseQuality(qn: number) {
   grid-template-columns: minmax(0, 1fr);
   gap: 0.125rem;
   min-width: 6rem;
-  max-height: min(14rem, calc(100% - 3.25rem));
+  max-height: min(14rem, 48dvh);
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 0.25rem;

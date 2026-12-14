@@ -157,7 +157,7 @@ const pullFillStyle = computed(() => ({
 
         <div v-else-if="model.status === 'error' && !model.videos.length" class="empty-state" role="alert">
           <p>{{ model.errorMessage || '稍后再看加载失败，请稍后重试。' }}</p>
-          <UiButton class="primary retry-btn" @click="emit('retry')">重试</UiButton>
+          <UiButton class="retry-btn" @click="emit('retry')">重试</UiButton>
         </div>
 
         <div v-else-if="model.videos.length" class="wl-grid">
@@ -441,7 +441,7 @@ const pullFillStyle = computed(() => ({
   flex-shrink: 0;
 }
 
-.wl-more-popover :deep(.ui-popover-trigger) {
+.wl-more-popover :deep(.ui-icon-button) {
   width: 2.25rem;
   min-width: 2.25rem;
   height: 2.25rem;
@@ -642,7 +642,7 @@ const pullFillStyle = computed(() => ({
     width: 100%;
     justify-content: space-between;
   }
-  .wl-more-popover :deep(.ui-popover-trigger) {
+  .wl-more-popover :deep(.ui-icon-button) {
     width: 2.5rem;
     min-width: 2.5rem;
     height: 2.5rem;
@@ -701,7 +701,7 @@ const pullFillStyle = computed(() => ({
     font-size: 0.75rem;
     min-height: 2.375rem;
   }
-  .wl-more-popover :deep(.ui-popover-trigger) {
+  .wl-more-popover :deep(.ui-icon-button) {
     width: 2.375rem;
     min-width: 2.375rem;
     height: 2.375rem;

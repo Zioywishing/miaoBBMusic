@@ -186,8 +186,8 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
       store.complete(result.videos, result.nextCursor, result.total, append)
     } catch (error) {
       if (version !== videoRequestVersion) return
-      const appError = error instanceof AppError ? error : new AppError('UNEXPECTED_ERROR', false)
-      store.fail(appError.code, appError.canRetry)
+      const appError = error instanceof AppError ? error : new AppError('UNEXPECTED_ERROR', true)
+      store.fail(appError.code, appError.canRetry || appError.code === 'UNEXPECTED_ERROR' || appError.code === 'NETWORK_ERROR')
     } finally {
       if (version === videoRequestVersion) inFlightVideoKey = ''
     }
@@ -221,8 +221,8 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
       store.completeUsers(result.items, result.nextCursor, result.total, append)
     } catch (error) {
       if (version !== userRequestVersion) return
-      const appError = error instanceof AppError ? error : new AppError('UNEXPECTED_ERROR', false)
-      store.failUsers(appError.code, appError.canRetry)
+      const appError = error instanceof AppError ? error : new AppError('UNEXPECTED_ERROR', true)
+      store.failUsers(appError.code, appError.canRetry || appError.code === 'UNEXPECTED_ERROR' || appError.code === 'NETWORK_ERROR')
     } finally {
       if (version === userRequestVersion) inFlightUserKey = ''
     }
@@ -259,7 +259,7 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
     } catch (error) {
       if (version !== pgcRequestVersion[tab]) return
       const appError = error instanceof AppError ? error : new AppError('UNEXPECTED_ERROR', true)
-      store.failPgc(tab, appError.code, appError.canRetry)
+      store.failPgc(tab, appError.code, appError.canRetry || appError.code === 'UNEXPECTED_ERROR' || appError.code === 'NETWORK_ERROR')
     } finally {
       if (version === pgcRequestVersion[tab]) inFlightPgcKey[tab] = ''
     }
@@ -292,7 +292,7 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
     } catch (error) {
       if (version !== liveRequestVersion) return
       const appError = error instanceof AppError ? error : new AppError('UNEXPECTED_ERROR', true)
-      store.failLiveSearch(appError.code, appError.canRetry)
+      store.failLiveSearch(appError.code, appError.canRetry || appError.code === 'UNEXPECTED_ERROR' || appError.code === 'NETWORK_ERROR')
     } finally {
       if (version === liveRequestVersion) inFlightLiveKey = ''
     }
