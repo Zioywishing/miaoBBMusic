@@ -226,7 +226,7 @@ function onInlineInputKeydown(event: KeyboardEvent) {
 
         <!-- Mode A: Assign follow groups to a specific UP -->
         <template v-else-if="dialog.mode === 'assign'">
-          <div class="group-list" role="group" aria-label="关注分组多选列表">
+          <div class="group-list" role="group" aria-label="关注分组多选列表" data-scroll-surface="y">
             <label
               v-if="specialTag"
               class="group-check-row is-special"
@@ -273,7 +273,7 @@ function onInlineInputKeydown(event: KeyboardEvent) {
 
         <!-- Mode B: Manage follow groups (system tags strictly 0 DOM edit/delete) -->
         <template v-else>
-          <div class="group-list is-manage" role="list" aria-label="全部关注分组">
+          <div class="group-list is-manage" role="list" aria-label="全部关注分组" data-scroll-surface="y">
             <div
               v-for="tag in systemTags"
               :key="tag.tagId"
@@ -493,6 +493,7 @@ function onInlineInputKeydown(event: KeyboardEvent) {
   grid-template-columns: minmax(0, 1fr);
   max-height: min(19rem, 44dvh);
   overflow-y: auto;
+  overflow-x: clip;
   overscroll-behavior: contain;
   min-width: 0;
 }

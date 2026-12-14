@@ -85,6 +85,7 @@ impl SourceAdapter for Sprint20MockSource {
             relation: None,
             season: None,
             pgc: None,
+            staff: Vec::new(),
         })
     }
     async fn playable(

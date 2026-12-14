@@ -9,6 +9,7 @@ import type {
   PgcTimelineViewModel,
 } from '@/pages/favorites/hooks/usePgcTimeline'
 import type { PgcTimelineType } from '@/types/pgcFollow'
+import { scrollElementIntoClosestSurface } from '@/utils/scrollSurface'
 
 defineOptions({ name: 'PgcTimelineView' })
 
@@ -68,8 +69,8 @@ function centerTodayButton() {
   const today = props.model.days.find((day) => day.isToday)
   if (!today) return
   const btn = dayBtnMap.get(today.date)
-  if (btn && typeof btn.scrollIntoView === 'function') {
-    btn.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'instant' as ScrollBehavior })
+  if (btn) {
+    scrollElementIntoClosestSurface(btn, { inline: 'center', behavior: 'instant' as ScrollBehavior })
   }
 }
 
@@ -160,6 +161,7 @@ function onDaysRailWheel(event: WheelEvent) {
           class="timeline-days-rail"
           role="tablist"
           aria-label="选择日期"
+          data-scroll-surface="x"
           data-no-pull-refresh="true"
           data-testid="pgc-timeline-days"
           @wheel="onDaysRailWheel"
@@ -419,7 +421,7 @@ function onDaysRailWheel(event: WheelEvent) {
 .timeline-days-wrap {
   position: relative;
   min-width: 0;
-  overflow: hidden;
+  overflow: clip;
 }
 
 .timeline-days-rail {
@@ -427,6 +429,7 @@ function onDaysRailWheel(event: WheelEvent) {
   align-items: center;
   gap: 0.45rem;
   overflow-x: auto;
+  overflow-y: clip;
   overscroll-behavior-x: contain;
   scrollbar-width: none;
   padding: 0.1rem 1.5rem 0.1rem 0;

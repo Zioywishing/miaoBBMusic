@@ -22,17 +22,17 @@ use crate::domain::catalog::{
     DynamicArticleDetail, DynamicFeedItem, DynamicFeedPage, DynamicImage, DynamicLiveCard,
     DynamicOriginItem, DynamicPgcCard, EmoteItem, EmotePackage, EmotePanelResult, FeedPage, FollowingFeedPage, FollowingLiveUser, FollowingPortalResult, FollowingUp,
     FollowingVideoItem, HotSearchItem, InteractResult, LiveDanmuHost, LiveDanmuInfo, LivePlayCandidate, LivePlayInfo,
-    LiveParentArea, LiveQualityOption, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MediaStream,
+    LiveParentArea, LiveQualityOption, LiveSubArea, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MediaStream,
     MessageItem,
     MessageTarget,
-    MessagesPage, MessagesUnread, PgcFollowItem, PgcFollowPage, PgcMeta, PgcTimelineDay,
+    MessagesPage, MessagesUnread, PgcFollowItem, PgcFollowPage, PgcMeta, PgcSeasonRef, PgcTimelineDay,
     PgcTimelineEpisode, PgcTimelineResult, PlayStreams,
     RelationTag, ResolvedShortLink, SearchLiveRoomItem, SearchLiveRoomsPage, SearchPage, SearchPgcItem,
     SearchPgcPage, SearchUserItem, SearchUsersPage, SpaceCollectionArchivesPage,
     SpaceCollectionSummary, SpaceCollectionsPage, SpaceFavoriteFoldersPage, SpaceProfile,
     SpaceRelationUser, SpaceRelationsPage, SpaceVideoCollectionPage, SpaceVideosPage, SubtitleCue, SubtitleTrack,
     SubtitleTracksPage, VideoAiSummary, VideoChapter, VideoChaptersPage, VideoCloudProgress, VideoDetail, VideoPart, VideoRelation,
-    VideoSeason, VideoSeasonEpisode, VideoSeasonSection, VideoShotData, VideoStats, VideoSummary,
+    VideoSeason, VideoSeasonEpisode, VideoSeasonSection, VideoShotData, VideoStaffMember, VideoStats, VideoSummary,
     VideoTag, WatchLaterItem, WatchLaterPage, WeeklySeriesIssue,
 };
 use crate::infrastructure::http::webpki_client_builder;
@@ -721,27 +721,99 @@ impl BilibiliClient {
         page: u32,
         signer: &WbiSigner,
     ) -> Result<SearchUsersPage, BilibiliError> {
+        self.search_users_filtered(keyword, page, None, None, signer)
+            .await
+    }
+
+    pub async fn search_users_filtered(
+        &self,
+        keyword: &str,
+        page: u32,
+        order: Option<&str>,
+        user_type: Option<u8>,
+        signer: &WbiSigner,
+    ) -> Result<SearchUsersPage, BilibiliError> {
+        self.ensure_buvid3().await;
         let timestamp = unix_timestamp()?;
         let page = page.max(1);
         let page_value = page.to_string();
-        let signed = signer.sign_at(
-            &[
-                ("keyword", keyword),
-                ("page", &page_value),
-                ("search_type", "bili_user"),
-            ],
-            timestamp,
-        );
-        let response: ApiResponse<SearchUsersData> = self
-            .client
-            .get(self.api_url("/x/web-interface/wbi/search/type"))
-            .query(&parse_signed_query(&signed))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        let data = response.optional_data()?.unwrap_or_default();
+        let normalized_order = match order.map(str::trim) {
+            Some("fans") => Some("fans"),
+            Some("level") => Some("level"),
+            _ => None,
+        };
+        let user_type_value = user_type
+            .filter(|&v| matches!(v, 1 | 2 | 3))
+            .map(|v| v.to_string());
+        let mut base_params: Vec<(&str, &str)> = vec![
+            ("keyword", keyword),
+            ("page", &page_value),
+            ("search_type", "bili_user"),
+        ];
+        if let Some(ord) = normalized_order {
+            base_params.push(("order", ord));
+            base_params.push(("order_sort", "0"));
+        }
+        if let Some(ut) = user_type_value.as_deref() {
+            base_params.push(("user_type", ut));
+        }
+
+        let signed = signer.sign_at(&base_params, timestamp);
+        let wbi_attempt: Result<SearchUsersData, BilibiliError> = async {
+            let response: ApiResponse<SearchUsersData> = self
+                .client
+                .get(self.api_url("/x/web-interface/wbi/search/type"))
+                .header(REFERER, "https://search.bilibili.com/")
+                .query(&parse_signed_query(&signed))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            Ok(response.optional_data()?.unwrap_or_default())
+        }
+        .await;
+
+        let needs_fallback = match &wbi_attempt {
+            Ok(data) => {
+                data.v_voucher
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|v| !v.is_empty())
+                    || (page == 1 && data.result.is_empty())
+            }
+            Err(BilibiliError::Api {
+                code: -412 | -352, ..
+            }) => true,
+            Err(_) => false,
+        };
+
+        let data = if needs_fallback {
+            let fallback_res: Result<SearchUsersData, BilibiliError> = async {
+                let response: ApiResponse<SearchUsersData> = self
+                    .client
+                    .get(self.api_url("/x/web-interface/search/type"))
+                    .header(REFERER, "https://search.bilibili.com/")
+                    .query(&base_params)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                Ok(response.optional_data()?.unwrap_or_default())
+            }
+            .await;
+            match fallback_res {
+                Ok(fb) => fb,
+                Err(fb_err) => match wbi_attempt {
+                    Ok(orig) => orig,
+                    Err(_) => return Err(fb_err),
+                },
+            }
+        } else {
+            wbi_attempt?
+        };
+
         let items: Vec<SearchUserItem> = data
             .result
             .into_iter()
@@ -1202,6 +1274,25 @@ impl BilibiliClient {
             danmaku: data.stat.danmaku,
             share: data.stat.share,
         };
+        let staff: Vec<VideoStaffMember> = data
+            .staff
+            .into_iter()
+            .filter_map(|member| {
+                let mid = member.mid.trim().to_owned();
+                let name = member.name.trim().to_owned();
+                if mid.is_empty() || mid == "0" || name.is_empty() {
+                    return None;
+                }
+                let title = member.title.trim().to_owned();
+                Some(VideoStaffMember {
+                    mid,
+                    title: if title.is_empty() { "成员".into() } else { title },
+                    name,
+                    avatar_url: normalize_image_url(member.face),
+                    follower: member.follower,
+                })
+            })
+            .collect();
         Ok(VideoDetail {
             summary: VideoSummary {
                 bvid: data.bvid,
@@ -1237,6 +1328,7 @@ impl BilibiliClient {
             relation: None,
             season: data.ugc_season.and_then(map_ugc_season),
             pgc: None,
+            staff,
         })
     }
 
@@ -1632,6 +1724,25 @@ impl BilibiliClient {
         } else {
             None
         };
+        let mut seen_season_ids = HashSet::new();
+        let related_seasons: Vec<PgcSeasonRef> = season
+            .seasons
+            .into_iter()
+            .filter_map(|raw| {
+                if raw.season_id == 0 || !seen_season_ids.insert(raw.season_id) {
+                    return None;
+                }
+                let label = non_empty_trimmed(&raw.season_title)
+                    .or_else(|| non_empty_trimmed(&raw.title))
+                    .unwrap_or_else(|| format!("第 {} 季", raw.season_id));
+                Some(PgcSeasonRef {
+                    season_id: raw.season_id,
+                    season_title: label,
+                    badge: raw.badge.trim().to_owned(),
+                    cover_url: normalize_image_url(raw.cover),
+                })
+            })
+            .collect();
         let pgc_meta = PgcMeta {
             season_id: season.season_id,
             ep_id: target.id,
@@ -1649,6 +1760,7 @@ impl BilibiliClient {
             last_time_ms,
             last_finished,
             follow_status,
+            seasons: related_seasons,
         };
         let description = if !season.evaluate.trim().is_empty() {
             season.evaluate.trim().to_owned()
@@ -1701,6 +1813,7 @@ impl BilibiliClient {
             }),
             season: video_season,
             pgc: Some(pgc_meta),
+            staff: Vec::new(),
         })
     }
 
@@ -6249,7 +6362,43 @@ impl BilibiliClient {
             .into_iter()
             .filter_map(|raw| {
                 let name = raw.name.trim().to_owned();
-                (raw.id > 0 && !name.is_empty()).then_some(LiveParentArea { id: raw.id as u32, name })
+                if raw.id == 0 || name.is_empty() {
+                    return None;
+                }
+                let parent_id = raw.id as u32;
+                let mut hot_subs: Vec<LiveSubArea> = Vec::new();
+                let mut normal_subs: Vec<LiveSubArea> = Vec::new();
+                let mut seen_sub_ids = HashSet::new();
+                for sub in raw.list {
+                    let sub_name = sub.name.trim().to_owned();
+                    if sub.id == 0 || sub_name.is_empty() || !seen_sub_ids.insert(sub.id) {
+                        continue;
+                    }
+                    let sub_parent = if sub.parent_id > 0 {
+                        sub.parent_id as u32
+                    } else {
+                        parent_id
+                    };
+                    let hot = sub.hot_status == 1;
+                    let mapped = LiveSubArea {
+                        id: sub.id as u32,
+                        parent_id: sub_parent,
+                        name: sub_name,
+                        hot,
+                    };
+                    if hot {
+                        hot_subs.push(mapped);
+                    } else {
+                        normal_subs.push(mapped);
+                    }
+                }
+                hot_subs.extend(normal_subs);
+                hot_subs.truncate(24);
+                Some(LiveParentArea {
+                    id: parent_id,
+                    name,
+                    sub_areas: hot_subs,
+                })
             })
             .collect();
         if !areas.is_empty()
@@ -6269,7 +6418,18 @@ impl BilibiliClient {
         page: u32,
         parent_area_id: u32,
     ) -> Result<LiveRoomsPage, BilibiliError> {
+        self.live_popular_by_area_and_sub(page, parent_area_id, 0)
+            .await
+    }
+
+    pub async fn live_popular_by_area_and_sub(
+        &self,
+        page: u32,
+        parent_area_id: u32,
+        area_id: u32,
+    ) -> Result<LiveRoomsPage, BilibiliError> {
         let page = page.max(1);
+        let effective_area_id = if parent_area_id == 0 { 0 } else { area_id };
         self.ensure_buvid3().await;
         let map_room = |r: RawLiveAreaRoomItem| {
             let cover = first_non_empty_image([r.cover, r.user_cover, r.system_cover, r.keyframe]);
@@ -6294,7 +6454,7 @@ impl BilibiliClient {
             .query(&[
                 ("platform", "web".to_owned()),
                 ("parent_area_id", parent_area_id.to_string()),
-                ("area_id", "0".to_owned()),
+                ("area_id", effective_area_id.to_string()),
                 ("page", page.to_string()),
                 ("page_size", "20".to_owned()),
                 ("sort_type", "online".to_owned()),
@@ -6302,9 +6462,9 @@ impl BilibiliClient {
             .send()
             .await;
 
-        // STRICT HONESTY RULE: when a specific parent_area_id > 0 is requested,
+        // STRICT HONESTY RULE: when a specific parent_area_id > 0 or area_id > 0 is requested,
         // NEVER silently fall back to site-wide `getMoreRecList`!
-        if parent_area_id > 0 {
+        if parent_area_id > 0 || effective_area_id > 0 {
             let resp = primary?.error_for_status()?;
             let parsed: ApiResponse<RawLiveAreaRoomListData> = resp.json().await?;
             let data = parsed.optional_data()?.unwrap_or_default();
@@ -7669,6 +7829,22 @@ struct ViewData {
     redirect_url: String,
     #[serde(default)]
     is_upower_exclusive: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    staff: Vec<RawViewStaffMember>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawViewStaffMember {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    mid: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    face: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    follower: u64,
 }
 
 #[derive(Deserialize)]
@@ -8730,6 +8906,8 @@ struct SearchUsersData {
     num_pages: u64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     result: Vec<SearchUserRaw>,
+    #[serde(default)]
+    v_voucher: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -11886,6 +12064,22 @@ struct RawPgcSeason {
     episodes: Vec<RawPgcEpisode>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     section: Vec<RawPgcSection>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    seasons: Vec<RawPgcRelatedSeason>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawPgcRelatedSeason {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    season_id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    season_title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    badge: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    cover: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -12714,6 +12908,20 @@ struct RawLiveParentAreaItem {
     id: u64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    list: Vec<RawLiveSubAreaItem>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLiveSubAreaItem {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    id: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    parent_id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+    #[serde(default, deserialize_with = "deserialize_i32_lenient")]
+    hot_status: i32,
 }
 
 #[derive(Default, Deserialize)]

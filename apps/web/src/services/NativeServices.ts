@@ -50,6 +50,7 @@ import type {
   PgcTimelineTypeDto,
   RelationTagDto,
   PgcMetaDto,
+  PgcSeasonRefDto,
   ResolvedShortLinkDto,
   SearchLiveRoomDto,
   SearchPgcItemDto,
@@ -66,6 +67,7 @@ import type {
   VideoChapterDto,
   VideoDetailDto,
   VideoShotDataDto,
+  VideoStaffMemberDto,
   VideoTagDto,
   VideoSeasonDto,
   VideoSummaryDto,
@@ -103,6 +105,7 @@ import {
   type PreferredAudioQuality,
   type PreferredVideoQuality,
   type PgcMeta,
+  type PgcSeasonRef,
   type PlayerSession,
   type ResolvedShortLink,
   type SearchDuration,
@@ -114,6 +117,8 @@ import {
   type SearchPgcType,
   type SearchOrder,
   type SearchPubtimeRange,
+  type SearchUserOrder,
+  type SearchUserType,
   type SearchResultModel,
   type SearchUserItem,
   type SearchUsersPageModel,
@@ -130,6 +135,7 @@ import {
   type VideoInteractResult,
   type VideoSeason,
   type VideoShotData,
+  type VideoStaffMember,
   type VideoTag,
 } from '@/types/app'
 import type {
@@ -317,6 +323,28 @@ function mapPgcMeta(dto: PgcMetaDto): PgcMeta {
     ...(dto.lastTimeMs !== undefined ? { lastTimeMs: typeof dto.lastTimeMs === 'number' && dto.lastTimeMs > 0 ? dto.lastTimeMs : null } : {}),
     ...(dto.lastFinished !== undefined ? { lastFinished: Boolean(dto.lastFinished) } : {}),
     ...(dto.followStatus !== undefined ? { followStatus: dto.followStatus === 1 || dto.followStatus === 2 || dto.followStatus === 3 ? dto.followStatus : null } : {}),
+    ...(Array.isArray(dto.seasons)
+      ? {
+          seasons: dto.seasons
+            .filter((item): item is PgcSeasonRefDto => Boolean(item && Number(item.seasonId) > 0))
+            .map((item): PgcSeasonRef => ({
+              seasonId: Number(item.seasonId),
+              seasonTitle: item.seasonTitle ?? '',
+              badge: item.badge ?? '',
+              coverUrl: item.coverUrl ?? '',
+            })),
+        }
+      : {}),
+  }
+}
+
+function mapVideoStaffMember(dto: VideoStaffMemberDto): VideoStaffMember {
+  return {
+    mid: String(dto.mid ?? ''),
+    title: dto.title ?? '',
+    name: dto.name ?? '',
+    avatarUrl: dto.avatarUrl ?? '',
+    follower: Math.max(0, Number(dto.follower) || 0),
   }
 }
 
@@ -330,6 +358,7 @@ function mapDetail(dto: VideoDetailDto): VideoDetailModel {
   if (dto.relation !== undefined) detail.relation = dto.relation ? { ...dto.relation } : null
   if (dto.season !== undefined) detail.season = dto.season ? mapSeason(dto.season) : null
   if (dto.pgc !== undefined) detail.pgc = dto.pgc ? mapPgcMeta(dto.pgc) : null
+  if (Array.isArray(dto.staff)) detail.staff = dto.staff.map(mapVideoStaffMember)
   return detail
 }
 
@@ -739,9 +768,18 @@ function mapSearchLiveRoom(dto: SearchLiveRoomDto): SearchLiveRoomItem {
 }
 
 function mapLiveParentArea(dto: LiveParentAreaDto): LiveParentArea {
+  const parentId = Number(dto.id) || 0
   return {
-    id: Number(dto.id) || 0,
+    id: parentId,
     name: dto.name ?? '',
+    subAreas: (dto.subAreas ?? [])
+      .filter((sub) => Number(sub.id) > 0 && Boolean(sub.name?.trim()))
+      .map((sub) => ({
+        id: Number(sub.id) || 0,
+        parentId: Number(sub.parentId) || parentId,
+        name: sub.name.trim(),
+        hot: Boolean(sub.hot),
+      })),
   }
 }
 
@@ -1685,13 +1723,15 @@ export class NativeServices {
         const dto = await this.#transport.request('live.areas', {})
         return (dto.items ?? []).map(mapLiveParentArea)
       }),
-    popular: (input: number | { page?: number; parentAreaId?: number } = 1): Promise<LiveRoomsPage> => {
+    popular: (input: number | { page?: number; parentAreaId?: number; areaId?: number } = 1): Promise<LiveRoomsPage> => {
       const page = typeof input === 'number' ? input : (input?.page ?? 1)
       const parentAreaId = typeof input === 'number' ? undefined : input?.parentAreaId
+      const areaId = typeof input === 'number' ? undefined : input?.areaId
       return this.#call(async () => {
         const dto = await this.#transport.request('live.popular', {
           page,
           ...(parentAreaId !== undefined ? { parentAreaId } : {}),
+          ...(areaId !== undefined && areaId > 0 ? { areaId } : {}),
         })
         return {
           items: (dto.items ?? []).map(mapLiveRoomSummary),
@@ -1789,12 +1829,20 @@ export class NativeServices {
           ? { pubtimeRange: input.pubtimeRange }
           : {}),
       }))),
-    searchUsers: (input: { keyword: string; cursor?: string; page?: number }): Promise<SearchUsersPageModel> =>
+    searchUsers: (input: {
+      keyword: string
+      cursor?: string
+      page?: number
+      order?: SearchUserOrder
+      userType?: SearchUserType
+    }): Promise<SearchUsersPageModel> =>
       this.#call(async () => {
         const dto = await this.#transport.request('search.users', {
           query: input.keyword,
           ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
           ...(input.page !== undefined ? { page: input.page } : {}),
+          ...(input.order !== undefined && input.order !== 'default' ? { order: input.order } : {}),
+          ...(input.userType !== undefined && input.userType > 0 ? { userType: input.userType } : {}),
         })
         return {
           items: dto.items.map(mapSearchUser),

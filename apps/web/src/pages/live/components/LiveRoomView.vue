@@ -475,7 +475,7 @@ function chooseQuality(qn: number) {
   <section class="live-room-page" :class="{ 'is-fullscreen': model.fullscreen }" aria-label="直播间">
     <div v-if="!model.fullscreen" class="room-topbar">
       <UiIconButton class="icon-button room-back-btn" aria-label="返回" @click="emit('back')">
-        <ArrowLeft />
+        <ArrowLeft aria-hidden="true" />
       </UiIconButton>
       <span class="room-topbar-title">{{ model.detail?.title || `直播间 ${model.roomId}` }}</span>
       <button
@@ -677,7 +677,7 @@ function chooseQuality(qn: number) {
                   >
                     {{ model.currentLineLabel }}
                   </button>
-                  <div v-if="lineMenuOpen" class="quality-menu line-menu" role="menu" data-testid="live-line-menu">
+                  <div v-if="lineMenuOpen" class="quality-menu line-menu" role="menu" data-scroll-surface="y" data-testid="live-line-menu">
                     <button
                       v-for="line in model.lines"
                       :key="line.sourceId"
@@ -704,7 +704,7 @@ function chooseQuality(qn: number) {
                   >
                     {{ currentQualityLabel() }}
                   </button>
-                  <div v-if="qualityMenuOpen" class="quality-menu" role="menu">
+                  <div v-if="qualityMenuOpen" class="quality-menu" role="menu" data-scroll-surface="y">
                     <button
                       v-for="opt in model.acceptQn"
                       :key="opt.qn"
@@ -842,6 +842,7 @@ function chooseQuality(qn: number) {
           <div
             ref="chatListRef"
             class="chat-list"
+            data-scroll-surface="y"
             data-testid="live-chat-list"
             @scroll.passive="onChatScroll"
           >
@@ -951,7 +952,7 @@ function chooseQuality(qn: number) {
   height: 100dvh;
   max-height: 100dvh;
   grid-template-rows: minmax(0, 1fr);
-  overflow: hidden;
+  overflow: clip;
   background: #000000;
   gap: 0;
 }
@@ -965,7 +966,7 @@ function chooseQuality(qn: number) {
   height: 100%;
   max-height: 100%;
   min-height: 0;
-  overflow: hidden;
+  overflow: clip;
   padding: 0;
 }
 
@@ -975,7 +976,7 @@ function chooseQuality(qn: number) {
   height: 100%;
   max-height: 100%;
   min-height: 0;
-  overflow: hidden;
+  overflow: clip;
   gap: 0;
 }
 
@@ -987,7 +988,7 @@ function chooseQuality(qn: number) {
   max-height: 100%;
   min-height: 0;
   aspect-ratio: auto;
-  overflow: hidden;
+  overflow: clip;
   border: 0;
   border-radius: 0;
   box-shadow: none;
@@ -1012,6 +1013,14 @@ function chooseQuality(qn: number) {
 .room-back-btn {
   flex-shrink: 0;
   margin-left: -0.35rem;
+  color: var(--ink);
+}
+
+.room-back-btn :deep(svg) {
+  display: block;
+  width: 1.125rem;
+  height: 1.125rem;
+  flex-shrink: 0;
 }
 
 .room-topbar-title {
@@ -1113,7 +1122,7 @@ function chooseQuality(qn: number) {
   background: #0B0C0F;
   border-radius: var(--radius-md, 12px);
   box-shadow: 0 0 0 1px var(--border-inner);
-  overflow: hidden;
+  overflow: clip;
 }
 
 .stage-box.gestures-active {
@@ -1504,6 +1513,7 @@ function chooseQuality(qn: number) {
   min-width: 6rem;
   max-height: min(14rem, 48dvh);
   overflow-y: auto;
+  overflow-x: clip;
   overscroll-behavior: contain;
   padding: 0.25rem;
   border: 1px solid rgba(255, 255, 255, 0.13);
@@ -1649,7 +1659,7 @@ function chooseQuality(qn: number) {
   border-radius: var(--radius-lg, 16px);
   background: var(--surface-1);
   box-shadow: var(--shadow-sm);
-  overflow: hidden;
+  overflow: clip;
   min-width: 0;
 }
 
@@ -1707,6 +1717,7 @@ function chooseQuality(qn: number) {
 
 .chat-list {
   overflow-y: auto;
+  overflow-x: clip;
   overscroll-behavior: contain;
   padding: 0.75rem 1rem;
   display: flex;
@@ -2040,6 +2051,22 @@ function chooseQuality(qn: number) {
 }
 
 @media (max-width: 999px) {
+  .room-topbar {
+    position: sticky;
+    top: 0;
+    z-index: var(--z-page-chrome, 25);
+    height: 2.5rem;
+    min-height: 2.5rem;
+    background: var(--bg-canvas, var(--surface));
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .room-back-btn {
+    width: 2.5rem;
+    height: 2.5rem;
+    min-height: 2.5rem;
+  }
+
   .room-layout {
     grid-template-columns: minmax(0, 1fr);
     gap: 0.875rem;
@@ -2047,8 +2074,8 @@ function chooseQuality(qn: number) {
 
   .stage-box {
     position: sticky;
-    top: 0;
-    z-index: 10;
+    top: 2.5rem;
+    z-index: var(--z-sticky-media, 10);
     max-height: 44svh;
     border-radius: 0;
     box-shadow: none;
@@ -2069,13 +2096,26 @@ function chooseQuality(qn: number) {
   }
 }
 
+@media (max-width: 750px) {
+  .room-topbar {
+    width: calc(100% + 2.5rem);
+    margin-inline: -1.25rem;
+    padding-inline: 1.25rem;
+  }
+
+  .live-room-page:not(.is-fullscreen) .stage-box {
+    width: calc(100% + 2.5rem);
+    margin-inline: -1.25rem;
+  }
+}
+
 @media (max-width: 600px), (pointer: coarse) {
   .volume-slider {
     display: none;
   }
 
   .room-followed-btn {
-    min-height: 2.75rem;
+    min-height: 2.25rem;
     padding: 0 0.65rem;
     font-size: 0.78rem;
   }
@@ -2100,6 +2140,17 @@ function chooseQuality(qn: number) {
 }
 
 @media (max-width: 480px) {
+  .room-topbar {
+    width: calc(100% + 1.75rem);
+    margin-inline: -0.875rem;
+    padding-inline: 0.875rem;
+  }
+
+  .live-room-page:not(.is-fullscreen) .stage-box {
+    width: calc(100% + 1.75rem);
+    margin-inline: -0.875rem;
+  }
+
   .volume-slider {
     display: none;
   }

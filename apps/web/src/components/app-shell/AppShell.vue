@@ -4,6 +4,7 @@ import { Bell, Bookmark, Clock, Download, Flame, Home, LayoutGrid, Play, Radio, 
 import { RouterLink, useRoute } from 'vue-router'
 import { useSettingsStore } from '@/stores/settings'
 import type { MobileNavPosition } from '@/types/app'
+import { scrollElementWithinContainer } from '@/utils/scrollSurface'
 
 const props = withDefaults(defineProps<{
   hasPlayer?: boolean
@@ -200,7 +201,7 @@ watch(
     const el = topNavRef.value
     if (el && el.scrollWidth > el.clientWidth + 2) {
       const activeLink = el.querySelector<HTMLElement>('a.router-link-active')
-      activeLink?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' })
+      scrollElementWithinContainer(activeLink, el, { inline: 'nearest' })
     }
     updateTopNavOverflow()
   },
@@ -312,6 +313,7 @@ function onFollowingClick() {
             'is-overflow-right': topNavOverflowRight,
           }"
           aria-label="主导航"
+          data-scroll-surface="x"
           @scroll.passive="updateTopNavOverflow"
           @wheel="onTopNavWheel"
         >
@@ -584,7 +586,7 @@ function onFollowingClick() {
   --mini-player-safe-bottom: env(safe-area-inset-bottom, 0px);
   --bottom-chrome-offset: calc(var(--bottom-nav-offset) + var(--mini-player-offset));
   height: 100svh;
-  overflow: hidden;
+  overflow: clip;
   background: var(--bg-canvas, var(--surface));
 }
 .shell.has-mini-player {
@@ -669,6 +671,7 @@ function onFollowingClick() {
   background: var(--surface-2, var(--soft));
   border: 1px solid var(--border-subtle, var(--line));
   overflow-x: auto;
+  overflow-y: clip;
   scroll-padding-inline: 1rem;
   scrollbar-width: none;
 }

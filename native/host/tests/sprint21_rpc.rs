@@ -107,7 +107,9 @@ impl SourceAdapter for Sprint21MockSource {
                 last_time_ms: Some(125_000),
                 last_finished: false,
                 follow_status: Some(2),
+                seasons: Vec::new(),
             }),
+            staff: Vec::new(),
         })
     }
     async fn playable(

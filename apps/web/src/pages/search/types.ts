@@ -1,4 +1,4 @@
-import type { SearchDuration, SearchOrder, SearchPubtimeRange, SearchTab, SearchTid } from '@/types/app'
+import type { SearchDuration, SearchOrder, SearchPubtimeRange, SearchTab, SearchTid, SearchUserOrder, SearchUserType } from '@/types/app'
 import type { HotSearchItem } from '@/types/history'
 import type {
   ParsedBilibiliLiveInput,
@@ -95,6 +95,9 @@ export interface SearchPageViewModel {
   liveHasMore: boolean
   liveErrorCode: string | null
   liveCanRetry: boolean
+  userOrder: SearchUserOrder
+  userType: SearchUserType
+  hasActiveUserFilters: boolean
   userStatus: 'idle' | 'loading' | 'ready' | 'empty' | 'error'
   users: SearchUserView[]
   userTotalLabel: string

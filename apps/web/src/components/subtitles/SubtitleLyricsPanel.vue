@@ -891,7 +891,7 @@ onBeforeUnmount(() => {
     aria-label="字幕"
   >
     <header v-if="effectiveTracks.length > 0" class="lyrics-header">
-      <div class="track-tabs" role="tablist" aria-label="选择字幕轨道">
+      <div class="track-tabs" role="tablist" aria-label="选择字幕轨道" data-scroll-surface="x">
         <button
           type="button"
           role="tab"
@@ -1133,6 +1133,7 @@ onBeforeUnmount(() => {
         class="lyrics-list"
         role="list"
         aria-label="字幕列表"
+        data-scroll-surface="y"
         @scroll.passive="handleListScroll"
         @wheel.passive="markManualScroll"
         @touchstart.passive="markManualScroll"
@@ -1233,6 +1234,7 @@ onBeforeUnmount(() => {
   gap: .3rem;
   min-width: 0;
   overflow-x: auto;
+  overflow-y: clip;
   scrollbar-width: none;
 }
 
@@ -1621,6 +1623,7 @@ onBeforeUnmount(() => {
   gap: .2rem;
   max-height: min(28rem, calc(100svh - 14rem));
   overflow-y: auto;
+  overflow-x: clip;
   overscroll-behavior: contain;
   position: relative;
   padding-bottom: 2.75rem;

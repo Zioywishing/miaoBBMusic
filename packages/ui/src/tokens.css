@@ -90,6 +90,10 @@
   --motion-duration: 0.16s;
   --motion-easing: cubic-bezier(0.2, 0.8, 0.2, 1);
   --motion-loading-duration: calc(var(--motion-duration) * 6);
+
+  /* ── Semantic Layering Scale ──────────────────────────────────────── */
+  --z-sticky-media: 10;
+  --z-page-chrome: 25;
 }
 
 :root[data-appearance="dark"] {

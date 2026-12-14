@@ -129,6 +129,7 @@ impl SourceAdapter for Sprint18MockSource {
             relation: None,
             season: None,
             pgc: None,
+            staff: Vec::new(),
         })
     }
 

@@ -7,7 +7,7 @@ export const PAGE_SCROLLER_KEY: InjectionKey<Ref<HTMLElement | undefined>> = Sym
 import { onActivated, provide, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 
-withDefaults(defineProps<{ immersive?: boolean; wide?: boolean; watchPage?: boolean; ready?: boolean }>(), { ready: true })
+withDefaults(defineProps<{ immersive?: boolean; wide?: boolean; watchPage?: boolean; stickyTop?: boolean; ready?: boolean }>(), { ready: true })
 const route = useRoute()
 const path = route.path
 const depth = route.meta.motionDepth ?? 0
@@ -34,7 +34,8 @@ onActivated(() => {
   <div
     ref="scroller"
     class="page-frame"
-    :class="{ 'is-immersive': immersive, 'is-wide': wide, 'is-watch-page': watchPage }"
+    :class="{ 'is-immersive': immersive, 'is-wide': wide, 'is-watch-page': watchPage, 'is-sticky-top': stickyTop }"
+    :data-scroll-surface="immersive || watchPage ? undefined : 'y'"
     :data-page-ready="ready"
     :data-page-path="path"
     :data-page-depth="depth"
@@ -50,7 +51,8 @@ onActivated(() => {
 .page-frame {
   position: absolute;
   inset: 0;
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: clip;
   overscroll-behavior: contain;
   overscroll-behavior-y: contain;
   scrollbar-gutter: stable both-edges;
@@ -70,12 +72,28 @@ onActivated(() => {
   width: min(100%, 78rem);
 }
 
+.page-frame.is-watch-page {
+  overflow: clip;
+  scrollbar-gutter: auto;
+  padding: 0.75rem 2rem calc(0.75rem + var(--bottom-chrome-offset, var(--mini-player-offset, 0px)));
+  scroll-padding-bottom: 0;
+}
+
+.page-frame.is-watch-page > .page-body {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: clip;
+  overflow-clip-margin: 10px;
+}
+
 .page-frame.is-immersive {
   position: fixed;
   inset: 0;
   padding: 0;
   scroll-padding-bottom: 0;
-  overflow: hidden;
+  overflow: clip;
   scrollbar-gutter: auto;
   background: transparent;
 }
@@ -97,10 +115,29 @@ onActivated(() => {
   }
 }
 
+@media (max-width: 999px) {
+  .page-frame.is-watch-page {
+    padding-top: 0.35rem;
+  }
+  .page-frame.is-sticky-top {
+    padding-top: 0;
+  }
+}
+
 @media (max-width: 750px) {
   .page-frame {
     padding: 1rem 1.25rem calc(2rem + var(--bottom-chrome-offset, var(--mini-player-offset, 0px)));
     --page-height: calc(100svh - var(--bar-height) - 3rem);
+  }
+  .page-frame.is-sticky-top {
+    padding-top: 0;
+  }
+  .page-frame.is-watch-page {
+    padding: 0.35rem 1.25rem var(--bottom-chrome-offset, var(--mini-player-offset, 0px));
+  }
+  .page-frame.is-watch-page > .page-body {
+    overflow-x: visible;
+    overflow-y: clip;
   }
   .page-frame.is-immersive {
     padding: 0;
@@ -111,14 +148,14 @@ onActivated(() => {
   .page-frame {
     padding: 0.75rem 0.875rem calc(2rem + var(--bottom-chrome-offset, var(--mini-player-offset, 0px)));
   }
+  .page-frame.is-sticky-top {
+    padding-top: 0;
+  }
+  .page-frame.is-watch-page {
+    padding: 0.25rem 0.875rem var(--bottom-chrome-offset, var(--mini-player-offset, 0px));
+  }
   .page-frame.is-immersive {
     padding: 0;
-  }
-}
-
-@media (max-width: 999px) {
-  .page-frame.is-watch-page {
-    padding-top: 0;
   }
 }
 </style>

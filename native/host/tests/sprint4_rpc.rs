@@ -140,6 +140,7 @@ impl SourceAdapter for Sprint4MockSource {
                 duration_ms: 200_000,
             }],
             pgc: None,
+            staff: Vec::new(),
         })
     }
 

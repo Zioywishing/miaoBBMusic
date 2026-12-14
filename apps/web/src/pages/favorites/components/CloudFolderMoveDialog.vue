@@ -61,6 +61,7 @@ const isPending = computed(() => props.dialog.pendingTargetId !== null)
           class="target-folder-list"
           role="list"
           aria-label="选择目标收藏夹"
+          data-scroll-surface="y"
           data-testid="cloud-move-target-list"
         >
           <button
@@ -133,6 +134,7 @@ const isPending = computed(() => props.dialog.pendingTargetId !== null)
   gap: 0.25rem;
   max-height: min(20rem, 48dvh);
   overflow-y: auto;
+  overflow-x: clip;
   overscroll-behavior: contain;
   padding: 0.15rem 0;
   min-width: 0;

@@ -31,6 +31,11 @@ import {
   UiSkeleton,
 } from '@/components/ui'
 import { useServices } from '@/services/context'
+import {
+  findClosestScrollSurface,
+  scrollElementIntoClosestSurface,
+  scrollElementWithinContainer,
+} from '@/utils/scrollSurface'
 import { useAuthStore } from '@/stores/auth'
 import { useBlocklistStore } from '@/stores/blocklist'
 import { buildCommentCacheKey, type SubRepliesState, useCommentsStore } from '@/stores/comments'
@@ -458,16 +463,7 @@ function resetLocatedState() {
 }
 
 function findScrollContainer(el: HTMLElement | null): HTMLElement | null {
-  if (!el || typeof window === 'undefined' || typeof getComputedStyle !== 'function') return null
-  let parent = el.parentElement
-  while (parent && parent !== document.body && parent !== document.documentElement) {
-    const overflowY = getComputedStyle(parent).overflowY
-    if ((overflowY === 'auto' || overflowY === 'scroll') && parent.clientHeight > 0) {
-      return parent
-    }
-    parent = parent.parentElement
-  }
-  return null
+  return findClosestScrollSurface(el, 'y')
 }
 
 function getVisibleVerticalBounds(container: HTMLElement | null): { top: number; bottom: number } {
@@ -515,42 +511,30 @@ function isElementVisibleInBounds(el: HTMLElement, bounds: { top: number; bottom
 }
 
 function scrollElementNearest(el: HTMLElement, container?: HTMLElement | null, bounds?: { top: number; bottom: number }) {
-  const reduced =
-    typeof window !== 'undefined' &&
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  const behavior: ScrollBehavior = reduced ? 'auto' : 'smooth'
-  if (container && bounds && typeof container.scrollTo === 'function' && typeof el.getBoundingClientRect === 'function') {
-    const rect = el.getBoundingClientRect()
-    if (rect.height > 0) {
-      let nextTop: number | null = null
-      if (rect.top < bounds.top) {
-        nextTop = Math.max(0, container.scrollTop + (rect.top - bounds.top))
-      } else if (rect.bottom > bounds.bottom) {
-        const revealBottomDelta = rect.bottom - (bounds.bottom - 8)
-        const maxSafeDelta = Math.max(0, rect.top - bounds.top)
-        const delta = Math.min(revealBottomDelta, maxSafeDelta)
-        if (delta > 0) {
-          nextTop = Math.max(0, container.scrollTop + delta)
-        }
-      }
-      if (nextTop !== null) {
-        try {
-          container.scrollTo({ top: nextTop, behavior })
-          return
-        } catch {
-          container.scrollTop = nextTop
-          return
-        }
-      }
-    }
+  const targetContainer = container ?? findScrollContainer(el)
+  if (targetContainer) {
+    const cRect =
+      typeof targetContainer.getBoundingClientRect === 'function'
+        ? targetContainer.getBoundingClientRect()
+        : null
+    const extraTop =
+      bounds && cRect ? Math.max(0, bounds.top - Math.max(0, cRect.top)) : 0
+    const extraBottom =
+      bounds && cRect ? Math.max(0, cRect.bottom - bounds.bottom) : 0
+    scrollElementWithinContainer(el, targetContainer, {
+      block: 'nearest',
+      paddingTop: extraTop + 8,
+      paddingBottom: extraBottom + 8,
+      behavior: 'smooth',
+    })
+    return
   }
-  if (typeof el.scrollIntoView !== 'function') return
-  try {
-    el.scrollIntoView({ behavior, block: 'nearest' })
-  } catch {
-    el.scrollIntoView({ block: 'nearest' })
-  }
+  scrollElementIntoClosestSurface(el, {
+    block: 'nearest',
+    paddingTop: 8,
+    paddingBottom: 8,
+    behavior: 'smooth',
+  })
 }
 
 function triggerHighlightAndScroll(rpid: number, mode: 'inline' | 'located' = 'inline') {
@@ -582,7 +566,7 @@ function triggerHighlightAndScroll(rpid: number, mode: 'inline' | 'located' = 'i
           return
         }
       }
-      scrollElementNearest(targetEl ?? cardEl)
+      scrollElementNearest(targetEl ?? cardEl, container, bounds)
       return
     }
 
@@ -590,7 +574,7 @@ function triggerHighlightAndScroll(rpid: number, mode: 'inline' | 'located' = 'i
     const container = findScrollContainer(targetEl)
     const bounds = getVisibleVerticalBounds(container)
     if (isElementVisibleInBounds(targetEl, bounds)) return
-    scrollElementNearest(targetEl)
+    scrollElementNearest(targetEl, container, bounds)
   })
   focusHighlightTimer = setTimeout(() => {
     activeHighlightRpid.value = null
@@ -1228,6 +1212,7 @@ onBeforeUnmount(() => {
         ref="composerRef"
         v-model="draft"
         class="composer-input"
+        data-scroll-surface="y"
         rows="1"
         placeholder="发一条友善的评论..."
         aria-label="发表评论"
@@ -1498,7 +1483,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md, 12px);
   box-shadow: var(--shadow-sm);
-  overflow: hidden;
+  overflow: clip;
 }
 
 .located-comment-head {
@@ -1517,7 +1502,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 0.35rem;
   min-width: 0;
-  overflow: hidden;
+  overflow: clip;
 }
 
 .located-icon {
@@ -1756,6 +1741,7 @@ onBeforeUnmount(() => {
   line-height: 1.4;
   resize: none;
   overflow-y: auto;
+  overflow-x: clip;
 }
 
 .composer.is-expanded .composer-input {
@@ -1794,7 +1780,7 @@ onBeforeUnmount(() => {
 
 .emoji-popover :deep(.ui-popover-content) {
   padding: .25rem;
-  overflow: hidden;
+  overflow: clip;
   max-width: calc(100vw - 16px);
 }
 

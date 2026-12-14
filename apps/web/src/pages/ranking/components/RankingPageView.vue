@@ -139,6 +139,7 @@ function onSelectWeeklyIssue(raw: string | number) {
           class="board-strip"
           role="tablist"
           aria-label="排行榜分区"
+          data-scroll-surface="x"
           data-testid="ranking-board-strip"
           data-no-pull-refresh
         >
@@ -295,6 +296,7 @@ function onSelectWeeklyIssue(raw: string | number) {
   max-width: 100%;
   padding-right: 1.75rem;
   overflow-x: auto;
+  overflow-y: clip;
   overscroll-behavior-x: contain;
   scrollbar-width: none;
   white-space: nowrap;
@@ -392,6 +394,7 @@ function onSelectWeeklyIssue(raw: string | number) {
 .weekly-issue-select :deep(.ui-select-menu) {
   max-height: min(20rem, 50dvh);
   overflow-y: auto;
+  overflow-x: clip;
 }
 .weekly-issue-select :deep(.ui-select-option) {
   white-space: normal;

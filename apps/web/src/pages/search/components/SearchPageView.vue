@@ -8,7 +8,7 @@ import SearchLiveCard from '@/pages/search/components/SearchLiveCard.vue'
 import SearchPgcCard from '@/pages/search/components/SearchPgcCard.vue'
 import SearchUserCard from '@/pages/search/components/SearchUserCard.vue'
 import type { SearchPageViewModel } from '@/pages/search/types'
-import { SEARCH_VIDEO_TIDS, type SearchDuration, type SearchOrder, type SearchPubtimeRange, type SearchTab, type SearchTid } from '@/types/app'
+import { SEARCH_VIDEO_TIDS, type SearchDuration, type SearchOrder, type SearchPubtimeRange, type SearchTab, type SearchTid, type SearchUserOrder, type SearchUserType } from '@/types/app'
 import { parseBilibiliLiveInput, parseBilibiliShortLinkInput } from '@/utils/bilibiliUrl'
 
 const SEARCH_TABS = [
@@ -42,6 +42,18 @@ const PUBTIME_OPTIONS: ReadonlyArray<{ value: SearchPubtimeRange; label: string 
   { value: '180d', label: '半年内' },
 ]
 
+const USER_ORDER_OPTIONS: ReadonlyArray<{ value: SearchUserOrder; label: string }> = [
+  { value: 'default', label: '默认排序' },
+  { value: 'fans', label: '粉丝数最多' },
+  { value: 'level', label: '等级最高' },
+]
+
+const BASE_USER_TYPE_OPTIONS: ReadonlyArray<{ value: SearchUserType; label: string }> = [
+  { value: 0, label: '全部' },
+  { value: 1, label: 'UP 主' },
+  { value: 3, label: '认证用户' },
+]
+
 const props = defineProps<{
   model: SearchPageViewModel
   loadMoreHandler?: () => Promise<void> | void
@@ -57,6 +69,9 @@ const emit = defineEmits<{
   pubtimeChange: [range: SearchPubtimeRange]
   tidChange: [tid: SearchTid]
   resetFilters: []
+  userOrderChange: [order: SearchUserOrder]
+  userTypeChange: [userType: SearchUserType]
+  resetUserFilters: []
   openVideo: [videoId: string]
   openPgc: [seasonId: number]
   openLiveRoom: [roomId: number]
@@ -85,45 +100,72 @@ const activeStatus = computed(() => {
 })
 
 const isIdle = computed(() => activeStatus.value === 'idle')
-const PUBTIME_FADE_GUARD_PX = 24
+const userTypeOptions = computed<ReadonlyArray<{ value: SearchUserType; label: string }>>(() =>
+  props.model.userType === 2
+    ? [
+        BASE_USER_TYPE_OPTIONS[0]!,
+        BASE_USER_TYPE_OPTIONS[1]!,
+        { value: 2, label: '普通用户' },
+        BASE_USER_TYPE_OPTIONS[2]!,
+      ]
+    : BASE_USER_TYPE_OPTIONS,
+)
+
+const RAIL_FADE_GUARD_PX = 24
 const pubtimeRailRef = ref<HTMLElement | null>(null)
+const userOrderRailRef = ref<HTMLElement | null>(null)
+const userTypeRailRef = ref<HTMLElement | null>(null)
+
+function scrollActiveRailPillIntoView(rail: HTMLElement | null, isDefault: boolean) {
+  if (!rail) return
+  if (isDefault) {
+    if (rail.scrollLeft > 0) {
+      rail.scrollLeft = 0
+    }
+    return
+  }
+  const activePill = rail.querySelector<HTMLElement>('.filter-pill.active')
+  if (!activePill) return
+  const maxScroll = Math.max(0, rail.scrollWidth - rail.clientWidth)
+  if (maxScroll <= 0) return
+
+  const railRect = rail.getBoundingClientRect()
+  const pillRect = activePill.getBoundingClientRect()
+  const hasLayoutRects = pillRect.width > 0 && railRect.width > 0
+  const pillLeft = hasLayoutRects
+    ? pillRect.left - railRect.left + rail.scrollLeft
+    : activePill.offsetLeft
+  const pillWidth = hasLayoutRects ? pillRect.width : activePill.offsetWidth
+  if (pillWidth <= 0) return
+  const pillRight = pillLeft + pillWidth
+
+  // Center active pill horizontally and guarantee >= 24px clearance from the right fade mask
+  // using direct rail.scrollLeft mutation (zero vertical viewport jump).
+  const centeredLeft = pillLeft - (rail.clientWidth - pillWidth) / 2
+  const minLeftForRightFade = pillRight + RAIL_FADE_GUARD_PX - rail.clientWidth
+  const desiredLeft = Math.min(pillLeft, Math.max(centeredLeft, minLeftForRightFade))
+  rail.scrollLeft = Math.round(Math.max(0, Math.min(maxScroll, desiredLeft)))
+}
 
 function scrollActivePubtimeIntoView() {
   void nextTick(() => {
-    const rail = pubtimeRailRef.value
-    if (!rail) return
-    if (props.model.pubtimeRange === 'all') {
-      if (rail.scrollLeft > 0) {
-        rail.scrollLeft = 0
-      }
-      return
-    }
-    const activePill = rail.querySelector<HTMLElement>('.filter-pill.active')
-    if (!activePill) return
-    const maxScroll = Math.max(0, rail.scrollWidth - rail.clientWidth)
-    if (maxScroll <= 0) return
+    scrollActiveRailPillIntoView(pubtimeRailRef.value, props.model.pubtimeRange === 'all')
+  })
+}
 
-    const railRect = rail.getBoundingClientRect()
-    const pillRect = activePill.getBoundingClientRect()
-    const hasLayoutRects = pillRect.width > 0 && railRect.width > 0
-    const pillLeft = hasLayoutRects
-      ? pillRect.left - railRect.left + rail.scrollLeft
-      : activePill.offsetLeft
-    const pillWidth = hasLayoutRects ? pillRect.width : activePill.offsetWidth
-    if (pillWidth <= 0) return
-    const pillRight = pillLeft + pillWidth
-
-    // Center active pill horizontally and guarantee >= 24px clearance from the right fade mask
-    // using direct rail.scrollLeft mutation (zero vertical viewport jump).
-    const centeredLeft = pillLeft - (rail.clientWidth - pillWidth) / 2
-    const minLeftForRightFade = pillRight + PUBTIME_FADE_GUARD_PX - rail.clientWidth
-    const desiredLeft = Math.min(pillLeft, Math.max(centeredLeft, minLeftForRightFade))
-    rail.scrollLeft = Math.round(Math.max(0, Math.min(maxScroll, desiredLeft)))
+function scrollActiveUserPillsIntoView() {
+  void nextTick(() => {
+    scrollActiveRailPillIntoView(userOrderRailRef.value, props.model.userOrder === 'default')
+    scrollActiveRailPillIntoView(userTypeRailRef.value, props.model.userType === 0)
   })
 }
 
 onMounted(() => {
-  scrollActivePubtimeIntoView()
+  if (!isIdle.value && props.model.activeTab === 'video') {
+    scrollActivePubtimeIntoView()
+  } else if (!isIdle.value && props.model.activeTab === 'user') {
+    scrollActiveUserPillsIntoView()
+  }
 })
 
 watch(
@@ -131,6 +173,20 @@ watch(
   ([, tab, idle]) => {
     if (!idle && tab === 'video') {
       scrollActivePubtimeIntoView()
+    }
+  },
+)
+
+watch(
+  [
+    () => props.model.userOrder,
+    () => props.model.userType,
+    () => props.model.activeTab,
+    () => isIdle.value,
+  ] as const,
+  ([, , tab, idle]) => {
+    if (!idle && tab === 'user') {
+      scrollActiveUserPillsIntoView()
     }
   },
 )
@@ -384,7 +440,7 @@ function onKeydown(event: KeyboardEvent) {
       <div class="filter-panel" aria-label="视频筛选">
         <div class="filter-row">
           <span class="filter-label">排序</span>
-          <div class="filter-pills" role="group" aria-label="视频排序">
+          <div class="filter-pills" role="group" aria-label="视频排序" data-scroll-surface="x">
             <button
               v-for="item in SORT_OPTIONS"
               :key="item.value"
@@ -398,7 +454,7 @@ function onKeydown(event: KeyboardEvent) {
         </div>
         <div class="filter-row">
           <span class="filter-label">时长</span>
-          <div class="filter-pills" role="group" aria-label="视频时长">
+          <div class="filter-pills" role="group" aria-label="视频时长" data-scroll-surface="x">
             <button
               v-for="item in DURATION_OPTIONS"
               :key="item.value"
@@ -417,6 +473,7 @@ function onKeydown(event: KeyboardEvent) {
             class="filter-pills pubtime-pills"
             role="group"
             aria-label="发布时间"
+            data-scroll-surface="x"
             data-testid="search-pubtime-rail"
             data-no-pull-refresh="true"
           >
@@ -439,6 +496,7 @@ function onKeydown(event: KeyboardEvent) {
             class="filter-pills tid-pills"
             role="group"
             aria-label="视频分区"
+            data-scroll-surface="x"
             data-testid="search-tid-rail"
             data-no-pull-refresh="true"
           >
@@ -470,7 +528,7 @@ function onKeydown(event: KeyboardEvent) {
       <div v-if="model.status === 'error' && !model.videos.length" class="empty-state" role="alert"><p>暂时无法加载搜索结果</p><UiButton v-if="model.canRetry" @click="emit('retry')">重试</UiButton></div>
       <div v-else-if="model.status === 'empty'" class="empty-state">
         <p>没有找到相关视频</p>
-        <UiButton v-if="model.hasActiveFilters" class="text-button" @click="emit('resetFilters')">重置筛选条件</UiButton>
+        <UiButton v-if="model.hasActiveFilters" @click="emit('resetFilters')">重置筛选条件</UiButton>
       </div>
       <div v-else class="results" aria-label="搜索结果" :aria-busy="model.status === 'loading'">
         <VideoTile
@@ -589,7 +647,67 @@ function onKeydown(event: KeyboardEvent) {
       <p v-else-if="model.liveItems.length" class="load-end">已浏览全部内容</p>
     </div>
 
-    <div v-else-if="!isIdle" class="search-content">
+    <div v-else-if="!isIdle && model.activeTab === 'user'" class="search-content">
+      <div class="filter-panel search-user-filters" aria-label="UP 主筛选" data-testid="search-user-filters">
+        <div class="filter-row">
+          <span class="filter-label">排序</span>
+          <div
+            ref="userOrderRailRef"
+            class="filter-pills user-filter-pills"
+            role="group"
+            aria-label="UP 主排序"
+            data-scroll-surface="x"
+            data-testid="search-user-order-rail"
+            data-no-pull-refresh="true"
+          >
+            <button
+              v-for="item in USER_ORDER_OPTIONS"
+              :key="item.value"
+              type="button"
+              class="filter-pill"
+              :class="{ active: model.userOrder === item.value }"
+              :aria-pressed="model.userOrder === item.value"
+              data-testid="search-user-order-pill"
+              :data-user-order="item.value"
+              @click="emit('userOrderChange', item.value)"
+            >{{ item.label }}</button>
+          </div>
+        </div>
+        <div class="filter-row filter-row-user-type">
+          <span class="filter-label">身份</span>
+          <div
+            ref="userTypeRailRef"
+            class="filter-pills user-filter-pills"
+            role="group"
+            aria-label="UP 主身份"
+            data-scroll-surface="x"
+            data-testid="search-user-type-rail"
+            data-no-pull-refresh="true"
+          >
+            <button
+              v-for="item in userTypeOptions"
+              :key="item.value"
+              type="button"
+              class="filter-pill"
+              :class="{ active: model.userType === item.value }"
+              :aria-pressed="model.userType === item.value"
+              data-testid="search-user-type-pill"
+              :data-user-type="item.value"
+              @click="emit('userTypeChange', item.value)"
+            >{{ item.label }}</button>
+          </div>
+          <UiButton
+            v-if="model.hasActiveUserFilters"
+            class="text-button reset-filter-btn"
+            data-testid="search-user-reset-btn"
+            @click="emit('resetUserFilters')"
+          >
+            <RotateCcw aria-hidden="true" />
+            <span>重置筛选</span>
+          </UiButton>
+        </div>
+      </div>
+
       <div v-if="model.followError" class="inline-banner" role="alert">
         <span>{{ model.followError }}</span>
         <UiButton v-if="model.followRequiresLogin" class="text-button" @click="emit('goLogin')">去登录</UiButton>
@@ -602,7 +720,8 @@ function onKeydown(event: KeyboardEvent) {
         <UiButton v-if="model.userCanRetry" @click="emit('retry')">重试</UiButton>
       </div>
       <div v-else-if="model.userStatus === 'empty'" class="empty-state">
-        <p>没有找到相关 UP 主</p>
+        <p>{{ model.hasActiveUserFilters ? '当前筛选条件下没有找到相关 UP 主' : '没有找到相关 UP 主' }}</p>
+        <UiButton v-if="model.hasActiveUserFilters" @click="emit('resetUserFilters')">重置筛选条件</UiButton>
       </div>
       <div v-else class="users-grid" aria-label="UP 主搜索结果" :aria-busy="model.userStatus === 'loading'">
         <SearchUserCard
@@ -981,10 +1100,13 @@ function onKeydown(event: KeyboardEvent) {
 }
 .filter-row { display: flex; align-items: center; gap: .65rem; min-width: 0; }
 .filter-label { font-size: .76rem; font-weight: 500; color: var(--muted); flex-shrink: 0; width: 2.25rem; }
-.filter-pills { display: flex; align-items: center; gap: .25rem; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.filter-pills { display: flex; align-items: center; gap: .25rem; flex: 1; min-width: 0; overflow-x: auto; overflow-y: clip; scrollbar-width: none; }
 .filter-pills::-webkit-scrollbar { display: none; }
-.pubtime-pills {
+.pubtime-pills,
+.user-filter-pills {
   overscroll-behavior-x: contain;
+  min-width: 0;
+  max-width: 100%;
 }
 .tid-pills {
   padding-right: 1.75rem;
@@ -1148,6 +1270,14 @@ function onKeydown(event: KeyboardEvent) {
   .search-field :deep(input) { font-size: 1rem; }
   .retry-inline { min-height: 2.75rem; }
 }
+@media (max-width: 600px), (pointer: coarse) {
+  .search-user-filters .filter-pill {
+    min-height: 2.75rem;
+  }
+  .search-user-filters .reset-filter-btn {
+    min-height: 2.75rem;
+  }
+}
 @media (max-width: 480px) {
   .filter-row-tid {
     flex-wrap: wrap;
@@ -1160,10 +1290,20 @@ function onKeydown(event: KeyboardEvent) {
   }
 }
 @media (max-width: 420px) {
-  .pubtime-pills {
+  .pubtime-pills,
+  .user-filter-pills {
     padding-right: 1.5rem;
     -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.5rem), transparent 100%);
     mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.5rem), transparent 100%);
+  }
+  .filter-row-user-type {
+    flex-wrap: wrap;
+  }
+  .filter-row-user-type .user-filter-pills {
+    flex: 1 1 calc(100% - 2.9rem);
+  }
+  .filter-row-user-type .reset-filter-btn {
+    margin-left: 2.9rem;
   }
   .search-type-row :deep(.editorial-tabs.is-pill) {
     width: 100%;

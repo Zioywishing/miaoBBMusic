@@ -9,6 +9,7 @@ import { SHORTCUT_GROUPS } from '@/pages/player/hooks/usePlayerShortcuts'
 import type { StorageRowView } from '@/pages/settings/types'
 import type { DiagnosticsSummary, FeatureSwitchKey, MobileNavPosition, PreferredAudioQuality, PreferredVideoQuality, ThemeMode } from '@/types/app'
 import { formatAppDisplayName, formatInstalledPluginsLine, formatLocalDataOverview, formatPlatformLabel } from '@/utils/diagnostics'
+import { scrollElementIntoClosestSurface } from '@/utils/scrollSurface'
 
 const THEME_OPTIONS: ReadonlyArray<{ value: ThemeMode; label: string }> = [
   { value: 'system', label: '跟随系统' },
@@ -182,12 +183,12 @@ const localDataLabel = computed(() =>
 
 function scrollToDiagnostics() {
   const el = diagnosticsRowRef.value
-  if (!el || typeof el.scrollIntoView !== 'function') return
+  if (!el) return
   const reduced =
     typeof window !== 'undefined'
     && typeof window.matchMedia === 'function'
     && window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  el.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center' })
+  scrollElementIntoClosestSurface(el, { block: 'center', behavior: reduced ? 'auto' : 'smooth' })
 }
 
 defineExpose({ scrollToDiagnostics })
@@ -756,7 +757,7 @@ defineExpose({ scrollToDiagnostics })
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg, 16px);
   box-shadow: var(--shadow-sm);
-  overflow: hidden;
+  overflow: clip;
 }
 
 .settings-card > * + * {

@@ -271,6 +271,7 @@ function relationButtonLabel(user: SpaceRelationUser): string {
               ref="tagRailRef" class="relations-tag-rail"
               role="tablist"
               aria-label="关注分组筛选"
+              data-scroll-surface="x"
               data-no-pull-refresh="true"
               data-testid="relations-tag-rail"
             >
@@ -833,7 +834,7 @@ function relationButtonLabel(user: SpaceRelationUser): string {
   display: flex;
   align-items: center;
   gap: 0.35rem;
-  overflow: hidden;
+  overflow: clip;
   min-width: 0;
 }
 
@@ -845,7 +846,7 @@ function relationButtonLabel(user: SpaceRelationUser): string {
 .relations-tag-rail-wrap {
   position: relative;
   min-width: 0;
-  overflow: hidden;
+  overflow: clip;
 }
 
 .relations-tag-rail {
@@ -853,6 +854,7 @@ function relationButtonLabel(user: SpaceRelationUser): string {
   align-items: center;
   gap: 0.35rem;
   overflow-x: auto;
+  overflow-y: clip;
   overscroll-behavior-x: contain;
   scrollbar-width: none;
   padding: 0.1rem 1.5rem 0.1rem 0;

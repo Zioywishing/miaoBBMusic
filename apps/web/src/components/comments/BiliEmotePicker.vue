@@ -183,7 +183,7 @@ onMounted(() => {
     @mousedown.prevent
   >
     <template v-if="isLoading">
-      <div class="emote-grid-scroll" data-no-pull-refresh="true">
+      <div class="emote-grid-scroll" data-scroll-surface="y" data-no-pull-refresh="true">
         <div
           class="emote-skeleton-grid"
           data-testid="emote-loading-skeleton"
@@ -200,7 +200,7 @@ onMounted(() => {
           />
         </div>
       </div>
-      <div class="emote-loading-quick" role="group" aria-label="快捷表情">
+      <div class="emote-loading-quick" data-scroll-surface="x" role="group" aria-label="快捷表情">
         <button
           v-for="token in LOADING_QUICK_TOKENS"
           :key="token"
@@ -214,7 +214,7 @@ onMounted(() => {
     </template>
 
     <template v-else-if="isFallback">
-      <div class="emote-grid-scroll" data-no-pull-refresh="true">
+      <div class="emote-grid-scroll" data-scroll-surface="y" data-no-pull-refresh="true">
         <div
           class="emote-fallback-grid"
           data-testid="emote-fallback-grid"
@@ -252,7 +252,7 @@ onMounted(() => {
     </template>
 
     <template v-else-if="activePackage">
-      <div ref="scrollRef" class="emote-grid-scroll" data-no-pull-refresh="true">
+      <div ref="scrollRef" class="emote-grid-scroll" data-scroll-surface="y" data-no-pull-refresh="true">
         <section
           v-if="showRecentSection"
           class="emote-recent-section"
@@ -342,6 +342,7 @@ onMounted(() => {
         <div
           ref="pkgBarRef"
           class="emote-pkg-bar"
+          data-scroll-surface="x"
           data-testid="emote-pkg-bar"
           data-no-pull-refresh="true"
           role="tablist"
@@ -387,7 +388,7 @@ onMounted(() => {
   max-width: 100%;
   max-height: min(19.5rem, 48dvh);
   min-width: 0;
-  overflow: hidden;
+  overflow: clip;
   color: var(--ink);
 }
 
@@ -396,7 +397,7 @@ onMounted(() => {
   min-height: 6rem;
   max-height: min(13.5rem, 34dvh);
   overflow-y: auto;
-  overflow-x: hidden;
+  overflow-x: clip;
   overscroll-behavior: contain;
   padding: 0.35rem;
   scrollbar-width: thin;
@@ -421,6 +422,8 @@ onMounted(() => {
   padding: 0.35rem;
   border-top: 1px solid var(--border-subtle);
   overflow-x: auto;
+  overflow-y: clip;
+  overscroll-behavior-x: contain;
   scrollbar-width: none;
 }
 
@@ -636,7 +639,7 @@ onMounted(() => {
   position: relative;
   min-width: 0;
   border-top: 1px solid var(--border-subtle);
-  overflow: hidden;
+  overflow: clip;
 }
 
 .emote-pkg-bar {
@@ -645,7 +648,7 @@ onMounted(() => {
   gap: 0.25rem;
   padding: 0.35rem 1.25rem 0.35rem 0.35rem;
   overflow-x: auto;
-  overflow-y: hidden;
+  overflow-y: clip;
   overscroll-behavior-x: contain;
   scrollbar-width: none;
   -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.25rem), transparent 100%);

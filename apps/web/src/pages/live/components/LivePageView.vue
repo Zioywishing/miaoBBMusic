@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { RotateCcw, Tv } from '@lucide/vue'
 import { EditorialTabs, UiButton, UiSkeleton, UiSpinner } from '@/components/ui'
 import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
@@ -11,6 +11,8 @@ const LIVE_TABS = [
   { value: 'popular', label: '热门直播' },
 ]
 
+const RAIL_FADE_GUARD_PX = 24
+
 const props = defineProps<{
   model: LivePageViewModel
   refreshHandler?: () => Promise<void> | void
@@ -20,6 +22,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   selectTab: [tab: LiveHubTab]
   selectArea: [areaId: number]
+  selectSubArea: [subAreaId: number]
   refresh: []
   loadMore: []
   retry: []
@@ -29,10 +32,85 @@ const emit = defineEmits<{
 }>()
 
 const brokenCovers = ref<Record<number, boolean>>({})
+const areaRailRef = ref<HTMLElement | null>(null)
+const subAreaRailRef = ref<HTMLElement | null>(null)
+
+const activeSubAreaId = computed(() => props.model.activeSubAreaId ?? 0)
+const activeSubAreas = computed(() => props.model.activeSubAreas ?? [])
+const showSubAreaStrip = computed(
+  () => props.model.activeTab === 'popular' && props.model.activeAreaId > 0 && activeSubAreas.value.length > 0,
+)
+const subAreaOptions = computed(() =>
+  showSubAreaStrip.value
+    ? [
+        { id: 0, parentId: props.model.activeAreaId, name: '全部', hot: false },
+        ...activeSubAreas.value,
+      ]
+    : [],
+)
 
 function markCoverBroken(roomId: number) {
   brokenCovers.value = { ...brokenCovers.value, [roomId]: true }
 }
+
+function scrollRailPillIntoView(rail: HTMLElement | null, isDefault: boolean) {
+  if (!rail) return
+  if (isDefault) {
+    if (rail.scrollLeft > 0) {
+      rail.scrollLeft = 0
+    }
+    return
+  }
+  const activePill = rail.querySelector<HTMLElement>('.is-active')
+  if (!activePill) return
+  const maxScroll = Math.max(0, rail.scrollWidth - rail.clientWidth)
+  if (maxScroll <= 0) return
+
+  const railRect = rail.getBoundingClientRect()
+  const pillRect = activePill.getBoundingClientRect()
+  const hasLayoutRects = pillRect.width > 0 && railRect.width > 0
+  const pillLeft = hasLayoutRects
+    ? pillRect.left - railRect.left + rail.scrollLeft
+    : activePill.offsetLeft
+  const pillWidth = hasLayoutRects ? pillRect.width : activePill.offsetWidth
+  if (pillWidth <= 0) return
+  const pillRight = pillLeft + pillWidth
+
+  // Center active pill horizontally and guarantee >= 24px clearance from right fade mask
+  // using direct rail.scrollLeft mutation (zero vertical viewport jump).
+  const centeredLeft = pillLeft - (rail.clientWidth - pillWidth) / 2
+  const minLeftForRightFade = pillRight + RAIL_FADE_GUARD_PX - rail.clientWidth
+  const desiredLeft = Math.min(pillLeft, Math.max(centeredLeft, minLeftForRightFade))
+  rail.scrollLeft = Math.round(Math.max(0, Math.min(maxScroll, desiredLeft)))
+}
+
+function syncAreaRailsScroll() {
+  if (props.model.activeTab !== 'popular') return
+  void nextTick(() => {
+    scrollRailPillIntoView(areaRailRef.value, props.model.activeAreaId === 0)
+    if (showSubAreaStrip.value) {
+      scrollRailPillIntoView(subAreaRailRef.value, activeSubAreaId.value === 0)
+    }
+  })
+}
+
+onMounted(() => {
+  syncAreaRailsScroll()
+})
+
+watch(
+  [
+    () => props.model.activeTab,
+    () => props.model.activeAreaId,
+    () => activeSubAreaId.value,
+    () => activeSubAreas.value.length,
+  ] as const,
+  ([tab]) => {
+    if (tab === 'popular') {
+      syncAreaRailsScroll()
+    }
+  },
+)
 
 const pull = usePullToRefresh({
   minRefreshMs: 220,
@@ -72,6 +150,12 @@ function onAreaSelect(areaId: number) {
   infinite.resetAutoFills()
   emit('selectArea', areaId)
 }
+
+function onSubAreaSelect(subAreaId: number) {
+  if (subAreaId === activeSubAreaId.value) return
+  infinite.resetAutoFills()
+  emit('selectSubArea', subAreaId)
+}
 </script>
 
 <template>
@@ -107,26 +191,58 @@ function onAreaSelect(areaId: number) {
 
       <div
         v-if="model.activeTab === 'popular' && model.areas.length > 0"
-        class="live-area-rail"
-        role="tablist"
-        aria-label="直播分区"
-        data-testid="live-area-rail"
-        data-no-pull-refresh="true"
+        class="live-area-cluster"
       >
-        <button
-          v-for="area in model.areas"
-          :key="area.id"
-          type="button"
-          role="tab"
-          class="live-area-pill"
-          :class="{ 'is-active': model.activeAreaId === area.id }"
-          :aria-selected="model.activeAreaId === area.id"
-          :data-area-id="area.id"
-          data-testid="live-area-pill"
-          @click="onAreaSelect(area.id)"
+        <div
+          ref="areaRailRef"
+          class="live-area-rail"
+          role="tablist"
+          aria-label="直播分区"
+          data-scroll-surface="x"
+          data-testid="live-area-rail"
+          data-no-pull-refresh="true"
         >
-          {{ area.name }}
-        </button>
+          <button
+            v-for="area in model.areas"
+            :key="area.id"
+            type="button"
+            role="tab"
+            class="live-area-pill"
+            :class="{ 'is-active': model.activeAreaId === area.id }"
+            :aria-selected="model.activeAreaId === area.id"
+            :data-area-id="area.id"
+            data-testid="live-area-pill"
+            @click="onAreaSelect(area.id)"
+          >
+            {{ area.name }}
+          </button>
+        </div>
+
+        <div
+          v-if="showSubAreaStrip"
+          ref="subAreaRailRef"
+          class="live-sub-area-strip"
+          role="tablist"
+          aria-label="细分直播分区"
+          data-scroll-surface="x"
+          data-testid="live-sub-area-strip"
+          data-no-pull-refresh="true"
+        >
+          <button
+            v-for="sub in subAreaOptions"
+            :key="sub.id"
+            type="button"
+            role="tab"
+            class="live-sub-area-pill"
+            :class="{ 'is-active': activeSubAreaId === sub.id }"
+            :aria-selected="activeSubAreaId === sub.id"
+            :data-sub-area-id="sub.id"
+            data-testid="live-sub-area-pill"
+            @click="onSubAreaSelect(sub.id)"
+          >
+            {{ sub.name }}
+          </button>
+        </div>
       </div>
 
       <div v-if="model.requiresLogin" class="guest-gate" data-testid="live-login-gate">
@@ -301,6 +417,13 @@ function onAreaSelect(areaId: number) {
   min-width: 0;
 }
 
+.live-area-cluster {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.45rem;
+  min-width: 0;
+}
+
 .live-area-rail {
   display: flex;
   align-items: center;
@@ -310,6 +433,7 @@ function onAreaSelect(areaId: number) {
   height: 2.25rem;
   padding-right: 2rem;
   overflow-x: auto;
+  overflow-y: clip;
   overscroll-behavior-x: contain;
   scrollbar-width: none;
   white-space: nowrap;
@@ -362,6 +486,88 @@ function onAreaSelect(areaId: number) {
   outline-offset: 2px;
 }
 
+.live-sub-area-strip {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  min-width: 0;
+  max-width: 100%;
+  height: auto;
+  min-height: 2rem;
+  padding-right: 1.75rem;
+  overflow-x: auto;
+  overflow-y: clip;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  white-space: nowrap;
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.75rem), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.75rem), transparent 100%);
+}
+
+.live-sub-area-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.live-sub-area-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: auto;
+  min-height: 1.875rem;
+  padding: 0 0.7rem;
+  border-radius: var(--radius-pill, 999px);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    color var(--motion-duration) var(--motion-easing),
+    border-color var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing);
+}
+
+.live-sub-area-pill:hover:not(.is-active) {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.live-sub-area-pill:active:not(.is-active) {
+  opacity: 0.8;
+}
+
+.live-sub-area-pill.is-active {
+  background: var(--surface-2, #ECEEF2);
+  border-color: var(--border-subtle);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+:root[data-appearance="dark"] .live-sub-area-pill.is-active {
+  background: var(--surface-3, #272932);
+  border-color: var(--border-subtle);
+  color: var(--ink);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-appearance="system"] .live-sub-area-pill.is-active {
+    background: var(--surface-3, #272932);
+    border-color: var(--border-subtle);
+    color: var(--ink);
+  }
+}
+
+.live-sub-area-pill:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
 @media (max-width: 600px), (pointer: coarse) {
   .live-area-rail {
     height: 2.5rem;
@@ -370,6 +576,18 @@ function onAreaSelect(areaId: number) {
   .live-area-pill {
     height: 2.125rem;
     padding: 0 0.8rem;
+    font-size: 0.8rem;
+  }
+
+  .live-sub-area-strip {
+    height: auto;
+    min-height: 2.75rem;
+  }
+
+  .live-sub-area-pill {
+    height: auto;
+    min-height: 2.75rem;
+    padding: 0 0.75rem;
     font-size: 0.8rem;
   }
 }
@@ -417,7 +635,7 @@ function onAreaSelect(areaId: number) {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(15.5rem, 1fr));
   gap: 1.5rem 1.125rem;
-  contain: layout style;
+  contain: style;
 }
 
 .live-skeleton {
@@ -438,45 +656,21 @@ function onAreaSelect(areaId: number) {
 .live-cover-btn {
   display: block;
   width: 100%;
-  min-height: 0;
   padding: 0;
   border: 0;
   border-radius: var(--radius-md, 12px);
   background: transparent;
   cursor: pointer;
-  transition: opacity var(--motion-duration) var(--motion-easing);
-}
-
-.live-cover-btn:active {
-  opacity: 0.84;
-}
-
-.live-cover-btn:focus-visible,
-.live-title-btn:focus-visible,
-.anchor-link:focus-visible,
-.retry-inline:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
 }
 
 .live-cover {
-  position: relative;
   display: block;
   width: 100%;
   aspect-ratio: 16 / 9;
   border-radius: var(--radius-md, 12px);
-  overflow: hidden;
   background: var(--surface-2);
-}
-
-.live-cover::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
   box-shadow: inset 0 0 0 1px var(--border-inner);
-  pointer-events: none;
-  z-index: 1;
+  overflow: hidden;
 }
 
 .live-cover img {
@@ -484,18 +678,15 @@ function onAreaSelect(areaId: number) {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  transition: transform 240ms var(--motion-easing);
+  transition: transform var(--motion-duration) var(--motion-easing);
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .live-card:hover .live-cover img {
-    transform: scale(1.025);
-  }
+.live-card:hover .live-cover img {
+  transform: scale(1.02);
 }
 
 .live-caption {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
   gap: 0.25rem;
   min-width: 0;
 }
@@ -506,25 +697,20 @@ function onAreaSelect(areaId: number) {
   min-height: 0;
   padding: 0;
   border: 0;
-  border-radius: var(--radius-xs, 6px);
   background: transparent;
-  text-align: left;
   color: var(--ink);
+  text-align: left;
   cursor: pointer;
-}
-
-.live-title-btn:active {
-  opacity: 0.78;
 }
 
 .live-title-btn strong {
   display: -webkit-box;
-  -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
   overflow: hidden;
   font-size: var(--text-body, 0.875rem);
   font-weight: 500;
-  line-height: 1.45;
+  line-height: 1.4;
   color: var(--ink);
 }
 
@@ -532,29 +718,28 @@ function onAreaSelect(areaId: number) {
   display: flex;
   align-items: center;
   min-width: 0;
-  max-width: 100%;
   font-size: var(--text-meta, 0.8125rem);
+  line-height: 1.35;
   color: var(--muted);
-  line-height: 1.4;
 }
 
 .live-meta-row {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 0.3125rem;
-  font-size: var(--text-meta, 0.8125rem);
+  gap: 0.35rem;
+  min-width: 0;
+  max-width: 100%;
+  font-size: var(--text-micro, 0.75rem);
+  line-height: 1.35;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
-  line-height: 1.45;
 }
 
 .live-dot {
-  width: 0.4375rem;
-  height: 0.4375rem;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: var(--live);
-  box-shadow: 0 0 0 2px var(--live-soft);
   opacity: 1;
   flex-shrink: 0;
 }
@@ -690,7 +875,8 @@ function onAreaSelect(areaId: number) {
 
 @media (max-width: 600px) {
   .live-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    min-width: 0;
     gap: 0.875rem;
   }
 

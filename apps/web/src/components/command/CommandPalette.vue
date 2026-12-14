@@ -48,6 +48,7 @@ import { useSubtitlesStore } from '@/stores/subtitles'
 import { AppError, type AudioNodeSelection, type AudioScene, type ThemeMode } from '@/types/app'
 import { humanizeAppError } from '@/utils/errorMessage'
 import { buildResolvedLinkRoute } from '@/utils/bilibiliUrl'
+import { scrollElementWithinContainer } from '@/utils/scrollSurface'
 
 const ICONS: Record<CommandIconKey, Component> = {
   search: Search,
@@ -260,8 +261,9 @@ function executeItem(item: CommandItem | undefined) {
 
 function scrollActiveIntoView() {
   void nextTick(() => {
-    const activeEl = listRef.value?.querySelector<HTMLElement>('[data-selected="true"]')
-    activeEl?.scrollIntoView?.({ block: 'nearest' })
+    const listEl = listRef.value
+    const activeEl = listEl?.querySelector<HTMLElement>('[data-selected="true"]')
+    scrollElementWithinContainer(activeEl, listEl, { block: 'nearest', paddingTop: 6, paddingBottom: 6 })
   })
 }
 
@@ -388,6 +390,7 @@ onBeforeUnmount(() => {
           class="command-list"
           role="listbox"
           aria-label="可用命令"
+          data-scroll-surface="y"
           @pointermove="onListPointerMove"
           @mousemove="onListPointerMove"
         >
@@ -434,7 +437,7 @@ dialog.command-dialog {
   width: min(35rem, calc(100% - 2rem));
   max-height: min(36rem, 82dvh);
   padding: 0;
-  overflow: hidden;
+  overflow: clip;
   background: var(--surface-3);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg, 16px);
@@ -522,7 +525,7 @@ dialog.command-dialog > .dialog-body > header {
 
 .command-list {
   min-width: 0;
-  overflow-x: hidden;
+  overflow-x: clip;
   overflow-y: auto;
   overscroll-behavior: contain;
   max-height: min(30.5rem, calc(82dvh - 4.5rem));
@@ -558,7 +561,7 @@ dialog.command-dialog > .dialog-body > header {
   width: 100%;
   min-width: 0;
   max-width: 100%;
-  overflow: hidden;
+  overflow: clip;
   min-height: 2.5rem;
   padding: 0.45rem 0.7rem;
   border: 0;

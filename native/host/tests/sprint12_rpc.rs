@@ -89,6 +89,7 @@ impl SourceAdapter for Sprint12MockSource {
             relation: Some(VideoRelation::default()),
             season: None,
             pgc: None,
+            staff: Vec::new(),
         })
     }
 

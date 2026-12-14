@@ -80,7 +80,7 @@ describe('Sprint 18 Pillar 1: Message Focus Loop & Dynamic Comment Drawer', () =
   it('Path A: highlights first-page root comment and auto-expands sub-replies to highlight child comment without Path B card', async () => {
     vi.useFakeTimers()
     const { services } = await setup()
-    const scrollSpy = vi.spyOn(HTMLElement.prototype, 'scrollIntoView').mockImplementation(() => {})
+    const rawScrollIntoViewSpy = vi.spyOn(HTMLElement.prototype, 'scrollIntoView').mockImplementation(() => {})
 
     const childReply = makeComment({
       rpid: 3002,
@@ -119,6 +119,41 @@ describe('Sprint 18 Pillar 1: Message Focus Loop & Dynamic Comment Drawer', () =
       hasMore: false,
     })
 
+    const outerClipped = document.createElement('div')
+    outerClipped.style.overflow = 'clip'
+    Object.defineProperty(outerClipped, 'clientHeight', { configurable: true, value: 400 })
+    Object.defineProperty(outerClipped, 'scrollHeight', { configurable: true, value: 1200 })
+    outerClipped.scrollTop = 0
+
+    const scrollSurface = document.createElement('div')
+    scrollSurface.setAttribute('data-scroll-surface', 'y')
+    scrollSurface.style.overflowY = 'auto'
+    scrollSurface.style.overflowX = 'clip'
+    Object.defineProperty(scrollSurface, 'clientHeight', { configurable: true, value: 240 })
+    Object.defineProperty(scrollSurface, 'scrollHeight', { configurable: true, value: 900 })
+    scrollSurface.scrollTop = 0
+    const surfaceScrollTo = vi.fn((opts?: ScrollToOptions | number, y?: number) => {
+      if (typeof opts === 'object' && opts && typeof opts.top === 'number') {
+        scrollSurface.scrollTop = opts.top
+      } else if (typeof y === 'number') {
+        scrollSurface.scrollTop = y
+      }
+    })
+    scrollSurface.scrollTo = surfaceScrollTo as unknown as typeof scrollSurface.scrollTo
+    outerClipped.appendChild(scrollSurface)
+    document.body.appendChild(outerClipped)
+
+    const origGetRect = HTMLElement.prototype.getBoundingClientRect
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === scrollSurface) {
+        return { top: 0, bottom: 240, left: 0, right: 320, width: 320, height: 240, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+      }
+      if (this.getAttribute('data-comment-rpid') === '3002') {
+        return { top: 520, bottom: 560, left: 0, right: 300, width: 300, height: 40, x: 0, y: 520, toJSON: () => ({}) } as DOMRect
+      }
+      return origGetRect.call(this)
+    })
+
     const wrapper = mount(CommentSection, {
       props: {
         videoId: 'video-path-a',
@@ -128,7 +163,7 @@ describe('Sprint 18 Pillar 1: Message Focus Loop & Dynamic Comment Drawer', () =
         forceShow: true,
       },
       global: { provide: { [SERVICES_KEY as symbol]: services } },
-      attachTo: document.body,
+      attachTo: scrollSurface,
     })
 
     await vi.advanceTimersByTimeAsync(0)
@@ -141,7 +176,10 @@ describe('Sprint 18 Pillar 1: Message Focus Loop & Dynamic Comment Drawer', () =
 
     const targetChildEl = wrapper.get('[data-comment-rpid="3002"]')
     expect(targetChildEl.classes()).toContain('is-focused')
-    expect(scrollSpy).toHaveBeenCalled()
+    // Strictly uses closest [data-scroll-surface="y"] and NEVER calls native scrollIntoView()
+    expect(rawScrollIntoViewSpy).not.toHaveBeenCalled()
+    expect(scrollSurface.scrollTop).toBeGreaterThan(0)
+    expect(outerClipped.scrollTop).toBe(0)
 
     // Focus highlight auto-fades cleanly after 2400ms
     await vi.advanceTimersByTimeAsync(2_400)

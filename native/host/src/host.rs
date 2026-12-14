@@ -355,7 +355,7 @@ impl NativeHost {
                 "capabilities": [
                     "auth", "search", "favorites", "settings", "plugins",
                     "web-media-pipeline", "feed", "comments", "danmaku", "space", "history",
-                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist", "rankings-14", "live-rooms", "cloud-heartbeat", "offline-downloads", "pgc-playback", "cloud-favorites-crud", "player-gestures", "pgc-search", "short-link-resolve", "pgc-follow-list", "dynamic-comments", "cloud-history-full", "live-search", "live-areas", "space-relations", "message-focus", "space-favorites", "cloud-favorites-subscribe", "search-tids", "weekly-issues", "live-multi-line", "live-room-following", "dynamic-rich-cards", "dynamic-article-detail", "comment-terminal-errors", "pgc-offline-download", "live-nested-hls-proxy", "live-multi-format-lines", "live-quality-pref", "cloud-favorites-organize", "watch-later-clear-all", "cloud-video-progress", "pgc-follow-status", "relation-tags", "comment-mentions", "message-quick-reply", "pgc-timeline", "video-ai-summary", "comment-emote-panel", "cloud-favorites-sort", "search-pubtime-range", "following-live-portal", "space-coins-likes"
+                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist", "rankings-14", "live-rooms", "cloud-heartbeat", "offline-downloads", "pgc-playback", "cloud-favorites-crud", "player-gestures", "pgc-search", "short-link-resolve", "pgc-follow-list", "dynamic-comments", "cloud-history-full", "live-search", "live-areas", "space-relations", "message-focus", "space-favorites", "cloud-favorites-subscribe", "search-tids", "weekly-issues", "live-multi-line", "live-room-following", "dynamic-rich-cards", "dynamic-article-detail", "comment-terminal-errors", "pgc-offline-download", "live-nested-hls-proxy", "live-multi-format-lines", "live-quality-pref", "cloud-favorites-organize", "watch-later-clear-all", "cloud-video-progress", "pgc-follow-status", "relation-tags", "comment-mentions", "message-quick-reply", "pgc-timeline", "video-ai-summary", "comment-emote-panel", "cloud-favorites-sort", "search-pubtime-range", "following-live-portal", "space-coins-likes", "video-staff", "pgc-multi-seasons", "live-sub-areas", "search-users-filter"
                 ],
             })),
             "app.getBootstrapSnapshot" => self.bootstrap(),
@@ -762,7 +762,19 @@ impl NativeHost {
         } else {
             optional_u64_field(payload, "page").unwrap_or(1).max(1) as u32
         };
-        let result = self.source.search_users(query, page).await?;
+        let order = payload
+            .get("order")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let user_type = optional_u64_field(payload, "userType")
+            .or_else(|| optional_u64_field(payload, "user_type"))
+            .filter(|&value| value <= 3)
+            .map(|value| value as u8);
+        let result = self
+            .source
+            .search_users_filtered(query, page, order, user_type)
+            .await?;
         let items: Vec<Value> = result
             .items
             .into_iter()
@@ -3920,7 +3932,25 @@ impl NativeHost {
         let areas = self.source.live_areas().await?;
         let items: Vec<Value> = areas
             .into_iter()
-            .map(|area| json!({ "id": area.id, "name": area.name }))
+            .map(|area| {
+                let sub_areas: Vec<Value> = area
+                    .sub_areas
+                    .into_iter()
+                    .map(|sub| {
+                        json!({
+                            "id": sub.id,
+                            "parentId": sub.parent_id,
+                            "name": sub.name,
+                            "hot": sub.hot,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "id": area.id,
+                    "name": area.name,
+                    "subAreas": sub_areas,
+                })
+            })
             .collect();
         Ok(json!({ "items": items }))
     }
@@ -3930,9 +3960,12 @@ impl NativeHost {
         let parent_area_id = optional_u64_field(payload, "parentAreaId")
             .or_else(|| optional_u64_field(payload, "parent_area_id"))
             .unwrap_or(0) as u32;
+        let area_id = optional_u64_field(payload, "areaId")
+            .or_else(|| optional_u64_field(payload, "area_id"))
+            .unwrap_or(0) as u32;
         let result = self
             .source
-            .live_popular_by_area(page, parent_area_id)
+            .live_popular_by_area_and_sub(page, parent_area_id, area_id)
             .await?;
         let items: Vec<Value> = result
             .items
@@ -4622,7 +4655,37 @@ impl NativeHost {
             })
         });
         object.insert("season".into(), json!(season_dto));
-        object.insert("pgc".into(), json!(detail.pgc));
+        let staff_dto: Vec<Value> = if detail.staff.len() > 1 {
+            detail
+                .staff
+                .iter()
+                .map(|member| {
+                    let avatar = self.proxy_image(&member.avatar_url);
+                    json!({
+                        "mid": member.mid,
+                        "title": member.title,
+                        "name": member.name,
+                        "avatarUrl": avatar,
+                        "follower": member.follower,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        object.insert("staff".into(), json!(staff_dto));
+        let pgc_dto = detail.pgc.as_ref().map(|pgc| {
+            let mut cloned = pgc.clone();
+            if cloned.seasons.len() > 1 {
+                for season_ref in &mut cloned.seasons {
+                    season_ref.cover_url = self.proxy_image(&season_ref.cover_url);
+                }
+            } else {
+                cloned.seasons.clear();
+            }
+            cloned
+        });
+        object.insert("pgc".into(), json!(pgc_dto));
         Ok(summary)
     }
 

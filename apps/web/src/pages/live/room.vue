@@ -24,7 +24,7 @@ onMounted(() => { void actions.load() })
 </script>
 
 <template>
-  <PageFrame wide watch-page :immersive="vm.fullscreen" :ready="vm.status !== 'loading'">
+  <PageFrame wide sticky-top :immersive="vm.fullscreen" :ready="vm.status !== 'loading'">
     <LiveRoomView
       :model="vm"
       :attach-video="actions.attachVideo"

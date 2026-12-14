@@ -1338,6 +1338,7 @@ function mapDetail(detail: VideoDetailModel): VideoDetailViewModel {
     relation: detail.relation ?? null,
     season: detail.season ?? null,
     pgc: detail.pgc ?? null,
+    staff: detail.staff ? [...detail.staff] : [],
   }
 }
 

@@ -4,6 +4,7 @@ import { ChevronDown, ChevronUp, Heart, MessageSquare, Smile, ThumbsUp } from '@
 import BiliEmotePicker from '@/components/comments/BiliEmotePicker.vue'
 import { parseCommentRichText } from '@/components/comments/richText'
 import { copyTextToClipboard } from '@/utils/clipboard'
+import { findClosestScrollSurface, scrollElementIntoClosestSurface } from '@/utils/scrollSurface'
 import { UiButton, UiInlineMessage, UiPopover, UiSkeleton } from '@/components/ui'
 import type { SubRepliesState } from '@/stores/comments'
 import type { CommentModel } from '@/types/comments'
@@ -188,13 +189,12 @@ watch(isReplyOpen, (open) => {
   void nextTick(() => {
     const form = replyFormRef.value
     if (!form) return
-    if (typeof form.scrollIntoView === 'function') {
-      try {
-        form.scrollIntoView({ block: 'center', behavior: 'instant' as ScrollBehavior })
-      } catch {
-        form.scrollIntoView({ block: 'center' })
-      }
-    }
+    scrollElementIntoClosestSurface(form, {
+      block: 'center',
+      paddingTop: 12,
+      paddingBottom: 16,
+      behavior: 'auto',
+    })
     const textarea = form.querySelector<HTMLTextAreaElement>('textarea.reply-textarea')
     textarea?.focus({ preventScroll: true })
   })
@@ -256,21 +256,24 @@ function onReplyInput(event: Event) {
 }
 
 function onReplyFocus(event: FocusEvent) {
-  if (typeof window === "undefined" || window.innerWidth > 999) return
+  if (typeof window === 'undefined' || window.innerWidth > 999) return
   const target = event.target as HTMLElement | null
-  if (!target || typeof target.getBoundingClientRect !== "function") return
-  const sticky = document.querySelector<HTMLElement>(".media-sticky-shell, .media-entry")
-  const stickyBottom = sticky ? sticky.getBoundingClientRect().bottom : 0
+  if (!target || typeof target.getBoundingClientRect !== 'function') return
+  const scrollTarget = replyFormRef.value ?? target
+  const surface = findClosestScrollSurface(scrollTarget, 'y')
+  const surfaceRect = surface?.getBoundingClientRect()
+  const visibleTop = surfaceRect ? Math.max(0, surfaceRect.top) : 0
+  const visibleBottom = surfaceRect
+    ? Math.min(window.innerHeight, surfaceRect.bottom)
+    : window.innerHeight
   const rect = target.getBoundingClientRect()
-  if (rect.top < stickyBottom + 12 || rect.bottom > window.innerHeight - 16) {
-    const scrollTarget = replyFormRef.value ?? target
-    if (typeof scrollTarget.scrollIntoView === "function") {
-      try {
-        scrollTarget.scrollIntoView({ block: "center", behavior: "instant" as ScrollBehavior })
-      } catch {
-        scrollTarget.scrollIntoView({ block: "center" })
-      }
-    }
+  if (rect.top < visibleTop + 12 || rect.bottom > visibleBottom - 16) {
+    scrollElementIntoClosestSurface(scrollTarget, {
+      block: 'center',
+      paddingTop: 12,
+      paddingBottom: 16,
+      behavior: 'auto',
+    })
   }
 }
 
@@ -1173,7 +1176,7 @@ function formatRelativeTime(ctime: number): string {
 
 .reply-emoji-popover :deep(.ui-popover-content) {
   padding: .25rem;
-  overflow: hidden;
+  overflow: clip;
   max-width: calc(100vw - 16px);
 }
 

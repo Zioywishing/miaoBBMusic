@@ -2,7 +2,6 @@
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { routeLocationKey } from 'vue-router'
 import { ArrowLeft, BookOpen, Clock, GlobeLock, Info, Lock, X } from '@lucide/vue'
-import { PAGE_SCROLLER_KEY } from '@/components/app-shell/PageFrame.vue'
 import CommentSection from '@/components/comments/CommentSection.vue'
 import { parseCommentRichText } from '@/components/comments/richText'
 import MediaCover from '@/components/media/MediaCover.vue'
@@ -30,11 +29,12 @@ import type { MediaPreview } from '@/stores/media'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { useSubtitlesStore, type SubtitleLoopRange } from '@/stores/subtitles'
-import type { VideoCardModel, VideoRelationModel, VideoSeasonEpisodeModel, VideoStatsModel, VideoTag } from '@/types/app'
+import type { PgcSeasonRef, VideoCardModel, VideoRelationModel, VideoSeasonEpisodeModel, VideoStaffMember, VideoStatsModel, VideoTag } from '@/types/app'
 import type { CommentSort } from '@/types/comments'
 import { usePlayerStore } from '@/stores/player'
 import type { QueueItem } from '@/types/queue'
 import type { VideoChapter } from '@/types/subtitles'
+import { scrollElementIntoClosestSurface } from '@/utils/scrollSurface'
 
 type MobileTabId = 'info' | 'comments' | 'queue' | 'subtitles'
 type DesktopSideTabId = 'comments' | 'browse' | 'subtitles'
@@ -114,6 +114,7 @@ const emit = defineEmits<{
   openVideoRef: [videoId: string]
   openQueueItem: [item: QueueItem, index: number]
   selectSeasonEpisode: [episode: VideoSeasonEpisodeModel]
+  selectPgcSeason: [season: PgcSeasonRef]
   openSpace: [mid: string]
   requestTags: []
   searchTag: [tagName: string]
@@ -127,13 +128,15 @@ const emit = defineEmits<{
 const blocklistStore = useBlocklistStore()
 const commentsStore = useCommentsStore()
 const route = inject(routeLocationKey, null)
-const pageScroller = inject(PAGE_SCROLLER_KEY, undefined)
 const queueStore = useQueueStore()
 const settingsStore = useSettingsStore()
 const subtitlesStore = useSubtitlesStore()
 const playerStore = usePlayerStore()
 
 const mediaEntryRef = ref<HTMLElement | null>(null)
+const watchMainScrollRef = ref<HTMLElement | null>(null)
+const watchSideScrollRef = ref<HTMLElement | null>(null)
+const mobileTabPanelRef = ref<HTMLElement | null>(null)
 const desktopCommentSectionRef = ref<{ setSort: (sort: CommentSort) => void } | null>(null)
 const stageHostRef = ref<HTMLElement | null>(null)
 const mobileTab = ref<MobileTabId>('info')
@@ -141,6 +144,22 @@ const mobileTabScrollTop = ref<Partial<Record<MobileTabId, number>>>({})
 const desktopSideTab = ref<DesktopSideTabId>('comments')
 const descriptionOpen = ref(false)
 const tagsRequestedForVideo = ref(false)
+const brokenStaffAvatars = ref<Record<string, boolean>>({})
+
+const visibleStaff = computed<VideoStaffMember[]>(() => {
+  if (!props.detail || props.detail.pgc) return []
+  const list = props.detail.staff ?? []
+  return list.length > 1 ? list : []
+})
+
+function markStaffAvatarBroken(mid: string) {
+  if (!mid) return
+  brokenStaffAvatars.value = { ...brokenStaffAvatars.value, [mid]: true }
+}
+
+function staffInitial(name: string): string {
+  return (name.trim()[0] ?? 'U').toUpperCase()
+}
 
 const mediaQuery =
   typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -393,7 +412,10 @@ const activePartNumber = computed(() => {
   return idx >= 0 ? idx + 1 : 1
 })
 const hasSeason = computed(() =>
-  Boolean(props.detail?.season && props.detail.season.sections.some((section) => section.episodes.length > 0)),
+  Boolean(
+    (props.detail?.season && props.detail.season.sections.some((section) => section.episodes.length > 0))
+    || (props.detail?.pgc && (props.detail.pgc.seasons?.length ?? 0) > 1),
+  ),
 )
 const hasPartsOrQueue = computed(
   () => hasChapters.value || hasSeason.value || isMultipart.value || queueStore.items.length > 0,
@@ -448,11 +470,10 @@ const mobileTabs = computed<
 const showMobileTabBar = computed(() => mobileTabs.value.length > 1)
 
 function getWatchScrollContainer(): HTMLElement | null {
-  return (
-    pageScroller?.value ??
-    mediaEntryRef.value?.closest<HTMLElement>('.page-frame') ??
-    null
-  )
+  if (!isDesktop.value) {
+    return mobileTabPanelRef.value
+  }
+  return watchMainScrollRef.value
 }
 
 function selectMobileTab(nextTab: MobileTabId) {
@@ -538,12 +559,8 @@ function applyTabQuery(tabValue: unknown, shouldScroll = true) {
   void nextTick(() => {
     if (typeof document === 'undefined') return
     const commentEl = document.querySelector<HTMLElement>('.detail-page .comment-section')
-    if (!commentEl || typeof commentEl.scrollIntoView !== 'function') return
-    const reduced =
-      typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    commentEl.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' })
+    if (!commentEl) return
+    scrollElementIntoClosestSurface(commentEl, { block: 'start', behavior: 'smooth' })
   })
 }
 
@@ -559,6 +576,10 @@ watch(
     desktopSideTab.value = wantComments ? 'comments' : resolveDefaultDesktopTab()
     descriptionOpen.value = false
     tagsRequestedForVideo.value = false
+    brokenStaffAvatars.value = {}
+    if (watchMainScrollRef.value) watchMainScrollRef.value.scrollTop = 0
+    if (watchSideScrollRef.value) watchSideScrollRef.value.scrollTop = 0
+    if (mobileTabPanelRef.value) mobileTabPanelRef.value.scrollTop = 0
   },
 )
 
@@ -593,8 +614,7 @@ function handleTimestampSeek(ms: number) {
   if (!el || typeof window === 'undefined') return
   const rect = el.getBoundingClientRect()
   if (rect.top < 0 || rect.bottom > window.innerHeight) {
-    const reduced = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    el.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'nearest' })
+    scrollElementIntoClosestSurface(el, { block: 'nearest', behavior: 'smooth' })
   }
 }
 </script>
@@ -610,18 +630,20 @@ function handleTimestampSeek(ms: number) {
       </UiButton>
     </div>
 
-    <div v-if="status === 'error'" class="detail-error-card" role="alert" data-testid="detail-error-card">
-      <div class="detail-error-icon" aria-hidden="true">
-        <BookOpen v-if="detailErrorCard.kind === 'cheese'" />
-        <GlobeLock v-else-if="detailErrorCard.kind === 'region'" />
-        <Lock v-else-if="detailErrorCard.kind === 'vip'" />
-        <Info v-else />
-      </div>
-      <p class="detail-error-title">{{ detailErrorCard.title }}</p>
-      <p class="detail-error-hint">{{ detailErrorCard.hint }}</p>
-      <div class="detail-error-actions">
-        <UiButton v-if="detailErrorCard.retryable" class="detail-error-btn" @click="emit('retry')">重试</UiButton>
-        <UiButton v-else class="detail-error-btn" @click="emit('back')">返回上一页</UiButton>
+    <div v-if="status === 'error'" class="detail-error-scroll" data-scroll-surface="y">
+      <div class="detail-error-card" role="alert" data-testid="detail-error-card">
+        <div class="detail-error-icon" aria-hidden="true">
+          <BookOpen v-if="detailErrorCard.kind === 'cheese'" />
+          <GlobeLock v-else-if="detailErrorCard.kind === 'region'" />
+          <Lock v-else-if="detailErrorCard.kind === 'vip'" />
+          <Info v-else />
+        </div>
+        <p class="detail-error-title">{{ detailErrorCard.title }}</p>
+        <p class="detail-error-hint">{{ detailErrorCard.hint }}</p>
+        <div class="detail-error-actions">
+          <UiButton v-if="detailErrorCard.retryable" class="detail-error-btn" @click="emit('retry')">重试</UiButton>
+          <UiButton v-else class="detail-error-btn" @click="emit('back')">返回上一页</UiButton>
+        </div>
       </div>
     </div>
 
@@ -683,86 +705,129 @@ function handleTimestampSeek(ms: number) {
         </div>
         </div>
 
-        <h1 v-if="presentation" class="video-title">{{ presentation.title }}</h1>
-        <UiSkeleton v-else class="detail-title-skeleton" :lines="2" />
+        <div
+          v-if="isDesktop"
+          ref="watchMainScrollRef"
+          class="watch-main-scroll"
+          data-scroll-surface="y"
+          data-testid="watch-main-scroll"
+        >
+          <h1 v-if="presentation" class="video-title">{{ presentation.title }}</h1>
+          <UiSkeleton v-else class="detail-title-skeleton" :lines="2" />
 
-        <div v-if="status === 'loading'" class="detail-loading-meta">
-          <p v-if="preview" class="uploader-preview">{{ preview.authorName }}</p>
-          <UiSkeleton class="detail-interact-skeleton" :lines="3" />
-        </div>
-
-        <template v-else-if="detail">
-          <VideoInteractBar
-            :video-id="detail.videoId"
-            :bvid="detail.bvid"
-            :aid="detail.aid ?? null"
-            :title="detail.title"
-            :cover-url="detail.coverUrl"
-            :part-number="activePartNumber"
-            :author-id="detail.authorId"
-            :author-name="detail.authorName"
-            :author-avatar="detail.authorAvatar"
-            :plays="detail.plays"
-            :danmaku-count="detail.danmakuCount"
-            :pubdate="detail.pubdate"
-            :stats="detail.stats"
-            :relation="detail.relation"
-            :pgc="detail.pgc ?? null"
-            :already-favorite="alreadyFavorite"
-            @open-favorite="emit('openFavorite')"
-            @add-queue="emit('addQueue')"
-            @open-space="emit('openSpace', $event)"
-            @relation-change="(rel, stats) => emit('relationChange', rel, stats)"
-            @pgc-follow-change="emit('pgcFollowChange', $event)"
-          />
-
-          <div
-            v-if="isPgcPreview"
-            class="pgc-trial-banner"
-            role="status"
-            data-testid="pgc-trial-banner"
-          >
-            <span class="pgc-trial-info">
-              <Info aria-hidden="true" />
-              <span>大会员专享，当前试看前段</span>
-            </span>
+          <div v-if="status === 'loading'" class="detail-loading-meta">
+            <p v-if="preview" class="uploader-preview">{{ preview.authorName }}</p>
+            <UiSkeleton class="detail-interact-skeleton" :lines="3" />
           </div>
 
-          <div
-            v-if="showResumePrompt && resumePositionMs !== null && resumeLabel"
-            class="resume-banner"
-            role="status"
-          >
-            <span class="resume-info">
-              <Clock aria-hidden="true" />
-              <span>上次看到 {{ resumeLabel }}</span>
-            </span>
-            <div class="resume-actions">
-              <UiButton class="text-button resume-btn" @click="emit('resumeWatch')">继续播放</UiButton>
-              <UiIconButton
-                class="resume-dismiss"
-                aria-label="关闭续播提示"
-                @click="emit('dismissResume')"
+          <template v-else-if="detail">
+            <VideoInteractBar
+              :video-id="detail.videoId"
+              :bvid="detail.bvid"
+              :aid="detail.aid ?? null"
+              :title="detail.title"
+              :cover-url="detail.coverUrl"
+              :part-number="activePartNumber"
+              :author-id="detail.authorId"
+              :author-name="detail.authorName"
+              :author-avatar="detail.authorAvatar"
+              :plays="detail.plays"
+              :danmaku-count="detail.danmakuCount"
+              :pubdate="detail.pubdate"
+              :stats="detail.stats"
+              :relation="detail.relation"
+              :pgc="detail.pgc ?? null"
+              :already-favorite="alreadyFavorite"
+              @open-favorite="emit('openFavorite')"
+              @add-queue="emit('addQueue')"
+              @open-space="emit('openSpace', $event)"
+              @relation-change="(rel, stats) => emit('relationChange', rel, stats)"
+              @pgc-follow-change="emit('pgcFollowChange', $event)"
+            />
+
+            <div
+              v-if="visibleStaff.length > 1"
+              class="video-staff-strip"
+              role="list"
+              aria-label="创作团队"
+              data-testid="video-staff-strip"
+              data-scroll-surface="x"
+              data-no-pull-refresh="true"
+            >
+              <button
+                v-for="member in visibleStaff"
+                :key="`${member.mid}-${member.title}`"
+                type="button"
+                role="listitem"
+                class="staff-chip"
+                data-testid="video-staff-item"
+                :aria-label="`查看 ${member.title || '成员'} ${member.name} 的空间`"
+                @click="emit('openSpace', member.mid)"
               >
-                <X />
-              </UiIconButton>
+                <span class="staff-avatar" aria-hidden="true">
+                  <img
+                    v-if="member.avatarUrl && !brokenStaffAvatars[member.mid]"
+                    :src="member.avatarUrl"
+                    alt=""
+                    loading="lazy"
+                    decoding="async"
+                    @error="markStaffAvatarBroken(member.mid)"
+                  />
+                  <span v-else class="staff-initial">{{ staffInitial(member.name) }}</span>
+                </span>
+                <span class="staff-meta">
+                  <span class="staff-name">{{ member.name }}</span>
+                  <span v-if="member.title" class="staff-role">{{ member.title }}</span>
+                </span>
+              </button>
             </div>
-          </div>
-        </template>
 
-        <template v-if="!streamBlockNotice">
-          <p v-if="message" class="message error" role="alert">{{ message }}</p>
-          <UiButton
-            v-if="playError && playErrorRetryable"
-            class="text-button retry-play-btn"
-            :loading="!!playPending"
-            @click="emit('retryPlay')"
-          >
-            重试播放
-          </UiButton>
-        </template>
+            <div
+              v-if="isPgcPreview"
+              class="pgc-trial-banner"
+              role="status"
+              data-testid="pgc-trial-banner"
+            >
+              <span class="pgc-trial-info">
+                <Info aria-hidden="true" />
+                <span>大会员专享，当前试看前段</span>
+              </span>
+            </div>
 
-        <template v-if="isDesktop">
+            <div
+              v-if="showResumePrompt && resumePositionMs !== null && resumeLabel"
+              class="resume-banner"
+              role="status"
+            >
+              <span class="resume-info">
+                <Clock aria-hidden="true" />
+                <span>上次看到 {{ resumeLabel }}</span>
+              </span>
+              <div class="resume-actions">
+                <UiButton class="text-button resume-btn" @click="emit('resumeWatch')">继续播放</UiButton>
+                <UiIconButton
+                  class="resume-dismiss"
+                  aria-label="关闭续播提示"
+                  @click="emit('dismissResume')"
+                >
+                  <X />
+                </UiIconButton>
+              </div>
+            </div>
+          </template>
+
+          <template v-if="!streamBlockNotice">
+            <p v-if="message" class="message error" role="alert">{{ message }}</p>
+            <UiButton
+              v-if="playError && playErrorRetryable"
+              class="text-button retry-play-btn"
+              :loading="!!playPending"
+              @click="emit('retryPlay')"
+            >
+              重试播放
+            </UiButton>
+          </template>
+
           <UiSkeleton v-if="status === 'loading'" class="detail-content-skeleton" :lines="4" />
           <UiAccordion
             v-else-if="hasDescriptionAccordion"
@@ -828,7 +893,7 @@ function handleTimestampSeek(ms: number) {
             @retry="emit('retryAiSummary')"
             @seek="handleTimestampSeek"
           />
-        </template>
+        </div>
 
         <div v-else class="mobile-tabs">
           <div
@@ -853,86 +918,208 @@ function handleTimestampSeek(ms: number) {
             </button>
           </div>
 
-          <div v-if="mobileTab === 'info'" class="mobile-tab-panel">
-            <UiSkeleton v-if="status === 'loading'" class="detail-content-skeleton" :lines="3" />
-            <UiAccordion
-              v-else-if="hasDescriptionAccordion"
-              class="description"
-              :label="descriptionSummaryLabel"
-              :open="descriptionOpen"
-              @toggle="handleDescriptionToggle"
-            >
-              <div class="description-panel">
-                <p v-if="detail?.description" class="description-body" data-testid="description-body">
-                  <template v-for="(seg, idx) in descriptionSegments" :key="idx">
-                    <button
-                      v-if="seg.type === 'timestamp'"
-                      type="button"
-                      class="rich-inline-btn is-timestamp"
-                      :aria-label="`跳转到 ${seg.text}`"
-                      @click="handleTimestampSeek(seg.ms)"
-                    >{{ seg.text }}</button>
-                    <button
-                      v-else-if="seg.type === 'videoRef'"
-                      type="button"
-                      class="rich-inline-btn is-video-ref"
-                      :aria-label="`打开视频 ${seg.videoId}`"
-                      @click="handleDescriptionVideoRef(seg.videoId)"
-                    >{{ seg.text }}</button>
-                    <a
-                      v-else-if="seg.type === 'link'"
-                      class="rich-inline-link"
-                      :href="seg.href"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >{{ seg.text }}</a>
-                    <template v-else>{{ seg.text }}</template>
-                  </template>
-                </p>
+          <div
+            ref="mobileTabPanelRef"
+            class="mobile-tab-panel"
+            data-scroll-surface="y"
+            data-testid="mobile-tab-panel"
+          >
+            <template v-if="mobileTab === 'info'">
+              <h1 v-if="presentation" class="video-title">{{ presentation.title }}</h1>
+              <UiSkeleton v-else class="detail-title-skeleton" :lines="2" />
+
+              <div v-if="status === 'loading'" class="detail-loading-meta">
+                <p v-if="preview" class="uploader-preview">{{ preview.authorName }}</p>
+                <UiSkeleton class="detail-interact-skeleton" :lines="3" />
+              </div>
+
+              <template v-else-if="detail">
+                <VideoInteractBar
+                  :video-id="detail.videoId"
+                  :bvid="detail.bvid"
+                  :aid="detail.aid ?? null"
+                  :title="detail.title"
+                  :cover-url="detail.coverUrl"
+                  :part-number="activePartNumber"
+                  :author-id="detail.authorId"
+                  :author-name="detail.authorName"
+                  :author-avatar="detail.authorAvatar"
+                  :plays="detail.plays"
+                  :danmaku-count="detail.danmakuCount"
+                  :pubdate="detail.pubdate"
+                  :stats="detail.stats"
+                  :relation="detail.relation"
+                  :pgc="detail.pgc ?? null"
+                  :already-favorite="alreadyFavorite"
+                  @open-favorite="emit('openFavorite')"
+                  @add-queue="emit('addQueue')"
+                  @open-space="emit('openSpace', $event)"
+                  @relation-change="(rel, stats) => emit('relationChange', rel, stats)"
+                  @pgc-follow-change="emit('pgcFollowChange', $event)"
+                />
+
                 <div
-                  v-if="descriptionOpen && visibleTags.length > 0"
-                  class="video-tags"
-                  :class="{ 'is-solo': !detail?.description }"
-                  data-testid="video-tags"
+                  v-if="visibleStaff.length > 1"
+                  class="video-staff-strip"
+                  role="list"
+                  aria-label="创作团队"
+                  data-testid="video-staff-strip"
+                  data-scroll-surface="x"
+                  data-no-pull-refresh="true"
                 >
                   <button
-                    v-for="tag in visibleTags"
-                    :key="`${tag.tagId}-${tag.tagName}`"
+                    v-for="member in visibleStaff"
+                    :key="`${member.mid}-${member.title}`"
                     type="button"
-                    class="video-tag-link"
-                    :aria-label="`搜索标签 ${tag.tagName}`"
-                    @click="emit('searchTag', tag.tagName)"
+                    role="listitem"
+                    class="staff-chip"
+                    data-testid="video-staff-item"
+                    :aria-label="`查看 ${member.title || '成员'} ${member.name} 的空间`"
+                    @click="emit('openSpace', member.mid)"
                   >
-                    <span class="video-tag-hash" aria-hidden="true">#</span>
-                    <span class="video-tag-text">{{ tag.tagName }}</span>
+                    <span class="staff-avatar" aria-hidden="true">
+                      <img
+                        v-if="member.avatarUrl && !brokenStaffAvatars[member.mid]"
+                        :src="member.avatarUrl"
+                        alt=""
+                        loading="lazy"
+                        decoding="async"
+                        @error="markStaffAvatarBroken(member.mid)"
+                      />
+                      <span v-else class="staff-initial">{{ staffInitial(member.name) }}</span>
+                    </span>
+                    <span class="staff-meta">
+                      <span class="staff-name">{{ member.name }}</span>
+                      <span v-if="member.title" class="staff-role">{{ member.title }}</span>
+                    </span>
                   </button>
                 </div>
-              </div>
-            </UiAccordion>
 
-            <VideoAiSummaryPanel
-              v-if="status !== 'loading' && aiSummary?.visible"
-              :open="aiSummary.open"
-              :status="aiSummary.status"
-              :data="aiSummary.data"
-              :error-message="aiSummary.errorMessage"
-              @toggle="emit('toggleAiSummary', $event)"
-              @retry="emit('retryAiSummary')"
-              @seek="handleTimestampSeek"
-            />
+                <div
+                  v-if="isPgcPreview"
+                  class="pgc-trial-banner"
+                  role="status"
+                  data-testid="pgc-trial-banner"
+                >
+                  <span class="pgc-trial-info">
+                    <Info aria-hidden="true" />
+                    <span>大会员专享，当前试看前段</span>
+                  </span>
+                </div>
 
-            <RelatedVideosList
-              v-if="showRelated"
-              :items="filteredRelated"
-              :status="relatedStatus"
-              @retry="emit('retryRelated')"
-              @open-video="emit('openVideo', $event)"
-              @open-space="emit('openSpace', $event)"
-            />
-          </div>
+                <div
+                  v-if="showResumePrompt && resumePositionMs !== null && resumeLabel"
+                  class="resume-banner"
+                  role="status"
+                >
+                  <span class="resume-info">
+                    <Clock aria-hidden="true" />
+                    <span>上次看到 {{ resumeLabel }}</span>
+                  </span>
+                  <div class="resume-actions">
+                    <UiButton class="text-button resume-btn" @click="emit('resumeWatch')">继续播放</UiButton>
+                    <UiIconButton
+                      class="resume-dismiss"
+                      aria-label="关闭续播提示"
+                      @click="emit('dismissResume')"
+                    >
+                      <X />
+                    </UiIconButton>
+                  </div>
+                </div>
+              </template>
 
-          <div v-else-if="mobileTab === 'comments' && showComments" class="mobile-tab-panel">
+              <template v-if="!streamBlockNotice">
+                <p v-if="message" class="message error" role="alert">{{ message }}</p>
+                <UiButton
+                  v-if="playError && playErrorRetryable"
+                  class="text-button retry-play-btn"
+                  :loading="!!playPending"
+                  @click="emit('retryPlay')"
+                >
+                  重试播放
+                </UiButton>
+              </template>
+
+              <UiSkeleton v-if="status === 'loading'" class="detail-content-skeleton" :lines="3" />
+              <UiAccordion
+                v-else-if="hasDescriptionAccordion"
+                class="description"
+                :label="descriptionSummaryLabel"
+                :open="descriptionOpen"
+                @toggle="handleDescriptionToggle"
+              >
+                <div class="description-panel">
+                  <p v-if="detail?.description" class="description-body" data-testid="description-body">
+                    <template v-for="(seg, idx) in descriptionSegments" :key="idx">
+                      <button
+                        v-if="seg.type === 'timestamp'"
+                        type="button"
+                        class="rich-inline-btn is-timestamp"
+                        :aria-label="`跳转到 ${seg.text}`"
+                        @click="handleTimestampSeek(seg.ms)"
+                      >{{ seg.text }}</button>
+                      <button
+                        v-else-if="seg.type === 'videoRef'"
+                        type="button"
+                        class="rich-inline-btn is-video-ref"
+                        :aria-label="`打开视频 ${seg.videoId}`"
+                        @click="handleDescriptionVideoRef(seg.videoId)"
+                      >{{ seg.text }}</button>
+                      <a
+                        v-else-if="seg.type === 'link'"
+                        class="rich-inline-link"
+                        :href="seg.href"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >{{ seg.text }}</a>
+                      <template v-else>{{ seg.text }}</template>
+                    </template>
+                  </p>
+                  <div
+                    v-if="descriptionOpen && visibleTags.length > 0"
+                    class="video-tags"
+                    :class="{ 'is-solo': !detail?.description }"
+                    data-testid="video-tags"
+                  >
+                    <button
+                      v-for="tag in visibleTags"
+                      :key="`${tag.tagId}-${tag.tagName}`"
+                      type="button"
+                      class="video-tag-link"
+                      :aria-label="`搜索标签 ${tag.tagName}`"
+                      @click="emit('searchTag', tag.tagName)"
+                    >
+                      <span class="video-tag-hash" aria-hidden="true">#</span>
+                      <span class="video-tag-text">{{ tag.tagName }}</span>
+                    </button>
+                  </div>
+                </div>
+              </UiAccordion>
+
+              <VideoAiSummaryPanel
+                v-if="status !== 'loading' && aiSummary?.visible"
+                :open="aiSummary.open"
+                :status="aiSummary.status"
+                :data="aiSummary.data"
+                :error-message="aiSummary.errorMessage"
+                @toggle="emit('toggleAiSummary', $event)"
+                @retry="emit('retryAiSummary')"
+                @seek="handleTimestampSeek"
+              />
+
+              <RelatedVideosList
+                v-if="showRelated"
+                :items="filteredRelated"
+                :status="relatedStatus"
+                @retry="emit('retryRelated')"
+                @open-video="emit('openVideo', $event)"
+                @open-space="emit('openSpace', $event)"
+              />
+            </template>
+
             <CommentSection
+              v-else-if="mobileTab === 'comments' && showComments"
               :video-id="videoId"
               :aid="detail?.aid ?? null"
               :author-mid="detail?.authorId ?? null"
@@ -945,15 +1132,16 @@ function handleTimestampSeek(ms: number) {
               @seek="handleTimestampSeek"
               @dismiss-focus="emit('clearFocusComment')"
             />
-          </div>
 
-          <div v-else-if="mobileTab === 'queue' && hasPartsOrQueue" class="mobile-tab-panel">
             <WatchQueuePanel
+              v-else-if="mobileTab === 'queue' && hasPartsOrQueue"
               :video-id="videoId"
               :parts="detail?.parts ?? []"
               :season="detail?.season ?? null"
               :active-pgc-ep-id="detail?.pgc?.epId ?? null"
               :is-pgc="Boolean(detail?.pgc)"
+              :pgc-seasons="detail?.pgc?.seasons ?? []"
+              :active-pgc-season-id="detail?.pgc?.seasonId ?? null"
               :chapters="activeChapters"
               :show-video-chapters="showVideoChapters"
               :position-ms="activeWatchPositionMs"
@@ -968,13 +1156,13 @@ function handleTimestampSeek(ms: number) {
               @play-part="emit('play', $event)"
               @open-queue-item="(item, index) => emit('openQueueItem', item, index)"
               @select-season-episode="emit('selectSeasonEpisode', $event)"
+              @select-pgc-season="emit('selectPgcSeason', $event)"
               @seek="handleTimestampSeek"
               @toggle-chapter-loop="handleToggleChapterLoop"
             />
-          </div>
 
-          <div v-else-if="mobileTab === 'subtitles' && showSubtitles" class="mobile-tab-panel">
             <SubtitleLyricsPanel
+              v-else-if="mobileTab === 'subtitles' && showSubtitles"
               :video-id="videoId"
               :bvid="detail?.bvid"
               :aid="detail?.aid ?? null"
@@ -998,6 +1186,7 @@ function handleTimestampSeek(ms: number) {
             class="side-tab-bar"
             role="tablist"
             aria-label="右侧栏切换"
+            data-scroll-surface="x"
           >
             <button
               v-for="tab in desktopSideTabs"
@@ -1043,7 +1232,12 @@ function handleTimestampSeek(ms: number) {
           </div>
         </div>
 
-        <div class="watch-side-scroll" data-testid="watch-side-scroll">
+        <div
+          ref="watchSideScrollRef"
+          class="watch-side-scroll"
+          data-scroll-surface="y"
+          data-testid="watch-side-scroll"
+        >
           <CommentSection
             v-if="desktopSideTab === 'comments' && showComments"
             ref="desktopCommentSectionRef"
@@ -1069,6 +1263,8 @@ function handleTimestampSeek(ms: number) {
               :season="detail.season ?? null"
               :active-pgc-ep-id="detail.pgc?.epId ?? null"
               :is-pgc="Boolean(detail.pgc)"
+              :pgc-seasons="detail.pgc?.seasons ?? []"
+              :active-pgc-season-id="detail.pgc?.seasonId ?? null"
               :chapters="activeChapters"
               :show-video-chapters="showVideoChapters"
               :position-ms="activeWatchPositionMs"
@@ -1082,6 +1278,7 @@ function handleTimestampSeek(ms: number) {
               @play-part="emit('play', $event)"
               @open-queue-item="(item, index) => emit('openQueueItem', item, index)"
               @select-season-episode="emit('selectSeasonEpisode', $event)"
+              @select-pgc-season="emit('selectPgcSeason', $event)"
               @seek="handleTimestampSeek"
               @toggle-chapter-loop="handleToggleChapterLoop"
             />
@@ -1129,19 +1326,30 @@ function handleTimestampSeek(ms: number) {
 <style scoped>
 .detail-page {
   width: 100%;
+  flex: 1;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: clip;
+  overflow-clip-margin: 10px;
 }
 
-/* ── Compact Top Back Bar (Eliminates 56px dead chasm) ────────────── */
+/* ── Pinned Top Back Bar (Always visible, never occluded) ─────────── */
 .detail-topbar {
   display: flex;
   align-items: center;
+  flex-shrink: 0;
+  position: relative;
+  z-index: var(--z-page-chrome, 25);
+  width: 100%;
   min-height: 2rem;
-  margin-bottom: .625rem;
+  margin-bottom: .5rem;
 }
 
 .detail-topbar.is-zen {
   max-width: 58rem;
-  margin: 0 auto .625rem;
+  margin: 0 auto .5rem;
 }
 
 .back {
@@ -1160,19 +1368,33 @@ function handleTimestampSeek(ms: number) {
 }
 
 .back svg {
-  width: .95rem;
-  height: .95rem;
+  width: 1rem;
+  height: 1rem;
+  flex-shrink: 0;
+}
+
+.detail-error-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: clip;
+  overscroll-behavior: contain;
 }
 
 .watch-grid {
   width: 100%;
+  flex: 1;
+  min-height: 0;
+  overflow: clip;
+  overflow-clip-margin: 10px;
 }
 
 .watch-grid.is-desktop {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 23.5rem;
+  grid-template-rows: minmax(0, 1fr);
   gap: 1.5rem;
-  align-items: start;
+  align-items: stretch;
 }
 
 @media (min-width: 1360px) {
@@ -1184,30 +1406,49 @@ function handleTimestampSeek(ms: number) {
 .watch-grid.is-zen {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   max-width: 58rem;
   margin: 0 auto;
+  align-items: stretch;
 }
 
 .watch-grid:not(.is-desktop):not(.is-zen) {
+  display: flex;
+  flex-direction: column;
   max-width: 48rem;
   margin: 0 auto;
 }
 
 .watch-main {
+  flex: 1;
+  height: 100%;
   min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: clip;
+  overflow-clip-margin: 4px;
+}
+
+.watch-main-scroll {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: clip;
+  overscroll-behavior: contain;
+  padding: 0.75rem 0.25rem 1.5rem 0;
 }
 
 /* ── Elevated Surface-1 Right Rail Panel (Zero backdrop-filter) ────── */
 .watch-side {
-  position: sticky;
-  top: .75rem;
-  align-self: start;
+  position: relative;
   min-width: 0;
-  min-height: min(30rem, calc(100svh - var(--bar-height, 3.75rem) - 5.25rem));
-  max-height: calc(100svh - var(--bar-height, 3.75rem) - 5.25rem);
+  height: 100%;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow: clip;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg, 16px);
   background: var(--surface-1);
@@ -1232,6 +1473,8 @@ function handleTimestampSeek(ms: number) {
   min-width: 0;
   flex-shrink: 1;
   overflow-x: auto;
+  overflow-y: clip;
+  overscroll-behavior-x: contain;
   scrollbar-width: none;
 }
 
@@ -1320,6 +1563,7 @@ function handleTimestampSeek(ms: number) {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: clip;
   overscroll-behavior: contain;
   padding: .85rem .875rem 1rem;
   display: flex;
@@ -1332,25 +1576,12 @@ function handleTimestampSeek(ms: number) {
   margin-top: 0;
 }
 
-/* ── Pinned Sticky Player Stage (PRESERVED for mediaTransition.ts) ── */
+/* ── Pinned Player Stage (PRESERVED for mediaTransition.ts) ───────── */
 .media-sticky-shell {
-  position: sticky;
-  top: .75rem;
-  z-index: 20;
+  position: relative;
+  flex-shrink: 0;
+  z-index: var(--z-sticky-media, 10);
   width: 100%;
-}
-
-/* SQ2-10: Opaque top curtain masks scrolled-past avatars/pills above sticky video */
-.media-sticky-shell::before {
-  content: '';
-  position: absolute;
-  left: -2px;
-  right: -2px;
-  top: -1.75rem;
-  height: 2.5rem;
-  background: var(--bg-canvas, var(--surface));
-  pointer-events: none;
-  z-index: -1;
 }
 
 .media-entry {
@@ -1358,6 +1589,7 @@ function handleTimestampSeek(ms: number) {
   display: flow-root;
   width: 100%;
   aspect-ratio: 16 / 9;
+  max-height: clamp(12rem, 54svh, 36rem);
   overflow: clip;
   border-radius: var(--radius-md, 12px);
   background: #000;
@@ -1416,8 +1648,18 @@ function handleTimestampSeek(ms: number) {
   overflow-wrap: anywhere;
 }
 
+.watch-main-scroll > .video-title,
+.mobile-tab-panel > .video-title {
+  margin-top: 0;
+}
+
 .detail-title-skeleton {
   margin-top: .9rem;
+}
+
+.watch-main-scroll > .detail-title-skeleton,
+.mobile-tab-panel > .detail-title-skeleton {
+  margin-top: 0;
 }
 
 .detail-loading-meta {
@@ -1440,6 +1682,120 @@ function handleTimestampSeek(ms: number) {
 }
 
 /* ── PGC Restrained Trial Banner & Honest Error States (v3.0) ─────── */
+.video-staff-strip {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0.65rem 0 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: clip;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  padding: 0.1rem 1.5rem 0.1rem 0;
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.5rem), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.5rem), transparent 100%);
+}
+
+.video-staff-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.staff-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex: 0 0 auto;
+  min-height: 2.5rem;
+  padding: 0.25rem 0.7rem 0.25rem 0.35rem;
+  border-radius: var(--radius-pill, 999px);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-1);
+  box-shadow: var(--shadow-sm);
+  color: inherit;
+  cursor: pointer;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    border-color var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing);
+}
+
+.staff-chip:hover {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+}
+
+.staff-chip:active {
+  opacity: 0.8;
+}
+
+.staff-chip:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.staff-avatar {
+  display: grid;
+  place-items: center;
+  width: 1.625rem;
+  height: 1.625rem;
+  border-radius: 50%;
+  overflow: hidden;
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--border-inner);
+  flex-shrink: 0;
+}
+
+.staff-avatar img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.staff-initial {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--muted);
+  line-height: 1;
+}
+
+.staff-meta {
+  display: grid;
+  gap: 0.04rem;
+  text-align: left;
+  min-width: 0;
+}
+
+.staff-name {
+  font-size: 0.78rem;
+  font-weight: 550;
+  line-height: 1.25;
+  color: var(--ink);
+  max-width: 6.5rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.staff-role {
+  font-size: 0.68rem;
+  font-weight: 450;
+  line-height: 1.2;
+  color: var(--muted);
+  max-width: 6.5rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 600px), (pointer: coarse) {
+  .staff-chip {
+    min-height: 2.75rem;
+  }
+}
+
 .pgc-trial-banner {
   display: flex;
   align-items: center;
@@ -1901,7 +2257,7 @@ function handleTimestampSeek(ms: number) {
 @media (max-width: 999px) {
   .detail-topbar {
     min-height: 2.25rem;
-    padding-top: .2rem;
+    padding-top: .1rem;
     margin-bottom: .35rem;
   }
 
@@ -1909,16 +2265,25 @@ function handleTimestampSeek(ms: number) {
     margin: 0 0 0 -.35rem;
   }
 
-  .media-sticky-shell {
-    top: 0;
+  .media-entry {
+    max-height: 40svh;
+  }
+}
+
+@media (max-width: 750px) {
+  .detail-page,
+  .watch-grid:not(.is-desktop):not(.is-zen),
+  .watch-main {
+    overflow-x: visible;
+    overflow-y: clip;
   }
 
-  .media-sticky-shell::before {
-    display: none;
+  .media-sticky-shell {
+    width: calc(100% + 2.5rem);
+    margin-inline: -1.25rem;
   }
 
   .media-entry {
-    max-height: 44svh;
     border-radius: 0;
     box-shadow: none;
     border-bottom: 1px solid var(--border-subtle);
@@ -1926,17 +2291,6 @@ function handleTimestampSeek(ms: number) {
 
   .cover {
     border-radius: 0;
-  }
-
-  .mobile-tabs {
-    margin-top: .75rem;
-  }
-}
-
-@media (max-width: 750px) {
-  .media-sticky-shell {
-    width: calc(100% + 2.5rem);
-    margin-inline: -1.25rem;
   }
 }
 
@@ -1992,18 +2346,24 @@ function handleTimestampSeek(ms: number) {
 }
 
 .mobile-tabs {
-  display: grid;
-  gap: .85rem;
-  margin-top: .85rem;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: clip;
+  gap: 0;
+  margin-top: .5rem;
 }
 
 .mobile-tab-bar {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   flex-wrap: nowrap;
   gap: .25rem;
   width: 100%;
   min-width: 0;
+  margin-bottom: .5rem;
   padding: .25rem;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md, 12px);
@@ -2062,21 +2422,23 @@ function handleTimestampSeek(ms: number) {
 }
 
 .mobile-tab-panel {
+  flex: 1;
+  min-height: 0;
   min-width: 0;
+  overflow-y: auto;
+  overflow-x: clip;
+  overscroll-behavior: contain;
+  padding: 0.25rem 0 1.5rem;
 }
 
 .detail-topbar:not(.is-desktop):not(.is-zen) {
   max-width: 48rem;
-  margin: 0 auto .45rem;
+  margin: 0 auto .35rem;
 }
 
 @media (max-height: 760px) and (min-width: 751px) {
   .detail-topbar {
     margin-bottom: .35rem;
-  }
-
-  .video-title {
-    margin-top: .75rem;
   }
 }
 

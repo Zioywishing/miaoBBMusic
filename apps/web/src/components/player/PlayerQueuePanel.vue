@@ -7,6 +7,7 @@ import type { VideoPartModel, VideoSeason, VideoSeasonEpisode } from '@/types/ap
 import type { PlayMode, QueueItem } from '@/types/queue'
 import type { VideoChapter } from '@/types/subtitles'
 import { parsePgcEpId } from '@/utils/bilibiliUrl'
+import { scrollElementIntoClosestSurface } from '@/utils/scrollSurface'
 
 type QueueSubTab = 'chapters' | 'season' | 'parts' | 'queue'
 
@@ -226,12 +227,12 @@ watch(
 function scrollActiveEpisodeIntoView() {
   void nextTick(() => {
     const activeEl = seasonListRef.value?.querySelector<HTMLElement>('.season-row.active')
-    if (!activeEl || typeof activeEl.scrollIntoView !== 'function') return
+    if (!activeEl) return
     const reduced =
       typeof window !== 'undefined' &&
       typeof window.matchMedia === 'function' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    activeEl.scrollIntoView({ block: 'nearest', behavior: reduced ? 'auto' : 'smooth' })
+    scrollElementIntoClosestSurface(activeEl, { block: 'nearest', behavior: reduced ? 'auto' : 'smooth' })
   })
 }
 

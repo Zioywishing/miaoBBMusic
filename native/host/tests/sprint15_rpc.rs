@@ -200,7 +200,9 @@ impl SourceAdapter for Sprint15MockSource {
                     last_time_ms: None,
                     last_finished: false,
                     follow_status: None,
+                    seasons: Vec::new(),
                 }),
+                staff: Vec::new(),
             });
         }
         Ok(VideoDetail {
@@ -234,6 +236,7 @@ impl SourceAdapter for Sprint15MockSource {
             relation: None,
             season: None,
             pgc: None,
+            staff: Vec::new(),
         })
     }
 

@@ -89,6 +89,30 @@ pub struct PgcMeta {
     /// 1=想看, 2=在看, 3=看过
     #[serde(default)]
     pub follow_status: Option<u8>,
+    #[serde(default)]
+    pub seasons: Vec<PgcSeasonRef>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PgcSeasonRef {
+    pub season_id: u64,
+    pub season_title: String,
+    #[serde(default)]
+    pub badge: String,
+    #[serde(default)]
+    pub cover_url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoStaffMember {
+    pub mid: String,
+    pub title: String,
+    pub name: String,
+    pub avatar_url: String,
+    #[serde(default)]
+    pub follower: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +139,7 @@ pub struct VideoDetail {
     pub relation: Option<VideoRelation>,
     pub season: Option<VideoSeason>,
     pub pgc: Option<PgcMeta>,
+    pub staff: Vec<VideoStaffMember>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1108,9 +1133,21 @@ pub struct SearchLiveRoomsPage {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LiveSubArea {
+    pub id: u32,
+    pub parent_id: u32,
+    pub name: String,
+    #[serde(default)]
+    pub hot: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LiveParentArea {
     pub id: u32,
     pub name: String,
+    #[serde(default)]
+    pub sub_areas: Vec<LiveSubArea>,
 }
 
 pub type LiveAreaItem = LiveParentArea;

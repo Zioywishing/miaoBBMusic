@@ -170,9 +170,9 @@ impl SourceAdapter for Sprint17MockSource {
 
     async fn live_areas(&self) -> Result<Vec<LiveParentArea>, SourceError> {
         Ok(vec![
-            LiveParentArea { id: 1, name: "娱乐".into() },
-            LiveParentArea { id: 2, name: "网游".into() },
-            LiveParentArea { id: 9, name: "虚拟主播".into() },
+            LiveParentArea { id: 1, name: "娱乐".into(), sub_areas: Vec::new() },
+            LiveParentArea { id: 2, name: "网游".into(), sub_areas: Vec::new() },
+            LiveParentArea { id: 9, name: "虚拟主播".into(), sub_areas: Vec::new() },
         ])
     }
 
@@ -232,6 +232,7 @@ impl SourceAdapter for Sprint17MockSource {
             relation: None,
             season: None,
             pgc: None,
+            staff: Vec::new(),
         })
     }
 

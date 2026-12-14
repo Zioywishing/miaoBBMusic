@@ -3,6 +3,7 @@ import type {
   VideoAiSummary,
   VideoRelationModel,
   VideoSeasonModel,
+  VideoStaffMember,
   VideoStatsModel,
 } from '@/types/app'
 
@@ -46,6 +47,7 @@ export interface VideoDetailViewModel {
   relation?: VideoRelationModel | null
   season?: VideoSeasonModel | null
   pgc?: PgcMeta | null
+  staff?: VideoStaffMember[]
 }
 
 export interface FavoriteFolderOption {

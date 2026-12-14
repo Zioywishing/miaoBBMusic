@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ArrowDown, ArrowUp, GripVertical, ListOrdered, ListPlus, Repeat, Repeat1, Search, Shuffle, X } from '@lucide/vue'
 import { UiButton, UiEmptyState, UiIconButton, UiSelect, type UiOption } from '@/components/ui'
 import { useServices } from '@/services/context'
@@ -8,7 +8,7 @@ import { usePlayerStore } from '@/stores/player'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { findActiveChapterIndex, type SubtitleLoopRange } from '@/stores/subtitles'
-import type { VideoSeasonEpisodeModel, VideoSeasonModel } from '@/types/app'
+import type { PgcSeasonRef, VideoSeasonEpisodeModel, VideoSeasonModel } from '@/types/app'
 import type { PlayMode, QueueItem } from '@/types/queue'
 import type { VideoChapter } from '@/types/subtitles'
 import { parsePgcEpId } from '@/utils/bilibiliUrl'
@@ -28,6 +28,8 @@ const props = withDefaults(
     season?: VideoSeasonModel | null
     activePgcEpId?: number | null
     isPgc?: boolean
+    pgcSeasons?: PgcSeasonRef[]
+    activePgcSeasonId?: number | null
     chapters?: VideoChapter[]
     showVideoChapters?: boolean
     positionMs?: number
@@ -44,6 +46,8 @@ const props = withDefaults(
     season: null,
     activePgcEpId: null,
     isPgc: false,
+    pgcSeasons: () => [],
+    activePgcSeasonId: null,
     chapters: () => [],
     showVideoChapters: false,
     positionMs: 0,
@@ -62,6 +66,7 @@ const emit = defineEmits<{
   playPart: [partId: string]
   openQueueItem: [item: QueueItem, index: number]
   selectSeasonEpisode: [episode: VideoSeasonEpisodeModel]
+  selectPgcSeason: [season: PgcSeasonRef]
   seek: [ms: number]
   toggleChapterLoop: [chapter: VideoChapter]
 }>()
@@ -73,6 +78,7 @@ const queueStore = useQueueStore()
 const settingsStore = useSettingsStore()
 
 const seasonListRef = ref<HTMLElement | null>(null)
+const pgcSeasonRailRef = ref<HTMLElement | null>(null)
 const selectedSectionId = ref<number>(0)
 const seasonQueueFeedback = ref('')
 let seasonFeedbackTimer: ReturnType<typeof setTimeout> | null = null
@@ -85,7 +91,12 @@ const totalSeasonCount = computed(() =>
   Math.max(props.season?.epCount ?? 0, flattenedEpisodes.value.length),
 )
 const hasChapters = computed(() => Boolean(props.showVideoChapters && props.chapters.length > 0))
-const hasSeason = computed(() => Boolean(props.season && flattenedEpisodes.value.length > 0))
+const hasPgcSeasonSwitcher = computed(() =>
+  Boolean(props.isPgc && (props.pgcSeasons?.length ?? 0) > 1),
+)
+const hasSeason = computed(() =>
+  Boolean((props.season && flattenedEpisodes.value.length > 0) || hasPgcSeasonSwitcher.value),
+)
 const hasMultipart = computed(() => props.parts.length > 1)
 const hasQueue = computed(() => queueStore.items.length > 0)
 const showPanel = computed(
@@ -263,6 +274,46 @@ watch(
     })
   },
   { immediate: true },
+)
+
+function handleSelectPgcSeason(seasonRef: PgcSeasonRef) {
+  if (!seasonRef.seasonId || seasonRef.seasonId === props.activePgcSeasonId) return
+  emit('selectPgcSeason', seasonRef)
+}
+
+function alignActivePgcSeasonPill() {
+  const rail = pgcSeasonRailRef.value
+  if (!rail || !hasPgcSeasonSwitcher.value) return
+  const activeId = props.activePgcSeasonId
+  if (!activeId) return
+  const activeBtn = rail.querySelector<HTMLElement>(
+    `[data-testid="pgc-season-pill"][data-season-id="${activeId}"]`,
+  )
+  if (!activeBtn) return
+  const railWidth = rail.clientWidth
+  const maxScroll = Math.max(0, rail.scrollWidth - railWidth)
+  if (railWidth <= 0 || maxScroll <= 0) return
+  const fadeGuardPx = 24
+  const btnLeft = activeBtn.offsetLeft
+  const btnRight = btnLeft + activeBtn.offsetWidth
+  const desiredCenter = btnLeft - (railWidth - fadeGuardPx - activeBtn.offsetWidth) / 2
+  const minScrollForRight = btnRight - (railWidth - fadeGuardPx)
+  const clamped = Math.max(
+    0,
+    Math.min(maxScroll, Math.max(desiredCenter, minScrollForRight)),
+  )
+  rail.scrollLeft = clamped
+}
+
+onMounted(() => {
+  void nextTick(alignActivePgcSeasonPill)
+})
+
+watch(
+  [() => props.activePgcSeasonId, () => props.pgcSeasons?.length ?? 0, effectiveTab],
+  () => {
+    void nextTick(alignActivePgcSeasonPill)
+  },
 )
 
 onBeforeUnmount(() => {
@@ -614,7 +665,7 @@ onBeforeUnmount(() => {
 <template>
   <section v-if="showPanel" class="queue-panel" aria-label="合集、分P与播放队列">
     <header v-if="showToggle || effectiveTab !== 'season'" class="panel-header">
-      <div v-if="showToggle" class="editorial-tabs" role="tablist" aria-label="切换章节、合集、分P与播放队列">
+      <div v-if="showToggle" class="editorial-tabs" role="tablist" aria-label="切换章节、合集、分P与播放队列" data-scroll-surface="x">
         <button
           v-if="hasChapters"
           type="button"
@@ -705,7 +756,7 @@ onBeforeUnmount(() => {
       >
         未找到匹配的章节
       </p>
-      <div v-else class="chapters-list" role="list" aria-label="视频章节列表">
+      <div v-else class="chapters-list" role="list" aria-label="视频章节列表" data-scroll-surface="y">
         <div
           v-for="{ chapter, originalIndex } in filteredChapters"
           :key="`${chapter.fromMs}-${originalIndex}`"
@@ -739,8 +790,34 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div v-else-if="effectiveTab === 'season' && season" class="season-content" aria-label="视频合集">
-      <div class="season-header">
+    <div v-else-if="effectiveTab === 'season' && (season || hasPgcSeasonSwitcher)" class="season-content" aria-label="视频合集">
+      <nav
+        v-if="hasPgcSeasonSwitcher"
+        ref="pgcSeasonRailRef"
+        class="pgc-season-switcher"
+        aria-label="切换系列季数"
+        data-scroll-surface="x"
+        data-testid="pgc-season-switcher"
+        data-no-pull-refresh="true"
+      >
+        <button
+          v-for="item in pgcSeasons"
+          :key="item.seasonId"
+          type="button"
+          class="pgc-season-pill"
+          :class="{ 'is-current': item.seasonId === activePgcSeasonId }"
+          :disabled="item.seasonId === activePgcSeasonId"
+          :aria-current="item.seasonId === activePgcSeasonId ? 'page' : undefined"
+          data-testid="pgc-season-pill"
+          :data-season-id="item.seasonId"
+          :title="item.seasonTitle"
+          @click="handleSelectPgcSeason(item)"
+        >
+          <span class="pgc-season-label">{{ item.seasonTitle }}</span>
+        </button>
+      </nav>
+
+      <div v-if="season" class="season-header">
         <div class="season-title-row">
           <h2 class="season-title" :title="season.title">{{ season.title }}</h2>
           <span class="season-pos">{{ seasonPositionLabel }}</span>
@@ -797,7 +874,7 @@ onBeforeUnmount(() => {
       >
         未找到匹配的分集
       </p>
-      <div v-else ref="seasonListRef" class="season-list" aria-label="合集剧集列表">
+      <div v-else ref="seasonListRef" class="season-list" aria-label="合集剧集列表" data-scroll-surface="y">
         <button
           v-for="{ episode, originalIndex } in filteredSeasonEpisodes"
           :key="`${episode.epId}-${episode.videoId}`"
@@ -855,7 +932,7 @@ onBeforeUnmount(() => {
       >
         未找到匹配的分集
       </p>
-      <div v-else class="parts-list" aria-label="分 P 列表">
+      <div v-else class="parts-list" aria-label="分 P 列表" data-scroll-surface="y">
         <UiButton
           v-for="{ part, originalIndex } in filteredParts"
           :key="part.partId"
@@ -915,7 +992,7 @@ onBeforeUnmount(() => {
 
       <p v-if="modeError" class="mode-error" role="alert">{{ modeError }}</p>
 
-      <ul v-if="hasQueue" ref="queueListRef" class="queue-list">
+      <ul v-if="hasQueue" ref="queueListRef" class="queue-list" data-scroll-surface="y">
         <li
           v-for="(item, index) in queueStore.items"
           :key="`${item.videoId}-${item.partId}-${index}`"
@@ -994,6 +1071,8 @@ onBeforeUnmount(() => {
 <style scoped>
 .queue-panel {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: .625rem;
   padding-bottom: .75rem;
   border-bottom: 1px solid var(--border-subtle);
@@ -1028,6 +1107,7 @@ onBeforeUnmount(() => {
   gap: .25rem;
   min-width: 0;
   overflow-x: auto;
+  overflow-y: clip;
   scrollbar-width: none;
 }
 
@@ -1081,7 +1161,87 @@ onBeforeUnmount(() => {
 .queue-content,
 .chapters-content {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: .45rem;
+}
+
+.pgc-season-switcher {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: clip;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  padding: 0.1rem 1.5rem 0.55rem 0;
+  border-bottom: 1px solid var(--border-subtle);
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.5rem), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.5rem), transparent 100%);
+}
+
+.pgc-season-switcher::-webkit-scrollbar {
+  display: none;
+}
+
+.pgc-season-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  max-width: 9.5rem;
+  min-height: 2rem;
+  padding: 0 0.75rem;
+  border-radius: var(--radius-pill, 999px);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-2);
+  color: var(--ink-secondary);
+  font-size: 0.78rem;
+  font-weight: 500;
+  overflow: clip;
+  cursor: pointer;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    border-color var(--motion-duration) var(--motion-easing),
+    color var(--motion-duration) var(--motion-easing);
+}
+
+.pgc-season-label {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pgc-season-pill:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+
+.pgc-season-pill:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.pgc-season-pill.is-current,
+.pgc-season-pill.is-current:disabled {
+  opacity: 1;
+  background: var(--cta-bg);
+  color: var(--cta-ink);
+  border-color: transparent;
+  font-weight: 600;
+  cursor: default;
+}
+
+@media (max-width: 600px), (pointer: coarse) {
+  .pgc-season-pill {
+    min-height: 2.75rem;
+  }
 }
 
 .season-header {
@@ -1252,6 +1412,7 @@ onBeforeUnmount(() => {
   gap: .2rem;
   max-height: 20rem;
   overflow-y: auto;
+  overflow-x: clip;
   overscroll-behavior: contain;
   margin: 0;
   padding: 0;

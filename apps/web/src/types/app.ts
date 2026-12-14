@@ -14,6 +14,8 @@ export type SearchTab = 'video' | 'bangumi' | 'ft' | 'live' | 'user'
 export type SearchPgcType = 'media_bangumi' | 'media_ft'
 export type SearchOrder = 'totalrank' | 'click' | 'pubdate' | 'dm' | 'stow'
 export type SearchPubtimeRange = 'all' | '1d' | '7d' | '180d'
+export type SearchUserOrder = 'default' | 'fans' | 'level'
+export type SearchUserType = 0 | 1 | 2 | 3
 export type SearchVideoOrder = SearchOrder
 export type SearchDuration = 0 | 1 | 2 | 3 | 4
 export type SearchVideoDuration = SearchDuration
@@ -161,6 +163,22 @@ export interface PgcMeta {
   lastTimeMs?: number | null
   lastFinished?: boolean
   followStatus?: 1 | 2 | 3 | null
+  seasons?: PgcSeasonRef[]
+}
+
+export interface PgcSeasonRef {
+  seasonId: number
+  seasonTitle: string
+  badge: string
+  coverUrl: string
+}
+
+export interface VideoStaffMember {
+  mid: string
+  title: string
+  name: string
+  avatarUrl: string
+  follower: number
 }
 
 export interface VideoDetailModel extends VideoCardModel {
@@ -170,6 +188,7 @@ export interface VideoDetailModel extends VideoCardModel {
   relation?: VideoRelationModel | null
   season?: VideoSeason | null
   pgc?: PgcMeta | null
+  staff?: VideoStaffMember[]
 }
 
 export type VideoSummary = VideoCardModel
