@@ -1,6 +1,7 @@
 import type { VideoCardModel } from '@/types/app'
 
 export type CloudFavoriteOwnership = 'created' | 'collected'
+export type CloudFavoriteSortOrder = 'mtime' | 'view' | 'pubtime'
 
 export interface CloudFavoriteFolder {
   id: number

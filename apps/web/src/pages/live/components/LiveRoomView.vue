@@ -10,6 +10,7 @@ import {
   Minimize,
   Pause,
   Play,
+  Radio,
   RotateCw,
   Send,
   Sun,
@@ -21,6 +22,7 @@ import {
 } from '@lucide/vue'
 import DanmakuOverlay from '@/components/player/DanmakuOverlay.vue'
 import { UiButton, UiIconButton, UiSkeleton, UiSpinner } from '@/components/ui'
+import LiveFollowedDrawer from '@/pages/live/components/LiveFollowedDrawer.vue'
 import type { LiveRoomViewModel } from '@/pages/live/hooks/useLiveRoomPage'
 
 const CONTROLS_IDLE_MS = 2500
@@ -62,6 +64,11 @@ const emit = defineEmits<{
   sendChat: []
   toggleFollow: []
   openAnchorSpace: []
+  openFollowedDrawer: []
+  closeFollowedDrawer: []
+  refreshFollowedDrawer: []
+  loadMoreFollowedRooms: []
+  switchFollowedRoom: [roomId: number]
   goLogin: []
 }>()
 
@@ -471,6 +478,17 @@ function chooseQuality(qn: number) {
         <ArrowLeft />
       </UiIconButton>
       <span class="room-topbar-title">{{ model.detail?.title || `直播间 ${model.roomId}` }}</span>
+      <button
+        v-if="model.authenticated"
+        type="button"
+        class="room-followed-btn"
+        data-testid="live-followed-switcher"
+        aria-label="在播关注"
+        @click="emit('openFollowedDrawer')"
+      >
+        <Radio class="room-followed-icon" aria-hidden="true" />
+        <span>在播关注</span>
+      </button>
     </div>
 
     <div v-if="model.status === 'loading'" class="room-loading" aria-busy="true">
@@ -899,6 +917,22 @@ function chooseQuality(qn: number) {
         </div>
       </aside>
     </div>
+
+    <LiveFollowedDrawer
+      v-if="!model.fullscreen && model.authenticated && model.followedDrawer"
+      :open="model.followedDrawer.open"
+      :current-room-id="model.activeRoomId || model.roomId"
+      :status="model.followedDrawer.status"
+      :refreshing="model.followedDrawer.refreshing"
+      :loading-more="model.followedDrawer.loadingMore"
+      :has-more="model.followedDrawer.hasMore"
+      :items="model.followedDrawer.items"
+      :error-message="model.followedDrawer.errorMessage"
+      @close="emit('closeFollowedDrawer')"
+      @refresh="emit('refreshFollowedDrawer')"
+      @load-more="emit('loadMoreFollowedRooms')"
+      @select-room="emit('switchFollowedRoom', $event)"
+    />
   </section>
 </template>
 
@@ -976,16 +1010,64 @@ function chooseQuality(qn: number) {
 }
 
 .room-back-btn {
+  flex-shrink: 0;
   margin-left: -0.35rem;
 }
 
 .room-topbar-title {
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: var(--text-meta, 0.8125rem);
   font-weight: 500;
   color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.room-followed-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-shrink: 0;
+  min-height: var(--ui-control-height, 2.25rem);
+  padding: 0 0.75rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill, 999px);
+  background: transparent;
+  color: var(--ink-secondary);
+  font: inherit;
+  font-size: var(--text-meta, 0.8125rem);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    border-color var(--motion-duration) var(--motion-easing),
+    color var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing);
+}
+
+.room-followed-btn:hover {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+
+.room-followed-btn:active {
+  opacity: 0.8;
+}
+
+.room-followed-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.room-followed-icon {
+  width: 0.9375rem;
+  height: 0.9375rem;
+  flex-shrink: 0;
 }
 
 .room-loading {
@@ -1990,6 +2072,12 @@ function chooseQuality(qn: number) {
 @media (max-width: 600px), (pointer: coarse) {
   .volume-slider {
     display: none;
+  }
+
+  .room-followed-btn {
+    min-height: 2.75rem;
+    padding: 0 0.65rem;
+    font-size: 0.78rem;
   }
 
   .ctrl-btn,

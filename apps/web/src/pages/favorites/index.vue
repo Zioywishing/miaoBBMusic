@@ -225,6 +225,7 @@ onDeactivated(() => {
         @refresh-folder="cloud.actions.refreshFolder"
         @search-change="cloud.actions.setSearchQuery"
         @clear-search="cloud.actions.clearSearch"
+        @sort-change="cloud.actions.setSortOrder"
         @load-more="cloud.actions.loadMore"
         @play-all="cloud.actions.playAll"
         @enqueue-all="cloud.actions.enqueueAll"

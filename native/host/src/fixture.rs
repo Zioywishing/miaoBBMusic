@@ -8,7 +8,7 @@ use miaobb_native_core::domain::catalog::{
     CommentRepliesPage,
     CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, DynamicArticleBlock,
     DynamicArticleDetail, DynamicFeedItem, DynamicFeedPage, DynamicImage, DynamicLiveCard,
-    DynamicOriginItem, DynamicPgcCard, EmoteItem, EmotePackage, EmotePanelResult, FeedPage, FollowingFeedPage, FollowingUp,
+    DynamicOriginItem, DynamicPgcCard, EmoteItem, EmotePackage, EmotePanelResult, FeedPage, FollowingFeedPage, FollowingLiveUser, FollowingPortalResult, FollowingUp,
     FollowingVideoItem, HotSearchItem, InteractResult, LiveDanmuHost, LiveDanmuInfo, LivePlayCandidate, LivePlayInfo,
     LiveParentArea, LiveQualityOption, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MessageItem,
     MessageTarget,
@@ -17,7 +17,7 @@ use miaobb_native_core::domain::catalog::{
     PgcTimelineResult, RelationTag, ResolvedShortLink, SearchPage,
     SearchLiveRoomItem, SearchLiveRoomsPage, SearchPgcItem, SearchPgcPage, SearchUserItem,
     SearchUsersPage, SpaceCollectionArchivesPage, SpaceCollectionSummary, SpaceCollectionsPage,
-    SpaceFavoriteFoldersPage, SpaceProfile, SpaceRelationUser, SpaceRelationsPage, SpaceVideosPage,
+    SpaceFavoriteFoldersPage, SpaceProfile, SpaceRelationUser, SpaceRelationsPage, SpaceVideoCollectionPage, SpaceVideosPage,
     SubtitleCue, SubtitleTrack, SubtitleTracksPage, VideoAiSummary, VideoChapter, VideoCloudProgress, VideoDetail, VideoPart,
     VideoRelation, VideoSeason, VideoSeasonEpisode, VideoSeasonSection, VideoShotData, VideoStats,
     VideoSummary, VideoTag, WatchLaterItem, WatchLaterPage, WeeklySeriesIssue,
@@ -1914,6 +1914,34 @@ impl SourceAdapter for FixtureSource {
         Ok(res)
     }
 
+    async fn search_filtered_with_pubtime(
+        &self,
+        query: &str,
+        page: u32,
+        order: Option<&str>,
+        duration: Option<u8>,
+        tid: Option<u32>,
+        pubtime_range: Option<&str>,
+    ) -> Result<SearchPage, SourceError> {
+        let mut res = self
+            .search_filtered_with_tid(query, page, order, duration, tid)
+            .await?;
+        let cap = match pubtime_range.map(str::trim) {
+            Some("1d") => Some(1),
+            Some("7d") => Some(2),
+            Some("180d") => Some(3),
+            _ => None,
+        };
+        if let Some(limit) = cap
+            && res.items.len() > limit
+        {
+            res.items.truncate(limit);
+            res.total = res.items.len() as u64;
+            res.has_more = false;
+        }
+        Ok(res)
+    }
+
     async fn search_filtered(
         &self,
         _query: &str,
@@ -2021,11 +2049,23 @@ impl SourceAdapter for FixtureSource {
         page_size: u32,
         keyword: Option<&str>,
     ) -> Result<CloudFavoriteResourcesPage, SourceError> {
+        self.cloud_favorite_resources_with_order(folder_id, page, page_size, keyword, None)
+            .await
+    }
+
+    async fn cloud_favorite_resources_with_order(
+        &self,
+        folder_id: u64,
+        page: u32,
+        page_size: u32,
+        keyword: Option<&str>,
+        order: Option<&str>,
+    ) -> Result<CloudFavoriteResourcesPage, SourceError> {
         let page = page.max(1);
         let page_size = page_size.clamp(1, 20);
         let (folder_title, all_items) = fixture_cloud_folder_items(folder_id);
         let total_folder_count = all_items.len() as u64;
-        let filtered: Vec<CloudFavoriteVideo> =
+        let mut filtered: Vec<CloudFavoriteVideo> =
             if let Some(kw) = keyword.map(str::trim).filter(|s| !s.is_empty()) {
                 let needle = kw.to_lowercase();
                 all_items
@@ -2038,6 +2078,16 @@ impl SourceAdapter for FixtureSource {
             } else {
                 all_items
             };
+        match order.map(str::trim) {
+            Some("view") => filtered.sort_by(|a, b| b.summary.play_count.cmp(&a.summary.play_count)),
+            Some("pubtime") => filtered.sort_by(|a, b| {
+                b.summary
+                    .pubdate
+                    .unwrap_or(0)
+                    .cmp(&a.summary.pubdate.unwrap_or(0))
+            }),
+            _ => {}
+        }
         let matched_count = filtered.len() as u64;
         let start = ((page - 1) * page_size) as usize;
         let page_items: Vec<_> = filtered
@@ -2306,6 +2356,54 @@ impl SourceAdapter for FixtureSource {
             page: pn,
             total,
             has_more,
+            privacy_hidden: false,
+        })
+    }
+
+    async fn space_coined_videos(
+        &self,
+        mid: &str,
+    ) -> Result<SpaceVideoCollectionPage, SourceError> {
+        let mid = mid.trim();
+        if mid.is_empty() || !mid.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(SourceError::Bilibili(BilibiliError::InvalidInput(
+                "UP 主 UID 格式无效".into(),
+            )));
+        }
+        if mid == "999999" {
+            return Ok(SpaceVideoCollectionPage {
+                mid: mid.to_owned(),
+                items: Vec::new(),
+                privacy_hidden: true,
+            });
+        }
+        Ok(SpaceVideoCollectionPage {
+            mid: mid.to_owned(),
+            items: videos().into_iter().take(2).collect(),
+            privacy_hidden: false,
+        })
+    }
+
+    async fn space_liked_videos(
+        &self,
+        mid: &str,
+    ) -> Result<SpaceVideoCollectionPage, SourceError> {
+        let mid = mid.trim();
+        if mid.is_empty() || !mid.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(SourceError::Bilibili(BilibiliError::InvalidInput(
+                "UP 主 UID 格式无效".into(),
+            )));
+        }
+        if mid == "999999" {
+            return Ok(SpaceVideoCollectionPage {
+                mid: mid.to_owned(),
+                items: Vec::new(),
+                privacy_hidden: true,
+            });
+        }
+        Ok(SpaceVideoCollectionPage {
+            mid: mid.to_owned(),
+            items: videos().into_iter().take(3).collect(),
             privacy_hidden: false,
         })
     }
@@ -3079,20 +3177,42 @@ impl SourceAdapter for FixtureSource {
     }
 
     async fn following_portal(&self) -> Result<Vec<FollowingUp>, SourceError> {
-        Ok(vec![
-            FollowingUp {
-                mid: "10001".into(),
-                name: "音乐现场".into(),
-                avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
-                has_update: true,
-            },
-            FollowingUp {
-                mid: "10002".into(),
-                name: "城市留声机".into(),
-                avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
-                has_update: false,
-            },
-        ])
+        Ok(self.following_portal_full().await?.ups)
+    }
+
+    async fn following_portal_full(&self) -> Result<FollowingPortalResult, SourceError> {
+        Ok(FollowingPortalResult {
+            ups: vec![
+                FollowingUp {
+                    mid: "10001".into(),
+                    name: "音乐现场".into(),
+                    avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+                    has_update: true,
+                },
+                FollowingUp {
+                    mid: "10002".into(),
+                    name: "城市留声机".into(),
+                    avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+                    has_update: false,
+                },
+            ],
+            live_users: vec![
+                FollowingLiveUser {
+                    mid: "10001".into(),
+                    name: "音乐现场".into(),
+                    avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+                    room_id: 21_452_505,
+                    title: "深夜不插电木吉他弹唱".into(),
+                },
+                FollowingLiveUser {
+                    mid: "10002".into(),
+                    name: "城市留声机".into(),
+                    avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+                    room_id: 22_637_261,
+                    title: "黑胶唱片机爵士专场".into(),
+                },
+            ],
+        })
     }
 
     async fn watch_later_list(&self) -> Result<WatchLaterPage, SourceError> {

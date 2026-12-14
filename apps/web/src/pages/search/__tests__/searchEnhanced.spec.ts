@@ -79,6 +79,7 @@ describe('Enhanced Search', () => {
       order: 'totalrank' as const,
       duration: 0 as const,
       tid: 0 as const,
+      pubtimeRange: 'all' as const,
       hasActiveFilters: false,
       showSearchDiscovery: false,
       status: 'idle' as const,

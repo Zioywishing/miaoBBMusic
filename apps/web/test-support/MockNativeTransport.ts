@@ -10,6 +10,7 @@ import type {
   CoreSnapshotDto,
   DanmakuItemDto,
   DynamicFeedItemDto,
+  FollowingLiveUserDto,
   FollowingUpDto,
   FollowingVideoItemDto,
   HotSearchItemDto,
@@ -432,6 +433,8 @@ export class MockNativeTransport implements NativeTransport {
   readonly #likedCommentKeys = new Map<string, boolean>()
   readonly #pgcTimelineFetches = new Map<number, number>()
   readonly #aiSummaries = new Map<string, VideoAiSummaryDto>()
+  #followingLiveUsers: FollowingLiveUserDto[] | null = null
+  readonly #spaceCollectionPrivacy = new Map<string, boolean>()
   readonly #sentDanmaku = new Map<number, DanmakuItemDto[]>()
   readonly #cloudFolders: MockCloudFolderState[] = [
     {
@@ -968,6 +971,10 @@ export class MockNativeTransport implements NativeTransport {
         return this.#spaceFollowers(payload as NativeMethodMap['space.followers']['request']) as NativeMethodMap[M]['response']
       case 'space.favorites':
         return this.#spaceFavorites(payload as NativeMethodMap['space.favorites']['request']) as NativeMethodMap[M]['response']
+      case 'space.coinedVideos':
+        return this.#spaceVideoCollection(payload as NativeMethodMap['space.coinedVideos']['request'], 'coined') as NativeMethodMap[M]['response']
+      case 'space.likedVideos':
+        return this.#spaceVideoCollection(payload as NativeMethodMap['space.likedVideos']['request'], 'liked') as NativeMethodMap[M]['response']
       case 'messages.unread':
         return this.#messagesUnreadQuery() as NativeMethodMap[M]['response']
       case 'messages.reply':
@@ -1303,6 +1310,15 @@ export class MockNativeTransport implements NativeTransport {
       if (scoped.length > 0) {
         list = scoped
       }
+    }
+
+    const pubtimeRange = payload.pubtimeRange ?? 'all'
+    if (pubtimeRange === '1d') {
+      list = list.slice(0, Math.min(2, list.length))
+    } else if (pubtimeRange === '7d') {
+      list = list.slice(0, Math.min(4, list.length))
+    } else if (pubtimeRange === '180d') {
+      list = list.slice(0, Math.min(6, list.length))
     }
 
     const order = payload.order ?? 'totalrank'
@@ -2652,6 +2668,28 @@ export class MockNativeTransport implements NativeTransport {
     }
   }
 
+  setSpaceCollectionPrivacy(mid: string, hidden: boolean): void {
+    this.#spaceCollectionPrivacy.set(mid.trim(), hidden)
+  }
+
+  #spaceVideoCollection(
+    payload: { mid: string },
+    kind: 'coined' | 'liked',
+  ): NativeMethodMap['space.coinedVideos']['response'] {
+    const mid = String(payload.mid ?? '').trim()
+    if (!/^[0-9]+$/.test(mid)) {
+      throw hybridError('INVALID_REQUEST', 'validation', false)
+    }
+    const privacyOverride = this.#spaceCollectionPrivacy.get(mid)
+    if (privacyOverride === true || (privacyOverride === undefined && (mid === '999999' || mid === '946974'))) {
+      return { mid, items: [], privacyHidden: true }
+    }
+    const items = kind === 'coined'
+      ? clone(VIDEO_FIXTURES.slice(0, 2))
+      : clone(VIDEO_FIXTURES.slice(1, 4))
+    return { mid, items, privacyHidden: false }
+  }
+
   #cloudFavoritesResources(payload: NativeMethodMap['cloudFavorites.resources']['request']): NativeMethodMap['cloudFavorites.resources']['response'] {
     const folder = this.#cloudFolders.find((item) => item.id === payload.folderId)
       ?? this.#spacePublicFolders.find((item) => item.id === payload.folderId)
@@ -2686,9 +2724,15 @@ export class MockNativeTransport implements NativeTransport {
       })
     }
 
-    const filtered = keyword
+    let filtered = keyword
       ? all.filter((item) => item.title.toLowerCase().includes(keyword) || item.creator.toLowerCase().includes(keyword))
-      : all
+      : [...all]
+    const sortOrder = payload.order ?? 'mtime'
+    if (sortOrder === 'view') {
+      filtered = [...filtered].sort((a, b) => (b.playCount ?? 0) - (a.playCount ?? 0))
+    } else if (sortOrder === 'pubtime') {
+      filtered = [...filtered].sort((a, b) => (b.pubdate ?? 0) - (a.pubdate ?? 0))
+    }
     const start = (page - 1) * pageSize
     const items = filtered.slice(start, start + pageSize)
     return {
@@ -2962,6 +3006,10 @@ export class MockNativeTransport implements NativeTransport {
     return { aid: target.aid, oidStr: target.oidStr, replyType: target.replyType, rpid: payload.rpid, deleted: true }
   }
 
+  setFollowingLiveUsers(users: FollowingLiveUserDto[] | null): void {
+    this.#followingLiveUsers = users ? clone(users) : null
+  }
+
   #followingPortal(): NativeMethodMap['following.portal']['response'] {
     if (this.#snapshot.auth.status !== 'authenticated') {
       throw hybridError('AUTH_REQUIRED', 'auth', false)
@@ -2972,7 +3020,27 @@ export class MockNativeTransport implements NativeTransport {
       avatarResourceId: creator.avatar,
       hasUpdate: index !== 1,
     }))
-    return { items }
+    const liveUsers: FollowingLiveUserDto[] = this.#followingLiveUsers !== null
+      ? clone(this.#followingLiveUsers)
+      : [
+          {
+            mid: CREATORS[0]!.mid,
+            name: CREATORS[0]!.name,
+            avatarResourceId: CREATORS[0]!.avatar,
+            avatarUrl: CREATORS[0]!.avatar,
+            roomId: 21_452_505,
+            title: '深夜不插电木吉他弹唱',
+          },
+          {
+            mid: CREATORS[1]!.mid,
+            name: CREATORS[1]!.name,
+            avatarResourceId: CREATORS[1]!.avatar,
+            avatarUrl: CREATORS[1]!.avatar,
+            roomId: 22_637_261,
+            title: '黑胶唱片机爵士专场',
+          },
+        ]
+    return { items, liveUsers }
   }
 
   #buildDynamicFixtures(filterMid?: string): DynamicFeedItemDto[] {

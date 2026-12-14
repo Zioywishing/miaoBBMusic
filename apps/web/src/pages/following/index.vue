@@ -41,6 +41,7 @@ watch(() => authStore.status, () => {
       @open-dynamic-video="actions.openDynamicVideo"
       @open-comments="actions.openComments"
       @open-user="actions.openUser"
+      @open-live-room="actions.openLiveRoom"
       @like-dynamic="actions.toggleLike"
       @go-login="actions.goLogin"
     />

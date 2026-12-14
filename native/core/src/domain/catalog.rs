@@ -1226,3 +1226,26 @@ pub struct EmotePanelResult {
     pub business: String,
     pub packages: Vec<EmotePackage>,
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FollowingLiveUser {
+    pub mid: String,
+    pub name: String,
+    pub avatar_url: String,
+    pub room_id: u64,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FollowingPortalResult {
+    pub ups: Vec<FollowingUp>,
+    pub live_users: Vec<FollowingLiveUser>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpaceVideoCollectionPage {
+    pub mid: String,
+    pub items: Vec<VideoSummary>,
+    pub privacy_hidden: bool,
+}

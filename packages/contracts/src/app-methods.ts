@@ -19,6 +19,8 @@ export type CommentSortDto = 'hot' | 'time'
 export type SpaceVideoOrderDto = 'pubdate' | 'click' | 'stow'
 export type VideoInteractActionDto = 'like' | 'unlike' | 'coin' | 'triple' | 'follow' | 'unfollow'
 export type SearchVideoOrderDto = 'totalrank' | 'click' | 'pubdate' | 'dm' | 'stow'
+export type SearchPubtimeRangeDto = 'all' | '1d' | '7d' | '180d'
+export type CloudFavoriteSortOrderDto = 'mtime' | 'view' | 'pubtime'
 export type SearchVideoDurationDto = 0 | 1 | 2 | 3 | 4
 export type DanmakuModeDto = 1 | 4 | 5
 
@@ -158,6 +160,20 @@ export interface FollowingUpDto {
   name: string
   avatarResourceId: string
   hasUpdate: boolean
+}
+
+export interface FollowingLiveUserDto {
+  mid: string
+  name: string
+  avatarResourceId: string
+  avatarUrl?: string
+  roomId: number
+  title: string
+}
+
+export interface FollowingPortalResponseDto {
+  items: FollowingUpDto[]
+  liveUsers?: FollowingLiveUserDto[]
 }
 
 export interface FollowingVideoItemDto extends VideoSummaryDto {
@@ -502,6 +518,12 @@ export interface SpaceFavoriteFoldersPageDto {
   page: number
   total: number
   hasMore: boolean
+  privacyHidden: boolean
+}
+
+export interface SpaceVideoCollectionPageDto {
+  mid: string
+  items: VideoSummaryDto[]
   privacyHidden: boolean
 }
 
@@ -1213,6 +1235,7 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
       order?: SearchVideoOrderDto
       duration?: SearchVideoDurationDto
       tid?: number
+      pubtimeRange?: SearchPubtimeRangeDto
     }
     response: EnrichedSearchPageDto
   }
@@ -1275,7 +1298,7 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
     response: { mid: string; folders: CloudFavoriteFolderDto[] }
   }
   'cloudFavorites.resources': {
-    request: { folderId: number; page?: number; pageSize?: number; keyword?: string }
+    request: { folderId: number; page?: number; pageSize?: number; keyword?: string; order?: CloudFavoriteSortOrderDto }
     response: CloudFavoriteResourcesPageDto
   }
   'cloudFavorites.deal': {
@@ -1430,7 +1453,7 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   }
   'following.portal': {
     request: Record<string, never>
-    response: { items: FollowingUpDto[] }
+    response: FollowingPortalResponseDto
   }
   'dynamic.like': {
     request: { dynamicId: string; like: boolean }
@@ -1499,6 +1522,14 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'space.favorites': {
     request: { mid: string; page?: number; pageSize?: number }
     response: SpaceFavoriteFoldersPageDto
+  }
+  'space.coinedVideos': {
+    request: { mid: string }
+    response: SpaceVideoCollectionPageDto
+  }
+  'space.likedVideos': {
+    request: { mid: string }
+    response: SpaceVideoCollectionPageDto
   }
 
   // Messages Inbox (Law 5 Default-OFF)

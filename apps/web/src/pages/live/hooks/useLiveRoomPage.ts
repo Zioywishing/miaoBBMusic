@@ -16,7 +16,7 @@ import { usePlayerStore } from '@/stores/player'
 import { useSettingsStore } from '@/stores/settings'
 import { AppError } from '@/types/app'
 import type { DanmakuOverlayItem, DanmakuSettings } from '@/types/danmaku'
-import type { LiveChatMessage, LivePlayInfo, LivePlayLine, LiveQualityOption, LiveRoomDetail } from '@/types/live'
+import type { LiveChatMessage, LivePlayInfo, LivePlayLine, LiveQualityOption, LiveRoomDetail, LiveRoomSummary } from '@/types/live'
 import { humanizeAppError } from '@/utils/errorMessage'
 
 export const MAX_LIVE_CHAT_MESSAGES = 200
@@ -39,10 +39,22 @@ export interface UseLiveRoomPageOptions {
   createStreamPlayer?: (options: LiveStreamPlayerOptions) => LiveStreamPlayerLike
   mediaSourceCtor?: typeof MediaSource
   nativeStartupTimeoutMs?: number
+  replaceNavigate?: (path: string) => void
+}
+
+export interface LiveFollowedDrawerModel {
+  open: boolean
+  status: 'idle' | 'loading' | 'ready' | 'error'
+  refreshing: boolean
+  loadingMore: boolean
+  hasMore: boolean
+  items: LiveRoomSummary[]
+  errorMessage: string | null
 }
 
 export interface LiveRoomViewModel {
   roomId: number
+  activeRoomId: number
   status: 'loading' | 'ready' | 'error'
   errorMessage: string | null
   detail: LiveRoomDetail | null
@@ -76,6 +88,7 @@ export interface LiveRoomViewModel {
   chatFeedback: string
   following: boolean
   followPending: boolean
+  followedDrawer: LiveFollowedDrawerModel
 }
 
 export function formatLiveUptime(liveStartTs: number | null | undefined, nowMs = Date.now()): string {
@@ -186,8 +199,17 @@ export function useLiveRoomPage(
   const chatFeedback = ref('')
   const following = ref(false)
   const followPending = ref(false)
+  const followedDrawerOpen = ref(false)
+  const followedStatus = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
+  const followedRefreshing = ref(false)
+  const followedLoadingMore = ref(false)
+  const followedHasMore = ref(false)
+  const followedPage = ref(0)
+  const followedItems = ref<LiveRoomSummary[]>([])
+  const followedError = ref<string | null>(null)
 
   let loadToken = 0
+  let followedToken = 0
   let activeSourceId: string | null = null
   let activeSourceIds: string[] = []
   let activeStreamUrl = ''
@@ -295,8 +317,92 @@ export function useLiveRoomPage(
     danmakuStatus.value = 'disconnected'
   }
 
+  function cancelInFlightFollowedRequest() {
+    followedToken++
+    followedRefreshing.value = false
+    followedLoadingMore.value = false
+    if (followedStatus.value === 'loading') {
+      followedStatus.value = followedItems.value.length > 0 ? 'ready' : 'idle'
+    }
+  }
+
+  function resetFollowedDrawerState() {
+    followedToken++
+    followedDrawerOpen.value = false
+    followedStatus.value = 'idle'
+    followedRefreshing.value = false
+    followedLoadingMore.value = false
+    followedHasMore.value = false
+    followedPage.value = 0
+    followedItems.value = []
+    followedError.value = null
+  }
+
+  async function requestFollowedRooms(opts: { append?: boolean; refresh?: boolean } = {}) {
+    if (authStore.status !== 'authenticated') {
+      resetFollowedDrawerState()
+      return
+    }
+    if (typeof services.live?.followed !== 'function') return
+
+    const append = Boolean(opts.append)
+    const refresh = Boolean(opts.refresh)
+    if (append && (followedLoadingMore.value || !followedHasMore.value || followedStatus.value === 'loading')) {
+      return
+    }
+    if (!append && !refresh && followedStatus.value === 'loading') {
+      return
+    }
+
+    const token = ++followedToken
+    const nextPage = append ? Math.max(1, followedPage.value) + 1 : 1
+    followedError.value = null
+
+    if (append) {
+      followedLoadingMore.value = true
+    } else if (refresh && followedItems.value.length > 0) {
+      followedRefreshing.value = true
+    } else {
+      followedStatus.value = 'loading'
+      followedItems.value = []
+      followedPage.value = 0
+      followedHasMore.value = false
+    }
+
+    try {
+      const result = await services.live.followed(nextPage)
+      if (token !== followedToken || authStore.status !== 'authenticated') return
+      const incoming = (result.items ?? []).filter((item) => Boolean(item) && item.roomId > 0)
+      if (append) {
+        const seen = new Set(followedItems.value.map((item) => item.roomId))
+        const fresh = incoming.filter((item) => !seen.has(item.roomId))
+        followedItems.value = [...followedItems.value, ...fresh]
+      } else {
+        followedItems.value = incoming
+      }
+      followedPage.value = result.page || nextPage
+      followedHasMore.value = Boolean(result.hasMore) && incoming.length > 0
+      followedStatus.value = 'ready'
+      followedError.value = null
+    } catch (err) {
+      if (token !== followedToken) return
+      const message = humanizeAppError(err, '无法加载在播关注，请稍后重试')
+      followedError.value = message
+      if (!append && followedItems.value.length === 0) {
+        followedStatus.value = 'error'
+      }
+    } finally {
+      if (token === followedToken) {
+        followedRefreshing.value = false
+        followedLoadingMore.value = false
+      }
+    }
+  }
+
   function cleanup() {
     loadToken++
+    followedDrawerOpen.value = false
+    cancelInFlightFollowedRequest()
     stopUptimeTimer()
     clearAutoNotice()
     autoSwitching.value = false
@@ -782,6 +888,39 @@ export function useLiveRoomPage(
       if (!uid) return
       navigate(`/space/${encodeURIComponent(uid)}`)
     },
+    openFollowedDrawer() {
+      if (authStore.status !== 'authenticated' || fullscreen.value) return
+      followedDrawerOpen.value = true
+      if (followedStatus.value === 'idle' || followedStatus.value === 'error') {
+        void requestFollowedRooms()
+      }
+    },
+    closeFollowedDrawer() {
+      followedDrawerOpen.value = false
+    },
+    refreshFollowedDrawer() {
+      if (authStore.status !== 'authenticated') return
+      void requestFollowedRooms({ refresh: true })
+    },
+    loadMoreFollowedRooms() {
+      if (authStore.status !== 'authenticated') return
+      void requestFollowedRooms({ append: true })
+    },
+    switchFollowedRoom(targetRoomId: number) {
+      if (!Number.isSafeInteger(targetRoomId) || targetRoomId <= 0) return
+      followedDrawerOpen.value = false
+      const currentCanonical = detail.value?.roomId || numericRoomId.value
+      const currentShort = detail.value?.shortId || 0
+      if (
+        targetRoomId === numericRoomId.value
+        || targetRoomId === currentCanonical
+        || (currentShort > 0 && targetRoomId === currentShort)
+      ) {
+        return
+      }
+      const go = options.replaceNavigate ?? navigate
+      go(`/live/${targetRoomId}`)
+    },
     goLogin() {
       navigate('/login')
     },
@@ -789,8 +928,20 @@ export function useLiveRoomPage(
   }
 
   watch(fullscreen, (next) => {
+    if (next) {
+      followedDrawerOpen.value = false
+    }
     playerStore.setLiveFullscreen(next)
   })
+
+  watch(
+    () => authStore.status,
+    (next) => {
+      if (next !== 'authenticated') {
+        resetFollowedDrawerState()
+      }
+    },
+  )
 
   watch(numericRoomId, (next, prev) => {
     if (next !== prev && next > 0) {
@@ -817,8 +968,16 @@ export function useLiveRoomPage(
   const vm = computed<LiveRoomViewModel>(() => {
     const isLive = detail.value?.liveStatus === 1
     const activeLine = lines.value[currentLineIndex.value] ?? lines.value[0] ?? null
+    const authenticated = authStore.status === 'authenticated'
+    const activeRoomId = detail.value?.roomId || numericRoomId.value
+    const visibleFollowedItems = authenticated
+      ? followedItems.value.filter(
+          (item) => !blocklistStore.isUpBlocked(item.uid) && !blocklistStore.isTextBlocked(item.title),
+        )
+      : []
     return {
       roomId: numericRoomId.value,
+      activeRoomId,
       status: status.value,
       errorMessage: errorMessage.value,
       detail: detail.value,
@@ -849,12 +1008,21 @@ export function useLiveRoomPage(
       danmakuStatus: danmakuStatus.value,
       latestOverlayItem: latestOverlayItem.value,
       messages: messages.value,
-      authenticated: authStore.status === 'authenticated',
+      authenticated,
       chatDraft: chatDraft.value,
       sendingChat: sendingChat.value,
       chatFeedback: chatFeedback.value,
       following: following.value,
       followPending: followPending.value,
+      followedDrawer: {
+        open: authenticated && !fullscreen.value && followedDrawerOpen.value,
+        status: authenticated ? followedStatus.value : 'idle',
+        refreshing: authenticated && followedRefreshing.value,
+        loadingMore: authenticated && followedLoadingMore.value,
+        hasMore: authenticated && followedHasMore.value,
+        items: visibleFollowedItems,
+        errorMessage: authenticated ? followedError.value : null,
+      },
     }
   })
 

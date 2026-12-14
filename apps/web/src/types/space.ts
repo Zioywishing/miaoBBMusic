@@ -63,3 +63,9 @@ export interface RelationTag {
   isSpecial: boolean
   isDefault: boolean
 }
+
+export interface SpaceVideoCollectionPage {
+  mid: string
+  items: VideoCardModel[]
+  privacyHidden: boolean
+}

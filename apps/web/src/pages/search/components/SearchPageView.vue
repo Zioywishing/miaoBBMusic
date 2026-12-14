@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { ArrowRight, ArrowUpRight, Clock, Flame, Link2, RotateCcw, Search, Tv, X } from '@lucide/vue'
 import VideoTile from '@/components/media/VideoTile.vue'
 import { EditorialTabs, UiButton, UiIconButton, UiSkeleton, UiSpinner, UiTextField } from '@/components/ui'
@@ -8,7 +8,7 @@ import SearchLiveCard from '@/pages/search/components/SearchLiveCard.vue'
 import SearchPgcCard from '@/pages/search/components/SearchPgcCard.vue'
 import SearchUserCard from '@/pages/search/components/SearchUserCard.vue'
 import type { SearchPageViewModel } from '@/pages/search/types'
-import { SEARCH_VIDEO_TIDS, type SearchDuration, type SearchOrder, type SearchTab, type SearchTid } from '@/types/app'
+import { SEARCH_VIDEO_TIDS, type SearchDuration, type SearchOrder, type SearchPubtimeRange, type SearchTab, type SearchTid } from '@/types/app'
 import { parseBilibiliLiveInput, parseBilibiliShortLinkInput } from '@/utils/bilibiliUrl'
 
 const SEARCH_TABS = [
@@ -35,6 +35,13 @@ const DURATION_OPTIONS: ReadonlyArray<{ value: SearchDuration; label: string }> 
   { value: 4, label: '60分钟以上' },
 ]
 
+const PUBTIME_OPTIONS: ReadonlyArray<{ value: SearchPubtimeRange; label: string }> = [
+  { value: 'all', label: '全部时间' },
+  { value: '1d', label: '一天内' },
+  { value: '7d', label: '一周内' },
+  { value: '180d', label: '半年内' },
+]
+
 const props = defineProps<{
   model: SearchPageViewModel
   loadMoreHandler?: () => Promise<void> | void
@@ -47,6 +54,7 @@ const emit = defineEmits<{
   tabChange: [tab: SearchTab]
   orderChange: [order: SearchOrder]
   durationChange: [duration: SearchDuration]
+  pubtimeChange: [range: SearchPubtimeRange]
   tidChange: [tid: SearchTid]
   resetFilters: []
   openVideo: [videoId: string]
@@ -77,6 +85,55 @@ const activeStatus = computed(() => {
 })
 
 const isIdle = computed(() => activeStatus.value === 'idle')
+const PUBTIME_FADE_GUARD_PX = 24
+const pubtimeRailRef = ref<HTMLElement | null>(null)
+
+function scrollActivePubtimeIntoView() {
+  void nextTick(() => {
+    const rail = pubtimeRailRef.value
+    if (!rail) return
+    if (props.model.pubtimeRange === 'all') {
+      if (rail.scrollLeft > 0) {
+        rail.scrollLeft = 0
+      }
+      return
+    }
+    const activePill = rail.querySelector<HTMLElement>('.filter-pill.active')
+    if (!activePill) return
+    const maxScroll = Math.max(0, rail.scrollWidth - rail.clientWidth)
+    if (maxScroll <= 0) return
+
+    const railRect = rail.getBoundingClientRect()
+    const pillRect = activePill.getBoundingClientRect()
+    const hasLayoutRects = pillRect.width > 0 && railRect.width > 0
+    const pillLeft = hasLayoutRects
+      ? pillRect.left - railRect.left + rail.scrollLeft
+      : activePill.offsetLeft
+    const pillWidth = hasLayoutRects ? pillRect.width : activePill.offsetWidth
+    if (pillWidth <= 0) return
+    const pillRight = pillLeft + pillWidth
+
+    // Center active pill horizontally and guarantee >= 24px clearance from the right fade mask
+    // using direct rail.scrollLeft mutation (zero vertical viewport jump).
+    const centeredLeft = pillLeft - (rail.clientWidth - pillWidth) / 2
+    const minLeftForRightFade = pillRight + PUBTIME_FADE_GUARD_PX - rail.clientWidth
+    const desiredLeft = Math.min(pillLeft, Math.max(centeredLeft, minLeftForRightFade))
+    rail.scrollLeft = Math.round(Math.max(0, Math.min(maxScroll, desiredLeft)))
+  })
+}
+
+onMounted(() => {
+  scrollActivePubtimeIntoView()
+})
+
+watch(
+  [() => props.model.pubtimeRange, () => props.model.activeTab, () => isIdle.value] as const,
+  ([, tab, idle]) => {
+    if (!idle && tab === 'video') {
+      scrollActivePubtimeIntoView()
+    }
+  },
+)
 const showDiscovery = computed(() => Boolean(props.model.showSearchDiscovery))
 const showTypeTabs = computed(() => !isIdle.value || props.model.query.trim().length > 0)
 
@@ -350,6 +407,29 @@ function onKeydown(event: KeyboardEvent) {
               :class="{ active: model.duration === item.value }"
               :aria-pressed="model.duration === item.value"
               @click="emit('durationChange', item.value)"
+            >{{ item.label }}</button>
+          </div>
+        </div>
+        <div class="filter-row">
+          <span class="filter-label">时间</span>
+          <div
+            ref="pubtimeRailRef"
+            class="filter-pills pubtime-pills"
+            role="group"
+            aria-label="发布时间"
+            data-testid="search-pubtime-rail"
+            data-no-pull-refresh="true"
+          >
+            <button
+              v-for="item in PUBTIME_OPTIONS"
+              :key="item.value"
+              type="button"
+              class="filter-pill"
+              :class="{ active: model.pubtimeRange === item.value }"
+              :aria-pressed="model.pubtimeRange === item.value"
+              data-testid="search-pubtime-pill"
+              :data-pubtime="item.value"
+              @click="emit('pubtimeChange', item.value)"
             >{{ item.label }}</button>
           </div>
         </div>
@@ -903,6 +983,9 @@ function onKeydown(event: KeyboardEvent) {
 .filter-label { font-size: .76rem; font-weight: 500; color: var(--muted); flex-shrink: 0; width: 2.25rem; }
 .filter-pills { display: flex; align-items: center; gap: .25rem; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
 .filter-pills::-webkit-scrollbar { display: none; }
+.pubtime-pills {
+  overscroll-behavior-x: contain;
+}
 .tid-pills {
   padding-right: 1.75rem;
   overscroll-behavior-x: contain;
@@ -1077,6 +1160,11 @@ function onKeydown(event: KeyboardEvent) {
   }
 }
 @media (max-width: 420px) {
+  .pubtime-pills {
+    padding-right: 1.5rem;
+    -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.5rem), transparent 100%);
+    mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.5rem), transparent 100%);
+  }
   .search-type-row :deep(.editorial-tabs.is-pill) {
     width: 100%;
     gap: .15rem;

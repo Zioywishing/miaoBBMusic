@@ -12,6 +12,8 @@ import type {
   SpacePageViewModel,
   SpaceProfileView,
   SpaceTab,
+  SpaceVideoCollectionBucketView,
+  SpaceVideoCollectionStatus,
   SpaceVideoView,
 } from '@/pages/space/types'
 import type { NativeServices } from '@/services/NativeServices'
@@ -25,6 +27,47 @@ import type { CloudFavoriteFolder, CloudFavoriteResourceItem } from '@/types/clo
 import type { DynamicFeedItem } from '@/types/dynamic'
 import type { QueueItem } from '@/types/queue'
 import type { SpaceProfileModel, SpaceVideoOrder } from '@/types/space'
+import { humanizeAppError } from '@/utils/errorMessage'
+
+export function parseSpaceTab(raw: unknown): SpaceTab | null {
+  const first = Array.isArray(raw) ? raw[0] : raw
+  const value = typeof first === 'string' ? first.trim() : ''
+  if (
+    value === 'videos'
+    || value === 'collections'
+    || value === 'favorites'
+    || value === 'dynamics'
+    || value === 'coins'
+    || value === 'likes'
+  ) {
+    return value
+  }
+  return null
+}
+
+function isAuthError(caught: unknown): boolean {
+  if (caught instanceof AppError) {
+    return caught.code === 'AUTH_REQUIRED' || caught.code === 'UNAUTHENTICATED'
+  }
+  if (caught && typeof caught === 'object') {
+    const code = (caught as { code?: unknown }).code
+    if (code === 'AUTH_REQUIRED' || code === 'UNAUTHENTICATED') return true
+    const message = (caught as { message?: unknown }).message
+    if (typeof message === 'string' && /-101/.test(message)) return true
+  }
+  return false
+}
+
+function isPrivacyError(caught: unknown): boolean {
+  if (caught instanceof AppError) {
+    return caught.code === 'SPACE_PRIVACY_RESTRICTED'
+  }
+  if (caught && typeof caught === 'object') {
+    const code = (caught as { code?: unknown }).code
+    if (code === 'SPACE_PRIVACY_RESTRICTED') return true
+  }
+  return false
+}
 
 export type SpaceVideoItemView = SpaceVideoView
 export type SpacePageViewModelWithDates = SpacePageViewModel
@@ -131,6 +174,21 @@ export function useSpacePage(
   const dynamicFeedback = ref('')
   let dynamicsLoaded = false
 
+  // Tab 5 & 6: Recent Coined / Liked videos (strictly lazy)
+  const coinsStatus = ref<SpaceVideoCollectionStatus>('idle')
+  const coins = ref<VideoCardModel[]>([])
+  const coinsPrivacyHidden = ref(false)
+  const coinsRequireLogin = ref(false)
+  const coinsError = ref<string | null>(null)
+  let coinsLoaded = false
+
+  const likesStatus = ref<SpaceVideoCollectionStatus>('idle')
+  const likes = ref<VideoCardModel[]>([])
+  const likesPrivacyHidden = ref(false)
+  const likesRequireLogin = ref(false)
+  const likesError = ref<string | null>(null)
+  let likesLoaded = false
+
   let profileToken = 0
   let videosToken = 0
   let collectionsToken = 0
@@ -138,6 +196,8 @@ export function useSpacePage(
   let favoritesToken = 0
   let favoriteResourcesToken = 0
   let dynamicsToken = 0
+  let coinsToken = 0
+  let likesToken = 0
   let observer: IntersectionObserver | null = null
   let trigger: Element | null = null
   let active = true
@@ -206,6 +266,27 @@ export function useSpacePage(
     likingDynamicIds.value = new Set()
     dynamicFeedback.value = ''
     dynamicsLoaded = false
+
+    resetCoinsAndLikes()
+  }
+
+  function resetCoinsAndLikes() {
+    coinsToken++
+    likesToken++
+
+    coinsStatus.value = 'idle'
+    coins.value = []
+    coinsPrivacyHidden.value = false
+    coinsRequireLogin.value = false
+    coinsError.value = null
+    coinsLoaded = false
+
+    likesStatus.value = 'idle'
+    likes.value = []
+    likesPrivacyHidden.value = false
+    likesRequireLogin.value = false
+    likesError.value = null
+    likesLoaded = false
   }
 
   async function loadProfile() {
@@ -583,6 +664,96 @@ export function useSpacePage(
     }
   }
 
+  async function loadVideoCollection(kind: 'coins' | 'likes', force = false) {
+    const mid = midRef.value.trim()
+    if (!mid) return
+    const isCoins = kind === 'coins'
+    const statusRef = isCoins ? coinsStatus : likesStatus
+    const itemsRef = isCoins ? coins : likes
+    const privacyRef = isCoins ? coinsPrivacyHidden : likesPrivacyHidden
+    const authRef = isCoins ? coinsRequireLogin : likesRequireLogin
+    const errorRef = isCoins ? coinsError : likesError
+    const alreadyLoaded = isCoins ? coinsLoaded : likesLoaded
+
+    if (!force && alreadyLoaded && statusRef.value !== 'error' && statusRef.value !== 'auth') {
+      return
+    }
+    if (!force && statusRef.value === 'loading') return
+
+    const token = isCoins ? ++coinsToken : ++likesToken
+    statusRef.value = 'loading'
+    errorRef.value = null
+    privacyRef.value = false
+    authRef.value = false
+
+    try {
+      const result = isCoins
+        ? await services.space.coinedVideos(mid)
+        : await services.space.likedVideos(mid)
+      const currentToken = isCoins ? coinsToken : likesToken
+      if (token !== currentToken || midRef.value.trim() !== mid) return
+      if (isCoins) {
+        coinsLoaded = true
+      } else {
+        likesLoaded = true
+      }
+      if (result.privacyHidden) {
+        itemsRef.value = []
+        privacyRef.value = true
+        authRef.value = false
+        errorRef.value = null
+        statusRef.value = 'privacy'
+        return
+      }
+      itemsRef.value = [...result.items]
+      privacyRef.value = false
+      authRef.value = false
+      errorRef.value = null
+      statusRef.value = result.items.length > 0 ? 'ready' : 'empty'
+    } catch (caught) {
+      const currentToken = isCoins ? coinsToken : likesToken
+      if (token !== currentToken || midRef.value.trim() !== mid) return
+      if (isAuthError(caught)) {
+        if (isCoins) {
+          coinsLoaded = false
+        } else {
+          likesLoaded = false
+        }
+        itemsRef.value = []
+        privacyRef.value = false
+        authRef.value = true
+        errorRef.value = null
+        statusRef.value = 'auth'
+        return
+      }
+      if (isPrivacyError(caught)) {
+        if (isCoins) {
+          coinsLoaded = true
+        } else {
+          likesLoaded = true
+        }
+        itemsRef.value = []
+        privacyRef.value = true
+        authRef.value = false
+        errorRef.value = null
+        statusRef.value = 'privacy'
+        return
+      }
+      if (isCoins) {
+        coinsLoaded = false
+      } else {
+        likesLoaded = false
+      }
+      privacyRef.value = false
+      authRef.value = false
+      errorRef.value = humanizeAppError(
+        caught,
+        isCoins ? '暂时无法加载最近投币视频，请重试。' : '暂时无法加载最近点赞视频，请重试。',
+      )
+      statusRef.value = 'error'
+    }
+  }
+
   function mapToQueueItems(items: VideoCardModel[]): QueueItem[] {
     const fallbackAuthor = profile.value?.name ?? ''
     return items.map((video) => ({
@@ -610,8 +781,14 @@ export function useSpacePage(
         void loadFavorites(false)
       } else if (tab === 'dynamics' && !dynamicsLoaded && dynamicsStatus.value !== 'loading') {
         void loadDynamics()
+      } else if (tab === 'coins') {
+        void loadVideoCollection('coins', false)
+      } else if (tab === 'likes') {
+        void loadVideoCollection('likes', false)
       }
     },
+    retryCoins: () => loadVideoCollection('coins', true),
+    retryLikes: () => loadVideoCollection('likes', true),
     retryProfile: loadProfile,
     retryVideos: () => loadVideos(false),
     retryCollections: () => loadCollections(false),
@@ -871,6 +1048,8 @@ export function useSpacePage(
         videos.value.find((item) => item.videoId === videoId)
         ?? collectionArchives.value.find((item) => item.videoId === videoId)
         ?? favoriteResources.value.find((item) => (item.bvid || item.videoId) === videoId || item.videoId === videoId)
+        ?? coins.value.find((item) => item.videoId === videoId)
+        ?? likes.value.find((item) => item.videoId === videoId)
       if (found) {
         mediaStore.remember({
           mediaKey: found.videoId,
@@ -945,6 +1124,19 @@ export function useSpacePage(
       void actions.load()
     }
   })
+
+  watch(
+    () => authStore.status,
+    (nextAuth, prevAuth) => {
+      if (nextAuth === prevAuth) return
+      resetCoinsAndLikes()
+      if (activeTab.value === 'coins') {
+        void loadVideoCollection('coins', true)
+      } else if (activeTab.value === 'likes') {
+        void loadVideoCollection('likes', true)
+      }
+    },
+  )
 
   if (getCurrentInstance()) {
     onActivated(() => { active = true; actions.setLoadMoreTrigger(trigger) })
@@ -1085,6 +1277,20 @@ export function useSpacePage(
       dynamicsError: dynamicsError.value,
       likingDynamicIds: likingDynamicIds.value,
       dynamicFeedback: dynamicFeedback.value,
+      coins: {
+        status: coinsStatus.value,
+        items: coins.value.filter((item) => !blocklistStore.isVideoBlocked(item)).map(mapVideoView),
+        privacyHidden: coinsPrivacyHidden.value,
+        requiresLogin: coinsRequireLogin.value,
+        error: coinsError.value,
+      } satisfies SpaceVideoCollectionBucketView,
+      likes: {
+        status: likesStatus.value,
+        items: likes.value.filter((item) => !blocklistStore.isVideoBlocked(item)).map(mapVideoView),
+        privacyHidden: likesPrivacyHidden.value,
+        requiresLogin: likesRequireLogin.value,
+        error: likesError.value,
+      } satisfies SpaceVideoCollectionBucketView,
     }
   })
 

@@ -18,3 +18,16 @@ export interface FollowingFeedPageModel {
   offset: string
   hasMore: boolean
 }
+
+export interface FollowingLiveUser {
+  mid: string
+  name: string
+  avatarId: string
+  roomId: number
+  title: string
+}
+
+export interface FollowingPortalModel {
+  ups: FollowingUp[]
+  liveUsers: FollowingLiveUser[]
+}

@@ -13,6 +13,7 @@ export type PreferredAudioQuality = 'auto' | 'flac' | 'high' | 'standard'
 export type SearchTab = 'video' | 'bangumi' | 'ft' | 'live' | 'user'
 export type SearchPgcType = 'media_bangumi' | 'media_ft'
 export type SearchOrder = 'totalrank' | 'click' | 'pubdate' | 'dm' | 'stow'
+export type SearchPubtimeRange = 'all' | '1d' | '7d' | '180d'
 export type SearchVideoOrder = SearchOrder
 export type SearchDuration = 0 | 1 | 2 | 3 | 4
 export type SearchVideoDuration = SearchDuration

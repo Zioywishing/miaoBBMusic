@@ -7,11 +7,18 @@ import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
 import CloudFolderDialog from '@/pages/favorites/components/CloudFolderDialog.vue'
 import CloudFolderMoveDialog from '@/pages/favorites/components/CloudFolderMoveDialog.vue'
 import type { CloudFavoritesViewModel, CloudVideoView } from '@/pages/favorites/hooks/useCloudFavoritesPage'
+import type { CloudFavoriteSortOrder } from '@/types/cloudFavorites'
 
 const IMPORT_MODES = [
   { value: 'new', label: '新建本地文件夹' },
   { value: 'existing', label: '导入到已有文件夹' },
 ]
+
+const SORT_OPTIONS = [
+  { value: 'mtime', label: '最近收藏' },
+  { value: 'view', label: '最多播放' },
+  { value: 'pubtime', label: '最新投稿' },
+] as const
 
 const props = defineProps<{
   model: CloudFavoritesViewModel
@@ -26,6 +33,7 @@ const emit = defineEmits<{
   refreshFolder: []
   searchChange: [value: string]
   clearSearch: []
+  sortChange: [order: CloudFavoriteSortOrder]
   loadMore: []
   playAll: []
   enqueueAll: []
@@ -64,6 +72,12 @@ const emit = defineEmits<{
 const brokenCovers = ref<Record<number, boolean>>({})
 const cancelUnsubBtnRef = ref<ComponentPublicInstance | HTMLElement | null>(null)
 const cancelCleanBtnRef = ref<ComponentPublicInstance | HTMLElement | null>(null)
+
+function onSortChange(value: string | number) {
+  if (value === 'mtime' || value === 'view' || value === 'pubtime') {
+    emit('sortChange', value)
+  }
+}
 
 const isSelectedCreated = computed(() => props.model.selectedFolder?.ownership === 'created')
 const canOrganizeAcrossFolders = computed(
@@ -379,27 +393,42 @@ const infinite = useInfiniteScroll({
           </div>
         </header>
 
-        <div v-if="model.showSearch" class="cloud-filter-row" data-testid="cloud-fav-search">
-          <Search class="filter-icon" aria-hidden="true" />
-          <input
-            type="search"
-            class="filter-input"
-            aria-label="搜索当前云端收藏夹"
-            placeholder="搜收藏夹…"
-            :value="model.searchQuery"
-            @input="emit('searchChange', ($event.target as HTMLInputElement).value)"
-            @keydown.escape="onSearchEscape"
+        <div v-if="model.showSort || model.showSearch" class="cloud-controls-bar">
+          <EditorialTabs
+            v-if="model.showSort"
+            class="cloud-sort-tabs"
+            variant="pill"
+            compact
+            borderless
+            aria-label="收藏夹排序"
+            data-testid="cloud-fav-sort"
+            :model-value="model.sortOrder"
+            :items="SORT_OPTIONS"
+            @change="onSortChange"
           />
-          <span v-if="model.searching" class="filter-spinner" role="status" aria-label="正在搜索" />
-          <button
-            v-if="model.searchQuery"
-            type="button"
-            class="filter-clear-btn"
-            aria-label="清除搜索"
-            @click="emit('clearSearch')"
-          >
-            <X aria-hidden="true" />
-          </button>
+
+          <div v-if="model.showSearch" class="cloud-filter-row" data-testid="cloud-fav-search">
+            <Search class="filter-icon" aria-hidden="true" />
+            <input
+              type="search"
+              class="filter-input"
+              aria-label="搜索当前云端收藏夹"
+              placeholder="搜收藏夹…"
+              :value="model.searchQuery"
+              @input="emit('searchChange', ($event.target as HTMLInputElement).value)"
+              @keydown.escape="onSearchEscape"
+            />
+            <span v-if="model.searching" class="filter-spinner" role="status" aria-label="正在搜索" />
+            <button
+              v-if="model.searchQuery"
+              type="button"
+              class="filter-clear-btn"
+              aria-label="清除搜索"
+              @click="emit('clearSearch')"
+            >
+              <X aria-hidden="true" />
+            </button>
+          </div>
         </div>
 
         <p
@@ -1051,10 +1080,45 @@ const infinite = useInfiniteScroll({
   border-top: 1px solid var(--border-subtle);
 }
 
+.cloud-controls-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem 1rem;
+  min-width: 0;
+}
+
+.cloud-sort-tabs {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+@media (pointer: coarse) {
+  .cloud-controls-bar .cloud-sort-tabs.editorial-tabs.is-pill :deep(.editorial-tab) {
+    min-height: 2.75rem;
+  }
+}
+
+:root[data-appearance="dark"] .cloud-sort-tabs :deep(.editorial-tab.is-active) {
+  background: var(--surface-3, #272932);
+  border-color: var(--border-strong);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-appearance="system"] .cloud-sort-tabs :deep(.editorial-tab.is-active) {
+    background: var(--surface-3, #272932);
+    border-color: var(--border-strong);
+  }
+}
+
 .cloud-filter-row {
   display: flex;
   align-items: center;
   gap: 0.5rem;
+  flex: 0 1 18rem;
+  min-width: min(100%, 13rem);
   max-width: 24rem;
   min-height: 2.35rem;
   padding: 0 0.35rem 0 0.9rem;
@@ -1094,6 +1158,13 @@ const infinite = useInfiniteScroll({
 
 .filter-input::placeholder {
   color: var(--ink-tertiary);
+}
+
+.filter-input::-webkit-search-cancel-button,
+.filter-input::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
 }
 
 .filter-spinner {
@@ -1399,9 +1470,30 @@ const infinite = useInfiniteScroll({
   .detail-header {
     padding: 0.8rem 0.9rem;
   }
+  .cloud-controls-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.55rem;
+  }
   .cloud-filter-row {
+    order: 1;
+    flex: 0 0 auto;
+    width: 100%;
     max-width: none;
+    min-width: 0;
     min-height: 2.65rem;
+  }
+  .cloud-sort-tabs {
+    order: 2;
+    align-self: flex-start;
+  }
+  .cloud-controls-bar .cloud-sort-tabs.editorial-tabs.is-pill {
+    gap: 0.25rem;
+  }
+  .cloud-controls-bar .cloud-sort-tabs.editorial-tabs.is-pill :deep(.editorial-tab) {
+    min-height: 2.75rem;
+    padding: 0 0.65rem;
+    font-size: var(--text-meta, 0.8125rem);
   }
   .action-btn,
   .ghost-action,

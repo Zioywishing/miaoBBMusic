@@ -36,6 +36,7 @@ const emit = defineEmits<{
   openComments: [videoId: string]
   commentCountDelta: [payload: DynamicCommentCountDeltaPayload]
   openUser: [mid: string]
+  openLiveRoom: [roomId: number]
   likeDynamic: [item: DynamicFeedItem]
   goLogin: []
 }>()
@@ -52,6 +53,7 @@ function handleCommentCountDelta(payload: DynamicCommentCountDeltaPayload) {
 }
 
 const isVideoGrid = computed(() => props.model.feedType === 'video')
+const liveUsers = computed(() => (props.model.loggedIn ? (props.model.liveUsers ?? []) : []))
 const hasItems = computed(() =>
   isVideoGrid.value ? props.model.videos.length > 0 : props.model.dynamics.length > 0,
 )
@@ -149,43 +151,92 @@ onBeforeUnmount(unbindReclick)
       </div>
 
       <div class="following-content" :class="{ 'is-video-grid': isVideoGrid }" :style="pull.contentStyle.value">
-        <header v-if="model.ups.length" class="following-header">
-          <div class="up-strip" role="tablist" aria-label="关注 UP 主筛选" data-no-pull-refresh>
-            <button
-              type="button"
-              role="tab"
-              class="up-chip"
-              :class="{ 'is-active': model.selectedMid === null }"
-              :aria-selected="model.selectedMid === null"
-              @click="onSelectUp(null)"
+        <header v-if="model.ups.length || liveUsers.length" class="following-header">
+          <div class="up-strip" data-no-pull-refresh="true">
+            <div
+              v-if="liveUsers.length"
+              class="up-live-group"
+              role="group"
+              aria-label="正在直播的关注主播"
+              data-testid="following-live-strip"
             >
-              <span class="up-avatar is-all" aria-hidden="true"><Users /></span>
-              <span class="up-name">全部</span>
-            </button>
+              <button
+                v-for="up in liveUsers"
+                :key="`live-${up.mid}-${up.roomId}`"
+                type="button"
+                class="up-chip is-live-anchor"
+                data-testid="following-live-item"
+                :aria-label="`进入 ${up.name} 的直播间：${up.title}`"
+                :title="up.title"
+                @click="emit('openLiveRoom', up.roomId)"
+              >
+                <span class="up-avatar" aria-hidden="true">
+                  <img
+                    v-if="up.avatarUrl && !brokenAvatars[`live:${up.mid}`]"
+                    :src="up.avatarUrl"
+                    alt=""
+                    loading="lazy"
+                    decoding="async"
+                    @error="markAvatarBroken(`live:${up.mid}`)"
+                  />
+                  <span v-else class="up-initial">{{ up.initial }}</span>
+                  <span class="up-live-dot" />
+                </span>
+                <span class="up-name">{{ up.name }}</span>
+                <span class="up-live-sub">直播中</span>
+              </button>
+            </div>
 
-            <button
-              v-for="up in model.ups"
-              :key="up.mid"
-              type="button"
-              role="tab"
-              class="up-chip"
-              :class="{ 'is-active': model.selectedMid === up.mid }"
-              :aria-selected="model.selectedMid === up.mid"
-              @click="onSelectUp(up.mid)"
+            <span
+              v-if="liveUsers.length && model.ups.length"
+              class="up-strip-divider"
+              aria-hidden="true"
+              data-testid="following-live-divider"
+            />
+
+            <div
+              v-if="model.ups.length"
+              class="up-filter-group"
+              role="tablist"
+              aria-label="关注 UP 主筛选"
             >
-              <span class="up-avatar" aria-hidden="true">
-                <img
-                  v-if="up.avatarUrl && !brokenAvatars[up.mid]"
-                  :src="up.avatarUrl"
-                  alt=""
-                  loading="lazy"
-                  @error="markAvatarBroken(up.mid)"
-                />
-                <span v-else class="up-initial">{{ up.initial }}</span>
-                <span v-if="up.hasUpdate" class="up-dot" />
-              </span>
-              <span class="up-name">{{ up.name }}</span>
-            </button>
+              <button
+                type="button"
+                role="tab"
+                class="up-chip"
+                :class="{ 'is-active': model.selectedMid === null }"
+                :aria-selected="model.selectedMid === null"
+                @click="onSelectUp(null)"
+              >
+                <span class="up-avatar is-all" aria-hidden="true"><Users /></span>
+                <span class="up-name">全部</span>
+              </button>
+
+              <button
+                v-for="up in model.ups"
+                :key="up.mid"
+                type="button"
+                role="tab"
+                class="up-chip"
+                :class="{ 'is-active': model.selectedMid === up.mid }"
+                :aria-selected="model.selectedMid === up.mid"
+                @click="onSelectUp(up.mid)"
+              >
+                <span class="up-avatar" aria-hidden="true">
+                  <img
+                    v-if="up.avatarUrl && !brokenAvatars[up.mid]"
+                    :src="up.avatarUrl"
+                    alt=""
+                    loading="lazy"
+                    decoding="async"
+                    @error="markAvatarBroken(up.mid)"
+                  />
+                  <span v-else class="up-initial">{{ up.initial }}</span>
+                  <span v-if="up.hasUpdate" class="up-dot" />
+                </span>
+                <span class="up-name">{{ up.name }}</span>
+              </button>
+            </div>
           </div>
         </header>
 
@@ -304,7 +355,7 @@ onBeforeUnmount(unbindReclick)
 .pull-label { font-size: .72rem; color: var(--muted); }
 .pull-indicator.is-armed .pull-label { color: var(--ink); }
 
-.following-content { display: grid; gap: 1.15rem; align-content: start; min-width: 0; }
+.following-content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.15rem; align-content: start; min-width: 0; }
 .following-header { min-width: 0; max-width: 100%; }
 
 .up-strip {
@@ -319,6 +370,20 @@ onBeforeUnmount(unbindReclick)
   padding: .35rem .25rem;
 }
 .up-strip::-webkit-scrollbar { display: none; }
+.up-live-group,
+.up-filter-group {
+  display: flex;
+  align-items: flex-start;
+  gap: .85rem;
+  flex-shrink: 0;
+}
+.up-strip-divider {
+  width: 1px;
+  height: 2.5rem;
+  margin: .35rem .1rem 0;
+  flex-shrink: 0;
+  background: var(--border-subtle, var(--line));
+}
 
 .up-chip {
   display: flex;
@@ -387,6 +452,30 @@ onBeforeUnmount(unbindReclick)
   text-align: center;
 }
 .up-chip.is-active .up-name { font-weight: 600; }
+.up-chip.is-live-anchor .up-avatar {
+  border: 2px solid var(--bg-canvas, var(--surface));
+  box-shadow: 0 0 0 2px var(--accent);
+}
+.up-chip.is-live-anchor .up-name {
+  color: var(--ink);
+}
+.up-live-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--live);
+  border: 2px solid var(--bg-canvas, var(--surface));
+}
+.up-live-sub {
+  font-size: .66rem;
+  line-height: 1.2;
+  color: var(--accent-ink, var(--accent));
+  font-weight: 500;
+  margin-top: -.2rem;
+}
 
 .feed-type-bar {
   display: flex;
@@ -423,9 +512,9 @@ onBeforeUnmount(unbindReclick)
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(13.5rem, 1fr));
   gap: 1.35rem 1rem;
-  contain: layout style;
+  contain: style;
 }
-.feed-skeleton { display: grid; gap: .625rem; min-width: 0; align-content: start; contain: layout style; }
+.feed-skeleton { display: grid; gap: .625rem; min-width: 0; align-content: start; contain: style; }
 
 .empty-state {
   display: grid;
@@ -459,9 +548,11 @@ onBeforeUnmount(unbindReclick)
 
 @media (max-width: 600px) {
   .following-content { gap: 1rem; }
-  .up-strip { gap: .6rem; }
+  .up-strip,
+  .up-live-group,
+  .up-filter-group { gap: .6rem; }
   .up-avatar { width: 2.75rem; height: 2.75rem; }
-  .feed-grid { grid-template-columns: 1fr; gap: 1rem; }
+  .feed-grid { grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 1rem; }
   .feed-skeleton { grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; align-items: start; }
   .retry-inline { min-height: 2.75rem; }
 }

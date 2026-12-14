@@ -6,7 +6,11 @@ import { useFavoriteStore } from '@/stores/favorites'
 import { useMediaStore } from '@/stores/media'
 import { useQueueStore } from '@/stores/queue'
 import { AppError, type FavoriteTreeNode } from '@/types/app'
-import type { CloudFavoriteOwnership, CloudFavoriteResourceItem } from '@/types/cloudFavorites'
+import type {
+  CloudFavoriteOwnership,
+  CloudFavoriteResourceItem,
+  CloudFavoriteSortOrder,
+} from '@/types/cloudFavorites'
 import type { QueueItem } from '@/types/queue'
 import type { CloudImportProgress, LocalFolderOption } from '@/pages/favorites/types'
 import { humanizeAppError } from '@/utils/errorMessage'
@@ -109,6 +113,8 @@ export interface CloudFavoritesViewModel {
   activeKeyword: string
   showSearch: boolean
   searching: boolean
+  sortOrder: CloudFavoriteSortOrder
+  showSort: boolean
   notice: string
   noticeIsError: boolean
   folderDialog: CloudFolderDialogState
@@ -280,24 +286,28 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
 
   async function loadFolderResources(
     folderId: number,
-    mode: 'initial' | 'refresh' | 'append' | 'search',
+    mode: 'initial' | 'refresh' | 'append' | 'search' | 'sort',
     keywordOverride?: string,
+    orderOverride?: CloudFavoriteSortOrder,
   ) {
-    // Gate concurrency strictly on 'append' so debounced 'search'/'refresh' ALWAYS supersede stale calls (UXO #5)
+    // Gate concurrency strictly on 'append' so debounced 'search'/'refresh'/'sort' ALWAYS supersede stale calls (UXO #5)
     if (mode === 'append' && inFlightAppendFolders.has(folderId)) return
     const existing = cloudStore.bucket(folderId)
     if (mode === 'append' && existing && !existing.hasMore) return
 
     const keyword = (keywordOverride ?? (mode === 'append' ? existing?.keyword ?? searchQuery.value : searchQuery.value)).trim()
+    const order: CloudFavoriteSortOrder =
+      orderOverride ?? (mode === 'append' ? (existing?.sortOrder ?? cloudStore.sortOrder) : cloudStore.sortOrder)
     const token = nextResourceToken(folderId)
     if (mode === 'append') inFlightAppendFolders.add(folderId)
     const nextPage = mode === 'append' ? Math.max(1, existing?.page ?? 1) + 1 : 1
 
     if (
       mode === 'initial'
+      || mode === 'sort'
       || ((mode === 'refresh' || mode === 'search') && (!existing || existing.items.length === 0))
     ) {
-      cloudStore.beginResources(folderId, false, keyword)
+      cloudStore.beginResources(folderId, false, keyword, order)
     }
     loadMoreError.value = null
     if (mode === 'refresh') refreshingFolderId.value = folderId
@@ -310,9 +320,10 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
         page: nextPage,
         pageSize: PAGE_SIZE,
         keyword: keyword || undefined,
+        order,
       })
       if (resourceTokens.get(folderId) !== token) return
-      cloudStore.completeResources(result, mode === 'append', keyword)
+      cloudStore.completeResources(result, mode === 'append', keyword, order)
     } catch (error) {
       if (resourceTokens.get(folderId) !== token) return
       const text = error instanceof AppError && error.code === 'AUTH_REQUIRED'
@@ -395,9 +406,38 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
       mobileDetailOpen.value = true
       setNotice('')
       const bucket = cloudStore.bucket(folderId)
-      if (!bucket || bucket.status === 'idle' || bucket.status === 'error' || bucket.keyword !== '') {
-        await loadFolderResources(folderId, 'initial', '')
+      if (
+        !bucket
+        || bucket.status === 'idle'
+        || bucket.status === 'error'
+        || bucket.keyword !== ''
+        || bucket.sortOrder !== 'mtime'
+      ) {
+        await loadFolderResources(folderId, 'initial', '', 'mtime')
       }
+    },
+    async setSortOrder(order: CloudFavoriteSortOrder) {
+      const normalized: CloudFavoriteSortOrder =
+        order === 'view' || order === 'pubtime' ? order : 'mtime'
+      const folder = cloudStore.selectedFolder
+      if (!folder) {
+        cloudStore.setSortOrder(normalized)
+        return
+      }
+      const bucket = cloudStore.bucket(folder.id)
+      const currentKeyword = searchQuery.value.trim()
+      if (
+        cloudStore.sortOrder === normalized
+        && bucket
+        && bucket.sortOrder === normalized
+        && bucket.keyword === currentKeyword
+        && (bucket.status === 'ready' || bucket.status === 'empty')
+      ) {
+        return
+      }
+      clearSearchTimer()
+      cloudStore.setSortOrder(normalized)
+      await loadFolderResources(folder.id, 'sort', currentKeyword, normalized)
     },
     setSearchQuery(value: string) {
       searchQuery.value = value
@@ -437,7 +477,7 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
       if (!folder) return
       const bucket = cloudStore.bucket(folder.id)
       if (!bucket || !bucket.hasMore || bucket.status === 'loading' || inFlightAppendFolders.has(folder.id)) return
-      await loadFolderResources(folder.id, 'append', bucket.keyword)
+      await loadFolderResources(folder.id, 'append', bucket.keyword, bucket.sortOrder)
     },
     playAll() {
       const items = validQueueItemsForSelected()
@@ -966,7 +1006,7 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
 
         let startPage = 1
         let hasMore = true
-        if (existingBucket && existingBucket.status === 'ready' && existingBucket.items.length > 0 && !existingBucket.keyword) {
+        if (existingBucket && existingBucket.status === 'ready' && existingBucket.items.length > 0 && !existingBucket.keyword && existingBucket.sortOrder === 'mtime') {
           pushUnique(existingBucket.items)
           startPage = existingBucket.page + 1
           hasMore = existingBucket.hasMore
@@ -1181,6 +1221,11 @@ export function useCloudFavoritesPage(services: NativeServices, navigate: (path:
       activeKeyword: bucket?.keyword ?? '',
       showSearch: (selectedFolder?.mediaCount ?? 0) >= 12 || searchQuery.value.trim().length > 0,
       searching: selectedFolder !== null && searchingFolderId.value === selectedFolder.id,
+      sortOrder: cloudStore.sortOrder,
+      showSort:
+        authStore.status === 'authenticated'
+        && selectedFolder !== null
+        && (selectedFolder.mediaCount > 0 || searchQuery.value.trim().length > 0 || (bucket?.keyword ?? '').length > 0),
       notice: notice.value,
       noticeIsError: noticeIsError.value,
       folderDialog: folderDialog.value,

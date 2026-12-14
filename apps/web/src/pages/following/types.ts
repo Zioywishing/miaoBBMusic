@@ -8,6 +8,15 @@ export interface FollowingUpView {
   hasUpdate: boolean
 }
 
+export interface FollowingLiveUserView {
+  mid: string
+  name: string
+  avatarUrl: string
+  initial: string
+  roomId: number
+  title: string
+}
+
 export interface FollowingVideoView {
   dynamicId: string
   videoId: string
@@ -23,6 +32,7 @@ export interface FollowingVideoView {
 export interface FollowingPageViewModel {
   loggedIn: boolean
   ups: FollowingUpView[]
+  liveUsers?: FollowingLiveUserView[]
   selectedMid: string | null
   selectedUpName: string
   feedType: DynamicFeedType
