@@ -580,18 +580,18 @@ function onKeydown(event: KeyboardEvent) {
   box-shadow: var(--shadow-sm), 0 0 0 3px var(--surface-2, var(--soft));
 }
 
-:global(:root[data-appearance="dark"]) .search-field {
+:root[data-appearance="dark"] .search-field {
   background: var(--surface-2, #1F2128);
 }
-:global(:root[data-appearance="dark"]) .search-field:focus-within {
+:root[data-appearance="dark"] .search-field:focus-within {
   background: var(--surface-3, #272932);
   box-shadow: 0 0 0 3px rgba(255, 255, 255, .06);
 }
 @media (prefers-color-scheme: dark) {
-  :global(:root[data-appearance="system"]) .search-field {
+  :root[data-appearance="system"] .search-field {
     background: var(--surface-2, #1F2128);
   }
-  :global(:root[data-appearance="system"]) .search-field:focus-within {
+  :root[data-appearance="system"] .search-field:focus-within {
     background: var(--surface-3, #272932);
     box-shadow: 0 0 0 3px rgba(255, 255, 255, .06);
   }
@@ -652,11 +652,11 @@ function onKeydown(event: KeyboardEvent) {
   background: var(--cta-bg, var(--ink));
   color: var(--cta-fg, var(--surface));
 }
-:global(:root[data-appearance="dark"]) .submit-btn {
+:root[data-appearance="dark"] .submit-btn {
   background: var(--surface-3, #272932);
 }
 @media (prefers-color-scheme: dark) {
-  :global(:root[data-appearance="system"]) .submit-btn {
+  :root[data-appearance="system"] .submit-btn {
     background: var(--surface-3, #272932);
   }
 }
@@ -933,12 +933,12 @@ function onKeydown(event: KeyboardEvent) {
   color: var(--ink);
   font-weight: 600;
 }
-:global(:root[data-appearance="dark"]) .filter-pill.active {
+:root[data-appearance="dark"] .filter-pill.active {
   background: var(--surface-3, #272932);
   box-shadow: inset 0 0 0 1px var(--border-subtle);
 }
 @media (prefers-color-scheme: dark) {
-  :global(:root[data-appearance="system"]) .filter-pill.active {
+  :root[data-appearance="system"] .filter-pill.active {
     background: var(--surface-3, #272932);
     box-shadow: inset 0 0 0 1px var(--border-subtle);
   }

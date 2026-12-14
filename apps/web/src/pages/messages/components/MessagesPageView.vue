@@ -584,18 +584,18 @@ function emptyLabelFor(kind: MessageKind): string {
   box-shadow: var(--shadow-sm);
 }
 
-:global(:root[data-appearance="dark"]) .messages-tabs {
+:root[data-appearance="dark"] .messages-tabs {
   background: var(--surface-1, #16171C);
 }
-:global(:root[data-appearance="dark"]) .messages-tab.is-active {
+:root[data-appearance="dark"] .messages-tab.is-active {
   background: var(--surface-2, #1F2128);
   box-shadow: inset 0 0 0 1px var(--border-subtle);
 }
 @media (prefers-color-scheme: dark) {
-  :global(:root[data-appearance="system"]) .messages-tabs {
+  :root[data-appearance="system"] .messages-tabs {
     background: var(--surface-1, #16171C);
   }
-  :global(:root[data-appearance="system"]) .messages-tab.is-active {
+  :root[data-appearance="system"] .messages-tab.is-active {
     background: var(--surface-2, #1F2128);
     box-shadow: inset 0 0 0 1px var(--border-subtle);
   }

@@ -155,12 +155,12 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
-:global(:root[data-appearance="dark"]) .keycap {
+:root[data-appearance="dark"] .keycap {
   background: var(--surface-3);
 }
 
 @media (prefers-color-scheme: dark) {
-  :global(:root[data-appearance="system"]) .keycap {
+  :root[data-appearance="system"] .keycap {
     background: var(--surface-3);
   }
 }

@@ -366,6 +366,7 @@ function openTagSearch(tagName: string) {
       :active-part-id="vm.activePartId"
       :focus-rpid="focusRpid"
       :focus-root-rpid="focusRootRpid"
+      :ai-summary="vm.aiSummary"
       @back="navigateBack(router)"
       @retry="actions.load"
       @retry-play="actions.retryAutoplay"
@@ -390,6 +391,8 @@ function openTagSearch(tagName: string) {
       @relation-change="actions.syncRelation"
       @clear-focus-comment="clearCommentFocusQuery"
       @pgc-follow-change="actions.syncPgcFollow"
+      @toggle-ai-summary="actions.toggleAiSummary"
+      @retry-ai-summary="actions.retryAiSummary"
     />
   </PageFrame>
 </template>

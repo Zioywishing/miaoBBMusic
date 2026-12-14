@@ -1,6 +1,28 @@
-import type { PgcMeta, VideoRelationModel, VideoSeasonModel, VideoStatsModel } from '@/types/app'
+import type {
+  PgcMeta,
+  VideoAiSummary,
+  VideoRelationModel,
+  VideoSeasonModel,
+  VideoStatsModel,
+} from '@/types/app'
 
 export type VideoDetailErrorKind = 'network' | 'cheese' | 'region' | 'vip'
+
+export type VideoAiSummaryPanelStatus =
+  | 'idle'
+  | 'loading'
+  | 'available'
+  | 'empty'
+  | 'unsupported'
+  | 'error'
+
+export interface VideoAiSummaryState {
+  visible: boolean
+  open: boolean
+  status: VideoAiSummaryPanelStatus
+  data: VideoAiSummary | null
+  errorMessage: string | null
+}
 
 export interface VideoDetailViewModel {
   videoId: string

@@ -18,6 +18,7 @@ import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated
 import { routerKey } from 'vue-router'
 import { CornerDownRight, Info, MessageSquareOff, RotateCcw, SendHorizontal, Smile, X } from '@lucide/vue'
 import ImageGalleryLightbox from '@/components/media/ImageGalleryLightbox.vue'
+import BiliEmotePicker from '@/components/comments/BiliEmotePicker.vue'
 import CommentItem, {
   type CommentImagePreviewRequest,
 } from '@/components/comments/CommentItem.vue'
@@ -37,21 +38,6 @@ import { useSettingsStore } from '@/stores/settings'
 import { AppError } from '@/types/app'
 import { humanizeAppError, isTerminalCommentError } from '@/utils/errorMessage'
 import type { CommentModel, CommentSort, CommentTargetInput } from '@/types/comments'
-
-const QUICK_EMOJIS = [
-  '[doge]',
-  '[妙啊]',
-  '[支持]',
-  '[打call]',
-  '[喜欢]',
-  '[星星眼]',
-  '[笑哭]',
-  '[捂脸]',
-  '[赞]',
-  '[嗑瓜子]',
-  '♪',
-  '(ง •̀_•́)ง',
-] as const
 
 const SORT_OPTIONS: ReadonlyArray<{ value: CommentSort; label: string }> = [
   { value: 'hot', label: '按热度' },
@@ -1254,23 +1240,17 @@ onBeforeUnmount(() => {
         <span
           class="emoji-popover-wrap"
           @pointerdown.capture="onEmojiPointerDown"
+          @pointerup.capture="onEmojiPointerCancel"
           @pointercancel="onEmojiPointerCancel"
           @mousedown.prevent
           @click="onEmojiAreaClick"
         >
         <UiPopover ref="emojiPopoverRef" label="选择表情" align="left" class="emoji-popover">
           <template #trigger><Smile /></template>
-          <div class="emoji-grid" role="group" aria-label="快捷表情">
-            <button
-              v-for="token in QUICK_EMOJIS"
-              :key="token"
-              type="button"
-              class="emoji-option"
-              @click="insertEmoji(token)"
-            >
-              {{ token }}
-            </button>
-          </div>
+          <BiliEmotePicker
+            @select="insertEmoji"
+            @layout-change="emojiPopoverRef?.reposition()"
+          />
         </UiPopover>
         </span>
         <UiButton
@@ -1813,7 +1793,9 @@ onBeforeUnmount(() => {
 }
 
 .emoji-popover :deep(.ui-popover-content) {
-  min-width: min(14.5rem, calc(100vw - 2.5rem));
+  padding: .25rem;
+  overflow: hidden;
+  max-width: calc(100vw - 16px);
 }
 
 .emoji-popover :deep(button.ui-icon-button) {
@@ -1828,32 +1810,6 @@ onBeforeUnmount(() => {
 .emoji-popover :deep(button.ui-icon-button:hover) {
   background: var(--surface-hover);
   color: var(--ink);
-}
-
-.emoji-popover :deep(.emoji-grid) {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: .25rem;
-}
-
-.emoji-popover :deep(.emoji-option) {
-  width: 100%;
-  min-height: 2.25rem;
-  padding: .3rem .2rem;
-  border: 1px solid transparent;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--ink);
-  font-size: .74rem;
-  white-space: nowrap;
-  justify-content: center;
-  text-align: center;
-  cursor: pointer;
-}
-
-.emoji-popover :deep(.emoji-option:hover) {
-  background: var(--surface-hover);
-  border-color: var(--border-subtle);
 }
 
 .submit-btn {
@@ -2050,18 +2006,7 @@ onBeforeUnmount(() => {
 
 @media (max-width: 420px) {
   .emoji-popover :deep(.ui-popover-content) {
-    min-width: min(13.5rem, calc(100vw - 1.5rem));
-    max-width: calc(100vw - 1.5rem);
-  }
-
-  .emoji-popover :deep(.emoji-grid) {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    max-width: calc(100vw - 2rem);
-  }
-
-  .emoji-popover :deep(.emoji-option) {
-    padding: .25rem .2rem;
-    font-size: .72rem;
+    max-width: calc(100vw - 16px);
   }
 
   .composer:not(.is-expanded) {

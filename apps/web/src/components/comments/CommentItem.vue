@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { ChevronDown, ChevronUp, Heart, MessageSquare, ThumbsUp } from '@lucide/vue'
+import { ChevronDown, ChevronUp, Heart, MessageSquare, Smile, ThumbsUp } from '@lucide/vue'
+import BiliEmotePicker from '@/components/comments/BiliEmotePicker.vue'
 import { parseCommentRichText } from '@/components/comments/richText'
 import { copyTextToClipboard } from '@/utils/clipboard'
-import { UiButton, UiInlineMessage, UiSkeleton } from '@/components/ui'
+import { UiButton, UiInlineMessage, UiPopover, UiSkeleton } from '@/components/ui'
 import type { SubRepliesState } from '@/stores/comments'
 import type { CommentModel } from '@/types/comments'
 
@@ -157,6 +158,30 @@ const isFocused = computed(
 )
 const isReplyOpen = computed(() => props.activeReplyParent === props.comment.rpid)
 const replyFormRef = ref<HTMLFormElement | null>(null)
+const replyTextareaRef = ref<HTMLTextAreaElement | null>(null)
+const replyEmojiPopoverRef = ref<{ reposition: () => void } | null>(null)
+
+function insertReplyEmote(token: string) {
+  if (props.replyPosting) return
+  const el = replyTextareaRef.value
+  const current = props.replyDraft ?? ''
+  if (el && typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number') {
+    const start = el.selectionStart
+    const end = el.selectionEnd
+    const next = current.slice(0, start) + token + current.slice(end)
+    emit('update:replyDraft', next)
+    void nextTick(() => {
+      const cursor = start + token.length
+      el.focus({ preventScroll: true })
+      el.setSelectionRange(cursor, cursor)
+    })
+  } else {
+    emit('update:replyDraft', current + token)
+    void nextTick(() => {
+      el?.focus({ preventScroll: true })
+    })
+  }
+}
 
 watch(isReplyOpen, (open) => {
   if (!open) return
@@ -460,6 +485,7 @@ function formatRelativeTime(ctime: number): string {
       >
         <p class="reply-context-hint" data-testid="reply-context-hint">回复 @{{ comment.memberName }}</p>
         <textarea
+          ref="replyTextareaRef"
           class="reply-textarea"
           rows="2"
           :value="replyDraft"
@@ -474,15 +500,32 @@ function formatRelativeTime(ctime: number): string {
         />
         <UiInlineMessage v-if="replyError" error>{{ replyError }}</UiInlineMessage>
         <div class="reply-composer-actions">
-          <UiButton class="text-button" :disabled="replyPosting" @click="emit('cancelReply')">取消</UiButton>
-          <UiButton
-            type="submit"
-            class="primary reply-submit"
-            :loading="replyPosting"
-            :disabled="!replyDraft.trim() || replyPosting"
-          >
-            发送回复
-          </UiButton>
+          <div class="reply-composer-tools" @mousedown.prevent>
+            <UiPopover
+              ref="replyEmojiPopoverRef"
+              label="选择回复表情"
+              align="left"
+              class="reply-emoji-popover"
+              data-testid="reply-emoji-popover"
+            >
+              <template #trigger><Smile aria-hidden="true" /></template>
+              <BiliEmotePicker
+                @select="insertReplyEmote"
+                @layout-change="replyEmojiPopoverRef?.reposition()"
+              />
+            </UiPopover>
+          </div>
+          <div class="reply-composer-submit-group">
+            <UiButton class="text-button" :disabled="replyPosting" @click="emit('cancelReply')">取消</UiButton>
+            <UiButton
+              type="submit"
+              class="primary reply-submit"
+              :loading="replyPosting"
+              :disabled="!replyDraft.trim() || replyPosting"
+            >
+              发送回复
+            </UiButton>
+          </div>
         </div>
       </form>
 
@@ -1097,11 +1140,51 @@ function formatRelativeTime(ctime: number): string {
 
 .reply-composer-actions {
   display: flex;
-  justify-content: flex-end;
+  justify-content: space-between;
   align-items: center;
-  gap: .4rem;
+  gap: .5rem;
   padding-top: .35rem;
   border-top: 1px solid var(--border-subtle);
+  min-width: 0;
+}
+
+.reply-composer-tools {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.reply-composer-submit-group {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  flex-shrink: 0;
+}
+
+.reply-emoji-popover :deep(.ui-popover-content) {
+  padding: .25rem;
+  overflow: hidden;
+  max-width: calc(100vw - 16px);
+}
+
+.reply-emoji-popover :deep(button.ui-icon-button) {
+  width: 2.125rem;
+  min-width: 2.125rem;
+  height: 2.125rem;
+  min-height: 2.125rem;
+  padding: .3rem;
+  border-radius: var(--radius-pill, 999px);
+  color: var(--muted);
+}
+
+.reply-emoji-popover :deep(button.ui-icon-button svg) {
+  width: 1rem;
+  height: 1rem;
+}
+
+.reply-emoji-popover :deep(button.ui-icon-button:hover) {
+  background: var(--surface-hover);
+  color: var(--ink);
 }
 
 .reply-submit {
@@ -1180,6 +1263,13 @@ function formatRelativeTime(ctime: number): string {
   .sub-toggle-btn {
     min-height: 2.5rem;
   }
+
+  .reply-emoji-popover :deep(button.ui-icon-button) {
+    width: 2.5rem;
+    min-width: 2.5rem;
+    height: 2.5rem;
+    min-height: 2.5rem;
+  }
 }
 
 @media (max-width: 420px) {
@@ -1220,6 +1310,17 @@ function formatRelativeTime(ctime: number): string {
     width: 1.5rem;
     height: 1.5rem;
     min-height: 1.5rem;
+  }
+
+  .reply-emoji-popover :deep(button.ui-icon-button) {
+    width: 2.25rem;
+    min-width: 2.25rem;
+    height: 2.25rem;
+    min-height: 2.25rem;
+  }
+
+  .reply-composer-submit-group {
+    gap: .25rem;
   }
 }
 </style>
