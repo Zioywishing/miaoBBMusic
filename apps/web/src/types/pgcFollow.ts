@@ -28,3 +28,33 @@ export interface PgcFollowPage {
   total: number
   hasMore: boolean
 }
+
+export type PgcTimelineType = 1 | 4
+
+export interface PgcTimelineEpisode {
+  seasonId: number
+  epId: number
+  title: string
+  coverUrl: string
+  pubTime: string
+  pubTs: number
+  pubIndex: string
+  published: boolean
+  delayed: boolean
+  delayIndex: string
+  delayReason: string
+  follows: string
+}
+
+export interface PgcTimelineDay {
+  date: string
+  dateTs: number
+  dayOfWeek: number
+  isToday: boolean
+  episodes: PgcTimelineEpisode[]
+}
+
+export interface PgcTimelineResult {
+  timelineType: PgcTimelineType
+  days: PgcTimelineDay[]
+}

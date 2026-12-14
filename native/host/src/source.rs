@@ -6,7 +6,7 @@ use miaobb_native_core::domain::catalog::{
     DanmakuSendResult, DynamicArticleDetail, DynamicFeedItem, DynamicFeedPage, FeedPage,
     FollowingFeedPage, FollowingUp,
     HotSearchItem, InteractResult, LiveDanmuInfo, LivePlayInfo, LiveParentArea, LiveRoomDetail, LiveRoomsPage,
-    MessagesPage, MessagesUnread, PgcFollowPage, RelationTag, ResolvedShortLink, SearchLiveRoomsPage, SearchPage, SearchPgcPage,
+    MessagesPage, MessagesUnread, PgcFollowPage, PgcTimelineResult, RelationTag, ResolvedShortLink, SearchLiveRoomsPage, SearchPage, SearchPgcPage,
     SearchUsersPage,
     SpaceCollectionArchivesPage, SpaceCollectionsPage, SpaceFavoriteFoldersPage, SpaceProfile,
     SpaceRelationsPage, SpaceVideosPage, SubtitleCue, SubtitleTracksPage, VideoChaptersPage,
@@ -288,6 +288,18 @@ pub trait SourceAdapter: Send + Sync {
         _status: u8,
     ) -> Result<u8, SourceError> {
         Err(SourceError::NotAuthenticated)
+    }
+    async fn pgc_timeline(
+        &self,
+        timeline_type: u8,
+        _before: u8,
+        _after: u8,
+        _force_refresh: bool,
+    ) -> Result<PgcTimelineResult, SourceError> {
+        Ok(PgcTimelineResult {
+            timeline_type,
+            days: Vec::new(),
+        })
     }
     async fn search_pgc(
         &self,
@@ -1275,6 +1287,19 @@ impl SourceAdapter for BilibiliSource {
         status: u8,
     ) -> Result<u8, SourceError> {
         Ok(self.client.pgc_follow_status_update(season_id, status).await?)
+    }
+
+    async fn pgc_timeline(
+        &self,
+        timeline_type: u8,
+        before: u8,
+        after: u8,
+        force_refresh: bool,
+    ) -> Result<PgcTimelineResult, SourceError> {
+        Ok(self
+            .client
+            .pgc_timeline(timeline_type, before, after, force_refresh)
+            .await?)
     }
 
     async fn search_pgc(

@@ -56,6 +56,7 @@ fn mock_comment(rpid: u64, msg: &str) -> CommentItem {
         message: msg.into(),
         emotes: Vec::new(),
         pictures: Vec::new(),
+                mentions: Default::default(),
         like_count: 3,
         liked: false,
         up_liked: false,

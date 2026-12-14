@@ -23,6 +23,8 @@ import type {
   NativeMethod,
   NativeMethodMap,
   PgcFollowItemDto,
+  PgcTimelineDayDto,
+  PgcTimelineEpisodeDto,
   RelationTagDto,
   VideoCloudProgressDto,
   PracticeBookmarkDto,
@@ -283,6 +285,7 @@ function defaultCommentsForAid(aid: number): CommentItemDto[] {
     message: '回复 @乐迷小安：01:23 那段前奏真的太稳了！',
     emotes: [],
     pictures: [],
+    mentions: { 乐迷小安: '20001' },
     likeCount: 18,
     liked: false,
     upLiked: false,
@@ -424,6 +427,8 @@ export class MockNativeTransport implements NativeTransport {
     },
   ]
   readonly #comments = new Map<string, CommentItemDto[]>()
+  readonly #likedCommentKeys = new Map<string, boolean>()
+  readonly #pgcTimelineFetches = new Map<number, number>()
   readonly #sentDanmaku = new Map<number, DanmakuItemDto[]>()
   readonly #cloudFolders: MockCloudFolderState[] = [
     {
@@ -836,6 +841,8 @@ export class MockNativeTransport implements NativeTransport {
       case 'pgc.followStatusUpdate':
       case 'pgc.updateFollowStatus':
         return this.#pgcFollowStatusUpdate(payload as NativeMethodMap['pgc.followStatusUpdate']['request']) as NativeMethodMap[M]['response']
+      case 'pgc.timeline':
+        return this.#pgcTimeline(payload as NativeMethodMap['pgc.timeline']['request']) as NativeMethodMap[M]['response']
       case 'relation.tags':
         return this.#relationTagsList() as NativeMethodMap[M]['response']
       case 'relation.tagMembers':
@@ -1663,6 +1670,178 @@ export class MockNativeTransport implements NativeTransport {
     this.#pgcUnfollowed.delete(payload.seasonId)
     this.#pgcFollowStatus.set(payload.seasonId, payload.status)
     return { seasonId: payload.seasonId, status: payload.status }
+  }
+
+  #pgcTimeline(payload: NativeMethodMap['pgc.timeline']['request']): NativeMethodMap['pgc.timeline']['response'] {
+    const timelineType = payload?.timelineType
+    if (timelineType !== 1 && timelineType !== 4) {
+      throw hybridError('INVALID_INPUT', 'validation', false)
+    }
+    const before = Math.min(6, Math.max(0, Math.floor(payload.before ?? 6)))
+    const after = Math.min(6, Math.max(0, Math.floor(payload.after ?? 6)))
+    const prevCount = this.#pgcTimelineFetches.get(timelineType) ?? 0
+    const nextCount = payload.forceRefresh ? prevCount + 1 : Math.max(1, prevCount)
+    this.#pgcTimelineFetches.set(timelineType, nextCount)
+
+    const isGuochuang = timelineType === 4
+    const todayDate = new Date()
+    todayDate.setHours(0, 0, 0, 0)
+    const todaySec = Math.floor(todayDate.getTime() / 1000)
+    const days: PgcTimelineDayDto[] = []
+    for (let offset = -before; offset <= after; offset += 1) {
+      const dayDate = new Date(todayDate.getTime() + offset * 86_400_000)
+      const mm = String(dayDate.getMonth() + 1).padStart(2, '0')
+      const dd = String(dayDate.getDate()).padStart(2, '0')
+      const jsDay = dayDate.getDay()
+      const dayOfWeek = jsDay === 0 ? 7 : jsDay
+      const dateTs = todaySec + offset * 86_400
+      const isToday = offset === 0
+      let episodes: PgcTimelineEpisodeDto[] = []
+      if (offset === 0) {
+        episodes = isGuochuang
+          ? [
+              {
+                seasonId: 28747,
+                epId: 700_001,
+                title: '凡人修仙传 · 周年篇',
+                coverUrl: 'mock-cover-3',
+                coverResourceId: 'mock-cover-3',
+                pubTime: '11:00',
+                pubTs: dateTs + 11 * 3600,
+                pubIndex: '第118话',
+                published: true,
+                delayed: false,
+                delayIndex: '',
+                delayReason: '',
+                follows: '912万追番',
+              },
+              {
+                seasonId: 40_002,
+                epId: 700_002,
+                title: '时光代理人 · 特别篇',
+                coverUrl: 'mock-cover-4',
+                coverResourceId: 'mock-cover-4',
+                pubTime: '20:00',
+                pubTs: dateTs + 20 * 3600,
+                pubIndex: '第6话',
+                published: false,
+                delayed: false,
+                delayIndex: '',
+                delayReason: '',
+                follows: '',
+              },
+              {
+                seasonId: 40_005,
+                epId: 700_005,
+                title: '雾山五行 · 番外篇',
+                coverUrl: 'mock-cover-1',
+                coverResourceId: 'mock-cover-1',
+                pubTime: '22:00',
+                pubTs: dateTs + 22 * 3600,
+                pubIndex: '第4话',
+                published: false,
+                delayed: true,
+                delayIndex: '第4话',
+                delayReason: '本周停更一期',
+                follows: '410万追番',
+              },
+            ]
+          : [
+              {
+                seasonId: 23850,
+                epId: 199_612,
+                title: '经典番剧 · 最终章',
+                coverUrl: 'mock-cover-2',
+                coverResourceId: 'mock-cover-2',
+                pubTime: '00:30',
+                pubTs: dateTs + 1800,
+                pubIndex: '第12话',
+                published: true,
+                delayed: false,
+                delayIndex: '',
+                delayReason: '',
+                follows: '528万追番',
+              },
+              {
+                seasonId: 45_001,
+                epId: 800_002,
+                title: '葬送的芙莉莲 第二季',
+                coverUrl: 'mock-cover-1',
+                coverResourceId: 'mock-cover-1',
+                pubTime: '23:00',
+                pubTs: dateTs + 23 * 3600,
+                pubIndex: '第8话',
+                published: false,
+                delayed: false,
+                delayIndex: '',
+                delayReason: '',
+                follows: '',
+              },
+              {
+                seasonId: 45_002,
+                epId: 800_003,
+                title: '孤独摇滚！剧场版前篇',
+                coverUrl: 'mock-cover-4',
+                coverResourceId: 'mock-cover-4',
+                pubTime: '23:30',
+                pubTs: dateTs + 23 * 3600 + 1800,
+                pubIndex: '第9话',
+                published: false,
+                delayed: true,
+                delayIndex: '第9话',
+                delayReason: '本周停更一期',
+                follows: '310万追番',
+              },
+            ]
+      } else if (offset === -1) {
+        episodes = [
+          {
+            seasonId: isGuochuang ? 40_003 : 45_003,
+            epId: isGuochuang ? 700_003 : 800_004,
+            title: isGuochuang ? '灵笼 · 特别篇' : '迷宫饭',
+            coverUrl: 'mock-cover-2',
+            coverResourceId: 'mock-cover-2',
+            pubTime: '18:00',
+            pubTs: dateTs + 18 * 3600,
+            pubIndex: '第5话',
+            published: true,
+            delayed: false,
+            delayIndex: '',
+            delayReason: '',
+            follows: '220万追番',
+          },
+        ]
+      } else if (offset === 1) {
+        episodes = [
+          {
+            seasonId: isGuochuang ? 40_004 : 45_004,
+            epId: isGuochuang ? 700_004 : 800_005,
+            title: isGuochuang ? '沧元图 第二季' : '药屋少女的呢喃',
+            coverUrl: 'mock-cover-3',
+            coverResourceId: 'mock-cover-3',
+            pubTime: '21:00',
+            pubTs: dateTs + 21 * 3600,
+            pubIndex: '第10话',
+            published: false,
+            delayed: false,
+            delayIndex: '',
+            delayReason: '',
+            follows: '180万追番',
+          },
+        ]
+      }
+      days.push({
+        date: `${mm}-${dd}`,
+        dateTs,
+        dayOfWeek,
+        isToday,
+        episodes,
+      })
+    }
+    return {
+      timelineType,
+      days,
+    }
   }
 
   #pgcFollowList(payload: NativeMethodMap['pgc.followList']['request']): NativeMethodMap['pgc.followList']['response'] {
@@ -2655,6 +2834,7 @@ export class MockNativeTransport implements NativeTransport {
       return item.repliesPreview.some(update)
     }
     all.some(update)
+    this.#likedCommentKeys.set(`${target.replyType}:${target.oidStr}:${payload.rpid}`, payload.liked)
     return { rpid: payload.rpid, liked: payload.liked, oidStr: target.oidStr, replyType: target.replyType }
   }
 
@@ -3419,6 +3599,11 @@ export class MockNativeTransport implements NativeTransport {
       throw hybridError('AUTH_REQUIRED', 'auth', false)
     }
     const nowSec = Math.floor(Date.now() / 1000)
+    const resolveLiked = (replyType: number, oidStr: string, rpid: number, fallback: boolean): boolean =>
+      this.#likedCommentKeys.get(`${replyType}:${oidStr}:${rpid}`) ?? fallback
+    const aid0 = VIDEO_FIXTURES[0]!.aid ?? 100_001
+    const aid1 = VIDEO_FIXTURES[1]!.aid ?? 100_002
+    const aid2 = VIDEO_FIXTURES[2]!.aid ?? 100_003
     const byKind: Record<'reply' | 'at' | 'like' | 'system', MessageItemDto[]> = {
       reply: [
         {
@@ -3435,14 +3620,15 @@ export class MockNativeTransport implements NativeTransport {
           target: {
             kind: 'video',
             bvid: VIDEO_FIXTURES[0]!.id,
-            aid: VIDEO_FIXTURES[0]!.aid ?? 100_001,
-            oidStr: String(VIDEO_FIXTURES[0]!.aid ?? 100_001),
+            aid: aid0,
+            oidStr: String(aid0),
             replyType: 1,
             rpid: 1001,
             rootRpid: 1001,
             title: VIDEO_FIXTURES[0]!.title,
             coverUrl: VIDEO_FIXTURES[0]!.coverResourceId,
             uri: `https://www.bilibili.com/video/${VIDEO_FIXTURES[0]!.bvid}`,
+            liked: resolveLiked(1, String(aid0), 1001, false),
           },
         },
         {
@@ -3459,14 +3645,15 @@ export class MockNativeTransport implements NativeTransport {
           target: {
             kind: 'video',
             bvid: VIDEO_FIXTURES[1]!.id,
-            aid: VIDEO_FIXTURES[1]!.aid ?? 100_002,
-            oidStr: String(VIDEO_FIXTURES[1]!.aid ?? 100_002),
+            aid: aid1,
+            oidStr: String(aid1),
             replyType: 1,
             rpid: 1002,
             rootRpid: 1002,
             title: VIDEO_FIXTURES[1]!.title,
             coverUrl: VIDEO_FIXTURES[1]!.coverResourceId,
             uri: `https://www.bilibili.com/video/${VIDEO_FIXTURES[1]!.bvid}`,
+            liked: resolveLiked(1, String(aid1), 1002, true),
           },
         },
         {
@@ -3491,6 +3678,7 @@ export class MockNativeTransport implements NativeTransport {
             title: '今晚排练室试音片段上线',
             coverUrl: null,
             uri: 'https://t.bilibili.com/9876543210123456789',
+            liked: resolveLiked(17, '9876543210123456789', 2002, false),
           },
         },
       ],
@@ -3509,12 +3697,15 @@ export class MockNativeTransport implements NativeTransport {
           target: {
             kind: 'video',
             bvid: VIDEO_FIXTURES[2]!.id,
-            aid: VIDEO_FIXTURES[2]!.aid ?? 100_003,
+            aid: aid2,
+            oidStr: String(aid2),
+            replyType: 1,
             rpid: 1003,
             rootRpid: 1003,
             title: VIDEO_FIXTURES[2]!.title,
             coverUrl: VIDEO_FIXTURES[2]!.coverResourceId,
             uri: `https://www.bilibili.com/video/${VIDEO_FIXTURES[2]!.bvid}`,
+            liked: resolveLiked(1, String(aid2), 1003, false),
           },
         },
       ],
@@ -3533,12 +3724,15 @@ export class MockNativeTransport implements NativeTransport {
           target: {
             kind: 'video',
             bvid: VIDEO_FIXTURES[0]!.id,
-            aid: VIDEO_FIXTURES[0]!.aid ?? 100_001,
+            aid: aid0,
+            oidStr: String(aid0),
+            replyType: 1,
             rpid: 1001,
             rootRpid: 1001,
             title: VIDEO_FIXTURES[0]!.title,
             coverUrl: VIDEO_FIXTURES[0]!.coverResourceId,
             uri: `https://www.bilibili.com/video/${VIDEO_FIXTURES[0]!.bvid}`,
+            liked: false,
           },
         },
       ],

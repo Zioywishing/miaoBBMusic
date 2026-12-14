@@ -7801,3 +7801,318 @@ async fn live_smoke_sprint21_pgc_follow_status_filter_and_player_v2_readonly() {
     assert!(!meta.following);
     assert_eq!(meta.follow_status, None);
 }
+
+#[tokio::test]
+async fn sprint22_comment_mentions_message_like_state_and_pgc_timeline_cache_refresh() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use miaobb_native_core::infrastructure::bilibili::BilibiliError;
+    use wiremock::matchers::{header, query_param};
+    use wiremock::{Request, Respond};
+
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/nav"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "wbi_img": {
+                    "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                    "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // 1. Comments `content.members` (string mid, numeric mid, invalid mid filtered, sub-reply mentions)
+    Mock::given(method("GET"))
+        .and(path("/x/v2/reply/wbi/main"))
+        .and(query_param("oid", "22001"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "cursor": { "all_count": 1, "next": 1, "is_end": true },
+                "replies": [{
+                    "rpid": 326986585040_u64,
+                    "root": 0,
+                    "parent": 0,
+                    "like": 15,
+                    "rcount": 1,
+                    "ctime": 1700000100,
+                    "action": 0,
+                    "member": { "mid": "10001", "uname": "评论者A", "avatar": "//i0.hdslb.com/a.jpg", "level_info": { "current_level": 6 } },
+                    "content": {
+                        "message": "@滑稽子- @带空格.用户 一起看现场",
+                        "members": [
+                            { "mid": "1418029998", "uname": "滑稽子-" },
+                            { "mid": 20002, "uname": "带空格.用户" },
+                            { "mid": "0", "uname": "无效零ID" },
+                            { "mid": "not-a-num", "uname": "非数字ID" },
+                            { "mid": "30003", "uname": "   " }
+                        ]
+                    },
+                    "replies": [{
+                        "rpid": 326986585041_u64,
+                        "root": 326986585040_u64,
+                        "parent": 326986585040_u64,
+                        "like": 2,
+                        "rcount": 0,
+                        "ctime": 1700000200,
+                        "action": 0,
+                        "member": { "mid": "10002", "uname": "楼中楼B", "avatar": "//i0.hdslb.com/b.jpg", "level_info": { "current_level": 5 } },
+                        "content": {
+                            "message": "回复 @滑稽子- : 冲！",
+                            "members": [
+                                { "mid": "1418029998", "uname": "滑稽子-" }
+                            ]
+                        }
+                    }]
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // 2. Message `like_state` dual-position parsing (inside `item` vs on `entry`)
+    Mock::given(method("GET"))
+        .and(path("/x/msgfeed/reply"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "cursor": { "id": 0, "time": 0, "is_end": true },
+                "items": [{
+                    "id": 2201,
+                    "reply_time": 1700001000,
+                    "like_state": 0,
+                    "user": { "mid": 10002, "nickname": "吉他听众", "avatar": "//i0.hdslb.com/u.jpg" },
+                    "item": {
+                        "subject_id": 22001,
+                        "root_id": 9001,
+                        "source_id": 9002,
+                        "business_id": 1,
+                        "type": "reply",
+                        "title": "现场版",
+                        "uri": "https://www.bilibili.com/video/BV1S22TEST01",
+                        "source_content": "太好听了",
+                        "like_state": 1
+                    }
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/msgfeed/at"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "cursor": { "id": 0, "time": 0, "is_end": true },
+                "items": [
+                    {
+                        "id": 2202,
+                        "at_time": 1700002000,
+                        "like_state": 1,
+                        "user": { "mid": 10003, "nickname": "乐队官号", "avatar": "//i0.hdslb.com/u2.jpg" },
+                        "item": {
+                            "subject_id": 9876543210123456789_u64,
+                            "root_id": 0,
+                            "source_id": 9010,
+                            "business_id": 17,
+                            "type": "dynamic",
+                            "business": "dynamic",
+                            "title": "排练动态",
+                            "uri": "https://t.bilibili.com/9876543210123456789",
+                            "source_content": "@今春杪 来看动态"
+                        }
+                    },
+                    {
+                        "id": 2203,
+                        "at_time": 1700001500,
+                        "like_state": 0,
+                        "user": { "mid": 10004, "nickname": "听众C", "avatar": "//i0.hdslb.com/u3.jpg" },
+                        "item": {
+                            "subject_id": 22001,
+                            "source_id": 9011,
+                            "business_id": 1,
+                            "title": "现场版",
+                            "uri": "https://www.bilibili.com/video/BV1S22TEST01",
+                            "source_content": "未赞@通知"
+                        }
+                    }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // 3. `/pgc/web/timeline` result/data envelopes, follows="-" cleanup, 10m cache & force_refresh bypass
+    struct TimelineCounter(Arc<AtomicUsize>);
+    impl Respond for TimelineCounter {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "message": "success",
+                "result": [{
+                    "date": "12-14",
+                    "date_ts": 1797177600,
+                    "day_of_week": 1,
+                    "is_today": 1,
+                    "episodes": [{
+                        "season_id": 34430,
+                        "episode_id": 374625,
+                        "title": format!("咒术回战 #{n}"),
+                        "cover": "",
+                        "square_cover": "",
+                        "ep_cover": "http://i0.hdslb.com/bfs/ep.jpg",
+                        "pub_time": "00:30",
+                        "pub_ts": 1797179400,
+                        "pub_index": "第12话",
+                        "published": 1,
+                        "delay": 0,
+                        "delay_index": "",
+                        "delay_reason": "",
+                        "follows": "-"
+                    }]
+                }]
+            }))
+        }
+    }
+
+    let anime_calls = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("GET"))
+        .and(path("/pgc/web/timeline"))
+        .and(header("referer", "https://www.bilibili.com/anime/timeline/"))
+        .and(query_param("types", "1"))
+        .and(query_param("before", "6"))
+        .and(query_param("after", "6"))
+        .respond_with(TimelineCounter(anime_calls.clone()))
+        .mount(&server)
+        .await;
+
+    // Guochuang (types=4) using `data` fallback envelope + `ep_id` alias + delay=1
+    Mock::given(method("GET"))
+        .and(path("/pgc/web/timeline"))
+        .and(query_param("types", "4"))
+        .and(query_param("before", "2"))
+        .and(query_param("after", "3"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": [{
+                "date": "12-14",
+                "date_ts": 1797177600,
+                "day_of_week": 1,
+                "is_today": true,
+                "episodes": [{
+                    "season_id": 40001,
+                    "ep_id": 700001,
+                    "title": "凡人修仙传",
+                    "cover": "//i0.hdslb.com/bfs/gc.jpg",
+                    "pub_time": "11:00",
+                    "pub_ts": 1797217200,
+                    "pub_index": "第118话",
+                    "published": 0,
+                    "delay": 1,
+                    "delay_index": "第118话",
+                    "delay_reason": "本周停更",
+                    "follows": "912万追番"
+                }]
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    let authed = BilibiliClient::for_test_with_session(
+        server.uri(),
+        Some("SESSDATA=s22; bili_jct=csrf-s22; DedeUserID=40870994"),
+    )
+    .unwrap();
+
+    // Assert Pillar 1 mentions parsing
+    let comments = authed.comments_main(22_001, "hot", 0, None).await.unwrap();
+    assert_eq!(comments.items.len(), 1);
+    let c0 = &comments.items[0];
+    assert_eq!(c0.mentions.len(), 2);
+    assert_eq!(c0.mentions.get("滑稽子-").map(String::as_str), Some("1418029998"));
+    assert_eq!(c0.mentions.get("带空格.用户").map(String::as_str), Some("20002"));
+    assert_eq!(
+        c0.replies_preview[0].mentions.get("滑稽子-").map(String::as_str),
+        Some("1418029998")
+    );
+
+    // Assert Pillar 2 dual-position like_state
+    let replies_msg = authed.messages_reply(None, None).await.unwrap();
+    assert!(replies_msg.items[0].target.as_ref().unwrap().liked);
+    let at_msg = authed.messages_at(None, None).await.unwrap();
+    assert!(at_msg.items[0].target.as_ref().unwrap().liked);
+    assert!(!at_msg.items[1].target.as_ref().unwrap().liked);
+
+    // Assert Pillar 3 pgc_timeline validation, follows="-" cleanup, http->https cover, cache & force_refresh
+    assert!(matches!(
+        authed.pgc_timeline(2, 6, 6, false).await,
+        Err(BilibiliError::InvalidInput(_))
+    ));
+    let t1 = authed.pgc_timeline(1, 9, 8, false).await.unwrap();
+    assert_eq!(anime_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(t1.timeline_type, 1);
+    assert_eq!(t1.days.len(), 1);
+    assert!(t1.days[0].is_today);
+    let ep = &t1.days[0].episodes[0];
+    assert_eq!(ep.title, "咒术回战 #1");
+    assert_eq!(ep.cover_url, "https://i0.hdslb.com/bfs/ep.jpg");
+    assert_eq!(ep.follows, "");
+    assert!(ep.published);
+    assert!(!ep.delayed);
+
+    // Second call hits 10m TTL cache
+    let t1_cached = authed.pgc_timeline(1, 6, 6, false).await.unwrap();
+    assert_eq!(anime_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(t1_cached.days[0].episodes[0].title, "咒术回战 #1");
+
+    // force_refresh bypasses cache
+    let t1_fresh = authed.pgc_timeline(1, 6, 6, true).await.unwrap();
+    assert_eq!(anime_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(t1_fresh.days[0].episodes[0].title, "咒术回战 #2");
+
+    // Guest works too & `data` fallback envelope works
+    let guest = BilibiliClient::for_test(server.uri()).unwrap();
+    let t4 = guest.pgc_timeline(4, 2, 3, false).await.unwrap();
+    assert_eq!(t4.timeline_type, 4);
+    let ep4 = &t4.days[0].episodes[0];
+    assert_eq!(ep4.ep_id, 700_001);
+    assert_eq!(ep4.cover_url, "https://i0.hdslb.com/bfs/gc.jpg");
+    assert!(ep4.delayed);
+    assert_eq!(ep4.delay_reason, "本周停更");
+    assert_eq!(ep4.follows, "912万追番");
+}
+
+#[tokio::test]
+#[ignore = "hits live read-only public Bilibili /pgc/web/timeline endpoints for Sprint 22 verification"]
+async fn live_smoke_sprint22_pgc_timeline_readonly() {
+    let client = BilibiliClient::new().unwrap();
+
+    for timeline_type in [1_u8, 4_u8] {
+        let res = client.pgc_timeline(timeline_type, 6, 6, false).await.unwrap();
+        assert_eq!(res.timeline_type, timeline_type);
+        assert!(res.days.len() >= 7, "expected >= 7 days for type {timeline_type}");
+        assert_eq!(
+            res.days.iter().filter(|d| d.is_today).count(),
+            1,
+            "expected exactly 1 today entry for type {timeline_type}"
+        );
+        for day in &res.days {
+            assert!((1..=7).contains(&day.day_of_week));
+            for ep in &day.episodes {
+                assert_ne!(ep.follows, "-", "follows='-' must be normalized to empty string");
+                assert!(
+                    !ep.cover_url.starts_with("http://"),
+                    "cover_url must be normalized to https: {}",
+                    ep.cover_url
+                );
+            }
+        }
+    }
+}

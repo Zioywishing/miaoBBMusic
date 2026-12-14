@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -13,7 +13,8 @@ use miaobb_native_core::domain::catalog::{
     LiveParentArea, LiveQualityOption, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MessageItem,
     MessageTarget,
     MessagesPage,
-    MessagesUnread, PgcFollowItem, PgcFollowPage, PgcMeta, RelationTag, ResolvedShortLink, SearchPage,
+    MessagesUnread, PgcFollowItem, PgcFollowPage, PgcMeta, PgcTimelineDay, PgcTimelineEpisode,
+    PgcTimelineResult, RelationTag, ResolvedShortLink, SearchPage,
     SearchLiveRoomItem, SearchLiveRoomsPage, SearchPgcItem, SearchPgcPage, SearchUserItem,
     SearchUsersPage, SpaceCollectionArchivesPage, SpaceCollectionSummary, SpaceCollectionsPage,
     SpaceFavoriteFoldersPage, SpaceProfile, SpaceRelationUser, SpaceRelationsPage, SpaceVideosPage,
@@ -275,6 +276,7 @@ fn fixture_comment(rpid: u64, root: u64, message: &str, is_pinned: bool) -> Comm
         message: message.into(),
         emotes: Vec::new(),
         pictures: Vec::new(),
+        mentions: BTreeMap::new(),
         like_count: 42,
         liked: false,
         up_liked: false,
@@ -957,6 +959,154 @@ impl SourceAdapter for FixtureSource {
         Ok(status)
     }
 
+    async fn pgc_timeline(
+        &self,
+        timeline_type: u8,
+        before: u8,
+        after: u8,
+        _force_refresh: bool,
+    ) -> Result<PgcTimelineResult, SourceError> {
+        if !matches!(timeline_type, 1 | 4) {
+            return Err(SourceError::Bilibili(BilibiliError::InvalidInput(
+                "时间表类型仅支持 1（番剧）或 4（国创）".into(),
+            )));
+        }
+        let before = before.min(6) as i64;
+        let after = after.min(6) as i64;
+        let is_guochuang = timeline_type == 4;
+        let base_ts: u64 = 1_797_177_600; // 12-14 Monday
+        let mut days = Vec::new();
+        for offset in -before..=after {
+            let day_num = (14 + offset) as u32;
+            let date = format!("12-{day_num:02}");
+            let date_ts = (base_ts as i64 + offset * 86_400) as u64;
+            let day_of_week = (((offset % 7) + 7) % 7 + 1) as u8;
+            let is_today = offset == 0;
+            let episodes = if offset == 0 {
+                if is_guochuang {
+                    vec![
+                        PgcTimelineEpisode {
+                            season_id: 40_001,
+                            ep_id: 700_001,
+                            title: "凡人修仙传 · 周年篇".into(),
+                            cover_url: "https://i0.hdslb.com/bfs/bangumi/guochuang-today-1.jpg".into(),
+                            pub_time: "11:00".into(),
+                            pub_ts: date_ts + 11 * 3600,
+                            pub_index: "第118话".into(),
+                            published: true,
+                            delayed: false,
+                            delay_index: String::new(),
+                            delay_reason: String::new(),
+                            follows: "912万追番".into(),
+                        },
+                        PgcTimelineEpisode {
+                            season_id: 40_002,
+                            ep_id: 700_002,
+                            title: "时光代理人 · 特别篇".into(),
+                            cover_url: "https://i0.hdslb.com/bfs/bangumi/guochuang-today-2.jpg".into(),
+                            pub_time: "20:00".into(),
+                            pub_ts: date_ts + 20 * 3600,
+                            pub_index: "第6话".into(),
+                            published: false,
+                            delayed: false,
+                            delay_index: String::new(),
+                            delay_reason: String::new(),
+                            follows: String::new(),
+                        },
+                    ]
+                } else {
+                    vec![
+                        PgcTimelineEpisode {
+                            season_id: 34_430,
+                            ep_id: 374_625,
+                            title: "咒术回战".into(),
+                            cover_url: "https://i0.hdslb.com/bfs/bangumi/anime-today-1.jpg".into(),
+                            pub_time: "00:30".into(),
+                            pub_ts: date_ts + 1800,
+                            pub_index: "第12话".into(),
+                            published: true,
+                            delayed: false,
+                            delay_index: String::new(),
+                            delay_reason: String::new(),
+                            follows: "528万追番".into(),
+                        },
+                        PgcTimelineEpisode {
+                            season_id: 45_001,
+                            ep_id: 800_002,
+                            title: "葬送的芙莉莲 第二季".into(),
+                            cover_url: "https://i0.hdslb.com/bfs/bangumi/anime-today-2.jpg".into(),
+                            pub_time: "23:00".into(),
+                            pub_ts: date_ts + 23 * 3600,
+                            pub_index: "第8话".into(),
+                            published: false,
+                            delayed: false,
+                            delay_index: String::new(),
+                            delay_reason: String::new(),
+                            follows: String::new(),
+                        },
+                        PgcTimelineEpisode {
+                            season_id: 45_002,
+                            ep_id: 800_003,
+                            title: "孤独摇滚！剧场版前篇".into(),
+                            cover_url: "https://i0.hdslb.com/bfs/bangumi/anime-today-3.jpg".into(),
+                            pub_time: "23:30".into(),
+                            pub_ts: date_ts + 23 * 3600 + 1800,
+                            pub_index: "第9话".into(),
+                            published: false,
+                            delayed: true,
+                            delay_index: "第9话".into(),
+                            delay_reason: "本周停更一期".into(),
+                            follows: "310万追番".into(),
+                        },
+                    ]
+                }
+            } else if offset == -1 {
+                vec![PgcTimelineEpisode {
+                    season_id: if is_guochuang { 40_003 } else { 45_003 },
+                    ep_id: if is_guochuang { 700_003 } else { 800_004 },
+                    title: if is_guochuang { "雾山五行" } else { "迷宫饭" }.into(),
+                    cover_url: "https://i0.hdslb.com/bfs/bangumi/timeline-yesterday.jpg".into(),
+                    pub_time: "18:00".into(),
+                    pub_ts: date_ts + 18 * 3600,
+                    pub_index: "第5话".into(),
+                    published: true,
+                    delayed: false,
+                    delay_index: String::new(),
+                    delay_reason: String::new(),
+                    follows: "220万追番".into(),
+                }]
+            } else if offset == 1 {
+                vec![PgcTimelineEpisode {
+                    season_id: if is_guochuang { 40_004 } else { 45_004 },
+                    ep_id: if is_guochuang { 700_004 } else { 800_005 },
+                    title: if is_guochuang { "灵笼" } else { "药屋少女的呢喃" }.into(),
+                    cover_url: "https://i0.hdslb.com/bfs/bangumi/timeline-tomorrow.jpg".into(),
+                    pub_time: "21:00".into(),
+                    pub_ts: date_ts + 21 * 3600,
+                    pub_index: "第10话".into(),
+                    published: false,
+                    delayed: false,
+                    delay_index: String::new(),
+                    delay_reason: String::new(),
+                    follows: "180万追番".into(),
+                }]
+            } else {
+                Vec::new()
+            };
+            days.push(PgcTimelineDay {
+                date,
+                date_ts,
+                day_of_week,
+                is_today,
+                episodes,
+            });
+        }
+        Ok(PgcTimelineResult {
+            timeline_type,
+            days,
+        })
+    }
+
     async fn video_cloud_progress(
         &self,
         _bvid: Option<&str>,
@@ -1324,9 +1474,10 @@ impl SourceAdapter for FixtureSource {
         _offset: Option<&str>,
     ) -> Result<CommentsPage, SourceError> {
         let pinned = fixture_comment(900_001, 0, "欢迎来到现场音乐评论区", true);
-        let mut sub_reply = fixture_comment(900_003, 900_002, "同感，循环了一整晚", false);
+        let mut sub_reply = fixture_comment(900_003, 900_002, "回复 @乐迷小安：同感，循环了一整晚", false);
         sub_reply.member_mid = "10002".into();
         sub_reply.member_name = "吉他听众".into();
+        sub_reply.mentions.insert("乐迷小安".into(), "20001".into());
         let mut item = fixture_comment(900_002, 0, "这段吉他独奏太好听了！[doge]", false);
         item.up_liked = true;
         item.emotes = vec![CommentEmote {
@@ -1440,6 +1591,7 @@ impl SourceAdapter for FixtureSource {
             message: message.to_owned(),
             emotes: Vec::new(),
             pictures: Vec::new(),
+            mentions: BTreeMap::new(),
             like_count: 0,
             liked: false,
             up_liked: false,
@@ -2408,6 +2560,7 @@ impl SourceAdapter for FixtureSource {
                     title: "晴天 · 现场版".into(),
                     cover_url: Some("https://i0.hdslb.com/bfs/archive/fixture.jpg".into()),
                     uri: Some("https://www.bilibili.com/video/BV1FIXTURE001".into()),
+                    liked: false,
                 }),
             }],
             cursor_id: None,
@@ -2444,6 +2597,7 @@ impl SourceAdapter for FixtureSource {
                     title: "一路向北 · Live".into(),
                     cover_url: Some("https://i0.hdslb.com/bfs/archive/fixture.jpg".into()),
                     uri: Some("https://www.bilibili.com/video/BV1FIXTURE002".into()),
+                    liked: true,
                 }),
             }],
             cursor_id: None,
@@ -2480,6 +2634,7 @@ impl SourceAdapter for FixtureSource {
                     title: "晴天 · 现场版".into(),
                     cover_url: Some("https://i0.hdslb.com/bfs/archive/fixture.jpg".into()),
                     uri: Some("https://www.bilibili.com/video/BV1FIXTURE001".into()),
+                    liked: false,
                 }),
             },
             MessageItem {
@@ -2504,6 +2659,7 @@ impl SourceAdapter for FixtureSource {
                     title: "今晚新歌排练完成".into(),
                     cover_url: None,
                     uri: Some("https://t.bilibili.com/9876543210123456789".into()),
+                    liked: false,
                 }),
             }],
             cursor_id: None,

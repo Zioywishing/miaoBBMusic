@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -170,6 +172,8 @@ pub struct CommentItem {
     pub message: String,
     pub emotes: Vec<CommentEmote>,
     pub pictures: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mentions: BTreeMap<String, String>,
     pub like_count: u64,
     pub liked: bool,
     #[serde(default)]
@@ -788,7 +792,7 @@ pub struct MessagesUnread {
     pub total: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageTarget {
     pub kind: String, // "video" | "dynamic" | "other"
     pub bvid: Option<String>,
@@ -800,6 +804,8 @@ pub struct MessageTarget {
     pub title: String,
     pub cover_url: Option<String>,
     pub uri: Option<String>,
+    #[serde(default)]
+    pub liked: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1132,4 +1138,38 @@ pub struct SpaceRelationsPage {
     pub privacy_hidden: bool,
     #[serde(default)]
     pub limited_by_privacy: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PgcTimelineEpisode {
+    pub season_id: u64,
+    pub ep_id: u64,
+    pub title: String,
+    pub cover_url: String,
+    pub pub_time: String,
+    pub pub_ts: u64,
+    pub pub_index: String,
+    pub published: bool,
+    pub delayed: bool,
+    pub delay_index: String,
+    pub delay_reason: String,
+    pub follows: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PgcTimelineDay {
+    pub date: String,
+    pub date_ts: u64,
+    pub day_of_week: u8,
+    pub is_today: bool,
+    pub episodes: Vec<PgcTimelineEpisode>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PgcTimelineResult {
+    pub timeline_type: u8,
+    pub days: Vec<PgcTimelineDay>,
 }

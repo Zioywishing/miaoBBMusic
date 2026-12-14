@@ -39,6 +39,9 @@ import type {
   PgcFollowStatusDto,
   PgcFollowStatusFilterDto,
   PgcFollowTypeDto,
+  PgcTimelineDayDto,
+  PgcTimelineEpisodeDto,
+  PgcTimelineTypeDto,
   RelationTagDto,
   PgcMetaDto,
   ResolvedShortLinkDto,
@@ -125,6 +128,10 @@ import type {
   PgcFollowType,
   PgcFollowStatus,
   PgcFollowStatusFilter,
+  PgcTimelineDay,
+  PgcTimelineEpisode,
+  PgcTimelineResult,
+  PgcTimelineType,
 } from '@/types/pgcFollow'
 import type {
   CloudFavoriteCreateInput,
@@ -862,6 +869,7 @@ function mapMessageTarget(dto: MessageTargetDto): MessageTarget {
     title: dto.title ?? '',
     coverUrl: dto.coverResourceId ?? dto.coverUrl ?? null,
     uri: dto.uri ?? null,
+    liked: Boolean(dto.liked),
   }
 }
 
@@ -1071,8 +1079,24 @@ function mapBlocklist(dto: ContentBlocklistDto | null | undefined): ContentBlock
   }
 }
 
+function mapCommentMentions(raw: Record<string, string> | undefined): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const out: Record<string, string> = {}
+  let count = 0
+  for (const [uname, mid] of Object.entries(raw)) {
+    const cleanName = uname.trim()
+    const cleanMid = typeof mid === 'string' ? mid.trim() : ''
+    if (cleanName && /^[1-9]\d*$/.test(cleanMid)) {
+      out[cleanName] = cleanMid
+      count += 1
+    }
+  }
+  return count > 0 ? out : undefined
+}
+
 function mapComment(dto: CommentItemDto): CommentModel {
   const emotes = mapEmotes(dto.emotes)
+  const mentions = mapCommentMentions(dto.mentions)
   return {
     rpid: dto.rpid,
     root: dto.root,
@@ -1086,6 +1110,7 @@ function mapComment(dto: CommentItemDto): CommentModel {
     message: dto.message,
     emotes,
     pictures: [...(dto.pictures ?? [])],
+    ...(mentions ? { mentions } : {}),
     likeCount: dto.likeCount,
     liked: dto.liked,
     upLiked: Boolean(dto.upLiked),
@@ -1093,6 +1118,35 @@ function mapComment(dto: CommentItemDto): CommentModel {
     ctime: dto.ctime,
     location: dto.location ?? null,
     repliesPreview: (dto.repliesPreview ?? []).map(mapComment),
+  }
+}
+
+function mapPgcTimelineEpisode(dto: PgcTimelineEpisodeDto): PgcTimelineEpisode {
+  const rawFollows = (dto.follows ?? '').trim()
+  return {
+    seasonId: Math.max(0, Number(dto.seasonId) || 0),
+    epId: Math.max(0, Number(dto.epId) || 0),
+    title: dto.title ?? '',
+    coverUrl: dto.coverResourceId ?? dto.coverUrl ?? '',
+    pubTime: dto.pubTime ?? '',
+    pubTs: Math.max(0, Number(dto.pubTs) || 0),
+    pubIndex: dto.pubIndex ?? '',
+    published: Boolean(dto.published),
+    delayed: Boolean(dto.delayed),
+    delayIndex: dto.delayIndex ?? '',
+    delayReason: dto.delayReason ?? '',
+    follows: rawFollows === '-' ? '' : rawFollows,
+  }
+}
+
+function mapPgcTimelineDay(dto: PgcTimelineDayDto): PgcTimelineDay {
+  const dow = Math.min(7, Math.max(1, Math.floor(Number(dto.dayOfWeek) || 1)))
+  return {
+    date: dto.date ?? '',
+    dateTs: Math.max(0, Number(dto.dateTs) || 0),
+    dayOfWeek: dow,
+    isToday: Boolean(dto.isToday),
+    episodes: (dto.episodes ?? []).map(mapPgcTimelineEpisode),
   }
 }
 
@@ -1809,6 +1863,24 @@ export class NativeServices {
         })
         const status: PgcFollowStatus = dto.status === 1 || dto.status === 3 ? dto.status : 2
         return { seasonId: dto.seasonId, status }
+      }),
+    timeline: (input: {
+      timelineType: PgcTimelineType
+      before?: number
+      after?: number
+      forceRefresh?: boolean
+    }): Promise<PgcTimelineResult> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('pgc.timeline', {
+          timelineType: input.timelineType as PgcTimelineTypeDto,
+          ...(input.before !== undefined ? { before: input.before } : {}),
+          ...(input.after !== undefined ? { after: input.after } : {}),
+          ...(input.forceRefresh !== undefined ? { forceRefresh: input.forceRefresh } : {}),
+        })
+        return {
+          timelineType: dto.timelineType === 4 ? 4 : 1,
+          days: (dto.days ?? []).map(mapPgcTimelineDay),
+        }
       }),
   }
 
