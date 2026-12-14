@@ -4,12 +4,12 @@ use miaobb_native_core::domain::catalog::{
     CloudHistorySearchPage,
     CommentItem, CommentRepliesPage, CommentsPage, DanmakuItem, DanmakuSendRequest,
     DanmakuSendResult, DynamicArticleDetail, DynamicFeedItem, DynamicFeedPage, EmotePanelResult, FeedPage,
-    FollowingFeedPage, FollowingUp,
+    FollowingFeedPage, FollowingPortalResult, FollowingUp,
     HotSearchItem, InteractResult, LiveDanmuInfo, LivePlayInfo, LiveParentArea, LiveRoomDetail, LiveRoomsPage,
     MessagesPage, MessagesUnread, PgcFollowPage, PgcTimelineResult, RelationTag, ResolvedShortLink, SearchLiveRoomsPage, SearchPage, SearchPgcPage,
     SearchUsersPage,
     SpaceCollectionArchivesPage, SpaceCollectionsPage, SpaceFavoriteFoldersPage, SpaceProfile,
-    SpaceRelationsPage, SpaceVideosPage, SubtitleCue, SubtitleTracksPage, VideoChaptersPage,
+    SpaceRelationsPage, SpaceVideoCollectionPage, SpaceVideosPage, SubtitleCue, SubtitleTracksPage, VideoChaptersPage,
     VideoAiSummary, VideoCloudProgress, VideoDetail, VideoShotData, VideoSummary, VideoTag, WatchLaterPage, WeeklySeriesIssue,
 };
 use miaobb_native_core::infrastructure::bilibili::{
@@ -496,6 +496,19 @@ pub trait SourceAdapter: Send + Sync {
     ) -> Result<SearchPage, SourceError> {
         self.search_filtered(query, page, order, duration).await
     }
+    #[allow(clippy::too_many_arguments)]
+    async fn search_filtered_with_pubtime(
+        &self,
+        query: &str,
+        page: u32,
+        order: Option<&str>,
+        duration: Option<u8>,
+        tid: Option<u32>,
+        _pubtime_range: Option<&str>,
+    ) -> Result<SearchPage, SourceError> {
+        self.search_filtered_with_tid(query, page, order, duration, tid)
+            .await
+    }
     async fn search_users(&self, query: &str, page: u32) -> Result<SearchUsersPage, SourceError>;
     async fn cloud_favorite_folders(
         &self,
@@ -509,6 +522,17 @@ pub trait SourceAdapter: Send + Sync {
         page_size: u32,
         keyword: Option<&str>,
     ) -> Result<CloudFavoriteResourcesPage, SourceError>;
+    async fn cloud_favorite_resources_with_order(
+        &self,
+        folder_id: u64,
+        page: u32,
+        page_size: u32,
+        keyword: Option<&str>,
+        _order: Option<&str>,
+    ) -> Result<CloudFavoriteResourcesPage, SourceError> {
+        self.cloud_favorite_resources(folder_id, page, page_size, keyword)
+            .await
+    }
     async fn cloud_favorite_deal(
         &self,
         aid: u64,
@@ -647,6 +671,12 @@ pub trait SourceAdapter: Send + Sync {
         host_mid: Option<&str>,
     ) -> Result<FollowingFeedPage, SourceError>;
     async fn following_portal(&self) -> Result<Vec<FollowingUp>, SourceError>;
+    async fn following_portal_full(&self) -> Result<FollowingPortalResult, SourceError> {
+        Ok(FollowingPortalResult {
+            ups: self.following_portal().await?,
+            live_users: Vec::new(),
+        })
+    }
     async fn space_collections(
         &self,
         _mid: &str,
@@ -938,6 +968,26 @@ pub trait SourceAdapter: Send + Sync {
             page,
             total: 0,
             has_more: false,
+            privacy_hidden: false,
+        })
+    }
+    async fn space_coined_videos(
+        &self,
+        mid: &str,
+    ) -> Result<SpaceVideoCollectionPage, SourceError> {
+        Ok(SpaceVideoCollectionPage {
+            mid: mid.to_owned(),
+            items: Vec::new(),
+            privacy_hidden: false,
+        })
+    }
+    async fn space_liked_videos(
+        &self,
+        mid: &str,
+    ) -> Result<SpaceVideoCollectionPage, SourceError> {
+        Ok(SpaceVideoCollectionPage {
+            mid: mid.to_owned(),
+            items: Vec::new(),
             privacy_hidden: false,
         })
     }
@@ -1619,6 +1669,22 @@ impl SourceAdapter for BilibiliSource {
             .await?)
     }
 
+    async fn search_filtered_with_pubtime(
+        &self,
+        query: &str,
+        page: u32,
+        order: Option<&str>,
+        duration: Option<u8>,
+        tid: Option<u32>,
+        pubtime_range: Option<&str>,
+    ) -> Result<SearchPage, SourceError> {
+        let signer = self.client.get_wbi_signer().await?;
+        Ok(self
+            .client
+            .search_videos_with_filters(query, page, order, duration, tid, pubtime_range, &signer)
+            .await?)
+    }
+
     async fn search_users(&self, query: &str, page: u32) -> Result<SearchUsersPage, SourceError> {
         let signer = self.client.get_wbi_signer().await?;
         Ok(self.client.search_users(query, page, &signer).await?)
@@ -1642,6 +1708,20 @@ impl SourceAdapter for BilibiliSource {
         Ok(self
             .client
             .cloud_favorite_resources(folder_id, page, page_size, keyword)
+            .await?)
+    }
+
+    async fn cloud_favorite_resources_with_order(
+        &self,
+        folder_id: u64,
+        page: u32,
+        page_size: u32,
+        keyword: Option<&str>,
+        order: Option<&str>,
+    ) -> Result<CloudFavoriteResourcesPage, SourceError> {
+        Ok(self
+            .client
+            .cloud_favorite_resources_with_order(folder_id, page, page_size, keyword, order)
             .await?)
     }
 
@@ -1832,6 +1912,10 @@ impl SourceAdapter for BilibiliSource {
 
     async fn following_portal(&self) -> Result<Vec<FollowingUp>, SourceError> {
         Ok(self.client.following_portal().await?)
+    }
+
+    async fn following_portal_full(&self) -> Result<FollowingPortalResult, SourceError> {
+        Ok(self.client.following_portal_full().await?)
     }
 
     async fn space_collections(
@@ -2115,6 +2199,20 @@ impl SourceAdapter for BilibiliSource {
             .client
             .space_favorite_folders(mid, page, page_size)
             .await?)
+    }
+
+    async fn space_coined_videos(
+        &self,
+        mid: &str,
+    ) -> Result<SpaceVideoCollectionPage, SourceError> {
+        Ok(self.client.space_coined_videos(mid).await?)
+    }
+
+    async fn space_liked_videos(
+        &self,
+        mid: &str,
+    ) -> Result<SpaceVideoCollectionPage, SourceError> {
+        Ok(self.client.space_liked_videos(mid).await?)
     }
 
     fn session(&self) -> Option<String> {

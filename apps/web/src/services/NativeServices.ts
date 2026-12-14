@@ -4,6 +4,7 @@ import type {
   AudioSceneDto,
   AudioSceneNodeDto,
   CloudFavoriteFolderDto,
+  CloudFavoriteSortOrderDto,
   CloudFavoriteVideoDto,
   CloudHistoryFilterTypeDto,
   CloudHistoryItemDto,
@@ -25,6 +26,7 @@ import type {
   EmotePackageDto,
   EmotePanelResultDto,
   EnrichedSearchPageDto,
+  FollowingLiveUserDto,
   FollowingUpDto,
   FollowingVideoItemDto,
   HotSearchItemDto,
@@ -111,6 +113,7 @@ import {
   type SearchPgcPage,
   type SearchPgcType,
   type SearchOrder,
+  type SearchPubtimeRange,
   type SearchResultModel,
   type SearchUserItem,
   type SearchUsersPageModel,
@@ -148,6 +151,7 @@ import type {
   CloudFavoriteFolder,
   CloudFavoriteOwnership,
   CloudFavoriteResourceItem,
+  CloudFavoriteSortOrder,
   CloudFavoriteResourcesPageModel,
 } from '@/types/cloudFavorites'
 import type {
@@ -171,7 +175,7 @@ import {
   type DanmakuSettings,
 } from '@/types/danmaku'
 import type { FeedCategory, FeedPageModel } from '@/types/feed'
-import type { FollowingFeedPageModel, FollowingUp, FollowingVideoItem } from '@/types/following'
+import type { FollowingFeedPageModel, FollowingLiveUser, FollowingPortalModel, FollowingUp, FollowingVideoItem } from '@/types/following'
 import type {
   CloudHistoryBusiness,
   CloudHistoryFilterType,
@@ -197,7 +201,7 @@ import type {
 import type { WatchLaterItem, WatchLaterListModel } from '@/types/watchLater'
 import type { PlayMode, SavedQueueState } from '@/types/queue'
 import type { PracticeBookmark, PracticeBookmarkSaveInput } from '@/types/bookmarks'
-import type { RelationTag, SpaceFavoriteFoldersPage, SpaceProfileModel, SpaceRelationsPage, SpaceRelationUser, SpaceVideoOrder, SpaceVideosPageModel } from '@/types/space'
+import type { RelationTag, SpaceFavoriteFoldersPage, SpaceVideoCollectionPage, SpaceProfileModel, SpaceRelationsPage, SpaceRelationUser, SpaceVideoOrder, SpaceVideosPageModel } from '@/types/space'
 import type { LocalLyricsEntry, LocalLyricsSaveInput, SubtitleFetchModel, SubtitleTracksModel, VideoChapter, VideoChaptersModel } from '@/types/subtitles'
 import type { ContentBlocklist } from '@/types/blocklist'
 import type {
@@ -327,6 +331,16 @@ function mapDetail(dto: VideoDetailDto): VideoDetailModel {
   if (dto.season !== undefined) detail.season = dto.season ? mapSeason(dto.season) : null
   if (dto.pgc !== undefined) detail.pgc = dto.pgc ? mapPgcMeta(dto.pgc) : null
   return detail
+}
+
+function mapFollowingLiveUser(dto: FollowingLiveUserDto): FollowingLiveUser {
+  return {
+    mid: dto.mid,
+    name: dto.name,
+    avatarId: dto.avatarResourceId || dto.avatarUrl || '',
+    roomId: Math.max(0, Number(dto.roomId) || 0),
+    title: dto.title ?? '',
+  }
 }
 
 function mapFollowingUp(dto: FollowingUpDto): FollowingUp {
@@ -1757,13 +1771,23 @@ export class NativeServices {
   }
 
   readonly catalog = {
-    search: (input: { keyword: string; cursor: string; order?: SearchOrder; duration?: SearchDuration; tid?: SearchTid }): Promise<SearchResultModel> =>
+    search: (input: {
+      keyword: string
+      cursor: string
+      order?: SearchOrder
+      duration?: SearchDuration
+      tid?: SearchTid
+      pubtimeRange?: SearchPubtimeRange
+    }): Promise<SearchResultModel> =>
       this.#call(async () => mapSearch(await this.#transport.request('search.videos', {
         query: input.keyword,
         cursor: input.cursor,
         ...(input.order !== undefined ? { order: input.order } : {}),
         ...(input.duration !== undefined ? { duration: input.duration } : {}),
         ...(input.tid !== undefined && input.tid > 0 ? { tid: input.tid } : {}),
+        ...(input.pubtimeRange !== undefined && input.pubtimeRange !== 'all'
+          ? { pubtimeRange: input.pubtimeRange }
+          : {}),
       }))),
     searchUsers: (input: { keyword: string; cursor?: string; page?: number }): Promise<SearchUsersPageModel> =>
       this.#call(async () => {
@@ -1857,9 +1881,21 @@ export class NativeServices {
           folders: dto.folders.map(mapCloudFavoriteFolder),
         }
       }),
-    resources: (input: { folderId: number; page?: number; pageSize?: number; keyword?: string }): Promise<CloudFavoriteResourcesPageModel> =>
+    resources: (input: {
+      folderId: number
+      page?: number
+      pageSize?: number
+      keyword?: string
+      order?: CloudFavoriteSortOrder
+    }): Promise<CloudFavoriteResourcesPageModel> =>
       this.#call(async () => {
-        const dto = await this.#transport.request('cloudFavorites.resources', input)
+        const dto = await this.#transport.request('cloudFavorites.resources', {
+          folderId: input.folderId,
+          ...(input.page !== undefined ? { page: input.page } : {}),
+          ...(input.pageSize !== undefined ? { pageSize: input.pageSize } : {}),
+          ...(input.keyword !== undefined ? { keyword: input.keyword } : {}),
+          ...(input.order !== undefined ? { order: input.order as CloudFavoriteSortOrderDto } : {}),
+        })
         return {
           folderId: dto.folderId,
           title: dto.title,
@@ -2049,6 +2085,14 @@ export class NativeServices {
       }),
     portal: (): Promise<FollowingUp[]> =>
       this.#call(async () => (await this.#transport.request('following.portal', {})).items.map(mapFollowingUp)),
+    portalWithLive: (): Promise<FollowingPortalModel> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('following.portal', {})
+        return {
+          ups: (dto.items ?? []).map(mapFollowingUp),
+          liveUsers: (dto.liveUsers ?? []).map(mapFollowingLiveUser),
+        }
+      }),
   }
 
   readonly dynamic = {
@@ -2164,6 +2208,24 @@ export class NativeServices {
           page: dto.page ?? (params.page ?? 1),
           total: dto.total ?? 0,
           hasMore: Boolean(dto.hasMore),
+          privacyHidden: Boolean(dto.privacyHidden),
+        }
+      }),
+    coinedVideos: (mid: string): Promise<SpaceVideoCollectionPage> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('space.coinedVideos', { mid })
+        return {
+          mid: dto.mid ?? mid,
+          items: (dto.items ?? []).map(mapVideo),
+          privacyHidden: Boolean(dto.privacyHidden),
+        }
+      }),
+    likedVideos: (mid: string): Promise<SpaceVideoCollectionPage> =>
+      this.#call(async () => {
+        const dto = await this.#transport.request('space.likedVideos', { mid })
+        return {
+          mid: dto.mid ?? mid,
+          items: (dto.items ?? []).map(mapVideo),
           privacyHidden: Boolean(dto.privacyHidden),
         }
       }),

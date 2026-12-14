@@ -12,6 +12,7 @@ const CODE_MESSAGES: Record<string, string> = {
   DANMAKU_DISABLED: '当前视频暂不支持发送弹幕',
   VIDEO_NOT_FOUND: '视频或剧集已失效',
   RELATION_PRIVACY_RESTRICTED: '该用户已设置隐私，无法查看',
+  SPACE_PRIVACY_RESTRICTED: '该用户已隐藏此内容',
 
   // 收藏夹与稍后再看
   FAV_ALREADY_EXISTS: '该视频已在目标收藏夹中',
@@ -151,6 +152,9 @@ export function humanizeAppError(caught: unknown, fallback: string): string {
   }
   if (/\bcode\s*22104\b/i.test(message)) {
     return '分组名称不合法，请修改后重试'
+  }
+  if (/\bcode\s*(53013|53014|53015|53001|53002)\b/i.test(message)) {
+    return '该用户已隐藏此内容'
   }
   if (LIVE_MEDIA_CODE_RE.test(message) || /HLS_(?:PLAYLIST|INIT|SEG)_HTTP_|HLS_MSE_/i.test(message)) {
     return '直播流暂时中断，请尝试切换线路或刷新'

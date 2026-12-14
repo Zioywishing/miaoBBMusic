@@ -20,7 +20,7 @@ use crate::domain::catalog::{
     CommentRepliesPage,
     CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, DynamicArticleBlock,
     DynamicArticleDetail, DynamicFeedItem, DynamicFeedPage, DynamicImage, DynamicLiveCard,
-    DynamicOriginItem, DynamicPgcCard, EmoteItem, EmotePackage, EmotePanelResult, FeedPage, FollowingFeedPage, FollowingUp,
+    DynamicOriginItem, DynamicPgcCard, EmoteItem, EmotePackage, EmotePanelResult, FeedPage, FollowingFeedPage, FollowingLiveUser, FollowingPortalResult, FollowingUp,
     FollowingVideoItem, HotSearchItem, InteractResult, LiveDanmuHost, LiveDanmuInfo, LivePlayCandidate, LivePlayInfo,
     LiveParentArea, LiveQualityOption, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MediaStream,
     MessageItem,
@@ -30,7 +30,7 @@ use crate::domain::catalog::{
     RelationTag, ResolvedShortLink, SearchLiveRoomItem, SearchLiveRoomsPage, SearchPage, SearchPgcItem,
     SearchPgcPage, SearchUserItem, SearchUsersPage, SpaceCollectionArchivesPage,
     SpaceCollectionSummary, SpaceCollectionsPage, SpaceFavoriteFoldersPage, SpaceProfile,
-    SpaceRelationUser, SpaceRelationsPage, SpaceVideosPage, SubtitleCue, SubtitleTrack,
+    SpaceRelationUser, SpaceRelationsPage, SpaceVideoCollectionPage, SpaceVideosPage, SubtitleCue, SubtitleTrack,
     SubtitleTracksPage, VideoAiSummary, VideoChapter, VideoChaptersPage, VideoCloudProgress, VideoDetail, VideoPart, VideoRelation,
     VideoSeason, VideoSeasonEpisode, VideoSeasonSection, VideoShotData, VideoStats, VideoSummary,
     VideoTag, WatchLaterItem, WatchLaterPage, WeeklySeriesIssue,
@@ -599,6 +599,21 @@ impl BilibiliClient {
         tid: Option<u32>,
         signer: &WbiSigner,
     ) -> Result<SearchPage, BilibiliError> {
+        self.search_videos_with_filters(keyword, page, order, duration, tid, None, signer)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_videos_with_filters(
+        &self,
+        keyword: &str,
+        page: u32,
+        order: Option<&str>,
+        duration: Option<u8>,
+        tid: Option<u32>,
+        pubtime_range: Option<&str>,
+        signer: &WbiSigner,
+    ) -> Result<SearchPage, BilibiliError> {
         let timestamp = unix_timestamp()?;
         let page = page.max(1);
         let page_value = page.to_string();
@@ -614,17 +629,23 @@ impl BilibiliClient {
             .filter(|v| ALLOWED_SEARCH_TIDS.contains(v))
             .unwrap_or(0)
             .to_string();
-        let signed = signer.sign_at(
-            &[
-                ("keyword", keyword),
-                ("page", &page_value),
-                ("search_type", "video"),
-                ("order", normalized_order),
-                ("duration", &duration_value),
-                ("tids", &tid_value),
-            ],
-            timestamp,
-        );
+        let pubtime_bounds = resolve_pubtime_bounds(pubtime_range, timestamp);
+        let pubtime_begin_str = pubtime_bounds.map(|(begin, _)| begin.to_string());
+        let pubtime_end_str = pubtime_bounds.map(|(_, end)| end.to_string());
+        let mut base_params: Vec<(&str, &str)> = vec![
+            ("keyword", keyword),
+            ("page", &page_value),
+            ("search_type", "video"),
+            ("order", normalized_order),
+            ("duration", &duration_value),
+            ("tids", &tid_value),
+        ];
+        if let (Some(begin), Some(end)) = (pubtime_begin_str.as_deref(), pubtime_end_str.as_deref())
+        {
+            base_params.push(("pubtime_begin_s", begin));
+            base_params.push(("pubtime_end_s", end));
+        }
+        let signed = signer.sign_at(&base_params, timestamp);
         let wbi_attempt: Result<SearchData, BilibiliError> = async {
             let response: ApiResponse<SearchData> = self
                 .client
@@ -641,11 +662,13 @@ impl BilibiliClient {
         .await;
 
         let needs_fallback = match &wbi_attempt {
-            Ok(data) => data
-                .v_voucher
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|v| !v.is_empty()),
+            Ok(data) => {
+                data.v_voucher
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|v| !v.is_empty())
+                    || (pubtime_bounds.is_some() && page == 1 && data.result.is_empty())
+            }
             Err(BilibiliError::Api {
                 code: -412 | -352, ..
             }) => true,
@@ -659,14 +682,7 @@ impl BilibiliClient {
                     .client
                     .get(self.api_url("/x/web-interface/search/type"))
                     .header(REFERER, "https://search.bilibili.com/")
-                    .query(&[
-                        ("keyword", keyword),
-                        ("page", &page_value),
-                        ("search_type", "video"),
-                        ("order", normalized_order),
-                        ("duration", &duration_value),
-                        ("tids", &tid_value),
-                    ])
+                    .query(&base_params)
                     .send()
                     .await?
                     .error_for_status()?
@@ -4118,13 +4134,26 @@ impl BilibiliClient {
         page_size: u32,
         keyword: Option<&str>,
     ) -> Result<CloudFavoriteResourcesPage, BilibiliError> {
+        self.cloud_favorite_resources_with_order(folder_id, page, page_size, keyword, None)
+            .await
+    }
+
+    pub async fn cloud_favorite_resources_with_order(
+        &self,
+        folder_id: u64,
+        page: u32,
+        page_size: u32,
+        keyword: Option<&str>,
+        order: Option<&str>,
+    ) -> Result<CloudFavoriteResourcesPage, BilibiliError> {
         let page = page.max(1);
         let page_size = page_size.clamp(1, 20);
+        let normalized_order = normalize_cloud_favorite_order(order);
         let mut query = vec![
             ("media_id", folder_id.to_string()),
             ("pn", page.to_string()),
             ("ps", page_size.to_string()),
-            ("order", "mtime".to_owned()),
+            ("order", normalized_order.to_owned()),
             ("type", "0".to_owned()),
             ("platform", "web".to_owned()),
         ];
@@ -4993,6 +5022,10 @@ impl BilibiliClient {
     }
 
     pub async fn following_portal(&self) -> Result<Vec<FollowingUp>, BilibiliError> {
+        Ok(self.following_portal_full().await?.ups)
+    }
+
+    pub async fn following_portal_full(&self) -> Result<FollowingPortalResult, BilibiliError> {
         if self.session().is_none() {
             return Err(BilibiliError::NotAuthenticated);
         }
@@ -5005,7 +5038,7 @@ impl BilibiliClient {
             .json()
             .await?;
         let data = response.optional_data()?.unwrap_or_default();
-        Ok(data
+        let ups = data
             .up_list
             .into_iter()
             .filter(|up| !up.mid.trim().is_empty())
@@ -5015,7 +5048,139 @@ impl BilibiliClient {
                 avatar_url: normalize_image_url(up.face),
                 has_update: up.has_update,
             })
-            .collect())
+            .collect();
+        let live_users = data
+            .live_users
+            .map(|group| group.items)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|raw| {
+                let mid = raw.mid.trim().to_owned();
+                if mid.is_empty() || mid == "0" {
+                    return None;
+                }
+                let room_id = if raw.room_id > 0 {
+                    raw.room_id
+                } else {
+                    extract_live_room_id_from_url(&raw.jump_url).unwrap_or(0)
+                };
+                if room_id == 0 {
+                    return None;
+                }
+                Some(FollowingLiveUser {
+                    mid,
+                    name: raw.uname.trim().to_owned(),
+                    avatar_url: normalize_image_url(raw.face),
+                    room_id,
+                    title: strip_html(raw.title.trim()),
+                })
+            })
+            .collect();
+        Ok(FollowingPortalResult { ups, live_users })
+    }
+
+    async fn fetch_space_video_collection(
+        &self,
+        mid: &str,
+        path: &str,
+    ) -> Result<SpaceVideoCollectionPage, BilibiliError> {
+        let mid = mid.trim();
+        if mid.is_empty() || mid == "0" || !mid.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(BilibiliError::InvalidInput("UP 主 UID 格式无效".into()));
+        }
+        let response: ApiResponse<Value> = self
+            .client
+            .get(self.api_url(path))
+            .header(REFERER, format!("https://space.bilibili.com/{mid}/"))
+            .query(&[("vmid", mid)])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if response.code == -101 || response.code == -401 {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        if matches!(response.code, 53013 | 53014 | 53015 | 53001 | 53002) {
+            return Ok(SpaceVideoCollectionPage {
+                mid: mid.to_owned(),
+                items: Vec::new(),
+                privacy_hidden: true,
+            });
+        }
+        if response.code != 0 {
+            return Err(BilibiliError::Api {
+                code: response.code,
+                message: response.message,
+            });
+        }
+        let raw_list: Vec<Value> = match response.data {
+            Some(Value::Array(arr)) => arr,
+            Some(Value::Object(mut obj)) => match obj.remove("list") {
+                Some(Value::Array(arr)) => arr,
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        let items: Vec<VideoSummary> = raw_list
+            .into_iter()
+            .filter_map(|entry| serde_json::from_value::<RawSpaceCollectionVideo>(entry).ok())
+            .filter_map(|raw| {
+                let bvid = {
+                    let trimmed = raw.bvid.trim();
+                    if !trimmed.is_empty() {
+                        trimmed.to_owned()
+                    } else if raw.aid > 0 {
+                        format!("av{}", raw.aid)
+                    } else {
+                        return None;
+                    }
+                };
+                let owner = raw.owner.unwrap_or_default();
+                let stat = raw.stat.unwrap_or_default();
+                let author_id = {
+                    let trimmed = owner.mid.trim();
+                    (!trimmed.is_empty() && trimmed != "0").then(|| trimmed.to_owned())
+                };
+                let author_avatar = non_empty_trimmed(&owner.face).map(normalize_image_url);
+                Some(VideoSummary {
+                    bvid,
+                    title: strip_html(raw.title.trim()),
+                    creator: owner.name.trim().to_owned(),
+                    duration_ms: raw.duration.saturating_mul(1_000),
+                    play_count: stat.view,
+                    cover_url: normalize_image_url(raw.pic),
+                    aid: (raw.aid > 0).then_some(raw.aid),
+                    author_id,
+                    author_avatar,
+                    danmaku_count: Some(stat.danmaku),
+                    pubdate: (raw.pubdate > 0).then_some(raw.pubdate),
+                    rcmd_reason: None,
+                    editorial_note: None,
+                })
+            })
+            .collect();
+        Ok(SpaceVideoCollectionPage {
+            mid: mid.to_owned(),
+            items,
+            privacy_hidden: false,
+        })
+    }
+
+    pub async fn space_coined_videos(
+        &self,
+        mid: &str,
+    ) -> Result<SpaceVideoCollectionPage, BilibiliError> {
+        self.fetch_space_video_collection(mid, "/x/space/coin/video")
+            .await
+    }
+
+    pub async fn space_liked_videos(
+        &self,
+        mid: &str,
+    ) -> Result<SpaceVideoCollectionPage, BilibiliError> {
+        self.fetch_space_video_collection(mid, "/x/space/like/video")
+            .await
     }
 
     pub async fn watch_later_list(&self) -> Result<WatchLaterPage, BilibiliError> {
@@ -9613,6 +9778,30 @@ fn map_dynamic_video_item(raw: RawDynamicItem) -> Option<FollowingVideoItem> {
 struct DynamicPortalData {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     up_list: Vec<RawPortalUp>,
+    #[serde(default)]
+    live_users: Option<RawPortalLiveUsers>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawPortalLiveUsers {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    items: Vec<RawPortalLiveUser>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawPortalLiveUser {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    mid: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    uname: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    face: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    room_id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    jump_url: String,
 }
 
 #[derive(Deserialize)]
@@ -12700,4 +12889,73 @@ struct RawEmotePanelItem {
     emote_type: u64,
     #[serde(default)]
     meta: Option<RawReplyEmoteMeta>,
+}
+
+pub fn normalize_cloud_favorite_order(order: Option<&str>) -> &'static str {
+    match order.map(str::trim) {
+        Some("view") => "view",
+        Some("pubtime") => "pubtime",
+        _ => "mtime",
+    }
+}
+
+pub fn resolve_pubtime_bounds(range: Option<&str>, now_sec: u64) -> Option<(u64, u64)> {
+    let span = match range.map(str::trim) {
+        Some("1d") => 86_400,
+        Some("7d") => 7 * 86_400,
+        Some("180d") => 180 * 86_400,
+        _ => return None,
+    };
+    Some((now_sec.saturating_sub(span), now_sec))
+}
+
+fn extract_live_room_id_from_url(url: &str) -> Option<u64> {
+    let lower = url.to_ascii_lowercase();
+    let marker = "live.bilibili.com/";
+    let idx = lower.find(marker)?;
+    let rest = &url[idx + marker.len()..];
+    let rest = rest
+        .strip_prefix("h5/")
+        .or_else(|| rest.strip_prefix("blanc/"))
+        .unwrap_or(rest);
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok().filter(|&v| v > 0)
+}
+
+#[derive(Default, Deserialize)]
+struct RawSpaceCollectionVideo {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    bvid: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    aid: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pic: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    duration: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    pubdate: u64,
+    #[serde(default)]
+    owner: Option<RawSpaceCollectionOwner>,
+    #[serde(default)]
+    stat: Option<RawSpaceCollectionStat>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawSpaceCollectionOwner {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    mid: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    name: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    face: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawSpaceCollectionStat {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    view: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    danmaku: u64,
 }

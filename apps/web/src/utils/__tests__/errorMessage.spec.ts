@@ -25,6 +25,7 @@ describe('errorMessage utilities (Sprint 19 + Sprint 20)', () => {
     expect(humanizeAppError(new AppError('RELATION_TAG_DUPLICATE', false, 'raw'), '操作失败')).toBe('分组名称已存在')
     expect(humanizeAppError(new AppError('RELATION_TAG_LIMIT_EXCEEDED', false, 'raw'), '操作失败')).toBe('关注分组数量已达上限')
     expect(humanizeAppError(new AppError('RELATION_TAG_INVALID_NAME', false, 'raw'), '操作失败')).toBe('分组名称不合法，请修改后重试')
+    expect(humanizeAppError(new AppError('SPACE_PRIVACY_RESTRICTED', false, 'raw'), '加载失败')).toBe('该用户已隐藏此内容')
   })
 
   it('intercepts raw English/API error leaks, Bilibili numeric codes, and network errors', () => {
@@ -43,6 +44,9 @@ describe('errorMessage utilities (Sprint 19 + Sprint 20)', () => {
     expect(humanizeAppError(new Error('Bilibili returned API code 22103: limit'), '操作失败')).toBe('关注分组数量已达上限')
     expect(humanizeAppError(new Error('Bilibili returned API code 22104: invalid'), '操作失败')).toBe('分组名称不合法，请修改后重试')
     expect(humanizeAppError(new Error('Bilibili returned API code 22106: dup2'), '操作失败')).toBe('分组名称已存在')
+    expect(humanizeAppError(new Error('Bilibili returned API code 53013: privacy'), '加载失败')).toBe('该用户已隐藏此内容')
+    expect(humanizeAppError(new Error('Bilibili returned API code 53014: privacy'), '加载失败')).toBe('该用户已隐藏此内容')
+    expect(humanizeAppError(new Error('Bilibili returned API code 53015: privacy'), '加载失败')).toBe('该用户已隐藏此内容')
     expect(humanizeAppError(new Error('HLS_PLAYLIST_HTTP_404'), '直播失败')).toBe('直播流暂时中断，请尝试切换线路或刷新')
     expect(humanizeAppError(new Error('source error: upstream timeout'), '加载失败')).toBe('加载失败')
     expect(humanizeAppError(new Error('http error: 502 bad gateway'), '网络异常')).toBe('网络异常')

@@ -8462,3 +8462,363 @@ async fn live_smoke_sprint23_emote_panel_readonly() {
         "all type=4 kaomoji emotes must have url=None and is_text=true"
     );
 }
+
+#[tokio::test]
+async fn sprint24_cloud_fav_sort_search_pubtime_portal_live_and_space_coins_likes() {
+    use miaobb_native_core::infrastructure::bilibili::{
+        BilibiliError, normalize_cloud_favorite_order, resolve_pubtime_bounds,
+    };
+    use wiremock::matchers::{header, query_param, query_param_is_missing};
+
+    // Pure helper checks
+    assert_eq!(normalize_cloud_favorite_order(None), "mtime");
+    assert_eq!(normalize_cloud_favorite_order(Some("view")), "view");
+    assert_eq!(normalize_cloud_favorite_order(Some("pubtime")), "pubtime");
+    assert_eq!(normalize_cloud_favorite_order(Some("bad_order")), "mtime");
+    assert_eq!(resolve_pubtime_bounds(None, 1_750_000_000), None);
+    assert_eq!(resolve_pubtime_bounds(Some("all"), 1_750_000_000), None);
+    assert_eq!(
+        resolve_pubtime_bounds(Some("1d"), 1_750_000_000),
+        Some((1_750_000_000 - 86_400, 1_750_000_000))
+    );
+    assert_eq!(
+        resolve_pubtime_bounds(Some("7d"), 1_750_000_000),
+        Some((1_750_000_000 - 7 * 86_400, 1_750_000_000))
+    );
+    assert_eq!(
+        resolve_pubtime_bounds(Some("180d"), 1_750_000_000),
+        Some((1_750_000_000 - 180 * 86_400, 1_750_000_000))
+    );
+
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/nav"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "wbi_img": {
+                    "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                    "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/frontend/finger/spi"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "b_3": "TEST-BUVID3-S24", "b_4": "TEST-BUVID4-S24" }
+        })))
+        .mount(&server)
+        .await;
+
+    // 1a. Cloud favorite resources with `order=view` + `keyword`
+    Mock::given(method("GET"))
+        .and(path("/x/v3/fav/resource/list"))
+        .and(query_param("media_id", "4078704583"))
+        .and(query_param("order", "view"))
+        .and(query_param("type", "0"))
+        .and(query_param("keyword", "现场"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "info": { "id": 4078704583_u64, "title": "精选现场", "media_count": 2 },
+                "medias": [{
+                    "id": 1001,
+                    "bvid": "BV1S24VIEW01",
+                    "title": "高播现场",
+                    "cover": "http://i0.hdslb.com/v1.jpg",
+                    "duration": 210,
+                    "pubtime": 1700000100,
+                    "fav_time": 1700000200,
+                    "attr": 0,
+                    "upper": { "mid": 10001, "name": "UP" },
+                    "cnt_info": { "play": 5000000, "danmaku": 1200 }
+                }],
+                "has_more": false
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // 1b. Search pubtimeRange: `all` omits pubtime_begin_s/end_s; `1d` triggers v_voucher fallback WITH pubtime params
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/wbi/search/type"))
+        .and(query_param("keyword", "不限时间"))
+        .and(query_param_is_missing("pubtime_begin_s"))
+        .and(query_param_is_missing("pubtime_end_s"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "numResults": 1,
+                "result": [{
+                    "bvid": "BV1S24ALL001",
+                    "title": "全时段视频",
+                    "author": "UP",
+                    "duration": "03:20",
+                    "play": 1200,
+                    "pic": "//i0.hdslb.com/a.jpg"
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/wbi/search/type"))
+        .and(query_param("keyword", "一天内热点"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "v_voucher": "voucher_guest_blocked",
+                "numResults": 0,
+                "result": []
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/search/type"))
+        .and(query_param("keyword", "一天内热点"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "numResults": 1,
+                "result": [{
+                    "bvid": "BV1S24DAY001",
+                    "title": "24小时内降级命中",
+                    "author": "新闻台",
+                    "duration": "04:15",
+                    "play": 9800,
+                    "pic": "//i0.hdslb.com/day.jpg"
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // 2. Following portal with `live_users.items` (including `room_id: 0` fallback from `jump_url`)
+    Mock::given(method("GET"))
+        .and(path("/x/polymer/web-dynamic/v1/portal"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "up_list": [{
+                    "mid": 10001,
+                    "uname": "音乐现场",
+                    "face": "//i0.hdslb.com/up1.jpg",
+                    "has_update": true
+                }],
+                "live_users": {
+                    "count": 2,
+                    "items": [
+                        {
+                            "mid": 10001,
+                            "uname": "音乐现场",
+                            "face": "http://i0.hdslb.com/live1.jpg",
+                            "room_id": 21452505,
+                            "title": "深夜吉他弹唱"
+                        },
+                        {
+                            "mid": "10002",
+                            "uname": "黑胶留声机",
+                            "face": "//i0.hdslb.com/live2.jpg",
+                            "room_id": 0,
+                            "jump_url": "https://live.bilibili.com/22637261?broadcast_type=0",
+                            "title": "<em>爵士</em>专场"
+                        },
+                        {
+                            "mid": "10003",
+                            "uname": "无房间号忽略",
+                            "face": "//i0.hdslb.com/live3.jpg",
+                            "room_id": 0,
+                            "jump_url": "https://www.bilibili.com/"
+                        }
+                    ]
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // 3. Space coined (Array) / liked ({ list: [] }) / privacy (53013) / unauthed (-101)
+    Mock::given(method("GET"))
+        .and(path("/x/space/coin/video"))
+        .and(query_param("vmid", "208259"))
+        .and(header("referer", "https://space.bilibili.com/208259/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": [{
+                "bvid": "BV1S24COIN01",
+                "aid": 24001,
+                "title": "投币精选",
+                "pic": "http://i2.hdslb.com/bfs/archive/coin1.jpg",
+                "duration": 994,
+                "pubdate": 1795665600,
+                "owner": { "mid": 125526, "name": "-LKs-", "face": "//i0.hdslb.com/lks.jpg" },
+                "stat": { "view": 1038674, "danmaku": 1783 }
+            }]
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/space/like/video"))
+        .and(query_param("vmid", "208259"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "list": [{
+                    "bvid": "BV1S24LIKE01",
+                    "aid": 24002,
+                    "title": "点赞精选",
+                    "pic": "//i1.hdslb.com/bfs/archive/like1.jpg",
+                    "duration": 305,
+                    "pubdate": 1795665700,
+                    "owner": { "mid": "946974", "name": "影视飓风", "face": "http://i0.hdslb.com/ms.jpg" },
+                    "stat": { "view": 500000, "danmaku": 900 }
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/space/coin/video"))
+        .and(query_param("vmid", "946974"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 53013,
+            "message": "用户隐私设置未公开",
+            "data": null
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/space/like/video"))
+        .and(query_param("vmid", "401401"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": -101,
+            "message": "账号未登录"
+        })))
+        .mount(&server)
+        .await;
+
+    let authed = BilibiliClient::for_test_with_session(
+        server.uri(),
+        Some("SESSDATA=s24; bili_jct=csrf-s24; DedeUserID=40870994"),
+    )
+    .unwrap();
+    let signer = authed.get_wbi_signer().await.unwrap();
+
+    // Verify 1a
+    let fav_page = authed
+        .cloud_favorite_resources_with_order(4_078_704_583, 1, 20, Some("现场"), Some("view"))
+        .await
+        .unwrap();
+    assert_eq!(fav_page.items.len(), 1);
+    assert_eq!(fav_page.items[0].summary.bvid, "BV1S24VIEW01");
+
+    // Verify 1b (`all` omits pubtime params; `1d` forwards pubtime params to both WBI and fallback)
+    let all_res = authed
+        .search_videos_with_filters("不限时间", 1, None, None, None, Some("all"), &signer)
+        .await
+        .unwrap();
+    assert_eq!(all_res.items[0].bvid, "BV1S24ALL001");
+
+    let day_res = authed
+        .search_videos_with_filters("一天内热点", 1, None, None, None, Some("1d"), &signer)
+        .await
+        .unwrap();
+    assert_eq!(day_res.items[0].bvid, "BV1S24DAY001");
+    let received = server.received_requests().await.unwrap();
+    let fallback_req = received
+        .iter()
+        .find(|req| req.url.path() == "/x/web-interface/search/type")
+        .expect("fallback non-WBI search request");
+    let fb_query: std::collections::HashMap<_, _> = fallback_req.url.query_pairs().collect();
+    assert!(fb_query.contains_key("pubtime_begin_s"));
+    assert!(fb_query.contains_key("pubtime_end_s"));
+
+    // Verify 2
+    let portal = authed.following_portal_full().await.unwrap();
+    assert_eq!(portal.ups.len(), 1);
+    assert_eq!(portal.live_users.len(), 2);
+    assert_eq!(portal.live_users[0].room_id, 21_452_505);
+    assert_eq!(portal.live_users[0].avatar_url, "https://i0.hdslb.com/live1.jpg");
+    assert_eq!(portal.live_users[1].room_id, 22_637_261);
+    assert_eq!(portal.live_users[1].title, "爵士专场");
+
+    // Verify 3
+    let coins = authed.space_coined_videos("208259").await.unwrap();
+    assert!(!coins.privacy_hidden);
+    assert_eq!(coins.items.len(), 1);
+    assert_eq!(coins.items[0].bvid, "BV1S24COIN01");
+    assert_eq!(coins.items[0].duration_ms, 994_000);
+    assert_eq!(
+        coins.items[0].cover_url,
+        "https://i2.hdslb.com/bfs/archive/coin1.jpg"
+    );
+
+    let likes = authed.space_liked_videos("208259").await.unwrap();
+    assert!(!likes.privacy_hidden);
+    assert_eq!(likes.items.len(), 1);
+    assert_eq!(likes.items[0].bvid, "BV1S24LIKE01");
+
+    let priv_res = authed.space_coined_videos("946974").await.unwrap();
+    assert!(priv_res.privacy_hidden);
+    assert!(priv_res.items.is_empty());
+
+    assert!(matches!(
+        authed.space_liked_videos("401401").await,
+        Err(BilibiliError::NotAuthenticated)
+    ));
+    assert!(matches!(
+        authed.space_coined_videos("bad-mid").await,
+        Err(BilibiliError::InvalidInput(_))
+    ));
+}
+
+#[tokio::test]
+#[ignore = "hits live read-only public Bilibili endpoints for Sprint 24 verification"]
+async fn live_smoke_sprint24_readonly() {
+    let client = BilibiliClient::new().unwrap();
+    let signer = client.get_wbi_signer().await.unwrap();
+
+    // 1. Cloud favorites sort (view + pubtime)
+    let by_view = client
+        .cloud_favorite_resources_with_order(4_078_704_583, 1, 5, None, Some("view"))
+        .await
+        .unwrap();
+    assert!(!by_view.items.is_empty());
+    let by_pub = client
+        .cloud_favorite_resources_with_order(4_078_704_583, 1, 5, None, Some("pubtime"))
+        .await
+        .unwrap();
+    assert!(!by_pub.items.is_empty());
+
+    // 2. Search pubtimeRange (7d)
+    let search_7d = client
+        .search_videos_with_filters("音乐", 1, None, None, Some(3), Some("7d"), &signer)
+        .await
+        .unwrap();
+    assert!(!search_7d.items.is_empty());
+
+    // 3. Space coined (Array), liked ({ list }), and privacy (53013)
+    let coins = client.space_coined_videos("208259").await.unwrap();
+    assert!(!coins.privacy_hidden);
+    assert!(!coins.items.is_empty());
+    assert!(coins.items.iter().all(|v| !v.cover_url.starts_with("http://")));
+
+    let likes = client.space_liked_videos("208259").await.unwrap();
+    assert!(!likes.privacy_hidden);
+    assert!(!likes.items.is_empty());
+
+    let priv_coins = client.space_coined_videos("946974").await.unwrap();
+    assert!(priv_coins.privacy_hidden);
+    assert!(priv_coins.items.is_empty());
+}

@@ -355,7 +355,7 @@ impl NativeHost {
                 "capabilities": [
                     "auth", "search", "favorites", "settings", "plugins",
                     "web-media-pipeline", "feed", "comments", "danmaku", "space", "history",
-                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist", "rankings-14", "live-rooms", "cloud-heartbeat", "offline-downloads", "pgc-playback", "cloud-favorites-crud", "player-gestures", "pgc-search", "short-link-resolve", "pgc-follow-list", "dynamic-comments", "cloud-history-full", "live-search", "live-areas", "space-relations", "message-focus", "space-favorites", "cloud-favorites-subscribe", "search-tids", "weekly-issues", "live-multi-line", "live-room-following", "dynamic-rich-cards", "dynamic-article-detail", "comment-terminal-errors", "pgc-offline-download", "live-nested-hls-proxy", "live-multi-format-lines", "live-quality-pref", "cloud-favorites-organize", "watch-later-clear-all", "cloud-video-progress", "pgc-follow-status", "relation-tags", "comment-mentions", "message-quick-reply", "pgc-timeline", "video-ai-summary", "comment-emote-panel"
+                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist", "rankings-14", "live-rooms", "cloud-heartbeat", "offline-downloads", "pgc-playback", "cloud-favorites-crud", "player-gestures", "pgc-search", "short-link-resolve", "pgc-follow-list", "dynamic-comments", "cloud-history-full", "live-search", "live-areas", "space-relations", "message-focus", "space-favorites", "cloud-favorites-subscribe", "search-tids", "weekly-issues", "live-multi-line", "live-room-following", "dynamic-rich-cards", "dynamic-article-detail", "comment-terminal-errors", "pgc-offline-download", "live-nested-hls-proxy", "live-multi-format-lines", "live-quality-pref", "cloud-favorites-organize", "watch-later-clear-all", "cloud-video-progress", "pgc-follow-status", "relation-tags", "comment-mentions", "message-quick-reply", "pgc-timeline", "video-ai-summary", "comment-emote-panel", "cloud-favorites-sort", "search-pubtime-range", "following-live-portal", "space-coins-likes"
                 ],
             })),
             "app.getBootstrapSnapshot" => self.bootstrap(),
@@ -416,6 +416,8 @@ impl NativeHost {
             "space.followers" => self.space_followers(&payload).await,
             "space.relations" => self.space_relations(&payload).await,
             "space.favorites" => self.space_favorites(&payload).await,
+            "space.coinedVideos" => self.space_coined_videos(&payload).await,
+            "space.likedVideos" => self.space_liked_videos(&payload).await,
             "danmaku.list" => self.danmaku_list(&payload).await,
             "danmaku.send" | "danmaku.post" => self.danmaku_send(&payload).await,
             "pgc.follow" => self.pgc_follow(&payload).await,
@@ -725,9 +727,15 @@ impl NativeHost {
             .map(|value| value as u8);
         let tid = optional_u64_field(payload, "tid")
             .and_then(|value| u32::try_from(value).ok());
+        let pubtime_range = payload
+            .get("pubtimeRange")
+            .or_else(|| payload.get("pubtime_range"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
         let result = self
             .source
-            .search_filtered_with_tid(query, page, order, duration, tid)
+            .search_filtered_with_pubtime(query, page, order, duration, tid, pubtime_range)
             .await?;
         self.remember_summaries(&result.items);
         let items = result
@@ -1365,9 +1373,14 @@ impl NativeHost {
             .unwrap_or(20)
             .clamp(1, 20) as u32;
         let keyword = payload.get("keyword").and_then(Value::as_str);
+        let order = payload
+            .get("order")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
         let result = self
             .source
-            .cloud_favorite_resources(folder_id, page, page_size, keyword)
+            .cloud_favorite_resources_with_order(folder_id, page, page_size, keyword, order)
             .await?;
         let valid_summaries: Vec<VideoSummary> = result
             .items
@@ -1524,6 +1537,40 @@ impl NativeHost {
             "page": result.page,
             "total": result.total,
             "hasMore": result.has_more,
+            "privacyHidden": result.privacy_hidden,
+        }))
+    }
+
+    async fn space_coined_videos(&self, payload: &Value) -> Result<Value, HostError> {
+        let mid = optional_string_or_u64(payload, "mid")
+            .ok_or(HostError::InvalidPayload)?;
+        let result = self.source.space_coined_videos(&mid).await?;
+        self.remember_summaries(&result.items);
+        let items = result
+            .items
+            .iter()
+            .map(|item| self.video_summary_dto(item))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!({
+            "mid": result.mid,
+            "items": items,
+            "privacyHidden": result.privacy_hidden,
+        }))
+    }
+
+    async fn space_liked_videos(&self, payload: &Value) -> Result<Value, HostError> {
+        let mid = optional_string_or_u64(payload, "mid")
+            .ok_or(HostError::InvalidPayload)?;
+        let result = self.source.space_liked_videos(&mid).await?;
+        self.remember_summaries(&result.items);
+        let items = result
+            .items
+            .iter()
+            .map(|item| self.video_summary_dto(item))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!({
+            "mid": result.mid,
+            "items": items,
             "privacyHidden": result.privacy_hidden,
         }))
     }
@@ -2430,8 +2477,9 @@ impl NativeHost {
     }
 
     async fn following_portal(&self) -> Result<Value, HostError> {
-        let ups = self.source.following_portal().await?;
-        let items: Vec<Value> = ups
+        let portal = self.source.following_portal_full().await?;
+        let items: Vec<Value> = portal
+            .ups
             .into_iter()
             .map(|up| {
                 let avatar = self.proxy_image(&up.avatar_url);
@@ -2443,7 +2491,25 @@ impl NativeHost {
                 })
             })
             .collect();
-        Ok(json!({ "items": items }))
+        let live_users: Vec<Value> = portal
+            .live_users
+            .into_iter()
+            .map(|user| {
+                let avatar = self.proxy_image(&user.avatar_url);
+                json!({
+                    "mid": user.mid,
+                    "name": user.name,
+                    "avatarResourceId": avatar,
+                    "avatarUrl": avatar,
+                    "roomId": user.room_id,
+                    "title": user.title,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "items": items,
+            "liveUsers": live_users,
+        }))
     }
 
     async fn watch_later_list(&self) -> Result<Value, HostError> {
@@ -5377,6 +5443,7 @@ fn error_dto(error:&HostError)->HybridErrorDto {
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 22102 | 22106, .. }))=>("RELATION_TAG_DUPLICATE","conflict",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 22103, .. }))=>("RELATION_TAG_LIMIT_EXCEEDED","validation",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 22104, .. }))=>("RELATION_TAG_INVALID_NAME","validation",false,None),
+        HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 53013 | 53014 | 53015 | 53001 | 53002, .. }))=>("SPACE_PRIVACY_RESTRICTED","permission",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36703, .. }))=>("RATE_LIMITED","rate_limit",true,Some("retry")),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36704, .. }))=>("DANMAKU_DISABLED","validation",false,None),
         HostError::Source(SourceError::Bilibili(BilibiliError::Api { code: 36701 | 36702, .. }))=>("INVALID_REQUEST","validation",false,None),
