@@ -658,6 +658,9 @@ async function toggleFollow() {
         follow: true,
       })
       if (typeof result.following === 'boolean') following.value = result.following
+      if (following.value && !localFollowStatus.value) {
+        localFollowStatus.value = 2
+      }
       pgcFollowStore.markStale()
       emit('pgcFollowChange', following.value)
       emitUpdatedState()

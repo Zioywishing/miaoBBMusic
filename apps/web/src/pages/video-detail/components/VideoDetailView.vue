@@ -282,7 +282,9 @@ const hasCommentFocus = computed(() => Boolean(props.focusRpid || props.focusRoo
 const showComments = computed(() => settingsStore.showComments || hasCommentFocus.value)
 const showRelated = computed(() => settingsStore.showRelated)
 const showSubtitles = computed(() => settingsStore.showSubtitles)
-const showResumePrompt = computed(() => settingsStore.showResumePrompt)
+const showResumePrompt = computed(
+  () => !settingsStore.settings.resumePlayback || settingsStore.showResumePrompt,
+)
 const showVideoChapters = computed(() => settingsStore.showVideoChapters)
 const activeChapters = computed<VideoChapter[]>(() => {
   if (!showVideoChapters.value) return []
@@ -1932,6 +1934,24 @@ function handleTimestampSeek(ms: number) {
   .resume-dismiss {
     width: 2.5rem;
     min-width: 2.5rem;
+  }
+}
+
+@media (max-width: 360px) {
+  .resume-banner {
+    padding: .4rem .4rem .4rem .55rem;
+    gap: .35rem;
+  }
+  .resume-info {
+    gap: .3rem;
+  }
+  .resume-btn {
+    padding: 0 .6rem;
+    font-size: .78rem;
+  }
+  .resume-dismiss {
+    width: 2.25rem;
+    min-width: 2.25rem;
   }
 }
 

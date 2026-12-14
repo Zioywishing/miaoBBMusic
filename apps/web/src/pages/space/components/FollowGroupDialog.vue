@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch, type ComponentPublicInstance } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch, type ComponentPublicInstance } from 'vue'
 import { Check, Folder, Pencil, Star, Trash2, Users, X } from '@lucide/vue'
 import { UiButton, UiCheckbox, UiDialog, UiSkeleton } from '@/components/ui'
 import { RELATION_TAG_NAME_MAX } from '@/pages/space/hooks/useSpaceRelations'
@@ -65,6 +65,31 @@ const customTags = computed<RelationTag[]>(() =>
 function isChecked(tagId: number): boolean {
   return props.dialog.selectedTagIds.includes(tagId)
 }
+
+function onRenameEscapeCapture(event: KeyboardEvent) {
+  if (event.key !== 'Escape') return
+  if (!props.dialog.open || props.dialog.deleteTarget || editingTagId.value === null) return
+  cancelRename(event)
+}
+
+watch(
+  () => props.dialog.open && editingTagId.value !== null,
+  (active) => {
+    if (typeof document === 'undefined') return
+    if (active) {
+      document.addEventListener('keydown', onRenameEscapeCapture, true)
+    } else {
+      document.removeEventListener('keydown', onRenameEscapeCapture, true)
+    }
+  },
+  { immediate: true },
+)
+
+onBeforeUnmount(() => {
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('keydown', onRenameEscapeCapture, true)
+  }
+})
 
 watch(
   () => props.dialog.open,
@@ -132,6 +157,9 @@ async function submitRename(tagId: number) {
     if (ok) {
       editingTagId.value = null
       renameDraft.value = ''
+    } else {
+      await nextTick()
+      renameInputEl?.focus({ preventScroll: true })
     }
     return
   }

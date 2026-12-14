@@ -206,7 +206,7 @@ export function useVideoDetailPage(
 
   watch(
     () => [
-      settingsStore.settings.resumePlayback || settingsStore.showResumePrompt,
+      true,
       settingsStore.syncCloudHistory,
       authStore.status,
     ] as const,
@@ -340,8 +340,7 @@ export function useVideoDetailPage(
 
   function hydrateHistoryIfNeeded(): Promise<void> {
     if (
-      (!settingsStore.settings.resumePlayback && !settingsStore.showResumePrompt)
-      || historyStore.loaded
+      historyStore.loaded
       || typeof services.history?.list !== 'function'
     ) {
       return Promise.resolve()
@@ -430,7 +429,6 @@ export function useVideoDetailPage(
     if (disposed || !id || video.pgc) return false
     if (authStore.status !== 'authenticated') return false
     if (settingsStore.syncCloudHistory === false) return false
-    if (!settingsStore.settings.resumePlayback && !settingsStore.showResumePrompt) return false
     if (typeof services.catalog?.cloudProgress !== 'function') return false
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return false
     if (hasExplicitDeepLink(video.parts)) return false
@@ -932,7 +930,26 @@ export function useVideoDetailPage(
       await play(candidate.partId, candidate.positionMs)
       return
     }
+    const targetPartId = currentPartId || parts[0]?.partId || ''
+    const needsReopen =
+      Boolean(playError.value) ||
+      Boolean(playerStore.playbackError) ||
+      Boolean(playPending.value) ||
+      Boolean(playerStore.opening) ||
+      (playbackStarted.value && playerStore.session?.videoId !== id)
+    if (needsReopen && targetPartId) {
+      await play(targetPartId, candidate.positionMs)
+      return
+    }
     await seekTo(candidate.positionMs)
+    if (
+      playbackStarted.value &&
+      targetPartId &&
+      playerStore.session?.videoId === id &&
+      Math.abs((playerStore.session.positionMs ?? 0) - candidate.positionMs) > 3_000
+    ) {
+      await play(targetPartId, candidate.positionMs)
+    }
   }
 
   function dismissResume() {
@@ -976,8 +993,10 @@ export function useVideoDetailPage(
         hasExplicitPartRequest(parts) ||
         resolveRequestedStartMs() !== null ||
         deepLinkOverriddenVideoId.value === id
+      const showManualResumeBanner =
+        !settingsStore.settings.resumePlayback || settingsStore.showResumePrompt
       const resumeCandidate =
-        settingsStore.showResumePrompt &&
+        showManualResumeBanner &&
         !hasDeepLinkStart &&
         dismissedResumeVideoId.value !== id
           ? resolveResumeCandidate(id, detail.value, activeCloud)

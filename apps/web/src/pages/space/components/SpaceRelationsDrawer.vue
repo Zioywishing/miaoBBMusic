@@ -31,6 +31,7 @@ const emit = defineEmits<{
 
 const route = inject(routeLocationKey, null)
 const bodyAnchorRef = ref<HTMLElement | null>(null)
+const tagRailRef = ref<HTMLElement | null>(null)
 const scrollerEl = ref<HTMLElement | undefined>(undefined)
 const brokenAvatars = ref<Record<string, boolean>>({})
 
@@ -68,6 +69,12 @@ const showSelfGroups = computed(
 const isSearchingAll = computed(
   () => showSelfGroups.value && Boolean(props.model.appliedKeyword.trim()),
 )
+
+watch(isSearchingAll, (searching) => {
+  if (searching && tagRailRef.value) {
+    tagRailRef.value.scrollLeft = 0
+  }
+})
 
 const effectiveActiveTagId = computed<number | null>(() =>
   isSearchingAll.value ? null : (props.model.activeTagId ?? null),
@@ -261,7 +268,7 @@ function relationButtonLabel(user: SpaceRelationUser): string {
           </div>
           <div v-else class="relations-tag-rail-wrap">
             <div
-              class="relations-tag-rail"
+              ref="tagRailRef" class="relations-tag-rail"
               role="tablist"
               aria-label="关注分组筛选"
               data-no-pull-refresh="true"

@@ -26,7 +26,7 @@ const FAVORITES_TABS = [
 function parseTab(raw: unknown): FavoritesTab {
   if (raw === 'cloud') return 'cloud'
   if (raw === 'watch-later') return 'watch-later'
-  if (raw === 'pgc-follow' || raw === 'bangumi') return 'pgc-follow'
+  if (raw === 'pgc-follow' || raw === 'bangumi' || raw === 'pgc') return 'pgc-follow'
   return 'local'
 }
 

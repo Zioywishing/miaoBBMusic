@@ -306,7 +306,7 @@ const activeErrorBanner = computed(() => {
                           class="popover-status-item"
                           :class="{ 'is-selected': item.followStatus === opt.value }"
                           :aria-checked="item.followStatus === opt.value"
-                          :disabled="item.updatingStatus || item.removing || item.followStatus === opt.value"
+                          :disabled="item.updatingStatus || item.removing"
                           :data-testid="`pgc-card-status-${opt.value}`"
                           @click="emit('updateStatus', item.seasonId, opt.value)"
                         >

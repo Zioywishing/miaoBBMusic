@@ -120,7 +120,7 @@ describe('Sprint 21 Pillar 2 — VideoInteractBar PGC Follow Status Popover', ()
       await btn.trigger('click')
       await vi.waitFor(() => {
         expect(followSpy).toHaveBeenCalledWith({ seasonId: 23850, follow: true })
-        expect(btn.text()).toContain('已追番')
+        expect(btn.text()).toContain('在看')
         expect(wrapper.emitted('pgcFollowChange')).toEqual([[true]])
         expect(pgcFollowStore.stale).toBe(true)
       })

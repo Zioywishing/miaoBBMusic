@@ -281,15 +281,16 @@ describe('Sprint 15 Pillar 1: PGC playback, Watch page integration, interact bar
     await followBtn.trigger('click')
     await flushPromises()
     expect(followSpy).toHaveBeenCalledWith({ seasonId: 24439, follow: true })
-    expect(followBtn.text()).toContain('已追剧')
+    expect(followBtn.text()).toContain('在看')
     expect(bar.emitted('pgcFollowChange')?.[0]).toEqual([true])
 
-    // Clicking 已追剧 opens the Sprint 21 status menu; unfollow failure rolls back 已追剧 cleanly
+    // Clicking followed button opens the Sprint 21 status menu with 在看 pre-checked; unfollow failure rolls back cleanly
     followSpy.mockRejectedValueOnce(new AppError('NETWORK_ERROR', true))
     await followBtn.trigger('click')
+    expect(bar.get('[data-testid="pgc-status-option-2"]').attributes('aria-checked')).toBe('true')
     await bar.get('[data-testid="pgc-status-unfollow"]').trigger('click')
     await flushPromises()
-    expect(followBtn.text()).toContain('已追剧')
+    expect(followBtn.text()).toContain('在看')
     expect(bar.text()).toContain('取消追剧失败')
 
     // Share link copies canonical /bangumi/play/ep216794 (even though videoId is BV16s411j727!)
