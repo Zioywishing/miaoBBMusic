@@ -4,6 +4,7 @@ withDefaults(
     text: string
     secondaryText?: string
     visible?: boolean
+    buffering?: boolean
     showControls?: boolean
     composerInlineVisible?: boolean
     compact?: boolean
@@ -11,6 +12,7 @@ withDefaults(
   {
     secondaryText: '',
     visible: true,
+    buffering: false,
     showControls: false,
     composerInlineVisible: false,
     compact: false,
@@ -21,7 +23,7 @@ withDefaults(
 <template>
   <Transition name="fade">
     <div
-      v-if="visible && text"
+      v-if="visible && !buffering && text"
       class="subtitle-overlay"
       :class="{
         'is-lifted': showControls,
@@ -168,6 +170,27 @@ withDefaults(
     text-overflow: ellipsis;
     overflow: hidden;
     -webkit-line-clamp: unset;
+  }
+}
+
+/* Short embedded stages (< 240px tall) — tighter lift so pill stays clear of center/top chrome */
+@container player (max-height: 239px) {
+  .subtitle-overlay {
+    bottom: 0.5rem;
+  }
+
+  .subtitle-overlay.is-lifted {
+    --sub-lift: -3.5rem;
+  }
+}
+
+@container player (max-height: 195px) {
+  .subtitle-overlay {
+    bottom: 0.45rem;
+  }
+
+  .subtitle-overlay.is-lifted {
+    --sub-lift: -3.15rem;
   }
 }
 

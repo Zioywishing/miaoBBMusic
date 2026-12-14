@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch, type ComponentPublicInstance } from 'vue'
+import { computed, inject, nextTick, ref, watch, type ComponentPublicInstance } from 'vue'
 import { ArrowLeft, BookmarkMinus, Cloud, Download, Eraser, Folder, ListPlus, Lock, MoreHorizontal, Pencil, Play, Plus, RefreshCw, Search, Trash2, X } from '@lucide/vue'
+import { PAGE_SCROLLER_KEY } from '@/components/app-shell/PageFrame.vue'
 import VideoTile from '@/components/media/VideoTile.vue'
 import { EditorialTabs, UiButton, UiDialog, UiIconButton, UiPopover, UiProgress, UiSelect, UiSkeleton, UiSpinner, UiTextField } from '@/components/ui'
 import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
+import { findClosestScrollSurface, scrollElementWithinContainer } from '@/utils/scrollSurface'
 import CloudFolderDialog from '@/pages/favorites/components/CloudFolderDialog.vue'
 import CloudFolderMoveDialog from '@/pages/favorites/components/CloudFolderMoveDialog.vue'
 import type { CloudFavoritesViewModel, CloudVideoView } from '@/pages/favorites/hooks/useCloudFavoritesPage'
@@ -72,6 +74,27 @@ const emit = defineEmits<{
 const brokenCovers = ref<Record<number, boolean>>({})
 const cancelUnsubBtnRef = ref<ComponentPublicInstance | HTMLElement | null>(null)
 const cancelCleanBtnRef = ref<ComponentPublicInstance | HTMLElement | null>(null)
+const folderDetailRef = ref<HTMLElement | null>(null)
+const pageScroller = inject(PAGE_SCROLLER_KEY, undefined)
+
+function onSelectFolder(folderId: number) {
+  const detailEl = folderDetailRef.value
+  if (detailEl && typeof window !== 'undefined') {
+    const scroller = pageScroller?.value ?? findClosestScrollSurface(detailEl, 'y')
+    if (scroller) {
+      const detailRect = detailEl.getBoundingClientRect()
+      const frameRect = scroller.getBoundingClientRect()
+      if (detailRect.width > 0 && detailRect.top < frameRect.top) {
+        scrollElementWithinContainer(detailEl, scroller, {
+          block: 'start',
+          behavior: 'smooth',
+          paddingTop: 12,
+        })
+      }
+    }
+  }
+  emit('selectFolder', folderId)
+}
 
 function onSortChange(value: string | number) {
   if (value === 'mtime' || value === 'view' || value === 'pubtime') {
@@ -214,49 +237,16 @@ const infinite = useInfiniteScroll({
             </UiIconButton>
           </div>
         </div>
-        <div class="rail-list" role="list" data-testid="cloud-fav-created-list">
-          <button
-            v-for="folder in model.createdFolders"
-            :key="folder.id"
-            type="button"
-            class="folder-item"
-            :class="{ active: folder.id === model.selectedFolderId }"
-            :aria-current="folder.id === model.selectedFolderId ? 'true' : undefined"
-            @click="emit('selectFolder', folder.id)"
-          >
-            <span class="folder-thumb" aria-hidden="true">
-              <img
-                v-if="folder.coverUrl && !brokenCovers[folder.id]"
-                :src="folder.coverUrl"
-                alt=""
-                loading="lazy"
-                @error="markCoverBroken(folder.id)"
-              />
-              <Folder v-else class="thumb-fallback" />
-            </span>
-            <span class="folder-meta">
-              <strong class="folder-title">{{ folder.title }}</strong>
-              <span class="folder-sub">
-                <span>{{ folder.mediaCount }} 个视频</span>
-                <Lock v-if="folder.isPrivate" class="private-lock" aria-label="私密收藏夹" title="私密收藏夹" />
-              </span>
-            </span>
-          </button>
-        </div>
-
-        <template v-if="model.collectedFolders.length > 0">
-          <div class="rail-sub-header" data-testid="cloud-fav-collected-header">
-            <span>订阅的收藏夹 ({{ model.collectedFolders.length }})</span>
-          </div>
-          <div class="rail-list" role="list" data-testid="cloud-fav-collected-list">
+        <div class="rail-scroll" data-scroll-surface="y">
+          <div class="rail-list" role="list" data-testid="cloud-fav-created-list">
             <button
-              v-for="folder in model.collectedFolders"
+              v-for="folder in model.createdFolders"
               :key="folder.id"
               type="button"
               class="folder-item"
               :class="{ active: folder.id === model.selectedFolderId }"
               :aria-current="folder.id === model.selectedFolderId ? 'true' : undefined"
-              @click="emit('selectFolder', folder.id)"
+              @click="onSelectFolder(folder.id)"
             >
               <span class="folder-thumb" aria-hidden="true">
                 <img
@@ -277,10 +267,45 @@ const infinite = useInfiniteScroll({
               </span>
             </button>
           </div>
-        </template>
+
+          <template v-if="model.collectedFolders.length > 0">
+            <div class="rail-sub-header" data-testid="cloud-fav-collected-header">
+              <span>订阅的收藏夹 ({{ model.collectedFolders.length }})</span>
+            </div>
+            <div class="rail-list" role="list" data-testid="cloud-fav-collected-list">
+              <button
+                v-for="folder in model.collectedFolders"
+                :key="folder.id"
+                type="button"
+                class="folder-item"
+                :class="{ active: folder.id === model.selectedFolderId }"
+                :aria-current="folder.id === model.selectedFolderId ? 'true' : undefined"
+                @click="onSelectFolder(folder.id)"
+              >
+                <span class="folder-thumb" aria-hidden="true">
+                  <img
+                    v-if="folder.coverUrl && !brokenCovers[folder.id]"
+                    :src="folder.coverUrl"
+                    alt=""
+                    loading="lazy"
+                    @error="markCoverBroken(folder.id)"
+                  />
+                  <Folder v-else class="thumb-fallback" />
+                </span>
+                <span class="folder-meta">
+                  <strong class="folder-title">{{ folder.title }}</strong>
+                  <span class="folder-sub">
+                    <span>{{ folder.mediaCount }} 个视频</span>
+                    <Lock v-if="folder.isPrivate" class="private-lock" aria-label="私密收藏夹" title="私密收藏夹" />
+                  </span>
+                </span>
+              </button>
+            </div>
+          </template>
+        </div>
       </aside>
 
-      <div class="folder-detail" aria-label="收藏夹内容">
+      <div ref="folderDetailRef" class="folder-detail" aria-label="收藏夹内容">
         <div class="mobile-back-row">
           <UiButton class="text-button back-btn" @click="emit('backToList')">
             <ArrowLeft aria-hidden="true" />
@@ -771,8 +796,12 @@ const infinite = useInfiniteScroll({
 }
 
 .folder-rail {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  position: sticky;
+  top: 0;
+  align-self: start;
+  max-height: calc(100svh - var(--bar-height, 3.75rem) - var(--bottom-chrome-offset, var(--mini-player-offset, 0px)) - 5.25rem);
+  display: flex;
+  flex-direction: column;
   gap: 0.5rem;
   padding: 0.85rem;
   background: var(--surface-1);
@@ -780,9 +809,11 @@ const infinite = useInfiniteScroll({
   border-radius: var(--radius-lg, 16px);
   box-shadow: var(--shadow-sm);
   min-width: 0;
+  overflow: clip;
 }
 
 .rail-header {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -841,6 +872,18 @@ const infinite = useInfiniteScroll({
   gap: 0.5rem;
 }
 
+.rail-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 0.5rem;
+  overflow-y: auto;
+  overflow-x: clip;
+  overscroll-behavior: contain;
+}
+
 .rail-list {
   display: grid;
   gap: 0.25rem;
@@ -877,6 +920,11 @@ const infinite = useInfiniteScroll({
 .folder-item.active {
   background: var(--surface-2);
   border-color: var(--border-subtle);
+}
+
+.folder-item:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
 }
 
 .folder-thumb {
@@ -1263,7 +1311,7 @@ const infinite = useInfiniteScroll({
   display: flex;
   flex-direction: column;
   min-width: 0;
-  opacity: 0.72;
+  opacity: 0.84;
   cursor: default;
   transition: opacity var(--motion-duration) var(--motion-easing);
 }
@@ -1283,8 +1331,8 @@ const infinite = useInfiniteScroll({
   padding: 0.2rem 0.65rem;
   border-radius: var(--radius-pill, 999px);
   background: var(--surface-1);
-  border: 1px solid var(--border-subtle);
-  color: var(--muted);
+  border: 1px solid var(--border-strong);
+  color: var(--ink-secondary);
   font-size: var(--text-micro, 0.75rem);
   font-weight: 500;
 }
@@ -1449,6 +1497,16 @@ const infinite = useInfiniteScroll({
   .cloud-layout {
     grid-template-columns: 1fr;
     gap: 1rem;
+  }
+  .folder-rail {
+    position: static;
+    max-height: none;
+    overflow: visible;
+  }
+  .rail-scroll {
+    overflow-y: visible;
+    overflow-x: clip;
+    overscroll-behavior: auto;
   }
   .cloud-layout:not(.mobile-detail) .folder-detail {
     display: none;

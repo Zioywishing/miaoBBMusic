@@ -107,7 +107,7 @@ const mobileTitle = computed(() => {
   if (route.path.startsWith('/live/')) return '直播间'
   if (route.path === '/downloads') return '离线缓存'
   if (route.path === '/settings') return '设置'
-  if (route.path === '/plugins') return '扩展插件'
+  if (route.path === '/plugins' || route.path.startsWith('/plugins/')) return '扩展插件'
   if (route.path.startsWith('/space/')) return 'UP 主空间'
   if (route.path.startsWith('/video/')) return '视频'
   return 'Miao'
@@ -322,9 +322,24 @@ function onFollowingClick() {
           <RouterLink to="/search">搜索</RouterLink>
           <RouterLink to="/history">历史</RouterLink>
           <RouterLink to="/favorites">收藏</RouterLink>
-          <RouterLink v-if="settingsStore.showRankingNav" to="/ranking" data-testid="topnav-ranking-link">排行榜</RouterLink>
-          <RouterLink v-if="settingsStore.showLiveNav" to="/live" data-testid="topnav-live-link">直播</RouterLink>
-          <RouterLink v-if="settingsStore.showDownloadsNav" to="/downloads" data-testid="topnav-downloads-link">缓存</RouterLink>
+          <RouterLink
+            v-if="settingsStore.showRankingNav"
+            to="/ranking"
+            :class="{ 'is-folded-mobile': collapseMobileOptins }"
+            data-testid="topnav-ranking-link"
+          >排行榜</RouterLink>
+          <RouterLink
+            v-if="settingsStore.showLiveNav"
+            to="/live"
+            :class="{ 'is-folded-mobile': collapseMobileOptins }"
+            data-testid="topnav-live-link"
+          >直播</RouterLink>
+          <RouterLink
+            v-if="settingsStore.showDownloadsNav"
+            to="/downloads"
+            :class="{ 'is-folded-mobile': collapseMobileOptins }"
+            data-testid="topnav-downloads-link"
+          >缓存</RouterLink>
         </nav>
 
         <div class="utilities">
@@ -590,7 +605,7 @@ function onFollowingClick() {
   background: var(--bg-canvas, var(--surface));
 }
 .shell.has-mini-player {
-  --mini-player-offset: calc(3.5rem + env(safe-area-inset-bottom, 0px));
+  --mini-player-offset: calc(4.375rem + env(safe-area-inset-bottom, 0px));
 }
 .shell.has-expiry-banner { --expiry-banner-offset: 2.75rem; }
 .shell.immersive { background: transparent; --expiry-banner-offset: 0px; }
@@ -1019,6 +1034,9 @@ function onFollowingClick() {
 
 @media (max-height: 760px) and (min-width: 751px) {
   .shell { --bar-height: 3.5rem; }
+  .shell.has-mini-player {
+    --mini-player-offset: calc(3.5rem + env(safe-area-inset-bottom, 0px));
+  }
 }
 @media (max-width: 960px) {
   .topbar-inner { padding: 0 1rem; gap: .5rem; }
@@ -1085,6 +1103,9 @@ function onFollowingClick() {
 
   .shell.nav-mode-top .topbar-inner { padding: 0 .75rem; gap: .4rem; }
   .shell.nav-mode-top .top-nav a { font-size: .78rem; min-width: 2rem; min-height: 2rem; padding: 0 .5rem; }
+  .shell.nav-mode-top .mobile-more-wrap { display: inline-flex; }
+  .shell.nav-mode-top .top-nav a.is-folded-mobile,
+  .shell.nav-mode-top .is-folded-mobile { display: none; }
 }
 @media (max-width: 420px) {
   .shell.nav-mode-top .topbar-inner { padding: 0 .65rem; gap: .35rem; }

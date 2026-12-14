@@ -197,4 +197,40 @@ describe('Sprint 9 UXO #4 — Multi-Image Comment Gallery Lightbox', () => {
       wrapper.unmount()
     }
   })
+
+  it('UXB-13: applies is-dragging class, captures pointer on pan, passes preventScroll on focus restore, and defers dialog.close for leave transition', async () => {
+    const { wrapper } = await mountComments([makeComment(3, ['https://example.com/pan.jpg'])])
+    try {
+      const thumb = wrapper.get('button.picture-thumb')
+      const focusSpy = vi.spyOn(thumb.element as HTMLElement, 'focus')
+      await thumb.trigger('click')
+
+      const dialog = wrapper.get('[data-testid="comment-lightbox"]').element as HTMLDialogElement
+      const closeSpy = vi.fn()
+      dialog.close = closeSpy
+      const stage = wrapper.get('[data-testid="lightbox-stage"]')
+      const captureSpy = vi.fn()
+      ;(stage.element as HTMLElement).setPointerCapture = captureSpy
+
+      await wrapper.get('[data-testid="lightbox-zoom-btn"]').trigger('click')
+      firePointer(stage.element, 'pointerdown', { pointerId: 7, clientX: 200, clientY: 200, pointerType: 'mouse' })
+      await nextTick()
+      expect(captureSpy).toHaveBeenCalledWith(7)
+      expect(wrapper.get('img.lightbox-image').classes()).toContain('is-dragging')
+      expect(stage.classes()).toContain('is-dragging')
+
+      firePointer(stage.element, 'pointermove', { pointerId: 7, clientX: 260, clientY: 240, pointerType: 'mouse' })
+      firePointer(stage.element, 'pointerup', { pointerId: 7, clientX: 260, clientY: 240, pointerType: 'mouse' })
+      await nextTick()
+      expect(wrapper.get('img.lightbox-image').classes()).not.toContain('is-dragging')
+
+      // Closing must NOT call dialog.close() synchronously before Transition leave runs
+      await wrapper.get('[data-testid="lightbox-close-btn"]').trigger('click')
+      expect(closeSpy).not.toHaveBeenCalled()
+      await nextTick()
+      expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true })
+    } finally {
+      wrapper.unmount()
+    }
+  })
 })

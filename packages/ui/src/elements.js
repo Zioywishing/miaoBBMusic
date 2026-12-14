@@ -82,7 +82,7 @@ class Slider extends HTMLElement {
 }
 class Select extends HTMLElement {
   static observedAttributes = ['value', 'disabled', 'aria-label', 'placeholder']
-  _items = []; active = 0; opened = false; scrollBound = false
+  _items = []; active = 0; opened = false; scrollBound = false; openedAt = 0
   connectedCallback() {
     if (!this.button) {
       this._items = this._items.length ? this._items : [...this.querySelectorAll('option')].map(option => ({ value: option.value, label: option.textContent, disabled: option.disabled }))
@@ -98,6 +98,10 @@ class Select extends HTMLElement {
       this.onScroll = event => {
         if (!this.opened) return
         if (event.target instanceof Node && this.menu?.contains(event.target)) return
+        if (performance.now() - this.openedAt < 220) {
+          this.position()
+          return
+        }
         this.close()
       }
       this.reposition = () => { if (this.opened) this.position() }
@@ -134,7 +138,7 @@ class Select extends HTMLElement {
       const option = document.createElement('button'); option.type = 'button'; option.className = 'ui-select-option'; option.id = `${this.menu.id}-${index}`; option.tabIndex = -1
       option.setAttribute('role', 'option'); option.setAttribute('aria-selected', String(String(item.value) === this.value)); option.textContent = item.label; option.disabled = Boolean(item.disabled)
       option.classList.toggle('is-active', index === this.active)
-      option.addEventListener('click', () => this.choose(index)); option.addEventListener('pointermove', () => { this.active = index; this.highlight() })
+      option.addEventListener('click', () => this.choose(index)); option.addEventListener('pointermove', () => { if (this.active !== index) { this.active = index; this.highlight(false) } })
       return option
     }))
     this.button.setAttribute('aria-expanded', String(this.opened)); if (this.disabled) this.close()
@@ -150,9 +154,10 @@ class Select extends HTMLElement {
     const usableBottom = Math.max(topMin + 40, vh - bottomClearance - margin)
     const below = Math.max(0, usableBottom - box.bottom - gap)
     const above = Math.max(0, box.top - topMin - gap)
-    const needed = Math.min(240, this._items.length * 40 + 8)
+    const maxMenuHeight = 320
+    const needed = Math.min(maxMenuHeight, this._items.length * 40 + 8)
     const upwards = below < needed && above > below
-    const height = Math.max(32, Math.min(240, upwards ? above : below))
+    const height = Math.max(32, Math.min(maxMenuHeight, upwards ? above : below))
     const width = Math.min(Math.max(0, vw - margin * 2), Math.max(box.width, 144))
     const left = Math.max(margin, Math.min(box.left, vw - width - margin))
     if (upwards) {
@@ -166,9 +171,10 @@ class Select extends HTMLElement {
       Object.assign(this.menu.style, { left: `${left}px`, width: `${width}px`, maxHeight: `${height}px`, top: `${top}px`, bottom: 'auto' })
     }
   }
-  highlight() {
+  highlight(shouldScroll = false) {
     [...this.menu.children].forEach((item, index) => item.classList.toggle('is-active', index === this.active))
     this.button.setAttribute('aria-activedescendant', `${this.menu.id}-${this.active}`)
+    if (!shouldScroll) return
     const option = this.menu.children[this.active]
     if (option && this.menu.scrollHeight > this.menu.clientHeight) {
       const top = option.offsetTop
@@ -179,9 +185,9 @@ class Select extends HTMLElement {
   }
   open() {
     if (this.disabled || !this._items.some(item => !item.disabled)) return
-    this.opened = true; this.active = Math.max(0, this._items.findIndex(item => String(item.value) === this.value && !item.disabled)); if (this._items[this.active]?.disabled) this.active = this._items.findIndex(item => !item.disabled)
+    this.opened = true; this.openedAt = performance.now(); this.active = Math.max(0, this._items.findIndex(item => String(item.value) === this.value && !item.disabled)); if (this._items[this.active]?.disabled) this.active = this._items.findIndex(item => !item.disabled)
     clearTimeout(this.closeTimer); this.menu.inert = false; this.menu.hidden = false; this.position(); this.bindScroll(); this.button.setAttribute('aria-expanded', 'true')
-    requestAnimationFrame(() => { if (this.opened) { this.menu.classList.add('is-open'); this.highlight() } })
+    requestAnimationFrame(() => { if (this.opened) { this.menu.classList.add('is-open'); this.highlight(true) } })
   }
   close() {
     this.opened = false; this.unbindScroll(); if (!this.menu) return
@@ -200,7 +206,7 @@ class Select extends HTMLElement {
       const direction = event.key === 'ArrowUp' || event.key === 'End' ? -1 : 1
       let next = event.key === 'Home' ? 0 : event.key === 'End' ? this._items.length - 1 : this.active + direction
       while (next >= 0 && next < this._items.length && this._items[next].disabled) next += direction
-      if (next >= 0 && next < this._items.length) { this.active = next; this.highlight() }
+      if (next >= 0 && next < this._items.length) { this.active = next; this.highlight(true) }
     } else if ((event.key === 'Enter' || event.key === ' ') && this.opened) { event.preventDefault(); event.stopPropagation(); this.choose(this.active) }
   }
   focus(options) { this.button?.focus(options) }

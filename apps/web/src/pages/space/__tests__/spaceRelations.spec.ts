@@ -388,4 +388,49 @@ describe('Sprint 17 Pillar 3: Space Following / Followers Relations Drawer & Sel
 
     wrapper.unmount()
   })
+
+  it('resets drawer .modal-body scrollTop to 0 when activeTab, search keyword, or follow group changes (UXC-06)', async () => {
+    vi.useFakeTimers()
+    const { wrapper } = await mountSpaceHost('10001', { currentUserMid: '10001' })
+    await flushPromises()
+
+    // Open followings drawer
+    await wrapper.get('[data-testid="space-following-trigger"]').trigger('click')
+    await flushPromises()
+
+    const drawerEl = wrapper.get('[data-testid="space-relations-drawer"]').element as HTMLElement
+    const modalBody = drawerEl.querySelector('.modal-body') as HTMLElement
+    expect(modalBody).not.toBeNull()
+
+    // Scroll down, then switch tab -> scrollTop resets to 0
+    modalBody.scrollTop = 260
+    const tabs = wrapper.get('[data-testid="space-relations-drawer"]').findAll('[role="tab"]')
+    await tabs[1]!.trigger('click')
+    await flushPromises()
+    expect(modalBody.scrollTop).toBe(0)
+
+    // Switch back to followings, scroll down, submit search -> scrollTop resets to 0
+    await tabs[0]!.trigger('click')
+    await flushPromises()
+    modalBody.scrollTop = 180
+    const searchInput = wrapper.get('[data-testid="relations-search-input"]')
+    await searchInput.setValue('民谣')
+    await searchInput.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(modalBody.scrollTop).toBe(0)
+
+    // Clear search, scroll down, select a follow group pill if present -> scrollTop resets to 0
+    await wrapper.get('.relations-clear-cta').trigger('click')
+    await flushPromises()
+    const tagPills = wrapper.findAll('[data-testid^="relations-tag-pill-"]')
+    const nonAllPill = tagPills.find((p) => p.attributes('data-testid') !== 'relations-tag-pill-all')
+    if (nonAllPill) {
+      modalBody.scrollTop = 210
+      await nonAllPill.trigger('click')
+      await flushPromises()
+      expect(modalBody.scrollTop).toBe(0)
+    }
+
+    wrapper.unmount()
+  })
 })

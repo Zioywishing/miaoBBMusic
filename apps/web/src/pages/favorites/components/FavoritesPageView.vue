@@ -92,13 +92,19 @@ function onSearchEscape(event: KeyboardEvent) {
     <p v-if="message" class="message error" role="alert">{{ message }}</p>
     <p v-if="notice" class="notice" role="status">{{ notice }}</p>
 
-    <header class="folder-toolbar">
-      <UiSelect
-        aria-label="选择收藏夹"
-        :model-value="selectedNodeId"
-        :items="folders.map((folder) => ({ value: folder.id, label: folder.label }))"
-        @change="(value) => emit('select', String(value))"
-      />
+    <header class="folder-toolbar" :class="{ 'has-items': rawCount > 0 }">
+      <div class="folder-selector-group">
+        <UiSelect
+          aria-label="选择收藏夹"
+          :model-value="selectedNodeId"
+          :items="folders.map((folder) => ({ value: folder.id, label: folder.label }))"
+          @change="(value) => emit('select', String(value))"
+        />
+
+        <UiIconButton class="icon-button create-folder-btn" aria-label="新建子收藏夹" @click="emit('openCreate')">
+          <Plus />
+        </UiIconButton>
+      </div>
 
       <div class="folder-tools">
         <template v-if="rawCount > 0">
@@ -119,10 +125,6 @@ function onSearchEscape(event: KeyboardEvent) {
           <UiButton aria-label="导出全部备份" :disabled="!!pending" @click="emit('exportJson')">导出全部备份 (.json)</UiButton>
           <UiButton aria-label="导入备份" :disabled="!!pending" @click="emit('importJson')">导入备份 (.json)</UiButton>
         </UiPopover>
-
-        <UiIconButton class="icon-button" aria-label="新建子收藏夹" @click="emit('openCreate')">
-          <Plus />
-        </UiIconButton>
       </div>
     </header>
 
@@ -268,10 +270,23 @@ function onSearchEscape(event: KeyboardEvent) {
   box-shadow: var(--shadow-sm);
 }
 
-.folder-toolbar > :deep(m-select) {
+.folder-selector-group {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.folder-selector-group > :deep(m-select) {
+  min-width: 0;
   max-width: 100%;
   font-size: var(--text-body, 0.875rem);
   font-weight: 550;
+}
+
+.create-folder-btn {
+  flex-shrink: 0;
 }
 
 .folder-tools {
@@ -354,6 +369,13 @@ function onSearchEscape(event: KeyboardEvent) {
 
 .filter-input::placeholder {
   color: var(--ink-tertiary);
+}
+
+.filter-input::-webkit-search-cancel-button,
+.filter-input::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
 }
 
 .filter-clear-btn {
@@ -470,7 +492,38 @@ function onSearchEscape(event: KeyboardEvent) {
 @media (max-width: 600px) {
   .folder-toolbar {
     padding: 0.65rem 0.75rem;
+    gap: 0.55rem 0.5rem;
     margin-bottom: 1rem;
+  }
+
+  .folder-toolbar.has-items .folder-selector-group {
+    flex: 1 1 100%;
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .folder-toolbar:not(.has-items) {
+    flex-wrap: nowrap;
+  }
+
+  .folder-toolbar:not(.has-items) .folder-selector-group {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  .folder-selector-group > :deep(m-select) {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  .folder-toolbar.has-items .folder-tools {
+    width: 100%;
+    flex-wrap: nowrap;
+    gap: 0.4rem;
+  }
+
+  .folder-toolbar.has-items .folder-tools > :deep(.ui-popover) {
+    margin-left: auto;
   }
 
   .filter-pill {
@@ -501,6 +554,29 @@ function onSearchEscape(event: KeyboardEvent) {
 
   .local-filter-row {
     margin-bottom: 1rem;
+  }
+}
+
+@media (max-width: 360px) {
+  .folder-toolbar {
+    padding: 0.55rem 0.65rem;
+    gap: 0.5rem 0.35rem;
+  }
+
+  .folder-toolbar.has-items .folder-tools {
+    gap: 0.35rem;
+  }
+
+  .queue-action {
+    padding: 0.35rem 0.7rem;
+    font-size: 0.78rem;
+    white-space: nowrap;
+  }
+
+  .ghost-action {
+    padding: 0.35rem 0.6rem;
+    font-size: 0.78rem;
+    white-space: nowrap;
   }
 }
 </style>

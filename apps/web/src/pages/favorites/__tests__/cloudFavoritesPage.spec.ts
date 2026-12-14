@@ -11,7 +11,8 @@ import { useCloudFavoritesPage } from '@/pages/favorites/hooks/useCloudFavorites
 import { useFavoritesPage } from '@/pages/favorites/hooks/useFavoritesPage'
 import { useWatchLaterPage } from '@/pages/favorites/hooks/useWatchLaterPage'
 import { NativeServices } from '@/services/NativeServices'
-import { nextTick } from 'vue'
+import { nextTick, ref } from 'vue'
+import { PAGE_SCROLLER_KEY } from '@/components/app-shell/PageFrame.vue'
 import { useAuthStore } from '@/stores/auth'
 import { useCloudFavoriteStore } from '@/stores/cloudFavorites'
 import { useFavoriteStore } from '@/stores/favorites'
@@ -933,5 +934,86 @@ describe('Sprint 15 Pillar 3: Cloud Favorites Full CRUD, Ownership Isolation & S
     await page.actions.loadFolders()
     expect(foldersSpy).toHaveBeenCalledTimes(1)
     expect(cloudStore.stale).toBe(false)
+  })
+
+  it('UXD-03 & UXD-10: annotates CloudFavorites rail scroll surface, scrolls desktop detail back into view on folder select, and keeps Local Favorites + inline with selector', async () => {
+    const services = await setup()
+    const cloudPage = useCloudFavoritesPage(services, vi.fn())
+    await cloudPage.actions.loadFolders()
+
+    const scrollerEl = document.createElement('div')
+    scrollerEl.setAttribute('data-scroll-surface', 'y')
+    scrollerEl.style.overflowY = 'auto'
+    Object.defineProperty(scrollerEl, 'scrollHeight', { value: 2400, configurable: true })
+    Object.defineProperty(scrollerEl, 'clientHeight', { value: 800, configurable: true })
+    scrollerEl.scrollTop = 900
+    const scrollToSpy = vi.fn()
+    scrollerEl.scrollTo = scrollToSpy
+    scrollerEl.getBoundingClientRect = () => ({
+      top: 60,
+      bottom: 860,
+      left: 0,
+      right: 1200,
+      width: 1200,
+      height: 800,
+      x: 0,
+      y: 60,
+      toJSON: () => ({}),
+    })
+
+    const cloudWrapper = mount(CloudFavoritesView, {
+      props: { model: cloudPage.vm.value },
+      global: {
+        provide: {
+          [PAGE_SCROLLER_KEY as symbol]: ref(scrollerEl),
+        },
+      },
+    })
+
+    // Rail scroll wrapper is explicitly annotated with data-scroll-surface="y"
+    const railScroll = cloudWrapper.get('.folder-rail .rail-scroll')
+    expect(railScroll.attributes('data-scroll-surface')).toBe('y')
+
+    // Simulate desktop detail scrolled above viewport top
+    const detailEl = cloudWrapper.get('.folder-detail').element as HTMLElement
+    detailEl.getBoundingClientRect = () => ({
+      top: -640,
+      bottom: 960,
+      left: 300,
+      right: 1180,
+      width: 880,
+      height: 1600,
+      x: 300,
+      y: -640,
+      toJSON: () => ({}),
+    })
+
+    const folderButtons = cloudWrapper.findAll('.folder-rail .folder-item')
+    expect(folderButtons.length).toBeGreaterThanOrEqual(2)
+    await folderButtons[1]!.trigger('click')
+    expect(cloudWrapper.emitted('selectFolder')).toHaveLength(1)
+    expect(scrollToSpy).toHaveBeenCalledWith(expect.objectContaining({ behavior: 'smooth', top: 188 }))
+    cloudWrapper.unmount()
+
+    // UXD-10: Local Favorites places 新建子收藏夹 (+) inline inside .folder-selector-group alongside folder UiSelect
+    const localPage = useFavoritesPage(services, vi.fn())
+    const favWrapper = mount(FavoritesPageView, {
+      props: {
+        tree: localPage.vm.value.tree,
+        selectedNode: localPage.vm.value.selectedNode,
+        selectedVideos: localPage.vm.value.selectedVideos,
+        selectedNodeId: localPage.vm.value.selectedNodeId,
+        totalVideoCount: 3,
+        dialogOpen: false,
+        dialogMode: 'create',
+        deleteDialogOpen: false,
+        folderName: '',
+      },
+    })
+    expect(favWrapper.get('.folder-toolbar').classes()).toContain('has-items')
+    expect(favWrapper.find('.folder-selector-group [aria-label="选择收藏夹"]').exists()).toBe(true)
+    expect(favWrapper.find('.folder-selector-group [aria-label="新建子收藏夹"]').exists()).toBe(true)
+    expect(favWrapper.find('.folder-tools [aria-label="新建子收藏夹"]').exists()).toBe(false)
+    favWrapper.unmount()
   })
 })

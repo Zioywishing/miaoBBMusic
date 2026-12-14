@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RotateCcw, Tv } from '@lucide/vue'
 import { EditorialTabs, UiButton, UiSkeleton, UiSpinner } from '@/components/ui'
 import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
@@ -34,6 +34,11 @@ const emit = defineEmits<{
 const brokenCovers = ref<Record<number, boolean>>({})
 const areaRailRef = ref<HTMLElement | null>(null)
 const subAreaRailRef = ref<HTMLElement | null>(null)
+const areaOverflowLeft = ref(false)
+const areaOverflowRight = ref(false)
+const subAreaOverflowLeft = ref(false)
+const subAreaOverflowRight = ref(false)
+let railResizeObserver: ResizeObserver | null = null
 
 const activeSubAreaId = computed(() => props.model.activeSubAreaId ?? 0)
 const activeSubAreas = computed(() => props.model.activeSubAreas ?? [])
@@ -84,23 +89,88 @@ function scrollRailPillIntoView(rail: HTMLElement | null, isDefault: boolean) {
   rail.scrollLeft = Math.round(Math.max(0, Math.min(maxScroll, desiredLeft)))
 }
 
+function updateRailOverflow(
+  rail: HTMLElement | null,
+  leftState: { value: boolean },
+  rightState: { value: boolean },
+) {
+  if (!rail) {
+    leftState.value = false
+    rightState.value = false
+    return
+  }
+  const maxScroll = rail.scrollWidth - rail.clientWidth
+  if (maxScroll <= 1) {
+    leftState.value = false
+    rightState.value = false
+    return
+  }
+  leftState.value = rail.scrollLeft > 1
+  rightState.value = rail.scrollLeft < maxScroll - 1
+}
+
+function updateAreaRailOverflow() {
+  updateRailOverflow(areaRailRef.value, areaOverflowLeft, areaOverflowRight)
+}
+
+function updateSubAreaRailOverflow() {
+  updateRailOverflow(subAreaRailRef.value, subAreaOverflowLeft, subAreaOverflowRight)
+}
+
+function updateAllRailsOverflow() {
+  updateAreaRailOverflow()
+  updateSubAreaRailOverflow()
+}
+
+function observeRails() {
+  railResizeObserver?.disconnect()
+  if (typeof ResizeObserver === 'undefined') return
+  if (!railResizeObserver) {
+    railResizeObserver = new ResizeObserver(() => {
+      updateAllRailsOverflow()
+    })
+  }
+  if (areaRailRef.value) railResizeObserver.observe(areaRailRef.value)
+  if (subAreaRailRef.value) railResizeObserver.observe(subAreaRailRef.value)
+}
+
 function syncAreaRailsScroll() {
-  if (props.model.activeTab !== 'popular') return
+  if (props.model.activeTab !== 'popular') {
+    areaOverflowLeft.value = false
+    areaOverflowRight.value = false
+    subAreaOverflowLeft.value = false
+    subAreaOverflowRight.value = false
+    return
+  }
   void nextTick(() => {
     scrollRailPillIntoView(areaRailRef.value, props.model.activeAreaId === 0)
     if (showSubAreaStrip.value) {
       scrollRailPillIntoView(subAreaRailRef.value, activeSubAreaId.value === 0)
     }
+    observeRails()
+    updateAllRailsOverflow()
   })
 }
 
 onMounted(() => {
   syncAreaRailsScroll()
+  if (typeof window !== 'undefined') {
+    window.addEventListener('resize', updateAllRailsOverflow)
+  }
+})
+
+onBeforeUnmount(() => {
+  railResizeObserver?.disconnect()
+  railResizeObserver = null
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('resize', updateAllRailsOverflow)
+  }
 })
 
 watch(
   [
     () => props.model.activeTab,
+    () => props.model.areas.length,
     () => props.model.activeAreaId,
     () => activeSubAreaId.value,
     () => activeSubAreas.value.length,
@@ -108,6 +178,11 @@ watch(
   ([tab]) => {
     if (tab === 'popular') {
       syncAreaRailsScroll()
+    } else {
+      areaOverflowLeft.value = false
+      areaOverflowRight.value = false
+      subAreaOverflowLeft.value = false
+      subAreaOverflowRight.value = false
     }
   },
 )
@@ -196,11 +271,16 @@ function onSubAreaSelect(subAreaId: number) {
         <div
           ref="areaRailRef"
           class="live-area-rail"
+          :class="{
+            'is-overflow-left': areaOverflowLeft,
+            'is-overflow-right': areaOverflowRight,
+          }"
           role="tablist"
           aria-label="直播分区"
           data-scroll-surface="x"
           data-testid="live-area-rail"
           data-no-pull-refresh="true"
+          @scroll.passive="updateAreaRailOverflow"
         >
           <button
             v-for="area in model.areas"
@@ -222,11 +302,16 @@ function onSubAreaSelect(subAreaId: number) {
           v-if="showSubAreaStrip"
           ref="subAreaRailRef"
           class="live-sub-area-strip"
+          :class="{
+            'is-overflow-left': subAreaOverflowLeft,
+            'is-overflow-right': subAreaOverflowRight,
+          }"
           role="tablist"
           aria-label="细分直播分区"
           data-scroll-surface="x"
           data-testid="live-sub-area-strip"
           data-no-pull-refresh="true"
+          @scroll.passive="updateSubAreaRailOverflow"
         >
           <button
             v-for="sub in subAreaOptions"
@@ -430,25 +515,41 @@ function onSubAreaSelect(subAreaId: number) {
   gap: 0.375rem;
   min-width: 0;
   max-width: 100%;
-  height: 2.25rem;
-  padding-right: 2rem;
+  height: auto;
+  min-height: 2.25rem;
+  padding-block: 0.15rem;
+  padding-right: 0.25rem;
   overflow-x: auto;
   overflow-y: clip;
   overscroll-behavior-x: contain;
   scrollbar-width: none;
   white-space: nowrap;
-  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 2rem), transparent 100%);
-  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 2rem), transparent 100%);
 }
 
 .live-area-rail::-webkit-scrollbar {
   display: none;
 }
 
+.live-area-rail.is-overflow-right {
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.75rem), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.75rem), transparent 100%);
+}
+
+.live-area-rail.is-overflow-left {
+  -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 1.5rem, #000 100%);
+  mask-image: linear-gradient(to right, transparent 0%, #000 1.5rem, #000 100%);
+}
+
+.live-area-rail.is-overflow-left.is-overflow-right {
+  -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 1.5rem, #000 calc(100% - 1.75rem), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0%, #000 1.5rem, #000 calc(100% - 1.75rem), transparent 100%);
+}
+
 .live-area-pill {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  min-height: 2rem;
   height: 2rem;
   padding: 0 0.875rem;
   border-radius: var(--radius-pill, 999px);
@@ -494,18 +595,32 @@ function onSubAreaSelect(subAreaId: number) {
   max-width: 100%;
   height: auto;
   min-height: 2rem;
-  padding-right: 1.75rem;
+  padding-block: 0.15rem;
+  padding-right: 0.25rem;
   overflow-x: auto;
   overflow-y: clip;
   overscroll-behavior-x: contain;
   scrollbar-width: none;
   white-space: nowrap;
-  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.75rem), transparent 100%);
-  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.75rem), transparent 100%);
 }
 
 .live-sub-area-strip::-webkit-scrollbar {
   display: none;
+}
+
+.live-sub-area-strip.is-overflow-right {
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.5rem), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.5rem), transparent 100%);
+}
+
+.live-sub-area-strip.is-overflow-left {
+  -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 1.25rem, #000 100%);
+  mask-image: linear-gradient(to right, transparent 0%, #000 1.25rem, #000 100%);
+}
+
+.live-sub-area-strip.is-overflow-left.is-overflow-right {
+  -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 1.25rem, #000 calc(100% - 1.5rem), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0%, #000 1.25rem, #000 calc(100% - 1.5rem), transparent 100%);
 }
 
 .live-sub-area-pill {
@@ -570,25 +685,27 @@ function onSubAreaSelect(subAreaId: number) {
 
 @media (max-width: 600px), (pointer: coarse) {
   .live-area-rail {
-    height: 2.5rem;
+    height: auto;
+    min-height: 2.75rem;
   }
 
   .live-area-pill {
-    height: 2.125rem;
-    padding: 0 0.8rem;
-    font-size: 0.8rem;
+    height: auto;
+    min-height: 2.5rem;
+    padding: 0 0.875rem;
+    font-size: 0.8125rem;
   }
 
   .live-sub-area-strip {
     height: auto;
-    min-height: 2.75rem;
+    min-height: 2.5rem;
   }
 
   .live-sub-area-pill {
     height: auto;
-    min-height: 2.75rem;
+    min-height: 2.25rem;
     padding: 0 0.75rem;
-    font-size: 0.8rem;
+    font-size: 0.78rem;
   }
 }
 

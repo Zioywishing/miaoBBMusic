@@ -405,13 +405,33 @@ let gestureHudTimer: ReturnType<typeof setTimeout> | undefined
 let lastGestureEmittedVolume = -1
 
 const playing = computed(() => props.desiredPlaying)
+const effectiveWidth = computed(() =>
+  containerWidth.value > 0
+    ? containerWidth.value
+    : typeof window !== undefined
+      ? window.innerWidth
+      : 1024,
+)
 const useBottomSheet = computed(
-  () => !props.covered && !props.fullscreen && !props.desktopMini && containerHeight.value > 0 && containerHeight.value < 300,
+  () =>
+    !props.covered &&
+    !props.desktopMini &&
+    (effectiveWidth.value < 600 ||
+      (!props.fullscreen && containerHeight.value > 0 && containerHeight.value < 300)),
+)
+const hasSplitPanel = computed(
+  () =>
+    props.fullscreen &&
+    !!sidebar.value &&
+    !props.desktopMini &&
+    !useBottomSheet.value &&
+    effectiveWidth.value >= 768,
 )
 const showTopHeader = computed(() => !props.embedded || Boolean(props.fullscreen))
 const showTopOverlay = computed(
   () =>
     !props.desktopMini &&
+    !(Boolean(sidebar.value) && !props.fullscreen) &&
     (showTopHeader.value ||
       props.loopA !== null ||
       Boolean(props.sleepFormattedRemaining) ||
@@ -1955,6 +1975,18 @@ onMounted(() => {
 })
 
 watch(
+  () => props.fullscreen,
+  () => {
+    void nextTick(() => {
+      if (!root.value) return
+      const rect = root.value.getBoundingClientRect()
+      containerHeight.value = rect.height
+      containerWidth.value = rect.width
+    })
+  },
+)
+
+watch(
   () => Boolean(sidebar.value || props.covered || props.desktopMini || props.audioFocusMode),
   (blocked) => {
     if (blocked && gestureMode.value !== 'idle') {
@@ -1989,7 +2021,7 @@ onBeforeUnmount(() => {
       'is-fullscreen': fullscreen,
       'is-desktop-mini': desktopMini,
       'has-sidebar': !!sidebar && !desktopMini && !useBottomSheet,
-      'has-split-panel': fullscreen && !!sidebar && !desktopMini && !useBottomSheet,
+      'has-split-panel': hasSplitPanel,
       'controls-hidden': !showControls,
       'is-boosting': boostActive,
     }"
@@ -2059,7 +2091,8 @@ onBeforeUnmount(() => {
         v-if="showSubtitles"
         :text="activeSubtitleText"
         :secondary-text="activeSecondarySubtitleText"
-        :visible="!audioFocusMode"
+        :visible="!audioFocusMode && !(Boolean(sidebar) && !fullscreen)"
+        :buffering="playbackBuffering"
         :show-controls="showControls"
         :composer-inline-visible="false"
         :compact="desktopMini"
@@ -2565,7 +2598,7 @@ onBeforeUnmount(() => {
           v-if="sidebar && !desktopMini"
           ref="panel"
           class="plugin-panel"
-          :class="{ 'is-sheet': useBottomSheet, 'is-batch-panel': sidebar === 'download' && isBatchDownload }"
+          :class="{ 'is-sheet': useBottomSheet, 'is-embedded-sheet': useBottomSheet && !fullscreen, 'is-batch-panel': sidebar === 'download' && isBatchDownload }"
           :data-scroll-surface="sidebar === 'download' && isBatchDownload ? undefined : 'y'"
           role="dialog"
           :aria-label="title"
@@ -4095,7 +4128,7 @@ onBeforeUnmount(() => {
   overflow-x: clip;
   padding: 1rem 1.125rem 1.25rem;
   border-left: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(22, 23, 28, 0.96);
+  background: rgba(17, 19, 24, 0.96);
   color-scheme: dark;
   color: #F2F3F5;
   --bg-canvas: #0E0F12;
@@ -4147,6 +4180,10 @@ onBeforeUnmount(() => {
   box-shadow: var(--shadow-lg);
 }
 
+.plugin-panel.is-sheet.is-embedded-sheet {
+  max-height: min(58dvh, calc(100dvh - 17rem));
+}
+
 .sheet-handle {
   width: 2.25rem;
   height: 4px;
@@ -4167,6 +4204,11 @@ onBeforeUnmount(() => {
   height: min(74dvh, 34rem);
   max-height: 78dvh;
   padding: 0.5rem 0.9rem max(0.75rem, env(safe-area-inset-bottom));
+}
+
+.plugin-panel.is-sheet.is-embedded-sheet.is-batch-panel {
+  height: min(58dvh, calc(100dvh - 17rem));
+  max-height: min(58dvh, calc(100dvh - 17rem));
 }
 
 .plugin-panel.is-batch-panel .sheet-handle {
@@ -4582,8 +4624,13 @@ onBeforeUnmount(() => {
     min-height: 2.75rem;
   }
 
-  .total-time,
   .volume {
+    display: none;
+  }
+}
+
+@container player (max-width: 319px) {
+  .total-time {
     display: none;
   }
 }

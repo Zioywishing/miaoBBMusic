@@ -291,4 +291,81 @@ describe('Sprint 13 Offline Downloads Manager (/downloads) & Law 5 Shell / Ctrl+
     expect(queueStore.currentIndex).toBe(1)
     expect(visited[1]).toEqual({ path: '/video/BV1MULTI', query: { part: 'cid-2' } })
   })
+
+  it('UXD-11: exposes full error tooltip via title on failed download rows while omitting title on normal rows', () => {
+    const transport = new MockNativeTransport({ jobTickMs: 1 })
+    const services = new NativeServices(transport, mockWebPipeline)
+    const page = useDownloadsPage(services, () => undefined)
+    const dlStore = useDownloadsStore()
+
+    dlStore.applySnapshot({
+      items: [
+        {
+          id: 'fail-1',
+          videoId: 'BV1FAIL01',
+          bvid: 'BV1FAIL01',
+          aid: 2001,
+          partId: 'p1',
+          partTitle: 'P1',
+          title: '下载失败测试视频',
+          authorName: '测试作者',
+          authorId: '1',
+          coverUrl: '',
+          durationMs: 120_000,
+          mode: 'video',
+          quality: 80,
+          qualityLabel: '1080P',
+          audioQuality: 30280,
+          status: 'failed',
+          downloadedBytes: 0,
+          totalBytes: 20_000_000,
+          speedBytesPerSec: 0,
+          error: '网络连接超时，请检查代理或稍后重试',
+          createdAt: 1000,
+          updatedAt: 2000,
+          completedAt: null,
+        },
+        {
+          id: 'done-1',
+          videoId: 'BV1DONE01',
+          bvid: 'BV1DONE01',
+          aid: 2002,
+          partId: 'p1',
+          partTitle: 'P1',
+          title: '已完成测试视频',
+          authorName: '测试作者',
+          authorId: '1',
+          coverUrl: '',
+          durationMs: 120_000,
+          mode: 'video',
+          quality: 80,
+          qualityLabel: '1080P',
+          audioQuality: 30280,
+          status: 'completed',
+          downloadedBytes: 15_000_000,
+          totalBytes: 15_000_000,
+          speedBytesPerSec: 0,
+          error: null,
+          createdAt: 1000,
+          updatedAt: 2000,
+          completedAt: 2000,
+        },
+      ],
+      totalBytes: 15_000_000,
+      quotaBytes: 2 * 1024 * 1024 * 1024,
+    })
+
+    page.actions.selectTab('active')
+    const failedWrapper = mount(DownloadsPageView, { props: { model: page.vm.value } })
+    const errorMeta = failedWrapper.get('[data-testid="download-row-fail-1"] .row-meta.is-error')
+    expect(errorMeta.text()).toContain('网络连接超时，请检查代理或稍后重试')
+    expect(errorMeta.attributes('title')).toContain('网络连接超时，请检查代理或稍后重试')
+    failedWrapper.unmount()
+
+    page.actions.selectTab('completed')
+    const okWrapper = mount(DownloadsPageView, { props: { model: page.vm.value } })
+    const okMeta = okWrapper.get('[data-testid="download-row-done-1"] .row-meta')
+    expect(okMeta.attributes('title')).toBeUndefined()
+    okWrapper.unmount()
+  })
 })

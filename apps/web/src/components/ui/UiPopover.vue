@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { findClosestScrollSurface } from '@/utils/scrollSurface'
 
 const VIEWPORT_MARGIN_PX = 8
 const ANCHOR_GAP_PX = 6
@@ -8,9 +9,11 @@ const props = withDefaults(
   defineProps<{
     label: string
     align?: 'left' | 'right' | 'auto'
+    collisionAnchor?: HTMLElement | null
   }>(),
   {
     align: 'auto',
+    collisionAnchor: null,
   },
 )
 
@@ -82,19 +85,23 @@ function readBottomChromeClearance(triggerEl: HTMLElement, vh: number): number {
   return Math.min(clearance, Math.max(0, vh - 120))
 }
 
-function updatePosition() {
+let didAutoScrollOnOpen = false
+
+function updatePosition(allowAutoScroll = false) {
   if (!open.value || typeof window === 'undefined') return
   const triggerEl = triggerRef.value
   const popEl = contentRef.value
   if (!triggerEl || !popEl) return
 
-  const triggerRect = triggerEl.getBoundingClientRect()
+  let triggerRect = triggerEl.getBoundingClientRect()
   const popRect = popEl.getBoundingClientRect()
   const vw = window.innerWidth || 1024
   const vh = window.innerHeight || 768
 
-  const popWidth = popRect.width > 0 ? popRect.width : 152
-  const popHeight = popRect.height > 0 ? popRect.height : 120
+  const rawWidth = Math.max(popEl.offsetWidth || 0, popRect.width || 0)
+  const rawHeight = Math.max(popEl.offsetHeight || 0, popRect.height || 0)
+  const popWidth = rawWidth > 0 ? rawWidth : 152
+  const measuredHeight = rawHeight > 0 ? rawHeight : 120
 
   let left: number
   let originX = 'right'
@@ -125,6 +132,77 @@ function updatePosition() {
   const topMin = readTopChromeClearance(triggerEl)
   const bottomClearance = readBottomChromeClearance(triggerEl, vh)
   const usableBottom = Math.max(topMin + 40, vh - bottomClearance - VIEWPORT_MARGIN_PX)
+  const maxViewportHeight = Math.max(80, usableBottom - topMin)
+  const naturalHeight =
+    popEl.scrollHeight > measuredHeight ? popEl.scrollHeight : measuredHeight
+  const popHeight = Math.min(naturalHeight, maxViewportHeight)
+
+  const avoidEl = props.collisionAnchor ?? null
+  let avoidRect = avoidEl ? avoidEl.getBoundingClientRect() : null
+  const hasAvoid = Boolean(avoidRect && (avoidRect.height > 0 || avoidRect.width > 0))
+
+  if (hasAvoid && avoidEl && avoidRect) {
+    let avoidTop = Math.min(triggerRect.top, avoidRect.top)
+    let avoidBottom = Math.max(triggerRect.bottom, avoidRect.bottom)
+    let spaceBelow = usableBottom - avoidBottom - ANCHOR_GAP_PX
+    let spaceAbove = avoidTop - topMin - ANCHOR_GAP_PX
+
+    if (allowAutoScroll && !didAutoScrollOnOpen && spaceBelow < popHeight && spaceAbove < popHeight) {
+      didAutoScrollOnOpen = true
+      const surface = findClosestScrollSurface(avoidEl, 'y')
+      if (surface) {
+        const surfaceRect = surface.getBoundingClientRect()
+        const minAnchorTop = Math.max(topMin, surfaceRect.top) + VIEWPORT_MARGIN_PX
+        const maxUpwardShift = Math.max(0, avoidTop - minAnchorTop)
+        const maxScrollAdvance = Math.max(
+          0,
+          surface.scrollHeight - surface.clientHeight - surface.scrollTop,
+        )
+        const needed = popHeight - spaceBelow + VIEWPORT_MARGIN_PX
+        const delta = Math.min(needed, maxUpwardShift, maxScrollAdvance)
+        if (delta > 4) {
+          surface.scrollTop += delta
+          triggerRect = triggerEl.getBoundingClientRect()
+          avoidRect = avoidEl.getBoundingClientRect()
+          avoidTop = Math.min(triggerRect.top, avoidRect.top)
+          avoidBottom = Math.max(triggerRect.bottom, avoidRect.bottom)
+          spaceBelow = usableBottom - avoidBottom - ANCHOR_GAP_PX
+          spaceAbove = avoidTop - topMin - ANCHOR_GAP_PX
+        }
+      }
+    }
+
+    const flipUp = spaceBelow < popHeight && spaceAbove > spaceBelow
+    let top: number
+    let maxHeight: number
+    if (flipUp) {
+      const availableAbove = Math.floor(spaceAbove)
+      if (availableAbove >= 80) {
+        const placedHeight = Math.min(popHeight, availableAbove)
+        top = Math.max(topMin, avoidTop - placedHeight - ANCHOR_GAP_PX)
+        maxHeight = availableAbove
+      } else {
+        maxHeight = maxViewportHeight
+        top = topMin
+      }
+    } else {
+      const availableBelow = Math.floor(spaceBelow)
+      if (availableBelow >= 80) {
+        top = avoidBottom + ANCHOR_GAP_PX
+        maxHeight = availableBelow
+      } else {
+        maxHeight = maxViewportHeight
+        const maxTop = Math.max(topMin, usableBottom - Math.min(popHeight, maxHeight))
+        top = Math.min(Math.max(topMin, avoidBottom + ANCHOR_GAP_PX), maxTop)
+      }
+    }
+
+    posLeft.value = left
+    posTop.value = top
+    posMaxHeight.value = maxHeight
+    posOrigin.value = `${flipUp ? 'bottom' : 'top'} ${originX}`
+    return
+  }
 
   const spaceBelow = usableBottom - triggerRect.bottom - ANCHOR_GAP_PX
   const spaceAbove = triggerRect.top - topMin - ANCHOR_GAP_PX
@@ -141,7 +219,7 @@ function updatePosition() {
 
   posLeft.value = left
   posTop.value = top
-  posMaxHeight.value = Math.max(80, usableBottom - topMin)
+  posMaxHeight.value = maxViewportHeight
   posOrigin.value = `${flipUp ? 'bottom' : 'top'} ${originX}`
 }
 
@@ -222,6 +300,29 @@ function detachOpenListeners() {
 
 let repositionRafId: number | null = null
 let repositionTimer: ReturnType<typeof setTimeout> | null = null
+let contentResizeObserver: ResizeObserver | null = null
+let lastObservedHeight = 0
+
+function detachContentObserver() {
+  contentResizeObserver?.disconnect()
+  contentResizeObserver = null
+  lastObservedHeight = 0
+}
+
+function attachContentObserver() {
+  detachContentObserver()
+  if (!open.value || !contentRef.value || typeof ResizeObserver === 'undefined') return
+  lastObservedHeight = contentRef.value.getBoundingClientRect().height
+  contentResizeObserver = new ResizeObserver((entries) => {
+    if (!open.value) return
+    const nextHeight = entries[0]?.contentRect.height ?? 0
+    if (Math.abs(nextHeight - lastObservedHeight) > 1) {
+      lastObservedHeight = nextHeight
+      updatePosition(false)
+    }
+  })
+  contentResizeObserver.observe(contentRef.value)
+}
 
 function clearPendingReposition() {
   if (repositionRafId !== null && typeof cancelAnimationFrame === 'function') {
@@ -236,7 +337,7 @@ function clearPendingReposition() {
 
 function reposition() {
   if (!open.value) return
-  updatePosition()
+  updatePosition(false)
 }
 
 function scheduleReposition() {
@@ -244,25 +345,29 @@ function scheduleReposition() {
   if (typeof requestAnimationFrame === 'function') {
     repositionRafId = requestAnimationFrame(() => {
       repositionRafId = null
-      if (open.value) updatePosition()
+      if (open.value) updatePosition(false)
     })
   }
   repositionTimer = setTimeout(() => {
     repositionTimer = null
-    if (open.value) updatePosition()
+    if (open.value) updatePosition(false)
   }, 80)
 }
 
 watch(open, (isOpen) => {
   if (isOpen) {
+    didAutoScrollOnOpen = false
     openedAt = typeof performance !== 'undefined' ? performance.now() : Date.now()
     attachOpenListeners()
     void nextTick(() => {
-      updatePosition()
+      updatePosition(true)
+      attachContentObserver()
       scheduleReposition()
     })
   } else {
+    didAutoScrollOnOpen = false
     clearPendingReposition()
+    detachContentObserver()
     detachOpenListeners()
   }
 })
@@ -275,6 +380,7 @@ onMounted(() => document.addEventListener('pointerdown', outside))
 onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', outside)
   clearPendingReposition()
+  detachContentObserver()
   detachOpenListeners()
 })
 </script>

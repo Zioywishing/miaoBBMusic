@@ -636,7 +636,9 @@ onBeforeUnmount(removeBack)
     padding: 0 0.75rem;
     gap: 0.5rem;
   }
+}
 
+@media (max-width: 750px), (pointer: coarse) {
   .mini-btn {
     width: 2.75rem;
     min-width: 2.75rem;

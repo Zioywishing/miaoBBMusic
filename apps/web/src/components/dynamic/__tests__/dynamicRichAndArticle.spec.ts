@@ -1,12 +1,13 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { defineComponent } from 'vue'
+import { defineComponent, nextTick } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { mockWebPipeline } from '@test/mockWebPipeline'
 import { MockNativeTransport } from '@test/MockNativeTransport'
 import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
 import CommentSection from '@/components/comments/CommentSection.vue'
+import DynamicFeedCard from '@/components/dynamic/DynamicFeedCard.vue'
 import DynamicFeedList from '@/components/dynamic/DynamicFeedList.vue'
 import { SERVICES_KEY } from '@/services/context'
 import { NativeServices } from '@/services/NativeServices'
@@ -428,5 +429,98 @@ describe('Sprint 19 Pillar 2: Dynamic Rich Attachments, Full-Text Article Drawer
     expect(w3.text()).not.toContain('Bilibili returned API code')
     expect(errBox.findAll('button').some((b) => b.text().includes('重试'))).toBe(true)
     w3.unmount()
+  })
+
+  it('measures real clamped visual overflow via ResizeObserver for 展开全文 and preserves portrait aspect ratio on single images (UXB-11, UXB-12)', async () => {
+    const callbacks: Array<() => void> = []
+    const OriginalResizeObserver = globalThis.ResizeObserver
+    class MockResizeObserver {
+      private cb: () => void
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = () => cb([], this as unknown as ResizeObserver)
+        callbacks.push(this.cb)
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal('ResizeObserver', MockResizeObserver)
+
+    try {
+      const baseItem: DynamicFeedItem = {
+        id: 'dyn-overflow-1',
+        kind: 'draw',
+        authorMid: '10001',
+        authorName: '声场实验室',
+        authorAvatarUrl: '',
+        pubTs: 1_710_000_000,
+        pubTimeLabel: '10分钟前',
+        text: '这是一段超过220字的桌面端测试文本，在宽屏卡片里实际只占四行不会溢出，但在窄屏手机下会超过六行需要折叠展开。'.repeat(5),
+        emotes: {},
+        images: [{ url: 'https://example.com/poster-portrait.jpg', width: 500, height: 1000 }],
+        video: null,
+        live: null,
+        pgc: null,
+        hasFullArticle: false,
+        title: null,
+        orig: null,
+        commentIdStr: '1001',
+        commentType: 11,
+        likeCount: 12,
+        commentCount: 3,
+        forwardCount: 1,
+        liked: false,
+      }
+
+      const wrapper = mount(DynamicFeedCard, {
+        props: { item: baseItem },
+      })
+      await nextTick()
+
+      // Single portrait image (1:2) preserves natural dimensions & aspect ratio (not forced 1:1)
+      const grid = wrapper.get('[data-testid="dynamic-image-grid"]')
+      expect(grid.classes()).toContain('is-single')
+      const img = wrapper.get('[data-testid="dynamic-image-thumb"] img')
+      expect(img.attributes('width')).toBe('500')
+      expect(img.attributes('height')).toBe('1000')
+      expect(img.attributes('style')).toContain('aspect-ratio: 0.5')
+
+      // Desktop wide layout: >220 chars fits in 4 lines -> scrollHeight === clientHeight -> NO 展开全文 no-op button
+      const textEl = wrapper.get('.dynamic-text').element as HTMLElement
+      let simulatedClientHeight = 96
+      let simulatedScrollHeight = 96
+      let simulatedClientWidth = 620
+      Object.defineProperty(textEl, 'clientHeight', { configurable: true, get: () => simulatedClientHeight })
+      Object.defineProperty(textEl, 'scrollHeight', { configurable: true, get: () => simulatedScrollHeight })
+      Object.defineProperty(textEl, 'clientWidth', { configurable: true, get: () => simulatedClientWidth })
+
+      callbacks.forEach((cb) => cb())
+      await nextTick()
+      expect(wrapper.find('.expand-text-btn').exists()).toBe(false)
+
+      // Phone 320px/390px layout: wraps to 9 lines clamped at 6 -> scrollHeight > clientHeight + 1 -> shows 展开全文
+      simulatedClientWidth = 310
+      simulatedClientHeight = 142
+      simulatedScrollHeight = 214
+      callbacks.forEach((cb) => cb())
+      await nextTick()
+
+      const expandBtn = wrapper.get('.expand-text-btn')
+      expect(expandBtn.text()).toBe('展开全文')
+      expect(wrapper.get('.dynamic-text').classes()).toContain('is-clamped')
+
+      await expandBtn.trigger('click')
+      await nextTick()
+      expect(wrapper.get('.expand-text-btn').text()).toBe('收起')
+      expect(wrapper.get('.dynamic-text').classes()).not.toContain('is-clamped')
+
+      wrapper.unmount()
+    } finally {
+      if (OriginalResizeObserver) {
+        vi.stubGlobal('ResizeObserver', OriginalResizeObserver)
+      } else {
+        vi.unstubAllGlobals()
+      }
+    }
   })
 })

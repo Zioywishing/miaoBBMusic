@@ -284,4 +284,101 @@ describe('usePullToRefresh & useInfiniteScroll', () => {
     wrapper.unmount()
     scroller.remove()
   })
+
+  it('UXB-07: ignores accidental mouse-wheel overscroll and ignores R hotkey while menus/popovers/selects are visible', async () => {
+    let now = 10_000
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+
+    const onRefresh = vi.fn(async () => undefined)
+    const scroller = document.createElement('div')
+    const tabBar = document.createElement('div')
+    tabBar.className = 'editorial-tabs'
+    scroller.appendChild(tabBar)
+    document.body.appendChild(scroller)
+    const scrollerRef = ref<HTMLElement | undefined>(scroller)
+
+    let api!: ReturnType<typeof usePullToRefresh>
+    const Harness = defineComponent({
+      setup() {
+        api = usePullToRefresh({ onRefresh })
+        return () => h('div')
+      },
+    })
+    const wrapper = mount(Harness, {
+      global: { provide: { [PAGE_SCROLLER_KEY as symbol]: scrollerRef } },
+    })
+
+    // Scroll down then back to top
+    scroller.scrollTop = 300
+    scroller.dispatchEvent(new Event('scroll'))
+    scroller.scrollTop = 0
+    scroller.dispatchEvent(new Event('scroll'))
+
+    // 2 notches at 240ms after hitting top MUST NOT trigger accidental reload
+    now += 240
+    scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, deltaMode: 0, bubbles: true }))
+    scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, deltaMode: 0, bubbles: true }))
+    await nextTick()
+    expect(onRefresh).not.toHaveBeenCalled()
+
+    // Even after settling 700ms, discrete mouse ticks (|deltaY| >= 80) MUST NOT reload
+    now += 700
+    for (let i = 0; i < 4; i++) {
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -100, deltaMode: 0, bubbles: true }))
+    }
+    await nextTick()
+    expect(onRefresh).not.toHaveBeenCalled()
+
+    // Wheel inside .editorial-tabs MUST NOT reload
+    for (let i = 0; i < 10; i++) {
+      tabBar.dispatchEvent(new WheelEvent('wheel', { deltaY: -45, deltaMode: 0, bubbles: true }))
+    }
+    await nextTick()
+    expect(onRefresh).not.toHaveBeenCalled()
+
+    // Deliberate sustained trackpad pull after settling >= 600ms (8 × -45px = 360px >= 320px) DOES refresh
+    for (let i = 0; i < 8; i++) {
+      now += 20
+      scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: -45, deltaMode: 0, bubbles: true }))
+    }
+    await nextTick()
+    await vi.waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(api.state.value).toBe('idle'))
+
+    // R hotkey MUST bail when visible [role="menu"], .ui-popover-content, or .ui-select-menu.is-open is mounted
+    const menu = document.createElement('div')
+    menu.setAttribute('role', 'menu')
+    document.body.appendChild(menu)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', cancelable: true }))
+    await nextTick()
+    expect(onRefresh).toHaveBeenCalledTimes(1)
+
+    // Hidden [role="menu"] (e.g. v-show=false mobile-more-menu) must NOT block R hotkey
+    menu.style.display = 'none'
+    menu.setAttribute('aria-hidden', 'true')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', cancelable: true }))
+    await nextTick()
+    await vi.waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(2))
+    await vi.waitFor(() => expect(api.state.value).toBe('idle'))
+    menu.remove()
+
+    const popover = document.createElement('div')
+    popover.className = 'ui-popover-content'
+    document.body.appendChild(popover)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', cancelable: true }))
+    await nextTick()
+    expect(onRefresh).toHaveBeenCalledTimes(2)
+    popover.remove()
+
+    const selectMenu = document.createElement('div')
+    selectMenu.className = 'ui-select-menu is-open'
+    document.body.appendChild(selectMenu)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', cancelable: true }))
+    await nextTick()
+    expect(onRefresh).toHaveBeenCalledTimes(2)
+    selectMenu.remove()
+
+    wrapper.unmount()
+    scroller.remove()
+  })
 })

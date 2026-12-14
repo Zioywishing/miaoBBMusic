@@ -19,6 +19,7 @@ import {
   UserPlus,
   Volume2,
   VolumeX,
+  X,
 } from '@lucide/vue'
 import DanmakuOverlay from '@/components/player/DanmakuOverlay.vue'
 import { UiButton, UiIconButton, UiSkeleton, UiSpinner } from '@/components/ui'
@@ -72,14 +73,20 @@ const emit = defineEmits<{
   goLogin: []
 }>()
 
+const NARROW_SHEET_MEDIA = '(max-width: 600px)'
+
 const videoRef = ref<HTMLVideoElement | null>(null)
 const chatListRef = ref<HTMLElement | null>(null)
 const stageRef = ref<HTMLElement | null>(null)
+const sheetRef = ref<HTMLElement | null>(null)
+const descTextRef = ref<HTMLElement | null>(null)
 const pinnedToBottom = ref(true)
 const avatarBroken = ref(false)
 const qualityMenuOpen = ref(false)
 const lineMenuOpen = ref(false)
 const descExpanded = ref(false)
+const descOverflowing = ref(false)
+const isNarrowViewport = ref(false)
 const controlsVisible = ref(true)
 const controlsFocused = ref(false)
 const stageBrightness = ref(1)
@@ -93,6 +100,9 @@ let gestureCapturedPointerId: number | null = null
 let suppressVideoClickUntil = 0
 let lastEmittedGestureVolume = -1
 const activePointers = new Set<number>()
+let windowKeydownAttached = false
+let narrowMql: MediaQueryList | null = null
+let descResizeObserver: ResizeObserver | null = null
 
 const effectiveVolume = computed(() => (props.model.muted ? 0 : Math.max(0, Math.min(1, props.model.volume))))
 const volumeFillPercent = computed(() => `${Math.round(effectiveVolume.value * 100)}%`)
@@ -333,27 +343,117 @@ function onStageFocusIn() {
   clearHideTimer()
 }
 
-function onStageFocusOut(event: FocusEvent) {
-  const nextTarget = event.relatedTarget
-  if (nextTarget instanceof Node && stageRef.value?.contains(nextTarget)) return
-  controlsFocused.value = false
+const activeMenuSheetKind = computed<'quality' | 'line' | null>(() => {
+  if (!isNarrowViewport.value) return null
+  if (qualityMenuOpen.value) return 'quality'
+  if (lineMenuOpen.value) return 'line'
+  return null
+})
+
+function hasBlockingModalOnTop(): boolean {
+  if (props.model.followedDrawer?.open) return true
+  if (typeof document === 'undefined') return false
+  return Boolean(document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]'))
+}
+
+function closeStageMenus(reschedule = true) {
   qualityMenuOpen.value = false
   lineMenuOpen.value = false
-  scheduleHide()
+  if (reschedule) scheduleHide()
+}
+
+function onStageFocusOut(event: FocusEvent) {
+  const nextTarget = event.relatedTarget
+  if (
+    nextTarget instanceof Node
+    && (stageRef.value?.contains(nextTarget) || sheetRef.value?.contains(nextTarget))
+  ) {
+    return
+  }
+  controlsFocused.value = false
+  if (activeMenuSheetKind.value !== null) {
+    return
+  }
+  closeStageMenus(true)
 }
 
 function onStageKeydown(event: KeyboardEvent) {
-  if (event.key !== 'Escape') return
+  if (event.key !== 'Escape' || event.defaultPrevented) return
   if (qualityMenuOpen.value || lineMenuOpen.value) {
+    event.preventDefault()
     event.stopPropagation()
-    qualityMenuOpen.value = false
-    lineMenuOpen.value = false
-    scheduleHide()
+    closeStageMenus(true)
     return
   }
-  if (props.model.fullscreen) {
+  if (props.model.fullscreen && !hasBlockingModalOnTop()) {
+    event.preventDefault()
     event.stopPropagation()
     emit('toggleFullscreen')
+  }
+}
+
+function onWindowKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Escape' || event.defaultPrevented) return
+  if (qualityMenuOpen.value || lineMenuOpen.value) {
+    event.preventDefault()
+    event.stopPropagation()
+    closeStageMenus(true)
+    return
+  }
+  if (!props.model.fullscreen) return
+  if (hasBlockingModalOnTop()) return
+  event.preventDefault()
+  event.stopPropagation()
+  emit('toggleFullscreen')
+}
+
+function syncWindowKeydownListener() {
+  if (typeof window === 'undefined') return
+  const shouldListen = props.model.fullscreen || qualityMenuOpen.value || lineMenuOpen.value
+  if (shouldListen && !windowKeydownAttached) {
+    window.addEventListener('keydown', onWindowKeydown)
+    windowKeydownAttached = true
+  } else if (!shouldListen && windowKeydownAttached) {
+    window.removeEventListener('keydown', onWindowKeydown)
+    windowKeydownAttached = false
+  }
+}
+
+function updateNarrowViewport() {
+  if (typeof window === 'undefined') {
+    isNarrowViewport.value = false
+    return
+  }
+  const mqlMatch = narrowMql ? narrowMql.matches : false
+  const widthMatch = Number.isFinite(window.innerWidth) && window.innerWidth > 0 && window.innerWidth <= 600
+  isNarrowViewport.value = mqlMatch || widthMatch
+}
+
+function measureDescOverflow() {
+  const text = trimmedDescription.value
+  if (!text) {
+    descOverflowing.value = false
+    return
+  }
+  if (text.includes('\n')) {
+    descOverflowing.value = true
+    return
+  }
+  const el = descTextRef.value
+  if (!el || descExpanded.value) return
+  if (el.clientHeight > 0 || el.clientWidth > 0) {
+    descOverflowing.value = el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1
+  } else {
+    descOverflowing.value = false
+  }
+}
+
+function toggleDescExpanded() {
+  descExpanded.value = !descExpanded.value
+  if (!descExpanded.value) {
+    void nextTick(() => {
+      measureDescOverflow()
+    })
   }
 }
 
@@ -416,6 +516,33 @@ watch(() => props.model.fullscreen, (isFs) => {
   }
 })
 
+watch(
+  [() => props.model.fullscreen, () => qualityMenuOpen.value, () => lineMenuOpen.value] as const,
+  () => {
+    syncWindowKeydownListener()
+  },
+  { immediate: true },
+)
+
+watch(
+  [trimmedDescription, descTextRef, () => props.model.fullscreen] as const,
+  ([, el]) => {
+    descResizeObserver?.disconnect()
+    if (el && typeof ResizeObserver !== 'undefined') {
+      if (!descResizeObserver) {
+        descResizeObserver = new ResizeObserver(() => {
+          measureDescOverflow()
+        })
+      }
+      descResizeObserver.observe(el)
+    }
+    void nextTick(() => {
+      measureDescOverflow()
+    })
+  },
+  { immediate: true },
+)
+
 watch(shouldKeepControlsVisible, (keep) => {
   if (keep) {
     clearHideTimer()
@@ -437,6 +564,20 @@ watch(
 )
 
 onMounted(() => {
+  if (typeof window !== 'undefined') {
+    if (typeof window.matchMedia === 'function') {
+      narrowMql = window.matchMedia(NARROW_SHEET_MEDIA)
+      if (typeof narrowMql.addEventListener === 'function') {
+        narrowMql.addEventListener('change', updateNarrowViewport)
+      }
+    }
+    window.addEventListener('resize', updateNarrowViewport)
+    updateNarrowViewport()
+  }
+  syncWindowKeydownListener()
+  void nextTick(() => {
+    measureDescOverflow()
+  })
   scheduleHide()
 })
 
@@ -444,6 +585,19 @@ onBeforeUnmount(() => {
   clearHideTimer()
   cancelStageGesture(true)
   activePointers.clear()
+  if (typeof window !== 'undefined') {
+    if (windowKeydownAttached) {
+      window.removeEventListener('keydown', onWindowKeydown)
+      windowKeydownAttached = false
+    }
+    window.removeEventListener('resize', updateNarrowViewport)
+  }
+  if (narrowMql && typeof narrowMql.removeEventListener === 'function') {
+    narrowMql.removeEventListener('change', updateNarrowViewport)
+  }
+  narrowMql = null
+  descResizeObserver?.disconnect()
+  descResizeObserver = null
 })
 
 function onChatScroll() {
@@ -677,7 +831,7 @@ function chooseQuality(qn: number) {
                   >
                     {{ model.currentLineLabel }}
                   </button>
-                  <div v-if="lineMenuOpen" class="quality-menu line-menu" role="menu" data-scroll-surface="y" data-testid="live-line-menu">
+                  <div v-if="lineMenuOpen && !isNarrowViewport" class="quality-menu line-menu" role="menu" data-scroll-surface="y" data-testid="live-line-menu">
                     <button
                       v-for="line in model.lines"
                       :key="line.sourceId"
@@ -704,7 +858,7 @@ function chooseQuality(qn: number) {
                   >
                     {{ currentQualityLabel() }}
                   </button>
-                  <div v-if="qualityMenuOpen" class="quality-menu" role="menu" data-scroll-surface="y">
+                  <div v-if="qualityMenuOpen && !isNarrowViewport" class="quality-menu" role="menu" data-scroll-surface="y" data-testid="live-quality-menu">
                     <button
                       v-for="opt in model.acceptQn"
                       :key="opt.qn"
@@ -739,6 +893,24 @@ function chooseQuality(qn: number) {
               <button type="button" class="stage-action-btn" @click="emit('retry')">刷新状态</button>
               <button type="button" class="stage-link-btn" @click="emit('openAnchorSpace')">前往主播空间</button>
             </div>
+          </div>
+
+          <div
+            v-if="model.fullscreen && (Boolean(model.streamError) || !model.isLive)"
+            class="stage-fs-exit-bar"
+            data-testid="live-fs-exit-bar"
+            @pointerdown.stop
+          >
+            <button
+              type="button"
+              class="stage-fs-exit-btn"
+              aria-label="退出全屏"
+              data-testid="live-fs-exit-btn"
+              @click="emit('toggleFullscreen')"
+            >
+              <Minimize class="stage-fs-exit-icon" aria-hidden="true" />
+              <span>退出全屏</span>
+            </button>
           </div>
         </div>
 
@@ -796,13 +968,14 @@ function chooseQuality(qn: number) {
           data-testid="live-room-description"
         >
           <div class="room-desc-row">
-            <p class="room-desc-text">{{ trimmedDescription }}</p>
+            <p ref="descTextRef" class="room-desc-text">{{ trimmedDescription }}</p>
             <button
+              v-if="descOverflowing || descExpanded"
               type="button"
               class="room-desc-toggle"
               :aria-expanded="descExpanded"
               data-testid="live-desc-toggle"
-              @click="descExpanded = !descExpanded"
+              @click="toggleDescExpanded"
             >
               <span>{{ descExpanded ? '收起' : '展开' }}</span>
               <ChevronUp v-if="descExpanded" class="desc-chevron" aria-hidden="true" />
@@ -842,6 +1015,7 @@ function chooseQuality(qn: number) {
           <div
             ref="chatListRef"
             class="chat-list"
+            :class="{ 'has-scroll-bottom': !pinnedToBottom && model.messages.length > 0 }"
             data-scroll-surface="y"
             data-testid="live-chat-list"
             @scroll.passive="onChatScroll"
@@ -889,14 +1063,16 @@ function chooseQuality(qn: number) {
           <form
             v-if="model.authenticated"
             class="composer-form"
-            @submit.prevent="emit('sendChat')"
+            :class="{ 'is-disabled': !model.isLive }"
+            @submit.prevent="model.isLive && emit('sendChat')"
           >
             <input
               type="text"
               class="composer-input"
               aria-label="发送直播弹幕"
-              placeholder="发一条弹幕…"
+              :placeholder="model.isLive ? '发一条弹幕…' : '主播未开播，开播后可发送弹幕'"
               maxlength="40"
+              :disabled="!model.isLive || model.sendingChat"
               :value="model.chatDraft"
               @input="emit('updateChatDraft', ($event.target as HTMLInputElement).value)"
               @keydown.stop
@@ -905,7 +1081,7 @@ function chooseQuality(qn: number) {
               type="submit"
               class="composer-send-btn"
               aria-label="发送弹幕"
-              :disabled="model.sendingChat || !model.chatDraft.trim()"
+              :disabled="!model.isLive || model.sendingChat || !model.chatDraft.trim()"
             >
               <Send class="send-icon" aria-hidden="true" />
               <span>发送</span>
@@ -934,6 +1110,79 @@ function chooseQuality(qn: number) {
       @load-more="emit('loadMoreFollowedRooms')"
       @select-room="emit('switchFollowedRoom', $event)"
     />
+
+    <Teleport to="body">
+      <div
+        v-if="activeMenuSheetKind"
+        ref="sheetRef"
+        class="live-sheet-backdrop"
+        data-testid="live-menu-sheet-backdrop"
+        @click.self="closeStageMenus(true)"
+      >
+        <div
+          class="live-sheet-panel"
+          role="dialog"
+          aria-modal="true"
+          :aria-label="activeMenuSheetKind === 'quality' ? '选择直播画质' : '选择直播线路'"
+          data-testid="live-menu-sheet"
+        >
+          <div class="live-sheet-head">
+            <span class="live-sheet-title">{{ activeMenuSheetKind === 'quality' ? '画质' : '线路' }}</span>
+            <button
+              type="button"
+              class="live-sheet-close"
+              aria-label="关闭菜单"
+              data-testid="live-menu-sheet-close"
+              @click="closeStageMenus(true)"
+            >
+              <X aria-hidden="true" />
+            </button>
+          </div>
+          <div
+            v-if="activeMenuSheetKind === 'line'"
+            class="live-sheet-list line-menu"
+            role="menu"
+            data-scroll-surface="y"
+            data-testid="live-line-menu"
+          >
+            <button
+              v-for="line in model.lines"
+              :key="line.sourceId"
+              type="button"
+              role="menuitemradio"
+              class="live-sheet-opt quality-opt"
+              :class="{ 'is-active': line.index === model.currentLineIndex }"
+              :aria-checked="line.index === model.currentLineIndex"
+              :data-testid="`live-line-opt-${line.index}`"
+              @click="chooseLine(line.index)"
+            >
+              {{ line.label }}
+            </button>
+          </div>
+          <div
+            v-else
+            class="live-sheet-list quality-menu"
+            role="menu"
+            data-scroll-surface="y"
+            data-testid="live-quality-menu"
+          >
+            <button
+              v-for="opt in model.acceptQn"
+              :key="opt.qn"
+              type="button"
+              role="menuitemradio"
+              class="live-sheet-opt quality-opt"
+              :class="{ 'is-active': opt.qn === model.currentQn }"
+              :aria-checked="opt.qn === model.currentQn"
+              :data-testid="`live-quality-opt-${opt.qn}`"
+              @click="chooseQuality(opt.qn)"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </section>
 </template>
 
@@ -1178,6 +1427,50 @@ function chooseQuality(qn: number) {
   color: #F2F3F5;
   text-align: center;
   font-size: var(--text-body, 0.875rem);
+}
+
+.stage-fs-exit-bar {
+  position: absolute;
+  top: max(0.75rem, env(safe-area-inset-top, 0px));
+  left: max(0.75rem, env(safe-area-inset-left, 0px));
+  z-index: 9;
+  display: inline-flex;
+  align-items: center;
+}
+
+.stage-fs-exit-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-height: 2.5rem;
+  padding: 0 0.95rem;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: var(--radius-pill, 999px);
+  background: rgba(22, 23, 28, 0.88);
+  color: #F2F3F5;
+  font: inherit;
+  font-size: var(--text-meta, 0.8125rem);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.38);
+  transition: background var(--motion-duration) var(--motion-easing), border-color var(--motion-duration) var(--motion-easing);
+}
+
+.stage-fs-exit-btn:hover {
+  background: rgba(34, 36, 44, 0.94);
+  border-color: rgba(255, 255, 255, 0.3);
+}
+
+.stage-fs-exit-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.stage-fs-exit-icon {
+  width: 0.95rem;
+  height: 0.95rem;
+  flex-shrink: 0;
 }
 
 .stage-auto-notice {
@@ -1550,6 +1843,101 @@ function chooseQuality(qn: number) {
   font-weight: 600;
 }
 
+.live-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 0.75rem;
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom, 0px));
+  background: rgba(0, 0, 0, 0.56);
+}
+
+.live-sheet-panel {
+  width: min(100%, 26rem);
+  max-height: min(65dvh, 24rem);
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: var(--radius-lg, 16px);
+  background: #1A1C23;
+  color: #F2F3F5;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.52);
+  overflow: clip;
+}
+
+.live-sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.625rem 0.75rem 0.625rem 1rem;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.live-sheet-title {
+  font-size: var(--text-section, 0.9375rem);
+  font-weight: 600;
+  color: #F2F3F5;
+}
+
+.live-sheet-close {
+  display: grid;
+  place-items: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  min-width: 2.25rem;
+  min-height: 2.25rem;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill, 999px);
+  background: transparent;
+  color: #B4B8C2;
+  cursor: pointer;
+}
+
+.live-sheet-close:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #F2F3F5;
+}
+
+.live-sheet-close:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.live-sheet-close svg {
+  width: 1rem;
+  height: 1rem;
+}
+
+.live-sheet-list {
+  position: static;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.25rem;
+  min-width: 0;
+  max-height: none;
+  overflow-y: auto;
+  overflow-x: clip;
+  overscroll-behavior: contain;
+  padding: 0.45rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.live-sheet-opt {
+  width: 100%;
+  min-height: 2.75rem;
+  padding: 0.5rem 0.875rem;
+  border-radius: var(--radius-sm, 10px);
+  font-size: var(--text-body, 0.875rem);
+}
+
 /* Elevated Anchor Info Strip */
 .anchor-strip {
   display: grid;
@@ -1726,6 +2114,10 @@ function chooseQuality(qn: number) {
   min-width: 0;
 }
 
+.chat-list.has-scroll-bottom {
+  padding-bottom: 2.75rem;
+}
+
 .chat-empty {
   margin: auto 0;
   text-align: center;
@@ -1754,16 +2146,18 @@ function chooseQuality(qn: number) {
 
 .scroll-bottom-btn {
   position: absolute;
-  right: 0.75rem;
-  bottom: 0.75rem;
+  right: 0.625rem;
+  bottom: 0.625rem;
+  z-index: 2;
   display: inline-flex;
   align-items: center;
-  gap: 0.3rem;
-  min-height: 2.25rem;
-  padding: 0 0.8rem;
+  gap: 0.25rem;
+  min-height: 2rem;
+  padding: 0 0.7rem;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-pill, 999px);
-  background: var(--surface-3);
+  background: var(--surface-2);
+  background: color-mix(in srgb, var(--surface-1, var(--surface)) 88%, transparent);
   color: var(--ink);
   font: inherit;
   font-size: var(--text-micro, 0.75rem);
@@ -1810,6 +2204,15 @@ function chooseQuality(qn: number) {
 
 .composer-form:focus-within {
   border-color: var(--border-strong);
+}
+
+.composer-form.is-disabled {
+  opacity: 0.72;
+}
+
+.composer-input:disabled {
+  color: var(--muted);
+  cursor: not-allowed;
 }
 
 .composer-input {
@@ -2051,12 +2454,24 @@ function chooseQuality(qn: number) {
 }
 
 @media (max-width: 999px) {
+  .live-room-page {
+    gap: 0;
+  }
+
+  .room-loading,
+  .room-error {
+    margin-top: 0.75rem;
+  }
+
   .room-topbar {
     position: sticky;
     top: 0;
     z-index: var(--z-page-chrome, 25);
     height: 2.5rem;
     min-height: 2.5rem;
+    width: calc(100% + 4rem);
+    margin-inline: -2rem;
+    padding-inline: 2rem;
     background: var(--bg-canvas, var(--surface));
     border-bottom: 1px solid var(--border-subtle);
   }
@@ -2069,26 +2484,38 @@ function chooseQuality(qn: number) {
 
   .room-layout {
     grid-template-columns: minmax(0, 1fr);
-    gap: 0.875rem;
+    gap: 0;
   }
 
-  .stage-box {
+  .live-room-page:not(.is-fullscreen) .room-stage-col {
+    display: contents;
+  }
+
+  .live-room-page:not(.is-fullscreen) .stage-box {
     position: sticky;
     top: 2.5rem;
     z-index: var(--z-sticky-media, 10);
+    width: calc(100% + 4rem);
+    margin-inline: -2rem;
     max-height: 44svh;
     border-radius: 0;
     box-shadow: none;
     border-bottom: 1px solid var(--border-subtle);
   }
 
+  .anchor-strip,
+  .room-desc-card,
+  .chat-col {
+    margin-top: 0.75rem;
+  }
+
   .chat-col {
     height: auto;
-    min-height: 18rem;
+    min-height: 16rem;
   }
 
   .chat-list {
-    max-height: 42svh;
+    max-height: max(10rem, min(42svh, calc(100dvh - 20rem)));
   }
 
   .chat-composer {
@@ -2121,17 +2548,27 @@ function chooseQuality(qn: number) {
   }
 
   .ctrl-btn,
-  .ctrl-text-btn,
   .anchor-follow-btn,
-  .scroll-bottom-btn,
   .composer-send-btn,
-  .guest-login-link {
+  .guest-login-link,
+  .stage-fs-exit-btn {
     min-height: 2.75rem;
   }
 
   .ctrl-btn {
     width: 2.75rem;
     min-width: 2.75rem;
+  }
+
+  .ctrl-text-btn {
+    min-height: 2.25rem;
+    padding: 0 0.75rem;
+    font-size: var(--text-micro, 0.75rem);
+  }
+
+  .scroll-bottom-btn {
+    min-height: 2.125rem;
+    padding: 0 0.75rem;
   }
 
   .composer-input {
@@ -2166,19 +2603,8 @@ function chooseQuality(qn: number) {
   }
 
   .ctrl-text-btn {
-    min-height: 2rem;
-    padding: 0 0.4rem;
-    font-size: 0.72rem;
-  }
-
-  .live-room-page:not(.is-fullscreen) .quality-menu,
-  .live-room-page:not(.is-fullscreen) .line-menu {
-    max-height: 5.75rem;
-  }
-
-  .live-room-page:not(.is-fullscreen) .quality-opt {
-    min-height: 1.85rem;
-    padding: 0.25rem 0.55rem;
+    min-height: 2.25rem;
+    padding: 0 0.6rem;
     font-size: 0.75rem;
   }
 }
@@ -2196,12 +2622,8 @@ function chooseQuality(qn: number) {
   }
 
   .anchor-sub {
-    column-gap: 0.65rem;
+    column-gap: 0.35rem;
     row-gap: 0.2rem;
-  }
-
-  .anchor-sub .meta-sep {
-    display: none;
   }
 }
 
@@ -2227,15 +2649,15 @@ function chooseQuality(qn: number) {
   }
 
   .ctrl-btn {
-    width: 1.875rem;
-    min-width: 1.875rem;
-    height: 1.875rem;
-    min-height: 1.875rem;
+    width: 2.25rem;
+    min-width: 2.25rem;
+    height: 2.25rem;
+    min-height: 2.25rem;
   }
 
   .ctrl-text-btn {
-    min-height: 1.875rem;
-    padding: 0 0.35rem;
+    min-height: 2.25rem;
+    padding: 0 0.5rem;
     font-size: 0.72rem;
   }
 }

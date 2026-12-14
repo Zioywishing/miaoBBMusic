@@ -41,7 +41,11 @@ const removeBack = registerBackHandler(() => {
 })
 
 onBeforeUnmount(removeBack)
-onMounted(() => page.value?.querySelector('button')?.focus({ preventScroll: true }))
+onMounted(() => {
+  if (playback.value) {
+    page.value?.focus({ preventScroll: true })
+  }
+})
 
 let revision = 0
 
@@ -115,7 +119,7 @@ watch(
         message.value = '暂时无法读取播放效果，请重试。'
       }
       await nextTick()
-      page.value?.querySelector('button')?.focus({ preventScroll: true })
+      page.value?.focus({ preventScroll: true })
     }
   },
   { immediate: true },
@@ -124,7 +128,7 @@ watch(
 
 <template>
   <component :is="playback ? 'div' : PageFrame" :ready="loaded">
-    <section ref="page" class="plugin-page" :class="{ playback }" @keydown.esc="escape">
+    <section ref="page" class="plugin-page" :class="{ playback }" tabindex="-1" @keydown.esc="escape">
       <header class="detail-header">
         <UiIconButton class="icon-button" aria-label="返回插件列表" @click="back">
           <ArrowLeft />
@@ -256,6 +260,10 @@ watch(
   display: grid;
   gap: 1.25rem;
   padding-bottom: calc(1.5rem + var(--mini-player-offset, 0px));
+}
+
+.plugin-page:focus {
+  outline: none;
 }
 
 .plugin-page.playback {

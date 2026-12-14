@@ -116,10 +116,25 @@ watch(
   { immediate: true },
 )
 
+function resetDrawerScrollTop() {
+  const host = scrollerEl.value ?? bodyAnchorRef.value?.closest<HTMLElement>('.modal-body') ?? undefined
+  if (host) {
+    host.scrollTop = 0
+  }
+}
+
 watch(
-  () => [props.model.activeTab, props.model.appliedKeyword] as const,
+  [
+    () => props.model.activeTab,
+    () => props.model.appliedKeyword,
+    () => props.model.activeTagId,
+  ] as const,
   () => {
     infinite.resetAutoFills()
+    resetDrawerScrollTop()
+    void nextTick(() => {
+      resetDrawerScrollTop()
+    })
   },
 )
 

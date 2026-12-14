@@ -13,6 +13,8 @@ import type { VideoDetailViewModel } from '@/pages/video-detail/types'
 import { SERVICES_KEY } from '@/services/context'
 import { NativeServices } from '@/services/NativeServices'
 import { useEmotesStore } from '@/stores/emotes'
+import WatchQueuePanel from '@/components/video/WatchQueuePanel.vue'
+import { usePlayerStore } from '@/stores/player'
 import { useSettingsStore } from '@/stores/settings'
 import type { CommentModel } from '@/types/comments'
 import { mockWebPipeline } from '@test/mockWebPipeline'
@@ -445,5 +447,209 @@ describe('Watch Page P0 Architecture & Explicit Scroll Surface Contract', () => 
     expect(picker.get('.emote-grid-scroll').attributes('data-scroll-surface')).toBe('y')
     expect(picker.get('.emote-pkg-bar').attributes('data-scroll-surface')).toBe('x')
     picker.unmount()
+  })
+
+  it('UXA-01/UXA-05/UXA-10: WatchQueuePanel lists flow inline without nested y scroll traps and left-align chapters', () => {
+    const panelPath = resolve(process.cwd(), 'src/components/video/WatchQueuePanel.vue')
+    const source = readFileSync(panelPath, 'utf8')
+    expect(source).not.toMatch(/data-scroll-surface="y"/)
+    expect(source).toMatch(/\.season-list,\s*\.parts-list,\s*\.chapters-list,\s*\.queue-list\s*\{[\s\S]*?max-height:\s*none;[\s\S]*?overflow-y:\s*visible;[\s\S]*?overscroll-behavior:\s*auto;/)
+    expect(source).toMatch(/\.chapter-select\s*\{[\s\S]*?justify-content:\s*flex-start;/)
+  })
+
+  it('UXA-02: auto-scrolls active Ep 20 into closest parent scroll surface on Desktop and Mobile without calling native scrollIntoView', async () => {
+    const episodes = Array.from({ length: 24 }, (_, idx) => ({
+      epId: 1000 + idx + 1,
+      aid: 2000 + idx + 1,
+      cid: 3000 + idx + 1,
+      videoId: `ep${1000 + idx + 1}`,
+      partId: String(3000 + idx + 1),
+      title: `第${idx + 1}集 章节标题`,
+      durationMs: 1_440_000,
+      coverId: '',
+      isPgc: true,
+    }))
+    const season = {
+      seasonId: 99,
+      title: '测试番剧',
+      coverId: '',
+      epCount: 24,
+      sections: [{ sectionId: 1, title: '正片', episodes }],
+    }
+
+    if (!HTMLElement.prototype.scrollIntoView) {
+      HTMLElement.prototype.scrollIntoView = vi.fn()
+    }
+    const rawScrollIntoViewSpy = vi.spyOn(HTMLElement.prototype, 'scrollIntoView').mockImplementation(() => {})
+
+    // Standalone parent scroll surface (mirrors .watch-side-scroll / .mobile-tab-panel)
+    const { pinia, services } = await createContext('/video/ep1020')
+    const outerSurface = document.createElement('div')
+    outerSurface.setAttribute('data-scroll-surface', 'y')
+    outerSurface.style.overflowY = 'auto'
+    outerSurface.style.overflowX = 'clip'
+    Object.defineProperty(outerSurface, 'clientHeight', { configurable: true, value: 360 })
+    Object.defineProperty(outerSurface, 'scrollHeight', { configurable: true, value: 1400 })
+    outerSurface.scrollTop = 0
+    document.body.appendChild(outerSurface)
+
+    const origRect = HTMLElement.prototype.getBoundingClientRect
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === outerSurface) {
+        return { top: 100, bottom: 460, left: 0, right: 360, width: 360, height: 360, x: 0, y: 100, toJSON: () => ({}) } as DOMRect
+      }
+      if (this.classList.contains('season-row') && this.classList.contains('active')) {
+        return { top: 960, bottom: 1004, left: 0, right: 340, width: 340, height: 44, x: 0, y: 960, toJSON: () => ({}) } as DOMRect
+      }
+      return origRect.call(this)
+    })
+
+    const wqp = mount(WatchQueuePanel, {
+      props: {
+        videoId: 'ep1020',
+        activePgcEpId: 1020,
+        isPgc: true,
+        parts: [{ partId: '3020', label: '第20集', durationLabel: '24:00' }],
+        season,
+      },
+      global: {
+        plugins: [pinia],
+        provide: { [SERVICES_KEY as symbol]: services },
+      },
+      attachTo: outerSurface,
+    })
+    await nextTick()
+    await flushPromises()
+
+    expect(wqp.get('.season-list').attributes('data-scroll-surface')).toBeUndefined()
+    expect(rawScrollIntoViewSpy).not.toHaveBeenCalled()
+    expect(outerSurface.scrollTop).toBeGreaterThan(500)
+    wqp.unmount()
+
+    // Mobile Watch Page: tapping 选集 tab scrolls .mobile-tab-panel to Ep 20 cleanly
+    vi.stubGlobal('matchMedia', mockMatchMedia(false))
+    const mobileCtx = await createContext('/video/ep1020')
+    const mobileWrapper = mount(VideoDetailView, {
+      props: {
+        videoId: 'ep1020',
+        status: 'ready',
+        detail: makeDetail({
+          videoId: 'ep1020',
+          season,
+          pgc: {
+            epId: 1020,
+            seasonId: 99,
+            mediaId: 9901,
+            seasonTitle: '测试番剧',
+            seasonType: 1,
+            epTitle: '第20集',
+            badge: null,
+            publishStatus: '已完结',
+            ratingScore: null,
+            following: false,
+            isPreview: false,
+            canInteract: true,
+            followStatus: null,
+            seasons: [],
+          },
+        }),
+        favoriteDialogOpen: false,
+        favoriteFolders: [],
+        alreadyFavorite: false,
+        related: [],
+        relatedStatus: 'ready',
+        activePartId: '3020',
+      },
+      global: {
+        plugins: [mobileCtx.pinia, mobileCtx.router],
+        provide: { [SERVICES_KEY as symbol]: mobileCtx.services },
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    const mobilePanel = mobileWrapper.get('[data-testid="mobile-tab-panel"]').element as HTMLElement
+    mobilePanel.style.overflowY = 'auto'
+    mobilePanel.style.overflowX = 'clip'
+    Object.defineProperty(mobilePanel, 'clientHeight', { configurable: true, value: 360 })
+    Object.defineProperty(mobilePanel, 'scrollHeight', { configurable: true, value: 1400 })
+    mobilePanel.scrollTop = 0
+
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === mobilePanel) {
+        return { top: 300, bottom: 660, left: 0, right: 390, width: 390, height: 360, x: 0, y: 300, toJSON: () => ({}) } as DOMRect
+      }
+      if (this.classList.contains('season-row') && this.classList.contains('active')) {
+        return { top: 1120, bottom: 1168, left: 0, right: 370, width: 370, height: 48, x: 0, y: 1120, toJSON: () => ({}) } as DOMRect
+      }
+      return origRect.call(this)
+    })
+
+    const queueTabBtn = mobileWrapper.findAll('[role="tab"]').find((btn) => btn.text().includes('选集'))
+    expect(queueTabBtn).toBeDefined()
+    await queueTabBtn!.trigger('click')
+    await nextTick()
+    await flushPromises()
+
+    expect(rawScrollIntoViewSpy).not.toHaveBeenCalled()
+    expect(mobilePanel.scrollTop).toBeGreaterThan(400)
+    mobileWrapper.unmount()
+  })
+
+  it('UXA-13b & UXA-14: enforces 2.75rem touch target on mobile .detail-topbar .back and sets data-media-live only when docked & playing', async () => {
+    const viewPath = resolve(process.cwd(), 'src/pages/video-detail/components/VideoDetailView.vue')
+    const source = readFileSync(viewPath, 'utf8')
+    expect(source).toMatch(/@media \(max-width: 600px\), \(pointer: coarse\) \{[\s\S]*?\.detail-topbar \.back \{[\s\S]*?min-height:\s*2\.75rem;/)
+
+    vi.stubGlobal('matchMedia', mockMatchMedia(true))
+    const { pinia, services, router } = await createContext()
+    const playerStore = usePlayerStore(pinia)
+    playerStore.replace({
+      sessionId: 'sess-1',
+      videoId: 'video-scroll-1',
+      partId: 'p1',
+      title: 'Test',
+      authorName: 'Author',
+      durationMs: 60_000,
+      positionMs: 10_000,
+      playing: true,
+      quality: 80,
+    })
+
+    const wrapper = mount(VideoDetailView, {
+      props: {
+        videoId: 'video-scroll-1',
+        status: 'ready',
+        docked: true,
+        detail: makeDetail(),
+        favoriteDialogOpen: false,
+        favoriteFolders: [],
+        alreadyFavorite: false,
+        related: [],
+        relatedStatus: 'ready',
+        activePartId: 'p1',
+      },
+      global: {
+        plugins: [pinia, router],
+        provide: { [SERVICES_KEY as symbol]: services },
+      },
+      attachTo: document.body,
+    })
+    await flushPromises()
+
+    expect(wrapper.get('.media-entry').attributes('data-media-live')).toBe('true')
+
+    // Paused -> data-media-live omitted
+    playerStore.session!.playing = false
+    await nextTick()
+    expect(wrapper.get('.media-entry').attributes('data-media-live')).toBeUndefined()
+
+    // Playing but undocked -> data-media-live omitted
+    playerStore.session!.playing = true
+    await wrapper.setProps({ docked: false })
+    await nextTick()
+    expect(wrapper.get('.media-entry').attributes('data-media-live')).toBeUndefined()
+
+    wrapper.unmount()
   })
 })

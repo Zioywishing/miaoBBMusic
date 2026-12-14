@@ -411,6 +411,10 @@ describe('Sprint 17 Pillar 1: Full Cloud History (types, server search, shadow, 
     })
     await nextTick()
 
+    // UXD-07: Manage popover MUST close immediately after toggling pause so banner & 恢复记录 CTA stay unobstructed
+    expect(wrapper.get('button[aria-label="云端历史管理"]').attributes('aria-expanded')).toBe('false')
+    expect(wrapper.find('[data-testid="cloud-history-clear-trigger"]').exists()).toBe(false)
+
     // Paused banner appears with 恢复记录 button and does NOT render a duplicate notice banner (S17-UX1-02)
     const banner = wrapper.get('[data-testid="cloud-history-shadow-banner"]')
     expect(banner.text()).toContain('已暂停记录 B 站云端观看历史')
@@ -517,5 +521,65 @@ describe('Sprint 17 Pillar 1: Full Cloud History (types, server search, shadow, 
     store.completeCloudHistory({ items: [itemA, itemLive], max: 100, viewAt: 1_710_000_100, cursorBusiness: 'live', hasMore: false }, true)
     expect(store.cloudItems).toHaveLength(2)
     expect(store.cloudCursorBusiness).toBe('live')
+  })
+
+  it('UXD-04: blocks routing Bilibili column/article items (business=article / cv*) to /video and shows calm notice', async () => {
+    const { services } = await setupAuthenticatedServices()
+    const nowSec = Math.floor(Date.now() / 1000)
+    vi.spyOn(services.history, 'cloudList').mockResolvedValueOnce({
+      max: 556677,
+      viewAt: nowSec - 60,
+      hasMore: false,
+      items: [
+        {
+          videoId: 'cv556677',
+          aid: 556677,
+          business: 'article' as unknown as CloudHistoryItem['business'],
+          kid: 'article_556677',
+          partId: null,
+          title: '音频工程混音笔记专栏',
+          authorName: '声学专栏作者',
+          authorId: '9001',
+          coverId: 'cover-article-1',
+          durationMs: 0,
+          positionMs: 0,
+          progressPercent: 0,
+          finished: false,
+          watchedAt: nowSec - 60,
+          badge: '专栏',
+        },
+      ],
+    })
+
+    const visited: string[] = []
+    const { wrapper, cloud } = mountConnectedCloudView(services, visited)
+    await cloud.actions.load()
+    await nextTick()
+
+    const articleVm = cloud.vm.value.groups[0]!.items[0]!
+    expect(articleVm.positionLabel).toBe('专栏文章')
+    expect(articleVm.progressPercent).toBe(0)
+
+    const articleTile = wrapper.get('[data-business="article"]')
+    await articleTile.get('.video-cover-btn').trigger('click')
+    await nextTick()
+
+    expect(visited).toEqual([])
+    expect(wrapper.get('[data-testid="cloud-history-notice"]').text()).toContain('专栏暂不支持在应用内直接播放')
+
+    // Direct openItem / openVideo with cv* IDs also never route to /video/cv...
+    cloud.actions.openItem({
+      key: 'article_998877',
+      videoId: 'cv998877',
+      business: 'article',
+      epId: null,
+      seasonId: null,
+      roomId: null,
+    })
+    cloud.actions.openVideo('cv112233')
+    expect(visited).toEqual([])
+    expect(cloud.vm.value.notice).toContain('专栏暂不支持在应用内直接播放')
+
+    wrapper.unmount()
   })
 })

@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, getCurrentInstance, inject, ref, watch, type ComponentPublicInstance } from 'vue'
-import { ArrowLeft, BookmarkCheck, BookmarkPlus, Folder, FolderCog, ListPlus, Lock, Play, Search, User, UserCheck, UserPlus, X } from '@lucide/vue'
+import { computed, getCurrentInstance, inject, nextTick, onBeforeUnmount, onMounted, ref, watch, type ComponentPublicInstance } from 'vue'
+import { ArrowLeft, BookmarkCheck, BookmarkPlus, ChevronDown, ChevronUp, Folder, FolderCog, ListPlus, Lock, Play, Search, User, UserCheck, UserPlus, X } from '@lucide/vue'
 import type { DynamicVideoOpenPayload } from '@/components/dynamic/DynamicFeedCard.vue'
 import DynamicFeedList, {
   DYNAMIC_COMMENT_COUNT_ADJUST_KEY,
@@ -97,9 +97,132 @@ function handleCommentCountDelta(payload: DynamicCommentCountDeltaPayload) {
   }
 }
 const brokenCovers = ref<Record<string, boolean>>({})
+const bioTextRef = ref<HTMLElement | null>(null)
+const bioExpanded = ref(false)
+const bioOverflowing = ref(false)
+const primaryTabsWrapRef = ref<HTMLElement | null>(null)
+const primaryTabsOverflowLeft = ref(false)
+const primaryTabsOverflowRight = ref(false)
+
+let bioResizeObserver: ResizeObserver | null = null
+let tabsResizeObserver: ResizeObserver | null = null
+let primaryTabsScroller: HTMLElement | null = null
+
+function measureBioOverflow() {
+  const el = bioTextRef.value
+  if (!el || bioExpanded.value) return
+  if (el.clientHeight > 0) {
+    bioOverflowing.value = el.scrollHeight > el.clientHeight + 1
+  } else {
+    bioOverflowing.value = false
+  }
+}
+
+function toggleBioExpanded() {
+  bioExpanded.value = !bioExpanded.value
+  if (!bioExpanded.value) {
+    void nextTick(() => {
+      measureBioOverflow()
+    })
+  }
+}
+
+function updatePrimaryTabsOverflow() {
+  const el = primaryTabsScroller
+  if (!el) {
+    primaryTabsOverflowLeft.value = false
+    primaryTabsOverflowRight.value = false
+    return
+  }
+  const maxScroll = el.scrollWidth - el.clientWidth
+  if (maxScroll <= 1) {
+    primaryTabsOverflowLeft.value = false
+    primaryTabsOverflowRight.value = false
+    return
+  }
+  primaryTabsOverflowLeft.value = el.scrollLeft > 1
+  primaryTabsOverflowRight.value = el.scrollLeft < maxScroll - 1
+}
+
+function detachPrimaryTabsScroller() {
+  if (primaryTabsScroller) {
+    primaryTabsScroller.removeEventListener('scroll', updatePrimaryTabsOverflow)
+    primaryTabsScroller = null
+  }
+  tabsResizeObserver?.disconnect()
+}
+
+function attachPrimaryTabsScroller() {
+  detachPrimaryTabsScroller()
+  const el = primaryTabsWrapRef.value?.querySelector<HTMLElement>('.editorial-tabs') ?? null
+  if (!el) {
+    primaryTabsOverflowLeft.value = false
+    primaryTabsOverflowRight.value = false
+    return
+  }
+  primaryTabsScroller = el
+  el.addEventListener('scroll', updatePrimaryTabsOverflow, { passive: true })
+  if (typeof ResizeObserver !== 'undefined') {
+    if (!tabsResizeObserver) {
+      tabsResizeObserver = new ResizeObserver(() => {
+        updatePrimaryTabsOverflow()
+      })
+    }
+    tabsResizeObserver.observe(el)
+  }
+  updatePrimaryTabsOverflow()
+}
 
 watch(() => props.model.profile?.avatarUrl, () => { avatarBroken.value = false })
-watch(() => props.model.mid, () => { brokenCovers.value = {} })
+watch(() => props.model.mid, () => {
+  brokenCovers.value = {}
+  bioExpanded.value = false
+})
+watch(() => props.model.profile?.sign, () => {
+  bioExpanded.value = false
+  bioOverflowing.value = false
+  void nextTick(() => {
+    measureBioOverflow()
+  })
+})
+watch(
+  [bioTextRef, () => props.model.profile?.sign] as const,
+  ([el]) => {
+    bioResizeObserver?.disconnect()
+    if (el && typeof ResizeObserver !== 'undefined') {
+      if (!bioResizeObserver) {
+        bioResizeObserver = new ResizeObserver(() => {
+          measureBioOverflow()
+        })
+      }
+      bioResizeObserver.observe(el)
+    }
+    void nextTick(() => {
+      measureBioOverflow()
+    })
+  },
+  { immediate: true },
+)
+
+onMounted(() => {
+  void nextTick(() => {
+    measureBioOverflow()
+    attachPrimaryTabsScroller()
+  })
+  if (typeof window !== 'undefined') {
+    window.addEventListener('resize', updatePrimaryTabsOverflow)
+  }
+})
+
+onBeforeUnmount(() => {
+  bioResizeObserver?.disconnect()
+  bioResizeObserver = null
+  detachPrimaryTabsScroller()
+  tabsResizeObserver = null
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('resize', updatePrimaryTabsOverflow)
+  }
+})
 
 function markCoverBroken(key: string) {
   brokenCovers.value = { ...brokenCovers.value, [key]: true }
@@ -264,7 +387,25 @@ const infinite = useInfiniteScroll({
 
           <div class="profile-info">
             <h1>{{ model.profile.name }}</h1>
-            <p v-if="model.profile.sign" class="bio">{{ model.profile.sign }}</p>
+            <div
+              v-if="model.profile.sign"
+              class="bio-wrap"
+              :class="{ 'is-expanded': bioExpanded }"
+            >
+              <p ref="bioTextRef" class="bio">{{ model.profile.sign }}</p>
+              <button
+                v-if="bioOverflowing || bioExpanded"
+                type="button"
+                class="bio-toggle"
+                :aria-expanded="bioExpanded"
+                data-testid="space-bio-toggle"
+                @click="toggleBioExpanded"
+              >
+                <span>{{ bioExpanded ? '收起' : '展开' }}</span>
+                <ChevronUp v-if="bioExpanded" class="bio-toggle-icon" aria-hidden="true" />
+                <ChevronDown v-else class="bio-toggle-icon" aria-hidden="true" />
+              </button>
+            </div>
             <p class="stats-inline" data-testid="space-stats-inline">
               <button
                 type="button"
@@ -338,7 +479,15 @@ const infinite = useInfiniteScroll({
       </template>
     </header>
 
-    <div class="space-primary-tabs-wrap" data-no-pull-refresh="true">
+    <div
+      ref="primaryTabsWrapRef"
+      class="space-primary-tabs-wrap"
+      :class="{
+        'is-overflow-left': primaryTabsOverflowLeft,
+        'is-overflow-right': primaryTabsOverflowRight,
+      }"
+      data-no-pull-refresh="true"
+    >
       <EditorialTabs
         class="space-primary-tabs"
         borderless
@@ -366,7 +515,7 @@ const infinite = useInfiniteScroll({
             class="space-search-input"
             type="search"
             aria-label="在空间内搜索投稿"
-            placeholder="搜索 TA 的投稿"
+            :placeholder="model.isSelf ? '搜索我的投稿' : '搜索 TA 的投稿'"
             :model-value="model.keyword"
             @update:model-value="emit('keywordChange', $event)"
           />
@@ -397,7 +546,7 @@ const infinite = useInfiniteScroll({
       </div>
 
       <div v-else-if="model.videosStatus === 'empty'" class="empty-state">
-        <p>{{ model.keyword ? '没有找到匹配的投稿' : '该 UP 主暂无公开投稿' }}</p>
+        <p>{{ model.keyword ? '没有找到匹配的投稿' : (model.isSelf ? '暂无公开投稿' : '该 UP 主暂无公开投稿') }}</p>
         <UiButton v-if="model.keyword" class="text-button" @click="emit('clearKeyword')">清除搜索词</UiButton>
       </div>
 
@@ -557,7 +706,7 @@ const infinite = useInfiniteScroll({
         </div>
 
         <div v-else-if="model.collectionsStatus === 'empty'" class="empty-state">
-          <p>该 UP 主暂无合集或视频列表</p>
+          <p>{{ model.isSelf ? '暂无合集或视频列表' : '该 UP 主暂无合集或视频列表' }}</p>
         </div>
 
         <template v-else>
@@ -766,7 +915,7 @@ const infinite = useInfiniteScroll({
         </div>
 
         <div v-else-if="model.favoritesStatus === 'empty' || model.favorites.length === 0" class="empty-state" data-testid="space-favorites-empty">
-          <p>该 UP 主暂无公开收藏夹</p>
+          <p>{{ model.isSelf ? '暂无公开收藏夹' : '该 UP 主暂无公开收藏夹' }}</p>
         </div>
 
         <template v-else>
@@ -846,7 +995,7 @@ const infinite = useInfiniteScroll({
           :loading-more="model.dynamicsLoadingMore"
           :has-more="model.dynamicsHasMore"
           :error="model.dynamicsError"
-          empty-text="该 UP 主暂无公开动态"
+          :empty-text="model.isSelf ? '暂无公开动态' : '该 UP 主暂无公开动态'"
           :liking-ids="model.likingDynamicIds"
           @open-video="emit('openDynamicVideo', $event)"
           @open-video-id="emit('openVideo', $event)"
@@ -983,7 +1132,7 @@ const infinite = useInfiniteScroll({
   border: 1px solid var(--border-subtle, var(--line));
   box-shadow: var(--shadow-sm);
 }
-.profile-main { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 1.25rem; }
+.profile-main { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: 1.25rem; }
 .profile-main.is-self { grid-template-columns: auto minmax(0, 1fr); }
 .avatar-wrap {
   width: 4rem;
@@ -1000,7 +1149,58 @@ const infinite = useInfiniteScroll({
 .avatar-fallback { color: var(--muted); display: grid; place-items: center; }
 .profile-info { display: grid; gap: .3rem; min-width: 0; }
 .profile-info h1 { font-size: 1.25rem; font-weight: 650; letter-spacing: -.02em; line-height: 1.3; }
-.bio { font-size: .84rem; color: var(--muted); line-height: 1.55; overflow-wrap: anywhere; }
+.bio-wrap {
+  display: grid;
+  gap: .25rem;
+  min-width: 0;
+}
+.bio {
+  margin: 0;
+  font-size: .84rem;
+  color: var(--muted);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.bio-wrap.is-expanded .bio {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
+  white-space: pre-wrap;
+}
+.bio-toggle {
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  gap: .18rem;
+  min-height: 1.75rem;
+  padding: .1rem .4rem;
+  margin-left: -.4rem;
+  border: 0;
+  border-radius: var(--radius-pill, 999px);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: var(--text-micro, .75rem);
+  font-weight: 500;
+  cursor: pointer;
+  transition: color var(--motion-duration) var(--motion-easing), background var(--motion-duration) var(--motion-easing);
+}
+.bio-toggle:hover {
+  background: var(--surface-hover, var(--soft));
+  color: var(--ink);
+}
+.bio-toggle:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.bio-toggle-icon {
+  width: .85rem;
+  height: .85rem;
+}
 .stats-inline { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; margin: .1rem 0 0; font-size: .8rem; color: var(--muted-2, var(--muted)); font-variant-numeric: tabular-nums; }
 .stat-trigger {
   position: relative;
@@ -1069,10 +1269,19 @@ const infinite = useInfiniteScroll({
     inset: -.5rem 0;
   }
 }
+@media (max-width: 480px) {
+  .stats-inline {
+    column-gap: .5rem;
+    row-gap: .25rem;
+  }
+  .stat-trigger::after {
+    inset: -.25rem 0;
+  }
+}
 @media (max-width: 420px) {
   .stats-inline {
-    column-gap: .75rem;
-    row-gap: .75rem;
+    column-gap: .65rem;
+    row-gap: .25rem;
   }
   .stat-dot {
     display: none;
@@ -1141,6 +1350,18 @@ const infinite = useInfiniteScroll({
 .space-primary-tabs { min-width: 0; }
 .space-primary-tabs-wrap :deep(.editorial-tabs) {
   overscroll-behavior-x: contain;
+}
+.space-primary-tabs-wrap.is-overflow-right :deep(.editorial-tabs.is-pill) {
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.25rem), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.25rem), transparent 100%);
+}
+.space-primary-tabs-wrap.is-overflow-left :deep(.editorial-tabs.is-pill) {
+  -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 1.25rem, #000 100%);
+  mask-image: linear-gradient(to right, transparent 0%, #000 1.25rem, #000 100%);
+}
+.space-primary-tabs-wrap.is-overflow-left.is-overflow-right :deep(.editorial-tabs.is-pill) {
+  -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 1.125rem, #000 calc(100% - 1.125rem), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0%, #000 1.125rem, #000 calc(100% - 1.125rem), transparent 100%);
 }
 .space-collection-login-btn {
   margin-top: .4rem;
@@ -1633,17 +1854,24 @@ const infinite = useInfiniteScroll({
 @media (max-width: 380px) {
   .space-primary-tabs-wrap :deep(.editorial-tabs.is-pill) {
     gap: .2rem;
-    padding-right: 1.5rem;
-    -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.5rem), transparent 100%);
-    mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.5rem), transparent 100%);
+    padding-right: .25rem;
   }
   .space-primary-tabs-wrap :deep(.editorial-tabs.is-pill .editorial-tab) {
-    padding: 0 .6rem;
+    padding: 0 .55rem;
     font-size: .8rem;
     min-height: 2.75rem;
   }
 }
 @media (max-width: 360px) {
+  .space-primary-tabs-wrap :deep(.editorial-tabs.is-pill) {
+    gap: .15rem;
+    padding-right: .25rem;
+  }
+  .space-primary-tabs-wrap :deep(.editorial-tabs.is-pill .editorial-tab) {
+    padding: 0 .5rem;
+    font-size: .78rem;
+    min-height: 2.75rem;
+  }
   .space-fav-card {
     grid-template-columns: 6.5rem minmax(0, 1fr);
     gap: .65rem;

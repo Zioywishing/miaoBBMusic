@@ -42,6 +42,7 @@ const isVisible = computed(() => props.open && validImages.value.length > 0)
 const dialogRef = ref<HTMLDialogElement | null>(null)
 const currentIndex = ref(0)
 const zoomed = ref(false)
+const isDragging = ref(false)
 const pan = ref({ x: 0, y: 0 })
 const swipeX = ref(0)
 
@@ -86,6 +87,7 @@ function prefersReducedMotion(): boolean {
 function resetGesture() {
   pointerId = null
   gestureAxis = 'none'
+  isDragging.value = false
   swipeX.value = 0
 }
 
@@ -108,12 +110,15 @@ function clampIndex(idx: number): number {
 
 function restoreReturnFocus() {
   const el = capturedReturnEl
-  capturedReturnEl = null
-  if (el && el.isConnected) {
-    void nextTick(() => {
-      el.focus()
-    })
+  if (!el || !el.isConnected) {
+    capturedReturnEl = null
+    return
   }
+  if (dialogRef.value?.isConnected && dialogRef.value.open) {
+    return
+  }
+  capturedReturnEl = null
+  el.focus({ preventScroll: true })
 }
 
 function openDialogElement() {
@@ -147,16 +152,25 @@ function closeDialogElement() {
 function requestClose(restoreFocus = true) {
   if (!isVisible.value && !keyListenerAttached) return
   detachKeyListener()
+  resetGesture()
+  if (!restoreFocus) {
+    capturedReturnEl = null
+  }
+  emit('close')
+  if (restoreFocus) {
+    void nextTick(() => {
+      restoreReturnFocus()
+    })
+  }
+}
+
+function onAfterLeave() {
+  if (isVisible.value) return
   closeDialogElement()
   zoomed.value = false
   pan.value = { x: 0, y: 0 }
   resetGesture()
-  if (restoreFocus) {
-    restoreReturnFocus()
-  } else {
-    capturedReturnEl = null
-  }
-  emit('close')
+  restoreReturnFocus()
 }
 
 function step(delta: -1 | 1) {
@@ -209,6 +223,30 @@ function onBackdropClick() {
   requestClose(true)
 }
 
+function captureStagePointer(event: PointerEvent) {
+  const stage = event.currentTarget as HTMLElement | null
+  if (stage && typeof stage.setPointerCapture === 'function') {
+    try {
+      stage.setPointerCapture(event.pointerId)
+    } catch {
+      // Ignore synthetic/test pointer events without an active pointer
+    }
+  }
+}
+
+function releaseStagePointer(event: PointerEvent) {
+  const stage = event.currentTarget as HTMLElement | null
+  if (stage && typeof stage.releasePointerCapture === 'function') {
+    try {
+      if (typeof stage.hasPointerCapture !== 'function' || stage.hasPointerCapture(event.pointerId)) {
+        stage.releasePointerCapture(event.pointerId)
+      }
+    } catch {
+      // Ignore release errors when capture is no longer active
+    }
+  }
+}
+
 function onStagePointerDown(event: PointerEvent) {
   if (!isVisible.value) return
   if (event.pointerType === 'mouse' && event.button !== 0) return
@@ -219,7 +257,9 @@ function onStagePointerDown(event: PointerEvent) {
     panOriginX = pan.value.x
     panOriginY = pan.value.y
     gestureAxis = 'pan'
+    isDragging.value = true
     suppressBackdropClick = false
+    captureStagePointer(event)
     return
   }
   if (!isMulti.value) return
@@ -234,8 +274,10 @@ function onStagePointerDown(event: PointerEvent) {
   startX = event.clientX
   startY = event.clientY
   gestureAxis = 'none'
+  isDragging.value = false
   suppressBackdropClick = false
   swipeX.value = 0
+  captureStagePointer(event)
 }
 
 function onStagePointerMove(event: PointerEvent) {
@@ -254,6 +296,7 @@ function onStagePointerMove(event: PointerEvent) {
     if (Math.hypot(dx, dy) < LIGHTBOX_SWIPE_LOCK_PX) return
     if (Math.abs(dx) > Math.abs(dy) * LIGHTBOX_SWIPE_RATIO) {
       gestureAxis = 'x'
+      isDragging.value = true
       suppressBackdropClick = true
     } else {
       gestureAxis = 'y'
@@ -266,6 +309,7 @@ function onStagePointerMove(event: PointerEvent) {
 
 function onStagePointerUp(event: PointerEvent) {
   if (pointerId === null || event.pointerId !== pointerId) return
+  releaseStagePointer(event)
   const dx = event.clientX - startX
   const dy = event.clientY - startY
   const mode = gestureAxis
@@ -279,6 +323,7 @@ function onStagePointerUp(event: PointerEvent) {
 
 function onStagePointerCancel(event: PointerEvent) {
   if (pointerId === null || event.pointerId !== pointerId) return
+  releaseStagePointer(event)
   resetGesture()
 }
 
@@ -302,8 +347,6 @@ watch(
       }
     } else if (wasOpen) {
       detachKeyListener()
-      zoomed.value = false
-      pan.value = { x: 0, y: 0 }
       resetGesture()
     }
   },
@@ -329,8 +372,6 @@ watch(
   ([visible, el]) => {
     if (visible && el) {
       openDialogElement()
-    } else if (!visible) {
-      closeDialogElement()
     }
   },
   { immediate: true, flush: 'post' },
@@ -345,7 +386,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <Transition name="dialog-motion">
+  <Transition name="dialog-motion" @after-leave="onAfterLeave">
     <dialog
       v-if="isVisible"
       ref="dialogRef"
@@ -390,7 +431,7 @@ onBeforeUnmount(() => {
 
       <div
         class="lightbox-stage"
-        :class="{ 'is-zoomed': zoomed }"
+        :class="{ 'is-zoomed': zoomed, 'is-dragging': isDragging }"
         data-testid="lightbox-stage"
         @pointerdown="onStagePointerDown"
         @pointermove="onStagePointerMove"
@@ -413,7 +454,7 @@ onBeforeUnmount(() => {
           :src="currentSrc"
           :alt="imageAlt"
           class="lightbox-image"
-          :class="{ 'is-zoomed': zoomed }"
+          :class="{ 'is-zoomed': zoomed, 'is-dragging': isDragging }"
           :style="imageStyle"
           draggable="false"
           @click.stop
@@ -555,10 +596,6 @@ dialog.gallery-lightbox::backdrop {
   cursor: grab;
 }
 
-.lightbox-stage.is-zoomed:active {
-  cursor: grabbing;
-}
-
 .lightbox-image {
   display: block;
   max-width: min(94vw, 68rem);
@@ -569,8 +606,19 @@ dialog.gallery-lightbox::backdrop {
   transition: transform var(--motion-duration, 160ms) var(--motion-easing, ease);
 }
 
+.lightbox-image.is-dragging {
+  transition: none;
+}
+
 .lightbox-image.is-zoomed {
-  cursor: zoom-out;
+  cursor: grab;
+}
+
+.lightbox-stage.is-zoomed.is-dragging,
+.lightbox-stage.is-zoomed:active,
+.lightbox-image.is-zoomed.is-dragging,
+.lightbox-image.is-zoomed:active {
+  cursor: grabbing;
 }
 
 .lightbox-nav-btn {

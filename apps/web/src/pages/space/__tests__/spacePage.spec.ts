@@ -2,7 +2,7 @@ import { mockWebPipeline } from '@test/mockWebPipeline'
 import { MockNativeTransport } from '@test/MockNativeTransport'
 import { mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { ref } from 'vue'
+import { nextTick, ref } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
 import SpacePageView from '@/pages/space/components/SpacePageView.vue'
@@ -163,5 +163,72 @@ describe('SpacePage', () => {
     expect(wrapper.text()).toContain('登录后查看该 UP 主全部投稿')
     expect(wrapper.text()).toContain('去登录')
     expect(wrapper.text()).toContain('重试')
+  })
+
+  it('clamps overflowing bio with real overflow toggle, toggles dynamic tab fade masks, and uses concise self-space empty copy (UXC-08/13b/14a)', async () => {
+    const services = await setup()
+    vi.spyOn(services.space, 'videos').mockResolvedValue({ mid: '10001', items: [], total: 0, page: 1, pageSize: 20, hasMore: false })
+
+    // Own space (mid 10001 matches mock authenticated user)
+    const selfPage = useSpacePage(services, '10001', () => undefined)
+    await selfPage.actions.load()
+
+    const wrapper = mount(SpacePageView, {
+      props: {
+        model: { ...selfPage.vm.value, isSelf: true },
+        loadMoreTrigger: () => undefined,
+      },
+      attachTo: document.body,
+    })
+    await nextTick()
+
+    // UXC-14a: own-space empty copy says 暂无公开投稿 (never 该 UP 主暂无公开投稿)
+    expect(wrapper.get('.empty-state').text()).toBe('暂无公开投稿')
+
+    // Other-space empty copy retains 该 UP 主暂无公开投稿
+    await wrapper.setProps({ model: { ...selfPage.vm.value, isSelf: false } })
+    await nextTick()
+    expect(wrapper.get('.empty-state').text()).toBe('该 UP 主暂无公开投稿')
+
+    // UXC-08: non-overflowing bio renders NO toggle; overflowing bio renders 展开/收起 toggle
+    expect(wrapper.find('[data-testid="space-bio-toggle"]').exists()).toBe(false)
+    const bioEl = wrapper.get('.bio').element as HTMLElement
+    Object.defineProperty(bioEl, 'clientHeight', { configurable: true, value: 60 })
+    Object.defineProperty(bioEl, 'scrollHeight', { configurable: true, value: 120 })
+    await wrapper.setProps({
+      model: {
+        ...selfPage.vm.value,
+        profile: { ...selfPage.vm.value.profile!, sign: '很长的个人简介文案，用于测试三行截断后的展开与收起交互体验。' },
+      },
+    })
+    await nextTick()
+    await nextTick()
+
+    const bioToggle = wrapper.get('[data-testid="space-bio-toggle"]')
+    expect(bioToggle.attributes('aria-expanded')).toBe('false')
+    expect(bioToggle.text()).toContain('展开')
+    await bioToggle.trigger('click')
+    expect(bioToggle.attributes('aria-expanded')).toBe('true')
+    expect(bioToggle.text()).toContain('收起')
+    expect(wrapper.get('.bio-wrap').classes()).toContain('is-expanded')
+
+    // UXC-13b: primary tabs wrap dynamically toggles overflow fade classes
+    const tabsWrap = wrapper.get('.space-primary-tabs-wrap')
+    const tabsEl = tabsWrap.get('.editorial-tabs').element as HTMLElement
+    Object.defineProperty(tabsEl, 'clientWidth', { configurable: true, value: 260 })
+    Object.defineProperty(tabsEl, 'scrollWidth', { configurable: true, value: 340 })
+    tabsEl.scrollLeft = 0
+    tabsEl.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(tabsWrap.classes()).not.toContain('is-overflow-left')
+    expect(tabsWrap.classes()).toContain('is-overflow-right')
+
+    tabsEl.scrollLeft = 80
+    tabsEl.dispatchEvent(new Event('scroll'))
+    await nextTick()
+    expect(tabsWrap.classes()).toContain('is-overflow-left')
+    expect(tabsWrap.classes()).not.toContain('is-overflow-right')
+
+    wrapper.unmount()
   })
 })

@@ -3,6 +3,7 @@ import { mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
+import liveRoomViewSource from '@/pages/live/components/LiveRoomView.vue?raw'
 import LiveRoomView from '@/pages/live/components/LiveRoomView.vue'
 import { formatLiveUptime, useLiveRoomPage } from '@/pages/live/hooks/useLiveRoomPage'
 import {
@@ -686,5 +687,191 @@ describe('Sprint 19 Pillar 1: Live Room Multi-CDN, Real Follow, Uptime, Gestures
     await room2.actions.load()
     expect(playInfoSpy).toHaveBeenLastCalledWith(7_734_200, 400)
     room2.actions.cleanup()
+  })
+
+  it('keeps fullscreen exit button clickable over streamError/offline overlays and exits on window Escape unless blocked by modal (UXC-01)', async () => {
+    const { services } = await setup()
+    const room = useLiveRoomPage(services, 21452505, () => undefined, {
+      webSocketCtor: FakeLiveSocket as unknown as LiveDanmakuClientOptions['webSocketCtor'],
+    })
+    await room.actions.load()
+    room.actions.toggleFullscreen()
+
+    const toggleSpy = vi.fn()
+    const wrapper = mount(LiveRoomView, {
+      props: {
+        model: { ...room.vm.value, fullscreen: true, isLive: true, streamError: '直播流暂时中断' },
+        attachVideo: () => undefined,
+        onToggleFullscreen: toggleSpy,
+      },
+      attachTo: document.body,
+    })
+    await nextTick()
+
+    // Stream error overlay while fullscreen -> always renders clickable 退出全屏 button
+    const fsExitBtn = wrapper.get('[data-testid="live-fs-exit-btn"]')
+    expect(fsExitBtn.attributes('aria-label')).toBe('退出全屏')
+    await fsExitBtn.trigger('click')
+    expect(toggleSpy).toHaveBeenCalledTimes(1)
+
+    // Window-level Escape exits fullscreen even when focus is on document.body (outside .stage-box)
+    document.body.focus()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    expect(toggleSpy).toHaveBeenCalledTimes(2)
+
+    // When a modal dialog is open on top, window Escape does NOT exit fullscreen
+    const topDialog = document.createElement('dialog')
+    topDialog.setAttribute('open', '')
+    document.body.appendChild(topDialog)
+    try {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      expect(toggleSpy).toHaveBeenCalledTimes(2)
+    } finally {
+      topDialog.remove()
+    }
+
+    // Offline overlay while fullscreen ALSO renders clickable 退出全屏 button
+    await wrapper.setProps({
+      model: { ...room.vm.value, fullscreen: true, isLive: false, streamError: '' },
+    })
+    await nextTick()
+    expect(wrapper.find('[data-testid="live-offline-stage"]').exists()).toBe(true)
+    const offlineExitBtn = wrapper.get('[data-testid="live-fs-exit-btn"]')
+    await offlineExitBtn.trigger('click')
+    expect(toggleSpy).toHaveBeenCalledTimes(3)
+
+    wrapper.unmount()
+    // After unmount, window Escape listener is cleaned up
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    expect(toggleSpy).toHaveBeenCalledTimes(3)
+    room.actions.cleanup()
+  })
+
+  it('teleports quality/line menus to body bottom sheet on narrow screens (<=600px) and dismisses cleanly (UXC-07)', async () => {
+    const { services } = await setup()
+    const room = useLiveRoomPage(services, 21452505, () => undefined, {
+      webSocketCtor: FakeLiveSocket as unknown as LiveDanmakuClientOptions['webSocketCtor'],
+    })
+    await room.actions.load()
+
+    const prevInnerWidth = window.innerWidth
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 375 })
+    const selectQualitySpy = vi.fn()
+    const switchLineSpy = vi.fn()
+    const wrapper = mount(LiveRoomView, {
+      props: {
+        model: room.vm.value,
+        attachVideo: () => undefined,
+        onSelectQuality: selectQualitySpy,
+        onSwitchLine: switchLineSpy,
+      },
+      attachTo: document.body,
+    })
+    await nextTick()
+
+    try {
+      await wrapper.get('button[aria-label="直播画质"]').trigger('click')
+      await nextTick()
+
+      const sheet = document.body.querySelector('[data-testid="live-menu-sheet"]')
+      expect(sheet).not.toBeNull()
+      const qualityMenu = document.body.querySelector('[data-testid="live-quality-menu"]')
+      expect(qualityMenu?.getAttribute('data-scroll-surface')).toBe('y')
+      expect(qualityMenu?.querySelectorAll('[role="menuitemradio"]').length).toBe(room.vm.value.acceptQn.length)
+
+      // Escape dismisses teleported sheet
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      await nextTick()
+      expect(document.body.querySelector('[data-testid="live-menu-sheet"]')).toBeNull()
+
+      // Open line sheet -> select line option -> emits switchLine and closes sheet
+      await wrapper.get('[data-testid="live-line-btn"]').trigger('click')
+      await nextTick()
+      const lineOpt1 = document.body.querySelector('[data-testid="live-line-opt-1"]') as HTMLButtonElement | null
+      expect(lineOpt1).not.toBeNull()
+      lineOpt1?.click()
+      await nextTick()
+      expect(switchLineSpy).toHaveBeenCalledWith(1)
+      expect(document.body.querySelector('[data-testid="live-menu-sheet"]')).toBeNull()
+
+      // Backdrop click dismisses sheet
+      await wrapper.get('button[aria-label="直播画质"]').trigger('click')
+      await nextTick()
+      const backdrop = document.body.querySelector('[data-testid="live-menu-sheet-backdrop"]') as HTMLElement | null
+      backdrop?.click()
+      await nextTick()
+      expect(document.body.querySelector('[data-testid="live-menu-sheet"]')).toBeNull()
+    } finally {
+      wrapper.unmount()
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: prevInnerWidth })
+      room.actions.cleanup()
+    }
+  })
+
+  it('hides description toggle unless overflowing, disables offline chat composer, and enforces sticky/responsive CSS redlines (UXC-03/11/12/14b)', async () => {
+    const { services } = await setup()
+    vi.spyOn(services.live, 'roomDetail').mockResolvedValueOnce({
+      roomId: 21452505,
+      shortId: 0,
+      uid: '10001',
+      title: '短简介测试',
+      uname: '音乐现场',
+      avatarUrl: '',
+      coverUrl: '',
+      keyframeUrl: null,
+      areaName: '音乐',
+      online: 100,
+      liveStatus: 0,
+      description: '单行简短简介',
+      liveStartTs: null,
+      following: false,
+    })
+
+    const room = useLiveRoomPage(services, 21452505, () => undefined, {
+      webSocketCtor: FakeLiveSocket as unknown as LiveDanmakuClientOptions['webSocketCtor'],
+    })
+    await room.actions.load()
+
+    const wrapper = mount(LiveRoomView, {
+      props: { model: room.vm.value, attachVideo: () => undefined },
+      attachTo: document.body,
+    })
+    await nextTick()
+
+    // Non-overflowing single-line description -> no 展开 button
+    expect(wrapper.find('[data-testid="live-room-description"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="live-desc-toggle"]').exists()).toBe(false)
+
+    // Offline room disables composer input & send button with clear placeholder
+    const input = wrapper.get('.composer-input').element as HTMLInputElement
+    const sendBtn = wrapper.get('.composer-send-btn').element as HTMLButtonElement
+    expect(input.disabled).toBe(true)
+    expect(input.placeholder).toBe('主播未开播，开播后可发送弹幕')
+    expect(sendBtn.disabled).toBe(true)
+
+    // Overflowing single-line description shows toggle
+    const descEl = wrapper.get('.room-desc-text').element as HTMLElement
+    Object.defineProperty(descEl, 'clientHeight', { configurable: true, value: 20 })
+    Object.defineProperty(descEl, 'scrollHeight', { configurable: true, value: 44 })
+    await wrapper.setProps({
+      model: {
+        ...room.vm.value,
+        detail: { ...room.vm.value.detail!, description: '这是一段非常长需要被截断为单行并展示展开按钮的直播间简介文案' },
+      },
+    })
+    await nextTick()
+    await nextTick()
+    expect(wrapper.find('[data-testid="live-desc-toggle"]').exists()).toBe(true)
+
+    // Static CSS redlines for UXC-03, UXC-14b, and architecture rules
+    expect(liveRoomViewSource).toContain('.live-room-page:not(.is-fullscreen) .room-stage-col')
+    expect(liveRoomViewSource).toContain('display: contents;')
+    expect(liveRoomViewSource).toContain('width: calc(100% + 4rem);')
+    expect(liveRoomViewSource).not.toMatch(/\.anchor-sub\s+\.meta-sep\s*\{\s*display:\s*none/)
+    expect(liveRoomViewSource).not.toMatch(/backdrop-filter/i)
+    expect(liveRoomViewSource).not.toMatch(/box-sizing|boxSizing/)
+
+    wrapper.unmount()
+    room.actions.cleanup()
   })
 })

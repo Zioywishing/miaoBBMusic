@@ -3,6 +3,7 @@ import { MockNativeTransport } from '@test/MockNativeTransport'
 import { mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { nextTick } from 'vue'
 import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
 import FollowingPageView from '@/pages/following/components/FollowingPageView.vue'
 import { useFollowingPage } from '@/pages/following/hooks/useFollowingPage'
@@ -219,5 +220,70 @@ describe('FollowingPage', () => {
     await upTabs[1]!.trigger('click')
     expect(readyWrapper.emitted('selectUp')?.[0]).toEqual(['10001'])
     readyWrapper.unmount()
+  })
+
+  it('toggles .up-strip has-left-fade / has-right-fade dynamically from actual horizontal overflow (UXB-15a)', async () => {
+    const wrapper = mount(FollowingPageView, {
+      global: { plugins: [createPinia()] },
+      props: {
+        model: {
+          loggedIn: true,
+          ups: [
+            { mid: '10001', name: '音乐现场', avatarUrl: '', initial: '音', hasUpdate: true },
+            { mid: '10002', name: '城市留声机', avatarUrl: '', initial: '城', hasUpdate: false },
+            { mid: '10003', name: '独立声场', avatarUrl: '', initial: '独', hasUpdate: false },
+          ],
+          selectedMid: null,
+          selectedUpName: '',
+          feedType: 'all',
+          status: 'ready',
+          videos: [],
+          dynamics: [],
+          hasMore: false,
+          refreshing: false,
+          loadingMore: false,
+          errorMessage: null,
+          loadMoreError: null,
+          likingIds: new Set<string>(),
+          likeFeedback: '',
+        },
+      },
+    })
+
+    const strip = wrapper.get('.up-strip')
+    const el = strip.element as HTMLElement
+
+    // 1. Non-overflowing -> neither fade class applied
+    Object.defineProperty(el, 'clientWidth', { configurable: true, value: 400 })
+    Object.defineProperty(el, 'scrollWidth', { configurable: true, value: 320 })
+    el.scrollLeft = 0
+    await strip.trigger('scroll')
+    await nextTick()
+    expect(strip.classes()).not.toContain('has-left-fade')
+    expect(strip.classes()).not.toContain('has-right-fade')
+
+    // 2. Overflowing at left edge -> right fade only
+    Object.defineProperty(el, 'scrollWidth', { configurable: true, value: 640 })
+    el.scrollLeft = 0
+    await strip.trigger('scroll')
+    await nextTick()
+    expect(strip.classes()).not.toContain('has-left-fade')
+    expect(strip.classes()).toContain('has-right-fade')
+
+    // 3. Scrolled to middle -> both fades
+    el.scrollLeft = 100
+    await strip.trigger('scroll')
+    await nextTick()
+    expect(strip.classes()).toContain('has-left-fade')
+    expect(strip.classes()).toContain('has-right-fade')
+
+    // 4. Scrolled to right end -> left fade only (rightmost avatar sharp)
+    el.scrollLeft = 240
+    await strip.trigger('scroll')
+    await nextTick()
+    expect(strip.classes()).toContain('has-left-fade')
+    expect(strip.classes()).not.toContain('has-right-fade')
+
+    wrapper.unmount()
   })
 })

@@ -518,6 +518,7 @@ function formatRelativeTime(ctime: number): string {
               ref="replyEmojiPopoverRef"
               label="选择回复表情"
               align="left"
+              :collision-anchor="replyFormRef"
               class="reply-emoji-popover"
               data-testid="reply-emoji-popover"
             >
