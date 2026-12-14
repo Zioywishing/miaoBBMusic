@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import { ArrowRight, ArrowUpRight, Clock, Flame, Link2, RotateCcw, Search, Tv, X } from '@lucide/vue'
 import VideoTile from '@/components/media/VideoTile.vue'
 import { EditorialTabs, UiButton, UiIconButton, UiSkeleton, UiSpinner, UiTextField } from '@/components/ui'
@@ -10,6 +10,7 @@ import SearchUserCard from '@/pages/search/components/SearchUserCard.vue'
 import type { SearchPageViewModel } from '@/pages/search/types'
 import { SEARCH_VIDEO_TIDS, type SearchDuration, type SearchOrder, type SearchPubtimeRange, type SearchTab, type SearchTid, type SearchUserOrder, type SearchUserType } from '@/types/app'
 import { parseBilibiliLiveInput, parseBilibiliShortLinkInput } from '@/utils/bilibiliUrl'
+import { scrollElementWithinContainer } from '@/utils/scrollSurface'
 
 const SEARCH_TABS = [
   { value: 'video', label: '视频' },
@@ -111,23 +112,80 @@ const userTypeOptions = computed<ReadonlyArray<{ value: SearchUserType; label: s
     : BASE_USER_TYPE_OPTIONS,
 )
 
+type FilterRailKey = 'sort' | 'duration' | 'pubtime' | 'tid' | 'userOrder' | 'userType'
+const ALL_RAIL_KEYS: ReadonlyArray<FilterRailKey> = ['sort', 'duration', 'pubtime', 'tid', 'userOrder', 'userType']
+
 const RAIL_FADE_GUARD_PX = 24
+const suggestPanelRef = ref<HTMLElement | null>(null)
+const sortRailRef = ref<HTMLElement | null>(null)
+const durationRailRef = ref<HTMLElement | null>(null)
 const pubtimeRailRef = ref<HTMLElement | null>(null)
+const tidRailRef = ref<HTMLElement | null>(null)
 const userOrderRailRef = ref<HTMLElement | null>(null)
 const userTypeRailRef = ref<HTMLElement | null>(null)
 
-function scrollActiveRailPillIntoView(rail: HTMLElement | null, isDefault: boolean) {
-  if (!rail) return
+const railFades = reactive<Record<FilterRailKey, { left: boolean; right: boolean }>>({
+  sort: { left: false, right: false },
+  duration: { left: false, right: false },
+  pubtime: { left: false, right: false },
+  tid: { left: false, right: false },
+  userOrder: { left: false, right: false },
+  userType: { left: false, right: false },
+})
+
+function getRailElement(key: FilterRailKey): HTMLElement | null {
+  switch (key) {
+    case 'sort': return sortRailRef.value
+    case 'duration': return durationRailRef.value
+    case 'pubtime': return pubtimeRailRef.value
+    case 'tid': return tidRailRef.value
+    case 'userOrder': return userOrderRailRef.value
+    case 'userType': return userTypeRailRef.value
+  }
+}
+
+function updateRailFade(key: FilterRailKey) {
+  const rail = getRailElement(key)
+  const fade = railFades[key]
+  if (!rail) {
+    fade.left = false
+    fade.right = false
+    return
+  }
+  const hasLeft = rail.scrollLeft > 1
+  const hasRight = rail.scrollLeft + rail.clientWidth < rail.scrollWidth - 1
+  if (fade.left !== hasLeft) fade.left = hasLeft
+  if (fade.right !== hasRight) fade.right = hasRight
+}
+
+function updateAllRailFades() {
+  for (const key of ALL_RAIL_KEYS) {
+    updateRailFade(key)
+  }
+}
+
+function scrollActiveRailPillIntoView(rail: HTMLElement | null, isDefault: boolean, key?: FilterRailKey) {
+  if (!rail) {
+    if (key) updateRailFade(key)
+    return
+  }
   if (isDefault) {
     if (rail.scrollLeft > 0) {
       rail.scrollLeft = 0
     }
+    if (key) updateRailFade(key)
     return
   }
   const activePill = rail.querySelector<HTMLElement>('.filter-pill.active')
-  if (!activePill) return
+  if (!activePill) {
+    if (key) updateRailFade(key)
+    return
+  }
   const maxScroll = Math.max(0, rail.scrollWidth - rail.clientWidth)
-  if (maxScroll <= 0) return
+  if (maxScroll <= 0) {
+    if (key) updateRailFade(key)
+    return
+  }
 
   const railRect = rail.getBoundingClientRect()
   const pillRect = activePill.getBoundingClientRect()
@@ -136,7 +194,10 @@ function scrollActiveRailPillIntoView(rail: HTMLElement | null, isDefault: boole
     ? pillRect.left - railRect.left + rail.scrollLeft
     : activePill.offsetLeft
   const pillWidth = hasLayoutRects ? pillRect.width : activePill.offsetWidth
-  if (pillWidth <= 0) return
+  if (pillWidth <= 0) {
+    if (key) updateRailFade(key)
+    return
+  }
   const pillRight = pillLeft + pillWidth
 
   // Center active pill horizontally and guarantee >= 24px clearance from the right fade mask
@@ -145,34 +206,100 @@ function scrollActiveRailPillIntoView(rail: HTMLElement | null, isDefault: boole
   const minLeftForRightFade = pillRight + RAIL_FADE_GUARD_PX - rail.clientWidth
   const desiredLeft = Math.min(pillLeft, Math.max(centeredLeft, minLeftForRightFade))
   rail.scrollLeft = Math.round(Math.max(0, Math.min(maxScroll, desiredLeft)))
+  if (key) updateRailFade(key)
 }
 
-function scrollActivePubtimeIntoView() {
+function scrollActiveVideoRailsIntoView() {
   void nextTick(() => {
-    scrollActiveRailPillIntoView(pubtimeRailRef.value, props.model.pubtimeRange === 'all')
+    scrollActiveRailPillIntoView(sortRailRef.value, props.model.order === 'totalrank', 'sort')
+    scrollActiveRailPillIntoView(durationRailRef.value, props.model.duration === 0, 'duration')
+    scrollActiveRailPillIntoView(pubtimeRailRef.value, props.model.pubtimeRange === 'all', 'pubtime')
+    scrollActiveRailPillIntoView(tidRailRef.value, props.model.tid === 0, 'tid')
   })
 }
 
 function scrollActiveUserPillsIntoView() {
   void nextTick(() => {
-    scrollActiveRailPillIntoView(userOrderRailRef.value, props.model.userOrder === 'default')
-    scrollActiveRailPillIntoView(userTypeRailRef.value, props.model.userType === 0)
+    scrollActiveRailPillIntoView(userOrderRailRef.value, props.model.userOrder === 'default', 'userOrder')
+    scrollActiveRailPillIntoView(userTypeRailRef.value, props.model.userType === 0, 'userType')
   })
 }
 
-onMounted(() => {
+function syncActiveRails() {
   if (!isIdle.value && props.model.activeTab === 'video') {
-    scrollActivePubtimeIntoView()
+    scrollActiveVideoRailsIntoView()
   } else if (!isIdle.value && props.model.activeTab === 'user') {
     scrollActiveUserPillsIntoView()
+  } else {
+    void nextTick(updateAllRailFades)
   }
-})
+}
+
+let railResizeObserver: ResizeObserver | null = null
+let resizeBound = false
+
+function disconnectRailObserver() {
+  if (railResizeObserver) {
+    railResizeObserver.disconnect()
+    railResizeObserver = null
+  }
+}
+
+function observeMountedRails() {
+  disconnectRailObserver()
+  if (typeof ResizeObserver === 'undefined') return
+  const mounted = ALL_RAIL_KEYS.map(getRailElement).filter((el): el is HTMLElement => Boolean(el))
+  if (!mounted.length) return
+  railResizeObserver = new ResizeObserver(() => {
+    updateAllRailFades()
+  })
+  for (const el of mounted) {
+    railResizeObserver.observe(el)
+  }
+}
+
+function bindRailListeners() {
+  if (!resizeBound && typeof window !== 'undefined') {
+    window.addEventListener('resize', updateAllRailFades, { passive: true })
+    resizeBound = true
+  }
+  observeMountedRails()
+  syncActiveRails()
+}
+
+function unbindRailListeners() {
+  if (resizeBound && typeof window !== 'undefined') {
+    window.removeEventListener('resize', updateAllRailFades)
+    resizeBound = false
+  }
+  disconnectRailObserver()
+}
+
+onMounted(bindRailListeners)
+onActivated(bindRailListeners)
+onDeactivated(unbindRailListeners)
+onBeforeUnmount(unbindRailListeners)
 
 watch(
-  [() => props.model.pubtimeRange, () => props.model.activeTab, () => isIdle.value] as const,
-  ([, tab, idle]) => {
+  [sortRailRef, durationRailRef, pubtimeRailRef, tidRailRef, userOrderRailRef, userTypeRailRef] as const,
+  () => {
+    observeMountedRails()
+    void nextTick(updateAllRailFades)
+  },
+)
+
+watch(
+  [
+    () => props.model.order,
+    () => props.model.duration,
+    () => props.model.pubtimeRange,
+    () => props.model.tid,
+    () => props.model.activeTab,
+    () => isIdle.value,
+  ] as const,
+  ([, , , , tab, idle]) => {
     if (!idle && tab === 'video') {
-      scrollActivePubtimeIntoView()
+      scrollActiveVideoRailsIntoView()
     }
   },
 )
@@ -232,6 +359,21 @@ const showSuggestions = computed(
     && !parseBilibiliLiveInput(props.model.query)
     && !parseBilibiliShortLinkInput(props.model.query),
   ),
+)
+
+watch(
+  [() => props.model.activeSuggestionIndex, showSuggestions] as const,
+  ([idx, open]) => {
+    if (!open || idx < 0) return
+    void nextTick(() => {
+      const panel = suggestPanelRef.value
+      if (!panel) return
+      const activeEl = panel.querySelector<HTMLElement>('.suggest-item.active')
+      if (activeEl) {
+        scrollElementWithinContainer(activeEl, panel, { block: 'nearest', paddingTop: 6, paddingBottom: 6 })
+      }
+    })
+  },
 )
 
 const infinite = useInfiniteScroll({
@@ -370,9 +512,12 @@ function onKeydown(event: KeyboardEvent) {
       <div
         v-if="showSuggestions"
         id="search-suggest-list"
+        ref="suggestPanelRef"
         class="suggest-panel"
         role="listbox"
         aria-label="搜索建议"
+        data-scroll-surface="y"
+        data-no-pull-refresh="true"
       >
         <button
           v-for="(item, index) in model.suggestions"
@@ -440,7 +585,17 @@ function onKeydown(event: KeyboardEvent) {
       <div class="filter-panel" aria-label="视频筛选">
         <div class="filter-row">
           <span class="filter-label">排序</span>
-          <div class="filter-pills" role="group" aria-label="视频排序" data-scroll-surface="x">
+          <div
+            ref="sortRailRef"
+            class="filter-pills"
+            :class="{ 'has-left-fade': railFades.sort.left, 'has-right-fade': railFades.sort.right }"
+            role="group"
+            aria-label="视频排序"
+            data-scroll-surface="x"
+            data-testid="search-sort-rail"
+            data-no-pull-refresh="true"
+            @scroll.passive="updateRailFade('sort')"
+          >
             <button
               v-for="item in SORT_OPTIONS"
               :key="item.value"
@@ -454,7 +609,17 @@ function onKeydown(event: KeyboardEvent) {
         </div>
         <div class="filter-row">
           <span class="filter-label">时长</span>
-          <div class="filter-pills" role="group" aria-label="视频时长" data-scroll-surface="x">
+          <div
+            ref="durationRailRef"
+            class="filter-pills"
+            :class="{ 'has-left-fade': railFades.duration.left, 'has-right-fade': railFades.duration.right }"
+            role="group"
+            aria-label="视频时长"
+            data-scroll-surface="x"
+            data-testid="search-duration-rail"
+            data-no-pull-refresh="true"
+            @scroll.passive="updateRailFade('duration')"
+          >
             <button
               v-for="item in DURATION_OPTIONS"
               :key="item.value"
@@ -471,11 +636,13 @@ function onKeydown(event: KeyboardEvent) {
           <div
             ref="pubtimeRailRef"
             class="filter-pills pubtime-pills"
+            :class="{ 'has-left-fade': railFades.pubtime.left, 'has-right-fade': railFades.pubtime.right }"
             role="group"
             aria-label="发布时间"
             data-scroll-surface="x"
             data-testid="search-pubtime-rail"
             data-no-pull-refresh="true"
+            @scroll.passive="updateRailFade('pubtime')"
           >
             <button
               v-for="item in PUBTIME_OPTIONS"
@@ -493,12 +660,15 @@ function onKeydown(event: KeyboardEvent) {
         <div class="filter-row filter-row-tid">
           <span class="filter-label">分区</span>
           <div
+            ref="tidRailRef"
             class="filter-pills tid-pills"
+            :class="{ 'has-left-fade': railFades.tid.left, 'has-right-fade': railFades.tid.right }"
             role="group"
             aria-label="视频分区"
             data-scroll-surface="x"
             data-testid="search-tid-rail"
             data-no-pull-refresh="true"
+            @scroll.passive="updateRailFade('tid')"
           >
             <button
               v-for="item in SEARCH_VIDEO_TIDS"
@@ -654,11 +824,13 @@ function onKeydown(event: KeyboardEvent) {
           <div
             ref="userOrderRailRef"
             class="filter-pills user-filter-pills"
+            :class="{ 'has-left-fade': railFades.userOrder.left, 'has-right-fade': railFades.userOrder.right }"
             role="group"
             aria-label="UP 主排序"
             data-scroll-surface="x"
             data-testid="search-user-order-rail"
             data-no-pull-refresh="true"
+            @scroll.passive="updateRailFade('userOrder')"
           >
             <button
               v-for="item in USER_ORDER_OPTIONS"
@@ -678,11 +850,13 @@ function onKeydown(event: KeyboardEvent) {
           <div
             ref="userTypeRailRef"
             class="filter-pills user-filter-pills"
+            :class="{ 'has-left-fade': railFades.userType.left, 'has-right-fade': railFades.userType.right }"
             role="group"
             aria-label="UP 主身份"
             data-scroll-surface="x"
             data-testid="search-user-type-rail"
             data-no-pull-refresh="true"
+            @scroll.passive="updateRailFade('userType')"
           >
             <button
               v-for="item in userTypeOptions"
@@ -962,7 +1136,13 @@ function onKeydown(event: KeyboardEvent) {
   top: 3.35rem;
   z-index: 20;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
   gap: .15rem;
+  max-height: min(22rem, calc(100dvh - 9.5rem - var(--bottom-chrome-offset, 0px)));
+  overflow-y: auto;
+  overflow-x: clip;
+  overscroll-behavior: contain;
   padding: .375rem;
   background: var(--surface-3, var(--surface));
   border: 1px solid var(--border-subtle, var(--line));
@@ -975,6 +1155,7 @@ function onKeydown(event: KeyboardEvent) {
   justify-content: flex-start;
   gap: .65rem;
   width: 100%;
+  min-width: 0;
   min-height: 2.5rem;
   padding: .45rem .75rem;
   border: 0;
@@ -984,6 +1165,13 @@ function onKeydown(event: KeyboardEvent) {
   font-size: .86rem;
   text-align: left;
   transition: background var(--motion-duration) var(--motion-easing);
+}
+.suggest-item span {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .suggest-item:hover,
 .suggest-item.active {
@@ -1100,19 +1288,30 @@ function onKeydown(event: KeyboardEvent) {
 }
 .filter-row { display: flex; align-items: center; gap: .65rem; min-width: 0; }
 .filter-label { font-size: .76rem; font-weight: 500; color: var(--muted); flex-shrink: 0; width: 2.25rem; }
-.filter-pills { display: flex; align-items: center; gap: .25rem; flex: 1; min-width: 0; overflow-x: auto; overflow-y: clip; scrollbar-width: none; }
-.filter-pills::-webkit-scrollbar { display: none; }
-.pubtime-pills,
-.user-filter-pills {
-  overscroll-behavior-x: contain;
+.filter-pills {
+  display: flex;
+  align-items: center;
+  gap: .25rem;
+  flex: 1;
   min-width: 0;
   max-width: 100%;
-}
-.tid-pills {
-  padding-right: 1.75rem;
+  overflow-x: auto;
+  overflow-y: clip;
   overscroll-behavior-x: contain;
-  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.75rem), transparent 100%);
-  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.75rem), transparent 100%);
+  scrollbar-width: none;
+}
+.filter-pills::-webkit-scrollbar { display: none; }
+.filter-pills.has-right-fade {
+  -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 1.5rem), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 1.5rem), transparent 100%);
+}
+.filter-pills.has-left-fade {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 1.5rem, #000 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 1.5rem, #000 100%);
+}
+.filter-pills.has-left-fade.has-right-fade {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 1.25rem, #000 calc(100% - 1.25rem), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 1.25rem, #000 calc(100% - 1.25rem), transparent 100%);
 }
 .filter-pill {
   min-height: 2rem;
@@ -1290,12 +1489,6 @@ function onKeydown(event: KeyboardEvent) {
   }
 }
 @media (max-width: 420px) {
-  .pubtime-pills,
-  .user-filter-pills {
-    padding-right: 1.5rem;
-    -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.5rem), transparent 100%);
-    mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 1.5rem), transparent 100%);
-  }
   .filter-row-user-type {
     flex-wrap: wrap;
   }

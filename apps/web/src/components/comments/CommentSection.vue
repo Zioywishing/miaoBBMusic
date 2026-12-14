@@ -108,6 +108,7 @@ const lightboxIndex = ref(0)
 const lightboxReturnFocusEl = ref<HTMLElement | null>(null)
 
 const activeHighlightRpid = ref<number | null>(null)
+const focusingTarget = ref(false)
 const locatedState = ref<'idle' | 'loading' | 'ready' | 'missing'>('idle')
 const locatedRoot = ref<CommentModel | null>(null)
 const locatedReplies = ref<SubRepliesState | null>(null)
@@ -118,6 +119,8 @@ const resolvedFocusSignature = ref('')
 let listIntent = 0
 let focusRequestVersion = 0
 let focusHighlightTimer: ReturnType<typeof setTimeout> | null = null
+let focusVerifyRafId: number | null = null
+let focusVerifyTimer: ReturnType<typeof setTimeout> | null = null
 let disposed = false
 let observer: IntersectionObserver | null = null
 let active = true
@@ -153,6 +156,15 @@ const focusSignature = computed(() =>
   cacheKey.value && targetFocusRoot.value && targetFocusRpid.value
     ? `${cacheKey.value}|${targetFocusRoot.value}|${targetFocusRpid.value}`
     : '',
+)
+const isFocusingTarget = computed(
+  () =>
+    focusingTarget.value ||
+    activeHighlightRpid.value !== null ||
+    locatedState.value === 'loading' ||
+    (Boolean(focusSignature.value) &&
+      resolvedFocusSignature.value !== focusSignature.value &&
+      dismissedFocusSignature.value !== focusSignature.value),
 )
 const normalizedReplyType = computed(() => {
   const raw = props.replyType
@@ -444,12 +456,25 @@ async function submitComment() {
   }
 }
 
+function clearFocusVerifyTimers() {
+  if (focusVerifyRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(focusVerifyRafId)
+    focusVerifyRafId = null
+  }
+  if (focusVerifyTimer !== null) {
+    clearTimeout(focusVerifyTimer)
+    focusVerifyTimer = null
+  }
+}
+
 function clearHighlightTimer() {
+  clearFocusVerifyTimers()
   if (focusHighlightTimer !== null) {
     clearTimeout(focusHighlightTimer)
     focusHighlightTimer = null
   }
   activeHighlightRpid.value = null
+  focusingTarget.value = false
 }
 
 function resetLocatedState() {
@@ -507,77 +532,129 @@ function isElementVisibleInBounds(el: HTMLElement, bounds: { top: number; bottom
   const rect = el.getBoundingClientRect()
   if (rect.height === 0 && rect.width === 0) return false
   if (bounds.bottom <= bounds.top) return false
+  const available = bounds.bottom - bounds.top - 8
+  if (available > 0 && rect.height >= available) {
+    return rect.top >= bounds.top && rect.top <= bounds.top + Math.max(48, available * 0.35)
+  }
   return rect.top >= bounds.top + 4 && rect.bottom <= bounds.bottom - 4
 }
 
-function scrollElementNearest(el: HTMLElement, container?: HTMLElement | null, bounds?: { top: number; bottom: number }) {
+function scrollElementForFocus(
+  el: HTMLElement,
+  container?: HTMLElement | null,
+  bounds?: { top: number; bottom: number },
+  preferredBlock: 'center' | 'start' = 'center',
+) {
   const targetContainer = container ?? findScrollContainer(el)
   if (targetContainer) {
     const cRect =
       typeof targetContainer.getBoundingClientRect === 'function'
         ? targetContainer.getBoundingClientRect()
         : null
+    const elRect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null
     const extraTop =
       bounds && cRect ? Math.max(0, bounds.top - Math.max(0, cRect.top)) : 0
     const extraBottom =
       bounds && cRect ? Math.max(0, cRect.bottom - bounds.bottom) : 0
+    const visibleHeight = bounds ? Math.max(0, bounds.bottom - bounds.top - 16) : 0
+    const block: 'center' | 'start' =
+      preferredBlock === 'start' ||
+      (elRect && visibleHeight > 0 && elRect.height >= visibleHeight) ||
+      extraTop > 0
+        ? 'start'
+        : 'center'
     scrollElementWithinContainer(el, targetContainer, {
-      block: 'nearest',
-      paddingTop: extraTop + 8,
-      paddingBottom: extraBottom + 8,
-      behavior: 'smooth',
+      block,
+      paddingTop: extraTop + 12,
+      paddingBottom: extraBottom + 12,
+      behavior: 'auto',
     })
     return
   }
   scrollElementIntoClosestSurface(el, {
-    block: 'nearest',
-    paddingTop: 8,
-    paddingBottom: 8,
-    behavior: 'smooth',
+    block: preferredBlock,
+    paddingTop: 12,
+    paddingBottom: 12,
+    behavior: 'auto',
   })
+}
+
+function alignFocusedComment(rpid: number, mode: 'inline' | 'located'): boolean {
+  if (disposed || !active) return true
+  const targetEl = sectionRef.value?.querySelector<HTMLElement>(`[data-comment-rpid="${rpid}"]`)
+  const cardEl =
+    mode === 'located'
+      ? sectionRef.value?.querySelector<HTMLElement>('[data-testid="located-comment-card"]')
+      : null
+
+  if (mode === 'located' && cardEl) {
+    const container = findScrollContainer(cardEl)
+    const bounds = getVisibleVerticalBounds(container)
+    const headEl = cardEl.querySelector<HTMLElement>('.located-comment-head') ?? cardEl
+    const headVisible = isElementVisibleInBounds(headEl, bounds)
+    const targetVisible = targetEl ? isElementVisibleInBounds(targetEl, bounds) : headVisible
+    if (headVisible && targetVisible) return true
+
+    if (
+      targetEl &&
+      typeof cardEl.getBoundingClientRect === 'function' &&
+      typeof targetEl.getBoundingClientRect === 'function'
+    ) {
+      const cardRect = cardEl.getBoundingClientRect()
+      const targetRect = targetEl.getBoundingClientRect()
+      const visibleHeight = bounds.bottom - bounds.top
+      const span = targetRect.bottom - cardRect.top
+      if (visibleHeight <= 0 || span <= Math.max(0, visibleHeight - 16)) {
+        scrollElementForFocus(cardEl, container, bounds, 'start')
+        return false
+      }
+    }
+    scrollElementForFocus(targetEl ?? cardEl, container, bounds, 'center')
+    return false
+  }
+
+  if (!targetEl) return false
+  const container = findScrollContainer(targetEl)
+  const bounds = getVisibleVerticalBounds(container)
+  if (isElementVisibleInBounds(targetEl, bounds)) return true
+  scrollElementForFocus(targetEl, container, bounds, 'center')
+  return false
 }
 
 function triggerHighlightAndScroll(rpid: number, mode: 'inline' | 'located' = 'inline') {
   clearHighlightTimer()
+  focusingTarget.value = true
   activeHighlightRpid.value = rpid
   void nextTick(() => {
-    if (disposed || !active) return
-    const targetEl = sectionRef.value?.querySelector<HTMLElement>(`[data-comment-rpid="${rpid}"]`)
-    const cardEl =
-      mode === 'located'
-        ? sectionRef.value?.querySelector<HTMLElement>('[data-testid="located-comment-card"]')
-        : null
+    if (disposed || !active || activeHighlightRpid.value !== rpid) return
+    // Pass 1: .comment-list.is-focusing-target disables content-visibility: auto so all
+    // preceding comment items materialize true layout heights before measuring target offset.
+    alignFocusedComment(rpid, mode)
 
-    if (mode === 'located' && cardEl) {
-      const container = findScrollContainer(cardEl)
-      const bounds = getVisibleVerticalBounds(container)
-      const headEl = cardEl.querySelector<HTMLElement>('.located-comment-head') ?? cardEl
-      const headVisible = isElementVisibleInBounds(headEl, bounds)
-      const targetVisible = targetEl ? isElementVisibleInBounds(targetEl, bounds) : headVisible
-      if (headVisible && targetVisible) return
-
-      if (targetEl && typeof cardEl.getBoundingClientRect === 'function' && typeof targetEl.getBoundingClientRect === 'function') {
-        const cardRect = cardEl.getBoundingClientRect()
-        const targetRect = targetEl.getBoundingClientRect()
-        const visibleHeight = bounds.bottom - bounds.top
-        const span = targetRect.bottom - cardRect.top
-        if (visibleHeight <= 0 || span <= Math.max(0, visibleHeight - 16)) {
-          scrollElementNearest(cardEl, container, bounds)
-          return
-        }
-      }
-      scrollElementNearest(targetEl ?? cardEl, container, bounds)
-      return
+    // Pass 2 & 3: layout-settled verification after next paint / async sub-layout settlement
+    const schedulePostPaintVerify = () => {
+      focusVerifyTimer = setTimeout(() => {
+        focusVerifyTimer = null
+        if (disposed || !active || activeHighlightRpid.value !== rpid) return
+        alignFocusedComment(rpid, mode)
+      }, 120)
     }
 
-    if (!targetEl) return
-    const container = findScrollContainer(targetEl)
-    const bounds = getVisibleVerticalBounds(container)
-    if (isElementVisibleInBounds(targetEl, bounds)) return
-    scrollElementNearest(targetEl, container, bounds)
+    if (typeof requestAnimationFrame === 'function') {
+      focusVerifyRafId = requestAnimationFrame(() => {
+        focusVerifyRafId = null
+        if (disposed || !active || activeHighlightRpid.value !== rpid) return
+        alignFocusedComment(rpid, mode)
+        schedulePostPaintVerify()
+      })
+    } else {
+      schedulePostPaintVerify()
+    }
   })
   focusHighlightTimer = setTimeout(() => {
+    clearFocusVerifyTimers()
     activeHighlightRpid.value = null
+    focusingTarget.value = false
     focusHighlightTimer = null
   }, 2_400)
 }
@@ -1230,7 +1307,7 @@ onBeforeUnmount(() => {
           @mousedown.prevent
           @click="onEmojiAreaClick"
         >
-        <UiPopover ref="emojiPopoverRef" label="选择表情" align="left" class="emoji-popover">
+        <UiPopover ref="emojiPopoverRef" label="选择表情" align="left" :collision-anchor="composerFormRef" class="emoji-popover">
           <template #trigger><Smile /></template>
           <BiliEmotePicker
             @select="insertEmoji"
@@ -1401,7 +1478,7 @@ onBeforeUnmount(() => {
       暂无评论，来抢个沙发吧
     </UiEmptyState>
 
-    <div v-else class="comment-list">
+    <div v-else class="comment-list" :class="{ 'is-focusing-target': isFocusingTarget }">
       <CommentItem
         v-for="item in filteredComments"
         :key="item.rpid"
@@ -1934,6 +2011,7 @@ onBeforeUnmount(() => {
   overflow-clip-margin: 6px;
 }
 
+.comment-list.is-focusing-target > :deep(.comment-item),
 .comment-list > :deep(.comment-item.is-replying),
 .comment-list > :deep(.comment-item:has(.reply-composer)),
 .comment-list > :deep(.comment-item:has(.ui-popover-content)) {

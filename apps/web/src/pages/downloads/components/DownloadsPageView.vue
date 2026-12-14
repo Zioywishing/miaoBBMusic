@@ -201,7 +201,11 @@ function confirmClearAll() {
         </button>
 
         <div class="row-status">
-          <span class="row-meta" :class="{ 'is-error': row.isError }">
+          <span
+            class="row-meta"
+            :class="{ 'is-error': row.isError }"
+            :title="row.isError ? row.metaLine : undefined"
+          >
             {{ row.metaLine }}
           </span>
           <span
@@ -732,6 +736,13 @@ function confirmClearAll() {
 
 .row-meta.is-error {
   color: var(--danger);
+  white-space: normal;
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
 }
 
 .row-progress-track {

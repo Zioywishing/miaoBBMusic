@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, getCurrentInstance, inject, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
+import { computed, getCurrentInstance, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { Users } from '@lucide/vue'
 import type { DynamicVideoOpenPayload } from '@/components/dynamic/DynamicFeedCard.vue'
 import DynamicFeedList, {
@@ -42,6 +42,9 @@ const emit = defineEmits<{
 }>()
 
 const brokenAvatars = ref<Record<string, boolean>>({})
+const upStripRef = ref<HTMLElement | null>(null)
+const upStripHasLeftFade = ref(false)
+const upStripHasRightFade = ref(false)
 const instance = getCurrentInstance()
 const injectedAdjustCommentCount = inject(DYNAMIC_COMMENT_COUNT_ADJUST_KEY, null)
 
@@ -104,16 +107,64 @@ function onFollowingReclick() {
   void pull.scrollToTopOrRefresh()
 }
 
+function updateUpStripFade() {
+  const el = upStripRef.value
+  if (!el) {
+    upStripHasLeftFade.value = false
+    upStripHasRightFade.value = false
+    return
+  }
+  const hasLeft = el.scrollLeft > 1
+  const hasRight = el.scrollLeft + el.clientWidth < el.scrollWidth - 1
+  if (upStripHasLeftFade.value !== hasLeft) upStripHasLeftFade.value = hasLeft
+  if (upStripHasRightFade.value !== hasRight) upStripHasRightFade.value = hasRight
+}
+
+let upStripObserver: ResizeObserver | null = null
+function detachUpStripObserver() {
+  if (upStripObserver) {
+    upStripObserver.disconnect()
+    upStripObserver = null
+  }
+}
+function attachUpStripObserver(el: HTMLElement | null) {
+  detachUpStripObserver()
+  if (!el || typeof ResizeObserver === 'undefined') return
+  upStripObserver = new ResizeObserver(() => {
+    updateUpStripFade()
+  })
+  upStripObserver.observe(el)
+}
+
+watch(upStripRef, (el) => {
+  attachUpStripObserver(el)
+  void nextTick(updateUpStripFade)
+})
+
+watch(
+  [() => props.model.loggedIn, () => props.model.ups.length, () => liveUsers.value.length] as const,
+  () => {
+    void nextTick(updateUpStripFade)
+  },
+)
+
 let listeningReclick = false
 function bindReclick() {
-  if (listeningReclick || typeof window === 'undefined') return
-  window.addEventListener('miaomusic:following-reclick', onFollowingReclick)
-  listeningReclick = true
+  if (!listeningReclick && typeof window !== 'undefined') {
+    window.addEventListener('miaomusic:following-reclick', onFollowingReclick)
+    window.addEventListener('resize', updateUpStripFade, { passive: true })
+    listeningReclick = true
+  }
+  attachUpStripObserver(upStripRef.value)
+  void nextTick(updateUpStripFade)
 }
 function unbindReclick() {
-  if (!listeningReclick || typeof window === 'undefined') return
-  window.removeEventListener('miaomusic:following-reclick', onFollowingReclick)
-  listeningReclick = false
+  if (listeningReclick && typeof window !== 'undefined') {
+    window.removeEventListener('miaomusic:following-reclick', onFollowingReclick)
+    window.removeEventListener('resize', updateUpStripFade)
+    listeningReclick = false
+  }
+  detachUpStripObserver()
 }
 
 onMounted(bindReclick)
@@ -152,7 +203,14 @@ onBeforeUnmount(unbindReclick)
 
       <div class="following-content" :class="{ 'is-video-grid': isVideoGrid }" :style="pull.contentStyle.value">
         <header v-if="model.ups.length || liveUsers.length" class="following-header">
-          <div class="up-strip" data-scroll-surface="x" data-no-pull-refresh="true">
+          <div
+            ref="upStripRef"
+            class="up-strip"
+            :class="{ 'has-left-fade': upStripHasLeftFade, 'has-right-fade': upStripHasRightFade }"
+            data-scroll-surface="x"
+            data-no-pull-refresh="true"
+            @scroll.passive="updateUpStripFade"
+          >
             <div
               v-if="liveUsers.length"
               class="up-live-group"
@@ -347,7 +405,7 @@ onBeforeUnmount(unbindReclick)
 .guest-icon { width: 2rem; height: 2rem; color: var(--muted); }
 .guest-gate p { color: var(--muted); font-size: .86rem; }
 
-.pull-indicator { position: absolute; top: -2.25rem; left: 0; right: 0; height: 2rem; display: flex; align-items: center; justify-content: center; gap: .5rem; pointer-events: none; opacity: 0; transition: opacity var(--motion-duration) var(--motion-easing); }
+.pull-indicator { position: absolute; top: 0; left: 0; right: 0; height: 2.25rem; display: flex; align-items: center; justify-content: center; gap: .5rem; pointer-events: none; opacity: 0; transition: opacity var(--motion-duration) var(--motion-easing); }
 .pull-indicator.is-visible { opacity: 1; }
 .pull-track { display: block; width: 3rem; height: 2px; border-radius: var(--radius-pill, 999px); background: var(--border-subtle, var(--line)); overflow: hidden; }
 .pull-fill { display: block; width: 100%; height: 100%; background: var(--ink); transform-origin: center; }
@@ -371,6 +429,18 @@ onBeforeUnmount(unbindReclick)
   padding: .35rem .25rem;
 }
 .up-strip::-webkit-scrollbar { display: none; }
+.up-strip.has-right-fade {
+  -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 1.5rem), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 1.5rem), transparent 100%);
+}
+.up-strip.has-left-fade {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 1.5rem, #000 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 1.5rem, #000 100%);
+}
+.up-strip.has-left-fade.has-right-fade {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 1.25rem, #000 calc(100% - 1.25rem), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 1.25rem, #000 calc(100% - 1.25rem), transparent 100%);
+}
 .up-live-group,
 .up-filter-group {
   display: flex;
@@ -481,16 +551,11 @@ onBeforeUnmount(unbindReclick)
 .feed-type-bar {
   display: flex;
   align-items: center;
-  width: min(100%, 46rem);
-  margin: 0 auto;
+  width: 100%;
+  margin: 0;
   min-width: 0;
 }
 .following-header {
-  width: min(100%, 46rem);
-  margin: 0 auto;
-}
-.following-content.is-video-grid .following-header,
-.following-content.is-video-grid .feed-type-bar {
   width: 100%;
   margin: 0;
 }

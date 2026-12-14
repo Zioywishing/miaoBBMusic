@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { FileText, MessageSquare, Radio, Repeat2, ThumbsUp, Tv } from '@lucide/vue'
 import MediaCover from '@/components/media/MediaCover.vue'
 import { parseCommentRichText } from '@/components/comments/richText'
@@ -49,6 +49,11 @@ const avatarBroken = ref(false)
 const brokenEmotes = ref(new Set<string>())
 const brokenMedia = ref<Record<string, boolean>>({})
 const expandedText = ref(false)
+const bodyTextRef = ref<HTMLParagraphElement | null>(null)
+const isBodyOverflowing = ref(false)
+
+let lastMeasuredWidth = -1
+let bodyResizeObserver: ResizeObserver | null = null
 
 watch(
   () => props.item.authorAvatarUrl,
@@ -102,12 +107,109 @@ const bodySegments = computed(() =>
   }),
 )
 
-const isLongBody = computed(() => {
-  const text = props.item.text ?? ''
-  if (!text) return false
-  const lines = text.split('\n').length
-  return lines > 6 || text.length > 220
+function detachBodyResizeObserver() {
+  if (bodyResizeObserver) {
+    bodyResizeObserver.disconnect()
+    bodyResizeObserver = null
+  }
+}
+
+function measureBodyOverflow(force = false) {
+  const el = bodyTextRef.value
+  if (!el || !bodySegments.value.length) {
+    isBodyOverflowing.value = false
+    lastMeasuredWidth = -1
+    return
+  }
+  const currentWidth = el.clientWidth
+  if (!force && expandedText.value && currentWidth === lastMeasuredWidth) {
+    return
+  }
+  lastMeasuredWidth = currentWidth
+  const wasExpanded = expandedText.value
+  if (wasExpanded) {
+    el.classList.add('is-clamped')
+  }
+  const overflows = el.scrollHeight > el.clientHeight + 1
+  if (wasExpanded) {
+    el.classList.remove('is-clamped')
+  }
+  isBodyOverflowing.value = overflows
+  if (!overflows && expandedText.value) {
+    expandedText.value = false
+  }
+}
+
+function attachBodyResizeObserver(el: HTMLParagraphElement | null) {
+  detachBodyResizeObserver()
+  if (!el || typeof ResizeObserver === 'undefined') return
+  bodyResizeObserver = new ResizeObserver(() => {
+    measureBodyOverflow(false)
+  })
+  bodyResizeObserver.observe(el)
+}
+
+watch(bodyTextRef, (el) => {
+  attachBodyResizeObserver(el)
+  void nextTick(() => measureBodyOverflow(true))
 })
+
+watch(
+  [() => props.item.id, () => props.item.text] as const,
+  () => {
+    lastMeasuredWidth = -1
+    void nextTick(() => measureBodyOverflow(true))
+  },
+)
+
+onMounted(() => {
+  attachBodyResizeObserver(bodyTextRef.value)
+  void nextTick(() => measureBodyOverflow(true))
+})
+
+onBeforeUnmount(() => {
+  detachBodyResizeObserver()
+})
+
+const SINGLE_IMAGE_MAX_WIDTH_REM = 22
+const SINGLE_IMAGE_MAX_HEIGHT_REM = 20
+const SINGLE_IMAGE_BASE_PX_PER_REM = 16
+const SINGLE_IMAGE_MIN_RATIO = 0.15
+const SINGLE_IMAGE_MAX_RATIO = 6
+
+function resolveSingleImageBox(img: DynamicImage): { widthRem: number; ratio: number } | null {
+  if (!(img.width > 0 && img.height > 0)) return null
+  const naturalWidthRem = img.width / SINGLE_IMAGE_BASE_PX_PER_REM
+  const naturalHeightRem = img.height / SINGLE_IMAGE_BASE_PX_PER_REM
+  const ratio = Math.min(
+    SINGLE_IMAGE_MAX_RATIO,
+    Math.max(SINGLE_IMAGE_MIN_RATIO, naturalWidthRem / naturalHeightRem),
+  )
+  const fittedWidthRem = Math.min(
+    SINGLE_IMAGE_MAX_WIDTH_REM,
+    Math.max(naturalWidthRem, naturalHeightRem * ratio),
+  )
+  const widthRem = Math.min(fittedWidthRem, SINGLE_IMAGE_MAX_HEIGHT_REM * ratio)
+  return {
+    widthRem: Number(widthRem.toFixed(4)),
+    ratio: Number(ratio.toFixed(4)),
+  }
+}
+
+function getSingleImageButtonStyle(img: DynamicImage): Record<string, string> | undefined {
+  const box = resolveSingleImageBox(img)
+  if (!box) return undefined
+  return { width: `${box.widthRem}rem` }
+}
+
+function getSingleImageStyle(img: DynamicImage): Record<string, string> | undefined {
+  const box = resolveSingleImageBox(img)
+  if (!box) return undefined
+  return {
+    width: '100%',
+    aspectRatio: String(box.ratio),
+  }
+}
 
 const origSegments = computed(() => {
   const orig = props.item.orig
@@ -319,8 +421,9 @@ function buildVideoMeta(video: VideoCardModel): string {
 
       <p
         v-if="bodySegments.length"
+        ref="bodyTextRef"
         class="dynamic-text"
-        :class="{ 'is-clamped': isLongBody && !expandedText }"
+        :class="{ 'is-clamped': !expandedText }"
       >
         <template v-for="(seg, idx) in bodySegments" :key="idx">
           <span v-if="seg.type === 'text'">{{ seg.text }}</span>
@@ -334,6 +437,7 @@ function buildVideoMeta(video: VideoCardModel): string {
               :title="seg.text"
               loading="lazy"
               decoding="async"
+              @load="measureBodyOverflow(true)"
               @error="markEmoteBroken(seg.url)"
             />
             <span v-else class="seg-emote-fallback">{{ seg.text }}</span>
@@ -362,7 +466,7 @@ function buildVideoMeta(video: VideoCardModel): string {
       </p>
 
       <button
-        v-if="isLongBody && !item.hasFullArticle"
+        v-if="isBodyOverflowing && !item.hasFullArticle"
         type="button"
         class="expand-text-btn"
         :aria-expanded="expandedText"
@@ -480,6 +584,7 @@ function buildVideoMeta(video: VideoCardModel): string {
           :key="`${img.url}-${idx}`"
           type="button"
           class="grid-image-btn"
+          :style="item.images.length === 1 ? getSingleImageButtonStyle(img) : undefined"
           :aria-label="`查看动态图片 ${idx + 1}`"
           data-testid="dynamic-image-thumb"
           @click="handlePreviewImages(item.images, idx, $event)"
@@ -487,6 +592,9 @@ function buildVideoMeta(video: VideoCardModel): string {
           <img
             :src="img.url"
             :alt="`动态配图 ${idx + 1}`"
+            :width="img.width > 0 ? img.width : undefined"
+            :height="img.height > 0 ? img.height : undefined"
+            :style="item.images.length === 1 ? getSingleImageStyle(img) : undefined"
             loading="lazy"
             decoding="async"
             class="grid-image"
@@ -654,12 +762,16 @@ function buildVideoMeta(video: VideoCardModel): string {
               :key="`${img.url}-${idx}`"
               type="button"
               class="grid-image-btn"
+              :style="item.orig.images.length === 1 ? getSingleImageButtonStyle(img) : undefined"
               :aria-label="`查看原动态图片 ${idx + 1}`"
               @click="handlePreviewImages(item.orig.images, idx, $event)"
             >
               <img
                 :src="img.url"
                 :alt="`原动态配图 ${idx + 1}`"
+                :width="img.width > 0 ? img.width : undefined"
+                :height="img.height > 0 ? img.height : undefined"
+                :style="item.orig.images.length === 1 ? getSingleImageStyle(img) : undefined"
                 loading="lazy"
                 decoding="async"
                 class="grid-image"
@@ -863,7 +975,7 @@ function buildVideoMeta(video: VideoCardModel): string {
 }
 
 .seg-mention {
-  color: var(--accent, var(--ink));
+  color: var(--accent-ink, var(--ink));
   font-weight: 500;
 }
 
@@ -873,7 +985,7 @@ function buildVideoMeta(video: VideoCardModel): string {
   padding: 0;
   border: 0;
   background: transparent;
-  color: var(--accent, var(--ink));
+  color: var(--accent-ink, var(--ink));
   font: inherit;
   text-decoration: underline;
   text-underline-offset: 2px;
@@ -981,6 +1093,7 @@ function buildVideoMeta(video: VideoCardModel): string {
 
 .image-grid.is-single {
   grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
   max-width: min(22rem, 100%);
 }
 
@@ -1024,8 +1137,18 @@ function buildVideoMeta(video: VideoCardModel): string {
   }
 }
 
+.image-grid.is-single .grid-image-btn {
+  width: auto;
+  max-width: 100%;
+  min-width: 0;
+}
+
 .image-grid.is-single .grid-image {
+  width: auto;
+  height: auto;
+  max-width: 100%;
   max-height: 20rem;
+  object-fit: contain;
 }
 
 .grid-image-btn:active {

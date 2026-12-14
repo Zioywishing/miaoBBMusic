@@ -1,12 +1,13 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { defineComponent } from 'vue'
+import { defineComponent, nextTick } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { mockWebPipeline } from '@test/mockWebPipeline'
 import { MockNativeTransport } from '@test/MockNativeTransport'
 import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
 import CommentSection from '@/components/comments/CommentSection.vue'
+import DynamicFeedCard from '@/components/dynamic/DynamicFeedCard.vue'
 import DynamicFeedList from '@/components/dynamic/DynamicFeedList.vue'
 import { SERVICES_KEY } from '@/services/context'
 import { NativeServices } from '@/services/NativeServices'
@@ -428,5 +429,184 @@ describe('Sprint 19 Pillar 2: Dynamic Rich Attachments, Full-Text Article Drawer
     expect(w3.text()).not.toContain('Bilibili returned API code')
     expect(errBox.findAll('button').some((b) => b.text().includes('重试'))).toBe(true)
     w3.unmount()
+  })
+
+  it('measures real clamped visual overflow via ResizeObserver for 展开全文 and preserves portrait aspect ratio on single images (UXB-11, UXB-12)', async () => {
+    const callbacks: Array<() => void> = []
+    const OriginalResizeObserver = globalThis.ResizeObserver
+    class MockResizeObserver {
+      private cb: () => void
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = () => cb([], this as unknown as ResizeObserver)
+        callbacks.push(this.cb)
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal('ResizeObserver', MockResizeObserver)
+
+    try {
+      const baseItem: DynamicFeedItem = {
+        id: 'dyn-overflow-1',
+        kind: 'draw',
+        authorMid: '10001',
+        authorName: '声场实验室',
+        authorAvatarUrl: '',
+        pubTs: 1_710_000_000,
+        pubTimeLabel: '10分钟前',
+        text: '这是一段超过220字的桌面端测试文本，在宽屏卡片里实际只占四行不会溢出，但在窄屏手机下会超过六行需要折叠展开。'.repeat(5),
+        emotes: {},
+        images: [{ url: 'https://example.com/poster-portrait.jpg', width: 500, height: 1000 }],
+        video: null,
+        live: null,
+        pgc: null,
+        hasFullArticle: false,
+        title: null,
+        orig: null,
+        commentIdStr: '1001',
+        commentType: 11,
+        likeCount: 12,
+        commentCount: 3,
+        forwardCount: 1,
+        liked: false,
+      }
+
+      const wrapper = mount(DynamicFeedCard, {
+        props: { item: baseItem },
+      })
+      await nextTick()
+
+      // Single portrait image (1:2) reserves exact bounded width + aspect ratio before lazy decode (UXB-12, R2-S2-06)
+      const grid = wrapper.get('[data-testid="dynamic-image-grid"]')
+      expect(grid.classes()).toContain('is-single')
+      const thumbBtn = wrapper.get('[data-testid="dynamic-image-thumb"]')
+      expect(thumbBtn.attributes('style')).toContain('width: 10rem')
+      const img = wrapper.get('[data-testid="dynamic-image-thumb"] img')
+      expect(img.attributes('width')).toBe('500')
+      expect(img.attributes('height')).toBe('1000')
+      expect(img.attributes('style')).toContain('width: 100%')
+      expect(img.attributes('style')).toContain('aspect-ratio: 0.5')
+
+      // Desktop wide layout: >220 chars fits in 4 lines -> scrollHeight === clientHeight -> NO 展开全文 no-op button
+      const textEl = wrapper.get('.dynamic-text').element as HTMLElement
+      let simulatedClientHeight = 96
+      let simulatedScrollHeight = 96
+      let simulatedClientWidth = 620
+      Object.defineProperty(textEl, 'clientHeight', { configurable: true, get: () => simulatedClientHeight })
+      Object.defineProperty(textEl, 'scrollHeight', { configurable: true, get: () => simulatedScrollHeight })
+      Object.defineProperty(textEl, 'clientWidth', { configurable: true, get: () => simulatedClientWidth })
+
+      callbacks.forEach((cb) => cb())
+      await nextTick()
+      expect(wrapper.find('.expand-text-btn').exists()).toBe(false)
+
+      // Phone 320px/390px layout: wraps to 9 lines clamped at 6 -> scrollHeight > clientHeight + 1 -> shows 展开全文
+      simulatedClientWidth = 310
+      simulatedClientHeight = 142
+      simulatedScrollHeight = 214
+      callbacks.forEach((cb) => cb())
+      await nextTick()
+
+      const expandBtn = wrapper.get('.expand-text-btn')
+      expect(expandBtn.text()).toBe('展开全文')
+      expect(wrapper.get('.dynamic-text').classes()).toContain('is-clamped')
+
+      await expandBtn.trigger('click')
+      await nextTick()
+      expect(wrapper.get('.expand-text-btn').text()).toBe('收起')
+      expect(wrapper.get('.dynamic-text').classes()).not.toContain('is-clamped')
+
+      wrapper.unmount()
+    } finally {
+      if (OriginalResizeObserver) {
+        vi.stubGlobal('ResizeObserver', OriginalResizeObserver)
+      } else {
+        vi.unstubAllGlobals()
+      }
+    }
+  })
+
+  it('reserves exact bounded box dimensions on single portrait, landscape, small, and forwarded images before decode (R2-S2-06)', async () => {
+    const makeSingleImageItem = (
+      id: string,
+      image: { url: string; width: number; height: number },
+    ): DynamicFeedItem => ({
+      id,
+      kind: 'draw',
+      authorMid: '10001',
+      authorName: '声场实验室',
+      authorAvatarUrl: '',
+      pubTs: 1_710_000_000,
+      pubTimeLabel: '刚刚',
+      text: '单图测试',
+      emotes: {},
+      images: [image],
+      video: null,
+      live: null,
+      pgc: null,
+      hasFullArticle: false,
+      title: null,
+      orig: null,
+      commentIdStr: id,
+      commentType: 11,
+      likeCount: 1,
+      commentCount: 0,
+      forwardCount: 0,
+      liked: false,
+    })
+
+    // 600x1200 portrait -> height-capped at 20rem => width 10rem, ratio 0.5 (160x320)
+    const portrait = mount(DynamicFeedCard, {
+      props: { item: makeSingleImageItem('dyn-p', { url: 'https://example.com/p.jpg', width: 600, height: 1200 }) },
+    })
+    expect(portrait.get('[data-testid="dynamic-image-thumb"]').attributes('style')).toContain('width: 10rem')
+    expect(portrait.get('[data-testid="dynamic-image-thumb"] img').attributes('style')).toContain('aspect-ratio: 0.5')
+    portrait.unmount()
+
+    // 1920x1080 landscape -> width-capped at 22rem, ratio 1.7778
+    const landscape = mount(DynamicFeedCard, {
+      props: { item: makeSingleImageItem('dyn-l', { url: 'https://example.com/l.jpg', width: 1920, height: 1080 }) },
+    })
+    expect(landscape.get('[data-testid="dynamic-image-thumb"]').attributes('style')).toContain('width: 22rem')
+    expect(landscape.get('[data-testid="dynamic-image-thumb"] img').attributes('style')).toContain('aspect-ratio: 1.7778')
+    landscape.unmount()
+
+    // 200x150 small image -> preserved at natural 12.5rem without upscaling
+    const small = mount(DynamicFeedCard, {
+      props: { item: makeSingleImageItem('dyn-s', { url: 'https://example.com/s.jpg', width: 200, height: 150 }) },
+    })
+    expect(small.get('[data-testid="dynamic-image-thumb"]').attributes('style')).toContain('width: 12.5rem')
+    expect(small.get('[data-testid="dynamic-image-thumb"] img').attributes('style')).toContain('aspect-ratio: 1.3333')
+    small.unmount()
+
+    // Forwarded card single portrait image also reserves bounded box
+    const forward = mount(DynamicFeedCard, {
+      props: {
+        item: {
+          ...makeSingleImageItem('dyn-f', { url: 'https://example.com/ignored.jpg', width: 0, height: 0 }),
+          kind: 'forward',
+          images: [],
+          orig: {
+            id: 'orig-1',
+            kind: 'draw',
+            authorMid: '10002',
+            authorName: '原作者',
+            text: '原动态',
+            emotes: {},
+            video: null,
+            images: [{ url: 'https://example.com/orig-p.jpg', width: 600, height: 1200 }],
+            live: null,
+            pgc: null,
+            hasFullArticle: false,
+            deleted: false,
+            deletedReason: null,
+          },
+        },
+      },
+    })
+    expect(forward.get('.image-grid.is-orig .grid-image-btn').attributes('style')).toContain('width: 10rem')
+    expect(forward.get('.image-grid.is-orig .grid-image').attributes('style')).toContain('aspect-ratio: 0.5')
+    forward.unmount()
   })
 })

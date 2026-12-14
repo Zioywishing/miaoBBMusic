@@ -331,6 +331,13 @@ const activeWatchPositionMs = computed(() =>
 const activeWatchDurationMs = computed(() =>
   playerStore.session?.videoId === props.videoId ? playerStore.session.durationMs : 0,
 )
+const isMediaLive = computed(() =>
+  Boolean(
+    props.docked &&
+      playerStore.session?.videoId === props.videoId &&
+      playerStore.session.playing,
+  ),
+)
 
 function handleToggleChapterLoop(chapter: VideoChapter) {
   const startMs = Math.max(0, Math.round(chapter.fromMs))
@@ -659,6 +666,7 @@ function handleTimestampSeek(ms: number) {
           class="media-entry"
           :data-media-key="props.videoId"
           data-media-kind="detail"
+          :data-media-live="isMediaLive ? 'true' : undefined"
         >
           <MediaCover
             v-if="presentation"
@@ -2302,6 +2310,10 @@ function handleTimestampSeek(ms: number) {
 }
 
 @media (max-width: 600px), (pointer: coarse) {
+  .detail-topbar .back {
+    min-height: 2.75rem;
+  }
+
   .description .description-body {
     line-height: 1.95;
   }

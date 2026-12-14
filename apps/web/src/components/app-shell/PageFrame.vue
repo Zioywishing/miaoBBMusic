@@ -16,13 +16,19 @@ const scroller = ref<HTMLElement>()
 provide(PAGE_SCROLLER_KEY, scroller)
 
 let scrollTop = 0
-function rememberScroll() {
-  const top = scroller.value?.scrollTop ?? 0
+function captureScroll() {
+  const el = scroller.value
+  if (!el || el.inert) return
+  const top = el.scrollTop
   scrollTop = top
-  if (scroller.value) scroller.value.dataset.savedScrollTop = String(top)
+  el.dataset.savedScrollTop = String(top)
 }
-watch(() => route.path, (_next, previous) => {
-  if (previous === path) rememberScroll()
+function rememberScroll() {
+  if (route.path !== path || scroller.value?.inert) return
+  captureScroll()
+}
+watch(() => route.path, (next, previous) => {
+  if (previous === path && next !== path) captureScroll()
 }, { flush: 'sync' })
 onActivated(() => {
   if (scroller.value && scroller.value.scrollTop !== scrollTop) {

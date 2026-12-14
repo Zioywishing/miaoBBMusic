@@ -41,10 +41,13 @@ const DAMPING_FACTOR = 0.45
 const REFRESH_HOLD_PX = 36
 const AXIS_LOCK_MIN_DY = 8
 const AXIS_LOCK_RATIO = 1.5
-const TOP_SETTLE_MS = 200
-const WHEEL_TRIGGER_PX = 140
+const TOP_SETTLE_MS = 600
+const WHEEL_TRIGGER_PX = 320
 const WHEEL_WINDOW_MS = 450
+const WHEEL_MIN_EVENTS = 4
+const WHEEL_DISCRETE_TICK_PX = 80
 const IGNORED_TARGET_SELECTOR = '.editorial-tabs, [role="tablist"], m-slider, input[type="range"], [data-no-pull-refresh]'
+const OPEN_OVERLAY_SELECTOR = 'dialog[open], [role="menu"], .ui-popover-content, .ui-select-menu.is-open'
 
 function prefersReducedMotion(): boolean {
   return typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches)
@@ -55,6 +58,37 @@ function isEditableElement(target: EventTarget | null): boolean {
   if (target.isContentEditable) return true
   const tag = target.tagName
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
+}
+
+function isElementVisible(el: Element): boolean {
+  if (!(el instanceof HTMLElement)) return true
+  if (el.hidden || el.inert || el.getAttribute('aria-hidden') === 'true') return false
+  if (el.style.display === 'none' || el.style.visibility === 'hidden') return false
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    const style = window.getComputedStyle(el)
+    if (style.display === 'none' || style.visibility === 'hidden') return false
+  }
+  return true
+}
+
+function hasVisibleOverlay(): boolean {
+  if (typeof document === 'undefined') return false
+  const candidates = document.querySelectorAll(OPEN_OVERLAY_SELECTOR)
+  for (const el of candidates) {
+    if (isElementVisible(el)) return true
+  }
+  return false
+}
+
+function hasScrolledInnerAncestor(target: EventTarget | null, boundary: HTMLElement): boolean {
+  let node: Element | null = target instanceof Element ? target : null
+  while (node && node !== boundary) {
+    if (node instanceof HTMLElement && node.scrollHeight > node.clientHeight + 1 && node.scrollTop > 0) {
+      return true
+    }
+    node = node.parentElement
+  }
+  return false
 }
 
 export function usePullToRefresh(options: UsePullToRefreshOptions): UsePullToRefreshReturn {
@@ -79,6 +113,7 @@ export function usePullToRefresh(options: UsePullToRefreshOptions): UsePullToRef
   let refreshPromise: Promise<void> | null = null
   let topSettledAt = Date.now()
   let wheelAccum = 0
+  let wheelEvents = 0
   let wheelWindowStart = 0
 
   const progress = computed(() => {
@@ -130,6 +165,7 @@ export function usePullToRefresh(options: UsePullToRefreshOptions): UsePullToRef
     state.value = 'refreshing'
     pullOffset.value = REFRESH_HOLD_PX
     wheelAccum = 0
+    wheelEvents = 0
     const startedAt = Date.now()
 
     const task = Promise.resolve()
@@ -174,6 +210,7 @@ export function usePullToRefresh(options: UsePullToRefreshOptions): UsePullToRef
     if (scroller.scrollTop > 0) {
       topSettledAt = 0
       wheelAccum = 0
+      wheelEvents = 0
     } else if (topSettledAt === 0) {
       topSettledAt = Date.now()
     }
@@ -182,29 +219,55 @@ export function usePullToRefresh(options: UsePullToRefreshOptions): UsePullToRef
   function onWheel(event: WheelEvent) {
     if (!desktopShortcutsEnabled || !isEnabled() || state.value === 'refreshing') return
     if (event.ctrlKey || event.metaKey || event.altKey) return
+    if (hasVisibleOverlay()) {
+      wheelAccum = 0
+      wheelEvents = 0
+      return
+    }
+    if (event.target instanceof Element && event.target.closest(IGNORED_TARGET_SELECTOR)) {
+      wheelAccum = 0
+      wheelEvents = 0
+      return
+    }
     const scroller = attachedEl
-    if (!scroller || scroller.scrollTop > 0) {
+    if (!scroller || scroller.scrollTop > 0 || hasScrolledInnerAncestor(event.target, scroller)) {
       topSettledAt = 0
       wheelAccum = 0
+      wheelEvents = 0
       return
     }
     const now = Date.now()
     if (topSettledAt === 0) {
       topSettledAt = now
+      wheelAccum = 0
+      wheelEvents = 0
       return
     }
-    if (now - topSettledAt < TOP_SETTLE_MS) return
-    if (event.deltaY >= 0 || Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
+    if (now - topSettledAt < TOP_SETTLE_MS) {
       wheelAccum = 0
+      wheelEvents = 0
+      return
+    }
+    if (
+      event.deltaMode !== 0
+      || event.deltaY >= 0
+      || Math.abs(event.deltaX) > Math.abs(event.deltaY)
+      || Math.abs(event.deltaY) >= WHEEL_DISCRETE_TICK_PX
+    ) {
+      wheelAccum = 0
+      wheelEvents = 0
       return
     }
     if (now - wheelWindowStart > WHEEL_WINDOW_MS) {
       wheelWindowStart = now
       wheelAccum = 0
+      wheelEvents = 0
     }
     wheelAccum += Math.abs(event.deltaY)
-    if (wheelAccum >= WHEEL_TRIGGER_PX) {
+    wheelEvents += 1
+    if (wheelEvents >= WHEEL_MIN_EVENTS && wheelAccum >= WHEEL_TRIGGER_PX) {
       wheelAccum = 0
+      wheelEvents = 0
       void triggerRefresh()
     }
   }
@@ -214,7 +277,7 @@ export function usePullToRefresh(options: UsePullToRefreshOptions): UsePullToRef
     if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
     if (event.key.toLowerCase() !== 'r') return
     if (isEditableElement(event.target) || isEditableElement(document.activeElement)) return
-    if (document.querySelector('dialog[open]')) return
+    if (hasVisibleOverlay()) return
     event.preventDefault()
     void triggerRefresh()
   }
@@ -370,6 +433,7 @@ export function usePullToRefresh(options: UsePullToRefreshOptions): UsePullToRef
       tracking = false
       pulling = false
       wheelAccum = 0
+      wheelEvents = 0
       state.value = 'idle'
       pullOffset.value = 0
     })
@@ -379,6 +443,7 @@ export function usePullToRefresh(options: UsePullToRefreshOptions): UsePullToRef
       tracking = false
       pulling = false
       wheelAccum = 0
+      wheelEvents = 0
       state.value = 'idle'
       pullOffset.value = 0
     })

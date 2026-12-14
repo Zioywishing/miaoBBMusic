@@ -339,6 +339,7 @@ const pipHovered = ref(false)
 const pipFocused = ref(false)
 const containerHeight = ref(0)
 const containerWidth = ref(0)
+const embeddedStageBottomPx = ref(0)
 const seekDraft = ref<number | null>(null)
 const seekPhase = ref<'idle' | 'dragging' | 'pending'>('idle')
 const seekEpoch = ref(0)
@@ -405,13 +406,33 @@ let gestureHudTimer: ReturnType<typeof setTimeout> | undefined
 let lastGestureEmittedVolume = -1
 
 const playing = computed(() => props.desiredPlaying)
+const effectiveWidth = computed(() =>
+  containerWidth.value > 0
+    ? containerWidth.value
+    : typeof window !== 'undefined'
+      ? window.innerWidth
+      : 1024,
+)
 const useBottomSheet = computed(
-  () => !props.covered && !props.fullscreen && !props.desktopMini && containerHeight.value > 0 && containerHeight.value < 300,
+  () =>
+    !props.covered &&
+    !props.desktopMini &&
+    (effectiveWidth.value < 600 ||
+      (!props.fullscreen && containerHeight.value > 0 && containerHeight.value < 300)),
+)
+const hasSplitPanel = computed(
+  () =>
+    props.fullscreen &&
+    !!sidebar.value &&
+    !props.desktopMini &&
+    !useBottomSheet.value &&
+    effectiveWidth.value >= 768,
 )
 const showTopHeader = computed(() => !props.embedded || Boolean(props.fullscreen))
 const showTopOverlay = computed(
   () =>
     !props.desktopMini &&
+    !(Boolean(sidebar.value) && !props.fullscreen) &&
     (showTopHeader.value ||
       props.loopA !== null ||
       Boolean(props.sleepFormattedRemaining) ||
@@ -628,7 +649,28 @@ function initBatchSelection() {
   selectedBatchKeys.value = current ? new Set([current.key]) : new Set()
 }
 
+function syncEmbeddedStageBottom(rect?: DOMRect | null) {
+  const measured = rect ?? root.value?.getBoundingClientRect()
+  if (!measured || props.fullscreen || measured.height <= 0 || measured.bottom <= 0) {
+    embeddedStageBottomPx.value = 0
+    return
+  }
+  embeddedStageBottomPx.value = Math.ceil(measured.bottom)
+}
+
+function syncStageGeometry() {
+  const el = root.value
+  if (!el) return
+  const rect = el.getBoundingClientRect()
+  containerHeight.value = rect.height
+  containerWidth.value = rect.width
+  syncEmbeddedStageBottom(rect)
+}
+
 watch(sidebar, (next) => {
+  if (next) {
+    syncStageGeometry()
+  }
   if (next === 'download') {
     emit('openDownloadPanel')
     initBatchSelection()
@@ -784,6 +826,7 @@ function openSidebar(next: Panel, trigger?: HTMLElement | null, fromHub = false)
     closeSidebar()
     return
   }
+  syncStageGeometry()
   if (!fromHub && sidebar.value === null) {
     sidebarTrigger.value = trigger ?? pluginButton.value ?? null
   }
@@ -1933,26 +1976,39 @@ watch(
 let resizeObserver: ResizeObserver | undefined
 onMounted(() => {
   if (root.value) {
-    const rect = root.value.getBoundingClientRect()
-    containerHeight.value = rect.height
-    containerWidth.value = rect.width
+    syncStageGeometry()
     if (typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver((entries) => {
         const entry = entries[0]
+        const rect = root.value?.getBoundingClientRect()
         if (entry) {
           containerHeight.value = entry.contentRect.height
           containerWidth.value = entry.contentRect.width
+        } else if (rect) {
+          containerHeight.value = rect.height
+          containerWidth.value = rect.width
         }
+        syncEmbeddedStageBottom(rect)
       })
       resizeObserver.observe(root.value)
     }
   }
+  window.addEventListener('resize', syncStageGeometry)
   window.addEventListener('pointerup', onWindowPointerEnd)
   window.addEventListener('pointercancel', onWindowPointerEnd)
   window.addEventListener('blur', onWindowBlur)
   window.addEventListener('keydown', onWindowMiniShortcut)
   scheduleHide()
 })
+
+watch(
+  () => props.fullscreen,
+  () => {
+    void nextTick(() => {
+      syncStageGeometry()
+    })
+  },
+)
 
 watch(
   () => Boolean(sidebar.value || props.covered || props.desktopMini || props.audioFocusMode),
@@ -1965,6 +2021,7 @@ watch(
 
 onBeforeUnmount(() => {
   resizeObserver?.disconnect()
+  window.removeEventListener('resize', syncStageGeometry)
   window.removeEventListener('pointerup', onWindowPointerEnd)
   window.removeEventListener('pointercancel', onWindowPointerEnd)
   window.removeEventListener('blur', onWindowBlur)
@@ -1989,7 +2046,7 @@ onBeforeUnmount(() => {
       'is-fullscreen': fullscreen,
       'is-desktop-mini': desktopMini,
       'has-sidebar': !!sidebar && !desktopMini && !useBottomSheet,
-      'has-split-panel': fullscreen && !!sidebar && !desktopMini && !useBottomSheet,
+      'has-split-panel': hasSplitPanel,
       'controls-hidden': !showControls,
       'is-boosting': boostActive,
     }"
@@ -2059,7 +2116,8 @@ onBeforeUnmount(() => {
         v-if="showSubtitles"
         :text="activeSubtitleText"
         :secondary-text="activeSecondarySubtitleText"
-        :visible="!audioFocusMode"
+        :visible="!audioFocusMode && !(Boolean(sidebar) && !fullscreen)"
+        :buffering="playbackBuffering"
         :show-controls="showControls"
         :composer-inline-visible="false"
         :compact="desktopMini"
@@ -2565,7 +2623,8 @@ onBeforeUnmount(() => {
           v-if="sidebar && !desktopMini"
           ref="panel"
           class="plugin-panel"
-          :class="{ 'is-sheet': useBottomSheet, 'is-batch-panel': sidebar === 'download' && isBatchDownload }"
+          :class="{ 'is-sheet': useBottomSheet, 'is-embedded-sheet': useBottomSheet && !fullscreen, 'is-batch-panel': sidebar === 'download' && isBatchDownload }"
+          :style="useBottomSheet && !fullscreen && embeddedStageBottomPx > 0 ? { '--embedded-stage-bottom': `${Math.ceil(embeddedStageBottomPx)}px` } : undefined"
           :data-scroll-surface="sidebar === 'download' && isBatchDownload ? undefined : 'y'"
           role="dialog"
           :aria-label="title"
@@ -4095,7 +4154,7 @@ onBeforeUnmount(() => {
   overflow-x: clip;
   padding: 1rem 1.125rem 1.25rem;
   border-left: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(22, 23, 28, 0.96);
+  background: rgba(17, 19, 24, 0.96);
   color-scheme: dark;
   color: #F2F3F5;
   --bg-canvas: #0E0F12;
@@ -4147,6 +4206,10 @@ onBeforeUnmount(() => {
   box-shadow: var(--shadow-lg);
 }
 
+.plugin-panel.is-sheet.is-embedded-sheet {
+  max-height: min(62dvh, calc(100dvh - var(--embedded-stage-bottom, 18.5rem)));
+}
+
 .sheet-handle {
   width: 2.25rem;
   height: 4px;
@@ -4167,6 +4230,11 @@ onBeforeUnmount(() => {
   height: min(74dvh, 34rem);
   max-height: 78dvh;
   padding: 0.5rem 0.9rem max(0.75rem, env(safe-area-inset-bottom));
+}
+
+.plugin-panel.is-sheet.is-embedded-sheet.is-batch-panel {
+  height: min(62dvh, calc(100dvh - var(--embedded-stage-bottom, 18.5rem)));
+  max-height: min(62dvh, calc(100dvh - var(--embedded-stage-bottom, 18.5rem)));
 }
 
 .plugin-panel.is-batch-panel .sheet-handle {
@@ -4582,8 +4650,13 @@ onBeforeUnmount(() => {
     min-height: 2.75rem;
   }
 
-  .total-time,
   .volume {
+    display: none;
+  }
+}
+
+@container player (max-width: 319px) {
+  .total-time {
     display: none;
   }
 }

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MockNativeTransport } from '@test/MockNativeTransport'
 import { mockWebPipeline } from '@test/mockWebPipeline'
 import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
+import messagesPageViewSource from '@/pages/messages/components/MessagesPageView.vue?raw'
 import MessagesPageView from '@/pages/messages/components/MessagesPageView.vue'
 import {
   canQuickAction,
@@ -385,6 +386,81 @@ describe('Sprint 22 Pillar 2 — Messages In-Place Quick Like & Accordion Quick 
       expect(wrapper.get('[data-testid="message-row-9003"] [data-testid="message-replied-badge"]').text()).toBe('已回复')
     } finally {
       wrapper.unmount()
+    }
+  })
+
+  it('uses focus({ preventScroll: true }) + closest scroll surface on quick reply, clears feedback on selectTab, auto-dismisses success in 3000ms, and enforces accent-ink contrast (UXC-09/10/14c/UXD-12a)', async () => {
+    vi.useFakeTimers()
+    const { services, page } = await setup()
+    await page.actions.onEnter()
+    const replyItem = page.vm.value.items.find((row) => row.canInlineInteract)!.raw
+
+    const scrollSurface = document.createElement('div')
+    scrollSurface.setAttribute('data-scroll-surface', 'y')
+    scrollSurface.style.overflowY = 'auto'
+    Object.defineProperty(scrollSurface, 'clientHeight', { configurable: true, value: 400 })
+    Object.defineProperty(scrollSurface, 'scrollHeight', { configurable: true, value: 1200 })
+    scrollSurface.scrollTop = 100
+    document.body.appendChild(scrollSurface)
+
+    const focusSpy = vi.spyOn(HTMLInputElement.prototype, 'focus')
+    const wrapper = mount(MessagesPageView, {
+      props: {
+        model: page.vm.value,
+        refreshHandler: page.actions.refresh,
+        loadMoreHandler: page.actions.loadMore,
+      },
+      global: {
+        provide: { [SERVICES_KEY as symbol]: services },
+      },
+      attachTo: scrollSurface,
+    })
+
+    try {
+      // UXC-09: opening quick reply must call focus({ preventScroll: true })
+      page.actions.toggleQuickReply(replyItem)
+      await syncModel(wrapper, page)
+      await nextTick()
+      expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true })
+
+      // UXC-09: tabs rail dynamically toggles overflow fade classes
+      const tabsRail = wrapper.get('.messages-tabs')
+      const railEl = tabsRail.element as HTMLElement
+      Object.defineProperty(railEl, 'clientWidth', { configurable: true, value: 240 })
+      Object.defineProperty(railEl, 'scrollWidth', { configurable: true, value: 360 })
+      railEl.scrollLeft = 0
+      await tabsRail.trigger('scroll')
+      expect(tabsRail.classes()).not.toContain('is-overflow-left')
+      expect(tabsRail.classes()).toContain('is-overflow-right')
+
+      railEl.scrollLeft = 120
+      await tabsRail.trigger('scroll')
+      expect(tabsRail.classes()).toContain('is-overflow-left')
+      expect(tabsRail.classes()).not.toContain('is-overflow-right')
+
+      // UXC-10: transient success feedback auto-dismisses after 3000ms
+      page.actions.updateReplyDraft('收到')
+      await page.actions.submitQuickReply(replyItem)
+      expect(page.vm.value.feedbackNotice).toBe('已回复')
+      vi.advanceTimersByTime(2999)
+      expect(page.vm.value.feedbackNotice).toBe('已回复')
+      vi.advanceTimersByTime(1)
+      expect(page.vm.value.feedbackNotice).toBe('')
+
+      // UXC-10: switching tab immediately clears active feedbackNotice
+      page.actions.toggleQuickReply(replyItem)
+      page.actions.updateReplyDraft('再回一条')
+      await page.actions.submitQuickReply(replyItem)
+      expect(page.vm.value.feedbackNotice).toBe('已回复')
+      await page.actions.selectTab('at')
+      expect(page.vm.value.feedbackNotice).toBe('')
+
+      // UXD-12a: 已赞 color uses var(--accent-ink) for WCAG AA Light Mode contrast
+      expect(messagesPageViewSource).toMatch(/\.msg-action-btn\.is-liked\s*\{\s*color:\s*var\(--accent-ink\);/)
+    } finally {
+      wrapper.unmount()
+      scrollSurface.remove()
+      vi.useRealTimers()
     }
   })
 })

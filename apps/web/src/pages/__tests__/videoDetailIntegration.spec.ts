@@ -6,6 +6,8 @@ import { createMemoryHistory, createRouter, RouterView, useRoute, useRouter } fr
 import { mockWebPipeline } from '@test/mockWebPipeline'
 import { MockNativeTransport } from '@test/MockNativeTransport'
 import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
+import PageFrame from '@/components/app-shell/PageFrame.vue'
+import PageTransition from '@/components/app-shell/PageTransition.vue'
 import MediaPlayer from '@/components/media/MediaPlayer.vue'
 import MiniPlayerBar from '@/components/media/MiniPlayerBar.vue'
 import VideoDetailPage from '@/pages/video-detail/index.vue'
@@ -544,6 +546,219 @@ describe('VideoDetailPage <-> Persistent Global MediaPlayer integration', () => 
       expect(wrapper.find('[data-testid="player-radio-banner"]').exists()).toBe(false)
     } finally {
       wrapper.unmount()
+    }
+  })
+
+  it('preserves data-media-live="true" and docked stage while PageTransition runs mediaTransition on Watch -> Home back-navigation (R2-S1-01)', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const services = new NativeServices(new MockNativeTransport({ jobTickMs: 1 }), mockWebPipeline)
+    await useAppBootstrap(services).start()
+
+    let currentSnap = makeSnapshot({ state: 'playing', desired: 'playing' })
+    vi.spyOn(services.player, 'attachVideo').mockResolvedValue({ attached: true })
+    vi.spyOn(services.player, 'detachVideo').mockResolvedValue({ attached: false })
+    vi.spyOn(services.player, 'graph').mockResolvedValue({ nodes: [], edges: null, graphRevision: 0, source: null, resolvedGraph: null } as never)
+    vi.spyOn(services.player, 'open').mockImplementation(async () => currentSnap as never)
+    vi.spyOn(services.player, 'snapshot').mockImplementation(async () => currentSnap as never)
+    vi.spyOn(services.player, 'play').mockImplementation(async () => {
+      currentSnap = makeSnapshot({ ...currentSnap, state: 'playing', desired: 'playing' })
+      return currentSnap as never
+    })
+    vi.spyOn(services.player, 'pause').mockImplementation(async () => {
+      currentSnap = makeSnapshot({ ...currentSnap, state: 'paused', desired: 'paused' })
+      return currentSnap as never
+    })
+    const stopSpy = vi.spyOn(services.player, 'stop').mockImplementation(async () => {
+      currentSnap = makeSnapshot({ ...currentSnap, state: 'idle', desired: 'paused' })
+      return currentSnap as never
+    })
+    const visibilitySpy = vi.spyOn(services.player, 'visibility').mockImplementation(async (visible: boolean) => ({ visible }))
+
+    const HomeTarget = defineComponent({
+      components: { PageFrame },
+      template: `
+        <PageFrame>
+          <div class="home-card-anchor" data-media-key="video-1" data-media-kind="preview">
+            <img src="https://example.com/video-1.jpg" alt="video-1" />
+          </div>
+        </PageFrame>
+      `,
+    })
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/home', component: HomeTarget, meta: { motionOrder: 0 } },
+        { path: '/video/:videoId', component: VideoDetailPage, props: true, meta: { motionDepth: 1, mediaEntry: true } },
+      ],
+    })
+    await router.push('/video/video-1')
+    await router.isReady()
+
+    const Host = defineComponent({
+      components: { RouterView, PageTransition, MediaPlayer, MiniPlayerBar },
+      setup() {
+        const player = usePlayerStore()
+        const settings = useSettingsStore()
+        const route = useRoute()
+        const showMiniPlayer = computed(
+          () =>
+            settings.settings.enableMiniPlayer &&
+            !!player.session &&
+            !player.expanded &&
+            !(route.meta.mediaEntry === true && route.params.videoId === player.session.videoId),
+        )
+        return { player, showMiniPlayer }
+      },
+      template: `
+        <div>
+          <RouterView v-slot="{ Component, route: pageRoute }">
+            <PageTransition>
+              <component :is="Component" :key="pageRoute.meta.mediaEntry ? '/video/' + pageRoute.params.videoId : pageRoute.path" />
+            </PageTransition>
+          </RouterView>
+          <MiniPlayerBar
+            v-if="showMiniPlayer && player.session"
+            :session="player.session"
+            poster-url=""
+          />
+          <div class="player-background-dock" inert>
+            <MediaPlayer v-if="player.session" />
+          </div>
+        </div>
+      `,
+    })
+
+    const origGetComputedStyle = window.getComputedStyle.bind(window)
+    vi.spyOn(window, 'getComputedStyle').mockImplementation((el: Element, pseudo?: string | null) => {
+      const style = origGetComputedStyle(el, pseudo)
+      return new Proxy(style, {
+        get(target, prop, receiver) {
+          if (prop === 'getPropertyValue') {
+            return (name: string) => {
+              if (name === '--motion-duration') return '160ms'
+              if (name === '--motion-easing') return 'ease'
+              return target.getPropertyValue(name)
+            }
+          }
+          const value = Reflect.get(target, prop, receiver)
+          return typeof value === 'function' ? value.bind(target) : value
+        },
+      })
+    })
+
+    const capturedAnims: Array<{ element: Element; keyframes: Keyframe[]; anim: { onfinish: (() => void) | null; cancel: ReturnType<typeof vi.fn> } }> = []
+    const origAnimate = Element.prototype.animate
+    Object.defineProperty(Element.prototype, 'animate', {
+      configurable: true,
+      writable: true,
+      value(this: Element, keyframes: Keyframe[] | PropertyIndexedKeyframes | null) {
+        const anim = { onfinish: null as (() => void) | null, cancel: vi.fn() }
+        capturedAnims.push({
+          element: this,
+          keyframes: Array.isArray(keyframes) ? keyframes : [],
+          anim,
+        })
+        return anim
+      },
+    })
+
+    const origRect = HTMLElement.prototype.getBoundingClientRect
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('page-frame')) {
+        return { left: 0, top: 60, right: 1280, bottom: 800, width: 1280, height: 740, x: 0, y: 60, toJSON: () => ({}) } as DOMRect
+      }
+      if (this.classList.contains('media-entry')) {
+        return { left: 64, top: 72, right: 864, bottom: 522, width: 800, height: 450, x: 64, y: 72, toJSON: () => ({}) } as DOMRect
+      }
+      if (this.classList.contains('home-card-anchor')) {
+        return { left: 40, top: 200, right: 260, bottom: 324, width: 220, height: 124, x: 40, y: 200, toJSON: () => ({}) } as DOMRect
+      }
+      return origRect.call(this)
+    })
+
+    const origNaturalWidth = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'naturalWidth')
+    const origNaturalHeight = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'naturalHeight')
+    const origComplete = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'complete')
+    Object.defineProperty(HTMLImageElement.prototype, 'naturalWidth', { configurable: true, get: () => 1600 })
+    Object.defineProperty(HTMLImageElement.prototype, 'naturalHeight', { configurable: true, get: () => 900 })
+    Object.defineProperty(HTMLImageElement.prototype, 'complete', { configurable: true, get: () => true })
+
+    const wrapper = mount(Host, {
+      global: {
+        plugins: [pinia, router],
+        provide: { [SERVICES_KEY as symbol]: services },
+        stubs: {
+          transition: false,
+          WebVideoSurface: true,
+          DanmakuOverlay: true,
+          CommentSection: true,
+          PlayerPluginList: true,
+        },
+      },
+      attachTo: document.body,
+    })
+
+    try {
+      const playerStore = usePlayerStore(pinia)
+      await vi.waitFor(() => {
+        expect(playerStore.dockHost).not.toBeNull()
+        expect(playerStore.session?.videoId).toBe('video-1')
+        expect(playerStore.session?.playing).toBe(true)
+        expect(wrapper.get('.media-entry').attributes('data-media-live')).toBe('true')
+      })
+
+      capturedAnims.length = 0
+      await router.push('/home')
+      await wrapper.vm.$nextTick()
+
+      // Mid-transition: mediaTransition MUST see data-media-live="true" AND docked live stage intact
+      expect(document.body.querySelector('.media-transition')).not.toBeNull()
+      const leavingEntry = wrapper.find('.media-entry')
+      expect(leavingEntry.exists()).toBe(true)
+      expect(leavingEntry.attributes('data-media-live')).toBe('true')
+      expect((leavingEntry.element as HTMLElement).style.visibility).not.toBe('hidden')
+      expect(playerStore.dockHost).not.toBeNull()
+      expect(playerStore.dockHost?.querySelector('.media-player-stage')).not.toBeNull()
+
+      const liveCrossFade = capturedAnims.find(
+        (entry) =>
+          (entry.element as HTMLElement).className === 'media-transition-card' &&
+          entry.keyframes.some((frame) => 'opacity' in frame),
+      )
+      expect(liveCrossFade).toBeTruthy()
+      expect(liveCrossFade!.keyframes).toEqual([
+        { opacity: 0, offset: 0 },
+        { opacity: 1, offset: 0.3 },
+        { opacity: 1, offset: 1 },
+      ])
+
+      // MiniPlayerBar appears seamlessly and audio is NEVER stopped
+      expect(wrapper.findComponent(MiniPlayerBar).exists()).toBe(true)
+      expect(stopSpy).not.toHaveBeenCalled()
+
+      // Complete PageTransition enter animation -> departing Watch page unmounts and clears dock cleanly
+      const enterAnim = capturedAnims.find((entry) => entry.anim.onfinish !== null)
+      expect(enterAnim).toBeTruthy()
+      enterAnim!.anim.onfinish!()
+
+      await vi.waitFor(() => {
+        expect(playerStore.dockHost).toBeNull()
+        expect(visibilitySpy).toHaveBeenLastCalledWith(false)
+      })
+      expect(wrapper.findComponent(MiniPlayerBar).exists()).toBe(true)
+      expect(stopSpy).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+      Object.defineProperty(Element.prototype, 'animate', {
+        configurable: true,
+        writable: true,
+        value: origAnimate,
+      })
+      if (origNaturalWidth) Object.defineProperty(HTMLImageElement.prototype, 'naturalWidth', origNaturalWidth)
+      if (origNaturalHeight) Object.defineProperty(HTMLImageElement.prototype, 'naturalHeight', origNaturalHeight)
+      if (origComplete) Object.defineProperty(HTMLImageElement.prototype, 'complete', origComplete)
     }
   })
 })

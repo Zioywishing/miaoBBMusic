@@ -65,6 +65,10 @@ function applyRouteQuery(): boolean {
       // Strip orphan ?subArea=... or invalid ?area=0
       syncAreaRouteQuery(vm.value.activeTab, 0, 0)
     }
+    if (vm.value.activeTab === 'popular' && (vm.value.activeAreaId > 0 || vm.value.activeSubAreaId > 0)) {
+      void actions.selectArea(0)
+      return true
+    }
     return false
   }
 
@@ -90,12 +94,12 @@ function applyRouteQuery(): boolean {
 }
 
 function handleSelectTab(tab: LiveHubTab) {
+  void actions.selectTab(tab)
   if (tab === 'followed') {
     syncAreaRouteQuery('followed', 0, 0)
   } else {
     syncAreaRouteQuery('popular', vm.value.activeAreaId, vm.value.activeSubAreaId)
   }
-  void actions.selectTab(tab)
 }
 
 function handleSelectArea(areaId: number) {

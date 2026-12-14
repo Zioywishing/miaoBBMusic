@@ -321,6 +321,13 @@ function openAnchor() {
   }
 }
 
+@media (max-width: 360px) {
+  .search-live-card {
+    grid-template-columns: 6.5rem minmax(0, 1fr);
+    gap: 0.625rem;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .live-search-cover img {
     transition: none;

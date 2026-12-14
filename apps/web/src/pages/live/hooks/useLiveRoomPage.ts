@@ -474,12 +474,16 @@ export function useLiveRoomPage(
     return true
   }
 
-  function finishWithTerminalStreamError(caught: unknown) {
+  function finishWithTerminalStreamError(
+    caught: unknown,
+    fallback = '直播流暂时中断，请尝试切换画质或刷新',
+  ) {
     autoSwitching.value = false
     clearAutoNotice()
     pendingLineSuccessNotice = ''
     pendingDowngradeSuccessNotice = ''
-    streamError.value = humanizeAppError(caught, '直播流暂时中断，请尝试切换画质或刷新')
+    playerState.value = 'error'
+    streamError.value = humanizeAppError(caught, fallback)
   }
 
   function handleStreamError(message: string, code: LiveStreamErrorCode | undefined, token: number) {
@@ -587,7 +591,11 @@ export function useLiveRoomPage(
     videoEl.volume = volume.value
     videoEl.muted = muted.value
     paused.value = false
-    void livePlayer.load(url, activeLoadOptions)
+    void livePlayer.load(url, activeLoadOptions).catch((err) => {
+      if (token === loadToken) {
+        finishWithTerminalStreamError(err)
+      }
+    })
   }
 
   async function startStream(roomId: number, qn: number | undefined, token: number) {
@@ -740,11 +748,13 @@ export function useLiveRoomPage(
       void services.settings.update({ preferredLiveQuality: qn }).catch(() => undefined)
     }
 
+    playerState.value = 'loading'
     try {
       await startStream(roomId, qn, token)
     } catch (err) {
       if (token === loadToken) {
-        streamError.value = humanizeAppError(err, '切换画质失败，请重试')
+        destroyPlayer()
+        finishWithTerminalStreamError(err, '切换画质失败，请重试')
       }
     }
   }
@@ -777,17 +787,25 @@ export function useLiveRoomPage(
       pendingLineSuccessNotice = ''
       pendingDowngradeSuccessNotice = ''
       triedLineIndices.value = new Set([currentLineIndex.value])
+      const token = loadToken
+      playerState.value = 'loading'
       if (livePlayer && activeStreamUrl) {
         paused.value = false
-        await livePlayer.reload()
+        try {
+          await livePlayer.reload()
+        } catch (err) {
+          if (token === loadToken) {
+            finishWithTerminalStreamError(err, '刷新直播流失败，请重试')
+          }
+        }
         return
       }
-      const token = loadToken
       try {
         await startStream(roomId, currentQn.value, token)
       } catch (err) {
         if (token === loadToken) {
-          streamError.value = humanizeAppError(err, '刷新直播流失败，请重试')
+          destroyPlayer()
+          finishWithTerminalStreamError(err, '刷新直播流失败，请重试')
         }
       }
     },

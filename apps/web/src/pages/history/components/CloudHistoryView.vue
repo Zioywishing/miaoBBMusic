@@ -58,6 +58,36 @@ const emit = defineEmits<{
 const tabRefs = ref<Array<HTMLButtonElement | null>>([])
 const clearCancelBtnRef = ref<HTMLButtonElement | null>(null)
 const searchInputRef = ref<HTMLInputElement | null>(null)
+const managePopoverSlotRef = ref<HTMLElement | null>(null)
+
+const ARTICLE_VIDEO_ID_RE = /^cv\d+$/i
+const ARTICLE_KID_RE = /^article(?:[-_]|$)/i
+const PLAYABLE_VIDEO_ID_RE = /^(?:BV[0-9A-Za-z]+|av\d+|ep\d+|ss\d+)$/i
+
+function isArticleItem(item: CloudHistoryVideoView): boolean {
+  const rawBusiness = String(item.business ?? '').trim().toLowerCase()
+  if (rawBusiness === 'article' || rawBusiness === 'article-list') return true
+  const videoId = item.videoId.trim()
+  if (ARTICLE_VIDEO_ID_RE.test(videoId)) return true
+  const kid = (item.kid || item.key || '').trim()
+  if (ARTICLE_KID_RE.test(kid)) return true
+  return item.badge?.trim() === '专栏' && !PLAYABLE_VIDEO_ID_RE.test(videoId)
+}
+
+function closeManagePopover() {
+  const content = managePopoverSlotRef.value?.querySelector<HTMLElement>('.ui-popover-content')
+  if (content) {
+    content.click()
+    return
+  }
+  const trigger = managePopoverSlotRef.value?.querySelector<HTMLButtonElement>('.ui-icon-button[aria-expanded="true"]')
+  trigger?.click()
+}
+
+function onToggleShadow(paused: boolean) {
+  emit('toggleShadow', paused)
+  closeManagePopover()
+}
 
 const pull = usePullToRefresh({
   onRefresh: () => props.refreshHandler(),
@@ -171,7 +201,9 @@ function toTileVideo(item: CloudHistoryVideoView) {
 
 function onTileOpen(item: CloudHistoryVideoView) {
   emit('openItem', item)
-  emit('openVideo', item.videoId)
+  if (!isArticleItem(item)) {
+    emit('openVideo', item.videoId)
+  }
 }
 </script>
 
@@ -270,7 +302,7 @@ function onTileOpen(item: CloudHistoryVideoView) {
             </button>
           </form>
 
-          <div class="cloud-more-slot">
+          <div ref="managePopoverSlotRef" class="cloud-more-slot">
             <UiPopover label="云端历史管理" align="right" data-testid="cloud-history-manage-popover">
               <template #trigger>
                 <MoreHorizontal class="more-icon" aria-hidden="true" />
@@ -290,7 +322,7 @@ function onTileOpen(item: CloudHistoryVideoView) {
                     :disabled="model.shadowPending"
                     aria-label="暂停记录云端历史"
                     data-testid="cloud-history-shadow-switch"
-                    @update:model-value="emit('toggleShadow', $event)"
+                    @update:model-value="onToggleShadow"
                   />
                 </div>
                 <div class="cloud-menu-divider" role="separator" />
@@ -463,7 +495,7 @@ function onTileOpen(item: CloudHistoryVideoView) {
                   :progress-percent="item.progressPercent"
                   menu-remove-label="删除云端历史"
                   :class="{ 'is-removing': model.removingId === item.key }"
-                  :data-business="item.business"
+                  :data-business="isArticleItem(item) ? 'article' : item.business"
                   @open="onTileOpen(item)"
                   @menu-remove="emit('remove', item.key)"
                 >
@@ -590,7 +622,7 @@ function onTileOpen(item: CloudHistoryVideoView) {
                       :progress-percent="item.progressPercent"
                       menu-remove-label="删除云端历史"
                       :class="{ 'is-removing': model.removingId === item.key }"
-                      :data-business="item.business"
+                      :data-business="isArticleItem(item) ? 'article' : item.business"
                       @open="onTileOpen(item)"
                       @menu-remove="emit('remove', item.key)"
                     >
@@ -1030,12 +1062,16 @@ function onTileOpen(item: CloudHistoryVideoView) {
 }
 
 .notice-banner {
+  position: sticky;
+  top: 0.5rem;
+  z-index: var(--z-page-chrome, 25);
   display: flex;
   align-items: center;
   padding: 0.6rem 0.95rem;
-  background: var(--surface-2);
-  border: 1px solid var(--border-subtle);
+  background: var(--surface-3);
+  border: 1px solid var(--border-strong);
   border-radius: var(--radius-md, 12px);
+  box-shadow: var(--shadow-sm);
   font-size: var(--text-meta, 0.8125rem);
   color: var(--ink);
 }

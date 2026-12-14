@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, ref, watch, type ComponentPublicInstance } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, ref, watch, type ComponentPublicInstance } from 'vue'
 import { Bell, Info, MessageSquare, RotateCcw, ThumbsUp, X } from '@lucide/vue'
 import CommentSection from '@/components/comments/CommentSection.vue'
 import { UiButton, UiDrawer, UiIconButton, UiSkeleton, UiSpinner } from '@/components/ui'
@@ -7,6 +7,7 @@ import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
 import { usePullToRefresh } from '@/composables/usePullToRefresh'
 import type { MessageRowView, MessagesPageViewModel } from '@/pages/messages/types'
 import type { MessageItem, MessageKind } from '@/types/messages'
+import { scrollElementIntoClosestSurface } from '@/utils/scrollSurface'
 
 const MESSAGE_TABS: ReadonlyArray<{ kind: MessageKind; label: string }> = [
   { kind: 'reply', label: '回复我的' },
@@ -41,6 +42,37 @@ const emit = defineEmits<{
 const brokenImages = ref<Record<string, boolean>>({})
 const quickReplyInputs = new Map<number, HTMLInputElement>()
 const replyTriggerButtons = new Map<number, HTMLButtonElement>()
+const tabsRailRef = ref<HTMLElement | null>(null)
+const tabsOverflowLeft = ref(false)
+const tabsOverflowRight = ref(false)
+let tabsResizeObserver: ResizeObserver | null = null
+
+function updateTabsOverflow() {
+  const el = tabsRailRef.value
+  if (!el) {
+    tabsOverflowLeft.value = false
+    tabsOverflowRight.value = false
+    return
+  }
+  const maxScroll = el.scrollWidth - el.clientWidth
+  if (maxScroll <= 1) {
+    tabsOverflowLeft.value = false
+    tabsOverflowRight.value = false
+    return
+  }
+  tabsOverflowLeft.value = el.scrollLeft > 1
+  tabsOverflowRight.value = el.scrollLeft < maxScroll - 1
+}
+
+function syncActiveTabIntoView() {
+  const rail = tabsRailRef.value
+  if (!rail) return
+  const activeBtn = rail.querySelector<HTMLElement>('.messages-tab.is-active')
+  if (activeBtn && rail.scrollWidth - rail.clientWidth > 1) {
+    scrollElementIntoClosestSurface(activeBtn, { inline: 'nearest' })
+  }
+  updateTabsOverflow()
+}
 
 function markBroken(key: string) {
   brokenImages.value = { ...brokenImages.value, [key]: true }
@@ -67,9 +99,58 @@ watch(
   async (nextId) => {
     if (nextId === null) return
     await nextTick()
-    quickReplyInputs.get(nextId)?.focus()
+    const input = quickReplyInputs.get(nextId)
+    if (!input) return
+    input.focus({ preventScroll: true })
+    const composerEl = input.closest<HTMLElement>('.message-quick-reply') ?? input
+    scrollElementIntoClosestSurface(composerEl, { block: 'nearest', paddingBottom: 16 })
   },
 )
+
+watch(
+  [tabsRailRef, () => props.model.loggedIn] as const,
+  ([el]) => {
+    tabsResizeObserver?.disconnect()
+    if (el && typeof ResizeObserver !== 'undefined') {
+      if (!tabsResizeObserver) {
+        tabsResizeObserver = new ResizeObserver(() => {
+          updateTabsOverflow()
+        })
+      }
+      tabsResizeObserver.observe(el)
+    }
+    void nextTick(() => {
+      updateTabsOverflow()
+    })
+  },
+  { immediate: true },
+)
+
+watch(
+  [() => props.model.activeTab, () => props.model.tabUnread.reply, () => props.model.tabUnread.at, () => props.model.tabUnread.like, () => props.model.tabUnread.system] as const,
+  () => {
+    void nextTick(() => {
+      syncActiveTabIntoView()
+    })
+  },
+)
+
+onMounted(() => {
+  void nextTick(() => {
+    updateTabsOverflow()
+  })
+  if (typeof window !== 'undefined') {
+    window.addEventListener('resize', updateTabsOverflow)
+  }
+})
+
+onBeforeUnmount(() => {
+  tabsResizeObserver?.disconnect()
+  tabsResizeObserver = null
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('resize', updateTabsOverflow)
+  }
+})
 
 const pull = usePullToRefresh({
   minRefreshMs: 220,
@@ -124,7 +205,7 @@ function onCancelQuickReply(rowId: number, restoreFocus = false) {
   emit('cancelQuickReply')
   if (restoreFocus) {
     void nextTick(() => {
-      replyTriggerButtons.get(rowId)?.focus()
+      replyTriggerButtons.get(rowId)?.focus({ preventScroll: true })
     })
   }
 }
@@ -183,7 +264,19 @@ function emptyLabelFor(kind: MessageKind): string {
 
       <div class="messages-shell" :style="pull.contentStyle.value">
         <div class="messages-tabs-wrap">
-          <div class="messages-tabs" role="tablist" aria-label="消息分类" data-scroll-surface="x" data-no-pull-refresh>
+          <div
+            ref="tabsRailRef"
+            class="messages-tabs"
+            :class="{
+              'is-overflow-left': tabsOverflowLeft,
+              'is-overflow-right': tabsOverflowRight,
+            }"
+            role="tablist"
+            aria-label="消息分类"
+            data-scroll-surface="x"
+            data-no-pull-refresh
+            @scroll.passive="updateTabsOverflow"
+          >
             <button
               v-for="tab in MESSAGE_TABS"
               :key="tab.kind"
@@ -553,6 +646,18 @@ function emptyLabelFor(kind: MessageKind): string {
   white-space: nowrap;
 }
 .messages-tabs::-webkit-scrollbar { display: none; }
+.messages-tabs.is-overflow-right {
+  -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 1.5rem), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 1.5rem), transparent 100%);
+}
+.messages-tabs.is-overflow-left {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 1.5rem, #000 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 1.5rem, #000 100%);
+}
+.messages-tabs.is-overflow-left.is-overflow-right {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 1.25rem, #000 calc(100% - 1.25rem), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 1.25rem, #000 calc(100% - 1.25rem), transparent 100%);
+}
 
 .messages-tab {
   position: relative;
@@ -795,11 +900,12 @@ function emptyLabelFor(kind: MessageKind): string {
 }
 
 .msg-action-btn.is-liked {
-  color: var(--accent);
+  color: var(--accent-ink);
 }
 
 .msg-action-btn.is-open {
   color: var(--ink);
+  background: var(--surface-2, var(--soft));
   font-weight: 600;
 }
 
@@ -956,13 +1062,20 @@ function emptyLabelFor(kind: MessageKind): string {
 @media (max-width: 600px), (pointer: coarse) {
   .message-inline-actions {
     gap: 0.5rem;
-    margin-top: 0.05rem;
-    margin-bottom: -0.35rem;
+    margin-top: 0.15rem;
+    margin-bottom: -0.15rem;
   }
   .msg-action-btn {
-    min-height: 2.75rem;
-    padding: 0 0.45rem;
-    margin-left: -0.45rem;
+    position: relative;
+    min-height: 2.25rem;
+    padding: 0 0.55rem;
+    margin-left: -0.55rem;
+    border-radius: var(--radius-pill, 999px);
+  }
+  .msg-action-btn::after {
+    content: '';
+    position: absolute;
+    inset: -0.25rem 0;
   }
   .msg-action-btn + .msg-action-btn {
     margin-left: 0;
@@ -981,21 +1094,27 @@ function emptyLabelFor(kind: MessageKind): string {
     grid-column: 1 / -1;
   }
   .quick-reply-row {
-    gap: 0.35rem;
+    gap: 0.375rem;
   }
   .quick-reply-input {
-    min-height: 2.75rem;
-    padding: 0 0.65rem;
+    height: 2.5rem;
+    min-height: 2.5rem;
+    padding: 0 0.7rem;
+    border-radius: var(--radius-sm, 10px);
   }
   .quick-reply-send {
-    min-height: 2.75rem;
-    padding: 0 0.75rem;
+    height: 2.5rem;
+    min-height: 2.5rem;
+    padding: 0 0.875rem;
+    border-radius: var(--radius-sm, 10px);
   }
   .quick-reply-cancel {
-    width: 2.75rem;
-    min-width: 2.75rem;
-    min-height: 2.75rem;
+    width: 2.5rem;
+    min-width: 2.5rem;
+    height: 2.5rem;
+    min-height: 2.5rem;
     padding: 0;
+    border-radius: var(--radius-sm, 10px);
   }
   .quick-reply-cancel .cancel-label {
     display: none;
@@ -1017,11 +1136,11 @@ function emptyLabelFor(kind: MessageKind): string {
   .messages-tab {
     width: 100%;
     min-width: 0;
-    padding: 0 .2rem;
+    padding: 0 .25rem;
     font-size: .75rem;
-    min-height: 2.75rem;
+    min-height: 2.5rem;
     justify-content: center;
-    gap: .2rem;
+    gap: .25rem;
   }
 }
 
@@ -1030,17 +1149,43 @@ function emptyLabelFor(kind: MessageKind): string {
   .message-row { grid-template-columns: auto minmax(0, 1fr); padding: .85rem .85rem; }
 }
 
+@media (max-width: 380px) {
+  .messages-tabs {
+    display: flex;
+    align-items: center;
+    width: 100%;
+    max-width: 100%;
+    padding: .25rem;
+    gap: .2rem;
+    overflow-x: auto;
+    overflow-y: clip;
+    overscroll-behavior-x: contain;
+    scroll-padding-inline: .75rem;
+  }
+  .messages-tab {
+    flex: 0 0 auto;
+    width: auto;
+    min-width: auto;
+    padding: 0 .75rem;
+    font-size: .8rem;
+    min-height: 2.5rem;
+    gap: .35rem;
+  }
+}
+
 @media (max-width: 360px) {
   .quick-reply-row {
-    gap: 0.25rem;
+    gap: 0.3rem;
   }
   .quick-reply-send {
-    padding: 0 0.625rem;
+    padding: 0 0.725rem;
     font-size: 0.78rem;
   }
   .quick-reply-cancel {
-    width: 2.375rem;
-    min-width: 2.375rem;
+    width: 2.5rem;
+    min-width: 2.5rem;
+    height: 2.5rem;
+    min-height: 2.5rem;
   }
 }
 

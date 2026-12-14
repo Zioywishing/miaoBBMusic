@@ -2,11 +2,12 @@ import { mockWebPipeline } from '@test/mockWebPipeline'
 import { MockNativeTransport } from '@test/MockNativeTransport'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { nextTick } from 'vue'
+import { defineComponent, nextTick } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
 import CommentSection from '@/components/comments/CommentSection.vue'
+import ImageGalleryLightbox from '@/components/media/ImageGalleryLightbox.vue'
 import { NativeServices } from '@/services/NativeServices'
 import { SERVICES_KEY } from '@/services/context'
 import { useSettingsStore } from '@/stores/settings'
@@ -195,6 +196,154 @@ describe('Sprint 9 UXO #4 — Multi-Image Comment Gallery Lightbox', () => {
     } finally {
       window.removeEventListener('keydown', playerBubbleSpy)
       wrapper.unmount()
+    }
+  })
+
+  it('UXB-13: applies is-dragging class, captures pointer on pan, passes preventScroll on focus restore, and defers dialog.close for leave transition', async () => {
+    const { wrapper } = await mountComments([makeComment(3, ['https://example.com/pan.jpg'])])
+    try {
+      const thumb = wrapper.get('button.picture-thumb')
+      const focusSpy = vi.spyOn(thumb.element as HTMLElement, 'focus')
+      await thumb.trigger('click')
+
+      const dialog = wrapper.get('[data-testid="comment-lightbox"]').element as HTMLDialogElement
+      const closeSpy = vi.fn()
+      dialog.close = closeSpy
+      const stage = wrapper.get('[data-testid="lightbox-stage"]')
+      const captureSpy = vi.fn()
+      ;(stage.element as HTMLElement).setPointerCapture = captureSpy
+
+      await wrapper.get('[data-testid="lightbox-zoom-btn"]').trigger('click')
+      firePointer(stage.element, 'pointerdown', { pointerId: 7, clientX: 200, clientY: 200, pointerType: 'mouse' })
+      await nextTick()
+      expect(captureSpy).toHaveBeenCalledWith(7)
+      expect(wrapper.get('img.lightbox-image').classes()).toContain('is-dragging')
+      expect(stage.classes()).toContain('is-dragging')
+
+      firePointer(stage.element, 'pointermove', { pointerId: 7, clientX: 260, clientY: 240, pointerType: 'mouse' })
+      firePointer(stage.element, 'pointerup', { pointerId: 7, clientX: 260, clientY: 240, pointerType: 'mouse' })
+      await nextTick()
+      expect(wrapper.get('img.lightbox-image').classes()).not.toContain('is-dragging')
+
+      // Closing must NOT call dialog.close() synchronously before Transition leave runs
+      await wrapper.get('[data-testid="lightbox-close-btn"]').trigger('click')
+      expect(closeSpy).not.toHaveBeenCalled()
+      await nextTick()
+      expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true })
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('R2-S2-02: defers focus restoration until Transition @after-leave completes while modal dialog stays mounted & open during leave', async () => {
+    const returnBtn = document.createElement('button')
+    returnBtn.textContent = 'origin-thumb'
+    document.body.appendChild(returnBtn)
+    returnBtn.focus()
+    const focusSpy = vi.spyOn(returnBtn, 'focus')
+
+    let pendingAfterLeave: (() => void) | null = null
+    const DelayedTransition = defineComponent({
+      name: 'DelayedTransition',
+      inheritAttrs: false,
+      props: {
+        name: { type: String, default: undefined },
+        onAfterLeave: { type: Function, default: undefined },
+      },
+      setup(props, { slots }) {
+        let lastEl: Element | null = null
+        let keptVNode: ReturnType<NonNullable<typeof slots.default>> | null = null
+        return () => {
+          const nodes = slots.default?.() ?? []
+          const hasContent = nodes.some((vnode) => vnode.type && typeof vnode.type === 'string')
+          if (hasContent) {
+            keptVNode = nodes
+            return nodes
+          }
+          if (keptVNode && !pendingAfterLeave) {
+            pendingAfterLeave = () => {
+              const el = lastEl
+              keptVNode = null
+              pendingAfterLeave = null
+              if (el?.parentNode) el.parentNode.removeChild(el)
+              props.onAfterLeave?.(el)
+            }
+            // Keep leaving dialog connected in DOM during CSS transition just like real Chromium
+            const leavingEl = document.body.querySelector('dialog[data-testid="r2-lightbox"]')
+            if (leavingEl) {
+              lastEl = leavingEl
+            }
+            return keptVNode
+          }
+          return null
+        }
+      },
+    })
+
+    const Host = defineComponent({
+      components: { ImageGalleryLightbox },
+      data() {
+        return { open: true, returnEl: returnBtn }
+      },
+      template: `
+        <ImageGalleryLightbox
+          :images="['https://example.com/r2.jpg']"
+          :open="open"
+          :return-focus-el="returnEl"
+          test-id="r2-lightbox"
+          @close="open = false"
+        />
+      `,
+    })
+
+    const wrapper = mount(Host, {
+      global: {
+        stubs: {
+          transition: DelayedTransition,
+        },
+      },
+      attachTo: document.body,
+    })
+
+    try {
+      await nextTick()
+      const dialog = document.body.querySelector('dialog[data-testid="r2-lightbox"]') as HTMLDialogElement
+      expect(dialog).not.toBeNull()
+      // Simulate real Chromium modal dialog state where showModal sets dialog.open = true
+      Object.defineProperty(dialog, 'open', {
+        configurable: true,
+        get: () => dialog.hasAttribute('open'),
+      })
+      const closeSpy = vi.fn(() => {
+        dialog.removeAttribute('open')
+      })
+      dialog.close = closeSpy
+      dialog.setAttribute('open', '')
+
+      focusSpy.mockClear()
+      await wrapper.get('[data-testid="lightbox-close-btn"]').trigger('click')
+      await nextTick()
+
+      // While leave transition is still in flight, modal <dialog> is still connected & open:
+      // neither dialog.close() nor premature focus() may run yet.
+      expect(dialog.isConnected).toBe(true)
+      expect(dialog.open).toBe(true)
+      expect(closeSpy).not.toHaveBeenCalled()
+      expect(focusSpy).not.toHaveBeenCalled()
+
+      // Complete Transition leave -> removes dialog, calls @after-leave -> closes & restores focus
+      expect(pendingAfterLeave).not.toBeNull()
+      pendingAfterLeave!()
+      await nextTick()
+
+      expect(closeSpy).toHaveBeenCalledTimes(1)
+      expect(dialog.open).toBe(false)
+      expect(focusSpy).toHaveBeenCalledTimes(1)
+      expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true })
+      expect(document.activeElement).toBe(returnBtn)
+    } finally {
+      wrapper.unmount()
+      returnBtn.remove()
     }
   })
 })

@@ -148,9 +148,15 @@ function handleSelectKeyword(keyword: string) {
 
 function handleClearQuery() {
   actions.clearQuery()
-  void actions.setPubtimeRange('all', { run: false })
+  void actions.resetFilters()
   void actions.resetUserFilters({ run: false })
-  syncFilterQuery({ q: '', pubtimeRange: 'all', userOrder: 'default', userType: 0 })
+  void actions.setActiveTab('video', { run: false })
+  if (route.path === '/search') {
+    lastAppliedQueryKey = '||0|all|default|0'
+    if (Object.keys(route.query).length > 0) {
+      void router.replace({ path: '/search', query: {} })
+    }
+  }
 }
 
 function handleTabChange(tab: SearchTab) {

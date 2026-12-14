@@ -18,30 +18,30 @@ const emit = defineEmits<{
 </script>
 <template>
   <section class="history-page" aria-label="观看历史">
-    <header class="history-header">
+    <header class="history-header" :class="{ 'has-search': model.totalCount >= 10 || Boolean(model.keyword) }">
       <div class="header-title">
         <span v-if="model.totalCount" class="count-label">{{ model.totalCount }} 条记录</span>
       </div>
+      <div v-if="model.totalCount >= 10 || Boolean(model.keyword)" class="filter-field" data-testid="local-history-search">
+        <Search class="filter-icon" aria-hidden="true" />
+        <UiTextField
+          class="filter-input"
+          type="search"
+          aria-label="筛选历史记录"
+          placeholder="搜索历史记录"
+          :model-value="model.keyword"
+          @update:model-value="emit('keywordChange', $event)"
+        />
+        <UiIconButton
+          v-if="model.keyword"
+          class="clear-filter-btn"
+          aria-label="清除筛选关键词"
+          @click="emit('clearKeyword')"
+        >
+          <X />
+        </UiIconButton>
+      </div>
       <div class="header-tools">
-        <div v-if="model.totalCount >= 10 || Boolean(model.keyword)" class="filter-field" data-testid="local-history-search">
-          <Search class="filter-icon" aria-hidden="true" />
-          <UiTextField
-            class="filter-input"
-            type="search"
-            aria-label="筛选历史记录"
-            placeholder="搜索历史记录"
-            :model-value="model.keyword"
-            @update:model-value="emit('keywordChange', $event)"
-          />
-          <UiIconButton
-            v-if="model.keyword"
-            class="clear-filter-btn"
-            aria-label="清除筛选关键词"
-            @click="emit('clearKeyword')"
-          >
-            <X />
-          </UiIconButton>
-        </div>
         <UiButton
           class="text-button clear-btn"
           :disabled="!model.totalCount || model.clearing"
@@ -124,17 +124,25 @@ const emit = defineEmits<{
 }
 
 .history-header {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas: 'title search actions';
   align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem 1rem;
+  gap: 0.75rem 0.65rem;
+  min-width: 0;
+}
+
+.history-header:not(.has-search) {
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas: 'title actions';
 }
 
 .header-title {
+  grid-area: title;
   display: flex;
   align-items: baseline;
   gap: 0.5rem;
+  min-width: 0;
 }
 
 .count-label {
@@ -142,24 +150,28 @@ const emit = defineEmits<{
   font-weight: 500;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .header-tools {
+  grid-area: actions;
   display: flex;
   align-items: center;
   gap: 0.65rem;
-  flex: 1;
   justify-content: flex-end;
+  flex-shrink: 0;
   min-width: 0;
 }
 
 .filter-field {
+  grid-area: search;
   position: relative;
   display: flex;
   align-items: center;
   gap: 0.45rem;
-  flex: 1;
+  width: 100%;
   max-width: 18rem;
+  justify-self: end;
   min-width: 0;
   min-height: 2.35rem;
   padding: 0 0.35rem 0 0.85rem;
@@ -183,24 +195,41 @@ const emit = defineEmits<{
   flex-shrink: 0;
 }
 
-.filter-input {
+.filter-field :deep(input),
+.filter-field :deep(.ui-field) {
   flex: 1 1 0;
   min-width: 0;
-}
-
-.filter-input :deep(input) {
+  width: 100%;
   border: 0;
   border-radius: 0;
   background: transparent;
+  box-shadow: none;
   padding: 0.25rem 0;
   min-height: 2.25rem;
   font-size: var(--text-meta, 0.8125rem);
+  color: var(--ink);
 }
 
-.filter-input :deep(input:focus) {
+.filter-field :deep(input:hover),
+.filter-field :deep(.ui-field:hover:not(:disabled)),
+.filter-field :deep(input:focus),
+.filter-field :deep(input:focus-visible),
+.filter-field :deep(.ui-field:focus),
+.filter-field :deep(.ui-field:focus-visible) {
   outline: none;
+  border: 0;
   border-color: transparent;
   background: transparent;
+  box-shadow: none;
+}
+
+.filter-field :deep(input::-webkit-search-cancel-button),
+.filter-field :deep(input::-webkit-search-decoration),
+.filter-field :deep(.ui-field::-webkit-search-cancel-button),
+.filter-field :deep(.ui-field::-webkit-search-decoration) {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
 }
 
 .clear-filter-btn {
@@ -209,6 +238,7 @@ const emit = defineEmits<{
   min-height: 1.9rem;
   padding: 0.25rem;
   color: var(--muted);
+  flex-shrink: 0;
 }
 
 .clear-btn {
@@ -330,19 +360,23 @@ const emit = defineEmits<{
 
 @media (max-width: 600px) {
   .history-header {
-    gap: 0.65rem;
+    gap: 0.65rem 0.55rem;
   }
   .clear-btn {
     min-height: 2.65rem;
   }
-  .header-tools {
-    width: 100%;
-    justify-content: space-between;
-    gap: 0.6rem;
-  }
   .filter-field {
     max-width: none;
     min-height: 2.65rem;
+  }
+  .filter-field :deep(input),
+  .filter-field :deep(.ui-field) {
+    min-height: 2.5rem;
+  }
+  .clear-filter-btn {
+    width: 2.25rem;
+    min-width: 2.25rem;
+    min-height: 2.25rem;
   }
   .history-grid {
     grid-template-columns: 1fr;
@@ -355,6 +389,21 @@ const emit = defineEmits<{
     grid-template-columns: 7.5rem minmax(0, 1fr);
     gap: 0.75rem;
     align-items: start;
+  }
+}
+
+@media (max-width: 480px) {
+  .history-header.has-search {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      'title actions'
+      'search search';
+    gap: 0.6rem 0.5rem;
+  }
+  .filter-field {
+    justify-self: stretch;
+    width: 100%;
+    max-width: none;
   }
 }
 </style>

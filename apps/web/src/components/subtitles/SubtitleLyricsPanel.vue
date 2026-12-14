@@ -22,6 +22,7 @@ import {
 } from '@/stores/subtitles'
 import { AppError } from '@/types/app'
 import { humanizeAppError } from '@/utils/errorMessage'
+import { findClosestScrollSurface, scrollElementIntoClosestSurface } from '@/utils/scrollSurface'
 import type { SubtitleCue, SubtitleTrack } from '@/types/subtitles'
 import {
   formatCuesToLrc,
@@ -781,18 +782,49 @@ function handleToggleLoopLine(cue: SubtitleCue) {
   emit('loopLine', range)
 }
 
-function handleListScroll() {
+let boundScrollSurface: HTMLElement | null = null
+
+function handleSurfaceScroll() {
   if (!isVirtualized.value || !manualScrollPaused.value) return
   const container = listRef.value
   if (!container) return
+  const surface = boundScrollSurface ?? findClosestScrollSurface(container, 'y')
+  const offsetPx =
+    surface && surface !== container
+      ? Math.max(0, surface.getBoundingClientRect().top - container.getBoundingClientRect().top)
+      : Math.max(0, container.scrollTop)
   const approxIndex = Math.max(
     0,
-    Math.min(cues.value.length - 1, Math.floor(container.scrollTop / ESTIMATED_ROW_PX)),
+    Math.min(displayedCues.value.length - 1, Math.floor(offsetPx / ESTIMATED_ROW_PX)),
   )
   if (Math.abs(approxIndex - scrollAnchorIndex.value) >= VIRTUAL_SCROLL_STEP) {
     scrollAnchorIndex.value = approxIndex
   }
 }
+
+function detachScrollSurfaceListener() {
+  if (boundScrollSurface) {
+    boundScrollSurface.removeEventListener('scroll', handleSurfaceScroll)
+    boundScrollSurface = null
+  }
+}
+
+function attachScrollSurfaceListener(container: HTMLElement | null) {
+  detachScrollSurfaceListener()
+  if (!container) return
+  const surface = findClosestScrollSurface(container, 'y')
+  if (!surface) return
+  boundScrollSurface = surface
+  boundScrollSurface.addEventListener('scroll', handleSurfaceScroll, { passive: true })
+}
+
+watch(
+  listRef,
+  (el) => {
+    attachScrollSurfaceListener(el)
+  },
+  { flush: 'post' },
+)
 
 function markManualScroll() {
   if (!manualScrollPaused.value && activeCueIndex.value >= 0) {
@@ -817,16 +849,11 @@ function scrollToActiveCue(smooth = true) {
   if (index < 0 || !container) return
   const row = container.querySelector<HTMLElement>(`[data-cue-index="${index}"]`)
   if (!row) return
-  const targetTop = Math.max(
-    0,
-    row.offsetTop - container.clientHeight / 2 + row.clientHeight / 2,
-  )
   const behavior: ScrollBehavior = smooth && !prefersReducedMotion() ? 'smooth' : 'auto'
-  if (typeof container.scrollTo === 'function') {
-    container.scrollTo({ top: targetTop, behavior })
-  } else {
-    container.scrollTop = targetTop
-  }
+  scrollElementIntoClosestSurface(row, {
+    block: 'center',
+    behavior,
+  })
 }
 
 function resumeAutoScroll() {
@@ -877,6 +904,7 @@ onBeforeUnmount(() => {
   tracksIntent++
   cuesIntent++
   secondaryCuesIntent++
+  detachScrollSurfaceListener()
   if (pauseTimer) {
     clearTimeout(pauseTimer)
     pauseTimer = null
@@ -1133,8 +1161,6 @@ onBeforeUnmount(() => {
         class="lyrics-list"
         role="list"
         aria-label="字幕列表"
-        data-scroll-surface="y"
-        @scroll.passive="handleListScroll"
         @wheel.passive="markManualScroll"
         @touchstart.passive="markManualScroll"
         @pointerdown.passive="markManualScroll"
@@ -1621,10 +1647,10 @@ onBeforeUnmount(() => {
 .lyrics-list {
   display: grid;
   gap: .2rem;
-  max-height: min(28rem, calc(100svh - 14rem));
-  overflow-y: auto;
+  max-height: none;
+  overflow-y: visible;
   overflow-x: clip;
-  overscroll-behavior: contain;
+  overscroll-behavior: auto;
   position: relative;
   padding-bottom: 2.75rem;
   contain: layout style;
@@ -1633,10 +1659,6 @@ onBeforeUnmount(() => {
 .virtual-spacer {
   width: 100%;
   pointer-events: none;
-}
-
-.is-compact .lyrics-list {
-  max-height: min(22rem, 62dvh);
 }
 
 /* ── Rounded 10px Synced Subtitle Rows ────────────────────────────── */
@@ -1851,10 +1873,6 @@ onBeforeUnmount(() => {
   .loop-line-btn {
     width: 2.75rem;
     min-width: 2.75rem;
-  }
-
-  .lyrics-list {
-    max-height: min(26rem, 62svh);
   }
 
   .lyric-row {

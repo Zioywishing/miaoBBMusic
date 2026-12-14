@@ -6,6 +6,7 @@ import MiniPlayerBar from '@/components/media/MiniPlayerBar.vue'
 import LoopPanel from '@/components/player/LoopPanel.vue'
 import PlayerQueuePanel from '@/components/player/PlayerQueuePanel.vue'
 import WatchQueuePanel from '@/components/video/WatchQueuePanel.vue'
+import playerViewSource from '@/pages/player/components/PlayerView.vue?raw'
 import PlayerView from '@/pages/player/components/PlayerView.vue'
 import { useWebPlayerPage } from '@/pages/player/hooks/useWebPlayerPage'
 import type { PlayerSessionView } from '@/pages/player/types'
@@ -1330,6 +1331,168 @@ it('does not hijack Space on focused Hub/control buttons, shifts HUD toast with 
     expect(openShortcutsSpy).toHaveBeenCalledTimes(1)
   } finally {
     window.removeEventListener('miaomusic:open-shortcuts', openShortcutsSpy)
+    view.unmount()
+  }
+})
+
+it('UXA-06: uses bottom sheet on narrow portrait viewports even in fullscreen and never activates has-split-panel below 768px', async () => {
+  let width = 390
+  let height = 844
+  const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(() => ({
+    x: 0,
+    y: 0,
+    left: 0,
+    top: 0,
+    right: width,
+    bottom: height,
+    width,
+    height,
+    toJSON: () => ({}),
+  }))
+
+  // 1. Narrow portrait fullscreen (390x844): MUST use bottom sheet, NEVER split panel
+  const portraitFs = mount(PlayerView, {
+    props: { ...props, embedded: false, fullscreen: true },
+    global: { stubs: { WebVideoSurface: true } },
+    attachTo: document.body,
+  })
+  await portraitFs.vm.$nextTick()
+  await portraitFs.get('[aria-label="播放器设置"]').trigger('click')
+  expect(document.body.querySelector('aside.plugin-panel.is-sheet')).not.toBeNull()
+  expect(portraitFs.classes()).not.toContain('has-split-panel')
+  portraitFs.unmount()
+
+  // 2. Medium width fullscreen (720x900): < 768px MUST NOT activate has-split-panel
+  width = 720
+  height = 900
+  const mediumFs = mount(PlayerView, {
+    props: { ...props, embedded: false, fullscreen: true },
+    global: { stubs: { WebVideoSurface: true } },
+    attachTo: document.body,
+  })
+  await mediumFs.vm.$nextTick()
+  await mediumFs.get('[aria-label="播放器设置"]').trigger('click')
+  expect(mediumFs.classes()).not.toContain('has-split-panel')
+  mediumFs.unmount()
+
+  // 3. Desktop fullscreen (1280x720): >= 768px activates has-split-panel cleanly
+  width = 1280
+  height = 720
+  const desktopFs = mount(PlayerView, {
+    props: { ...props, embedded: false, fullscreen: true },
+    global: { stubs: { WebVideoSurface: true } },
+    attachTo: document.body,
+  })
+  await desktopFs.vm.$nextTick()
+  await desktopFs.get('[aria-label="播放器设置"]').trigger('click')
+  expect(desktopFs.classes()).toContain('has-split-panel')
+  desktopFs.unmount()
+
+  rectSpy.mockRestore()
+})
+
+it('UXA-09 & UXA-12: hides embedded overlay-top and SubtitleOverlay while sidebar or buffering is active, caps embedded sheet, and keeps total-time visible >= 320px', async () => {
+  const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+    x: 0,
+    y: 0,
+    left: 0,
+    top: 0,
+    right: 390,
+    bottom: 219,
+    width: 390,
+    height: 219,
+    toJSON: () => ({}),
+  })
+  const view = mount(PlayerView, {
+    props: {
+      ...props,
+      embedded: true,
+      fullscreen: false,
+      desktopMiniSupported: true,
+      showSubtitles: true,
+      activeSubtitleText: '测试字幕文本',
+      playbackBuffering: false,
+    },
+    global: { stubs: { WebVideoSurface: true } },
+    attachTo: document.body,
+  })
+  try {
+    await view.vm.$nextTick()
+    // Before sidebar or buffering: overlay-top, SubtitleOverlay, and total-time are rendered
+    expect(view.find('.overlay-top').exists()).toBe(true)
+    expect(view.find('.subtitle-overlay').text()).toBe('测试字幕文本')
+    expect(view.find('.total-time').text()).toContain('1:00')
+
+    // UXA-12: While buffering spinner is active, SubtitleOverlay fades/hides
+    await view.setProps({ playbackBuffering: true })
+    expect(view.find('.subtitle-overlay').exists()).toBe(false)
+    await view.setProps({ playbackBuffering: false })
+    expect(view.find('.subtitle-overlay').exists()).toBe(true)
+
+    // UXA-09: Opening sidebar in embedded player hides overlay-top and SubtitleOverlay and marks embedded sheet
+    await view.get('[aria-label="播放器设置"]').trigger('click')
+    expect(view.find('.overlay-top').exists()).toBe(false)
+    expect(view.find('.subtitle-overlay').exists()).toBe(false)
+    const sheet = document.body.querySelector('aside.plugin-panel.is-sheet.is-embedded-sheet')
+    expect(sheet).not.toBeNull()
+  } finally {
+    rectSpy.mockRestore()
+    view.unmount()
+  }
+})
+
+it('R2-S1-03 & R2-S1-04: measures embedded stage bottom dynamically for 320x640 phone sheet clearance and fixes typeof window guard', async () => {
+  expect(playerViewSource).not.toMatch(/typeof\s+window\s*!==\s*undefined\b/)
+  expect(playerViewSource).toContain("typeof window !== 'undefined'")
+  expect(playerViewSource).toContain(
+    'max-height: min(62dvh, calc(100dvh - var(--embedded-stage-bottom, 18.5rem)));',
+  )
+
+  let stageBottom = 284.4
+  const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(() => ({
+    x: 0,
+    y: stageBottom - 180,
+    left: 0,
+    top: stageBottom - 180,
+    right: 320,
+    bottom: stageBottom,
+    width: 320,
+    height: 180,
+    toJSON: () => ({}),
+  }))
+
+  const view = mount(PlayerView, {
+    props: {
+      ...props,
+      embedded: true,
+      fullscreen: false,
+    },
+    global: { stubs: { WebVideoSurface: true } },
+    attachTo: document.body,
+  })
+  try {
+    await view.vm.$nextTick()
+    await view.get('[aria-label="播放器设置"]').trigger('click')
+    await view.vm.$nextTick()
+
+    const sheet = document.body.querySelector<HTMLElement>('aside.plugin-panel.is-sheet.is-embedded-sheet')
+    expect(sheet).not.toBeNull()
+    expect(sheet!.style.getPropertyValue('--embedded-stage-bottom')).toBe('285px')
+
+    // On viewport resize / topbar shift, --embedded-stage-bottom re-measures cleanly
+    stageBottom = 296
+    window.dispatchEvent(new Event('resize'))
+    await view.vm.$nextTick()
+    expect(sheet!.style.getPropertyValue('--embedded-stage-bottom')).toBe('296px')
+
+    // Fullscreen sheet omits --embedded-stage-bottom inline variable
+    await view.setProps({ fullscreen: true })
+    await view.vm.$nextTick()
+    const fsSheet = document.body.querySelector<HTMLElement>('aside.plugin-panel.is-sheet')
+    expect(fsSheet).not.toBeNull()
+    expect(fsSheet!.style.getPropertyValue('--embedded-stage-bottom')).toBe('')
+  } finally {
+    rectSpy.mockRestore()
     view.unmount()
   }
 })

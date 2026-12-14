@@ -554,4 +554,85 @@ describe('Sprint 18 Pillar 1: Message Focus Loop & Dynamic Comment Drawer', () =
 
     wrapper.unmount()
   })
+
+  it('UXC-02: disables content-visibility: auto while focusing target and re-verifies alignment after post-paint layout expansion', async () => {
+    vi.useFakeTimers()
+    const { services } = await setup()
+    const targetComment = makeComment({ rpid: 4010, message: '位于列表深处的目标评论' })
+    const items = [
+      ...Array.from({ length: 8 }, (_, idx) => makeComment({ rpid: 4001 + idx, message: `前置长评论 ${idx + 1}` })),
+      targetComment,
+    ]
+    vi.spyOn(services.comments, 'list').mockResolvedValueOnce({
+      aid: 100_002,
+      oidStr: '100002',
+      replyType: 1,
+      total: items.length,
+      next: 1,
+      nextOffset: null,
+      isEnd: true,
+      pinned: null,
+      items,
+    })
+
+    const scrollSurface = document.createElement('div')
+    scrollSurface.setAttribute('data-scroll-surface', 'y')
+    scrollSurface.style.overflowY = 'auto'
+    scrollSurface.style.overflowX = 'clip'
+    Object.defineProperty(scrollSurface, 'clientHeight', { configurable: true, value: 300 })
+    Object.defineProperty(scrollSurface, 'scrollHeight', { configurable: true, value: 1800 })
+    scrollSurface.scrollTop = 0
+    document.body.appendChild(scrollSurface)
+
+    // Simulate preceding comments expanding after initial paint (shifting target down by +320px!)
+    let targetOffsetTop = 640
+    const origGetRect = HTMLElement.prototype.getBoundingClientRect
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === scrollSurface) {
+        return { top: 0, bottom: 300, left: 0, right: 360, width: 360, height: 300, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+      }
+      if (this.getAttribute('data-comment-rpid') === '4010') {
+        const top = targetOffsetTop - scrollSurface.scrollTop
+        return { top, bottom: top + 60, left: 0, right: 340, width: 340, height: 60, x: 0, y: top, toJSON: () => ({}) } as DOMRect
+      }
+      return origGetRect.call(this)
+    })
+
+    const wrapper = mount(CommentSection, {
+      props: {
+        videoId: 'video-uxc-02',
+        aid: 100_002,
+        focusRpid: '4010',
+        focusRootRpid: '4010',
+        forceShow: true,
+      },
+      global: { provide: { [SERVICES_KEY as symbol]: services } },
+      attachTo: scrollSurface,
+    })
+
+    await vi.advanceTimersByTimeAsync(0)
+    await nextTick()
+
+    // While targeting, .comment-list MUST carry .is-focusing-target (content-visibility: visible)
+    expect(wrapper.get('.comment-list').classes()).toContain('is-focusing-target')
+    const firstPassTop = scrollSurface.scrollTop
+    expect(firstPassTop).toBeGreaterThan(400)
+
+    // Now simulate late image/sub-reply expansion shifting target down by 320px below viewport
+    targetOffsetTop = 960
+    await vi.advanceTimersByTimeAsync(200)
+    await nextTick()
+
+    // Settled verification pass MUST re-align target cleanly into viewport
+    const finalTargetTop = targetOffsetTop - scrollSurface.scrollTop
+    expect(finalTargetTop).toBeGreaterThanOrEqual(0)
+    expect(finalTargetTop + 60).toBeLessThanOrEqual(300)
+
+    // After 2400ms highlight settle, .is-focusing-target is removed to restore content-visibility: auto
+    await vi.advanceTimersByTimeAsync(2_400)
+    await nextTick()
+    expect(wrapper.get('.comment-list').classes()).not.toContain('is-focusing-target')
+
+    wrapper.unmount()
+  })
 })

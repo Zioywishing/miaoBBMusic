@@ -19,6 +19,10 @@ const PAGE_SIZE = 20
 const RESUME_THRESHOLD_MS = 5_000
 const SEARCH_DEBOUNCE_MS = 350
 const NOTICE_DURATION_MS = 3_200
+const ARTICLE_UNSUPPORTED_NOTICE = '专栏暂不支持在应用内直接播放，可在网页端阅读'
+const ARTICLE_VIDEO_ID_RE = /^cv\d+$/i
+const ARTICLE_KID_RE = /^article(?:[-_]|$)/i
+const PLAYABLE_VIDEO_ID_RE = /^(?:BV[0-9A-Za-z]+|av\d+|ep\d+|ss\d+)$/i
 
 function isAuthError(error: unknown): boolean {
   return error instanceof AppError && (error.code === 'AUTH_REQUIRED' || error.code === 'UNAUTHENTICATED')
@@ -60,6 +64,23 @@ function resolveBusiness(item: CloudHistoryItem): CloudHistoryBusiness {
   return 'archive'
 }
 
+function isArticleHistoryItem(item: {
+  business?: string | null
+  videoId?: string | null
+  kid?: string | null
+  key?: string | null
+  badge?: string | null
+}): boolean {
+  const rawBusiness = String(item.business ?? '').trim().toLowerCase()
+  if (rawBusiness === 'article' || rawBusiness === 'article-list') return true
+  const videoId = String(item.videoId ?? '').trim()
+  if (ARTICLE_VIDEO_ID_RE.test(videoId)) return true
+  const kid = String(item.kid ?? item.key ?? '').trim()
+  if (ARTICLE_KID_RE.test(kid)) return true
+  if (item.badge?.trim() === '专栏' && !PLAYABLE_VIDEO_ID_RE.test(videoId)) return true
+  return false
+}
+
 function resolveLiveRoomId(item: Pick<CloudHistoryItem, 'roomId' | 'videoId' | 'kid'>): number | null {
   if (typeof item.roomId === 'number' && Number.isFinite(item.roomId) && item.roomId > 0) {
     return Math.floor(item.roomId)
@@ -76,10 +97,11 @@ function toCloudHistoryVideoView(
   groupKey?: CloudHistoryGroupView['key'],
 ): CloudHistoryVideoView {
   const business = resolveBusiness(item)
+  const isArticle = isArticleHistoryItem(item)
   const key = getCloudHistoryItemKey(item)
   const ts = normalizeHistoryTimestampMs(item.watchedAt)
   const progressPercent =
-    business === 'live'
+    isArticle || business === 'live'
       ? 0
       : item.finished
         ? 100
@@ -87,7 +109,7 @@ function toCloudHistoryVideoView(
   const roomId = business === 'live' ? resolveLiveRoomId(item) : (item.roomId ?? null)
   const epId = typeof item.epId === 'number' && item.epId > 0 ? item.epId : null
   const seasonId = typeof item.seasonId === 'number' && item.seasonId > 0 ? item.seasonId : null
-  const badge = item.badge?.trim() || null
+  const badge = item.badge?.trim() || (isArticle ? '专栏' : null)
   const showTitle = item.showTitle?.trim() || null
   const pgcParts = [badge, showTitle].filter(Boolean)
   const pgcSubtitle = business === 'pgc' ? (pgcParts.join(' · ') || item.authorName) : ''
@@ -103,10 +125,10 @@ function toCloudHistoryVideoView(
     authorName: item.authorName,
     authorId: item.authorId ?? undefined,
     coverUrl: item.coverId,
-    durationLabel: business === 'live' ? '' : (item.durationMs > 0 ? formatDuration(item.durationMs) : ''),
+    durationLabel: isArticle || business === 'live' ? '' : (item.durationMs > 0 ? formatDuration(item.durationMs) : ''),
     progressPercent,
-    finished: business === 'live' ? false : item.finished,
-    positionLabel: business === 'live' ? '' : formatPositionLabel(item.positionMs, item.durationMs, item.finished),
+    finished: isArticle || business === 'live' ? false : item.finished,
+    positionLabel: isArticle ? '专栏文章' : business === 'live' ? '' : formatPositionLabel(item.positionMs, item.durationMs, item.finished),
     watchedTimeLabel: formatWatchedTime(ts, groupKey),
     epId,
     seasonId,
@@ -336,6 +358,10 @@ export function useCloudHistoryPage(services: NativeServices, navigate: (path: s
   }
 
   function openStoredItem(item: CloudHistoryItem) {
+    if (isArticleHistoryItem(item)) {
+      showNotice(ARTICLE_UNSUPPORTED_NOTICE)
+      return
+    }
     const business = resolveBusiness(item)
     if (business === 'live') {
       const roomId = resolveLiveRoomId(item)
@@ -496,7 +522,17 @@ export function useCloudHistoryPage(services: NativeServices, navigate: (path: s
         void requestPage('initial', true)
       }
     },
-    openItem(item: Pick<CloudHistoryVideoView, 'key' | 'videoId' | 'business' | 'epId' | 'seasonId' | 'roomId'>) {
+    openItem(
+      item: Omit<Pick<CloudHistoryVideoView, 'key' | 'videoId' | 'business' | 'epId' | 'seasonId' | 'roomId'>, 'business'> & {
+        business?: CloudHistoryBusiness | 'article' | string
+        kid?: string
+        badge?: string | null
+      },
+    ) {
+      if (isArticleHistoryItem(item)) {
+        showNotice(ARTICLE_UNSUPPORTED_NOTICE)
+        return
+      }
       const stored = findStoredItem(item.key) ?? findStoredItem(item.videoId)
       if (stored) {
         openStoredItem(stored)
@@ -519,6 +555,11 @@ export function useCloudHistoryPage(services: NativeServices, navigate: (path: s
         openStoredItem(stored)
         return
       }
+      const trimmed = videoId.trim()
+      if (ARTICLE_VIDEO_ID_RE.test(trimmed) || ARTICLE_KID_RE.test(trimmed)) {
+        showNotice(ARTICLE_UNSUPPORTED_NOTICE)
+        return
+      }
       navigate(`/video/${encodeURIComponent(videoId)}`)
     },
     async remove(keyOrVideoId: string) {
@@ -539,7 +580,7 @@ export function useCloudHistoryPage(services: NativeServices, navigate: (path: s
         if (target.aid > 0) {
           payload.aid = target.aid
         }
-        if (business !== 'live') {
+        if (business !== 'live' && !isArticleHistoryItem(target)) {
           payload.videoId = target.videoId
         }
         await services.history.cloudRemove(payload)

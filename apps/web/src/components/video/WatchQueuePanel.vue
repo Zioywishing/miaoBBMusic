@@ -12,6 +12,7 @@ import type { PgcSeasonRef, VideoSeasonEpisodeModel, VideoSeasonModel } from '@/
 import type { PlayMode, QueueItem } from '@/types/queue'
 import type { VideoChapter } from '@/types/subtitles'
 import { parsePgcEpId } from '@/utils/bilibiliUrl'
+import { findClosestScrollSurface, scrollElementIntoClosestSurface } from '@/utils/scrollSurface'
 
 export interface WatchPartItem {
   partId: string
@@ -78,6 +79,7 @@ const queueStore = useQueueStore()
 const settingsStore = useSettingsStore()
 
 const seasonListRef = ref<HTMLElement | null>(null)
+const partsListRef = ref<HTMLElement | null>(null)
 const pgcSeasonRailRef = ref<HTMLElement | null>(null)
 const selectedSectionId = ref<number>(0)
 const seasonQueueFeedback = ref('')
@@ -237,43 +239,54 @@ const playModeLabel = computed(() => {
   }
 })
 
+function scrollActiveRowIntoSurface(tab: PanelTab = effectiveTab.value) {
+  let activeRow: HTMLElement | null = null
+  if (tab === 'season') {
+    activeRow = seasonListRef.value?.querySelector<HTMLElement>('.season-row.active') ?? null
+  } else if (tab === 'parts') {
+    activeRow = partsListRef.value?.querySelector<HTMLElement>('.part-row.active') ?? null
+  } else if (tab === 'queue') {
+    activeRow = queueListRef.value?.querySelector<HTMLElement>('.queue-row.active') ?? null
+  }
+  if (!activeRow) return
+  const surface = findClosestScrollSurface(activeRow, 'y')
+  if (surface) {
+    const surfaceRect = surface.getBoundingClientRect()
+    const rowRect = activeRow.getBoundingClientRect()
+    if (
+      surfaceRect.height > 0 &&
+      rowRect.height > 0 &&
+      rowRect.top >= surfaceRect.top &&
+      rowRect.bottom <= surfaceRect.bottom
+    ) {
+      return
+    }
+  }
+  scrollElementIntoClosestSurface(activeRow, { block: 'center', behavior: 'auto' })
+}
+
+function scheduleScrollActiveRow() {
+  void nextTick(() => {
+    scrollActiveRowIntoSurface(effectiveTab.value)
+  })
+}
+
 watch(
-  [effectiveTab, selectedSectionId, () => props.videoId, () => props.activePgcEpId] as const,
-  ([tab]) => {
-    if (tab !== 'season') return
-    void nextTick(() => {
-      const container = seasonListRef.value
-      if (!container) return
-      const activeRow = container.querySelector<HTMLElement>('.season-row.active')
-      if (!activeRow) return
-      if (container.scrollHeight <= container.clientHeight) return
-      const containerRect = container.getBoundingClientRect()
-      const rowRect = activeRow.getBoundingClientRect()
-      const rowTopInContainer = rowRect.top - containerRect.top + container.scrollTop
-      const rowBottomInContainer = rowTopInContainer + rowRect.height
-      const viewTop = container.scrollTop
-      const viewBottom = viewTop + container.clientHeight
-      if (rowTopInContainer >= viewTop && rowBottomInContainer <= viewBottom) return
-      const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight)
-      const targetTop = Math.max(
-        0,
-        Math.min(maxScroll, rowTopInContainer - (container.clientHeight - rowRect.height) / 2),
-      )
-      const reducedMotion =
-        typeof window !== 'undefined' &&
-        typeof window.matchMedia === 'function' &&
-        window.matchMedia('(prefers-reduced-motion: reduce)').matches
-      if (typeof container.scrollTo === 'function') {
-        container.scrollTo({
-          top: targetTop,
-          behavior: reducedMotion ? 'auto' : 'smooth',
-        })
-      } else {
-        container.scrollTop = targetTop
-      }
-    })
+  [
+    effectiveTab,
+    selectedSectionId,
+    () => props.season?.seasonId,
+    () => visibleEpisodes.value.length,
+    () => props.parts.length,
+    () => props.videoId,
+    () => props.activePgcEpId,
+    () => props.activePartId,
+    () => queueStore.currentIndex,
+  ] as const,
+  () => {
+    scheduleScrollActiveRow()
   },
-  { immediate: true },
+  { flush: 'post' },
 )
 
 function handleSelectPgcSeason(seasonRef: PgcSeasonRef) {
@@ -306,7 +319,10 @@ function alignActivePgcSeasonPill() {
 }
 
 onMounted(() => {
-  void nextTick(alignActivePgcSeasonPill)
+  void nextTick(() => {
+    alignActivePgcSeasonPill()
+    scrollActiveRowIntoSurface(effectiveTab.value)
+  })
 })
 
 watch(
@@ -756,7 +772,7 @@ onBeforeUnmount(() => {
       >
         未找到匹配的章节
       </p>
-      <div v-else class="chapters-list" role="list" aria-label="视频章节列表" data-scroll-surface="y">
+      <div v-else class="chapters-list" role="list" aria-label="视频章节列表">
         <div
           v-for="{ chapter, originalIndex } in filteredChapters"
           :key="`${chapter.fromMs}-${originalIndex}`"
@@ -874,7 +890,7 @@ onBeforeUnmount(() => {
       >
         未找到匹配的分集
       </p>
-      <div v-else ref="seasonListRef" class="season-list" aria-label="合集剧集列表" data-scroll-surface="y">
+      <div v-else ref="seasonListRef" class="season-list" aria-label="合集剧集列表">
         <button
           v-for="{ episode, originalIndex } in filteredSeasonEpisodes"
           :key="`${episode.epId}-${episode.videoId}`"
@@ -932,7 +948,7 @@ onBeforeUnmount(() => {
       >
         未找到匹配的分集
       </p>
-      <div v-else class="parts-list" aria-label="分 P 列表" data-scroll-surface="y">
+      <div v-else ref="partsListRef" class="parts-list" aria-label="分 P 列表">
         <UiButton
           v-for="{ part, originalIndex } in filteredParts"
           :key="part.partId"
@@ -992,7 +1008,7 @@ onBeforeUnmount(() => {
 
       <p v-if="modeError" class="mode-error" role="alert">{{ modeError }}</p>
 
-      <ul v-if="hasQueue" ref="queueListRef" class="queue-list" data-scroll-surface="y">
+      <ul v-if="hasQueue" ref="queueListRef" class="queue-list">
         <li
           v-for="(item, index) in queueStore.items"
           :key="`${item.videoId}-${item.partId}-${index}`"
@@ -1410,10 +1426,10 @@ onBeforeUnmount(() => {
 .queue-list {
   display: grid;
   gap: .2rem;
-  max-height: 20rem;
-  overflow-y: auto;
+  max-height: none;
+  overflow-y: visible;
   overflow-x: clip;
-  overscroll-behavior: contain;
+  overscroll-behavior: auto;
   margin: 0;
   padding: 0;
   list-style: none;
@@ -1767,6 +1783,7 @@ onBeforeUnmount(() => {
   min-width: 0;
   display: flex;
   align-items: center;
+  justify-content: flex-start;
   gap: .55rem;
   min-height: 2.75rem;
   padding: .4rem .6rem;
@@ -1868,11 +1885,6 @@ onBeforeUnmount(() => {
   .part-row,
   .chapter-select {
     min-height: 3rem;
-  }
-
-  .season-list,
-  .chapters-list {
-    max-height: none;
   }
 
   .chapter-loop-btn,

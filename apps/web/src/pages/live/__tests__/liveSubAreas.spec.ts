@@ -431,4 +431,78 @@ describe('Sprint 25 Pillar 2: Live Plaza official sub-areas & composite LRU buck
     expect(w3.get('[data-testid="live-sub-area-pill"][data-sub-area-id="86"]').classes()).toContain('is-active')
     w3.unmount()
   })
+
+  it('resets activeAreaId & activeSubAreaId to 0 when navigating back to /live without area query (UXC-05)', async () => {
+    const { services } = await setup()
+    const popularSpy = vi.spyOn(services.live, 'popular')
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/live', component: LivePage }],
+    })
+    await router.push('/live?area=3&subArea=321')
+    await router.isReady()
+
+    const wrapper = mount(LivePage, {
+      global: { plugins: [router], provide: { [SERVICES_KEY as symbol]: services } },
+    })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="live-area-pill"][data-area-id="3"]').classes()).toContain('is-active')
+    expect(wrapper.get('[data-testid="live-sub-area-pill"][data-sub-area-id="321"]').classes()).toContain('is-active')
+
+    // Navigating to /live with no area query must reset to 全部 (0)
+    await router.push('/live')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="live-area-pill"][data-area-id="0"]').classes()).toContain('is-active')
+    expect(wrapper.find('[data-testid="live-sub-area-strip"]').exists()).toBe(false)
+    expect(popularSpy).toHaveBeenLastCalledWith({ page: 1, parentAreaId: 0 })
+    wrapper.unmount()
+  })
+
+  it('toggles dynamic left/right overflow fade masks on area & sub-area rails and prevents capsule shearing (UXC-04 & UXC-13a)', async () => {
+    const { services } = await setup()
+    const page = useLivePage(services, vi.fn())
+    await page.actions.selectTab('popular')
+    await page.actions.selectArea(2)
+
+    const wrapper = mount(LivePageView, {
+      props: { model: page.vm.value },
+    })
+    await nextTick()
+
+    const areaRail = wrapper.get('[data-testid="live-area-rail"]')
+    const railEl = areaRail.element as HTMLElement
+
+    // Not overflowing -> neither fade class applied
+    Object.defineProperty(railEl, 'clientWidth', { configurable: true, value: 400 })
+    Object.defineProperty(railEl, 'scrollWidth', { configurable: true, value: 360 })
+    railEl.scrollLeft = 0
+    await areaRail.trigger('scroll')
+    expect(areaRail.classes()).not.toContain('is-overflow-left')
+    expect(areaRail.classes()).not.toContain('is-overflow-right')
+
+    // Overflowing right at scrollLeft=0 -> right fade only
+    Object.defineProperty(railEl, 'scrollWidth', { configurable: true, value: 600 })
+    railEl.scrollLeft = 0
+    await areaRail.trigger('scroll')
+    expect(areaRail.classes()).not.toContain('is-overflow-left')
+    expect(areaRail.classes()).toContain('is-overflow-right')
+
+    // Mid-scroll -> both fades
+    railEl.scrollLeft = 100
+    await areaRail.trigger('scroll')
+    expect(areaRail.classes()).toContain('is-overflow-left')
+    expect(areaRail.classes()).toContain('is-overflow-right')
+
+    // End-scroll -> left fade only
+    railEl.scrollLeft = 200
+    await areaRail.trigger('scroll')
+    expect(areaRail.classes()).toContain('is-overflow-left')
+    expect(areaRail.classes()).not.toContain('is-overflow-right')
+
+    // UXC-04 CSS check: desktop explicit min-height: 2rem & height: auto rail
+    expect(livePageViewSource).toContain('min-height: 2rem;')
+    expect(livePageViewSource).toContain('padding-block: 0.15rem;')
+
+    wrapper.unmount()
+  })
 })

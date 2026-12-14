@@ -154,13 +154,13 @@ export function useMessagesPage(
     }
   }
 
-  function showFeedbackNotice(text: string) {
+  function showFeedbackNotice(text: string, durationMs = 4_000) {
     feedbackNotice.value = text
     if (feedbackTimer !== null) clearTimeout(feedbackTimer)
     feedbackTimer = setTimeout(() => {
       feedbackNotice.value = ''
       feedbackTimer = null
-    }, 4_000)
+    }, durationMs)
   }
 
   function closeQuickReply(force = false) {
@@ -440,7 +440,7 @@ export function useMessagesPage(
       activeReplyId.value = null
       replyDraft.value = ''
       replyError.value = null
-      showFeedbackNotice('已回复')
+      showFeedbackNotice('已回复', 3_000)
     } catch (error) {
       if (token !== replySubmitToken) return
       if (error instanceof AppError && error.code === 'AUTH_REQUIRED') {
@@ -481,6 +481,7 @@ export function useMessagesPage(
     },
     async selectTab(kind: MessageKind) {
       if (activeTab.value === kind) return
+      clearFeedbackNotice()
       closeQuickReply(true)
       activeTab.value = kind
       tabUnread[kind] = false

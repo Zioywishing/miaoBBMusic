@@ -1,10 +1,14 @@
 import { mockWebPipeline } from '@test/mockWebPipeline'
 import { MockNativeTransport } from '@test/MockNativeTransport'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
+import { defineComponent, nextTick } from 'vue'
+import { createMemoryHistory, createRouter } from 'vue-router'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
+import SearchPage from '@/pages/search/index.vue'
 import SearchPageView from '@/pages/search/components/SearchPageView.vue'
+import { SERVICES_KEY } from '@/services/context'
 import SearchUserCard from '@/pages/search/components/SearchUserCard.vue'
 import { useSearchPage } from '@/pages/search/hooks/useSearchPage'
 import { NativeServices } from '@/services/NativeServices'
@@ -313,7 +317,139 @@ describe('Enhanced Search', () => {
         },
       },
     })
-    expect(normalWrapper.find('#search-suggest-list').exists()).toBe(true)
+    const suggestPanel = normalWrapper.get('#search-suggest-list')
+    expect(suggestPanel.attributes('data-scroll-surface')).toBe('y')
     normalWrapper.unmount()
+  })
+
+  it('resets tid, order, duration, tab, pubtimeRange, userOrder, userType and cleans URL to /search on handleClearQuery (UXB-04)', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const services = new NativeServices(new MockNativeTransport({ jobTickMs: 1 }), mockWebPipeline)
+    const searchSpy = vi.spyOn(services.catalog, 'search')
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', component: defineComponent({ template: '<div />' }) },
+        { path: '/search', component: SearchPage },
+      ],
+    })
+    await router.push('/search?q=%E7%8E%B0%E5%9C%BA&tid=3&pubtime=7d')
+    await router.isReady()
+
+    const wrapper = mount(SearchPage, {
+      global: {
+        plugins: [pinia, router],
+        provide: { [SERVICES_KEY as symbol]: services },
+      },
+    })
+    await flushPromises()
+
+    // Apply non-default sort & duration filters too
+    await wrapper.get('[data-testid="search-sort-rail"] button:nth-child(2)').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="search-duration-rail"] button:nth-child(3)').trigger('click')
+    await flushPromises()
+    expect(searchSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ keyword: '现场', order: 'click', duration: 2, tid: 3, pubtimeRange: '7d' }),
+    )
+
+    // Switch to UP tab with active user filters, then clear query
+    await wrapper.get('[role="tab"]:nth-child(5)').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="search-user-order-pill"][data-user-order="fans"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="search-user-type-pill"][data-user-type="1"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.get('button[aria-label="清空搜索词"]').trigger('click')
+    await flushPromises()
+
+    expect(router.currentRoute.value.fullPath).toBe('/search')
+    expect(router.currentRoute.value.query).toEqual({})
+
+    // Next search must default cleanly to video tab with ZERO stale tid/order/duration/pubtime/user filters
+    const input = wrapper.get('input[aria-label="搜索关键词"]')
+    await input.setValue('爵士')
+    await wrapper.get('form[role="search"]').trigger('submit')
+    await flushPromises()
+
+    expect(router.currentRoute.value.query).toEqual({ q: '爵士' })
+    expect(searchSpy).toHaveBeenLastCalledWith({ keyword: '爵士', cursor: '' })
+    wrapper.unmount()
+  })
+
+  it('auto-scrolls sort, duration, and tid filter rails horizontally and applies dynamic edge fade classes only on actual overflow (UXB-03, UXB-15b)', async () => {
+    const services = await setup()
+    const page = useSearchPage(services, vi.fn())
+    await page.actions.selectKeyword('现场')
+
+    const wrapper = mount(SearchPageView, {
+      props: { model: { ...page.vm.value } },
+      global: { plugins: [createPinia()] },
+    })
+
+    const sortRail = wrapper.get('[data-testid="search-sort-rail"]')
+    const durationRail = wrapper.get('[data-testid="search-duration-rail"]')
+    const tidRail = wrapper.get('[data-testid="search-tid-rail"]')
+
+    const setupRail = (
+      railWrapper: ReturnType<typeof wrapper.get>,
+      clientWidth: number,
+      scrollWidth: number,
+      pillWidth: number,
+    ) => {
+      const el = railWrapper.element as HTMLElement
+      Object.defineProperty(el, 'clientWidth', { configurable: true, value: clientWidth })
+      Object.defineProperty(el, 'scrollWidth', { configurable: true, value: scrollWidth })
+      el.scrollLeft = 0
+      const spies: ReturnType<typeof vi.fn>[] = []
+      railWrapper.findAll('.filter-pill').forEach((btn, idx) => {
+        const btnEl = btn.element as HTMLElement
+        Object.defineProperty(btnEl, 'offsetLeft', { configurable: true, value: idx * (pillWidth + 4) })
+        Object.defineProperty(btnEl, 'offsetWidth', { configurable: true, value: pillWidth })
+        const spy = vi.fn()
+        btnEl.scrollIntoView = spy
+        spies.push(spy)
+      })
+      return { el, spies }
+    }
+
+    // Sort fits completely -> NO fade classes even when scrolled/active
+    const sortGeo = setupRail(sortRail, 400, 320, 60)
+    // Duration & Tid overflow -> auto-scroll horizontally & dynamic fades update cleanly
+    const durationGeo = setupRail(durationRail, 210, 380, 72)
+    const tidGeo = setupRail(tidRail, 210, 900, 60)
+
+    await wrapper.setProps({
+      model: {
+        ...page.vm.value,
+        order: 'stow',
+        duration: 4,
+        tid: 160,
+        hasActiveFilters: true,
+      },
+    })
+    await nextTick()
+    await nextTick()
+
+    expect(sortRail.classes()).not.toContain('has-left-fade')
+    expect(sortRail.classes()).not.toContain('has-right-fade')
+
+    expect(durationGeo.el.scrollLeft).toBeGreaterThan(0)
+    expect(durationRail.classes()).toContain('has-left-fade')
+    expect(tidGeo.el.scrollLeft).toBeGreaterThan(0)
+    expect(tidRail.classes()).toContain('has-left-fade')
+
+    // Scrolled all the way to right end on tid rail -> right fade turns OFF
+    tidGeo.el.scrollLeft = 690
+    await tidRail.trigger('scroll')
+    await nextTick()
+    expect(tidRail.classes()).toContain('has-left-fade')
+    expect(tidRail.classes()).not.toContain('has-right-fade')
+
+    expect([...sortGeo.spies, ...durationGeo.spies, ...tidGeo.spies].every((s) => s.mock.calls.length === 0)).toBe(true)
+
+    wrapper.unmount()
   })
 })

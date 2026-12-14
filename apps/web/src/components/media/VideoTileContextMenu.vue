@@ -101,6 +101,34 @@ function closeMenu(restoreFocus = false) {
   tileMenu.close({ restoreFocus })
 }
 
+function handleBackdropContextMenu(event: MouseEvent) {
+  const backdrop = event.currentTarget as HTMLElement | null
+  let underlyingTile: HTMLElement | null = null
+  if (typeof document !== 'undefined' && typeof document.elementFromPoint === 'function') {
+    const prevPointerEvents = backdrop?.style.pointerEvents ?? ''
+    if (backdrop) backdrop.style.pointerEvents = 'none'
+    try {
+      const hit = document.elementFromPoint(event.clientX, event.clientY)
+      underlyingTile = hit?.closest<HTMLElement>('.video-tile') ?? null
+    } finally {
+      if (backdrop) backdrop.style.pointerEvents = prevPointerEvents
+    }
+  }
+  closeMenu(false)
+  if (underlyingTile) {
+    const forwarded = new MouseEvent('contextmenu', {
+      bubbles: true,
+      cancelable: true,
+      clientX: event.clientX,
+      clientY: event.clientY,
+      screenX: event.screenX,
+      screenY: event.screenY,
+      button: 2,
+    })
+    underlyingTile.dispatchEvent(forwarded)
+  }
+}
+
 function getMenuItems(): HTMLButtonElement[] {
   const menu = menuRef.value
   if (!menu) return []
@@ -517,6 +545,7 @@ function goToLogin() {
       aria-hidden="true"
       @click.stop.prevent="closeMenu(false)"
       @pointerdown.stop
+      @contextmenu.stop.prevent="handleBackdropContextMenu"
     />
 
     <div
@@ -528,6 +557,7 @@ function goToLogin() {
       data-testid="tile-context-menu"
       :style="menuStyle"
       @click.stop
+      @contextmenu.stop.prevent
     >
       <button
         type="button"

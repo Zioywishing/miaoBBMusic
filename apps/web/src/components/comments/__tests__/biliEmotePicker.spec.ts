@@ -508,4 +508,108 @@ describe('Sprint 23 Pillar 3: BiliEmotePicker official graphical emote panel (ma
 
     wrapper.unmount()
   })
+
+  it('UXA-07: UiPopover collisionAnchor prevents emote picker from overlapping composer textarea when flipping up or constrained', async () => {
+    const origInnerHeight = window.innerHeight
+    const origInnerWidth = window.innerWidth
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 })
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 844 })
+
+    const surface = document.createElement('div')
+    surface.setAttribute('data-scroll-surface', 'y')
+    surface.style.overflowY = 'auto'
+    surface.style.overflowX = 'clip'
+    Object.defineProperty(surface, 'clientHeight', { configurable: true, value: 520 })
+    Object.defineProperty(surface, 'scrollHeight', { configurable: true, value: 1400 })
+    surface.scrollTop = 0
+
+    const composerEl = document.createElement('form')
+    composerEl.className = 'composer'
+    surface.appendChild(composerEl)
+    document.body.appendChild(surface)
+
+    // Case 1: Composer near bottom of viewport -> flips UP strictly above composer.top (0px overlap with textarea)
+    const composerRect = { top: 690, bottom: 790, left: 16, right: 374, width: 358, height: 100, x: 16, y: 690, toJSON: () => ({}) } as DOMRect
+    const triggerRect = { top: 752, bottom: 786, left: 20, right: 54, width: 34, height: 34, x: 20, y: 752, toJSON: () => ({}) } as DOMRect
+    const popRect = { top: 0, bottom: 280, left: 0, right: 320, width: 320, height: 280, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+
+    const origRect = HTMLElement.prototype.getBoundingClientRect
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === surface) {
+        return { top: 300, bottom: 820, left: 0, right: 390, width: 390, height: 520, x: 0, y: 300, toJSON: () => ({}) } as DOMRect
+      }
+      if (this === composerEl) return composerRect
+      if (this.tagName === 'BUTTON' && this.getAttribute('aria-label') === '选择表情') return triggerRect
+      if (this.classList.contains('ui-popover-content')) return popRect
+      return origRect.call(this)
+    })
+
+    const wrapper = mount(UiPopover, {
+      props: { label: '选择表情', align: 'left', collisionAnchor: composerEl },
+      slots: {
+        trigger: '<span>😀</span>',
+        default: '<div data-testid="emote-body">表情面板</div>',
+      },
+      attachTo: composerEl,
+    })
+
+    await wrapper.get('button[aria-label="选择表情"]').trigger('click')
+    await nextTick()
+
+    const popEl = wrapper.get('.ui-popover-content').element as HTMLElement
+    const placedTop = Number.parseFloat(popEl.style.top)
+    const placedBottom = placedTop + 280
+    // Strictly above composer top (690px) — 0px overlap with textarea!
+    expect(placedBottom).toBeLessThanOrEqual(composerRect.top - 6)
+    wrapper.unmount()
+
+    // Case 2: Constrained 320x568 viewport -> scrolls composer upward inside scroll surface to open cleanly BELOW without overlapping textarea
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 320 })
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 568 })
+    surface.scrollTop = 0
+
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const shift = surface.scrollTop
+      if (this === surface) {
+        return { top: 200, bottom: 560, left: 0, right: 320, width: 320, height: 360, x: 0, y: 200, toJSON: () => ({}) } as DOMRect
+      }
+      if (this === composerEl) {
+        const top = 360 - shift
+        return { top, bottom: top + 90, left: 12, right: 308, width: 296, height: 90, x: 12, y: top, toJSON: () => ({}) } as DOMRect
+      }
+      if (this.tagName === 'BUTTON' && this.getAttribute('aria-label') === '选择表情') {
+        const top = 414 - shift
+        return { top, bottom: top + 34, left: 16, right: 50, width: 34, height: 34, x: 16, y: top, toJSON: () => ({}) } as DOMRect
+      }
+      if (this.classList.contains('ui-popover-content')) {
+        return { top: 0, bottom: 260, left: 0, right: 296, width: 296, height: 260, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+      }
+      return origRect.call(this)
+    })
+
+    const mobilePopover = mount(UiPopover, {
+      props: { label: '选择表情', align: 'left', collisionAnchor: composerEl },
+      slots: {
+        trigger: '<span>😀</span>',
+        default: '<div data-testid="emote-body">表情面板</div>',
+      },
+      attachTo: composerEl,
+    })
+
+    await mobilePopover.get('button[aria-label="选择表情"]').trigger('click')
+    await nextTick()
+
+    const mobilePopEl = mobilePopover.get('.ui-popover-content').element as HTMLElement
+    const mobileTop = Number.parseFloat(mobilePopEl.style.top)
+    const mobileMaxH = Number.parseFloat(mobilePopEl.style.maxHeight)
+    const updatedComposer = composerEl.getBoundingClientRect()
+    // Either strictly above composer top OR strictly below composer bottom — NEVER overlapping!
+    const strictlyAbove = mobileTop + Math.min(260, mobileMaxH) <= updatedComposer.top
+    const strictlyBelow = mobileTop >= updatedComposer.bottom
+    expect(strictlyAbove || strictlyBelow).toBe(true)
+
+    mobilePopover.unmount()
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: origInnerWidth })
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerHeight })
+  })
 })

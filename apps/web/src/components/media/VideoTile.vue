@@ -111,9 +111,15 @@ function openAuthor() {
   if (router) void router.push(`/space/${encodeURIComponent(mid)}`)
 }
 
-function triggerMenu(openedByKeyboard: boolean) {
+const CONTEXT_MENU_ESTIMATED_WIDTH = 196
+const CONTEXT_MENU_MARGIN = 8
+
+function triggerMenu(openedByKeyboard: boolean, pointer?: { x: number; y: number }) {
   const anchor = menuBtnRef.value
   if (!anchor) return
+  if (pointer && isMenuOpen.value) {
+    tileMenu.close({ restoreFocus: false })
+  }
   const moveLabel = props.menuMoveLabel.trim()
   const copyLabel = props.menuCopyLabel.trim()
   const removeLabel = props.menuRemoveLabel.trim()
@@ -138,10 +144,35 @@ function triggerMenu(openedByKeyboard: boolean) {
     anchor,
     { openedByKeyboard },
   )
+  if (pointer && tileMenu.active) {
+    const vw = typeof window !== 'undefined' ? window.innerWidth || 1024 : 1024
+    const vh = typeof window !== 'undefined' ? window.innerHeight || 768 : 768
+    const x = Math.max(CONTEXT_MENU_MARGIN, Math.min(pointer.x, Math.max(CONTEXT_MENU_MARGIN, vw - CONTEXT_MENU_MARGIN)))
+    const y = Math.max(CONTEXT_MENU_MARGIN, Math.min(pointer.y, Math.max(CONTEXT_MENU_MARGIN, vh - CONTEXT_MENU_MARGIN)))
+    tileMenu.active.anchorRect = {
+      top: y,
+      right: x + CONTEXT_MENU_ESTIMATED_WIDTH,
+      bottom: y,
+      left: x,
+      width: CONTEXT_MENU_ESTIMATED_WIDTH,
+      height: 0,
+    }
+  }
 }
 
 function handleMenuClick(event: MouseEvent) {
   triggerMenu(event.detail === 0)
+}
+
+function handleContextMenu(event: MouseEvent) {
+  if (!props.showMenu || !menuBtnRef.value) return
+  event.preventDefault()
+  event.stopPropagation()
+  if (event.clientX === 0 && event.clientY === 0) {
+    triggerMenu(true)
+    return
+  }
+  triggerMenu(false, { x: event.clientX, y: event.clientY })
 }
 
 function handleMenuArrowDown(event: KeyboardEvent) {
@@ -156,6 +187,7 @@ function handleMenuArrowDown(event: KeyboardEvent) {
     class="video-tile"
     data-testid="video-card"
     @click="open"
+    @contextmenu="handleContextMenu"
   >
     <button type="button" class="video-cover-btn" tabindex="-1" :aria-label="video.title" @click.stop="open">
       <MediaCover class="cover" :media-key="video.videoId" :src="video.coverUrl" lazy>

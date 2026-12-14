@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { scrollElementWithinContainer } from '@/utils/scrollSurface'
 
 export interface EditorialTabItem {
   value: string | number
@@ -35,6 +36,39 @@ const emit = defineEmits<{
 }>()
 
 const listEl = ref<HTMLElement>()
+const hasLeftFade = ref(false)
+const hasRightFade = ref(false)
+let resizeObserver: ResizeObserver | null = null
+
+function updateScrollFades() {
+  const el = listEl.value
+  if (!el || props.stretch || el.clientWidth === 0) {
+    hasLeftFade.value = false
+    hasRightFade.value = false
+    return
+  }
+  const maxScroll = el.scrollWidth - el.clientWidth
+  if (maxScroll <= 2) {
+    hasLeftFade.value = false
+    hasRightFade.value = false
+    return
+  }
+  hasLeftFade.value = el.scrollLeft > 2
+  hasRightFade.value = el.scrollLeft < maxScroll - 2
+}
+
+function scrollActiveTabIntoView(target?: HTMLElement | null) {
+  const el = listEl.value
+  if (!el || props.stretch) {
+    updateScrollFades()
+    return
+  }
+  const activeEl = target ?? el.querySelector<HTMLElement>('.editorial-tab.is-active')
+  if (activeEl) {
+    scrollElementWithinContainer(activeEl, el, { inline: 'nearest', paddingInline: 28 })
+  }
+  updateScrollFades()
+}
 
 function select(item: EditorialTabItem) {
   if (props.disabled || item.disabled) return
@@ -69,8 +103,39 @@ function onKeydown(event: KeyboardEvent, index: number) {
   if (!item) return
   select(item)
   const buttons = listEl.value?.querySelectorAll<HTMLButtonElement>('[role="tab"]')
-  buttons?.[targetIndex]?.focus({ preventScroll: true })
+  const targetButton = buttons?.[targetIndex]
+  if (targetButton) {
+    targetButton.focus({ preventScroll: true })
+    scrollActiveTabIntoView(targetButton)
+  }
 }
+
+watch(
+  [() => props.modelValue, () => props.items, () => props.stretch],
+  () => {
+    scrollActiveTabIntoView()
+  },
+  { flush: 'post' },
+)
+
+onMounted(() => {
+  scrollActiveTabIntoView()
+  if (typeof window !== 'undefined') {
+    window.addEventListener('resize', updateScrollFades, { passive: true })
+  }
+  if (typeof ResizeObserver !== 'undefined' && listEl.value) {
+    resizeObserver = new ResizeObserver(() => updateScrollFades())
+    resizeObserver.observe(listEl.value)
+  }
+})
+
+onBeforeUnmount(() => {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('resize', updateScrollFades)
+  }
+  resizeObserver?.disconnect()
+  resizeObserver = null
+})
 </script>
 
 <template>
@@ -83,10 +148,13 @@ function onKeydown(event: KeyboardEvent, index: number) {
       'is-stretch': stretch,
       'is-compact': compact,
       'is-borderless': borderless,
+      'has-left-fade': hasLeftFade,
+      'has-right-fade': hasRightFade,
     }"
     role="tablist"
     :aria-label="ariaLabel || undefined"
     data-scroll-surface="x"
+    @scroll.passive="updateScrollFades"
   >
     <button
       v-for="(item, index) in items"
@@ -119,6 +187,21 @@ function onKeydown(event: KeyboardEvent, index: number) {
 
 .editorial-tabs::-webkit-scrollbar {
   display: none;
+}
+
+.editorial-tabs.has-right-fade {
+  -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 1.75rem), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 1.75rem), transparent 100%);
+}
+
+.editorial-tabs.has-left-fade {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 1.75rem, #000 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 1.75rem, #000 100%);
+}
+
+.editorial-tabs.has-left-fade.has-right-fade {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 1.5rem, #000 calc(100% - 1.5rem), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 1.5rem, #000 calc(100% - 1.5rem), transparent 100%);
 }
 
 /* ── Pill Variant (v3 Default) ─────────────────────────────────────────── */

@@ -3,6 +3,7 @@ import { MockNativeTransport } from '@test/MockNativeTransport'
 import { mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { nextTick } from 'vue'
 import RankingPageView from '@/pages/ranking/components/RankingPageView.vue'
 import { useRankingPage } from '@/pages/ranking/hooks/useRankingPage'
 import { NativeServices } from '@/services/NativeServices'
@@ -55,5 +56,74 @@ describe('Sprint 13 14-Board All-Category Rankings (/ranking)', () => {
     expect(useQueueStore().items).toHaveLength(page.vm.value.items.length)
     expect(useQueueStore().currentIndex).toBe(0)
     expect(visited[0]).toBe(`/video/${encodeURIComponent(page.vm.value.items[0]!.videoId)}`)
+  })
+
+  it('auto-scrolls active board tab horizontally without vertical scrollIntoView and dynamically toggles fade masks at scroll end (UXB-09b)', async () => {
+    const transport = new MockNativeTransport({ jobTickMs: 1 })
+    const services = new NativeServices(transport, mockWebPipeline)
+    const page = useRankingPage(services, vi.fn(), 'popular')
+    await page.actions.ensureLoaded()
+
+    const wrapper = mount(RankingPageView, {
+      global: { plugins: [createPinia()] },
+      props: { model: { ...page.vm.value, activeBoard: 'popular' } },
+    })
+
+    const strip = wrapper.get('[data-testid="ranking-board-strip"]')
+    const stripEl = strip.element as HTMLElement
+    Object.defineProperty(stripEl, 'clientWidth', { configurable: true, value: 340 })
+    Object.defineProperty(stripEl, 'scrollWidth', { configurable: true, value: 1000 })
+    stripEl.scrollLeft = 0
+    stripEl.getBoundingClientRect = () => ({
+      left: 0,
+      right: 340,
+      top: 0,
+      bottom: 40,
+      width: 340,
+      height: 40,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    })
+
+    const scrollIntoViewSpies: ReturnType<typeof vi.fn>[] = []
+    wrapper.findAll('.board-tab').forEach((tab, idx) => {
+      const el = tab.element as HTMLElement
+      const left = idx * 72
+      el.getBoundingClientRect = () => ({
+        left: left - stripEl.scrollLeft,
+        right: left + 68 - stripEl.scrollLeft,
+        top: 0,
+        bottom: 36,
+        width: 68,
+        height: 36,
+        x: left - stripEl.scrollLeft,
+        y: 0,
+        toJSON: () => ({}),
+      })
+      const spy = vi.fn()
+      el.scrollIntoView = spy
+      scrollIntoViewSpies.push(spy)
+    })
+
+    // Initial state at left edge -> right fade only
+    await strip.trigger('scroll')
+    await nextTick()
+    expect(strip.classes()).not.toContain('has-left-fade')
+    expect(strip.classes()).toContain('has-right-fade')
+
+    // Switch to rightmost board (纪录片 / rank_doc) -> scrolls horizontally to end, right fade turns OFF!
+    await wrapper.setProps({
+      model: { ...page.vm.value, activeBoard: 'rank_doc' },
+    })
+    await nextTick()
+    await nextTick()
+
+    expect(stripEl.scrollLeft).toBe(660)
+    expect(strip.classes()).toContain('has-left-fade')
+    expect(strip.classes()).not.toContain('has-right-fade')
+    expect(scrollIntoViewSpies.every((s) => s.mock.calls.length === 0)).toBe(true)
+
+    wrapper.unmount()
   })
 })

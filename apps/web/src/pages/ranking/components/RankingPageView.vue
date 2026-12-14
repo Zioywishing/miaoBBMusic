@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { Play, RotateCcw } from '@lucide/vue'
 import VideoTile from '@/components/media/VideoTile.vue'
 import { UiButton, UiSelect, UiSkeleton, UiSpinner, type UiOption } from '@/components/ui'
@@ -7,6 +7,7 @@ import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
 import { usePullToRefresh } from '@/composables/usePullToRefresh'
 import type { RankingPageViewModel } from '@/pages/ranking/hooks/useRankingPage'
 import { RANKING_BOARDS, type RankingBoardId } from '@/types/ranking'
+import { scrollElementWithinContainer } from '@/utils/scrollSurface'
 
 const FEATURED_BOARDS = RANKING_BOARDS.filter((board) => board.group === 'featured')
 const PARTITION_BOARDS = RANKING_BOARDS.filter((board) => board.group === 'partition')
@@ -111,6 +112,85 @@ function onSelectWeeklyIssue(raw: string | number) {
   infinite.resetAutoFills()
   emit('selectWeeklyIssue', parsed)
 }
+
+const boardStripRef = ref<HTMLElement | null>(null)
+const stripHasLeftFade = ref(false)
+const stripHasRightFade = ref(false)
+
+function updateBoardStripFade() {
+  const el = boardStripRef.value
+  if (!el) {
+    stripHasLeftFade.value = false
+    stripHasRightFade.value = false
+    return
+  }
+  const hasLeft = el.scrollLeft > 1
+  const hasRight = el.scrollLeft + el.clientWidth < el.scrollWidth - 1
+  if (stripHasLeftFade.value !== hasLeft) stripHasLeftFade.value = hasLeft
+  if (stripHasRightFade.value !== hasRight) stripHasRightFade.value = hasRight
+}
+
+function scrollActiveBoardTabIntoView() {
+  void nextTick(() => {
+    const stripEl = boardStripRef.value
+    if (!stripEl) return
+    const activeBtn = stripEl.querySelector<HTMLElement>('.board-tab.is-active')
+    if (activeBtn) {
+      scrollElementWithinContainer(activeBtn, stripEl, { inline: 'nearest', paddingInline: 32 })
+    }
+    updateBoardStripFade()
+  })
+}
+
+let boardStripObserver: ResizeObserver | null = null
+let resizeBound = false
+
+function detachBoardStripObserver() {
+  if (boardStripObserver) {
+    boardStripObserver.disconnect()
+    boardStripObserver = null
+  }
+}
+
+function attachBoardStripObserver(el: HTMLElement | null) {
+  detachBoardStripObserver()
+  if (!el || typeof ResizeObserver === 'undefined') return
+  boardStripObserver = new ResizeObserver(() => {
+    updateBoardStripFade()
+  })
+  boardStripObserver.observe(el)
+}
+
+function bindBoardStrip() {
+  if (!resizeBound && typeof window !== 'undefined') {
+    window.addEventListener('resize', updateBoardStripFade, { passive: true })
+    resizeBound = true
+  }
+  attachBoardStripObserver(boardStripRef.value)
+  scrollActiveBoardTabIntoView()
+}
+
+function unbindBoardStrip() {
+  if (resizeBound && typeof window !== 'undefined') {
+    window.removeEventListener('resize', updateBoardStripFade)
+    resizeBound = false
+  }
+  detachBoardStripObserver()
+}
+
+watch(boardStripRef, (el) => {
+  attachBoardStripObserver(el)
+  void nextTick(updateBoardStripFade)
+})
+
+watch(() => props.model.activeBoard, () => {
+  scrollActiveBoardTabIntoView()
+})
+
+onMounted(bindBoardStrip)
+onActivated(bindBoardStrip)
+onDeactivated(unbindBoardStrip)
+onBeforeUnmount(unbindBoardStrip)
 </script>
 
 <template>
@@ -136,12 +216,15 @@ function onSelectWeeklyIssue(raw: string | number) {
     <div class="ranking-content" :style="pull.contentStyle.value">
       <div class="ranking-subbar">
         <div
+          ref="boardStripRef"
           class="board-strip"
+          :class="{ 'has-left-fade': stripHasLeftFade, 'has-right-fade': stripHasRightFade }"
           role="tablist"
           aria-label="排行榜分区"
           data-scroll-surface="x"
           data-testid="ranking-board-strip"
           data-no-pull-refresh
+          @scroll.passive="updateBoardStripFade"
         >
           <button
             v-for="board in FEATURED_BOARDS"
@@ -258,7 +341,7 @@ function onSelectWeeklyIssue(raw: string | number) {
 
 <style scoped>
 .ranking-page { position: relative; min-width: 0; }
-.pull-indicator { position: absolute; top: -2.25rem; left: 0; right: 0; height: 2rem; display: flex; align-items: center; justify-content: center; gap: .5rem; pointer-events: none; opacity: 0; transition: opacity var(--motion-duration) var(--motion-easing); }
+.pull-indicator { position: absolute; top: 0; left: 0; right: 0; height: 2.25rem; display: flex; align-items: center; justify-content: center; gap: .5rem; pointer-events: none; opacity: 0; transition: opacity var(--motion-duration) var(--motion-easing); }
 .pull-indicator.is-visible { opacity: 1; }
 .pull-track { display: block; width: 3rem; height: 2px; border-radius: var(--radius-pill, 999px); background: var(--border-subtle, var(--line)); overflow: hidden; }
 .pull-fill { display: block; width: 100%; height: 100%; background: var(--ink); transform-origin: center; }
@@ -294,16 +377,25 @@ function onSelectWeeklyIssue(raw: string | number) {
   flex: 1 1 auto;
   min-width: 0;
   max-width: 100%;
-  padding-right: 1.75rem;
   overflow-x: auto;
   overflow-y: clip;
   overscroll-behavior-x: contain;
   scrollbar-width: none;
   white-space: nowrap;
-  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 2rem), transparent 100%);
-  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 2rem), transparent 100%);
 }
 .board-strip::-webkit-scrollbar { display: none; }
+.board-strip.has-right-fade {
+  -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 2rem), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 2rem), transparent 100%);
+}
+.board-strip.has-left-fade {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 2rem, #000 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 2rem, #000 100%);
+}
+.board-strip.has-left-fade.has-right-fade {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 1.5rem, #000 calc(100% - 1.5rem), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 1.5rem, #000 calc(100% - 1.5rem), transparent 100%);
+}
 
 .board-tab {
   position: relative;

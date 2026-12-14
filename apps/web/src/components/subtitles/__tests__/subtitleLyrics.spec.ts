@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { nextTick } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
@@ -223,5 +226,69 @@ describe('SubtitleLyricsPanel', () => {
     expect(emptyView.find('[data-testid="subtitles-empty"]').exists()).toBe(true)
     expect(emptyView.text()).toContain('当前视频暂无字幕')
     emptyView.unmount()
+  })
+
+  it('UXA-08: flows .lyrics-list inline inside parent scroll surface without nested y scroll trap and auto-follows active cue on parent surface', async () => {
+    const panelSource = readFileSync(
+      resolve(process.cwd(), 'src/components/subtitles/SubtitleLyricsPanel.vue'),
+      'utf8',
+    )
+    expect(panelSource).toMatch(/\.lyrics-list\s*\{[\s\S]*?max-height:\s*none;[\s\S]*?overflow-y:\s*visible;[\s\S]*?overscroll-behavior:\s*auto;/)
+    expect(panelSource).not.toMatch(/data-scroll-surface="y"/)
+
+    const { pinia, services, router } = await createContext()
+    const parentSurface = document.createElement('div')
+    parentSurface.setAttribute('data-scroll-surface', 'y')
+    parentSurface.style.overflowY = 'auto'
+    parentSurface.style.overflowX = 'clip'
+    Object.defineProperty(parentSurface, 'clientHeight', { configurable: true, value: 300 })
+    Object.defineProperty(parentSurface, 'scrollHeight', { configurable: true, value: 1200 })
+    parentSurface.scrollTop = 0
+    parentSurface.scrollTo = vi.fn((opts?: ScrollToOptions | number, y?: number) => {
+      if (typeof opts === 'object' && opts && typeof opts.top === 'number') {
+        parentSurface.scrollTop = opts.top
+      } else if (typeof y === 'number') {
+        parentSurface.scrollTop = y
+      }
+    }) as unknown as typeof parentSurface.scrollTo
+    document.body.appendChild(parentSurface)
+
+    const origRect = HTMLElement.prototype.getBoundingClientRect
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === parentSurface) {
+        return { top: 0, bottom: 300, left: 0, right: 360, width: 360, height: 300, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+      }
+      if (this.getAttribute('data-cue-index') === '1') {
+        return { top: 680, bottom: 720, left: 0, right: 340, width: 340, height: 40, x: 0, y: 680, toJSON: () => ({}) } as DOMRect
+      }
+      return origRect.call(this)
+    })
+
+    const wrapper = mount(SubtitleLyricsPanel, {
+      props: {
+        videoId: 'video-1',
+        bvid: 'BV1MOCK001',
+        partId: 'video-1-part-1',
+        positionMs: 1_000,
+        durationMs: 240_000,
+      },
+      global: {
+        plugins: [pinia, router],
+        provide: { [SERVICES_KEY as symbol]: services },
+      },
+      attachTo: parentSurface,
+    })
+    await flushPromises()
+
+    expect(wrapper.get('.lyrics-list').attributes('data-scroll-surface')).toBeUndefined()
+    expect(wrapper.get('.track-tabs').attributes('data-scroll-surface')).toBe('x')
+
+    // Advance playback to cue index 1 -> parent scroll surface scrolls to active cue
+    await wrapper.setProps({ positionMs: 7_000 })
+    await nextTick()
+    await flushPromises()
+    expect(parentSurface.scrollTop).toBeGreaterThan(0)
+
+    wrapper.unmount()
   })
 })
