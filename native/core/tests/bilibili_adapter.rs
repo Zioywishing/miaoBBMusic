@@ -8116,3 +8116,349 @@ async fn live_smoke_sprint22_pgc_timeline_readonly() {
         }
     }
 }
+
+#[tokio::test]
+async fn sprint23_ai_summary_states_cache_clear_and_emote_panel_fallback_text_guard() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use miaobb_native_core::infrastructure::bilibili::BilibiliError;
+    use wiremock::matchers::{header, query_param};
+    use wiremock::{Request, Respond};
+
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/nav"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "wbi_img": {
+                    "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                    "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // 1. AI Summary: available (counted), empty (code=1), unsupported (code=-1)
+    struct AiSummaryCounter(Arc<AtomicUsize>);
+    impl Respond for AiSummaryCounter {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "data": {
+                    "code": 0,
+                    "model_result": {
+                        "result_type": 2,
+                        "summary": format!("<b>核心摘要 #{n}</b>：吉他前奏与副歌编排"),
+                        "outline": [{
+                            "title": "<em>前奏段落</em>",
+                            "timestamp": "18",
+                            "part_outline": [
+                                { "timestamp": 18, "content": "分解和弦引入" },
+                                { "timestamp": "75", "content": "鼓组切入" }
+                            ]
+                        }]
+                    }
+                }
+            }))
+        }
+    }
+
+    let ai_calls = Arc::new(AtomicUsize::new(0));
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/view/conclusion/get"))
+        .and(query_param("bvid", "BV1S23AVAIL1"))
+        .and(query_param("cid", "23001"))
+        .and(query_param("up_mid", "10001"))
+        .and(header("referer", "https://www.bilibili.com/video/BV1S23AVAIL1"))
+        .respond_with(AiSummaryCounter(ai_calls.clone()))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/view/conclusion/get"))
+        .and(query_param("bvid", "BV1S23EMPTY1"))
+        .and(query_param("cid", "23002"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "code": 1, "model_result": { "result_type": 0, "summary": "", "outline": [] } }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/view/conclusion/get"))
+        .and(query_param("bvid", "BV1S23UNSUP1"))
+        .and(query_param("cid", "23003"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "code": -1, "model_result": null }
+        })))
+        .mount(&server)
+        .await;
+
+    // 2. Emote panel: authed user panel (reply -> non-empty, dynamic -> empty triggers fallback to package?ids=1,4)
+    let user_panel_calls = Arc::new(AtomicUsize::new(0));
+    struct UserPanelCounter(Arc<AtomicUsize>);
+    impl Respond for UserPanelCounter {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "data": {
+                    "packages": [
+                        {
+                            "id": 1,
+                            "text": "小黄脸",
+                            "url": "//i0.hdslb.com/bfs/emote/pkg1.png",
+                            "type": 1,
+                            "emote": [
+                                {
+                                    "id": 101,
+                                    "text": "[doge]",
+                                    "url": "http://i0.hdslb.com/bfs/emote/doge.png",
+                                    "type": 1,
+                                    "meta": { "size": 1 }
+                                },
+                                {
+                                    "id": 102,
+                                    "text": "[热词系列_妙啊]",
+                                    "url": "//i0.hdslb.com/bfs/emote/miao.png",
+                                    "type": 2,
+                                    "meta": { "size": 2 }
+                                }
+                            ]
+                        },
+                        {
+                            "id": 4,
+                            "text": "颜文字",
+                            "url": "https://i0.hdslb.com/bfs/emote/kaomoji.png",
+                            "type": 4,
+                            "emote": [
+                                {
+                                    "id": 2185,
+                                    "text": "( ゜- ゜)つロ",
+                                    "url": "( ゜- ゜)つロ",
+                                    "type": 4,
+                                    "meta": { "size": 1 }
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }))
+        }
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/x/emote/user/panel/web"))
+        .and(query_param("business", "reply"))
+        .respond_with(UserPanelCounter(user_panel_calls.clone()))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/emote/user/panel/web"))
+        .and(query_param("business", "dynamic"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "packages": [] }
+        })))
+        .mount(&server)
+        .await;
+
+    let public_pkg_calls = Arc::new(AtomicUsize::new(0));
+    struct PublicPkgCounter(Arc<AtomicUsize>);
+    impl Respond for PublicPkgCounter {
+        fn respond(&self, _request: &Request) -> ResponseTemplate {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "data": {
+                    "packages": [
+                        {
+                            "id": 1,
+                            "text": "小黄脸",
+                            "url": "https://i0.hdslb.com/bfs/emote/pub1.png",
+                            "type": 1,
+                            "emote": [{
+                                "id": 100,
+                                "text": "[微笑]",
+                                "url": "https://i0.hdslb.com/bfs/emote/smile.png",
+                                "type": 1,
+                                "meta": { "size": 1 }
+                            }]
+                        },
+                        {
+                            "id": 4,
+                            "text": "颜文字",
+                            "url": "not-a-url",
+                            "type": 4,
+                            "emote": [{
+                                "id": 2185,
+                                "text": "( ゜- ゜)つロ",
+                                "url": "( ゜- ゜)つロ",
+                                "type": 4,
+                                "meta": { "size": 1 }
+                            }]
+                        }
+                    ]
+                }
+            }))
+        }
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/x/emote/package"))
+        .and(query_param("ids", "1,4"))
+        .respond_with(PublicPkgCounter(public_pkg_calls.clone()))
+        .mount(&server)
+        .await;
+
+    // Guest short-circuits AI summary (0 HTTP calls) and fetches public emote package directly
+    let guest = BilibiliClient::for_test(server.uri()).unwrap();
+    assert!(matches!(
+        guest.video_ai_summary("BV1S23AVAIL1", 23_001, Some("10001")).await,
+        Err(BilibiliError::NotAuthenticated)
+    ));
+    assert_eq!(ai_calls.load(Ordering::SeqCst), 0);
+
+    let guest_panel = guest.comments_emote_panel("reply").await.unwrap();
+    assert_eq!(public_pkg_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(user_panel_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(guest_panel.packages.len(), 2);
+    assert_eq!(guest_panel.packages[1].icon_url, None);
+    assert_eq!(guest_panel.packages[1].emotes[0].url, None);
+    assert!(guest_panel.packages[1].emotes[0].is_text);
+    // Cache hit for guest
+    let _ = guest.comments_emote_panel("reply").await.unwrap();
+    assert_eq!(public_pkg_calls.load(Ordering::SeqCst), 1);
+
+    // Authenticated client tests
+    let authed = BilibiliClient::for_test_with_session(
+        server.uri(),
+        Some("SESSDATA=s23; bili_jct=csrf-s23; DedeUserID=40870994"),
+    )
+    .unwrap();
+
+    // Reject PGC IDs
+    assert!(matches!(
+        authed.video_ai_summary("ep374625", 23_001, None).await,
+        Err(BilibiliError::InvalidInput(_))
+    ));
+
+    // Available + HTML stripped + 15m cache hit
+    let s1 = authed
+        .video_ai_summary("BV1S23AVAIL1", 23_001, Some("10001"))
+        .await
+        .unwrap();
+    assert_eq!(ai_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(s1.status, "available");
+    assert_eq!(s1.summary, "核心摘要 #1：吉他前奏与副歌编排");
+    assert_eq!(s1.outline[0].title, "前奏段落");
+    assert_eq!(s1.outline[0].timestamp, 18);
+    assert_eq!(s1.outline[0].part_outline[1].timestamp, 75);
+
+    let s1_cached = authed
+        .video_ai_summary("BV1S23AVAIL1", 23_001, Some("10001"))
+        .await
+        .unwrap();
+    assert_eq!(ai_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(s1_cached.summary, s1.summary);
+
+    // Empty & Unsupported
+    let s_empty = authed
+        .video_ai_summary("BV1S23EMPTY1", 23_002, None)
+        .await
+        .unwrap();
+    assert_eq!(s_empty.status, "empty");
+    let s_unsup = authed
+        .video_ai_summary("BV1S23UNSUP1", 23_003, None)
+        .await
+        .unwrap();
+    assert_eq!(s_unsup.status, "unsupported");
+
+    // Authed emote panel (reply hits user/panel/web, normalizes http/protocol-relative to https, preserves size=2 & text guard)
+    let auth_panel = authed.comments_emote_panel("reply").await.unwrap();
+    assert_eq!(user_panel_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        auth_panel.packages[0].icon_url.as_deref(),
+        Some("https://i0.hdslb.com/bfs/emote/pkg1.png")
+    );
+    assert_eq!(
+        auth_panel.packages[0].emotes[0].url.as_deref(),
+        Some("https://i0.hdslb.com/bfs/emote/doge.png")
+    );
+    assert_eq!(auth_panel.packages[0].emotes[1].size, 2);
+    assert_eq!(auth_panel.packages[1].emotes[0].url, None);
+    assert!(auth_panel.packages[1].emotes[0].is_text);
+
+    // Authed empty user/panel/web for dynamic falls back to /x/emote/package?ids=1,4
+    let dyn_panel = authed.comments_emote_panel("dynamic").await.unwrap();
+    assert_eq!(public_pkg_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(dyn_panel.business, "dynamic");
+    assert_eq!(dyn_panel.packages.len(), 2);
+
+    // Invalid business rejected
+    assert!(matches!(
+        authed.comments_emote_panel("invalid").await,
+        Err(BilibiliError::InvalidInput(_))
+    ));
+
+    // clear_session() evicts both ai_summary_cache & emote_panel_cache
+    authed.clear_session();
+    assert!(matches!(
+        authed.video_ai_summary("BV1S23AVAIL1", 23_001, Some("10001")).await,
+        Err(BilibiliError::NotAuthenticated)
+    ));
+    // After clear_session, client is guest -> hits /x/emote/package instead of cached authed user panel
+    let post_logout_panel = authed.comments_emote_panel("reply").await.unwrap();
+    assert_eq!(public_pkg_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(post_logout_panel.packages[0].emotes[0].text, "[微笑]");
+}
+
+#[tokio::test]
+#[ignore = "hits live read-only public Bilibili /x/emote/package endpoint for Sprint 23 verification"]
+async fn live_smoke_sprint23_emote_panel_readonly() {
+    let client = BilibiliClient::new().unwrap();
+    let panel = client.comments_emote_panel("reply").await.unwrap();
+    assert_eq!(panel.business, "reply");
+    assert!(
+        panel.packages.len() >= 2,
+        "expected >= 2 public emote packages (ids=1,4)"
+    );
+    let yellow = panel
+        .packages
+        .iter()
+        .find(|p| p.id == 1)
+        .expect("package id=1 小黄脸");
+    assert!(
+        yellow.emotes.len() >= 100,
+        "expected >= 100 yellow-face emotes, got {}",
+        yellow.emotes.len()
+    );
+    assert!(yellow.emotes.iter().all(|e| {
+        e.url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("https://"))
+            && !e.is_text
+    }));
+
+    let kaomoji = panel
+        .packages
+        .iter()
+        .find(|p| p.id == 4)
+        .expect("package id=4 颜文字");
+    assert!(
+        kaomoji.emotes.len() >= 20,
+        "expected >= 20 kaomoji items, got {}",
+        kaomoji.emotes.len()
+    );
+    assert!(
+        kaomoji.emotes.iter().all(|e| e.url.is_none() && e.is_text),
+        "all type=4 kaomoji emotes must have url=None and is_text=true"
+    );
+}

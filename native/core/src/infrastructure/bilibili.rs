@@ -15,12 +15,12 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::domain::catalog::{
-    CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudFavoriteVideo,
+    AiSummaryOutline, AiSummaryPartOutline, CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudFavoriteVideo,
     CloudHistoryItem, CloudHistoryPage, CloudHistorySearchPage, CommentEmote, CommentItem,
     CommentRepliesPage,
     CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, DynamicArticleBlock,
     DynamicArticleDetail, DynamicFeedItem, DynamicFeedPage, DynamicImage, DynamicLiveCard,
-    DynamicOriginItem, DynamicPgcCard, FeedPage, FollowingFeedPage, FollowingUp,
+    DynamicOriginItem, DynamicPgcCard, EmoteItem, EmotePackage, EmotePanelResult, FeedPage, FollowingFeedPage, FollowingUp,
     FollowingVideoItem, HotSearchItem, InteractResult, LiveDanmuHost, LiveDanmuInfo, LivePlayCandidate, LivePlayInfo,
     LiveParentArea, LiveQualityOption, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MediaStream,
     MessageItem,
@@ -31,7 +31,7 @@ use crate::domain::catalog::{
     SearchPgcPage, SearchUserItem, SearchUsersPage, SpaceCollectionArchivesPage,
     SpaceCollectionSummary, SpaceCollectionsPage, SpaceFavoriteFoldersPage, SpaceProfile,
     SpaceRelationUser, SpaceRelationsPage, SpaceVideosPage, SubtitleCue, SubtitleTrack,
-    SubtitleTracksPage, VideoChapter, VideoChaptersPage, VideoCloudProgress, VideoDetail, VideoPart, VideoRelation,
+    SubtitleTracksPage, VideoAiSummary, VideoChapter, VideoChaptersPage, VideoCloudProgress, VideoDetail, VideoPart, VideoRelation,
     VideoSeason, VideoSeasonEpisode, VideoSeasonSection, VideoShotData, VideoStats, VideoSummary,
     VideoTag, WatchLaterItem, WatchLaterPage, WeeklySeriesIssue,
 };
@@ -57,6 +57,11 @@ const PLAYBACK_HINTS_MAX_ENTRIES: usize = 64;
 const PGC_EP_MAP_MAX_ENTRIES: usize = 64;
 const PGC_TIMELINE_CACHE_TTL: Duration = Duration::from_secs(600);
 const PGC_TIMELINE_CACHE_MAX_ENTRIES: usize = 8;
+const AI_SUMMARY_CACHE_TTL: Duration = Duration::from_secs(900);
+const AI_SUMMARY_CACHE_MAX_ENTRIES: usize = 32;
+const EMOTE_PANEL_CACHE_TTL: Duration = Duration::from_secs(1800);
+const EMOTE_PANEL_MAX_PACKAGES: usize = 40;
+const EMOTE_PANEL_MAX_PER_PACKAGE: usize = 300;
 const MAX_DANMAKU_ITEMS: usize = 3000;
 const MIXIN_KEY_ORDER: [usize; 64] = [
     46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19, 29,
@@ -157,6 +162,12 @@ struct PlaybackHintsCache {
     order: VecDeque<String>,
 }
 
+#[derive(Default)]
+struct AiSummaryCache {
+    entries: HashMap<(String, u64), (Instant, VideoAiSummary)>,
+    order: VecDeque<(String, u64)>,
+}
+
 pub struct BilibiliClient {
     client: Client,
     subtitle_client: Client,
@@ -177,6 +188,8 @@ pub struct BilibiliClient {
     live_areas_cache: Mutex<Option<(Instant, Vec<LiveParentArea>)>>,
     weekly_series_cache: Mutex<Option<(Instant, Vec<WeeklySeriesIssue>)>>,
     pgc_timeline_cache: Mutex<HashMap<(u8, u8, u8), (Instant, PgcTimelineResult)>>,
+    ai_summary_cache: Mutex<AiSummaryCache>,
+    emote_panel_cache: Mutex<HashMap<(String, bool), (Instant, EmotePanelResult)>>,
     buvid_seeded: AtomicBool,
 }
 
@@ -306,6 +319,8 @@ impl BilibiliClient {
             live_areas_cache: Mutex::new(None),
             weekly_series_cache: Mutex::new(None),
             pgc_timeline_cache: Mutex::new(HashMap::new()),
+            ai_summary_cache: Mutex::new(AiSummaryCache::default()),
+            emote_panel_cache: Mutex::new(HashMap::new()),
             buvid_seeded: AtomicBool::new(false),
         })
     }
@@ -444,6 +459,13 @@ impl BilibiliClient {
         if let Ok(mut cache) = self.player_v2_cache.lock() {
             cache.entries.clear();
             cache.order.clear();
+        }
+        if let Ok(mut cache) = self.ai_summary_cache.lock() {
+            cache.entries.clear();
+            cache.order.clear();
+        }
+        if let Ok(mut cache) = self.emote_panel_cache.lock() {
+            cache.clear();
         }
     }
 
@@ -2002,6 +2024,317 @@ impl BilibiliClient {
                     guard.remove(&oldest_key);
                 }
             }
+            guard.insert(cache_key, (Instant::now(), result.clone()));
+        }
+        Ok(result)
+    }
+
+    pub async fn video_ai_summary(
+        &self,
+        bvid: &str,
+        cid: u64,
+        up_mid: Option<&str>,
+    ) -> Result<VideoAiSummary, BilibiliError> {
+        if self.session().is_none() {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        let bvid = bvid.trim();
+        let lower = bvid.to_ascii_lowercase();
+        if bvid.is_empty() || lower.starts_with("ep") || lower.starts_with("ss") || cid == 0 {
+            return Err(BilibiliError::InvalidInput(
+                "AI 总结仅支持有效的 UGC 视频 bvid 与 cid".into(),
+            ));
+        }
+        let cache_key = (bvid.to_owned(), cid);
+        {
+            let mut guard = self
+                .ai_summary_cache
+                .lock()
+                .expect("ai summary cache poisoned");
+            if let Some((fetched_at, cached)) = guard.entries.get(&cache_key).cloned()
+                && fetched_at.elapsed() < AI_SUMMARY_CACHE_TTL
+            {
+                if let Some(pos) = guard.order.iter().position(|k| k == &cache_key) {
+                    guard.order.remove(pos);
+                }
+                guard.order.push_back(cache_key);
+                return Ok(cached);
+            }
+        }
+
+        let signer = self.get_wbi_signer().await?;
+        let cid_str = cid.to_string();
+        let mut params: Vec<(&str, &str)> = vec![
+            ("bvid", bvid),
+            ("cid", cid_str.as_str()),
+        ];
+        if let Some(mid) = up_mid
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && *m != "0" && m.bytes().all(|b| b.is_ascii_digit()))
+        {
+            params.push(("up_mid", mid));
+        }
+        let signed = signer.sign_at(&params, unix_timestamp()?);
+        let response: ApiResponse<RawAiSummaryData> = self
+            .client
+            .get(self.api_url("/x/web-interface/view/conclusion/get"))
+            .header(REFERER, format!("https://www.bilibili.com/video/{bvid}"))
+            .header(ORIGIN, "https://www.bilibili.com")
+            .query(&parse_signed_query(&signed))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if response.code == -101 || response.code == -401 {
+            return Err(BilibiliError::NotAuthenticated);
+        }
+        if response.code != 0 {
+            return Err(BilibiliError::Api {
+                code: response.code,
+                message: response.message,
+            });
+        }
+        let result = match response.data {
+            Some(data) if data.code == -1 => VideoAiSummary {
+                status: "unsupported".into(),
+                summary: String::new(),
+                outline: Vec::new(),
+            },
+            Some(data) if data.code == 0 => {
+                if let Some(mr) = data.model_result {
+                    let summary = strip_html(mr.summary.trim());
+                    let outline: Vec<AiSummaryOutline> = mr
+                        .outline
+                        .into_iter()
+                        .filter_map(|sec| {
+                            let title = strip_html(sec.title.trim());
+                            let part_outline: Vec<AiSummaryPartOutline> = sec
+                                .part_outline
+                                .into_iter()
+                                .filter_map(|pt| {
+                                    let content = strip_html(pt.content.trim());
+                                    (!content.is_empty()).then_some(AiSummaryPartOutline {
+                                        timestamp: pt.timestamp,
+                                        content,
+                                    })
+                                })
+                                .collect();
+                            if title.is_empty() && part_outline.is_empty() {
+                                return None;
+                            }
+                            Some(AiSummaryOutline {
+                                title,
+                                timestamp: sec.timestamp,
+                                part_outline,
+                            })
+                        })
+                        .collect();
+                    if matches!(mr.result_type, 1 | 2)
+                        && (!summary.is_empty() || !outline.is_empty())
+                    {
+                        VideoAiSummary {
+                            status: "available".into(),
+                            summary,
+                            outline,
+                        }
+                    } else {
+                        VideoAiSummary {
+                            status: "empty".into(),
+                            summary: String::new(),
+                            outline: Vec::new(),
+                        }
+                    }
+                } else {
+                    VideoAiSummary {
+                        status: "empty".into(),
+                        summary: String::new(),
+                        outline: Vec::new(),
+                    }
+                }
+            }
+            _ => VideoAiSummary {
+                status: "empty".into(),
+                summary: String::new(),
+                outline: Vec::new(),
+            },
+        };
+
+        {
+            let mut guard = self
+                .ai_summary_cache
+                .lock()
+                .expect("ai summary cache poisoned");
+            if let Some(pos) = guard.order.iter().position(|k| k == &cache_key) {
+                guard.order.remove(pos);
+            }
+            while guard.entries.len() >= AI_SUMMARY_CACHE_MAX_ENTRIES {
+                if let Some(oldest) = guard.order.pop_front() {
+                    guard.entries.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            guard.order.push_back(cache_key.clone());
+            guard.entries.insert(cache_key, (Instant::now(), result.clone()));
+        }
+        Ok(result)
+    }
+
+    async fn fetch_emote_packages(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<Vec<RawEmotePackage>, BilibiliError> {
+        let response: ApiResponse<RawEmotePanelData> = self
+            .client
+            .get(self.api_url(path))
+            .query(query)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if response.code != 0 {
+            return Err(BilibiliError::Api {
+                code: response.code,
+                message: response.message,
+            });
+        }
+        Ok(response.data.map(|d| d.packages).unwrap_or_default())
+    }
+
+    pub async fn comments_emote_panel(
+        &self,
+        business: &str,
+    ) -> Result<EmotePanelResult, BilibiliError> {
+        let trimmed = business.trim();
+        let business = if trimmed.is_empty() { "reply" } else { trimmed };
+        if !matches!(business, "reply" | "dynamic") {
+            return Err(BilibiliError::InvalidInput(format!(
+                "表情面板 business 仅支持 reply 或 dynamic，收到 {business}"
+            )));
+        }
+        let is_authed = self.session().is_some();
+        let cache_key = (business.to_owned(), is_authed);
+        {
+            let guard = self
+                .emote_panel_cache
+                .lock()
+                .expect("emote panel cache poisoned");
+            if let Some((fetched_at, cached)) = guard.get(&cache_key)
+                && fetched_at.elapsed() < EMOTE_PANEL_CACHE_TTL
+            {
+                return Ok(cached.clone());
+            }
+        }
+
+        let raw_packages = if is_authed {
+            match self
+                .fetch_emote_packages(
+                    "/x/emote/user/panel/web",
+                    &[("business", business.to_owned())],
+                )
+                .await
+            {
+                Ok(pkgs) if !pkgs.is_empty() => pkgs,
+                _ => {
+                    self.fetch_emote_packages(
+                        "/x/emote/package",
+                        &[
+                            ("business", business.to_owned()),
+                            ("ids", "1,4".to_owned()),
+                        ],
+                    )
+                    .await?
+                }
+            }
+        } else {
+            self.fetch_emote_packages(
+                "/x/emote/package",
+                &[
+                    ("business", business.to_owned()),
+                    ("ids", "1,4".to_owned()),
+                ],
+            )
+            .await?
+        };
+
+        let is_http_img = |raw: &str| -> bool {
+            let t = raw.trim();
+            t.starts_with("https://") || t.starts_with("http://") || t.starts_with("//")
+        };
+
+        let mut packages: Vec<EmotePackage> = Vec::new();
+        for pkg in raw_packages {
+            if packages.len() >= EMOTE_PANEL_MAX_PACKAGES {
+                break;
+            }
+            let mut emotes: Vec<EmoteItem> = Vec::new();
+            for item in pkg.emote {
+                if emotes.len() >= EMOTE_PANEL_MAX_PER_PACKAGE {
+                    break;
+                }
+                let text = item.text.trim().to_owned();
+                if text.is_empty() {
+                    continue;
+                }
+                let raw_is_text = item.emote_type == 4 || !is_http_img(&item.url);
+                let url = if raw_is_text {
+                    None
+                } else {
+                    let normalized = normalize_image_url(item.url);
+                    (!normalized.is_empty()).then_some(normalized)
+                };
+                let is_text = raw_is_text || url.is_none();
+                let size = if item.meta.as_ref().is_some_and(|m| m.size == 2) {
+                    2
+                } else {
+                    1
+                };
+                emotes.push(EmoteItem {
+                    id: item.id,
+                    text,
+                    url,
+                    size,
+                    is_text,
+                });
+            }
+            if emotes.is_empty() {
+                continue;
+            }
+            let icon_url = if is_http_img(&pkg.url) {
+                let normalized = normalize_image_url(pkg.url);
+                (!normalized.is_empty()).then_some(normalized)
+            } else {
+                None
+            };
+            let name = {
+                let n = pkg.text.trim();
+                if n.is_empty() {
+                    format!("表情包 {}", pkg.id)
+                } else {
+                    n.to_owned()
+                }
+            };
+            packages.push(EmotePackage {
+                id: pkg.id,
+                name,
+                icon_url,
+                package_type: pkg.package_type.min(255) as u8,
+                emotes,
+            });
+        }
+
+        let result = EmotePanelResult {
+            business: business.to_owned(),
+            packages,
+        };
+        {
+            let mut guard = self
+                .emote_panel_cache
+                .lock()
+                .expect("emote panel cache poisoned");
             guard.insert(cache_key, (Instant::now(), result.clone()));
         }
         Ok(result)
@@ -12297,4 +12630,74 @@ fn parse_space_relations_response(
         privacy_hidden: false,
         limited_by_privacy: false,
     })
+}
+
+#[derive(Default, Deserialize)]
+struct RawAiSummaryData {
+    #[serde(default, deserialize_with = "deserialize_i64_lenient")]
+    code: i64,
+    #[serde(default)]
+    model_result: Option<RawAiSummaryModelResult>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawAiSummaryModelResult {
+    #[serde(default, deserialize_with = "deserialize_i32_lenient")]
+    result_type: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    summary: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    outline: Vec<RawAiSummaryOutline>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawAiSummaryOutline {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    timestamp: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    part_outline: Vec<RawAiSummaryPartOutline>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawAiSummaryPartOutline {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    timestamp: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    content: String,
+}
+
+#[derive(Default, Deserialize)]
+struct RawEmotePanelData {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    packages: Vec<RawEmotePackage>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawEmotePackage {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    text: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    url: String,
+    #[serde(default, rename = "type", deserialize_with = "deserialize_u64_lenient")]
+    package_type: u64,
+    #[serde(default, alias = "emotes", deserialize_with = "deserialize_null_default")]
+    emote: Vec<RawEmotePanelItem>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawEmotePanelItem {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    text: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    url: String,
+    #[serde(default, rename = "type", deserialize_with = "deserialize_u64_lenient")]
+    emote_type: u64,
+    #[serde(default)]
+    meta: Option<RawReplyEmoteMeta>,
 }

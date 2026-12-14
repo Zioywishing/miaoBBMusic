@@ -1173,3 +1173,56 @@ pub struct PgcTimelineResult {
     pub timeline_type: u8,
     pub days: Vec<PgcTimelineDay>,
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSummaryPartOutline {
+    pub timestamp: u64,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiSummaryOutline {
+    pub title: String,
+    pub timestamp: u64,
+    #[serde(default)]
+    pub part_outline: Vec<AiSummaryPartOutline>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoAiSummary {
+    /// "available" | "empty" | "unsupported"
+    pub status: String,
+    pub summary: String,
+    #[serde(default)]
+    pub outline: Vec<AiSummaryOutline>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmoteItem {
+    pub id: u64,
+    pub text: String,
+    pub url: Option<String>,
+    pub size: u8,
+    pub is_text: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmotePackage {
+    pub id: u64,
+    pub name: String,
+    pub icon_url: Option<String>,
+    pub package_type: u8,
+    pub emotes: Vec<EmoteItem>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmotePanelResult {
+    pub business: String,
+    pub packages: Vec<EmotePackage>,
+}

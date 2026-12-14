@@ -246,6 +246,48 @@ export interface VideoCloudProgressResponseDto {
   progress: VideoCloudProgressDto | null
 }
 
+export type VideoAiSummaryStatusDto = 'available' | 'empty' | 'unsupported'
+
+export interface AiSummaryPartOutlineDto {
+  timestamp: number
+  content: string
+}
+
+export interface AiSummaryOutlineDto {
+  title: string
+  timestamp: number
+  partOutline: AiSummaryPartOutlineDto[]
+}
+
+export interface VideoAiSummaryDto {
+  status: VideoAiSummaryStatusDto
+  summary: string
+  outline: AiSummaryOutlineDto[]
+}
+
+export type EmoteBusinessDto = 'reply' | 'dynamic'
+
+export interface EmoteItemDto {
+  id: number
+  text: string
+  url: string | null
+  size: 1 | 2
+  isText: boolean
+}
+
+export interface EmotePackageDto {
+  id: number
+  name: string
+  iconUrl: string | null
+  packageType: number
+  emotes: EmoteItemDto[]
+}
+
+export interface EmotePanelResultDto {
+  business: EmoteBusinessDto | string
+  packages: EmotePackageDto[]
+}
+
 export interface VideoDetailDto extends BaseVideoDetailDto {
   aid?: number | null
   authorId?: string | null
@@ -1376,6 +1418,10 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
     request: { videoId?: string; aid?: number; oidStr?: string; oid?: number | string; replyType?: number; rpid: number }
     response: { aid: number; oidStr?: string; replyType?: number; rpid: number; deleted: boolean }
   }
+  'comments.emotePanel': {
+    request: { business?: EmoteBusinessDto }
+    response: EmotePanelResultDto
+  }
 
   // Following feed & UP portal
   'following.feed': {
@@ -1528,6 +1574,10 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'video.cloudProgress': {
     request: { videoId?: string; bvid?: string; aid?: number; cid?: number | string; partId?: string }
     response: VideoCloudProgressResponseDto
+  }
+  'video.aiSummary': {
+    request: { videoId?: string; bvid?: string; cid?: number | string; partId?: string; upMid?: string }
+    response: VideoAiSummaryDto
   }
   'video.videoshot': {
     request: { videoId?: string; bvid?: string; aid?: number; cid: number | string }

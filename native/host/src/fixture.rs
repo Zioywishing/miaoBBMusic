@@ -3,12 +3,12 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use miaobb_native_core::domain::catalog::{
-    CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudFavoriteVideo,
+    AiSummaryOutline, AiSummaryPartOutline, CloudFavoriteDealResult, CloudFavoriteFolder, CloudFavoriteResourcesPage, CloudFavoriteVideo,
     CloudHistoryItem, CloudHistoryPage, CloudHistorySearchPage, CommentEmote, CommentItem,
     CommentRepliesPage,
     CommentsPage, DanmakuItem, DanmakuSendRequest, DanmakuSendResult, DynamicArticleBlock,
     DynamicArticleDetail, DynamicFeedItem, DynamicFeedPage, DynamicImage, DynamicLiveCard,
-    DynamicOriginItem, DynamicPgcCard, FeedPage, FollowingFeedPage, FollowingUp,
+    DynamicOriginItem, DynamicPgcCard, EmoteItem, EmotePackage, EmotePanelResult, FeedPage, FollowingFeedPage, FollowingUp,
     FollowingVideoItem, HotSearchItem, InteractResult, LiveDanmuHost, LiveDanmuInfo, LivePlayCandidate, LivePlayInfo,
     LiveParentArea, LiveQualityOption, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MessageItem,
     MessageTarget,
@@ -18,7 +18,7 @@ use miaobb_native_core::domain::catalog::{
     SearchLiveRoomItem, SearchLiveRoomsPage, SearchPgcItem, SearchPgcPage, SearchUserItem,
     SearchUsersPage, SpaceCollectionArchivesPage, SpaceCollectionSummary, SpaceCollectionsPage,
     SpaceFavoriteFoldersPage, SpaceProfile, SpaceRelationUser, SpaceRelationsPage, SpaceVideosPage,
-    SubtitleCue, SubtitleTrack, SubtitleTracksPage, VideoChapter, VideoCloudProgress, VideoDetail, VideoPart,
+    SubtitleCue, SubtitleTrack, SubtitleTracksPage, VideoAiSummary, VideoChapter, VideoCloudProgress, VideoDetail, VideoPart,
     VideoRelation, VideoSeason, VideoSeasonEpisode, VideoSeasonSection, VideoShotData, VideoStats,
     VideoSummary, VideoTag, WatchLaterItem, WatchLaterPage, WeeklySeriesIssue,
 };
@@ -1104,6 +1104,133 @@ impl SourceAdapter for FixtureSource {
         Ok(PgcTimelineResult {
             timeline_type,
             days,
+        })
+    }
+
+    async fn video_ai_summary(
+        &self,
+        bvid: &str,
+        cid: u64,
+        _up_mid: Option<&str>,
+    ) -> Result<VideoAiSummary, SourceError> {
+        let trimmed = bvid.trim();
+        if trimmed.is_empty() || cid == 0 {
+            return Err(SourceError::Bilibili(BilibiliError::InvalidInput(
+                "AI 总结参数无效".into(),
+            )));
+        }
+        if trimmed == "BV1EMPTY00001" {
+            return Ok(VideoAiSummary {
+                status: "empty".into(),
+                summary: String::new(),
+                outline: Vec::new(),
+            });
+        }
+        if trimmed == "BV1UNSUP00001" {
+            return Ok(VideoAiSummary {
+                status: "unsupported".into(),
+                summary: String::new(),
+                outline: Vec::new(),
+            });
+        }
+        Ok(VideoAiSummary {
+            status: "available".into(),
+            summary: "本视频完整记录了不插电现场排练与编曲思路，重点拆解了前奏吉他扫弦与副歌鼓组动态衔接。".into(),
+            outline: vec![
+                AiSummaryOutline {
+                    title: "前奏铺陈与乐器音色".into(),
+                    timestamp: 18,
+                    part_outline: vec![
+                        AiSummaryPartOutline {
+                            timestamp: 18,
+                            content: "木吉他分解和弦建立空间感".into(),
+                        },
+                        AiSummaryPartOutline {
+                            timestamp: 75,
+                            content: "贝斯进入并托起低频律动".into(),
+                        },
+                    ],
+                },
+                AiSummaryOutline {
+                    title: "副歌推进与高潮段落".into(),
+                    timestamp: 142,
+                    part_outline: vec![AiSummaryPartOutline {
+                        timestamp: 142,
+                        content: "鼓组切入与人声情绪推向顶点".into(),
+                    }],
+                },
+            ],
+        })
+    }
+
+    async fn comments_emote_panel(
+        &self,
+        business: &str,
+    ) -> Result<EmotePanelResult, SourceError> {
+        let biz = if business.trim().is_empty() {
+            "reply"
+        } else {
+            business.trim()
+        };
+        if !matches!(biz, "reply" | "dynamic") {
+            return Err(SourceError::Bilibili(BilibiliError::InvalidInput(
+                "表情面板 business 仅支持 reply 或 dynamic".into(),
+            )));
+        }
+        Ok(EmotePanelResult {
+            business: biz.to_owned(),
+            packages: vec![
+                EmotePackage {
+                    id: 1,
+                    name: "小黄脸".into(),
+                    icon_url: Some(
+                        "https://i0.hdslb.com/bfs/emote/3087d273a78ccaff4bb1e9972e2ba2a7583c9f11.png"
+                            .into(),
+                    ),
+                    package_type: 1,
+                    emotes: vec![
+                        EmoteItem {
+                            id: 101,
+                            text: "[doge]".into(),
+                            url: Some("https://i0.hdslb.com/bfs/emote/doge.png".into()),
+                            size: 1,
+                            is_text: false,
+                        },
+                        EmoteItem {
+                            id: 102,
+                            text: "[热词系列_妙啊]".into(),
+                            url: Some("https://i0.hdslb.com/bfs/emote/miao.png".into()),
+                            size: 2,
+                            is_text: false,
+                        },
+                    ],
+                },
+                EmotePackage {
+                    id: 4,
+                    name: "颜文字".into(),
+                    icon_url: Some(
+                        "https://i0.hdslb.com/bfs/emote/07c5bb57e45270c139172f6a590349d1c5aa9eb9.png"
+                            .into(),
+                    ),
+                    package_type: 4,
+                    emotes: vec![
+                        EmoteItem {
+                            id: 2185,
+                            text: "( ゜- ゜)つロ".into(),
+                            url: None,
+                            size: 1,
+                            is_text: true,
+                        },
+                        EmoteItem {
+                            id: 2186,
+                            text: "(⌒▽⌒)".into(),
+                            url: None,
+                            size: 1,
+                            is_text: true,
+                        },
+                    ],
+                },
+            ],
         })
     }
 

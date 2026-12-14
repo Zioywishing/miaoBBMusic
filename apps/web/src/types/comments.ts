@@ -61,3 +61,26 @@ export interface CommentRepliesPageModel {
   total: number
   hasMore: boolean
 }
+
+export type EmoteBusiness = 'reply' | 'dynamic'
+
+export interface EmoteItem {
+  id: number
+  text: string
+  url: string | null
+  size: 1 | 2
+  isText: boolean
+}
+
+export interface EmotePackage {
+  id: number
+  name: string
+  iconUrl: string | null
+  packageType: number
+  emotes: EmoteItem[]
+}
+
+export interface EmotePanelResult {
+  business: EmoteBusiness
+  packages: EmotePackage[]
+}
