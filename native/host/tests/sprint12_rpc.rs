@@ -515,6 +515,7 @@ impl SourceAdapter for Sprint12MockSource {
                     title: "经典现场".into(),
                     cover_url: Some("https://i0.hdslb.com/bfs/archive/msg-cover.jpg".into()),
                     uri: Some("https://www.bilibili.com/video/BV1GJ411x7h7".into()),
+                    liked: false,
                 }),
             }],
             cursor_id: None,

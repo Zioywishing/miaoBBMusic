@@ -247,6 +247,7 @@ impl SourceAdapter for Sprint11MockSource {
                     },
                 ],
                 pictures: Vec::new(),
+                mentions: Default::default(),
                 like_count: 88,
                 liked: false,
                 up_liked: true,

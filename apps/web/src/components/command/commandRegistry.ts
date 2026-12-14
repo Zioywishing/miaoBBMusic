@@ -239,6 +239,15 @@ export function buildCommandItems(ctx: CommandContext): CommandItem[] {
       run: () => ctx.navigate({ path: '/favorites', query: { tab: 'pgc-follow' } }),
     },
     {
+      id: 'nav:pgc-timeline',
+      group: 'navigation',
+      groupLabel: '页面',
+      title: '每日新番时间表',
+      keywords: ['timeline', 'schedule', 'bangumi', 'anime', 'guochuang', '时间表', '新番', '番剧', '国创', '排期', '放送'],
+      icon: 'clock',
+      run: () => ctx.navigate({ path: '/favorites', query: { tab: 'pgc-follow', view: 'timeline' } }),
+    },
+    {
       id: 'nav:messages',
       group: 'navigation',
       groupLabel: '页面',

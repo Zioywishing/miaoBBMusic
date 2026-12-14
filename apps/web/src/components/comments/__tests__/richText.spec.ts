@@ -133,4 +133,46 @@ describe('parseCommentRichText', () => {
       },
     ])
   })
+
+  it('matches @mentions with real positive MIDs using longest-prefix-first (spaces, hyphens, dots) while rejecting invalid MIDs and partial ASCII words (Sprint 22)', () => {
+    const mentions = {
+      'Alice': '1001',
+      'Alice Smith': '1002',
+      '滑稽子-': '1418029998',
+      'Dr. John Doe': '2003',
+      '坏数据零': '0',
+      '坏数据非数字': 'abc',
+    }
+
+    expect(
+      parseCommentRichText(
+        '回复 @Alice Smith 和 @Alice 与 @滑稽子-：致谢 @Dr. John Doe，忽略 @AliceBob @普通路人 @坏数据零 @坏数据非数字 test@Alice',
+        mentions,
+      ),
+    ).toEqual([
+      { type: 'text', text: '回复 ' },
+      { type: 'mention', text: '@Alice Smith', name: 'Alice Smith', mid: '1002' },
+      { type: 'text', text: ' 和 ' },
+      { type: 'mention', text: '@Alice', name: 'Alice', mid: '1001' },
+      { type: 'text', text: ' 与 ' },
+      { type: 'mention', text: '@滑稽子-', name: '滑稽子-', mid: '1418029998' },
+      { type: 'text', text: '：致谢 ' },
+      { type: 'mention', text: '@Dr. John Doe', name: 'Dr. John Doe', mid: '2003' },
+      { type: 'text', text: '，忽略 ' },
+      { type: 'mention', text: '@AliceBob', name: 'AliceBob' },
+      { type: 'text', text: ' ' },
+      { type: 'mention', text: '@普通路人', name: '普通路人' },
+      { type: 'text', text: ' ' },
+      { type: 'mention', text: '@坏数据零', name: '坏数据零' },
+      { type: 'text', text: ' ' },
+      { type: 'mention', text: '@坏数据非数字', name: '坏数据非数字' },
+      { type: 'text', text: ' test@Alice' },
+    ])
+
+    // Supports options object combining emotes + mentions and nickname colliding with option key
+    expect(parseCommentRichText('致谢 @emotes', { emotes: '9988' })).toEqual([
+      { type: 'text', text: '致谢 ' },
+      { type: 'mention', text: '@emotes', name: 'emotes', mid: '9988' },
+    ])
+  })
 })

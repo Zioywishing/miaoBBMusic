@@ -5,8 +5,18 @@ import MediaCover from '@/components/media/MediaCover.vue'
 import { UiButton, UiPopover, UiSkeleton, UiSpinner } from '@/components/ui'
 import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
 import { usePullToRefresh } from '@/composables/usePullToRefresh'
+import PgcTimelineView from '@/pages/favorites/components/PgcTimelineView.vue'
 import type { PgcFollowViewModel } from '@/pages/favorites/hooks/usePgcFollowPage'
-import type { PgcFollowStatus, PgcFollowStatusFilter, PgcFollowType } from '@/types/pgcFollow'
+import type {
+  PgcTimelineEpisodeView,
+  PgcTimelineViewModel,
+} from '@/pages/favorites/hooks/usePgcTimeline'
+import type {
+  PgcFollowStatus,
+  PgcFollowStatusFilter,
+  PgcFollowType,
+  PgcTimelineType,
+} from '@/types/pgcFollow'
 
 const STATUS_FILTER_TABS: ReadonlyArray<{ value: PgcFollowStatusFilter; label: string }> = [
   { value: 0, label: '全部' },
@@ -21,12 +31,22 @@ const STATUS_MENU_OPTIONS: ReadonlyArray<{ value: PgcFollowStatus; label: string
   { value: 3, label: '标记为看过' },
 ]
 
-const props = defineProps<{
-  model: PgcFollowViewModel
-  refreshHandler: () => Promise<void> | void
-}>()
+const props = withDefaults(
+  defineProps<{
+    model: PgcFollowViewModel
+    refreshHandler: () => Promise<void> | void
+    activeView?: 'follow' | 'timeline'
+    timelineModel?: PgcTimelineViewModel | null
+    timelineRefreshHandler?: () => Promise<void> | void
+  }>(),
+  {
+    activeView: 'follow',
+    timelineModel: null,
+  },
+)
 
 const emit = defineEmits<{
+  selectView: [view: 'follow' | 'timeline']
   selectType: [followType: PgcFollowType]
   selectStatus: [followStatus: PgcFollowStatusFilter]
   updateStatus: [seasonId: number, status: PgcFollowStatus]
@@ -36,15 +56,29 @@ const emit = defineEmits<{
   retry: []
   goDiscover: []
   goLogin: []
+  selectTimelineType: [timelineType: PgcTimelineType]
+  selectTimelineDate: [date: string]
+  openTimelineEpisode: [episode: PgcTimelineEpisodeView]
+  retryTimeline: []
 }>()
+
+const isTimelineView = computed(() => props.activeView === 'timeline')
+const showFollowMeta = computed(() => !isTimelineView.value && props.model.loggedIn && !props.model.authExpired)
+
+function onSelectFollowType(followType: PgcFollowType) {
+  if (isTimelineView.value) {
+    emit('selectView', 'follow')
+  }
+  emit('selectType', followType)
+}
 
 const pull = usePullToRefresh({
   onRefresh: () => props.refreshHandler(),
-  enabled: () => props.model.loggedIn && !props.model.authExpired && props.model.status !== 'loading',
+  enabled: () => !isTimelineView.value && props.model.loggedIn && !props.model.authExpired && props.model.status !== 'loading',
 })
 
 const infinite = useInfiniteScroll({
-  hasMore: () => props.model.loggedIn && !props.model.authExpired && props.model.hasMore && !props.model.loadMoreError,
+  hasMore: () => !isTimelineView.value && props.model.loggedIn && !props.model.authExpired && props.model.hasMore && !props.model.loadMoreError,
   loading: () => props.model.loadingMore || props.model.status === 'loading',
   refreshing: () => props.model.refreshing,
   onLoadMore: () => emit('loadMore'),
@@ -108,9 +142,87 @@ const activeErrorBanner = computed(() => {
       <span class="pull-label">{{ pullLabel }}</span>
     </div>
 
-    <div class="pgc-follow-content" :style="pull.contentStyle.value">
+    <div class="pgc-follow-content" :style="isTimelineView ? undefined : pull.contentStyle.value">
+      <header class="pgc-follow-toolbar" :class="{ 'is-compact': !showFollowMeta }" data-testid="pgc-follow-toolbar">
+        <div class="follow-type-switch" role="tablist" aria-label="追番追剧与时间表切换">
+          <button
+            type="button"
+            role="tab"
+            class="follow-type-pill"
+            :class="{ 'is-active': !isTimelineView && model.followType === 1 }"
+            :aria-selected="!isTimelineView && model.followType === 1"
+            data-testid="pgc-type-bangumi"
+            @click="onSelectFollowType(1)"
+          >
+            追番
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="follow-type-pill"
+            :class="{ 'is-active': !isTimelineView && model.followType === 2 }"
+            :aria-selected="!isTimelineView && model.followType === 2"
+            data-testid="pgc-type-cinema"
+            @click="onSelectFollowType(2)"
+          >
+            追剧
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="follow-type-pill"
+            :class="{ 'is-active': isTimelineView }"
+            :aria-selected="isTimelineView"
+            data-testid="pgc-type-timeline"
+            @click="emit('selectView', 'timeline')"
+          >
+            时间表
+          </button>
+        </div>
+
+        <div
+          v-if="showFollowMeta"
+          class="follow-status-tabs"
+          role="tablist"
+          aria-label="追番状态筛选"
+          data-testid="pgc-status-filter-tabs"
+        >
+          <button
+            v-for="tab in STATUS_FILTER_TABS"
+            :key="tab.value"
+            type="button"
+            role="tab"
+            class="follow-status-tab"
+            :class="{ 'is-active': model.followStatus === tab.value }"
+            :aria-selected="model.followStatus === tab.value"
+            :data-testid="`pgc-status-tab-${tab.value}`"
+            @click="emit('selectStatus', tab.value)"
+          >
+            {{ tab.label }}
+          </button>
+        </div>
+
+        <span
+          v-if="showFollowMeta && (model.status !== 'loading' || model.items.length > 0)"
+          class="follow-total"
+          data-testid="pgc-follow-total"
+        >
+          共 {{ model.total }} 部
+        </span>
+      </header>
+
+      <PgcTimelineView
+        v-if="isTimelineView && timelineModel"
+        :model="timelineModel"
+        :refresh-handler="timelineRefreshHandler"
+        @select-type="emit('selectTimelineType', $event)"
+        @select-date="emit('selectTimelineDate', $event)"
+        @open-episode="emit('openTimelineEpisode', $event)"
+        @retry="emit('retryTimeline')"
+      />
+
       <div
-        v-if="!model.loggedIn || model.authExpired"
+        v-else-if="!model.loggedIn || model.authExpired"
         class="login-gate"
         data-testid="pgc-follow-login-gate"
       >
@@ -120,68 +232,13 @@ const activeErrorBanner = computed(() => {
           {{
             model.authExpired
               ? '登录状态已失效，请重新登录 B 站账号'
-              : '登录后同步查看你的追番与追剧清单及续看进度'
+              : '登录后同步查看你的追番与追剧清单及续看进度，也可切至上方「时间表」免登录浏览本周新番排期'
           }}
         </p>
         <UiButton class="primary login-cta" @click="emit('goLogin')">去登录</UiButton>
       </div>
 
       <template v-else>
-        <header class="pgc-follow-toolbar" data-testid="pgc-follow-toolbar">
-          <div class="follow-type-switch" role="tablist" aria-label="追番追剧分类">
-            <button
-              type="button"
-              role="tab"
-              class="follow-type-pill"
-              :class="{ 'is-active': model.followType === 1 }"
-              :aria-selected="model.followType === 1"
-              data-testid="pgc-type-bangumi"
-              @click="emit('selectType', 1)"
-            >
-              追番
-            </button>
-            <button
-              type="button"
-              role="tab"
-              class="follow-type-pill"
-              :class="{ 'is-active': model.followType === 2 }"
-              :aria-selected="model.followType === 2"
-              data-testid="pgc-type-cinema"
-              @click="emit('selectType', 2)"
-            >
-              追剧
-            </button>
-          </div>
-
-          <div
-            class="follow-status-tabs"
-            role="tablist"
-            aria-label="追番状态筛选"
-            data-testid="pgc-status-filter-tabs"
-          >
-            <button
-              v-for="tab in STATUS_FILTER_TABS"
-              :key="tab.value"
-              type="button"
-              role="tab"
-              class="follow-status-tab"
-              :class="{ 'is-active': model.followStatus === tab.value }"
-              :aria-selected="model.followStatus === tab.value"
-              :data-testid="`pgc-status-tab-${tab.value}`"
-              @click="emit('selectStatus', tab.value)"
-            >
-              {{ tab.label }}
-            </button>
-          </div>
-
-          <span
-            v-if="model.status !== 'loading' || model.items.length > 0"
-            class="follow-total"
-            data-testid="pgc-follow-total"
-          >
-            共 {{ model.total }} 部
-          </span>
-        </header>
 
         <div
           v-if="activeErrorBanner"
@@ -444,6 +501,11 @@ const activeErrorBanner = computed(() => {
   gap: 0.5rem 1rem;
   min-height: 2.5rem;
   min-width: 0;
+}
+
+.pgc-follow-toolbar.is-compact {
+  grid-template-columns: auto;
+  grid-template-areas: "type";
 }
 
 .follow-type-switch {
@@ -969,6 +1031,11 @@ const activeErrorBanner = computed(() => {
     gap: 0.45rem 0.75rem;
   }
 
+  .pgc-follow-toolbar.is-compact {
+    grid-template-columns: auto;
+    grid-template-areas: "type";
+  }
+
   .follow-status-tabs {
     width: 100%;
     border-bottom: 1px solid var(--border-subtle);
@@ -1014,6 +1081,17 @@ const activeErrorBanner = computed(() => {
 
   .pgc-follow-title-btn {
     font-size: 0.875rem;
+  }
+}
+
+@media (max-width: 360px) {
+  .follow-type-pill {
+    padding: 0 0.625rem;
+    font-size: 0.78125rem;
+  }
+
+  .follow-total {
+    font-size: 0.75rem;
   }
 }
 </style>

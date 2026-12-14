@@ -7,13 +7,14 @@ export interface CommentEmoteInfo {
 export type CommentSegment =
   | { type: 'text'; text: string }
   | { type: 'emote'; text: string; url: string; size?: 1 | 2 }
-  | { type: 'mention'; text: string; name: string }
+  | { type: 'mention'; text: string; name: string; mid?: string }
   | { type: 'timestamp'; text: string; ms: number }
   | { type: 'videoRef'; text: string; videoId: string }
   | { type: 'link'; text: string; href: string }
 
 export interface ParseRichTextOptions {
   emotes?: Record<string, CommentEmoteInfo>
+  mentions?: Record<string, string>
   allowLinks?: boolean
   allowVideoRefs?: boolean
 }
@@ -28,6 +29,7 @@ const STANDALONE_AV_RE = /^(av[1-9]\d{3,11})(?![0-9A-Za-z_])/i
 const THREE_PART_TIMESTAMP = /^(\d{1,2})[:：](\d{2})[:：](\d{2})/
 const TWO_PART_TIMESTAMP = /^(\d{1,3})[:：](\d{2})/
 const MENTION_BODY = /^[^\s\u3000@:：,，.。!！?？;；()（）\[\]【】<>"']+/
+const POSITIVE_MID_RE = /^[1-9]\d*$/
 const ASCII_WORD_CHAR = /[A-Za-z0-9_]/
 const TIMESTAMP_BLOCKED_BEFORE = /[A-Za-z0-9_.\/]/
 const TIMESTAMP_BLOCKED_AFTER = /[A-Za-z0-9_.]/
@@ -45,10 +47,41 @@ function pushText(segments: CommentSegment[], text: string) {
 }
 
 function isParseOptions(
-  input?: Record<string, CommentEmoteInfo> | ParseRichTextOptions,
+  input?: Record<string, CommentEmoteInfo> | Record<string, string> | ParseRichTextOptions,
 ): input is ParseRichTextOptions {
   if (!input || typeof input !== 'object') return false
-  return 'allowLinks' in input || 'allowVideoRefs' in input || 'emotes' in input
+  return (
+    'allowLinks' in input ||
+    'allowVideoRefs' in input ||
+    'emotes' in input ||
+    'mentions' in input
+  )
+}
+
+function isMentionsMap(
+  input?: Record<string, CommentEmoteInfo> | Record<string, string> | ParseRichTextOptions,
+): input is Record<string, string> {
+  if (!input || typeof input !== 'object') return false
+  const values = Object.values(input)
+  return values.length > 0 && values.every((value) => typeof value === 'string')
+}
+
+interface MentionEntry {
+  name: string
+  mid: string
+}
+
+function buildSortedMentions(mentions?: Record<string, string>): MentionEntry[] {
+  if (!mentions) return []
+  const entries: MentionEntry[] = []
+  for (const [rawName, rawMid] of Object.entries(mentions)) {
+    const name = rawName.trim()
+    const mid = typeof rawMid === 'string' ? rawMid.trim() : ''
+    if (!name || !POSITIVE_MID_RE.test(mid)) continue
+    entries.push({ name, mid })
+  }
+  entries.sort((a, b) => b.name.length - a.name.length)
+  return entries
 }
 
 function trimUrlCandidate(raw: string): string {
@@ -226,10 +259,29 @@ function matchEmote(
   return null
 }
 
-function matchMention(content: string, pos: number): { text: string; name: string } | null {
+function matchMention(
+  content: string,
+  pos: number,
+  sortedMentions: MentionEntry[],
+): { text: string; name: string; mid?: string } | null {
   if (content[pos] !== '@') return null
   if (pos > 0 && ASCII_WORD_CHAR.test(content[pos - 1]!)) return null
-  const body = MENTION_BODY.exec(content.slice(pos + 1))
+  const restStart = pos + 1
+  for (const entry of sortedMentions) {
+    if (!content.startsWith(entry.name, restStart)) continue
+    const endPos = restStart + entry.name.length
+    const lastNameChar = entry.name[entry.name.length - 1] ?? ''
+    const nextChar = endPos < content.length ? content[endPos]! : ''
+    if (nextChar && ASCII_WORD_CHAR.test(lastNameChar) && ASCII_WORD_CHAR.test(nextChar)) {
+      continue
+    }
+    return {
+      text: `@${entry.name}`,
+      name: entry.name,
+      mid: entry.mid,
+    }
+  }
+  const body = MENTION_BODY.exec(content.slice(restStart))
   if (!body || !body[0]) return null
   return {
     text: `@${body[0]}`,
@@ -239,14 +291,21 @@ function matchMention(content: string, pos: number): { text: string; name: strin
 
 export function parseCommentRichText(
   content: string,
-  emotesOrOptions?: Record<string, CommentEmoteInfo> | ParseRichTextOptions,
+  emotesOrOptions?: Record<string, CommentEmoteInfo> | Record<string, string> | ParseRichTextOptions,
+  mentionsArg?: Record<string, string>,
 ): CommentSegment[] {
   if (!content) return []
 
-  const options = isParseOptions(emotesOrOptions)
-    ? emotesOrOptions
-    : { emotes: emotesOrOptions }
+  const options: ParseRichTextOptions = isMentionsMap(emotesOrOptions)
+    ? { mentions: emotesOrOptions }
+    : isParseOptions(emotesOrOptions)
+      ? {
+          ...emotesOrOptions,
+          mentions: emotesOrOptions.mentions ?? mentionsArg,
+        }
+      : { emotes: emotesOrOptions, mentions: mentionsArg }
   const emotes = options.emotes
+  const sortedMentions = buildSortedMentions(options.mentions)
   const allowLinks = options.allowLinks === true
   const allowVideoRefs = options.allowVideoRefs !== false
 
@@ -297,9 +356,14 @@ export function parseCommentRichText(
 
     // 4. @mention
     if (ch === '@') {
-      const mention = matchMention(content, pos)
+      const mention = matchMention(content, pos, sortedMentions)
       if (mention) {
-        segments.push({ type: 'mention', text: mention.text, name: mention.name })
+        segments.push({
+          type: 'mention',
+          text: mention.text,
+          name: mention.name,
+          ...(mention.mid ? { mid: mention.mid } : {}),
+        })
         pos += mention.text.length
         continue
       }

@@ -21,6 +21,7 @@ export interface CommentModel {
   message: string
   emotes: CommentEmoteMap
   pictures: string[]
+  mentions?: Record<string, string>
   likeCount: number
   liked: boolean
   upLiked?: boolean

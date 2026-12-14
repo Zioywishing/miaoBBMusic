@@ -283,6 +283,251 @@ const displayBvid = computed(() => props.bvid || props.videoId)
 const canShareLink = computed(() => Boolean(props.pgc?.epId || displayBvid.value))
 const isFavorited = computed(() => favorited.value || props.alreadyFavorite)
 const isTripled = computed(() => liked.value && coined.value > 0 && isFavorited.value)
+const alreadyCloudTripled = computed(() => liked.value && coined.value > 0 && favorited.value)
+
+const HOLD_GRACE_MS = 180
+const HOLD_TRIGGER_MS = 750
+const HOLD_DURATION_MS = HOLD_TRIGGER_MS - HOLD_GRACE_MS
+const HOLD_MOVE_CANCEL_PX = 12
+const HOLD_RING_RADIUS = 9.5
+const HOLD_RING_CIRCUMFERENCE = 2 * Math.PI * HOLD_RING_RADIUS
+const HOLD_SUPPRESS_CLICK_MS = 400
+const TRIPLE_BURST_MS = 180
+
+type TripleHoldState = 'idle' | 'arming' | 'holding' | 'triggered'
+
+const holdState = ref<TripleHoldState>('idle')
+const holdProgress = ref(0)
+const tripleBurst = ref(false)
+const holdRingDashOffset = computed(() =>
+  (HOLD_RING_CIRCUMFERENCE * (1 - Math.max(0, Math.min(1, holdProgress.value)))).toFixed(2),
+)
+
+let holdPointerId: number | null = null
+let holdStartX = 0
+let holdStartY = 0
+let holdStartedAt = 0
+let holdGraceTimer: ReturnType<typeof setTimeout> | null = null
+let holdTriggerTimer: ReturnType<typeof setTimeout> | null = null
+let holdRafId: number | null = null
+let suppressNextClick = false
+let suppressClickTimer: ReturnType<typeof setTimeout> | null = null
+let tripleBurstTimer: ReturnType<typeof setTimeout> | null = null
+let holdWindowBlurBound = false
+
+function clearSuppressClickTimer() {
+  if (suppressClickTimer) {
+    clearTimeout(suppressClickTimer)
+    suppressClickTimer = null
+  }
+}
+
+function clearTripleBurstTimer() {
+  if (tripleBurstTimer) {
+    clearTimeout(tripleBurstTimer)
+    tripleBurstTimer = null
+  }
+}
+
+function unbindHoldWindowBlur() {
+  if (holdWindowBlurBound && typeof window !== 'undefined') {
+    window.removeEventListener('blur', onHoldWindowBlur)
+    holdWindowBlurBound = false
+  }
+}
+
+function stopHoldRaf() {
+  if (holdRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(holdRafId)
+  }
+  holdRafId = null
+}
+
+function cancelTripleHold() {
+  if (holdGraceTimer) {
+    clearTimeout(holdGraceTimer)
+    holdGraceTimer = null
+  }
+  if (holdTriggerTimer) {
+    clearTimeout(holdTriggerTimer)
+    holdTriggerTimer = null
+  }
+  stopHoldRaf()
+  unbindHoldWindowBlur()
+  holdPointerId = null
+  holdState.value = 'idle'
+  holdProgress.value = 0
+}
+
+let holdSuppressedPointerActive = false
+
+function armSuppressClickExpiry() {
+  clearSuppressClickTimer()
+  suppressClickTimer = setTimeout(() => {
+    suppressNextClick = false
+    holdSuppressedPointerActive = false
+    suppressClickTimer = null
+  }, HOLD_SUPPRESS_CLICK_MS)
+}
+
+function onHoldWindowBlur() {
+  const wasHolding = holdState.value === 'holding'
+  cancelTripleHold()
+  if (wasHolding || holdSuppressedPointerActive) {
+    holdSuppressedPointerActive = false
+    suppressNextClick = true
+    armSuppressClickExpiry()
+  }
+}
+
+function canArmTripleHold(): boolean {
+  if (props.disabled || !canAidInteract.value || Boolean(pendingAction.value)) return false
+  if (authStore.status !== 'authenticated') return false
+  if (alreadyCloudTripled.value) return false
+  return true
+}
+
+function tickHoldProgress() {
+  if (holdState.value !== 'holding') {
+    holdRafId = null
+    return
+  }
+  const elapsed = Math.max(0, Date.now() - holdStartedAt)
+  holdProgress.value = Math.min(1, elapsed / HOLD_DURATION_MS)
+  if (holdProgress.value < 1 && typeof requestAnimationFrame === 'function') {
+    holdRafId = requestAnimationFrame(tickHoldProgress)
+  } else {
+    holdRafId = null
+  }
+}
+
+function completeTripleHold() {
+  cancelTripleHold()
+  if (!canArmTripleHold()) return
+  suppressNextClick = true
+  holdSuppressedPointerActive = true
+  clearSuppressClickTimer()
+  tripleBurst.value = true
+  clearTripleBurstTimer()
+  tripleBurstTimer = setTimeout(() => {
+    tripleBurst.value = false
+    tripleBurstTimer = null
+  }, TRIPLE_BURST_MS)
+  void triggerTriple()
+}
+
+function onLikePointerDown(event: PointerEvent) {
+  suppressNextClick = false
+  holdSuppressedPointerActive = false
+  clearSuppressClickTimer()
+  if (!canArmTripleHold()) return
+  if (typeof event.button === 'number' && event.button !== 0 && event.pointerType !== 'touch') {
+    return
+  }
+  cancelTripleHold()
+  holdPointerId = typeof event.pointerId === 'number' ? event.pointerId : null
+  holdStartX = typeof event.clientX === 'number' ? event.clientX : 0
+  holdStartY = typeof event.clientY === 'number' ? event.clientY : 0
+  holdState.value = 'arming'
+  holdProgress.value = 0
+
+  if (typeof window !== 'undefined' && !holdWindowBlurBound) {
+    window.addEventListener('blur', onHoldWindowBlur)
+    holdWindowBlurBound = true
+  }
+
+  holdGraceTimer = setTimeout(() => {
+    holdGraceTimer = null
+    if (holdState.value !== 'arming' || !canArmTripleHold()) {
+      cancelTripleHold()
+      return
+    }
+    holdState.value = 'holding'
+    holdStartedAt = Date.now()
+    holdProgress.value = 0
+    if (typeof requestAnimationFrame === 'function') {
+      holdRafId = requestAnimationFrame(tickHoldProgress)
+    }
+    holdTriggerTimer = setTimeout(() => {
+      holdTriggerTimer = null
+      completeTripleHold()
+    }, HOLD_DURATION_MS)
+  }, HOLD_GRACE_MS)
+}
+
+function onLikePointerMove(event: PointerEvent) {
+  if (holdState.value !== 'arming' && holdState.value !== 'holding') return
+  if (holdPointerId !== null && typeof event.pointerId === 'number' && event.pointerId !== holdPointerId) {
+    return
+  }
+  const clientX = typeof event.clientX === 'number' ? event.clientX : holdStartX
+  const clientY = typeof event.clientY === 'number' ? event.clientY : holdStartY
+  if (Math.hypot(clientX - holdStartX, clientY - holdStartY) > HOLD_MOVE_CANCEL_PX) {
+    const wasHolding = holdState.value === 'holding'
+    cancelTripleHold()
+    if (wasHolding) {
+      suppressNextClick = true
+      armSuppressClickExpiry()
+    }
+  }
+}
+
+function onLikePointerUp(event: PointerEvent) {
+  if (holdPointerId !== null && typeof event.pointerId === 'number' && event.pointerId !== holdPointerId) {
+    return
+  }
+  const wasHolding = holdState.value === 'holding'
+  cancelTripleHold()
+  if (wasHolding || holdSuppressedPointerActive) {
+    holdSuppressedPointerActive = false
+    suppressNextClick = true
+    armSuppressClickExpiry()
+  }
+}
+
+function onLikePointerCancel() {
+  const wasHolding = holdState.value === 'holding'
+  cancelTripleHold()
+  if (wasHolding || holdSuppressedPointerActive) {
+    holdSuppressedPointerActive = false
+    suppressNextClick = true
+    armSuppressClickExpiry()
+  }
+}
+
+function onLikePointerLeave() {
+  const wasHolding = holdState.value === 'holding'
+  if (holdState.value === 'arming' || holdState.value === 'holding') {
+    cancelTripleHold()
+  }
+  if (wasHolding || holdSuppressedPointerActive) {
+    holdSuppressedPointerActive = false
+    suppressNextClick = true
+    armSuppressClickExpiry()
+  }
+}
+
+function onLikeClick() {
+  if (suppressNextClick) {
+    suppressNextClick = false
+    holdSuppressedPointerActive = false
+    clearSuppressClickTimer()
+    return
+  }
+  cancelTripleHold()
+  void toggleLike()
+}
+
+watch(
+  () => [props.videoId, props.disabled, canAidInteract.value, authStore.status] as const,
+  () => {
+    cancelTripleHold()
+    suppressNextClick = false
+    clearSuppressClickTimer()
+    tripleBurst.value = false
+    clearTripleBurstTimer()
+  },
+)
 const avatarInitial = computed(() => {
   const trimmed = displayCreatorName.value.trim()
   return trimmed ? trimmed.slice(0, 1).toUpperCase() : 'U'
@@ -853,6 +1098,11 @@ onBeforeUnmount(() => {
   if (typeof window !== 'undefined') {
     window.removeEventListener('resize', onGlobalViewportChange)
   }
+  cancelTripleHold()
+  suppressNextClick = false
+  clearSuppressClickTimer()
+  tripleBurst.value = false
+  clearTripleBurstTimer()
   if (queuedTimer) clearTimeout(queuedTimer)
   if (statusTimer) clearTimeout(statusTimer)
 })
@@ -981,25 +1231,60 @@ onBeforeUnmount(() => {
       <div class="interact-actions" role="group" aria-label="视频互动">
       <div class="interact-primary">
         <UiButton
-          class="interact-btn"
-          :class="{ 'is-active': liked }"
+          class="interact-btn like-btn"
+          :class="{
+            'is-active': liked,
+            'is-triple-holding': holdState === 'holding',
+            'is-triple-burst': tripleBurst,
+          }"
+          :style="holdState === 'holding' ? { '--hold-progress': holdProgress.toFixed(3) } : undefined"
           :loading="pendingAction === 'like'"
           :disabled="disabled || !canAidInteract || (!!pendingAction && pendingAction !== 'like')"
           :aria-pressed="liked"
           aria-label="点赞"
-          @click="toggleLike"
+          data-testid="interact-like-btn"
+          @click="onLikeClick"
+          @pointerdown="onLikePointerDown"
+          @pointermove="onLikePointerMove"
+          @pointerup="onLikePointerUp"
+          @pointercancel="onLikePointerCancel"
+          @pointerleave="onLikePointerLeave"
+          @contextmenu.prevent
         >
-          <ThumbsUp :fill="liked ? 'currentColor' : 'none'" />
+          <span class="like-icon-wrap">
+            <svg
+              v-if="holdState === 'holding'"
+              class="triple-hold-ring"
+              viewBox="0 0 22 22"
+              aria-hidden="true"
+              data-testid="triple-hold-ring"
+            >
+              <circle class="hold-ring-track" cx="11" cy="11" r="9.5" />
+              <circle
+                class="hold-ring-arc"
+                cx="11"
+                cy="11"
+                r="9.5"
+                :style="{ strokeDashoffset: holdRingDashOffset }"
+              />
+            </svg>
+            <ThumbsUp :fill="liked || holdState === 'holding' ? 'currentColor' : 'none'" />
+          </span>
           <span>{{ likeLabel }}</span>
         </UiButton>
 
         <UiButton
           class="interact-btn"
-          :class="{ 'is-active': coined > 0 }"
+          :class="{
+            'is-active': coined > 0,
+            'is-triple-linked': holdState === 'holding',
+            'is-triple-burst': tripleBurst,
+          }"
           :loading="pendingAction === 'coin'"
           :disabled="disabled || !canAidInteract || (!!pendingAction && pendingAction !== 'coin')"
           :aria-pressed="coined > 0"
           aria-label="投币"
+          data-testid="interact-coin-btn"
           @click="openCoinDialog"
         >
           <Coins />
@@ -1008,10 +1293,15 @@ onBeforeUnmount(() => {
 
         <UiButton
           class="interact-btn"
-          :class="{ 'is-active': isFavorited }"
+          :class="{
+            'is-active': isFavorited,
+            'is-triple-linked': holdState === 'holding',
+            'is-triple-burst': tripleBurst,
+          }"
           :disabled="disabled || !canAidInteract"
           :aria-pressed="isFavorited"
           aria-label="收藏"
+          data-testid="interact-favorite-btn"
           @click="canAidInteract && emit('openFavorite')"
         >
           <Star :fill="isFavorited ? 'currentColor' : 'none'" />
@@ -1484,6 +1774,95 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 
+.interact-btn.like-btn {
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.like-icon-wrap {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: .95rem;
+  height: .95rem;
+  flex-shrink: 0;
+}
+
+.interact-btn .like-icon-wrap .triple-hold-ring {
+  position: absolute;
+  inset: -4px;
+  width: calc(100% + 8px);
+  height: calc(100% + 8px);
+  transform: rotate(-90deg);
+  pointer-events: none;
+}
+
+.hold-ring-track {
+  fill: none;
+  stroke: var(--border-strong);
+  stroke-width: 1.75;
+}
+
+.hold-ring-arc {
+  fill: none;
+  stroke: var(--accent, var(--ink));
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-dasharray: 59.69;
+}
+
+.interact-btn.is-triple-holding {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+
+.interact-btn.is-triple-linked {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  transition:
+    border-color 180ms var(--motion-easing),
+    background 180ms var(--motion-easing),
+    color 180ms var(--motion-easing);
+}
+
+.interact-btn.is-triple-holding svg,
+.interact-btn.is-triple-linked svg {
+  color: var(--accent);
+}
+
+@keyframes triple-pill-burst {
+  0% {
+    transform: scale(0.97);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.interact-btn.is-triple-burst {
+  animation: triple-pill-burst 180ms var(--motion-easing);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .interact-btn .like-icon-wrap .triple-hold-ring {
+    display: none;
+  }
+
+  .interact-btn.is-triple-holding,
+  .interact-btn.is-triple-linked {
+    box-shadow: inset 0 0 0 1.5px var(--accent);
+  }
+
+  .interact-btn.is-triple-burst {
+    animation: none;
+    transform: none;
+  }
+}
+
 .more-menu-wrap {
   position: relative;
   flex-shrink: 0;
@@ -1746,9 +2125,15 @@ onBeforeUnmount(() => {
     padding: 0;
   }
 
-  .interact-btn svg {
+  .interact-btn svg,
+  .like-icon-wrap {
     width: .9rem;
     height: .9rem;
+  }
+
+  .interact-btn .like-icon-wrap .triple-hold-ring {
+    width: calc(100% + 8px);
+    height: calc(100% + 8px);
   }
 }
 

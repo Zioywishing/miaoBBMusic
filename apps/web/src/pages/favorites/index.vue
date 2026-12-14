@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onActivated, onDeactivated, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
 import PageFrame from '@/components/app-shell/PageFrame.vue'
 import { EditorialTabs } from '@/components/ui'
 import CloudFavoritesView from '@/pages/favorites/components/CloudFavoritesView.vue'
@@ -10,6 +10,7 @@ import WatchLaterView from '@/pages/favorites/components/WatchLaterView.vue'
 import { useCloudFavoritesPage } from '@/pages/favorites/hooks/useCloudFavoritesPage'
 import { useFavoritesPage } from '@/pages/favorites/hooks/useFavoritesPage'
 import { usePgcFollowPage } from '@/pages/favorites/hooks/usePgcFollowPage'
+import { usePgcTimeline } from '@/pages/favorites/hooks/usePgcTimeline'
 import { useWatchLaterPage } from '@/pages/favorites/hooks/useWatchLaterPage'
 import type { FavoritesTab } from '@/pages/favorites/types'
 import { useServices } from '@/services/context'
@@ -30,10 +31,17 @@ function parseTab(raw: unknown): FavoritesTab {
   return 'local'
 }
 
+type PgcSubView = 'follow' | 'timeline'
+
+function parsePgcView(raw: unknown): PgcSubView {
+  return raw === 'timeline' ? 'timeline' : 'follow'
+}
+
 const route = useRoute()
 const router = useRouter()
 const services = useServices()
 const activeTab = ref<FavoritesTab>(parseTab(route.query.tab))
+const pgcView = ref<PgcSubView>(parsePgcView(route.query.view))
 
 const { vm, actions } = useFavoritesPage(services, (path) => {
   void router.push(path)
@@ -47,6 +55,17 @@ const watchLater = useWatchLaterPage(services, (path) => {
 const pgcFollow = usePgcFollowPage(services, (path) => {
   void router.push(path)
 })
+const pgcTimeline = usePgcTimeline(services, (path) => {
+  void router.push(path)
+})
+
+function loadActivePgcSubView() {
+  if (pgcView.value === 'timeline') {
+    void pgcTimeline.actions.ensureLoaded()
+  } else {
+    void pgcFollow.actions.ensureLoaded()
+  }
+}
 
 function onTabChange(value: string | number) {
   const next = parseTab(value)
@@ -58,16 +77,43 @@ function onTabChange(value: string | number) {
   } else {
     nextQuery.tab = next
   }
+  if (next !== 'pgc-follow') {
+    delete nextQuery.view
+  } else if (pgcView.value === 'timeline') {
+    nextQuery.view = 'timeline'
+  }
   void router.replace({ query: nextQuery })
 }
 
+function onSelectPgcView(view: PgcSubView) {
+  if (pgcView.value === view) return
+  pgcView.value = view
+  const nextQuery: LocationQueryRaw = { ...route.query, tab: 'pgc-follow' }
+  if (view === 'timeline') {
+    nextQuery.view = 'timeline'
+  } else {
+    delete nextQuery.view
+  }
+  void router.replace({ query: nextQuery })
+  if (activeTab.value === 'pgc-follow') {
+    loadActivePgcSubView()
+  }
+}
+
 watch(
-  () => route.query.tab,
-  (tabQuery) => {
+  () => [route.query.tab, route.query.view] as const,
+  ([tabQuery, viewQuery]) => {
     if (route.path !== '/favorites') return
-    const parsed = parseTab(tabQuery)
-    if (parsed !== activeTab.value) {
-      activeTab.value = parsed
+    const parsedTab = parseTab(tabQuery)
+    const parsedView = parsePgcView(viewQuery)
+    const viewChanged = parsedView !== pgcView.value
+    pgcView.value = parsedView
+    if (parsedTab !== activeTab.value) {
+      activeTab.value = parsedTab
+      return
+    }
+    if (viewChanged && activeTab.value === 'pgc-follow') {
+      loadActivePgcSubView()
     }
   },
 )
@@ -80,7 +126,7 @@ watch(
     } else if (tab === 'watch-later') {
       void watchLater.actions.load()
     } else if (tab === 'pgc-follow') {
-      void pgcFollow.actions.ensureLoaded()
+      loadActivePgcSubView()
     }
   },
   { immediate: true },
@@ -92,9 +138,11 @@ onActivated(() => {
     firstActivation = false
     return
   }
-  const parsed = parseTab(route.query.tab)
-  if (route.query.tab && parsed !== activeTab.value) {
-    activeTab.value = parsed
+  const parsedTab = parseTab(route.query.tab)
+  const parsedView = parsePgcView(route.query.view)
+  pgcView.value = parsedView
+  if (route.query.tab && parsedTab !== activeTab.value) {
+    activeTab.value = parsedTab
     return
   }
   if (activeTab.value === 'cloud') {
@@ -102,7 +150,7 @@ onActivated(() => {
   } else if (activeTab.value === 'watch-later') {
     void watchLater.actions.load()
   } else if (activeTab.value === 'pgc-follow') {
-    void pgcFollow.actions.ensureLoaded()
+    loadActivePgcSubView()
   }
 })
 
@@ -232,6 +280,10 @@ onDeactivated(() => {
         v-if="activeTab === 'pgc-follow'"
         :model="pgcFollow.vm.value"
         :refresh-handler="pgcFollow.actions.refresh"
+        :active-view="pgcView"
+        :timeline-model="pgcTimeline.vm.value"
+        :timeline-refresh-handler="pgcTimeline.actions.refresh"
+        @select-view="onSelectPgcView"
         @select-type="pgcFollow.actions.selectType"
         @select-status="pgcFollow.actions.selectStatus"
         @update-status="pgcFollow.actions.updateFollowStatus"
@@ -241,6 +293,10 @@ onDeactivated(() => {
         @retry="pgcFollow.actions.retry"
         @go-discover="pgcFollow.actions.goDiscover"
         @go-login="pgcFollow.actions.goLogin"
+        @select-timeline-type="pgcTimeline.actions.selectType"
+        @select-timeline-date="pgcTimeline.actions.selectDate"
+        @open-timeline-episode="pgcTimeline.actions.openEpisode"
+        @retry-timeline="pgcTimeline.actions.retry"
       />
     </div>
   </PageFrame>
@@ -249,8 +305,10 @@ onDeactivated(() => {
 <style scoped>
 .favorites-shell {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1.25rem;
   align-content: start;
+  min-width: 0;
 }
 
 .favorites-tabs-bar {

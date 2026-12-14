@@ -506,4 +506,40 @@ describe('CommandPalette, EditorialTabs & MiniPlayerBar v2', () => {
     await vi.waitFor(() => expect(router.currentRoute.value.path).toBe('/video/ep216794'))
     wrapper.unmount()
   })
+
+  it('registers nav:pgc-timeline command in Ctrl+K palette and jumps to /favorites?tab=pgc-follow&view=timeline', async () => {
+    const navigated: Array<string | { path: string; query?: Record<string, string> }> = []
+    const items = buildCommandItems({
+      query: '时间表',
+      currentPath: '/home',
+      isLiveRoute: false,
+      themeMode: 'system',
+      hasSession: false,
+      playing: false,
+      canNext: false,
+      audioFocusMode: false,
+      danmakuEnabled: true,
+      subtitleEnabled: true,
+      sleepTimerMode: 'off',
+      sleepTimerFormatted: '',
+      navigate: (to) => { navigated.push(to) },
+      setThemeMode: vi.fn(),
+      togglePlayback: vi.fn(),
+      playNext: vi.fn(),
+      toggleAudioFocus: vi.fn(),
+      toggleDanmaku: vi.fn(),
+      toggleSubtitles: vi.fn(),
+      selectSleepTimer: vi.fn(),
+      openPlugins: vi.fn(),
+      openShortcuts: vi.fn(),
+    })
+
+    const matchedByZh = filterCommands(items, '时间表').find((item) => item.id === 'nav:pgc-timeline')
+    const matchedByEn = filterCommands(items, 'timeline').find((item) => item.id === 'nav:pgc-timeline')
+    expect(matchedByZh?.title).toBe('每日新番时间表')
+    expect(matchedByEn?.id).toBe('nav:pgc-timeline')
+
+    await matchedByZh!.run()
+    expect(navigated[0]).toEqual({ path: '/favorites', query: { tab: 'pgc-follow', view: 'timeline' } })
+  })
 })

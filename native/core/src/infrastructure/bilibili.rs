@@ -25,7 +25,8 @@ use crate::domain::catalog::{
     LiveParentArea, LiveQualityOption, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MediaStream,
     MessageItem,
     MessageTarget,
-    MessagesPage, MessagesUnread, PgcFollowItem, PgcFollowPage, PgcMeta, PlayStreams,
+    MessagesPage, MessagesUnread, PgcFollowItem, PgcFollowPage, PgcMeta, PgcTimelineDay,
+    PgcTimelineEpisode, PgcTimelineResult, PlayStreams,
     RelationTag, ResolvedShortLink, SearchLiveRoomItem, SearchLiveRoomsPage, SearchPage, SearchPgcItem,
     SearchPgcPage, SearchUserItem, SearchUsersPage, SpaceCollectionArchivesPage,
     SpaceCollectionSummary, SpaceCollectionsPage, SpaceFavoriteFoldersPage, SpaceProfile,
@@ -54,6 +55,8 @@ const VIDEO_TAGS_CACHE_MAX_ENTRIES: usize = 32;
 const MAX_VIDEO_TAGS: usize = 12;
 const PLAYBACK_HINTS_MAX_ENTRIES: usize = 64;
 const PGC_EP_MAP_MAX_ENTRIES: usize = 64;
+const PGC_TIMELINE_CACHE_TTL: Duration = Duration::from_secs(600);
+const PGC_TIMELINE_CACHE_MAX_ENTRIES: usize = 8;
 const MAX_DANMAKU_ITEMS: usize = 3000;
 const MIXIN_KEY_ORDER: [usize; 64] = [
     46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19, 29,
@@ -173,6 +176,7 @@ pub struct BilibiliClient {
     pgc_ep_map: Mutex<PgcEpMapCache>,
     live_areas_cache: Mutex<Option<(Instant, Vec<LiveParentArea>)>>,
     weekly_series_cache: Mutex<Option<(Instant, Vec<WeeklySeriesIssue>)>>,
+    pgc_timeline_cache: Mutex<HashMap<(u8, u8, u8), (Instant, PgcTimelineResult)>>,
     buvid_seeded: AtomicBool,
 }
 
@@ -301,6 +305,7 @@ impl BilibiliClient {
             pgc_ep_map: Mutex::new(PgcEpMapCache::default()),
             live_areas_cache: Mutex::new(None),
             weekly_series_cache: Mutex::new(None),
+            pgc_timeline_cache: Mutex::new(HashMap::new()),
             buvid_seeded: AtomicBool::new(false),
         })
     }
@@ -1884,6 +1889,124 @@ impl BilibiliClient {
         Ok(status)
     }
 
+    pub async fn pgc_timeline(
+        &self,
+        timeline_type: u8,
+        before: u8,
+        after: u8,
+        force_refresh: bool,
+    ) -> Result<PgcTimelineResult, BilibiliError> {
+        if !matches!(timeline_type, 1 | 4) {
+            return Err(BilibiliError::InvalidInput(format!(
+                "时间表类型仅支持 1（番剧）或 4（国创），收到 {timeline_type}"
+            )));
+        }
+        let before = before.min(6);
+        let after = after.min(6);
+        let cache_key = (timeline_type, before, after);
+        if !force_refresh {
+            let guard = self
+                .pgc_timeline_cache
+                .lock()
+                .expect("pgc timeline cache poisoned");
+            if let Some((fetched_at, cached)) = guard.get(&cache_key)
+                && fetched_at.elapsed() < PGC_TIMELINE_CACHE_TTL
+            {
+                return Ok(cached.clone());
+            }
+        }
+
+        let response: PgcTimelineApiResponse = self
+            .client
+            .get(self.api_url("/pgc/web/timeline"))
+            .header(REFERER, "https://www.bilibili.com/anime/timeline/")
+            .query(&[
+                ("types", timeline_type.to_string()),
+                ("before", before.to_string()),
+                ("after", after.to_string()),
+            ])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if response.code != 0 {
+            return Err(BilibiliError::Api {
+                code: response.code,
+                message: response.message,
+            });
+        }
+        let raw_days = response.result.or(response.data).unwrap_or_default();
+        let days: Vec<PgcTimelineDay> = raw_days
+            .into_iter()
+            .map(|day| {
+                let episodes: Vec<PgcTimelineEpisode> = day
+                    .episodes
+                    .into_iter()
+                    .filter(|ep| ep.season_id > 0 || ep.episode_id > 0)
+                    .map(|ep| {
+                        let cover_url = non_empty_trimmed(&ep.cover)
+                            .or_else(|| non_empty_trimmed(&ep.square_cover))
+                            .or_else(|| non_empty_trimmed(&ep.ep_cover))
+                            .map(normalize_image_url)
+                            .unwrap_or_default();
+                        let follows = {
+                            let trimmed = ep.follows.trim();
+                            if trimmed.is_empty() || trimmed == "-" {
+                                String::new()
+                            } else {
+                                trimmed.to_owned()
+                            }
+                        };
+                        PgcTimelineEpisode {
+                            season_id: ep.season_id,
+                            ep_id: ep.episode_id,
+                            title: ep.title.trim().to_owned(),
+                            cover_url,
+                            pub_time: ep.pub_time.trim().to_owned(),
+                            pub_ts: ep.pub_ts,
+                            pub_index: ep.pub_index.trim().to_owned(),
+                            published: ep.published,
+                            delayed: ep.delay,
+                            delay_index: ep.delay_index.trim().to_owned(),
+                            delay_reason: ep.delay_reason.trim().to_owned(),
+                            follows,
+                        }
+                    })
+                    .collect();
+                PgcTimelineDay {
+                    date: day.date.trim().to_owned(),
+                    date_ts: day.date_ts,
+                    day_of_week: day.day_of_week.clamp(1, 7) as u8,
+                    is_today: day.is_today,
+                    episodes,
+                }
+            })
+            .collect();
+
+        let result = PgcTimelineResult {
+            timeline_type,
+            days,
+        };
+        {
+            let mut guard = self
+                .pgc_timeline_cache
+                .lock()
+                .expect("pgc timeline cache poisoned");
+            if !guard.contains_key(&cache_key) && guard.len() >= PGC_TIMELINE_CACHE_MAX_ENTRIES {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, (fetched_at, _))| *fetched_at)
+                    .map(|(key, _)| *key)
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+            guard.insert(cache_key, (Instant::now(), result.clone()));
+        }
+        Ok(result)
+    }
+
     fn record_playback_hint(&self, bvid: &str, aid: Option<u64>, hint: Option<&'static str>) {
         let key = bvid.trim().to_owned();
         if key.is_empty() {
@@ -3063,6 +3186,7 @@ impl BilibiliClient {
             message: message.to_owned(),
             emotes: Vec::new(),
             pictures: Vec::new(),
+            mentions: BTreeMap::new(),
             like_count: 0,
             liked: false,
             up_liked: false,
@@ -5394,7 +5518,7 @@ impl BilibiliClient {
                         (!t.is_empty()).then_some(t)
                     }
                 };
-                let target = extract_message_target(&item);
+                let target = extract_message_target(&item, entry.like_state);
                 MessageItem {
                     id: entry.id,
                     kind: "reply".into(),
@@ -5456,7 +5580,7 @@ impl BilibiliClient {
                     let t = strip_html(item.title.trim());
                     (!t.is_empty()).then_some(t)
                 };
-                let target = extract_message_target(&item);
+                let target = extract_message_target(&item, entry.like_state);
                 MessageItem {
                     id: entry.id,
                     kind: "at".into(),
@@ -5519,7 +5643,7 @@ impl BilibiliClient {
             let primary_user = entry.users.into_iter().next().unwrap_or_default();
             let item = entry.item.unwrap_or_default();
             let title_clean = strip_html(item.title.trim());
-            let target = extract_message_target(&item);
+            let target = extract_message_target(&item, 0);
             items.push(MessageItem {
                 id: entry.id,
                 kind: "like".into(),
@@ -7570,6 +7694,16 @@ struct RawReplyContent {
     emote: HashMap<String, RawReplyEmote>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pictures: Vec<RawReplyPicture>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    members: Vec<RawReplyMentionMember>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawReplyMentionMember {
+    #[serde(default, deserialize_with = "deserialize_string_or_u64")]
+    mid: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    uname: String,
 }
 
 #[derive(Deserialize)]
@@ -7815,7 +7949,7 @@ fn map_raw_reply(reply: RawReply, upper_mid: Option<&str>, is_pinned: bool) -> C
         None => (String::new(), String::new(), String::new(), 0),
     };
     let is_up = upper_mid.is_some_and(|up| !up.is_empty() && up == member_mid);
-    let (message, emotes, pictures) = match reply.content {
+    let (message, emotes, pictures, mentions) = match reply.content {
         Some(content) => {
             let mut emotes: Vec<CommentEmote> = content
                 .emote
@@ -7846,9 +7980,23 @@ fn map_raw_reply(reply: RawReply, upper_mid: Option<&str>, is_pinned: bool) -> C
                     (!url.is_empty()).then_some(url)
                 })
                 .collect();
-            (content.message, emotes, pictures)
+            let mut mentions = BTreeMap::new();
+            for member in content.members {
+                let uname = member.uname.trim();
+                let mid = member.mid.trim();
+                if !uname.is_empty()
+                    && !mid.is_empty()
+                    && mid != "0"
+                    && mid.bytes().all(|b| b.is_ascii_digit())
+                {
+                    mentions
+                        .entry(uname.to_owned())
+                        .or_insert_with(|| mid.to_owned());
+                }
+            }
+            (content.message, emotes, pictures, mentions)
         }
-        None => (String::new(), Vec::new(), Vec::new()),
+        None => (String::new(), Vec::new(), Vec::new(), BTreeMap::new()),
     };
     let location = reply
         .reply_control
@@ -7874,6 +8022,7 @@ fn map_raw_reply(reply: RawReply, upper_mid: Option<&str>, is_pinned: bool) -> C
         message,
         emotes,
         pictures,
+        mentions,
         like_count: reply.like,
         liked: reply.action == 1,
         up_liked,
@@ -9698,6 +9847,8 @@ struct RawMsgFeedEntry {
     reply_time: u64,
     #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     at_time: u64,
+    #[serde(default, deserialize_with = "deserialize_i32_lenient")]
+    like_state: i32,
 }
 
 #[derive(Default, Deserialize)]
@@ -9771,6 +9922,8 @@ struct RawMsgFeedTarget {
     source_content: String,
     #[serde(default, deserialize_with = "deserialize_string_or_u64")]
     target_reply_content: String,
+    #[serde(default, deserialize_with = "deserialize_i32_lenient")]
+    like_state: i32,
 }
 
 #[derive(Default, Deserialize)]
@@ -10518,7 +10671,7 @@ fn extract_reply_hash_rpid(raw: &str) -> Option<u64> {
     digits.parse::<u64>().ok().filter(|&v| v > 0)
 }
 
-fn extract_message_target(item: &RawMsgFeedTarget) -> Option<MessageTarget> {
+fn extract_message_target(item: &RawMsgFeedTarget, entry_like_state: i32) -> Option<MessageTarget> {
     let video_id = extract_bvid_from_str(&item.uri)
         .or_else(|| extract_bvid_from_str(&item.native_uri))
         .or_else(|| extract_pgc_id_from_str(&item.uri))
@@ -10611,6 +10764,7 @@ fn extract_message_target(item: &RawMsgFeedTarget) -> Option<MessageTarget> {
         title,
         cover_url,
         uri,
+        liked: item.like_state == 1 || entry_like_state == 1,
     })
 }
 
@@ -11112,6 +11266,64 @@ struct PgcApiResponse<T> {
     message: String,
     #[serde(default)]
     result: Option<T>,
+}
+
+#[derive(Deserialize)]
+struct PgcTimelineApiResponse {
+    #[serde(default, deserialize_with = "deserialize_i64_lenient")]
+    code: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    message: String,
+    #[serde(default)]
+    result: Option<Vec<RawPgcTimelineDay>>,
+    #[serde(default)]
+    data: Option<Vec<RawPgcTimelineDay>>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawPgcTimelineDay {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    date: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    date_ts: u64,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    day_of_week: u64,
+    #[serde(default, deserialize_with = "deserialize_bool_lenient")]
+    is_today: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    episodes: Vec<RawPgcTimelineEpisode>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawPgcTimelineEpisode {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    season_id: u64,
+    #[serde(default, alias = "ep_id", deserialize_with = "deserialize_u64_lenient")]
+    episode_id: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    cover: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    square_cover: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    ep_cover: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub_time: String,
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    pub_ts: u64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub_index: String,
+    #[serde(default, deserialize_with = "deserialize_bool_lenient")]
+    published: bool,
+    #[serde(default, deserialize_with = "deserialize_bool_lenient")]
+    delay: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    delay_index: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    delay_reason: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    follows: String,
 }
 
 #[derive(Default, Deserialize)]

@@ -355,7 +355,7 @@ impl NativeHost {
                 "capabilities": [
                     "auth", "search", "favorites", "settings", "plugins",
                     "web-media-pipeline", "feed", "comments", "danmaku", "space", "history",
-                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist", "rankings-14", "live-rooms", "cloud-heartbeat", "offline-downloads", "pgc-playback", "cloud-favorites-crud", "player-gestures", "pgc-search", "short-link-resolve", "pgc-follow-list", "dynamic-comments", "cloud-history-full", "live-search", "live-areas", "space-relations", "message-focus", "space-favorites", "cloud-favorites-subscribe", "search-tids", "weekly-issues", "live-multi-line", "live-room-following", "dynamic-rich-cards", "dynamic-article-detail", "comment-terminal-errors", "pgc-offline-download", "live-nested-hls-proxy", "live-multi-format-lines", "live-quality-pref", "cloud-favorites-organize", "watch-later-clear-all", "cloud-video-progress", "pgc-follow-status", "relation-tags"
+                    "cloud-favorites", "danmaku-send", "search-users", "subtitles", "bookmarks", "following", "watch-later", "cloud-history", "seasons", "charts", "library-portability", "hires-dash", "queue-persistence", "audio-scenes", "local-lyrics", "video-chapters", "diagnostics", "videoshot", "video-tags", "space-collections", "space-dynamics", "rich-dynamics", "messages-inbox", "content-blocklist", "rankings-14", "live-rooms", "cloud-heartbeat", "offline-downloads", "pgc-playback", "cloud-favorites-crud", "player-gestures", "pgc-search", "short-link-resolve", "pgc-follow-list", "dynamic-comments", "cloud-history-full", "live-search", "live-areas", "space-relations", "message-focus", "space-favorites", "cloud-favorites-subscribe", "search-tids", "weekly-issues", "live-multi-line", "live-room-following", "dynamic-rich-cards", "dynamic-article-detail", "comment-terminal-errors", "pgc-offline-download", "live-nested-hls-proxy", "live-multi-format-lines", "live-quality-pref", "cloud-favorites-organize", "watch-later-clear-all", "cloud-video-progress", "pgc-follow-status", "relation-tags", "comment-mentions", "message-quick-reply", "pgc-timeline"
                 ],
             })),
             "app.getBootstrapSnapshot" => self.bootstrap(),
@@ -420,6 +420,7 @@ impl NativeHost {
             "pgc.follow" => self.pgc_follow(&payload).await,
             "pgc.followList" => self.pgc_follow_list(&payload).await,
             "pgc.followStatusUpdate" | "pgc.updateFollowStatus" => self.pgc_follow_status_update(&payload).await,
+            "pgc.timeline" => self.pgc_timeline(&payload).await,
             "relation.tags" => self.relation_tags().await,
             "relation.tagMembers" => self.relation_tag_members(&payload).await,
             "relation.userTags" => self.relation_user_tags(&payload).await,
@@ -962,6 +963,68 @@ impl NativeHost {
         Ok(json!({
             "seasonId": season_id,
             "status": updated,
+        }))
+    }
+
+    async fn pgc_timeline(&self, payload: &Value) -> Result<Value, HostError> {
+        let timeline_type = optional_u64_field(payload, "timelineType")
+            .or_else(|| optional_u64_field(payload, "types"))
+            .or_else(|| optional_u64_field(payload, "type"))
+            .unwrap_or(1);
+        if !matches!(timeline_type, 1 | 4) {
+            return Err(HostError::InvalidInput(
+                "timelineType 仅支持 1（番剧）或 4（国创）".into(),
+            ));
+        }
+        let before = optional_u64_field(payload, "before").unwrap_or(6).min(6) as u8;
+        let after = optional_u64_field(payload, "after").unwrap_or(6).min(6) as u8;
+        let force_refresh = payload
+            .get("forceRefresh")
+            .or_else(|| payload.get("force_refresh"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let result = self
+            .source
+            .pgc_timeline(timeline_type as u8, before, after, force_refresh)
+            .await?;
+        let days: Vec<Value> = result
+            .days
+            .into_iter()
+            .map(|day| {
+                let episodes: Vec<Value> = day
+                    .episodes
+                    .into_iter()
+                    .map(|ep| {
+                        let cover = self.proxy_image(&ep.cover_url);
+                        json!({
+                            "seasonId": ep.season_id,
+                            "epId": ep.ep_id,
+                            "title": ep.title,
+                            "coverUrl": cover,
+                            "coverResourceId": cover,
+                            "pubTime": ep.pub_time,
+                            "pubTs": ep.pub_ts,
+                            "pubIndex": ep.pub_index,
+                            "published": ep.published,
+                            "delayed": ep.delayed,
+                            "delayIndex": ep.delay_index,
+                            "delayReason": ep.delay_reason,
+                            "follows": ep.follows,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "date": day.date,
+                    "dateTs": day.date_ts,
+                    "dayOfWeek": day.day_of_week,
+                    "isToday": day.is_today,
+                    "episodes": episodes,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "timelineType": result.timeline_type,
+            "days": days,
         }))
     }
 
@@ -2154,6 +2217,7 @@ impl NativeHost {
                 "coverUrl": cover,
                 "coverResourceId": cover,
                 "uri": t.uri,
+                "liked": t.liked,
             })
         });
         json!({
@@ -3541,7 +3605,7 @@ impl NativeHost {
             .iter()
             .map(|sub| self.comment_item_dto(sub))
             .collect();
-        json!({
+        let mut dto = json!({
             "rpid": item.rpid,
             "root": item.root,
             "parent": item.parent,
@@ -3561,7 +3625,13 @@ impl NativeHost {
             "ctime": item.ctime,
             "location": item.location,
             "repliesPreview": replies_preview,
-        })
+        });
+        if !item.mentions.is_empty()
+            && let Some(obj) = dto.as_object_mut()
+        {
+            obj.insert("mentions".into(), json!(item.mentions));
+        }
+        dto
     }
 
     async fn detail(&self, payload: &Value) -> Result<Value, HostError> {

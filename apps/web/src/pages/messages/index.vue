@@ -30,6 +30,7 @@ watch(
   () => route.fullPath,
   () => {
     actions.closeDynamicDrawer()
+    actions.cancelQuickReply()
   },
 )
 
@@ -53,6 +54,11 @@ watch(() => authStore.status, () => {
       @go-login="actions.goLogin"
       @close-dynamic-drawer="actions.closeDynamicDrawer"
       @dismiss-notice="actions.dismissFeedbackNotice"
+      @toggle-like="actions.toggleQuickLike"
+      @toggle-quick-reply="actions.toggleQuickReply"
+      @update-reply-draft="actions.updateReplyDraft"
+      @submit-quick-reply="actions.submitQuickReply"
+      @cancel-quick-reply="actions.cancelQuickReply"
     />
   </PageFrame>
 </template>

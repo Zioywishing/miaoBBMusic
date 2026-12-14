@@ -381,6 +381,37 @@ export interface PgcFollowPageDto {
   hasMore: boolean
 }
 
+export type PgcTimelineTypeDto = 1 | 4
+
+export interface PgcTimelineEpisodeDto {
+  seasonId: number
+  epId: number
+  title: string
+  coverUrl: string
+  coverResourceId?: string
+  pubTime: string
+  pubTs: number
+  pubIndex: string
+  published: boolean
+  delayed: boolean
+  delayIndex: string
+  delayReason: string
+  follows: string
+}
+
+export interface PgcTimelineDayDto {
+  date: string
+  dateTs: number
+  dayOfWeek: number
+  isToday: boolean
+  episodes: PgcTimelineEpisodeDto[]
+}
+
+export interface PgcTimelineResultDto {
+  timelineType: PgcTimelineTypeDto
+  days: PgcTimelineDayDto[]
+}
+
 export interface RelationTagDto {
   tagId: number
   name: string
@@ -466,6 +497,7 @@ export interface CommentItemDto {
   message: string
   emotes: CommentEmoteDto[]
   pictures: string[]
+  mentions?: Record<string, string>
   likeCount: number
   liked: boolean
   upLiked?: boolean
@@ -928,6 +960,7 @@ export interface MessageTargetDto {
   coverUrl?: string | null
   coverResourceId?: string | null
   uri?: string | null
+  liked?: boolean
 }
 
 export interface MessageItemDto {
@@ -1276,6 +1309,10 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
   'pgc.updateFollowStatus': {
     request: { seasonId: number; status: PgcFollowStatusDto }
     response: { seasonId: number; status: PgcFollowStatusDto }
+  }
+  'pgc.timeline': {
+    request: { timelineType: PgcTimelineTypeDto; before?: number; after?: number; forceRefresh?: boolean }
+    response: PgcTimelineResultDto
   }
   'relation.tags': {
     request: Record<string, never>

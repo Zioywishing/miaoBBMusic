@@ -20,6 +20,7 @@ export interface MessageTarget {
   title: string
   coverUrl: string | null
   uri: string | null
+  liked?: boolean
 }
 
 export interface MessageItem {
