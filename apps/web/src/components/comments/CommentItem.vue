@@ -112,7 +112,10 @@ watch(
 )
 
 const segments = computed(() =>
-  parseCommentRichText(props.comment.message, props.comment.emotes),
+  parseCommentRichText(props.comment.message, {
+    emotes: props.comment.emotes,
+    mentions: props.comment.mentions,
+  }),
 )
 
 const avatarInitial = computed(() => {
@@ -317,6 +320,17 @@ function formatRelativeTime(ctime: number): string {
             />
             <span v-else class="seg-emote-fallback">{{ segment.text }}</span>
           </template>
+          <button
+            v-else-if="segment.type === 'mention' && segment.mid"
+            type="button"
+            class="seg-mention mention-jump"
+            :aria-label="`前往 ${segment.name} 空间`"
+            data-testid="comment-mention-jump"
+            :data-mid="segment.mid"
+            @click.stop="emit('openUser', segment.mid)"
+          >
+            {{ segment.text }}
+          </button>
           <span v-else-if="segment.type === 'mention'" class="seg-mention">{{ segment.text }}</span>
           <button
             v-else-if="segment.type === 'timestamp'"
@@ -770,6 +784,61 @@ function formatRelativeTime(ctime: number): string {
 .seg-mention {
   color: var(--ink);
   font-weight: 550;
+}
+
+.mention-jump {
+  display: inline;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: #C23B65;
+  font: inherit;
+  font-weight: 550;
+  line-height: inherit;
+  text-align: left;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  cursor: pointer;
+  transition: color var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing);
+}
+
+:global(:root[data-appearance="dark"]) .mention-jump {
+  color: #F49BB4;
+}
+
+:global(:root[data-appearance="light"]) .mention-jump {
+  color: #C23B65;
+}
+
+@media (prefers-color-scheme: dark) {
+  :global(:root[data-appearance="system"]) .mention-jump {
+    color: #F49BB4;
+  }
+}
+
+@media (prefers-color-scheme: light) {
+  :global(:root[data-appearance="system"]) .mention-jump {
+    color: #C23B65;
+  }
+}
+
+.mention-jump:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-thickness: 1px;
+}
+
+.mention-jump:active {
+  opacity: .72;
+}
+
+.mention-jump:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }
 
 .timestamp-jump,

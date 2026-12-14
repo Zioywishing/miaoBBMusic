@@ -1,12 +1,25 @@
 import { computed, getCurrentInstance, onBeforeUnmount, reactive, ref } from 'vue'
+import type {
+  ActiveDynamicDrawer,
+  MessageRowView,
+  MessagesPageViewModel,
+  MessagesTabStatus,
+} from '@/pages/messages/types'
 import type { NativeServices } from '@/services/NativeServices'
 import { useAuthStore } from '@/stores/auth'
 import { useMediaStore } from '@/stores/media'
 import { useMessagesStore } from '@/stores/messages'
 import { AppError } from '@/types/app'
+import type { CommentTargetInput } from '@/types/comments'
 import type { MessageItem, MessageKind, MessagesPage, MessageTarget } from '@/types/messages'
+import { humanizeAppError } from '@/utils/errorMessage'
 
-export type MessagesTabStatus = 'idle' | 'loading' | 'ready' | 'empty' | 'error'
+export type {
+  ActiveDynamicDrawer,
+  MessageRowView,
+  MessagesPageViewModel,
+  MessagesTabStatus,
+} from '@/pages/messages/types'
 
 interface TabBucket {
   status: MessagesTabStatus
@@ -38,21 +51,66 @@ function createBucket(): TabBucket {
   }
 }
 
-export interface ActiveDynamicDrawer {
-  oidStr: string
-  replyType: 11 | 17
-  rpid: number | null
-  rootRpid: number | null
-  title: string
-}
-
 export function isDynamicDrawerTarget(
   target: MessageTarget | null | undefined,
 ): target is MessageTarget & { oidStr: string; replyType: 11 | 17 } {
   if (!target || target.kind !== 'dynamic') return false
   const oidStr = target.oidStr?.trim() ?? ''
-  if (!/^\d+$/.test(oidStr)) return false
+  if (!/^\d+$/.test(oidStr) || oidStr === '0') return false
   return target.replyType === 11 || target.replyType === 17
+}
+
+function isValidOidStr(value: string | null | undefined): value is string {
+  const trimmed = value?.trim() ?? ''
+  return /^\d+$/.test(trimmed) && trimmed !== '0'
+}
+
+export function canQuickAction(item: MessageItem): boolean {
+  if (item.kind !== 'reply' && item.kind !== 'at') return false
+  const target = item.target
+  if (!target || target.kind === 'other') return false
+  if (typeof target.rpid !== 'number' || !Number.isFinite(target.rpid) || target.rpid <= 0) {
+    return false
+  }
+  const replyType = target.replyType
+  if (replyType !== 1 && replyType !== 11 && replyType !== 17) return false
+  const hasOid = isValidOidStr(target.oidStr)
+  const hasAid = typeof target.aid === 'number' && Number.isFinite(target.aid) && target.aid > 0
+  const hasVideoId = target.kind === 'video' && Boolean(target.bvid?.trim())
+  return hasOid || hasAid || hasVideoId
+}
+
+export function buildCommentTargetInput(target: MessageTarget): CommentTargetInput {
+  const input: CommentTargetInput = {}
+  const bvid = target.bvid?.trim() ?? ''
+  if (bvid && target.kind === 'video') {
+    input.videoId = bvid
+  }
+  if (isValidOidStr(target.oidStr)) {
+    input.oidStr = target.oidStr.trim()
+  } else if (typeof target.aid === 'number' && Number.isFinite(target.aid) && target.aid > 0) {
+    const aid = Math.floor(target.aid)
+    input.aid = aid
+    input.oidStr = String(aid)
+  }
+  if (target.replyType === 1 || target.replyType === 11 || target.replyType === 17) {
+    input.replyType = target.replyType
+  }
+  return input
+}
+
+export function formatQuickReplyMessage(
+  rawDraft: string,
+  actorName: string,
+  root: number,
+  parent: number,
+): string {
+  const trimmed = rawDraft.trim()
+  if (!trimmed) return ''
+  const name = actorName.trim()
+  if (!name || root === parent) return trimmed
+  if (/^回复\s*@/.test(trimmed)) return trimmed
+  return `回复 @${name} :${trimmed}`
 }
 
 function buildDynamicDrawerTitle(item: MessageItem): string {
@@ -61,39 +119,6 @@ function buildDynamicDrawerTitle(item: MessageItem): string {
   const chars = Array.from(raw)
   const short = chars.length > 18 ? `${chars.slice(0, 18).join('')}…` : raw
   return `评论 · ${short}`
-}
-
-export interface MessageRowView {
-  id: number
-  kind: MessageKind
-  actorMid: string | null
-  actorName: string
-  actorInitial: string
-  actorAvatarUrl: string | null
-  actionSummary: string
-  title: string | null
-  content: string
-  sourceExcerpt: string | null
-  timeLabel: string
-  targetCoverUrl: string | null
-  targetTitle: string
-  clickable: boolean
-  raw: MessageItem
-}
-
-export interface MessagesPageViewModel {
-  loggedIn: boolean
-  activeTab: MessageKind
-  tabUnread: Record<MessageKind, boolean>
-  status: MessagesTabStatus
-  items: MessageRowView[]
-  hasMore: boolean
-  refreshing: boolean
-  loadingMore: boolean
-  errorMessage: string | null
-  loadMoreError: string | null
-  activeDynamicDrawer: ActiveDynamicDrawer | null
-  feedbackNotice: string
 }
 
 const KINDS: readonly MessageKind[] = ['reply', 'at', 'like', 'system']
@@ -112,6 +137,15 @@ export function useMessagesPage(
   const feedbackNotice = ref('')
   let feedbackTimer: ReturnType<typeof setTimeout> | null = null
 
+  // Pillar 2: In-place quick like & single-row accordion quick reply state
+  const likingIds = ref<Record<number, boolean>>({})
+  const repliedIds = ref<Record<number, boolean>>({})
+  const activeReplyId = ref<number | null>(null)
+  const replyDraft = ref('')
+  const replySubmitting = ref(false)
+  const replyError = ref<string | null>(null)
+  let replySubmitToken = 0
+
   function clearFeedbackNotice() {
     feedbackNotice.value = ''
     if (feedbackTimer !== null) {
@@ -129,10 +163,22 @@ export function useMessagesPage(
     }, 4_000)
   }
 
+  function closeQuickReply(force = false) {
+    if (replySubmitting.value && !force) return
+    if (force) {
+      replySubmitToken += 1
+      replySubmitting.value = false
+    }
+    activeReplyId.value = null
+    replyDraft.value = ''
+    replyError.value = null
+  }
+
   if (getCurrentInstance()) {
     onBeforeUnmount(() => {
       clearFeedbackNotice()
       activeDynamicDrawer.value = null
+      closeQuickReply(true)
     })
   }
   const tabUnread = reactive<Record<MessageKind, boolean>>({
@@ -152,10 +198,30 @@ export function useMessagesPage(
     return authStore.status === 'authenticated' && !authRequired.value
   }
 
+  function setItemLikedState(kind: MessageKind, messageId: number, liked: boolean) {
+    const bucket = buckets[kind]
+    const idx = bucket.items.findIndex((entry) => entry.id === messageId)
+    if (idx < 0) return
+    const current = bucket.items[idx]!
+    if (!current.target) return
+    const next = [...bucket.items]
+    next[idx] = {
+      ...current,
+      target: {
+        ...current.target,
+        liked,
+      },
+    }
+    bucket.items = next
+  }
+
   function resetAll() {
     authRequired.value = false
     activeDynamicDrawer.value = null
     clearFeedbackNotice()
+    closeQuickReply(true)
+    likingIds.value = {}
+    repliedIds.value = {}
     for (const kind of KINDS) {
       tabUnread[kind] = false
       const b = buckets[kind]
@@ -256,7 +322,7 @@ export function useMessagesPage(
         bucket.status = 'idle'
         return
       }
-      const message = '消息加载失败，请重试'
+      const message = humanizeAppError(error, '消息加载失败，请重试')
       if (append && bucket.items.length > 0) {
         bucket.loadMoreError = message
       } else {
@@ -267,6 +333,126 @@ export function useMessagesPage(
       if (token === bucket.token) {
         bucket.loadingMore = false
         bucket.refreshing = false
+      }
+    }
+  }
+
+  async function toggleQuickLike(item: MessageItem) {
+    if (!canQuickAction(item)) return
+    if (authStore.status !== 'authenticated') {
+      authRequired.value = true
+      return
+    }
+    if (likingIds.value[item.id]) return
+    const target = item.target
+    if (!target || !target.rpid) return
+
+    const prevLiked = Boolean(target.liked)
+    const nextLiked = !prevLiked
+    const kind = item.kind
+
+    likingIds.value = { ...likingIds.value, [item.id]: true }
+    setItemLikedState(kind, item.id, nextLiked)
+
+    try {
+      const result = await services.comments.like({
+        ...buildCommentTargetInput(target),
+        rpid: target.rpid,
+        liked: nextLiked,
+      })
+      setItemLikedState(kind, item.id, Boolean(result.liked))
+    } catch (error) {
+      setItemLikedState(kind, item.id, prevLiked)
+      if (error instanceof AppError && error.code === 'AUTH_REQUIRED') {
+        authRequired.value = true
+        closeQuickReply(true)
+        return
+      }
+      showFeedbackNotice(
+        humanizeAppError(error, nextLiked ? '点赞失败，请重试。' : '取消点赞失败，请重试。'),
+      )
+    } finally {
+      const next = { ...likingIds.value }
+      delete next[item.id]
+      likingIds.value = next
+    }
+  }
+
+  function toggleQuickReply(item: MessageItem) {
+    if (!canQuickAction(item)) return
+    if (replySubmitting.value) return
+    if (activeReplyId.value === item.id) {
+      closeQuickReply()
+      return
+    }
+    activeReplyId.value = item.id
+    replyDraft.value = ''
+    replyError.value = null
+  }
+
+  function updateReplyDraft(value: string) {
+    replyDraft.value = value
+    if (replyError.value) {
+      replyError.value = null
+    }
+  }
+
+  function cancelQuickReply() {
+    closeQuickReply()
+  }
+
+  async function submitQuickReply(item: MessageItem) {
+    if (!canQuickAction(item)) return
+    if (replySubmitting.value) return
+    if (authStore.status !== 'authenticated') {
+      authRequired.value = true
+      closeQuickReply(true)
+      return
+    }
+    const target = item.target
+    if (!target || !target.rpid) return
+    const trimmed = replyDraft.value.trim()
+    if (!trimmed) return
+    if (trimmed.length > 1000) {
+      replyError.value = '回复内容不能超过 1000 字'
+      return
+    }
+
+    const rpid = target.rpid
+    const root = target.rootRpid && target.rootRpid > 0 ? target.rootRpid : rpid
+    const parent = rpid
+    const message = formatQuickReplyMessage(trimmed, item.actorName, root, parent)
+    if (!message) return
+
+    replySubmitting.value = true
+    replyError.value = null
+    const token = ++replySubmitToken
+
+    try {
+      await services.comments.post({
+        ...buildCommentTargetInput(target),
+        message,
+        root,
+        parent,
+      })
+      if (token !== replySubmitToken) return
+      repliedIds.value = { ...repliedIds.value, [item.id]: true }
+      activeReplyId.value = null
+      replyDraft.value = ''
+      replyError.value = null
+      showFeedbackNotice('已回复')
+    } catch (error) {
+      if (token !== replySubmitToken) return
+      if (error instanceof AppError && error.code === 'AUTH_REQUIRED') {
+        authRequired.value = true
+        closeQuickReply(true)
+        return
+      }
+      // Keep replyDraft intact on failure so the user never loses what they typed!
+      replyError.value = humanizeAppError(error, '回复发送失败，请重试。')
+    } finally {
+      if (token === replySubmitToken) {
+        replySubmitting.value = false
       }
     }
   }
@@ -295,6 +481,7 @@ export function useMessagesPage(
     },
     async selectTab(kind: MessageKind) {
       if (activeTab.value === kind) return
+      closeQuickReply(true)
       activeTab.value = kind
       tabUnread[kind] = false
       if (authStore.status !== 'authenticated') return
@@ -313,10 +500,16 @@ export function useMessagesPage(
       const bucket = buckets[activeTab.value]
       await requestTab(activeTab.value, { refresh: bucket.items.length > 0 })
     },
+    toggleQuickLike,
+    toggleQuickReply,
+    updateReplyDraft,
+    cancelQuickReply,
+    submitQuickReply,
     openMessage(item: MessageItem) {
       const target = item.target
       // Branch 1: Video / PGC notification -> /video/:id?tab=comments&rpid=...(&root=...)
       if (target?.bvid && target.kind !== 'other') {
+        closeQuickReply(true)
         activeDynamicDrawer.value = null
         clearFeedbackNotice()
         if (target.coverUrl || target.title) {
@@ -343,6 +536,7 @@ export function useMessagesPage(
 
       // Branch 2: Dynamic comment notification -> in-place UiDrawer + CommentSection
       if (isDynamicDrawerTarget(target)) {
+        closeQuickReply(true)
         clearFeedbackNotice()
         activeDynamicDrawer.value = {
           oidStr: target.oidStr.trim(),
@@ -361,6 +555,7 @@ export function useMessagesPage(
       }
 
       if (item.actorMid) {
+        closeQuickReply(true)
         activeDynamicDrawer.value = null
         navigate(`/space/${encodeURIComponent(item.actorMid)}`)
       }
@@ -374,42 +569,59 @@ export function useMessagesPage(
     openActor(mid: string) {
       const trimmed = mid.trim()
       if (!trimmed) return
+      closeQuickReply(true)
       activeDynamicDrawer.value = null
       navigate(`/space/${encodeURIComponent(trimmed)}`)
     },
     goLogin() {
+      closeQuickReply(true)
       activeDynamicDrawer.value = null
       navigate('/login')
     },
     deactivate() {
       activeDynamicDrawer.value = null
+      closeQuickReply(true)
       clearFeedbackNotice()
     },
   }
 
   const vm = computed<MessagesPageViewModel>(() => {
-    const bucket = buckets[activeTab.value]
-    const items: MessageRowView[] = bucket.items.map((item) => ({
-      id: item.id,
-      kind: item.kind,
-      actorMid: item.actorMid,
-      actorName: item.actorName,
-      actorInitial: (item.actorName.trim()[0] ?? 'B').toUpperCase(),
-      actorAvatarUrl: item.actorAvatarUrl,
-      actionSummary: formatActionSummary(item),
-      title: item.title,
-      content: item.content,
-      sourceExcerpt: item.sourceExcerpt,
-      timeLabel: formatRelativeTime(item.time),
-      targetCoverUrl: item.target?.coverUrl ?? null,
-      targetTitle: item.target?.title ?? '',
-      clickable: Boolean((item.target?.bvid && item.target.kind !== 'other') || isDynamicDrawerTarget(item.target) || item.target?.kind === 'other' || (!item.target && item.actorMid)),
-      raw: item,
-    }))
+    const tab = activeTab.value
+    const bucket = buckets[tab]
+    const tabAllowsInline = tab === 'reply' || tab === 'at'
+    const items: MessageRowView[] = bucket.items.map((item) => {
+      const inlineAllowed = tabAllowsInline && canQuickAction(item)
+      return {
+        id: item.id,
+        kind: item.kind,
+        actorMid: item.actorMid,
+        actorName: item.actorName,
+        actorInitial: (item.actorName.trim()[0] ?? 'B').toUpperCase(),
+        actorAvatarUrl: item.actorAvatarUrl,
+        actionSummary: formatActionSummary(item),
+        title: item.title,
+        content: item.content,
+        sourceExcerpt: item.sourceExcerpt,
+        timeLabel: formatRelativeTime(item.time),
+        targetCoverUrl: item.target?.coverUrl ?? null,
+        targetTitle: item.target?.title ?? '',
+        clickable: Boolean(
+          (item.target?.bvid && item.target.kind !== 'other')
+          || isDynamicDrawerTarget(item.target)
+          || item.target?.kind === 'other'
+          || (!item.target && item.actorMid),
+        ),
+        canInlineInteract: inlineAllowed,
+        liked: inlineAllowed && Boolean(item.target?.liked),
+        likePending: Boolean(likingIds.value[item.id]),
+        replied: Boolean(repliedIds.value[item.id]),
+        raw: item,
+      }
+    })
 
     return {
       loggedIn: isAuthenticated(),
-      activeTab: activeTab.value,
+      activeTab: tab,
       tabUnread: { ...tabUnread },
       status: bucket.status,
       items,
@@ -420,6 +632,10 @@ export function useMessagesPage(
       loadMoreError: bucket.loadMoreError,
       activeDynamicDrawer: activeDynamicDrawer.value,
       feedbackNotice: feedbackNotice.value,
+      activeReplyId: tabAllowsInline ? activeReplyId.value : null,
+      replyDraft: replyDraft.value,
+      replySubmitting: replySubmitting.value,
+      replyError: replyError.value,
     }
   })
 

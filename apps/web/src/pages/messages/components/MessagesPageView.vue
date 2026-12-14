@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import { Bell, Info, RotateCcw, X } from '@lucide/vue'
+import { nextTick, ref, watch, type ComponentPublicInstance } from 'vue'
+import { Bell, Info, MessageSquare, RotateCcw, ThumbsUp, X } from '@lucide/vue'
 import CommentSection from '@/components/comments/CommentSection.vue'
 import { UiButton, UiDrawer, UiIconButton, UiSkeleton, UiSpinner } from '@/components/ui'
 import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
 import { usePullToRefresh } from '@/composables/usePullToRefresh'
-import type { MessagesPageViewModel } from '@/pages/messages/hooks/useMessagesPage'
+import type { MessageRowView, MessagesPageViewModel } from '@/pages/messages/types'
 import type { MessageItem, MessageKind } from '@/types/messages'
 
 const MESSAGE_TABS: ReadonlyArray<{ kind: MessageKind; label: string }> = [
@@ -31,17 +31,52 @@ const emit = defineEmits<{
   goLogin: []
   closeDynamicDrawer: []
   dismissNotice: []
+  toggleLike: [item: MessageItem]
+  toggleQuickReply: [item: MessageItem]
+  updateReplyDraft: [value: string]
+  submitQuickReply: [item: MessageItem]
+  cancelQuickReply: []
 }>()
 
 const brokenImages = ref<Record<string, boolean>>({})
+const quickReplyInputs = new Map<number, HTMLInputElement>()
+const replyTriggerButtons = new Map<number, HTMLButtonElement>()
 
 function markBroken(key: string) {
   brokenImages.value = { ...brokenImages.value, [key]: true }
 }
 
+function setQuickReplyInputRef(rowId: number, el: Element | ComponentPublicInstance | null) {
+  if (el instanceof HTMLInputElement) {
+    quickReplyInputs.set(rowId, el)
+  } else {
+    quickReplyInputs.delete(rowId)
+  }
+}
+
+function setReplyTriggerRef(rowId: number, el: Element | ComponentPublicInstance | null) {
+  if (el instanceof HTMLButtonElement) {
+    replyTriggerButtons.set(rowId, el)
+  } else {
+    replyTriggerButtons.delete(rowId)
+  }
+}
+
+watch(
+  () => props.model.activeReplyId,
+  async (nextId) => {
+    if (nextId === null) return
+    await nextTick()
+    quickReplyInputs.get(nextId)?.focus()
+  },
+)
+
 const pull = usePullToRefresh({
   minRefreshMs: 220,
-  enabled: () => props.model.loggedIn && !props.model.activeDynamicDrawer && !(props.model.status === 'loading' && props.model.items.length === 0),
+  enabled: () =>
+    props.model.loggedIn
+    && !props.model.activeDynamicDrawer
+    && !(props.model.status === 'loading' && props.model.items.length === 0),
   async onRefresh() {
     if (props.refreshHandler) {
       await props.refreshHandler()
@@ -67,6 +102,47 @@ const infinite = useInfiniteScroll({
 function onSelectTab(kind: MessageKind) {
   infinite.resetAutoFills()
   emit('selectTab', kind)
+}
+
+function onRowKeydown(event: KeyboardEvent, row: MessageRowView) {
+  if (!row.clickable || event.target !== event.currentTarget) return
+  if (event.key === 'Enter' || event.key === ' ') {
+    event.preventDefault()
+    emit('openMessage', row.raw)
+  }
+}
+
+function onReplyDraftInput(event: Event) {
+  const target = event.target
+  if (target instanceof HTMLInputElement) {
+    emit('updateReplyDraft', target.value)
+  }
+}
+
+function onCancelQuickReply(rowId: number, restoreFocus = false) {
+  if (props.model.replySubmitting) return
+  emit('cancelQuickReply')
+  if (restoreFocus) {
+    void nextTick(() => {
+      replyTriggerButtons.get(rowId)?.focus()
+    })
+  }
+}
+
+function onReplyKeydown(event: KeyboardEvent, item: MessageItem) {
+  event.stopPropagation()
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    onCancelQuickReply(item.id, true)
+    return
+  }
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    if (props.model.replyDraft.trim() && !props.model.replySubmitting) {
+      emit('submitQuickReply', item)
+    }
+  }
 }
 
 function emptyLabelFor(kind: MessageKind): string {
@@ -186,8 +262,7 @@ function emptyLabelFor(kind: MessageKind): string {
               :role="row.clickable ? 'button' : undefined"
               :data-testid="`message-row-${row.id}`"
               @click="row.clickable && emit('openMessage', row.raw)"
-              @keydown.enter.prevent="row.clickable && emit('openMessage', row.raw)"
-              @keydown.space.prevent="row.clickable && emit('openMessage', row.raw)"
+              @keydown="onRowKeydown($event, row)"
             >
               <!-- System notification row (avatarless) -->
               <template v-if="row.kind === 'system'">
@@ -229,6 +304,50 @@ function emptyLabelFor(kind: MessageKind): string {
                   </div>
                   <p v-if="row.content" class="message-content">{{ row.content }}</p>
                   <p v-if="row.sourceExcerpt" class="source-excerpt">{{ row.sourceExcerpt }}</p>
+
+                  <div
+                    v-if="row.canInlineInteract"
+                    class="message-inline-actions"
+                    data-testid="message-inline-actions"
+                    @click.stop
+                    @pointerdown.stop
+                  >
+                    <button
+                      type="button"
+                      class="msg-action-btn"
+                      :class="{ 'is-liked': row.liked }"
+                      :disabled="row.likePending"
+                      :aria-pressed="row.liked"
+                      :aria-label="row.liked ? '取消点赞该评论' : '点赞该评论'"
+                      data-testid="message-quick-like-btn"
+                      @click.stop="emit('toggleLike', row.raw)"
+                    >
+                      <ThumbsUp :fill="row.liked ? 'currentColor' : 'none'" aria-hidden="true" />
+                      <span>{{ row.liked ? '已赞' : '赞' }}</span>
+                    </button>
+
+                    <button
+                      :ref="(el) => setReplyTriggerRef(row.id, el)"
+                      type="button"
+                      class="msg-action-btn"
+                      :class="{ 'is-open': model.activeReplyId === row.id }"
+                      :aria-expanded="model.activeReplyId === row.id"
+                      aria-label="快捷回复"
+                      data-testid="message-quick-reply-btn"
+                      @click.stop="emit('toggleQuickReply', row.raw)"
+                    >
+                      <MessageSquare aria-hidden="true" />
+                      <span>回复</span>
+                    </button>
+
+                    <span
+                      v-if="row.replied"
+                      class="msg-replied-note"
+                      data-testid="message-replied-badge"
+                    >
+                      已回复
+                    </span>
+                  </div>
                 </div>
 
                 <span
@@ -243,6 +362,59 @@ function emptyLabelFor(kind: MessageKind): string {
                     @error="markBroken(`cov-${row.id}`)"
                   />
                 </span>
+
+                <div
+                  v-if="row.canInlineInteract && model.activeReplyId === row.id"
+                  class="message-quick-reply"
+                  data-testid="message-quick-reply-box"
+                  data-no-pull-refresh
+                  @click.stop
+                  @pointerdown.stop
+                >
+                  <div class="quick-reply-row">
+                    <input
+                      :ref="(el) => setQuickReplyInputRef(row.id, el)"
+                      type="text"
+                      class="quick-reply-input"
+                      maxlength="1000"
+                      :placeholder="`回复 @${row.actorName}…`"
+                      :aria-label="`回复 ${row.actorName}`"
+                      :disabled="model.replySubmitting"
+                      :value="model.replyDraft"
+                      data-testid="message-quick-reply-input"
+                      @input="onReplyDraftInput"
+                      @keydown="onReplyKeydown($event, row.raw)"
+                    />
+                    <UiButton
+                      class="primary quick-reply-send"
+                      :disabled="!model.replyDraft.trim() || model.replySubmitting"
+                      :loading="model.replySubmitting"
+                      data-testid="message-quick-reply-send"
+                      @click.stop="emit('submitQuickReply', row.raw)"
+                    >
+                      发送
+                    </UiButton>
+                    <button
+                      type="button"
+                      class="quick-reply-cancel"
+                      :disabled="model.replySubmitting"
+                      aria-label="取消回复"
+                      data-testid="message-quick-reply-cancel"
+                      @click.stop="onCancelQuickReply(row.id, false)"
+                    >
+                      <X class="cancel-icon" aria-hidden="true" />
+                      <span class="cancel-label">取消</span>
+                    </button>
+                  </div>
+                  <p
+                    v-if="model.replyError"
+                    class="quick-reply-error"
+                    role="alert"
+                    data-testid="message-quick-reply-error"
+                  >
+                    {{ model.replyError }}
+                  </p>
+                </div>
               </template>
             </article>
           </div>
@@ -491,6 +663,7 @@ function emptyLabelFor(kind: MessageKind): string {
   align-items: start;
   gap: .8rem;
   padding: 1rem 1.15rem;
+  min-width: 0;
   transition: background var(--motion-duration) var(--motion-easing), opacity var(--motion-duration) var(--motion-easing);
 }
 .message-row + .message-row {
@@ -499,7 +672,9 @@ function emptyLabelFor(kind: MessageKind): string {
 .message-row.is-system { grid-template-columns: minmax(0, 1fr); }
 .message-row.is-clickable { cursor: pointer; }
 .message-row.is-clickable:hover { background: var(--surface-hover, var(--soft)); }
-.message-row.is-clickable:active { opacity: .82; }
+.message-row.is-clickable:active:not(:has(.message-inline-actions:active, .message-quick-reply:active, .actor-avatar:active)) {
+  opacity: .82;
+}
 
 .actor-avatar {
   width: 2.375rem;
@@ -573,6 +748,166 @@ function emptyLabelFor(kind: MessageKind): string {
   overflow-wrap: anywhere;
 }
 
+.message-inline-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: 0.15rem;
+  min-width: 0;
+}
+
+.msg-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  min-height: 1.75rem;
+  padding: 0.15rem 0.35rem;
+  margin-left: -0.35rem;
+  border: 0;
+  border-radius: var(--radius-xs, 6px);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: var(--text-micro, 0.75rem);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color var(--motion-duration) var(--motion-easing),
+    background var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing);
+}
+
+.msg-action-btn + .msg-action-btn {
+  margin-left: 0;
+}
+
+.msg-action-btn svg {
+  width: 0.85rem;
+  height: 0.85rem;
+  flex-shrink: 0;
+}
+
+.msg-action-btn:hover:not(:disabled) {
+  color: var(--ink);
+  background: var(--surface-2, var(--soft));
+}
+
+.msg-action-btn.is-liked {
+  color: var(--accent);
+}
+
+.msg-action-btn.is-open {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.msg-action-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.msg-replied-note {
+  font-size: 0.72rem;
+  color: var(--muted-2, var(--muted));
+  white-space: nowrap;
+}
+
+.message-quick-reply {
+  grid-column: 2 / -1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.4rem;
+  margin-top: 0.25rem;
+  padding-top: 0.55rem;
+  border-top: 1px solid var(--border-subtle, var(--line));
+  min-width: 0;
+  cursor: default;
+}
+
+.quick-reply-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.quick-reply-input {
+  width: 100%;
+  min-width: 0;
+  min-height: 2.375rem;
+  padding: 0 0.75rem;
+  border: 1px solid var(--border-subtle, var(--line));
+  border-radius: var(--radius-sm, 10px);
+  background: var(--surface-2, var(--soft));
+  color: var(--ink);
+  font: inherit;
+  font-size: var(--text-meta, 0.8125rem);
+  line-height: 1.4;
+  transition: border-color var(--motion-duration) var(--motion-easing);
+}
+
+.quick-reply-input:focus {
+  outline: none;
+  border-color: var(--border-strong, var(--line));
+  box-shadow: 0 0 0 2px var(--focus-ring, rgba(255, 255, 255, 0.08));
+}
+
+.quick-reply-input::placeholder {
+  color: var(--ink-tertiary, var(--muted));
+}
+
+.quick-reply-send {
+  min-height: 2.375rem;
+  padding: 0 0.9rem;
+  font-size: var(--text-meta, 0.8125rem);
+  white-space: nowrap;
+}
+
+.quick-reply-cancel {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.375rem;
+  padding: 0 0.65rem;
+  border: 0;
+  border-radius: var(--radius-pill, 999px);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: var(--text-meta, 0.8125rem);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.quick-reply-cancel:hover:not(:disabled) {
+  background: var(--surface-2, var(--soft));
+  color: var(--ink);
+}
+
+.quick-reply-cancel:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.quick-reply-cancel .cancel-icon {
+  display: none;
+  width: 0.95rem;
+  height: 0.95rem;
+}
+
+.quick-reply-error {
+  margin: 0;
+  padding: 0.4rem 0.65rem;
+  border-radius: var(--radius-xs, 8px);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: var(--text-micro, 0.75rem);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
 .target-thumb {
   display: block;
   width: 4.5rem;
@@ -617,6 +952,22 @@ function emptyLabelFor(kind: MessageKind): string {
   }
 }
 
+@media (max-width: 600px), (pointer: coarse) {
+  .message-inline-actions {
+    gap: 0.5rem;
+    margin-top: 0.05rem;
+    margin-bottom: -0.35rem;
+  }
+  .msg-action-btn {
+    min-height: 2.75rem;
+    padding: 0 0.45rem;
+    margin-left: -0.45rem;
+  }
+  .msg-action-btn + .msg-action-btn {
+    margin-left: 0;
+  }
+}
+
 @media (max-width: 600px) {
   .messages-tab { min-height: 2.75rem; padding: 0 .75rem; }
   .messages-card,
@@ -625,6 +976,32 @@ function emptyLabelFor(kind: MessageKind): string {
   .message-skeleton-row { padding: .9rem .95rem; gap: .7rem; }
   .actor-avatar { width: 2.125rem; height: 2.125rem; min-height: 2.125rem; }
   .retry-inline { min-height: 2.75rem; }
+  .message-quick-reply {
+    grid-column: 1 / -1;
+  }
+  .quick-reply-row {
+    gap: 0.35rem;
+  }
+  .quick-reply-input {
+    min-height: 2.75rem;
+    padding: 0 0.65rem;
+  }
+  .quick-reply-send {
+    min-height: 2.75rem;
+    padding: 0 0.75rem;
+  }
+  .quick-reply-cancel {
+    width: 2.75rem;
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+    padding: 0;
+  }
+  .quick-reply-cancel .cancel-label {
+    display: none;
+  }
+  .quick-reply-cancel .cancel-icon {
+    display: block;
+  }
 }
 
 @media (max-width: 420px) {
@@ -650,6 +1027,20 @@ function emptyLabelFor(kind: MessageKind): string {
 @media (max-width: 400px) {
   .target-thumb { display: none; }
   .message-row { grid-template-columns: auto minmax(0, 1fr); padding: .85rem .85rem; }
+}
+
+@media (max-width: 360px) {
+  .quick-reply-row {
+    gap: 0.25rem;
+  }
+  .quick-reply-send {
+    padding: 0 0.625rem;
+    font-size: 0.78rem;
+  }
+  .quick-reply-cancel {
+    width: 2.375rem;
+    min-width: 2.375rem;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
