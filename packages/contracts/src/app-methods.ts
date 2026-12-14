@@ -20,6 +20,8 @@ export type SpaceVideoOrderDto = 'pubdate' | 'click' | 'stow'
 export type VideoInteractActionDto = 'like' | 'unlike' | 'coin' | 'triple' | 'follow' | 'unfollow'
 export type SearchVideoOrderDto = 'totalrank' | 'click' | 'pubdate' | 'dm' | 'stow'
 export type SearchPubtimeRangeDto = 'all' | '1d' | '7d' | '180d'
+export type SearchUserOrderDto = 'default' | 'fans' | 'level'
+export type SearchUserTypeDto = 0 | 1 | 2 | 3
 export type CloudFavoriteSortOrderDto = 'mtime' | 'view' | 'pubtime'
 export type SearchVideoDurationDto = 0 | 1 | 2 | 3 | 4
 export type DanmakuModeDto = 1 | 4 | 5
@@ -250,6 +252,22 @@ export interface PgcMetaDto {
   lastTimeMs?: number | null
   lastFinished?: boolean
   followStatus?: 1 | 2 | 3 | null
+  seasons?: PgcSeasonRefDto[]
+}
+
+export interface PgcSeasonRefDto {
+  seasonId: number
+  seasonTitle: string
+  badge?: string
+  coverUrl?: string
+}
+
+export interface VideoStaffMemberDto {
+  mid: string
+  title: string
+  name: string
+  avatarUrl: string
+  follower?: number
 }
 
 export interface VideoCloudProgressDto {
@@ -315,6 +333,7 @@ export interface VideoDetailDto extends BaseVideoDetailDto {
   relation?: VideoRelationDto | null
   season?: VideoSeasonDto | null
   pgc?: PgcMetaDto | null
+  staff?: VideoStaffMemberDto[]
 }
 
 export interface EnrichedSearchPageDto {
@@ -1109,9 +1128,17 @@ export interface LiveRoomSummaryDto {
   liveStatus: number
 }
 
+export interface LiveSubAreaDto {
+  id: number
+  parentId: number
+  name: string
+  hot?: boolean
+}
+
 export interface LiveParentAreaDto {
   id: number
   name: string
+  subAreas?: LiveSubAreaDto[]
 }
 
 export interface LiveRoomsPageDto {
@@ -1244,6 +1271,8 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
       query: string
       cursor?: string
       page?: number
+      order?: SearchUserOrderDto
+      userType?: SearchUserTypeDto
     }
     response: SearchUsersPageDto
   }
@@ -1780,7 +1809,7 @@ export interface NativeMethodMap extends CoreMethods, PluginMethodMap, WebPlayer
     response: { items: LiveParentAreaDto[] }
   }
   'live.popular': {
-    request: { page?: number; parentAreaId?: number }
+    request: { page?: number; parentAreaId?: number; areaId?: number }
     response: LiveRoomsPageDto
   }
   'live.followed': {

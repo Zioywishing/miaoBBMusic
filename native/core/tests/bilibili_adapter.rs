@@ -8822,3 +8822,349 @@ async fn live_smoke_sprint24_readonly() {
     assert!(priv_coins.privacy_hidden);
     assert!(priv_coins.items.is_empty());
 }
+
+#[tokio::test]
+async fn sprint25_staff_pgc_seasons_live_sub_areas_and_search_users_filter() {
+    use wiremock::matchers::{query_param, query_param_is_missing};
+
+    let server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/nav"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "wbi_img": {
+                    "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                    "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/frontend/finger/spi"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "b_3": "TEST-BUVID3-S25", "b_4": "TEST-BUVID4-S25" }
+        })))
+        .mount(&server)
+        .await;
+
+    // 1A. Co-created video with staff[] vs solo video without staff
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/wbi/view"))
+        .and(query_param("bvid", "BV1STAFF2501"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "bvid": "BV1STAFF2501",
+                "aid": 25001,
+                "title": "联合投稿测试",
+                "desc": "合作演出",
+                "pic": "http://i0.hdslb.com/c.jpg",
+                "duration": 240,
+                "owner": { "mid": 417583826, "name": "主创A", "face": "//i0.hdslb.com/a.jpg" },
+                "stat": { "view": 10000, "danmaku": 50 },
+                "pages": [{ "cid": 250010, "page": 1, "part": "P1", "duration": 240 }],
+                "staff": [
+                    { "mid": 417583826, "title": "UP主", "name": "主创A", "face": "http://i0.hdslb.com/a.jpg", "follower": 99000 },
+                    { "mid": "946974", "title": "参演", "name": "合作者B", "face": "//i0.hdslb.com/b.jpg", "follower": "123456" },
+                    { "mid": 0, "title": "无效", "name": "应忽略", "face": "" }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/wbi/view"))
+        .and(query_param("bvid", "BV1SINGLE251"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "bvid": "BV1SINGLE251",
+                "aid": 25002,
+                "title": "单人投稿",
+                "desc": "",
+                "pic": "//i0.hdslb.com/s.jpg",
+                "duration": 180,
+                "owner": { "mid": 10001, "name": "单人UP", "face": "//i0.hdslb.com/u.jpg" },
+                "stat": { "view": 500, "danmaku": 2 },
+                "pages": [{ "cid": 250020, "page": 1, "part": "P1", "duration": 180 }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // 1B. Multi-season PGC (dedupe, http->https cover, fallback season_title)
+    Mock::given(method("GET"))
+        .and(path("/pgc/view/web/season"))
+        .and(query_param("season_id", "34430"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "result": {
+                "season_id": 34430,
+                "media_id": 28229899,
+                "season_title": "咒术回战",
+                "type": 1,
+                "cover": "http://i0.hdslb.com/jjk.jpg",
+                "episodes": [{
+                    "id": 374625,
+                    "aid": 111001,
+                    "bvid": "BV1JJK000001",
+                    "cid": 500001,
+                    "title": "1",
+                    "duration": 1440000,
+                    "cover": "//i0.hdslb.com/ep1.jpg"
+                }],
+                "seasons": [
+                    { "season_id": 34430, "season_title": "第一季", "badge": "会员", "cover": "http://i0.hdslb.com/s1.jpg" },
+                    { "season_id": 45574, "season_title": "第二季", "badge": "独家", "cover": "//i0.hdslb.com/s2.jpg" },
+                    { "season_id": 45574, "season_title": "重复季应去重", "badge": "", "cover": "" },
+                    { "season_id": 48001, "season_title": "", "title": "剧场版", "badge": "", "cover": "http://i0.hdslb.com/s3.jpg" },
+                    { "season_id": 39190, "season_title": "", "title": "", "badge": "", "cover": "" }
+                ]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // 2. Live getWebAreaList with STRING sub-area ids + 30 items (hot_status priority & <= 24 cap)
+    let mut raw_subs = Vec::new();
+    for i in 1..=26_u32 {
+        raw_subs.push(serde_json::json!({
+            "id": format!("{}", 100 + i),
+            "parent_id": "2",
+            "name": format!("普通游戏{i}"),
+            "hot_status": 0
+        }));
+    }
+    raw_subs.push(serde_json::json!({
+        "id": "86",
+        "parent_id": "2",
+        "name": "英雄联盟",
+        "hot_status": 1
+    }));
+    raw_subs.push(serde_json::json!({
+        "id": "329",
+        "parent_id": "2",
+        "name": "无畏契约",
+        "hot_status": 1
+    }));
+
+    Mock::given(method("GET"))
+        .and(path("/xlive/web-interface/v1/index/getWebAreaList"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "data": [{
+                    "id": 2,
+                    "name": "网游",
+                    "list": raw_subs
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/room/v3/area/getRoomList"))
+        .and(query_param("parent_area_id", "2"))
+        .and(query_param("area_id", "86"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "has_more": 0,
+                "list": [{
+                    "roomid": 7734200,
+                    "uid": 1001,
+                    "title": "英雄联盟排位",
+                    "uname": "召唤师",
+                    "face": "//i0.hdslb.com/f.jpg",
+                    "cover": "http://i0.hdslb.com/c.jpg",
+                    "online": 12000,
+                    "area_name": "英雄联盟",
+                    "parent_name": "网游"
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    // 3. Search users: WBI v_voucher triggers non-WBI fallback preserving order=fans&order_sort=0&user_type=3
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/wbi/search/type"))
+        .and(query_param("search_type", "bili_user"))
+        .and(query_param("keyword", "音乐"))
+        .and(query_param("order", "fans"))
+        .and(query_param("order_sort", "0"))
+        .and(query_param("user_type", "3"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "v_voucher": "voucher_s25", "numResults": 0, "numPages": 0, "result": [] }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/search/type"))
+        .and(query_param("search_type", "bili_user"))
+        .and(query_param("keyword", "音乐"))
+        .and(query_param("order", "fans"))
+        .and(query_param("order_sort", "0"))
+        .and(query_param("user_type", "3"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "numResults": 1,
+                "numPages": 1,
+                "result": [{
+                    "mid": 946974,
+                    "uname": "<em class=\"keyword\">音乐</em>官方号",
+                    "upic": "//i0.hdslb.com/up.jpg",
+                    "usign": "认证账号",
+                    "fans": 8240000,
+                    "videos": 120,
+                    "level": 6,
+                    "official_verify": { "type": 1, "desc": "知名音乐机构" }
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/wbi/search/type"))
+        .and(query_param("search_type", "bili_user"))
+        .and(query_param("keyword", "默认用户"))
+        .and(query_param_is_missing("order"))
+        .and(query_param_is_missing("order_sort"))
+        .and(query_param_is_missing("user_type"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": {
+                "numResults": 1,
+                "numPages": 1,
+                "result": [{
+                    "mid": 10001,
+                    "uname": "默认用户",
+                    "upic": "//i0.hdslb.com/u1.jpg",
+                    "fans": 10,
+                    "videos": 0,
+                    "level": 4
+                }]
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    let signer = client.get_wbi_signer().await.unwrap();
+
+    // Assert 1A
+    let collab = client.get_video_detail("BV1STAFF2501", &signer).await.unwrap();
+    assert_eq!(collab.staff.len(), 2);
+    assert_eq!(collab.staff[0].mid, "417583826");
+    assert_eq!(collab.staff[0].title, "UP主");
+    assert_eq!(collab.staff[0].avatar_url, "https://i0.hdslb.com/a.jpg");
+    assert_eq!(collab.staff[1].mid, "946974");
+    assert_eq!(collab.staff[1].follower, 123_456);
+
+    let solo = client.get_video_detail("BV1SINGLE251", &signer).await.unwrap();
+    assert!(solo.staff.is_empty());
+
+    // Assert 1B
+    let pgc = client.get_video_detail("ss34430", &signer).await.unwrap();
+    let seasons = &pgc.pgc.expect("pgc").seasons;
+    assert_eq!(seasons.len(), 4);
+    assert_eq!(seasons[0].season_id, 34_430);
+    assert_eq!(seasons[0].cover_url, "https://i0.hdslb.com/s1.jpg");
+    assert_eq!(seasons[1].season_title, "第二季");
+    assert_eq!(seasons[2].season_title, "剧场版");
+    assert_eq!(seasons[3].season_title, "第 39190 季");
+
+    // Assert 2
+    let areas = client.live_areas().await.unwrap();
+    assert_eq!(areas.len(), 1);
+    assert_eq!(areas[0].sub_areas.len(), 24);
+    assert_eq!(areas[0].sub_areas[0].id, 86);
+    assert!(areas[0].sub_areas[0].hot);
+    assert_eq!(areas[0].sub_areas[1].id, 329);
+    assert!(areas[0].sub_areas[1].hot);
+
+    let lol_rooms = client.live_popular_by_area_and_sub(1, 2, 86).await.unwrap();
+    assert_eq!(lol_rooms.items.len(), 1);
+    assert_eq!(lol_rooms.items[0].area_name, "英雄联盟");
+
+    // Assert 3
+    let filtered = client
+        .search_users_filtered("音乐", 1, Some("fans"), Some(3), &signer)
+        .await
+        .unwrap();
+    assert_eq!(filtered.items.len(), 1);
+    assert_eq!(filtered.items[0].mid, "946974");
+    assert_eq!(filtered.items[0].name, "音乐官方号");
+
+    let default_users = client
+        .search_users_filtered("默认用户", 1, Some("default"), Some(0), &signer)
+        .await
+        .unwrap();
+    assert_eq!(default_users.items.len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "hits live read-only public Bilibili endpoints for Sprint 25 verification"]
+async fn live_smoke_sprint25_readonly() {
+    let client = BilibiliClient::new().unwrap();
+    let signer = client.get_wbi_signer().await.unwrap();
+
+    // 1A. Real co-created video BV1KpCCzbEdB staff[]
+    let collab = client.get_video_detail("BV1KpCCzbEdB", &signer).await.unwrap();
+    assert!(
+        collab.staff.len() >= 2,
+        "expected BV1KpCCzbEdB to have >= 2 staff members, got {}",
+        collab.staff.len()
+    );
+    assert!(
+        collab.staff.iter().all(|m| !m.avatar_url.starts_with("http://")),
+        "staff avatars must be normalized to https"
+    );
+
+    // 1B. Real multi-season anime ss34430 (4 seasons)
+    let jjk = client.get_video_detail("ss34430", &signer).await.unwrap();
+    let seasons = &jjk.pgc.expect("pgc meta for ss34430").seasons;
+    assert!(
+        seasons.len() >= 4,
+        "expected ss34430 to have >= 4 seasons, got {}",
+        seasons.len()
+    );
+    assert!(
+        seasons.iter().all(|s| !s.cover_url.starts_with("http://")),
+        "season covers must be normalized to https"
+    );
+
+    // 2. Real getWebAreaList sub_areas + area_id=86 (英雄联盟)
+    let areas = client.live_areas().await.unwrap();
+    let online_game = areas
+        .iter()
+        .find(|a| a.id == 2)
+        .expect("parent area 2 网游");
+    assert!(!online_game.sub_areas.is_empty() && online_game.sub_areas.len() <= 24);
+    assert!(online_game.sub_areas.iter().any(|s| s.id == 86));
+
+    let lol = client.live_popular_by_area_and_sub(1, 2, 86).await.unwrap();
+    assert!(!lol.items.is_empty(), "expected live rooms for area_id=86");
+    assert!(
+        lol.items.iter().all(|r| r.area_name == "英雄联盟"),
+        "expected all rooms in area_id=86 to be 英雄联盟"
+    );
+
+    // 3. Real search_users_filtered (order=fans, user_type=3)
+    let users = client
+        .search_users_filtered("音乐", 1, Some("fans"), Some(3), &signer)
+        .await
+        .unwrap();
+    assert!(!users.items.is_empty(), "expected verified music users");
+}

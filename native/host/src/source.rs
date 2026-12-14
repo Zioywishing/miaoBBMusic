@@ -510,6 +510,15 @@ pub trait SourceAdapter: Send + Sync {
             .await
     }
     async fn search_users(&self, query: &str, page: u32) -> Result<SearchUsersPage, SourceError>;
+    async fn search_users_filtered(
+        &self,
+        query: &str,
+        page: u32,
+        _order: Option<&str>,
+        _user_type: Option<u8>,
+    ) -> Result<SearchUsersPage, SourceError> {
+        self.search_users(query, page).await
+    }
     async fn cloud_favorite_folders(
         &self,
         up_mid: &str,
@@ -835,6 +844,14 @@ pub trait SourceAdapter: Send + Sync {
                 has_more: false,
             })
         }
+    }
+    async fn live_popular_by_area_and_sub(
+        &self,
+        page: u32,
+        parent_area_id: u32,
+        _area_id: u32,
+    ) -> Result<LiveRoomsPage, SourceError> {
+        self.live_popular_by_area(page, parent_area_id).await
     }
     async fn live_followed(&self, _page: u32) -> Result<LiveRoomsPage, SourceError> {
         Err(SourceError::NotAuthenticated)
@@ -1690,6 +1707,20 @@ impl SourceAdapter for BilibiliSource {
         Ok(self.client.search_users(query, page, &signer).await?)
     }
 
+    async fn search_users_filtered(
+        &self,
+        query: &str,
+        page: u32,
+        order: Option<&str>,
+        user_type: Option<u8>,
+    ) -> Result<SearchUsersPage, SourceError> {
+        let signer = self.client.get_wbi_signer().await?;
+        Ok(self
+            .client
+            .search_users_filtered(query, page, order, user_type, &signer)
+            .await?)
+    }
+
     async fn cloud_favorite_folders(
         &self,
         up_mid: &str,
@@ -2037,6 +2068,18 @@ impl SourceAdapter for BilibiliSource {
         Ok(self
             .client
             .live_popular_by_area(page, parent_area_id)
+            .await?)
+    }
+
+    async fn live_popular_by_area_and_sub(
+        &self,
+        page: u32,
+        parent_area_id: u32,
+        area_id: u32,
+    ) -> Result<LiveRoomsPage, SourceError> {
+        Ok(self
+            .client
+            .live_popular_by_area_and_sub(page, parent_area_id, area_id)
             .await?)
     }
 

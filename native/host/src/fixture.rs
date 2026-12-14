@@ -10,16 +10,16 @@ use miaobb_native_core::domain::catalog::{
     DynamicArticleDetail, DynamicFeedItem, DynamicFeedPage, DynamicImage, DynamicLiveCard,
     DynamicOriginItem, DynamicPgcCard, EmoteItem, EmotePackage, EmotePanelResult, FeedPage, FollowingFeedPage, FollowingLiveUser, FollowingPortalResult, FollowingUp,
     FollowingVideoItem, HotSearchItem, InteractResult, LiveDanmuHost, LiveDanmuInfo, LivePlayCandidate, LivePlayInfo,
-    LiveParentArea, LiveQualityOption, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MessageItem,
+    LiveParentArea, LiveQualityOption, LiveSubArea, LiveRoomDetail, LiveRoomSummary, LiveRoomsPage, MessageItem,
     MessageTarget,
     MessagesPage,
-    MessagesUnread, PgcFollowItem, PgcFollowPage, PgcMeta, PgcTimelineDay, PgcTimelineEpisode,
+    MessagesUnread, PgcFollowItem, PgcFollowPage, PgcMeta, PgcSeasonRef, PgcTimelineDay, PgcTimelineEpisode,
     PgcTimelineResult, RelationTag, ResolvedShortLink, SearchPage,
     SearchLiveRoomItem, SearchLiveRoomsPage, SearchPgcItem, SearchPgcPage, SearchUserItem,
     SearchUsersPage, SpaceCollectionArchivesPage, SpaceCollectionSummary, SpaceCollectionsPage,
     SpaceFavoriteFoldersPage, SpaceProfile, SpaceRelationUser, SpaceRelationsPage, SpaceVideoCollectionPage, SpaceVideosPage,
     SubtitleCue, SubtitleTrack, SubtitleTracksPage, VideoAiSummary, VideoChapter, VideoCloudProgress, VideoDetail, VideoPart,
-    VideoRelation, VideoSeason, VideoSeasonEpisode, VideoSeasonSection, VideoShotData, VideoStats,
+    VideoRelation, VideoSeason, VideoSeasonEpisode, VideoSeasonSection, VideoShotData, VideoStaffMember, VideoStats,
     VideoSummary, VideoTag, WatchLaterItem, WatchLaterPage, WeeklySeriesIssue,
 };
 use miaobb_native_core::infrastructure::bilibili::{
@@ -459,7 +459,28 @@ impl SourceAdapter for FixtureSource {
                         last_time_ms: Some(125_000),
                         last_finished: false,
                         follow_status: self.pgc_follow_status.lock().unwrap().get(&24_439).copied(),
+                        seasons: vec![
+                            PgcSeasonRef {
+                                season_id: 24_439,
+                                season_title: "第一季".into(),
+                                badge: String::new(),
+                                cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                            },
+                            PgcSeasonRef {
+                                season_id: 28_199,
+                                season_title: "第二季".into(),
+                                badge: "会员".into(),
+                                cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                            },
+                            PgcSeasonRef {
+                                season_id: 39_423,
+                                season_title: "第三季".into(),
+                                badge: "会员".into(),
+                                cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                            },
+                        ],
                     }),
+                    staff: Vec::new(),
                 });
             }
             if is_pgc_vip {
@@ -544,7 +565,9 @@ impl SourceAdapter for FixtureSource {
                         last_time_ms: Some(90_000),
                         last_finished: false,
                         follow_status: self.pgc_follow_status.lock().unwrap().get(&23_850).copied(),
+                        seasons: Vec::new(),
                     }),
+                    staff: Vec::new(),
                 });
             }
             // Old anime with aid == 0 (can_interact = false)
@@ -609,7 +632,9 @@ impl SourceAdapter for FixtureSource {
                     last_time_ms: None,
                     last_finished: true,
                     follow_status: self.pgc_follow_status.lock().unwrap().get(&99_900).copied(),
+                    seasons: Vec::new(),
                 }),
+                staff: Vec::new(),
             });
         }
 
@@ -642,6 +667,33 @@ impl SourceAdapter for FixtureSource {
             relation: Some(VideoRelation::default()),
             season: Some(fixture_season()),
             pgc: None,
+            staff: if summary.bvid == "BV1FIXTURE002" || trimmed == "BV1STAFF00001" {
+                vec![
+                    VideoStaffMember {
+                        mid: "10001".into(),
+                        title: "UP主".into(),
+                        name: "音乐现场".into(),
+                        avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+                        follower: 128_000,
+                    },
+                    VideoStaffMember {
+                        mid: "10002".into(),
+                        title: "剪辑".into(),
+                        name: "城市留声机".into(),
+                        avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+                        follower: 64_500,
+                    },
+                    VideoStaffMember {
+                        mid: "10003".into(),
+                        title: "混音".into(),
+                        name: "原声吉他社".into(),
+                        avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+                        follower: 42_000,
+                    },
+                ]
+            } else {
+                Vec::new()
+            },
             summary,
             description: "通过生产 Native Host Fixture Source 返回的详情。".into(),
             parts: (0_usize..4)
@@ -1976,6 +2028,44 @@ impl SourceAdapter for FixtureSource {
             total,
             has_more,
         })
+    }
+
+    async fn search_users_filtered(
+        &self,
+        query: &str,
+        page: u32,
+        order: Option<&str>,
+        user_type: Option<u8>,
+    ) -> Result<SearchUsersPage, SourceError> {
+        let mut res = self.search_users(query, page).await?;
+        if page == 1 {
+            res.items.push(SearchUserItem {
+                mid: "10099".into(),
+                name: format!("{query} · 普通听众"),
+                avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+                sign: "日常听歌".into(),
+                fans: 12,
+                videos: 0,
+                level: 4,
+                official_desc: None,
+                is_live: false,
+                is_following: false,
+            });
+        }
+        match user_type.unwrap_or(0) {
+            1 => res.items.retain(|u| u.videos > 0),
+            2 => res.items.retain(|u| u.videos == 0),
+            3 => res.items.retain(|u| u.official_desc.as_deref().is_some_and(|d| !d.is_empty())),
+            _ => {}
+        }
+        match order.map(str::trim) {
+            Some("fans") => res.items.sort_by(|a, b| b.fans.cmp(&a.fans)),
+            Some("level") => res.items.sort_by(|a, b| b.level.cmp(&a.level).then(b.fans.cmp(&a.fans))),
+            _ => {}
+        }
+        res.total = res.items.len() as u64;
+        res.has_more = false;
+        Ok(res)
     }
 
     async fn search_users(&self, query: &str, page: u32) -> Result<SearchUsersPage, SourceError> {
@@ -3445,16 +3535,81 @@ impl SourceAdapter for FixtureSource {
 
     async fn live_areas(&self) -> Result<Vec<LiveParentArea>, SourceError> {
         Ok(vec![
-            LiveParentArea { id: 1, name: "娱乐".into() },
-            LiveParentArea { id: 2, name: "网游".into() },
-            LiveParentArea { id: 3, name: "手游".into() },
-            LiveParentArea { id: 5, name: "电台".into() },
-            LiveParentArea { id: 6, name: "单机游戏".into() },
-            LiveParentArea { id: 9, name: "虚拟主播".into() },
-            LiveParentArea { id: 10, name: "生活".into() },
-            LiveParentArea { id: 11, name: "知识".into() },
-            LiveParentArea { id: 13, name: "赛事".into() },
+            LiveParentArea {
+                id: 1,
+                name: "娱乐".into(),
+                sub_areas: vec![
+                    LiveSubArea { id: 145, parent_id: 1, name: "颜值".into(), hot: true },
+                    LiveSubArea { id: 190, parent_id: 1, name: "唱见电台".into(), hot: false },
+                ],
+            },
+            LiveParentArea {
+                id: 2,
+                name: "网游".into(),
+                sub_areas: vec![
+                    LiveSubArea { id: 86, parent_id: 2, name: "英雄联盟".into(), hot: true },
+                    LiveSubArea { id: 329, parent_id: 2, name: "无畏契约".into(), hot: true },
+                    LiveSubArea { id: 87, parent_id: 2, name: "守望先锋".into(), hot: false },
+                ],
+            },
+            LiveParentArea { id: 3, name: "手游".into(), sub_areas: Vec::new() },
+            LiveParentArea { id: 5, name: "电台".into(), sub_areas: Vec::new() },
+            LiveParentArea { id: 6, name: "单机游戏".into(), sub_areas: Vec::new() },
+            LiveParentArea {
+                id: 9,
+                name: "虚拟主播".into(),
+                sub_areas: vec![
+                    LiveSubArea { id: 371, parent_id: 9, name: "虚拟日常".into(), hot: true },
+                    LiveSubArea { id: 745, parent_id: 9, name: "虚拟Singer".into(), hot: true },
+                ],
+            },
+            LiveParentArea { id: 10, name: "生活".into(), sub_areas: Vec::new() },
+            LiveParentArea { id: 11, name: "知识".into(), sub_areas: Vec::new() },
+            LiveParentArea { id: 13, name: "赛事".into(), sub_areas: Vec::new() },
         ])
+    }
+
+    async fn live_popular_by_area_and_sub(
+        &self,
+        page: u32,
+        parent_area_id: u32,
+        area_id: u32,
+    ) -> Result<LiveRoomsPage, SourceError> {
+        if parent_area_id == 0 {
+            return self.live_popular(page).await;
+        }
+        if area_id == 0 {
+            return self.live_popular_by_area(page, parent_area_id).await;
+        }
+        let area_name = match area_id {
+            86 => "英雄联盟",
+            329 => "无畏契约",
+            87 => "守望先锋",
+            371 => "虚拟日常",
+            745 => "虚拟Singer",
+            145 => "颜值",
+            _ => "热门细分区",
+        };
+        Ok(LiveRoomsPage {
+            items: if page <= 1 {
+                vec![LiveRoomSummary {
+                    room_id: 400_000 + u64::from(area_id),
+                    uid: "20100".into(),
+                    title: format!("{area_name}细分区精选直播间"),
+                    uname: format!("{area_name}主播"),
+                    avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
+                    cover_url: "https://i0.hdslb.com/bfs/archive/fixture.jpg".into(),
+                    online: 38_000,
+                    area_name: area_name.into(),
+                    parent_area_name: if parent_area_id == 2 { "网游" } else { "分区" }.into(),
+                    live_status: 1,
+                }]
+            } else {
+                Vec::new()
+            },
+            page: page.max(1),
+            has_more: false,
+        })
     }
 
     async fn live_popular_by_area(

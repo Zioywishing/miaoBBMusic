@@ -83,6 +83,7 @@ impl SourceAdapter for Sprint10AuthedMockSource {
                 duration_ms: 200_000,
             }],
             pgc: None,
+            staff: Vec::new(),
         })
     }
 

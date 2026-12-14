@@ -48,6 +48,7 @@ import type {
   VideoDetailDto,
   VideoRelationDto,
   VideoSeasonDto,
+  VideoStaffMemberDto,
   VideoStatsDto,
   VideoSummaryDto,
   WatchHistoryItemDto,
@@ -435,6 +436,7 @@ export class MockNativeTransport implements NativeTransport {
   readonly #aiSummaries = new Map<string, VideoAiSummaryDto>()
   #followingLiveUsers: FollowingLiveUserDto[] | null = null
   readonly #spaceCollectionPrivacy = new Map<string, boolean>()
+  readonly #videoStaffOverrides = new Map<string, VideoStaffMemberDto[]>()
   readonly #sentDanmaku = new Map<number, DanmakuItemDto[]>()
   readonly #cloudFolders: MockCloudFolderState[] = [
     {
@@ -1377,9 +1379,34 @@ export class MockNativeTransport implements NativeTransport {
       })),
     ]
 
+    pool.push({
+      mid: '10099',
+      name: '普通乐迷小舟',
+      avatarResourceId: 'mock-avatar-3',
+      sign: '日常音乐打卡',
+      fans: 12,
+      videos: 0,
+      level: 4,
+      officialDesc: null,
+      isLive: false,
+      isFollowing: this.#followingMids.has('10099'),
+    })
     const lower = query.toLowerCase()
     const matched = pool.filter((u) => u.name.toLowerCase().includes(lower) || u.sign.toLowerCase().includes(lower))
-    const list = matched.length > 0 ? matched : pool
+    let list = matched.length > 0 ? [...matched] : [...pool]
+    const userType = payload.userType ?? 0
+    if (userType === 1) {
+      list = list.filter((u) => u.videos > 0)
+    } else if (userType === 2) {
+      list = list.filter((u) => u.videos === 0)
+    } else if (userType === 3) {
+      list = list.filter((u) => Boolean(u.officialDesc && u.officialDesc.trim().length > 0))
+    }
+    if (payload.order === 'fans') {
+      list = [...list].sort((a, b) => b.fans - a.fans)
+    } else if (payload.order === 'level') {
+      list = [...list].sort((a, b) => b.level - a.level || b.fans - a.fans)
+    }
 
     const cursorPage = payload.cursor && payload.cursor.startsWith('page-')
       ? Math.max(1, Number.parseInt(payload.cursor.slice(5), 10) || 1)
@@ -1519,7 +1546,74 @@ export class MockNativeTransport implements NativeTransport {
           lastTimeMs: 125_000,
           lastFinished: false,
           followStatus: following ? (this.#pgcFollowStatus.get(24439) ?? 2) : null,
+          seasons: [
+            { seasonId: 24439, seasonTitle: '第一季', badge: '', coverUrl: 'mock-cover-1' },
+            { seasonId: 28199, seasonTitle: '第二季', badge: '会员', coverUrl: 'mock-cover-2' },
+            { seasonId: 39423, seasonTitle: '第三季', badge: '会员', coverUrl: 'mock-cover-3' },
+          ],
         },
+        staff: [],
+      }
+    }
+    if (lower === 'ss28199' || lower === 'ep281991') {
+      const following = this.#pgcFollowing.has(28199)
+      return {
+        id: 'ep281991',
+        bvid: 'ep281991',
+        aid: 28199001,
+        title: '《人生一串 第二季》第1集 牙尖嘴利',
+        creator: '哔哩哔哩纪录片',
+        authorId: '7584632',
+        authorAvatar: 'mock-avatar-1',
+        durationMs: 1_920_000,
+        playCount: 98_000_000,
+        danmakuCount: 310_000,
+        pubdate: 1_562_760_000,
+        coverResourceId: 'mock-cover-2',
+        tone: 'amber',
+        description: '人生一串第二季回归。',
+        parts: [{ id: '48199001', title: '第1集 牙尖嘴利', durationMs: 1_920_000 }],
+        stats: { view: 98_000_000, like: 1_500_000, coin: 600_000, favorite: 2_800_000, reply: 54_000, danmaku: 310_000, share: 190_000 },
+        relation: { liked: false, coined: 0, favorited: false, following },
+        season: {
+          seasonId: 28199,
+          title: '人生一串 第二季',
+          coverResourceId: 'mock-cover-2',
+          epCount: 1,
+          sections: [
+            {
+              sectionId: 0,
+              title: '正片',
+              episodes: [
+                { epId: 281991, aid: 28199001, videoId: 'BV1S2PGC0001', partId: '48199001', title: '第1集 牙尖嘴利', durationMs: 1_920_000, coverResourceId: 'mock-cover-2', badge: '会员', isPgc: true },
+              ],
+            },
+          ],
+        },
+        pgc: {
+          seasonId: 28199,
+          epId: 281991,
+          mediaId: 28221300,
+          seasonType: 3,
+          seasonTitle: '人生一串 第二季',
+          epTitle: '第1集 牙尖嘴利',
+          badge: '会员',
+          publishStatus: '已完结, 全6集',
+          ratingScore: '9.6',
+          following,
+          isPreview: false,
+          canInteract: true,
+          lastEpId: 281991,
+          lastTimeMs: null,
+          lastFinished: false,
+          followStatus: following ? (this.#pgcFollowStatus.get(28199) ?? 2) : null,
+          seasons: [
+            { seasonId: 24439, seasonTitle: '第一季', badge: '', coverUrl: 'mock-cover-1' },
+            { seasonId: 28199, seasonTitle: '第二季', badge: '会员', coverUrl: 'mock-cover-2' },
+            { seasonId: 39423, seasonTitle: '第三季', badge: '会员', coverUrl: 'mock-cover-3' },
+          ],
+        },
+        staff: [],
       }
     }
     if (lower === 'ep199612' || lower === 'ss23850') {
@@ -1574,7 +1668,9 @@ export class MockNativeTransport implements NativeTransport {
           lastTimeMs: 90_000,
           lastFinished: false,
           followStatus: following ? (this.#pgcFollowStatus.get(23850) ?? 2) : null,
+          seasons: [],
         },
+        staff: [],
       }
     }
     if (lower === 'ep999001') {
@@ -1661,6 +1757,24 @@ export class MockNativeTransport implements NativeTransport {
       relation: this.#getOrCreateRelation(video),
       season: SEASON_VIDEO_IDS.has(video.id) ? buildMockSeason() : null,
       pgc: null,
+      staff: this.#videoStaffOverrides.get(video.id)
+        ?? (video.id === 'video-2'
+          ? [
+              { mid: CREATORS[0]!.mid, title: 'UP主', name: CREATORS[0]!.name, avatarUrl: CREATORS[0]!.avatar, follower: CREATORS[0]!.fans },
+              { mid: CREATORS[1]!.mid, title: '剪辑', name: CREATORS[1]!.name, avatarUrl: CREATORS[1]!.avatar, follower: CREATORS[1]!.fans },
+              { mid: CREATORS[2]!.mid, title: '混音', name: CREATORS[2]!.name, avatarUrl: CREATORS[2]!.avatar, follower: CREATORS[2]!.fans },
+            ]
+          : []),
+    }
+  }
+
+  setVideoStaff(videoId: string, staff: VideoStaffMemberDto[] | null): void {
+    const key = videoId.trim()
+    if (!key) return
+    if (staff) {
+      this.#videoStaffOverrides.set(key, clone(staff))
+    } else {
+      this.#videoStaffOverrides.delete(key)
     }
   }
 
@@ -4855,15 +4969,44 @@ export class MockNativeTransport implements NativeTransport {
 
   #liveAreas(): NativeMethodMap['live.areas']['response'] {
     const items: LiveParentAreaDto[] = [
-      { id: 2, name: '网游' },
-      { id: 3, name: '手游' },
-      { id: 6, name: '单机游戏' },
-      { id: 1, name: '娱乐' },
-      { id: 5, name: '电台' },
-      { id: 9, name: '虚拟主播' },
-      { id: 10, name: '生活' },
-      { id: 11, name: '知识' },
-      { id: 13, name: '赛事' },
+      {
+        id: 2,
+        name: '网游',
+        subAreas: [
+          { id: 86, parentId: 2, name: '英雄联盟', hot: true },
+          { id: 329, parentId: 2, name: '无畏契约', hot: true },
+          { id: 87, parentId: 2, name: '守望先锋', hot: false },
+        ],
+      },
+      {
+        id: 3,
+        name: '手游',
+        subAreas: [
+          { id: 35, parentId: 3, name: '王者荣耀', hot: true },
+          { id: 321, parentId: 3, name: '原神', hot: true },
+        ],
+      },
+      { id: 6, name: '单机游戏', subAreas: [] },
+      {
+        id: 1,
+        name: '娱乐',
+        subAreas: [
+          { id: 145, parentId: 1, name: '颜值', hot: true },
+          { id: 190, parentId: 1, name: '唱见电台', hot: false },
+        ],
+      },
+      { id: 5, name: '电台', subAreas: [] },
+      {
+        id: 9,
+        name: '虚拟主播',
+        subAreas: [
+          { id: 371, parentId: 9, name: '虚拟日常', hot: true },
+          { id: 745, parentId: 9, name: '虚拟Singer', hot: true },
+        ],
+      },
+      { id: 10, name: '生活', subAreas: [] },
+      { id: 11, name: '知识', subAreas: [] },
+      { id: 13, name: '赛事', subAreas: [] },
     ]
     return { items }
   }
@@ -4934,6 +5077,7 @@ export class MockNativeTransport implements NativeTransport {
   #livePopular(payload: NativeMethodMap['live.popular']['request']): NativeMethodMap['live.popular']['response'] {
     const page = Math.max(1, payload.page ?? 1)
     const parentAreaId = Math.max(0, Number(payload.parentAreaId ?? 0) || 0)
+    const areaId = parentAreaId === 0 ? 0 : Math.max(0, Number(payload.areaId ?? 0) || 0)
     const all = this.#buildLiveRoomFixtures()
     if (parentAreaId === 0) {
       return {
@@ -4945,6 +5089,22 @@ export class MockNativeTransport implements NativeTransport {
     const areaMeta = this.#liveAreas().items.find((a) => a.id === parentAreaId)
     if (!areaMeta) {
       return { items: [], page, hasMore: false }
+    }
+    if (areaId > 0) {
+      const subMeta = (areaMeta.subAreas ?? []).find((s) => s.id === areaId)
+      const subName = subMeta?.name ?? `${areaMeta.name}细分`
+      const subRooms = all.slice(0, 2).map((room, idx) => ({
+        ...room,
+        roomId: room.roomId + parentAreaId * 1000 + areaId * 10 + idx,
+        title: `${subName}热门直播 #${idx + 1}`,
+        parentAreaName: areaMeta.name,
+        areaName: subName,
+      }))
+      return {
+        items: page === 1 ? subRooms : [],
+        page,
+        hasMore: false,
+      }
     }
     if (parentAreaId === 5) {
       const radio = all.filter((room) => room.parentAreaName === '电台')
