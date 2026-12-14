@@ -34,6 +34,8 @@ const props = withDefaults(
     hideAuthor?: boolean
     subtitle?: string
     metaLabel?: string
+    menuMoveLabel?: string
+    menuCopyLabel?: string
     menuRemoveLabel?: string
     showMenu?: boolean
     rank?: number
@@ -43,6 +45,8 @@ const props = withDefaults(
     hideAuthor: false,
     subtitle: '',
     metaLabel: '',
+    menuMoveLabel: '',
+    menuCopyLabel: '',
     menuRemoveLabel: '',
     showMenu: true,
   },
@@ -51,6 +55,8 @@ const props = withDefaults(
 const emit = defineEmits<{
   open: [videoId: string]
   openAuthor: [authorId: string]
+  menuMove: []
+  menuCopy: []
   menuRemove: []
 }>()
 
@@ -108,6 +114,8 @@ function openAuthor() {
 function triggerMenu(openedByKeyboard: boolean) {
   const anchor = menuBtnRef.value
   if (!anchor) return
+  const moveLabel = props.menuMoveLabel.trim()
+  const copyLabel = props.menuCopyLabel.trim()
   const removeLabel = props.menuRemoveLabel.trim()
   tileMenu.open(
     {
@@ -120,6 +128,10 @@ function triggerMenu(openedByKeyboard: boolean) {
       authorId: resolvedAuthorId.value || null,
       coverUrl: props.video.coverUrl,
       durationMs: props.video.durationMs ?? parseDurationMs(props.video.durationLabel),
+      moveLabel: moveLabel || null,
+      onMove: moveLabel ? () => emit('menuMove') : null,
+      copyLabel: copyLabel || null,
+      onCopy: copyLabel ? () => emit('menuCopy') : null,
       removeLabel: removeLabel || null,
       onRemove: removeLabel ? () => emit('menuRemove') : null,
     },

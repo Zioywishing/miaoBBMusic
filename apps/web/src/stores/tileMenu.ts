@@ -11,6 +11,10 @@ export interface VideoTileMenuTarget {
   authorId?: string | null
   coverUrl: string
   durationMs?: number
+  moveLabel?: string | null
+  onMove?: (() => void) | null
+  copyLabel?: string | null
+  onCopy?: (() => void) | null
   removeLabel?: string | null
   onRemove?: (() => void) | null
 }

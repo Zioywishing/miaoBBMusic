@@ -15,6 +15,7 @@ import {
   type SearchTab,
   type SearchTid,
 } from '@/types/app'
+import { humanizeAppError } from '@/utils/errorMessage'
 import type { SearchLiveCardView, SearchPageViewModel, SearchPgcCardView } from '@/pages/search/types'
 import {
   buildResolvedLinkRoute,
@@ -444,10 +445,7 @@ export function useSearchPage(services: NativeServices, navigate: (path: string)
         if (token !== shortLinkToken) return
         const appError = error instanceof AppError ? error : new AppError('UNEXPECTED_ERROR', true)
         if (appError.code === 'INVALID_REQUEST') {
-          shortLinkError.value =
-            appError.message && appError.message !== 'INVALID_REQUEST'
-              ? appError.message
-              : '仅支持解析 B 站官方短链'
+          shortLinkError.value = humanizeAppError(appError, '仅支持解析 B 站官方短链')
           shortLinkCanRetry.value = false
         } else {
           shortLinkError.value = '短链已失效或解析超时'

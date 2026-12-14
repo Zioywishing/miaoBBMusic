@@ -372,7 +372,8 @@ describe('Sprint 17 Pillar 1: Full Cloud History (types, server search, shadow, 
     expect(removeSpy).toHaveBeenCalledWith({ kid: 'pgc_24439', aid: 24439, videoId: 'ep216794' })
     expect(page.vm.value.totalCount).toBe(4)
     expect(page.vm.value.searchItems).toHaveLength(1)
-    expect(page.vm.value.errorMessage).toContain('network boom')
+    expect(page.vm.value.errorMessage).toContain('删除云端历史失败')
+    expect(page.vm.value.errorMessage).not.toContain('network boom')
 
     // Successful removal removes from BOTH buckets
     removeSpy.mockResolvedValueOnce({ removed: true })
@@ -421,7 +422,8 @@ describe('Sprint 17 Pillar 1: Full Cloud History (types, server search, shadow, 
     await wrapper.get('[data-testid="cloud-history-resume-shadow-btn"]').trigger('click')
     await vi.waitFor(() => {
       expect(cloud.vm.value.shadowPending).toBe(false)
-      expect(cloud.vm.value.errorMessage).toContain('shadow failed')
+      expect(cloud.vm.value.errorMessage).toContain('更新云端历史记录状态失败')
+      expect(cloud.vm.value.errorMessage).not.toContain('shadow failed')
     })
     expect(cloud.vm.value.shadowPaused).toBe(true)
 
@@ -454,7 +456,8 @@ describe('Sprint 17 Pillar 1: Full Cloud History (types, server search, shadow, 
     await vi.waitFor(() => expect(clearSpy).toHaveBeenCalledTimes(1))
     await nextTick()
     expect(wrapper.find('[data-testid="cloud-history-clear-dialog"]').exists()).toBe(true)
-    expect(wrapper.get('[data-testid="cloud-clear-dialog-error"]').text()).toContain('clear denied')
+    expect(wrapper.get('[data-testid="cloud-clear-dialog-error"]').text()).toContain('清空云端历史失败')
+    expect(wrapper.get('[data-testid="cloud-clear-dialog-error"]').text()).not.toContain('clear denied')
 
     // Confirm clear succeeds -> closes dialog, clears store, shows empty state + notice
     clearSpy.mockResolvedValueOnce({ cleared: true })

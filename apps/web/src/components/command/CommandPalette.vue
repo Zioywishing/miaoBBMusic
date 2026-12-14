@@ -46,6 +46,7 @@ import { useSettingsStore } from '@/stores/settings'
 import { useSleepTimerStore, type SleepTimerPreset } from '@/stores/sleepTimer'
 import { useSubtitlesStore } from '@/stores/subtitles'
 import { AppError, type AudioNodeSelection, type AudioScene, type ThemeMode } from '@/types/app'
+import { humanizeAppError } from '@/utils/errorMessage'
 import { buildResolvedLinkRoute } from '@/utils/bilibiliUrl'
 
 const ICONS: Record<CommandIconKey, Component> = {
@@ -206,10 +207,7 @@ async function resolveShortLink(url: string) {
     if (token !== shortLinkToken || !open.value) return
     const appError = error instanceof AppError ? error : new AppError('UNEXPECTED_ERROR', true)
     if (appError.code === 'INVALID_REQUEST') {
-      shortLinkError.value =
-        appError.message && appError.message !== 'INVALID_REQUEST'
-          ? appError.message
-          : '仅支持解析 B 站官方短链'
+      shortLinkError.value = humanizeAppError(appError, '仅支持解析 B 站官方短链')
     } else {
       shortLinkError.value = '短链已失效或解析超时'
     }

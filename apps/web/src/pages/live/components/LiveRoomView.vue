@@ -556,6 +556,17 @@ function chooseQuality(qn: number) {
             </div>
 
             <div
+              v-if="model.isLive && model.autoSwitchNotice && !model.streamError"
+              class="stage-auto-notice"
+              role="status"
+              aria-live="polite"
+              data-testid="live-auto-notice"
+            >
+              <UiSpinner v-if="model.autoSwitching" class="stage-auto-notice-spinner" />
+              <span class="stage-auto-notice-text">{{ model.autoSwitchNotice }}</span>
+            </div>
+
+            <div
               v-if="model.fullscreen && gestureHud"
               class="live-gesture-hud"
               role="status"
@@ -1078,6 +1089,46 @@ function chooseQuality(qn: number) {
   font-size: var(--text-body, 0.875rem);
 }
 
+.stage-auto-notice {
+  position: absolute;
+  top: 0.75rem;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  max-width: calc(100% - 2rem);
+  padding: 0.35rem 0.85rem;
+  border-radius: var(--radius-pill, 999px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(22, 23, 28, 0.86);
+  color: #F2F3F5;
+  font-size: var(--text-micro, 0.75rem);
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36);
+  pointer-events: none;
+  user-select: none;
+}
+
+.stage-auto-notice-spinner {
+  width: 0.75rem;
+  height: 0.75rem;
+  border-width: 1.5px;
+  color: #B4B8C2;
+  flex-shrink: 0;
+}
+
+.stage-auto-notice-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .live-gesture-hud {
   position: absolute;
   top: clamp(3.5rem, 30%, 40%);
@@ -1360,7 +1411,8 @@ function chooseQuality(qn: number) {
   position: relative;
 }
 
-.quality-menu {
+.quality-menu,
+.line-menu {
   position: absolute;
   right: 0;
   bottom: calc(100% + 0.5rem);
@@ -1368,7 +1420,7 @@ function chooseQuality(qn: number) {
   grid-template-columns: minmax(0, 1fr);
   gap: 0.125rem;
   min-width: 6rem;
-  max-height: min(16rem, 60dvh);
+  max-height: min(14rem, calc(100% - 3.25rem));
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 0.25rem;
@@ -1980,8 +2032,15 @@ function chooseQuality(qn: number) {
     font-size: 0.72rem;
   }
 
-  .live-room-page:not(.is-fullscreen) .quality-menu {
-    max-height: 7.5rem;
+  .live-room-page:not(.is-fullscreen) .quality-menu,
+  .live-room-page:not(.is-fullscreen) .line-menu {
+    max-height: 5.75rem;
+  }
+
+  .live-room-page:not(.is-fullscreen) .quality-opt {
+    min-height: 1.85rem;
+    padding: 0.25rem 0.55rem;
+    font-size: 0.75rem;
   }
 }
 
@@ -2008,6 +2067,12 @@ function chooseQuality(qn: number) {
 }
 
 @media (max-width: 380px) {
+  .stage-auto-notice {
+    top: 0.5rem;
+    padding: 0.25rem 0.65rem;
+    font-size: 0.7rem;
+  }
+
   .live-controls {
     gap: 0.125rem;
     padding: 1.5rem 0.35rem 0.35rem;

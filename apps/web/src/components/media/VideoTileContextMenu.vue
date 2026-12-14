@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { routeLocationKey, routerKey } from 'vue-router'
-import { Ban, Check, Clock, ListPlus, ListStart, Trash2, User } from '@lucide/vue'
+import { Ban, Check, Clock, Copy, FolderInput, ListPlus, ListStart, Trash2, User } from '@lucide/vue'
 import { registerBackHandler } from '@/app/navigation/back'
 import { SERVICES_KEY } from '@/services/context'
 import { useAuthStore } from '@/stores/auth'
@@ -10,6 +10,7 @@ import { useQueueStore } from '@/stores/queue'
 import { useTileMenuStore, type VideoTileMenuTarget } from '@/stores/tileMenu'
 import { useWatchLaterStore } from '@/stores/watchLater'
 import { AppError } from '@/types/app'
+import { humanizeAppError } from '@/utils/errorMessage'
 import type { QueueItem } from '@/types/queue'
 import type { WatchLaterItem } from '@/types/watchLater'
 
@@ -413,7 +414,7 @@ async function handleToggleWatchLater() {
     if (caught instanceof AppError && caught.code === 'AUTH_REQUIRED') {
       showTimedToast('请先登录 B 站账号', true)
     } else {
-      showTimedToast('稍后再看操作失败，请重试')
+      showTimedToast(humanizeAppError(caught, '稍后再看操作失败，请重试'))
     }
   } finally {
     watchLaterPending.value = false
@@ -480,6 +481,18 @@ function handleToastAction() {
     toastTimer = null
   }
   tileMenu.clearToast()
+  callback?.()
+}
+
+function handleMove() {
+  const callback = target.value?.onMove
+  closeMenu(false)
+  callback?.()
+}
+
+function handleCopy() {
+  const callback = target.value?.onCopy
+  closeMenu(false)
   callback?.()
 }
 
@@ -572,6 +585,32 @@ function goToLogin() {
         >
           <Ban />
           <span>{{ isAuthorBlocked ? '取消屏蔽此 UP 主' : '屏蔽此 UP 主' }}</span>
+        </button>
+      </template>
+
+      <template v-if="(target.moveLabel && target.onMove) || (target.copyLabel && target.onCopy)">
+        <div class="tile-menu-divider" role="separator" />
+        <button
+          v-if="target.moveLabel && target.onMove"
+          type="button"
+          role="menuitem"
+          class="tile-menu-item"
+          data-testid="tile-menu-move"
+          @click="handleMove"
+        >
+          <FolderInput aria-hidden="true" />
+          <span>{{ target.moveLabel }}</span>
+        </button>
+        <button
+          v-if="target.copyLabel && target.onCopy"
+          type="button"
+          role="menuitem"
+          class="tile-menu-item"
+          data-testid="tile-menu-copy"
+          @click="handleCopy"
+        >
+          <Copy aria-hidden="true" />
+          <span>{{ target.copyLabel }}</span>
         </button>
       </template>
 

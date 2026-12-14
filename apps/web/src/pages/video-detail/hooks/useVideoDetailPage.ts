@@ -687,6 +687,7 @@ function classifyPlaybackError(caught: unknown): {
   message: string
   retryable: boolean
 } {
+  // arch-allow-raw-error: internal classifier string (returns hardcoded Chinese copy only)
   const raw =
     caught instanceof AppError
       ? `${caught.code} ${caught.message}`

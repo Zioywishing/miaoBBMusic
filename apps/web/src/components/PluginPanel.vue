@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { UiSkeleton } from '@/components/ui'
 import { useServices } from '@/services/context'
+import { humanizeAppError } from '@/utils/errorMessage'
 import tokens from '@ui/tokens.css?raw'
 import styles from '@ui/styles.css?raw'
 import runtime from '@ui/elements.js?raw'
@@ -60,7 +61,7 @@ function connect() {
   port.onmessage = async ({ data }) => {
     if (current !== generation || typeof data?.method !== 'string' || typeof data?.id !== 'number') return
     try { const value = await services.plugins.call(id, data.method, data.payload ?? {}); if (current === generation) port?.postMessage({ id: data.id, value }) }
-    catch (error) { if (current === generation) port?.postMessage({ id: data.id, error: error instanceof Error ? error.message : '插件请求失败' }) }
+    catch (error) { if (current === generation) port?.postMessage({ id: data.id, error: humanizeAppError(error, '插件请求失败') }) }
   }
   port.start(); frame.value?.contentWindow?.postMessage({ type: 'miaobb:connect', context: { mode: props.mode }, theme: theme() }, '*', [channel.port2])
 }

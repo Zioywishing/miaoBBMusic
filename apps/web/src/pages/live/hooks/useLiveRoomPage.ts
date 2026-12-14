@@ -1,6 +1,14 @@
 import { computed, getCurrentInstance, isRef, onBeforeUnmount, onDeactivated, ref, watch, type Ref } from 'vue'
 import { LiveDanmakuClient, type LiveDanmakuClientOptions, type LiveDanmakuStatus } from '@/playback/LiveDanmakuClient'
-import { LiveStreamPlayer, type LiveStreamPlayerState } from '@/playback/LiveStreamPlayer'
+import {
+  canPlayNativeHls,
+  isMseFmp4Supported,
+  LiveStreamPlayer,
+  type LiveStreamErrorCode,
+  type LiveStreamLoadOptions,
+  type LiveStreamPlayerOptions,
+  type LiveStreamPlayerState,
+} from '@/playback/LiveStreamPlayer'
 import type { NativeServices } from '@/services/NativeServices'
 import { useAuthStore } from '@/stores/auth'
 import { useBlocklistStore } from '@/stores/blocklist'
@@ -9,13 +17,28 @@ import { useSettingsStore } from '@/stores/settings'
 import { AppError } from '@/types/app'
 import type { DanmakuOverlayItem, DanmakuSettings } from '@/types/danmaku'
 import type { LiveChatMessage, LivePlayInfo, LivePlayLine, LiveQualityOption, LiveRoomDetail } from '@/types/live'
+import { humanizeAppError } from '@/utils/errorMessage'
 
 export const MAX_LIVE_CHAT_MESSAGES = 200
 const UPTIME_TICK_MS = 60_000
+const AUTO_NOTICE_DISMISS_MS = 3_000
+
+export interface LiveStreamPlayerLike {
+  readonly state: LiveStreamPlayerState
+  readonly hasActiveTimer: boolean
+  load(playlistUrl: string, options?: LiveStreamLoadOptions): Promise<void>
+  reload(): Promise<void>
+  pause(): void
+  play(): Promise<void>
+  destroy(): void
+}
 
 export interface UseLiveRoomPageOptions {
   webSocketCtor?: LiveDanmakuClientOptions['webSocketCtor']
   heartbeatIntervalMs?: number
+  createStreamPlayer?: (options: LiveStreamPlayerOptions) => LiveStreamPlayerLike
+  mediaSourceCtor?: typeof MediaSource
+  nativeStartupTimeoutMs?: number
 }
 
 export interface LiveRoomViewModel {
@@ -28,6 +51,8 @@ export interface LiveRoomViewModel {
   uptimeLabel: string
   playerState: LiveStreamPlayerState
   streamError: string
+  autoSwitchNotice: string
+  autoSwitching: boolean
   paused: boolean
   muted: boolean
   volume: number
@@ -77,15 +102,28 @@ function collectSourceIds(playInfo: LivePlayInfo): string[] {
   return [...ids]
 }
 
+function sanitizeLineLabel(rawLabel: string | undefined, idx: number): string {
+  const trimmed = (rawLabel ?? '').trim()
+  if (trimmed && !/(?:fmp4|hls|mse|avc|hevc|h264|h265|flv|\bts\b)/i.test(trimmed)) {
+    return trimmed
+  }
+  if (idx === 0) return '主线'
+  if (idx < 4) return `线路 ${idx + 1}`
+  return `兼容线路 ${idx + 1}`
+}
+
 function normalizePlayLines(playInfo: LivePlayInfo): LivePlayLine[] {
+  const fallbackKind = playInfo.streamKind ?? 'hls-fmp4'
   if (Array.isArray(playInfo.lines) && playInfo.lines.length > 0) {
     return playInfo.lines
       .filter((line) => Boolean(line?.streamUrl?.trim()))
       .map((line, idx) => ({
         index: idx,
-        label: line.label?.trim() || (idx === 0 ? '主线' : `线路 ${idx + 1}`),
+        label: sanitizeLineLabel(line.label, idx),
         sourceId: line.sourceId?.trim() || playInfo.sourceId,
         streamUrl: line.streamUrl.trim(),
+        streamKind: line.streamKind ?? fallbackKind,
+        codec: line.codec?.trim() || undefined,
       }))
   }
   if (playInfo.streamUrl?.trim()) {
@@ -95,6 +133,7 @@ function normalizePlayLines(playInfo: LivePlayInfo): LivePlayLine[] {
         label: '主线',
         sourceId: playInfo.sourceId,
         streamUrl: playInfo.streamUrl.trim(),
+        streamKind: fallbackKind,
       },
     ]
   }
@@ -127,6 +166,8 @@ export function useLiveRoomPage(
   const nowTickMs = ref(Date.now())
   const playerState = ref<LiveStreamPlayerState>('idle')
   const streamError = ref('')
+  const autoSwitchNotice = ref('')
+  const autoSwitching = ref(false)
   const paused = ref(false)
   const muted = ref(false)
   const volume = ref(1)
@@ -150,16 +191,43 @@ export function useLiveRoomPage(
   let activeSourceId: string | null = null
   let activeSourceIds: string[] = []
   let activeStreamUrl = ''
+  let activeLoadOptions: LiveStreamLoadOptions = { streamKind: 'hls-fmp4' }
+  let autoDowngraded = false
+  let pendingLineSuccessNotice = ''
+  let pendingDowngradeSuccessNotice = ''
   let videoEl: HTMLVideoElement | null = null
-  let livePlayer: LiveStreamPlayer | null = null
+  let livePlayer: LiveStreamPlayerLike | null = null
   let liveDanmaku: LiveDanmakuClient | null = null
   let uptimeTimer: ReturnType<typeof setInterval> | null = null
+  let autoNoticeTimer: ReturnType<typeof setTimeout> | null = null
   let selfMsgSeq = 0
 
   function stopUptimeTimer() {
     if (uptimeTimer !== null) {
       clearInterval(uptimeTimer)
       uptimeTimer = null
+    }
+  }
+
+  function clearAutoNotice() {
+    if (autoNoticeTimer !== null) {
+      clearTimeout(autoNoticeTimer)
+      autoNoticeTimer = null
+    }
+    autoSwitchNotice.value = ''
+  }
+
+  function setAutoNotice(text: string, persistent: boolean) {
+    if (autoNoticeTimer !== null) {
+      clearTimeout(autoNoticeTimer)
+      autoNoticeTimer = null
+    }
+    autoSwitchNotice.value = text
+    if (!persistent && text) {
+      autoNoticeTimer = setTimeout(() => {
+        autoSwitchNotice.value = ''
+        autoNoticeTimer = null
+      }, AUTO_NOTICE_DISMISS_MS)
     }
   }
 
@@ -205,6 +273,7 @@ export function useLiveRoomPage(
     activeSourceId = null
     activeSourceIds = []
     activeStreamUrl = ''
+    activeLoadOptions = { streamKind: 'hls-fmp4' }
     lines.value = []
     currentLineIndex.value = 0
     triedLineIndices.value = new Set()
@@ -229,6 +298,11 @@ export function useLiveRoomPage(
   function cleanup() {
     loadToken++
     stopUptimeTimer()
+    clearAutoNotice()
+    autoSwitching.value = false
+    autoDowngraded = false
+    pendingLineSuccessNotice = ''
+    pendingDowngradeSuccessNotice = ''
     destroyPlayer()
     disconnectDanmaku()
     releaseActiveSource()
@@ -264,24 +338,150 @@ export function useLiveRoomPage(
     }
   }
 
-  function ensurePlayerAndStart(url: string) {
+  function isLineEligibleForAutoFailover(
+    candidate: LivePlayLine,
+    failedLine: LivePlayLine | null,
+    errorCode?: LiveStreamErrorCode,
+  ): boolean {
+    if (candidate.streamKind === 'flv') return false
+    if (candidate.streamKind === 'hls-ts' && videoEl && !canPlayNativeHls(videoEl)) {
+      return false
+    }
+    if (
+      errorCode === 'LIVE_FORMAT_UNSUPPORTED'
+      && failedLine
+      && candidate.streamKind === failedLine.streamKind
+      && (candidate.codec ?? '') === (failedLine.codec ?? '')
+    ) {
+      return false
+    }
+    const isHevc = Boolean(candidate.codec && /(?:hevc|h265|hvc)/i.test(candidate.codec))
+    if (
+      isHevc
+      && candidate.streamKind === 'hls-fmp4'
+      && (options.mediaSourceCtor || typeof MediaSource !== 'undefined')
+      && !isMseFmp4Supported(candidate.codec, options.mediaSourceCtor)
+      && !canPlayNativeHls(videoEl)
+    ) {
+      return false
+    }
+    return true
+  }
+
+  function finishWithTerminalStreamError(caught: unknown) {
+    autoSwitching.value = false
+    clearAutoNotice()
+    pendingLineSuccessNotice = ''
+    pendingDowngradeSuccessNotice = ''
+    streamError.value = humanizeAppError(caught, '直播流暂时中断，请尝试切换画质或刷新')
+  }
+
+  function handleStreamError(message: string, code: LiveStreamErrorCode | undefined, token: number) {
+    if (token !== loadToken) return
+    if (paused.value || detail.value?.liveStatus !== 1) {
+      finishWithTerminalStreamError(code ? { code, message } : message)
+      return
+    }
+
+    const failedIdx = currentLineIndex.value
+    const failedLine = lines.value[failedIdx] ?? null
+    const nextTried = new Set(triedLineIndices.value)
+    nextTried.add(failedIdx)
+    triedLineIndices.value = nextTried
+
+    // Tier 1: silent same-quality failover to next compatible untried CDN line (NEVER disconnects danmaku)
+    const nextLine = lines.value.find(
+      (line) => !nextTried.has(line.index) && isLineEligibleForAutoFailover(line, failedLine, code),
+    )
+    if (nextLine) {
+      streamError.value = ''
+      playerState.value = 'buffering'
+      autoSwitching.value = true
+      pendingLineSuccessNotice = `已自动切换至${nextLine.label}`
+      setAutoNotice(`正在切换至${nextLine.label}…`, true)
+      currentLineIndex.value = nextLine.index
+      triedLineIndices.value = new Set(nextTried).add(nextLine.index)
+      ensurePlayerAndStart(nextLine.streamUrl, {
+        streamKind: nextLine.streamKind,
+        codec: nextLine.codec,
+      }, token)
+      return
+    }
+
+    // Tier 2: at most 1 automatic quality downgrade (NEVER overwrites preferredLiveQuality!)
+    const roomId = detail.value?.roomId || numericRoomId.value
+    const hasAnyHlsSupport =
+      isMseFmp4Supported('avc', options.mediaSourceCtor) || canPlayNativeHls(videoEl)
+    if (!autoDowngraded && roomId && !(code === 'LIVE_FORMAT_UNSUPPORTED' && !hasAnyHlsSupport)) {
+      const lowerOptions = [...acceptQn.value]
+        .filter((opt) => opt.qn > 0 && opt.qn < currentQn.value)
+        .sort((a, b) => b.qn - a.qn)
+      const nextLower = lowerOptions[0] ?? null
+      if (nextLower) {
+        autoDowngraded = true
+        streamError.value = ''
+        playerState.value = 'buffering'
+        autoSwitching.value = true
+        pendingLineSuccessNotice = ''
+        pendingDowngradeSuccessNotice = `已自动切换至${nextLower.label}画质`
+        setAutoNotice(`当前线路波动，正在切换至${nextLower.label}画质…`, true)
+        triedLineIndices.value = new Set()
+        void startStream(roomId, nextLower.qn, token).catch((err) => {
+          if (token !== loadToken) return
+          finishWithTerminalStreamError(err)
+        })
+        return
+      }
+    }
+
+    // Tier 3: all lines & downgrade exhausted -> show clean humanized Chinese error overlay
+    finishWithTerminalStreamError(code ? { code, message } : message)
+  }
+
+  function ensurePlayerAndStart(
+    url: string,
+    loadOpts: LiveStreamLoadOptions = { streamKind: 'hls-fmp4' },
+    token = loadToken,
+  ) {
     activeStreamUrl = url
+    activeLoadOptions = {
+      streamKind: loadOpts.streamKind ?? 'hls-fmp4',
+      codec: loadOpts.codec,
+    }
     if (!videoEl || !url) return
     destroyPlayer()
-    livePlayer = new LiveStreamPlayer({
+    const playerOpts: LiveStreamPlayerOptions = {
       video: videoEl,
+      mediaSourceCtor: options.mediaSourceCtor,
+      nativeStartupTimeoutMs: options.nativeStartupTimeoutMs,
       onStateChange: (next) => {
+        if (token !== loadToken) return
         playerState.value = next
-        if (next === 'playing') streamError.value = ''
+        if (next === 'playing') {
+          streamError.value = ''
+          if (autoSwitching.value) {
+            autoSwitching.value = false
+            const confirmMsg =
+              pendingDowngradeSuccessNotice
+              || pendingLineSuccessNotice
+              || '已自动切换至流畅线路'
+            pendingDowngradeSuccessNotice = ''
+            pendingLineSuccessNotice = ''
+            setAutoNotice(confirmMsg, false)
+          }
+        }
       },
-      onError: (msg) => {
-        streamError.value = msg
+      onError: (msg, code) => {
+        handleStreamError(msg, code, token)
       },
-    })
+    }
+    livePlayer = options.createStreamPlayer
+      ? options.createStreamPlayer(playerOpts)
+      : new LiveStreamPlayer(playerOpts)
     videoEl.volume = volume.value
     videoEl.muted = muted.value
     paused.value = false
-    void livePlayer.load(url)
+    void livePlayer.load(url, activeLoadOptions)
   }
 
   async function startStream(roomId: number, qn: number | undefined, token: number) {
@@ -309,7 +509,15 @@ export function useLiveRoomPage(
       releasePlaySources(prevPrimary, prevToRelease)
     }
 
-    ensurePlayerAndStart(resolvedLines[0]?.streamUrl || playInfo.streamUrl)
+    const firstLine = resolvedLines[0]
+    ensurePlayerAndStart(
+      firstLine?.streamUrl || playInfo.streamUrl,
+      {
+        streamKind: firstLine?.streamKind ?? playInfo.streamKind ?? 'hls-fmp4',
+        codec: firstLine?.codec,
+      },
+      token,
+    )
   }
 
   async function startDanmaku(roomId: number, token: number) {
@@ -370,18 +578,21 @@ export function useLiveRoomPage(
         return
       }
 
+      const preferredQn = settingsStore.preferredLiveQuality
+      const initialQn = preferredQn > 0 ? preferredQn : undefined
+
       await Promise.all([
-        startStream(info.roomId, undefined, token).catch((err) => {
+        startStream(info.roomId, initialQn, token).catch((err) => {
           if (token === loadToken) {
-            streamError.value = err instanceof Error ? err.message : '直播流加载失败，请刷新重试'
+            finishWithTerminalStreamError(err)
           }
         }),
         startDanmaku(info.roomId, token),
       ])
-    } catch {
+    } catch (err) {
       if (token !== loadToken) return
       status.value = 'error'
-      errorMessage.value = '无法加载直播间信息，请重试'
+      errorMessage.value = humanizeAppError(err, '无法加载直播间信息，请重试')
     }
   }
 
@@ -391,11 +602,45 @@ export function useLiveRoomPage(
     if (index === currentLineIndex.value && !streamError.value) return
     const target = list[index]
     if (!target?.streamUrl) return
+    autoSwitching.value = false
+    clearAutoNotice()
+    pendingLineSuccessNotice = ''
+    pendingDowngradeSuccessNotice = ''
     currentLineIndex.value = index
-    triedLineIndices.value = new Set(triedLineIndices.value).add(index)
+    triedLineIndices.value = new Set([index])
     streamError.value = ''
     // Only swap video stream — NEVER disconnect LiveDanmakuClient stream
-    ensurePlayerAndStart(target.streamUrl)
+    ensurePlayerAndStart(target.streamUrl, {
+      streamKind: target.streamKind,
+      codec: target.codec,
+    })
+  }
+
+  async function selectQuality(qn: number) {
+    const roomId = detail.value?.roomId || numericRoomId.value
+    if (!roomId || (qn === currentQn.value && !streamError.value)) return
+    const token = loadToken
+    streamError.value = ''
+    autoDowngraded = false
+    autoSwitching.value = false
+    clearAutoNotice()
+    pendingLineSuccessNotice = ''
+    pendingDowngradeSuccessNotice = ''
+    triedLineIndices.value = new Set()
+
+    // Persist explicit user live quality preference (Tier 2 auto-downgrade NEVER calls this)
+    settingsStore.patch({ preferredLiveQuality: qn })
+    if (typeof services.settings?.update === 'function') {
+      void services.settings.update({ preferredLiveQuality: qn }).catch(() => undefined)
+    }
+
+    try {
+      await startStream(roomId, qn, token)
+    } catch (err) {
+      if (token === loadToken) {
+        streamError.value = humanizeAppError(err, '切换画质失败，请重试')
+      }
+    }
   }
 
   const actions = {
@@ -403,7 +648,7 @@ export function useLiveRoomPage(
     attachVideo(el: HTMLVideoElement | null) {
       videoEl = el
       if (videoEl && activeStreamUrl && !livePlayer) {
-        ensurePlayerAndStart(activeStreamUrl)
+        ensurePlayerAndStart(activeStreamUrl, activeLoadOptions)
       }
     },
     togglePause() {
@@ -420,6 +665,12 @@ export function useLiveRoomPage(
       const roomId = detail.value?.roomId || numericRoomId.value
       if (!roomId) return
       streamError.value = ''
+      autoDowngraded = false
+      autoSwitching.value = false
+      clearAutoNotice()
+      pendingLineSuccessNotice = ''
+      pendingDowngradeSuccessNotice = ''
+      triedLineIndices.value = new Set([currentLineIndex.value])
       if (livePlayer && activeStreamUrl) {
         paused.value = false
         await livePlayer.reload()
@@ -428,23 +679,16 @@ export function useLiveRoomPage(
       const token = loadToken
       try {
         await startStream(roomId, currentQn.value, token)
-      } catch {
-        if (token === loadToken) streamError.value = '刷新直播流失败，请重试'
+      } catch (err) {
+        if (token === loadToken) {
+          streamError.value = humanizeAppError(err, '刷新直播流失败，请重试')
+        }
       }
     },
     switchLine,
     selectLine: switchLine,
-    async selectQuality(qn: number) {
-      const roomId = detail.value?.roomId || numericRoomId.value
-      if (!roomId || qn === currentQn.value) return
-      const token = loadToken
-      streamError.value = ''
-      try {
-        await startStream(roomId, qn, token)
-      } catch {
-        if (token === loadToken) streamError.value = '切换画质失败，请重试'
-      }
-    },
+    selectQuality,
+    switchQuality: selectQuality,
     setVolume(next: number) {
       const clamped = Math.max(0, Math.min(1, next))
       volume.value = clamped
@@ -504,7 +748,9 @@ export function useLiveRoomPage(
         })
       } catch (error) {
         const appError = error instanceof AppError ? error : new AppError('UNEXPECTED_ERROR', true)
-        chatFeedback.value = appError.code === 'AUTH_REQUIRED' ? '请先登录后再发送弹幕' : '发送失败，请稍后重试'
+        chatFeedback.value = appError.code === 'AUTH_REQUIRED'
+          ? '请先登录后再发送弹幕'
+          : humanizeAppError(error, '发送失败，请稍后重试')
       } finally {
         sendingChat.value = false
       }
@@ -581,6 +827,8 @@ export function useLiveRoomPage(
       uptimeLabel: isLive ? formatLiveUptime(detail.value?.liveStartTs, nowTickMs.value) : '',
       playerState: playerState.value,
       streamError: streamError.value,
+      autoSwitchNotice: autoSwitchNotice.value,
+      autoSwitching: autoSwitching.value,
       paused: paused.value,
       muted: muted.value,
       volume: volume.value,
@@ -614,7 +862,13 @@ export function useLiveRoomPage(
     vm,
     actions,
     getActiveSocketCount: () => liveDanmaku?.activeSocketCount ?? 0,
-    hasActiveTimers: () => Boolean(liveDanmaku?.hasActiveTimers || livePlayer?.hasActiveTimer || uptimeTimer !== null),
+    hasActiveTimers: () =>
+      Boolean(
+        liveDanmaku?.hasActiveTimers
+        || livePlayer?.hasActiveTimer
+        || uptimeTimer !== null
+        || autoNoticeTimer !== null,
+      ),
   }
 }
 

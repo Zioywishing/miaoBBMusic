@@ -25,6 +25,7 @@ import { usePlayerStore } from '@/stores/player'
 import { usePgcFollowStore } from '@/stores/pgcFollow'
 import { useWatchLaterStore } from '@/stores/watchLater'
 import { AppError, type PgcMeta, type VideoRelationModel, type VideoStatsModel } from '@/types/app'
+import { humanizeAppError } from '@/utils/errorMessage'
 import { buildBilibiliShareUrl, formatTimestampClock } from '@/utils/bilibiliUrl'
 import type { WatchLaterItem } from '@/types/watchLater'
 
@@ -339,10 +340,7 @@ function handleError(caught: unknown, fallbackMessage: string) {
     feedbackError.value = false
     return
   }
-  feedback.value =
-    caught instanceof AppError && caught.message && caught.message !== caught.code
-      ? caught.message
-      : fallbackMessage
+  feedback.value = humanizeAppError(caught, fallbackMessage)
   feedbackNeedsLogin.value = false
   feedbackError.value = true
 }
