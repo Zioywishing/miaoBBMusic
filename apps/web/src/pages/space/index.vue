@@ -3,6 +3,7 @@ import { onMounted, toRef } from 'vue'
 import { useRouter } from 'vue-router'
 import { navigateBack } from '@/app/navigation/back'
 import PageFrame from '@/components/app-shell/PageFrame.vue'
+import FollowGroupDialog from '@/pages/space/components/FollowGroupDialog.vue'
 import SpacePageView from '@/pages/space/components/SpacePageView.vue'
 import SpaceRelationsDrawer from '@/pages/space/components/SpaceRelationsDrawer.vue'
 import { useSpacePage } from '@/pages/space/hooks/useSpacePage'
@@ -23,7 +24,14 @@ const relations = useSpaceRelations({
   followingCountLabel: () => vm.value.profile?.followingCountLabel || '',
   fansCountLabel: () => vm.value.profile?.fansLabel || '',
   onSelfFollowingDelta: (delta) => actions.adjustFollowingCount(delta),
+  onGroupFeedback: (msg) => actions.setFollowMessage(msg),
 })
+
+function handleOpenProfileFollowGroup() {
+  const profile = vm.value.profile
+  if (!profile || vm.value.isSelf || !profile.following) return
+  void relations.actions.openAssignDialog({ mid: profile.mid, name: profile.name })
+}
 
 onMounted(() => { void actions.load() })
 </script>
@@ -38,6 +46,7 @@ onMounted(() => { void actions.load() })
       @retry-profile="actions.retryProfile"
       @retry-videos="actions.retryVideos"
       @toggle-follow="actions.toggleFollow"
+      @open-follow-group="handleOpenProfileFollowGroup"
       @open-relations="relations.actions.open"
       @unblock-up="actions.unblockUp"
       @order-change="actions.setOrder"
@@ -77,6 +86,9 @@ onMounted(() => { void actions.load() })
       :model="relations.vm.value"
       @close="relations.actions.close"
       @tab-change="relations.actions.selectTab"
+      @select-tag="relations.actions.selectTag"
+      @open-manage-groups="relations.actions.openManageDialog"
+      @open-assign-group="relations.actions.openAssignDialog"
       @search-input="relations.actions.setSearchKeyword"
       @submit-search="relations.actions.submitSearch"
       @clear-search="relations.actions.clearSearch"
@@ -85,6 +97,19 @@ onMounted(() => { void actions.load() })
       @toggle-follow="relations.actions.toggleUserFollow"
       @open-user="actions.openUser"
       @go-login="actions.goLogin"
+    />
+
+    <FollowGroupDialog
+      :dialog="relations.groupDialog.value"
+      :tags="relations.vm.value.tags ?? []"
+      :create-handler="relations.actions.createTagInline"
+      :rename-handler="relations.actions.renameCustomTag"
+      @close="relations.actions.closeFollowGroupDialog"
+      @toggle-tag="relations.actions.toggleDialogTag"
+      @save="relations.actions.saveAssignedTags"
+      @request-delete="relations.actions.openDeleteTagConfirm"
+      @cancel-delete="relations.actions.closeDeleteTagConfirm"
+      @confirm-delete="relations.actions.confirmDeleteTag"
     />
   </PageFrame>
 </template>

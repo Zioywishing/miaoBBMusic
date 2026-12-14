@@ -1,12 +1,25 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { BookmarkX, Clock, Film, MoreHorizontal } from '@lucide/vue'
+import { BookmarkX, Check, Clock, Film, MoreHorizontal } from '@lucide/vue'
 import MediaCover from '@/components/media/MediaCover.vue'
 import { UiButton, UiPopover, UiSkeleton, UiSpinner } from '@/components/ui'
 import { useInfiniteScroll } from '@/composables/useInfiniteScroll'
 import { usePullToRefresh } from '@/composables/usePullToRefresh'
-import type { PgcFollowViewModel } from '@/pages/favorites/types'
-import type { PgcFollowType } from '@/types/pgcFollow'
+import type { PgcFollowViewModel } from '@/pages/favorites/hooks/usePgcFollowPage'
+import type { PgcFollowStatus, PgcFollowStatusFilter, PgcFollowType } from '@/types/pgcFollow'
+
+const STATUS_FILTER_TABS: ReadonlyArray<{ value: PgcFollowStatusFilter; label: string }> = [
+  { value: 0, label: '全部' },
+  { value: 1, label: '想看' },
+  { value: 2, label: '在看' },
+  { value: 3, label: '看过' },
+]
+
+const STATUS_MENU_OPTIONS: ReadonlyArray<{ value: PgcFollowStatus; label: string }> = [
+  { value: 1, label: '标记为想看' },
+  { value: 2, label: '标记为在看' },
+  { value: 3, label: '标记为看过' },
+]
 
 const props = defineProps<{
   model: PgcFollowViewModel
@@ -15,6 +28,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   selectType: [followType: PgcFollowType]
+  selectStatus: [followStatus: PgcFollowStatusFilter]
+  updateStatus: [seasonId: number, status: PgcFollowStatus]
   openSeason: [seasonId: number]
   unfollow: [seasonId: number]
   loadMore: []
@@ -54,7 +69,22 @@ const pullFillStyle = computed(() => ({
 }))
 
 const unfollowLabel = computed(() => (props.model.followType === 2 ? '取消追剧' : '取消追番'))
-const emptyHeading = computed(() => (props.model.followType === 2 ? '还没有追剧记录' : '还没有追番记录'))
+
+const emptyHeading = computed(() => {
+  const status = props.model.followStatus
+  const noun = props.model.followType === 2 ? '影视' : '番剧'
+  if (status === 1) return `暂无「想看」的${noun}`
+  if (status === 2) return `暂无「在看」的${noun}`
+  if (status === 3) return `暂无「看过」的${noun}`
+  return props.model.followType === 2 ? '还没有追剧记录' : '还没有追番记录'
+})
+
+const emptyHint = computed(() =>
+  props.model.followStatus === 0
+    ? '可在搜索页「番剧 / 影视」或播放页一键加入'
+    : '可在卡片更多菜单或播放页调整观影状态',
+)
+
 const activeErrorBanner = computed(() => {
   if (props.model.actionError) return props.model.actionError
   if (props.model.errorMessage && props.model.items.length > 0) return props.model.errorMessage
@@ -122,6 +152,28 @@ const activeErrorBanner = computed(() => {
               追剧
             </button>
           </div>
+
+          <div
+            class="follow-status-tabs"
+            role="tablist"
+            aria-label="追番状态筛选"
+            data-testid="pgc-status-filter-tabs"
+          >
+            <button
+              v-for="tab in STATUS_FILTER_TABS"
+              :key="tab.value"
+              type="button"
+              role="tab"
+              class="follow-status-tab"
+              :class="{ 'is-active': model.followStatus === tab.value }"
+              :aria-selected="model.followStatus === tab.value"
+              :data-testid="`pgc-status-tab-${tab.value}`"
+              @click="emit('selectStatus', tab.value)"
+            >
+              {{ tab.label }}
+            </button>
+          </div>
+
           <span
             v-if="model.status !== 'loading' || model.items.length > 0"
             class="follow-total"
@@ -191,9 +243,22 @@ const activeErrorBanner = computed(() => {
         >
           <Film class="gate-icon" aria-hidden="true" />
           <h2>{{ emptyHeading }}</h2>
-          <p>可在搜索页「番剧 / 影视」或播放页一键加入</p>
-          <UiButton class="discover-btn" data-testid="pgc-discover-btn" @click="emit('goDiscover')">
+          <p>{{ emptyHint }}</p>
+          <UiButton
+            v-if="model.followStatus === 0"
+            class="discover-btn"
+            data-testid="pgc-discover-btn"
+            @click="emit('goDiscover')"
+          >
             去搜索发现
+          </UiButton>
+          <UiButton
+            v-else
+            class="discover-btn"
+            data-testid="pgc-reset-status-btn"
+            @click="emit('selectStatus', 0)"
+          >
+            查看全部
           </UiButton>
         </div>
 
@@ -232,20 +297,45 @@ const activeErrorBanner = computed(() => {
                       <template #trigger>
                         <MoreHorizontal class="more-icon" aria-hidden="true" />
                       </template>
-                      <button
-                        type="button"
-                        class="popover-danger-item"
-                        data-testid="pgc-unfollow-btn"
-                        @click="emit('unfollow', item.seasonId)"
-                      >
-                        <BookmarkX class="menu-item-icon" aria-hidden="true" />
-                        <span>{{ unfollowLabel }}</span>
-                      </button>
+                      <div class="pgc-card-menu" role="menu" aria-label="追番状态与操作">
+                        <button
+                          v-for="opt in STATUS_MENU_OPTIONS"
+                          :key="opt.value"
+                          type="button"
+                          role="menuitemradio"
+                          class="popover-status-item"
+                          :class="{ 'is-selected': item.followStatus === opt.value }"
+                          :aria-checked="item.followStatus === opt.value"
+                          :disabled="item.updatingStatus || item.removing || item.followStatus === opt.value"
+                          :data-testid="`pgc-card-status-${opt.value}`"
+                          @click="emit('updateStatus', item.seasonId, opt.value)"
+                        >
+                          <Check
+                            v-if="item.followStatus === opt.value"
+                            class="menu-check-icon"
+                            aria-hidden="true"
+                          />
+                          <span v-else class="menu-check-spacer" aria-hidden="true" />
+                          <span>{{ opt.label }}</span>
+                        </button>
+                        <hr class="popover-divider" />
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="popover-danger-item"
+                          :disabled="item.removing || item.updatingStatus"
+                          data-testid="pgc-card-unfollow"
+                          @click="emit('unfollow', item.seasonId)"
+                        >
+                          <BookmarkX class="menu-item-icon" aria-hidden="true" />
+                          <span>{{ unfollowLabel }}</span>
+                        </button>
+                      </div>
                     </UiPopover>
                   </div>
                 </div>
 
-                <p v-if="item.metaLabel" class="pgc-follow-meta">
+                <p v-if="item.metaLabel" class="pgc-follow-meta" data-testid="pgc-follow-meta">
                   {{ item.metaLabel }}
                 </p>
 
@@ -290,6 +380,7 @@ const activeErrorBanner = computed(() => {
 .pgc-follow-page {
   position: relative;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   align-content: start;
   min-width: 0;
 }
@@ -339,21 +430,25 @@ const activeErrorBanner = computed(() => {
 
 .pgc-follow-content {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1rem;
   align-content: start;
   min-width: 0;
 }
 
 .pgc-follow-toolbar {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr);
+  grid-template-areas: "type status total";
   align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
+  gap: 0.5rem 1rem;
   min-height: 2.5rem;
   min-width: 0;
 }
 
 .follow-type-switch {
+  grid-area: type;
+  justify-self: start;
   display: inline-flex;
   align-items: center;
   gap: 0.15rem;
@@ -389,35 +484,82 @@ const activeErrorBanner = computed(() => {
   color: var(--ink);
 }
 
+.follow-type-pill.is-active {
+  background: var(--surface-1);
+  color: var(--ink);
+  font-weight: 600;
+  border-color: var(--border-subtle);
+  box-shadow: var(--shadow-sm);
+}
+
 .follow-type-pill:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
 
-.follow-type-pill.is-active {
-  background: var(--surface-1);
-  border-color: var(--border-subtle);
-  box-shadow: var(--shadow-sm);
+.follow-status-tabs {
+  grid-area: status;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 0.25rem;
+  min-width: 0;
+}
+
+.follow-status-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  min-height: 2.25rem;
+  padding: 0 0.65rem;
+  border: 0;
+  border-radius: var(--radius-xs, 8px);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: var(--text-meta, 0.8125rem);
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color var(--motion-duration) var(--motion-easing),
+    background var(--motion-duration) var(--motion-easing);
+}
+
+.follow-status-tab:hover:not(.is-active) {
+  color: var(--ink);
+  background: var(--surface-hover);
+}
+
+.follow-status-tab.is-active {
   color: var(--ink);
   font-weight: 600;
 }
 
-:global(:root[data-appearance="dark"]) .follow-type-pill.is-active {
-  background: var(--surface-3);
-  border-color: var(--border-strong);
-  box-shadow: none;
+.follow-status-tab.is-active::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: 0.15rem;
+  width: 1rem;
+  height: 2px;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--ink);
+  transform: translateX(-50%);
 }
 
-@media (prefers-color-scheme: dark) {
-  :global(:root[data-appearance="system"]) .follow-type-pill.is-active {
-    background: var(--surface-3);
-    border-color: var(--border-strong);
-    box-shadow: none;
-  }
+.follow-status-tab:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }
 
 .follow-total {
-  font-size: var(--text-meta, 0.8125rem);
+  grid-area: total;
+  justify-self: end;
+  font-size: var(--text-micro, 0.75rem);
   color: var(--muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -425,42 +567,45 @@ const activeErrorBanner = computed(() => {
 
 .notice-banner {
   margin: 0;
+  padding: 0.65rem 1rem;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 0.75rem;
-  padding: 0.6rem 0.9rem;
-  border-radius: var(--radius-sm, 8px);
-  background: var(--surface-2);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-1);
   border: 1px solid var(--border-subtle);
-  color: var(--ink-secondary);
+  box-shadow: var(--shadow-sm);
   font-size: var(--text-meta, 0.8125rem);
+  color: var(--ink);
 }
 
 .notice-banner.is-error {
-  background: var(--danger-soft, rgba(220, 38, 38, 0.1));
-  border-color: var(--danger-border, rgba(220, 38, 38, 0.24));
+  background: var(--danger-soft, rgba(220, 38, 38, 0.08));
+  border-color: color-mix(in srgb, var(--danger) 30%, transparent);
   color: var(--danger);
+  box-shadow: none;
 }
 
 .retry-inline {
   min-height: 2rem;
-  padding: 0 0.65rem;
+  padding: 0.15rem 0.65rem;
+  color: inherit;
   flex-shrink: 0;
 }
 
 .pgc-follow-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(21.5rem, 1fr));
-  gap: 0.9rem;
+  grid-template-columns: repeat(auto-fill, minmax(19rem, 1fr));
+  gap: 1rem;
   min-width: 0;
+  contain: style;
 }
 
 .pgc-follow-card,
 .pgc-skeleton-card {
   display: grid;
-  grid-template-columns: 5.25rem minmax(0, 1fr);
-  align-items: stretch;
+  grid-template-columns: 5.5rem minmax(0, 1fr);
   gap: 0.9rem;
   padding: 0.85rem;
   border-radius: var(--radius-md, 12px);
@@ -468,14 +613,14 @@ const activeErrorBanner = computed(() => {
   border: 1px solid var(--border-subtle);
   box-shadow: var(--shadow-sm);
   min-width: 0;
+  transition:
+    border-color var(--motion-duration) var(--motion-easing),
+    background var(--motion-duration) var(--motion-easing),
+    opacity var(--motion-duration) var(--motion-easing);
 }
 
 .pgc-follow-card {
   cursor: pointer;
-  transition:
-    background var(--motion-duration) var(--motion-easing),
-    border-color var(--motion-duration) var(--motion-easing),
-    opacity var(--motion-duration) var(--motion-easing);
 }
 
 .pgc-follow-card:hover {
@@ -483,12 +628,8 @@ const activeErrorBanner = computed(() => {
   background: var(--surface-hover, var(--surface-1));
 }
 
-.pgc-follow-card:active {
-  opacity: 0.92;
-}
-
 .pgc-follow-card.is-removing {
-  opacity: 0.42;
+  opacity: 0.48;
   pointer-events: none;
 }
 
@@ -500,28 +641,28 @@ const activeErrorBanner = computed(() => {
   overflow: hidden;
   background: var(--surface-2);
   box-shadow: inset 0 0 0 1px var(--border-inner);
-  flex-shrink: 0;
 }
 
 .pgc-cover {
-  display: block;
   width: 100%;
   height: 100%;
+  border-radius: 0;
+  aspect-ratio: 3 / 4;
 }
 
 .pgc-follow-body {
   display: flex;
   flex-direction: column;
-  min-width: 0;
-  min-height: 100%;
   gap: 0.35rem;
+  min-width: 0;
 }
 
 .pgc-follow-head {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: start;
-  gap: 0.25rem;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.4rem;
+  min-width: 0;
 }
 
 .pgc-follow-title-btn {
@@ -575,6 +716,72 @@ const activeErrorBanner = computed(() => {
   height: 1rem;
 }
 
+.pgc-card-menu {
+  display: grid;
+  gap: 0.125rem;
+  min-width: 9rem;
+}
+
+.popover-status-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  min-height: 2.25rem;
+  padding: 0.4rem 0.65rem;
+  border: 0;
+  border-radius: var(--radius-sm, 8px);
+  background: transparent;
+  color: var(--ink-secondary);
+  font: inherit;
+  font-size: var(--text-meta, 0.8125rem);
+  font-weight: 500;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--motion-duration) var(--motion-easing),
+    color var(--motion-duration) var(--motion-easing);
+}
+
+.popover-status-item:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.popover-status-item.is-selected {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.popover-status-item:disabled {
+  cursor: default;
+}
+
+.popover-status-item:disabled:not(.is-selected) {
+  opacity: 0.55;
+}
+
+.menu-check-icon {
+  width: 0.9375rem;
+  height: 0.9375rem;
+  flex-shrink: 0;
+  color: var(--ink);
+}
+
+.menu-check-spacer {
+  display: inline-block;
+  width: 0.9375rem;
+  height: 0.9375rem;
+  flex-shrink: 0;
+}
+
+.popover-divider {
+  margin: 0.25rem 0.35rem;
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+}
+
 .popover-danger-item {
   display: inline-flex;
   align-items: center;
@@ -585,7 +792,8 @@ const activeErrorBanner = computed(() => {
   border: 0;
   border-radius: var(--radius-sm, 8px);
   background: transparent;
-  color: var(--ink);
+  color: var(--danger);
+  font: inherit;
   font-size: var(--text-meta, 0.8125rem);
   font-weight: 500;
   text-align: left;
@@ -594,9 +802,14 @@ const activeErrorBanner = computed(() => {
   transition: background var(--motion-duration) var(--motion-easing), color var(--motion-duration) var(--motion-easing);
 }
 
-.popover-danger-item:hover {
+.popover-danger-item:hover:not(:disabled) {
   background: var(--danger-soft, rgba(220, 38, 38, 0.1));
   color: var(--danger);
+}
+
+.popover-danger-item:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 .menu-item-icon {
@@ -748,6 +961,25 @@ const activeErrorBanner = computed(() => {
 }
 
 @media (max-width: 680px) {
+  .pgc-follow-toolbar {
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas:
+      "type total"
+      "status status";
+    gap: 0.45rem 0.75rem;
+  }
+
+  .follow-status-tabs {
+    width: 100%;
+    border-bottom: 1px solid var(--border-subtle);
+    gap: 0.35rem;
+  }
+
+  .follow-status-tab {
+    min-height: 2.75rem;
+    padding: 0 0.625rem;
+  }
+
   .pgc-follow-grid {
     grid-template-columns: 1fr;
     gap: 0.75rem;
@@ -764,6 +996,11 @@ const activeErrorBanner = computed(() => {
     height: 2.5rem;
     min-width: 2.5rem;
     min-height: 2.5rem;
+  }
+
+  .popover-status-item,
+  .popover-danger-item {
+    min-height: 2.75rem;
   }
 }
 

@@ -3774,7 +3774,7 @@ onBeforeUnmount(() => {
   left: 50%;
   z-index: 4;
   transform: translateX(-50%);
-  max-width: calc(100% - 2rem);
+  max-width: calc(100% - 1.5rem);
   overflow: hidden;
   text-overflow: ellipsis;
   padding: 0.35rem 0.9rem;

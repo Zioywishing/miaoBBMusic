@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { computed, getCurrentInstance, inject, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, getCurrentInstance, inject, onBeforeUnmount, ref, watch, type ComponentPublicInstance } from 'vue'
 import type { Pinia } from 'pinia'
 import { routerKey } from 'vue-router'
 import {
+  BookmarkX,
   Check,
+  ChevronDown,
   Clock,
   Coins,
   Heart,
@@ -27,6 +29,7 @@ import { useWatchLaterStore } from '@/stores/watchLater'
 import { AppError, type PgcMeta, type VideoRelationModel, type VideoStatsModel } from '@/types/app'
 import { humanizeAppError } from '@/utils/errorMessage'
 import { buildBilibiliShareUrl, formatTimestampClock } from '@/utils/bilibiliUrl'
+import type { PgcFollowStatus, PgcFollowStatusFilter } from '@/types/pgcFollow'
 import type { WatchLaterItem } from '@/types/watchLater'
 
 const props = withDefaults(
@@ -88,17 +91,22 @@ const moreBtnRef = ref<HTMLButtonElement | null>(null)
 const morePopoverRef = ref<HTMLElement | null>(null)
 const moreMenuOpen = ref(false)
 const moreMenuAbove = ref(false)
+const pgcFollowBtnRef = ref<ComponentPublicInstance | HTMLElement | null>(null)
+const pgcStatusPopoverRef = ref<HTMLElement | null>(null)
+const pgcStatusMenuOpen = ref(false)
+const pgcStatusMenuAbove = ref(false)
 const avatarBroken = ref(false)
 const liked = ref(false)
 const coined = ref(0)
 const favorited = ref(false)
 const following = ref(false)
+const localFollowStatus = ref<PgcFollowStatusFilter>(0)
 
 const likeCount = ref(0)
 const coinCount = ref(0)
 const favoriteCount = ref(0)
 
-const pendingAction = ref<'' | 'like' | 'coin' | 'triple' | 'follow' | 'watchLater'>('')
+const pendingAction = ref<'' | 'like' | 'coin' | 'triple' | 'follow' | 'pgcStatus' | 'watchLater'>('')
 const inWatchLater = computed(() => watchLaterStore.hasVideo(props.videoId))
 const currentSeconds = computed(() => {
   const session = playerStore?.session
@@ -123,13 +131,16 @@ function syncFromProps() {
   coined.value = props.relation?.coined ?? 0
   favorited.value = Boolean(props.relation?.favorited)
   following.value = props.pgc ? Boolean(props.pgc.following) : Boolean(props.relation?.following)
+  const rawStatus = props.pgc?.followStatus
+  localFollowStatus.value =
+    props.pgc?.following && (rawStatus === 1 || rawStatus === 2 || rawStatus === 3) ? rawStatus : 0
   likeCount.value = props.stats?.like ?? 0
   coinCount.value = props.stats?.coin ?? 0
   favoriteCount.value = props.stats?.favorite ?? 0
 }
 
 watch(
-  () => [props.videoId, props.relation, props.stats, props.pgc?.seasonId, props.pgc?.following] as const,
+  () => [props.videoId, props.relation, props.stats, props.pgc?.seasonId, props.pgc?.following, props.pgc?.followStatus] as const,
   () => {
     syncFromProps()
   },
@@ -145,12 +156,20 @@ watch(
     feedbackError.value = false
     coinDialogOpen.value = false
     moreMenuOpen.value = false
+    pgcStatusMenuOpen.value = false
     queuedFlash.value = false
   },
 )
 
 function onGlobalKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape' && moreMenuOpen.value) {
+  if (event.key !== 'Escape') return
+  if (pgcStatusMenuOpen.value) {
+    event.preventDefault()
+    event.stopPropagation()
+    closePgcStatusMenu(true)
+    return
+  }
+  if (moreMenuOpen.value) {
     event.preventDefault()
     event.stopPropagation()
     closeMoreMenu(true)
@@ -158,15 +177,21 @@ function onGlobalKeydown(event: KeyboardEvent) {
 }
 
 function onGlobalViewportChange(event: Event) {
-  if (!moreMenuOpen.value) return
+  if (!moreMenuOpen.value && !pgcStatusMenuOpen.value) return
   if (event.type === 'scroll') {
     const target = event.target
-    if (target instanceof Node && morePopoverRef.value?.contains(target)) return
+    if (
+      target instanceof Node
+      && (morePopoverRef.value?.contains(target) || pgcStatusPopoverRef.value?.contains(target))
+    ) {
+      return
+    }
   }
-  closeMoreMenu(false)
+  if (moreMenuOpen.value) closeMoreMenu(false)
+  if (pgcStatusMenuOpen.value) closePgcStatusMenu(false)
 }
 
-watch(moreMenuOpen, (open) => {
+watch(() => moreMenuOpen.value || pgcStatusMenuOpen.value, (open) => {
   if (typeof document === 'undefined') return
   if (open) {
     document.addEventListener('keydown', onGlobalKeydown, true)
@@ -185,9 +210,22 @@ watch(moreMenuOpen, (open) => {
 
 const isPgc = computed(() => Boolean(props.pgc))
 const canAidInteract = computed(() => !props.pgc || props.pgc.canInteract)
+const PGC_STATUS_OPTIONS: ReadonlyArray<{ value: PgcFollowStatus; label: string }> = [
+  { value: 1, label: '想看' },
+  { value: 2, label: '在看' },
+  { value: 3, label: '看过' },
+]
+
 const pgcFollowVerb = computed(() =>
   props.pgc && (props.pgc.seasonType === 1 || props.pgc.seasonType === 4) ? '追番' : '追剧',
 )
+
+const pgcFollowedLabel = computed(() => {
+  if (localFollowStatus.value === 1) return '想看'
+  if (localFollowStatus.value === 2) return '在看'
+  if (localFollowStatus.value === 3) return '看过'
+  return `已${pgcFollowVerb.value}`
+})
 const pgcTypeLabel = computed(() => {
   switch (props.pgc?.seasonType) {
     case 1:
@@ -276,8 +314,41 @@ const favoriteLabel = computed(() =>
       : '收藏',
 )
 
+function resolvePgcFollowBtnEl(): HTMLElement | null {
+  const raw = pgcFollowBtnRef.value
+  if (!raw) return null
+  if (raw instanceof HTMLElement) return raw
+  return raw.$el instanceof HTMLElement ? raw.$el : null
+}
+
+function togglePgcStatusMenu() {
+  if (props.disabled || !props.pgc || !following.value) return
+  const nextOpen = !pgcStatusMenuOpen.value
+  if (nextOpen) {
+    moreMenuOpen.value = false
+    if (typeof window !== 'undefined') {
+      const rect = resolvePgcFollowBtnEl()?.getBoundingClientRect()
+      if (rect) {
+        const spaceBelow = window.innerHeight - rect.bottom
+        pgcStatusMenuAbove.value = spaceBelow < 200 && rect.top > spaceBelow
+      } else {
+        pgcStatusMenuAbove.value = false
+      }
+    }
+  }
+  pgcStatusMenuOpen.value = nextOpen
+}
+
+function closePgcStatusMenu(restoreFocus = false) {
+  pgcStatusMenuOpen.value = false
+  if (restoreFocus) {
+    resolvePgcFollowBtnEl()?.focus({ preventScroll: true })
+  }
+}
+
 function toggleMoreMenu() {
   if (props.disabled) return
+  pgcStatusMenuOpen.value = false
   const nextOpen = !moreMenuOpen.value
   if (nextOpen && typeof window !== 'undefined') {
     const rect = moreBtnRef.value?.getBoundingClientRect()
@@ -509,20 +580,82 @@ function requireAuth(message = '登录后即可进行点赞、投币、关注等
   return false
 }
 
+async function handleSelectPgcStatus(nextStatus: PgcFollowStatus) {
+  closePgcStatusMenu(false)
+  if (props.disabled || !props.pgc || pendingAction.value) return
+  const verb = pgcFollowVerb.value
+  clearFeedback()
+  if (!requireAuth(`登录后即可调整${verb}状态`)) return
+  if (localFollowStatus.value === nextStatus) return
+
+  const prevStatus = localFollowStatus.value
+  localFollowStatus.value = nextStatus
+  pendingAction.value = 'pgcStatus'
+  try {
+    const result = await services.pgc.updateFollowStatus({
+      seasonId: props.pgc.seasonId,
+      status: nextStatus,
+    })
+    localFollowStatus.value = result.status
+    pgcFollowStore.markStale()
+    const label = PGC_STATUS_OPTIONS.find((item) => item.value === result.status)?.label ?? '已更新'
+    showTransientStatus(`已标记为「${label}」`)
+  } catch (caught) {
+    localFollowStatus.value = prevStatus
+    handleError(caught, `更新${verb}状态失败，请重试。`)
+  } finally {
+    pendingAction.value = ''
+  }
+}
+
+async function handleUnfollowPgc() {
+  closePgcStatusMenu(false)
+  if (props.disabled || !props.pgc || pendingAction.value) return
+  const verb = pgcFollowVerb.value
+  clearFeedback()
+  if (!requireAuth(`登录后即可取消${verb}`)) return
+
+  const prevFollowing = following.value
+  const prevStatus = localFollowStatus.value
+  following.value = false
+  localFollowStatus.value = 0
+  pendingAction.value = 'follow'
+  try {
+    const result = await services.pgc.follow({
+      seasonId: props.pgc.seasonId,
+      follow: false,
+    })
+    following.value = typeof result.following === 'boolean' ? result.following : false
+    if (!following.value) localFollowStatus.value = 0
+    pgcFollowStore.markStale()
+    emit('pgcFollowChange', following.value)
+    emitUpdatedState()
+  } catch (caught) {
+    following.value = prevFollowing
+    localFollowStatus.value = prevStatus
+    handleError(caught, `取消${verb}失败，请重试。`)
+  } finally {
+    pendingAction.value = ''
+  }
+}
+
 async function toggleFollow() {
   if (props.disabled || pendingAction.value) return
   if (props.pgc) {
+    if (following.value) {
+      togglePgcStatusMenu()
+      return
+    }
     const verb = pgcFollowVerb.value
     clearFeedback()
     if (!requireAuth(`登录后即可${verb}`)) return
     const prev = following.value
-    const next = !prev
-    following.value = next
+    following.value = true
     pendingAction.value = 'follow'
     try {
       const result = await services.pgc.follow({
         seasonId: props.pgc.seasonId,
-        follow: next,
+        follow: true,
       })
       if (typeof result.following === 'boolean') following.value = result.following
       pgcFollowStore.markStale()
@@ -530,7 +663,7 @@ async function toggleFollow() {
       emitUpdatedState()
     } catch (caught) {
       following.value = prev
-      handleError(caught, next ? `${verb}失败，请重试。` : `取消${verb}失败，请重试。`)
+      handleError(caught, `${verb}失败，请重试。`)
     } finally {
       pendingAction.value = ''
     }
@@ -745,26 +878,91 @@ onBeforeUnmount(() => {
         </span>
       </button>
 
+      <div v-if="isPgc" class="pgc-follow-wrap">
+        <UiButton
+          ref="pgcFollowBtnRef"
+          class="follow-btn"
+          :class="following ? 'is-following' : 'primary'"
+          :loading="pendingAction === 'follow' || pendingAction === 'pgcStatus'"
+          :disabled="disabled || (!!pendingAction && pendingAction !== 'follow' && pendingAction !== 'pgcStatus')"
+          :aria-pressed="following"
+          :aria-haspopup="following ? 'menu' : undefined"
+          :aria-expanded="following ? pgcStatusMenuOpen : undefined"
+          data-testid="pgc-follow-btn"
+          @click="toggleFollow"
+        >
+          <Check v-if="following" />
+          <Heart v-else />
+          <span>{{ following ? pgcFollowedLabel : pgcFollowVerb }}</span>
+          <ChevronDown
+            v-if="following"
+            class="follow-caret"
+            :class="{ 'is-open': pgcStatusMenuOpen }"
+            aria-hidden="true"
+          />
+        </UiButton>
+
+        <div
+          v-if="pgcStatusMenuOpen"
+          class="more-backdrop"
+          data-testid="pgc-status-backdrop"
+          @click.stop.prevent="closePgcStatusMenu(false)"
+        />
+
+        <div
+          v-if="pgcStatusMenuOpen"
+          ref="pgcStatusPopoverRef"
+          class="pgc-status-popover"
+          :class="{ 'is-above': pgcStatusMenuAbove }"
+          role="menu"
+          :aria-label="`${pgcFollowVerb}状态管理`"
+          data-testid="pgc-follow-status-menu"
+        >
+          <button
+            v-for="opt in PGC_STATUS_OPTIONS"
+            :key="opt.value"
+            type="button"
+            role="menuitemradio"
+            class="more-item pgc-status-item"
+            :class="{ 'is-selected': localFollowStatus === opt.value }"
+            :aria-checked="localFollowStatus === opt.value"
+            :disabled="pendingAction === 'pgcStatus' || pendingAction === 'follow'"
+            :data-testid="`pgc-status-option-${opt.value}`"
+            @click="handleSelectPgcStatus(opt.value)"
+          >
+            <Check v-if="localFollowStatus === opt.value" class="pgc-status-check" aria-hidden="true" />
+            <span v-else class="pgc-status-spacer" aria-hidden="true" />
+            <span>{{ opt.label }}</span>
+          </button>
+
+          <div class="more-divider" />
+
+          <button
+            type="button"
+            role="menuitem"
+            class="more-item pgc-status-danger"
+            :disabled="pendingAction === 'follow' || pendingAction === 'pgcStatus'"
+            data-testid="pgc-status-unfollow"
+            @click="handleUnfollowPgc"
+          >
+            <BookmarkX aria-hidden="true" />
+            <span>取消{{ pgcFollowVerb }}</span>
+          </button>
+        </div>
+      </div>
+
       <UiButton
-        v-if="isPgc || authorId"
+        v-else-if="authorId"
         class="follow-btn"
         :class="following ? 'is-following' : 'primary'"
         :loading="pendingAction === 'follow'"
         :disabled="disabled || (!!pendingAction && pendingAction !== 'follow')"
         :aria-pressed="following"
-        :data-testid="isPgc ? 'pgc-follow-btn' : undefined"
         @click="toggleFollow"
       >
-        <template v-if="isPgc">
-          <Check v-if="following" />
-          <Heart v-else />
-          <span>{{ following ? `已${pgcFollowVerb}` : pgcFollowVerb }}</span>
-        </template>
-        <template v-else>
-          <UserCheck v-if="following" />
-          <UserPlus v-else />
-          <span>{{ following ? '已关注' : '关注' }}</span>
-        </template>
+        <UserCheck v-if="following" />
+        <UserPlus v-else />
+        <span>{{ following ? '已关注' : '关注' }}</span>
       </UiButton>
       </div>
 
@@ -1139,6 +1337,72 @@ onBeforeUnmount(() => {
 
 .follow-btn:active:not(:disabled) {
   opacity: .78;
+}
+
+.pgc-follow-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.follow-caret {
+  width: .8rem;
+  height: .8rem;
+  opacity: .68;
+  transition: transform var(--motion-duration) var(--motion-easing);
+}
+
+.follow-caret.is-open {
+  transform: rotate(180deg);
+}
+
+.pgc-status-popover {
+  position: absolute;
+  top: calc(100% + .35rem);
+  right: 0;
+  z-index: 50;
+  display: grid;
+  gap: .125rem;
+  min-width: 9.25rem;
+  max-width: calc(100vw - 16px);
+  padding: .3rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md, 12px);
+  background: var(--surface-3);
+  color: var(--ink);
+  box-shadow: var(--shadow-md);
+}
+
+.pgc-status-popover.is-above {
+  top: auto;
+  bottom: calc(100% + .35rem);
+}
+
+.pgc-status-item.is-selected {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.pgc-status-check {
+  width: .9375rem;
+  height: .9375rem;
+  flex-shrink: 0;
+  color: var(--ink);
+}
+
+.pgc-status-spacer {
+  display: inline-block;
+  width: .9375rem;
+  height: .9375rem;
+  flex-shrink: 0;
+}
+
+.pgc-status-danger {
+  color: var(--danger);
+}
+
+.pgc-status-danger:hover:not(:disabled) {
+  background: var(--danger-soft, rgba(220, 38, 38, 0.1));
+  color: var(--danger);
 }
 
 .interact-actions {

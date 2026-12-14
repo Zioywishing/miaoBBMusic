@@ -284,9 +284,10 @@ describe('Sprint 15 Pillar 1: PGC playback, Watch page integration, interact bar
     expect(followBtn.text()).toContain('已追剧')
     expect(bar.emitted('pgcFollowChange')?.[0]).toEqual([true])
 
-    // Failure rolls back 已追剧 cleanly
+    // Clicking 已追剧 opens the Sprint 21 status menu; unfollow failure rolls back 已追剧 cleanly
     followSpy.mockRejectedValueOnce(new AppError('NETWORK_ERROR', true))
     await followBtn.trigger('click')
+    await bar.get('[data-testid="pgc-status-unfollow"]').trigger('click')
     await flushPromises()
     expect(followBtn.text()).toContain('已追剧')
     expect(bar.text()).toContain('取消追剧失败')

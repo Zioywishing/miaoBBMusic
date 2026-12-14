@@ -2,6 +2,7 @@ import { computed, ref, watch } from 'vue'
 import type { WatchLaterVideoView, WatchLaterViewModel } from '@/pages/favorites/types'
 import type { NativeServices } from '@/services/NativeServices'
 import { useAuthStore } from '@/stores/auth'
+import { useHistoryStore } from '@/stores/history'
 import { useMediaStore } from '@/stores/media'
 import { useQueueStore } from '@/stores/queue'
 import { useWatchLaterStore } from '@/stores/watchLater'
@@ -22,6 +23,16 @@ function isAuthError(error: unknown): boolean {
 
 function isInvalidWatchLaterItem(item: WatchLaterItem): boolean {
   return item.invalid || !item.videoId || (!item.bvid && item.title === '已失效视频')
+}
+
+const RESUME_MIN_MS = 5_000
+const RESUME_END_MARGIN_MS = 10_000
+
+function shouldSetWatchLaterResumeHint(item: WatchLaterItem): boolean {
+  if (item.watched) return false
+  if (!Number.isFinite(item.progressMs) || item.progressMs < RESUME_MIN_MS) return false
+  if (item.durationMs > 0 && item.progressMs >= item.durationMs - RESUME_END_MARGIN_MS) return false
+  return true
 }
 
 function formatDuration(value: number): string {
@@ -62,6 +73,7 @@ function toQueueItem(item: WatchLaterItem): QueueItem {
 
 export function useWatchLaterPage(services: NativeServices, navigate: (path: string) => void) {
   const authStore = useAuthStore()
+  const historyStore = useHistoryStore()
   const watchLaterStore = useWatchLaterStore()
   const queueStore = useQueueStore()
   const mediaStore = useMediaStore()
@@ -142,6 +154,12 @@ export function useWatchLaterPage(services: NativeServices, navigate: (path: str
         authorName: item.authorName,
         coverUrl: item.coverId,
       })
+      if (shouldSetWatchLaterResumeHint(item)) {
+        historyStore.setCloudResumeHint(item.videoId, {
+          partId: item.partId ?? null,
+          positionMs: item.progressMs,
+        })
+      }
       navigate(`/video/${encodeURIComponent(item.videoId)}`)
     },
     playAll() {

@@ -910,6 +910,10 @@ export function useSpacePage(
         followingCount: Math.max(0, profile.value.followingCount + delta),
       }
     },
+    setFollowMessage(message: string) {
+      followRequiresLogin.value = false
+      followMessage.value = message
+    },
     openUser(mid: string) {
       const trimmed = mid.trim()
       if (!trimmed || trimmed === midRef.value.trim()) return
@@ -1039,6 +1043,7 @@ export function useSpacePage(
     return {
       mid: midRef.value,
       isSelf: isSelf.value,
+      isAuthenticated: authStore.status === 'authenticated',
       activeTab: activeTab.value,
       profileStatus: profileStatus.value,
       profile: profileView,

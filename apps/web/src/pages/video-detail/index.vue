@@ -362,6 +362,7 @@ function openTagSearch(tagName: string) {
       :tags="vm.tags"
       :resume-position-ms="vm.resumePositionMs"
       :resume-label="vm.resumeLabel"
+      :resume-toast="vm.resumeToast"
       :active-part-id="vm.activePartId"
       :focus-rpid="focusRpid"
       :focus-root-rpid="focusRootRpid"

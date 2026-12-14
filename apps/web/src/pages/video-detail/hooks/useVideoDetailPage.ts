@@ -16,6 +16,7 @@ import type {
   VideoDetailErrorKind,
   VideoDetailViewModel,
 } from '@/pages/video-detail/types'
+import { useAuthStore } from '@/stores/auth'
 import { useFavoriteStore } from '@/stores/favorites'
 import { useHistoryStore } from '@/stores/history'
 import { useMediaStore } from '@/stores/media'
@@ -23,6 +24,24 @@ import { usePlayerStore } from '@/stores/player'
 import { useQueueStore } from '@/stores/queue'
 import { useSettingsStore } from '@/stores/settings'
 import { useSubtitlesStore } from '@/stores/subtitles'
+import type { CloudResumeHint, VideoCloudProgress } from '@/types/history'
+import { normalizeHistoryTimestampMs } from '@/utils/historyGroups'
+
+const RESUME_MIN_MS = 5_000
+const RESUME_END_MARGIN_MS = 10_000
+const CLOUD_PROGRESS_TIMEOUT_MS = 1_500
+const CLOUD_LEAD_THRESHOLD_MS = 10_000
+const LOCAL_FRESH_GUARD_MS = 60_000
+const RESUME_TOAST_DURATION_MS = 2_800
+
+type ResumeSource = 'hint' | 'cloud-ugc' | 'cloud-pgc' | 'local'
+
+interface ResolvedResumeCandidate {
+  partId: string | null
+  partNumber: number | null
+  positionMs: number
+  source: ResumeSource
+}
 
 export interface VideoDetailDeepLinkOptions {
   preferredPartNumber?: MaybeRefOrGetter<number | null | undefined>
@@ -37,6 +56,7 @@ export function useVideoDetailPage(
   preferredPartId?: MaybeRefOrGetter<string | null | undefined>,
   deepLink?: VideoDetailDeepLinkOptions,
 ) {
+  const authStore = useAuthStore()
   const playerStore = usePlayerStore()
   const favoriteStore = useFavoriteStore()
   const historyStore = useHistoryStore()
@@ -63,16 +83,53 @@ export function useVideoDetailPage(
   const selectedFavoriteNodeId = ref(favoriteStore.tree.nodeId)
   const dismissedResumeVideoId = ref<string | null>(null)
   const deepLinkOverriddenVideoId = ref<string | null>(null)
+  const cloudProgress = ref<VideoCloudProgress | null>(null)
+  const cloudProgressVideoId = ref<string | null>(null)
+  const resumeToast = ref('')
 
   let loadIntent = 0
   let relatedIntent = 0
   let playIntent = 0
   let subtitlesIntent = 0
   let tagsIntent = 0
+  let cloudProgressIntent = 0
   let disposed = false
   let autoplayAttempted = false
   let createdSessionId: string | null = null
   let historyHydratePromise: Promise<void> | null = null
+  let cloudProgressPromise: Promise<VideoCloudProgress | null> | null = null
+  let cloudProgressPromiseVideoId: string | null = null
+  let cancelActiveCloudProgressTimeout: (() => void) | null = null
+  let resumeToastTimer: ReturnType<typeof setTimeout> | undefined
+
+  function clearResumeToast() {
+    if (resumeToastTimer !== undefined) {
+      clearTimeout(resumeToastTimer)
+      resumeToastTimer = undefined
+    }
+    resumeToast.value = ''
+  }
+
+  function flashResumeToast(text: string) {
+    clearResumeToast()
+    if (!text || disposed) return
+    resumeToast.value = text
+    resumeToastTimer = setTimeout(() => {
+      resumeToastTimer = undefined
+      resumeToast.value = ''
+    }, RESUME_TOAST_DURATION_MS)
+  }
+
+  function cancelCloudProgressRequest() {
+    cloudProgressIntent++
+    if (cancelActiveCloudProgressTimeout) {
+      const cancel = cancelActiveCloudProgressTimeout
+      cancelActiveCloudProgressTimeout = null
+      cancel()
+    }
+    cloudProgressPromise = null
+    cloudProgressPromiseVideoId = null
+  }
 
   function cancelPendingPlayback() {
     loadIntent++
@@ -80,6 +137,8 @@ export function useVideoDetailPage(
     playIntent++
     subtitlesIntent++
     tagsIntent++
+    cancelCloudProgressRequest()
+    clearResumeToast()
     const hadInFlightPlay = Boolean(playPending.value)
     autoplayAttempted = false
     playPending.value = ''
@@ -146,10 +205,23 @@ export function useVideoDetailPage(
   )
 
   watch(
-    () => settingsStore.settings.resumePlayback || settingsStore.showResumePrompt,
-    (enabled) => {
-      if (disposed || !enabled) return
+    () => [
+      settingsStore.settings.resumePlayback || settingsStore.showResumePrompt,
+      settingsStore.syncCloudHistory,
+      authStore.status,
+    ] as const,
+    ([enabled, syncEnabled, authStatus]) => {
+      if (disposed) return
+      if (!syncEnabled || authStatus !== 'authenticated') {
+        cancelCloudProgressRequest()
+        cloudProgress.value = null
+        cloudProgressVideoId.value = null
+      }
+      if (!enabled) return
       void hydrateHistoryIfNeeded()
+      if (syncEnabled && authStatus === 'authenticated' && detail.value && !detail.value.pgc) {
+        void ensureCloudProgress(detail.value)
+      }
     },
   )
 
@@ -292,6 +364,255 @@ export function useVideoDetailPage(
     return pending
   }
 
+  function hasExplicitPartRequest(parts: VideoPartModel[]): boolean {
+    const requestedPartId = toValue(preferredPartId)
+    const rawPartNumber = toValue(deepLink?.preferredPartNumber)
+    return (
+      Boolean(requestedPartId && parts.some((part) => part.partId === requestedPartId)) ||
+      (typeof rawPartNumber === 'number' && Number.isFinite(rawPartNumber) && rawPartNumber >= 1)
+    )
+  }
+
+  function hasExplicitDeepLink(parts: VideoPartModel[]): boolean {
+    return hasExplicitPartRequest(parts) || resolveRequestedStartMs() !== null
+  }
+
+  function isAttachedSameVideo(id: string, parts: VideoPartModel[]): boolean {
+    const session = playerStore.session
+    return Boolean(
+      playerStore.attached &&
+      session?.videoId === id &&
+      parts.some((candidate) => candidate.partId === session.partId),
+    )
+  }
+
+  function findCloudResumeHint(
+    id: string,
+    video: VideoDetailModel | null,
+  ): { key: string; hint: CloudResumeHint } | null {
+    const direct = historyStore.cloudResumeHints[id]
+    if (direct) return { key: id, hint: direct }
+    if (video?.videoId && video.videoId !== id) {
+      const canonical = historyStore.cloudResumeHints[video.videoId]
+      if (canonical) return { key: video.videoId, hint: canonical }
+    }
+    return null
+  }
+
+  function clearMatchedCloudResumeHint(id: string, video: VideoDetailModel | null) {
+    historyStore.clearCloudResumeHint(id)
+    if (video?.videoId && video.videoId !== id) {
+      historyStore.clearCloudResumeHint(video.videoId)
+    }
+  }
+
+  function resolveHintCandidate(
+    id: string,
+    video: VideoDetailModel | null,
+  ): ResolvedResumeCandidate | null {
+    const found = findCloudResumeHint(id, video)
+    if (!found) return null
+    const parts = video?.parts ?? []
+    const matched = found.hint.partId ? findPartById(parts, found.hint.partId) : null
+    const targetDurationMs = matched?.part.durationMs || parts[0]?.durationMs || video?.durationMs || 0
+    if (!isValidResumePosition(found.hint.positionMs, targetDurationMs, false)) {
+      return null
+    }
+    return {
+      partId: matched ? matched.part.partId : null,
+      partNumber: matched ? matched.index + 1 : null,
+      positionMs: found.hint.positionMs,
+      source: 'hint',
+    }
+  }
+
+  function shouldQueryUgcCloudProgress(id: string, video: VideoDetailModel): boolean {
+    if (disposed || !id || video.pgc) return false
+    if (authStore.status !== 'authenticated') return false
+    if (settingsStore.syncCloudHistory === false) return false
+    if (!settingsStore.settings.resumePlayback && !settingsStore.showResumePrompt) return false
+    if (typeof services.catalog?.cloudProgress !== 'function') return false
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return false
+    if (hasExplicitDeepLink(video.parts)) return false
+    if (isAttachedSameVideo(id, video.parts)) return false
+    if (resolveHintCandidate(id, video)) return false
+    return true
+  }
+
+  function ensureCloudProgress(video: VideoDetailModel): Promise<VideoCloudProgress | null> {
+    const id = toValue(videoId)
+    if (!shouldQueryUgcCloudProgress(id, video)) {
+      return Promise.resolve(null)
+    }
+    if (cloudProgressVideoId.value === id) {
+      return Promise.resolve(cloudProgress.value)
+    }
+    if (cloudProgressPromise && cloudProgressPromiseVideoId === id) {
+      return cloudProgressPromise
+    }
+    cancelCloudProgressRequest()
+    const intent = ++cloudProgressIntent
+    const firstPartId = video.parts[0]?.partId?.trim() || ''
+    let timeoutId: ReturnType<typeof setTimeout> | undefined
+    let resolveTimeout: ((value: null) => void) | null = null
+    const timeoutPromise = new Promise<null>((resolve) => {
+      resolveTimeout = resolve
+      timeoutId = setTimeout(() => {
+        timeoutId = undefined
+        if (cancelActiveCloudProgressTimeout === cancelTimeout) {
+          cancelActiveCloudProgressTimeout = null
+        }
+        resolve(null)
+      }, CLOUD_PROGRESS_TIMEOUT_MS)
+    })
+    const cancelTimeout = () => {
+      if (timeoutId !== undefined) {
+        clearTimeout(timeoutId)
+        timeoutId = undefined
+      }
+      if (resolveTimeout) {
+        const done = resolveTimeout
+        resolveTimeout = null
+        done(null)
+      }
+    }
+    cancelActiveCloudProgressTimeout = cancelTimeout
+
+    const requestPromise = services.catalog
+      .cloudProgress({
+        videoId: video.videoId,
+        bvid: video.bvid || undefined,
+        aid: video.aid ?? undefined,
+        cid: firstPartId || undefined,
+        partId: firstPartId || undefined,
+      })
+      .catch(() => null)
+
+    const pending = Promise.race([requestPromise, timeoutPromise])
+      .then((result) => {
+        if (disposed || intent !== cloudProgressIntent || id !== toValue(videoId)) {
+          return null
+        }
+        cloudProgress.value = result
+        cloudProgressVideoId.value = id
+        return result
+      })
+      .finally(() => {
+        if (timeoutId !== undefined) {
+          clearTimeout(timeoutId)
+          timeoutId = undefined
+        }
+        if (cancelActiveCloudProgressTimeout === cancelTimeout) {
+          cancelActiveCloudProgressTimeout = null
+        }
+        if (cloudProgressPromise === pending) {
+          cloudProgressPromise = null
+          cloudProgressPromiseVideoId = null
+        }
+      })
+
+    cloudProgressPromise = pending
+    cloudProgressPromiseVideoId = id
+    return pending
+  }
+
+  function resolveResumeCandidate(
+    id: string,
+    currentDetail: VideoDetailModel | null,
+    ugcCloud: VideoCloudProgress | null,
+  ): ResolvedResumeCandidate | null {
+    // Priority 3: CloudResumeHint injected by Cloud History or Watch Later
+    const hintCandidate = resolveHintCandidate(id, currentDetail)
+    if (hintCandidate) return hintCandidate
+
+    const parts = currentDetail?.parts ?? []
+    const localEntry =
+      historyStore.watchHistory.find((item) => item.videoId === id) ??
+      (currentDetail?.videoId && currentDetail.videoId !== id
+        ? historyStore.watchHistory.find((item) => item.videoId === currentDetail.videoId)
+        : undefined)
+    const localMatch = localEntry?.partId ? findPartById(parts, localEntry.partId) : null
+    const localDurationMs = localMatch?.part.durationMs || parts[0]?.durationMs || currentDetail?.durationMs || 0
+    const localValid = Boolean(
+      localEntry && isValidResumePosition(localEntry.positionMs, localDurationMs, false),
+    )
+    const localPosMs = localEntry?.positionMs ?? 0
+    const localWatchedAtMs = localEntry ? normalizeHistoryTimestampMs(localEntry.watchedAt) : 0
+    const localIsFresh =
+      localWatchedAtMs > 0 && Date.now() - localWatchedAtMs < LOCAL_FRESH_GUARD_MS
+
+    let cloudCandidate: ResolvedResumeCandidate | null = null
+    if (
+      authStore.status === 'authenticated' &&
+      settingsStore.syncCloudHistory !== false &&
+      currentDetail
+    ) {
+      if (currentDetail.pgc) {
+        const pgc = currentDetail.pgc
+        const sameEpisode =
+          typeof pgc.lastEpId === 'number' &&
+          pgc.lastEpId > 0 &&
+          pgc.lastEpId === pgc.epId
+        const pgcDurationMs = parts[0]?.durationMs || currentDetail.durationMs || 0
+        if (
+          sameEpisode &&
+          !pgc.lastFinished &&
+          isValidResumePosition(pgc.lastTimeMs, pgcDurationMs, false)
+        ) {
+          cloudCandidate = {
+            partId: parts[0]?.partId ?? null,
+            partNumber: null,
+            positionMs: pgc.lastTimeMs,
+            source: 'cloud-pgc',
+          }
+        }
+      } else if (ugcCloud && !ugcCloud.finished) {
+        const cidMatch = findPartByCid(parts, ugcCloud.cid)
+        const targetDurationMs =
+          cidMatch?.part.durationMs || parts[0]?.durationMs || currentDetail.durationMs || 0
+        if (isValidResumePosition(ugcCloud.positionMs, targetDurationMs, ugcCloud.finished)) {
+          cloudCandidate = {
+            partId: cidMatch ? cidMatch.part.partId : null,
+            partNumber: cidMatch ? cidMatch.index + 1 : null,
+            positionMs: ugcCloud.positionMs,
+            source: 'cloud-ugc',
+          }
+        }
+      }
+    }
+
+    if (cloudCandidate) {
+      if (!localEntry || localPosMs <= RESUME_MIN_MS) {
+        return cloudCandidate
+      }
+      const defaultPartId = parts[0]?.partId ?? null
+      const effectiveLocalPartId = localMatch?.part.partId ?? defaultPartId
+      const effectiveCloudPartId = cloudCandidate.partId ?? defaultPartId
+      const cloudPartDiffers = Boolean(
+        cloudCandidate.partId &&
+        effectiveLocalPartId &&
+        effectiveCloudPartId !== effectiveLocalPartId,
+      )
+      if (
+        !localIsFresh &&
+        (cloudPartDiffers || cloudCandidate.positionMs > localPosMs + CLOUD_LEAD_THRESHOLD_MS)
+      ) {
+        return cloudCandidate
+      }
+    }
+
+    if (localValid && localEntry) {
+      return {
+        partId: localMatch ? localMatch.part.partId : null,
+        partNumber: localMatch ? localMatch.index + 1 : null,
+        positionMs: localEntry.positionMs,
+        source: 'local',
+      }
+    }
+
+    return null
+  }
+
   async function load() {
     const intent = ++loadIntent
     const id = toValue(videoId)
@@ -304,6 +625,10 @@ export function useVideoDetailPage(
     playErrorRetryable.value = true
     loadErrorKind.value = 'network'
     message.value = ''
+    cancelCloudProgressRequest()
+    clearResumeToast()
+    cloudProgress.value = null
+    cloudProgressVideoId.value = null
     detail.value = null
     status.value = 'loading'
     tagsIntent++
@@ -321,6 +646,9 @@ export function useVideoDetailPage(
       if (disposed || intent !== loadIntent || id !== toValue(videoId)) return
       detail.value = result
       status.value = 'ready'
+      if (!result.pgc) {
+        void ensureCloudProgress(result)
+      }
       const requestedPartId = toValue(preferredPartId) ?? undefined
       const initialPartId =
         playerStore.session?.videoId === id
@@ -361,6 +689,7 @@ export function useVideoDetailPage(
     playPending.value = partId
     playError.value = false
     message.value = ''
+    clearResumeToast()
     try {
       const session = await services.playback.create({ videoId: id, partId }, detail.value ?? undefined)
       if (disposed || intent !== playIntent || id !== toValue(videoId) || playerStore.liveActive) return
@@ -440,26 +769,53 @@ export function useVideoDetailPage(
     } else {
       let targetPartId = part.partId
       let targetStartMs = startMs
+      let cloudToastText = ''
       if (targetStartMs === null && !hasExplicitPart && settingsStore.settings.resumePlayback) {
         const intentSnapshot = playIntent
-        if (!historyStore.loaded) {
-          await hydrateHistoryIfNeeded()
-          if (disposed || id !== toValue(videoId) || playIntent !== intentSnapshot) return
+        const currentDetail = detail.value
+        const hasValidHint = Boolean(resolveHintCandidate(id, currentDetail))
+        if (!hasValidHint) {
+          const tasks: Array<Promise<unknown>> = []
+          if (!historyStore.loaded) {
+            tasks.push(hydrateHistoryIfNeeded())
+          }
+          if (currentDetail && !currentDetail.pgc) {
+            tasks.push(ensureCloudProgress(currentDetail))
+          }
+          if (tasks.length > 0) {
+            await Promise.all(tasks)
+            if (disposed || id !== toValue(videoId) || playIntent !== intentSnapshot) return
+          }
         }
-        const progress = historyStore.getProgress(id)
-        if (progress && progress.positionMs > 5_000) {
-          const totalDurationMs = detail.value?.durationMs || 0
-          const nearEnd = totalDurationMs > 15_000 && progress.positionMs >= totalDurationMs - 5_000
-          if (!nearEnd) {
-            if (progress.partId && parts.some((candidate) => candidate.partId === progress.partId)) {
-              targetPartId = progress.partId
-            }
-            targetStartMs = progress.positionMs
-            dismissedResumeVideoId.value = id
+        const activeCloud = cloudProgressVideoId.value === id ? cloudProgress.value : null
+        const candidate = resolveResumeCandidate(id, detail.value, activeCloud)
+        if (candidate) {
+          if (
+            candidate.partId &&
+            parts.some((candidatePart) => candidatePart.partId === candidate.partId)
+          ) {
+            targetPartId = candidate.partId
+          }
+          targetStartMs = candidate.positionMs
+          dismissedResumeVideoId.value = id
+          if (candidate.source === 'hint') {
+            clearMatchedCloudResumeHint(id, detail.value)
+          }
+          if (candidate.source !== 'local') {
+            cloudToastText = formatCloudResumeToast(candidate, parts, part.partId)
           }
         }
       }
       await play(targetPartId, targetStartMs)
+      if (
+        cloudToastText &&
+        !disposed &&
+        id === toValue(videoId) &&
+        playbackStarted.value &&
+        !playError.value
+      ) {
+        flashResumeToast(cloudToastText)
+      }
     }
     if (hasDeepLink && !disposed && id === toValue(videoId)) {
       deepLink?.onDeepLinkConsumed?.()
@@ -556,10 +912,27 @@ export function useVideoDetailPage(
 
   async function resumeFromHistory() {
     const id = toValue(videoId)
-    const progress = historyStore.getProgress(id)
+    const activeCloud = cloudProgressVideoId.value === id ? cloudProgress.value : null
+    const candidate = resolveResumeCandidate(id, detail.value, activeCloud)
     dismissedResumeVideoId.value = id
-    if (!progress || progress.positionMs <= 0) return
-    await seekTo(progress.positionMs)
+    if (candidate?.source === 'hint') {
+      clearMatchedCloudResumeHint(id, detail.value)
+    }
+    if (!candidate || candidate.positionMs <= 0) return
+    const parts = detail.value?.parts ?? []
+    const currentPartId =
+      playerStore.session?.videoId === id
+        ? playerStore.session.partId
+        : (playPending.value || parts[0]?.partId || '')
+    if (
+      candidate.partId &&
+      candidate.partId !== currentPartId &&
+      parts.some((part) => part.partId === candidate.partId)
+    ) {
+      await play(candidate.partId, candidate.positionMs)
+      return
+    }
+    await seekTo(candidate.positionMs)
   }
 
   function dismissResume() {
@@ -592,22 +965,32 @@ export function useVideoDetailPage(
   return {
     vm: computed(() => {
       const id = toValue(videoId)
-      const progress = historyStore.getProgress(id)
-      const hasDeepLinkStart = resolveRequestedStartMs() !== null || deepLinkOverriddenVideoId.value === id
-      const resumePositionMs =
-        settingsStore.showResumePrompt &&
-        !hasDeepLinkStart &&
-        progress &&
-        progress.positionMs > 5_000 &&
-        dismissedResumeVideoId.value !== id
-          ? progress.positionMs
-          : null
       const parts: VideoPartModel[] = detail.value?.parts ?? []
       const preferredPart = resolveTargetPart(parts)
       const activePartId =
         playerStore.session?.videoId === id
           ? playerStore.session.partId
           : (playPending.value || preferredPart?.partId || parts[0]?.partId || '')
+      const activeCloud = cloudProgressVideoId.value === id ? cloudProgress.value : null
+      const hasDeepLinkStart =
+        hasExplicitPartRequest(parts) ||
+        resolveRequestedStartMs() !== null ||
+        deepLinkOverriddenVideoId.value === id
+      const resumeCandidate =
+        settingsStore.showResumePrompt &&
+        !hasDeepLinkStart &&
+        dismissedResumeVideoId.value !== id
+          ? resolveResumeCandidate(id, detail.value, activeCloud)
+          : null
+      const resumePositionMs = resumeCandidate ? resumeCandidate.positionMs : null
+      const resumeLabel = resumeCandidate
+        ? parts.length > 1 &&
+          resumeCandidate.partNumber !== null &&
+          resumeCandidate.partId !== null &&
+          resumeCandidate.partId !== activePartId
+          ? `P${resumeCandidate.partNumber} ${formatTimestamp(resumeCandidate.positionMs)}`
+          : formatTimestamp(resumeCandidate.positionMs)
+        : ''
 
       return {
         status: status.value,
@@ -638,7 +1021,8 @@ export function useVideoDetailPage(
         tags: tags.value,
         nextRelated: related.value[0] ?? null,
         resumePositionMs,
-        resumeLabel: resumePositionMs !== null ? formatTimestamp(resumePositionMs) : '',
+        resumeLabel,
+        resumeToast: resumeToast.value,
         activePartId,
       }
     }),
@@ -791,4 +1175,59 @@ function formatTimestamp(ms: number): string {
     return `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
   }
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`
+}
+
+function isValidResumePosition(
+  positionMs: number | null | undefined,
+  durationMs: number,
+  finished = false,
+): positionMs is number {
+  if (finished) return false
+  if (typeof positionMs !== 'number' || !Number.isFinite(positionMs) || positionMs < RESUME_MIN_MS) {
+    return false
+  }
+  if (durationMs > 0 && positionMs >= durationMs - RESUME_END_MARGIN_MS) {
+    return false
+  }
+  return true
+}
+
+function findPartById(
+  parts: VideoPartModel[],
+  partId: string | null | undefined,
+): { part: VideoPartModel; index: number } | null {
+  const normalized = partId?.trim() ?? ''
+  if (!normalized) return null
+  const index = parts.findIndex((candidate) => candidate.partId === normalized)
+  if (index < 0) return null
+  return { part: parts[index]!, index }
+}
+
+function findPartByCid(
+  parts: VideoPartModel[],
+  cid: number | null | undefined,
+): { part: VideoPartModel; index: number } | null {
+  if (typeof cid !== 'number' || !Number.isFinite(cid) || cid <= 0) return null
+  const cidStr = String(Math.floor(cid))
+  const index = parts.findIndex((candidate) => candidate.partId === cidStr)
+  if (index < 0) return null
+  return { part: parts[index]!, index }
+}
+
+function formatCloudResumeToast(
+  candidate: ResolvedResumeCandidate,
+  parts: VideoPartModel[],
+  defaultPartId: string,
+): string {
+  const timeLabel = formatTimestamp(candidate.positionMs)
+  if (
+    parts.length > 1 &&
+    candidate.partNumber !== null &&
+    candidate.partNumber >= 1 &&
+    candidate.partId &&
+    candidate.partId !== defaultPartId
+  ) {
+    return `已续播至 P${candidate.partNumber} ${timeLabel}`
+  }
+  return `已续播至 ${timeLabel}`
 }

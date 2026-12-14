@@ -1,5 +1,5 @@
 import type { DynamicFeedItem, SpaceCollectionKind } from '@/types/dynamic'
-import type { SpaceRelationTab, SpaceRelationUser, SpaceVideoOrder } from '@/types/space'
+import type { RelationTag, SpaceRelationTab, SpaceRelationUser, SpaceVideoOrder } from '@/types/space'
 
 export type SpaceTab = 'videos' | 'collections' | 'favorites' | 'dynamics'
 export type SpaceRelationStatus = 'idle' | 'loading' | 'ready' | 'empty' | 'error'
@@ -96,6 +96,24 @@ export interface SpaceRelationBucketView {
   loaded: boolean
 }
 
+export type FollowGroupDialogMode = 'assign' | 'manage'
+
+export interface FollowGroupDialogState {
+  open: boolean
+  mode: FollowGroupDialogMode
+  targetMid: string | null
+  targetName: string
+  loading: boolean
+  saving: boolean
+  creating: boolean
+  mutatingTagId: number | null
+  error: string
+  selectedTagIds: number[]
+  deleteTarget: RelationTag | null
+  deleting: boolean
+  deleteError: string
+}
+
 export interface SpaceRelationsViewModel {
   open: boolean
   activeTab: SpaceRelationTab
@@ -111,11 +129,17 @@ export interface SpaceRelationsViewModel {
   togglingMids: ReadonlySet<string>
   feedback: string
   feedbackRequiresLogin: boolean
+  tags?: RelationTag[]
+  tagsLoading?: boolean
+  tagsLoaded?: boolean
+  tagsError?: string | null
+  activeTagId?: number | null
 }
 
 export interface SpacePageViewModel {
   mid: string
   isSelf: boolean
+  isAuthenticated?: boolean
   activeTab: SpaceTab
   profileStatus: 'loading' | 'ready' | 'error'
   profile: SpaceProfileView | null
