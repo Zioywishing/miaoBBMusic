@@ -71,7 +71,21 @@ function applyRouteQuery(): boolean {
   const key = `${rawParent}:${rawSub}`
   if (key === lastAppliedQueryKey) return true
   lastAppliedQueryKey = key
-  void actions.applyAreaSelection(rawParent, rawSub)
+  void actions.applyAreaSelection(rawParent, rawSub).then(() => {
+    if (route.path !== '/live') return
+    const currentArea = parsePositiveInt(route.query.area)
+    const currentSub = parsePositiveInt(route.query.subArea)
+    if (
+      currentArea === rawParent
+      && currentSub === rawSub
+      && rawSub > 0
+      && vm.value.activeTab === 'popular'
+      && vm.value.activeAreaId === rawParent
+      && vm.value.activeSubAreaId === 0
+    ) {
+      syncAreaRouteQuery('popular', rawParent, 0)
+    }
+  })
   return true
 }
 
@@ -112,6 +126,20 @@ watch(
   [() => route.path, () => route.query.area, () => route.query.subArea] as const,
   () => {
     applyRouteQuery()
+  },
+)
+
+watch(
+  [() => vm.value.activeTab, () => vm.value.activeAreaId, () => vm.value.activeSubAreaId] as const,
+  ([tab, areaId, subAreaId]) => {
+    if (route.path !== '/live') return
+    if (tab === 'popular' && areaId > 0 && subAreaId === 0) {
+      const routeArea = parsePositiveInt(route.query.area)
+      const routeSub = parsePositiveInt(route.query.subArea)
+      if (routeArea === areaId && routeSub > 0) {
+        syncAreaRouteQuery('popular', areaId, 0)
+      }
+    }
   },
 )
 

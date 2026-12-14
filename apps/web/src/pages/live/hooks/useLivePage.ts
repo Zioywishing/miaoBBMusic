@@ -165,6 +165,14 @@ export function useLivePage(
     return request
   }
 
+  function resolveValidSubAreaId(parentId: number, subId: number): number {
+    if (parentId <= 0 || subId <= 0) return 0
+    if (!areasLoaded.value || areas.value.length === 0) return subId
+    const parent = areas.value.find((area) => area.id === parentId)
+    if (!parent) return 0
+    return parent.subAreas?.some((sub) => sub.id === subId) ? subId : 0
+  }
+
   async function requestFollowed(options: { append?: boolean; refresh?: boolean } = {}) {
     const bucket = followedBucket
     if (authStore.status !== 'authenticated') {
@@ -355,7 +363,7 @@ export function useLivePage(
     async selectSubArea(subAreaId: number) {
       const parentId = activeAreaId.value
       if (parentId <= 0) return
-      const normalized = normalizeAreaId(subAreaId)
+      const normalized = resolveValidSubAreaId(parentId, normalizeAreaId(subAreaId))
       activeTab.value = 'popular'
       const changed = activeSubAreaId.value !== normalized
       activeSubAreaId.value = normalized
@@ -369,21 +377,44 @@ export function useLivePage(
     },
     async applyAreaSelection(parentAreaId: number, subAreaId = 0) {
       const parentId = normalizeAreaId(parentAreaId)
-      const subId = parentId > 0 ? normalizeAreaId(subAreaId) : 0
+      const rawSubId = parentId > 0 ? normalizeAreaId(subAreaId) : 0
+      const initialSubId = resolveValidSubAreaId(parentId, rawSubId)
       activeTab.value = 'popular'
-      const changed = activeAreaId.value !== parentId || activeSubAreaId.value !== subId
+      const changed = activeAreaId.value !== parentId || activeSubAreaId.value !== initialSubId
       activeAreaId.value = parentId
-      activeSubAreaId.value = subId
-      const bucket = getAreaBucket(parentId, subId)
-      const tasks: Promise<void>[] = [ensureAreasLoaded()]
+      activeSubAreaId.value = initialSubId
+
+      const bucket = getAreaBucket(parentId, initialSubId)
+      const areasTask = ensureAreasLoaded()
+      let popularTask: Promise<void> = Promise.resolve()
       if (changed || !bucket.loaded || bucket.status === 'error') {
         if (bucket.loaded && bucket.status !== 'error') {
           popularRequestVersion += 1
         } else {
-          tasks.push(requestPopularArea(parentId, subId))
+          popularTask = requestPopularArea(parentId, initialSubId)
         }
       }
-      await Promise.all(tasks)
+
+      await areasTask
+      if (
+        activeTab.value === 'popular'
+        && activeAreaId.value === parentId
+        && activeSubAreaId.value === initialSubId
+        && initialSubId > 0
+      ) {
+        const validatedSubId = resolveValidSubAreaId(parentId, initialSubId)
+        if (validatedSubId !== initialSubId) {
+          activeSubAreaId.value = validatedSubId
+          const fallbackBucket = getAreaBucket(parentId, validatedSubId)
+          if (fallbackBucket.loaded && fallbackBucket.status !== 'error') {
+            popularRequestVersion += 1
+            return
+          }
+          await requestPopularArea(parentId, validatedSubId)
+          return
+        }
+      }
+      await popularTask
     },
     async refresh() {
       if (activeTab.value === 'followed') {

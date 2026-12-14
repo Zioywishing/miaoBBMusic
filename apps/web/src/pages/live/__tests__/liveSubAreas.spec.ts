@@ -357,4 +357,78 @@ describe('Sprint 25 Pillar 2: Live Plaza official sub-areas & composite LRU buck
 
     wrapper.unmount()
   })
+
+  it('validates mismatched (?area=1&subArea=86) and sub-area-less (?area=13&subArea=86) deep links back to subArea=0, cleans URL, and reloads parent:0 while keeping valid (?area=2&subArea=86) zero-overhead (S25-UX2-01)', async () => {
+    // 1. Cold mount with mismatched subArea (86 belongs to 网游 2, NOT 娱乐 1)
+    const { services: s1 } = await setup()
+    const popularSpy1 = vi.spyOn(s1.live, 'popular')
+    const router1 = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/live', component: LivePage }],
+    })
+    await router1.push('/live?area=1&subArea=86')
+    await router1.isReady()
+
+    const w1 = mount(LivePage, {
+      global: { plugins: [router1], provide: { [SERVICES_KEY as symbol]: s1 } },
+    })
+    await flushPromises()
+
+    expect(router1.currentRoute.value.query).toEqual({ area: '1' })
+    expect(popularSpy1).toHaveBeenLastCalledWith({ page: 1, parentAreaId: 1 })
+    expect(w1.get('[data-testid="live-area-pill"][data-area-id="1"]').classes()).toContain('is-active')
+    expect(w1.get('[data-testid="live-sub-area-pill"][data-sub-area-id="0"]').classes()).toContain('is-active')
+
+    // Warm navigation to another mismatch (?area=1&subArea=329) after areas are cached:
+    // MUST immediately normalize to subArea=0 without even firing a bogus areaId=329 RPC
+    popularSpy1.mockClear()
+    await router1.push('/live?area=1&subArea=329')
+    await flushPromises()
+    expect(router1.currentRoute.value.query).toEqual({ area: '1' })
+    expect(popularSpy1).not.toHaveBeenCalledWith(expect.objectContaining({ areaId: 329 }))
+    w1.unmount()
+
+    // 2. Cold mount on parent area with NO subAreas (赛事 13 + bogus subArea=86)
+    setActivePinia(createPinia())
+    const { services: s2 } = await setup()
+    const popularSpy2 = vi.spyOn(s2.live, 'popular')
+    const router2 = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/live', component: LivePage }],
+    })
+    await router2.push('/live?area=13&subArea=86')
+    await router2.isReady()
+
+    const w2 = mount(LivePage, {
+      global: { plugins: [router2], provide: { [SERVICES_KEY as symbol]: s2 } },
+    })
+    await flushPromises()
+
+    expect(router2.currentRoute.value.query).toEqual({ area: '13' })
+    expect(popularSpy2).toHaveBeenLastCalledWith({ page: 1, parentAreaId: 13 })
+    expect(w2.find('[data-testid="live-sub-area-strip"]').exists()).toBe(false)
+    w2.unmount()
+
+    // 3. Valid deep link (?area=2&subArea=86) still preserves URL & makes 0 redundant 2:0 calls
+    setActivePinia(createPinia())
+    const { services: s3 } = await setup()
+    const popularSpy3 = vi.spyOn(s3.live, 'popular')
+    const router3 = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/live', component: LivePage }],
+    })
+    await router3.push('/live?area=2&subArea=86')
+    await router3.isReady()
+
+    const w3 = mount(LivePage, {
+      global: { plugins: [router3], provide: { [SERVICES_KEY as symbol]: s3 } },
+    })
+    await flushPromises()
+
+    expect(router3.currentRoute.value.query).toEqual({ area: '2', subArea: '86' })
+    expect(popularSpy3).toHaveBeenCalledWith({ page: 1, parentAreaId: 2, areaId: 86 })
+    expect(popularSpy3).not.toHaveBeenCalledWith({ page: 1, parentAreaId: 2 })
+    expect(w3.get('[data-testid="live-sub-area-pill"][data-sub-area-id="86"]').classes()).toContain('is-active')
+    w3.unmount()
+  })
 })
