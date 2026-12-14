@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { ArrowRight, ArrowUpRight, Clock, Flame, Link2, RotateCcw, Search, Tv, X } from '@lucide/vue'
 import VideoTile from '@/components/media/VideoTile.vue'
 import { EditorialTabs, UiButton, UiIconButton, UiSkeleton, UiSpinner, UiTextField } from '@/components/ui'
@@ -85,6 +85,55 @@ const activeStatus = computed(() => {
 })
 
 const isIdle = computed(() => activeStatus.value === 'idle')
+const PUBTIME_FADE_GUARD_PX = 24
+const pubtimeRailRef = ref<HTMLElement | null>(null)
+
+function scrollActivePubtimeIntoView() {
+  void nextTick(() => {
+    const rail = pubtimeRailRef.value
+    if (!rail) return
+    if (props.model.pubtimeRange === 'all') {
+      if (rail.scrollLeft > 0) {
+        rail.scrollLeft = 0
+      }
+      return
+    }
+    const activePill = rail.querySelector<HTMLElement>('.filter-pill.active')
+    if (!activePill) return
+    const maxScroll = Math.max(0, rail.scrollWidth - rail.clientWidth)
+    if (maxScroll <= 0) return
+
+    const railRect = rail.getBoundingClientRect()
+    const pillRect = activePill.getBoundingClientRect()
+    const hasLayoutRects = pillRect.width > 0 && railRect.width > 0
+    const pillLeft = hasLayoutRects
+      ? pillRect.left - railRect.left + rail.scrollLeft
+      : activePill.offsetLeft
+    const pillWidth = hasLayoutRects ? pillRect.width : activePill.offsetWidth
+    if (pillWidth <= 0) return
+    const pillRight = pillLeft + pillWidth
+
+    // Center active pill horizontally and guarantee >= 24px clearance from the right fade mask
+    // using direct rail.scrollLeft mutation (zero vertical viewport jump).
+    const centeredLeft = pillLeft - (rail.clientWidth - pillWidth) / 2
+    const minLeftForRightFade = pillRight + PUBTIME_FADE_GUARD_PX - rail.clientWidth
+    const desiredLeft = Math.min(pillLeft, Math.max(centeredLeft, minLeftForRightFade))
+    rail.scrollLeft = Math.round(Math.max(0, Math.min(maxScroll, desiredLeft)))
+  })
+}
+
+onMounted(() => {
+  scrollActivePubtimeIntoView()
+})
+
+watch(
+  [() => props.model.pubtimeRange, () => props.model.activeTab, () => isIdle.value] as const,
+  ([, tab, idle]) => {
+    if (!idle && tab === 'video') {
+      scrollActivePubtimeIntoView()
+    }
+  },
+)
 const showDiscovery = computed(() => Boolean(props.model.showSearchDiscovery))
 const showTypeTabs = computed(() => !isIdle.value || props.model.query.trim().length > 0)
 
@@ -364,6 +413,7 @@ function onKeydown(event: KeyboardEvent) {
         <div class="filter-row">
           <span class="filter-label">时间</span>
           <div
+            ref="pubtimeRailRef"
             class="filter-pills pubtime-pills"
             role="group"
             aria-label="发布时间"

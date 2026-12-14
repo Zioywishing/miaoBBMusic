@@ -1096,7 +1096,7 @@ const infinite = useInfiniteScroll({
 }
 
 @media (pointer: coarse) {
-  .cloud-sort-tabs :deep(.editorial-tab) {
+  .cloud-controls-bar .cloud-sort-tabs.editorial-tabs.is-pill :deep(.editorial-tab) {
     min-height: 2.75rem;
   }
 }
@@ -1487,10 +1487,10 @@ const infinite = useInfiniteScroll({
     order: 2;
     align-self: flex-start;
   }
-  .cloud-sort-tabs :deep(.editorial-tabs.is-pill) {
+  .cloud-controls-bar .cloud-sort-tabs.editorial-tabs.is-pill {
     gap: 0.25rem;
   }
-  .cloud-sort-tabs :deep(.editorial-tab) {
+  .cloud-controls-bar .cloud-sort-tabs.editorial-tabs.is-pill :deep(.editorial-tab) {
     min-height: 2.75rem;
     padding: 0 0.65rem;
     font-size: var(--text-meta, 0.8125rem);

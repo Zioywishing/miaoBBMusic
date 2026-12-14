@@ -6,6 +6,7 @@ import { defineComponent, nextTick, provide, ref } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAppBootstrap } from '@/app/bootstrap/useAppBootstrap'
+import liveFollowedDrawerSource from '@/pages/live/components/LiveFollowedDrawer.vue?raw'
 import LiveRoomView from '@/pages/live/components/LiveRoomView.vue'
 import {
   useLiveRoomPage,
@@ -446,5 +447,14 @@ describe('LiveRoom followed streamer quick-switcher drawer (Pillar 2)', () => {
     expect(router.currentRoute.value.fullPath).toBe('/live/7734200')
 
     wrapper.unmount()
+  })
+
+  it('keeps current-playing drawer row at full opacity: 1 even when disabled and adheres to CSS redlines (S24-UI-01 / S24-UX2-01)', () => {
+    expect(liveFollowedDrawerSource).toMatch(
+      /\.followed-live-row\.is-current,\s*\.followed-live-row\.is-current:disabled\s*\{[^}]*opacity:\s*1;/,
+    )
+    expect(liveFollowedDrawerSource).not.toMatch(/:global\(\s*(?::root|html)\b/)
+    expect(liveFollowedDrawerSource).not.toMatch(/backdrop-filter/i)
+    expect(liveFollowedDrawerSource).not.toMatch(/box-sizing|boxSizing/)
   })
 })

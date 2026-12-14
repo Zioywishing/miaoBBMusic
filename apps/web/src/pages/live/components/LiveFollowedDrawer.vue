@@ -375,9 +375,11 @@ const infinite = useInfiniteScroll({
   opacity: 0.8;
 }
 
-.followed-live-row.is-current {
+.followed-live-row.is-current,
+.followed-live-row.is-current:disabled {
   background: var(--surface-2);
   border-color: var(--border-subtle);
+  opacity: 1;
   cursor: default;
 }
 
