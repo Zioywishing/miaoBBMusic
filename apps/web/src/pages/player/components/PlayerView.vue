@@ -2099,8 +2099,8 @@ onBeforeUnmount(() => {
       @pointerdown.stop="reveal"
     >
       <template v-if="showTopHeader">
-        <button class="player-button" aria-label="返回" @click="emit('back')">
-          <ArrowLeft />
+        <button type="button" class="player-button" aria-label="返回" @click="emit('back')">
+          <ArrowLeft aria-hidden="true" />
         </button>
         <span class="top-title">{{ session.title }}</span>
       </template>
@@ -2566,6 +2566,7 @@ onBeforeUnmount(() => {
           ref="panel"
           class="plugin-panel"
           :class="{ 'is-sheet': useBottomSheet, 'is-batch-panel': sidebar === 'download' && isBatchDownload }"
+          :data-scroll-surface="sidebar === 'download' && isBatchDownload ? undefined : 'y'"
           role="dialog"
           :aria-label="title"
           @pointerdown.stop
@@ -3075,7 +3076,7 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <div class="batch-dl-list" role="group" aria-label="选择要缓存的分集" data-testid="batch-dl-list">
+            <div class="batch-dl-list" role="group" aria-label="选择要缓存的分集" data-scroll-surface="y" data-testid="batch-dl-list">
               <button
                 v-for="item in resolvedDownloadCandidates"
                 :key="item.key"
@@ -3635,8 +3636,10 @@ onBeforeUnmount(() => {
 }
 
 .player-button svg {
+  display: block;
   width: 1.125rem;
   height: 1.125rem;
+  flex-shrink: 0;
 }
 
 .danmaku-toggle.is-off {
@@ -4089,7 +4092,7 @@ onBeforeUnmount(() => {
   z-index: 7;
   width: min(22rem, 88%);
   overflow-y: auto;
-  overflow-x: hidden;
+  overflow-x: clip;
   padding: 1rem 1.125rem 1.25rem;
   border-left: 1px solid rgba(255, 255, 255, 0.08);
   background: rgba(22, 23, 28, 0.96);
@@ -4155,7 +4158,7 @@ onBeforeUnmount(() => {
 .plugin-panel.is-batch-panel {
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  overflow: clip;
   max-height: 100%;
   padding: 0.75rem 1rem 0.85rem;
 }
@@ -4230,7 +4233,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md, 12px);
   background: var(--surface-2);
-  overflow: hidden;
+  overflow: clip;
 }
 
 .hub-volume {
@@ -5069,7 +5072,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   flex: 1 1 auto;
   min-height: 0;
-  overflow: hidden;
+  overflow: clip;
   gap: 0.5rem;
   min-width: 0;
 }
@@ -5141,6 +5144,7 @@ onBeforeUnmount(() => {
   min-height: 4.5rem;
   max-height: none;
   overflow-y: auto;
+  overflow-x: clip;
   overscroll-behavior: contain;
   display: grid;
   grid-template-columns: minmax(0, 1fr);

@@ -86,6 +86,7 @@ function onKeydown(event: KeyboardEvent, index: number) {
     }"
     role="tablist"
     :aria-label="ariaLabel || undefined"
+    data-scroll-surface="x"
   >
     <button
       v-for="(item, index) in items"
@@ -112,6 +113,7 @@ function onKeydown(event: KeyboardEvent, index: number) {
   align-items: center;
   min-width: 0;
   overflow-x: auto;
+  overflow-y: clip;
   scrollbar-width: none;
 }
 

@@ -665,7 +665,7 @@ onBeforeUnmount(() => {
 <template>
   <section v-if="showPanel" class="queue-panel" aria-label="合集、分P与播放队列">
     <header v-if="showToggle || effectiveTab !== 'season'" class="panel-header">
-      <div v-if="showToggle" class="editorial-tabs" role="tablist" aria-label="切换章节、合集、分P与播放队列">
+      <div v-if="showToggle" class="editorial-tabs" role="tablist" aria-label="切换章节、合集、分P与播放队列" data-scroll-surface="x">
         <button
           v-if="hasChapters"
           type="button"
@@ -756,7 +756,7 @@ onBeforeUnmount(() => {
       >
         未找到匹配的章节
       </p>
-      <div v-else class="chapters-list" role="list" aria-label="视频章节列表">
+      <div v-else class="chapters-list" role="list" aria-label="视频章节列表" data-scroll-surface="y">
         <div
           v-for="{ chapter, originalIndex } in filteredChapters"
           :key="`${chapter.fromMs}-${originalIndex}`"
@@ -796,6 +796,7 @@ onBeforeUnmount(() => {
         ref="pgcSeasonRailRef"
         class="pgc-season-switcher"
         aria-label="切换系列季数"
+        data-scroll-surface="x"
         data-testid="pgc-season-switcher"
         data-no-pull-refresh="true"
       >
@@ -873,7 +874,7 @@ onBeforeUnmount(() => {
       >
         未找到匹配的分集
       </p>
-      <div v-else ref="seasonListRef" class="season-list" aria-label="合集剧集列表">
+      <div v-else ref="seasonListRef" class="season-list" aria-label="合集剧集列表" data-scroll-surface="y">
         <button
           v-for="{ episode, originalIndex } in filteredSeasonEpisodes"
           :key="`${episode.epId}-${episode.videoId}`"
@@ -931,7 +932,7 @@ onBeforeUnmount(() => {
       >
         未找到匹配的分集
       </p>
-      <div v-else class="parts-list" aria-label="分 P 列表">
+      <div v-else class="parts-list" aria-label="分 P 列表" data-scroll-surface="y">
         <UiButton
           v-for="{ part, originalIndex } in filteredParts"
           :key="part.partId"
@@ -991,7 +992,7 @@ onBeforeUnmount(() => {
 
       <p v-if="modeError" class="mode-error" role="alert">{{ modeError }}</p>
 
-      <ul v-if="hasQueue" ref="queueListRef" class="queue-list">
+      <ul v-if="hasQueue" ref="queueListRef" class="queue-list" data-scroll-surface="y">
         <li
           v-for="(item, index) in queueStore.items"
           :key="`${item.videoId}-${item.partId}-${index}`"
@@ -1106,6 +1107,7 @@ onBeforeUnmount(() => {
   gap: .25rem;
   min-width: 0;
   overflow-x: auto;
+  overflow-y: clip;
   scrollbar-width: none;
 }
 
@@ -1171,6 +1173,7 @@ onBeforeUnmount(() => {
   min-width: 0;
   max-width: 100%;
   overflow-x: auto;
+  overflow-y: clip;
   overscroll-behavior-x: contain;
   scrollbar-width: none;
   padding: 0.1rem 1.5rem 0.55rem 0;
@@ -1197,7 +1200,7 @@ onBeforeUnmount(() => {
   color: var(--ink-secondary);
   font-size: 0.78rem;
   font-weight: 500;
-  overflow: hidden;
+  overflow: clip;
   cursor: pointer;
   transition:
     background var(--motion-duration) var(--motion-easing),
@@ -1409,6 +1412,7 @@ onBeforeUnmount(() => {
   gap: .2rem;
   max-height: 20rem;
   overflow-y: auto;
+  overflow-x: clip;
   overscroll-behavior: contain;
   margin: 0;
   padding: 0;

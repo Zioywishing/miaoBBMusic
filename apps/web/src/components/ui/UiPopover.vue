@@ -295,6 +295,7 @@ onBeforeUnmount(() => {
         v-if="open"
         ref="contentRef"
         class="ui-popover-content"
+        data-scroll-surface="y"
         :style="contentStyle"
         @click="close(true)"
       >
@@ -314,6 +315,7 @@ onBeforeUnmount(() => {
   min-width: 9.5rem;
   max-width: calc(100vw - 16px);
   overflow-y: auto;
+  overflow-x: clip;
   overscroll-behavior: contain;
   padding: 0.25rem;
   border: 1px solid var(--border-strong);

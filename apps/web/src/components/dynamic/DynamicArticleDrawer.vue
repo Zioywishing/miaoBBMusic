@@ -381,6 +381,7 @@ onBeforeUnmount(() => {
             <pre
               v-else-if="block.kind === 'code'"
               class="article-code"
+              data-scroll-surface="x"
               data-testid="article-block-code"
             ><code :data-lang="block.lang || undefined">{{ block.content }}</code></pre>
 
@@ -528,7 +529,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--border-subtle);
   background: var(--surface-2);
   color: var(--muted);
-  overflow: hidden;
+  overflow: clip;
   flex-shrink: 0;
 }
 
@@ -638,7 +639,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--border-inner);
   border-radius: var(--radius-sm, 10px);
   background: var(--surface-2);
-  overflow: hidden;
+  overflow: clip;
   cursor: zoom-in;
 }
 
@@ -672,6 +673,7 @@ onBeforeUnmount(() => {
   font-size: 0.8rem;
   line-height: 1.55;
   overflow-x: auto;
+  overflow-y: clip;
   max-width: 100%;
 }
 

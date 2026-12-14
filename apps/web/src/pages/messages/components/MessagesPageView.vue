@@ -183,7 +183,7 @@ function emptyLabelFor(kind: MessageKind): string {
 
       <div class="messages-shell" :style="pull.contentStyle.value">
         <div class="messages-tabs-wrap">
-          <div class="messages-tabs" role="tablist" aria-label="消息分类" data-no-pull-refresh>
+          <div class="messages-tabs" role="tablist" aria-label="消息分类" data-scroll-surface="x" data-no-pull-refresh>
             <button
               v-for="tab in MESSAGE_TABS"
               :key="tab.kind"
@@ -548,6 +548,7 @@ function emptyLabelFor(kind: MessageKind): string {
   background: var(--surface-2, var(--soft));
   border: 1px solid var(--border-subtle, var(--line));
   overflow-x: auto;
+  overflow-y: clip;
   scrollbar-width: none;
   white-space: nowrap;
 }

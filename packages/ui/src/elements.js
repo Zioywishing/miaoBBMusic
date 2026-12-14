@@ -89,7 +89,7 @@ class Select extends HTMLElement {
       this.replaceChildren()
       this.button = document.createElement('button'); this.button.type = 'button'; this.button.className = 'ui-select-trigger'; this.button.setAttribute('role', 'combobox'); this.button.setAttribute('aria-haspopup', 'listbox')
       this.label = document.createElement('span'); this.button.append(this.label)
-      this.menu = document.createElement('div'); this.menu.className = 'ui-select-menu'; this.menu.id = `m-select-${++sequence}`; this.menu.setAttribute('role', 'listbox'); this.menu.hidden = true
+      this.menu = document.createElement('div'); this.menu.className = 'ui-select-menu'; this.menu.id = `m-select-${++sequence}`; this.menu.setAttribute('role', 'listbox'); this.menu.setAttribute('data-scroll-surface', 'y'); this.menu.hidden = true
       this.button.setAttribute('aria-controls', this.menu.id)
       this.button.addEventListener('click', () => this.opened ? this.close() : this.open())
       this.button.addEventListener('keydown', event => this.keydown(event))

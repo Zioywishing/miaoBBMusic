@@ -1341,6 +1341,7 @@ onBeforeUnmount(() => {
             :class="{ 'is-above': moreMenuAbove }"
             role="menu"
             aria-label="更多互动操作"
+            data-scroll-surface="y"
             data-testid="interact-more-menu"
             @keydown.esc.stop.prevent="closeMoreMenu(true)"
           >
@@ -1566,7 +1567,7 @@ onBeforeUnmount(() => {
   border: 1px solid var(--border-inner);
   background: var(--surface-2);
   color: var(--muted);
-  overflow: hidden;
+  overflow: clip;
   flex-shrink: 0;
 }
 
@@ -1905,6 +1906,7 @@ onBeforeUnmount(() => {
   max-width: calc(100vw - 16px);
   max-height: min(24rem, calc(100dvh - 24px));
   overflow-y: auto;
+  overflow-x: clip;
   padding: .3rem;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md, 12px);

@@ -440,7 +440,7 @@ function onKeydown(event: KeyboardEvent) {
       <div class="filter-panel" aria-label="视频筛选">
         <div class="filter-row">
           <span class="filter-label">排序</span>
-          <div class="filter-pills" role="group" aria-label="视频排序">
+          <div class="filter-pills" role="group" aria-label="视频排序" data-scroll-surface="x">
             <button
               v-for="item in SORT_OPTIONS"
               :key="item.value"
@@ -454,7 +454,7 @@ function onKeydown(event: KeyboardEvent) {
         </div>
         <div class="filter-row">
           <span class="filter-label">时长</span>
-          <div class="filter-pills" role="group" aria-label="视频时长">
+          <div class="filter-pills" role="group" aria-label="视频时长" data-scroll-surface="x">
             <button
               v-for="item in DURATION_OPTIONS"
               :key="item.value"
@@ -473,6 +473,7 @@ function onKeydown(event: KeyboardEvent) {
             class="filter-pills pubtime-pills"
             role="group"
             aria-label="发布时间"
+            data-scroll-surface="x"
             data-testid="search-pubtime-rail"
             data-no-pull-refresh="true"
           >
@@ -495,6 +496,7 @@ function onKeydown(event: KeyboardEvent) {
             class="filter-pills tid-pills"
             role="group"
             aria-label="视频分区"
+            data-scroll-surface="x"
             data-testid="search-tid-rail"
             data-no-pull-refresh="true"
           >
@@ -654,6 +656,7 @@ function onKeydown(event: KeyboardEvent) {
             class="filter-pills user-filter-pills"
             role="group"
             aria-label="UP 主排序"
+            data-scroll-surface="x"
             data-testid="search-user-order-rail"
             data-no-pull-refresh="true"
           >
@@ -677,6 +680,7 @@ function onKeydown(event: KeyboardEvent) {
             class="filter-pills user-filter-pills"
             role="group"
             aria-label="UP 主身份"
+            data-scroll-surface="x"
             data-testid="search-user-type-rail"
             data-no-pull-refresh="true"
           >
@@ -1096,7 +1100,7 @@ function onKeydown(event: KeyboardEvent) {
 }
 .filter-row { display: flex; align-items: center; gap: .65rem; min-width: 0; }
 .filter-label { font-size: .76rem; font-weight: 500; color: var(--muted); flex-shrink: 0; width: 2.25rem; }
-.filter-pills { display: flex; align-items: center; gap: .25rem; flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.filter-pills { display: flex; align-items: center; gap: .25rem; flex: 1; min-width: 0; overflow-x: auto; overflow-y: clip; scrollbar-width: none; }
 .filter-pills::-webkit-scrollbar { display: none; }
 .pubtime-pills,
 .user-filter-pills {

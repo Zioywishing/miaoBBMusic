@@ -242,13 +242,13 @@ function onClose() {
   <Transition name="dialog-motion">
     <UiDialog v-if="open" title="收藏到" @close="onClose">
       <div class="fav-picker">
-      <div class="picker-sections">
+      <div class="picker-sections" data-scroll-surface="y">
         <section class="picker-section" aria-label="本地收藏夹">
           <h3 class="section-heading">
             <Folder class="section-icon" aria-hidden="true" />
             <span>本地收藏夹</span>
           </h3>
-          <div v-if="favoriteFolders.length" class="folder-list">
+          <div v-if="favoriteFolders.length" class="folder-list" data-scroll-surface="y">
             <label
               v-for="folder in favoriteFolders"
               :key="folder.nodeId"
@@ -291,7 +291,7 @@ function onClose() {
             </div>
           </div>
 
-          <div v-else-if="cloudFolders.length" class="folder-list">
+          <div v-else-if="cloudFolders.length" class="folder-list" data-scroll-surface="y">
             <label
               v-for="folder in cloudFolders"
               :key="folder.id"
@@ -342,6 +342,7 @@ function onClose() {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: clip;
   overscroll-behavior: contain;
   display: grid;
   gap: 1rem;
@@ -380,6 +381,7 @@ function onClose() {
   gap: .2rem;
   max-height: min(11rem, 26dvh);
   overflow-y: auto;
+  overflow-x: clip;
   overscroll-behavior: contain;
 }
 

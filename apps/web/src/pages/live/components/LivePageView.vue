@@ -198,6 +198,7 @@ function onSubAreaSelect(subAreaId: number) {
           class="live-area-rail"
           role="tablist"
           aria-label="直播分区"
+          data-scroll-surface="x"
           data-testid="live-area-rail"
           data-no-pull-refresh="true"
         >
@@ -223,6 +224,7 @@ function onSubAreaSelect(subAreaId: number) {
           class="live-sub-area-strip"
           role="tablist"
           aria-label="细分直播分区"
+          data-scroll-surface="x"
           data-testid="live-sub-area-strip"
           data-no-pull-refresh="true"
         >
@@ -431,6 +433,7 @@ function onSubAreaSelect(subAreaId: number) {
   height: 2.25rem;
   padding-right: 2rem;
   overflow-x: auto;
+  overflow-y: clip;
   overscroll-behavior-x: contain;
   scrollbar-width: none;
   white-space: nowrap;
@@ -493,6 +496,7 @@ function onSubAreaSelect(subAreaId: number) {
   min-height: 2rem;
   padding-right: 1.75rem;
   overflow-x: auto;
+  overflow-y: clip;
   overscroll-behavior-x: contain;
   scrollbar-width: none;
   white-space: nowrap;

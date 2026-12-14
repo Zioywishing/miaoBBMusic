@@ -152,7 +152,7 @@ onBeforeUnmount(unbindReclick)
 
       <div class="following-content" :class="{ 'is-video-grid': isVideoGrid }" :style="pull.contentStyle.value">
         <header v-if="model.ups.length || liveUsers.length" class="following-header">
-          <div class="up-strip" data-no-pull-refresh="true">
+          <div class="up-strip" data-scroll-surface="x" data-no-pull-refresh="true">
             <div
               v-if="liveUsers.length"
               class="up-live-group"
@@ -365,6 +365,7 @@ onBeforeUnmount(unbindReclick)
   min-width: 0;
   max-width: 100%;
   overflow-x: auto;
+  overflow-y: clip;
   overscroll-behavior-x: contain;
   scrollbar-width: none;
   padding: .35rem .25rem;

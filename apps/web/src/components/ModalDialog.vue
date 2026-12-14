@@ -293,7 +293,7 @@ onBeforeUnmount(() => {
         <h2>{{ title }}</h2>
         <UiIconButton aria-label="关闭" @click="emit('close')"><X /></UiIconButton>
       </header>
-      <div ref="bodyRef" class="modal-body">
+      <div ref="bodyRef" class="modal-body" data-scroll-surface="y">
         <slot />
       </div>
     </div>
@@ -305,7 +305,7 @@ dialog.modal {
   max-height: 85dvh;
   margin: auto;
   padding: 0;
-  overflow: hidden;
+  overflow: clip;
   color: var(--ink);
   background: var(--surface-3);
   border: 1px solid var(--border-strong);
@@ -327,7 +327,7 @@ dialog.modal::backdrop {
   flex-direction: column;
   flex: 1 1 auto;
   min-height: 0;
-  overflow: hidden;
+  overflow: clip;
   padding: 0;
 }
 
@@ -368,13 +368,14 @@ header button {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: clip;
   overscroll-behavior: contain;
   padding: 0 1.5rem 1.5rem;
 }
 
 dialog.modal.command-dialog .modal-body {
   padding: 0;
-  overflow: hidden;
+  overflow: clip;
 }
 
 @media (max-width: 600px) {

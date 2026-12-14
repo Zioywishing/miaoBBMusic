@@ -214,6 +214,7 @@ function onTileOpen(item: CloudHistoryVideoView) {
             class="filter-tabs"
             role="tablist"
             aria-label="云端历史类型筛选"
+            data-scroll-surface="x"
             data-no-pull-refresh
             data-testid="cloud-history-filter-tabs"
           >
@@ -749,6 +750,7 @@ function onTileOpen(item: CloudHistoryVideoView) {
   min-width: 0;
   max-width: 100%;
   overflow-x: auto;
+  overflow-y: clip;
   scrollbar-width: none;
 }
 
