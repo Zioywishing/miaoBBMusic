@@ -9,19 +9,38 @@ uniform float4 wave0;   // (origin_x, origin_y, birth_time, amplitude)
 uniform float4 wave1;
 uniform float4 wave2;
 uniform float4 wave3;
+uniform float4 wave4;
+uniform float4 wave5;
+uniform float4 wave6;
+uniform float4 wave7;
+uniform float4 wave8;
+uniform float4 wave9;
+uniform float4 wave10;
+uniform float4 wave11;
+uniform float4 wave12;
+uniform float4 wave13;
+uniform float4 wave14;
+uniform float4 wave15;
+uniform float4 wave16;
+uniform float4 wave17;
+uniform float4 wave18;
+uniform float4 wave19;
 
-// Dispersive cylindrical wave packet for real-time multi-tap superposition.
+const float WAVE_LIFE = 3.2;
+
+// Dispersive cylindrical wave packet with smooth natural extinction (zero abrupt cut-off).
 float3 wavePacket(float2 xy, float scale, float t, float4 w) {
     float age = t - w.z;
-    if (w.w <= 0.001 || age < 0.0 || age > 4.2) {
+    if (w.w <= 0.001 || age < 0.0 || age >= WAVE_LIFE) {
         return float3(0.0);
     }
     float2 d = (xy - w.xy) / scale;
     float r = length(d);
     float front = r - age * 0.44;
     float spread = 0.075 + age * 0.055;
+    float fade = 1.0 - smoothstep(WAVE_LIFE * 0.72, WAVE_LIFE, age);
     float env = exp(-(front * front) / (spread * spread))
-              * exp(-age * 1.25) * w.w / sqrt(1.0 + 4.5 * r);
+              * exp(-age * 1.25) * fade * w.w / sqrt(1.0 + 4.5 * r);
     float osc = sin(r * 26.0 - age * 15.0);
     float2 dir = d / (r + 0.015);
     return float3(dir * (env * osc * 0.045), env * (0.55 + 0.45 * osc));
@@ -53,13 +72,31 @@ half4 main(float2 xy) {
     float2 uv = xy / max(size, float2(1.0));
     float2 p = (xy - anchor.xy) / scale;
 
-    // Superpose up to 4 concurrent real-time wave packets without cancelling prior waves.
+    // Superpose up to 20 concurrent real-time wave packets; token-bucket pacing guarantees
+    // every packet travels to natural extinction without ever being forcibly cleared.
     float3 wsum = wavePacket(xy, scale, time, wave0)
                 + wavePacket(xy, scale, time, wave1)
                 + wavePacket(xy, scale, time, wave2)
-                + wavePacket(xy, scale, time, wave3);
+                + wavePacket(xy, scale, time, wave3)
+                + wavePacket(xy, scale, time, wave4)
+                + wavePacket(xy, scale, time, wave5)
+                + wavePacket(xy, scale, time, wave6)
+                + wavePacket(xy, scale, time, wave7)
+                + wavePacket(xy, scale, time, wave8)
+                + wavePacket(xy, scale, time, wave9)
+                + wavePacket(xy, scale, time, wave10)
+                + wavePacket(xy, scale, time, wave11)
+                + wavePacket(xy, scale, time, wave12)
+                + wavePacket(xy, scale, time, wave13)
+                + wavePacket(xy, scale, time, wave14)
+                + wavePacket(xy, scale, time, wave15)
+                + wavePacket(xy, scale, time, wave16)
+                + wavePacket(xy, scale, time, wave17)
+                + wavePacket(xy, scale, time, wave18)
+                + wavePacket(xy, scale, time, wave19);
 
-    float2 q = p + wsum.xy;
+    float wlen = length(wsum.xy);
+    float2 q = p + wsum.xy / (1.0 + wlen * 4.5);
 
     // Live pointer potential well: touching or dragging subtly warps the contours in real time.
     float2 ft = (xy - pointer.xy) / scale;
@@ -124,7 +161,7 @@ half4 main(float2 xy) {
     light += mix(silkTint, float3(1.0), 0.35) * (isoHairline * 0.24);
 
     // Wave superposition & live finger touch subtly illuminate local contours in warm pearl.
-    float waveBoost = max(wsum.z, 0.0);
+    float waveBoost = 1.0 - exp(-max(wsum.z, 0.0) * 1.1);
     light += float3(0.96, 0.94, 0.90) * waveBoost * (0.14 + 0.46 * isoHairline + 0.35 * primaryHalo);
     light += float3(0.92, 0.94, 0.98) * touchField * (0.09 + 0.22 * isoHairline);
 

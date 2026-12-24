@@ -390,3 +390,92 @@ fn os_cancel_on_button_never_clicks_or_spawns_wave_and_clears_touch_glow() {
     );
     driver.on_close_requested();
 }
+
+#[cfg(feature = "motion")]
+#[test]
+fn rapid_taps_never_evict_live_waves_and_waves_fade_naturally() {
+    let vp = ViewportId(0);
+    let metrics = ViewMetrics::new([400, 600], 1.0);
+
+    let mut host_a = HeadlessHost::new(vp, metrics, 2).unwrap();
+    let mut drv_a = HostDriver::new(vp, App::default());
+    drv_a
+        .attach_view(host_a.view_token(), metrics, &PlatformSettings::default())
+        .unwrap();
+
+    let mut host_b = HeadlessHost::new(vp, metrics, 2).unwrap();
+    let mut drv_b = HostDriver::new(vp, App::default());
+    drv_b
+        .attach_view(host_b.view_token(), metrics, &PlatformSettings::default())
+        .unwrap();
+
+    let bg = drv_a.background();
+    let step_both = |a: &mut HostDriver<App>, b: &mut HostDriver<App>, n: usize, dt: f32| {
+        for _ in 0..n {
+            a.step_frame(dt).unwrap();
+            b.step_frame(dt).unwrap();
+        }
+    };
+    let tap = |drv: &mut HostDriver<App>, ns: u64, id: u64, x: f64, y: f64| {
+        drv.push_pointer_data(PointerData::new(
+            ns,
+            1,
+            id,
+            PointerKind::Touch,
+            PointerPhase::Down,
+            [x, y],
+            1,
+        ))
+        .unwrap();
+        drv.push_pointer_data(PointerData::new(
+            ns + 15_000_000,
+            1,
+            id,
+            PointerKind::Touch,
+            PointerPhase::Up,
+            [x, y],
+            0,
+        ))
+        .unwrap();
+    };
+
+    step_both(&mut drv_a, &mut drv_b, 2, 1.0 / 60.0);
+
+    // Tap 1 differs in origin (left vs right edge of button); Taps 2..6 are identical rapid taps
+    // spaced by 200ms (total 6 taps > legacy 4-slot cap).
+    tap(&mut drv_a, 40_000_000, 1, 128.0, 389.0);
+    tap(&mut drv_b, 40_000_000, 1, 268.0, 389.0);
+    for i in 1..6u64 {
+        step_both(&mut drv_a, &mut drv_b, 12, 1.0 / 60.0); // 0.20s
+        let ns = 40_000_000 + i * 200_000_000;
+        tap(&mut drv_a, ns, i + 1, 268.0, 389.0);
+        tap(&mut drv_b, ns, i + 1, 268.0, 389.0);
+    }
+
+    // 0.10s after Tap 6 -> Tap 1 is ~1.10s old and must STILL be alive (never evicted by Taps 5/6).
+    step_both(&mut drv_a, &mut drv_b, 6, 1.0 / 60.0);
+    host_a.draw_frame(drv_a.engine_mut(), bg).unwrap();
+    host_b.draw_frame(drv_b.engine_mut(), bg).unwrap();
+    let mid_a = host_a.read_presented_rgba().unwrap();
+    let mid_b = host_b.read_presented_rgba().unwrap();
+    let live_diff = region_diff_energy(&mid_a, &mid_b, 400, 10, 160, 120, 320);
+    assert!(
+        live_diff > 1500,
+        "Tap 1 wave must stay alive after 6 rapid taps without being evicted (live_diff={live_diff})"
+    );
+
+    // Advance 3.8s (> 3.2s WAVE_LIFE) so every wave packet naturally dissipates to exact 0.0.
+    step_both(&mut drv_a, &mut drv_b, 38, 0.1);
+    host_a.draw_frame(drv_a.engine_mut(), bg).unwrap();
+    host_b.draw_frame(drv_b.engine_mut(), bg).unwrap();
+    let end_a = host_a.read_presented_rgba().unwrap();
+    let end_b = host_b.read_presented_rgba().unwrap();
+    let faded_diff = region_diff_energy(&end_a, &end_b, 400, 10, 160, 120, 320);
+    assert_eq!(
+        faded_diff, 0,
+        "All waves must naturally dissipate to zero after WAVE_LIFE (faded_diff={faded_diff})"
+    );
+
+    drv_a.on_close_requested();
+    drv_b.on_close_requested();
+}

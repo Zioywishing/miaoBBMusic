@@ -106,6 +106,13 @@ export const SHADOW_PAD = glass?.GLASS_SHADOW_PAD ?? 24;
 const LENS_CX = 144;
 const LENS_CY = 38;
 const LENS_DIAM = 54;
+// 20 concurrent slots + token-bucket pacing (4-tap instant burst, 5 waves/s steady) over a 3.2s
+// natural lifetime guarantees max 4 + 3.2 * 5 = 20 live waves in any window, so no wave is ever cut off.
+const WAVE_COUNT = 20;
+const WAVE_LIFE = 3.2;
+const WAVE_BURST = 4;
+const WAVE_REFILL_RATE = (WAVE_COUNT - WAVE_BURST) / WAVE_LIFE;
+const WAVE_MIN_GAP = 0.06;
 const envelope: Vec4 = [-4, -4, BTN_W + 4, BTN_H + 4];
 const transformEnvelope: Vec4 = [-28, -24, BTN_W + 28, BTN_H + 24];
 const shadowRect: Vec4 = [-SHADOW_PAD, -SHADOW_PAD, BTN_W + SHADOW_PAD, BTN_H + SHADOW_PAD];
@@ -157,12 +164,13 @@ export function optics(
   const pointer = createSlot(scope, SlotKind.Vec4, [anchorPos[0], anchorPos[1], 0.25, 0]);
   const touchGlow = createSlot(scope, SlotKind.Scalar, 0);
   const elasticEnergy = createSlot(scope, SlotKind.Scalar, 0);
-  const waveSlots = [
+  const waveSlots = Array.from({ length: WAVE_COUNT }, () =>
     createSlot(scope, SlotKind.Vec4, [0, 0, -10, 0]),
-    createSlot(scope, SlotKind.Vec4, [0, 0, -10, 0]),
-    createSlot(scope, SlotKind.Vec4, [0, 0, -10, 0]),
-    createSlot(scope, SlotKind.Vec4, [0, 0, -10, 0]),
-  ] as const;
+  );
+  const waveBirths = Array<number>(WAVE_COUNT).fill(-10);
+  let waveTokens = WAVE_BURST;
+  let waveTokenTime = 0;
+  let lastWaveTime = -10;
   let nextWave = 0;
 
   // Channel 1 (Native Slot Output): stream viewport pointer [x, y, velGain, contact] at 120Hz in Rust.
@@ -181,20 +189,23 @@ export function optics(
   const pointerLight = createSlot(scope, SlotKind.Vec4, [52, 8, 0.55, 0]);
   const viewportMeta = createSlot(scope, SlotKind.Vec4, [0, 0, dpr, 0]);
 
+  const skyUniforms: Record<string, { builtin: 'selfSize' } | Scalar | Vector> = {
+    size: { builtin: 'selfSize' },
+    time: time.handle,
+    anchor: anchor.handle,
+    pointer: pointer.handle,
+    touchGlow: touchGlow.handle,
+    elasticEnergy: elasticEnergy.handle,
+  };
+  for (let i = 0; i < WAVE_COUNT; i++) {
+    const slot = waveSlots[i];
+    if (slot) {
+      skyUniforms[`wave${i}`] = slot.handle;
+    }
+  }
   const sky = createShaderPaint(scope, {
     effect: createRuntimeShader(scope, waves).handle,
-    uniforms: {
-      size: { builtin: 'selfSize' },
-      time: time.handle,
-      anchor: anchor.handle,
-      pointer: pointer.handle,
-      touchGlow: touchGlow.handle,
-      elasticEnergy: elasticEnergy.handle,
-      wave0: waveSlots[0].handle,
-      wave1: waveSlots[1].handle,
-      wave2: waveSlots[2].handle,
-      wave3: waveSlots[3].handle,
-    },
+    uniforms: skyUniforms,
   });
   const background: VisualSpec = { content: [{ op: 'shape', paint: sky.handle }] };
 
@@ -361,9 +372,14 @@ export function optics(
     scope.onCleanup(() => motion.destroySpring(touchSpring));
 
     const clearWaves = () => {
-      for (const slot of waveSlots) {
-        slot.set([0, 0, -10, 0]);
+      for (let i = 0; i < WAVE_COUNT; i++) {
+        waveSlots[i]?.set([0, 0, -10, 0]);
+        waveBirths[i] = -10;
       }
+      waveTokens = WAVE_BURST;
+      waveTokenTime = time.get();
+      lastWaveTime = -10;
+      nextWave = 0;
     };
 
     reduceMotion = (reduce: boolean) => {
@@ -422,9 +438,27 @@ export function optics(
       motion.impulseElastic(elastic, 0.72, -2.15, tx * 4, 14 + ty * 3);
       motion.impulseLens(droplet, tx * 8, ty * 6, 70, -82);
       motion.impulseSpring(liftSpring, 2.8);
-      // Append into 4-wave superposition ring buffer at exact pointer (or a11y center) coordinates.
-      waveSlots[nextWave]?.set([origin[0], origin[1], time.get(), 1]);
-      nextWave = (nextWave + 1) % waveSlots.length;
+      // Spawn a new wave packet using burst-capable token-bucket pacing; only claim slots whose
+      // previous wave has naturally dissipated to zero (never overwrite a live wave).
+      const now = time.get();
+      if (now < waveTokenTime) {
+        waveTokenTime = now;
+      }
+      waveTokens = Math.min(WAVE_BURST, waveTokens + (now - waveTokenTime) * WAVE_REFILL_RATE);
+      waveTokenTime = now;
+      if (now - lastWaveTime >= WAVE_MIN_GAP && waveTokens >= 1) {
+        for (let offset = 0; offset < WAVE_COUNT; offset++) {
+          const idx = (nextWave + offset) % WAVE_COUNT;
+          if (now - (waveBirths[idx] ?? -10) >= WAVE_LIFE) {
+            waveSlots[idx]?.set([origin[0], origin[1], now, 1]);
+            waveBirths[idx] = now;
+            waveTokens -= 1;
+            lastWaveTime = now;
+            nextWave = (idx + 1) % WAVE_COUNT;
+            break;
+          }
+        }
+      }
     };
   }
 
