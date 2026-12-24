@@ -1,4 +1,4 @@
 [submodule "lim"]
 	path = lim
 	url = ./
-	branch = main
+	branch = dist/ts-signals

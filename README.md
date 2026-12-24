@@ -47,9 +47,9 @@ just dev
 
 | 选择 | 能力 |
 | --- | --- |
-| 基础装配 | UI 内核、宿主、QuickJS 绑定、文本、滚动、手势、输入路由和无障碍树 |
-| 默认启用的脚本适配器 | `motion`、`video`、`text-input`、`liquid-glass`、`clipboard`、`haptics` |
-| 默认可用的 Rust 依赖 | `image`、`router`、`fetch`。当前版本没有对应的脚本适配器 |
+| 基础装配 | UI 内核、宿主（唤醒/GPU 作用域/窗口与 Insets/返回键）、QuickJS 绑定、文本、滚动、手势、输入路由和无障碍树 |
+| 默认启用的脚本适配器 | `motion`、`codecs`、`text-input`、`liquid-glass`、`clipboard`、`haptics`、`image`、`router`、`fetch`、`timer`、`storage`、`fs` |
+| 单语言物理隔离 | `lim/` 子模块固定指向 `dist/ts-signals`，物理上不包含任何 Luau/`mlua` 文件或依赖 |
 
 平台能力取决于后端。Android 与 Web 启动壳接入渲染、尺寸变化、动态效果偏好和指针输入。接入原生输入法、系统剪贴板、读屏或视频解码时，还要在目标平台配置相应桥接和资源生命周期。
 

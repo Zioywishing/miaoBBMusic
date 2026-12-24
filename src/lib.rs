@@ -7,23 +7,83 @@ use lim_app_interaction::{
 };
 #[cfg(feature = "clipboard")]
 use lim_clipboard::ClipboardBackend;
+#[cfg(feature = "codecs")]
+use lim_codecs_rquickjs::CodecsAdapterStore;
+#[cfg(feature = "fetch")]
+use lim_fetch_rquickjs::{FetchAdapterStore, FetchDrainBudget};
+#[cfg(feature = "fs")]
+use lim_fs_rquickjs::FsAdapterStore;
 use lim_host::{
-    EventResult, FrameTiming, HostApp, HostCursor, HostError, HostEvent, HostImeCommand, HostIo,
-    HostTextMenuCommand, PlatformSettings, ViewMetrics, ViewToken,
+    EventResult, FrameTiming, GpuImportContext, HostApp, HostCursor, HostError, HostEvent,
+    HostImeCommand, HostIo, HostScheduleHint, HostTextMenuCommand, HostWakeup, HostWindowCommand,
+    PlatformSettings, ViewMetrics, ViewToken,
 };
 use lim_host_rquickjs::{HostIoHooks, with_swapped_engine};
+#[cfg(feature = "image")]
+use lim_image_rquickjs::ImageAdapterStore;
 #[cfg(feature = "motion")]
 use lim_motion_rquickjs::MotionAdapterStore;
+#[cfg(feature = "router")]
+use lim_router_rquickjs::RouterAdapterStore;
 use lim_rquickjs::rquickjs::{Ctx, Function, Object};
 use lim_rquickjs::{BindingError, EngineHandle, EnginePhase, LimJsRuntime};
 use lim_scroll_rquickjs::ScrollAdapterStore;
+#[cfg(feature = "storage")]
+use lim_storage_rquickjs::StorageAdapterStore;
+#[cfg(feature = "timer")]
+use lim_timer_rquickjs::TimerAdapterStore;
 use lim_ui_core::{EngineError, NodeId, UiEngine, skia_safe as sk, taffy};
-#[cfg(feature = "video")]
-use lim_video_rquickjs::VideoAdapterStore;
+#[cfg(any(
+    feature = "codecs",
+    feature = "fetch",
+    feature = "fs",
+    feature = "image",
+    feature = "storage"
+))]
+use std::sync::Arc;
 use std::{cell::RefCell, rc::Rc};
+
+#[cfg(any(feature = "storage", feature = "fs"))]
+const APP_ID: &str = "com.lim.starter";
 
 fn fail(e: impl std::fmt::Display) -> HostError {
     HostError::Window(e.to_string())
+}
+
+#[cfg(feature = "codecs")]
+fn create_codecs_store(headless_audio: bool) -> CodecsAdapterStore {
+    #[cfg(target_os = "macos")]
+    {
+        CodecsAdapterStore::with_backend_factory(Arc::new(
+            lim_codecs_apple::AppleMediaBackendFactory {
+                headless_audio,
+                prefer_gpu_import: cfg!(feature = "macos-metal"),
+            },
+        ))
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = headless_audio;
+        CodecsAdapterStore::with_backend_factory(Arc::new(
+            lim_codecs_android::AndroidMediaBackendFactory::new(
+                lim_codecs_android::global_android_codec_bridge().clone(),
+            ),
+        ))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = headless_audio;
+        CodecsAdapterStore::with_backend_factory(Arc::new(
+            lim_codecs_web::WebMediaBackendFactory::new(
+                lim_codecs_web::global_web_codecs_bridge().clone(),
+            ),
+        ))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "android", target_arch = "wasm32")))]
+    {
+        let _ = headless_audio;
+        CodecsAdapterStore::new()
+    }
 }
 
 struct Script {
@@ -70,10 +130,21 @@ impl Script {
             ))
         })
     }
+
     fn run(&self, name: &str) -> Result<(), BindingError> {
         self.call(|_, app| {
             let hook: Function = app.get(name)?;
             hook.call(())
+        })
+    }
+
+    fn try_run_bool(&self, name: &str) -> Result<bool, BindingError> {
+        self.call(|_, app| {
+            let hook: Option<Function> = app.get(name)?;
+            match hook {
+                Some(f) => Ok(f.call::<_, Option<bool>>(())?.unwrap_or(false)),
+                None => Ok(false),
+            }
         })
     }
 }
@@ -121,6 +192,7 @@ impl InteractionSink for Script {
         }
     }
 }
+
 struct Access<'a>(&'a EngineHandle);
 
 impl EngineAccess for Access<'_> {
@@ -155,14 +227,34 @@ struct Session {
     dpr: f32,
     #[cfg(feature = "motion")]
     motions: Rc<RefCell<MotionAdapterStore>>,
-    #[cfg(feature = "video")]
-    videos: Rc<RefCell<VideoAdapterStore>>,
+    #[cfg(feature = "codecs")]
+    codecs: Rc<RefCell<CodecsAdapterStore>>,
+    #[cfg(all(target_os = "macos", feature = "macos-metal", feature = "codecs"))]
+    apple_metal_gpu: lim_codecs_apple::AppleMetalGpuBridge,
+    #[cfg(feature = "timer")]
+    timers: Rc<RefCell<TimerAdapterStore>>,
+    #[cfg(feature = "router")]
+    _routers: Rc<RefCell<RouterAdapterStore>>,
+    #[cfg(feature = "image")]
+    images: Rc<RefCell<ImageAdapterStore>>,
+    #[cfg(feature = "fetch")]
+    fetches: Rc<RefCell<FetchAdapterStore>>,
+    #[cfg(feature = "storage")]
+    storages: Rc<RefCell<StorageAdapterStore>>,
+    #[cfg(feature = "fs")]
+    fs_store: Rc<RefCell<FsAdapterStore>>,
     last: Option<u64>,
     active: bool,
 }
 
 impl Session {
-    fn new(view: ViewToken, metrics: &ViewMetrics) -> Result<Self, HostError> {
+    fn new(
+        view: ViewToken,
+        metrics: &ViewMetrics,
+        headless_audio: bool,
+        wakeup: Option<&HostWakeup>,
+    ) -> Result<Self, HostError> {
+        let _ = headless_audio;
         let dpr = metrics.device_pixel_ratio;
         let texts = Rc::new(RefCell::new(lim_text_rquickjs::TextAdapterStore::new()));
         texts
@@ -179,13 +271,31 @@ impl Session {
         )
         .map_err(fail)?;
         input.set_view_token(view.to_input_view_token());
-        let io = Rc::new(RefCell::new(HostIo::new(input.view_token())));
+        let mut host_io = HostIo::new(input.view_token());
+        host_io.set_metrics(*metrics);
+        let io = Rc::new(RefCell::new(host_io));
         let scrolls = Rc::new(RefCell::new(ScrollAdapterStore::new()));
         let a11y = Rc::new(RefCell::new(A11yAdapterStore::new(view.viewport, "LIM")));
         #[cfg(feature = "motion")]
         let motions = Rc::new(RefCell::new(MotionAdapterStore::new()));
-        #[cfg(feature = "video")]
-        let videos = Rc::new(RefCell::new(VideoAdapterStore::new()));
+        #[cfg(feature = "codecs")]
+        let codecs = Rc::new(RefCell::new(create_codecs_store(headless_audio)));
+        #[cfg(feature = "timer")]
+        let timers = Rc::new(RefCell::new(TimerAdapterStore::new(0)));
+        #[cfg(feature = "router")]
+        let routers = Rc::new(RefCell::new(RouterAdapterStore::new()));
+        #[cfg(feature = "image")]
+        let images = Rc::new(RefCell::new(ImageAdapterStore::new()));
+        #[cfg(feature = "fetch")]
+        let fetches = Rc::new(RefCell::new(FetchAdapterStore::new()));
+        #[cfg(feature = "storage")]
+        let storages = Rc::new(RefCell::new(StorageAdapterStore::new(
+            lim_storage::PlatformStorageBackend::new(APP_ID).map_err(fail)?,
+        )));
+        #[cfg(feature = "fs")]
+        let fs_store = Rc::new(RefCell::new(FsAdapterStore::new(
+            lim_fs::PlatformFsBackend::for_app(APP_ID).map_err(fail)?,
+        )));
         #[cfg(feature = "clipboard")]
         let clipboard: Rc<RefCell<Box<dyn ClipboardBackend>>> = Rc::new(RefCell::new(Box::new(
             lim_clipboard::PlatformClipboard::new(),
@@ -221,8 +331,20 @@ impl Session {
                 lim_a11y_rquickjs::install(&ctx, engine.clone(), a11y.clone())?;
                 #[cfg(feature = "motion")]
                 lim_motion_rquickjs::install(&ctx, engine.clone(), motions.clone())?;
-                #[cfg(feature = "video")]
-                lim_video_rquickjs::install(&ctx, engine.clone(), videos.clone())?;
+                #[cfg(feature = "codecs")]
+                lim_codecs_rquickjs::install(&ctx, engine.clone(), codecs.clone())?;
+                #[cfg(feature = "timer")]
+                lim_timer_rquickjs::install(&ctx, timers.clone())?;
+                #[cfg(feature = "router")]
+                lim_router_rquickjs::install(&ctx, engine.clone(), routers.clone())?;
+                #[cfg(feature = "image")]
+                lim_image_rquickjs::install(&ctx, engine.clone(), images.clone())?;
+                #[cfg(feature = "fetch")]
+                lim_fetch_rquickjs::install(&ctx, fetches.clone())?;
+                #[cfg(feature = "storage")]
+                lim_storage_rquickjs::install(&ctx, storages.clone())?;
+                #[cfg(feature = "fs")]
+                lim_fs_rquickjs::install(&ctx, fs_store.clone())?;
                 #[cfg(feature = "text-input")]
                 lim_text_input_rquickjs::install(
                     &ctx,
@@ -252,7 +374,7 @@ impl Session {
         vm.eval::<()>(include_str!(concat!(env!("OUT_DIR"), "/app.js")))
             .map_err(fail)?;
         vm.drain_jobs().map_err(fail)?;
-        Ok(Self {
+        let mut session = Self {
             script: Script {
                 engine,
                 vm,
@@ -266,12 +388,138 @@ impl Session {
             dpr,
             #[cfg(feature = "motion")]
             motions,
-            #[cfg(feature = "video")]
-            videos,
+            #[cfg(feature = "codecs")]
+            codecs,
+            #[cfg(all(target_os = "macos", feature = "macos-metal", feature = "codecs"))]
+            apple_metal_gpu: lim_codecs_apple::AppleMetalGpuBridge::new(),
+            #[cfg(feature = "timer")]
+            timers,
+            #[cfg(feature = "router")]
+            _routers: routers,
+            #[cfg(feature = "image")]
+            images,
+            #[cfg(feature = "fetch")]
+            fetches,
+            #[cfg(feature = "storage")]
+            storages,
+            #[cfg(feature = "fs")]
+            fs_store,
             last: None,
             active: false,
-        })
+        };
+        if let Some(w) = wakeup {
+            session.attach_wakeup(w);
+        }
+        Ok(session)
     }
+
+    fn attach_wakeup(&mut self, wakeup: &HostWakeup) {
+        #[cfg(any(
+            feature = "codecs",
+            feature = "fetch",
+            feature = "fs",
+            feature = "image",
+            feature = "storage"
+        ))]
+        let hook: Arc<dyn Fn() + Send + Sync> = {
+            let w = wakeup.clone();
+            Arc::new(move || {
+                let _ = w.wake();
+            })
+        };
+        #[cfg(not(any(
+            feature = "codecs",
+            feature = "fetch",
+            feature = "fs",
+            feature = "image",
+            feature = "storage"
+        )))]
+        let _ = wakeup;
+        #[cfg(feature = "image")]
+        self.images.borrow_mut().set_wakeup_hook(Some(hook.clone()));
+        #[cfg(feature = "fetch")]
+        self.fetches
+            .borrow_mut()
+            .set_wakeup_hook(Some(hook.clone()));
+        #[cfg(feature = "storage")]
+        self.storages.borrow().set_wakeup_hook(Some(hook.clone()));
+        #[cfg(feature = "fs")]
+        self.fs_store.borrow().set_wakeup_hook(Some(hook.clone()));
+        #[cfg(feature = "codecs")]
+        self.codecs.borrow_mut().set_wakeup_hook(Some(hook));
+    }
+
+    fn step_async(&mut self, engine: &mut UiEngine, now_ns: u64) -> Result<bool, HostError> {
+        let _ = now_ns;
+        #[allow(unused_mut)]
+        let mut dispatched = 0usize;
+        #[cfg(feature = "image")]
+        {
+            if self.images.borrow_mut().step_all(engine).map_err(fail)? {
+                dispatched += 1;
+            }
+        }
+        let handle = self.script.engine.clone();
+        let script_events = with_swapped_engine(&handle, engine, || {
+            let _phase = self.script.engine.enter_phase(EnginePhase::Script)?;
+            let count = self.script.vm.with_ctx(|ctx| {
+                #[allow(unused_mut)]
+                let mut total = 0usize;
+                #[cfg(feature = "timer")]
+                {
+                    total += lim_timer_rquickjs::step_and_dispatch_in_ctx(
+                        &ctx,
+                        &self.timers,
+                        now_ns,
+                        64,
+                    )
+                    .map_err(|e| lim_host_rquickjs::decode_js_error(&ctx, e))?;
+                }
+                #[cfg(feature = "image")]
+                {
+                    total += lim_image_rquickjs::dispatch_events_in_ctx(&ctx, &self.images, 64)
+                        .map_err(|e| lim_host_rquickjs::decode_js_error(&ctx, e))?;
+                }
+                #[cfg(feature = "fetch")]
+                {
+                    total += lim_fetch_rquickjs::step_and_dispatch_in_ctx(
+                        &ctx,
+                        &self.fetches,
+                        FetchDrainBudget::default(),
+                    )
+                    .map_err(|e| lim_host_rquickjs::decode_js_error(&ctx, e))?;
+                }
+                #[cfg(feature = "storage")]
+                {
+                    total += lim_storage_rquickjs::dispatch_events_in_ctx(&ctx, &self.storages, 64)
+                        .map_err(|e| lim_host_rquickjs::decode_js_error(&ctx, e))?;
+                }
+                #[cfg(feature = "fs")]
+                {
+                    total += lim_fs_rquickjs::dispatch_events_in_ctx(&ctx, &self.fs_store, 64)
+                        .map_err(|e| lim_host_rquickjs::decode_js_error(&ctx, e))?;
+                }
+                #[cfg(not(any(
+                    feature = "timer",
+                    feature = "image",
+                    feature = "fetch",
+                    feature = "storage",
+                    feature = "fs"
+                )))]
+                let _ = ctx;
+                Ok::<usize, BindingError>(total)
+            })?;
+            drop(_phase);
+            self.script.vm.drain_jobs()?;
+            if count > 0 {
+                self.script.run("flush")?;
+            }
+            Ok::<usize, BindingError>(count)
+        })?;
+        dispatched += script_events;
+        Ok(dispatched > 0)
+    }
+
     fn event(&mut self, event: HostEvent) -> Result<EventResult, HostError> {
         let engine = self.script.engine.clone();
         let e = &Access(&engine);
@@ -295,9 +543,24 @@ impl Session {
             HostEvent::A11yAction(req) => input
                 .on_a11y_action(e, scrolls, tree, sink, &req)
                 .map(result),
+            HostEvent::WindowStateChanged(state) => {
+                io.borrow_mut().apply_window_state(state);
+                Ok(EventResult::REDRAW)
+            }
+            HostEvent::WindowCommandResult(outcome) => {
+                io.borrow_mut().push_window_outcome(outcome);
+                Ok(EventResult::IGNORED)
+            }
+            HostEvent::BackRequested => Ok(result(sink.try_run_bool("onBack").map_err(fail)?)),
             HostEvent::Focused(false) | HostEvent::Occluded(true) | HostEvent::CloseRequested => {
                 input.cancel_all_inputs(e, io, scrolls, tree, sink, self.last.unwrap_or_default());
                 if matches!(event, HostEvent::CloseRequested) {
+                    #[cfg(feature = "fetch")]
+                    self.fetches.borrow_mut().cancel_all();
+                    #[cfg(feature = "timer")]
+                    self.timers.borrow_mut().clear();
+                    #[cfg(feature = "image")]
+                    self.images.borrow_mut().clear_all();
                     sink.run("unmount").map_err(fail)?;
                 }
                 Ok(EventResult::IGNORED)
@@ -306,20 +569,74 @@ impl Session {
         }
         .map_err(fail)
     }
+
+    fn schedule_hint(&self) -> HostScheduleHint {
+        #[allow(unused_mut)]
+        let mut has_ready_work = false;
+        #[cfg(feature = "image")]
+        {
+            has_ready_work |= self.images.borrow().has_completed_events();
+        }
+        #[cfg(feature = "fetch")]
+        {
+            has_ready_work |= self.fetches.borrow().has_pending();
+        }
+        #[cfg(feature = "storage")]
+        {
+            has_ready_work |= self.storages.borrow().has_pending();
+        }
+        #[cfg(feature = "fs")]
+        {
+            has_ready_work |= self.fs_store.borrow().has_pending();
+        }
+        #[cfg(feature = "timer")]
+        let next_deadline_ns = self.timers.borrow_mut().next_deadline_ns();
+        #[cfg(not(feature = "timer"))]
+        let next_deadline_ns = None;
+
+        HostScheduleHint {
+            continuous_redraw: self.active,
+            has_ready_work,
+            next_deadline_ns,
+        }
+    }
 }
 
+/// Top-level LIM [`HostApp`] assembled statically from the Cargo features enabled in this crate.
 #[derive(Default)]
-pub struct App(Option<Session>);
+pub struct App {
+    session: Option<Session>,
+    wakeup: Option<HostWakeup>,
+    headless_audio: bool,
+}
 
 impl App {
+    /// Creates an [`App`] configured with optional headless audio mode (for deterministic tests
+    /// that exercise hardware video decoding without opening the physical speaker device).
+    #[must_use]
+    pub fn with_headless_audio(headless_audio: bool) -> Self {
+        Self {
+            session: None,
+            wakeup: None,
+            headless_audio,
+        }
+    }
+
     fn session(&mut self) -> Result<&mut Session, HostError> {
-        self.0
+        self.session
             .as_mut()
             .ok_or(HostError::InvalidConfig("application not initialized"))
     }
 }
 
 impl HostApp for App {
+    fn on_wakeup_attached(&mut self, _view: ViewToken, wakeup: HostWakeup) {
+        if let Some(s) = &mut self.session {
+            s.attach_wakeup(&wakeup);
+        }
+        self.wakeup = Some(wakeup);
+    }
+
     fn on_init(
         &mut self,
         engine: &mut UiEngine,
@@ -337,7 +654,7 @@ impl HostApp for App {
             )?,
             Err(e) => return Err(e.into()),
         };
-        let s = Session::new(view, m)?;
+        let s = Session::new(view, m, self.headless_audio, self.wakeup.as_ref())?;
         with_swapped_engine(&s.script.engine, engine, || {
             s.script.mount(
                 view,
@@ -347,9 +664,10 @@ impl HostApp for App {
                 settings.reduced_motion.unwrap_or(false),
             )
         })?;
-        self.0 = Some(s);
+        self.session = Some(s);
         Ok(())
     }
+
     fn on_metrics_changed(
         &mut self,
         engine: &mut UiEngine,
@@ -358,8 +676,12 @@ impl HostApp for App {
     ) -> Result<(), HostError> {
         let s = self.session()?;
         engine.set_viewport_size(view.viewport, m.logical_sk_size(), m.device_pixel_ratio)?;
-        s.input.set_view_token(view.to_input_view_token());
-        s.io.borrow_mut().set_view_token(view.to_input_view_token());
+        let token = view.to_input_view_token();
+        if s.input.view_token() != token {
+            s.input.set_view_token(token);
+            s.io.borrow_mut().on_view_recreated(token);
+        }
+        s.io.borrow_mut().set_metrics(*m);
         let size = m.logical_size();
         with_swapped_engine(&s.script.engine, engine, || {
             s.script.call::<()>(|_, app| {
@@ -371,6 +693,7 @@ impl HostApp for App {
         s.input.set_viewport_metrics(size, s.dpr);
         Ok(())
     }
+
     fn on_platform_settings_changed(
         &mut self,
         engine: &mut UiEngine,
@@ -388,6 +711,7 @@ impl HostApp for App {
         }
         Ok(())
     }
+
     fn on_event(
         &mut self,
         engine: &mut UiEngine,
@@ -397,6 +721,17 @@ impl HostApp for App {
         let s = self.session()?;
         with_swapped_engine(&s.script.engine.clone(), engine, || s.event(event))
     }
+
+    fn on_async_tick(
+        &mut self,
+        engine: &mut UiEngine,
+        _: ViewToken,
+        now_ns: u64,
+    ) -> Result<bool, HostError> {
+        let s = self.session()?;
+        s.step_async(engine, now_ns)
+    }
+
     fn on_frame(
         &mut self,
         engine: &mut UiEngine,
@@ -405,6 +740,7 @@ impl HostApp for App {
     ) -> Result<(), HostError> {
         let s = self.session()?;
         let now = t.frame_time_ns;
+        let _ = s.step_async(engine, now)?;
         let dt = (now.saturating_sub(s.last.replace(now).unwrap_or(now)) as f32 * 1e-9).min(0.1);
         let handle = s.script.engine.clone();
         s.active = with_swapped_engine(&handle, engine, || {
@@ -422,39 +758,118 @@ impl HostApp for App {
         {
             s.active |= s.motions.borrow_mut().step_all(engine, dt).map_err(fail)?;
         }
-        #[cfg(feature = "video")]
+        #[cfg(feature = "codecs")]
         {
             s.active |= s
-                .videos
+                .codecs
                 .borrow_mut()
                 .step_all(engine, dt.into())
                 .map_err(fail)?;
         }
         Ok(())
     }
-    fn wants_continuous_redraw(&self) -> bool {
-        self.0.as_ref().is_some_and(|s| s.active)
+
+    fn on_gpu_import(
+        &mut self,
+        engine: &mut UiEngine,
+        _: ViewToken,
+        gpu: &mut GpuImportContext<'_>,
+    ) -> Result<(), HostError> {
+        #[cfg(all(target_os = "macos", feature = "macos-metal", feature = "codecs"))]
+        {
+            let s = self.session()?;
+            if let GpuImportContext::Metal {
+                direct_context,
+                command_queue,
+                ..
+            } = gpu
+            {
+                let bridge = &mut s.apple_metal_gpu;
+                let _ = s
+                    .codecs
+                    .borrow_mut()
+                    .import_gpu_frames(engine, &mut |payload| {
+                        bridge.import_any(direct_context, command_queue, payload)
+                    })
+                    .map_err(fail)?;
+            }
+        }
+        #[cfg(not(all(target_os = "macos", feature = "macos-metal", feature = "codecs")))]
+        let _ = (engine, gpu);
+        Ok(())
     }
+
+    fn on_gpu_context_lost(
+        &mut self,
+        engine: &mut UiEngine,
+        _: ViewToken,
+        _gpu_generation: u64,
+    ) -> Result<(), HostError> {
+        let Some(s) = &mut self.session else {
+            return Ok(());
+        };
+        #[cfg(not(any(feature = "image", feature = "codecs")))]
+        let _ = s;
+        #[cfg(not(feature = "codecs"))]
+        let _ = engine;
+        #[cfg(feature = "image")]
+        {
+            let _ = s.images.borrow_mut().on_gpu_context_lost();
+        }
+        #[cfg(all(target_os = "macos", feature = "macos-metal", feature = "codecs"))]
+        s.apple_metal_gpu.on_gpu_context_lost();
+        #[cfg(feature = "codecs")]
+        s.codecs.borrow_mut().on_gpu_context_lost(engine);
+        Ok(())
+    }
+
+    fn wants_continuous_redraw(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.active)
+    }
+
+    fn schedule_hint(&self) -> HostScheduleHint {
+        self.session
+            .as_ref()
+            .map_or_else(HostScheduleHint::default, Session::schedule_hint)
+    }
+
     fn background(&self) -> sk::Color4f {
         sk::Color4f::new(0.027, 0.031, 0.043, 1.)
     }
+
     fn cursor(&self) -> HostCursor {
-        self.0
+        self.session
             .as_ref()
             .map_or(HostCursor::Default, |s| s.io.borrow().cursor())
     }
+
     fn take_ime_commands(&mut self) -> Vec<HostImeCommand> {
-        self.0
+        self.session
             .as_ref()
             .map(|s| s.io.borrow_mut().take_ime_commands())
             .unwrap_or_default()
     }
+
     fn take_text_menu_commands(&mut self) -> Vec<HostTextMenuCommand> {
-        self.0
+        self.session
             .as_ref()
             .map(|s| s.io.borrow_mut().take_text_menu_commands())
             .unwrap_or_default()
     }
+
+    fn take_window_commands(&mut self) -> Vec<HostWindowCommand> {
+        self.session
+            .as_ref()
+            .map(|s| s.io.borrow_mut().take_window_commands())
+            .unwrap_or_default()
+    }
+
+    fn owns_back_navigation(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|s| s.io.borrow().owns_back_navigation())
+    }
+
     fn on_a11y_activate(
         &mut self,
         engine: &mut UiEngine,
@@ -467,6 +882,7 @@ impl HostApp for App {
             .map(Some)
             .map_err(fail)
     }
+
     fn take_a11y_update(
         &mut self,
         engine: &mut UiEngine,
@@ -483,6 +899,7 @@ impl HostApp for App {
 #[cfg(all(target_os = "android", feature = "android-gl"))]
 mod android;
 
+/// Dispatches a raw platform pointer event sample from Android JNI or Web Emscripten into `driver`.
 #[cfg(any(target_os = "android", target_os = "emscripten"))]
 pub fn pointer(
     driver: &mut lim_host::HostDriver<App>,

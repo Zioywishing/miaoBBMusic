@@ -17,17 +17,42 @@
   if (!gl) throw new Error('WebGL 2 is required');
   gl.getExtension('WEBGL_debug_renderer_info');
   const app = await createStarterModule({canvas});
-  let last = 0, pending = false;
+  let last = 0, pending = false, wakeupTimer = 0;
+
+  function scheduleWakeup() {
+    if (wakeupTimer) {
+      clearTimeout(wakeupTimer);
+      wakeupTimer = 0;
+    }
+    const delayMs = app._app_next_wakeup_ms();
+    if (delayMs >= 0) {
+      wakeupTimer = setTimeout(() => {
+        wakeupTimer = 0;
+        const redraw = app._app_async_tick(performance.now());
+        if (redraw > 0) {
+          schedule();
+        } else {
+          scheduleWakeup();
+        }
+      }, delayMs);
+    }
+  }
+
   function schedule() {
     if (pending) return;
     pending = true;
     requestAnimationFrame(now => {
       pending = false;
       const active = app._app_frame(last ? (now - last) / 1000 : 0);
-      last = active ? now : 0;
-      if (active) schedule();
+      last = active > 0 ? now : 0;
+      if (active > 0) {
+        schedule();
+      } else {
+        scheduleWakeup();
+      }
     });
   }
+
   const reduced = matchMedia("(prefers-reduced-motion: reduce)");
   reduced.addEventListener("change", resize);
   function resize() {
@@ -90,6 +115,9 @@
   });
   canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); app._app_context(1); });
   canvas.addEventListener('webglcontextrestored', () => { app._app_context(0); resize(); });
-  addEventListener('pagehide', e => { if (!e.persisted) app._app_destroy(); });
+  addEventListener('pagehide', e => {
+    if (wakeupTimer) clearTimeout(wakeupTimer);
+    if (!e.persisted) app._app_destroy();
+  });
 </script>
 </html>

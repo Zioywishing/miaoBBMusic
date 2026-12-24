@@ -8,17 +8,39 @@ publish = false
 exclude = ["lim"]
 
 [features]
-default = ["motion", "video", "text-input", "liquid-glass", "clipboard", "haptics", "image", "router", "fetch"]
+default = [
+    "motion",
+    "codecs",
+    "text-input",
+    "liquid-glass",
+    "clipboard",
+    "haptics",
+    "image",
+    "router",
+    "fetch",
+    "timer",
+    "storage",
+    "fs",
+]
 motion = ["dep:lim-motion-rquickjs"]
-video = ["dep:lim-video-rquickjs"]
+codecs = [
+    "dep:lim-codecs",
+    "dep:lim-codecs-rquickjs",
+    "dep:lim-codecs-apple",
+    "dep:lim-codecs-android",
+    "dep:lim-codecs-web",
+]
 text-input = ["dep:lim-text-input-rquickjs"]
 liquid-glass = ["dep:lim-liquid-glass-rquickjs"]
 clipboard = ["dep:lim-clipboard-rquickjs", "dep:lim-clipboard"]
 haptics = ["dep:lim-haptics-rquickjs", "dep:lim-haptics"]
-image = ["dep:lim-image"]
-router = ["dep:lim-router"]
-fetch = ["dep:lim-fetch"]
-macos-metal = ["lim-host/macos-metal", "lim-host/macos-a11y"]
+image = ["dep:lim-image-rquickjs", "dep:lim-image"]
+router = ["dep:lim-router-rquickjs", "dep:lim-router"]
+fetch = ["dep:lim-fetch-rquickjs", "dep:lim-fetch"]
+timer = ["dep:lim-timer-rquickjs", "dep:lim-timer"]
+storage = ["dep:lim-storage-rquickjs", "dep:lim-storage"]
+fs = ["dep:lim-fs-rquickjs", "dep:lim-fs"]
+macos-metal = ["lim-host/macos-metal", "lim-host/macos-a11y", "lim-codecs-apple?/metal"]
 android-gl = ["lim-host/android-gl"]
 web-gl = ["lim-host/web-gl"]
 
@@ -34,16 +56,35 @@ lim-scroll-rquickjs = { path = "lim/bindings/adapters/lim-scroll-rquickjs" }
 lim-a11y-rquickjs = { path = "lim/bindings/adapters/lim-a11y-rquickjs" }
 lim-a11y = { path = "lim/plugins/portable/lim-a11y" }
 lim-motion-rquickjs = { path = "lim/bindings/adapters/lim-motion-rquickjs", optional = true }
-lim-video-rquickjs = { path = "lim/bindings/adapters/lim-video-rquickjs", optional = true }
+lim-codecs = { path = "lim/plugins/portable/lim-codecs", optional = true }
+lim-codecs-rquickjs = { path = "lim/bindings/adapters/lim-codecs-rquickjs", optional = true }
 lim-text-input-rquickjs = { path = "lim/bindings/adapters/lim-text-input-rquickjs", optional = true }
 lim-liquid-glass-rquickjs = { path = "lim/bindings/adapters/lim-liquid-glass-rquickjs", optional = true }
 lim-clipboard-rquickjs = { path = "lim/bindings/adapters/lim-clipboard-rquickjs", optional = true }
 lim-clipboard = { path = "lim/plugins/platform/lim-clipboard", optional = true }
 lim-haptics-rquickjs = { path = "lim/bindings/adapters/lim-haptics-rquickjs", optional = true }
 lim-haptics = { path = "lim/plugins/platform/lim-haptics", optional = true }
+lim-image-rquickjs = { path = "lim/bindings/adapters/lim-image-rquickjs", optional = true }
 lim-image = { path = "lim/plugins/portable/lim-image", optional = true }
+lim-router-rquickjs = { path = "lim/bindings/adapters/lim-router-rquickjs", optional = true }
 lim-router = { path = "lim/plugins/portable/lim-router", optional = true }
+lim-fetch-rquickjs = { path = "lim/bindings/adapters/lim-fetch-rquickjs", optional = true }
 lim-fetch = { path = "lim/plugins/platform/lim-fetch", optional = true }
+lim-timer-rquickjs = { path = "lim/bindings/adapters/lim-timer-rquickjs", optional = true }
+lim-timer = { path = "lim/plugins/portable/lim-timer", optional = true }
+lim-storage-rquickjs = { path = "lim/bindings/adapters/lim-storage-rquickjs", optional = true }
+lim-storage = { path = "lim/plugins/platform/lim-storage", optional = true }
+lim-fs-rquickjs = { path = "lim/bindings/adapters/lim-fs-rquickjs", optional = true }
+lim-fs = { path = "lim/plugins/platform/lim-fs", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+lim-codecs-apple = { path = "lim/plugins/platform/lim-codecs-apple", optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+lim-codecs-android = { path = "lim/plugins/platform/lim-codecs-android", optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+lim-codecs-web = { path = "lim/plugins/platform/lim-codecs-web", optional = true }
 
 [profile.release]
 opt-level = "s"
