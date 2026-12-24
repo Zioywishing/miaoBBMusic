@@ -1,7 +1,8 @@
 export const waves = `
 uniform float2 size;
 uniform float time;
-uniform float4 focus;   // (btn_cx, btn_cy, touch_x, touch_y) in logical dp
+uniform float4 anchor;  // (btn_cx, btn_cy, 0, 0) in logical dp
+uniform float4 pointer; // (ptr_x, ptr_y, vel_gain, contact) — updated purely in Rust
 uniform float touchGlow;
 uniform float elasticEnergy;
 uniform float4 wave0;   // (origin_x, origin_y, birth_time, amplitude)
@@ -50,7 +51,7 @@ half4 main(float2 xy) {
     float scale = max(360.0, min(size.x, size.y));
     float px = 1.0 / scale;
     float2 uv = xy / max(size, float2(1.0));
-    float2 p = (xy - focus.xy) / scale;
+    float2 p = (xy - anchor.xy) / scale;
 
     // Superpose up to 4 concurrent real-time wave packets without cancelling prior waves.
     float3 wsum = wavePacket(xy, scale, time, wave0)
@@ -61,7 +62,7 @@ half4 main(float2 xy) {
     float2 q = p + wsum.xy;
 
     // Live pointer potential well: touching or dragging subtly warps the contours in real time.
-    float2 ft = (xy - focus.zw) / scale;
+    float2 ft = (xy - pointer.xy) / scale;
     float fr2 = dot(ft, ft);
     float touchField = touchGlow * exp(-fr2 * 7.2);
     q -= ft * (0.092 * touchField);
@@ -113,7 +114,7 @@ half4 main(float2 xy) {
 
     // Keep the logo and headline calm and effortlessly legible while letting the brightest
     // optical filaments sweep directly through the glass button focal zone.
-    float2 headerDelta = (xy - (focus.xy + float2(0.0, -148.0))) / float2(168.0, 118.0);
+    float2 headerDelta = (xy - (anchor.xy + float2(0.0, -148.0))) / float2(168.0, 118.0);
     float headerCalm = smoothstep(0.52, 1.28, length(headerDelta));
     float focalBoost = 0.72 + 0.42 * exp(-dot(p * float2(0.85, 1.35), p * float2(0.85, 1.35)) * 2.2);
 

@@ -2,6 +2,7 @@ package com.lim.starter;
 
 import android.app.Activity;
 import android.opengl.GLSurfaceView;
+import android.os.Build;
 import android.os.Bundle;
 import android.view.MotionEvent;
 import javax.microedition.khronos.egl.EGLConfig;
@@ -11,7 +12,7 @@ public final class MainActivity extends Activity implements GLSurfaceView.Render
     static { System.loadLibrary("starter"); }
     private static native int resize(int width, int height, float dpr, boolean reduced);
     private static native int draw(float dt);
-    private static native int pointer(int phase, int id, double x, double y, double ms);
+    private static native int pointer(int phase, int kind, int id, double x, double y, double ms);
     private static native int reset(boolean close);
 
     private GLSurfaceView view;
@@ -21,6 +22,15 @@ public final class MainActivity extends Activity implements GLSurfaceView.Render
     private static int check(int status) {
         if (status < 0) throw new IllegalStateException("LIM native callback failed");
         return status;
+    }
+
+    private static int toolKind(MotionEvent event, int index) {
+        switch (event.getToolType(index)) {
+            case MotionEvent.TOOL_TYPE_MOUSE: return 1;
+            case MotionEvent.TOOL_TYPE_STYLUS:
+            case MotionEvent.TOOL_TYPE_ERASER: return 2;
+            default: return 0;
+        }
     }
 
     @Override public void onCreate(Bundle state) {
@@ -38,9 +48,12 @@ public final class MainActivity extends Activity implements GLSurfaceView.Render
                     send(event, event.getActionIndex(), 0);
                     break;
                 case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_POINTER_UP:
-                    send(event, event.getActionIndex(), 1);
+                case MotionEvent.ACTION_POINTER_UP: {
+                    boolean cancelled = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                            && (event.getFlags() & MotionEvent.FLAG_CANCELED) != 0;
+                    send(event, event.getActionIndex(), cancelled ? 3 : 1);
                     break;
+                }
                 case MotionEvent.ACTION_MOVE:
                 case MotionEvent.ACTION_CANCEL:
                     for (int i = 0; i < event.getPointerCount(); i++)
@@ -54,11 +67,12 @@ public final class MainActivity extends Activity implements GLSurfaceView.Render
     }
 
     private void send(MotionEvent event, int index, int phase) {
+        int kind = toolKind(event, index);
         int id = event.getPointerId(index);
         double x = event.getX(index), y = event.getY(index), ms = event.getEventTime();
         view.queueEvent(() -> {
             if (ready) {
-                check(pointer(phase, id, x, y, ms));
+                check(pointer(phase, kind, id, x, y, ms));
                 view.requestRender();
             }
         });

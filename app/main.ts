@@ -20,9 +20,9 @@ const center = { alignItems: t.AlignItems.Center, justifyContent: t.JustifyConte
 const fill = { width: t.Dimension.percent(1), height: t.Dimension.percent(1) };
 let scene: ReturnType<typeof optics>;
 
-function Home(scope: Scope, w: number, h: number, dpr: number, reduced: boolean) {
+function Home(scope: Scope, viewport: number, w: number, h: number, dpr: number, reduced: boolean) {
   const count = signal(0);
-  scene = optics(scope, w, h, dpr, reduced);
+  scene = optics(scope, events, viewport, w, h, dpr, reduced);
   return LimNode(
     {
       style: fixed({
@@ -76,14 +76,21 @@ function Home(scope: Scope, w: number, h: number, dpr: number, reduced: boolean)
             size: { width: px(BTN_W), height: px(BTN_H) },
           }),
           visual: scene.button,
-          attach: (node) =>
-            events.registerScoped(node, {
+          attach: (node) => {
+            const disposeButton = scene.attachButton(node);
+            const disposeInteraction = events.registerScoped(node, {
               onPressChange: scene.onPressChange,
-              onClick() {
-                scene.click();
+              onPressMove: scene.onPressMove,
+              onClick(_handle, ptr) {
+                scene.click(ptr);
                 count(count() + 1);
               },
-            }),
+            });
+            return () => {
+              disposeInteraction();
+              disposeButton();
+            };
+          },
         },
         LimText(scope, {
           text: () => String(count()),
@@ -106,26 +113,20 @@ Object.assign(globalThis, {
       engine().setStyle(root, {
         size: { width: t.Dimension.percent(1), height: t.Dimension.percent(1) },
       });
-      app = mountLimApp((s) => Home(s, w, h, dpr, reduced), { viewport, root });
+      app = mountLimApp((s) => Home(s, viewport, w, h, dpr, reduced), { viewport, root });
       flushAll();
     },
     resize(w: number, h: number, dpr: number) {
       scene.resize(w, h, dpr);
       flushAll();
     },
-    pointer(x: number, y: number, pressed: boolean) {
-      scene.pointer(x, y, pressed);
-    },
     reduceMotion(value: boolean) {
       scene.reduceMotion(value);
     },
-    dispatchNodeClick: events.dispatchClick.bind(events),
-    dispatchNodePress: events.dispatchPress.bind(events),
-    dispatchNodeHover: events.dispatchHover.bind(events),
-    dispatchNodeDrag: events.dispatchDrag.bind(events),
-    dispatchSelectionGesture: events.dispatchSelectionGesture.bind(events),
+    ...events.bridge(),
     flush: flushAll,
     unmount() {
+      events.clearAll();
       app.unmount();
       flushAll();
     },

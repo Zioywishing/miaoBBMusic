@@ -1,11 +1,14 @@
 import {
+  engine,
   skia,
   SlotKind,
+  type NodeHandle,
   type NodeShape,
   type PaintSpec,
   type ReactiveImageFilterHandle,
   type ReactivePaintHandle,
   type SlotHandle,
+  type Vec2,
   type Vec4,
   type VisualSpec,
 } from '@lim/ui-core';
@@ -18,6 +21,7 @@ import {
   signal,
   type Scope,
 } from '@lim/signals-runtime';
+import type { InteractionRegistry, PointerDetail, PressDetail } from '@lim/signals-widgets';
 import { waves } from './waves';
 
 type Scalar = SlotHandle<SlotKind.Scalar>;
@@ -129,23 +133,28 @@ const stroke: PaintSpec = {
   antiAlias: true,
 };
 
-function buttonOrigin(w: number, h: number): [number, number] {
-  // Matches Home flex column: mark(88) + gap(18) + title(44) + gap(28) + button(76) = 254.
-  const left = (w - BTN_W) * 0.5;
-  const top = (h - 254) * 0.5 + 178;
-  return [left, top];
+function tiltForLocal(local?: Vec2 | null): [number, number] {
+  if (!local) return [0, 0];
+  const dx = Math.max(-1, Math.min(1, (local[0] - BTN_W * 0.5) / (BTN_W * 0.5)));
+  const dy = Math.max(-1, Math.min(1, (local[1] - BTN_H * 0.5) / (BTN_H * 0.5)));
+  return [dx * 4.5, dy * 3.5];
 }
 
-export function optics(scope: Scope, w: number, h: number, dpr: number, reduced: boolean) {
-  let [btnX, btnY] = buttonOrigin(w, h);
-  let btnCx = btnX + BTN_W * 0.5;
-  let btnCy = btnY + BTN_H * 0.5;
-  let lastPtrX = btnCx;
-  let lastPtrY = btnCy;
-  let pressedOnButton = false;
+export function optics(
+  scope: Scope,
+  events: InteractionRegistry,
+  viewport: number,
+  w: number,
+  h: number,
+  dpr: number,
+  reduced: boolean,
+) {
+  let buttonNode: NodeHandle | null = null;
+  let anchorPos: [number, number] = [w * 0.5, h * 0.5 + 89];
 
   const time = createSlot(scope, SlotKind.Scalar, 0);
-  const focus = createSlot(scope, SlotKind.Vec4, [btnCx, btnCy, btnCx, btnCy]);
+  const anchor = createSlot(scope, SlotKind.Vec4, [anchorPos[0], anchorPos[1], 0, 0]);
+  const pointer = createSlot(scope, SlotKind.Vec4, [anchorPos[0], anchorPos[1], 0.25, 0]);
   const touchGlow = createSlot(scope, SlotKind.Scalar, 0);
   const elasticEnergy = createSlot(scope, SlotKind.Scalar, 0);
   const waveSlots = [
@@ -156,6 +165,9 @@ export function optics(scope: Scope, w: number, h: number, dpr: number, reduced:
   ] as const;
   let nextWave = 0;
 
+  // Channel 1 (Native Slot Output): stream viewport pointer [x, y, velGain, contact] at 120Hz in Rust.
+  scope.onCleanup(events.bindPointerSlot(pointer.handle));
+
   const transform = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
   const lensGeom = createSlot(scope, SlotKind.Vec4, [
     LENS_CX,
@@ -164,15 +176,18 @@ export function optics(scope: Scope, w: number, h: number, dpr: number, reduced:
     LENS_DIAM * 0.5,
   ]);
   const lensLift = createSlot(scope, SlotKind.Scalar, 0);
-  const pointerLight = createSlot(scope, SlotKind.Vec4, [btnX + 52, btnY + 8, 0.55, 0]);
-  const viewportMeta = createSlot(scope, SlotKind.Vec4, [btnX, btnY, dpr, 0]);
+  // Per-node local pointer light: Rust projects viewport pointer into buttonNode's real local space
+  // automatically (viewportMeta.xy = [0, 0]), even during resize or elastic scale!
+  const pointerLight = createSlot(scope, SlotKind.Vec4, [52, 8, 0.55, 0]);
+  const viewportMeta = createSlot(scope, SlotKind.Vec4, [0, 0, dpr, 0]);
 
   const sky = createShaderPaint(scope, {
     effect: createRuntimeShader(scope, waves).handle,
     uniforms: {
       size: { builtin: 'selfSize' },
       time: time.handle,
-      focus: focus.handle,
+      anchor: anchor.handle,
+      pointer: pointer.handle,
       touchGlow: touchGlow.handle,
       elasticEnergy: elasticEnergy.handle,
       wave0: waveSlots[0].handle,
@@ -283,9 +298,25 @@ export function optics(scope: Scope, w: number, h: number, dpr: number, reduced:
     };
   };
 
-  let onPressChange = (_down: boolean) => {};
-  let click = () => {};
-  let onPointer = (_x: number, _y: number, _pressed: boolean) => {};
+  const syncAnchorFromSpatial = (): [number, number] => {
+    const node = buttonNode;
+    if (node) {
+      try {
+        const rect = engine().withSpatial(viewport, (snap) => snap.worldRect(node));
+        if (rect.width > 0 && rect.height > 0) {
+          anchorPos = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+          anchor.set([anchorPos[0], anchorPos[1], 0, 0]);
+        }
+      } catch {
+        // Before first layout pass, retain the initial estimate.
+      }
+    }
+    return anchorPos;
+  };
+
+  let onPressChange = (_down: boolean, _detail?: PressDetail | null) => {};
+  let onPressMove = (_ptr: PointerDetail) => {};
+  let click = (_ptr?: PointerDetail | null) => {};
   let reduceMotion = (_reduce: boolean) => {};
 
   if (motion) {
@@ -335,12 +366,6 @@ export function optics(scope: Scope, w: number, h: number, dpr: number, reduced:
       }
     };
 
-    const tiltFor = (x: number, y: number): [number, number] => {
-      const dx = Math.max(-1, Math.min(1, (x - btnCx) / (BTN_W * 0.5)));
-      const dy = Math.max(-1, Math.min(1, (y - btnCy) / (BTN_H * 0.5)));
-      return [dx * 4.5, dy * 3.5];
-    };
-
     reduceMotion = (reduce: boolean) => {
       reduced = reduce;
       motion.setClockRunning(clock, !reduce);
@@ -354,25 +379,24 @@ export function optics(scope: Scope, w: number, h: number, dpr: number, reduced:
     };
     reduceMotion(reduced);
 
-    onPointer = (x: number, y: number, pressed: boolean) => {
-      lastPtrX = x;
-      lastPtrY = y;
-      pointerLight.set([x, y, pressed ? 1 : 0.72, 0]);
-      focus.set([btnCx, btnCy, x, y]);
-      if (reduced) return;
-      motion.setSpringTarget(touchSpring, pressed ? 1 : 0);
-      if (pressed && pressedOnButton) {
-        const [tx, ty] = tiltFor(x, y);
-        motion.setElasticTarget(elastic, 1.055, 0.9, tx, ty);
-        motion.setLensTarget(droplet, LENS_CX + tx * 0.8, LENS_CY + ty * 0.8, 59, 49);
-      }
-    };
+    // Channel 2 (Passive Observation): subscribe ONLY to physical contact transitions (Down/Up/Cancel),
+    // incurring ZERO script callbacks on pointer Move or Hover!
+    scope.onCleanup(
+      events.observePointer(
+        (_ev, _dt, pressed) => {
+          if (reduced) return;
+          motion.setSpringTarget(touchSpring, pressed ? 1 : 0);
+        },
+        { contact: true },
+      ),
+    );
 
-    onPressChange = (down: boolean) => {
-      pressedOnButton = down;
+    // Channel 3 (Semantic Interaction): exact Down-captured localPos for press & pressMove,
+    // exact viewportPos for dispersive tap wave packets.
+    onPressChange = (down: boolean, detail?: PressDetail | null) => {
       if (reduced) return;
       if (down) {
-        const [tx, ty] = tiltFor(lastPtrX, lastPtrY);
+        const [tx, ty] = tiltForLocal(detail?.pointer?.localPos);
         motion.setElasticTarget(elastic, 1.055, 0.9, tx, ty);
         motion.setLensTarget(droplet, LENS_CX + tx * 0.8, LENS_CY + ty * 0.8, 59, 49);
         motion.setSpringTarget(liftSpring, 1);
@@ -383,25 +407,42 @@ export function optics(scope: Scope, w: number, h: number, dpr: number, reduced:
       }
     };
 
-    click = () => {
+    onPressMove = (ptr: PointerDetail) => {
       if (reduced) return;
+      const [tx, ty] = tiltForLocal(ptr.localPos);
+      motion.setElasticTarget(elastic, 1.055, 0.9, tx, ty);
+      motion.setLensTarget(droplet, LENS_CX + tx * 0.8, LENS_CY + ty * 0.8, 59, 49);
+    };
+
+    click = (ptr?: PointerDetail | null) => {
+      if (reduced) return;
+      const [tx, ty] = tiltForLocal(ptr?.localPos);
+      const origin = ptr?.viewportPos ?? syncAnchorFromSpatial();
       // Inject physical velocity impulses conserving live position & momentum (zero teleporting).
-      const [tx, ty] = tiltFor(lastPtrX, lastPtrY);
       motion.impulseElastic(elastic, 0.72, -2.15, tx * 4, 14 + ty * 3);
       motion.impulseLens(droplet, tx * 8, ty * 6, 70, -82);
       motion.impulseSpring(liftSpring, 2.8);
-      // Append into 4-wave superposition ring buffer at exact touch coordinates.
-      waveSlots[nextWave]?.set([lastPtrX, lastPtrY, time.get(), 1]);
+      // Append into 4-wave superposition ring buffer at exact pointer (or a11y center) coordinates.
+      waveSlots[nextWave]?.set([origin[0], origin[1], time.get(), 1]);
       nextWave = (nextWave + 1) % waveSlots.length;
     };
   }
 
+  const attachButton = (node: NodeHandle): (() => void) => {
+    buttonNode = node;
+    const unbindLocal = events.bindLocalPointerSlot(node, pointerLight.handle);
+    return () => {
+      unbindLocal();
+      if (buttonNode === node) {
+        buttonNode = null;
+      }
+    };
+  };
+
   const resize = (nextW: number, nextH: number, ratio: number) => {
-    [btnX, btnY] = buttonOrigin(nextW, nextH);
-    btnCx = btnX + BTN_W * 0.5;
-    btnCy = btnY + BTN_H * 0.5;
-    viewportMeta.set([btnX, btnY, ratio, 0]);
-    focus.set([btnCx, btnCy, lastPtrX, lastPtrY]);
+    anchorPos = [nextW * 0.5, nextH * 0.5 + 89];
+    anchor.set([anchorPos[0], anchorPos[1], 0, 0]);
+    viewportMeta.set([0, 0, ratio, 0]);
     if (ratio !== currentDpr) {
       currentDpr = ratio;
       rebuildBackdrop(ratio);
@@ -412,10 +453,11 @@ export function optics(scope: Scope, w: number, h: number, dpr: number, reduced:
     background,
     shadowVisual,
     button,
+    attachButton,
     resize,
-    pointer: onPointer,
     reduceMotion,
     onPressChange,
+    onPressMove,
     click,
   };
 }

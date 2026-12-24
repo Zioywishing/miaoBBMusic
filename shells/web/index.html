@@ -41,19 +41,52 @@
   }
   resize();
   addEventListener('resize', resize);
-  const contacts = new Set();
-  ['pointerdown', 'pointerup', 'pointermove', 'pointercancel'].forEach((name, phase) => {
-    canvas.addEventListener(name, e => {
-      if (phase === 0) {
-        contacts.add(e.pointerId);
-        canvas.setPointerCapture(e.pointerId);
-      }
-      if (!contacts.has(e.pointerId)) return;
-      app._app_touch(phase, e.pointerId, e.offsetX * devicePixelRatio,
-        e.offsetY * devicePixelRatio, e.timeStamp);
-      if (phase === 1 || phase === 3) contacts.delete(e.pointerId);
-      schedule();
-    });
+  const pointerKind = (type) => (type === 'mouse' ? 1 : type === 'pen' ? 2 : 0);
+  const contacts = new Map();
+  const send = (phase, e) => {
+    const kind = pointerKind(e.pointerType);
+    const x = e.offsetX * devicePixelRatio;
+    const y = e.offsetY * devicePixelRatio;
+    app._app_pointer(phase, kind, e.pointerId, x, y, e.timeStamp);
+    schedule();
+  };
+  canvas.addEventListener('pointerdown', e => {
+    contacts.set(e.pointerId, { kind: pointerKind(e.pointerType), x: e.offsetX * devicePixelRatio, y: e.offsetY * devicePixelRatio });
+    try { canvas.setPointerCapture(e.pointerId); } catch {}
+    send(0, e);
+  });
+  canvas.addEventListener('pointermove', e => {
+    if (contacts.has(e.pointerId)) {
+      contacts.set(e.pointerId, { kind: pointerKind(e.pointerType), x: e.offsetX * devicePixelRatio, y: e.offsetY * devicePixelRatio });
+      send(2, e);
+    } else if (e.pointerType !== 'touch') {
+      send(4, e);
+    }
+  });
+  canvas.addEventListener('pointerup', e => {
+    if (!contacts.delete(e.pointerId)) return;
+    send(1, e);
+  });
+  canvas.addEventListener('pointercancel', e => {
+    if (!contacts.delete(e.pointerId)) return;
+    send(3, e);
+  });
+  canvas.addEventListener('lostpointercapture', e => {
+    if (!contacts.delete(e.pointerId)) return;
+    send(3, e);
+  });
+  canvas.addEventListener('pointerleave', e => {
+    if (e.pointerType !== 'touch' && !contacts.has(e.pointerId)) {
+      send(5, e);
+    }
+  });
+  addEventListener('blur', () => {
+    const ts = performance.now();
+    for (const [id, info] of contacts) {
+      app._app_pointer(3, info.kind, id, info.x, info.y, ts);
+    }
+    contacts.clear();
+    schedule();
   });
   canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); app._app_context(1); });
   canvas.addEventListener('webglcontextrestored', () => { app._app_context(0); resize(); });

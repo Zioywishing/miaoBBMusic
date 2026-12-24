@@ -1,5 +1,5 @@
 // JNI calls are serialized by GLSurfaceView on its GL thread.
-use crate::{App, touch};
+use crate::{App, pointer};
 use lim_host::{HostError, PlatformSettings, ViewMetrics, android::AndroidAppDriver};
 use lim_ui_core::ViewportId;
 use std::{cell::RefCell, ffi::c_void};
@@ -62,13 +62,14 @@ pub extern "system" fn Java_com_lim_starter_MainActivity_pointer(
     _: Jni,
     _: Jni,
     phase: i32,
+    kind: i32,
     id: i32,
     x: f64,
     y: f64,
     ms: f64,
 ) -> i32 {
     with_host(|host| {
-        touch(host.driver_mut(), phase, id, x, y, ms)?;
+        pointer(host.driver_mut(), phase, kind, id, x, y, ms)?;
         Ok(true)
     })
 }

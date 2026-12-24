@@ -64,7 +64,7 @@ export CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER="${LINKER_WRAPPER}"
 export BINDGEN_EXTRA_CLANG_ARGS_wasm32_unknown_emscripten="--target=wasm32-unknown-emscripten -DEMSCRIPTEN=1 -D__EMSCRIPTEN__=1 -fvisibility=default --sysroot=${EMSDK}/cache/sysroot -isystem${EMSDK}/cache/sysroot/include"
 
 # Locked Emscripten C exports matching shells/web/lim_web_host.js
-EXPORTED_FUNCTIONS="_app_resize,_app_frame,_app_touch,_app_context,_app_destroy"
+EXPORTED_FUNCTIONS="_app_resize,_app_frame,_app_pointer,_app_context,_app_destroy"
 
 
 # Must link via em++ (not emcc) so Skia/SkParagraph C++ symbols resolve cleanly.

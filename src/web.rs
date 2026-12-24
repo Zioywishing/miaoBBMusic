@@ -1,6 +1,6 @@
 use lim_host::{PlatformSettings, ViewMetrics, web::WebAppDriver};
 use lim_ui_core::ViewportId;
-use starter::{App, touch};
+use starter::{App, pointer};
 use std::cell::RefCell;
 
 thread_local! {
@@ -39,8 +39,10 @@ pub extern "C" fn app_frame(dt: f32) -> i32 {
     })
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn app_touch(phase: i32, id: i32, x: f64, y: f64, ms: f64) {
-    with_host(|host| touch(host.driver_mut(), phase, id, x, y, ms).expect("pointer dispatch"))
+pub extern "C" fn app_pointer(phase: i32, kind: i32, id: i32, x: f64, y: f64, ms: f64) {
+    with_host(|host| {
+        pointer(host.driver_mut(), phase, kind, id, x, y, ms).expect("pointer dispatch")
+    })
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn app_context(lost: i32) {

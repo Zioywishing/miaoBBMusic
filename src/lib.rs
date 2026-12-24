@@ -82,14 +82,6 @@ impl InteractionSink for Script {
     type Error = BindingError;
     fn dispatch(&mut self, intent: InteractionIntent<'_>) -> Result<bool, BindingError> {
         match intent {
-            InteractionIntent::PointerMotion { pos, pressed, .. } => {
-                self.call(|_, app| {
-                    let hook: Function = app.get("pointer")?;
-                    let _: () = hook.call((pos[0], pos[1], pressed))?;
-                    Ok(())
-                })?;
-                Ok(false)
-            }
             InteractionIntent::KeyShortcut(_) => Ok(false),
             InteractionIntent::A11yAction(action) => {
                 let handled = {
@@ -492,9 +484,10 @@ impl HostApp for App {
 mod android;
 
 #[cfg(any(target_os = "android", target_os = "emscripten"))]
-pub fn touch(
+pub fn pointer(
     driver: &mut lim_host::HostDriver<App>,
     phase: i32,
+    kind: i32,
     id: i32,
     x: f64,
     y: f64,
@@ -506,14 +499,21 @@ pub fn touch(
         1 => PointerPhase::Up,
         2 => PointerPhase::Move,
         3 => PointerPhase::Cancel,
+        4 => PointerPhase::Hover,
+        5 => PointerPhase::Remove,
         _ => return Err(HostError::InvalidConfig("invalid pointer phase")),
+    };
+    let kind = match kind {
+        1 => PointerKind::Mouse,
+        2 => PointerKind::Stylus,
+        _ => PointerKind::Touch,
     };
     let pressed = matches!(phase, PointerPhase::Down | PointerPhase::Move);
     driver.push_pointer_data(PointerData::new(
         (ms * 1e6) as u64,
         1,
         id as u64,
-        PointerKind::Touch,
+        kind,
         phase,
         [x, y],
         pressed as u64,

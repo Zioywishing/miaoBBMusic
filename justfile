@@ -37,4 +37,4 @@ serve: web
 
 apk: setup
     ./shells/android/build-android-so.sh
-    cd shells/android && ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}" "${GRADLE_BIN:-gradle}" assembleDebug
+    cd shells/android && ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}" "${GRADLE_BIN:-gradle}" clean assembleDebug

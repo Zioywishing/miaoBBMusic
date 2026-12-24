@@ -157,3 +157,236 @@ fn press_and_fast_tap_use_continuous_elastic_physics_without_teleport() {
     assert!((settled_w - rest_w).abs() < 0.02 && (settled_h - rest_h).abs() < 0.02);
     driver.on_close_requested();
 }
+
+#[cfg(feature = "motion")]
+fn region_diff_energy(
+    a: &[u8],
+    b: &[u8],
+    width_px: usize,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+) -> u64 {
+    let mut sum = 0u64;
+    for y in y0..y1 {
+        let row = y * width_px * 4;
+        for x in x0..x1 {
+            let idx = row + x * 4;
+            for c in 0..3 {
+                sum += u64::from(a[idx + c].abs_diff(b[idx + c]));
+            }
+        }
+    }
+    sum
+}
+
+#[cfg(feature = "motion")]
+#[test]
+fn clean_tap_wave_origin_tracks_exact_pointer_across_dprs_and_after_remote_drag() {
+    for dpr in [1.0f32, 2.0, 3.0] {
+        let vp = ViewportId(0);
+        let w_px = (400.0 * dpr) as u32;
+        let h_px = (600.0 * dpr) as u32;
+        let metrics = ViewMetrics::new([w_px, h_px], dpr);
+
+        let mut base_host = HeadlessHost::new(vp, metrics, 2).unwrap();
+        let mut base_driver = HostDriver::new(vp, App::default());
+        base_driver
+            .attach_view(
+                base_host.view_token(),
+                metrics,
+                &PlatformSettings::default(),
+            )
+            .unwrap();
+
+        let mut tap_host = HeadlessHost::new(vp, metrics, 2).unwrap();
+        let mut tap_driver = HostDriver::new(vp, App::default());
+        tap_driver
+            .attach_view(tap_host.view_token(), metrics, &PlatformSettings::default())
+            .unwrap();
+
+        let bg = tap_driver.background();
+        let step_both = |b_drv: &mut HostDriver<App>, t_drv: &mut HostDriver<App>, n: usize| {
+            for _ in 0..n {
+                b_drv.step_frame(1.0 / 60.0).unwrap();
+                t_drv.step_frame(1.0 / 60.0).unwrap();
+            }
+        };
+
+        step_both(&mut base_driver, &mut tap_driver, 2);
+
+        // 1. Remote background drag on top-left (60, 110) followed by release + settle:
+        //    proves stale drag coordinates NEVER hijack the subsequent clean tap AND touchGlow
+        //    settles cleanly on release.
+        let s = f64::from(dpr);
+        for (i, (phase, lx, ly)) in [
+            (PointerPhase::Down, 40.0, 80.0),
+            (PointerPhase::Move, 60.0, 110.0),
+            (PointerPhase::Up, 60.0, 110.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tap_driver
+                .push_pointer_data(PointerData::new(
+                    100_000_000 + i as u64 * 16_000_000,
+                    1,
+                    1,
+                    PointerKind::Touch,
+                    phase,
+                    [lx * s, ly * s],
+                    u64::from(matches!(phase, PointerPhase::Down | PointerPhase::Move)),
+                ))
+                .unwrap();
+        }
+        step_both(&mut base_driver, &mut tap_driver, 45);
+
+        // Verify touchGlow settled back to 0 near remote drag spot (60, 110).
+        base_host.draw_frame(base_driver.engine_mut(), bg).unwrap();
+        tap_host.draw_frame(tap_driver.engine_mut(), bg).unwrap();
+        let base_settled = base_host.read_presented_rgba().unwrap();
+        let tap_settled = tap_host.read_presented_rgba().unwrap();
+        let remote_residual = region_diff_energy(
+            &base_settled,
+            &tap_settled,
+            w_px as usize,
+            (20.0 * dpr) as usize,
+            (70.0 * dpr) as usize,
+            (110.0 * dpr) as usize,
+            (150.0 * dpr) as usize,
+        );
+        assert!(
+            remote_residual < (1000.0 * dpr * dpr) as u64,
+            "touchGlow must settle cleanly after remote drag release at dpr={dpr} (residual={remote_residual})"
+        );
+
+        // 2. Clean tap with ZERO Move samples on right side of button (+ lens at logical 268, 389).
+        tap_driver
+            .push_pointer_data(PointerData::new(
+                900_000_000,
+                1,
+                2,
+                PointerKind::Touch,
+                PointerPhase::Down,
+                [268.0 * s, 389.0 * s],
+                1,
+            ))
+            .unwrap();
+        tap_driver
+            .push_pointer_data(PointerData::new(
+                920_000_000,
+                1,
+                2,
+                PointerKind::Touch,
+                PointerPhase::Up,
+                [268.0 * s, 389.0 * s],
+                0,
+            ))
+            .unwrap();
+
+        // Advance 24 frames (~0.40s -> wave radius ~70dp around 268,389 -> crosses outer-right background x=320..385).
+        step_both(&mut base_driver, &mut tap_driver, 24);
+        base_host.draw_frame(base_driver.engine_mut(), bg).unwrap();
+        tap_host.draw_frame(tap_driver.engine_mut(), bg).unwrap();
+        let base_rgba = base_host.read_presented_rgba().unwrap();
+        let tap_rgba = tap_host.read_presented_rgba().unwrap();
+
+        // Compare wave disturbance in symmetric outer background bands outside the button (btn x=108..292):
+        // right band x=318..388 vs left band x=12..82 vs old remote drag band (20..100, 70..150).
+        let right_wave = region_diff_energy(
+            &base_rgba,
+            &tap_rgba,
+            w_px as usize,
+            (318.0 * dpr) as usize,
+            (340.0 * dpr) as usize,
+            (388.0 * dpr) as usize,
+            (440.0 * dpr) as usize,
+        );
+        let left_wave = region_diff_energy(
+            &base_rgba,
+            &tap_rgba,
+            w_px as usize,
+            (12.0 * dpr) as usize,
+            (340.0 * dpr) as usize,
+            (82.0 * dpr) as usize,
+            (440.0 * dpr) as usize,
+        );
+        let remote_wave = region_diff_energy(
+            &base_rgba,
+            &tap_rgba,
+            w_px as usize,
+            (20.0 * dpr) as usize,
+            (70.0 * dpr) as usize,
+            (100.0 * dpr) as usize,
+            (150.0 * dpr) as usize,
+        );
+        assert!(
+            right_wave > left_wave * 2 && right_wave > remote_wave * 4,
+            "dpr={dpr}: clean tap on right (+) must erupt wave on right side, not center or stale drag \
+             (right={right_wave}, left={left_wave}, remote={remote_wave})"
+        );
+
+        base_driver.on_close_requested();
+        tap_driver.on_close_requested();
+    }
+}
+
+#[cfg(feature = "motion")]
+#[test]
+fn os_cancel_on_button_never_clicks_or_spawns_wave_and_clears_touch_glow() {
+    let vp = ViewportId(0);
+    let metrics = ViewMetrics::new([400, 600], 1.0);
+    let mut host = HeadlessHost::new(vp, metrics, 2).unwrap();
+    let mut driver = HostDriver::new(vp, App::default());
+    driver
+        .attach_view(
+            host.view_token(),
+            metrics,
+            &PlatformSettings {
+                reduced_motion: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let bg = driver.background();
+    driver.step_frame(1.0 / 60.0).unwrap();
+    host.draw_frame(driver.engine_mut(), bg).unwrap();
+    let before = host.read_presented_rgba().unwrap();
+
+    // Down on button (+), then OS Cancel carrying bogus (0, 0) coordinates!
+    driver
+        .push_pointer_data(PointerData::new(
+            20_000_000,
+            1,
+            1,
+            PointerKind::Touch,
+            PointerPhase::Down,
+            [252.0, 389.0],
+            1,
+        ))
+        .unwrap();
+    driver
+        .push_pointer_data(PointerData::new(
+            40_000_000,
+            1,
+            1,
+            PointerKind::Touch,
+            PointerPhase::Cancel,
+            [0.0, 0.0],
+            0,
+        ))
+        .unwrap();
+
+    driver.step_frame(1.0 / 60.0).unwrap();
+    host.draw_frame(driver.engine_mut(), bg).unwrap();
+    let after = host.read_presented_rgba().unwrap();
+
+    // Digit area (x=108..220, y=365..415) must remain completely unchanged ('0', NOT '1')!
+    let digit_diff = region_diff_energy(&before, &after, 400, 125, 365, 210, 415);
+    assert_eq!(
+        digit_diff, 0,
+        "OS Cancel on button must NEVER increment counter"
+    );
+    driver.on_close_requested();
+}
