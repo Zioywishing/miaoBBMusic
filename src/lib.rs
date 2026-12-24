@@ -50,10 +50,21 @@ impl Script {
         Ok(value)
     }
 
-    fn mount(&self, view: ViewToken, root: NodeId) -> Result<(), BindingError> {
+    fn mount(
+        &self,
+        view: ViewToken,
+        root: NodeId,
+        dpr: f32,
+        reduced: bool,
+    ) -> Result<(), BindingError> {
         self.call(|ctx, app| {
             let mount: Function = app.get("mount")?;
-            mount.call((view.viewport.0, self.engine.wrap_node_id(&ctx, root)?))
+            mount.call((
+                view.viewport.0,
+                self.engine.wrap_node_id(&ctx, root)?,
+                dpr,
+                reduced,
+            ))
         })
     }
     fn run(&self, name: &str) -> Result<(), BindingError> {
@@ -313,7 +324,7 @@ impl HostApp for App {
         engine: &mut UiEngine,
         view: ViewToken,
         m: &ViewMetrics,
-        _: &PlatformSettings,
+        settings: &PlatformSettings,
     ) -> Result<(), HostError> {
         let root = match engine.viewport_root(view.viewport) {
             Ok(node) => node,
@@ -326,7 +337,10 @@ impl HostApp for App {
             Err(e) => return Err(e.into()),
         };
         let s = Session::new(view, m)?;
-        with_swapped_engine(&s.script.engine, engine, || s.script.mount(view, root))?;
+        with_swapped_engine(&s.script.engine, engine, || {
+            s.script
+                .mount(view, root, s.dpr, settings.reduced_motion.unwrap_or(false))
+        })?;
         self.0 = Some(s);
         Ok(())
     }
@@ -340,8 +354,33 @@ impl HostApp for App {
         engine.set_viewport_size(view.viewport, m.logical_sk_size(), m.device_pixel_ratio)?;
         s.input.set_view_token(view.to_input_view_token());
         s.io.borrow_mut().set_view_token(view.to_input_view_token());
-        s.dpr = m.device_pixel_ratio;
+        if s.dpr != m.device_pixel_ratio {
+            with_swapped_engine(&s.script.engine, engine, || {
+                s.script.call::<()>(|_, app| {
+                    let update: Function = app.get("density")?;
+                    update.call((m.device_pixel_ratio,))
+                })
+            })?;
+            s.dpr = m.device_pixel_ratio;
+        }
         s.input.set_viewport_metrics(m.logical_size(), s.dpr);
+        Ok(())
+    }
+    fn on_platform_settings_changed(
+        &mut self,
+        engine: &mut UiEngine,
+        _: ViewToken,
+        settings: &PlatformSettings,
+    ) -> Result<(), HostError> {
+        if let Some(reduced) = settings.reduced_motion {
+            let s = self.session()?;
+            with_swapped_engine(&s.script.engine, engine, || {
+                s.script.call::<()>(|_, app| {
+                    let update: Function = app.get("reduceMotion")?;
+                    update.call((reduced,))
+                })
+            })?;
+        }
         Ok(())
     }
     fn on_event(
@@ -392,7 +431,7 @@ impl HostApp for App {
         self.0.as_ref().is_some_and(|s| s.active)
     }
     fn background(&self) -> sk::Color4f {
-        sk::Color4f::new(0.969, 0.965, 0.949, 1.)
+        sk::Color4f::new(0.025, 0.036, 0.105, 1.)
     }
     fn cursor(&self) -> HostCursor {
         self.0

@@ -9,7 +9,7 @@ import javax.microedition.khronos.opengles.GL10;
 
 public final class MainActivity extends Activity implements GLSurfaceView.Renderer {
     static { System.loadLibrary("starter"); }
-    private static native int resize(int width, int height, float dpr);
+    private static native int resize(int width, int height, float dpr, boolean reduced);
     private static native int draw(float dt);
     private static native int pointer(int phase, int id, double x, double y, double ms);
     private static native int reset(boolean close);
@@ -71,7 +71,8 @@ public final class MainActivity extends Activity implements GLSurfaceView.Render
     }
 
     @Override public void onSurfaceChanged(GL10 gl, int w, int h) {
-        check(resize(w, h, getResources().getDisplayMetrics().density));
+        check(resize(w, h, getResources().getDisplayMetrics().density,
+                !android.animation.ValueAnimator.areAnimatorsEnabled()));
         ready = true;
     }
 

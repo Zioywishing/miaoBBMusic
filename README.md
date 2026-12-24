@@ -35,6 +35,12 @@ just dev
 - 更换应用名时，修改 `src/main.rs`、Web 标题和 Android Manifest。Android 包标识在 `shells/android/app/build.gradle.kts` 的 `applicationId`，改它可以保留 JNI 命名空间。
 - 子模块地址 `./` 指向克隆来源。独立托管新项目之前，运行 `git submodule set-url lim <LIM 仓库地址>`，将 `.gitmodules` 一起提交，再切换业务仓库的 origin。升级时在 `lim/` 检出所需提交并在父项目提交新的子模块指针。
 
+## 首页动效
+
+[app/waves.ts](app/waves.ts) 里的 SkSL 用两组相位不同的正弦曲线生成光带。[app/optics.ts](app/optics.ts) 把时间、点击时刻和按压进度绑定到原生槽位，逐帧更新由 Rust 驱动。
+
+按钮的数字和加号独立布局。按压时，弹簧同步改变胶囊的变换矩阵和右侧透镜的折射强度。调整 `stiffness` 和 `damping` 可以改变回弹速度与幅度。关闭 `motion` 或启用系统减少动态效果时，首页静止，计数仍可用。关闭 `liquid-glass` 时使用实色按钮。
+
 ## 裁剪插件
 
 编辑 [Cargo.toml](Cargo.toml) 的 `[features].default`，删除不需要的名称。插件在入口按编译条件注册。临时试用精简版可运行 `cargo run --no-default-features --features macos-metal`，用 `cargo tree --no-default-features` 核对依赖。
@@ -45,7 +51,7 @@ just dev
 | 默认启用的脚本适配器 | `motion`、`video`、`text-input`、`liquid-glass`、`clipboard`、`haptics` |
 | 默认可用的 Rust 依赖 | `image`、`router`、`fetch`。当前版本没有对应的脚本适配器 |
 
-平台能力取决于后端。移动端与 Web 启动壳只接入渲染、尺寸变化和指针输入。接入原生输入法、系统剪贴板、读屏或视频解码时，还要在目标平台配置相应桥接和资源生命周期。
+平台能力取决于后端。Android 与 Web 启动壳接入渲染、尺寸变化、动态效果偏好和指针输入。接入原生输入法、系统剪贴板、读屏或视频解码时，还要在目标平台配置相应桥接和资源生命周期。
 
 ## 跨端工具链
 

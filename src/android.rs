@@ -24,15 +24,21 @@ pub extern "system" fn Java_com_lim_starter_MainActivity_resize(
     w: i32,
     h: i32,
     dpr: f32,
+    reduced: u8,
 ) -> i32 {
     let metrics = ViewMetrics::new([w as u32, h as u32], dpr);
     status(HOST.with_borrow_mut(|slot| {
         let host =
             slot.get_or_insert_with(|| AndroidAppDriver::new(ViewportId(0), true, App::default()));
+        let settings = PlatformSettings {
+            reduced_motion: Some(reduced != 0),
+            ..Default::default()
+        };
         if host.driver().active_token().is_some() {
             host.on_surface_changed(metrics)?;
+            host.driver_mut().on_platform_settings_changed(settings)?;
         } else {
-            host.on_surface_created(metrics, &PlatformSettings::default())?;
+            host.on_surface_created(metrics, &settings)?;
         }
         Ok(true)
     }))

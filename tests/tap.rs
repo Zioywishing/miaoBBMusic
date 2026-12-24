@@ -12,7 +12,14 @@ fn tap_updates_counter_and_releases_slots() {
     let mut host = HeadlessHost::new(vp, metrics, 2).unwrap();
     let mut driver = HostDriver::new(vp, App::default());
     driver
-        .attach_view(host.view_token(), metrics, &PlatformSettings::default())
+        .attach_view(
+            host.view_token(),
+            metrics,
+            &PlatformSettings {
+                reduced_motion: Some(true),
+                ..Default::default()
+            },
+        )
         .unwrap();
     let bg = driver.background();
     let mut render = |driver: &mut HostDriver<App>| {
@@ -22,6 +29,7 @@ fn tap_updates_counter_and_releases_slots() {
     };
     let initial = render(&mut driver);
     assert_eq!(initial, render(&mut driver));
+    assert!(!driver.wants_continuous_redraw());
     for (i, phase) in [PointerPhase::Down, PointerPhase::Up]
         .into_iter()
         .enumerate()
@@ -33,7 +41,7 @@ fn tap_updates_counter_and_releases_slots() {
                 1,
                 PointerKind::Touch,
                 phase,
-                [200., 384.],
+                [247., 394.],
                 u64::from(i == 0),
             ))
             .unwrap();
@@ -41,8 +49,82 @@ fn tap_updates_counter_and_releases_slots() {
     let tapped = render(&mut driver);
     assert!(initial[360 * 1600..408 * 1600] != tapped[360 * 1600..408 * 1600]);
     assert_eq!(initial[..360 * 1600], tapped[..360 * 1600]);
+    let slots = driver.engine().slot_count();
+    for ratio in [2., 1.] {
+        let m = ViewMetrics::new([400, 600], ratio);
+        driver.on_metrics_changed(m).unwrap();
+        render(&mut driver);
+        assert_eq!(slots, driver.engine().slot_count());
+    }
+    driver
+        .on_platform_settings_changed(PlatformSettings {
+            reduced_motion: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    let still = render(&mut driver);
+    let moving = render(&mut driver);
+    assert_eq!(driver.wants_continuous_redraw(), cfg!(feature = "motion"));
+    assert_eq!(still != moving, cfg!(feature = "motion"));
     driver
         .on_event(lim_host::HostEvent::CloseRequested)
         .unwrap();
     assert_eq!(driver.engine().slot_count(), 0);
+}
+
+#[cfg(feature = "motion")]
+#[test]
+fn press_compresses_then_overshoots_and_settles() {
+    let vp = ViewportId(0);
+    let mut driver = HostDriver::new(vp, App::default());
+    let metrics = ViewMetrics::new([400, 600], 1.);
+    let host = HeadlessHost::new(vp, metrics, 2).unwrap();
+    driver
+        .attach_view(host.view_token(), metrics, &PlatformSettings::default())
+        .unwrap();
+    driver.step_frame(1. / 60.).unwrap();
+    let button = driver
+        .engine_mut()
+        .spatial_snapshot(vp)
+        .unwrap()
+        .hit_test_top((247., 394.).into())
+        .unwrap()
+        .node;
+    let height = |driver: &mut HostDriver<App>| {
+        let snapshot = driver.engine_mut().spatial_snapshot(vp).unwrap();
+        let at = |y| {
+            snapshot
+                .map_point(Some(button), None, (88., y).into())
+                .unwrap()
+                .y
+        };
+        at(80.) - at(0.)
+    };
+    let rest = height(&mut driver);
+    let press = |driver: &mut HostDriver<App>, ns, phase| {
+        driver
+            .push_pointer_data(PointerData::new(
+                ns,
+                1,
+                1,
+                PointerKind::Touch,
+                phase,
+                [247., 394.],
+                u64::from(phase == PointerPhase::Down),
+            ))
+            .unwrap();
+    };
+    press(&mut driver, 20_000_000, PointerPhase::Down);
+    driver.step_frame(0.1).unwrap();
+    assert!(height(&mut driver) < rest - 5.);
+    press(&mut driver, 120_000_000, PointerPhase::Up);
+    for _ in 0..10 {
+        driver.step_frame(1. / 60.).unwrap();
+    }
+    assert!(height(&mut driver) > rest + 1.);
+    for _ in 0..15 {
+        driver.step_frame(0.1).unwrap();
+    }
+    assert!((height(&mut driver) - rest).abs() < 0.01);
+    driver.on_close_requested();
 }

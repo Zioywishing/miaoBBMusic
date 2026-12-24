@@ -1,7 +1,7 @@
 <resources>
     <style name="Starter" parent="@android:style/Theme.Material.Light.NoActionBar">
-        <item name="android:windowLightStatusBar">true</item>
-        <item name="android:statusBarColor">@color/paper</item>
-        <item name="android:windowBackground">@color/paper</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:statusBarColor">#07091B</item>
+        <item name="android:windowBackground">#07091B</item>
     </style>
 </resources>

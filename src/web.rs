@@ -10,22 +10,25 @@ fn with_host<T>(f: impl FnOnce(&mut WebAppDriver<App>) -> T) -> T {
     HOST.with_borrow_mut(|slot| f(slot.as_mut().expect("WebGL host not initialized")))
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn app_resize(w: u32, h: u32, dpr: f32) {
+pub extern "C" fn app_resize(w: u32, h: u32, dpr: f32, reduced: i32) {
     let m = ViewMetrics::new([w, h], dpr);
+    let settings = PlatformSettings {
+        reduced_motion: Some(reduced != 0),
+        ..Default::default()
+    };
     HOST.with_borrow_mut(|slot| match slot {
         None => {
             *slot = Some(
-                WebAppDriver::new(
-                    "#canvas",
-                    ViewportId(0),
-                    m,
-                    &PlatformSettings::default(),
-                    App::default(),
-                )
-                .expect("WebGL initialization"),
+                WebAppDriver::new("#canvas", ViewportId(0), m, &settings, App::default())
+                    .expect("WebGL initialization"),
             )
         }
-        Some(host) => host.resize(m).expect("WebGL resize"),
+        Some(host) => {
+            host.resize(m).expect("WebGL resize");
+            host.driver_mut()
+                .on_platform_settings_changed(settings)
+                .expect("WebGL settings");
+        }
     })
 }
 #[unsafe(no_mangle)]
