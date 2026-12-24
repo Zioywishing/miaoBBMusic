@@ -1,0 +1,99 @@
+package com.lim.starter;
+
+import android.app.Activity;
+import android.opengl.GLSurfaceView;
+import android.os.Bundle;
+import android.view.MotionEvent;
+import javax.microedition.khronos.egl.EGLConfig;
+import javax.microedition.khronos.opengles.GL10;
+
+public final class MainActivity extends Activity implements GLSurfaceView.Renderer {
+    static { System.loadLibrary("starter"); }
+    private static native int resize(int width, int height, float dpr);
+    private static native int draw(float dt);
+    private static native int pointer(int phase, int id, double x, double y, double ms);
+    private static native int reset(boolean close);
+
+    private GLSurfaceView view;
+    private long last;
+    private boolean ready;
+
+    private static int check(int status) {
+        if (status < 0) throw new IllegalStateException("LIM native callback failed");
+        return status;
+    }
+
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        view = new GLSurfaceView(this);
+        view.setEGLContextClientVersion(3);
+        view.setEGLConfigChooser(8, 8, 8, 8, 0, 8);
+        view.setRenderer(this);
+        view.setRenderMode(GLSurfaceView.RENDERMODE_WHEN_DIRTY);
+        view.setOnTouchListener((v, event) -> {
+            int action = event.getActionMasked();
+            switch (action) {
+                case MotionEvent.ACTION_DOWN:
+                case MotionEvent.ACTION_POINTER_DOWN:
+                    send(event, event.getActionIndex(), 0);
+                    break;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_POINTER_UP:
+                    send(event, event.getActionIndex(), 1);
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                case MotionEvent.ACTION_CANCEL:
+                    for (int i = 0; i < event.getPointerCount(); i++)
+                        send(event, i, action == MotionEvent.ACTION_MOVE ? 2 : 3);
+                    break;
+                default: return false;
+            }
+            return true;
+        });
+        setContentView(view);
+    }
+
+    private void send(MotionEvent event, int index, int phase) {
+        int id = event.getPointerId(index);
+        double x = event.getX(index), y = event.getY(index), ms = event.getEventTime();
+        view.queueEvent(() -> {
+            if (ready) {
+                check(pointer(phase, id, x, y, ms));
+                view.requestRender();
+            }
+        });
+    }
+
+    @Override public void onSurfaceCreated(GL10 gl, EGLConfig config) {
+        ready = false;
+        check(reset(false));
+        last = 0;
+    }
+
+    @Override public void onSurfaceChanged(GL10 gl, int w, int h) {
+        check(resize(w, h, getResources().getDisplayMetrics().density));
+        ready = true;
+    }
+
+    @Override public void onDrawFrame(GL10 gl) {
+        long now = System.nanoTime();
+        boolean active = check(draw(last == 0 ? 0 : (now - last) * 1e-9f)) != 0;
+        last = active ? now : 0;
+        if (active) view.requestRender();
+    }
+
+    @Override protected void onPause() {
+        view.onPause();
+        super.onPause();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        view.onResume();
+    }
+
+    @Override protected void onDestroy() {
+        view.queueEvent(() -> check(reset(true)));
+        super.onDestroy();
+    }
+}

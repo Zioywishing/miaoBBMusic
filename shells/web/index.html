@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="./lim.svg">
+<title>LIM</title>
+<style>
+  body { margin: 0; background: #f7f6f2; }
+  canvas { display: block; width: 100vw; height: 100dvh; touch-action: none; }
+</style>
+<canvas id="canvas"></canvas>
+<script type="module">
+  import createStarterModule from './starter.js';
+  const canvas = document.querySelector('#canvas');
+  // Ask for Skia's renderer query extension on the same context as lim-host.
+  const gl = canvas.getContext('webgl2', {alpha:true, depth:false, stencil:true, antialias:false});
+  if (!gl) throw new Error('WebGL 2 is required');
+  gl.getExtension('WEBGL_debug_renderer_info');
+  const app = await createStarterModule({canvas});
+  let last = 0, pending = false;
+  function schedule() {
+    if (pending) return;
+    pending = true;
+    requestAnimationFrame(now => {
+      pending = false;
+      const active = app._app_frame(last ? (now - last) / 1000 : 0);
+      last = active ? now : 0;
+      if (active) schedule();
+    });
+  }
+  function resize() {
+    const w = Math.round(canvas.clientWidth * devicePixelRatio);
+    const h = Math.round(canvas.clientHeight * devicePixelRatio);
+    if (!w || !h) return;
+    if (canvas.width !== w) canvas.width = w;
+    if (canvas.height !== h) canvas.height = h;
+    app._app_resize(w, h, devicePixelRatio);
+    schedule();
+  }
+  resize();
+  addEventListener('resize', resize);
+  const contacts = new Set();
+  ['pointerdown', 'pointerup', 'pointermove', 'pointercancel'].forEach((name, phase) => {
+    canvas.addEventListener(name, e => {
+      if (phase === 0) {
+        contacts.add(e.pointerId);
+        canvas.setPointerCapture(e.pointerId);
+      }
+      if (!contacts.has(e.pointerId)) return;
+      app._app_touch(phase, e.pointerId, e.offsetX * devicePixelRatio,
+        e.offsetY * devicePixelRatio, e.timeStamp);
+      if (phase === 1 || phase === 3) contacts.delete(e.pointerId);
+      schedule();
+    });
+  });
+  canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); app._app_context(1); });
+  canvas.addEventListener('webglcontextrestored', () => { app._app_context(0); resize(); });
+  addEventListener('pagehide', e => { if (!e.persisted) app._app_destroy(); });
+</script>
+</html>

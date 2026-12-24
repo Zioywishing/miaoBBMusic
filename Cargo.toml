@@ -1,0 +1,58 @@
+[package]
+name = "starter"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+exclude = ["lim"]
+
+[features]
+default = ["motion", "video", "text-input", "liquid-glass", "clipboard", "haptics", "image", "router", "fetch"]
+motion = ["dep:lim-motion-rquickjs"]
+video = ["dep:lim-video-rquickjs"]
+text-input = ["dep:lim-text-input-rquickjs"]
+liquid-glass = ["dep:lim-liquid-glass-rquickjs"]
+clipboard = ["dep:lim-clipboard-rquickjs", "dep:lim-clipboard"]
+haptics = ["dep:lim-haptics-rquickjs", "dep:lim-haptics"]
+image = ["dep:lim-image"]
+router = ["dep:lim-router"]
+fetch = ["dep:lim-fetch"]
+macos-metal = ["lim-host/macos-metal", "lim-host/macos-a11y"]
+android-gl = ["lim-host/android-gl"]
+web-gl = ["lim-host/web-gl"]
+
+[dependencies]
+lim-ui-core = { path = "lim/crates/lim-ui-core" }
+lim-host = { path = "lim/plugins/platform/lim-host" }
+lim-rquickjs = { path = "lim/bindings/lim-rquickjs" }
+lim-text-rquickjs = { path = "lim/bindings/adapters/lim-text-rquickjs" }
+lim-host-rquickjs = { path = "lim/bindings/adapters/lim-host-rquickjs" }
+lim-app-interaction = { path = "lim/crates/lim-app-interaction" }
+lim-app-interaction-rquickjs = { path = "lim/bindings/adapters/lim-app-interaction-rquickjs" }
+lim-scroll-rquickjs = { path = "lim/bindings/adapters/lim-scroll-rquickjs" }
+lim-a11y-rquickjs = { path = "lim/bindings/adapters/lim-a11y-rquickjs" }
+lim-a11y = { path = "lim/plugins/portable/lim-a11y" }
+lim-motion-rquickjs = { path = "lim/bindings/adapters/lim-motion-rquickjs", optional = true }
+lim-video-rquickjs = { path = "lim/bindings/adapters/lim-video-rquickjs", optional = true }
+lim-text-input-rquickjs = { path = "lim/bindings/adapters/lim-text-input-rquickjs", optional = true }
+lim-liquid-glass-rquickjs = { path = "lim/bindings/adapters/lim-liquid-glass-rquickjs", optional = true }
+lim-clipboard-rquickjs = { path = "lim/bindings/adapters/lim-clipboard-rquickjs", optional = true }
+lim-clipboard = { path = "lim/plugins/platform/lim-clipboard", optional = true }
+lim-haptics-rquickjs = { path = "lim/bindings/adapters/lim-haptics-rquickjs", optional = true }
+lim-haptics = { path = "lim/plugins/platform/lim-haptics", optional = true }
+lim-image = { path = "lim/plugins/portable/lim-image", optional = true }
+lim-router = { path = "lim/plugins/portable/lim-router", optional = true }
+lim-fetch = { path = "lim/plugins/platform/lim-fetch", optional = true }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "symbols"
+
+[profile.release.package.lim-ui-core]
+opt-level = 3
+
+[profile.release.package.taffy]
+opt-level = 3
