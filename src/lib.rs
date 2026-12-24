@@ -778,20 +778,28 @@ impl HostApp for App {
         #[cfg(all(target_os = "macos", feature = "macos-metal", feature = "codecs"))]
         {
             let s = self.session()?;
-            if let GpuImportContext::Metal {
-                direct_context,
-                command_queue,
-                ..
-            } = gpu
-            {
-                let bridge = &mut s.apple_metal_gpu;
-                let _ = s
-                    .codecs
-                    .borrow_mut()
-                    .import_gpu_frames(engine, &mut |payload| {
-                        bridge.import_any(direct_context, command_queue, payload)
-                    })
-                    .map_err(fail)?;
+            match gpu {
+                GpuImportContext::Metal {
+                    direct_context,
+                    command_queue,
+                    ..
+                } => {
+                    let bridge = &mut s.apple_metal_gpu;
+                    let _ = s
+                        .codecs
+                        .borrow_mut()
+                        .import_gpu_frames(engine, &mut |payload| {
+                            bridge.import_any(direct_context, command_queue, payload)
+                        })
+                        .map_err(fail)?;
+                }
+                GpuImportContext::Raster { .. } => {
+                    let _ = s
+                        .codecs
+                        .borrow_mut()
+                        .import_gpu_frames(engine, &mut |_| None)
+                        .map_err(fail)?;
+                }
             }
         }
         #[cfg(not(all(target_os = "macos", feature = "macos-metal", feature = "codecs")))]
