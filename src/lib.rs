@@ -54,6 +54,7 @@ impl Script {
         &self,
         view: ViewToken,
         root: NodeId,
+        size: [f32; 2],
         dpr: f32,
         reduced: bool,
     ) -> Result<(), BindingError> {
@@ -62,6 +63,8 @@ impl Script {
             mount.call((
                 view.viewport.0,
                 self.engine.wrap_node_id(&ctx, root)?,
+                size[0],
+                size[1],
                 dpr,
                 reduced,
             ))
@@ -79,9 +82,15 @@ impl InteractionSink for Script {
     type Error = BindingError;
     fn dispatch(&mut self, intent: InteractionIntent<'_>) -> Result<bool, BindingError> {
         match intent {
-            InteractionIntent::PointerMotion { .. } | InteractionIntent::KeyShortcut(_) => {
+            InteractionIntent::PointerMotion { pos, pressed, .. } => {
+                self.call(|_, app| {
+                    let hook: Function = app.get("pointer")?;
+                    let _: () = hook.call((pos[0], pos[1], pressed))?;
+                    Ok(())
+                })?;
                 Ok(false)
             }
+            InteractionIntent::KeyShortcut(_) => Ok(false),
             InteractionIntent::A11yAction(action) => {
                 let handled = {
                     let _phase = self.engine.enter_phase(EnginePhase::Script)?;
@@ -338,8 +347,13 @@ impl HostApp for App {
         };
         let s = Session::new(view, m)?;
         with_swapped_engine(&s.script.engine, engine, || {
-            s.script
-                .mount(view, root, s.dpr, settings.reduced_motion.unwrap_or(false))
+            s.script.mount(
+                view,
+                root,
+                m.logical_size(),
+                s.dpr,
+                settings.reduced_motion.unwrap_or(false),
+            )
         })?;
         self.0 = Some(s);
         Ok(())
@@ -354,16 +368,15 @@ impl HostApp for App {
         engine.set_viewport_size(view.viewport, m.logical_sk_size(), m.device_pixel_ratio)?;
         s.input.set_view_token(view.to_input_view_token());
         s.io.borrow_mut().set_view_token(view.to_input_view_token());
-        if s.dpr != m.device_pixel_ratio {
-            with_swapped_engine(&s.script.engine, engine, || {
-                s.script.call::<()>(|_, app| {
-                    let update: Function = app.get("density")?;
-                    update.call((m.device_pixel_ratio,))
-                })
-            })?;
-            s.dpr = m.device_pixel_ratio;
-        }
-        s.input.set_viewport_metrics(m.logical_size(), s.dpr);
+        let size = m.logical_size();
+        with_swapped_engine(&s.script.engine, engine, || {
+            s.script.call::<()>(|_, app| {
+                let update: Function = app.get("resize")?;
+                update.call((size[0], size[1], m.device_pixel_ratio))
+            })
+        })?;
+        s.dpr = m.device_pixel_ratio;
+        s.input.set_viewport_metrics(size, s.dpr);
         Ok(())
     }
     fn on_platform_settings_changed(
@@ -431,7 +444,7 @@ impl HostApp for App {
         self.0.as_ref().is_some_and(|s| s.active)
     }
     fn background(&self) -> sk::Color4f {
-        sk::Color4f::new(0.025, 0.036, 0.105, 1.)
+        sk::Color4f::new(0.027, 0.031, 0.043, 1.)
     }
     fn cursor(&self) -> HostCursor {
         self.0

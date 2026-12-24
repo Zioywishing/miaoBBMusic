@@ -1,70 +1,139 @@
 export const waves = `
 uniform float2 size;
 uniform float time;
-uniform float pulse;
+uniform float4 focus;   // (btn_cx, btn_cy, touch_x, touch_y) in logical dp
+uniform float touchGlow;
+uniform float elasticEnergy;
+uniform float4 wave0;   // (origin_x, origin_y, birth_time, amplitude)
+uniform float4 wave1;
+uniform float4 wave2;
+uniform float4 wave3;
 
-// A ruled surface between two phase-shifted waves. Resolve its strands
-// analytically, fading to a continuous veil where they converge.
-float3 silk(float y, float a, float b, float px, float3 tint) {
-    float span = abs(b-a) + px;
-    float v = (y-min(a,b))/span;
-    float edge = min(abs(y-a),abs(y-b));
-    float d = max(0.,abs(y-.5*(a+b))-.5*span);
-    float density = 1.-smoothstep(0.,px*1.2,d);
-    float strand = abs(fract(v*26.+.5)-.5)*span/26.;
-    float lines = (1.-smoothstep(0.,px*1.15,strand))*smoothstep(25.,94.,span/px);
-    float rim = exp(-edge*135.);
-    float fold = 1.-smoothstep(.01,.22,span);
-    float light = (.09+.13*fold+lines*.42)*density;
-    light += (.12+.13*fold)*exp(-d*20.) + rim*.44;
-    float gleam = (1.-smoothstep(.0,px*1.55,edge))*.46;
-    return tint*light + mix(tint,float3(1.),.42)*gleam;
+// Dispersive cylindrical wave packet for real-time multi-tap superposition.
+float3 wavePacket(float2 xy, float scale, float t, float4 w) {
+    float age = t - w.z;
+    if (w.w <= 0.001 || age < 0.0 || age > 4.2) {
+        return float3(0.0);
+    }
+    float2 d = (xy - w.xy) / scale;
+    float r = length(d);
+    float front = r - age * 0.44;
+    float spread = 0.075 + age * 0.055;
+    float env = exp(-(front * front) / (spread * spread))
+              * exp(-age * 1.25) * w.w / sqrt(1.0 + 4.5 * r);
+    float osc = sin(r * 26.0 - age * 15.0);
+    float2 dir = d / (r + 0.015);
+    return float3(dir * (env * osc * 0.045), env * (0.55 + 0.45 * osc));
+}
+
+// Aperiodic quasi-crystal optical potential (irrational frequency ratios: 1, 1/phi, 1/sqrt(2), 1/sqrt(3)).
+float potential(float2 q, float t) {
+    float t1 = t * 0.36;
+    float t2 = t * 0.222492;
+    float t3 = t * 0.254558;
+    float t4 = t * 0.207846;
+
+    float2 swirl = float2(
+        sin(q.y * 2.6 + t2) * 0.135 + cos(q.x * 1.85 - q.y * 1.25 - t3) * 0.085,
+        cos(q.x * 2.4 - t1) * 0.135 + sin(q.x * 1.35 + q.y * 2.05 + t4) * 0.085
+    );
+    float2 u = q + swirl;
+
+    float s1 = sin(u.x * 3.1 - u.y * 4.2 + t1 + 0.55);
+    float s2 = sin(u.x * 2.25 + u.y * 3.55 - t2 * 1.35 + 1.15);
+    float s3 = cos(u.x * 4.75 + u.y * 1.75 + t3 * 1.25 - 0.35);
+    float s4 = sin(length(u - float2(0.26 * sin(t4), 0.17 * cos(t2))) * 4.1 - t1 * 1.08 + 0.42);
+    return 0.44 * s1 + 0.34 * s2 + 0.22 * s3 + 0.25 * s4;
 }
 
 half4 main(float2 xy) {
-    float scale = max(360.,min(size.x,size.y));
-    float2 p = (xy-size*.5)/scale;
-    float t = time*.26;
-    float2 uv = xy/size;
-    float px = 1./scale;
-    float x = p.x, y = p.y;
-    float3 sky = float3(.025,.036,.105);
-    float2 violet = p-float2(.43+.12*sin(t),.13);
-    float2 cobalt = p-float2(-.47,.21+.17*cos(t));
-    sky += float3(.26,.09,.45)*exp(-3.1*dot(violet,violet));
-    sky += float3(.022,.21,.53)*exp(-3.2*dot(cobalt,cobalt));
-    sky += float3(.04,.095,.18)*exp(-4.*length(p+float2(.2,.34)));
-    // Sparse pinpoints in the negative space.
-    float2 grid=xy/28.;
-    float2 cell=floor(grid);
-    float3 seed = fract(cell.xyx*float3(.1031,.11369,.13787));
-    seed += dot(seed, seed.yzx+19.19);
-    float h=fract((seed.x+seed.y)*seed.z);
-    float2 dust=fract(grid)-.1-.8*fract(h*float2(37.,113.));
-    sky += (.38+.23*sin(t*3.+h*19.))*smoothstep(.60,1.,h)*exp(-dot(dust,dust)*950.);
-    // A tap sends a circular displacement through the moving threads.
-    float age = time-pulse;
-    float2 delta = p-float2(0.,94.*px);
-    float radius = length(delta);
-    float wave = (radius-age*.67)*23.;
-    float wake = exp(-abs(wave)*.7-age*2.6);
-    y += .042*wake*sin(wave)*delta.y/(radius+.01);
-    sky += float3(.18,.35,.49)*wake;
-    float u = x + .07*sin(t*.83);
-    float a = .29 + .14*sin(4.7*u+t) - .34*u;
-    float b = .225 - .15*sin(4.2*u-1.1*t+.4) - .28*u;
-    float c = .36 - .21*sin(3.8*u+t*.63+.19) + .2*u;
-    float d = .16 + .25*sin(3.3*u-.7*t+1.1) + .12*u;
-    float3 cool = mix(float3(.13,.87,1.),float3(.48,.24,1.),smoothstep(-.6,.28,x));
-    float3 warm = mix(float3(.19,.32,1.),float3(1.,.32,.56),smoothstep(-.25,.55,x));
-    float3 fabric = silk(y,a,b,px,cool) + silk(y,c,d,px,warm)*.74;
-    // Keep the logo and type legible as the crests travel across them.
-    float2 dp = xy-size*.5;
-    float calm = smoothstep(.62,1.32,length((dp+float2(0.,58.))/float2(144.,100.)));
-    sky += fabric*(.035+.965*calm);
-    float shadow = length(float2(max(0.,abs(dp.x)-47.),dp.y-101.));
-    sky *= .53+.47*smoothstep(12.,67.,shadow);
-    sky *= 1.-.35*dot(uv-.5,uv-.5);
-    return half4(half3(sky),1.);
+    float scale = max(360.0, min(size.x, size.y));
+    float px = 1.0 / scale;
+    float2 uv = xy / max(size, float2(1.0));
+    float2 p = (xy - focus.xy) / scale;
+
+    // Superpose up to 4 concurrent real-time wave packets without cancelling prior waves.
+    float3 wsum = wavePacket(xy, scale, time, wave0)
+                + wavePacket(xy, scale, time, wave1)
+                + wavePacket(xy, scale, time, wave2)
+                + wavePacket(xy, scale, time, wave3);
+
+    float2 q = p + wsum.xy;
+
+    // Live pointer potential well: touching or dragging subtly warps the contours in real time.
+    float2 ft = (xy - focus.zw) / scale;
+    float fr2 = dot(ft, ft);
+    float touchField = touchGlow * exp(-fr2 * 7.2);
+    q -= ft * (0.092 * touchField);
+
+    // Sympathetic curvature breathing coupled to the glass button's live elastic spring energy.
+    q *= 1.0 - 0.048 * elasticEnergy * exp(-dot(p, p) * 5.2);
+
+    float eps = px * 1.6;
+    float f0 = potential(q, time);
+    float fx = potential(q + float2(eps, 0.0), time);
+    float fy = potential(q + float2(0.0, eps), time);
+    float2 grad = float2(fx - f0, fy - f0) / eps;
+    float glen = max(length(grad), 0.35);
+
+    // 1. Sculptural obsidian-titanium relief lighting.
+    float3 N = normalize(float3(-grad * 0.20, 1.0));
+    float3 L1 = normalize(float3(-0.56, -0.68, 0.48));
+    float3 L2 = normalize(float3(0.64, 0.38, 0.66));
+    float3 V = float3(0.0, 0.0, 1.0);
+    float spec1 = pow(max(dot(N, normalize(L1 + V)), 0.0), 18.0);
+    float spec2 = pow(max(dot(N, normalize(L2 + V)), 0.0), 12.0);
+    float diff = max(dot(N, L1), 0.0);
+
+    // Deep archival obsidian canvas with subtle brushed titanium tonal depth.
+    float3 col = float3(0.025, 0.029, 0.040);
+    col += float3(0.042, 0.049, 0.066) * diff;
+    col += float3(0.115, 0.125, 0.148) * spec1;
+    col += float3(0.072, 0.064, 0.056) * spec2;
+
+    // 2. High-contrast broad-spectrum alabaster & platinum caustic filaments.
+    // Gradient-normalized screen-space distance keeps every crest razor-sharp at any DPR,
+    // giving lim-liquid-glass full RGB energy to split via 5-band Cauchy dispersion.
+    float d0 = abs(f0) / (glen * px);
+    float d1 = abs(abs(f0) - 0.56) / (glen * px);
+    float primaryCore = 1.0 - smoothstep(0.6, 2.5, d0);
+    float primaryHalo = exp(-d0 * 0.095);
+    float secondaryLine = 1.0 - smoothstep(0.5, 2.0, d1);
+    float secondaryHalo = exp(-d1 * 0.16);
+
+    // 3. Precision architectural iso-contours of the live potential field.
+    float isoFreq = 5.0;
+    float isoDist = abs(fract(f0 * isoFreq + 0.5) - 0.5) / (glen * isoFreq * px);
+    float isoHairline = 1.0 - smoothstep(0.35, 1.25, isoDist);
+
+    // Broad-spectrum warm alabaster to cool silver-platinum tone sweep (zero cheap neon).
+    float warmMix = smoothstep(-0.45, 0.48, p.x * 0.85 - p.y * 0.35);
+    float3 filamentTint = mix(float3(0.85, 0.90, 0.98), float3(0.99, 0.95, 0.89), warmMix);
+    float3 silkTint = mix(float3(0.55, 0.62, 0.74), float3(0.82, 0.75, 0.66), warmMix);
+
+    // Keep the logo and headline calm and effortlessly legible while letting the brightest
+    // optical filaments sweep directly through the glass button focal zone.
+    float2 headerDelta = (xy - (focus.xy + float2(0.0, -148.0))) / float2(168.0, 118.0);
+    float headerCalm = smoothstep(0.52, 1.28, length(headerDelta));
+    float focalBoost = 0.72 + 0.42 * exp(-dot(p * float2(0.85, 1.35), p * float2(0.85, 1.35)) * 2.2);
+
+    float3 light = float3(0.0);
+    light += filamentTint * (primaryCore * 0.92 + primaryHalo * 0.34);
+    light += silkTint * (secondaryLine * 0.46 + secondaryHalo * 0.18);
+    light += mix(silkTint, float3(1.0), 0.35) * (isoHairline * 0.24);
+
+    // Wave superposition & live finger touch subtly illuminate local contours in warm pearl.
+    float waveBoost = max(wsum.z, 0.0);
+    light += float3(0.96, 0.94, 0.90) * waveBoost * (0.14 + 0.46 * isoHairline + 0.35 * primaryHalo);
+    light += float3(0.92, 0.94, 0.98) * touchField * (0.09 + 0.22 * isoHairline);
+
+    col += light * focalBoost * (0.14 + 0.86 * headerCalm);
+
+    // Subtle studio vignette and 1-bit IGN dithering to eliminate OLED dark-tone banding.
+    col *= 1.0 - 0.34 * dot(uv - 0.5, uv - 0.5);
+    float ign = fract(52.9829189 * fract(dot(xy, float2(0.06711056, 0.00583715))));
+    col += (ign - 0.5) / 255.0;
+
+    return half4(half3(clamp(col, float3(0.0), float3(1.0))), 1.0);
 }
 `;

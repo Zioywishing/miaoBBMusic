@@ -1,12 +1,13 @@
 import {
   skia,
   SlotKind,
-  type SlotHandle,
+  type NodeShape,
+  type PaintSpec,
   type ReactiveImageFilterHandle,
+  type ReactivePaintHandle,
+  type SlotHandle,
   type Vec4,
   type VisualSpec,
-  type PaintSpec,
-  type NodeShape,
 } from '@lim/ui-core';
 import {
   createRuntimeShader,
@@ -21,112 +22,238 @@ import { waves } from './waves';
 
 type Scalar = SlotHandle<SlotKind.Scalar>;
 type Vector = SlotHandle<SlotKind.Vec4>;
+type Matrix = SlotHandle<SlotKind.Matrix>;
+
 interface Motion {
   createClock(time: Scalar, speed: number): number;
   setClockRunning(id: number, running: boolean): void;
   destroyClock(id: number): void;
-  createHero(
-    matrix: SlotHandle<SlotKind.Matrix>,
-    progress: Scalar,
-    params: { stiffness: number; damping: number },
+  createSpring(
+    slot: Scalar,
+    params: { stiffness: number; damping: number; initial?: number },
   ): number;
-  setHeroState(id: number, src: Vec4, dst: Vec4, target: number, initial?: number): void;
-  destroyHero(id: number): void;
+  setSpringTarget(id: number, target: number): void;
+  snapSpring(id: number, value: number): void;
+  impulseSpring(id: number, dv: number): void;
+  destroySpring(id: number): void;
+  createLiquidLens(
+    geomSlot: Vector,
+    params: {
+      stiffness: number;
+      damping: number;
+      stretchFactor?: number;
+      x: number;
+      y: number;
+      width: number;
+      height: number;
+    },
+  ): number;
+  setLensTarget(id: number, x: number, y: number, width: number, height: number): void;
+  snapLens(id: number, x: number, y: number, width: number, height: number): void;
+  impulseLens(id: number, dvx: number, dvy: number, dvw: number, dvh: number): void;
+  destroyLiquidLens(id: number): void;
+  createElastic(
+    matrixSlot: Matrix,
+    energySlot: Scalar | null,
+    params: {
+      pivotX: number;
+      pivotY: number;
+      stiffnessX: number;
+      dampingX: number;
+      stiffnessY: number;
+      dampingY: number;
+      stiffnessPos: number;
+      dampingPos: number;
+    },
+  ): number;
+  setElasticTarget(id: number, sx: number, sy: number, tx: number, ty: number): void;
+  impulseElastic(id: number, dsx: number, dsy: number, dtx: number, dty: number): void;
+  snapElastic(id: number, sx: number, sy: number, tx: number, ty: number): void;
+  destroyElastic(id: number): void;
 }
+
 interface Glass {
+  GLASS_SHADOW_PAD: number;
   compileEffects(): number;
   destroyEffects(id: number): void;
   opticsVectors(
     material: string,
     radius: number,
     tier: string,
-    veil: number,
+    veil?: number,
   ): { opticsA: Vec4; opticsB: Vec4 };
   bindBackdrop(
     id: number,
     spec: { tier: string; material: string; envelope: Vec4; dpr: number },
     slots: Record<string, Vector | Scalar>,
   ): ReactiveImageFilterHandle;
+  bindShadow(id: number, slots: Record<string, Vector>): ReactivePaintHandle;
 }
+
 const { __lim_motion: motion, __lim_liquid_glass: glass } = globalThis as typeof globalThis & {
   __lim_motion?: Motion;
   __lim_liquid_glass?: Glass;
 };
 
-const rest: Vec4 = [0, 0, 176, 80];
-const compressed: Vec4 = [8, 8, 160, 66];
-const envelope: Vec4 = [-4, -4, 180, 84];
-const shape: NodeShape = { kind: 'RRect', rect: rest, radius: 40 };
+export const BTN_W = 184;
+export const BTN_H = 76;
+export const SHADOW_PAD = glass?.GLASS_SHADOW_PAD ?? 24;
+
+const LENS_CX = 144;
+const LENS_CY = 38;
+const LENS_DIAM = 54;
+const envelope: Vec4 = [-4, -4, BTN_W + 4, BTN_H + 4];
+const transformEnvelope: Vec4 = [-28, -24, BTN_W + 28, BTN_H + 24];
+const shadowRect: Vec4 = [-SHADOW_PAD, -SHADOW_PAD, BTN_W + SHADOW_PAD, BTN_H + SHADOW_PAD];
+const shadowEnvelope: Vec4 = [
+  -SHADOW_PAD - 28,
+  -SHADOW_PAD - 24,
+  BTN_W + SHADOW_PAD + 28,
+  BTN_H + SHADOW_PAD + 24,
+];
+const shape: NodeShape = { kind: 'RRect', rect: [0, 0, BTN_W, BTN_H], radius: BTN_H * 0.5 };
 const plus: NodeShape = {
   kind: 'Path',
   commands: [
-    { op: 'moveTo', x: 124, y: 40 },
-    { op: 'lineTo', x: 146, y: 40 },
-    { op: 'moveTo', x: 135, y: 29 },
-    { op: 'lineTo', x: 135, y: 51 },
+    { op: 'moveTo', x: LENS_CX - 10, y: LENS_CY },
+    { op: 'lineTo', x: LENS_CX + 10, y: LENS_CY },
+    { op: 'moveTo', x: LENS_CX, y: LENS_CY - 10 },
+    { op: 'lineTo', x: LENS_CX, y: LENS_CY + 10 },
   ],
 };
 const stroke: PaintSpec = {
   style: 'stroke',
-  strokeWidth: 2.6,
+  strokeWidth: 2.4,
   strokeCap: 'round',
-  color: [1, 1, 1, 1],
+  color: [1, 1, 1, 0.96],
   antiAlias: true,
 };
 
-export function optics(scope: Scope, dpr: number, reduced: boolean) {
+function buttonOrigin(w: number, h: number): [number, number] {
+  // Matches Home flex column: mark(88) + gap(18) + title(44) + gap(28) + button(76) = 254.
+  const left = (w - BTN_W) * 0.5;
+  const top = (h - 254) * 0.5 + 178;
+  return [left, top];
+}
+
+export function optics(scope: Scope, w: number, h: number, dpr: number, reduced: boolean) {
+  let [btnX, btnY] = buttonOrigin(w, h);
+  let btnCx = btnX + BTN_W * 0.5;
+  let btnCy = btnY + BTN_H * 0.5;
+  let lastPtrX = btnCx;
+  let lastPtrY = btnCy;
+  let pressedOnButton = false;
+
   const time = createSlot(scope, SlotKind.Scalar, 0);
-  const pulse = createSlot(scope, SlotKind.Scalar, -10);
+  const focus = createSlot(scope, SlotKind.Vec4, [btnCx, btnCy, btnCx, btnCy]);
+  const touchGlow = createSlot(scope, SlotKind.Scalar, 0);
+  const elasticEnergy = createSlot(scope, SlotKind.Scalar, 0);
+  const waveSlots = [
+    createSlot(scope, SlotKind.Vec4, [0, 0, -10, 0]),
+    createSlot(scope, SlotKind.Vec4, [0, 0, -10, 0]),
+    createSlot(scope, SlotKind.Vec4, [0, 0, -10, 0]),
+    createSlot(scope, SlotKind.Vec4, [0, 0, -10, 0]),
+  ] as const;
+  let nextWave = 0;
+
   const transform = createSlot(scope, SlotKind.Matrix, skia().Matrix.identity());
-  const progress = createSlot(scope, SlotKind.Scalar, 0);
+  const lensGeom = createSlot(scope, SlotKind.Vec4, [
+    LENS_CX,
+    LENS_CY,
+    LENS_DIAM * 0.5,
+    LENS_DIAM * 0.5,
+  ]);
+  const lensLift = createSlot(scope, SlotKind.Scalar, 0);
+  const pointerLight = createSlot(scope, SlotKind.Vec4, [btnX + 52, btnY + 8, 0.55, 0]);
+  const viewportMeta = createSlot(scope, SlotKind.Vec4, [btnX, btnY, dpr, 0]);
+
   const sky = createShaderPaint(scope, {
     effect: createRuntimeShader(scope, waves).handle,
-    uniforms: { size: { builtin: 'selfSize' }, time: time.handle, pulse: pulse.handle },
+    uniforms: {
+      size: { builtin: 'selfSize' },
+      time: time.handle,
+      focus: focus.handle,
+      touchGlow: touchGlow.handle,
+      elasticEnergy: elasticEnergy.handle,
+      wave0: waveSlots[0].handle,
+      wave1: waveSlots[1].handle,
+      wave2: waveSlots[2].handle,
+      wave3: waveSlots[3].handle,
+    },
   });
   const background: VisualSpec = { content: [{ op: 'shape', paint: sky.handle }] };
+
   const filter = signal<ReactiveImageFilterHandle | null>(null);
-  let density = (_ratio: number) => {};
+  let shadowPaint: ReactivePaintHandle | null = null;
+  let currentDpr = dpr;
+  let rebuildBackdrop = (_ratio: number) => {};
+
   if (glass) {
     const id = glass.compileEffects();
     scope.onResourceDispose(NativeResourcePhase.Effect, () => glass.destroyEffects(id));
     const v = (value: Vec4) => createSlot(scope, SlotKind.Vec4, value).handle;
-    const { opticsA, opticsB } = glass.opticsVectors('clear', 39, 'balanced', 0.15);
-    const meta = createSlot(scope, SlotKind.Vec4, [0, 0, dpr, 0]);
+    const { opticsA, opticsB } = glass.opticsVectors('clear', BTN_H * 0.5 - 1, 'ultra', 0);
     const slots = {
-      viewportMeta: meta.handle,
-      trackGeom: v([88, 40, 87, 39]),
-      lensGeom: v([135, 40, 28, 28]),
-      lensState: v([0, 0, 6, 0]),
-      lensLift: progress.handle,
+      viewportMeta: viewportMeta.handle,
+      trackGeom: v([BTN_W * 0.5, BTN_H * 0.5, BTN_W * 0.5 - 1, BTN_H * 0.5 - 1]),
+      lensGeom: lensGeom.handle,
+      lensState: v([0.36, 0, 8, 0]),
+      lensLift: lensLift.handle,
       orbGeom: v([0, 0, 0, 1]),
       opticsA: v(opticsA),
       opticsB: v(opticsB),
-      pointerLight: v([124, 2, 0.6, 0]),
-      rimColor: v([0.92, 0.98, 1, 1]),
+      pointerLight: pointerLight.handle,
+      rimColor: v([0.98, 0.99, 1, 1]),
     };
-    density = (ratio: number) => {
+
+    shadowPaint = glass.bindShadow(id, {
+      trackGeom: v([BTN_W * 0.5, BTN_H * 0.5, BTN_W * 0.5 - 1, BTN_H * 0.5 - 1]),
+      orbGeom: v([0, 0, 0, 0]),
+      meta: v([BTN_H * 0.5 - 1, 0, 0.95, 0]),
+    });
+    const sp = shadowPaint;
+    scope.onResourceDispose(NativeResourcePhase.Reactive, () => skia().destroyReactive(sp));
+
+    rebuildBackdrop = (ratio: number) => {
       const prev = filter();
       const next = glass.bindBackdrop(
         id,
-        { tier: 'balanced', material: 'clear', envelope, dpr: ratio },
+        { tier: 'ultra', material: 'clear', envelope, dpr: ratio },
         slots,
       );
-      meta.set([0, 0, ratio, 0]);
       filter(next);
       if (prev) deferDisposeReactive(prev);
     };
-    density(dpr);
+    rebuildBackdrop(dpr);
     scope.onResourceDispose(NativeResourcePhase.Reactive, () => {
       const f = filter();
       if (f) skia().destroyReactive(f);
     });
   }
+
+  const shadowVisual: VisualSpec = {
+    hit: 'PassThroughSelf',
+    transform: transform.handle,
+    transformBounds: { kind: 'Envelope', rect: shadowEnvelope },
+    content: shadowPaint
+      ? [
+          {
+            op: 'shape',
+            geometry: { kind: 'Rect', rect: shadowRect },
+            paint: shadowPaint,
+            bounds: { kind: 'Envelope', rect: shadowRect },
+          },
+        ]
+      : [],
+  };
+
   const button = (): VisualSpec => {
     const f = filter();
     return {
       shape,
       hit: 'Opaque',
       transform: transform.handle,
+      transformBounds: { kind: 'Envelope', rect: transformEnvelope },
       underlay: f
         ? [
             {
@@ -140,53 +267,155 @@ export function optics(scope: Scope, dpr: number, reduced: boolean) {
             {
               op: 'shape',
               geometry: shape,
-              paint: { color: [0.09, 0.11, 0.26, 0.95], antiAlias: true },
+              paint: { color: [0.1, 0.11, 0.14, 0.94], antiAlias: true },
             },
             {
               op: 'shape',
-              geometry: { kind: 'RRect', rect: [107, 12, 163, 68], radius: 28 },
-              paint: { color: [1, 1, 1, 0.15], antiAlias: true },
+              geometry: {
+                kind: 'RRect',
+                rect: [LENS_CX - 27, LENS_CY - 27, LENS_CX + 27, LENS_CY + 27],
+                radius: 27,
+              },
+              paint: { color: [1, 1, 1, 0.14], antiAlias: true },
             },
           ],
-      content: [
-        {
-          op: 'shape',
-          geometry: { kind: 'RRect', rect: [1, 1, 175, 79], radius: 39 },
-          paint: { style: 'stroke', strokeWidth: 1, color: [0.89, 0.94, 1, 0.33], antiAlias: true },
-        },
-        { op: 'shape', geometry: plus, paint: stroke },
-      ],
+      content: [{ op: 'shape', geometry: plus, paint: stroke }],
     };
   };
+
   let onPressChange = (_down: boolean) => {};
   let click = () => {};
+  let onPointer = (_x: number, _y: number, _pressed: boolean) => {};
   let reduceMotion = (_reduce: boolean) => {};
+
   if (motion) {
     const clock = motion.createClock(time.handle, 1);
     scope.onCleanup(() => motion.destroyClock(clock));
-    const spring = motion.createHero(transform.handle, progress.handle, {
-      stiffness: 465,
-      damping: 17,
+
+    const elastic = motion.createElastic(transform.handle, elasticEnergy.handle, {
+      pivotX: BTN_W * 0.5,
+      pivotY: BTN_H * 0.5,
+      stiffnessX: 460,
+      dampingX: 15,
+      stiffnessY: 380,
+      dampingY: 13.5,
+      stiffnessPos: 320,
+      dampingPos: 18,
     });
-    scope.onCleanup(() => motion.destroyHero(spring));
+    scope.onCleanup(() => motion.destroyElastic(elastic));
+
+    const droplet = motion.createLiquidLens(lensGeom.handle, {
+      stiffness: 410,
+      damping: 16,
+      stretchFactor: 0.55,
+      x: LENS_CX,
+      y: LENS_CY,
+      width: LENS_DIAM,
+      height: LENS_DIAM,
+    });
+    scope.onCleanup(() => motion.destroyLiquidLens(droplet));
+
+    const liftSpring = motion.createSpring(lensLift.handle, {
+      stiffness: 360,
+      damping: 18,
+      initial: 0,
+    });
+    scope.onCleanup(() => motion.destroySpring(liftSpring));
+
+    const touchSpring = motion.createSpring(touchGlow.handle, {
+      stiffness: 240,
+      damping: 24,
+      initial: 0,
+    });
+    scope.onCleanup(() => motion.destroySpring(touchSpring));
+
+    const clearWaves = () => {
+      for (const slot of waveSlots) {
+        slot.set([0, 0, -10, 0]);
+      }
+    };
+
+    const tiltFor = (x: number, y: number): [number, number] => {
+      const dx = Math.max(-1, Math.min(1, (x - btnCx) / (BTN_W * 0.5)));
+      const dy = Math.max(-1, Math.min(1, (y - btnCy) / (BTN_H * 0.5)));
+      return [dx * 4.5, dy * 3.5];
+    };
+
     reduceMotion = (reduce: boolean) => {
       reduced = reduce;
       motion.setClockRunning(clock, !reduce);
       if (reduce) {
-        motion.setHeroState(spring, rest, compressed, 0, 0);
-        pulse.set(-10);
+        motion.snapElastic(elastic, 1, 1, 0, 0);
+        motion.snapLens(droplet, LENS_CX, LENS_CY, LENS_DIAM, LENS_DIAM);
+        motion.snapSpring(liftSpring, 0);
+        motion.snapSpring(touchSpring, 0);
+        clearWaves();
       }
     };
     reduceMotion(reduced);
-    onPressChange = (down: boolean) => {
-      if (!reduced) motion.setHeroState(spring, rest, compressed, down ? 1 : 0);
+
+    onPointer = (x: number, y: number, pressed: boolean) => {
+      lastPtrX = x;
+      lastPtrY = y;
+      pointerLight.set([x, y, pressed ? 1 : 0.72, 0]);
+      focus.set([btnCx, btnCy, x, y]);
+      if (reduced) return;
+      motion.setSpringTarget(touchSpring, pressed ? 1 : 0);
+      if (pressed && pressedOnButton) {
+        const [tx, ty] = tiltFor(x, y);
+        motion.setElasticTarget(elastic, 1.055, 0.9, tx, ty);
+        motion.setLensTarget(droplet, LENS_CX + tx * 0.8, LENS_CY + ty * 0.8, 59, 49);
+      }
     };
+
+    onPressChange = (down: boolean) => {
+      pressedOnButton = down;
+      if (reduced) return;
+      if (down) {
+        const [tx, ty] = tiltFor(lastPtrX, lastPtrY);
+        motion.setElasticTarget(elastic, 1.055, 0.9, tx, ty);
+        motion.setLensTarget(droplet, LENS_CX + tx * 0.8, LENS_CY + ty * 0.8, 59, 49);
+        motion.setSpringTarget(liftSpring, 1);
+      } else {
+        motion.setElasticTarget(elastic, 1, 1, 0, 0);
+        motion.setLensTarget(droplet, LENS_CX, LENS_CY, LENS_DIAM, LENS_DIAM);
+        motion.setSpringTarget(liftSpring, 0);
+      }
+    };
+
     click = () => {
       if (reduced) return;
-      // A fast tap can finish between two frames. Give it a visible release.
-      if (progress.get() < 0.6) motion.setHeroState(spring, rest, compressed, 0, 0.6);
-      pulse.set(time.get());
+      // Inject physical velocity impulses conserving live position & momentum (zero teleporting).
+      const [tx, ty] = tiltFor(lastPtrX, lastPtrY);
+      motion.impulseElastic(elastic, 0.72, -2.15, tx * 4, 14 + ty * 3);
+      motion.impulseLens(droplet, tx * 8, ty * 6, 70, -82);
+      motion.impulseSpring(liftSpring, 2.8);
+      // Append into 4-wave superposition ring buffer at exact touch coordinates.
+      waveSlots[nextWave]?.set([lastPtrX, lastPtrY, time.get(), 1]);
+      nextWave = (nextWave + 1) % waveSlots.length;
     };
   }
-  return { background, button, density, reduceMotion, onPressChange, click };
+
+  const resize = (nextW: number, nextH: number, ratio: number) => {
+    [btnX, btnY] = buttonOrigin(nextW, nextH);
+    btnCx = btnX + BTN_W * 0.5;
+    btnCy = btnY + BTN_H * 0.5;
+    viewportMeta.set([btnX, btnY, ratio, 0]);
+    focus.set([btnCx, btnCy, lastPtrX, lastPtrY]);
+    if (ratio !== currentDpr) {
+      currentDpr = ratio;
+      rebuildBackdrop(ratio);
+    }
+  };
+
+  return {
+    background,
+    shadowVisual,
+    button,
+    resize,
+    pointer: onPointer,
+    reduceMotion,
+    onPressChange,
+    click,
+  };
 }

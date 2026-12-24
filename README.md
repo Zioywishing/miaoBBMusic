@@ -35,11 +35,11 @@ just dev
 - 更换应用名时，修改 `src/main.rs`、Web 标题和 Android Manifest。Android 包标识在 `shells/android/app/build.gradle.kts` 的 `applicationId`，改它可以保留 JNI 命名空间。
 - 子模块地址 `./` 指向克隆来源。独立托管新项目之前，运行 `git submodule set-url lim <LIM 仓库地址>`，将 `.gitmodules` 一起提交，再切换业务仓库的 origin。升级时在 `lim/` 检出所需提交并在父项目提交新的子模块指针。
 
-## 首页动效
+## 首页光学与实时演算
 
-[app/waves.ts](app/waves.ts) 里的 SkSL 用两组相位不同的正弦曲线生成光带。[app/optics.ts](app/optics.ts) 把时间、点击时刻和按压进度绑定到原生槽位，逐帧更新由 Rust 驱动。
+[app/waves.ts](app/waves.ts) 的 SkSL 实时求解非周期准晶势场与梯度归一化等势线，并叠加 4 路物理波包干涉场。[app/optics.ts](app/optics.ts) 将时间、触点位置、实时波包环与双轴弹性弹簧矩阵直接绑定到原生槽位，所有运动学积分由 Rust 实时演算。
 
-按钮的数字和加号独立布局。按压时，弹簧同步改变胶囊的变换矩阵和右侧透镜的折射强度。调整 `stiffness` 和 `damping` 可以改变回弹速度与幅度。关闭 `motion` 或启用系统减少动态效果时，首页静止，计数仍可用。关闭 `liquid-glass` 时使用实色按钮。
+液态玻璃胶囊使用 `lim-liquid-glass` 的 `ultra` 档 5 波段柯西分光折射与有限支撑阴影，数字与右侧折射透镜独立布局。按压时按体积守恒自然压扁并随指尖位移微倾，轻点或连点通过物理速度冲量延续当前动量并激发多波干涉，不做位置跳变或罐头回放。关闭 `motion` 或启用系统减少动态效果时首页静止，计数仍可用；关闭 `liquid-glass` 时自动退回实色按钮。
 
 ## 裁剪插件
 

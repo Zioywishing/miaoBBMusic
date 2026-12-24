@@ -41,14 +41,14 @@ fn tap_updates_counter_and_releases_slots() {
                 1,
                 PointerKind::Touch,
                 phase,
-                [247., 394.],
+                [252., 389.],
                 u64::from(i == 0),
             ))
             .unwrap();
     }
     let tapped = render(&mut driver);
-    assert!(initial[360 * 1600..408 * 1600] != tapped[360 * 1600..408 * 1600]);
-    assert_eq!(initial[..360 * 1600], tapped[..360 * 1600]);
+    assert!(initial[350 * 1600..430 * 1600] != tapped[350 * 1600..430 * 1600]);
+    assert_eq!(initial[..345 * 1600], tapped[..345 * 1600]);
     let slots = driver.engine().slot_count();
     for ratio in [2., 1.] {
         let m = ViewMetrics::new([400, 600], ratio);
@@ -74,7 +74,7 @@ fn tap_updates_counter_and_releases_slots() {
 
 #[cfg(feature = "motion")]
 #[test]
-fn press_compresses_then_overshoots_and_settles() {
+fn press_and_fast_tap_use_continuous_elastic_physics_without_teleport() {
     let vp = ViewportId(0);
     let mut driver = HostDriver::new(vp, App::default());
     let metrics = ViewMetrics::new([400, 600], 1.);
@@ -87,20 +87,22 @@ fn press_compresses_then_overshoots_and_settles() {
         .engine_mut()
         .spatial_snapshot(vp)
         .unwrap()
-        .hit_test_top((247., 394.).into())
+        .hit_test_top((252., 389.).into())
         .unwrap()
         .node;
-    let height = |driver: &mut HostDriver<App>| {
+    let dims = |driver: &mut HostDriver<App>| {
         let snapshot = driver.engine_mut().spatial_snapshot(vp).unwrap();
-        let at = |y| {
+        let pt = |x, y| {
             snapshot
-                .map_point(Some(button), None, (88., y).into())
+                .map_point(Some(button), None, (x, y).into())
                 .unwrap()
-                .y
         };
-        at(80.) - at(0.)
+        (
+            pt(184., 38.).x - pt(0., 38.).x,
+            pt(92., 76.).y - pt(92., 0.).y,
+        )
     };
-    let rest = height(&mut driver);
+    let (rest_w, rest_h) = dims(&mut driver);
     let press = |driver: &mut HostDriver<App>, ns, phase| {
         driver
             .push_pointer_data(PointerData::new(
@@ -109,22 +111,49 @@ fn press_compresses_then_overshoots_and_settles() {
                 1,
                 PointerKind::Touch,
                 phase,
-                [247., 394.],
+                [252., 389.],
                 u64::from(phase == PointerPhase::Down),
             ))
             .unwrap();
     };
+
+    // Fast tap (down + immediate up in the same frame): position must NOT teleport on release,
+    // and velocity impulse must smoothly squash (wider X, shorter Y), rebound past rest, and settle.
     press(&mut driver, 20_000_000, PointerPhase::Down);
-    driver.step_frame(0.1).unwrap();
-    assert!(height(&mut driver) < rest - 5.);
-    press(&mut driver, 120_000_000, PointerPhase::Up);
-    for _ in 0..10 {
+    press(&mut driver, 30_000_000, PointerPhase::Up);
+    let (after_release_w, after_release_h) = dims(&mut driver);
+    assert!(
+        (after_release_h - rest_h).abs() < 0.01 && (after_release_w - rest_w).abs() < 0.01,
+        "fast tap must inject velocity impulse without teleporting geometry"
+    );
+
+    let mut min_h = rest_h;
+    let mut max_h = rest_h;
+    let mut max_w = rest_w;
+    for _ in 0..40 {
         driver.step_frame(1. / 60.).unwrap();
+        let (w, h) = dims(&mut driver);
+        min_h = min_h.min(h);
+        max_h = max_h.max(h);
+        max_w = max_w.max(w);
     }
-    assert!(height(&mut driver) > rest + 1.);
-    for _ in 0..15 {
+    assert!(
+        min_h < rest_h - 4.,
+        "impulse must squash height smoothly (min_h={min_h})"
+    );
+    assert!(
+        max_w > rest_w + 1.5,
+        "volume-preserving squash must widen button (max_w={max_w})"
+    );
+    assert!(
+        max_h > rest_h + 1.,
+        "underdamped elastic rebound must overshoot rest height (max_h={max_h})"
+    );
+
+    for _ in 0..20 {
         driver.step_frame(0.1).unwrap();
     }
-    assert!((height(&mut driver) - rest).abs() < 0.01);
+    let (settled_w, settled_h) = dims(&mut driver);
+    assert!((settled_w - rest_w).abs() < 0.02 && (settled_h - rest_h).abs() < 0.02);
     driver.on_close_requested();
 }
