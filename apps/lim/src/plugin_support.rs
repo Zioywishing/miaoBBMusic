@@ -1,7 +1,7 @@
 //! Common capabilities for the native effects and manual audio scenes.
 //!
-//! The registry owns installation and enablement. LIM implements four effect
-//! contracts locally. A Web plugin's HTML and JS are not evaluated here.
+//! Android exposes these four effects directly, independent of external APKs.
+//! The legacy package registry still controls availability on other platforms.
 //! The scene store persists ordered selections, including each effect's preset,
 //! parameters and configuration. It has no field for arbitrary graph edges.
 
@@ -11,6 +11,20 @@ use miaobb_native_core::infrastructure::storage::sqlite::{
 };
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) const BUILTINS: [(&str, &str, &str); 4] = [
+    ("org.miaobb.pitch", "移调", "改变音高，保持播放速度"),
+    ("org.miaobb.equalizer", "均衡器", "调节十个频段和整体增益"),
+    ("org.miaobb.dynamics", "动态处理", "控制响度与动态范围"),
+    ("org.miaobb.reverb", "混响", "调整空间感和余响"),
+];
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn builtins() -> Vec<Value> {
+    BUILTINS.into_iter().map(|(id,name,description)|
+        json!({"builtin":true,"enabled":true,"manifest":{"id":id,"name":name,"description":description}})
+    ).collect()
+}
 
 const NOT_INSTALLED: &str = "尚未安装此插件";
 const UNSUPPORTED_NODE: &str = "此插件的节点与当前播放器不兼容";
@@ -94,7 +108,9 @@ pub fn capabilities(entry: &Value) -> Capabilities {
     let id = manifest["id"].as_str().unwrap_or_default();
     let installed = !id.is_empty();
     let enabled = installed && entry["enabled"] == true;
-    let reason = if !installed {
+    let reason = if cfg!(any(target_os = "android", test)) && entry["builtin"] == true && enabled {
+        unavailable(id)
+    } else if !installed {
         Some(NOT_INSTALLED)
     } else if !enabled {
         Some("此插件已停用")
@@ -255,8 +271,15 @@ pub async fn scene_action(host: &Host, method: &str, payload: Value) -> Result<V
             let id = scene_id(&payload)?;
             let list = call(host, "audioScenes.list", json!({})).await?;
             let item = find_scene(items(&list)?, id)?;
-            let plugins = call(host, "plugins.list", json!({})).await?;
-            restore(item, items(&plugins)?)
+            #[cfg(target_os = "android")]
+            {
+                restore(item, &builtins())
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let plugins = call(host, "plugins.list", json!({})).await?;
+                restore(item, items(&plugins)?)
+            }
         }
         _ => Err("未知的音效场景操作".into()),
     }
@@ -280,6 +303,19 @@ mod tests {
 
     fn eq() -> Value {
         json!({"pluginId":"org.miaobb.equalizer","nodeId":"eq","configuration":{"preset":"rock"}})
+    }
+
+    #[test]
+    fn android_effects_restore_without_an_installed_package() {
+        let builtin = builtins();
+        assert_eq!(builtin.len(), 4);
+        for item in &builtin {
+            let status = capabilities(item);
+            assert!(status.configurable && status.executable);
+        }
+        let result = restore(&json!({"nodes":[eq()]}), &builtin).unwrap();
+        assert_eq!(result["nodes"][0]["pluginId"], "org.miaobb.equalizer");
+        assert_eq!(result["skippedCount"], 0);
     }
 
     #[test]

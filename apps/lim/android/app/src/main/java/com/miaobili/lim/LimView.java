@@ -48,6 +48,7 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
     private static native void nativePointer(int action, float x, float y, long timeNs, int device,
                                              int contact, int tool, int buttons, float pressure);
     private static native void nativeWheel(float delta);
+    private static native void nativeExtensionsChanged();
     private static native boolean nativeKey(int code, int modifiers);
     private native void nativeReplaceText(long id, String value, int anchor, int caret, int start, int end);
     private static native void nativeEditorFocus(long id, boolean focused);
@@ -237,6 +238,7 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
     void close() {
         if (closed) return;
         closed = true;
+        main.removeCallbacks(extensionUpdate);
         pause();
         LimPlaybackService.detach(this);
         bitmap = artwork = null;
@@ -282,6 +284,19 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
 
     // Wake the App for input without forcing a raster pass. It may be a
     // no-op hover, a scroll at the boundary or a move below touch slop.
+    // Never re-enter a Rust borrow from a synchronous command. Coalesce
+    // connection, task, and discovery notifications on the Activity looper.
+    private final Runnable extensionUpdate = () -> {
+        if (closed) return;
+        nativeExtensionsChanged();
+        requestFrame();
+    };
+
+    void extensionsChanged() {
+        main.removeCallbacks(extensionUpdate);
+        main.post(extensionUpdate);
+    }
+
     private void wakeFromWorker() {
         main.post(this::requestFrame);
     }

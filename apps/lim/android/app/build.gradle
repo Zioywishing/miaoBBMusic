@@ -33,6 +33,7 @@ android {
 
     // Keep even the installed package, library staging area and assets separate.
     sourceSets {
+        main.java.srcDir('../../extensions/sdk/java')
         main.java.srcDir('../../../../vendor/lim/plugins/platform/lim-input/android/src/main/java')
         debug.jniLibs.srcDir('build/generated/jniLibs/debug')
         release.jniLibs.srcDir('build/generated/jniLibs/release')

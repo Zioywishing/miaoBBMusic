@@ -8,7 +8,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "lint": "oxlint app",
+    "lint": "oxlint app extensions/sdk extensions/examples/prism",
     "fmt": "oxfmt app"
   },
   "devDependencies": {

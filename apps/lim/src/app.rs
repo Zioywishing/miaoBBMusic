@@ -6,6 +6,8 @@ pub(crate) mod android;
 mod cover;
 #[cfg(target_os = "android")]
 mod documents;
+#[cfg(target_os = "android")]
+mod extensions;
 mod gesture;
 #[cfg(any(test, target_os = "android"))]
 mod ime;
@@ -73,6 +75,8 @@ struct Notice {
 pub struct App {
     #[cfg(target_os = "android")]
     document: Option<documents::Pending>,
+    #[cfg(target_os = "android")]
+    extensions: crate::extensions::Extensions,
     prepared_page: Option<sk::Surface>,
     scene: Scene,
     images: Images,
@@ -209,6 +213,8 @@ impl App {
         let mut app = Self {
             #[cfg(target_os = "android")]
             document: None,
+            #[cfg(target_os = "android")]
+            extensions: Default::default(),
             popup: popup::Popup::new(&mut scene.engine),
             menu_id: 0,
             animation: None,
@@ -461,6 +467,8 @@ impl App {
         self.last_tick = now;
         #[cfg(target_os = "android")]
         self.wake.clear_signal();
+        #[cfg(target_os = "android")]
+        self.poll_extensions(now);
         while let Ok(e) = self.rx.try_recv() {
             self.receive(e)
         }

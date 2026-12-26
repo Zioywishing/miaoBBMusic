@@ -73,6 +73,7 @@ pub(super) struct Pointer {
     at: Instant,
     target: Option<Target>,
     mapping: Option<(HitTestEntry, f32)>,
+    defer_slider: bool,
     vertical: Option<&'static str>,
     horizontal: Option<&'static str>,
     lane: Option<&'static str>,
@@ -488,7 +489,12 @@ impl App {
             target.as_ref().map(|t| &t.action),
             Some(Action::Run("player.controls", _))
         ) && self.settings["enablePlayerGestures"] != false;
-        if let Some(t) = &target {
+        // Let LIM pick the axis before writing a value. A vertical gesture
+        // starting on a parameter should scroll its containing pane.
+        let defer_slider = self.coarse
+            && vertical.is_some()
+            && target.as_ref().is_some_and(|t| t.slider.is_some());
+        if !defer_slider && let Some(t) = &target {
             self.slide(t, &mapping, x, y, false);
         }
         let now = Instant::now();
@@ -499,6 +505,7 @@ impl App {
             gesture: gesture::Gesture::down(x, y, now, video),
             target: target.clone(),
             mapping,
+            defer_slider,
             vertical,
             horizontal,
             lane: None,
@@ -550,7 +557,8 @@ impl App {
         self.scene
             .route(Contact::touch_move(0, sk::Point::new(x, y)));
         let (dx, dy) = (x - p.start.0, y - p.start.1);
-        if let Some(t) = &p.target
+        if !p.defer_slider
+            && let Some(t) = &p.target
             && self.slide(t, &p.mapping, x, y, false)
         {
             self.pointer = Some(p);
@@ -558,6 +566,14 @@ impl App {
         }
         let first = p.gesture.axis().is_none();
         let axis = p.gesture.moved(x, y, Instant::now());
+        if p.defer_slider
+            && axis == Some(gesture::Axis::Horizontal)
+            && let Some(t) = &p.target
+        {
+            self.slide(t, &p.mapping, x, y, false);
+            self.pointer = Some(p);
+            return;
+        }
         if first
             && let Some(axis) = axis
             && !p.video
@@ -649,6 +665,16 @@ impl App {
             self.refresh_page()
         }
         self.pull = 0.;
+        if p.defer_slider {
+            if matches!(
+                end,
+                gesture::End::Tap | gesture::End::Drag(gesture::Axis::Horizontal)
+            ) && let Some(t) = &p.target
+            {
+                self.slide(t, &p.mapping, x, y, true);
+            }
+            return;
+        }
         if let gesture::End::Drag(_) = end {
             if self.modal.is_none()
                 && self.screen.route.name == "image"

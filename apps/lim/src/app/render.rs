@@ -55,6 +55,9 @@ fn screen(
     bottom: f32,
     error: Option<(&str, Action)>,
     playing: bool,
+    #[cfg(target_os = "android")] extensions: &mut crate::extensions::Extensions,
+    #[cfg(target_os = "android")] dpr: f32,
+    #[cfg(target_os = "android")] audible: bool,
 ) -> Option<[f32; 4]> {
     let Layout { x, y, w, h, .. } = *layout;
     if layout.view == "watch" {
@@ -76,6 +79,13 @@ fn screen(
                 "ranking" => crate::tiles::ranking(ui, page, x, y, w),
                 "search" => crate::search_ui::render(ui, page, x, y, w),
                 "library" => crate::library_ui::render(ui, page, x, y, w),
+                #[cfg(target_os = "android")]
+                "settings"
+                    if ui.route.name == "plugins"
+                        || ui.route.name == "plugin" && ui.route.params["extension"] == true =>
+                {
+                    extensions.page(ui, x, y, w, dpr, audible)
+                }
                 "settings" => crate::settings_ui::render(ui, page, x, y, w),
                 "social" => social_ui::render(ui, page, x, y, w),
                 _ => {
@@ -429,6 +439,11 @@ impl App {
                 "activePluginCount":self.player.active_nodes().len(),
                 "reducedMotion":self.reduced}),
             );
+            #[cfg(target_os = "android")]
+            if self.extensions.connected() {
+                data["activePluginCount"] = (self.player.active_nodes().len() + 1).into();
+                data["externalEffect"] = true.into();
+            }
             if let Some(author) = current.page.extra["detail"]["authorName"]
                 .as_str()
                 .filter(|name| !name.is_empty())
@@ -567,6 +582,12 @@ impl App {
                 page.extra["activeNodes"] = json!(self.player.active_nodes());
                 page.extra["hasSource"] = playing.into();
             }
+            #[cfg(target_os = "android")]
+            if route.name == "settings" && page.extra["diagnostics"].is_object() {
+                // Do not put service state or the author's task results in diagnostics.
+                page.to_mut().extra["diagnostics"]["plugins"]=Value::Array(self.extensions.items().iter()
+                    .map(|item|json!({"name":item["name"],"version":item["version"],"enabled":item["enabled"]})).collect());
+            }
             let error = self.error.as_deref().zip(self.retry.clone());
             let stage = if full {
                 Some([0., 0., w, h])
@@ -581,6 +602,12 @@ impl App {
                     bottom + mini_h,
                     if drawer { None } else { error },
                     in_stage,
+                    #[cfg(target_os = "android")]
+                    &mut self.extensions,
+                    #[cfg(target_os = "android")]
+                    self.dpr,
+                    #[cfg(target_os = "android")]
+                    (playing && !self.player.status.paused && !self.player.status.ended),
                 )
             };
             let mut motion = layout.motion.clone();
@@ -812,6 +839,10 @@ impl App {
                             self.media.rect.unwrap_or([0., 0., w, h])
                         },
                         &mut self.popup,
+                        #[cfg(target_os = "android")]
+                        &mut self.extensions,
+                        #[cfg(target_os = "android")]
+                        self.dpr,
                     );
                 } else {
                     ui.editing = editor.active && matches!(self.modal, Some(Modal::Input(..)));

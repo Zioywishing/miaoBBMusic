@@ -901,6 +901,9 @@ const PLAYBACK: &[Setting] = &[
 ];
 
 const STORAGE: &[Setting] = &[
+    #[cfg(target_os = "android")]
+    ("音效与插件", "", Link("plugins", "管理内置音效与独立插件")),
+    #[cfg(not(target_os = "android"))]
     ("扩展插件", "", Link("plugins", "管理插件与插件数据")),
     ("离线缓存", "", Link("downloads", "管理已缓存视频与音频")),
     // Give SkParagraph the same optional break before the leading dot as CSS.
@@ -1326,7 +1329,12 @@ fn setting_rows(
                     rem(0.95),
                     false,
                 );
-                hit(ui, link, Action::Go(Route::root(name)));
+                let target = if cfg!(target_os = "android") {
+                    area(x, top, w, row_h)
+                } else {
+                    link
+                };
+                hit(ui, target, Action::Go(Route::root(name)));
             }
             Accordion(_) => unreachable!(),
         }
@@ -2636,8 +2644,8 @@ fn plugin_detail(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, playback:
         };
         h += state_card(ui, label, x, y + h, w, None);
     }
-    if playback {
-        return h;
+    if playback || entry["builtin"] == true {
+        return h + end_pad;
     }
     let gap = rem(0.85);
     h += 24.0;

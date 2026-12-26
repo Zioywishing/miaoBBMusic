@@ -38,10 +38,13 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onActivityResult(int code, int result, Intent data) {
+        if (extensions != null && extensions.onActivityResult(code, result)) return;
         if (!documents.onActivityResult(code, result, data)) {
             super.onActivityResult(code, result, data);
         }
     }
+    private LimExtensions extensions;
+    private boolean traceExtensions;
     private LimPlayer player;
     private LimView lim;
     private OnBackInvokedCallback backCallback;
@@ -111,11 +114,42 @@ public final class MainActivity extends Activity {
         FrameLayout container = new FrameLayout(this);
         root.addView(container);
         player = new LimPlayer(this, container);
+        extensions = new LimExtensions(this, player);
+        traceExtensions = (getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+                && new File(getFilesDir(), "trace-extensions").isFile();
         lim = new LimView(this);
         root.addView(lim);
         setContentView(root);
         immersive();
         lim.start();
+    }
+
+    // The extension API is scoped to audio controls. No generic Host RPC
+    // or player credentials cross the Android package boundary.
+    private String extensionCommand(String method, String payload) {
+        String reply = extensions.command(method, payload);
+        // Debug opt-in. Never log script, parameters, identifiers, audio or task results.
+        if (traceExtensions && !"panel".equals(method)) {
+            try {
+                org.json.JSONArray items = new org.json.JSONObject(reply).optJSONArray("items");
+                boolean active = false;
+                for (int i = 0; items != null && i < items.length(); ++i) {
+                    org.json.JSONObject item = items.getJSONObject(i);
+                    if (!item.optBoolean("enabled")) continue;
+                    active = true;
+                    android.util.Log.i("MiaoBiliExt", method + " connected=" + item.optBoolean("connected")
+                            + " running=" + item.optBoolean("running") + " " + item.optJSONObject("stats"));
+                }
+                if (!active && !"state".equals(method)) android.util.Log.i("MiaoBiliExt", method + " inactive");
+            } catch (org.json.JSONException ignored) {
+                android.util.Log.w("MiaoBiliExt", "Missing counters");
+            }
+        }
+        return reply;
+    }
+
+    void extensionsChanged() {
+        if (lim != null) lim.extensionsChanged();
     }
 
     // Called by the Rust Media3 adapter during nativeCreate.
@@ -259,6 +293,7 @@ public final class MainActivity extends Activity {
         immersive();
         player.onResume();
         lim.resume();
+        extensions.onResume();
     }
 
     @Override
@@ -273,6 +308,7 @@ public final class MainActivity extends Activity {
     protected void onDestroy() {
         setCanBack(false);
         documents.close();
+        extensions.close();
         lim.close();
         player.release();
         super.onDestroy();

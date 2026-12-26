@@ -21,6 +21,8 @@
     "types": ["bun"]
   },
   "include": [
-    "app/**/*.ts"
+    "app/**/*.ts",
+    "extensions/sdk/**/*.ts",
+    "extensions/examples/prism/**/*.ts"
   ]
 }

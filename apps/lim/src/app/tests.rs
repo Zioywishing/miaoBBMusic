@@ -412,3 +412,47 @@ fn drawer_returns_to_same_section_after_nested_menu_and_dialog() {
     assert!(app.key(Key::Back));
     assert!(app.modal.is_none());
 }
+
+#[test]
+fn touch_slider_resolves_the_axis_before_mutating() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = App::new(dir.path().into(), true).unwrap();
+    app.set_reduced_motion(true);
+    app.set_coarse(true);
+    app.resize(390., 844., 1.);
+    let mut surface = surfaces::raster_n32_premul((390, 844)).unwrap();
+    settled(&mut app, surface.canvas());
+    // Give a mounted row a parameter action to exercise real LIM hit routing,
+    // transforms and the scroll recognizer without installing an Android APK.
+    let node = app.scene.hit(36., 80.).unwrap().node;
+    let value = std::rc::Rc::new(std::cell::Cell::new(None));
+    let observer = value.clone();
+    app.scene.sliders.insert(
+        node,
+        std::rc::Rc::new(move |v| {
+            observer.set(Some(v));
+            Action::None
+        }),
+    );
+    app.scene.actions.insert(node, Action::None);
+    app.pointer_down(36., 80.);
+    app.pointer_move(38., 81.);
+    assert_eq!(value.get(), None);
+    app.pointer_cancel();
+    assert_eq!(value.get(), None);
+    tap(&mut app, 36., 80.);
+    let tapped = value.take().unwrap();
+    app.pointer_down(36., 80.);
+    app.pointer_move(96., 83.);
+    assert!(value.get().unwrap() > tapped);
+    app.pointer_up(108., 84.);
+    assert!(value.take().unwrap() > tapped);
+    assert_eq!(app.scene.lanes["page"].state.offset()[1], 0.);
+    app.pointer_down(36., 80.);
+    app.pointer_move(37., 58.);
+    app.pointer_move(60., 30.);
+    assert!(app.scene.lanes["page"].state.is_dragging());
+    app.pointer_up(60., 30.);
+    assert!(app.scene.lanes["page"].state.offset()[1] > 0.);
+    assert_eq!(value.get(), None);
+}

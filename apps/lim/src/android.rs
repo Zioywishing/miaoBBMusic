@@ -108,6 +108,48 @@ fn read_clipboard() -> Result<Option<String>, ClipboardError> {
     })
 }
 
+pub(super) fn extension_command(method: &str, payload: &Value) -> Result<Value, String> {
+    ACTIVITY.with_borrow(|slot| {
+        let (vm, activity) = slot.as_ref().ok_or("Android 界面未就绪")?;
+        let mut env = vm.get_env().map_err(|e| e.to_string())?;
+        let result = env.with_local_frame(6, |env| -> jni::errors::Result<String> {
+            let name = env.new_string(method)?;
+            let arg = env.new_string(payload.to_string())?;
+            let reply = JString::from(
+                env.call_method(
+                    activity.as_obj(),
+                    "extensionCommand",
+                    "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(&name), JValue::Object(&arg)],
+                )?
+                .l()?,
+            );
+            let text = String::from(env.get_string(&reply)?);
+            Ok(text)
+        });
+        let json = result.map_err(|e| {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            format!("插件通信失败 · {e}")
+        })?;
+        serde_json::from_str(&json).map_err(|_| "无法读取插件状态".into())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_miaobili_lim_LimView_nativeExtensionsChanged(
+    env: JNIEnv,
+    _: JClass,
+) {
+    entry(env, |_| {
+        with_app(|app| {
+            app.extensions_changed();
+            Ok(())
+        })
+    });
+}
+
 pub fn copy_text(text: &str) -> Result<(), String> {
     PlatformClipboard::new()
         .write_text(text)

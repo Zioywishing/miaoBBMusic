@@ -301,6 +301,7 @@ final class LimPlayer implements Player.Listener {
 
     void seek(long positionMs) {
         bufferingSince = 0;
+        effects.resetExtension();
         player.seekTo(positionMs);
     }
 
@@ -404,6 +405,15 @@ final class LimPlayer implements Player.Listener {
         }
     }
 
+    // The UI owns the binding. Media3 observes one fully initialized endpoint
+    // at a time; disabling it leaves the built-in scene and clock untouched.
+    void setExtension(ExtensionAudio next) {
+        ExtensionAudio old = effects.extension;
+        if (old == next) return;
+        effects.extension = next;
+        if (old != null) old.close();
+    }
+
     void setEffects(float[] slots) {
         LimAudioScene scene = new LimAudioScene(slots, effects.sampleRate);
         if (player != null && scene.pitch != pitch) {
@@ -434,9 +444,15 @@ final class LimPlayer implements Player.Listener {
         // by Media3's playback thread, with no locks or JNI calls per sample.
         volatile int sampleRate = 48000;
         volatile LimAudioScene requested = new LimAudioScene(new float[0], sampleRate);
+        volatile ExtensionAudio extension;
         private LimAudioScene current;
         private LimAudioScene previous;
         private int fade;
+
+        void resetExtension() {
+            ExtensionAudio active = extension;
+            if (active != null) active.reset();
+        }
 
         @Override
         protected AudioFormat onConfigure(AudioFormat format) {
@@ -447,6 +463,7 @@ final class LimPlayer implements Player.Listener {
         @Override
         protected void onFlush() {
             // A seek or decoder switch must not leak old delay lines into new audio.
+            resetExtension();
             previous = current = null;
             fade = 0;
             if (inputAudioFormat.sampleRate > 0) {
@@ -488,6 +505,8 @@ final class LimPlayer implements Player.Listener {
             }
             output.put(input);
             output.flip();
+            ExtensionAudio active = extension;
+            if (active != null) active.process(output, inputAudioFormat.sampleRate, channels);
         }
 
         private static short pcm(double v) {
@@ -563,6 +582,7 @@ final class LimPlayer implements Player.Listener {
     }
 
     void release() {
+        setExtension(null);
         cancelWarm();
         stop();
         if (player != null) {

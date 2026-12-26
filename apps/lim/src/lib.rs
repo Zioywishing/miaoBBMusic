@@ -30,6 +30,11 @@ mod watch;
 pub(crate) use app::android;
 mod download_batch;
 mod drawer;
+#[cfg(any(target_os = "android", test))]
+mod extension_panel;
+#[cfg(any(target_os = "android", test))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod extensions;
 mod live_chat;
 mod menu_ui;
 mod plugin_support;

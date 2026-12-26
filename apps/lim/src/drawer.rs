@@ -255,6 +255,8 @@ pub fn render(
     plugins: &[serde_json::Value],
     stage: [f32; 4],
     popup: &mut crate::app::popup::Popup,
+    #[cfg(target_os = "android")] extensions: &mut crate::extensions::Extensions,
+    #[cfg(target_os = "android")] dpr: f32,
 ) {
     let [sx, sy, sw, sh] = stage;
     if sw <= 0. || sh <= 0. {
@@ -339,6 +341,10 @@ pub fn render(
         };
         if batch {
             if full { limit.min(544.) } else { limit }
+        } else if cfg!(target_os = "android")
+            && matches!(section, "extension" | "plugins" | "audioScenes" | "scenes")
+        {
+            limit
         } else {
             let mut f = Flow {
                 ui,
@@ -387,6 +393,24 @@ pub fn render(
             y: start,
             w: inner,
         };
+        #[cfg(target_os = "android")]
+        if section == "extension" {
+            let id = extensions.drawer_id.clone();
+            flow.y += extensions.detail(
+                flow.ui,
+                &id,
+                inset,
+                start,
+                inner,
+                dpr,
+                !status.paused && !status.ended,
+            );
+            return flow.y + bottom;
+        } else if matches!(section, "plugins" | "audioScenes" | "scenes") {
+            flow.y += extensions.catalog(flow.ui, inset, flow.y, inner, true);
+            flow.label("内置音效");
+            flow.y += 4.;
+        }
         if batch {
             d.batch_download(&mut flow, height - start - bottom, candidates);
         } else {
@@ -803,6 +827,7 @@ impl Drawer<'_> {
 
     fn header(&self, ui: &mut Ui<'_>, x: f32, y: f32, w: f32) {
         let title = match self.section {
+            "extension" => "播放器插件",
             "plugins" | "scenes" | "audioScenes" => "音效与插件",
             "tracks" | "subtitles" => "字幕",
             "loop" => "区间循环与书签",
@@ -822,7 +847,17 @@ impl Drawer<'_> {
         let back = title != "播放器设置" && self.props["sidebarFromHub"] != false;
         if back {
             ui.icon("back", x + 3.6, y + 10., 18., INK);
-            ui.hit(x - 6.4, y, 38., 38., more(""));
+            ui.hit(
+                x - 6.4,
+                y,
+                38.,
+                38.,
+                more(if self.section == "extension" {
+                    "plugins"
+                } else {
+                    ""
+                }),
+            );
         }
         let dx = if back { 29.2 } else { 0. };
         left(ui, [x + dx, y, w - dx - 39.6, 38.], title, (15., 600, INK));
@@ -849,7 +884,7 @@ impl Drawer<'_> {
     fn hub(&self, f: &mut Flow<'_, '_>) {
         use HubRow::*;
         let st = self.status;
-        let n = self.active_plugins();
+        let n = self.active_plugins() + usize::from(self.props["externalEffect"] == true);
         let meta = if n == 0 {
             "未启用".into()
         } else {

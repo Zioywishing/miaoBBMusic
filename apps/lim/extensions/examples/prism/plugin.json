@@ -1,0 +1,13 @@
+{
+  "api": 1,
+  "name": "棱镜声场",
+  "author": "MiaoBili Lab",
+  "description": "调节左右声道的空间感与输出电平。播放时可测量 5 秒内的均方根电平和峰值，测量只保留数值。单声道仅调节输出。",
+  "parameters": [
+    { "id": "width", "label": "声场宽度", "default": 0.65 },
+    { "id": "gain", "label": "输出音量", "default": 0.85 }
+  ],
+  "tasks": [
+    { "id": "profile", "label": "测量 5 秒电平" }
+  ]
+}

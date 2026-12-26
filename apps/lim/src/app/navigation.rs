@@ -34,6 +34,7 @@ pub(super) enum Event {
     Snapshot(u64, u64, Value),
     Unread(Value),
     Suggested(u64, String, Value),
+    #[cfg(not(target_os = "android"))]
     Plugins(Value),
 }
 fn library_route(name: &str) -> bool {
@@ -126,6 +127,11 @@ impl App {
                 .unwrap_or_else(|| Route::root("home"));
         }
         self.cancel_requests();
+        #[cfg(target_os = "android")]
+        if self.load_extension_page(&route) {
+            self.invalidate();
+            return;
+        }
         self.fetching = true;
         self.loading = !retain;
         self.error = None;
@@ -401,6 +407,7 @@ impl App {
                 self.screen.route.params["_suggestions"] = v;
                 self.invalidate();
             }
+            #[cfg(not(target_os = "android"))]
             Event::Plugins(v) => {
                 self.media.plugins = v["items"].as_array().cloned().unwrap_or_default();
                 self.invalidate()
@@ -609,6 +616,11 @@ impl App {
         self.load(false);
     }
     pub(super) fn back(&mut self) -> bool {
+        #[cfg(target_os = "android")]
+        if matches!(&self.modal,Some(Modal::Drawer(t)) if t=="extension") {
+            self.media_action("player.more", json!("plugins"));
+            return true;
+        }
         if self.modal.is_some() {
             self.dismiss();
             return true;
@@ -781,6 +793,8 @@ impl App {
             }
             a @ Action::Play { .. } | a @ Action::Live { .. } => self.start_media(a),
             Action::Run(key, v) => match key {
+                #[cfg(target_os = "android")]
+                _ if key.starts_with("extension.") => self.extension_action(key, v),
                 _ if key.starts_with("audioScenes.") => self.audio_scene(key, v),
                 "player.downloadBatch" => self.mutate(key, v),
                 "ui.loginHint" => self.offer(

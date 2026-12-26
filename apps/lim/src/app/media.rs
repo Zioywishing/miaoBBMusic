@@ -593,12 +593,20 @@ impl App {
                 if matches!(tab, "plugins" | "scenes" | "audioScenes") {
                     self.audio_scene("audioScenes.list", json!({}))
                 }
-                let (tx, host) = (self.tx.clone(), self.host.clone());
-                self.runtime.spawn(async move {
-                    if let Ok(v) = call(&host, "plugins.list", json!({})).await {
-                        let _ = tx.send(Event::Plugins(v));
-                    }
-                });
+                #[cfg(target_os = "android")]
+                if matches!(tab, "plugins" | "scenes" | "audioScenes" | "extension") {
+                    self.media.plugins = crate::plugin_support::builtins();
+                    self.extensions_changed();
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    let (tx, host) = (self.tx.clone(), self.host.clone());
+                    self.runtime.spawn(async move {
+                        if let Ok(v) = call(&host, "plugins.list", json!({})).await {
+                            let _ = tx.send(Event::Plugins(v));
+                        }
+                    });
+                }
             }
             "ui.enqueueAll" | "ui.playAll" | "ui.playChart" | "ui.queueAdd" => {
                 let mut items = v["items"].as_array().cloned().unwrap_or_default();
