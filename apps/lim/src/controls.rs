@@ -9,6 +9,7 @@ pub use progress::TransportClock;
 use crate::model::{Action, Route};
 use crate::playback::Status;
 use crate::ui::Ui;
+use lim_ui_core::{ClipScope, HitMode, NodeShape, Prop, Reactive, SaveLayerSpec, Slot, VisualSpec};
 use serde_json::{Value, json};
 use skia_safe::{
     AutoCanvasRestore, BlurStyle, ClipOp, Color, FontStyle, MaskFilter, Paint, PaintCap, PaintJoin,
@@ -17,7 +18,7 @@ use skia_safe::{
     gradient::{Colors, Gradient, Interpolation, shaders},
     textlayout::{Paragraph, ParagraphBuilder, ParagraphStyle, TextAlign, TextStyle},
 };
-use std::{borrow::Cow, sync::OnceLock, time::Instant};
+use std::{borrow::Cow, rc::Rc, sync::OnceLock, time::Instant};
 
 const INK: Color = Color::new(0xfff2f3f5);
 const BASE: Color = Color::new(0xff0e0f12);
@@ -176,7 +177,7 @@ fn shadow(ui: &mut Ui<'_>, [x, y, w, h]: Bounds, radius: f32, layers: &[(f32, f3
         .iter()
         .map(|(dy, blur, _)| dy.abs() + blur * 1.5)
         .fold(0., f32::max);
-    ui.paint(x - pad, y - pad, w + 2. * pad, h + 2. * pad, |canvas| {
+    let paint_shadow = |canvas: &skia_safe::Canvas, w: f32| {
         let canvas = AutoCanvasRestore::guard(canvas, true);
         let base = Rect::from_xywh(pad, pad, w, h);
         canvas.clip_rrect(
@@ -194,10 +195,88 @@ fn shadow(ui: &mut Ui<'_>, [x, y, w, h]: Bounds, radius: f32, layers: &[(f32, f3
             ));
             canvas.draw_round_rect(Rect::from_xywh(pad, pad + dy, w, h), radius, radius, &paint);
         }
+    };
+    ui.paint(x - pad, y - pad, w + 2. * pad, h + 2. * pad, |canvas| {
+        #[cfg(any(test, target_os = "android"))]
+        if draw_shadow_tile(canvas, w, h, radius, pad, layers, paint_shadow) {
+            return;
+        }
+        paint_shadow(canvas, w)
     });
 }
 
-fn theme_shadow(ui: &mut Ui<'_>, bounds: Bounds, radius: f32, large: bool) {
+// Blur the static silhouette once, including its transparent cutout. Keeping
+// this in logical pixels avoids changing blur shaders at every zoom level.
+// For long bars only the constant middle section stretches horizontally.
+#[cfg(any(test, target_os = "android"))]
+fn draw_shadow_tile(
+    canvas: &skia_safe::Canvas,
+    w: f32,
+    h: f32,
+    radius: f32,
+    pad: f32,
+    layers: &[(f32, f32, Color)],
+    paint: impl FnOnce(&skia_safe::Canvas, f32),
+) -> bool {
+    use skia_safe as sk;
+    struct Entry {
+        geometry: [f32; 4],
+        layers: Vec<(f32, f32, Color)>,
+        image: sk::Image,
+        bytes: usize,
+    }
+    thread_local! {
+        static TILES: std::cell::RefCell<Vec<Entry>> = const {std::cell::RefCell::new(Vec::new())};
+    }
+    const BUDGET: usize = 2 * 1024 * 1024;
+    let inner = w.min(2. * (radius + pad).ceil() + 4.);
+    let width = (inner + 2. * pad).ceil() as i32;
+    let height = (h + 2. * pad).ceil() as i32;
+    if !(4..=640).contains(&width) || !(4..=384).contains(&height) {
+        return false;
+    }
+    let geometry = [inner, h, radius, pad];
+    let image = TILES.with_borrow_mut(|cache| {
+        if let Some(hit) = cache
+            .iter()
+            .find(|item| item.geometry == geometry && item.layers == layers)
+        {
+            return Some(hit.image.clone());
+        }
+        let _scope = lim_ui_core::profile::scope("ShadowTile");
+        let mut surface = sk::surfaces::raster_n32_premul((width, height))?;
+        surface.canvas().clear(Color::TRANSPARENT);
+        paint(surface.canvas(), inner);
+        let image = surface.image_snapshot();
+        let bytes = (width * height * 4) as usize;
+        while cache.len() >= 24 || bytes + cache.iter().map(|e| e.bytes).sum::<usize>() > BUDGET {
+            cache.remove(0);
+        }
+        cache.push(Entry {
+            geometry,
+            layers: layers.to_vec(),
+            image: image.clone(),
+            bytes,
+        });
+        Some(image)
+    });
+    let Some(image) = image else { return false };
+    if inner == w {
+        canvas.draw_image(&image, (0., 0.), None);
+    } else {
+        let center = sk::IRect::new(width / 2 - 1, 1, width / 2 + 1, height - 1);
+        canvas.draw_image_nine(
+            &image,
+            center,
+            Rect::from_wh(w + 2. * pad, height as f32),
+            sk::FilterMode::Linear,
+            None,
+        );
+    }
+    true
+}
+
+pub(crate) fn theme_shadow(ui: &mut Ui<'_>, bounds: Bounds, radius: f32, large: bool) {
     let tint = if ui.p.dark {
         Color::BLACK
     } else {
@@ -409,13 +488,67 @@ struct Stage<'a> {
     radius: f32,
 }
 
-pub fn render(
+// All overlay children use window coordinates. Changing just this parent's
+// matrix keeps painting, the player's tap target and slider hit boxes together.
+pub(crate) fn layer(
+    ui: &mut Ui<'_>,
+    transform: Option<Slot<skia_safe::Matrix>>,
+    opacity: Option<Slot<f32>>,
+    interactive: bool,
+    draw: impl FnOnce(&mut Ui<'_>),
+) {
+    if transform.is_none() && opacity.is_none() && interactive {
+        draw(ui);
+        return;
+    }
+    let parent = ui.parent;
+    let order = ui.scene.order.len();
+    ui.parent = ui.scene.add(
+        parent,
+        Rect::from_wh(ui.w, ui.h),
+        VisualSpec {
+            transform: transform.map_or_else(
+                || Prop::Static(skia_safe::Matrix::new_identity()),
+                Prop::Slot,
+            ),
+            hit: if interactive {
+                HitMode::PassThroughSelf
+            } else {
+                HitMode::IgnoreSubtree
+            },
+            layer: opacity.map(|slot| SaveLayerSpec {
+                opacity: Prop::Slot(slot),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    draw(ui);
+    ui.parent = parent;
+    if !interactive {
+        // IgnoreSubtree filters pointer events. Keyboard access uses a separate
+        // list of nodes in registration order.
+        ui.scene.order.truncate(order);
+    }
+}
+
+pub(crate) fn shown(ui: &Ui<'_>, status: &Status, visible: bool) -> bool {
+    let props = &ui.route.params["playerUi"];
+    visible
+        || paused(status)
+        || props["sidebar"].is_boolean()
+        || (!status.live
+            && (status.loading || status.error.as_ref().is_some_and(|s| !s.is_empty())))
+}
+
+pub(crate) fn render(
     ui: &mut Ui<'_>,
     rect: [f32; 4],
     status: &crate::playback::Status,
     title: &str,
     fullscreen: bool,
-    visible: bool,
+    shown: bool,
+    opacity: Option<Slot<f32>>,
 ) {
     let [x, y, w, h] = rect;
     if w <= 0. || h <= 0. {
@@ -447,10 +580,7 @@ pub fn render(
     // The host attaches "sidebar" only while Modal::Drawer is open. Its
     // boolean selects split (true) or overlay (false) presentation.
     let drawer_open = props["sidebar"].is_boolean();
-    let shown = visible
-        || paused(status)
-        || drawer_open
-        || (!status.live && (status.loading || error.is_some()));
+    let mounted = shown || opacity.is_some();
     if (!status.live || fullscreen) && !status.audio_only && props["audioFocusMode"] != true {
         let brightness = props["stageBrightness"].as_f64().unwrap_or(1.) as f32;
         if brightness < 0.999 {
@@ -464,8 +594,8 @@ pub fn render(
             );
         }
     }
-    if shown && !status.live && props["boostActive"] != true && (fullscreen || !drawer_open) {
-        stage.header(ui, title);
+    if mounted && !status.live && props["boostActive"] != true && (fullscreen || !drawer_open) {
+        layer(ui, None, opacity, shown, |ui| stage.header(ui, title));
     }
     if let Some(message) = error {
         stage.error(ui, message);
@@ -494,12 +624,14 @@ pub fn render(
     if !status.live && !pip {
         stage.auto_next(ui);
     }
-    if shown {
-        if status.live {
-            stage.live_bar(ui);
-        } else {
-            stage.vod_bar(ui);
-        }
+    if mounted {
+        layer(ui, None, opacity, shown, |ui| {
+            if status.live {
+                stage.live_bar(ui);
+            } else {
+                stage.vod_bar(ui);
+            }
+        });
     }
 }
 
@@ -855,36 +987,18 @@ impl Stage<'_> {
         let active = draft
             .or_else(|| p["hoverMs"].as_u64())
             .filter(|_| duration > 0);
-        let height = if active.is_some() { 5. } else { 3. };
         let cy = y + h / 2.;
-        let top = cy - height / 2.;
         let buffered = progress_ratio(p["bufferedMs"].as_u64().unwrap_or(0), duration);
-        ui.rect(x, top, w, height, height / 2., alpha(Color::WHITE, 0.22));
-        if buffered > 0. {
-            ui.rect(
-                x,
-                top,
-                w * buffered,
-                height,
-                height / 2.,
-                alpha(Color::WHITE, 0.34),
-            );
-        }
-        // Keep the fill under the static chapter and loop marks. Mount it at
-        // zero too, so a newly started video can advance without a rebuild.
-        if duration > 0 {
-            let paint = crate::scene::fill(INK);
-            playhead.rail(ui, [x, top, w, height], move |canvas, ratio| {
-                if ratio > 0. {
-                    canvas.draw_round_rect(
-                        Rect::from_wh(w * ratio, height),
-                        height / 2.,
-                        height / 2.,
-                        &paint,
-                    );
-                }
-            });
-        }
+        let reduced = p["reducedMotion"] == true || ui.settings["reducedMotion"] == true;
+        // Use a fixed envelope for the 3→5dp track. Chapter ticks remain
+        // between the fill and the thumb, and the input hit box never shifts.
+        playhead.track(
+            ui,
+            [x, cy - 2.5, w, 5.],
+            buffered,
+            active.is_some(),
+            reduced,
+        );
         if !self.pip && duration > 0 {
             let mut chapter = "";
             if ui.settings["showVideoChapters"] == true
@@ -915,21 +1029,36 @@ impl Stage<'_> {
             let marker = |key: &str| p[key].as_u64().map(|ms| progress_ratio(ms, duration) * w);
             let (a, b) = (marker("loopA"), marker("loopB"));
             if let (Some(from), Some(to)) = (a, b) {
-                ui.rect(
-                    x + from,
-                    top - 1.,
-                    (to - from).max(w * 0.005),
-                    height + 2.,
-                    (height + 2.) / 2.,
-                    alpha(CTA, 0.68),
+                let width = (to - from).max(w * 0.005);
+                let fill = crate::scene::fill(alpha(CTA, 0.68));
+                playhead.rail(
+                    ui,
+                    [x + from, cy - 3.5, width, 7.],
+                    move |canvas, _, hover| {
+                        let height = 5. + 2. * hover;
+                        let rect = Rect::from_xywh(0., 1. - hover, width, height);
+                        canvas.draw_round_rect(rect, height / 2., height / 2., &fill);
+                    },
                 );
             }
             for (pos, label) in [(a, "A"), (b, "B")] {
                 let Some(offset) = pos else { continue };
                 let mw = ui.measure(label, 10.4, true) + 9.6;
                 let left = x + offset - mw / 2.;
-                ui.rect(left, top - 19.2, mw, 14.04, 4., CTA);
-                center(ui, [left, top - 19.2, mw, 14.04], (label, 10.4, 700, BASE));
+                let fill = crate::scene::fill(CTA);
+                let text = paragraph(
+                    &ui.fonts,
+                    &[(label, 10.4, 700, BASE)],
+                    mw,
+                    1,
+                    TextAlign::Center,
+                );
+                playhead.rail(ui, [left, cy - 21.7, mw, 15.04], move |canvas, _, hover| {
+                    let top = 1. - hover;
+                    let rect = Rect::from_xywh(0., top, mw, 14.04);
+                    canvas.draw_round_rect(rect, 4., 4., &fill);
+                    text.paint(canvas, (0., top + (14.04 - text.height()) / 2.));
+                });
             }
             if let Some(ms) = active {
                 let ms = ms.min(duration);
@@ -978,9 +1107,7 @@ impl Stage<'_> {
                 );
             }
         }
-        if active.is_some() || coarse(p) {
-            playhead.thumb(ui, x, cy, w);
-        }
+        playhead.thumb(ui, x, cy, w, coarse(p));
         if duration > 0 && self.status.error.is_none() {
             ui.hit(x, y, w, h, run("player.scrub"));
         }
@@ -1014,21 +1141,27 @@ impl Stage<'_> {
     }
 
     fn ring(&self, ui: &mut Ui<'_>, x: f32, y: f32, d: f32, stroke: f32, color: Color) {
-        let rotation = if self.props["reducedMotion"] == true {
-            0.
-        } else {
-            (seconds() % 0.96 / 0.96 * 360.) as f32
-        };
-        ui.paint(x, y, d, d, |canvas| {
-            let mut paint = Paint::default();
-            paint
-                .set_anti_alias(true)
-                .set_style(PaintStyle::Stroke)
-                .set_stroke_width(stroke)
-                .set_color(color);
-            let rect = Rect::from_xywh(stroke / 2., stroke / 2., d - stroke, d - stroke);
+        let reduced = self.props["reducedMotion"] == true || ui.settings["reducedMotion"] == true;
+        let mut paint = Paint::default();
+        paint
+            .set_anti_alias(true)
+            .set_style(PaintStyle::Stroke)
+            .set_stroke_width(stroke)
+            .set_color(color);
+        let rect = Rect::from_xywh(stroke / 2., stroke / 2., d - stroke, d - stroke);
+        let draw = move |canvas: &skia_safe::Canvas| {
+            let rotation = if reduced {
+                0.
+            } else {
+                (seconds() % 0.96 / 0.96 * 360.) as f32
+            };
             canvas.draw_arc(rect, 45. + rotation, 270., false, &paint);
-        });
+        };
+        if reduced {
+            ui.paint(x, y, d, d, draw);
+        } else {
+            progress::indicator(ui, [x, y, d, d], draw);
+        }
     }
 
     fn error(&self, ui: &mut Ui<'_>, message: &str) {
@@ -1189,12 +1322,15 @@ impl Stage<'_> {
             } else {
                 Color::new(0xffdc3545)
             };
-            let opacity = if p["reducedMotion"] == true {
-                1.
+            let bounds = [label_x + 11., cy - 3., 6., 6.];
+            if p["reducedMotion"] == true || ui.settings["reducedMotion"] == true {
+                ui.rect(bounds[0], bounds[1], 6., 6., 3., dot);
             } else {
-                1. - 0.55 * pulse(2.2, [0.42, 0., 0.58, 1.])
-            };
-            ui.rect(label_x + 11., cy - 3., 6., 6., 3., alpha(dot, opacity));
+                progress::live_dot(ui, bounds, move |canvas| {
+                    let opacity = 1. - 0.55 * pulse(2.2, [0.42, 0., 0.58, 1.]);
+                    canvas.draw_circle((3., 3.), 3., &crate::scene::fill(alpha(dot, opacity)));
+                });
+            }
             center(
                 ui,
                 [label_x + 23., cy - 13., label_w - 34., 26.],
@@ -1404,16 +1540,24 @@ impl Stage<'_> {
             capsule(ui, bounds, alpha(HUD, 0.88), 0.14);
             let left = bounds[0] + inset;
             if boost {
-                let opacity = if p["reducedMotion"] == true {
-                    0.9
+                let area = [left, top, extra - 5.6, 32.7];
+                if p["reducedMotion"] == true || ui.settings["reducedMotion"] == true {
+                    center(ui, area, ("▸▸", 13., 550, alpha(INK, 0.9)));
                 } else {
-                    0.55 + 0.45 * pulse(0.9, [0.42, 0., 0.58, 1.])
-                };
-                center(
-                    ui,
-                    [left, top, extra - 5.6, 32.7],
-                    ("▸▸", 13., 550, alpha(INK, opacity)),
-                );
+                    let arrows = paragraph(
+                        &ui.fonts,
+                        &[("▸▸", 13., 550, INK)],
+                        area[2],
+                        1,
+                        TextAlign::Center,
+                    );
+                    progress::indicator(ui, area, move |canvas| {
+                        let opacity = 0.55 + 0.45 * pulse(0.9, [0.42, 0., 0.58, 1.]);
+                        let canvas = AutoCanvasRestore::guard(canvas, false);
+                        canvas.save_layer_alpha_f(Rect::from_wh(area[2], area[3]), opacity);
+                        arrows.paint(&canvas, (0., (area[3] - arrows.height()) / 2.));
+                    });
+                }
             }
             center(
                 ui,
@@ -1661,21 +1805,91 @@ impl MiniLayout {
     }
 }
 
-pub fn mini(
+// Only retain what the bar paints. The host may clear the session, replace
+// playerUi or attach the clock to another title before the bar has slid out.
+pub(crate) struct MiniSnapshot {
+    rect: Bounds,
+    title: String,
+    cover: String,
+    author: String,
+    dormant: bool,
+    coarse: bool,
+    sleeping: bool,
+    sleep_label: String,
+    error: bool,
+    can_next: bool,
+    toggle: &'static str,
+    animate: bool,
+    reduced: bool,
+    progress: Rc<progress::MiniProgress>,
+}
+
+impl MiniSnapshot {
+    pub(crate) fn capture(
+        ui: &Ui<'_>,
+        rect: Bounds,
+        status: &Status,
+        title: &str,
+        cover: &str,
+        previous: Option<&Self>,
+    ) -> Self {
+        let p = &ui.route.params["playerUi"];
+        let dormant = p["dormant"] == true;
+        let sleeping = !dormant && sleep_active(p);
+        let reduced = p["reducedMotion"] == true || ui.settings["reducedMotion"] == true;
+        let progress = previous
+            .filter(|bar| {
+                !dormant
+                    && !bar.dormant
+                    && bar.title == title
+                    && bar.cover == cover
+                    && bar.progress.duration_ms == status.duration_ms
+            })
+            .map_or_else(
+                || Rc::new(progress::MiniProgress::new(status)),
+                |bar| bar.progress.clone(),
+            );
+        let sleep_label = if sleeping && p["sleepFading"] == true {
+            "即将暂停"
+        } else if sleeping {
+            p["sleepLabel"].as_str().unwrap_or("")
+        } else {
+            ""
+        };
+        Self {
+            rect,
+            title: title.to_owned(),
+            cover: cover.to_owned(),
+            author: p["authorName"].as_str().unwrap_or("").to_owned(),
+            dormant,
+            coarse: coarse(p),
+            sleeping,
+            sleep_label: sleep_label.to_owned(),
+            error: !dormant && status.error.as_ref().is_some_and(|s| !s.is_empty()),
+            can_next: p["canNext"] == true,
+            toggle: toggle_icon(status),
+            animate: status.loading && !reduced,
+            reduced,
+            progress,
+        }
+    }
+}
+
+pub(crate) fn mini(
     ui: &mut Ui<'_>,
-    rect: [f32; 4],
-    status: &crate::playback::Status,
-    title: &str,
-    cover: &str,
+    data: &MiniSnapshot,
+    leaving: bool,
+    drag: Slot<skia_safe::Matrix>,
 ) {
+    let rect = data.rect;
     let [x, y, w, h] = rect;
     if w <= 0. || h <= 0. {
         return;
     }
-    let route = ui.route;
-    let p = &route.params["playerUi"];
-    let dormant = p["dormant"] == true;
-    let l = MiniLayout::new(ui.w, coarse(p), dormant);
+    let title = data.title.as_str();
+    let cover = data.cover.as_str();
+    let dormant = data.dormant;
+    let l = MiniLayout::new(ui.w, data.coarse, dormant);
     let palette = ui.p;
     let surface = if palette.dark {
         Color::new(0xff272932)
@@ -1688,8 +1902,7 @@ pub fn mini(
     ui.hit(x, y, w, h, Action::None);
 
     let width = w - l.border * 2.;
-    let playhead = Playhead::new(status, dormant.then_some(status.position_ms));
-    let animate = status.loading && p["reducedMotion"] != true;
+    let animate = data.animate;
     let inner_r = (l.radius - l.border).max(0.);
     let clip =
         (inner_r > 0.).then(|| RRect::new_rect_xy(Rect::from_wh(width, h - 2.), inner_r, inner_r));
@@ -1697,25 +1910,30 @@ pub fn mini(
     base.set_color(palette.line);
     let mut played = Paint::default();
     played.set_color(palette.cta);
-    playhead.rail(
+    let rail = [x + l.border, y + 1., width, 2.];
+    let paint_rail = move |canvas: &skia_safe::Canvas, ratio: f32| {
+        let canvas = AutoCanvasRestore::guard(canvas, true);
+        if let Some(clip) = clip {
+            canvas.clip_rrect(clip, None, true);
+        }
+        canvas.draw_rect(Rect::from_wh(width, 2.), &base);
+        let fill = Rect::from_wh(width * ratio, 2.);
+        if animate {
+            let opacity = 0.45 + 0.55 * pulse(1.92, [0.2, 0.8, 0.2, 1.]);
+            let mut paint = played.clone();
+            paint.set_color(alpha(palette.cta, opacity));
+            canvas.draw_rect(fill, &paint);
+        } else {
+            canvas.draw_rect(fill, &played);
+        }
+    };
+    data.progress.paint(
         ui,
-        [x + l.border, y + 1., width, 2.],
-        move |canvas, ratio| {
-            let canvas = AutoCanvasRestore::guard(canvas, true);
-            if let Some(clip) = clip {
-                canvas.clip_rrect(clip, None, true);
-            }
-            canvas.draw_rect(Rect::from_wh(width, 2.), &base);
-            let fill = Rect::from_wh(width * ratio, 2.);
-            if animate {
-                let opacity = 0.45 + 0.55 * pulse(1.92, [0.2, 0.8, 0.2, 1.]);
-                let mut paint = played.clone();
-                paint.set_color(alpha(palette.cta, opacity));
-                canvas.draw_rect(fill, &paint);
-            } else {
-                canvas.draw_rect(fill, &played);
-            }
-        },
+        rail,
+        leaving || dormant,
+        data.reduced,
+        animate,
+        paint_rail,
     );
     if l.border > 0. {
         ui.border(x, y, w, h, l.radius, palette.strong);
@@ -1727,6 +1945,31 @@ pub fn mini(
     let main_left = x + l.border + l.pad_left;
     let controls_left = x + w - l.border - l.pad_right - l.controls_width();
     let main_w = (controls_left - l.gap - main_left).max(0.);
+    // Only move the visual content of mini-main. Its restore target, the
+    // transport buttons and the progress strip stay fixed during a swipe.
+    let parent = ui.parent;
+    if !dormant {
+        let bounds = Rect::from_wh(ui.w, ui.h);
+        let clip = ui.scene.add(
+            parent,
+            bounds,
+            VisualSpec {
+                hit: HitMode::IgnoreSubtree,
+                clip: ClipScope::Children,
+                shape: Reactive::Static(NodeShape::Rect(Rect::from_xywh(main_left, y, main_w, h))),
+                ..Default::default()
+            },
+        );
+        ui.parent = ui.scene.add(
+            clip,
+            bounds,
+            VisualSpec {
+                transform: Prop::Slot(drag),
+                hit: HitMode::IgnoreSubtree,
+                ..Default::default()
+            },
+        );
+    }
     let cover_x = main_left + if l.compact { 2.4 } else { 4. };
     let cover_y = cy - l.cover_h / 2.;
     let r = if l.compact { 8. } else { 10. };
@@ -1757,15 +2000,9 @@ pub fn mini(
     );
     let meta_left = cover_x + l.cover_w + if l.compact { 8. } else { 12. };
     let meta_w = main_left + main_w - meta_left - if l.compact { 2.4 } else { 6.4 };
-    let author = p["authorName"].as_str().unwrap_or("");
-    let sleeping = !dormant && sleep_active(p);
-    let sleep_label = if sleeping && p["sleepFading"] == true {
-        "即将暂停"
-    } else if sleeping {
-        p["sleepLabel"].as_str().unwrap_or("")
-    } else {
-        ""
-    };
+    let author = data.author.as_str();
+    let sleeping = data.sleeping;
+    let sleep_label = data.sleep_label.as_str();
     let extra = if dormant {
         "· 上次队列".to_owned()
     } else if !sleep_label.is_empty() {
@@ -1773,7 +2010,7 @@ pub fn mini(
     } else {
         String::new()
     };
-    let error = !dormant && status.error.as_ref().is_some_and(|s| !s.is_empty());
+    let error = data.error;
     let sub_h: f32 = if !author.is_empty() || !extra.is_empty() {
         18.
     } else if error {
@@ -1784,12 +2021,7 @@ pub fn mini(
     let meta_h = 18.9 + 2. + sub_h;
     let main_h = (meta_h + if l.compact { 6.4 } else { 8. }).max(44.);
     if meta_w > 0. {
-        let offset = if dormant || p["reducedMotion"] == true {
-            0.
-        } else {
-            p["swipeOffsetX"].as_f64().unwrap_or(0.).clamp(-36., 36.) as f32
-        };
-        let left = meta_left + offset;
+        let left = meta_left;
         let top = cy - meta_h / 2.;
         line(
             ui,
@@ -1838,6 +2070,7 @@ pub fn mini(
             );
         }
     }
+    ui.parent = parent;
     ui.hit(
         main_left,
         cy - main_h / 2.,
@@ -1848,9 +2081,9 @@ pub fn mini(
 
     let d = l.button;
     let mut bx = controls_left;
-    let can_next = p["canNext"] == true;
+    let can_next = data.can_next;
     for (present, symbol, action) in [
-        (true, toggle_icon(status), "player.toggle"),
+        (true, data.toggle, "player.toggle"),
         (l.show_next, "next", "player.next"),
         (l.show_sleep, "history", "player.sleep"),
         (true, "queue", "player.queue"),

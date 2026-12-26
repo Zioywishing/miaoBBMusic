@@ -9,6 +9,7 @@ pub mod error;
 pub mod layout;
 pub mod node;
 mod renderer;
+pub mod profile;
 pub mod slots;
 pub mod spatial;
 pub mod types;

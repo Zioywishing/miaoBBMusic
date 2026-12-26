@@ -19,6 +19,20 @@ def latency(*times):
     return "\r\n".join([LAYER, "8333333", *(f"1\t{t}\t2" for t in times)])
 
 
+class ScopeTests(unittest.TestCase):
+    def test_inclusive_time_and_nested_scopes(self):
+        self.assertEqual(perf.scope_tree("tick_ns=1"), None)
+        self.assertEqual(perf.scope_tree("tick_ns=1 lim_cut=0 L=0:Draw:1:99 L=1:Text:7:90"),
+                         [[0, "Draw", 1, 99], [1, "Text", 7, 90]])
+
+    def test_reject_truncated_corrupt_or_out_of_order_scopes(self):
+        for line in ("lim_cut=1 L=0:Draw:1:8", "lim_cut=0 L=1:Draw:1:9",
+                     "lim_cut=0 L=0:Draw:1:10 L=1:A:1:6 L=1:B:1:6",
+                     "lim_cut=0 L=0:text!:1:8", "lim_cut=0 L=0:Draw:0:8",
+                     "lim_cut=0 " + "L=0:A:1:3 "*65):
+            self.assertEqual(perf.scope_tree(line), [])
+
+
 class SurfaceFlingerTests(unittest.TestCase):
     def test_unique_actual_presents_in_closed_window(self):
         data = latency(T-1, T+320*MS, T, T+10*MS, T+10*MS, T+320*MS+1)

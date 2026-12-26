@@ -5087,7 +5087,7 @@ fn drawer_title(ui: &Ui<'_>, page: &Page) -> String {
         }
     }
 }
-fn drawer(ui: &mut Ui<'_>, page: &Page, a: Area, viewport: f32) -> f32 {
+fn drawer(ui: &mut Ui<'_>, page: &Page, a: Area, viewport: f32, backdrop: bool) -> f32 {
     let p = ui.p;
     let mobile = ui.w <= MOBILE;
     let width = if mobile {
@@ -5107,8 +5107,10 @@ fn drawer(ui: &mut Ui<'_>, page: &Page, a: Area, viewport: f32) -> f32 {
     } else {
         sheet.at(1., 0., width - 1.)
     };
-    a.fill(ui, viewport, 0., p.scrim);
-    a.hit(ui, viewport, Action::Back);
+    if backdrop {
+        a.fill(ui, viewport, 0., p.scrim);
+        a.hit(ui, viewport, Action::Back);
+    }
     ui.hit(sheet.x, sheet.y, width, height, Action::None);
     sheet.shadow(ui, height, 16.);
     sheet.fill(ui, height, 16., p.line);
@@ -5205,6 +5207,15 @@ fn drawer(ui: &mut Ui<'_>, page: &Page, a: Area, viewport: f32) -> f32 {
     viewport
 }
 
+/// The host supplies the independently fading backdrop during route motion.
+pub(crate) fn drawer_content(ui: &mut Ui<'_>, page: &Page) {
+    let a = Area {
+        x: 0.,
+        y: 0.,
+        w: ui.w,
+    };
+    drawer(ui, page, a, ui.h, false);
+}
 /// Place the requested page in its parent scroll frame. Article, relation and
 /// comment drawers also accept a full-screen parent at (0, 0) for overlays.
 pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
@@ -5217,7 +5228,7 @@ pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
     }
     if is_drawer(ui.route) {
         if x == 0. && y == 0. && (w - ui.w).abs() < 0.5 {
-            return drawer(ui, page, a, ui.h);
+            return drawer(ui, page, a, ui.h, true);
         }
         let (top, bottom) = crate::chrome::metrics(ui.w, ui.h, ui.route, ui.settings);
         let viewport = (ui.h - top - bottom).max(0.);
@@ -5230,6 +5241,7 @@ pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
                 w: ui.w,
             },
             viewport,
+            true,
         ) - y;
     }
     match ui.route.name {

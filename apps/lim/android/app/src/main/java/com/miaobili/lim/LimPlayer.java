@@ -23,7 +23,10 @@ import androidx.media3.common.VideoSize;
 import androidx.media3.common.audio.AudioProcessor;
 import androidx.media3.common.audio.BaseAudioProcessor;
 import androidx.media3.common.util.UnstableApi;
+import androidx.media3.datasource.DataSource;
+import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.TransferListener;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.audio.AudioSink;
@@ -52,6 +55,7 @@ import java.util.Arrays;
 final class LimPlayer implements Player.Listener {
     private final Context context;
     private final boolean traceFrames;
+    private VodTrace vodTrace;
     private final FrameLayout container;
     private final DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory();
     private final long[] state = new long[8];
@@ -78,6 +82,44 @@ final class LimPlayer implements Player.Listener {
         this.context = context.getApplicationContext();
         this.container = container;
         container.setBackgroundColor(Color.BLACK);
+    }
+
+    // Only the opt-in debug trace receives elapsed times. Never log a URI,
+    // request, media identifier, position, or format from the playing item.
+    void traceResolve(long queue, long settings, long history, long resolve, long poll) {
+        if (traceFrames) android.util.Log.i("MiaoBiliLIM", "vod_queue_ns=" + queue
+                + " vod_settings_ns=" + settings + " vod_history_ns=" + history
+                + " vod_resolve_ns=" + resolve + " vod_poll_ns=" + poll);
+    }
+
+    private static final class VodTrace {
+        final long start;
+        volatile long videoBytes, audioBytes;
+        long tracks, frame;
+        boolean ready, polled;
+
+        VodTrace(long start) {
+            this.start = start;
+        }
+
+        // Each loader owns its listener. Late callbacks stay with the old item.
+        ProgressiveMediaSource.Factory factory(boolean audio) {
+            TransferListener listener = new TransferListener() {
+                @Override public void onTransferInitializing(DataSource s, DataSpec d, boolean n) {}
+                @Override public void onTransferStart(DataSource s, DataSpec d, boolean n) {}
+                @Override public void onTransferEnd(DataSource s, DataSpec d, boolean n) {}
+                @Override public void onBytesTransferred(DataSource s, DataSpec d, boolean n, int bytes) {
+                    if (bytes <= 0) return;
+                    if (audio) {
+                        if (audioBytes == 0) audioBytes = System.nanoTime() - start;
+                    } else if (videoBytes == 0) {
+                        videoBytes = System.nanoTime() - start;
+                    }
+                }
+            };
+            return new ProgressiveMediaSource.Factory(
+                    new DefaultHttpDataSource.Factory().setTransferListener(listener));
+        }
     }
 
     // Physical pixels in the same coordinate space as LimView. A resize, including
@@ -116,21 +158,31 @@ final class LimPlayer implements Player.Listener {
             w = fill ? Math.max(width, scaledWidth) : Math.min(width, scaledWidth);
             h = fill ? Math.max(height, scaledHeight) : Math.min(height, scaledHeight);
         }
-        // Apply presentation to the view only. getBitmap can still read the
-        // entire source frame, independent of zoom, mirror and the LIM overlay.
-        texture.setScaleX(mirror ? -1f : 1f);
+        // Keep a single, window-sized TextureView. Animating layout params
+        // requests traversal and resizes the decoder surface on each vsync.
+        // View properties affect presentation only, leaving getBitmap intact.
+        int baseWidth = Math.max(1, texture.getWidth());
+        int baseHeight = Math.max(1, texture.getHeight());
+        float sx = (float) w / baseWidth;
+        float sy = (float) h / baseHeight;
+        int left = visible ? x + (width - w) / 2 : 0;
+        int top = visible ? y + (height - h) / 2 : 0;
+        texture.setScaleX(mirror ? -sx : sx);
+        texture.setScaleY(sy);
+        texture.setTranslationX(mirror ? left + w : left);
+        texture.setTranslationY(top);
         if (visible && (w > width || h > height)) {
-            int left = (w - width) / 2;
-            if (mirror) left = w - width - left;
-            int top = (h - height) / 2;
-            texture.setClipBounds(new Rect(left, top, left + width, top + height));
+            // Clip bounds are in the unscaled view's local space. Round out
+            // on both edges. LIM clips the outermost fractional pixel.
+            int cropX = mirror ? left + w - x - width : x - left;
+            int cropY = y - top;
+            texture.setClipBounds(new Rect((int) Math.floor(cropX / sx),
+                    (int) Math.floor(cropY / sy),
+                    (int) Math.ceil((cropX + width) / sx),
+                    (int) Math.ceil((cropY + height) / sy)));
         } else {
             texture.setClipBounds(null);
         }
-        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(w, h, Gravity.LEFT | Gravity.TOP);
-        params.leftMargin = visible ? x + (width - w) / 2 : 0;
-        params.topMargin = visible ? y + (height - h) / 2 : 0;
-        texture.setLayoutParams(params);
     }
 
     @Override
@@ -143,7 +195,25 @@ final class LimPlayer implements Player.Listener {
     public void onRenderedFirstFrame() {
         if (texture != null && !audioOnly) {
             renderedTexture = texture.getSurfaceTexture();
-            if (traceFrames) android.util.Log.i("MiaoBiliLIM", "first_video_ns=" + System.nanoTime());
+            if (traceFrames) {
+                long now = System.nanoTime();
+                android.util.Log.i("MiaoBiliLIM", "first_video_ns=" + now);
+                if (vodTrace != null && vodTrace.frame == 0 && renderedTexture != null) {
+                    vodTrace.frame = now;
+                    android.util.Log.i("MiaoBiliLIM", "vod_video_bytes_ns=" + vodTrace.videoBytes
+                            + " vod_audio_bytes_ns=" + vodTrace.audioBytes
+                            + " vod_tracks_ns=" + vodTrace.tracks
+                            + " vod_frame_ns=" + (now - vodTrace.start));
+                }
+            }
+        }
+    }
+
+    @Override
+    public void onPlaybackStateChanged(int state) {
+        if (vodTrace != null && !vodTrace.ready && state == Player.STATE_READY) {
+            vodTrace.ready = true;
+            android.util.Log.i("MiaoBiliLIM", "vod_ready_ns=" + (System.nanoTime() - vodTrace.start));
         }
     }
 
@@ -153,6 +223,9 @@ final class LimPlayer implements Player.Listener {
         // instead of silently losing the soundtrack or video.
         boolean video = tracks.containsType(C.TRACK_TYPE_VIDEO);
         boolean audio = tracks.containsType(C.TRACK_TYPE_AUDIO);
+        if (video && vodTrace != null && vodTrace.tracks == 0) {
+            vodTrace.tracks = System.nanoTime() - vodTrace.start;
+        }
         if (listenOnly && video && !audio) {
             // A request made during resolve must not leave a silent video
             // with both renderers disabled when its tracks finally arrive.
@@ -210,12 +283,14 @@ final class LimPlayer implements Player.Listener {
 
     private MediaSource mediaSource(String video, String audio, boolean hls) {
         if (hls) return new HlsMediaSource.Factory(http).createMediaSource(MediaItem.fromUri(video));
-        ProgressiveMediaSource.Factory factory = new ProgressiveMediaSource.Factory(http);
+        ProgressiveMediaSource.Factory factory = vodTrace == null
+                ? new ProgressiveMediaSource.Factory(http) : vodTrace.factory(false);
         if (video.isEmpty()) return factory.createMediaSource(MediaItem.fromUri(audio));
         MediaSource primary = factory.createMediaSource(MediaItem.fromUri(video));
         if (audio.isEmpty() || audio.equals(video)) return primary;
         // Bilibili DASH returns independent indexed MP4 files. Feed both
         // extractors to one player so seek, buffering and rate share a clock.
+        if (vodTrace != null) factory = vodTrace.factory(true);
         MediaSource sound = factory.createMediaSource(MediaItem.fromUri(audio));
         return new MergingMediaSource(/* adjustPeriodTimeOffsets= */ true,
                 /* clipDurations= */ true, primary, sound);
@@ -273,14 +348,26 @@ final class LimPlayer implements Player.Listener {
     // Called only by android_playback.rs. A negative start selects the live edge.
     void open(String video, String audio, boolean hls, long startMs,
               boolean paused, float volume, float speed) {
-        stop();
         long started = traceFrames ? System.nanoTime() : 0;
+        // Rust normally stopped the previous source before resolving this one.
+        // Live line switches and finished items can still own a source here.
+        if (texture != null || (player != null && (player.getMediaItemCount() != 0
+                || player.getPlaybackState() != Player.STATE_IDLE))) stop();
+        vodTrace = traceFrames && startMs >= 0 && !video.isEmpty() ? new VodTrace(started) : null;
         ensurePlayer();
         if (!video.isEmpty()) {
             texture = new TextureView(container.getContext());
             texture.setImportantForAccessibility(TextureView.IMPORTANT_FOR_ACCESSIBILITY_NO);
-            layoutVideo();
-            container.addView(texture);
+            texture.setPivotX(0f);
+            texture.setPivotY(0f);
+            texture.addOnLayoutChangeListener((view, l, t, r, b, previousLeft, previousTop,
+                    previousRight, previousBottom) -> {
+                if (view == texture && (r - l != previousRight - previousLeft
+                        || b - t != previousBottom - previousTop)) layoutVideo();
+            });
+            container.addView(texture, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT,
+                    Gravity.LEFT | Gravity.TOP));
             player.setVideoTextureView(texture);
         }
         live = startMs < 0;
@@ -525,6 +612,10 @@ final class LimPlayer implements Player.Listener {
         }
         boolean ready = renderedTexture != null && texture != null
                 && renderedTexture == texture.getSurfaceTexture();
+        if (ready && vodTrace != null && !vodTrace.polled && vodTrace.frame != 0) {
+            vodTrace.polled = true;
+            android.util.Log.i("MiaoBiliLIM", "vod_frame_poll_ns=" + (System.nanoTime() - vodTrace.frame));
+        }
         // A background TextureView may have no surface even while audio and
         // the playback clock are healthy. Still detect real network stalls.
         boolean waiting = playbackState == Player.STATE_BUFFERING
@@ -564,6 +655,7 @@ final class LimPlayer implements Player.Listener {
     }
 
     void stop() {
+        vodTrace = null;
         bufferingSince = 0;
         live = false;
         if (player != null) {

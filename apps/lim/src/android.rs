@@ -45,7 +45,8 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     // App actions run while APP is mutably borrowed. Keep their Java endpoint independent.
     static ACTIVITY: RefCell<Option<(JavaVM, GlobalRef)>> = const { RefCell::new(None) };
-    static WINDOW: Cell<Option<WindowState>> = const { Cell::new(None) };
+    static WINDOW: Cell<Option<(WindowState, Option<EditorFrame>)>> = const { Cell::new(None) };
+    static POINTER_EVENTS: Cell<Vec<lim_input::PointerEvent>> = const { Cell::new(Vec::new()) };
     static SESSION: Cell<Option<SessionClock>> = const { Cell::new(None) };
 }
 
@@ -298,7 +299,6 @@ struct WindowState {
     back: bool,
     hand: bool,
     fullscreen: bool,
-    field: Option<EditorFrame>,
 }
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -353,13 +353,21 @@ pub extern "system" fn Java_com_miaobili_lim_LimView_nativeFrame(
     tracing: jboolean,
 ) -> jlong {
     entry(env, |env| {
-        let mut frame = None;
+        let mut presentation = None;
+        let mut editor = None;
+        #[cfg(feature = "profiling")]
+        let recording = (tracing != 0)
+            .then(lim_ui_core::profile::Recording::start)
+            .flatten();
         let begin = (tracing != 0).then(Instant::now);
         let mut tick_ns = 0;
         let (delay, painted, attached, starting) = with_app(|app| {
             // The shared App owns animation, player and overlay dirtiness.
             // A fresh EGL window or bitmap needs an initial full frame.
-            let dirty = app.tick();
+            let dirty = {
+                let _scope = lim_ui_core::profile::scope("Tick");
+                app.tick()
+            };
             if let Some(begin) = begin {
                 tick_ns = begin.elapsed().as_nanos()
             }
@@ -377,32 +385,42 @@ pub extern "system" fn Java_com_miaobili_lim_LimView_nativeFrame(
                 false
             };
             if painted {
+                let _scope = lim_ui_core::profile::scope("Presentation");
                 let window = WindowState {
                     rect: app.video_rect().unwrap_or_default(),
                     density: app.dpr,
                     back: app.can_back() || app.fullscreen() || app.wants_text(),
                     hand: app.pointer_active(),
                     fullscreen: app.fullscreen(),
-                    field: editor_frame(app)?,
                 };
-                let old = WINDOW.replace(Some(window));
-                if old != Some(window) {
+                let field = editor_frame(app)?;
+                let old = WINDOW.replace(Some((window, field)));
+                if old.map(|(w, _)| w) != Some(window) {
+                    presentation = Some(window);
+                }
+                let previous = old.and_then(|(_, f)| f);
+                let rescale = old.is_some_and(|(w, _)| w.density != window.density);
+                if previous != field || (rescale && field.is_some()) {
                     // A new session is the only reason to seed the Editable.
                     // Never write an echo over selection or composing spans.
-                    let previous = old.and_then(|w| w.field);
-                    let field = window.field;
                     let input = if field.is_some() && field.map(|f| f.id) != previous.map(|f| f.id)
                     {
                         JObject::from(env.new_string(&app.editor.text)?)
                     } else {
                         JObject::null()
                     };
-                    frame = Some((window, input, previous != field));
+                    editor = Some((field.unwrap_or_default(), input));
                 }
             }
-            // A 320 ms cover/viewport animation can follow a 90 or 120 Hz
-            // display. Choreographer still caps the rate at one draw per vsync.
-            let delay = if bitmap.is_null() && app.media.transition.is_some() {
+            // Follow each display vsync during short GPU transitions and flings.
+            // A fixed 16 ms deadline would skip alternate frames at 120 Hz.
+            let delay = if bitmap.is_null()
+                && (app.media.transition.is_some()
+                    || app.previous.is_some()
+                    || app.popup.active()
+                    || app.overlays.active()
+                    || app.scene.lanes.values().any(|l| l.state.is_animating()))
+            {
                 1
             } else {
                 app.next_tick().as_millis().clamp(1, i32::MAX as u128) as jlong
@@ -415,9 +433,10 @@ pub extern "system" fn Java_com_miaobili_lim_LimView_nativeFrame(
             ))
         })?;
         let paint_ns = begin.map_or(0, |t| t.elapsed().as_nanos() - tick_ns);
+        let _bridge_scope = lim_ui_core::profile::scope("Bridge");
         // IME changes can dispatch Java events synchronously. Release both the
         // bitmap lock and the mutable App borrow before updating Android views.
-        if let Some((window, input, field_changed)) = frame {
+        if let Some(window) = presentation {
             let [x, y, w, h] = window.rect;
             env.call_method(
                 &view,
@@ -433,32 +452,36 @@ pub extern "system" fn Java_com_miaobili_lim_LimView_nativeFrame(
                     window.fullscreen.into(),
                 ],
             )?;
-            if field_changed {
-                let f = window.field.unwrap_or_default();
-                let [x, y, w, h] = f.bounds;
-                let hint = JObject::from(env.new_string(f.hint)?);
-                env.call_method(
-                    &view,
-                    "positionEditor",
-                    "(JLjava/lang/String;Ljava/lang/String;FFFFFFIIZZZ)V",
-                    &[
-                        (f.id as jlong).into(),
-                        JValue::Object(&input),
-                        JValue::Object(&hint),
-                        x.into(),
-                        y.into(),
-                        w.into(),
-                        h.into(),
-                        f.size.into(),
-                        f.top.into(),
-                        f.ink.into(),
-                        f.muted.into(),
-                        f.active.into(),
-                        f.search.into(),
-                        f.multiline.into(),
-                    ],
-                )?;
-            }
+        }
+        if let Some((f, input)) = editor {
+            let [x, y, w, h] = f.bounds;
+            // Java consumes both strings only when creating an editor.
+            let hint = if input.is_null() {
+                JObject::null()
+            } else {
+                JObject::from(env.new_string(f.hint)?)
+            };
+            env.call_method(
+                &view,
+                "positionEditor",
+                "(JLjava/lang/String;Ljava/lang/String;FFFFFFIIZZZ)V",
+                &[
+                    (f.id as jlong).into(),
+                    JValue::Object(&input),
+                    JValue::Object(&hint),
+                    x.into(),
+                    y.into(),
+                    w.into(),
+                    h.into(),
+                    f.size.into(),
+                    f.top.into(),
+                    f.ink.into(),
+                    f.muted.into(),
+                    f.active.into(),
+                    f.search.into(),
+                    f.multiline.into(),
+                ],
+            )?;
         }
         // Avoid synchronous service startup and artwork scaling during the
         // shared-cover animation. Background entry always publishes immediately.
@@ -468,9 +491,34 @@ pub extern "system" fn Java_com_miaobili_lim_LimView_nativeFrame(
         if let Some(t) = begin {
             let other_ns = t.elapsed().as_nanos() - tick_ns - paint_ns;
             let tag = env.new_string("MiaoBiliLIM")?;
-            let detail = env.new_string(format!(
-                "tick_ns={tick_ns} paint_ns={paint_ns} bridge_ns={other_ns}"
-            ))?;
+            let report = format!("tick_ns={tick_ns} paint_ns={paint_ns} bridge_ns={other_ns}");
+            #[cfg(feature = "profiling")]
+            let report = {
+                drop(_bridge_scope);
+                use std::fmt::Write;
+                let mut report = report;
+                if let Some(recording) = recording {
+                    let profile = recording.finish();
+                    let _ = write!(report, " lim_cut={}", u8::from(profile.truncated));
+                    for node in profile.nodes {
+                        // Emit static stage codes only. Never log widget content.
+                        let name = if node.name.len() <= 20
+                            && node.name.bytes().all(|b| b.is_ascii_alphanumeric())
+                        {
+                            node.name
+                        } else {
+                            "Other"
+                        };
+                        let _ = write!(
+                            report,
+                            " L={}:{}:{}:{}",
+                            node.parent, name, node.calls, node.inclusive_ns
+                        );
+                    }
+                }
+                report
+            };
+            let detail = env.new_string(report)?;
             env.call_static_method(
                 "android/util/Log",
                 "i",
@@ -713,9 +761,11 @@ pub extern "system" fn Java_com_miaobili_lim_LimView_nativePointer(
                 scroll_axes: None,
             };
             if let Some(raw) = android_motion_to_pointer_data(&sample) {
-                let mut events = Vec::with_capacity(2);
+                // The normalizer may synthesize more than one event. Keep
+                // their ordering and reuse the looper's allocation across samples.
+                let mut events = POINTER_EVENTS.take();
                 app.contacts.push(view, app.dpr as f64, raw, &mut events)?;
-                for event in events {
+                for event in events.drain(..) {
                     let [x, y] = event.position.map(|v| v as f32);
                     match event.phase {
                         Phase::Down => app.pointer_down(x, y),
@@ -725,6 +775,7 @@ pub extern "system" fn Java_com_miaobili_lim_LimView_nativePointer(
                         _ => {}
                     }
                 }
+                POINTER_EVENTS.set(events);
             }
             Ok(())
         })

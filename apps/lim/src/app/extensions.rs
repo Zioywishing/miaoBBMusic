@@ -36,14 +36,14 @@ impl App {
         if !matches!(route.name, "plugin" | "plugins") {
             return false;
         }
-        self.screen.page = Page::default();
+        self.screen.page = Page::default().into();
         self.screen.stale = false;
         if route.name == "plugin" && route.params["extension"] != true {
             if let Some(entry) = crate::plugin_support::builtins()
                 .into_iter()
                 .find(|entry| entry["manifest"]["id"] == route.params["id"])
             {
-                self.screen.page.extra = entry;
+                self.screen.edit().extra = entry;
             }
         } else if route.name == "plugins" {
             self.extension_request("refresh", &json!({}));

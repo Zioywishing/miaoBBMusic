@@ -14,6 +14,7 @@ mod ime;
 mod input;
 mod media;
 mod navigation;
+mod overlay_motion;
 pub(crate) mod popup;
 mod render;
 #[cfg(not(target_os = "android"))]
@@ -78,6 +79,7 @@ pub struct App {
     #[cfg(target_os = "android")]
     extensions: crate::extensions::Extensions,
     prepared_page: Option<sk::Surface>,
+    return_page: Option<cover::ReturnPage>,
     scene: Scene,
     images: Images,
     host: Host,
@@ -87,8 +89,10 @@ pub struct App {
     screen: Screen,
     stack: Vec<Screen>,
     previous: Option<(Route, Instant)>,
+    leaving_dialog: Option<Screen>,
+    dialog_motion: popup::DialogMotion,
     outgoing: Option<sk::Picture>,
-    popping: bool,
+    last_leave: Option<Instant>,
     fills: u8,
     generation: u64,
     loading: bool,
@@ -117,6 +121,7 @@ pub struct App {
     reduced: bool,
     coarse: bool,
     popup: popup::Popup,
+    overlays: overlay_motion::OverlayMotion,
     menu_id: u64,
     animation: Option<render::Animation>,
     retained: Option<(Palette, f32)>,
@@ -216,16 +221,20 @@ impl App {
             #[cfg(target_os = "android")]
             extensions: Default::default(),
             popup: popup::Popup::new(&mut scene.engine),
+            dialog_motion: popup::DialogMotion::new(&mut scene.engine),
+            overlays: overlay_motion::OverlayMotion::new(&mut scene.engine),
             menu_id: 0,
             animation: None,
             prepared_page: None,
+            return_page: None,
             scene,
             images: Images::new(handle.clone())?,
             screen: Screen::new(home),
             stack: vec![],
             previous: None,
+            leaving_dialog: None,
             outgoing: None,
-            popping: false,
+            last_leave: None,
             fills: 0,
             generation: 0,
             loading: true,
@@ -339,8 +348,11 @@ impl App {
         self.w = w;
         self.h = h;
         self.dpr = dpr;
+        self.return_page = None;
         self.outgoing = None;
         self.previous = None;
+        self.leaving_dialog = None;
+        self.animation = None;
         self.pointer_cancel();
         self.media.transition = None;
         if let Err(e) = self
@@ -356,11 +368,13 @@ impl App {
         let safe = [top, right, bottom, left].map(|x| x.max(0.).min(256.));
         if safe != self.safe {
             self.safe = safe;
+            self.return_page = None;
             self.invalidate()
         }
     }
     pub fn settled(&self) -> bool {
         !self.popup.active()
+            && !self.overlays.active()
             && !self.fetching
             && !self.appending
             && self.extras.is_none()
@@ -404,6 +418,11 @@ impl App {
     pub fn set_reduced_motion(&mut self, value: bool) {
         if self.reduced != value {
             self.reduced = value;
+            self.return_page = None;
+            self.leaving_dialog = None;
+            self.previous = None;
+            self.animation = None;
+            self.outgoing = None;
             self.media.transition = None;
             self.invalidate()
         }
@@ -423,6 +442,8 @@ impl App {
     }
     pub fn next_tick(&self) -> Duration {
         let fast = self.popup.active()
+            || self.scene.clock.active()
+            || self.overlays.active()
             || self.scene.script.animating()
             || self.scene.lanes.values().any(|l| l.state.is_animating())
             || self.media.transition.is_some()
@@ -496,18 +517,30 @@ impl App {
             self.toast = None;
             self.invalidate()
         }
-        if self.popup.finished() {
+        if self.overlays.finished() {
             self.invalidate()
+        } else if self.overlays.active() {
+            self.dirty = true;
+        }
+        let closing = self.popup.closing().is_some();
+        if self.popup.finished() {
+            if closing {
+                self.invalidate()
+            } else {
+                // The entering controls are already mounted and hit-testable.
+                // Sample the final slots without remounting the whole route.
+                self.dirty = true
+            }
         } else if self.popup.active() {
             self.dirty = true
         }
         if self.scene.animate(dt) {
             self.moved()
         }
-        if self.scene.script.animating() {
+        if self.scene.script.animating() || self.scene.clock.active() {
             self.dirty = true
         }
-        if let Some((from, at)) = &self.previous {
+        if let Some((_, at)) = &self.previous {
             if self.reduced
                 || at.elapsed().as_millis()
                     >= if self.media.transition.is_some() {
@@ -517,17 +550,12 @@ impl App {
                     }
             {
                 self.previous = None;
+                self.leaving_dialog = None;
                 self.outgoing = None;
                 self.animation = None;
                 self.invalidate();
-            } else if self.media.transition.is_some()
-                || matches!(self.screen.route.name, "detail" | "player")
-                || matches!(from.name, "detail" | "player")
-            {
-                self.dirty = true
             } else {
-                // Tab-to-tab navigation also animates the native chrome.
-                self.invalidate()
+                self.dirty = true
             }
         }
         if self.refresh.is_some_and(|at| now >= at)
@@ -548,11 +576,13 @@ impl App {
                 });
             }
         }
-        if self.live_chat.poll(
+        if self.screen.route.name != "live" {
+            self.live_chat.disconnect();
+        } else if self.live_chat.poll(
             &self.host,
             self.runtime.handle(),
             &self.screen.route,
-            &mut self.screen.page,
+            std::rc::Rc::make_mut(&mut self.screen.page),
         ) {
             self.invalidate()
         }

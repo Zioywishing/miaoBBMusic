@@ -21,6 +21,8 @@ use lim_ui_core::{CustomLayout, Dependency, EngineError, LayoutContext, Reactive
 use skia_safe as sk;
 
 pub use skia_safe::textlayout;
+mod cache;
+pub use cache::LayoutCache;
 
 /// Finite upper-bound width used when Taffy requests `AvailableSpace::MaxContent`.
 const MAX_CONTENT_FINITE_WIDTH: f32 = 1.0e7;
@@ -226,6 +228,7 @@ impl ParagraphLayout {
     }
 
     fn layout_paragraph_if_needed(&mut self, width: f32) {
+        let _scope = lim_ui_core::profile::scope("TextLayout");
         if self.current_paragraph_width.map(f32::to_bits) != Some(width.to_bits()) {
             self.paragraph.layout(width);
             self.current_paragraph_width = Some(width);
@@ -631,6 +634,7 @@ impl ParagraphLayout {
     /// Commits layout at `width` and records an immutable [`skia_safe::Picture`], returning a
     /// cached picture when `(revision, width)` matches.
     pub fn layout_and_record(&mut self, width: f32) -> Result<sk::Picture, TextError> {
+        let _scope = lim_ui_core::profile::scope("TextRecord");
         let width = Self::validate_width(width)?;
         let eff_width = self.effective_layout_width(width);
         let width_bits = eff_width.to_bits();

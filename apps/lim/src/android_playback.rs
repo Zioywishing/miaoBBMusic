@@ -1,6 +1,11 @@
 //! NativeHost owns the gateway registrations. Only the Android UI thread calls
 //! Media3. A TextureView behind LimView supplies video without copying frames.
-use std::{cell::RefCell, path::Path, sync::Arc, time::Instant};
+use std::{
+    cell::{Cell, RefCell},
+    path::Path,
+    sync::Arc,
+    time::Instant,
+};
 
 use jni::{
     JNIEnv, JavaVM,
@@ -13,6 +18,7 @@ use tokio::{runtime::Handle, sync::oneshot};
 
 thread_local! {
     static PLAYER: RefCell<Option<(JavaVM, GlobalRef)>> = const { RefCell::new(None) };
+    static TRACE_FRAMES: Cell<bool> = const { Cell::new(false) };
 }
 
 fn check<T>(env: &JNIEnv<'_>, result: JniResult<T>) -> Result<T, String> {
@@ -38,6 +44,11 @@ pub fn init(env: &mut JNIEnv<'_>, activity: &JObject<'_>) -> Result<(), String> 
     if player.is_null() {
         return Err("Android 播放器未初始化".into());
     }
+    // The Java flag requires both a debuggable APK and the local trace marker.
+    let trace = env
+        .get_field(&player, "traceFrames", "Z")
+        .and_then(|v| v.z());
+    TRACE_FRAMES.set(check(env, trace).unwrap_or(false));
     let vm = check(env, env.get_java_vm())?;
     let player = check(env, env.new_global_ref(player))?;
     PLAYER.set(Some((vm, player)));
@@ -45,6 +56,7 @@ pub fn init(env: &mut JNIEnv<'_>, activity: &JObject<'_>) -> Result<(), String> 
 }
 
 pub fn shutdown() {
+    TRACE_FRAMES.set(false);
     PLAYER.set(None);
 }
 
@@ -682,6 +694,19 @@ impl Playback {
             match result {
                 Err(error) => self.fail(error),
                 Ok(source) => {
+                    if let Some(timing) = &source.startup {
+                        let _ = command(
+                            "traceResolve",
+                            "(JJJJJ)V",
+                            &[
+                                JValue::Long(timing.queue_ns),
+                                JValue::Long(timing.settings_ns),
+                                JValue::Long(timing.history_ns),
+                                JValue::Long(timing.resolve_ns),
+                                JValue::Long(timing.sent.elapsed().as_nanos() as i64),
+                            ],
+                        );
+                    }
                     if !self.status.live && self.payload["startMs"].is_null() {
                         self.status.position_ms = source.resume_ms.unwrap_or_default();
                         self.payload["startMs"] = json!(self.status.position_ms);
@@ -874,7 +899,16 @@ mod gateway {
     struct Request {
         payload: Value,
         live: bool,
+        queued: Option<Instant>,
         reply: oneshot::Sender<Result<Source, String>>,
+    }
+
+    pub(super) struct Startup {
+        pub queue_ns: i64,
+        pub settings_ns: i64,
+        pub history_ns: i64,
+        pub resolve_ns: i64,
+        pub sent: Instant,
     }
 
     // Dropping this sender closes the registration, even if LIM never polled
@@ -882,6 +916,7 @@ mod gateway {
     pub(super) struct Source {
         pub info: Value,
         pub resume_ms: Option<u64>,
+        pub startup: Option<Startup>,
         progress: mpsc::UnboundedSender<Progress>,
         last: Option<(Instant, u64, bool)>,
     }
@@ -930,6 +965,7 @@ mod gateway {
             let _ = self.0.send(Request {
                 payload,
                 live,
+                queued: (!live && super::TRACE_FRAMES.get()).then(Instant::now),
                 reply,
             });
             receiver
@@ -986,33 +1022,48 @@ mod gateway {
         let Request {
             mut payload,
             live,
+            queued,
             mut reply,
         } = request;
         if reply.is_closed() {
             return;
         }
+        let started = queued.map(|_| Instant::now());
         let core = host
             .dispatch("app.getCoreSnapshot", json!({}))
             .await
             .unwrap_or_default();
         let settings = &core["settings"];
         preferences(&mut payload, settings, live);
-        let resume_ms =
-            if !live && payload["startMs"].is_null() && settings["resumePlayback"] == true {
-                resume(host, &payload).await
-            } else {
-                None
-            };
+        let restore = !live && payload["startMs"].is_null() && settings["resumePlayback"] == true;
         let method = if live {
             "live.playInfo"
         } else {
             "media.resolve"
         };
-        let result = tokio::select! {
-            biased;
-            _ = reply.closed() => return,
-            result = timeout(Duration::from_secs(45), host.dispatch(method, payload.clone())) => result,
+        // Start fetching the stream before reading history. Only open() needs
+        // the saved position. Keep cancellation inside the request branch so
+        // a completed registration is still released if the UI goes away.
+        let resolving = started.map(|_| Instant::now());
+        let elapsed = |at: Option<Instant>| at.map_or(0, |t| t.elapsed().as_nanos() as i64);
+        let stream = async {
+            let result = tokio::select! {
+                biased;
+                _ = reply.closed() => None,
+                result = timeout(Duration::from_secs(45), host.dispatch(method, payload.clone())) => Some(result),
+            };
+            (result, elapsed(resolving))
         };
+        let history = async {
+            if !restore {
+                return (None, 0);
+            }
+            let reading = started.map(|_| Instant::now());
+            let position = resume(host, &payload).await;
+            (position, elapsed(reading))
+        };
+        let ((result, resolve_ns), (resume_ms, history_ns)) = tokio::join!(biased; stream, history);
+        let Some(result) = result else { return };
         let info = match result {
             Ok(Ok(info)) => info,
             Ok(Err(error)) => {
@@ -1033,6 +1084,16 @@ mod gateway {
         let _ = reply.send(Ok(Source {
             info,
             resume_ms,
+            startup: queued
+                .zip(started)
+                .zip(resolving)
+                .map(|((queued, started), resolving)| Startup {
+                    queue_ns: (started - queued).as_nanos() as i64,
+                    settings_ns: (resolving - started).as_nanos() as i64,
+                    history_ns,
+                    resolve_ns,
+                    sent: Instant::now(),
+                }),
             progress,
             last: None,
         }));

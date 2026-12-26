@@ -7,6 +7,14 @@ use crate::script::Motion;
 // 320 ms flight. Recording canvases, transformed canvases, color-managed
 // destinations and larger displays use the normal layered LIM replay.
 pub(super) const MAX_PIXELS: i64 = 4 * 1024 * 1024;
+/// At most one shared copy of the already masked GPU texture. Only reuse it
+/// for the same unmodified feed and anchor. Resizing or losing EGL drops it.
+pub(super) struct ReturnPage {
+    pub page: std::rc::Weak<Page>,
+    pub anchor: Rect,
+    pub image: sk::Image,
+    pub background: sk::Color,
+}
 pub(super) struct Composite {
     old: sk::Image,
     target: sk::Surface,
@@ -106,7 +114,7 @@ impl Composite {
 // contributions. Paint incoming, then background, then outgoing. Navigation
 // chrome lives outside the clip, and the shared artwork is drawn last.
 fn weights(m: &Motion) -> (f32, f32) {
-    let (old, new) = if m.kind == "cover-out" {
+    let (old, new) = if m.back {
         (
             m.outgoing_alpha * m.outgoing_frame_alpha,
             m.incoming_alpha * (1. - m.outgoing_frame_alpha),

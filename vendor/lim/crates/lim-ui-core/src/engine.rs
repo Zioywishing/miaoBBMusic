@@ -361,6 +361,7 @@ impl UiEngine {
         style: taffy::Style,
         visual: VisualSpec,
     ) -> Result<NodeId, EngineError> {
+        let _scope = crate::profile::scope("Node");
         if !self.viewports.contains_key(&viewport) {
             return Err(EngineError::InvalidViewport(viewport));
         }
@@ -565,6 +566,7 @@ impl UiEngine {
     /// returning the exact list of destroyed `NodeId`s for external routers/adapters.
     /// Rejects removing an active viewport's root (use `destroy_viewport` or `set_viewport_root`).
     pub fn remove_node(&mut self, node: NodeId) -> Result<Vec<NodeId>, EngineError> {
+        let _scope = crate::profile::scope("Remove");
         if !self.tree.contains_key(node) {
             return Err(EngineError::InvalidNode(node));
         }
@@ -1025,6 +1027,7 @@ impl UiEngine {
     /// then evaluates ONLY dirty/uncached `Reactive::Dynamic` bindings that currently belong to
     /// AND are mounted inside `viewport` in O(dirty)!
     fn resolve_viewport_bindings(&mut self, viewport: ViewportId) -> Result<(), EngineError> {
+        let _scope = crate::profile::scope("Bindings");
         let drained: Vec<_> = self.slots.drain_dirty_bindings().collect();
         for bid in drained {
             let Some((node, effects, uses_cache)) = self
@@ -1103,6 +1106,7 @@ impl UiEngine {
     /// Synchronizes layout, reactive bindings, `RenderPlan`, and live `SpatialState` for `viewport`
     /// WITHOUT modifying `committed_world_output` or draining `pending_dirty_nodes`.
     fn sync_viewport(&mut self, viewport: ViewportId) -> Result<(), EngineError> {
+        let _scope = crate::profile::scope("Sync");
         let (root, size, dpr, round_pixels, layout_dirty, plan_dirty) = {
             let vp = self
                 .viewports
@@ -1120,6 +1124,7 @@ impl UiEngine {
 
         let mut layout_changes = LayoutChanges::default();
         if layout_dirty {
+            let _scope = crate::profile::scope("Taffy");
             let mut view = LayoutView {
                 tree: &self.tree,
                 styles: &self.styles,
@@ -1172,6 +1177,7 @@ impl UiEngine {
         };
 
         if needs_compile {
+            let _scope = crate::profile::scope("Compile");
             let spatial = build_spatial_plan(
                 root,
                 dpr,
@@ -1200,6 +1206,7 @@ impl UiEngine {
             .unwrap_or(false);
 
         if needs_spatial {
+            let _scope = crate::profile::scope("Spatial");
             let vp_rect = sk::Rect::from_wh(size.width, size.height);
             let vp = self
                 .viewports
@@ -1255,6 +1262,7 @@ impl UiEngine {
     /// `PreparedFrame::commit_frame` after presentation succeeds, or drop/`abort_frame` to preserve
     /// all uncommitted changes for the next frame.
     pub fn prepare_frame(&mut self, viewport: ViewportId) -> Result<PreparedFrame<'_>, EngineError> {
+        let _scope = crate::profile::scope("Prepare");
         self.sync_viewport(viewport)?;
 
         let logical_damage = {
@@ -1362,6 +1370,7 @@ impl<'a> PreparedFrame<'a> {
         canvas: &sk::Canvas,
         request: ReplayRequest<'_>,
     ) -> Result<PaintStats, EngineError> {
+        let _scope = crate::profile::scope("Replay");
         let vp = &self.engine.viewports[&self.viewport];
         replay_plan(
             vp.size,
@@ -1379,6 +1388,7 @@ impl<'a> PreparedFrame<'a> {
     /// Phase 3 (`Commit`): commits the prepared world bounds as the new baseline and clears
     /// pending dirty state for this viewport.
     pub fn commit_frame(mut self) {
+        let _scope = crate::profile::scope("Commit");
         let vp = self
             .engine
             .viewports

@@ -12,3 +12,6 @@ bitflags.workspace = true
 
 [dev-dependencies]
 taffy = { workspace = true, features = ["taffy_tree"] }
+
+[features]
+profiling = []

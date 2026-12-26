@@ -253,6 +253,7 @@ impl Ui<'_> {
         );
     }
     pub fn paint(&mut self, x: f32, y: f32, w: f32, h: f32, draw: impl FnOnce(&sk::Canvas)) {
+        let _scope = lim_ui_core::profile::scope("Picture");
         if w <= 0. || h <= 0. {
             return;
         }
@@ -263,6 +264,7 @@ impl Ui<'_> {
         }
     }
     pub fn measure(&self, text: &str, size: f32, bold: bool) -> f32 {
+        let _scope = lim_ui_core::profile::scope("Measure");
         if text.is_empty() {
             return 0.;
         }
@@ -309,6 +311,7 @@ impl Ui<'_> {
         lines: usize,
         center: bool,
     ) -> f32 {
+        let _scope = lim_ui_core::profile::scope("Label");
         if text.is_empty() || w <= 0. {
             return 0.;
         }
@@ -480,6 +483,11 @@ impl Ui<'_> {
         };
         let first_image = self.scene.images.len();
         let len = build(self).max(0.);
+        // A nested horizontal rail uses local coordinates for culling, but
+        // remount decisions must compare the vertical lane's own offset.
+        if !horizontal && let Some(origin) = self.scene.windows.get_mut().get_mut(id) {
+            *origin = (dy, h);
+        }
         // Only the main vertical card list can snap. Exclude mixed content,
         // horizontal strips, editor rows and every other scroll surface.
         let images = &self.scene.images[first_image..];
@@ -741,4 +749,59 @@ impl Ui<'_> {
             Action::Run("ui.submit", Value::Null),
         );
     }
+}
+/// The small CSS shadow appears around many different panel sizes. Retain
+/// only a tiny, premultiplied nine-patch for each corner radius. Blurring
+/// each full-resolution panel at GPU submission can stall a cold transition.
+/// The center is covered by an opaque panel. Very small pills use Skia's
+/// ordinary blur so opposing corners never overlap in the stretched region.
+#[cfg(any(target_os = "android", test))]
+pub fn panel_shadow(c: &sk::Canvas, bounds: Rect, radius: f32, dark: bool) -> bool {
+    const SCALE: f32 = 2.;
+    const PAD: f32 = 5.;
+    if !(0.0..=24.).contains(&radius) || bounds.width().min(bounds.height()) < radius * 2. + 10. {
+        return false;
+    }
+    let edge = ((radius + PAD * 2.) * SCALE).ceil() as i32;
+    let side = edge * 2 + 4;
+    thread_local! {
+        static TILES: std::cell::RefCell<Vec<(f32,bool,sk::Image)>> = const {std::cell::RefCell::new(Vec::new())};
+    }
+    let image = TILES.with_borrow_mut(|tiles| {
+        if let Some((_, _, image)) = tiles.iter().find(|(r, d, _)| *r == radius && *d == dark) {
+            return Some(image.clone());
+        }
+        let mut surface = sk::surfaces::raster_n32_premul((side, side))?;
+        let canvas = surface.canvas();
+        canvas.clear(Color::TRANSPARENT);
+        canvas.scale((SCALE, SCALE));
+        let panel = Rect::from_wh(side as f32 / SCALE, side as f32 / SCALE).with_inset((PAD, PAD));
+        let layer = |sigma, color| {
+            let mut paint = fill(color);
+            paint.set_mask_filter(sk::MaskFilter::blur(sk::BlurStyle::Normal, sigma, true));
+            canvas.draw_round_rect(panel, radius, radius, &paint);
+        };
+        if dark {
+            layer(1., Color::BLACK.with_a(71));
+        } else {
+            layer(1.5, Color::from_argb(10, 15, 23, 42));
+            layer(0.5, Color::from_argb(5, 15, 23, 42));
+        }
+        let image = surface.image_snapshot();
+        if tiles.len() == 12 {
+            tiles.remove(0);
+        }
+        tiles.push((radius, dark, image.clone()));
+        Some(image)
+    });
+    let Some(image) = image else { return false };
+    let center = sk::IRect::new(edge, edge, edge + 4, edge + 4);
+    let outer = bounds.with_outset((PAD, PAD));
+    let destination = Rect::from_xywh(0., 0., outer.width() * SCALE, outer.height() * SCALE);
+    c.save();
+    c.translate((outer.left, outer.top));
+    c.scale((1. / SCALE, 1. / SCALE));
+    c.draw_image_nine(&image, center, destination, sk::FilterMode::Linear, None);
+    c.restore();
+    true
 }

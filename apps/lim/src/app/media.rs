@@ -5,6 +5,7 @@ pub(super) enum Transition {
         from: Rect,
         img: sk::Image,
         reverse: bool,
+        from_live: bool,
         start: Instant,
         snapshot: Option<sk::Image>,
     },
@@ -110,6 +111,7 @@ impl Media {
         from: Rect,
         img: sk::Image,
         reverse: bool,
+        from_live: bool,
         snapshot: Option<sk::Image>,
     ) {
         self.poster = Some(img.clone());
@@ -118,6 +120,7 @@ impl Media {
             from,
             img,
             reverse,
+            from_live,
             start: Instant::now(),
             snapshot,
         })
@@ -153,13 +156,16 @@ impl Media {
 }
 impl App {
     pub(super) fn in_stage(&self) -> bool {
-        let r = &self.screen.route;
+        self.stage_matches(&self.screen)
+    }
+    pub(super) fn stage_matches(&self, screen: &Screen) -> bool {
+        let r = &screen.route;
         match &self.media.current {
             Some(Action::Play { video_id, .. }) => {
                 r.name == "player"
                     || r.name == "detail"
                         && (r.params["videoId"] == *video_id
-                            || self.screen.page.extra["videoId"] == *video_id)
+                            || screen.page.extra["videoId"] == *video_id)
             }
             Some(Action::Live { room_id, .. }) => {
                 r.name == "live" && r.params["roomId"] == *room_id
@@ -241,9 +247,10 @@ impl App {
             // A queue or chapter action can switch parts without leaving a BV.
             // Discard outstanding supplements before publishing the new CID.
             merge(&mut self.screen.route.params, route.params.clone());
-            merge(&mut self.screen.page.extra, route.params);
-            self.screen.page.extra["autoResume"] = false.into();
-            self.screen.page.extra["chapters"] = json!([]);
+            let page = self.screen.edit();
+            merge(&mut page.extra, route.params);
+            page.extra["autoResume"] = false.into();
+            page.extra["chapters"] = json!([]);
             self.queue.context(&self.screen.page.extra);
             self.load(true);
         } else {
@@ -284,6 +291,10 @@ impl App {
             })
         };
         self.pip = false;
+        // A fullscreen flight takes over the current stage, not the previous page.
+        self.previous = None;
+        self.outgoing = None;
+        self.animation = None;
         self.media.fullscreen = value;
         self.media.show();
         self.invalidate()
@@ -389,6 +400,9 @@ impl App {
                 Transition::Full { start, .. } | Transition::Cover { start, .. } => *start,
             };
             if now.saturating_duration_since(start) >= Duration::from_millis(320) {
+                if matches!(t, Transition::Cover { reverse: true, .. }) {
+                    self.return_page = None;
+                }
                 self.media.transition = None;
                 self.animation = None;
                 self.invalidate()

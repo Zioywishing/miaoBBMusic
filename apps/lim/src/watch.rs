@@ -505,6 +505,10 @@ fn panel(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, h: f32, radius: f32, border: C
     let p = ui.p;
     // --shadow-sm. Include the blur margin in the recorded picture bounds.
     ui.paint(x - 5., y - 5., w + 10., h + 10., |canvas| {
+        #[cfg(target_os = "android")]
+        if crate::ui::panel_shadow(canvas, Rect::from_xywh(5., 6., w, h), radius, p.dark) {
+            return;
+        }
         let mut shadow = Paint::default();
         let mut layer = |sigma, color: Color| {
             shadow
@@ -617,6 +621,7 @@ fn paragraph(
     bold: bool,
     color: Color,
 ) -> Paragraph {
+    let _scope = lim_ui_core::profile::scope("DetailText");
     let mut para = text_builder(ui, size, line, bold, color, None)
         .add_text(text)
         .build();

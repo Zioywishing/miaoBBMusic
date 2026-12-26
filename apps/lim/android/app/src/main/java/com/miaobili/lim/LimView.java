@@ -59,6 +59,7 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
     private boolean awaitSwap;
     private final Choreographer clock = Choreographer.getInstance();
     private final Rect safe = new Rect();
+    private final Rect editorClip = new Rect();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable backgroundTick = () -> syncMedia(null, 0);
     private String artworkKey = "";
@@ -66,6 +67,8 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
     private boolean hasArtwork;
     private final InputMethodManager keyboard;
     private LimEditText editor;
+    private int editorInk, editorMuted;
+    private boolean flushingForFrame;
     private boolean hand;
     private static final int NONE = 0, NEXT_VSYNC = 1, DELAYED = 2;
     private int scheduled;
@@ -77,7 +80,7 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
     private float density;
     private long frameIntervalNanos = 16_666_667;
     private int pointer = MotionEvent.INVALID_POINTER_ID;
-    private float downX, downY;
+    private float downX, downY, tapSlopSquared, wheelStep;
     private boolean tap;
 
     LimView(MainActivity activity) {
@@ -116,6 +119,10 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
     void configure() {
         if (closed || !hasViewport()) return;
         density = getResources().getDisplayMetrics().density;
+        ViewConfiguration input = ViewConfiguration.get(activity);
+        float slop = input.getScaledTouchSlop();
+        tapSlopSquared = slop * slop;
+        wheelStep = input.getScaledVerticalScrollFactor();
         // Size, density and inset changes can arrive together during rotation.
         configurationPending = true;
         requestFrame();
@@ -238,6 +245,7 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
     void close() {
         if (closed) return;
         closed = true;
+        main.removeCallbacks(workerFrame);
         main.removeCallbacks(extensionUpdate);
         pause();
         LimPlaybackService.detach(this);
@@ -297,8 +305,16 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
         main.post(extensionUpdate);
     }
 
+    // LIM coalesces completions until tick drains them. An input vsync can
+    // run before the posted message, in which case its work is already done.
+    private volatile boolean workerPending;
+    private final Runnable workerFrame = () -> {
+        if (workerPending) requestFrame();
+    };
+
     private void wakeFromWorker() {
-        main.post(this::requestFrame);
+        workerPending = true;
+        main.post(workerFrame);
     }
 
     private void requestFrame() {
@@ -316,11 +332,18 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
         boolean tracing = traceFrames && start < traceUntilNanos;
         long result;
         try {
-            if (editor != null) editor.flush();
+            if (editor != null) {
+                flushingForFrame = true;
+                try { editor.flush(); }
+                finally { flushingForFrame = false; }
+            }
             if (configurationPending) applyConfiguration();
             prepareTarget();
             boolean initialize = newTarget;
             newTarget = false;
+            // Clear before (never after) nativeFrame: signals during tick
+            // or draw must still advance the next callback.
+            workerPending = false;
             long nativeStart = tracing ? System.nanoTime() : 0;
             result = nativeFrame(bitmap, initialize, tracing);
             long nativeNs = tracing ? System.nanoTime() - nativeStart : 0;
@@ -424,8 +447,9 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
             return true;
         }
         float x = event.getX(index), y = event.getY(index);
-        if (tap && Math.hypot(x - downX, y - downY) > ViewConfiguration.get(activity).getScaledTouchSlop()) {
-            tap = false;
+        if (tap && action != MotionEvent.ACTION_DOWN) {
+            float dx = x - downX, dy = y - downY;
+            if (dx * dx + dy * dy > tapSlopSquared) tap = false;
         }
         if (editor != null) editor.flush();
         nativePointer(action, x, y, event.getEventTime() * 1_000_000L, event.getDeviceId(),
@@ -460,10 +484,9 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
     @Override
     public boolean onGenericMotionEvent(MotionEvent event) {
         if (running && hasViewport() && event.getActionMasked() == MotionEvent.ACTION_SCROLL) {
-            float step = ViewConfiguration.get(activity).getScaledVerticalScrollFactor();
             nativePointer(MotionEvent.ACTION_HOVER_MOVE, event.getX(), event.getY(), event.getEventTime() * 1_000_000L,
                     event.getDeviceId(), event.getPointerId(0), event.getToolType(0), event.getButtonState(), event.getPressure());
-            nativeWheel(-event.getAxisValue(MotionEvent.AXIS_VSCROLL) * step / density);
+            nativeWheel(-event.getAxisValue(MotionEvent.AXIS_VSCROLL) * wheelStep / density);
             requestFrame();
             return true;
         }
@@ -486,7 +509,7 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
         @Override public void changed(long id, String value, int base, int extent, int start, int end) {
             if (closed || editor == null || id != editor.connection) return;
             nativeReplaceText(id, value, base, extent, start, end);
-            requestFrame();
+            if (!flushingForFrame) requestFrame();
         }
         @Override public void focus(long id, boolean focused) {
             if (closed || editor == null || id != editor.connection) return;
@@ -546,7 +569,8 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
         }
         if (id == 0) return;
         int width = Math.max(1, Math.round(w * density)), height = Math.max(1, Math.round(h * density));
-        if (editor == null) {
+        boolean created = editor == null;
+        if (created) {
             editor = createEditor(id, initial, hint, search, multiline);
             addView(editor, new LayoutParams(width, height));
         }
@@ -560,11 +584,17 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
         field.setTranslationX(x * density);
         field.setTranslationY(y * density);
         int top = Math.min(height, Math.max(0, Math.round((clipTop - y) * density)));
-        field.setClipBounds(top == 0 ? null : new Rect(0, top, width, height));
-        field.setTextSize(TypedValue.COMPLEX_UNIT_PX, textSize * density);
-        field.setTextColor(ink);
-        field.setHintTextColor(muted);
-        field.setHighlightColor((ink & 0x00ffffff) | 0x38000000);
+        if (top != 0) editorClip.set(0, top, width, height);
+        field.setClipBounds(top == 0 ? null : editorClip);
+        float pixels = textSize * density;
+        if (field.getTextSize() != pixels) field.setTextSize(TypedValue.COMPLEX_UNIT_PX, pixels);
+        if (created || editorInk != ink || editorMuted != muted) {
+            editorInk = ink;
+            editorMuted = muted;
+            field.setTextColor(ink);
+            field.setHintTextColor(muted);
+            field.setHighlightColor((ink & 0x00ffffff) | 0x38000000);
+        }
         if (active && !field.hasFocus()) {
             field.requestFocus();
             field.post(() -> {

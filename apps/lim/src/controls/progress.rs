@@ -11,7 +11,137 @@ use skia_safe::{
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    time::{Duration, Instant},
 };
+
+const MINI_FILL: Duration = Duration::from_millis(120);
+const HOVER: Duration = Duration::from_millis(140);
+
+#[derive(Default, Clone, Copy)]
+struct Tween {
+    from: f32,
+    to: f32,
+    start: Option<Instant>,
+}
+
+impl Tween {
+    fn snap(&mut self, value: f32) {
+        self.to = value;
+        self.start = None;
+    }
+
+    fn start(&mut self, from: f32, to: f32, now: Instant) {
+        self.from = from;
+        self.to = to;
+        self.start = (from != to).then_some(now);
+    }
+
+    fn sample(&mut self, now: Instant, duration: Duration, eased: bool) -> f32 {
+        let Some(start) = self.start else {
+            return self.to;
+        };
+        let dt = now.saturating_duration_since(start);
+        if dt >= duration {
+            self.start = None;
+            return self.to;
+        }
+        let t = dt.as_secs_f32() / duration.as_secs_f32();
+        let t = if eased {
+            crate::chrome::ease(160. * t)
+        } else {
+            t
+        };
+        self.from + (self.to - self.from) * t
+    }
+}
+
+/// Shared by the mounted bar and its exit snapshot. Scene rebuilds don't
+/// restart a width transition or attach the old bar to the next track's clock.
+pub(super) struct MiniProgress {
+    pub(super) duration_ms: u64,
+    value: Cell<f32>,
+    motion: Cell<Tween>,
+}
+
+impl MiniProgress {
+    pub(super) fn new(status: &Status) -> Self {
+        let ratio = progress_ratio(status.position_ms, status.duration_ms);
+        Self {
+            duration_ms: status.duration_ms,
+            value: Cell::new(ratio),
+            motion: Cell::new(Tween {
+                to: ratio,
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn update(&self, ms: u64, now: Instant, reduced: bool, remounted: bool) -> bool {
+        let mut tween = self.motion.get();
+        let target = progress_ratio(ms, self.duration_ms);
+        let running = tween.start.is_some();
+        let mut value = tween.sample(now, MINI_FILL, false);
+        if reduced {
+            tween.snap(target);
+            value = target;
+        } else if target != tween.to && (!running || remounted) {
+            // A frame requested by the tween also polls the decoder. Do not
+            // chase those samples forever. Only a new external tick (or a
+            // remount for a seek/session event) starts the next 120 ms run.
+            tween.start(value, target, now);
+        }
+        self.motion.set(tween);
+        self.value.replace(value) != value
+    }
+
+    pub(super) fn paint(
+        self: &Rc<Self>,
+        ui: &mut Ui<'_>,
+        bounds @ [x, y, w, h]: Bounds,
+        frozen: bool,
+        reduced: bool,
+        loading: bool,
+        draw: impl Fn(&Canvas, f32) + 'static,
+    ) {
+        if w <= 0. || h <= 0. {
+            return;
+        }
+        if frozen || self.duration_ms == 0 {
+            ui.paint(x, y, w, h, |canvas| draw(canvas, self.value.get()));
+            return;
+        }
+        let state = self.clone();
+        let node = mount(ui, bounds, move |canvas| draw(canvas, state.value.get()));
+        ui.scene.clock.mini = Some(MiniRail {
+            node,
+            progress: self.clone(),
+            reduced,
+            loading: loading && !reduced,
+            remounted: true,
+        });
+    }
+}
+
+struct MiniRail {
+    node: NodeId,
+    progress: Rc<MiniProgress>,
+    reduced: bool,
+    loading: bool,
+    remounted: bool,
+}
+
+impl MiniRail {
+    fn pulsing(&self) -> bool {
+        self.loading && self.progress.value.get() > 0.
+    }
+}
+
+#[derive(Default)]
+struct Timeline {
+    forced: bool,
+    reduced: bool,
+    amount: Rc<Cell<f32>>,
+}
 
 struct Rail {
     node: NodeId,
@@ -22,6 +152,12 @@ struct Rail {
 #[derive(Default)]
 pub struct TransportClock {
     rails: Vec<Rail>,
+    mini: Option<MiniRail>,
+    indicators: Vec<NodeId>,
+    live_dot: Option<(NodeId, Instant)>,
+    timeline: Option<Timeline>,
+    hover: bool,
+    hover_motion: Tween,
     label: Option<NodeId>,
     // Keep the last paragraph across rebuilds for scrubs, hover and motion.
     // The node itself is always detached by clear().
@@ -32,12 +168,82 @@ impl TransportClock {
     pub fn clear(&mut self) {
         self.rails.clear();
         self.label = None;
+        self.indicators.clear();
+        self.live_dot = None;
+        self.mini = None;
+        self.timeline = None;
+        self.hover = false;
+    }
+
+    /// A final sample is still due if a transition elapsed while the window
+    /// was asleep. Ordinary playback rails and labels never schedule frames.
+    pub fn active(&self) -> bool {
+        !self.indicators.is_empty()
+            || self
+                .live_dot
+                .is_some_and(|(_, last)| last.elapsed() >= Duration::from_millis(80))
+            || (self.timeline.is_some() && self.hover_motion.start.is_some())
+            || self
+                .mini
+                .as_ref()
+                .is_some_and(|m| m.pulsing() || m.progress.motion.get().start.is_some())
+    }
+
+    pub fn timeline_hover(&mut self, on: bool) {
+        self.hover = on;
     }
 
     pub fn advance(&mut self, position_ms: u64, engine: &mut UiEngine) -> anyhow::Result<()> {
+        self.advance_at(position_ms, engine, Instant::now())
+    }
+
+    fn advance_at(
+        &mut self,
+        position_ms: u64,
+        engine: &mut UiEngine,
+        now: Instant,
+    ) -> anyhow::Result<()> {
+        for &node in &self.indicators {
+            engine.invalidate_node_visual(node, false)?;
+        }
+        if let Some((node, last)) = &mut self.live_dot {
+            *last = now;
+            engine.invalidate_node_visual(*node, false)?;
+        }
+        if let Some(mini) = &mut self.mini {
+            let changed = mini
+                .progress
+                .update(position_ms, now, mini.reduced, mini.remounted);
+            mini.remounted = false;
+            if changed || mini.pulsing() {
+                engine.invalidate_node_visual(mini.node, false)?;
+            }
+        }
+        let mut resized = false;
+        if let Some(timeline) = &self.timeline {
+            let target = if timeline.forced || self.hover {
+                1.
+            } else {
+                0.
+            };
+            let tween = &mut self.hover_motion;
+            let mut amount = tween.sample(now, HOVER, true);
+            if timeline.reduced {
+                tween.snap(target);
+                amount = target;
+            } else if tween.to != target {
+                tween.start(amount, target, now);
+            }
+            resized = timeline.amount.replace(amount) != amount;
+        } else {
+            self.hover_motion.snap(0.);
+        }
         for rail in &self.rails {
-            let next = progress_ratio(position_ms, rail.duration_ms);
-            if rail.fraction.replace(next) != next {
+            let moved = rail.duration_ms != 0 && {
+                let next = progress_ratio(position_ms, rail.duration_ms);
+                rail.fraction.replace(next) != next
+            };
+            if moved || resized {
                 engine.invalidate_node_visual(rail.node, false)?;
             }
         }
@@ -71,6 +277,18 @@ fn mount(ui: &mut Ui<'_>, [x, y, w, h]: Bounds, draw: impl Fn(&Canvas) + 'static
             ..Default::default()
         },
     )
+}
+
+pub(super) fn indicator(ui: &mut Ui<'_>, bounds: Bounds, draw: impl Fn(&Canvas) + 'static) {
+    let node = mount(ui, bounds, draw);
+    ui.scene.clock.indicators.push(node);
+}
+
+// Use the existing playback poll rate for the subtle live status pulse.
+// Unlike an active spinner, a live room can stay open indefinitely.
+pub(super) fn live_dot(ui: &mut Ui<'_>, bounds: Bounds, draw: impl Fn(&Canvas) + 'static) {
+    let node = mount(ui, bounds, draw);
+    ui.scene.clock.live_dot = Some((node, Instant::now()));
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -132,33 +350,61 @@ impl Playhead {
         }
     }
 
+    pub(super) fn track(
+        self,
+        ui: &mut Ui<'_>,
+        bounds: Bounds,
+        buffered: f32,
+        forced: bool,
+        reduced: bool,
+    ) {
+        ui.scene.clock.timeline = Some(Timeline {
+            forced,
+            reduced,
+            ..Default::default()
+        });
+        let width = bounds[2];
+        let base = crate::scene::fill(alpha(Color::WHITE, 0.22));
+        let buffer = crate::scene::fill(alpha(Color::WHITE, 0.34));
+        let fill = crate::scene::fill(INK);
+        self.rail(ui, bounds, move |canvas, ratio, hover| {
+            let height = 3. + 2. * hover;
+            let r = height * 0.5;
+            for (fraction, paint) in [(1., &base), (buffered, &buffer), (ratio, &fill)] {
+                if fraction > 0. {
+                    let rect = Rect::from_xywh(0., 1. - hover, width * fraction, height);
+                    canvas.draw_round_rect(rect, r, r, paint);
+                }
+            }
+        });
+    }
+
     pub(super) fn rail(
         self,
         ui: &mut Ui<'_>,
-        bounds @ [x, y, w, h]: Bounds,
-        draw: impl Fn(&Canvas, f32) + 'static,
+        bounds @ [_, _, w, h]: Bounds,
+        draw: impl Fn(&Canvas, f32, f32) + 'static,
     ) {
         if w <= 0. || h <= 0. {
             return;
         }
         let initial = progress_ratio(self.position_ms, self.duration_ms);
-        // Draft seeks and dormant queue previews belong to the mounted UI,
-        // never to the decoder clock. Unknown duration has no moving fill.
-        if self.frozen || self.duration_ms == 0 {
-            ui.paint(x, y, w, h, |canvas| draw(canvas, initial));
-            return;
-        }
+        // A scrub freezes the fill and thumb position, but the track may
+        // still be in the middle of expanding to 5dp.
+        let hover = ui.scene.clock.timeline.as_ref().unwrap().amount.clone();
         let fraction = Rc::new(Cell::new(initial));
         let value = fraction.clone();
-        let node = mount(ui, bounds, move |canvas| draw(canvas, value.get()));
+        let node = mount(ui, bounds, move |canvas| {
+            draw(canvas, value.get(), hover.get())
+        });
         ui.scene.clock.rails.push(Rail {
             node,
-            duration_ms: self.duration_ms,
+            duration_ms: if self.frozen { 0 } else { self.duration_ms },
             fraction,
         });
     }
 
-    pub(super) fn thumb(self, ui: &mut Ui<'_>, x: f32, cy: f32, width: f32) {
+    pub(super) fn thumb(self, ui: &mut Ui<'_>, x: f32, cy: f32, width: f32, coarse: bool) {
         // Same 12dp thumb and (dy=1, blur=4) cut-out shadow as PlayerView.
         // The envelope spans the entire travel, including the blur at both ends.
         let travel = (width - 12.).max(0.);
@@ -170,15 +416,33 @@ impl Playhead {
         let mut shadow = crate::scene::fill(alpha(Color::BLACK, 0.48));
         shadow.set_mask_filter(MaskFilter::blur(BlurStyle::Normal, 2., true));
         let white = crate::scene::fill(Color::WHITE);
-        self.rail(ui, bounds, move |canvas, ratio| {
+        self.rail(ui, bounds, move |canvas, ratio, hover| {
+            let opacity = if coarse { 1. } else { hover };
+            if opacity <= 0. {
+                return;
+            }
             let canvas = AutoCanvasRestore::guard(canvas, true);
             canvas.translate((travel * ratio, 0.));
+            let (mut tinted_shadow, mut tinted_white);
+            let (shadow, white) = if opacity < 1. {
+                let scale = 0.85 + 0.15 * opacity;
+                let inset = side * (1. - scale) * 0.5;
+                canvas.translate((inset, inset));
+                canvas.scale((scale, scale));
+                tinted_shadow = shadow.clone();
+                tinted_white = white.clone();
+                tinted_shadow.set_color(alpha(Color::BLACK, 0.48 * opacity));
+                tinted_white.set_color(alpha(Color::WHITE, opacity));
+                (&tinted_shadow, &tinted_white)
+            } else {
+                (&shadow, &white)
+            };
             {
                 let clipped = AutoCanvasRestore::guard(&canvas, true);
                 clipped.clip_rrect(knob, ClipOp::Difference, true);
-                clipped.draw_round_rect(shade, 6., 6., &shadow);
+                clipped.draw_round_rect(shade, 6., 6., shadow);
             }
-            canvas.draw_rrect(knob, &white);
+            canvas.draw_rrect(knob, white);
         });
     }
 
@@ -225,6 +489,98 @@ mod tests {
     use crate::scene::VP;
 
     #[test]
+    fn mini_linear_fill_does_not_feed_its_own_frame_loop() -> anyhow::Result<()> {
+        let mut engine = UiEngine::new();
+        let node =
+            engine.create_viewport(VP, skia_safe::Size::new(200., 2.), 1., Default::default())?;
+        let progress = Rc::new(MiniProgress::new(&Status {
+            duration_ms: 4000,
+            position_ms: 1000,
+            ..Default::default()
+        }));
+        let mut clock = TransportClock {
+            mini: Some(MiniRail {
+                node,
+                progress: progress.clone(),
+                reduced: false,
+                loading: false,
+                remounted: true,
+            }),
+            ..Default::default()
+        };
+        let start = Instant::now();
+        clock.advance_at(1000, &mut engine, start)?;
+        assert!(!clock.active());
+        // Decoder position keeps changing while animation frames are requested.
+        for (tick, expected) in [(0, 0.25), (30, 0.375), (60, 0.5), (90, 0.625), (120, 0.75)] {
+            clock.advance_at(
+                3000 + tick,
+                &mut engine,
+                start + Duration::from_millis(tick),
+            )?;
+            assert_eq!(progress.value.get(), expected);
+            assert_eq!(clock.active(), tick < 120);
+        }
+        clock.mini.as_mut().unwrap().loading = true;
+        assert!(clock.active());
+        clock.mini.as_mut().unwrap().reduced = true;
+        clock.mini.as_mut().unwrap().loading = false;
+        clock.advance_at(4000, &mut engine, start + Duration::from_secs(1))?;
+        assert_eq!(progress.value.get(), 1.);
+        assert!(!clock.active());
+        clock.clear();
+        clock.advance_at(0, &mut engine, start + Duration::from_secs(2))?;
+        assert_eq!(
+            progress.value.get(),
+            1.,
+            "the exiting bar keeps the last sample"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn hover_animates_the_track_without_advancing_a_frozen_scrub() -> anyhow::Result<()> {
+        let mut engine = UiEngine::new();
+        let node =
+            engine.create_viewport(VP, skia_safe::Size::new(200., 36.), 1., Default::default())?;
+        let timeline = Timeline::default();
+        let intensity = timeline.amount.clone();
+        let held = Rc::new(Cell::new(0.25));
+        let mut clock = TransportClock {
+            timeline: Some(timeline),
+            rails: vec![Rail {
+                node,
+                duration_ms: 0,
+                fraction: held.clone(),
+            }],
+            ..Default::default()
+        };
+        let start = Instant::now();
+        clock.timeline_hover(true);
+        clock.advance_at(3200, &mut engine, start)?;
+        assert!(clock.active());
+        let middle = start + Duration::from_micros(38500);
+        clock.advance_at(3238, &mut engine, middle)?;
+        assert!((intensity.get() - 0.8).abs() < 0.001);
+        clock.advance_at(3340, &mut engine, start + HOVER)?;
+        assert_eq!(intensity.get(), 1.);
+        assert!(!clock.active());
+        clock.timeline_hover(false);
+        clock.advance_at(3340, &mut engine, start + HOVER)?;
+        assert!(clock.active());
+        clock.timeline.as_mut().unwrap().reduced = true;
+        clock.advance_at(3341, &mut engine, start + HOVER)?;
+        assert_eq!(intensity.get(), 0.);
+        assert_eq!(held.get(), 0.25);
+        assert!(!clock.active());
+        clock.indicators.push(node);
+        assert!(clock.active());
+        clock.clear();
+        assert!(!clock.active());
+        Ok(())
+    }
+
+    #[test]
     fn ticking_and_seeking_do_not_recompile_the_scene() -> anyhow::Result<()> {
         let mut engine = UiEngine::new();
         let node =
@@ -251,6 +607,7 @@ mod tests {
             }],
             label: Some(node),
             text: Some(text.clone()),
+            ..Default::default()
         };
         engine.prepare_frame(VP)?.commit_frame();
         let before = engine.viewport_stats(VP)?;

@@ -78,6 +78,7 @@ pub(super) struct Pointer {
     horizontal: Option<&'static str>,
     lane: Option<&'static str>,
     video: bool,
+    mini: Option<bool>,
     boost: Option<f64>,
     time: u64,
     volume: f32,
@@ -510,6 +511,17 @@ impl App {
             horizontal,
             lane: None,
             video,
+            mini: (self.modal.is_none()
+                && x >= 28.
+                && x <= self.w - 28.
+                && self.media.playing()
+                && !self.in_stage()
+                && self.overlays.mini_visible()
+                && matches!(
+                    target.as_ref().map(|t| &t.action),
+                    Some(Action::Go(Route { name: "player", .. }))
+                ))
+            .then_some(false),
             boost: None,
             time: self.player.status.position_ms,
             volume: self.player.status.volume,
@@ -566,6 +578,25 @@ impl App {
         }
         let first = p.gesture.axis().is_none();
         let axis = p.gesture.moved(x, y, Instant::now());
+        if let Some(locked) = &mut p.mini {
+            // Wait for intent on the metadata strip. Keep system back edges,
+            // transport buttons and the dormant queue preview independent.
+            if !*locked && dx.hypot(dy) >= 10. {
+                if dx.abs() > 1.5 * dy.abs() && axis == Some(gesture::Axis::Horizontal) {
+                    *locked = true;
+                } else {
+                    p.mini = None;
+                }
+            }
+            if p.mini == Some(true) {
+                if !self.reduced {
+                    self.overlays.mini_drag((dx * 0.4).round().clamp(-36., 36.));
+                }
+                self.dirty = true;
+                self.pointer = Some(p);
+                return;
+            }
+        }
         if p.defer_slider
             && axis == Some(gesture::Axis::Horizontal)
             && let Some(t) = &p.target
@@ -646,6 +677,24 @@ impl App {
         self.scene.route(Contact::touch_up(0, sk::Point::new(x, y)));
         self.mouse = (x, y);
         self.dirty = true;
+        if p.mini == Some(true) {
+            self.overlays.mini_drag(0.);
+            let dx = x - p.start.0;
+            if end == gesture::End::Drag(gesture::Axis::Horizontal)
+                && dx.abs() >= 48.
+                && dx.abs() > 1.5 * (y - p.start.1).abs()
+                && self.modal.is_none()
+                && self.media.playing()
+                && !self.in_stage()
+            {
+                if dx < 0. && self.queue.can_next() {
+                    self.dispatch(run("player.next"));
+                } else if dx > 0. && self.queue.can_prev() {
+                    self.dispatch(run("player.prev"));
+                }
+            }
+            return;
+        }
         if let Some(speed) = p.boost {
             self.player.set_speed(speed);
             self.media.boost = false;
@@ -722,6 +771,9 @@ impl App {
         if let Some(mut p) = self.pointer.take() {
             self.scene.route(Contact::Cancel { pointer_id: 0 });
             p.gesture.cancel();
+            if p.mini == Some(true) {
+                self.overlays.mini_drag(0.);
+            }
             if let Some(lane) = p.lane {
                 self.scene.scroll(lane, |s| {
                     s.cancel();

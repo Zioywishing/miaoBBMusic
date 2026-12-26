@@ -26,13 +26,15 @@ type View = 'home' | 'ranking' | 'search' | 'watch' | 'library' | 'settings' | '
 interface Page {
   view: View;
   key: string;
-  order: number;
+  // PageFrame.vue defaults absent motionDepth and motionOrder to zero.
+  depth?: 1 | 2;
+  order?: number;
   wide: boolean;
   sticky?: boolean;
 }
 
-// Tabs share one navigation depth. Nested screens sort after every tab.
-// Changing a filter, cursor or playback position is not a page transition.
+// Mirror the RouterView key in App.vue. Query changes, playback parts and
+// nested player plug-ins keep their parent page. /plugins/:id is a new page.
 function resolvePage({ route, params }: ShellState): Page {
   const tab = params?.tab;
   switch (route) {
@@ -49,8 +51,8 @@ function resolvePage({ route, params }: ShellState): Page {
     case 'player':
       return {
         view: 'watch',
-        key: 'watch/' + (params?.videoId ?? ''),
-        order: route === 'detail' ? 10 : 20,
+        key: route === 'player' ? 'player' : 'video/' + (params?.videoId ?? ''),
+        depth: route === 'detail' ? 1 : 2,
         wide: true,
       };
     case 'favorites':
@@ -72,12 +74,13 @@ function resolvePage({ route, params }: ShellState): Page {
       return { view: 'library', key: route, order: route === 'messages' ? 3.5 : 3.75, wide: false };
     case 'settings':
     case 'login':
+      return { view: 'settings', key: route, order: route === 'settings' ? 4 : 0, wide: false };
     case 'plugins':
     case 'plugin':
       return {
         view: 'settings',
         key: route === 'plugin' ? 'plugin/' + (params?.id ?? params?.pluginId ?? '') : route,
-        order: route === 'plugin' ? 20 : route === 'settings' ? 4 : 10,
+        depth: route === 'plugin' ? 2 : 1,
         wide: false,
       };
     case 'following':
@@ -87,26 +90,52 @@ function resolvePage({ route, params }: ShellState): Page {
       return {
         view: 'social',
         key: 'article/' + (params?.dynamicId ?? params?.id ?? ''),
-        order: 10,
+        depth: 1,
         wide: true,
       };
     case 'live':
       return Number(params?.roomId) > 0
-        ? { view: 'social', key: 'live/' + params?.roomId, order: 10, wide: true, sticky: true }
+        ? { view: 'social', key: 'live/' + params?.roomId, depth: 1, wide: true, sticky: true }
         : { view: 'social', key: 'live', order: 0.75, wide: true };
+    case 'collection':
+      return {
+        view: 'social',
+        key: `collection/${params?.mid ?? ''}/${params?.id ?? ''}`,
+        depth: 2,
+        wide: true,
+      };
     case 'space':
     case 'groups':
-    case 'collection':
     case 'comments':
       return {
         view: 'social',
         key: route + '/' + (params?.mid ?? ''),
-        order: route === 'space' ? 10 : 20,
+        depth: route === 'space' ? 1 : 2,
         wide: true,
       };
     default:
       return { view: 'generic', key: route, order: 0, wide: false };
   }
+}
+
+interface Origin {
+  top: number;
+  player: boolean;
+  back: boolean;
+  direction: number;
+}
+
+function pageOrigin(before: ShellState, from: Page, to: Page): Origin {
+  // Only descending depth puts the outgoing page in front. A tab to the
+  // left still enters in front, including when reached via history.back().
+  const depth = (to.depth ?? 0) - (from.depth ?? 0);
+  const order = (to.order ?? 0) - (from.order ?? 0);
+  return {
+    top: before.top,
+    player: before.route === 'player',
+    back: depth < 0,
+    direction: Math.sign(depth || order) || 1,
+  };
 }
 
 // PageFrame.vue in logical pixels. The host supplies the complete chrome
@@ -143,11 +172,13 @@ type Kind = 'none' | 'page' | 'cover-in' | 'cover-out' | 'fullscreen-in' | 'full
 export interface Transition {
   kind: Kind | 'cover-fallback';
   elapsedMs: number;
+  /** Optional forced page layering for older callers. Stack pops omit this. */
   back?: boolean;
   key?: string;
   from?: Rect | null;
   to?: Rect | null;
   image?: readonly [number, number] | null;
+  /** Same media is docked and actually playing at the corresponding end. */
   fromLive?: boolean;
   toLive?: boolean;
   radius?: number;
@@ -156,6 +187,8 @@ export interface Transition {
 export interface Motion {
   kind: Kind;
   back: boolean;
+  fromLive: boolean;
+  toLive: boolean;
   incomingDx: number;
   outgoingDx: number;
   incomingAlpha: number;
@@ -172,6 +205,8 @@ export interface Motion {
 const still: Motion = {
   kind: 'none',
   back: false,
+  fromLive: false,
+  toLive: false,
   incomingDx: 0,
   outgoingDx: 0,
   incomingAlpha: 1,
@@ -194,11 +229,11 @@ function cubic(t: number, a: number, b: number) {
   return 3 * t * u * (u * a + t * b) + t * t * t;
 }
 
-function ease(time: number, cover = false) {
+function ease(time: number, cover = false, iterations = 22) {
   if (time <= 0 || time >= 1) return Math.max(0, Math.min(time, 1));
   let lo = 0;
   let hi = 1;
-  for (let i = 0; i < 22; i++) {
+  for (let i = 0; i < iterations; i++) {
     const t = (lo + hi) / 2;
     if (cubic(t, cover ? 0.22 : 0.2, cover ? 0.36 : 0.2) < time) lo = t;
     else hi = t;
@@ -213,7 +248,8 @@ const coverStops = Array.from({ length: 32 }, (_, i) => {
   const p = i / 32;
   return { time: cubic(1 - Math.cbrt(1 - p), 0.22, 0.36), p };
 });
-for (const time of [0.65, 0.78, 0.88, 0.95, 1]) coverStops.push({ time, p: ease(time, true) });
+// Match the original 16 bisections for the precomputed tail offsets.
+for (const time of [0.65, 0.78, 0.88, 0.95, 1]) coverStops.push({ time, p: ease(time, true, 16) });
 
 const mix = (a: number, b: number, t: number) => a + (b - a) * t;
 
@@ -232,7 +268,8 @@ function coverGeometry(
   to: Rect,
   image: readonly [number, number],
   time: number,
-  transition: Transition,
+  fromPlayer: boolean,
+  toPlayer: boolean,
 ) {
   let i = 1;
   while (coverStops[i]!.time < time) i++;
@@ -244,8 +281,10 @@ function coverGeometry(
   // The poster has its own transform inside the card. Blend its local
   // scales on exactly the same timeline, then map once into the viewport.
   const [iw, ih] = image;
-  const start = (transition.fromLive ? Math.min : Math.max)(from[2] / iw, from[3] / ih);
-  const end = (transition.toLive ? Math.min : Math.max)(to[2] / iw, to[3] / ih);
+  // A docked, playing detail still uses its cover crop. Only the standalone
+  // player changes the fitting mode to contain (mediaTransition.ts).
+  const start = (fromPlayer ? Math.min : Math.max)(from[2] / iw, from[3] / ih);
+  const end = (toPlayer ? Math.min : Math.max)(to[2] / iw, to[3] / ih);
   function extent(axis: 2 | 3, pixels: number) {
     const relative = (p: number) => mix(start, end, p) / mix(from[axis], to[axis], p);
     return rect[axis] * pixels * mix(relative(a.p), relative(b.p), fraction);
@@ -253,20 +292,10 @@ function coverGeometry(
   const w = extent(2, iw);
   const h = extent(3, ih);
   const poster: Rect = [rect[0] + (rect[2] - w) / 2, rect[1] + (rect[3] - h) / 2, w, h];
-  const fade = transition.fromLive || transition.toLive ? ease(time, true) : 0;
-  const alpha = Math.min(
-    1,
-    transition.fromLive ? fade / 0.3 : 1,
-    transition.toLive ? (1 - fade) / 0.3 : 1,
-  );
-  return { rect, image: poster, alpha };
+  return { rect, image: poster };
 }
 
-function sampleMotion(
-  state: ShellState,
-  request: Transition,
-  origin: { top: number; back: boolean; direction: number },
-): Motion {
+function sampleMotion(state: ShellState, request: Transition, origin: Origin | undefined): Motion {
   const { w, h, top } = state;
   const { kind, from, to, image } = request;
   if (state.reduced || kind === 'none' || !Number.isFinite(request.elapsedMs)) return still;
@@ -290,32 +319,47 @@ function sampleMotion(
       clip: [0, 0, w, h],
     };
   }
-  if (state.fullscreen) return still;
+  if (state.fullscreen || (kind === 'page' && !origin)) return still;
+
+  // A related video can return to another watch page at the same depth.
+  // Its cover still shrinks, while its page enters in the foreground.
+  const back =
+    kind === 'page' && request.back !== undefined
+      ? request.back
+      : (origin?.back ?? request.back ?? kind === 'cover-out');
+  const sourceTop = origin?.top ?? top;
 
   if (
     (kind === 'cover-in' || kind === 'cover-out') &&
-    visible(from, w, h, origin.top) &&
+    visible(from, w, h, sourceTop) &&
     visible(to, w, h, top) &&
     image &&
     image.length === 2 &&
     image.every((n) => Number.isFinite(n) && n > 0)
   ) {
-    const back = kind === 'cover-out';
     const time = elapsed / mediaDuration;
     const p = ease(time);
-    const clipTop = Math.max(0, Math.min(top, origin.top));
-    const radius = back ? (w <= 600 ? 8 : 12) : w <= 750 ? 0 : 12;
+    const clipTop = Math.max(0, Math.min(top, sourceTop));
+    const fromPlayer = origin?.player ?? (kind === 'cover-out' && state.route === 'player');
+    const toPlayer = state.route === 'player' && kind === 'cover-in';
+    const fromLive = fromPlayer || !!request.fromLive;
+    const toLive = toPlayer || !!request.toLive;
+    const fade = fromLive || toLive ? ease(time, true) : 0;
+    const radius = kind === 'cover-out' ? (w <= 600 ? 8 : 12) : w <= 750 ? 0 : 12;
     return {
       ...still,
       kind,
       back,
+      fromLive,
+      toLive,
       incomingAlpha: back ? 1 : p,
       outgoingAlpha: 1 - p,
       incomingFrameAlpha: back ? 1 : Math.min(1, p / 0.65),
       outgoingFrameAlpha: back ? 1 - p : 1,
-      ...coverGeometry(from, to, image, time, request),
+      ...coverGeometry(from, to, image, time, fromPlayer, toPlayer),
+      alpha: Math.min(1, fromLive ? fade / 0.3 : 1, toLive ? (1 - fade) / 0.3 : 1),
       clip: [0, clipTop, w, h - clipTop],
-      radius: request.toLive ? 0 : (request.radius ?? radius),
+      radius: toPlayer ? 0 : (request.radius ?? radius),
     };
   }
 
@@ -323,8 +367,7 @@ function sampleMotion(
   // 160 ms path as ordinary navigation. Never leave an invisible endpoint.
   if (elapsed >= motion.duration) return still;
   const p = ease(elapsed / motion.duration);
-  const back = request.back ?? (kind === 'cover-out' || origin.back);
-  const direction = back ? -1 : origin.direction;
+  const direction = back ? -1 : (origin?.direction ?? 1);
   return {
     ...still,
     kind: 'page',
@@ -366,8 +409,8 @@ export function createShell(initial: ShellState, touch: boolean) {
   function hiddenAnchor(leaving: boolean) {
     return computed<Rect | null>((last) => {
       const request = state().transition;
-      if (!animation().image || !request || (leaving ? request.fromLive : request.toLive))
-        return null;
+      const sample = animation();
+      if (!sample.image || !request || (leaving ? sample.fromLive : sample.toLive)) return null;
       const anchor = leaving ? request.from : request.to;
       if (!anchor) return null;
       return last && anchor.every((value, i) => last[i] === value) ? last : anchor;
@@ -378,27 +421,28 @@ export function createShell(initial: ShellState, touch: boolean) {
   const loading = computed(() => state().loading && !state().fullscreen);
   const reduced = computed(() => state().reduced);
   const animating = computed(() => animation() !== still || (loading() && !reduced()));
-  let origin = { top: initial.top, back: false, direction: 1 };
+  let origin: Origin | undefined;
   let automaticStart: number | undefined;
   let cancelled = false;
+
+  function viewportChanged(next: ShellState) {
+    const before = state();
+    return before.w !== next.w || before.h !== next.h || before.dpr !== next.dpr;
+  }
 
   function update(next: ShellState, now: number) {
     const before = state();
     const previous = page();
+    const resized = viewportChanged(next);
     batch(() => {
       state(next);
       const current = page();
       const changed = previous.key !== current.key;
-      const resized = before.w !== next.w || before.h !== next.h || before.dpr !== next.dpr;
       const request = next.transition;
       if (changed) {
-        origin = {
-          top: before.top,
-          back: Math.floor(current.order / 10) < Math.floor(previous.order / 10),
-          direction: Math.sign(current.order - previous.order) || 1,
-        };
+        origin = pageOrigin(before, previous, current);
         const interrupted = automaticStart !== undefined && now - automaticStart < motion.duration;
-        automaticStart = interrupted ? undefined : now;
+        automaticStart = request || interrupted ? undefined : now;
       }
       // Rust can supply a clock and both anchors once the destination has
       // been laid out. Repeating the same sample must not restart a transition.
@@ -412,12 +456,18 @@ export function createShell(initial: ShellState, touch: boolean) {
           request.elapsedMs < old.elapsedMs
         ) {
           cancelled = false;
-          if (!changed && !old && automaticStart === undefined)
-            origin = { top: before.top, back: false, direction: 1 };
+          if (!changed && !old && automaticStart === undefined) origin = undefined;
         }
         if (next.reduced || resized) cancelled = true;
         automaticStart = undefined;
-        animation(cancelled ? still : sampleMotion(next, request, origin));
+        const sample = cancelled ? still : sampleMotion(next, request, origin);
+        animation(sample);
+        // The first layout and any remeasurement during a cover use 'none'
+        // until the target anchor is known. Preserve the source for pass two.
+        const measuring =
+          request.kind === 'none' &&
+          (changed || old?.kind === 'cover-in' || old?.kind === 'cover-out');
+        if (cancelled || (!measuring && sample === still)) origin = undefined;
       } else {
         if (
           next.reduced ||
@@ -432,6 +482,7 @@ export function createShell(initial: ShellState, touch: boolean) {
             ? still
             : sampleMotion(next, { kind: 'page', elapsedMs: now - automaticStart }, origin),
         );
+        if (automaticStart === undefined) origin = undefined;
       }
       const period = motion.duration * motion.loadingCycles;
       loadingPhase(loading() && !next.reduced ? (now % period) / period : 0);
@@ -440,6 +491,7 @@ export function createShell(initial: ShellState, touch: boolean) {
 
   return {
     update,
+    viewportChanged,
     frame,
     view,
     dark,

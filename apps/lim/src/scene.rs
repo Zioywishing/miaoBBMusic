@@ -47,6 +47,13 @@ pub struct Target {
 }
 pub struct Scene {
     pub clock: crate::controls::TransportClock,
+    pub occluded: Slot<f32>,
+    pub bottom_shift: Slot<sk::Matrix>,
+    pub nav_fade: [Slot<f32>; 2],
+    pub tile_captions: lim_text::LayoutCache<(bool, Option<usize>, bool, Color, Color)>,
+    pub tile_labels: lim_text::LayoutCache<sk::textlayout::TextStyle>,
+    pub library_text: lim_text::LayoutCache<crate::library_ui::LibraryStyle>,
+    pub settings_text: lim_text::LayoutCache<crate::settings_ui::SettingsStyle>,
     pub router: lim_input_router::TopologyRouter,
     #[cfg(target_os = "android")]
     pub field: Option<(NodeId, f32, Color, Color, &'static str)>,
@@ -123,6 +130,13 @@ impl Scene {
         fonts.set_default_font_manager(sk::FontMgr::new(), None);
         Ok(Self {
             clock: Default::default(),
+            tile_captions: lim_text::LayoutCache::new(96, 512),
+            tile_labels: lim_text::LayoutCache::new(144, 160),
+            library_text: lim_text::LayoutCache::new(160, 512),
+            settings_text: lim_text::LayoutCache::new(192, 512),
+            occluded: engine.create_slot(0.),
+            bottom_shift: engine.create_slot(sk::Matrix::new_identity()),
+            nav_fade: [engine.create_slot(0.), engine.create_slot(1.)],
             router: Default::default(),
             #[cfg(target_os = "android")]
             field: None,
@@ -185,7 +199,14 @@ impl Scene {
             .map(|(&k, l)| (k, l.state.offset()))
             .collect()
     }
+    pub fn clear_text(&self) {
+        self.tile_labels.clear();
+        self.tile_captions.clear();
+        self.library_text.clear();
+        self.settings_text.clear();
+    }
     pub fn clear(&mut self) -> Result<()> {
+        let _scope = lim_ui_core::profile::scope("Clear");
         self.clock.clear();
         self.router.on_nodes_removed(&self.layers);
         #[cfg(target_os = "android")]
@@ -211,6 +232,7 @@ impl Scene {
         Ok(())
     }
     pub fn render(&mut self, canvas: &sk::Canvas, bg: Color) -> Result<()> {
+        let _scope = lim_ui_core::profile::scope("Scene");
         if let Some(e) = self.error.take() {
             return Err(e);
         }
@@ -308,6 +330,7 @@ impl Scene {
     /// Use one spatial snapshot for all culling, then update the prebound
     /// image slots. Each change invalidates only that slot's dependants.
     pub fn visible_images(&mut self, images: &mut Images, w: f32, h: f32) -> Result<bool> {
+        let _scope = lim_ui_core::profile::scope("Images");
         if self.images.iter().all(|i| i.bound) {
             return Ok(false);
         }
@@ -340,11 +363,35 @@ impl Scene {
                 .is_some_and(|l| (top - l.state.offset()[1]).abs() >= height * 0.5)
         })
     }
+    #[cfg(test)]
     pub fn media(&mut self, key: &str) -> Option<(Rect, Option<sk::Image>, Card)> {
-        let image = self
-            .images
-            .iter()
-            .find(|i| i.card.as_ref().is_some_and(|c| media_key(c) == key))?;
+        self.visible_media(key, Rect::from_wh(100000., 100000.))
+    }
+    pub fn visible_media(
+        &mut self,
+        key: &str,
+        viewport: Rect,
+    ) -> Option<(Rect, Option<sk::Image>, Card)> {
+        // A related item and the hero (or two feed pages) can share a BV.
+        // Never animate to an off-screen duplicate merely because it came first.
+        for index in 0..self.images.len() {
+            if !self.images[index]
+                .card
+                .as_ref()
+                .is_some_and(|c| media_key(c) == key)
+            {
+                continue;
+            }
+            if let Some(found) = self.media_at(index)
+                && viewport.intersects(found.0)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+    fn media_at(&mut self, index: usize) -> Option<(Rect, Option<sk::Image>, Card)> {
+        let image = &self.images[index];
         let node = image.node;
         let card = image.card.clone()?;
         let source = image

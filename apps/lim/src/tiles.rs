@@ -13,7 +13,7 @@ use skia_safe::{
         Paragraph, ParagraphBuilder, ParagraphStyle, PlaceholderStyle, TextDecoration, TextStyle,
     },
 };
-use std::{borrow::Cow, cell::RefCell};
+use std::{borrow::Cow, cell::RefCell, rc::Rc};
 
 const MOBILE: f32 = 600.0;
 const META_GAP: f32 = layout_px(5.6);
@@ -240,23 +240,32 @@ fn numeric_style(size: f32, leading: f32, weight: i32, color: Color) -> TextStyl
 // Shape each inline label once. In particular, rounding every author,
 // separator and tab to a whole pixel shifts all subsequent flex items.
 struct Label {
-    paragraph: Paragraph,
+    paragraph: Rc<Paragraph>,
+    text: Box<str>,
+    style: TextStyle,
     width: f32,
     height: f32,
 }
 
 impl Label {
+    fn shape(ui: &Ui<'_>, text: &str, width: f32, style: &TextStyle) -> Rc<Paragraph> {
+        ui.scene.tile_labels.layout(text, width, style, || {
+            let mut p = ParagraphStyle::new();
+            p.set_text_style(style)
+                .set_max_lines(1)
+                .set_ellipsis("…")
+                .set_apply_rounding_hack(false);
+            ParagraphBuilder::new(&p, ui.fonts.clone())
+                .add_text(text)
+                .build()
+        })
+    }
     fn new(ui: &Ui<'_>, text: &str, style: &TextStyle) -> Self {
-        let mut p = ParagraphStyle::new();
-        p.set_text_style(style)
-            .set_max_lines(1)
-            .set_ellipsis("…")
-            .set_apply_rounding_hack(false);
-        let mut paragraph = ParagraphBuilder::new(&p, ui.fonts.clone())
-            .add_text(text)
-            .build();
-        paragraph.layout(1e6);
+        let _scope = lim_ui_core::profile::scope("TileLabel");
+        let paragraph = Self::shape(ui, text, 1e6, style);
         Self {
+            text: text.into(),
+            style: style.clone(),
             width: (paragraph.longest_line() * 64.0).ceil() / 64.0,
             height: layout_px(style.font_size() * style.height()),
             paragraph,
@@ -268,11 +277,13 @@ impl Label {
         if w <= 0.0 {
             return;
         }
-        if w < self.width {
-            self.paragraph.layout(w);
-        }
-        let dy = (h - self.height) * 0.5 + baseline_offset(&self.paragraph, self.height);
-        ui.paint(x, y, w, h, |canvas| self.paragraph.paint(canvas, (0.0, dy)));
+        let paragraph = if w < self.width {
+            Self::shape(ui, &self.text, w, &self.style)
+        } else {
+            self.paragraph.clone()
+        };
+        let dy = (h - self.height) * 0.5 + baseline_offset(&paragraph, self.height);
+        ui.paint(x, y, w, h, |canvas| paragraph.paint(canvas, (0.0, dy)));
     }
 }
 
@@ -284,7 +295,8 @@ fn shape_caption(
     w: f32,
     rank: Option<usize>,
     note: bool,
-) -> (Paragraph, f32, f32) {
+) -> (Rc<Paragraph>, f32, f32) {
+    let _scope = lim_ui_core::profile::scope("TileCaption");
     let mobile = ui.w <= MOBILE;
     let (size, leading, weight, color) = if note {
         (11.84, 1.45, 400, muted(ui))
@@ -293,34 +305,41 @@ fn shape_caption(
     } else {
         (14.0, 1.45, 500, ink(ui))
     };
-    let mut style = ParagraphStyle::new();
-    style
-        .set_text_style(&text_style(size, leading, weight, color))
-        .set_max_lines(2)
-        .set_ellipsis("…")
-        .set_apply_rounding_hack(false);
-    let mut builder = ParagraphBuilder::new(&style, ui.fonts.clone());
-    let mut extra = 0.0;
-    if let Some(index) = rank {
-        let rank_size = if mobile { 14.0 } else { 15.0 };
-        let (weight, color) = if index <= 3 {
-            (650, ink(ui))
-        } else {
-            (500, muted(ui))
-        };
-        let numeral = numeric_style(rank_size, leading, weight, color);
-        builder
-            .push_style(&numeral)
-            .add_text(format!("{index:02}"))
-            .pop();
-        builder.add_placeholder(&PlaceholderStyle {
-            width: 6.0,
-            ..Default::default()
-        });
-        extra = layout_px(rank_size * leading) - layout_px(size * leading);
-    }
-    let mut paragraph = builder.add_text(text).build();
-    paragraph.layout(w);
+    let rank_size = if mobile { 14. } else { 15. };
+    let extra = if rank.is_some() {
+        layout_px(rank_size * leading) - layout_px(size * leading)
+    } else {
+        0.
+    };
+    let paragraph =
+        ui.scene
+            .tile_captions
+            .layout(text, w, &(mobile, rank, note, ink(ui), muted(ui)), || {
+                let mut style = ParagraphStyle::new();
+                style
+                    .set_text_style(&text_style(size, leading, weight, color))
+                    .set_max_lines(2)
+                    .set_ellipsis("…")
+                    .set_apply_rounding_hack(false);
+                let mut builder = ParagraphBuilder::new(&style, ui.fonts.clone());
+                if let Some(index) = rank {
+                    let (weight, color) = if index <= 3 {
+                        (650, ink(ui))
+                    } else {
+                        (500, muted(ui))
+                    };
+                    let numeral = numeric_style(rank_size, leading, weight, color);
+                    builder
+                        .push_style(&numeral)
+                        .add_text(format!("{index:02}"))
+                        .pop();
+                    builder.add_placeholder(&PlaceholderStyle {
+                        width: 6.0,
+                        ..Default::default()
+                    });
+                }
+                builder.add_text(text).build()
+            });
     let line = layout_px(size * leading);
     let height = paragraph.line_number().min(2) as f32 * line + extra;
     (paragraph, height, line + extra)
@@ -347,7 +366,7 @@ struct Wrapped<'a> {
     rect: Rect,
     rank: Option<usize>,
     note: bool,
-    shaped: Option<(Paragraph, f32)>,
+    shaped: Option<(Rc<Paragraph>, f32)>,
 }
 
 impl<'a> Wrapped<'a> {

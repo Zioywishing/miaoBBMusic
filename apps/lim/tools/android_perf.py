@@ -271,6 +271,27 @@ STAGES = ("tick_ns", "paint_ns", "bridge_ns")
 MARKERS = ("first_swap_ns", "first_video_ns")
 
 
+def scope_tree(line):
+    """Bounded parent-first records, with times inclusive of nested calls."""
+    if "lim_cut=" not in line:
+        return None
+    rows = [word[2:] for word in line.split() if word.startswith("L=")]
+    if "lim_cut=0" not in line.split() or not 1 <= len(rows) <= 64:
+        return []
+    nodes = []
+    for row in rows:
+        m = re.fullmatch(r"(\d{1,2}):([A-Za-z0-9]{1,20}):(\d{1,10}):(\d{1,20})", row)
+        if not m or int(m[1]) > len(nodes) or not int(m[3]):
+            return []
+        nodes.append([int(m[1]), m[2], int(m[3]), int(m[4])])
+    child_ns = [0] * (len(nodes)+1)
+    for parent, _, _, elapsed in nodes:
+        child_ns[parent] += elapsed
+    if any(child_ns[i] > row[3] for i, row in enumerate(nodes, 1)):
+        return []
+    return nodes
+
+
 def native_log(text, meta, header, warnings):
     """Select a single ACTION_UP from this PID. An earlier launch can still be in logcat."""
     if not text:
@@ -282,6 +303,9 @@ def native_log(text, meta, header, warnings):
             continue
         values = {k:int(v) for k,v in re.findall(r"(?:^|\s)(\w+)=(\d+)(?=\s|$)", match[3])}
         if values:
+            nodes = scope_tree(match[3])
+            if nodes is not None:
+                values["scopes"] = nodes
             entries.append((int(match[2]), values))
 
     # /proc/uptime is quantized to 10 ms. Allow up to 2 ms extra for the
@@ -312,7 +336,7 @@ def native_log(text, meta, header, warnings):
                 markers.setdefault(key, fields[key])
         if tid != release:
             continue
-        detail = {k:fields[k] for k in STAGES if k in fields}
+        detail = {k:fields[k] for k in (*STAGES, "scopes") if k in fields}
         if "start_ns" not in fields:
             # Rust logs the optional stage breakdown before the Java callback
             # line. An intervening first_swap_ns line belongs to that callback.
@@ -329,6 +353,11 @@ def native_log(text, meta, header, warnings):
         if not (origin<=done<end) or (callbacks and done<=callbacks[-1]["done_ns"]):
             invalid += 1
             continue
+        if "scopes" in detail:
+            roots = sum(ns for parent, _, _, ns in detail["scopes"] if parent == 0)
+            if not detail["scopes"] or roots > total:
+                detail.pop("scopes")
+                warnings.append("丢弃一份截断或层级异常的 LIM 帧剖析")
         callbacks.append({"start_ns":start, "total_ns":total, "done_ns":done,
                           "done_offset_ms":(done-origin)/MS, "painted":painted,
                           "native_ns":fields.get("native_ns"), "frameTimeNs":fields.get("frameTimeNs"),

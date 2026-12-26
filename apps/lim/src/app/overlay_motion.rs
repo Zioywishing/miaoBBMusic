@@ -1,0 +1,460 @@
+//! Slot-driven motion for the mounted PlayerView and MiniPlayerBar overlays.
+//! Sync and mount only on scene rebuilds. The frame loop just samples the slots.
+use crate::{chrome, controls, playback::Status, ui::Ui};
+use lim_ui_core::{Slot, UiEngine};
+use skia_safe::Matrix;
+use std::time::{Duration, Instant};
+
+const DURATION: Duration = Duration::from_millis(160);
+const MINI_TRAVEL: f32 = 16.;
+
+#[derive(Default)]
+struct Drag {
+    dx: f32,
+    release: Option<Instant>,
+}
+
+impl Drag {
+    fn set(&mut self, dx: f32, now: Instant) {
+        if dx.is_finite() && dx != 0. {
+            self.dx = dx.clamp(-36., 36.);
+            self.release = None;
+        } else if self.dx != 0. && self.release.is_none() {
+            self.release = Some(now);
+        }
+    }
+
+    fn value(&self, now: Instant) -> f32 {
+        self.release.map_or(self.dx, |start| {
+            self.dx
+                * (1. - chrome::ease(now.saturating_duration_since(start).as_secs_f32() * 1000.))
+        })
+    }
+
+    fn finish(&mut self, now: Instant) -> bool {
+        if self
+            .release
+            .is_some_and(|t| now.saturating_duration_since(t) >= DURATION)
+        {
+            *self = Self::default();
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Fade {
+    shown: bool,
+    from: f32,
+    start: Option<Instant>,
+}
+
+impl Fade {
+    fn value(self, now: Instant) -> f32 {
+        let target = if self.shown { 1. } else { 0. };
+        let Some(start) = self.start else {
+            return target;
+        };
+        let elapsed = now.saturating_duration_since(start);
+        let t = chrome::ease(elapsed.as_secs_f32() * 1000.);
+        self.from + (target - self.from) * t
+    }
+
+    fn sync(&mut self, shown: bool, reduced: bool, now: Instant) {
+        if reduced {
+            self.shown = shown;
+            self.start = None;
+        } else if shown != self.shown {
+            // A pointer can reveal the bars halfway through their timeout fade.
+            self.from = self.value(now);
+            self.shown = shown;
+            self.start = (self.from != if shown { 1. } else { 0. }).then_some(now);
+        }
+    }
+
+    fn finish(&mut self, now: Instant) -> bool {
+        if self
+            .start
+            .is_some_and(|start| now.saturating_duration_since(start) >= DURATION)
+        {
+            self.start = None;
+            return true;
+        }
+        false
+    }
+}
+
+fn stage_matrix(base: Option<[f32; 4]>, moving: Option<[f32; 4]>) -> Matrix {
+    let mut matrix = Matrix::new_identity();
+    let (Some([x, y, w, h]), Some([left, top, width, height])) = (base, moving) else {
+        return matrix;
+    };
+    if w > 0. && h > 0. && width > 0. && height > 0. {
+        let (sx, sy) = (width / w, height / h);
+        let (dx, dy) = (left - x * sx, top - y * sy);
+        if sx > 0. && sy > 0. && [sx, sy, dx, dy].into_iter().all(f32::is_finite) {
+            matrix.set_scale_translate((sx, sy), (dx, dy));
+        }
+    }
+    matrix
+}
+
+pub(super) struct OverlayMotion {
+    stage: Option<[f32; 4]>,
+    stage_matrix: Slot<Matrix>,
+    bars: Fade,
+    bars_before_sync: Fade,
+    bars_alpha: Slot<f32>,
+    mini: Fade,
+    mini_alpha: Slot<f32>,
+    mini_matrix: Slot<Matrix>,
+    drag: Drag,
+    drag_matrix: Slot<Matrix>,
+    snapshot: Option<controls::MiniSnapshot>,
+    reduced: bool,
+}
+
+impl OverlayMotion {
+    pub(super) fn new(engine: &mut UiEngine) -> Self {
+        Self {
+            stage: None,
+            stage_matrix: engine.create_slot(Matrix::new_identity()),
+            bars: Fade::default(),
+            bars_before_sync: Fade::default(),
+            bars_alpha: engine.create_slot(0f32),
+            mini: Fade::default(),
+            mini_alpha: engine.create_slot(0f32),
+            mini_matrix: engine.create_slot(Matrix::translate((0., MINI_TRAVEL))),
+            drag: Drag::default(),
+            drag_matrix: engine.create_slot(Matrix::new_identity()),
+            snapshot: None,
+            reduced: false,
+        }
+    }
+
+    pub(super) fn sync(&mut self, controls: bool, mini: bool, reduced: bool) {
+        let now = Instant::now();
+        self.stage = None;
+        self.reduced = reduced;
+        self.bars_before_sync = self.bars;
+        self.bars.sync(controls, reduced, now);
+        self.mini.sync(mini, reduced, now);
+        if reduced {
+            self.drag = Drag::default();
+        } else if !mini {
+            self.drag.set(0., now);
+        }
+        if !mini && self.mini.start.is_none() {
+            self.snapshot = None;
+            self.drag = Drag::default();
+        }
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.bars.start.is_some() || self.mini.start.is_some() || self.drag.release.is_some()
+    }
+
+    /// Input already applied the pointer multiplier. A held drag only
+    /// repaints on pointer events, the return trip owns its own clock.
+    pub(super) fn mini_drag(&mut self, dx: f32) {
+        if !self.reduced && self.mini.shown {
+            self.drag.set(dx, Instant::now());
+        }
+    }
+
+    pub(super) fn mini_visible(&self) -> bool {
+        self.mini.shown || self.mini.start.is_some()
+    }
+
+    pub(super) fn finished(&mut self) -> bool {
+        self.finish_at(Instant::now())
+    }
+
+    fn finish_at(&mut self, now: Instant) -> bool {
+        let bars_done = self.bars.finish(now);
+        let mini_done = self.mini.finish(now);
+        let drag_done = self.drag.finish(now);
+        if mini_done && !self.mini.shown {
+            self.snapshot = None;
+            self.drag = Drag::default();
+        }
+        bars_done || mini_done || drag_done
+    }
+
+    pub(super) fn sample(
+        &self,
+        engine: &mut UiEngine,
+        motion_rect: Option<[f32; 4]>,
+    ) -> anyhow::Result<()> {
+        self.sample_at(engine, motion_rect, Instant::now())
+    }
+
+    fn sample_at(
+        &self,
+        engine: &mut UiEngine,
+        motion_rect: Option<[f32; 4]>,
+        now: Instant,
+    ) -> anyhow::Result<()> {
+        engine.set_slot(self.stage_matrix, stage_matrix(self.stage, motion_rect))?;
+        engine.set_slot(self.bars_alpha, self.bars.value(now))?;
+        let a = self.mini.value(now);
+        engine.set_slot(self.mini_alpha, a)?;
+        engine.set_slot(
+            self.drag_matrix,
+            Matrix::translate((self.drag.value(now), 0.)),
+        )?;
+        engine.set_slot(
+            self.mini_matrix,
+            Matrix::translate((0., MINI_TRAVEL * (1. - a))),
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn controls(
+        &mut self,
+        ui: &mut Ui<'_>,
+        stage: [f32; 4],
+        status: &Status,
+        title: &str,
+        full: bool,
+        shown: bool,
+    ) {
+        self.stage = Some(stage);
+        let shown = controls::shown(ui, status, shown);
+        if shown != self.bars.shown {
+            // The stage knows about pause, buffering and the open drawer. If
+            // these override the raw timeout flag, don't restart an active fade.
+            self.bars = self.bars_before_sync;
+            self.bars.sync(shown, self.reduced, Instant::now());
+        }
+        let opacity = self.bars.start.map(|_| self.bars_alpha);
+        controls::layer(ui, Some(self.stage_matrix), None, true, |ui| {
+            controls::render(ui, stage, status, title, full, shown, opacity);
+        });
+    }
+
+    pub(super) fn mini(
+        &mut self,
+        ui: &mut Ui<'_>,
+        rect: [f32; 4],
+        status: &Status,
+        title: &str,
+        cover: &str,
+    ) {
+        let props = &ui.route.params["playerUi"];
+        if props["dormant"] == true || props["reducedMotion"] == true {
+            self.drag = Drag::default();
+        } else if let Some(dx) = props["swipeOffsetX"].as_f64() {
+            self.mini_drag(dx as f32);
+        }
+        self.snapshot = Some(controls::MiniSnapshot::capture(
+            ui,
+            rect,
+            status,
+            title,
+            cover,
+            self.snapshot.as_ref(),
+        ));
+        self.draw_mini(ui);
+    }
+
+    /// Call in the !mini branch, including when a stage has replaced the bar.
+    pub(super) fn mini_exit(&self, ui: &mut Ui<'_>) {
+        if !self.mini.shown && self.mini.start.is_some() {
+            self.draw_mini(ui);
+        }
+    }
+
+    fn draw_mini(&self, ui: &mut Ui<'_>) {
+        let Some(data) = &self.snapshot else { return };
+        let moving = self.mini.start.is_some();
+        controls::layer(
+            ui,
+            moving.then_some(self.mini_matrix),
+            moving.then_some(self.mini_alpha),
+            self.mini.shown,
+            |ui| controls::mini(ui, data, !self.mini.shown, self.drag_matrix),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Action, Route};
+    use serde_json::Value;
+
+    fn close(actual: f32, expected: f32) {
+        assert!((actual - expected).abs() < 0.001, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn repeated_sync_preserves_progress_and_reverse_has_no_jump() {
+        let mut engine = UiEngine::new();
+        let mut motion = OverlayMotion::new(&mut engine);
+        motion.sync(true, true, false);
+        let start = motion.mini.start.unwrap();
+        motion.sync(true, true, false);
+        assert_eq!(motion.mini.start, Some(start));
+        motion.sample_at(&mut engine, None, start).unwrap();
+        close(
+            engine
+                .get_slot(motion.mini_matrix)
+                .unwrap()
+                .map_point((0., 0.))
+                .y,
+            16.,
+        );
+        // At t=.5 on the parametric cubic, x=.275 (44ms) and y=.8.
+        let mid = start + Duration::from_millis(44);
+        motion.sample_at(&mut engine, None, mid).unwrap();
+        close(*engine.get_slot(motion.bars_alpha).unwrap(), 0.8);
+        close(*engine.get_slot(motion.mini_alpha).unwrap(), 0.8);
+        close(
+            engine
+                .get_slot(motion.mini_matrix)
+                .unwrap()
+                .map_point((0., 0.))
+                .y,
+            3.2,
+        );
+        motion.mini.sync(false, false, mid);
+        close(motion.mini.value(mid), 0.8);
+        let reverse = mid + Duration::from_millis(44);
+        motion.mini.sync(true, false, reverse);
+        close(motion.mini.value(reverse), 0.16);
+        motion.sync(false, false, true);
+        assert!(!motion.mini_visible() && !motion.active());
+        motion.sync(true, true, true);
+        assert!(motion.mini_visible() && !motion.active());
+        close(motion.bars.value(start), 1.);
+    }
+
+    #[test]
+    fn mini_drag_is_direct_until_release_then_returns_in_160ms() -> anyhow::Result<()> {
+        let mut engine = UiEngine::new();
+        let mut motion = OverlayMotion::new(&mut engine);
+        motion.sync(false, true, true);
+        motion.mini_drag(27.);
+        assert_eq!(motion.drag.dx, 0.);
+        motion.sync(false, true, false);
+        motion.mini_drag(-42.);
+        assert!(!motion.active());
+        motion.sample(&mut engine, None)?;
+        let original = engine.get_slot(motion.drag_matrix)?.map_point((100., 20.));
+        close(original.x, 64.);
+        close(original.y, 20.);
+        motion.mini_drag(0.);
+        assert!(motion.active());
+        let start = motion.drag.release.unwrap();
+        motion.mini_drag(0.);
+        assert_eq!(motion.drag.release, Some(start));
+        motion.sample_at(&mut engine, None, start + Duration::from_millis(44))?;
+        close(
+            engine.get_slot(motion.drag_matrix)?.map_point((0., 0.)).x,
+            -7.2,
+        );
+        motion.mini_drag(18.);
+        assert!(!motion.active());
+        motion.mini_drag(0.);
+        let start = motion.drag.release.unwrap();
+        assert!(!motion.finish_at(start + Duration::from_millis(159)));
+        assert!(motion.finish_at(start + DURATION));
+        assert!(!motion.active());
+        motion.sample_at(&mut engine, None, start + DURATION)?;
+        assert!(engine.get_slot(motion.drag_matrix)?.is_identity());
+        Ok(())
+    }
+
+    #[test]
+    fn fullscreen_maps_both_corners_and_resets_at_rest() {
+        let stage = Some([48., 88., 816., 459.]);
+        let full = Some([0., 0., 1280., 800.]);
+        for (base, to) in [(stage, full), (full, stage)] {
+            let matrix = stage_matrix(base, to);
+            let [x, y, w, h] = base.unwrap();
+            let [left, top, width, height] = to.unwrap();
+            let first = matrix.map_point((x, y));
+            let last = matrix.map_point((x + w, y + h));
+            close(first.x, left);
+            close(first.y, top);
+            close(last.x, left + width);
+            close(last.y, top + height);
+        }
+        assert!(stage_matrix(stage, None).is_identity());
+        assert!(stage_matrix(stage, Some([0., 0., 0., 1.])).is_identity());
+        assert!(stage_matrix(stage, Some([f32::NAN, 0., 1., 1.])).is_identity());
+    }
+
+    #[test]
+    fn exiting_mini_and_controls_keep_only_the_transformed_stage_tappable() -> anyhow::Result<()> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let images = crate::images::Images::new(runtime.handle().clone())?;
+        let mut scene = crate::scene::Scene::new()?;
+        scene
+            .engine
+            .set_viewport_size(crate::scene::VP, skia_safe::Size::new(390., 640.), 1.)?;
+        let mut motion = OverlayMotion::new(&mut scene.engine);
+        let mut ui = Ui {
+            parent: scene.layer(scene.root, 390., 640.),
+            fonts: scene.fonts.clone(),
+            scene: &mut scene,
+            images: &images,
+            window: None,
+            mouse: None,
+            offsets: &mut Default::default(),
+            p: crate::ui::Palette::new(false),
+            w: 390.,
+            h: 640.,
+            route: &Route::root("player"),
+            settings: &Value::Null,
+            auth: &Value::Null,
+            loading: false,
+            pending: false,
+            draft: "",
+            position_ms: 0,
+            editing: false,
+            preedit: "",
+            select_all: false,
+            cursor: 0,
+        };
+        let status = Status::default();
+        motion.sync(false, true, true);
+        motion.mini(&mut ui, [0., 580., 390., 57.], &status, "mini", "");
+        assert_eq!(
+            ui.scene.hit(360., 609.).unwrap().action,
+            Action::Run("player.close", Value::Null)
+        );
+        ui.scene.clear()?;
+        ui.parent = ui.scene.layer(ui.scene.root, 390., 640.);
+        motion.sync(false, false, false);
+        let start = motion.mini.start.unwrap();
+        motion.sync(false, false, false);
+        assert_eq!(motion.mini.start, Some(start));
+        let stage = [0., 0., 390., 640.];
+        motion.controls(&mut ui, stage, &status, "stage", true, false);
+        motion.mini_exit(&mut ui);
+        motion.sample_at(&mut ui.scene.engine, None, start)?;
+        let tap = Action::Run("player.controls", Value::Null);
+        assert_eq!(ui.scene.order.len(), 1);
+        assert_eq!(ui.scene.hit(360., 609.).unwrap().action, tap);
+        assert!(!motion.finish_at(start + Duration::from_millis(159)));
+        assert!(motion.mini_visible() && motion.snapshot.is_some());
+        assert!(motion.finish_at(start + DURATION));
+        assert!(!motion.mini_visible() && motion.snapshot.is_none());
+        assert!(!motion.finish_at(start + DURATION));
+
+        ui.scene.clear()?;
+        ui.parent = ui.scene.layer(ui.scene.root, 390., 640.);
+        motion.sync(true, false, true);
+        motion.sync(false, false, false);
+        motion.controls(&mut ui, stage, &status, "stage", true, false);
+        motion.sample(&mut ui.scene.engine, Some([30., 80., 195., 320.]))?;
+        assert_eq!(ui.scene.order.len(), 1);
+        assert_eq!(ui.scene.hit(49., 97.).unwrap().action, tap);
+        assert_eq!(ui.scene.hit(49., 383.).unwrap().action, tap);
+        assert!(ui.scene.hit(300., 300.).is_none());
+        Ok(())
+    }
+}

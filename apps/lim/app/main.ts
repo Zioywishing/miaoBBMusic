@@ -196,14 +196,19 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
         };
       });
       const foreground = computed(() => changingPage() && ui.animation().back === leaving);
-      const frameOpacity = createDerivedSlot(scope, SlotKind.Scalar, () =>
-        leaving ? ui.animation().outgoingFrameAlpha : ui.animation().incomingFrameAlpha,
-      );
-      const opacity = createDerivedSlot(scope, SlotKind.Scalar, () =>
-        leaving ? ui.animation().outgoingAlpha : ui.animation().incomingAlpha,
-      );
+      // The host blends cached covers directly. Keep both native pages
+      // stationary and avoid writing unused opacity slots on those ticks.
+      const frameOpacity = createDerivedSlot(scope, SlotKind.Scalar, () => {
+        if (!foreground()) return 1;
+        return leaving ? ui.animation().outgoingFrameAlpha : ui.animation().incomingFrameAlpha;
+      });
+      const opacity = createDerivedSlot(scope, SlotKind.Scalar, () => {
+        if (!changingPage()) return leaving ? 0 : 1;
+        return leaving ? ui.animation().outgoingAlpha : ui.animation().incomingAlpha;
+      });
+      const dx = leaving ? computed(() => ui.animation().outgoingDx) : ui.shift;
       const translation = createDerivedSlot(scope, SlotKind.Matrix, () =>
-        skia().Matrix.translate(leaving ? ui.animation().outgoingDx : ui.animation().incomingDx, 0),
+        skia().Matrix.translate(dx(), 0),
       );
       return LimNode(
         {
@@ -295,7 +300,7 @@ function mount(viewport: number, root: NodeHandle, initial: ShellState, touch: b
       animating: ui.animating(),
     };
   }
-  return { root, update, unmount: app.unmount };
+  return { root, update, viewportChanged: ui.viewportChanged, unmount: app.unmount };
 }
 
 let app: ReturnType<typeof mount> | undefined;
@@ -303,7 +308,8 @@ export const bridge = {
   update(viewport: number, root: NodeHandle, state: ShellState, now: number, touch: boolean) {
     if (app && !engine().sameNode(root, app.root))
       throw new Error('Unmount before replacing the viewport root');
-    engine().setViewportSize(viewport, { width: state.w, height: state.h }, state.dpr);
+    if (!app || app.viewportChanged(state))
+      engine().setViewportSize(viewport, { width: state.w, height: state.h }, state.dpr);
     app ??= mount(viewport, root, state, touch);
     return app.update(state, now);
   },

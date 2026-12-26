@@ -116,8 +116,10 @@ adb -s "$serial" shell -T logcat -b main -d -v threadtime --pid="$pid" -s MiaoBi
   tr -d '\r' |
   awk -v pid="$pid" '
     $3==pid && $4~/^[0-9]+$/ && $5=="I" && $6=="MiaoBiliLIM:" && NF>6 {
-      for (i=7; i<=NF; ++i)
-        if ($i !~ /^(input_ns|first_swap_ns|first_video_ns|frameTimeNs|start_ns|native_ns|total_ns|painted|tick_ns|paint_ns|bridge_ns)=[0-9]+$/) next
+      for (i=7; i<=NF; ++i) {
+        if ($i ~ /^L=[0-9]+:[a-zA-Z0-9]+:[0-9]+:[0-9]+$/) continue
+        if ($i !~ /^(input_ns|first_swap_ns|first_video_ns|frameTimeNs|start_ns|native_ns|total_ns|painted|tick_ns|paint_ns|bridge_ns|lim_cut|vod_queue_ns|vod_settings_ns|vod_history_ns|vod_resolve_ns|vod_poll_ns|player_open_ns|vod_video_bytes_ns|vod_audio_bytes_ns|vod_tracks_ns|vod_frame_ns|vod_frame_poll_ns|vod_ready_ns)=[0-9]+$/) next
+      }
       print
     }' > "$tmp/logcat.txt"
 if [[ ! -s "$tmp/logcat.txt" ]]; then

@@ -154,12 +154,25 @@ fn shadow(ui: &mut Ui<'_>, r: Rect, radius: f32, medium: bool) {
         Color::from_rgb(15, 23, 42)
     };
     let pad = if medium { 44.0 } else { 6.0 };
+    #[cfg(target_os = "android")]
+    let ui_dark = ui.p.dark;
     ui.paint(
         r.left - pad,
         r.top - pad,
         r.width() + 2.0 * pad,
         r.height() + 2.0 * pad,
         |canvas| {
+            #[cfg(target_os = "android")]
+            if !medium
+                && crate::ui::panel_shadow(
+                    canvas,
+                    area(pad, pad + 1., r.width(), r.height()),
+                    radius,
+                    ui_dark,
+                )
+            {
+                return;
+            }
             let mut paint = Paint::default();
             paint.set_anti_alias(true);
             for &(dy, blur, a) in layers {
@@ -188,8 +201,8 @@ fn divider(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) {
 
 // Use one paragraph for measurement and painting. This preserves CJK line
 // breaks, fractional line heights, end alignment and the original font weights.
-#[derive(Clone, Copy)]
-enum TextRole {
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum TextRole {
     Line,
     Button,
     Wrap,
@@ -201,8 +214,10 @@ enum TextRole {
     Tracked,
 }
 
+pub(crate) type SettingsStyle = (f32, i32, Color, TextAlign, TextRole);
+
 struct Label {
-    paragraph: Paragraph,
+    paragraph: std::rc::Rc<Paragraph>,
     h: f32,
     w: f32,
 }
@@ -218,6 +233,7 @@ impl Label {
         align: TextAlign,
         role: TextRole,
     ) -> Self {
+        let _scope = lim_ui_core::profile::scope("SettingsText");
         let line = match role {
             TextRole::Button => size * 1.25,
             TextRole::Hint => HINT_LINE,
@@ -225,43 +241,51 @@ impl Label {
             TextRole::Intro => rem(0.8 * 1.7),
             _ => size * 1.5,
         };
-        let mut style = TextStyle::new();
-        if matches!(role, TextRole::Mono) {
-            style.set_font_families(crate::ui::MONO_FAMILIES);
-        } else {
-            style.set_font_families(crate::ui::FONT_FAMILIES);
-        }
-        style
-            .set_locale("zh-CN")
-            .set_font_size(size)
-            .set_subpixel(true)
-            .set_font_hinting(skia_safe::FontHinting::Slight)
-            .set_font_style(FontStyle::new(weight.into(), Width::NORMAL, Slant::Upright))
-            .set_height(line / size)
-            .set_height_override(true)
-            .set_half_leading(true)
-            .set_color(color);
-        let tracking = match role {
-            TextRole::Title => -0.015,
-            TextRole::Tracked => 0.02,
-            _ => 0.0,
-        };
-        style.set_letter_spacing(tracking * size);
-        let mut ps = ParagraphStyle::new();
-        ps.set_text_style(&style)
-            .set_text_align(align)
-            .set_letter_spacing_by_css_spec(true)
-            .set_apply_rounding_hack(false);
-        if !matches!(
-            role,
-            TextRole::Wrap | TextRole::Hint | TextRole::Intro | TextRole::InlineMessage
-        ) {
-            ps.set_max_lines(1).set_ellipsis("…");
-        }
-        let mut builder = ParagraphBuilder::new(&ps, ui.fonts.clone());
-        let mut paragraph = builder.add_text(text).build();
-        let w = w.max(1.0);
-        paragraph.layout(w);
+        let w = w.max(1.);
+        let paragraph =
+            ui.scene
+                .settings_text
+                .layout(text, w, &(size, weight, color, align, role), || {
+                    let mut style = TextStyle::new();
+                    if matches!(role, TextRole::Mono) {
+                        style.set_font_families(crate::ui::MONO_FAMILIES);
+                    } else {
+                        style.set_font_families(crate::ui::FONT_FAMILIES);
+                    }
+                    style
+                        .set_locale("zh-CN")
+                        .set_font_size(size)
+                        .set_subpixel(true)
+                        .set_font_hinting(skia_safe::FontHinting::Slight)
+                        .set_font_style(FontStyle::new(
+                            weight.into(),
+                            Width::NORMAL,
+                            Slant::Upright,
+                        ))
+                        .set_height(line / size)
+                        .set_height_override(true)
+                        .set_half_leading(true)
+                        .set_color(color);
+                    let tracking = match role {
+                        TextRole::Title => -0.015,
+                        TextRole::Tracked => 0.02,
+                        _ => 0.0,
+                    };
+                    style.set_letter_spacing(tracking * size);
+                    let mut ps = ParagraphStyle::new();
+                    ps.set_text_style(&style)
+                        .set_text_align(align)
+                        .set_letter_spacing_by_css_spec(true)
+                        .set_apply_rounding_hack(false);
+                    if !matches!(
+                        role,
+                        TextRole::Wrap | TextRole::Hint | TextRole::Intro | TextRole::InlineMessage
+                    ) {
+                        ps.set_max_lines(1).set_ellipsis("…");
+                    }
+                    let mut builder = ParagraphBuilder::new(&ps, ui.fonts.clone());
+                    builder.add_text(text).build()
+                });
         let h = if text.is_empty() {
             0.0
         } else {

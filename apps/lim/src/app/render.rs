@@ -2,7 +2,7 @@
 //! Native widgets attach to its persistent content, chrome and overlay nodes.
 use super::*;
 use crate::{
-    chrome, controls,
+    chrome,
     scene::{crop, fill},
     script::Layout,
     social_ui,
@@ -30,6 +30,7 @@ impl Animation {
     }
 }
 fn draw_poster(canvas: &sk::Canvas, img: &sk::Image, motion: &crate::script::Motion) {
+    let _scope = lim_ui_core::profile::scope("Cover");
     if let Some([x, y, cw, ch]) = motion.rect
         && let Some([ix, iy, iw, ih]) = motion.image
     {
@@ -59,6 +60,7 @@ fn screen(
     #[cfg(target_os = "android")] dpr: f32,
     #[cfg(target_os = "android")] audible: bool,
 ) -> Option<[f32; 4]> {
+    let _scope = lim_ui_core::profile::scope("Body");
     let Layout { x, y, w, h, .. } = *layout;
     if layout.view == "watch" {
         return crate::watch::render(ui, page, x, y, w, h, playing).1;
@@ -144,7 +146,11 @@ fn modal(ui: &mut Ui<'_>, dialog: &Modal, unread: u64, popup: &mut popup::Popup)
     if dialog_window {
         popup.scrim(ui, p.scrim);
     }
-    popup.group(ui, dialog_window);
+    let origin = match dialog {
+        Modal::Menu(_, point) => *point,
+        _ => (w - 28., 24.),
+    };
+    popup.group(ui, dialog_window, origin);
     match dialog {
         Modal::More => chrome::render_more(ui, unread),
         Modal::Menu(items, mouse) => crate::menu_ui::render(ui, items, *mouse),
@@ -219,6 +225,7 @@ impl NativeDraw for Stage {
     }
 }
 fn stage_picture(app: &App, w: f32, h: f32, radius: f32) -> Result<sk::Picture> {
+    let _scope = lim_ui_core::profile::scope("Playback");
     let mut recorder = sk::PictureRecorder::new();
     let c = recorder.begin_recording(Rect::from_wh(w, h), false);
     c.save();
@@ -330,8 +337,11 @@ fn stage_picture(app: &App, w: f32, h: f32, radius: f32) -> Result<sk::Picture> 
 }
 
 impl App {
-    pub(super) fn freeze_page(&mut self, popping: bool) {
-        self.popping = popping;
+    pub(super) fn page_viewport(&self) -> Rect {
+        let (top, bottom) = chrome::metrics(self.w, self.h, &self.screen.route, &self.settings);
+        Rect::new(0., top + self.safe[0], self.w, self.h - bottom)
+    }
+    pub(super) fn freeze_page(&mut self) {
         self.outgoing = None;
         if self.scene.layers.is_empty()
             || self.reduced
@@ -341,7 +351,16 @@ impl App {
         {
             return;
         }
-        let (top, bottom) = chrome::metrics(self.w, self.h, &self.screen.route, &self.settings);
+        let (top, mut bottom) = chrome::metrics(self.w, self.h, &self.screen.route, &self.settings);
+        // The mini bar has its own exit layer. Never bake a second, stationary
+        // copy into the leaving page.
+        if self.overlays.mini_visible() {
+            bottom += if self.w <= 750. {
+                57. + self.safe[2]
+            } else {
+                70.
+            };
+        }
         let mut recorder = sk::PictureRecorder::new();
         let c = recorder.begin_recording(Rect::from_wh(self.w, self.h), false);
         c.save();
@@ -352,13 +371,25 @@ impl App {
         );
 
         c.scale((1. / self.dpr, 1. / self.dpr));
-        let result = self.scene.render(c, Palette::new(self.system_dark).bg);
+        // An idle Ganesh pass may already have frozen the exact physical
+        // pixels. Reuse those pixels for every exit frame. A shared cover
+        // consumes its own snapshot (with the old poster removed) earlier.
+        let result = if let Some(mut page) = self.prepared_page.take() {
+            c.draw_image(&page.image_snapshot(), (0., 0.), None);
+            Ok(())
+        } else {
+            self.scene.render(c, Palette::new(self.system_dark).bg)
+        };
         c.restore();
         if result.is_ok() {
             self.outgoing = recorder.finish_recording_as_picture(None)
         }
     }
     pub fn draw(&mut self, canvas: &sk::Canvas) -> Result<()> {
+        let _scope = lim_ui_core::profile::scope("Draw");
+        self.draw_pass(canvas, true)
+    }
+    fn draw_pass(&mut self, canvas: &sk::Canvas, check_bounds: bool) -> Result<()> {
         // Scroll offsets and decoded image/video slots already drive LIM.
         // Reusing the mounted tree also avoids reserializing large DTOs for
         // QuickJS when none of the shell signals have changed.
@@ -415,7 +446,7 @@ impl App {
         };
         let current = backing.unwrap_or(&self.screen);
         let mut route = current.route.clone();
-        let in_stage = self.in_stage();
+        let in_stage = self.stage_matches(current);
         let playing = self.media.playing();
         let dormant = if !playing
             && !self.media.dormant_dismissed
@@ -515,7 +546,11 @@ impl App {
             "settings":{"themeMode":settings["themeMode"],"followSystem":settings["followSystem"]},"systemDark":self.system_dark,"fullscreen":full,"reduced":self.reduced,
             "loading":self.loading||self.appending||self.mutation.is_some(),"coarse":self.coarse,"toast":self.toast.as_ref().map(|t|&t.0)});
         if let Some((_, start)) = &self.previous {
-            state["transition"] = json!({"kind":if self.media.transition.is_some()||self.outgoing.is_none()||drawer{"none"}else{"page"},"elapsedMs":start.elapsed().as_secs_f64()*1000.,"back":self.popping})
+            state["transition"] = json!({"kind":if self.media.transition.is_some()||self.outgoing.is_none()||drawer{"none"}else{"page"},"elapsedMs":start.elapsed().as_secs_f64()*1000.})
+        } else {
+            // Same-view filter edits, reduced motion and interrupted navigation
+            // are final states. Never let the shell start another automatic flight.
+            state["transition"] = json!({"kind":"none","elapsedMs":0})
         }
         let scene = &mut self.scene;
         let layout = scene.script.update(&mut scene.engine, scene.root, &state)?;
@@ -569,7 +604,7 @@ impl App {
                 select_all: editor.all,
                 cursor: editor.cursor,
             };
-            let mut page = std::borrow::Cow::Borrowed(&current.page);
+            let mut page = std::borrow::Cow::Borrowed(current.page.as_ref());
             if layout.view == "watch" {
                 let page = page.to_mut();
                 page.extra["queue"] = self.queue.extra();
@@ -589,7 +624,7 @@ impl App {
                     .map(|item|json!({"name":item["name"],"version":item["version"],"enabled":item["enabled"]})).collect());
             }
             let error = self.error.as_deref().zip(self.retry.clone());
-            let stage = if full {
+            let slot = if full {
                 Some([0., 0., w, h])
             } else if drawer && backing.is_none() {
                 None
@@ -610,8 +645,19 @@ impl App {
                     (playing && !self.player.status.paused && !self.player.status.ended),
                 )
             };
+            let stage = slot.map(|mut r| {
+                if layout.view == "watch" && !full && w <= 750. {
+                    r[3] = (r[3] - 1.).max(0.);
+                }
+                r
+            });
+            self.overlays
+                .sync(in_stage && self.media.visible, mini, self.reduced);
             let mut motion = layout.motion.clone();
             let mut raster = None;
+            let mut fallback = false;
+            let mut live_target = false;
+            let mut live_source = None;
             let mut clock = self.previous.as_ref().map(|(_, at)| *at);
             if let Some(transition) = &self.media.transition {
                 clock = Some(match transition {
@@ -627,16 +673,67 @@ impl App {
                         from,
                         img,
                         reverse,
+                        from_live,
                         start,
                         snapshot,
                     } => {
                         let to = if *reverse {
                             ui.scene.engine.spatial_snapshot(VP)?;
-                            ui.scene.media(key).map(|(rect, _, _)| xywh(rect))
+                            ui.scene
+                                .visible_media(key, Rect::new(0., top, w, h - bottom - mini_h))
+                                .map(|(rect, _, _)| xywh(rect))
                         } else {
-                            stage
+                            slot
                         };
-                        if !mini
+                        fallback = to.is_none();
+                        if *reverse
+                            && let Some(target) = to
+                            && let Some(cache) = &self.return_page
+                            && cache.background == p.bg
+                            && xywh(cache.anchor) == target
+                            && cache.page.ptr_eq(&std::rc::Rc::downgrade(&current.page))
+                            && self.pointer.is_none()
+                            && !current.stale
+                            && !ui.scene.needs_window()
+                        {
+                            let _scope = lim_ui_core::profile::scope("ReturnTexture");
+                            // Keep the complete hit tree, but let the renderer skip
+                            // its pixels. The mini bar, chrome and poster stay live.
+                            ui.scene.engine.set_visual(
+                                parent,
+                                VisualSpec {
+                                    hit: HitMode::PassThroughSelf,
+                                    layer: Some(lim_ui_core::SaveLayerSpec {
+                                        opacity: lim_ui_core::Prop::Slot(ui.scene.occluded),
+                                        ..Default::default()
+                                    }),
+                                    ..Default::default()
+                                },
+                            )?;
+                            ui.parent = ui.scene.layer(layout.body, w, h);
+                            ui.paint(0., 0., w, h, |canvas| {
+                                canvas.clip_rect(
+                                    Rect::new(0., top, w, h - bottom),
+                                    sk::ClipOp::Intersect,
+                                    false,
+                                );
+                                canvas.scale((1. / self.dpr, 1. / self.dpr));
+                                canvas.draw_image(&cache.image, (0., 0.), None);
+                            });
+                        }
+                        live_target = !*reverse
+                            && in_stage
+                            && self.player.status.video_ready
+                            && !self.player.status.paused;
+                        if *from_live && !fallback {
+                            live_source = Some(xywh(*from));
+                        }
+                        if !fallback
+                            && !live_target
+                            && !*from_live
+                            && !mini
+                            && !self.overlays.mini_visible()
+                            && w > 750.
                             && self.modal.is_none()
                             && !drawer
                             && self.toast.is_none()
@@ -654,7 +751,15 @@ impl App {
                                 state["compositeCover"] = true.into()
                             }
                         }
-                        json!({"kind":if *reverse{"cover-out"}else{"cover-in"},"key":key,"back":reverse,"elapsedMs":start.elapsed().as_secs_f64()*1000.,"from":xywh(*from),"to":to,"image":[img.width(),img.height()]})
+                        if fallback {
+                            // Resolve the destination once. If it has scrolled away,
+                            // do not allocate either surface or run a 320 ms timer.
+                            clock = self.previous.as_ref().map(|(_, at)| *at);
+                            json!({"kind":if self.outgoing.is_some(){"page"}else{"none"},"elapsedMs":start.elapsed().as_secs_f64()*1000.})
+                        } else {
+                            json!({"kind":if *reverse{"cover-out"}else{"cover-in"},"key":key,"fromLive":from_live,"toLive":live_target,
+                                "elapsedMs":start.elapsed().as_secs_f64()*1000.,"from":xywh(*from),"to":to,"image":[img.width(),img.height()]})
+                        }
                     }
                 };
                 state["transition"] = event;
@@ -663,6 +768,10 @@ impl App {
                     .script
                     .update(&mut scene.engine, scene.root, &state)?
                     .motion;
+            }
+            if fallback {
+                self.media.transition = None;
+                self.return_page = None;
             }
             if motion.image.is_none() {
                 raster = None;
@@ -685,13 +794,11 @@ impl App {
             }
             self.media.stage = stage;
             self.media.video_node = None;
-            self.media.rect = None;
+            self.media.rect = live_source;
             ui.parent = ui.scene.layer(layout.chrome, w, h);
             if !full {
                 if let Some((from, start)) = &self.previous
-                    && self.media.transition.is_none()
-                    && !matches!(from.name, "detail" | "player")
-                    && !matches!(route.name, "detail" | "player")
+                    && !flat
                 {
                     chrome::render_transition(
                         &mut ui,
@@ -727,7 +834,7 @@ impl App {
                     self.media.rect = Some(rect);
                     // Media3 needs its final underlay dimensions early, but a
                     // static video hole behind a moving cover would flash.
-                    if motion.image.is_none() {
+                    if motion.image.is_none() || live_target {
                         let flying = motion.kind.starts_with("fullscreen-");
                         let bounds = if flying {
                             Rect::from_wh(w, h)
@@ -750,10 +857,10 @@ impl App {
                             },
                         );
                         self.media.video_node = Some(node);
-                        if !flying {
-                            controls::render(
+                        {
+                            self.overlays.controls(
                                 &mut ui,
-                                rect,
+                                if flying { stage.unwrap_or(rect) } else { rect },
                                 &self.player.status,
                                 &self.media.title,
                                 full,
@@ -772,7 +879,7 @@ impl App {
                         duration_ms: item["durationMs"].as_u64().unwrap_or_default(),
                         ..Default::default()
                     };
-                    controls::mini(
+                    self.overlays.mini(
                         &mut ui,
                         rect,
                         &status,
@@ -780,7 +887,7 @@ impl App {
                         s(&item["coverId"]),
                     );
                 } else {
-                    controls::mini(
+                    self.overlays.mini(
                         &mut ui,
                         rect,
                         &self.player.status,
@@ -789,10 +896,29 @@ impl App {
                     )
                 }
             }
+            if !mini {
+                self.overlays.mini_exit(&mut ui);
+            }
             if drawer {
                 ui.route = &self.screen.route;
                 ui.loading = self.loading;
-                social_ui::render(&mut ui, &self.screen.page, 0., 0., w);
+                if self.previous.is_some() {
+                    self.dialog_motion.draw(&mut ui, &self.screen.page, false);
+                } else {
+                    social_ui::render(&mut ui, &self.screen.page, 0., 0., w);
+                }
+            }
+            if let Some(leaving) = &self.leaving_dialog {
+                let route = ui.route;
+                let loading = ui.loading;
+                ui.route = &leaving.route;
+                ui.loading = false;
+                for (&id, &pos) in &leaving.offsets {
+                    ui.offsets.entry(id).or_insert(pos);
+                }
+                self.dialog_motion.draw(&mut ui, &leaving.page, true);
+                ui.route = route;
+                ui.loading = loading;
             }
             if let Some(notice) = &self.notice
                 && self.modal.is_none()
@@ -863,6 +989,13 @@ impl App {
                     ui.scene.order.drain(..idx);
                 }
             }
+            // A filter or deletion can shorten a list while scrolled to its
+            // previous end. Bounds are known only after measuring the rows.
+            // Remount at the clamped offset before presenting the first frame.
+            if check_bounds && self.scene.needs_window() {
+                self.rebuild = true;
+                return self.draw_pass(canvas, false);
+            }
             self.rebuild = false;
             self.scan = true;
         }
@@ -870,9 +1003,42 @@ impl App {
         self.replay(canvas, p, top)
     }
     fn replay(&mut self, canvas: &sk::Canvas, p: Palette, top: f32) -> Result<()> {
+        let _scope = lim_ui_core::profile::scope("Present");
         let (w, h) = (self.w, self.h);
         let full = self.fullscreen() || self.pip;
         self.popup.sample(&mut self.scene.engine)?;
+        let flying = self
+            .animation
+            .as_ref()
+            .filter(|a| a.motion.kind.starts_with("fullscreen-"))
+            .and_then(|a| a.motion.rect);
+        self.overlays.sample(&mut self.scene.engine, flying)?;
+        if let Some((from, start)) = &self.previous {
+            // A clock tick only changes the two small ink layers. The page,
+            // including any scrollers and the editor, stays mounted.
+            let t = chrome::ease(start.elapsed().as_secs_f32() * 1000.);
+            if self.leaving_dialog.is_some() || social_ui::is_drawer(&self.screen.route) {
+                self.dialog_motion.sample(
+                    &mut self.scene.engine,
+                    w,
+                    h,
+                    if self.leaving_dialog.is_some() {
+                        1. - t
+                    } else {
+                        t
+                    },
+                )?;
+            }
+            let [leaving, entering] = self.scene.nav_fade;
+            self.scene.engine.set_slot(leaving, 1. - t)?;
+            self.scene.engine.set_slot(entering, t)?;
+            if w <= 750. {
+                let dy = chrome::bottom_offset(from, &self.screen.route, &self.settings, t);
+                self.scene
+                    .engine
+                    .set_slot(self.scene.bottom_shift, sk::Matrix::translate((0., dy)))?;
+            }
+        }
         if self.scan {
             self.scene.visible_images(&mut self.images, w, h)?;
             self.scan = false;
@@ -929,6 +1095,22 @@ impl App {
         {
             cache.draw(&mut self.scene, canvas, &a.motion)?;
         } else {
+            let focused = self
+                .focus
+                .and_then(|index| self.scene.order.get(index))
+                .and_then(|id| self.scene.actions.get(id));
+            let hover = self
+                .hover
+                .as_ref()
+                .filter(|h| self.scene.actions.contains_key(&h.node))
+                .map(|h| &h.action);
+            let over_scrub = !self.coarse
+                && self.modal.is_none()
+                && [hover, focused]
+                    .into_iter()
+                    .flatten()
+                    .any(|action| matches!(action, Action::Run("player.scrub", _)));
+            self.scene.clock.timeline_hover(over_scrub);
             self.scene
                 .clock
                 .advance(self.player.status.position_ms, &mut self.scene.engine)?;
@@ -944,6 +1126,32 @@ impl App {
             && let Some(Transition::Cover { img, .. }) = &self.media.transition
             && let Some(a) = &self.animation
         {
+            #[cfg(target_os = "android")]
+            if matches!(
+                &self.media.transition,
+                Some(Transition::Cover {
+                    from_live: true,
+                    ..
+                })
+            ) && let Some([x, y, width, height]) = self.media.rect
+                && a.motion.image.is_some()
+                && a.motion.alpha < 1.
+            {
+                // The underlay cannot be captured in a SkPicture. Expose it until
+                // the flying poster has faded in, then leave only the destination.
+                let mut paint = sk::Paint::default();
+                paint
+                    .set_blend_mode(sk::BlendMode::DstOut)
+                    .set_anti_alias(true)
+                    .set_alpha_f(1. - a.motion.alpha);
+                let radius = if w <= 750. { 0. } else { 12. };
+                canvas.draw_round_rect(
+                    Rect::from_xywh(x, y, width, height),
+                    radius,
+                    radius,
+                    &paint,
+                );
+            }
             draw_poster(canvas, img, &a.motion);
         }
         if let Some(id) = self.focus.and_then(|i| self.scene.order.get(i).copied())
@@ -959,7 +1167,7 @@ impl App {
             && t.action != Action::None
         {
             let rect = t.rect;
-            if !matches!(t.action, Action::Run("player.controls", _)) {
+            if !matches!(t.action, Action::Run("player.controls" | "player.scrub", _)) {
                 let mut paint = fill(p.ink);
                 paint.set_alpha(if self.pointer.is_some() { 22 } else { 12 });
                 canvas.draw_round_rect(rect, 10., 10., &paint);

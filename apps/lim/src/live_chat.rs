@@ -216,6 +216,10 @@ pub struct LiveChat {
 }
 
 impl LiveChat {
+    pub fn disconnect(&mut self) {
+        self.active = None;
+    }
+
     /// Poll from App::tick. Replacing the room DTO while changing qualities
     /// retains the active stream. Leaving the room disposes it immediately.
     pub fn poll(&mut self, host: &Host, runtime: &Handle, route: &Route, page: &mut Page) -> bool {

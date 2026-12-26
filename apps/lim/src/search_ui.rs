@@ -546,12 +546,25 @@ fn shadow(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, h: f32, r: f32, dropdown: boo
         (true, true) => &[(8., 12., 112), (1., 1., 71)],
     };
     let outset = if dropdown { 44. } else { 6. };
+    #[cfg(target_os = "android")]
+    let ui_dark = ui.p.dark;
     ui.paint(
         x - outset,
         y - outset,
         w + outset * 2.,
         h + outset * 2.,
         |canvas| {
+            #[cfg(target_os = "android")]
+            if !dropdown
+                && crate::ui::panel_shadow(
+                    canvas,
+                    Rect::from_xywh(outset, outset + 1., w, h),
+                    r,
+                    ui_dark,
+                )
+            {
+                return;
+            }
             let mut paint = Paint::default();
             paint.set_anti_alias(true);
             for &(dy, sigma, alpha) in layers {

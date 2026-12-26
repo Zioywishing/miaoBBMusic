@@ -282,13 +282,11 @@ pub fn render(
         .as_bool()
         .unwrap_or(sw >= ui.w - 1. && sh >= ui.h - 1.);
     let split = full && ui.w >= 960. && sw >= 768.;
-    // Narrow players teleport their controls to the phone viewport. A small
-    // desktop stage still anchors the drawer to its own right edge.
-    let sheet = (full || (sy + sh).ceil() < ui.h)
-        && props["desktopMini"] != true
+    // A narrow embedded stage can need a sheet even on a wide tablet.
+    let sheet = props["desktopMini"] != true
         && props["bottomSheet"]
             .as_bool()
-            .unwrap_or((sw < 600. || !full && sh < 300.) && ui.w <= 600.);
+            .unwrap_or(sw < 600. || !full && sh > 0. && sh < 300.);
     let width = if sheet {
         ui.w
     } else if split {

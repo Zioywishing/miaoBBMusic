@@ -39,7 +39,6 @@ pub struct Layout {
 #[derive(Debug, Clone)]
 pub struct Motion {
     pub kind: String,
-    #[cfg(test)]
     pub back: bool,
     #[cfg(test)]
     pub incoming_dx: f32,
@@ -69,7 +68,6 @@ impl Motion {
         };
         Ok(Self {
             kind: value.get("kind")?,
-            #[cfg(test)]
             back: value.get("back")?,
             #[cfg(test)]
             incoming_dx: value.get("incomingDx")?,
@@ -152,6 +150,7 @@ impl Script {
     }
 
     pub fn update(&mut self, engine: &mut UiEngine, root: NodeId, state: &Value) -> Result<Layout> {
+        let _scope = lim_ui_core::profile::scope("Signals");
         ensure!(
             engine.viewport_root(VIEWPORT)? == root,
             "expected LIM viewport 1 root"

@@ -1,15 +1,59 @@
 use super::*;
+fn changes_page(old: &Route, new: &Route) -> bool {
+    let library = |r: &Route| matches!(r.name, "favorites" | "later");
+    if old.name != new.name {
+        return !(library(old) && library(new));
+    }
+    let (a, b) = (&old.params, &new.params);
+    let plugin_id = |p: &Value| {
+        p["id"]
+            .as_str()
+            .or_else(|| p["pluginId"].as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    match new.name {
+        "detail" => a["videoId"] != b["videoId"],
+        "live" => a["roomId"] != b["roomId"],
+        "space" => a["mid"] != b["mid"],
+        "plugin" => plugin_id(a) != plugin_id(b),
+        "collection" => a["id"] != b["id"] || a["mid"] != b["mid"],
+        "dynamic" => a["dynamicId"] != b["dynamicId"],
+        _ => false,
+    }
+}
 pub(super) struct Screen {
     pub route: Route,
-    pub page: Page,
+    pub page: std::rc::Rc<Page>,
     pub offsets: Offsets,
     pub stale: bool,
 }
 impl Screen {
+    pub fn edit(&mut self) -> &mut Page {
+        std::rc::Rc::make_mut(&mut self.page)
+    }
+
+    fn matches_feed(&self, route: &Route, settings: &Value) -> bool {
+        if self.route.name != "home" || route.name != "home" || self.stale {
+            return false;
+        }
+        let category = route.params["category"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("rcmd");
+        self.page.extra["category"] == category
+            && self.page.extra["showHomeCategories"] == (settings["showHomeCategories"] == true)
+            && self
+                .page
+                .blocks
+                .iter()
+                .any(|b| matches!(b, Block::Grid(cards) if !cards.is_empty()))
+    }
+
     pub fn new(route: Route) -> Self {
         Self {
             route,
-            page: Page::default(),
+            page: Default::default(),
             offsets: Offsets::new(),
             stale: true,
         }
@@ -223,12 +267,13 @@ impl App {
                             .refresh_ms
                             .map(|ms| Instant::now() + Duration::from_millis(ms.max(250)));
                         if append {
-                            append_page(&mut self.screen.page, page);
+                            append_page(self.screen.edit(), page);
                         } else {
                             if name == "login"
                                 && self.screen.page.extra["auth"]["status"] == "waiting"
                                 && page.extra["auth"]["status"] == "authenticated"
                             {
+                                self.scene.clear_text();
                                 crate::tile_menu::changed(&self.host, "auth.logout", &Value::Null);
                                 for old in &mut self.stack {
                                     old.stale = true
@@ -248,7 +293,7 @@ impl App {
                                 self.navigate(r.clone(), false);
                                 return;
                             }
-                            self.screen.page = page;
+                            self.screen.page = page.into();
                             self.screen.stale = false;
                             if matches!(name, "detail" | "player") {
                                 if initial
@@ -287,7 +332,8 @@ impl App {
                             self.screen.page = Page {
                                 blocks: vec![Block::Text(error.clone())],
                                 ..Default::default()
-                            };
+                            }
+                            .into();
                         }
                         self.error = Some(error);
                     }
@@ -298,7 +344,7 @@ impl App {
                 self.extras = None;
                 match result {
                     Ok(extra) => {
-                        catalog::apply_detail_supplement(&mut self.screen.page, extra);
+                        catalog::apply_detail_supplement(self.screen.edit(), extra);
                         if self.in_stage() {
                             self.queue.context(&self.screen.page.extra)
                         }
@@ -366,6 +412,7 @@ impl App {
                 if self.auth["user"]["id"] != v["auth"]["user"]["id"]
                     || self.auth["status"] != v["auth"]["status"]
                 {
+                    self.scene.clear_text();
                     crate::tile_menu::changed(&self.host, "auth.logout", &Value::Null);
                     for old in &mut self.stack {
                         old.stale = true
@@ -445,7 +492,13 @@ impl App {
                             self.notify(msg);
                         }
                         for old in &mut self.stack {
-                            if library_route(old.route.name) || old.route.name == "detail" {
+                            if library_route(old.route.name)
+                                || old.route.name == "detail"
+                                || (old.route.name == "home"
+                                    && (method.starts_with("blocklist.")
+                                        || method.starts_with("auth.")
+                                        || method == "settings.update"))
+                            {
                                 old.stale = true;
                             }
                         }
@@ -467,6 +520,7 @@ impl App {
                                 }
                             }
                             "auth.logout" => {
+                                self.scene.clear_text();
                                 self.stack.clear();
                                 self.auth = Value::Null;
                                 self.unread = 0;
@@ -510,6 +564,26 @@ impl App {
             _ => {}
         }
     }
+    /// One gate for push, replace and pop. A filter change within a page and a
+    /// second navigation during a flight must not record either partly drawn tree.
+    fn begin_change(&mut self, next: &Route) -> bool {
+        let now = Instant::now();
+        let changed = changes_page(&self.screen.route, next);
+        let interrupted = self.previous.is_some()
+            || self.media.transition.is_some()
+            || self
+                .last_leave
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(240));
+        if changed {
+            self.last_leave = Some(now)
+        }
+        self.media.transition = None;
+        self.animation = None;
+        self.previous = None;
+        self.leaving_dialog = None;
+        self.outgoing = None;
+        changed && !self.reduced && !interrupted
+    }
     pub fn navigate(&mut self, mut route: Route, replace: bool) {
         if route.name == "live"
             && route.params["roomId"].is_null()
@@ -535,7 +609,10 @@ impl App {
             }
         }
         if !replace
-            && self.screen.route == route
+            && (self.screen.route == route
+                || (route.params["freshIdx"].is_null()
+                    && route.params["page"].is_null()
+                    && self.screen.matches_feed(&route, &self.settings)))
             && matches!(route.name, "home" | "following" | "search")
         {
             if self.scene.scroll("page", |s| {
@@ -550,11 +627,30 @@ impl App {
             }
             return;
         }
-        self.media.transition = None;
+        let changes_view = self.begin_change(&route);
+        self.return_page = None;
         let mut new = Screen::new(route);
+        // Like Vue's ensureLoaded, switching tabs restores the last successful
+        // bucket. Keep browser-style back entries and share the page until
+        // pagination mutates it. Explicit refreshes always go to NativeHost.
+        if !replace
+            && new.route.name == "home"
+            && new.route.params["freshIdx"].is_null()
+            && new.route.params["page"].is_null()
+            && let Some(saved) = self
+                .stack
+                .iter()
+                .rev()
+                .find(|s| s.matches_feed(&new.route, &self.settings))
+        {
+            new.page = saved.page.clone();
+            new.offsets = saved.offsets.clone();
+            new.route = saved.route.clone();
+            new.stale = false;
+        }
         if new.route.name == "detail" {
             let id = s(&new.route.params["videoId"]);
-            if let Some((rect, img, card)) = self.scene.media(id) {
+            if let Some((rect, img, card)) = self.scene.visible_media(id, self.page_viewport()) {
                 let mut hero = card;
                 hero.action = Action::Play {
                     video_id: id.into(),
@@ -563,10 +659,10 @@ impl App {
                     cover: hero.cover.clone(),
                     start_ms: 0,
                 };
-                new.page.blocks.push(Block::Hero(hero));
-                if !self.reduced
-                    && let Some(img) = img
-                {
+                std::rc::Rc::make_mut(&mut new.page)
+                    .blocks
+                    .push(Block::Hero(hero));
+                if changes_view && let Some(img) = img {
                     let snapshot = self.prepared_page.take().zip(self.retained).map(
                         |(mut page, (palette, _))| {
                             let c = page.canvas();
@@ -575,32 +671,33 @@ impl App {
                             page.image_snapshot()
                         },
                     );
-                    self.media.expand(id.to_owned(), rect, img, false, snapshot)
+                    if self.screen.route.name == "home"
+                        && self.w > 750.
+                        && !replace
+                        && let Some(image) = snapshot.as_ref()
+                        && let Some((p, _)) = self.retained
+                    {
+                        self.return_page = Some(cover::ReturnPage {
+                            page: std::rc::Rc::downgrade(&self.screen.page),
+                            anchor: rect,
+                            image: image.clone(),
+                            background: p.bg,
+                        });
+                    }
+                    self.media
+                        .expand(id.to_owned(), rect, img, false, false, snapshot)
                 }
             }
         }
         if self.in_stage()
             && self.settings["enableMiniPlayer"] == false
+            && !crate::social_ui::is_drawer(&new.route)
             && !matches!(new.route.name, "detail" | "player" | "plugin")
         {
             self.stop_media()
         }
-        let changes_view = self.screen.route.name != new.route.name
-            || match new.route.name {
-                "detail" | "player" => {
-                    self.screen.route.params["videoId"] != new.route.params["videoId"]
-                }
-                "live" => self.screen.route.params["roomId"] != new.route.params["roomId"],
-                "space" => self.screen.route.params["mid"] != new.route.params["mid"],
-                "plugin" => self.screen.route.params["id"] != new.route.params["id"],
-                "dynamic" => self.screen.route.params["dynamicId"] != new.route.params["dynamicId"],
-                _ => false,
-            };
-        if changes_view {
-            self.freeze_page(false)
-        } else {
-            self.outgoing = None;
-            self.media.transition = None
+        if changes_view && !crate::social_ui::is_drawer(&new.route) {
+            self.freeze_page()
         }
         self.screen.offsets = self.scene.offsets();
         let old = std::mem::replace(&mut self.screen, new);
@@ -612,8 +709,14 @@ impl App {
             }
         }
         self.reset_input();
-        self.offsets = Some(Offsets::new());
-        self.load(false);
+        self.offsets = Some(self.screen.offsets.clone());
+        if self.screen.stale {
+            self.load(false);
+        } else {
+            self.cancel_requests();
+            self.retry = None;
+            self.invalidate();
+        }
     }
     pub(super) fn back(&mut self) -> bool {
         #[cfg(target_os = "android")]
@@ -640,28 +743,57 @@ impl App {
         let Some(prev) = self.stack.pop() else {
             return false;
         };
-        self.media.transition = None;
-        if self.in_stage() {
-            let id = s(&self.screen.route.params["videoId"]);
-            if !self.reduced
-                && let Some([x, y, w, h]) = self.media.rect
-                && let Some(img) = self
-                    .media
-                    .poster
-                    .clone()
-                    .or_else(|| self.scene.media(id).and_then(|v| v.1))
-            {
-                self.media
-                    .expand(id.to_owned(), Rect::from_xywh(x, y, w, h), img, true, None)
-            }
-            if self.settings["enableMiniPlayer"] == false {
-                self.stop_media()
-            }
+        let changes_view = self.begin_change(&prev.route);
+        if !changes_view || prev.stale || prev.route.name != "home" {
+            self.return_page = None;
         }
-        self.freeze_page(true);
-        self.previous = Some((self.screen.route.clone(), Instant::now()));
+        let on_stage = self.in_stage();
+        let stop = on_stage && self.settings["enableMiniPlayer"] == false;
+        let live =
+            on_stage && !stop && self.player.status.video_ready && !self.player.status.paused;
+        let id = s(&self.screen.route.params["videoId"]).to_owned();
+        // A detail page can have a poster before autoplay, with autoplay
+        // disabled, or while a different part is playing in the mini bar.
+        let cover = if changes_view
+            && !id.is_empty()
+            && matches!(self.screen.route.name, "detail" | "player")
+        {
+            let hero = self.scene.visible_media(&id, self.page_viewport());
+            let poster = hero
+                .as_ref()
+                .and_then(|x| x.1.clone())
+                .or_else(|| on_stage.then(|| self.media.poster.clone()).flatten());
+            hero.map(|x| x.0)
+                .or_else(|| {
+                    self.media
+                        .stage
+                        .map(|[x, y, w, h]| Rect::from_xywh(x, y, w, h))
+                })
+                .zip(poster)
+        } else {
+            None
+        };
+        let closing_dialog = changes_view && crate::social_ui::is_drawer(&self.screen.route);
+        if changes_view {
+            if !closing_dialog {
+                self.freeze_page();
+            }
+            self.previous = Some((self.screen.route.clone(), Instant::now()));
+        }
+        if stop {
+            self.stop_media()
+        }
+        if let Some((rect, img)) = cover {
+            self.media.expand(id, rect, img, true, live, None);
+        } else {
+            self.return_page = None;
+        }
         self.cancel_requests();
-        self.screen = prev;
+        let mut old = std::mem::replace(&mut self.screen, prev);
+        if closing_dialog {
+            old.offsets = self.scene.offsets();
+            self.leaving_dialog = Some(old);
+        }
         self.offsets = Some(self.screen.offsets.clone());
         self.reset_input();
         self.invalidate();

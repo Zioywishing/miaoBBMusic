@@ -113,10 +113,12 @@ pub extern "system" fn Java_com_miaobili_lim_LimGpu_nativeDetach(
         release(current != 0);
         super::APP.with_borrow_mut(|slot| {
             if let Some(app) = slot {
+                app.return_page = None;
                 app.animation = None;
                 app.media.transition = None;
                 app.outgoing = None;
                 app.previous = None;
+                app.leaving_dialog = None;
                 app.invalidate();
             }
         });
@@ -187,6 +189,7 @@ pub(super) fn draw(render: impl FnOnce(&Canvas) -> Result<()>) -> Result<bool> {
         };
         ensure!(renderer.current(), "EGL context changed");
         render(renderer.surface.canvas())?;
+        let _scope = lim_ui_core::profile::scope("GpuSubmit");
         renderer
             .context
             .flush_and_submit_surface(&mut renderer.surface, gpu::SyncCpu::No)

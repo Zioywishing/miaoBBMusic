@@ -311,8 +311,10 @@ impl Strip {
     }
 }
 
+pub(crate) type LibraryStyle = (f32, f32, Weight, Color, Option<usize>, bool);
+
 struct Paragraph {
-    layout: SkParagraph,
+    layout: std::rc::Rc<SkParagraph>,
     height: f32,
 }
 
@@ -341,30 +343,36 @@ fn paragraph(
     lines: Option<usize>,
     center: bool,
 ) -> Paragraph {
-    let mut run = TextStyle::new();
-    run.set_font_families(crate::ui::FONT_FAMILIES)
-        .set_locale("zh-CN")
-        .set_font_size(size)
-        .set_color(color)
-        .set_font_style(FontStyle::new(weight, Width::NORMAL, Slant::Upright))
-        .set_height(leading)
-        .set_height_override(true)
-        .set_half_leading(true);
-    let mut style = ParagraphStyle::new();
-    style
-        .set_text_style(&run)
-        .set_max_lines(lines)
-        .set_apply_rounding_hack(false);
-    if lines.is_some() {
-        style.set_ellipsis("…");
-    }
-    if center {
-        style.set_text_align(TextAlign::Center);
-    }
-    let mut builder = ParagraphBuilder::new(&style, ui.fonts.clone());
-    builder.add_text(text);
-    let mut p = builder.build();
-    p.layout(width.max(1.));
+    let _scope = lim_ui_core::profile::scope("LibraryText");
+    let p = ui.scene.library_text.layout(
+        text,
+        width.max(1.),
+        &(size, leading, weight, color, lines, center),
+        || {
+            let mut run = TextStyle::new();
+            run.set_font_families(crate::ui::FONT_FAMILIES)
+                .set_locale("zh-CN")
+                .set_font_size(size)
+                .set_color(color)
+                .set_font_style(FontStyle::new(weight, Width::NORMAL, Slant::Upright))
+                .set_height(leading)
+                .set_height_override(true)
+                .set_half_leading(true);
+            let mut style = ParagraphStyle::new();
+            style
+                .set_text_style(&run)
+                .set_max_lines(lines)
+                .set_apply_rounding_hack(false);
+            if lines.is_some() {
+                style.set_ellipsis("…");
+            }
+            if center {
+                style.set_text_align(TextAlign::Center);
+            }
+            let mut builder = ParagraphBuilder::new(&style, ui.fonts.clone());
+            builder.add_text(text).build()
+        },
+    );
     let count = p.line_number().min(lines.unwrap_or(usize::MAX));
     Paragraph {
         layout: p,
@@ -390,6 +398,10 @@ fn shadow(ui: &mut Ui<'_>, b: Strip, h: f32, r: f32) {
     let dark = ui.p.dark;
     ui.paint(b.x - 5., b.y - 4., b.w + 10., h + 10., |canvas| {
         let rect = Rect::from_xywh(5., 5., b.w, h);
+        #[cfg(target_os = "android")]
+        if crate::ui::panel_shadow(canvas, rect, r, dark) {
+            return;
+        }
         let mut paint = Paint::default();
         paint.set_anti_alias(true);
         let mut layer = |sigma, color| {
@@ -1221,6 +1233,7 @@ fn video_tile(
     source: Source,
     today: chrono::NaiveDate,
 ) -> f32 {
+    let _scope = lim_ui_core::profile::scope("LibraryTile");
     let mobile = ui.w <= 600.;
     let touch = touch_controls(ui);
     let invalid = v.invalid(source);
@@ -1231,6 +1244,9 @@ fn video_tile(
         b.w
     };
     let ch = dp(cw * VIDEO_RATIO);
+    // Include the largest caption (two lines, author, progress, wrapped date).
+    // Keep measuring every row so the scroll range and hit geometry are exact.
+    let mounted = ui.visible_band(b.y, ch + 140.);
     let item = v.item;
     let ms = n(&item["durationMs"]);
     let pos = n(&item["positionMs"]).max(n(&item["progressMs"]));
@@ -1239,34 +1255,36 @@ fn video_tile(
         || s(&item["business"]).starts_with("article")
         || video_id(item).starts_with("cv");
     let watched = item["watched"] == true || item["finished"] == true;
-    let progress = if article || live || invalid {
-        0.
-    } else if watched {
-        100.
-    } else if let Some(p) = item["progressPercent"].as_f64() {
-        p.round() as f32
-    } else if ms > 0 {
-        ((pos as f64 / ms as f64) * 100.).round() as f32
-    } else {
-        0.
-    };
-    let hide_zero =
-        source == Source::Later || (source == Source::History && ui.route.params["tab"] == "cloud");
-    let badge = if article || live || (ms == 0 && hide_zero) {
-        String::new()
-    } else if source == Source::Local {
-        format!("{}:{:02}", ms / 60_000, ms / 1000 % 60)
-    } else {
-        duration(ms)
-    };
-    video_cover(
-        ui,
-        b.at(0., 0., cw),
-        v,
-        source,
-        progress.clamp(0., 100.) / 100.,
-        &badge,
-    );
+    if mounted {
+        let progress = if article || live || invalid {
+            0.
+        } else if watched {
+            100.
+        } else if let Some(p) = item["progressPercent"].as_f64() {
+            p.round() as f32
+        } else if ms > 0 {
+            ((pos as f64 / ms as f64) * 100.).round() as f32
+        } else {
+            0.
+        };
+        let hide_zero = source == Source::Later
+            || (source == Source::History && ui.route.params["tab"] == "cloud");
+        let badge = if article || live || (ms == 0 && hide_zero) {
+            String::new()
+        } else if source == Source::Local {
+            format!("{}:{:02}", ms / 60_000, ms / 1000 % 60)
+        } else {
+            duration(ms)
+        };
+        video_cover(
+            ui,
+            b.at(0., 0., cw),
+            v,
+            source,
+            progress.clamp(0., 100.) / 100.,
+            &badge,
+        );
+    }
     let dx = if !mobile {
         0.
     } else if small {
@@ -1280,11 +1298,6 @@ fn video_tile(
         ch + if invalid { dp(9.6) } else { 10. }
     };
     let caption = b.at(dx, dy, b.w - dx);
-    let menu = if invalid {
-        action(v.row.buttons, "移除")
-    } else {
-        video_menu(v, source)
-    };
     let button_side = if invalid {
         match (mobile, source) {
             (true, Source::Later) => 42.4,
@@ -1307,42 +1320,76 @@ fn video_tile(
         (-4., -4.)
     };
     let (mr, mt) = (dp(mr), dp(mt));
-    let has_menu = !matches!(menu, Action::None);
-    let title_w = caption.w - if has_menu { button_side + mr + 4. } else { 0. };
-    let title = paragraph(
-        ui,
-        if invalid && v.row.title.is_empty() {
-            "已失效视频"
-        } else {
-            v.row.title
-        },
-        title_w,
-        if mobile && !invalid { 13.44 } else { 14. },
-        if mobile && !invalid { 1.42 } else { 1.45 },
-        Weight::MEDIUM,
-        if invalid {
-            if source == Source::Later {
-                ui.p.muted
-            } else {
-                ui.p.secondary
-            }
-        } else {
-            ui.p.ink
-        },
-        Some(if invalid && source == Source::Cloud {
-            1
-        } else {
-            2
-        }),
-        false,
-    );
-    caption.draw(ui, &title);
-    let head = if !has_menu {
-        title.height()
-    } else if invalid {
-        title.height().max(button_side + mt)
+    let has_menu = if invalid {
+        button(v.row.buttons, "移除").is_some_and(|btn| btn.action != Action::None)
     } else {
-        title.height().max(26.)
+        !v.row.buttons.is_empty() || v.row.route().is_some_and(|r| r.name == "detail")
+    };
+    let title_w = caption.w - if has_menu { button_side + mr + 4. } else { 0. };
+    let layout = || {
+        paragraph(
+            ui,
+            if invalid && v.row.title.is_empty() {
+                "已失效视频"
+            } else {
+                v.row.title
+            },
+            title_w,
+            if mobile && !invalid { 13.44 } else { 14. },
+            if mobile && !invalid { 1.42 } else { 1.45 },
+            Weight::MEDIUM,
+            if invalid {
+                if source == Source::Later {
+                    ui.p.muted
+                } else {
+                    ui.p.secondary
+                }
+            } else {
+                ui.p.ink
+            },
+            Some(if invalid && source == Source::Cloud {
+                1
+            } else {
+                2
+            }),
+            false,
+        )
+    };
+
+    let title_height = if mounted {
+        let title = layout();
+        caption.draw(ui, &title);
+        title.height()
+    } else {
+        // Only numerical measurements, never an item's action or image.
+        // The font, line limit and empty-title fallback all depend on this key.
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        thread_local! {
+            static HEIGHTS: std::cell::RefCell<HashMap<u64, f32>> = std::cell::RefCell::default();
+        }
+        let mut hasher = DefaultHasher::new();
+        (
+            v.row.title,
+            title_w.to_bits(),
+            mobile,
+            invalid,
+            source == Source::Cloud,
+        )
+            .hash(&mut hasher);
+        let key = hasher.finish();
+        HEIGHTS.with_borrow_mut(|heights| {
+            if heights.len() >= 4096 {
+                heights.clear();
+            }
+            *heights.entry(key).or_insert_with(|| layout().height())
+        })
+    };
+    let head = if !has_menu {
+        title_height
+    } else if invalid {
+        title_height.max(button_side + mt)
+    } else {
+        title_height.max(26.)
     };
     let mut bottom = dy + head;
     let mut author = v.author().to_owned();
@@ -1371,69 +1418,71 @@ fn video_tile(
     if live || !author.is_empty() || !stat.is_empty() {
         let font = if mobile || invalid { 12. } else { 13. };
         let lh = dp(font * if invalid { 1.5 } else { 1.4 });
-        let meta = caption.down(head + 4.);
-        let dot = ui.measure("·", font, false) + 2. * dp(5.6);
-        let sep = if !author.is_empty() && (live || !stat.is_empty()) {
-            dot
-        } else {
-            0.
-        };
-        let mut ax = 0.;
-        if live {
-            let on = item["liveStatus"] == 1;
-            meta.at(0., (lh - 6.) * 0.5, 6.).fill(
-                ui,
-                6.,
-                3.,
-                if on { live_color(ui) } else { ui.p.strong },
-            );
-            let status = if on { "直播中" } else { "未开播" };
-            ax = 10.8 + ui.measure(status, font, false);
-            meta.at(10.8, 0., ax - 10.8).label(
-                ui,
-                status,
-                lh,
-                font,
-                false,
-                if on { ui.p.ink } else { ui.p.muted },
-            );
-            if sep > 0. {
-                meta.at(ax, 0., sep)
-                    .label(ui, "·", lh, font, false, ui.p.tertiary);
-                ax += sep;
-            }
-        }
-        let stat_w = if stat.is_empty() {
-            0.
-        } else {
-            ui.measure(&stat, font, false)
-        };
-        let aw = ui
-            .measure(&author, font, false)
-            .min((meta.w - ax - stat_w - if live { 0. } else { sep }).max(0.));
-        if !author.is_empty() {
-            let name = meta.at(ax, 0., aw + 0.5);
-            name.line(ui, &author, lh, font, false, ui.p.muted);
-            if !live
-                && !invalid
-                && n(&item["authorId"]) > 0
-                && item["business"] != "pgc"
-                && source != Source::Local
-            {
-                author_hit = Some((
-                    name,
+        if mounted {
+            let meta = caption.down(head + 4.);
+            let dot = ui.measure("·", font, false) + 2. * dp(5.6);
+            let sep = if !author.is_empty() && (live || !stat.is_empty()) {
+                dot
+            } else {
+                0.
+            };
+            let mut ax = 0.;
+            if live {
+                let on = item["liveStatus"] == 1;
+                meta.at(0., (lh - 6.) * 0.5, 6.).fill(
+                    ui,
+                    6.,
+                    3.,
+                    if on { live_color(ui) } else { ui.p.strong },
+                );
+                let status = if on { "直播中" } else { "未开播" };
+                ax = 10.8 + ui.measure(status, font, false);
+                meta.at(10.8, 0., ax - 10.8).label(
+                    ui,
+                    status,
                     lh,
-                    Action::Go(Route::new("space", json!({"mid":item["authorId"]}))),
-                ));
+                    font,
+                    false,
+                    if on { ui.p.ink } else { ui.p.muted },
+                );
+                if sep > 0. {
+                    meta.at(ax, 0., sep)
+                        .label(ui, "·", lh, font, false, ui.p.tertiary);
+                    ax += sep;
+                }
             }
-        }
-        if !stat.is_empty() {
-            if sep > 0. {
-                meta.at(aw, 0., sep)
-                    .label(ui, "·", lh, font, false, ui.p.tertiary);
+            let stat_w = if stat.is_empty() {
+                0.
+            } else {
+                ui.measure(&stat, font, false)
+            };
+            let aw = ui
+                .measure(&author, font, false)
+                .min((meta.w - ax - stat_w - if live { 0. } else { sep }).max(0.));
+            if !author.is_empty() {
+                let name = meta.at(ax, 0., aw + 0.5);
+                name.line(ui, &author, lh, font, false, ui.p.muted);
+                if !live
+                    && !invalid
+                    && n(&item["authorId"]) > 0
+                    && item["business"] != "pgc"
+                    && source != Source::Local
+                {
+                    author_hit = Some((
+                        name,
+                        lh,
+                        Action::Go(Route::new("space", json!({"mid":item["authorId"]}))),
+                    ));
+                }
             }
-            meta.at(aw + sep, 0., meta.w - aw - sep)
-                .line(ui, &stat, lh, font, false, ui.p.muted);
+            if !stat.is_empty() {
+                if sep > 0. {
+                    meta.at(aw, 0., sep)
+                        .label(ui, "·", lh, font, false, ui.p.tertiary);
+                }
+                meta.at(aw + sep, 0., meta.w - aw - sep)
+                    .line(ui, &stat, lh, font, false, ui.p.muted);
+            }
         }
         bottom += 4. + lh;
     }
@@ -1465,7 +1514,7 @@ fn video_tile(
         });
         let mut meta = caption.down(bottom - dy + 4.);
         let pw = ui.measure(&position, 12., false);
-        if pw > 0. {
+        if mounted && pw > 0. {
             meta.line(ui, &position, 18., 12., false, ui.p.muted);
         }
         if !time.is_empty() {
@@ -1475,22 +1524,29 @@ fn video_tile(
                 0.
             };
             if offset > 0. {
-                meta.at(pw, 0., offset - pw)
-                    .label(ui, "·", 18., 12., false, ui.p.muted);
+                if mounted {
+                    meta.at(pw, 0., offset - pw)
+                        .label(ui, "·", 18., 12., false, ui.p.muted);
+                }
                 if offset + ui.measure(&time, 12., false) > meta.w {
                     meta = meta.down(dp(23.6));
                     bottom += dp(23.6);
                     offset = 0.;
                 }
             }
-            meta.at(offset, 0., meta.w - offset)
-                .line(ui, &time, 18., 12., false, ui.p.muted);
+            if mounted {
+                meta.at(offset, 0., meta.w - offset)
+                    .line(ui, &time, 18., 12., false, ui.p.muted);
+            }
         }
         if !position.is_empty() || !time.is_empty() {
             bottom += 22.;
         }
     }
     let h = ch.max(bottom);
+    if !mounted {
+        return h;
+    }
     if !invalid {
         b.hit(ui, h, v.row.open.clone());
     }
@@ -1498,6 +1554,11 @@ fn video_tile(
         name.hit(ui, lh, a);
     }
     if has_menu {
+        let menu = if invalid {
+            action(v.row.buttons, "移除")
+        } else {
+            video_menu(v, source)
+        };
         let target = caption.at(caption.w - button_side - mr, mt, button_side);
         let extra = if touch || invalid { 0. } else { 5. };
         let hit = target.inset(-extra, -extra);

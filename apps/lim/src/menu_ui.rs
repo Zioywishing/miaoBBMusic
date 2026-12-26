@@ -426,28 +426,7 @@ fn frame(ui: &mut Ui<'_>, r: Rect) {
     let (x, y, w, h) = (r.left, r.top, r.width(), r.height());
     let dark = ui.p.dark;
     // --shadow-md, including the separate contact shadow in each theme.
-    ui.paint(x - 36., y - 28., w + 72., h + 72., |canvas| {
-        let mut paint = Paint::default();
-        paint.set_anti_alias(true);
-        let mut shadow = |dy: f32, sigma, alpha| {
-            let base = if dark {
-                Color::BLACK
-            } else {
-                Color::from_rgb(15, 23, 42)
-            };
-            paint
-                .set_color(base.with_a(alpha))
-                .set_mask_filter(MaskFilter::blur(BlurStyle::Normal, sigma, None));
-            canvas.draw_round_rect(Rect::from_xywh(36., 28. + dy, w, h), 12., 12., &paint);
-        };
-        if dark {
-            shadow(8., 12., 112);
-            shadow(1., 1., 71);
-        } else {
-            shadow(8., 12., 20);
-            shadow(2., 3., 10);
-        }
-    });
+    crate::controls::theme_shadow(ui, [x, y, w, h], 12., false);
     ui.rect(
         x,
         y,

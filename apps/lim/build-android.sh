@@ -44,6 +44,11 @@ if [[ "${LIM_OPTIMIZED:-0}" == 1 && "$profile" != release ]]; then
     profile=release
 fi
 
+if [[ "${LIM_PROFILE:-0}" == 1 ]]; then
+    [[ "$variant" != release ]] || { echo "Profiling is for debuggable variants only" >&2; exit 2; }
+    options+=(--features profiling)
+fi
+
 gradle="${GRADLE:-}"
 if [[ -z "$gradle" ]]; then
     for bin in "${GRADLE_USER_HOME:-$HOME/.gradle}"/wrapper/dists/gradle-9.1.0-{all,bin}/*/gradle-9.1.0/bin/gradle; do

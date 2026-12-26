@@ -2,6 +2,7 @@
 //! so the inset calculation and the trigger's anchor must agree across passes.
 use crate::model::{Action, Route};
 use crate::ui::Ui;
+use lim_ui_core::{HitMode, Prop, SaveLayerSpec, Slot, VisualSpec};
 use serde_json::{Value, json};
 use skia_safe::{
     BlurStyle, Canvas, Color, FontStyle, MaskFilter, Paint, PaintStyle, Rect, TileMode,
@@ -313,6 +314,13 @@ impl Motion<'_> {
     fn active(self, name: &str) -> f32 {
         self.amount(|route| section(route) == name)
     }
+
+    fn fade(self, ui: &Ui<'_>, selected: impl Fn(&Route) -> bool) -> Option<Slot<f32>> {
+        if self.t >= 1. || selected(self.from) == selected(self.to) {
+            return None;
+        }
+        Some(ui.scene.nav_fade[usize::from(selected(self.to))])
+    }
 }
 
 // packages/ui/src/tokens.css: 160ms cubic-bezier(.2,.8,.2,1).
@@ -360,6 +368,7 @@ pub fn render_transition(
     from: &Route,
     elapsed_ms: f32,
 ) {
+    let _scope = lim_ui_core::profile::scope("Chrome");
     if ui.settings["immersive"] == true {
         return;
     }
@@ -419,6 +428,7 @@ struct Label {
 // The two marks use 650 with -.025em tracking. The nav needs 500/600, and
 // the counter uses tabular figures. Shape each run once for layout and paint.
 fn line(ui: &Ui<'_>, text: &str, size: f32, weight: i32, color: Color, width: f32) -> Label {
+    let _scope = lim_ui_core::profile::scope("ChromeText");
     let leading = if size == TAB_FONT {
         1.15
     } else if weight == 650 && size == 15.2 {
@@ -563,6 +573,32 @@ impl NavStyle {
     }
 }
 
+// The inactive face stays underneath. Only the selected face (including
+// shadow and ink) changes opacity. Keep its layer small and non-interactive.
+fn fading_face(
+    ui: &mut Ui<'_>,
+    rect: Rect,
+    slot: Slot<f32>,
+    paint: impl FnOnce(&mut Ui<'_>, Rect),
+) {
+    let parent = ui.parent;
+    let pad = 6.;
+    ui.parent = ui.scene.add(
+        parent,
+        rect.with_outset((pad, pad)),
+        VisualSpec {
+            hit: HitMode::IgnoreSubtree,
+            layer: Some(SaveLayerSpec {
+                opacity: Prop::Slot(slot),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    paint(ui, Rect::from_xywh(pad, pad, rect.width(), rect.height()));
+    ui.parent = parent;
+}
+
 fn top_nav(ui: &mut Ui<'_>, start: f32, end: f32, bar: f32, motion: Motion<'_>) {
     let style = NavStyle::new(ui.w);
     let active = section(ui.route);
@@ -571,11 +607,18 @@ fn top_nav(ui: &mut Ui<'_>, start: f32, end: f32, bar: f32, motion: Motion<'_>) 
     let mut cursor = style.inset;
     for (name, label) in tabs(ui.settings).chain(extras) {
         let label = if name == "downloads" { "缓存" } else { label };
-        let amount = motion.active(name);
+        let fade = motion.fade(ui, |route| section(route) == name);
+        let amount = if fade.is_some() {
+            1.
+        } else {
+            motion.active(name)
+        };
         let weight = if active == name { 600 } else { 500 };
+        let inactive =
+            fade.map(|slot| (slot, line(ui, label, style.font, weight, muted(ui), ui.w)));
         let label = line(ui, label, style.font, weight, nav_color(ui, amount), ui.w);
         let width = (label.width + 2.0 * style.padding).max(style.min_width);
-        links.push((name, label, cursor, width, amount));
+        links.push((name, label, cursor, width, amount, inactive));
         cursor += width + style.gap;
     }
     let content = cursor - style.gap + style.inset;
@@ -595,19 +638,29 @@ fn top_nav(ui: &mut Ui<'_>, start: f32, end: f32, bar: f32, motion: Motion<'_>) 
     ui.rect(x, y, width, height, radius, bg);
 
     let draw = |ui: &mut Ui<'_>, dx: f32, dy: f32| {
-        for &(name, ref label, offset, w, amount) in &links {
+        for &(name, ref label, offset, w, amount, ref inactive) in &links {
             let left = dx + offset;
             let top = dy + style.inset;
-            if amount > 0.0 {
-                if ui.p.dark {
-                    ui.rect(left, top, w, 32.0, 16.0, opacity(ui.p.soft, amount));
-                    ui.border(left, top, w, 32.0, 16.0, opacity(ui.p.line, amount));
-                } else {
-                    shadow(ui, Rect::from_xywh(left, top, w, 32.0), 16.0, false, amount);
-                    ui.rect(left, top, w, 32.0, 16.0, opacity(ui.p.surface, amount));
+            let paint = |ui: &mut Ui<'_>, face: Rect| {
+                let (left, top) = (face.left, face.top);
+                if amount > 0.0 {
+                    if ui.p.dark {
+                        ui.rect(left, top, w, 32.0, 16.0, opacity(ui.p.soft, amount));
+                        ui.border(left, top, w, 32.0, 16.0, opacity(ui.p.line, amount));
+                    } else {
+                        shadow(ui, Rect::from_xywh(left, top, w, 32.0), 16.0, false, amount);
+                        ui.rect(left, top, w, 32.0, 16.0, opacity(ui.p.surface, amount));
+                    }
                 }
+                paint_line(ui, label, left + (w - label.width) / 2.0, top + 16.0);
+            };
+            let bounds = Rect::from_xywh(left, top, w, 32.);
+            if let Some((slot, plain)) = inactive {
+                paint_line(ui, plain, left + (w - plain.width) / 2., top + 16.);
+                fading_face(ui, bounds, *slot, paint);
+            } else {
+                paint(ui, bounds);
             }
-            paint_line(ui, label, left + (w - label.width) / 2.0, top + 16.0);
             ui.hit(left, top, w, 32.0, go(name));
         }
     };
@@ -708,45 +761,62 @@ fn shadow(ui: &mut Ui<'_>, bounds: Rect, radius: f32, menu: bool, amount: f32) {
 
 fn utilities(ui: &mut Ui<'_>, shell: Shell, has_player: bool, unread: u64, motion: Motion<'_>) {
     let target = auth_target(ui.auth);
-    let own_page = motion.amount(|route| {
+    let own_page = |route: &Route| {
         target.name == section(route)
             && (target.name != "space" || id(&target.params["mid"]) == id(&route.params["mid"]))
-    });
+    };
     let auth = shell.utility(1);
-    let color = icon_button(ui, auth, own_page);
-    if ui.auth["status"] == "authenticated" {
+    let signed = ui.auth["status"] == "authenticated";
+    utility_face(
+        ui,
+        auth,
+        motion,
+        own_page,
+        if signed { None } else { Some("login") },
+    );
+    if signed {
         avatar(ui, auth.center_x(), auth.center_y());
-    } else {
-        utility_icon(ui, auth, "login", color);
     }
     hit(ui, auth, Action::Go(target));
 
     let settings = shell.utility(0);
-    let color = icon_button(ui, settings, motion.active("settings"));
-    utility_icon(ui, settings, "settings", color);
+    utility_face(
+        ui,
+        settings,
+        motion,
+        |r| section(r) == "settings",
+        Some("settings"),
+    );
     hit(ui, settings, go("settings"));
 
     if let Some(name) = shell.extra {
         let button = shell.utility(2);
-        let selected = if name == "more" {
-            motion.amount(|route| {
-                ui.settings["moreMenuOpen"] == true
-                    || matches!(
+        let open = ui.settings["moreMenuOpen"] == true;
+        utility_face(
+            ui,
+            button,
+            motion,
+            |route| {
+                if name == "more" {
+                    open || matches!(
                         section(route),
                         "ranking" | "live" | "live-room" | "downloads" | "messages"
                     )
-            })
-        } else {
-            motion.active(name)
-        };
-        let color = icon_button(ui, button, selected);
-        if name == "more" {
-            layout_grid(ui, button, color);
-            hit(ui, button, Action::Run("ui.more", json!(null)));
-        } else {
-            utility_icon(ui, button, name, color);
-            hit(ui, button, go(name));
-        }
+                } else {
+                    section(route) == name
+                }
+            },
+            Some(name),
+        );
+        hit(
+            ui,
+            button,
+            if name == "more" {
+                Action::Run("ui.more", json!(null))
+            } else {
+                go(name)
+            },
+        );
         if matches!(name, "more" | "messages")
             && ui.settings["showMessagesNav"] == true
             && unread > 0
@@ -759,9 +829,31 @@ fn utilities(ui: &mut Ui<'_>, shell: Shell, has_player: bool, unread: u64, motio
     }
     if has_player {
         let button = shell.utility(2 + usize::from(shell.extra.is_some()));
-        let color = icon_button(ui, button, motion.active("player"));
-        utility_icon(ui, button, "play", color);
+        utility_face(ui, button, motion, |r| section(r) == "player", Some("play"));
         hit(ui, button, go("player"));
+    }
+}
+
+fn utility_face(
+    ui: &mut Ui<'_>,
+    bounds: Rect,
+    motion: Motion<'_>,
+    selected: impl Fn(&Route) -> bool,
+    name: Option<&str>,
+) {
+    let paint = |ui: &mut Ui<'_>, r: Rect, amount: f32| {
+        let color = icon_button(ui, r, amount);
+        match name {
+            None => (),
+            Some("more") => layout_grid(ui, r, color),
+            Some(icon) => utility_icon(ui, r, icon, color),
+        }
+    };
+    if let Some(slot) = motion.fade(ui, &selected) {
+        paint(ui, bounds, 0.);
+        fading_face(ui, bounds, slot, |ui, r| paint(ui, r, 1.));
+    } else {
+        paint(ui, bounds, motion.amount(selected));
     }
 }
 
@@ -848,7 +940,57 @@ fn avatar(ui: &mut Ui<'_>, cx: f32, cy: f32) {
     ui.border(x, y, 28.0, 28.0, 14.0, ui.p.strong);
 }
 
+pub(crate) fn bottom_offset(from: &Route, to: &Route, settings: &Value, t: f32) -> f32 {
+    let shown = Motion { from, to, t }.amount(bottom_visible);
+    (1. - shown) * bottom_height(settings)
+}
+
 fn bottom_nav(ui: &mut Ui<'_>, motion: Motion<'_>) {
+    let from = bottom_visible(motion.from);
+    let to = bottom_visible(motion.to);
+    if motion.t < 1. && from != to {
+        // Move the hit coordinates with the same slot as the entire bar.
+        let page = if to { motion.to } else { motion.from };
+        let opacity = ui.scene.nav_fade[usize::from(to)];
+        crate::controls::layer(ui, Some(ui.scene.bottom_shift), Some(opacity), to, |ui| {
+            bottom_face(
+                ui,
+                Motion {
+                    from: page,
+                    to: page,
+                    t: 1.,
+                },
+                to,
+            );
+        });
+    } else if to && motion.t < 1. && section(motion.from) != section(motion.to) {
+        // Two small pre-recorded faces. The opaque base stays underneath.
+        bottom_face(
+            ui,
+            Motion {
+                from: motion.from,
+                to: motion.from,
+                t: 1.,
+            },
+            false,
+        );
+        let incoming = ui.scene.nav_fade[1];
+        crate::controls::layer(ui, None, Some(incoming), true, |ui| {
+            bottom_face(
+                ui,
+                Motion {
+                    from: motion.to,
+                    to: motion.to,
+                    t: 1.,
+                },
+                true,
+            );
+        });
+    } else if to {
+        bottom_face(ui, motion, true);
+    }
+}
+fn bottom_face(ui: &mut Ui<'_>, motion: Motion<'_>, interactive: bool) {
     let shown = motion.amount(bottom_visible);
     if shown <= 0.0 {
         return;
@@ -859,7 +1001,7 @@ fn bottom_nav(ui: &mut Ui<'_>, motion: Motion<'_>) {
     let p = ui.p;
     let links = tabs(ui.settings);
     let w = width / links.clone().count() as f32;
-    let active = section(ui.route);
+    let active = section(motion.to);
     let label_h = rem(0.66 * 1.15);
     let gap = rem(0.15);
     // Grid tracks have a 3.5rem minimum *inside* the 1px border.
@@ -902,7 +1044,7 @@ fn bottom_nav(ui: &mut Ui<'_>, motion: Motion<'_>) {
             canvas.restore();
         }
     });
-    if bottom_visible(ui.route) {
+    if interactive {
         for (name, cx, ..) in items {
             ui.hit(cx - w / 2.0, y + BAR_BORDER, w, BOTTOM_H, go(name));
         }

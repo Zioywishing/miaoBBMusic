@@ -57,3 +57,32 @@ python3 "$tool" --package com.miaobili.lim.fixtures --legacy --event tap \
 - **HWUI** uses IntendedVsync and half-open windows [0, 320), [320, 800) and [800, end). FrameCompleted, reported deadlines and display timestamps describe the Android window. Native EGL swaps, TextureView updates and video frames can proceed independently. A swap return or video callback does not establish physical display time. `--hz` estimates empty slots only for a known fixed refresh rate. CPU and PSS apply to the capture as a whole.
 - The collector records `command_uptime` and `return_uptime` in device uptime seconds. Without a tap marker these give a command proxy only. Never derive a tap from the first retained frame. For independently measured device monotonic timestamps, use `--input-ns`, `--first-swap-ns` and `--first-video-ns` or the equivalent `input_ns`, `first_swap_ns` and `first_video_ns` metadata keys. Check coverage for truncated frame buffers.
 - JSON separates `native.completed_0_320ms`, `surfaceflinger.presented_0_320ms` and HWUI `windows`. In CSV, capture-level `native_0_320_*` and `sf_0_320_*` columns repeat on each HWUI row. Count them once per prefix. Compare equivalent devices, refresh modes, fixtures, build configurations and cache states.
+
+### Profile motion across page boundaries
+
+Use an optimized, debug-signed build for measurement. The regular build omits the scope recorder. In a local development session, install the generated APK on the target, then set the private marker and restart the activity. Use `com.miaobili.lim.fixtures` and a fixtures build for isolated data.
+
+```bash
+LIM_PROFILE=1 LIM_OPTIMIZED=1 apps/lim/build-android.sh debug
+pkg=com.miaobili.lim
+adb -s "$SERIAL" install -r apps/lim/android/app/build/outputs/apk/debug/app-debug.apk
+adb -s "$SERIAL" shell run-as "$pkg" touch files/trace-frames
+adb -s "$SERIAL" shell am start -S -n "$pkg/com.miaobili.lim.MainActivity"
+```
+
+Set `X` and `Y` to the position of a visible tile on the starting page. Choose a fresh capture prefix and an appropriate hold duration. Repeat with the back button, fullscreen, panel and tab controls, keeping cold and repeated trials separate.
+
+```bash
+dir=artifacts/lim-migration/device
+mkdir -p "$dir"
+HOLD=2.5 bash apps/lim/tools/android_capture.sh --sf "$SERIAL" "$pkg" "$dir/open" tap "$X" "$Y"
+python3 -B apps/lim/tools/android_perf.py --package "$pkg" "$dir/open" --json "$dir/open.json"
+python3 -B apps/lim/tools/motion_report.py --duration 320 "$dir/open.json"
+python3 -B vendor/lim/tools/flame.py "$dir/open.json" -o "$dir/frames.html" --folded "$dir/frames.folded"
+adb -s "$SERIAL" shell run-as "$pkg" rm -f files/trace-frames
+adb -s "$SERIAL" shell am start -S -n "$pkg/com.miaobili.lim.MainActivity"
+```
+
+Use 160 ms for ordinary page and popup transitions and 320 ms for shared covers or fullscreen. Durations are relative to input release. Check startup, motion and the first continuous redraws after settling. SurfaceFlinger samples cover the first 320 ms only. An early system-layer present may predate the first app submission. Refresh rates can change within a run. Inspect the observed intervals as well as the reported period.
+
+The [LIM profiler](../../../vendor/lim/tools/README.md) measures elapsed work on the UI thread. `GpuSubmit` includes any blocking inside the driver. The root self time includes JNI return and EGL swap. The media timings separate source resolution, track selection and the first decoded frame. Resume lookup and source resolution overlap. Keep these separate from UI response time.

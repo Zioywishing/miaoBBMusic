@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>LIM · 单帧火焰图</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#10151d;color:#eef4ff;font:14px/1.5 system-ui,sans-serif}
+main{max-width:1320px;margin:auto;padding:24px clamp(12px,4vw,48px)}h1,h2,p{margin:0}h1{font-size:23px}
+h2{font-size:15px;font-weight:600}p,small{color:#a6b7cd}header,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap;justify-content:space-between}
+header{margin-bottom:20px}select,button{background:#202e3d;color:inherit;border:1px solid #405570;border-radius:6px;padding:7px 10px;font:inherit;cursor:pointer}
+select{max-width:100%}button:hover,button:focus-visible,select:focus-visible{outline:2px solid #93c9ff;outline-offset:1px}
+section{background:#18212e;border:1px solid #2c3a4e;border-radius:12px;margin-top:14px;padding:16px}b{color:#8ee4d2}#bars{height:110px;display:flex;gap:2px;align-items:end;margin:16px 0 8px;position:relative;border-bottom:1px solid #53667c}
+#bars button{flex:1;min-width:1px;border:0;border-radius:3px 3px 0 0;padding:0;position:relative;opacity:.74}#bars .on{opacity:1;outline:2px solid #fff}
+#bars span{width:100%;border-top:1px dashed #8196b4;position:absolute;pointer-events:none}
+#bars span:after{content:attr(data-text);position:absolute;right:1px;bottom:1px;color:#d7e3f3;background:#10151dca;font-size:11px;padding:0 4px}
+#graph{position:relative;margin:14px 0 8px}#graph button{height:30px;padding:3px 6px;font-size:12px;color:#0b1521;text-align:left;position:absolute;border:0;border-radius:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#graph button:hover{filter:brightness(1.15);z-index:2}#info{min-height:24px;font:13px/1.6 ui-monospace,monospace;color:#e4ecf8}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}td,th{text-align:right;padding:7px 5px;border-bottom:1px solid #2c3949;vertical-align:top}
+th{font-weight:500;color:#a7bbd1}td:first-child,th:first-child{text-align:left;overflow-wrap:anywhere}
+td button{border:0;padding:0;font-size:13px;background:none;text-align:left}td small{display:block}footer{color:#a6b7cd;padding:16px 0}strong{font-variant-numeric:tabular-nums}
+@media(max-width:600px){main{padding:12px}section{padding:10px}body,select,button{font-size:12px}td small{display:none}}
+</style></head><body><main><header><div><h1><b>LIM</b>　单帧火焰图</h1><p>主线程墙钟耗时 · 毫秒</p></div><select id="case" aria-label="操作样本"></select></header>
+<section><div class="row"><h2 id="title">逐帧耗时</h2><button id="worst">定位最长帧</button></div>
+<div id="bars"></div><div class="row"><strong id="summary"></strong><small>按回调顺序排列　虚线为 8.33 / 16.67 ms 参考线</small></div></section>
+<section><div class="row"><h2 id="stack">调用层级</h2><button id="reset">查看整帧</button></div><div id="graph"></div>
+<div id="info" role="status"></div><p>宽度表示含子调用的累计时间，同一路径重复调用合并。点击色块展开，空白部分为父层自身耗时。</p></section>
+<section><h2>自身耗时最高的调用</h2><table><thead><tr><th>阶段与路径</th><th>次数</th><th>总计</th><th>自身</th><th>占整帧</th></tr></thead><tbody id="rows"></tbody></table></section>
+<footer>Frame 自身包含平台回调和呈现开销。Native 自身包含未分段的原生工作及采集开销。GpuSubmit 为 CPU 调用驱动提交的时间，可能含等待。图中各层按调用关系展开，不表示 GPU 执行时间、屏幕实际显示帧率或调用先后。</footer>
+</main><script>
+'use strict';
+const runs=/*RUNS*/;
+const $=id=>document.getElementById(id), ms=n=>(n/1e6).toFixed(2), percent=(a,b)=>b?(100*a/b).toFixed(1)+'%':'—';
+let run, index=0, nodes=[], paths=[];
+const button=(text,click)=>{const b=document.createElement('button');b.textContent=text;b.onclick=click;return b};
+function describe(i){const [,name,calls,time,own]=nodes[i];return name+'　'+calls+' 次　总计 '+ms(time)+' ms　自身 '+ms(own)+' ms　占整帧 '+percent(time,nodes[0][3])}
+function color(n){if(n==='GpuSubmit')return '#f79685';if(/Text|Label|Caption|Measure/.test(n))return '#efd184';if(/Scene|Replay|Sync|Compile|Taffy|Spatial/.test(n))return '#8dc9ff';if(/Frame|Native/.test(n))return '#b2bcd1';return '#83d9c4'}
+function graph(root){
+  const box=$('graph');box.replaceChildren();let maxDepth=0;
+  $('stack').textContent=paths[root].join(' / ');$('info').textContent=describe(root);
+  function visit(i,x,level){
+    const [,name,,time]=nodes[i], w=time/nodes[root][3]*100;
+    maxDepth=Math.max(maxDepth,level);
+    if(time>0 && w*box.clientWidth>=200){
+      const b=button(name+'  '+ms(time),()=>graph(i));
+      Object.assign(b.style,{left:x+'%',width:'calc('+w+'% - 1px)',bottom:level*32+'px',background:color(name),padding:w*box.clientWidth<1800?'0':'3px 6px'});
+      b.title=describe(i);b.setAttribute('aria-label',b.title);b.onmouseenter=b.onfocus=()=>{$('info').textContent=b.title};box.append(b);
+    }
+    for(let j=i+1;j<nodes.length;j++){if(nodes[j][0]===i){visit(j,x,level+1);x+=100*nodes[j][3]/nodes[root][3]}}
+  }
+  visit(root,0,0);box.style.height=((maxDepth+1)*32)+'px';
+}
+function select(i){
+  index=i;const f=run.frames[i]; nodes=f.nodes; paths=[];
+  nodes.forEach(([p,name],j)=>paths.push(j?[...paths[p],name]:[name]));
+  $('summary').textContent='第 '+(i+1)+' 帧　'+ms(nodes[0][3])+' ms'+(f.end==null?'':'　抬手后 '+f.end.toFixed(1)+' ms 完成')+(f.paint===0?'　无绘制':'')+(f.coarse?'　仅有阶段计时':'');
+  document.querySelectorAll('#bars button').forEach((b,j)=>b.classList.toggle('on',i===j));
+  graph(0);$('rows').replaceChildren();
+  for(const j of nodes.map((_,j)=>j).sort((a,b)=>nodes[b][4]-nodes[a][4]).slice(0,9)){
+    const [,name,calls,total,own]=nodes[j],row=$('rows').insertRow(),first=row.insertCell();
+    const b=button(name,()=>graph(j));b.style.color=color(name);first.append(b);
+    const sm=document.createElement('small');sm.textContent=paths[j].slice(0,-1).join(' / ');first.append(sm);
+    for(const value of [calls,ms(total),ms(own),percent(own,nodes[0][3])])row.insertCell().textContent=value;
+  }
+}
+function worst(){select(run.frames.reduce((best,f,i)=>f.nodes[0][3]>run.frames[best].nodes[0][3]?i:best,0))}
+function change(){
+  run=runs[$('case').selectedIndex];const box=$('bars');box.replaceChildren();
+  $('title').textContent='已记录 '+run.frames.length+' / '+run.count+' 次回调'+(run.frames.some(f=>f.coarse)?'　'+run.frames.filter(f=>f.coarse).length+' 次仅有阶段计时':'')+(run.hz?'　采集时 '+run.hz+' Hz':'');
+  const h=Math.max(20e6,...run.frames.map(f=>f.nodes[0][3]));
+  run.frames.forEach((f,i)=>{const n=f.nodes[0][3],b=button('',()=>select(i));b.title='第 '+(i+1)+' 帧　'+ms(n)+' ms';b.setAttribute('aria-label',b.title);
+    b.style.background=f.paint===0?'#768fa8':n>16666667?'#ff887b':n>8333333?'#f4c777':'#73d4c3';b.style.height=Math.max(3,100*n/h)+'%';box.append(b)});
+  for(const ref of [1e9/120,1e9/60]){const line=document.createElement('span');line.dataset.text=ms(ref);line.style.bottom=ref*100/h+'%';box.append(line)}
+  worst();
+}
+runs.forEach((r,i)=>$('case').add(new Option(r.name,i)));$('case').onchange=change;$('worst').onclick=worst;$('reset').onclick=()=>graph(0);change();
+</script></body></html>

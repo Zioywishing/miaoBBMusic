@@ -9,6 +9,7 @@ exclude = ["lim"]
 resolver = "3"
 
 [features]
+profiling = ["lim-ui-core/profiling"]
 fixtures = ["miaobb-native-host/test-fixtures"]
 
 [dependencies]
