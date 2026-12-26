@@ -1,0 +1,23 @@
+{
+  "name": "lim-js-workspace",
+  "private": true,
+  "workspaces": [
+    "ui-core",
+    "signals-runtime",
+    "signals-widgets"
+  ],
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "bun x tsc --noEmit -p ui-core/tsconfig.json && bun x tsc --noEmit -p signals-runtime/tsconfig.json && bun x tsc --noEmit -p signals-widgets/tsconfig.json",
+    "lint": "PATH=\"$PWD/node_modules/.bin:$PATH\" oxlint --type-aware -c ../../.oxlintrc.json .",
+    "fmt": "oxfmt -c ../../.oxfmtrc.json .",
+    "fmt:check": "oxfmt --check -c ../../.oxfmtrc.json ."
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.0",
+    "oxfmt": "^0.84.0",
+    "oxlint": "^1.99.0",
+    "oxlint-tsgolint": "^7.1.2000",
+    "typescript": "^5.7.0"
+  }
+}

@@ -38,3 +38,6 @@
 *.pyc
 **/__pycache__/
 /.vscode/
+/apps/lim/target/
+/vendor/lim/target/
+/vendor/lim/Cargo.lock

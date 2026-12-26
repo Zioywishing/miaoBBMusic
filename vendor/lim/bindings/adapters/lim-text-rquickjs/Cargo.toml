@@ -1,0 +1,9 @@
+[package]
+name = "lim-text-rquickjs"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lim-rquickjs = { workspace = true, features = ["textlayout"] }
+lim-text.workspace = true
+skia-safe = { workspace = true, features = ["textlayout"] }

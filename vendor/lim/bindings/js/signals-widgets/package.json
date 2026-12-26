@@ -1,0 +1,42 @@
+{
+  "name": "@lim/signals-widgets",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./LimText": {
+      "types": "./src/LimText.ts",
+      "default": "./src/LimText.ts"
+    },
+    "./LimFocusRing": {
+      "types": "./src/LimFocusRing.ts",
+      "default": "./src/LimFocusRing.ts"
+    },
+    "./LimSelectionOverlay": {
+      "types": "./src/LimSelectionOverlay.ts",
+      "default": "./src/LimSelectionOverlay.ts"
+    },
+    "./LimTextInput": {
+      "types": "./src/LimTextInput.ts",
+      "default": "./src/LimTextInput.ts"
+    },
+    "./LimSelectableText": {
+      "types": "./src/LimSelectableText.ts",
+      "default": "./src/LimSelectableText.ts"
+    }
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "bun x tsc --noEmit"
+  },
+  "dependencies": {
+    "@lim/signals-runtime": "workspace:*",
+    "@lim/ui-core": "workspace:*"
+  }
+}

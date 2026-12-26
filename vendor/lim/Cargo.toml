@@ -1,0 +1,28 @@
+# Selected native Rust crates from LIM ee4ef601123d. See README.md.
+[workspace]
+resolver = "2"
+members = ["crates/lim-ui-core", "plugins/portable/*", "bindings/lim-rquickjs", "bindings/adapters/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+lim-ui-core = { path = "crates/lim-ui-core" }
+taffy = { version = "0.16", default-features = false, features = [
+    "std",
+    "flexbox",
+    "flexbox_balance",
+    "grid",
+    "block_layout",
+    "calc",
+    "content_size",
+    "detailed_layout_info",
+] }
+skia-safe = "0.158"
+slotmap = "1.1"
+smallvec = "1.15"
+bitflags = "2"
+rquickjs = "0.15"
+lim-rquickjs = { path = "bindings/lim-rquickjs" }
+lim-text = { path = "plugins/portable/lim-text" }

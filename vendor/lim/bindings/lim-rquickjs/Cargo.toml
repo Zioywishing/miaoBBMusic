@@ -1,0 +1,20 @@
+[package]
+name = "lim-rquickjs"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+# Opt-in Skia SkParagraph textlayout support for `skia.recordPicture` `drawText` ops.
+# Disabled by default so apps without `lim-text` do not pull in SkParagraph/HarfBuzz/ICU.
+textlayout = ["skia-safe/textlayout"]
+
+[dependencies]
+lim-ui-core.workspace = true
+skia-safe.workspace = true
+taffy.workspace = true
+slotmap.workspace = true
+rquickjs.workspace = true
+
+[target.'cfg(any(target_os = "android", target_os = "emscripten"))'.dependencies]
+rquickjs = { workspace = true, features = ["bindgen"] }

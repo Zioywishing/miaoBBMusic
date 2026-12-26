@@ -1,0 +1,8 @@
+[package]
+name = "lim-image"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lim-ui-core.workspace = true
+skia-safe.workspace = true

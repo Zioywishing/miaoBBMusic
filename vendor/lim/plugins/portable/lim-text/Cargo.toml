@@ -1,0 +1,8 @@
+[package]
+name = "lim-text"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lim-ui-core.workspace = true
+skia-safe = { workspace = true, features = ["textlayout"] }

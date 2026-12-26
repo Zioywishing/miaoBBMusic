@@ -1,0 +1,7 @@
+[package]
+name = "lim-scroll"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lim-ui-core.workspace = true
