@@ -1,0 +1,405 @@
+//! Retained LIM nodes, live image bindings and scroll channels shared by all views.
+use crate::{
+    images::Images,
+    model::{Action, Card},
+    script::Script,
+};
+use anyhow::Result;
+use lim_scroll::{ScrollAxes, ScrollConfig, ScrollPhysics, ScrollState};
+use lim_ui_core::{
+    taffy::{
+        self,
+        prelude::{Position, auto, length},
+    },
+    *,
+};
+use skia_safe::{self as sk, Color, Rect};
+use std::{collections::HashMap, rc::Rc};
+
+pub const VP: ViewportId = ViewportId(1);
+pub type Offsets = HashMap<&'static str, [f32; 2]>;
+pub type Slider = Rc<dyn Fn(f32) -> Action>;
+pub struct Lane {
+    pub node: NodeId,
+    pub state: ScrollState,
+    pub horizontal: bool,
+    /// Every image in this vertical lane is a direct card cover.
+    pub card_feed: bool,
+    pub slot: Slot<[f32; 2]>,
+}
+pub struct ImageRef {
+    pub node: NodeId,
+    pub url: String,
+    pub qr: bool,
+    pub slot: Slot<Option<sk::Image>>,
+    pub preview: Option<crate::thumbs::Binding>,
+    pub w: f32,
+    pub h: f32,
+    pub bound: bool,
+    pub card: Option<Card>,
+}
+#[derive(Clone)]
+pub struct Target {
+    pub node: NodeId,
+    pub action: Action,
+    pub rect: Rect,
+    pub slider: Option<Slider>,
+}
+pub struct Scene {
+    pub clock: crate::controls::TransportClock,
+    pub router: lim_input_router::TopologyRouter,
+    #[cfg(target_os = "android")]
+    pub field: Option<(NodeId, f32, Color, Color, &'static str)>,
+    #[cfg(target_os = "android")]
+    pub show_field: bool,
+    pub engine: UiEngine,
+    pub script: Script,
+    pub root: NodeId,
+    pub layers: Vec<NodeId>,
+    pub actions: HashMap<NodeId, Action>,
+    pub order: Vec<NodeId>,
+    pub sliders: HashMap<NodeId, Slider>,
+    pub windows: std::cell::RefCell<HashMap<&'static str, (f32, f32)>>,
+    pub momentum: HashMap<&'static str, ScrollState>,
+    pub lanes: HashMap<&'static str, Lane>,
+    pub images: Vec<ImageRef>,
+    previews: crate::thumbs::Cache,
+    pub fonts: sk::textlayout::FontCollection,
+    pub error: Option<anyhow::Error>,
+}
+pub fn style(x: f32, y: f32, w: f32, h: f32) -> taffy::Style {
+    taffy::Style {
+        position: Position::Absolute,
+        inset: taffy::Rect {
+            left: length(x),
+            top: length(y),
+            right: auto(),
+            bottom: auto(),
+        },
+        size: taffy::Size {
+            width: length(w.max(0.)),
+            height: length(h.max(0.)),
+        },
+        ..Default::default()
+    }
+}
+pub fn fill(color: Color) -> sk::Paint {
+    let mut p = sk::Paint::default();
+    p.set_color(color).set_anti_alias(true);
+    p
+}
+pub fn shape(w: f32, h: f32, r: f32) -> Reactive<NodeShape> {
+    if r > 0. {
+        Reactive::Static(NodeShape::RRect(sk::RRect::new_rect_xy(
+            Rect::from_wh(w, h),
+            r,
+            r,
+        )))
+    } else {
+        Reactive::Static(NodeShape::SelfBox)
+    }
+}
+pub fn crop(w: f32, h: f32, img: &sk::Image, contain: bool) -> Rect {
+    let (iw, ih) = (img.width() as f32, img.height() as f32);
+    let scale = if contain {
+        (w / iw).min(h / ih)
+    } else {
+        (w / iw).max(h / ih)
+    };
+    Rect::from_xywh(
+        (w - iw * scale) / 2.,
+        (h - ih * scale) / 2.,
+        iw * scale,
+        ih * scale,
+    )
+}
+impl Scene {
+    pub fn new() -> Result<Self> {
+        let mut engine = UiEngine::new();
+        let root =
+            engine.create_viewport(VP, sk::Size::new(1., 1.), 1., taffy::Style::default())?;
+        engine.set_viewport_round_pixels(VP, false)?;
+        let mut fonts = sk::textlayout::FontCollection::new();
+        fonts.set_default_font_manager(sk::FontMgr::new(), None);
+        Ok(Self {
+            clock: Default::default(),
+            router: Default::default(),
+            #[cfg(target_os = "android")]
+            field: None,
+            #[cfg(target_os = "android")]
+            show_field: false,
+            engine,
+            root,
+            script: Script::new()?,
+            fonts,
+            layers: vec![],
+            images: vec![],
+            order: vec![],
+            actions: HashMap::new(),
+            lanes: HashMap::new(),
+            windows: Default::default(),
+            momentum: HashMap::new(),
+            sliders: HashMap::new(),
+            error: None,
+            previews: Default::default(),
+        })
+    }
+    pub fn add(&mut self, parent: NodeId, rect: Rect, visual: VisualSpec) -> NodeId {
+        if self.error.is_some() {
+            return parent;
+        }
+        let result = self
+            .engine
+            .create_node(
+                VP,
+                style(rect.left, rect.top, rect.width(), rect.height()),
+                visual,
+            )
+            .and_then(|node| {
+                self.engine.append_child(parent, node)?;
+                Ok(node)
+            });
+        match result {
+            Ok(node) => node,
+            Err(e) => {
+                self.error = Some(e.into());
+                parent
+            }
+        }
+    }
+    pub fn layer(&mut self, parent: NodeId, w: f32, h: f32) -> NodeId {
+        let node = self.add(
+            parent,
+            Rect::from_wh(w, h),
+            VisualSpec {
+                hit: HitMode::PassThroughSelf,
+                ..Default::default()
+            },
+        );
+        self.layers.push(node);
+        node
+    }
+    pub fn offsets(&self) -> Offsets {
+        self.lanes
+            .iter()
+            .map(|(&k, l)| (k, l.state.offset()))
+            .collect()
+    }
+    pub fn clear(&mut self) -> Result<()> {
+        self.clock.clear();
+        self.router.on_nodes_removed(&self.layers);
+        #[cfg(target_os = "android")]
+        {
+            self.field = None;
+        }
+        for id in self.layers.drain(..) {
+            self.engine.remove_node(id)?;
+        }
+        for i in self.images.drain(..) {
+            self.engine.destroy_slot(i.slot)?;
+            if let Some(preview) = i.preview {
+                preview.destroy(&mut self.engine)?;
+            }
+        }
+        for (_, l) in self.lanes.drain() {
+            self.engine.destroy_slot(l.slot)?;
+        }
+        self.windows.get_mut().clear();
+        self.actions.clear();
+        self.order.clear();
+        self.sliders.clear();
+        Ok(())
+    }
+    pub fn render(&mut self, canvas: &sk::Canvas, bg: Color) -> Result<()> {
+        if let Some(e) = self.error.take() {
+            return Err(e);
+        }
+        // PictureRecorder captures and GPU surfaces always get full sources.
+        self.previews.update(
+            &mut self.engine,
+            &mut self.images,
+            self.lanes.get("page"),
+            canvas,
+            self.script.animating(),
+        )?;
+        let frame = self.engine.prepare_frame(VP)?;
+        frame.replay_frame(
+            canvas,
+            ReplayRequest {
+                repaint: RepaintRegion::Full,
+                background: Background::Clear(bg.into()),
+            },
+        )?;
+        frame.commit_frame();
+        Ok(())
+    }
+    pub fn route(
+        &mut self,
+        event: lim_input_router::PointerEvent,
+    ) -> Option<lim_input_router::RoutedPointer> {
+        let snapshot = match self.engine.spatial_snapshot(VP) {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                self.error = Some(e.into());
+                return None;
+            }
+        };
+        match self.router.route_pointer(event, &snapshot) {
+            Ok(result) => Some(result),
+            Err(e) => {
+                self.error = Some(e.into());
+                None
+            }
+        }
+    }
+    pub fn hit(&mut self, x: f32, y: f32) -> Option<Target> {
+        let point = sk::Point::new(x, y);
+        let hits = self.engine.spatial_snapshot(VP).ok()?.hit_test(point);
+        let id = hits
+            .iter()
+            .find(|hit| self.actions.contains_key(&hit.node))?
+            .node;
+        self.target(id)
+    }
+    pub fn bounds(&mut self, id: NodeId) -> Option<Rect> {
+        let size = self.engine.layout(id).ok()?.size;
+        self.engine
+            .spatial_snapshot(VP)
+            .ok()?
+            .map_rect(Some(id), None, Rect::from_wh(size.width, size.height))
+            .ok()
+    }
+    pub fn target(&mut self, id: NodeId) -> Option<Target> {
+        Some(Target {
+            node: id,
+            action: self.actions.get(&id)?.clone(),
+            rect: self.bounds(id)?,
+            slider: self.sliders.get(&id).cloned(),
+        })
+    }
+    pub fn scroll(&mut self, id: &str, f: impl FnOnce(&mut ScrollState) -> Result<()>) -> bool {
+        let Some(l) = self.lanes.get_mut(id) else {
+            return false;
+        };
+        match f(&mut l.state).and_then(|_| Ok(l.state.sync_slot(&mut self.engine, l.slot)?)) {
+            Ok(changed) => changed,
+            Err(e) => {
+                self.error = Some(e);
+                false
+            }
+        }
+    }
+    pub fn animate(&mut self, dt: f32) -> bool {
+        let mut dirty = false;
+        for l in self.lanes.values_mut() {
+            if l.state.is_animating() {
+                if let Err(e) = l
+                    .state
+                    .step(dt)
+                    .and_then(|_| l.state.sync_slot(&mut self.engine, l.slot))
+                {
+                    self.error = Some(e.into())
+                }
+                dirty = true;
+            }
+        }
+        dirty
+    }
+    /// Use one spatial snapshot for all culling, then update the prebound
+    /// image slots. Each change invalidates only that slot's dependants.
+    pub fn visible_images(&mut self, images: &mut Images, w: f32, h: f32) -> Result<bool> {
+        if self.images.iter().all(|i| i.bound) {
+            return Ok(false);
+        }
+        let view = Rect::from_xywh(0., -h * 0.6, w, h * 2.2);
+        let snapshot = self.engine.spatial_snapshot(VP)?;
+        let mut ready = Vec::new();
+        for (idx, i) in self.images.iter().enumerate() {
+            if i.bound || i.url.is_empty() {
+                continue;
+            }
+            let visible = snapshot
+                .map_rect(Some(i.node), None, Rect::from_wh(i.w, i.h))
+                .is_ok_and(|r| view.intersects(r));
+            if visible && let Some(img) = images.request(&i.url, i.qr) {
+                ready.push((idx, img))
+            }
+        }
+        let changed = !ready.is_empty();
+        for (idx, img) in ready {
+            let i = &mut self.images[idx];
+            self.engine.set_slot(i.slot, Some(img))?;
+            i.bound = true;
+        }
+        Ok(changed)
+    }
+    pub fn needs_window(&self) -> bool {
+        self.windows.borrow().iter().any(|(id, (top, height))| {
+            self.lanes
+                .get(id)
+                .is_some_and(|l| (top - l.state.offset()[1]).abs() >= height * 0.5)
+        })
+    }
+    pub fn media(&mut self, key: &str) -> Option<(Rect, Option<sk::Image>, Card)> {
+        let image = self
+            .images
+            .iter()
+            .find(|i| i.card.as_ref().is_some_and(|c| media_key(c) == key))?;
+        let node = image.node;
+        let card = image.card.clone()?;
+        let source = image
+            .preview
+            .as_ref()
+            .and_then(|p| p.original())
+            .cloned()
+            .or_else(|| self.engine.get_slot(image.slot).ok()?.clone());
+
+        // Query shared endpoints at exactly the same offset as freeze_page.
+        // Restore the presented slot even when the node has no usable bounds.
+        if image.preview.is_some()
+            && let Some(lane) = self.lanes.get("page").filter(|lane| lane.card_feed)
+        {
+            let slot = lane.slot;
+            let shown = *self.engine.get_slot(slot).ok()?;
+            if self.engine.set_slot(slot, lane.state.offset()).ok()? {
+                let bounds = self.bounds(node);
+                self.engine.set_slot(slot, shown).ok()?;
+                return Some((bounds?, source, card));
+            }
+        }
+        Some((self.bounds(node)?, source, card))
+    }
+}
+impl Drop for Scene {
+    fn drop(&mut self) {
+        self.router.on_viewport_destroyed(VP);
+        if let Err(err) = self
+            .clear()
+            .and_then(|_| self.script.unmount(&mut self.engine))
+        {
+            eprintln!("LIM teardown: {err}")
+        }
+    }
+}
+pub fn media_key(card: &Card) -> &str {
+    match &card.action {
+        Action::Go(r) | Action::Replace(r) => r.params["videoId"].as_str().unwrap_or(""),
+        Action::Play { video_id, .. } => video_id,
+        _ => "",
+    }
+}
+pub fn new_scroll(horizontal: bool) -> ScrollState {
+    ScrollState::new(ScrollConfig {
+        axes: if horizontal {
+            ScrollAxes::Horizontal
+        } else {
+            ScrollAxes::Vertical
+        },
+        physics: ScrollPhysics::Inertia {
+            deceleration: 5.0,
+            min_velocity: 10.,
+        },
+        ..Default::default()
+    })
+    .expect("static LIM scroll configuration")
+}

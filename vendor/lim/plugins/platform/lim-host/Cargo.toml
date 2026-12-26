@@ -1,0 +1,74 @@
+[package]
+name = "lim-host"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+a11y = ["dep:lim-a11y"]
+macos-metal = [
+    "skia-safe/ganesh",
+    "skia-safe/metal",
+    "dep:metal",
+    "dep:objc2",
+    "dep:objc2-foundation",
+    "dep:objc2-app-kit",
+    "dep:objc2-quartz-core",
+    "dep:block2",
+    "dep:core-graphics-types",
+]
+macos-a11y = ["macos-metal", "a11y", "dep:accesskit_macos"]
+android-gl = ["skia-safe/ganesh", "skia-safe/gl"]
+android-vulkan = ["skia-safe/ganesh", "skia-safe/vulkan"]
+web-gl = ["skia-safe/ganesh", "skia-safe/gl"]
+
+[dependencies]
+lim-ui-core.workspace = true
+skia-safe.workspace = true
+lim-input.workspace = true
+lim-a11y = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+accesskit_macos = { workspace = true, optional = true }
+metal = { workspace = true, optional = true }
+objc2 = { workspace = true, optional = true }
+objc2-foundation = { workspace = true, optional = true, features = [
+    "NSArray",
+    "NSAttributedString",
+    "NSDate",
+    "NSDictionary",
+    "NSGeometry",
+    "NSNotification",
+    "NSObjCRuntime",
+    "NSObject",
+    "NSRange",
+    "NSRunLoop",
+    "NSString",
+    "NSThread",
+    "NSTimer",
+    "block2",
+] }
+objc2-app-kit = { workspace = true, optional = true, features = [
+    "NSAppearance",
+    "NSApplication",
+    "NSColor",
+    "NSCursor",
+    "NSEvent",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSMenu",
+    "NSMenuItem",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSSharingService",
+    "NSTextInputClient",
+    "NSTextInputContext",
+    "NSTrackingArea",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-quartz-core = { workspace = true, optional = true, features = ["CAMetalLayer", "CALayer"] }
+block2 = { workspace = true, optional = true }
+core-graphics-types = { workspace = true, optional = true }

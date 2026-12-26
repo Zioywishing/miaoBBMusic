@@ -1,0 +1,2338 @@
+//! Native search page. Dimensions follow SearchPageView, EditorialTabs and the
+//! three result cards, in logical pixels (1rem = 16). PageFrame owns the insets.
+use crate::model::{Action, Block, Button, Card, Page, Route};
+use crate::ui::Ui;
+use miaobb_native_core::infrastructure::bilibili::{
+    classify_bilibili_url, validate_short_link_entry,
+};
+use regex::Regex;
+use reqwest::Url;
+use serde_json::{Value, json};
+use skia_safe::{
+    BlurStyle, Color, MaskFilter, Paint, PaintCap, PaintJoin, PaintStyle, Path, Rect, TileMode,
+    gradient,
+};
+use std::sync::LazyLock;
+
+const GAP: f32 = 13.6;
+const TABS: &[(&str, &str)] = &[
+    ("video", "视频"),
+    ("bangumi", "番剧"),
+    ("ft", "影视"),
+    ("live", "直播"),
+    ("user", "UP 主"),
+];
+
+struct Filter {
+    rail: &'static str,
+    key: &'static str,
+    label: &'static str,
+    options: &'static [(&'static str, &'static str)],
+}
+
+const VIDEOS: &[Filter] = &[
+    Filter {
+        rail: "search.sort",
+        key: "order",
+        label: "排序",
+        options: &[
+            ("totalrank", "综合"),
+            ("click", "最多播放"),
+            ("pubdate", "最新发布"),
+            ("dm", "最多弹幕"),
+            ("stow", "最多收藏"),
+        ],
+    },
+    Filter {
+        rail: "search.duration",
+        key: "duration",
+        label: "时长",
+        options: &[
+            ("0", "全部"),
+            ("1", "10分钟内"),
+            ("2", "10-30分钟"),
+            ("3", "30-60分钟"),
+            ("4", "60分钟以上"),
+        ],
+    },
+    Filter {
+        rail: "search.pubtime",
+        key: "pubtimeRange",
+        label: "时间",
+        options: &[
+            ("all", "全部时间"),
+            ("1d", "一天内"),
+            ("7d", "一周内"),
+            ("180d", "半年内"),
+        ],
+    },
+    Filter {
+        rail: "search.tid",
+        key: "tid",
+        label: "分区",
+        options: &[
+            ("0", "全部"),
+            ("1", "动画"),
+            ("4", "游戏"),
+            ("36", "知识"),
+            ("188", "科技"),
+            ("3", "音乐"),
+            ("160", "生活"),
+            ("211", "美食"),
+            ("181", "影视"),
+            ("177", "纪录片"),
+            ("119", "鬼畜"),
+            ("129", "舞蹈"),
+            ("234", "运动"),
+            ("223", "汽车"),
+        ],
+    },
+];
+
+const USERS: &[Filter] = &[
+    Filter {
+        rail: "search.userOrder",
+        key: "order",
+        label: "排序",
+        options: &[
+            ("default", "默认排序"),
+            ("fans", "粉丝数最多"),
+            ("level", "等级最高"),
+        ],
+    },
+    Filter {
+        rail: "search.userType",
+        key: "userType",
+        label: "身份",
+        options: &[
+            ("0", "全部"),
+            ("1", "UP 主"),
+            ("2", "普通用户"),
+            ("3", "认证用户"),
+        ],
+    },
+];
+
+fn s(value: &Value) -> &str {
+    value.as_str().unwrap_or_default().trim()
+}
+
+fn number(value: &Value) -> u64 {
+    value
+        .as_u64()
+        .or_else(|| s(value).parse().ok())
+        .unwrap_or(0)
+}
+
+fn items(value: &Value) -> &[Value] {
+    value.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn tab(params: &Value) -> &'static str {
+    match s(&params["tab"]) {
+        "user" | "users" => "user",
+        "bangumi" => "bangumi",
+        "ft" => "ft",
+        "live" => "live",
+        _ => "video",
+    }
+}
+
+fn filters(tab: &str) -> &'static [Filter] {
+    match tab {
+        "video" => VIDEOS,
+        "user" => USERS,
+        _ => &[],
+    }
+}
+
+impl Filter {
+    fn selected(&self, params: &Value) -> &'static str {
+        let value = &params[self.key];
+        self.options
+            .iter()
+            .find(|(id, _)| {
+                s(value) == *id || value.as_u64().is_some_and(|n| id.parse::<u64>() == Ok(n))
+            })
+            .unwrap_or(&self.options[0])
+            .0
+    }
+}
+
+// The host names both sort parameters "order". Retain the inactive tab's choice
+// separately so it never leaks into the active request. A new request has no cursor.
+fn search_params(route: &Route, query: &str, next_tab: &str) -> Value {
+    let p = &route.params;
+    let mut next = json!({"query":query.trim(), "tab":next_tab, "literal":true});
+    for key in [
+        "duration",
+        "tid",
+        "pubtimeRange",
+        "userType",
+        "_userOrder",
+        "_videoOrder",
+    ] {
+        if !p[key].is_null() {
+            next[key] = p[key].clone();
+        }
+    }
+    let order_key = |kind: &str| {
+        if kind == "user" {
+            "_userOrder"
+        } else {
+            "_videoOrder"
+        }
+    };
+    if matches!(tab(p), "video" | "user") {
+        let key = order_key(tab(p));
+        if let Some(order) = p["order"].as_str() {
+            next[key] = json!(order);
+        } else {
+            next.as_object_mut().unwrap().remove(key);
+        }
+    }
+    if !filters(next_tab).is_empty() {
+        let value = next.as_object_mut().unwrap().remove(order_key(next_tab));
+        if let Some(order) = value {
+            next["order"] = order;
+        }
+    }
+    next
+}
+
+fn keyword(route: &Route, query: &str, target_tab: &str) -> Action {
+    if query.trim().is_empty() {
+        return Action::None;
+    }
+    Action::Replace(Route::new(
+        "search",
+        search_params(route, query, target_tab),
+    ))
+}
+
+fn change_filter(route: &Route, query: &str, option: Option<(&Filter, &str)>) -> Action {
+    let active = tab(&route.params);
+    let mut params = search_params(route, query, active);
+    let map = params.as_object_mut().unwrap();
+    if let Some((filter, id)) = option {
+        if id == filter.options[0].0 {
+            map.remove(filter.key);
+        } else {
+            let value = id
+                .parse::<u64>()
+                .map(Value::from)
+                .unwrap_or_else(|_| json!(id));
+            map.insert(filter.key.to_owned(), value);
+        }
+    } else {
+        for filter in filters(active) {
+            map.remove(filter.key);
+        }
+    }
+    Action::Replace(Route::new("search", params))
+}
+
+// Direct links and bare IDs share the preview. Only URLs intercept Enter. The
+// NativeHost is the sole resolver of short links, including redirect validation.
+#[derive(Clone, Copy, PartialEq)]
+enum JumpKind {
+    Video,
+    Live,
+    Short,
+}
+
+struct Jump {
+    kind: JumpKind,
+    label: String,
+    action: Action,
+    direct: bool,
+}
+
+fn timestamp(raw: &str) -> Option<u64> {
+    static HMS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:([0-9]+)h)?(?:([0-9]+)m)?(?:([0-9]+)(?:\.[0-9]+)?s?)?$").unwrap()
+    });
+    if raw.contains(':') {
+        let mut seconds = 0u64;
+        let mut count = 0;
+        for part in raw.split(':') {
+            if (count > 0 && part.len() > 2) || !part.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            seconds = seconds.checked_mul(60)?.checked_add(part.parse().ok()?)?;
+            count += 1;
+        }
+        return (count <= 3).then_some(seconds);
+    }
+    let fields = HMS.captures(raw)?;
+    let mut seconds = 0u64;
+    for index in 1..=3 {
+        let part = fields.get(index).map_or("0", |m| m.as_str());
+        seconds = seconds.checked_mul(60)?.checked_add(part.parse().ok()?)?;
+    }
+    Some(seconds)
+}
+
+fn clock(seconds: u64) -> String {
+    if seconds >= 3600 {
+        format!(
+            "{}:{:02}:{:02}",
+            seconds / 3600,
+            seconds / 60 % 60,
+            seconds % 60
+        )
+    } else {
+        format!("{:02}:{:02}", seconds / 60, seconds % 60)
+    }
+}
+
+fn jump(raw: &str) -> Option<Jump> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    static BARE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(BV1[0-9A-Za-z]{9,11}|(?i:av|ep|ss)[1-9][0-9]*)$").unwrap());
+    static WEB: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)https?://[^\s<>「」『』【】（）()]+").unwrap());
+    let bare = BARE.is_match(text);
+    let url = if bare {
+        let path = if matches!(text[..2].to_ascii_lowercase().as_str(), "ep" | "ss") {
+            "bangumi/play"
+        } else {
+            "video"
+        };
+        Url::parse(&format!("https://www.bilibili.com/{path}/{text}")).ok()?
+    } else {
+        if !text.contains('/') {
+            return None;
+        }
+        let candidate = WEB.find_iter(text).map(|m| m.as_str()).find(|candidate| {
+            Url::parse(candidate).is_ok_and(|url| {
+                matches!(
+                    url.host_str(),
+                    Some(
+                        "bilibili.com"
+                            | "www.bilibili.com"
+                            | "m.bilibili.com"
+                            | "live.bilibili.com"
+                            | "b23.tv"
+                            | "www.b23.tv"
+                            | "bili2233.cn"
+                    )
+                )
+            })
+        });
+        if let Some(raw_url) = candidate {
+            Url::parse(
+                raw_url.trim_end_matches(|c: char| ".,!?;:'\"’”)]】）》，。！？；".contains(c)),
+            )
+            .ok()?
+        } else {
+            if text.contains(char::is_whitespace) || text.contains("://") {
+                return None;
+            }
+            Url::parse(&format!("https://{text}")).ok()?
+        }
+    };
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some_and(|p| p != 80 && p != 443)
+    {
+        return None;
+    }
+    let host = url.host_str()?;
+    if validate_short_link_entry(&url).is_ok() {
+        let path = url.path().trim_end_matches('/');
+        if path.is_empty() {
+            return None;
+        }
+        let display_host = host.strip_prefix("www.").unwrap_or(host);
+        return Some(Jump {
+            kind: JumpKind::Short,
+            label: format!("解析并打开 B 站短链 {display_host}{path}"),
+            action: Action::Replace(Route::new("search", json!({"query":url.as_str()}))),
+            direct: true,
+        });
+    }
+    if !matches!(
+        host,
+        "bilibili.com" | "www.bilibili.com" | "m.bilibili.com" | "live.bilibili.com"
+    ) {
+        return None;
+    }
+    let dest = classify_bilibili_url(&url);
+    if let Some(id) = dest.room_id {
+        return Some(Jump {
+            kind: JumpKind::Live,
+            label: format!("进入直播间 {id}"),
+            action: Action::Go(Route::new("live", json!({"roomId":id}))),
+            direct: true,
+        });
+    }
+    let id = dest
+        .video_id
+        .or_else(|| dest.ep_id.map(|n| format!("ep{n}")))
+        .or_else(|| dest.season_id.map(|n| format!("ss{n}")))?;
+    let part = dest.page.unwrap_or(1);
+    let seconds = url
+        .query_pairs()
+        .find(|(key, _)| key == "t")
+        .and_then(|(_, value)| timestamp(value.trim()))
+        .unwrap_or_default();
+    let verb = if dest.target_kind == "pgc" {
+        "打开剧集"
+    } else {
+        "打开视频"
+    };
+    let mut label = format!("{verb} {id}");
+    let mut details = Vec::new();
+    if part > 1 {
+        details.push(format!("P{part}"));
+    }
+    if seconds > 0 {
+        details.push(format!("跳至 {}", clock(seconds)));
+    }
+    if !details.is_empty() {
+        label.push_str(&format!("（{}）", details.join(" · ")));
+    }
+    Some(Jump {
+        kind: JumpKind::Video,
+        label,
+        action: Action::Go(Route::new(
+            "detail",
+            json!({
+                "videoId":id, "partNumber":part, "startMs":seconds.saturating_mul(1000)
+            }),
+        )),
+        direct: !bare,
+    })
+}
+
+pub(crate) fn is_jump(draft: &str) -> bool {
+    jump(draft).is_some()
+}
+
+pub(crate) fn submit(route: &Route, draft: &str) -> Action {
+    let p = &route.params;
+    if let Some(preview) = jump(draft) {
+        if preview.direct {
+            return preview.action;
+        }
+    } else if let Some(i) = p["_activeSuggestion"].as_u64()
+        && let Some(item) = items(&p["_suggestions"])
+            .get(i as usize)
+            .and_then(Value::as_str)
+    {
+        return keyword(route, item, tab(p));
+    }
+    keyword(route, draft, tab(p))
+}
+
+fn idle_padding(width: f32, height: f32, discovery: bool) -> f32 {
+    match (width <= 600., discovery) {
+        (true, true) => 8.,
+        (false, true) => (height * 0.06).clamp(12., 48.),
+        (true, false) => (height * 0.18).clamp(48., 112.),
+        (false, false) => (height * 0.22).clamp(72., 160.),
+    }
+}
+
+pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
+    let route = ui.route;
+    let params = &route.params;
+    let query = s(&params["query"]);
+    let draft = ui.draft.trim();
+    let active = tab(params);
+    let preview = jump(draft);
+    let short = preview.as_ref().is_some_and(|p| p.kind == JumpKind::Short);
+    let link_page = params["literal"] != true && !query.is_empty()
+        && (page.blocks.iter().any(|b| matches!(b, Block::Buttons(buttons) if buttons.iter().any(|b| b.label == "按关键词搜索")))
+            || (ui.loading && short && draft == query));
+    let idle = query.is_empty() || link_page;
+    let discover = ui.settings["showSearchDiscovery"]
+        .as_bool()
+        .or_else(|| page.extra["showSearchDiscovery"].as_bool())
+        .unwrap_or(false);
+    let field_w = w.min(if idle && !discover { 576. } else { 640. });
+    let field_x = x + (w - field_w) / 2.;
+    let field_y = y + if idle {
+        layout_px(idle_padding(ui.w, ui.h, discover))
+    } else {
+        0.
+    };
+    // At 16px the input's 24px line and .4rem padding exceed its 36px minimum.
+    let field_h = if ui.w <= 600. {
+        34. + 2. * layout_px(6.4)
+    } else {
+        46.
+    };
+    ui.search_input(field_x, field_y, field_w, field_h);
+    let mut bottom = field_y + field_h;
+    if let Some(preview) = &preview {
+        bottom += 12.;
+        bottom += quick_jump(
+            ui,
+            preview,
+            link_page.then_some(page),
+            field_x,
+            bottom,
+            field_w,
+        );
+    }
+    let effective = if draft.is_empty() { query } else { draft };
+    if !idle || !draft.is_empty() {
+        bottom += 12.;
+        bottom += tabs(ui, effective, active, field_x, bottom, field_w);
+    }
+    if idle {
+        if discover {
+            bottom += discovery(ui, page, field_x, bottom, field_w);
+        }
+    } else {
+        bottom += 20.;
+        bottom += results(ui, page, effective, active, x, bottom, w);
+    }
+    if preview.is_none() && !draft.is_empty() {
+        let panel_bottom = suggestions(ui, field_x, field_y + layout_px(53.6), field_w);
+        bottom = bottom.max(panel_bottom);
+    }
+    bottom - y + GAP
+}
+
+// Match the fractional layout units of the source, particularly the cumulative
+// row spacing above the first VideoTile on mobile.
+fn layout_px(value: f32) -> f32 {
+    (value * 64.).floor() / 64.
+}
+
+fn line_height(size: f32, leading: f32) -> f32 {
+    (size * leading * 64.).round() / 64.
+}
+
+fn touch(ui: &Ui<'_>) -> bool {
+    ui.w <= 600.
+        || ui.settings["coarsePointer"]
+            .as_bool()
+            .unwrap_or(cfg!(target_os = "android"))
+}
+
+fn surface3(ui: &Ui<'_>) -> Color {
+    if ui.p.dark {
+        Color::from_rgb(39, 41, 50)
+    } else {
+        ui.p.surface
+    }
+}
+
+fn live_color(ui: &Ui<'_>) -> Color {
+    if ui.p.dark {
+        Color::from_rgb(251, 90, 122)
+    } else {
+        Color::from_rgb(220, 53, 69)
+    }
+}
+
+fn shadow(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, h: f32, r: f32, dropdown: bool) {
+    let ink = if ui.p.dark {
+        Color::BLACK
+    } else {
+        Color::from_rgb(15, 23, 42)
+    };
+    let layers: &[(f32, f32, u8)] = match (ui.p.dark, dropdown) {
+        (false, false) => &[(1., 1.5, 10), (1., 0.5, 5)],
+        (true, false) => &[(1., 1., 71)],
+        (false, true) => &[(8., 12., 20), (2., 3., 10)],
+        (true, true) => &[(8., 12., 112), (1., 1., 71)],
+    };
+    let outset = if dropdown { 44. } else { 6. };
+    ui.paint(
+        x - outset,
+        y - outset,
+        w + outset * 2.,
+        h + outset * 2.,
+        |canvas| {
+            let mut paint = Paint::default();
+            paint.set_anti_alias(true);
+            for &(dy, sigma, alpha) in layers {
+                paint
+                    .set_color(ink.with_a(alpha))
+                    .set_mask_filter(MaskFilter::blur(BlurStyle::Normal, sigma, true));
+                canvas.draw_round_rect(Rect::from_xywh(outset, outset + dy, w, h), r, r, &paint);
+            }
+        },
+    );
+}
+
+fn panel(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    shadow(ui, x, y, w, h, r, false);
+    ui.rect(x, y, w, h, r, ui.p.surface);
+    ui.border(x, y, w, h, r, ui.p.line);
+}
+
+fn result_panel(ui: &mut Ui<'_>, bounds: Rect) {
+    let (x, y, w, h) = (bounds.left, bounds.top, bounds.width(), bounds.height());
+    if ui.hovered(x, y, w, h) {
+        shadow(ui, x, y, w, h, 12., false);
+        ui.rect(x, y, w, h, 12., ui.p.hover);
+        ui.border(x, y, w, h, 12., ui.p.strong);
+    } else {
+        panel(ui, x, y, w, h, 12.);
+    }
+}
+
+// Left-aligned, vertically centered single line, with CSS text-overflow.
+fn line(ui: &mut Ui<'_>, label: &str, bounds: Rect, font: (f32, f32, i32), color: Color) -> f32 {
+    if label.is_empty() || bounds.width() <= 0. {
+        return 0.;
+    }
+    let run = Caption::new(ui, label, bounds.width(), font, 1, color);
+    run.align(ui, bounds, false);
+    run.width
+}
+
+struct Pill {
+    label: &'static str,
+    selected: bool,
+    font: (f32, f32, i32),
+    caption: Caption,
+}
+
+impl Pill {
+    fn new(ui: &Ui<'_>, label: &'static str, selected: bool, size: f32, leading: f32) -> Self {
+        let font = (size, leading, if selected { 600 } else { 500 });
+        let color = if selected { ui.p.ink } else { ui.p.muted };
+        Self {
+            label,
+            selected,
+            font,
+            caption: Caption::inline(ui, label, font, color),
+        }
+    }
+
+    fn draw(&self, ui: &mut Ui<'_>, bounds: Rect, tab: bool) {
+        let (x, y, w, h) = (bounds.left, bounds.top, bounds.width(), bounds.height());
+        let p = ui.p;
+        if self.selected {
+            if tab && !p.dark {
+                panel(ui, x, y, w, h, h / 2.);
+            } else {
+                let color = if !tab && p.dark { surface3(ui) } else { p.soft };
+                ui.rect(x, y, w, h, h / 2., color);
+                if p.dark {
+                    ui.border(x, y, w, h, h / 2., p.line);
+                }
+            }
+        } else if ui.hovered(x, y, w, h) {
+            ui.rect(x, y, w, h, h / 2., if tab { p.soft } else { p.hover });
+            Caption::inline(ui, self.label, self.font, p.ink).align(ui, bounds, true);
+            return;
+        }
+        self.caption.align(ui, bounds, true);
+    }
+}
+
+fn tabs(ui: &mut Ui<'_>, query: &str, active: &str, x: f32, y: f32, w: f32) -> f32 {
+    let (size, pad, gap, h) = if ui.w <= 360. {
+        (12., 7.2, 2., 38.)
+    } else if ui.w <= 420. {
+        (12.48, 8., 2.4, 38.)
+    } else {
+        (13., 14., 5.6, if touch(ui) { 40. } else { 34. })
+    };
+    let gap = layout_px(gap);
+    let padding = 2. * (layout_px(pad) + 1.);
+    let pills: Vec<_> = TABS
+        .iter()
+        .map(|&(id, label)| (id, Pill::new(ui, label, id == active, size, 1.3)))
+        .collect();
+    let stretch = if ui.w <= 420. {
+        let used: f32 = pills
+            .iter()
+            .map(|(_, pill)| pill.caption.width + padding)
+            .sum();
+        let count = pills.len() as f32;
+        ((w - used - gap * (count - 1.)) / count).max(0.)
+    } else {
+        0.
+    };
+    let mut left = x;
+    let top = y + layout_px(2.4);
+    for (id, pill) in pills {
+        let width = pill.caption.width + padding + stretch;
+        pill.draw(ui, Rect::from_xywh(left, top, width, h), true);
+        if !pill.selected {
+            ui.hit(left, top, width, h, keyword(ui.route, query, id));
+        }
+        left += width + gap;
+    }
+    h + 2. * layout_px(2.4)
+}
+
+fn fade(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, h: f32, left: bool) {
+    let color = ui.p.surface;
+    ui.paint(x, y, w, h, |canvas| {
+        let stops = [color.into(), color.with_a(0).into()];
+        let colors = gradient::Colors::new_evenly_spaced(&stops, TileMode::Clamp, None);
+        let grad = gradient::Gradient::new(colors, gradient::Interpolation::default());
+        let points = if left {
+            ((0., 0.), (w, 0.))
+        } else {
+            ((w, 0.), (0., 0.))
+        };
+        if let Some(shader) = gradient::shaders::linear_gradient(points, &grad, None) {
+            let mut paint = Paint::default();
+            paint.set_shader(shader);
+            canvas.draw_rect(Rect::from_wh(w, h), &paint);
+        }
+    });
+}
+
+fn scroll_target(left: f32, width: f32, total: f32, view: f32) -> f32 {
+    if left <= 0. || total <= view {
+        return 0.;
+    }
+    let centered = left - (view - width) / 2.;
+    let guard = left + width + 24. - view;
+    centered
+        .max(guard)
+        .min(left)
+        .clamp(0., total - view)
+        .round()
+}
+
+fn rail(ui: &mut Ui<'_>, filter: &Filter, query: &str, bounds: Rect) {
+    let w = bounds.width();
+    let h = bounds.height();
+    if w <= 0. {
+        return;
+    }
+    let selected = filter.selected(&ui.route.params);
+    let mut entries = Vec::with_capacity(filter.options.len());
+    let (mut total, mut active_left, mut active_width) = (0., 0., 0.);
+    for &(id, label) in filter.options {
+        if filter.key == "userType" && id == "2" && selected != "2" {
+            continue;
+        }
+        let pill = Pill::new(ui, label, id == selected, 12.8, 1.5);
+        let width = pill.caption.width + 24.;
+        if pill.selected {
+            active_left = total;
+            active_width = width;
+        }
+        entries.push((id, pill, total, width));
+        total += width + 4.;
+    }
+    total -= 4.;
+    let draw = |ui: &mut Ui<'_>, x: f32, y: f32| {
+        for (id, pill, offset, width) in entries {
+            let left = x + offset;
+            pill.draw(ui, Rect::from_xywh(left, y, width, h), false);
+            if !pill.selected {
+                let action = change_filter(ui.route, query, Some((filter, id)));
+                ui.hit(left, y, width, h, action);
+            }
+        }
+        total
+    };
+    if total <= w {
+        draw(ui, bounds.left, bounds.top);
+        return;
+    }
+    let desired = scroll_target(active_left, active_width, total, w);
+    let offset = ui.rail_offset(filter.rail, desired, total, w);
+    ui.hscroll(filter.rail, bounds.left, bounds.top, w, h, |ui| {
+        draw(ui, 0., 0.)
+    });
+    let left = offset > 1.;
+    let right = offset + w < total - 1.;
+    let fade_w = w.min(if left && right { 20. } else { 24. });
+    if left {
+        fade(ui, bounds.left, bounds.top, fade_w, h, true);
+    }
+    if right {
+        fade(ui, bounds.right - fade_w, bounds.top, fade_w, h, false);
+    }
+}
+
+fn filter_panel(
+    ui: &mut Ui<'_>,
+    query: &str,
+    active: &str,
+    reset: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    let rows = filters(active);
+    let user = active == "user";
+    let mobile = ui.w <= 600.;
+    let px = layout_px(if mobile { 11.2 } else { 13.6 }) + 1.;
+    let py = layout_px(if mobile { 9.6 } else { 10.4 }) + 1.;
+    let row_h = if user && touch(ui) {
+        44.
+    } else if mobile {
+        36.
+    } else {
+        32.
+    };
+    let gap = layout_px(7.2);
+    let label_gap = layout_px(10.4);
+    let wrap = reset && ui.w <= if user { 420. } else { 480. };
+    let reset_h = if user && touch(ui) { 44. } else { 32. };
+    let reset_pad = layout_px(9.6);
+    let reset_icon = layout_px(13.12);
+    let reset_text = reset.then(|| Caption::inline(ui, "重置筛选", (12.16, 1.25, 500), ui.p.muted));
+    let reset_w = reset_text
+        .as_ref()
+        .map_or(0., |text| 2. * reset_pad + reset_icon + gap + text.width);
+    let h = 2. * py + rows.len() as f32 * (row_h + gap) - gap
+        + if wrap { label_gap + reset_h } else { 0. };
+    panel(ui, x, y, w, h, 12.);
+    let rail_x = x + px + 36. + label_gap;
+    for (i, filter) in rows.iter().enumerate() {
+        let top = y + py + (row_h + gap) * i as f32;
+        let last = i + 1 == rows.len() && reset;
+        let end = x + w
+            - px
+            - if last && !wrap {
+                reset_w + label_gap
+            } else {
+                0.
+            };
+        let p = ui.p;
+        Caption::inline(ui, filter.label, (12.16, 1.5, 500), p.muted).align(
+            ui,
+            Rect::from_xywh(x + px, top, 36., row_h),
+            false,
+        );
+        rail(
+            ui,
+            filter,
+            query,
+            Rect::from_xywh(rail_x, top, end - rail_x, row_h),
+        );
+        if last && let Some(text) = &reset_text {
+            let (lx, ty) = if wrap {
+                (rail_x, top + row_h + label_gap)
+            } else {
+                (end + label_gap, top + (row_h - reset_h) / 2.)
+            };
+            if ui.hovered(lx, ty, reset_w, reset_h) {
+                ui.rect(lx, ty, reset_w, reset_h, reset_h / 2., p.soft);
+            }
+            ui.icon(
+                "retry",
+                lx + reset_pad,
+                ty + (reset_h - reset_icon) / 2.,
+                reset_icon,
+                p.muted,
+            );
+            text.align(
+                ui,
+                Rect::from_xywh(lx + reset_pad + reset_icon + gap, ty, text.width, reset_h),
+                false,
+            );
+            ui.hit(
+                lx,
+                ty,
+                reset_w,
+                reset_h,
+                change_filter(ui.route, query, None),
+            );
+        }
+    }
+    h
+}
+
+// Additional 24-unit Lucide glyphs used only on this page. See icons.rs for
+// the @lucide/vue 1.41.0 and Feather license notices.
+enum Mark {
+    Direct,
+    Link,
+    Film,
+    Follow(bool),
+}
+
+fn mark(ui: &mut Ui<'_>, kind: Mark, x: f32, y: f32, size: f32, color: Color) {
+    ui.paint(x, y, size, size, |canvas| {
+        canvas.save();
+        canvas.scale((size / 24., size / 24.));
+        let mut paint = Paint::default();
+        paint
+            .set_anti_alias(true)
+            .set_color(color)
+            .set_style(PaintStyle::Stroke)
+            .set_stroke_width(1.5)
+            .set_stroke_cap(PaintCap::Round)
+            .set_stroke_join(PaintJoin::Round);
+        let data = match kind {
+            Mark::Direct => "M7 7h10v10 M7 17 17 7",
+            Mark::Link => "M9 17H7A5 5 0 0 1 7 7h2 M15 7h2a5 5 0 1 1 0 10h-2 M8 12h8",
+            Mark::Film => {
+                canvas.draw_round_rect(Rect::from_xywh(3., 3., 18., 18.), 2., 2., &paint);
+                "M7 3v18 M3 7.5h4 M3 12h18 M3 16.5h4 M17 3v18 M17 7.5h4 M17 16.5h4"
+            }
+            Mark::Follow(following) => {
+                canvas.draw_circle((9., 7.), 4., &paint);
+                if following {
+                    "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M16 11l2 2 4-4"
+                } else {
+                    "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2 M19 8v6 M22 11h-6"
+                }
+            }
+        };
+        canvas.draw_path(&Path::from_svg(data).expect("static search icon"), &paint);
+        canvas.restore();
+    });
+}
+
+fn quick_jump(
+    ui: &mut Ui<'_>,
+    jump: &Jump,
+    resolved: Option<&Page>,
+    x: f32,
+    y: f32,
+    w: f32,
+) -> f32 {
+    let p = ui.p;
+    let busy = jump.kind == JumpKind::Short && resolved.is_some() && ui.loading;
+    let mut error = None;
+    let mut action = &jump.action;
+    if let Some(page) = resolved {
+        for block in &page.blocks {
+            if let Block::Row {
+                meta,
+                action: target,
+                ..
+            } = block
+            {
+                if matches!(target, Action::Refresh) {
+                    error = Some(meta.as_str());
+                    action = target;
+                } else if jump.kind == JumpKind::Short {
+                    action = target;
+                }
+            }
+        }
+    }
+    let label = if busy {
+        "正在解析 B 站短链…"
+    } else {
+        &jump.label
+    };
+    let hint = if busy {
+        "解析中"
+    } else if jump.direct {
+        "Enter 直达"
+    } else {
+        "点击直达"
+    };
+    let hint_w = ui.measure(hint, 11.52, false) + 17.6;
+    let hint_x = x + w - 15.4 - hint_w;
+    panel(ui, x, y, w, 44., 12.);
+    match jump.kind {
+        JumpKind::Video => mark(ui, Mark::Direct, x + 15.4, y + 14.4, 15.2, p.accent),
+        JumpKind::Live => ui.icon("live", x + 15.4, y + 14.4, 15.2, p.secondary),
+        JumpKind::Short if busy => spinner(ui, x + 15.4, y + 15., 14., p.muted),
+        JumpKind::Short => mark(ui, Mark::Link, x + 15.4, y + 14.4, 15.2, p.secondary),
+    }
+    line(
+        ui,
+        label,
+        Rect::from_xywh(x + 40.2, y, hint_x - x - 49.8, 44.),
+        (13.44, 1.5, 550),
+        p.ink,
+    );
+    ui.rect(hint_x, y + 10.96, hint_w, 22.08, 11.04, p.soft);
+    ui.center(hint, hint_x, y, hint_w, 44., 11.52, false, p.muted);
+    if !busy {
+        ui.hit(x, y, w, 44., action.clone());
+    }
+    let Some(message) = error else { return 44. };
+    let top = y + 44. + 7.2;
+    let button_w = ui.measure("重试", 12., false) + 22.8;
+    let message_w = (w - button_w - 39.6).max(1.);
+    let lines = (ui.measure(message, 13., false) / message_w).ceil().max(1.);
+    let height = 19.6 + (lines * 18.85).max(32.);
+    let button = Rect::from_xywh(
+        x + w - 14.6 - button_w,
+        top + (height - 32.) / 2.,
+        button_w,
+        32.,
+    );
+    ui.rect(
+        x,
+        top,
+        w,
+        height,
+        10.,
+        p.danger.with_a(if p.dark { 33 } else { 23 }),
+    );
+    ui.border(x, top, w, height, 10., p.danger.with_a(61));
+    ui.text(
+        message,
+        x + 14.6,
+        top + (height - lines * 18.85) / 2.,
+        message_w,
+        13.,
+        false,
+        p.danger,
+        lines as usize,
+    );
+    ui.border(
+        button.left,
+        button.top,
+        button_w,
+        32.,
+        16.,
+        p.danger.with_a(71),
+    );
+    ui.center(
+        "重试",
+        button.left,
+        button.top,
+        button_w,
+        32.,
+        12.,
+        false,
+        p.danger,
+    );
+    ui.hit(button.left, button.top, button_w, 32., Action::Refresh);
+    top + height - y
+}
+
+fn suggestions(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let route = ui.route;
+    let values = items(&route.params["_suggestions"]);
+    if values.is_empty() {
+        return 0.;
+    }
+    let active = route.params["_activeSuggestion"]
+        .as_u64()
+        .map(|i| i as usize);
+    let bottom_nav = match s(&ui.settings["mobileNavPosition"]) {
+        "top" => false,
+        "bottom" => ui.w <= 750.,
+        _ => ui.w <= 600.,
+    };
+    let chrome = if bottom_nav { 56. } else { 0. };
+    let max_h = (ui.h - 152. - chrome).clamp(54., 352.);
+    let pitch = 40. + layout_px(2.4);
+    let count = (((max_h - 14. + layout_px(2.4)) / pitch).floor() as usize)
+        .max(1)
+        .min(values.len());
+    let first = active
+        .unwrap_or(0)
+        .saturating_add(1)
+        .saturating_sub(count)
+        .min(values.len() - count);
+    let height = (14. + pitch * values.len() as f32 - layout_px(2.4)).min(max_h);
+    let p = ui.p;
+    shadow(ui, x, y, w, height, 16., true);
+    ui.rect(x, y, w, height, 16., surface3(ui));
+    ui.border(x, y, w, height, 16., p.line);
+    ui.hit(
+        x,
+        y,
+        w,
+        height,
+        Action::Run(
+            "ui.params",
+            json!({"_suggestions":[],"_activeSuggestion":-1}),
+        ),
+    );
+    for (index, entry) in values.iter().enumerate().skip(first).take(count) {
+        let item = s(entry);
+        let top = y + 7. + pitch * (index - first) as f32;
+        if Some(index) == active {
+            ui.rect(x + 7., top, w - 14., 40., 10., p.hover);
+        }
+        ui.icon("search", x + 19., top + 12.8, 14.4, p.muted);
+        line(
+            ui,
+            item,
+            Rect::from_xywh(x + 43.8, top, w - 62.8, 40.),
+            (13.76, 1.5, 400),
+            p.ink,
+        );
+        ui.hit(
+            x + 7.,
+            top,
+            w - 14.,
+            40.,
+            keyword(route, item, tab(&route.params)),
+        );
+    }
+    y + height
+}
+
+fn heading(ui: &mut Ui<'_>, history: bool, x: f32, y: f32, w: f32) -> f32 {
+    let (icon, title) = if history {
+        ("history", "搜索历史")
+    } else {
+        ("ranking", "热门搜索")
+    };
+    let p = ui.p;
+    let h = if !history {
+        line_height(13.12, 1.5)
+    } else if ui.w <= 600. {
+        40.
+    } else {
+        36.
+    };
+    ui.icon(icon, x + 2.4, y + (h - 14.4) / 2., 14.4, p.muted);
+    line(
+        ui,
+        title,
+        Rect::from_xywh(x + 23.2, y, w - 23.2, h),
+        (13.12, 1.5, 600),
+        p.muted,
+    );
+    if history {
+        let width = ui.measure("清空", 12.48, false) + 19.2;
+        let left = x + w - 2.4 - width;
+        ui.center("清空", left, y, width, h, 12.48, false, p.muted);
+        if !ui.pending {
+            ui.hit(
+                left,
+                y,
+                width,
+                h,
+                Action::Run("search.history.clear", json!({})),
+            );
+        }
+    }
+    h + 12.
+}
+
+fn discovery(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
+    let p = ui.p;
+    let mobile = ui.w <= 600.;
+    let mut bottom = y;
+    let history = items(&page.extra["history"]);
+    if !history.is_empty() {
+        bottom += 28.;
+        bottom += heading(ui, true, x, bottom, w);
+        let remove_w = if mobile { 40. } else { 32. };
+        let h = if mobile { 42. } else { 36. };
+        let mut left = x;
+        for value in history {
+            let term = s(value);
+            let main = (ui.measure(term, 13.12, false) + 16.8)
+                .min(224.)
+                .min(w - remove_w - 2.);
+            let width = main + remove_w + 2.;
+            if left > x && left + width > x + w {
+                left = x;
+                bottom += h + 8.;
+            }
+            ui.rect(left, bottom, width, h, h / 2., p.soft);
+            ui.border(left, bottom, width, h, h / 2., p.line);
+            line(
+                ui,
+                term,
+                Rect::from_xywh(left + 14.6, bottom, main - 16.8, h),
+                (13.12, 1.5, 400),
+                p.ink,
+            );
+            ui.hit(
+                left + 1.,
+                bottom + 1.,
+                main,
+                h - 2.,
+                keyword(ui.route, term, tab(&ui.route.params)),
+            );
+            let close_x = left + 1. + main;
+            ui.icon(
+                "close",
+                close_x + (remove_w - 12.8) / 2.,
+                bottom + (h - 12.8) / 2.,
+                12.8,
+                p.muted,
+            );
+            if !ui.pending {
+                ui.hit(
+                    close_x,
+                    bottom + 1.,
+                    remove_w,
+                    h - 2.,
+                    Action::Run("search.history.remove", json!({"keyword":term})),
+                );
+            }
+            left += width + 8.;
+        }
+        bottom += h;
+    }
+    let hot = items(&page.extra["hot"]);
+    if !hot.is_empty() {
+        bottom += 28.;
+        bottom += heading(ui, false, x, bottom, w);
+        let columns = if mobile { 1 } else { 2 };
+        let rows = hot.len().div_ceil(columns);
+        let pad = if mobile { layout_px(5.6) + 1. } else { 9. };
+        let gap = layout_px(2.4);
+        let col_w = (w - 2. * pad - (columns - 1) as f32 * 8.) / columns as f32;
+        let panel_h = 2. * pad + rows as f32 * (42. + gap) - gap;
+        panel(ui, x, bottom, w, panel_h, 16.);
+        for (index, item) in hot.iter().enumerate() {
+            let left = x + pad + (index % columns) as f32 * (col_w + 8.);
+            let top = bottom + pad + (index / columns) as f32 * (42. + gap);
+            let position = number(&item["position"]);
+            let rank = if position == 0 {
+                index + 1
+            } else {
+                position as usize
+            };
+            let term = s(&item["keyword"]);
+            let name = s(&item["showName"]);
+            ui.center(
+                &rank.to_string(),
+                left + 10.4,
+                top,
+                20.,
+                42.,
+                12.48,
+                index < 3,
+                if index < 3 { p.accent } else { p.muted },
+            );
+            line(
+                ui,
+                if name.is_empty() { term } else { name },
+                Rect::from_xywh(left + 40.8, top, col_w - 51.2, 42.),
+                (13.44, 1.5, 400),
+                p.ink,
+            );
+            ui.hit(
+                left,
+                top,
+                col_w,
+                42.,
+                keyword(ui.route, term, tab(&ui.route.params)),
+            );
+        }
+        bottom += panel_h;
+    }
+    bottom - y
+}
+
+fn spinner(ui: &mut Ui<'_>, x: f32, y: f32, size: f32, color: Color) {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let rotation = if ui.settings["reducedMotion"] == true {
+        0.
+    } else {
+        let time = START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_secs_f64();
+        (time % 0.96 / 0.96 * 360.) as f32
+    };
+    ui.paint(x, y, size, size, |canvas| {
+        let mut paint = Paint::default();
+        paint
+            .set_anti_alias(true)
+            .set_style(PaintStyle::Stroke)
+            .set_color(color)
+            .set_stroke_width(1.5);
+        canvas.draw_arc(
+            Rect::from_xywh(0.75, 0.75, size - 1.5, size - 1.5),
+            45. + rotation,
+            270.,
+            false,
+            &paint,
+        );
+    });
+}
+
+fn status(active: &str, total: u64, loading: bool) -> String {
+    let (busy, unit) = match active {
+        "bangumi" => ("搜索番剧中…", "部番剧"),
+        "ft" => ("搜索影视中…", "部影视"),
+        "live" => ("搜索直播间中…", "个直播间"),
+        "user" => ("搜索 UP 主中…", "位 UP 主"),
+        _ => ("搜索中…", "个结果"),
+    };
+    if loading {
+        busy.to_owned()
+    } else if total > 0 {
+        format!("{total} {unit}")
+    } else {
+        String::new()
+    }
+}
+
+fn empty(ui: &mut Ui<'_>, active: &str, query: &str, reset: bool, x: f32, y: f32, w: f32) -> f32 {
+    let title = match active {
+        "bangumi" => "没有找到相关番剧",
+        "ft" => "没有找到相关影视",
+        "live" => "没有找到相关直播间",
+        "user" if reset => "当前筛选条件下没有找到相关 UP 主",
+        "user" => "没有找到相关 UP 主",
+        _ => "没有找到相关视频",
+    };
+    let button_h = if touch(ui) { 44. } else { 36. };
+    let message = Caption::new(ui, title, w - 32., (13.76, 1.5, 400), 1, ui.p.muted);
+    let h = message.height + if reset { layout_px(GAP) + button_h } else { 0. };
+    let top = y + layout_px((224. - h) / 2.);
+    message.align(ui, Rect::from_xywh(x, top, w, message.height), true);
+    if reset {
+        let label = Caption::inline(ui, "重置筛选条件", (14., 1.25, 500), ui.p.ink);
+        let width = label.width + 34.;
+        let left = x + layout_px((w - width) / 2.);
+        let top = top + message.height + layout_px(GAP);
+        let p = ui.p;
+        let hover = ui.hovered(left, top, width, button_h);
+        ui.rect(
+            left,
+            top,
+            width,
+            button_h,
+            button_h / 2.,
+            if hover { p.hover } else { p.soft },
+        );
+        ui.border(
+            left,
+            top,
+            width,
+            button_h,
+            button_h / 2.,
+            if hover { p.strong } else { p.line },
+        );
+        label.align(ui, Rect::from_xywh(left, top, width, button_h), true);
+        ui.hit(
+            left,
+            top,
+            width,
+            button_h,
+            change_filter(ui.route, query, None),
+        );
+    }
+    224.
+}
+
+fn results(ui: &mut Ui<'_>, page: &Page, query: &str, active: &str, x: f32, y: f32, w: f32) -> f32 {
+    let gap = layout_px(GAP);
+    let rows = filters(active);
+    let reset = rows
+        .iter()
+        .any(|row| row.selected(&ui.route.params) != row.options[0].0);
+    let mut top = y;
+    if !rows.is_empty() {
+        top += filter_panel(ui, query, active, reset, x, top, w) + gap;
+    }
+    let p = ui.p;
+    let label = status(active, number(&page.extra["total"]), ui.loading);
+    let inset = layout_px(3.2);
+    line(
+        ui,
+        &label,
+        Rect::from_xywh(x + inset, top, w - 2. * inset, line_height(12.48, 1.5)),
+        (12.48, 1.5, 400),
+        p.muted,
+    );
+    top += 24. + gap;
+    let has_results = if active == "video" {
+        let row_gap = if ui.w <= 600. { 16. } else { 24. };
+        let mut grids = page
+            .blocks
+            .iter()
+            .filter(|block| matches!(block, Block::Grid(cards) if !cards.is_empty()))
+            .peekable();
+        let first = grids.next();
+        if let Some(block) = first {
+            // If an append produced a second Grid, occupy the unused columns
+            // in the last row of the first page before starting a new row.
+            let combined;
+            let block = if grids.peek().is_some() {
+                let mut cards = Vec::new();
+                for grid in std::iter::once(block).chain(grids) {
+                    if let Block::Grid(batch) = grid {
+                        cards.extend_from_slice(batch);
+                    }
+                }
+                combined = Block::Grid(cards);
+                &combined
+            } else {
+                block
+            };
+            top += (ui.block(block, x, top, w) - row_gap).max(0.);
+        }
+        if ui.loading {
+            if first.is_some() {
+                top += row_gap;
+            }
+            top += crate::tiles::skeleton(ui, x, top, w) - row_gap;
+        }
+        first.is_some()
+    } else {
+        let entries = result_items(page, active);
+        top += card_grid(ui, &entries, active, x, top, w);
+        !entries.is_empty()
+    };
+    // A fully blocked response can still have another page. Leave the sentinel
+    // visible so it loads before we conclude that the search has no matches.
+    if !has_results && !ui.loading && page.next.is_none() {
+        top += empty(ui, active, query, reset, x, top, w);
+    } else if page.next.is_some() {
+        if ui.loading && has_results {
+            top += gap;
+            spinner(ui, x + (w - 14.) / 2., top + 9., 14., p.muted.with_a(191));
+            top += 32.;
+        }
+        top += gap + 1.;
+    } else if has_results && !ui.loading {
+        top += gap + 24.;
+        if ui.visible_band(top, 18.) {
+            Caption::inline(ui, "已浏览全部内容", (12., 1.5, 400), p.muted).align(
+                ui,
+                Rect::from_xywh(x, top, w, 18.),
+                true,
+            );
+        }
+        top += 18. + 8.;
+    }
+    top - y
+}
+
+struct Item<'a> {
+    dto: &'a Value,
+    action: &'a Action,
+    follow: Option<&'a Button>,
+}
+
+// Take the filtered, paginated list from catalog blocks, never the raw response
+// array. The DTO retained on each destination supplies the card's other fields.
+fn result_items<'a>(page: &'a Page, active: &str) -> Vec<Item<'a>> {
+    let mut entries = Vec::new();
+    for block in &page.blocks {
+        match block {
+            Block::Grid(cards) if active == "live" => {
+                for card in cards {
+                    if let Action::Go(route) = &card.action {
+                        entries.push(Item {
+                            dto: &route.params["_search"],
+                            action: &card.action,
+                            follow: None,
+                        });
+                    }
+                }
+            }
+            Block::Row {
+                action, buttons, ..
+            } if active != "live" => {
+                if let Action::Go(route) = action
+                    && route.params["_search"].is_object()
+                {
+                    entries.push(Item {
+                        dto: &route.params["_search"],
+                        action,
+                        follow: buttons.first(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    entries
+}
+
+#[derive(Clone, Copy)]
+struct Grid {
+    columns: usize,
+    width: f32,
+    col_gap: f32,
+    row_gap: f32,
+}
+
+impl Grid {
+    fn new(kind: &str, viewport: f32, w: f32) -> Self {
+        let fill = |min: f32, gap: f32| (((w + gap) / (min + gap)).floor() as usize).max(1);
+        let (columns, col_gap, row_gap) = match kind {
+            "user" if viewport <= 719. => (1, 12., 12.),
+            "user" => (2, 12., 12.),
+            "live" if viewport <= 600. => (1, 16., 16.),
+            "live" => (fill(248., 18.), 18., 24.),
+            _ if viewport <= 680. => (1, 12., 12.),
+            _ if viewport <= 1023. => (fill(336., layout_px(GAP)), layout_px(GAP), layout_px(GAP)),
+            _ => (2, layout_px(15.2), layout_px(15.2)),
+        };
+        let width = (w - (columns - 1) as f32 * col_gap) / columns as f32;
+        Self {
+            columns,
+            width,
+            col_gap,
+            row_gap,
+        }
+    }
+}
+
+fn card_grid(ui: &mut Ui<'_>, entries: &[Item<'_>], kind: &str, x: f32, y: f32, w: f32) -> f32 {
+    let grid = Grid::new(kind, ui.w, w);
+    let placeholders = if !ui.loading {
+        0
+    } else {
+        match kind {
+            "live" => 8,
+            "user" => 6,
+            _ => 4,
+        }
+    };
+    let count = entries.len() + placeholders;
+    let mut bottom = y;
+    for first in (0..count).step_by(grid.columns) {
+        let top = if first == 0 { y } else { bottom + grid.row_gap };
+        let end = count.min(first + grid.columns);
+        let mut pgc_row = Vec::new();
+        if matches!(kind, "bangumi" | "ft") {
+            for i in first..end.min(entries.len()) {
+                pgc_row.push(Pgc::new(ui, entries[i].dto, grid.width));
+            }
+        }
+        let pgc_h = pgc_row.iter().map(|card| card.height).fold(0.0, f32::max);
+        for i in first..end {
+            let left = x + (i - first) as f32 * (grid.width + grid.col_gap);
+            let h = match entries.get(i) {
+                None => placeholder(ui, kind, left, top, grid.width),
+                Some(item) if kind == "user" => user_card(ui, item, left, top, grid.width),
+                Some(item) if kind == "live" => live_card(ui, item, left, top, grid.width),
+                Some(item) => {
+                    pgc_row[i - first].draw(
+                        ui,
+                        item,
+                        Rect::from_xywh(left, top, grid.width, pgc_h),
+                    );
+                    pgc_h
+                }
+            };
+            bottom = bottom.max(top + h);
+        }
+    }
+    bottom - y
+}
+
+fn placeholder(ui: &mut Ui<'_>, kind: &str, x: f32, y: f32, w: f32) -> f32 {
+    let p = ui.p;
+    let (left, top, width, count, height) = match kind {
+        "user" => {
+            let h = 48. + 2. * 16.2;
+            ui.rect(x, y, w, h, 12., p.surface);
+            ui.border(x, y, w, h, 12., p.line);
+            ui.rect(x + 17.8, y + 16.2, 48., 48., 24., p.soft);
+            (x + 79.4, y + (h - 36.) / 2., w - 97.2, 2, h)
+        }
+        "live" if ui.w <= 600. => {
+            ui.rect(x, y, 120., 67.5, 12., p.soft);
+            (x + 132., y, w - 132., 2, 67.5)
+        }
+        "live" => {
+            let poster = w * 9. / 16.;
+            ui.rect(x, y, w, poster, 12., p.soft);
+            (x, y + poster + 10., w, 2, poster + 46.)
+        }
+        _ => {
+            let (pad, poster, gap) = poster_dims(ui.w);
+            let h = pad * 2. + poster * 4. / 3.;
+            panel(ui, x, y, w, h, 12.);
+            ui.rect(x + pad, y + pad, poster, poster * 4. / 3., 10., p.soft);
+            (
+                x + pad + poster + gap,
+                y + pad + 2.4,
+                w - 2. * pad - poster - gap,
+                3,
+                h,
+            )
+        }
+    };
+    for i in 0..count {
+        let length = if i + 1 == count { width * 0.65 } else { width };
+        ui.rect(left, top + i as f32 * 23.2, length, 12.8, 6., p.soft);
+    }
+    height
+}
+
+fn count(value: &Value) -> String {
+    let n = number(value);
+    let (unit, base) = match n {
+        100_000_000.. => ("亿", 100_000_000.),
+        10_000.. => ("万", 10_000.),
+        _ => return n.to_string(),
+    };
+    let v = n as f64 / base;
+    let tenths = (v * 10.).floor();
+    let digits = tenths as u64 + u64::from(v.mul_add(10., -tenths) >= 0.5);
+    format!("{}.{}{unit}", digits / 10, digits % 10)
+}
+
+fn user_card(ui: &mut Ui<'_>, item: &Item<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let p = ui.p;
+    let dto = item.dto;
+    let small = ui.w <= 420.;
+    let (avatar, gap, px, py) = if small {
+        (
+            layout_px(42.4),
+            layout_px(11.2),
+            layout_px(14.6),
+            layout_px(14.6),
+        )
+    } else {
+        (48., layout_px(14.4), layout_px(17.8), layout_px(16.2))
+    };
+    let name_h = line_height(14.72, 1.5);
+    let bio_h = line_height(12.48, 1.45);
+    let stats_h = line_height(11.84, 1.5);
+    let bio_y = y + py + name_h + layout_px(3.2);
+    let stats_y = bio_y + bio_h + layout_px(3.2);
+    let h = stats_y + stats_h + py - y;
+    if !ui.visible_band(y, h) {
+        return h;
+    }
+    let (font, button_pad, button_min): (f32, f32, f32) = if small {
+        (12.16, 10.4, 69.6)
+    } else {
+        (12.48, 13.6, 76.)
+    };
+    let mid = number(&dto["mid"]);
+    let pending = ui.pending && number(&ui.route.params["_followPendingMid"]) == mid;
+    let following = dto["isFollowing"] == true || item.follow.is_some_and(|button| button.active);
+    let color = if following { p.ink } else { p.on_cta };
+    let label = Caption::inline(
+        ui,
+        if following { "已关注" } else { "关注" },
+        (font, 1.25, if following { 500 } else { 550 }),
+        color,
+    );
+    let icon = if pending { 16. } else { layout_px(14.08) };
+    let button_h = if ui.w <= 600. { 40. } else { 36. };
+    let button_gap = layout_px(7.2);
+    let button_w = layout_px(button_min)
+        .max(label.width + 2. * layout_px(button_pad) + icon + button_gap + 2.);
+    let button_x = x + w - px - button_w;
+    result_panel(ui, Rect::from_xywh(x, y, w, h));
+    ui.hit(x, y, w, h, item.action.clone());
+    let avatar_y = y + layout_px((h - avatar) / 2.);
+    let name = s(&dto["name"]);
+    let url = s(&dto["avatarResourceId"]);
+    ui.rect(x + px, avatar_y, avatar, avatar, avatar / 2., p.soft);
+    if ui.image_failed(url) {
+        let initial = name
+            .chars()
+            .next()
+            .unwrap_or('U')
+            .to_uppercase()
+            .to_string();
+        Caption::inline(ui, &initial, (15.2, 1.5, 600), p.muted).align(
+            ui,
+            Rect::from_xywh(x + px, avatar_y, avatar, avatar),
+            true,
+        );
+    } else {
+        ui.image_layer(
+            url,
+            x + px + 1.,
+            avatar_y + 1.,
+            avatar - 2.,
+            avatar - 2.,
+            avatar / 2. - 1.,
+        );
+    }
+    ui.border(x + px, avatar_y, avatar, avatar, avatar / 2., p.line);
+    let left = x + px + avatar + gap;
+    let width = (button_x - gap - left).max(0.);
+    let live =
+        (dto["isLive"] == true).then(|| Caption::inline(ui, "直播中", (11.2, 1.5, 500), p.ink));
+    let live_pad = layout_px(7.2);
+    let live_gap = layout_px(4.8);
+    let live_w = live
+        .as_ref()
+        .map_or(0., |text| 2. * live_pad + 6. + live_gap + text.width);
+    let name_w = (width
+        - if live.is_some() {
+            live_w + live_pad
+        } else {
+            0.
+        })
+    .max(0.);
+    let name_used = line(
+        ui,
+        name,
+        Rect::from_xywh(left, y + py, name_w, name_h),
+        (14.72, 1.5, 600),
+        p.ink,
+    );
+    if let Some(live) = live {
+        let live_h = live.height + 2. * layout_px(1.6);
+        let lx = left + name_used + live_pad;
+        let ty = y + py + layout_px((name_h - live_h) / 2.);
+        ui.rect(lx, ty, live_w, live_h, live_h / 2., p.soft);
+        ui.rect(
+            lx + live_pad,
+            ty + layout_px((live_h - 6.) / 2.),
+            6.,
+            6.,
+            3.,
+            live_color(ui),
+        );
+        live.draw(ui, lx + live_pad + 6. + live_gap, ty + layout_px(1.6));
+    }
+    let bio = [s(&dto["officialDesc"]), s(&dto["sign"]), "暂无简介"]
+        .into_iter()
+        .find(|t| !t.is_empty())
+        .unwrap();
+    line(
+        ui,
+        bio,
+        Rect::from_xywh(left, bio_y, width, bio_h),
+        (12.48, 1.45, 400),
+        p.muted,
+    );
+    let stats = format!(
+        "{}粉丝 · {} 视频",
+        count(&dto["fans"]),
+        count(&dto["videos"])
+    );
+    line(
+        ui,
+        &stats,
+        Rect::from_xywh(left, stats_y, width, stats_h),
+        (11.84, 1.5, 400),
+        p.muted,
+    );
+    let button_y = y + layout_px((h - button_h) / 2.);
+    let hover = !ui.pending && ui.hovered(button_x, button_y, button_w, button_h);
+    let background = match (following, hover) {
+        (true, true) => p.hover,
+        (true, false) => p.soft,
+        (false, false) => p.cta,
+        (false, true) if p.dark => Color::from_rgb(220, 223, 228),
+        (false, true) => Color::from_rgb(42, 45, 53),
+    };
+    ui.rect(
+        button_x,
+        button_y,
+        button_w,
+        button_h,
+        button_h / 2.,
+        background,
+    );
+    if following {
+        ui.border(
+            button_x,
+            button_y,
+            button_w,
+            button_h,
+            button_h / 2.,
+            if hover { p.strong } else { p.line },
+        );
+    }
+    let icon_x = button_x + layout_px((button_w - label.width - icon - button_gap) / 2.);
+    let icon_y = button_y + layout_px((button_h - icon) / 2.);
+    if pending {
+        spinner(ui, icon_x, icon_y, icon, color);
+    } else {
+        mark(ui, Mark::Follow(following), icon_x, icon_y, icon, color);
+    }
+    label.align(
+        ui,
+        Rect::from_xywh(icon_x + icon + button_gap, button_y, label.width, button_h),
+        false,
+    );
+    // SearchUserCard toggles immediately and stops propagation to the space link.
+    let action = match item.follow.map(|button| &button.action) {
+        _ if ui.pending => Action::None,
+        Some(Action::Confirm(_, inner)) => inner.as_ref().clone(),
+        Some(action) => action.clone(),
+        None => Action::None,
+    };
+    ui.hit(button_x, button_y, button_w, button_h, action);
+    h
+}
+
+// Shape a label once for both layout and paint. Whole-pixel rounding per
+// label adds up across the five tabs and the fourteen category pills.
+struct Caption {
+    paragraph: skia_safe::textlayout::Paragraph,
+    width: f32,
+    height: f32,
+    line_h: f32,
+}
+
+impl Caption {
+    fn inline(ui: &Ui<'_>, text: &str, font: (f32, f32, i32), color: Color) -> Self {
+        Self::new(ui, text, 1e6, font, 1, color)
+    }
+
+    fn new(
+        ui: &Ui<'_>,
+        text: &str,
+        width: f32,
+        font: (f32, f32, i32),
+        lines: usize,
+        color: Color,
+    ) -> Self {
+        use skia_safe::{
+            FontStyle,
+            font_style::{Slant, Width},
+            textlayout::{ParagraphBuilder, ParagraphStyle, TextStyle},
+        };
+        let (size, leading, weight) = font;
+        let mut style = TextStyle::new();
+        style
+            .set_font_families(crate::ui::FONT_FAMILIES)
+            .set_locale("zh-CN")
+            .set_font_style(FontStyle::new(weight.into(), Width::NORMAL, Slant::Upright))
+            .set_font_size(size)
+            .set_height(leading)
+            .set_height_override(true)
+            .set_half_leading(true)
+            .set_color(color);
+        let mut layout = ParagraphStyle::new();
+        layout
+            .set_text_style(&style)
+            .set_max_lines(lines)
+            .set_ellipsis("…")
+            .set_apply_rounding_hack(false);
+        let mut builder = ParagraphBuilder::new(&layout, ui.fonts.clone());
+        let mut paragraph = builder.add_text(text).build();
+        paragraph.layout(width.max(1.));
+        let line_h = line_height(size, leading);
+        let height = if text.is_empty() {
+            0.
+        } else {
+            paragraph.line_number().min(lines) as f32 * line_h
+        };
+        let width = if paragraph.did_exceed_max_lines() {
+            width
+        } else {
+            width
+                .min((paragraph.longest_line() * 64.).ceil() / 64.)
+                .max(0.)
+        };
+        Self {
+            paragraph,
+            width,
+            height,
+            line_h,
+        }
+    }
+
+    fn align(&self, ui: &mut Ui<'_>, bounds: Rect, center: bool) {
+        let dx = if center {
+            layout_px((bounds.width() - self.width) / 2.)
+        } else {
+            0.
+        };
+        let dy = layout_px((bounds.height() - self.height) / 2.);
+        self.draw(ui, bounds.left + dx, bounds.top + dy);
+    }
+
+    // As in VideoTile, split the CSS leading after rounding the ascender
+    // and descender of the actual resolved font.
+    fn baseline(&self) -> f32 {
+        let (_, metrics) = self.paragraph.get_font_at(0).metrics();
+        let ascent = (-metrics.ascent).round();
+        let leading = self.line_h - ascent - metrics.descent.round();
+        ascent + (leading * 0.5).floor()
+    }
+
+    fn draw(&self, ui: &mut Ui<'_>, x: f32, y: f32) {
+        if self.width > 0. && self.height > 0. {
+            let dy = self.baseline() - self.paragraph.alphabetic_baseline().round();
+            ui.paint(x, y, self.width, self.height, |canvas| {
+                self.paragraph.paint(canvas, (0., dy));
+            });
+        }
+    }
+}
+
+fn year(unix_seconds: u64) -> String {
+    use chrono::Datelike;
+    i64::try_from(unix_seconds)
+        .ok()
+        .filter(|seconds| *seconds > 0)
+        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+        .map(|date| date.year())
+        .filter(|year| *year <= 2100)
+        .map(|year| year.to_string())
+        .unwrap_or_default()
+}
+
+fn pgc_meta(dto: &Value) -> String {
+    let year = year(number(&dto["pubtime"]));
+    let styles = items(&dto["styles"])
+        .iter()
+        .map(s)
+        .filter(|v| !v.is_empty())
+        .take(2)
+        .collect::<Vec<_>>()
+        .join("/");
+    [s(&dto["seasonTypeName"]), &year, s(&dto["areas"]), &styles]
+        .into_iter()
+        .filter(|v| !v.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn poster_dims(viewport: f32) -> (f32, f32, f32) {
+    if viewport <= 420. {
+        (layout_px(12.2), 72., 12.)
+    } else {
+        (layout_px(14.6), 88., layout_px(15.2))
+    }
+}
+
+struct Pgc {
+    title: Caption,
+    desc: Caption,
+    desc_y: f32,
+    meta: String,
+    meta_y: f32,
+    index: Caption,
+    index_y: f32,
+    score: Option<(Caption, Caption)>,
+    score_w: f32,
+    badge: Option<(Rect, Caption)>,
+    height: f32,
+}
+
+impl Pgc {
+    const SCORE_H: f32 = 22.;
+    const BADGE_H: f32 = 19.375;
+
+    fn new(ui: &Ui<'_>, dto: &Value, w: f32) -> Self {
+        let compact = ui.w <= 420.;
+        let (pad, poster, gap) = poster_dims(ui.w);
+        let width = (w - pad * 2. - poster - gap).max(1.);
+        let score = s(&dto["score"]);
+        let score = (!score.is_empty()).then(|| {
+            (
+                Caption::inline(ui, score, (12., 1.35, 600), ui.p.ink),
+                Caption::inline(ui, "分", (11., 1.35, 450), ui.p.muted),
+            )
+        });
+        let score_w = score.as_ref().map_or(0., |(value, unit)| {
+            value.width + unit.width + layout_px(1.92) + 2. * layout_px(8.2)
+        });
+        let title_w = if score_w > 0. {
+            width - score_w - 8.
+        } else {
+            width
+        };
+        let title = Caption::new(
+            ui,
+            s(&dto["title"]),
+            title_w,
+            (if compact { 14. } else { 15. }, 1.4, 600),
+            2,
+            ui.p.ink,
+        );
+        let desc = Caption::new(
+            ui,
+            s(&dto["desc"]),
+            width,
+            (12.48, 1.5, 400),
+            if compact { 1 } else { 2 },
+            ui.p.muted,
+        );
+        let meta = pgc_meta(dto);
+        let mut index = s(&dto["indexShow"]).to_owned();
+        let episodes = number(&dto["epCount"]);
+        if index.is_empty() && episodes > 0 {
+            index = format!("共 {episodes} 集");
+        }
+        let index = Caption::new(ui, &index, width, (12., 1.5, 500), 1, ui.p.secondary);
+        let badge = s(&dto["badge"]);
+        let row_gap = layout_px(5.6);
+        let status_gap = layout_px(6.4);
+        let mut body = title
+            .height
+            .max(if score_w > 0. { Self::SCORE_H } else { 0. });
+        let meta_y = body + row_gap;
+        if !meta.is_empty() {
+            body = meta_y + layout_px(17.4);
+        }
+        let status_y = body + row_gap;
+        let mut index_y = status_y;
+        if index.height > 0. {
+            body = status_y + index.height;
+        }
+        let badge = (!badge.is_empty()).then(|| {
+            let padding = 2. * layout_px(7.4);
+            let text = Caption::new(ui, badge, width - padding, (11., 1.35, 500), 1, ui.p.muted);
+            let badge_w = (text.width + padding).min(width);
+            let mut bx = if index.height == 0. {
+                0.
+            } else {
+                index.width + status_gap
+            };
+            let mut by = status_y;
+            if bx + badge_w > width {
+                bx = 0.;
+                by = body + status_gap;
+            } else {
+                index_y += layout_px((Self::BADGE_H - index.height) / 2.);
+            }
+            let bounds = Rect::from_xywh(bx, by, badge_w, Self::BADGE_H);
+            body = bounds.bottom;
+            (bounds, text)
+        });
+        let desc_y = body + row_gap;
+        if desc.height > 0. {
+            body = desc_y + desc.height;
+        }
+        Self {
+            title,
+            desc,
+            desc_y,
+            meta,
+            meta_y,
+            index,
+            index_y,
+            score,
+            score_w,
+            badge,
+            height: 2. * pad + layout_px(poster * 4. / 3.).max(body),
+        }
+    }
+
+    fn draw(&self, ui: &mut Ui<'_>, item: &Item<'_>, bounds: Rect) {
+        let p = ui.p;
+        let dto = item.dto;
+        let (pad, poster, gap) = poster_dims(ui.w);
+        let x = bounds.left + pad;
+        let y = bounds.top + pad;
+        let poster_h = layout_px(poster * 4. / 3.);
+        result_panel(ui, bounds);
+        let url = s(&dto["coverResourceId"]);
+        if ui.image_failed(url) {
+            ui.rect(x, y, poster, poster_h, 10., p.soft);
+            mark(
+                ui,
+                Mark::Film,
+                x + (poster - 24.) / 2.,
+                y + (poster_h - 24.) / 2.,
+                24.,
+                p.muted,
+            );
+        } else {
+            let card = Card {
+                cover: url.to_owned(),
+                title: s(&dto["title"]).to_owned(),
+                action: item.action.clone(),
+                badge: String::new(),
+                meta: String::new(),
+            };
+            ui.cover(&card, x, y, poster, poster_h, 10.);
+        }
+        ui.border(x, y, poster, poster_h, 10., p.line.with_a(20));
+        let left = x + poster + gap;
+        let width = bounds.right - pad - left;
+        self.title.draw(ui, left, y);
+        if let Some((score, unit)) = &self.score {
+            let sx = left + width - self.score_w;
+            ui.rect(sx, y, self.score_w, Self::SCORE_H, 6., p.soft);
+            ui.border(sx, y, self.score_w, Self::SCORE_H, 6., p.line);
+            let score_x = sx + layout_px(8.2);
+            let score_y = y + layout_px(2.92);
+            score.draw(ui, score_x, score_y);
+            unit.draw(
+                ui,
+                score_x + score.width + layout_px(1.92),
+                score_y + score.baseline() - unit.baseline(),
+            );
+        }
+        line(
+            ui,
+            &self.meta,
+            Rect::from_xywh(left, y + self.meta_y, width, layout_px(17.4)),
+            (12., 1.45, 400),
+            p.muted,
+        );
+        self.index.draw(ui, left, y + self.index_y);
+        if let Some((bounds, text)) = &self.badge {
+            let bx = left + bounds.left;
+            let by = y + bounds.top;
+            let bw = bounds.width();
+            ui.rect(bx, by, bw, Self::BADGE_H, 6., p.soft);
+            ui.border(bx, by, bw, Self::BADGE_H, 6., p.line);
+            text.align(ui, Rect::from_xywh(bx, by, bw, Self::BADGE_H), true);
+        }
+        self.desc.draw(ui, left, y + self.desc_y);
+        ui.hit(
+            bounds.left,
+            bounds.top,
+            bounds.width(),
+            bounds.height(),
+            item.action.clone(),
+        );
+    }
+}
+
+fn live_card(ui: &mut Ui<'_>, item: &Item<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let dto = item.dto;
+    let p = ui.p;
+    let mobile = ui.w <= 600.;
+    let (cover_w, gap, radius) = if ui.w <= 360. {
+        (104., 10., 10.)
+    } else if mobile {
+        (120., 12., 10.)
+    } else {
+        (w, 10., 12.)
+    };
+    let cover_h = layout_px(cover_w * 9. / 16.);
+    let left = if mobile { x + cover_w + gap } else { x };
+    let width = x + w - left;
+    let mut top = if mobile { y } else { y + cover_h + gap };
+    ui.rect(x, y, cover_w, cover_h, radius, p.soft);
+    let cover = s(&dto["coverResourceId"]);
+    if !ui.image_failed(cover) {
+        ui.image_layer(cover, x, y, cover_w, cover_h, radius);
+    }
+    ui.border(x, y, cover_w, cover_h, radius, p.line.with_a(20));
+    let title = Caption::new(ui, s(&dto["title"]), width, (14., 1.45, 500), 2, p.ink);
+    title.draw(ui, left, top);
+    top += title.height + 4.;
+    let anchor_y = top;
+    let avatar = s(&dto["avatarResourceId"]);
+    let uid = number(&dto["uid"]);
+    let anchor_h = line_height(13., if uid > 0 { 1.5 } else { 1.4 });
+    let mut anchor_x = left;
+    // SearchLiveCard removes a broken avatar from flex layout entirely,
+    // including the 6px gap and the corresponding offset of the space link.
+    if !ui.image_failed(avatar) {
+        let ty = top + layout_px((anchor_h - 18.) / 2.);
+        ui.rect(left, ty, 18., 18., 9., p.soft);
+        ui.image_layer(avatar, left + 1., ty + 1., 16., 16., 8.);
+        ui.border(left, ty, 18., 18., 9., p.line);
+        anchor_x += 24.;
+    }
+    let name = s(&dto["uname"]);
+    let anchor_w = line(
+        ui,
+        name,
+        Rect::from_xywh(anchor_x, top, x + w - anchor_x, anchor_h),
+        (13., if uid > 0 { 1.5 } else { 1.4 }, 400),
+        p.secondary,
+    );
+    top += anchor_h + 4.;
+    let live = number(&dto["liveStatus"]) == 1;
+    let status = if live { "直播中" } else { "未开播" };
+    let status_w = ui.measure(status, 12., false);
+    let dot = if live {
+        live_color(ui)
+    } else {
+        p.tertiary.with_a(140)
+    };
+    if live {
+        ui.rect(
+            left - 2.,
+            top + 3.4,
+            10.,
+            10.,
+            5.,
+            dot.with_a(if p.dark { 36 } else { 26 }),
+        );
+    }
+    ui.rect(left, top + 5.4, 6., 6., 3., dot);
+    ui.center(
+        status,
+        left + 11.,
+        top,
+        status_w,
+        16.8,
+        12.,
+        false,
+        if live { p.secondary } else { p.muted },
+    );
+    let mut cursor = left + 11. + status_w;
+    let sep_w = ui.measure("·", 12., false);
+    let online = if live {
+        format!("{}人气", count(&dto["online"]))
+    } else {
+        String::new()
+    };
+    for value in [online.as_str(), s(&dto["cateName"])] {
+        if value.is_empty() {
+            continue;
+        }
+        let space = x + w - cursor - 10. - sep_w;
+        if space <= 0. && ui.w <= 420. {
+            break;
+        }
+        if space <= 0. {
+            cursor = left - 5.;
+            top += 21.8;
+        }
+        ui.center(
+            "·",
+            cursor + 5.,
+            top,
+            sep_w,
+            16.8,
+            12.,
+            false,
+            p.muted.with_a(153),
+        );
+        cursor += 10. + sep_w;
+        cursor += line(
+            ui,
+            value,
+            Rect::from_xywh(cursor, top, x + w - cursor, 16.8),
+            (12., 1.4, 400),
+            p.muted,
+        );
+    }
+    let h = cover_h.max(top + line_height(12., 1.4) - y);
+    ui.hit(x, y, w, h, item.action.clone());
+    if uid > 0 && anchor_w > 0. {
+        ui.hit(
+            anchor_x,
+            anchor_y,
+            anchor_w,
+            anchor_h,
+            Action::Go(Route::new("space", json!({"mid":uid}))),
+        );
+    }
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn replace(action: Action) -> Route {
+        let Action::Replace(route) = action else {
+            panic!("expected a search update")
+        };
+        assert_eq!(route.name, "search");
+        route
+    }
+
+    #[test]
+    fn tab_changes_keep_video_and_user_filters_independent() {
+        let video = Route::new(
+            "search",
+            json!({
+                "query":"现场", "order":"click", "tid":3, "duration":2, "pubtimeRange":"1d",
+                "page":2, "cursor":"page-2", "_suggestions":["现场版"], "_activeSuggestion":0
+            }),
+        );
+        let user = replace(keyword(&video, "现场", "user"));
+        for key in [
+            "order",
+            "page",
+            "cursor",
+            "_suggestions",
+            "_activeSuggestion",
+        ] {
+            assert!(user.params[key].is_null());
+        }
+        let user = replace(change_filter(&user, "现场", Some((&USERS[0], "fans"))));
+        let user = replace(change_filter(&user, "现场", Some((&USERS[1], "3"))));
+        assert_eq!(user.params["userType"], 3);
+        let video = replace(keyword(&user, "现场", "video"));
+        assert_eq!(video.params["order"], "click");
+        assert_eq!(video.params["tid"], 3);
+        let reset = replace(change_filter(&video, "现场", None));
+        for key in ["order", "tid", "duration", "pubtimeRange"] {
+            assert!(reset.params[key].is_null());
+        }
+        let user = replace(keyword(&reset, "现场", "user"));
+        assert_eq!(user.params["order"], "fans");
+        assert_eq!(user.params["userType"], 3);
+        let reset = replace(change_filter(&user, "现场", None));
+        assert!(reset.params["order"].is_null() && reset.params["userType"].is_null());
+    }
+
+    #[test]
+    fn arrow_selection_submits_the_suggestion_but_never_overrides_a_jump() {
+        let route = Route::new(
+            "search",
+            json!({"_suggestions":["初音","初音 现场"],"_activeSuggestion":1}),
+        );
+        let search = replace(submit(&route, "初音"));
+        assert_eq!(search.params["query"], "初音 现场");
+        let url = "分享 https://www.bilibili.com/video/BV1xx411c7mD?p=2&t=1m23s";
+        assert_eq!(
+            jump(url).unwrap().label,
+            "打开视频 BV1xx411c7mD（P2 · 跳至 01:23）"
+        );
+        let Action::Go(target) = submit(&route, url) else {
+            panic!("expected detail")
+        };
+        assert_eq!(target.name, "detail");
+        assert_eq!(target.params["partNumber"], 2);
+        assert_eq!(target.params["startMs"], 83_000);
+        assert_eq!(timestamp("1:22:33"), Some(4953));
+        assert_eq!(timestamp("2m12.7s"), Some(132));
+        assert_eq!(timestamp("2m:s"), None);
+        let bare = replace(submit(&route, "ep216794"));
+        assert_eq!(bare.params["query"], "ep216794");
+        assert_eq!(bare.params["literal"], true);
+        assert!(!jump("ep216794").unwrap().direct);
+        assert!(
+            matches!(submit(&route, "live.bilibili.com/7777"), Action::Go(r) if r.name == "live" && r.params["roomId"] == 7777)
+        );
+    }
+
+    #[test]
+    fn only_valid_bilibili_links_replace_suggestions() {
+        for term in [
+            "普通关键词",
+            "https://example.org/video/av123",
+            "https://b23.tv.example.com/abc",
+            "https://name@b23.tv/abc",
+            "https://b23.tv:8080/abc",
+            "b23.tv/",
+            "ss0",
+            "av01",
+        ] {
+            assert!(!is_jump(term), "{term}");
+        }
+        for term in [
+            "av123",
+            "ss1234",
+            "BV1xx411c7mD",
+            "b23.tv/fixture",
+            "分享 https://bili2233.cn/234。",
+        ] {
+            assert!(is_jump(term), "{term}");
+        }
+        let short = replace(submit(
+            &Route::root("search"),
+            "分享 https://b23.tv/fixture。",
+        ));
+        assert_eq!(short.params["query"], "https://b23.tv/fixture");
+        assert!(short.params["literal"].is_null());
+    }
+
+    #[test]
+    fn layout_uses_viewport_for_breakpoints_and_content_width_for_columns() {
+        assert_eq!(idle_padding(390., 844., false), 112.);
+        assert_eq!(idle_padding(1280., 800., false), 160.);
+        assert_eq!(layout_px(idle_padding(1138., 711., false)), 156.40625);
+        assert_eq!(idle_padding(390., 844., true), 8.);
+        assert_eq!(Grid::new("user", 719., 679.).columns, 1);
+        assert_eq!(Grid::new("user", 720., 680.).columns, 2);
+        assert_eq!(Grid::new("bangumi", 750., 710.).columns, 2);
+        assert_eq!(Grid::new("ft", 751., 657.).columns, 1);
+        assert_eq!(Grid::new("live", 1280., 1186.).width, 283.);
+        assert_eq!(scroll_target(284., 75., 370., 400.), 0.);
+        assert_eq!(scroll_target(456., 72., 900., 210.), 387.);
+        assert_eq!(scroll_target(828., 72., 900., 210.), 690.);
+        assert_eq!(scroll_target(0., 46., 900., 210.), 0.);
+    }
+
+    #[test]
+    fn metadata_matches_web_card_labels() {
+        assert_eq!(count(&json!(20_000)), "2.0万");
+        assert_eq!(count(&json!(125_000_000)), "1.3亿");
+        assert_eq!(status("user", 12, false), "12 位 UP 主");
+        assert_eq!(status("ft", 0, true), "搜索影视中…");
+        assert_eq!(status("live", 0, false), "");
+        let pgc = json!({"seasonTypeName":"番剧", "pubtime":1700000000, "areas":"日本",
+            "styles":["奇幻","", "冒险","热血"]});
+        assert_eq!(pgc_meta(&pgc), "番剧 · 2023 · 日本 · 奇幻/冒险");
+        assert_eq!(year(0), "");
+        assert_eq!(year(u64::MAX), "");
+    }
+}

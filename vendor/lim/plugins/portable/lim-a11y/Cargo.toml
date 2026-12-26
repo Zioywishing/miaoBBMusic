@@ -1,0 +1,9 @@
+[package]
+name = "lim-a11y"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lim-ui-core.workspace = true
+accesskit.workspace = true
+accesskit_consumer.workspace = true

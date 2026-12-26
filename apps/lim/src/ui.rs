@@ -1,0 +1,744 @@
+//! MiaoBili's native widgets. Geometry is logical, relative to the current LIM parent.
+//! Each interaction is a real node in the engine's spatial index.
+#![allow(clippy::too_many_arguments)]
+use crate::{icons, model::*, scene::*, tiles};
+use lim_text::{
+    ParagraphLayout,
+    textlayout::{FontCollection, ParagraphBuilder, ParagraphStyle, TextAlign, TextStyle},
+};
+use lim_ui_core::{
+    BoundsPolicy, ClipScope, DrawOp, HitMode, ImageSource, NodeId, Reactive, VisualSpec,
+};
+use serde_json::Value;
+use skia_safe::{self as sk, Color, Rect};
+use std::rc::Rc;
+
+// Linux Fontconfig expands the generic sans-serif alias into hundreds of
+// faces per weight. Keep named families first and leave missing glyphs to
+// SkParagraph's normal platform fallback. Android resolves aliases directly.
+pub const FONT_FAMILIES: &[&str] = &[
+    "PingFang SC",
+    "HarmonyOS Sans SC",
+    "Hiragino Sans GB",
+    "Microsoft YaHei",
+    "Noto Sans CJK SC",
+    "Noto Sans SC",
+    #[cfg(target_os = "android")]
+    "sans-serif",
+    #[cfg(not(target_os = "android"))]
+    "Noto Sans",
+    #[cfg(not(target_os = "android"))]
+    "DejaVu Sans",
+];
+pub const MONO_FAMILIES: &[&str] = &[
+    "SFMono-Regular",
+    "Menlo",
+    "Monaco",
+    "Consolas",
+    "Noto Sans Mono",
+    "DejaVu Sans Mono",
+    "Noto Sans CJK SC",
+    #[cfg(target_os = "android")]
+    "monospace",
+];
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub dark: bool,
+    pub bg: Color,
+    pub surface: Color,
+    pub soft: Color,
+    pub hover: Color,
+    pub line: Color,
+    pub strong: Color,
+    pub ink: Color,
+    pub secondary: Color,
+    pub muted: Color,
+    pub tertiary: Color,
+    pub cta: Color,
+    pub on_cta: Color,
+    pub accent: Color,
+    pub danger: Color,
+    pub scrim: Color,
+}
+impl Palette {
+    pub fn new(dark: bool) -> Self {
+        let c = |a, b| Color::from(if dark { b } else { a });
+        Self {
+            dark,
+            bg: c(0xfff6f7f9, 0xff0e0f12),
+            surface: c(0xffffffff, 0xff16171c),
+            soft: c(0xffeceef2, 0xff1f2128),
+            hover: c(0xffe3e6ec, 0xff242630),
+            line: c(0x120f172a, 0x12ffffff),
+            strong: c(0x240f172a, 0x21ffffff),
+            ink: c(0xff14161a, 0xffeeeeee),
+            secondary: c(0xff424752, 0xffb4b8c2),
+            muted: c(0xff5b606b, 0xff9a9a9a),
+            tertiary: c(0xff676d79, 0xff878c99),
+            cta: c(0xff181a1f, 0xffedeef0),
+            on_cta: c(0xffffffff, 0xff0e0f12),
+            accent: c(0xffe04e78, 0xfffb7299),
+            danger: c(0xffc53932, 0xfff07a74),
+            scrim: c(0x6b0f172a, 0xad07080a),
+        }
+    }
+}
+pub struct Ui<'a> {
+    pub window: Option<(&'static str, f32, f32)>,
+    pub images: &'a crate::images::Images,
+    pub mouse: Option<(f32, f32)>,
+    pub scene: &'a mut Scene,
+    pub parent: NodeId,
+    pub offsets: &'a mut Offsets,
+    pub fonts: FontCollection,
+    pub p: Palette,
+    pub w: f32,
+    pub h: f32,
+    pub route: &'a Route,
+    pub settings: &'a Value,
+    pub auth: &'a Value,
+    pub loading: bool,
+    pub pending: bool,
+    pub draft: &'a str,
+    pub position_ms: u64,
+    pub editing: bool,
+    pub preedit: &'a str,
+    pub select_all: bool,
+    pub cursor: usize,
+}
+pub fn paragraph(
+    fonts: &FontCollection,
+    text: &str,
+    size: f32,
+    bold: bool,
+    color: Color,
+    lines: usize,
+    center: bool,
+) -> ParagraphLayout {
+    let mut style = TextStyle::new();
+    style
+        .set_font_families(crate::ui::FONT_FAMILIES)
+        .set_font_size(size)
+        .set_color(color)
+        .set_font_style(if bold {
+            sk::FontStyle::bold()
+        } else {
+            sk::FontStyle::normal()
+        })
+        .set_height(1.45)
+        .set_height_override(true)
+        .set_half_leading(true);
+    let mut p = ParagraphStyle::new();
+    p.set_text_style(&style);
+    if lines > 0 {
+        p.set_max_lines(lines).set_ellipsis("…");
+    }
+    if center {
+        p.set_text_align(TextAlign::Center);
+    }
+    let mut b = ParagraphBuilder::new(&p, fonts.clone());
+    b.add_text(text);
+    ParagraphLayout::new(b.build())
+}
+pub(crate) fn image_visual(
+    slot: lim_ui_core::Slot<Option<sk::Image>>,
+    w: f32,
+    h: f32,
+    radius: f32,
+    qr: bool,
+) -> VisualSpec {
+    let bounds = Rect::from_wh(w, h);
+    let dst = Reactive::dynamic([slot.into()], move |ctx| {
+        Ok(ctx
+            .read(slot)?
+            .as_ref()
+            .map_or(bounds, |img| crop(w, h, img, qr)))
+    });
+    let filter = if qr {
+        sk::FilterMode::Nearest
+    } else {
+        sk::FilterMode::Linear
+    };
+    VisualSpec {
+        shape: shape(w, h, radius),
+        clip: ClipScope::Content,
+        hit: HitMode::IgnoreSubtree,
+        content: vec![DrawOp::Image {
+            image: ImageSource::Slot(slot),
+            src: None,
+            dst: Some(dst),
+            sampling: sk::SamplingOptions::new(filter, sk::MipmapMode::None),
+            paint: None,
+            bounds: BoundsPolicy::Envelope(bounds),
+        }],
+        ..Default::default()
+    }
+}
+
+impl Ui<'_> {
+    /// Virtualize in lane coordinates, retaining one viewport of overscan.
+    /// The host rewindows only after a half viewport of accumulated travel.
+    pub fn visible_band(&self, y: f32, h: f32) -> bool {
+        let Some((id, top, height)) = self.window else {
+            return true;
+        };
+        self.scene.windows.borrow_mut().insert(id, (top, height));
+        y + h >= top - height && y <= top + height * 2.
+    }
+    pub fn hovered(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        self.mouse
+            .is_some_and(|(mx, my)| mx >= x && my >= y && mx < x + w && my < y + h)
+    }
+    pub fn image_failed(&self, url: &str) -> bool {
+        self.images.failed(url)
+    }
+    fn visual(&mut self, x: f32, y: f32, w: f32, h: f32, v: VisualSpec) -> NodeId {
+        self.scene
+            .add(self.parent, Rect::from_xywh(x, y, w.max(0.), h.max(0.)), v)
+    }
+    pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
+        if w <= 0. || h <= 0. {
+            return;
+        }
+        self.visual(
+            x,
+            y,
+            w,
+            h,
+            VisualSpec {
+                hit: HitMode::IgnoreSubtree,
+                shape: shape(w, h, r),
+                content: vec![DrawOp::Shape {
+                    geometry: None,
+                    paint: Reactive::Static(fill(color)),
+                    bounds: BoundsPolicy::Auto,
+                }],
+                ..Default::default()
+            },
+        );
+    }
+    pub fn border(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
+        self.paint(x, y, w, h, |c| {
+            let mut p = fill(color);
+            p.set_stroke(true).set_stroke_width(1.);
+            c.draw_round_rect(
+                Rect::from_xywh(0.5, 0.5, w - 1., h - 1.),
+                (r - 0.5).max(0.),
+                (r - 0.5).max(0.),
+                &p,
+            );
+        });
+    }
+    pub fn icon(&mut self, name: &str, x: f32, y: f32, size: f32, color: Color) {
+        self.paint(x, y, size, size, |c| {
+            icons::draw(c, name, 0., 0., size, color)
+        })
+    }
+    fn picture(&mut self, x: f32, y: f32, w: f32, h: f32, picture: sk::Picture) {
+        self.visual(
+            x,
+            y,
+            w,
+            h,
+            VisualSpec {
+                hit: HitMode::IgnoreSubtree,
+                content: vec![DrawOp::Picture {
+                    picture: Reactive::Static(picture),
+                    matrix: None,
+                    paint: None,
+                    bounds: BoundsPolicy::Auto,
+                }],
+                ..Default::default()
+            },
+        );
+    }
+    pub fn paint(&mut self, x: f32, y: f32, w: f32, h: f32, draw: impl FnOnce(&sk::Canvas)) {
+        if w <= 0. || h <= 0. {
+            return;
+        }
+        let mut recorder = sk::PictureRecorder::new();
+        draw(recorder.begin_recording(Rect::from_wh(w, h), false));
+        if let Some(img) = recorder.finish_recording_as_picture(None) {
+            self.picture(x, y, w, h, img)
+        }
+    }
+    pub fn measure(&self, text: &str, size: f32, bold: bool) -> f32 {
+        if text.is_empty() {
+            return 0.;
+        }
+        paragraph(&self.fonts, text, size, bold, self.p.ink, 1, false)
+            .measure(1e6)
+            .map_or(0., |m| m.width.ceil())
+    }
+    pub fn text(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        size: f32,
+        bold: bool,
+        color: Color,
+        lines: usize,
+    ) -> f32 {
+        self.label(text, x, y, w, 0., size, bold, color, lines, false)
+    }
+    pub fn center(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        size: f32,
+        bold: bool,
+        color: Color,
+    ) {
+        self.label(text, x, y, w, h, size, bold, color, 1, true);
+    }
+    fn label(
+        &mut self,
+        text: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        size: f32,
+        bold: bool,
+        color: Color,
+        lines: usize,
+        center: bool,
+    ) -> f32 {
+        if text.is_empty() || w <= 0. {
+            return 0.;
+        }
+        let mut p = paragraph(&self.fonts, text, size, bold, color, lines, center);
+        let Ok(pic) = p.layout_and_record(w.ceil()) else {
+            return 0.;
+        };
+        let height = p.paragraph().height();
+        self.picture(
+            x,
+            if center { y + (h - height) * 0.5 } else { y },
+            w,
+            height,
+            pic,
+        );
+        height
+    }
+    fn img(
+        &mut self,
+        url: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        qr: bool,
+        card: Option<Card>,
+    ) {
+        if w <= 0. || h <= 0. {
+            return;
+        }
+        if qr || card.is_some() || r * 2. < w.min(h) {
+            self.rect(x, y, w, h, r, if qr { Color::WHITE } else { self.p.soft });
+        }
+        self.bind_image(url, x, y, w, h, r, qr, card)
+    }
+    pub fn image_layer(&mut self, url: &str, x: f32, y: f32, w: f32, h: f32, r: f32) {
+        if w > 0. && h > 0. {
+            self.bind_image(url, x, y, w, h, r, false, None)
+        }
+    }
+    fn bind_image(
+        &mut self,
+        url: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        qr: bool,
+        card: Option<Card>,
+    ) {
+        if url.is_empty() && card.is_none() {
+            return;
+        }
+        let slot = self.scene.engine.create_slot(None::<sk::Image>);
+        let mut visual = image_visual(slot, w, h, r, qr);
+        let preview = (matches!(self.window, Some(("page", _, _)))
+            && matches!(self.route.name, "home" | "ranking")
+            && card.is_some()
+            && !qr
+            && r > 0.
+            && (80.0..=360.0).contains(&w))
+        .then(|| crate::thumbs::Binding::attach(&mut self.scene.engine, &mut visual, w, h, r));
+        let node = self.visual(x, y, w, h, visual);
+        self.scene.images.push(ImageRef {
+            node,
+            slot,
+            url: url.into(),
+            qr,
+            card,
+            w,
+            h,
+            bound: false,
+            preview,
+        });
+    }
+    pub fn image(&mut self, url: &str, x: f32, y: f32, w: f32, h: f32, r: f32) {
+        self.img(url, x, y, w, h, r, false, None)
+    }
+    pub fn cover(&mut self, card: &Card, x: f32, y: f32, w: f32, h: f32, r: f32) {
+        self.img(&card.cover, x, y, w, h, r, false, Some(card.clone()))
+    }
+    pub fn hit(&mut self, x: f32, y: f32, w: f32, h: f32, action: Action) {
+        if w <= 0. || h <= 0. {
+            return;
+        }
+        let node = self.visual(x, y, w, h, VisualSpec::default());
+        if action != Action::None {
+            self.scene.order.push(node)
+        }
+        self.scene.actions.insert(node, action);
+    }
+    pub fn slider(&mut self, x: f32, y: f32, w: f32, h: f32, f: impl Fn(f32) -> Action + 'static) {
+        if w <= 0. || h <= 0. {
+            return;
+        }
+        let id = self.visual(x, y, w, h, VisualSpec::default());
+        self.scene.actions.insert(id, Action::None);
+        self.scene.sliders.insert(id, Rc::new(f));
+    }
+    pub fn scroll_x(&self, id: &'static str) -> f32 {
+        self.offsets.get(id).map_or(0., |p| p[0])
+    }
+    pub fn rail_offset(&mut self, id: &'static str, desired: f32, total: f32, view: f32) -> f32 {
+        let value = self.offsets.entry(id).or_insert([desired, 0.]);
+        value[0] = value[0].clamp(0., (total - view).max(0.));
+        value[0]
+    }
+    pub fn hscroll(
+        &mut self,
+        id: &'static str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        build: impl FnOnce(&mut Self) -> f32,
+    ) {
+        self.lane(id, x, y, w, h, true, build)
+    }
+    pub fn scroll(
+        &mut self,
+        id: &'static str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        build: impl FnOnce(&mut Self) -> f32,
+    ) {
+        self.lane(id, x, y, w, h, false, build)
+    }
+    fn lane(
+        &mut self,
+        id: &'static str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        horizontal: bool,
+        build: impl FnOnce(&mut Self) -> f32,
+    ) {
+        if w <= 0. || h <= 0. {
+            return;
+        }
+        let old = self.parent;
+        let slot = self.scene.engine.create_slot([0f32; 2]);
+        let node = self.visual(
+            x,
+            y,
+            w,
+            h,
+            VisualSpec {
+                scroll: Some(slot),
+                clip: ClipScope::Children,
+                ..Default::default()
+            },
+        );
+        self.parent = node;
+        let mouse = self.mouse;
+        let [dx, dy] = self.offsets.get(id).copied().unwrap_or_default();
+        self.mouse = mouse
+            .filter(|&(a, b)| a >= x && a < x + w && b >= y && b < y + h)
+            .map(|(a, b)| (a - x + dx, b - y + dy));
+        let window = self.window;
+        self.window = if horizontal {
+            window.map(|(id, top, vh)| (id, top - y, vh))
+        } else {
+            Some((id, dy, h))
+        };
+        let first_image = self.scene.images.len();
+        let len = build(self).max(0.);
+        // Only the main vertical card list can snap. Exclude mixed content,
+        // horizontal strips, editor rows and every other scroll surface.
+        let images = &self.scene.images[first_image..];
+        let card_feed = !horizontal
+            && id == "page"
+            && !images.is_empty()
+            && images.iter().all(|i| {
+                i.preview.is_some() && self.scene.engine.parent(i.node).ok() == Some(Some(node))
+            });
+        self.window = window;
+        self.mouse = mouse;
+        self.parent = old;
+        let mut state = self
+            .scene
+            .momentum
+            .remove(id)
+            .unwrap_or_else(|| new_scroll(horizontal));
+        let bound = if horizontal { [len, h] } else { [w, len] };
+        let pos = self.offsets.get(id).copied().unwrap_or_default();
+        if let Err(e) = state
+            .set_bounds([w, h], bound)
+            .and_then(|_| {
+                if state.offset() != pos {
+                    state.jump_to(pos)
+                } else {
+                    Ok(())
+                }
+            })
+            .and_then(|_| state.sync_slot(&mut self.scene.engine, slot))
+        {
+            self.scene.error = Some(e.into())
+        }
+        self.scene.lanes.insert(
+            id,
+            Lane {
+                node,
+                state,
+                slot,
+                horizontal,
+                card_feed,
+            },
+        );
+    }
+    pub fn buttons(&mut self, buttons: &[Button], x: f32, y: f32, w: f32) -> f32 {
+        let (mut dx, mut dy) = (0., 0.);
+        let h = if self.w <= 600. { 44. } else { 36. };
+        for b in buttons {
+            let bw = (self.measure(&b.label, 13., b.active) + 30.).ceil().min(w);
+            if dx > 0. && dx + bw > w {
+                dx = 0.;
+                dy += h + 8.;
+            }
+            self.rect(
+                x + dx,
+                y + dy,
+                bw,
+                h,
+                h / 2.,
+                if b.active { self.p.cta } else { self.p.surface },
+            );
+            if !b.active {
+                self.border(x + dx, y + dy, bw, h, h / 2., self.p.line)
+            }
+            self.center(
+                &b.label,
+                x + dx + 6.,
+                y + dy,
+                bw - 12.,
+                h,
+                13.,
+                b.active,
+                if b.active { self.p.on_cta } else { self.p.ink },
+            );
+            self.hit(x + dx, y + dy, bw, h, b.action.clone());
+            dx += bw + 8.;
+        }
+        if buttons.is_empty() { 0. } else { dy + h }
+    }
+    pub fn block(&mut self, b: &Block, x: f32, y: f32, w: f32) -> f32 {
+        let p = self.p;
+        match b {
+            Block::Grid(cards) => tiles::grid(self, cards, x, y, w),
+            Block::Section(s) => self.text(s, x, y + 6., w, 16., true, p.ink, 2) + 18.,
+            Block::Text(s) => self.text(s, x, y, w, 14., false, p.secondary, 0) + 14.,
+            Block::Buttons(btns) => self.buttons(btns, x, y, w) + 14.,
+            Block::Qr(url) => {
+                let d = w.min(168.);
+                self.img(url, x + (w - d) / 2., y, d, d, 0., true, None);
+                d
+            }
+            Block::Empty(s) => {
+                self.center(s, x, y, w, 108., 14., false, p.muted);
+                116.
+            }
+            Block::Row {
+                title,
+                meta,
+                image,
+                action,
+                buttons,
+            } => {
+                let iw = if image.is_empty() { 0. } else { 74. };
+                if iw > 0. {
+                    self.image(image, x, y + 9., 62., 52., 8.);
+                }
+                let tw = w - iw;
+                let mut dh = self.text(title, x + iw, y + 8., tw, 14., true, p.ink, 3) + 8.;
+                if !meta.is_empty() {
+                    dh += self.text(meta, x + iw, y + dh + 4., tw, 13., false, p.muted, 3) + 4.
+                }
+                dh = (dh + 8.).max(if iw > 0. { 70. } else { 44. });
+                if *action != Action::None {
+                    self.hit(x, y, w, dh, action.clone())
+                }
+                if !buttons.is_empty() {
+                    dh += self.buttons(buttons, x + iw, y + dh, tw) + 10.;
+                }
+                self.rect(x, y + dh, w, 1., 0., p.line);
+                dh + 8.
+            }
+            Block::Hero(card) => {
+                let h = (w * 9. / 16.).min(self.h * 0.65);
+                self.cover(card, x, y, w, h, 12.);
+                self.hit(x, y, w, h, card.action.clone());
+                h + self.text(&card.title, x, y + h + 12., w, 18., true, p.ink, 3) + 26.
+            }
+        }
+    }
+    pub fn field(&mut self, x: f32, y: f32, w: f32, h: f32, placeholder: &'static str, size: f32) {
+        // Place the Android editable at the actual transformed LIM node. The native
+        // view owns shaping, caret, selection handles, scrolling and composition.
+        #[cfg(target_os = "android")]
+        if self.scene.show_field {
+            let node = self.visual(
+                x,
+                y,
+                w,
+                h,
+                VisualSpec {
+                    hit: HitMode::IgnoreSubtree,
+                    ..Default::default()
+                },
+            );
+            self.scene.field = Some((node, size, self.p.ink, self.p.tertiary, placeholder));
+            return;
+        }
+        let t = self.draft;
+        let mut cursor = self.cursor.min(t.len());
+        while !t.is_char_boundary(cursor) {
+            cursor -= 1
+        }
+        let prefix = &t[..cursor];
+        let input = format!("{prefix}{}{}", self.preedit, &t[cursor..]);
+        let advance = self.measure(prefix, size, false) + self.measure(self.preedit, size, false);
+        let dx = (advance - w + 4.).max(0.);
+        let fonts = self.fonts.clone();
+        let p = self.p;
+        let on = self.editing;
+        let all = self.select_all;
+        self.paint(x, y, w, h, |c| {
+            c.clip_rect(Rect::from_wh(w, h), sk::ClipOp::Intersect, false);
+            if all && on {
+                c.draw_rect(Rect::from_xywh(0., h / 2. - 12., w, 24.), &fill(p.strong));
+            }
+            let mut line = paragraph(
+                &fonts,
+                if input.is_empty() {
+                    placeholder
+                } else {
+                    &input
+                },
+                size,
+                false,
+                if input.is_empty() { p.tertiary } else { p.ink },
+                1,
+                false,
+            );
+            if let Ok(pic) = line.layout_and_record(100000.) {
+                c.draw_picture(
+                    pic,
+                    Some(&sk::Matrix::translate((
+                        -dx,
+                        (h - line.paragraph().height()) / 2.,
+                    ))),
+                    None,
+                );
+            }
+            if on {
+                c.draw_rect(
+                    Rect::from_xywh(advance - dx, h / 2. - 10., 1.4, 20.),
+                    &fill(p.ink),
+                );
+            }
+        });
+    }
+    pub fn search_input(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        let p = self.p;
+        if self.editing {
+            self.rect(x - 3., y - 3., w + 6., h + 6., h / 2. + 3., p.soft)
+        }
+        self.rect(x, y + 1., w, h, h / 2., p.line);
+        self.rect(
+            x,
+            y,
+            w,
+            h,
+            h / 2.,
+            if p.dark {
+                if self.editing {
+                    Color::from(0xff272932)
+                } else {
+                    p.soft
+                }
+            } else {
+                p.surface
+            },
+        );
+        self.border(
+            x,
+            y,
+            w,
+            h,
+            h / 2.,
+            if self.editing { p.strong } else { p.line },
+        );
+        self.icon("search", x + 17.8, y + (h - 16.8) / 2., 16.8, p.muted);
+        self.hit(x, y, w, h, Action::Run("ui.focus", Value::Null));
+        let clear = !self.draft.is_empty();
+        self.field(
+            x + 46.6,
+            y,
+            w - if clear { 141. } else { 98. },
+            h,
+            "搜索视频、番剧、影视或粘贴链接",
+            if self.w <= 600. { 16. } else { 14.72 },
+        );
+        if clear {
+            self.icon("close", x + w - 76., y + h / 2. - 7.2, 14.4, p.muted);
+            self.hit(x + w - 87., y, 42., h, Action::Run("ui.clear", Value::Null));
+        }
+        self.rect(
+            x + w - 42.6,
+            y + h / 2. - 18.,
+            36.,
+            36.,
+            18.,
+            if p.dark {
+                Color::from(0xff272932)
+            } else {
+                p.soft
+            },
+        );
+        self.icon("arrow-right", x + w - 33.4, y + h / 2. - 8.8, 17.6, p.ink);
+        self.hit(
+            x + w - 45.,
+            y,
+            45.,
+            h,
+            Action::Run("ui.submit", Value::Null),
+        );
+    }
+}

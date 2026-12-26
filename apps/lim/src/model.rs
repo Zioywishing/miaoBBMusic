@@ -1,0 +1,107 @@
+//! UI data shared by the LIM pages. Each screen owns its navigation parameters.
+use miaobb_native_host::NativeHost;
+use serde_json::Value;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Route {
+    pub name: &'static str,
+    pub params: Value,
+}
+impl Route {
+    pub fn new(name: &'static str, params: Value) -> Self {
+        Self { name, params }
+    }
+    pub fn root(name: &'static str) -> Self {
+        Self::new(name, Value::Null)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    Go(Route),      // push new screen
+    Replace(Route), // change tab/page in place
+    Back,
+    Refresh,
+    Play {
+        video_id: String,
+        part_id: String,
+        title: String,
+        cover: String,
+        start_ms: u64,
+    },
+    Live {
+        room_id: u64,
+        title: String,
+        cover: String,
+    },
+    Run(&'static str, Value), // current module's run() method, then reload
+    Menu(Vec<Button>),
+    Confirm(String, Box<Action>),
+    Input {
+        label: String,
+        initial: String,
+        submit: Box<Action>,
+    }, // replaces every literal "$input" in params/payload with entered text
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Button {
+    pub label: String,
+    pub action: Action,
+    pub active: bool,
+}
+impl Button {
+    pub fn new(label: impl Into<String>, action: Action) -> Self {
+        Self {
+            label: label.into(),
+            action,
+            active: false,
+        }
+    }
+    pub fn active(mut self, active: bool) -> Self {
+        self.active = active;
+        self
+    }
+}
+#[derive(Clone, Debug, Default)]
+pub struct Page {
+    pub title: String,
+    pub blocks: Vec<Block>,
+    pub next: Option<Route>, // Next page for infinite scrolling, including the server cursor.
+    pub extra: Value,        // Screen-specific metadata, e.g. detail, related, comments.
+    pub refresh_ms: Option<u64>, // auto-refresh while visible
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum Block {
+    Section(String),
+    Text(String),
+    Buttons(Vec<Button>), // horizontal chips, wraps
+    Grid(Vec<Card>), // responsive 16:9 covers + badge overlaid bottom right, title & meta below
+    Row {
+        title: String,
+        meta: String,
+        image: String,
+        action: Action,
+        buttons: Vec<Button>,
+    },
+    Hero(Card), // large 16:9 image, play icon for Action::Play/Live
+    Qr(String), // raw URL
+    Empty(String),
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Card {
+    pub title: String,
+    pub meta: String,
+    pub cover: String, // URL
+    pub badge: String,
+    pub action: Action,
+}
+
+pub type Host = std::sync::Arc<NativeHost>;
+pub type Result<T> = std::result::Result<T, String>;
+pub async fn call(host: &Host, method: &str, payload: Value) -> Result<Value> {
+    host.dispatch(method, payload)
+        .await
+        .map_err(|e| e.to_string())
+}

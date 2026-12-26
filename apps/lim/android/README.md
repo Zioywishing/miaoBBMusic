@@ -1,0 +1,45 @@
+# MiaoBili LIM Android
+
+支持 Android 8.0 及以上的 ARM64 设备。常规版与测试版可同时安装，两者的账号、缓存、播放记录和原客户端均相互隔离。两个版本的入口类均为 `com.miaobili.lim.MainActivity`。
+
+## 构建
+
+在 Linux x86-64 上准备 Bun、JDK 17、Gradle 9.1.0、Android SDK 35、Build Tools 35.0.0、NDK 28.2.13676358 和 Rust 1.95.0 的 `aarch64-linux-android` 目标。首次构建在仓库根目录执行以下命令。
+
+```sh
+cd apps/lim
+bun install --frozen-lockfile
+./build-android.sh debug
+```
+
+脚本先通过 Cargo 构建 Rust 动态库，检查 JNI 导出，再调用 Gradle 打包。单独执行 Gradle 不会更新 Rust 代码。可用 `ANDROID_HOME`、`ANDROID_NDK_HOME`、`GRADLE` 和 `CARGO_TARGET_DIR` 指定工具及缓存目录。`GRADLE` 指向可执行文件。可将 `SKIA_BINARIES_URL` 指向与锁定的 Skia 版本和特性匹配的本地 `file:///…/skia-binaries-{key}.tar.gz`。
+
+| 参数 | 包名 | 产物（相对 android/app/build/outputs/apk） |
+| --- | --- | --- |
+| `debug`（默认） | `com.miaobili.lim` | `debug/app-debug.apk`，调试签名 |
+| `fixtures` | `com.miaobili.lim.fixtures` | `fixtures/app-fixtures.apk`，调试签名 |
+| `release` | `com.miaobili.lim` | `release/app-release-unsigned.apk`，发布前需签名 |
+
+在平板上测量时使用 `LIM_OPTIMIZED=1 ./build-android.sh debug` 或 `LIM_OPTIMIZED=1 ./build-android.sh fixtures`。这两种构建使用优化后的 Rust 动态库和调试签名。正式发布需自行完成 release 签名。
+
+## 离线测试
+
+执行 `./build-android.sh fixtures` 时，脚本优先读取 `LIM_FIXTURE_MEDIA` 指定的合成测试视频，默认路径为仓库内的 `artifacts/lim-migration/fixture-media.mp4`。若默认文件不存在，脚本通过 FFmpeg 生成 30 秒的测试图和低音量 440 Hz 正弦波，需要启用 libx264 和 AAC 编码器。请只使用自行合成的测试素材。只有测试版打包此文件。
+
+测试版首次启动或更新时将视频复制到应用私有目录 `files/fixtures/fixture-media.mp4`，由 NativeHost 提供给播放器。测试数据库为 `files/fixtures/user-data-fixtures.sqlite3`，常规版数据库为 `files/native/user-data.sqlite3`。启动时会校验 Rust 的 fixtures 特性与当前包名是否一致。
+
+## 运行边界
+
+Activity 主线程负责 LIM 的帧调度、输入和 Media3 调用。默认由 Skia Ganesh 通过 EGL 和 OpenGL ES 在透明 TextureView 上绘制，初始化或提交失败时切换到可复用位图。LIM 按逻辑尺寸布局。视频使用同一坐标原点的底层 TextureView，首帧就绪后由 LIM 在视频区域留出透明窗口。
+
+界面使用沉浸模式，LIM 按屏幕开孔和系统手势区域避让控件。键盘独立调整可视高度。播放器全屏时遵循系统旋转偏好，旋转时复用播放器。LIM 绘制输入框外观与按钮，lim-input 的原生 LimEditText 覆盖实际文本区域，处理组词、光标、选区手柄和编辑菜单。lim-text-input 校验文字和选择范围。可使用[真机输入回归](../tools/ime-probe/README.md)核对。
+
+切到后台或锁屏时停止绘制，播放期间继续轮询 Rust 队列。前台服务通过 MediaSession 提供播放、暂停、切歌、进度和停止控制，直播禁用跳转。关闭播放器、移除任务或销毁 Activity 时结束服务。进程退出后不会自动重启播放。
+
+## 文件与性能
+
+导入备份、插件和本地歌词时通过系统文件选择器获取单个文件的临时授权，随后由后台任务复制到应用私有缓存。导出 JSON、M3U8、LRC 和截图时可指定保存位置。用户取消会清理应用创建的临时文件。外部文件提供方在写入失败时可能留下不完整的目标文件。
+
+只在可调试包中，启动前创建应用私有的 `files/trace-frames` 可记录触摸抬起、帧回调、首个 EGL 交换返回和 Media3 的首帧事件。创建 `files/force-raster` 可强制走位图路径。测试后删除标记并重新启动应用。详细步骤见[性能工具](../tools/README.md)。
+
+`eglSwapBuffers` 返回表示已提交给缓冲队列。系统合成时间、实际可见帧数和解码器首帧时间需要分别记录。底层视频已经就绪时，应用仍会按 320 毫秒的原始时间线完成封面过渡。

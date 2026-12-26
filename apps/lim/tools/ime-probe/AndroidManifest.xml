@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+          package="com.miaobili.lim.imeprobe">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
+    <application android:label="LIM IME test" android:allowBackup="false" />
+    <instrumentation android:name=".ImeProbe" android:targetPackage="com.miaobili.lim.fixtures" />
+</manifest>

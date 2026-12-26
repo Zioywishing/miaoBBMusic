@@ -1,0 +1,339 @@
+import { describe, expect, test } from 'bun:test';
+import { createScope, effect } from '@lim/signals-runtime';
+import { createShell, motion, type ShellState, type Transition } from './shell';
+
+function state(overrides: Partial<ShellState> = {}): ShellState {
+  return {
+    w: 1280,
+    h: 800,
+    dpr: 1,
+    top: 61,
+    bottom: 0,
+    mini: 0,
+    route: 'home',
+    params: null,
+    settings: {},
+    systemDark: false,
+    fullscreen: false,
+    reduced: false,
+    loading: false,
+    ...overrides,
+  };
+}
+
+describe('native route selection', () => {
+  test('dispatches each route and unknown names through signals', () => {
+    const ui = createShell(state(), false);
+    const routes = {
+      home: ['home'],
+      ranking: ['ranking'],
+      search: ['search'],
+      watch: ['detail', 'player'],
+      library: ['favorites', 'history', 'downloads', 'messages', 'later'],
+      settings: ['login', 'settings', 'plugins', 'plugin'],
+      social: [
+        'following',
+        'dynamic',
+        'article',
+        'live',
+        'space',
+        'collection',
+        'comments',
+        'groups',
+      ],
+      generic: ['other', 'constructor'],
+    };
+    for (const [view, names] of Object.entries(routes)) {
+      for (const route of names) {
+        ui.update(state({ route }), 0);
+        expect(view).toBe(ui.view());
+      }
+    }
+  });
+
+  test('route keys include plugin and article IDs but ignore editor changes', () => {
+    for (const route of ['plugin', 'article']) {
+      const ui = createShell(state({ route, params: { id: 'a' } }), false);
+      ui.update(state({ route, params: { id: 'a', draft: 'new' } }), 10);
+      expect(ui.animating()).toBeFalse();
+      ui.update(state({ route, params: { id: 'b' } }), 20);
+      expect(ui.animating()).toBeTrue();
+    }
+  });
+
+  test('theme follows the existing setting and legacy followSystem fallback', () => {
+    const ui = createShell(state(), false);
+    const visited: boolean[] = [];
+    const scope = createScope();
+    effect(scope, () => {
+      visited.push(ui.dark());
+    });
+    ui.update(state({ settings: { followSystem: true }, systemDark: true }), 1);
+    ui.update(state({ settings: { themeMode: 'light', followSystem: true }, systemDark: true }), 2);
+    ui.update(state({ settings: { themeMode: 'dark' } }), 3);
+    ui.update(state({ settings: { themeMode: 'system' } }), 4);
+    ui.update(state({ settings: { themeMode: 'system' }, systemDark: true }), 5);
+    expect(visited).toEqual([false, true, false, true, false, true]);
+    scope.dispose();
+  });
+});
+
+describe('PageFrame', () => {
+  test('reference desktop, Android tablet, phone and mini player in logical units', () => {
+    const ui = createShell(state(), false);
+    expect(ui.frame()).toMatchObject({ side: 47, top: 81, bottom: 56, limit: 1248 });
+    ui.update(state({ w: 1138, h: 711, dpr: 2, top: 57, coarse: true }), 1);
+    expect(ui.frame()).toMatchObject({ side: 32, top: 73, bottom: 56 });
+    const phone = state({ w: 390, h: 844, dpr: 3, top: 51, bottom: 56, mini: 56 });
+    ui.update(phone, 2);
+    expect(ui.frame()).toMatchObject({ side: 14, top: 63, bottom: 144 });
+    ui.update({ ...phone, route: 'detail', bottom: 0, mini: 0 }, 3);
+    expect(ui.frame()).toMatchObject({ side: 14, top: 55, bottom: 0 });
+    ui.update({ ...phone, w: 600, route: 'live', params: { roomId: '123' }, mini: 0 }, 4);
+    expect(ui.frame()).toMatchObject({ side: 20, top: 51, bottom: 88 });
+    ui.update({ ...phone, route: 'player', fullscreen: true, top: 0, bottom: 0, mini: 0 }, 5);
+    expect(ui.frame()).toMatchObject({ side: 0, top: 0, bottom: 0, limit: 390 });
+  });
+
+  test('watch frame excludes desktop gutters and honors the 999px breakpoint', () => {
+    const ui = createShell(state({ route: 'detail', w: 999 }), false);
+    expect(ui.frame()).toMatchObject({ side: 32, top: 66.59375, bottom: 12 });
+    ui.update(state({ route: 'player', w: 1000 }), 1);
+    expect(ui.frame()).toMatchObject({ side: 32, top: 73, bottom: 12 });
+    ui.update(state({ route: 'detail', w: 750, bottom: 20 }), 2);
+    expect(ui.frame()).toMatchObject({ side: 20, top: 66.59375, bottom: 20 });
+  });
+
+  test('source changes select the right width without triggering navigation', () => {
+    for (const route of ['history', 'favorites']) {
+      const ui = createShell(state({ route }), false);
+      expect(ui.frame().limit).toBe(976);
+      ui.update(state({ route, params: { tab: 'cloud' } }), 1);
+      expect(ui.frame().limit).toBe(1248);
+      expect(ui.animating()).toBeFalse();
+      ui.update(state({ route, params: { tab: 'local' } }), 2);
+      expect(ui.frame().limit).toBe(976);
+    }
+    expect(createShell(state({ route: 'later' }), true).frame().limit).toBe(1248);
+    expect(createShell(state({ route: 'settings' }), true).frame().limit).toBe(976);
+  });
+
+  test('unrelated updates leave Taffy styles stable and update the toast and activity', () => {
+    const ui = createShell(state(), false);
+    const frame = ui.frame();
+    ui.update(state({ loading: true, toast: '下载中' }), 240);
+    expect(ui.frame()).toBe(frame);
+    expect(ui.toast()).toBe('下载中');
+    expect(ui.loadingPhase()).toBe(0.25);
+    expect(ui.animating()).toBeTrue();
+    ui.update(state({ loading: true, reduced: true }), 250);
+    expect(ui.loading()).toBeTrue();
+    expect(ui.animating()).toBeFalse();
+    expect(ui.toast()).toBeFalse();
+    ui.update(state({ fullscreen: true, loading: true }), 260);
+    expect(ui.loading()).toBeFalse();
+  });
+});
+
+describe('navigation', () => {
+  test('moves in route order, settles by the shared deadline and reverses on back', () => {
+    const ui = createShell(state(), false);
+    const search = state({ route: 'search' });
+    ui.update(search, 10);
+    expect(ui.shift()).toBe(motion.distance);
+    ui.update({ ...search, params: { query: 'LIM' } }, 10 + motion.duration / 2);
+    expect(ui.shift()).toBeGreaterThan(0);
+    expect(ui.shift()).toBeLessThan(motion.distance / 2);
+    ui.update(search, 10 + motion.duration);
+    expect(ui.animating()).toBeFalse();
+    ui.update(state(), 20 + motion.duration);
+    expect(ui.shift()).toBe(-motion.distance);
+  });
+
+  test('rapid back, resize, fullscreen and reduced motion cancel the transform', () => {
+    for (const change of [{ route: 'home' }, { h: 720 }, { fullscreen: true }, { reduced: true }]) {
+      const ui = createShell(state(), true);
+      const detail = state({ route: 'detail', params: { videoId: 'BV1' } });
+      ui.update(detail, 0);
+      expect(ui.animating()).toBeTrue();
+      ui.update({ ...detail, ...change }, 30);
+      expect(ui.shift()).toBe(0);
+      expect(ui.animating()).toBeFalse();
+    }
+  });
+});
+
+// Measured trace.json samples kept here so a checkout without the local
+// reference screenshots can still verify both transforms and the fades.
+describe('reference motion', () => {
+  const card = [47, 421.3125, 283, 159.1875] as const;
+  const entry = [32, 113, 816, 432] as const;
+  const shared: Transition = {
+    kind: 'cover-in',
+    key: 'BV1',
+    from: card,
+    to: entry,
+    image: [640, 360],
+    elapsedMs: 40,
+  };
+  const watch = state({ route: 'detail', params: { videoId: 'BV1' } });
+
+  function near(actual: readonly number[] | null, expected: readonly number[]) {
+    expect(actual).not.toBeNull();
+    expected.forEach((n, i) => expect(actual![i]!).toBeCloseTo(n, 3));
+  }
+
+  test('160ms page crossfade translates both native roots and swaps their order on back', () => {
+    const ui = createShell(state(), false);
+    ui.update(state({ route: 'search', transition: { kind: 'page', elapsedMs: 20 } }), 500);
+    const a = ui.animation();
+    near(
+      [a.incomingDx, a.outgoingDx, a.incomingAlpha, a.outgoingAlpha],
+      [9.2957, -5.8029, 0.483573, 0.516427],
+    );
+    expect(a.incomingFrameAlpha).toBe(a.incomingAlpha);
+    expect(a.outgoingFrameAlpha).toBe(1);
+    ui.update(state({ transition: { kind: 'page', elapsedMs: 20, back: true } }), 510);
+    const b = ui.animation();
+    expect(b.back).toBeTrue();
+    near([b.incomingDx, b.outgoingDx], [-9.2957, 5.8029]);
+    expect(b.incomingFrameAlpha).toBe(1);
+    expect(b.outgoingFrameAlpha).toBe(b.outgoingAlpha);
+  });
+
+  test('missing or clipped artwork falls back to ordinary motion, then a measured second pass can promote it', () => {
+    const ui = createShell(state({ route: 'search' }), false);
+    for (const bad of [
+      { image: null },
+      { image: [640, 0] },
+      { from: [10, 0, 80, 60] },
+      { to: null },
+      { to: [1280, 70, 20, 30] },
+    ] as const) {
+      ui.update({ ...watch, transition: { ...shared, ...bad } }, 100);
+      const a = ui.animation();
+      expect(a.kind).toBe('page');
+      near([a.incomingDx, a.outgoingDx], [4.1889, -9.2074]);
+      expect(a.rect).toBeNull();
+      expect(a.image).toBeNull();
+      expect(ui.hiddenSource()).toBeNull();
+      expect(ui.hiddenTarget()).toBeNull();
+    }
+    ui.update({ ...watch, transition: shared }, 100);
+    const a = ui.animation();
+    expect(a.kind).toBe('cover-in');
+    expect(ui.hiddenSource()).toEqual(card);
+    expect(ui.hiddenTarget()).toEqual(entry);
+    expect(a.incomingDx).toBe(0);
+    expect(a.outgoingDx).toBe(0);
+    near(a.rect, [39.7757, 272.8241, 539.7017, 290.5785]);
+    near(a.image, [39.7757, 266.3239, 539.7017, 303.5789]);
+    near([a.incomingAlpha, a.incomingFrameAlpha, a.outgoingAlpha], [0.483573, 0.743958, 0.516427]);
+    expect(a.clip).toEqual([0, 61, 1280, 739]);
+    expect(a.radius).toBe(12);
+    ui.update({ ...watch, transition: { ...shared, elapsedMs: 240 } }, 101);
+    near(ui.animation().rect, [32.058, 114.1925, 813.9385, 430.9448]);
+    ui.update({ ...watch, transition: { ...shared, elapsedMs: 320 } }, 102);
+    expect(ui.animating()).toBeFalse();
+    expect(ui.animation().rect).toBeNull();
+    expect(ui.hiddenSource()).toBeNull();
+    expect(ui.hiddenTarget()).toBeNull();
+  });
+
+  test('live endpoints stay visible for the poster crossfade', () => {
+    const ui = createShell(state(), false);
+    ui.update({ ...watch, transition: { ...shared, toLive: true, elapsedMs: 240 } }, 240);
+    expect(ui.hiddenSource()).toEqual(card);
+    expect(ui.hiddenTarget()).toBeNull();
+    expect(ui.animation().alpha).toBeLessThan(0.05);
+    const reverse = {
+      ...shared,
+      kind: 'cover-out',
+      from: entry,
+      to: card,
+      fromLive: true,
+    } as const;
+    ui.update(state({ transition: { ...reverse, elapsedMs: 0 } }), 340);
+    expect(ui.hiddenSource()).toBeNull();
+    expect(ui.hiddenTarget()).toEqual(card);
+    expect(ui.animation().alpha).toBe(0);
+  });
+
+  test('return keeps the destination opaque and recedes to a visible card', () => {
+    const ui = createShell(watch, false);
+    const reverse = { ...shared, kind: 'cover-out', from: entry, to: card, elapsedMs: 80 } as const;
+    ui.update(state({ route: 'search', transition: reverse }), 80);
+    const a = ui.animation();
+    expect(a.back).toBeTrue();
+    near(a.rect, [43.4659, 348.6723, 408.5779, 223.4637]);
+    near(a.image, [43.4659, 345.4945, 408.5779, 229.8193]);
+    near(
+      [a.incomingAlpha, a.incomingFrameAlpha, a.outgoingAlpha, a.outgoingFrameAlpha],
+      [1, 1, 0.232716, 0.232716],
+    );
+    ui.update(state({ route: 'search', transition: { ...reverse, to: [47, 801, 283, 159] } }), 88);
+    expect(ui.animation().kind).toBe('page');
+    expect(ui.animation().incomingDx).toBeLessThan(0);
+    expect(ui.animation().outgoingDx).toBeGreaterThan(0);
+  });
+
+  test('phone cover includes the border, fullscreen uses the inner stage and restores its radius', () => {
+    const phone = state({ w: 390, h: 844, top: 51, route: 'detail' });
+    const ui = createShell(phone, true);
+    const preview = [14, 422.5, 120, 67.5] as const;
+    const hero = [0, 106.1875, 390, 219.375] as const;
+    const stage = [0, 106.1875, 390, 218.375] as const;
+    const screen = [0, 0, 390, 844] as const;
+    ui.update({ ...phone, transition: { ...shared, from: preview, to: hero } }, 40);
+    near(ui.animation().rect, [7.2574, 270.1586, 250.0365, 140.6455]);
+    expect(ui.animation().radius).toBe(0);
+    ui.update(
+      {
+        ...phone,
+        fullscreen: true,
+        top: 0,
+        transition: { kind: 'fullscreen-in', elapsedMs: 40, from: stage, to: screen },
+      },
+      50,
+    );
+    near(ui.animation().rect, [0, 54.8281, 390, 520.9063]);
+    expect(ui.animation().radius).toBeCloseTo(2.06571, 4);
+    expect(ui.animation().image).toBeNull();
+    ui.update(
+      { ...phone, transition: { kind: 'fullscreen-out', elapsedMs: 160, from: screen, to: stage } },
+      100,
+    );
+    near(ui.animation().rect, [0, 100.4531, 390, 252.0938]);
+    expect(ui.animation().radius).toBeCloseTo(3.78432, 4);
+    ui.update(
+      {
+        ...phone,
+        route: 'search',
+        transition: { ...shared, kind: 'cover-out', from: hero, to: preview },
+      },
+      200,
+    );
+    expect(ui.animation().radius).toBe(8);
+  });
+
+  test('resize and reduced motion cancel pending layers even if the old clock continues', () => {
+    for (const change of [{ w: 1000 }, { reduced: true }]) {
+      const ui = createShell(watch, false);
+      ui.update({ ...watch, transition: shared }, 40);
+      expect(ui.animating()).toBeTrue();
+      ui.update({ ...watch, ...change, transition: { ...shared, elapsedMs: 80 } }, 80);
+      ui.update(
+        { ...watch, ...change, reduced: false, transition: { ...shared, elapsedMs: 90 } },
+        90,
+      );
+      expect(ui.animation()).toMatchObject({
+        kind: 'none',
+        rect: null,
+        clip: null,
+        incomingAlpha: 1,
+        outgoingAlpha: 0,
+      });
+      expect(ui.animating()).toBeFalse();
+    }
+  });
+});

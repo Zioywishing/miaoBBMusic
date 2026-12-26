@@ -1,0 +1,510 @@
+//! QuickJS owns the mounted Signals tree. The native renderer borrows its
+//! full-viewport parents between calls, using the same UiEngine.
+use anyhow::{Context, Result, anyhow, ensure};
+use lim_rquickjs::rquickjs::{self, Array, CatchResultExt, Ctx, Exception, Function, Object};
+use lim_rquickjs::{EngineHandle, EnginePhase, LimJsRuntime};
+use lim_text_rquickjs::TextAdapterStore;
+use lim_ui_core::{NodeId, UiEngine, ViewportId};
+use serde_json::Value;
+use std::{
+    cell::RefCell,
+    mem,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    rc::Rc,
+    time::Instant,
+};
+
+const VIEWPORT: ViewportId = ViewportId(1);
+
+#[derive(Debug)]
+pub struct Layout {
+    pub body: NodeId,
+    pub chrome: NodeId,
+    pub overlay: NodeId,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub dark: bool,
+    pub view: String,
+    /// Native picture of the previous page, without chrome. Signals owns
+    /// both pages' transforms, stacking order, opacity and static cover masks.
+    pub outgoing: NodeId,
+    pub motion: Motion,
+}
+
+/// All rectangles are absolute logical [x, y, width, height] in the viewport.
+/// The host supplies transition.elapsedMs and matching endpoint rectangles
+/// on update. Drop the previous picture when outgoing_alpha reaches zero.
+#[derive(Debug, Clone)]
+pub struct Motion {
+    pub kind: String,
+    #[cfg(test)]
+    pub back: bool,
+    #[cfg(test)]
+    pub incoming_dx: f32,
+    #[cfg(test)]
+    pub outgoing_dx: f32,
+    pub outgoing_alpha: f32,
+    pub incoming_alpha: f32,
+    pub incoming_frame_alpha: f32,
+    pub outgoing_frame_alpha: f32,
+    /// Round this card using radius. In fullscreen transitions this is
+    /// the player surface itself, so use the existing player at this rect.
+    pub rect: Option<[f32; 4]>,
+    /// Draw the poster here, clipped by both the rounded card and clip.
+    pub image: Option<[f32; 4]>,
+    pub clip: Option<[f32; 4]>,
+    pub radius: f32,
+    pub alpha: f32,
+}
+
+impl Motion {
+    fn read(value: Object<'_>) -> rquickjs::Result<Self> {
+        let rect = |name: &str| -> rquickjs::Result<Option<[f32; 4]>> {
+            let Some(r) = value.get::<_, Option<Array>>(name)? else {
+                return Ok(None);
+            };
+            Ok(Some([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?]))
+        };
+        Ok(Self {
+            kind: value.get("kind")?,
+            #[cfg(test)]
+            back: value.get("back")?,
+            #[cfg(test)]
+            incoming_dx: value.get("incomingDx")?,
+            #[cfg(test)]
+            outgoing_dx: value.get("outgoingDx")?,
+            outgoing_alpha: value.get("outgoingAlpha")?,
+            incoming_alpha: value.get("incomingAlpha")?,
+            incoming_frame_alpha: value.get("incomingFrameAlpha")?,
+            outgoing_frame_alpha: value.get("outgoingFrameAlpha")?,
+            rect: rect("rect")?,
+            image: rect("image")?,
+            clip: rect("clip")?,
+            radius: value.get("radius")?,
+            alpha: value.get("alpha")?,
+        })
+    }
+}
+
+pub struct Script {
+    vm: LimJsRuntime,
+    clock: Instant,
+    animating: bool,
+}
+
+impl Script {
+    pub fn new() -> Result<Self> {
+        let handle = EngineHandle::new(UiEngine::new());
+        let vm = LimJsRuntime::new(handle.clone())?;
+        {
+            let _phase = handle.enter_phase(EnginePhase::Script)?;
+            vm.with_ctx(|ctx| {
+                let texts = Rc::new(RefCell::new(TextAdapterStore::new()));
+                lim_text_rquickjs::install(&ctx, handle.clone(), texts)
+                    .catch(&ctx)
+                    .map_err(|e| anyhow!("install LIM text: {e}"))
+            })?;
+        }
+        vm.eval::<()>(include_str!(concat!(env!("OUT_DIR"), "/app.js")))
+            .context("load MiaoBili Signals bundle")?;
+        vm.drain_jobs()?;
+        Ok(Self {
+            vm,
+            clock: Instant::now(),
+            animating: false,
+        })
+    }
+
+    fn call<T>(
+        &self,
+        engine: &mut UiEngine,
+        f: impl for<'js> FnOnce(&Ctx<'js>, Object<'js>) -> rquickjs::Result<T>,
+    ) -> Result<T> {
+        let handle = self.vm.engine();
+        let mut swap = || {
+            handle.with_engine(|inner| {
+                mem::swap(inner, engine);
+                Ok(())
+            })
+        };
+        swap().context("enter LIM script")?;
+        // JS callbacks borrow the handle themselves. Never hold its RefMut
+        // across QuickJS, and restore the caller's engine before propagating
+        // either an exception, a failed microtask, or a Rust unwind.
+        let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<T> {
+            let value = {
+                let _phase = handle.enter_phase(EnginePhase::Script)?;
+                self.vm.with_ctx(|ctx| {
+                    ctx.globals()
+                        .get("__app")
+                        .and_then(|app| f(&ctx, app))
+                        .catch(&ctx)
+                        .map_err(|e| anyhow!("MiaoBili Signals: {e}"))
+                })?
+            };
+            self.vm.drain_jobs()?;
+            Ok(value)
+        }));
+        swap().context("restore native LIM engine")?;
+        outcome.unwrap_or_else(|panic| resume_unwind(panic))
+    }
+
+    pub fn update(&mut self, engine: &mut UiEngine, root: NodeId, state: &Value) -> Result<Layout> {
+        ensure!(
+            engine.viewport_root(VIEWPORT)? == root,
+            "expected LIM viewport 1 root"
+        );
+        let handle = self.vm.engine();
+        let json = serde_json::to_vec(state)?;
+        let now = self.clock.elapsed().as_secs_f64() * 1000.0;
+        let (layout, animating) = self.call(engine, |ctx, app| {
+            let update: Function = app.get("update")?;
+            let result: Object = update.call((
+                VIEWPORT.0,
+                handle.wrap_node_id(ctx, root)?,
+                ctx.json_parse(json)?,
+                now,
+                cfg!(target_os = "android"),
+            ))?;
+            let mount = |name: &str| {
+                handle
+                    .extract_node_id(&result.get(name)?)
+                    .map_err(|e| Exception::throw_message(ctx, &e.to_string()))
+            };
+            let rect: Object = result.get("rect")?;
+            let layout = Layout {
+                body: mount("body")?,
+                outgoing: mount("outgoing")?,
+                motion: Motion::read(result.get("motion")?)?,
+                chrome: mount("chrome")?,
+                overlay: mount("overlay")?,
+                x: rect.get("x")?,
+                y: rect.get("y")?,
+                w: rect.get("width")?,
+                h: rect.get("height")?,
+                dark: result.get("dark")?,
+                view: result.get("view")?,
+            };
+            Ok((layout, result.get::<_, bool>("animating")?))
+        })?;
+        self.animating = animating;
+        Ok(layout)
+    }
+
+    /// Request another frame while the shell is moving or shows activity.
+    pub(crate) fn animating(&self) -> bool {
+        self.animating
+    }
+
+    pub fn unmount(&mut self, engine: &mut UiEngine) -> Result<()> {
+        self.call(engine, |_, app| {
+            app.get::<_, Function>("unmount")?.call::<_, ()>(())
+        })?;
+        self.animating = false;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lim_ui_core::{Background, RepaintRegion, ReplayRequest, skia_safe as sk};
+    use serde_json::json;
+
+    fn scene() -> Result<(Script, UiEngine, NodeId, Value)> {
+        let mut engine = UiEngine::new();
+        let root =
+            engine.create_viewport(VIEWPORT, sk::Size::new(390., 844.), 1., Default::default())?;
+        Ok((
+            Script::new()?,
+            engine,
+            root,
+            json!({
+                "w":390, "h":844, "dpr":1, "top":51, "bottom":56, "mini":0,
+                "route":"home", "params":null, "settings":{"themeMode":"system"},
+                "systemDark":false, "fullscreen":false, "reduced":false, "loading":false
+            }),
+        ))
+    }
+
+    #[test]
+    fn native_children_survive_navigation_and_resize() -> Result<()> {
+        let (mut script, mut engine, root, mut state) = scene()?;
+        let home = script.update(&mut engine, root, &state)?;
+        assert_eq!(home.view, "home");
+        assert_eq!([home.x, home.y, home.w, home.h], [14., 63., 362., 693.]);
+        let parents = [home.body, home.chrome, home.overlay];
+        let mut widgets = Vec::new();
+        for parent in parents {
+            assert!(engine.children(parent)?.is_empty());
+            let widget = engine.create_node(VIEWPORT, Default::default(), Default::default())?;
+            engine.append_child(parent, widget)?;
+            widgets.push(widget);
+        }
+
+        state["w"] = json!(1280);
+        state["h"] = json!(800);
+        state["dpr"] = json!(2);
+        state["top"] = json!(61);
+        state["bottom"] = json!(0);
+        state["mini"] = json!(70);
+        state["systemDark"] = json!(true);
+        state["route"] = json!("history");
+        let history = script.update(&mut engine, root, &state)?;
+        assert!(history.dark);
+        assert_eq!(history.view, "library");
+        assert_eq!(
+            [history.x, history.y, history.w, history.h],
+            [152., 81., 976., 593.]
+        );
+        assert_eq!([history.body, history.chrome, history.overlay], parents);
+        for (parent, widget) in parents.into_iter().zip(widgets) {
+            let l = engine.layout(parent)?;
+            assert_eq!(
+                [l.location.x, l.location.y, l.size.width, l.size.height],
+                [0., 0., 1280., 800.]
+            );
+            assert_eq!(engine.children(parent)?, &[widget]);
+            engine.remove_node(widget)?;
+        }
+        state["route"] = json!("detail");
+        state["mini"] = json!(0);
+        let watch = script.update(&mut engine, root, &state)?;
+        assert_eq!(watch.view, "watch");
+        assert_eq!(
+            [watch.x, watch.y, watch.w, watch.h],
+            [32., 73., 1216., 715.]
+        );
+        assert!(script.animating());
+        state["reduced"] = json!(true);
+        script.update(&mut engine, root, &state)?;
+        assert!(!script.animating());
+        script.unmount(&mut engine)?;
+        assert!(engine.children(root)?.is_empty());
+        assert_eq!(engine.slot_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn actual_taffy_frame_and_idle_updates() -> Result<()> {
+        let (mut script, mut engine, root, mut state) = scene()?;
+        state["bottom"] = json!(0);
+        for (w, h, top, coarse, expected) in [
+            (1280, 800, 61, false, [47., 81., 1186., 663.]),
+            (1138, 711, 57, true, [32., 73., 1074., 582.]),
+            (1600, 900, 61, false, [176., 81., 1248., 763.]),
+            (390, 44, 51, true, [14., 44., 362., 0.]),
+        ] {
+            state["w"] = json!(w);
+            state["h"] = json!(h);
+            state["top"] = json!(top);
+            state["coarse"] = json!(coarse);
+            let page = script.update(&mut engine, root, &state)?;
+            assert_eq!([page.x, page.y, page.w, page.h], expected);
+        }
+        state["h"] = json!(844);
+        state["route"] = json!("player");
+        state["fullscreen"] = json!(true);
+        state["top"] = json!(0);
+        let full = script.update(&mut engine, root, &state)?;
+        assert_eq!([full.x, full.y, full.w, full.h], [0., 0., 390., 844.]);
+
+        let before = engine.viewport_stats(VIEWPORT)?;
+        for position in 0..8 {
+            state["params"] = json!({"position":position});
+            let updated = script.update(&mut engine, root, &state)?;
+            assert_eq!(updated.body, full.body);
+            engine.spatial_snapshot(VIEWPORT)?;
+        }
+        let after = engine.viewport_stats(VIEWPORT)?;
+        assert_eq!(before.total_layout_passes, after.total_layout_passes);
+        assert_eq!(before.total_plan_compiles, after.total_plan_compiles);
+        script.unmount(&mut engine)?;
+        Ok(())
+    }
+
+    #[test]
+    fn raster_toast_activity_and_disposal() -> Result<()> {
+        let (mut script, mut engine, root, mut state) = scene()?;
+        state["toast"] = json!("已添加到稍后再看 · Saved");
+        state["loading"] = json!(true);
+        state["reduced"] = json!(true);
+        let layout = script.update(&mut engine, root, &state)?;
+        assert!(!script.animating());
+        let mut surface = sk::surfaces::raster_n32_premul((390, 844)).unwrap();
+        let frame = engine.prepare_frame(VIEWPORT)?;
+        frame.replay_frame(
+            surface.canvas(),
+            ReplayRequest {
+                repaint: RepaintRegion::Full,
+                background: Background::Clear(sk::Color4f::new(0., 0., 0., 0.)),
+            },
+        )?;
+        frame.commit_frame();
+        let pix = surface.peek_pixels().unwrap();
+        assert_eq!(pix.get_color((0, 0)), sk::Color::from_rgb(246, 247, 249));
+        assert_eq!(pix.get_color((100, 51)), sk::Color::from_rgb(224, 78, 120));
+        let text = (734..763).flat_map(|y| (100..290).map(move |x| (x, y)));
+        assert!(text.clone().any(|pt| pix.get_color(pt).r() < 40));
+        assert!(text.clone().any(|pt| pix.get_color(pt).r() == 255));
+        state["toast"] = json!("更新成功");
+        script.update(&mut engine, root, &state)?;
+        state["toast"] = json!("");
+        state["loading"] = json!(false);
+        let after = script.update(&mut engine, root, &state)?;
+        assert_eq!(layout.overlay, after.overlay);
+        assert!(engine.children(layout.overlay)?.is_empty());
+        script.unmount(&mut engine)?;
+        script.unmount(&mut engine)?;
+        assert_eq!(engine.slot_count(), 0);
+        assert_eq!(script.vm.engine().resource_stats()?, Default::default());
+        assert_ne!(script.update(&mut engine, root, &state)?.body, layout.body);
+        script.unmount(&mut engine)?;
+        Ok(())
+    }
+
+    #[test]
+    fn outgoing_picture_is_inert_and_both_pages_animate() -> Result<()> {
+        use lim_ui_core::{BoundsPolicy, DrawOp, Reactive, VisualSpec};
+        fn sample(engine: &mut UiEngine) -> Result<sk::Color> {
+            let mut surface = sk::surfaces::raster_n32_premul((390, 844)).unwrap();
+            let frame = engine.prepare_frame(VIEWPORT)?;
+            frame.replay_frame(
+                surface.canvas(),
+                ReplayRequest {
+                    repaint: RepaintRegion::Full,
+                    background: Background::Clear(sk::Color::BLACK.into()),
+                },
+            )?;
+            frame.commit_frame();
+            let result = surface.peek_pixels().unwrap().get_color((190, 200));
+            Ok(result)
+        }
+        let (mut script, mut engine, root, mut state) = scene()?;
+        let first = script.update(&mut engine, root, &state)?;
+        let mut pages = Vec::new();
+        for (parent, color) in [
+            (first.outgoing, sk::Color::RED),
+            (first.body, sk::Color::BLUE),
+        ] {
+            let mut paint = sk::Paint::default();
+            paint.set_color(color);
+            let page = engine.create_node(
+                VIEWPORT,
+                engine.style(parent)?.clone(),
+                VisualSpec {
+                    content: vec![DrawOp::Shape {
+                        geometry: None,
+                        paint: Reactive::Static(paint),
+                        bounds: BoundsPolicy::Auto,
+                    }],
+                    ..Default::default()
+                },
+            )?;
+            engine.append_child(parent, page)?;
+            pages.push(page);
+        }
+        state["route"] = json!("search");
+        state["transition"] = json!({"kind":"page","elapsedMs":0});
+        let start = script.update(&mut engine, root, &state)?;
+        assert_eq!(start.outgoing, first.outgoing);
+        assert_eq!(start.motion.outgoing_alpha, 1.);
+        assert_eq!(sample(&mut engine)?, sk::Color::RED);
+        state["transition"]["elapsedMs"] = json!(20);
+        let page = script.update(&mut engine, root, &state)?;
+        let point = sk::Point::new(190., 200.);
+        let snapshot = engine.spatial_snapshot(VIEWPORT)?;
+        for (id, expected) in [(page.outgoing, -5.8029), (page.body, 9.2957)] {
+            let at = snapshot.map_point(Some(id), None, point)?;
+            assert!((at.x - point.x - expected).abs() < 0.001);
+        }
+        let hits = snapshot.hit_test(point);
+        assert!(hits.iter().any(|hit| hit.node == pages[1]));
+        assert!(!hits.iter().any(|hit| hit.node == pages[0]));
+        let mixed = sample(&mut engine)?;
+        assert!(mixed.r() > 0 && mixed.b() > 0);
+        state["transition"]["elapsedMs"] = json!(160);
+        let end = script.update(&mut engine, root, &state)?;
+        assert_eq!(end.motion.kind, "none");
+        assert_eq!(sample(&mut engine)?, sk::Color::BLUE);
+
+        state["route"] = json!("home");
+        state["transition"] = json!({"kind":"page","elapsedMs":20,"back":true});
+        let reverse = script.update(&mut engine, root, &state)?;
+        assert!(
+            reverse.motion.back
+                && reverse.motion.outgoing_dx > 0.
+                && reverse.motion.incoming_dx < 0.
+        );
+        // No shared poster is supplied in this test. At the anchor's
+        // position we should therefore see the page canvas during flight.
+        state["route"] = json!("detail");
+        state["transition"] = json!({
+            "kind":"cover-in","from":[140,170,100,60],"to":[0,106,390,219],
+            "image":[640,360],"elapsedMs":0
+        });
+        let canvas = sk::Color::from_rgb(246, 247, 249);
+        script.update(&mut engine, root, &state)?;
+        assert_eq!(sample(&mut engine)?, canvas);
+        state["transition"]["elapsedMs"] = json!(240);
+        script.update(&mut engine, root, &state)?;
+        assert_eq!(sample(&mut engine)?, canvas);
+        state["transition"]["elapsedMs"] = json!(320);
+        script.update(&mut engine, root, &state)?;
+        assert_eq!(sample(&mut engine)?, sk::Color::BLUE);
+        script.unmount(&mut engine)?;
+        assert_eq!(engine.slot_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn motion_rectangles_cross_quickjs_in_logical_units() -> Result<()> {
+        let (mut script, mut engine, root, mut state) = scene()?;
+        let initial = script.update(&mut engine, root, &state)?;
+        state["route"] = json!("detail");
+        state["bottom"] = json!(0);
+        state["transition"] = json!({
+            "kind":"cover-in","elapsedMs":40,
+            "from":[14,422.5,120,67.5],"to":[0,106.1875,390,219.375],"image":[640,360]
+        });
+        let cover = script.update(&mut engine, root, &state)?;
+        assert_eq!(cover.motion.kind, "cover-in");
+        assert_eq!(cover.motion.clip, Some([0., 51., 390., 793.]));
+        let rect = cover.motion.rect.unwrap();
+        assert!((rect[1] - 270.1586).abs() < 0.001);
+        assert!((cover.motion.image.unwrap()[2] - 250.0365).abs() < 0.001);
+        assert!(script.animating());
+
+        state["fullscreen"] = json!(true);
+        state["top"] = json!(0);
+        state["transition"] = json!({"kind":"fullscreen-in","elapsedMs":40,
+            "from":[0,106.1875,390,218.375],"to":[0,0,390,844]});
+        let stage = script.update(&mut engine, root, &state)?;
+        assert_eq!(stage.body, initial.body);
+        assert_eq!(stage.motion.rect, Some([0., 54.828125, 390., 520.90625]));
+        assert!(stage.motion.image.is_none());
+        state["reduced"] = json!(true);
+        let instant = script.update(&mut engine, root, &state)?;
+        assert_eq!(instant.motion.rect, None);
+        assert!(!script.animating());
+        script.unmount(&mut engine)?;
+        Ok(())
+    }
+
+    #[test]
+    fn exception_returns_the_same_engine() -> Result<()> {
+        let (mut script, mut engine, root, mut state) = scene()?;
+        let before = script.update(&mut engine, root, &state)?;
+        state["dpr"] = json!(-1);
+        let err = script.update(&mut engine, root, &state).unwrap_err();
+        assert!(err.to_string().contains("dpr"), "{err:#}");
+        assert_eq!(engine.viewport_root(VIEWPORT)?, root);
+        assert!(engine.contains_node(before.body));
+        state["dpr"] = json!(1);
+        assert_eq!(script.update(&mut engine, root, &state)?.body, before.body);
+        script.unmount(&mut engine)?;
+        Ok(())
+    }
+}

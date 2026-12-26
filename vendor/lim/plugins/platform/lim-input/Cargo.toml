@@ -1,0 +1,13 @@
+[package]
+name = "lim-input"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bitflags.workspace = true
+smallvec.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSString", "NSAttributedString", "NSRange", "NSGeometry", "NSArray", "NSObject", "NSValue"] }
+objc2-app-kit = { workspace = true, features = ["NSView", "NSWindow", "NSEvent", "NSResponder", "NSTextInputClient", "NSTextInputContext", "NSAttributedString"] }

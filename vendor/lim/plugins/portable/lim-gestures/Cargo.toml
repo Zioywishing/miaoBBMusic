@@ -1,0 +1,8 @@
+[package]
+name = "lim-gestures"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+smallvec.workspace = true
+slotmap.workspace = true

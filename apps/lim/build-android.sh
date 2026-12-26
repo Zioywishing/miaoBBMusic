@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Build from anywhere with a JDK 17+, Gradle 9.1, SDK 35 and NDK r28c.
+# SKIA_BINARIES_URL may point to a local file://.../skia-binaries-{key}.tar.gz.
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
+export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/28.2.13676358}"
+export ANDROID_NDK="$ANDROID_NDK_HOME"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
+toolchain="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
+target=aarch64-linux-android
+abi=arm64-v8a
+variant=debug
+profile=debug
+build="$root/android/app/build"
+options=()
+case "${1:-debug}" in
+    debug) ;;
+    fixtures)
+        options=(--features fixtures)
+        variant=fixtures
+        media="${LIM_FIXTURE_MEDIA:-$root/../../artifacts/lim-migration/fixture-media.mp4}"
+        asset="$build/generated/fixtureAssets/fixture-media.mp4"
+        mkdir -p "$(dirname "$asset")"
+        if [[ -s "$media" ]]; then
+            install -m644 "$media" "$asset"
+        elif [[ -n "${LIM_FIXTURE_MEDIA:-}" ]]; then
+            echo "Missing synthetic test clip at $media" >&2
+            exit 1
+        else
+            ffmpeg -nostdin -y -loglevel error -f lavfi -i testsrc2=size=640x360:rate=24 \
+                -f lavfi -i sine=frequency=440:sample_rate=44100 -t 30 -c:v libx264 -threads 2 \
+                -pix_fmt yuv420p -c:a aac -af volume=0.1 -movflags +faststart "$asset"
+        fi
+        ;;
+    release) options=(--release); profile=release; variant=release ;;
+    *) echo "Usage: $0 [debug|fixtures|release]" >&2; exit 2 ;;
+esac
+
+if [[ "${LIM_OPTIMIZED:-0}" == 1 && "$profile" != release ]]; then
+    options+=(--release)
+    profile=release
+fi
+
+gradle="${GRADLE:-}"
+if [[ -z "$gradle" ]]; then
+    for bin in "${GRADLE_USER_HOME:-$HOME/.gradle}"/wrapper/dists/gradle-9.1.0-{all,bin}/*/gradle-9.1.0/bin/gradle; do
+        if [[ -x "$bin" ]]; then gradle="$bin"; break; fi
+    done
+fi
+gradle="${gradle:-gradle}"
+command -v "$gradle" >/dev/null || { echo "Set GRADLE to the Gradle 9.1.0 executable" >&2; exit 1; }
+
+export CC_aarch64_linux_android="$toolchain/bin/${target}26-clang"
+export CXX_aarch64_linux_android="$toolchain/bin/${target}26-clang++"
+export AR_aarch64_linux_android="$toolchain/bin/llvm-ar"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:+$CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS }-C link-arg=-Wl,-z,max-page-size=16384"
+export LIBCLANG_PATH="$toolchain/lib" CLANG_PATH="$toolchain/bin/clang"
+export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--target=${target}26 --sysroot=$toolchain/sysroot"
+[[ -x "$CC_aarch64_linux_android" ]] || { echo "Missing NDK compiler at $CC_aarch64_linux_android" >&2; exit 1; }
+
+cargo +1.95.0 build --manifest-path "$root/Cargo.toml" --lib --target "$target" --locked "${options[@]}"
+library=libmiaobili_lim.so
+native="$CARGO_TARGET_DIR/$target/$profile/$library"
+if ! "$toolchain/bin/llvm-nm" -D --defined-only "$native" | grep -F ' Java_com_miaobili_lim_LimView_nativeFrame' >/dev/null; then
+    echo "Missing LIM Android JNI entry points in $native" >&2
+    exit 1
+fi
+install -Dm755 "$native" "$build/generated/jniLibs/$variant/$abi/$library"
+"$gradle" --max-workers=2 -p "$root/android" ":app:assemble${variant^}"
+
+apk="$build/outputs/apk/$variant/app-$variant.apk"
+if [[ "$variant" == release ]]; then apk="${apk%.apk}-unsigned.apk"; fi
+unzip -Z1 "$apk" | grep -Fx "lib/$abi/$library" >/dev/null
+if [[ "$variant" == fixtures ]]; then
+    unzip -Z1 "$apk" | grep -Fx 'assets/fixture-media.mp4' >/dev/null
+elif unzip -Z1 "$apk" | grep -Fx 'assets/fixture-media.mp4' >/dev/null; then
+    echo "Unexpected fixture media in $apk" >&2
+    exit 1
+fi
+"$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$apk"
+echo "$apk"

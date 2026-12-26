@@ -1,0 +1,48 @@
+plugins {
+    id 'com.android.application' version '9.0.1'
+}
+
+android {
+    namespace = 'com.miaobili.lim'
+    compileSdk = 35
+    ndkVersion = '28.2.13676358'
+
+    defaultConfig {
+        applicationId = 'com.miaobili.lim'
+        minSdk = 26
+        targetSdk = 35
+        versionCode = 1
+        versionName = '0.1.0'
+        ndk {
+            abiFilters.add('arm64-v8a')
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    buildTypes {
+        fixtures {
+            initWith(debug)
+            applicationIdSuffix = '.fixtures'
+            matchingFallbacks = ['debug']
+        }
+    }
+
+    // Keep even the installed package, library staging area and assets separate.
+    sourceSets {
+        main.java.srcDir('../../../../vendor/lim/plugins/platform/lim-input/android/src/main/java')
+        debug.jniLibs.srcDir('build/generated/jniLibs/debug')
+        release.jniLibs.srcDir('build/generated/jniLibs/release')
+        fixtures.jniLibs.srcDir('build/generated/jniLibs/fixtures')
+        fixtures.assets.srcDir('build/generated/fixtureAssets')
+    }
+}
+
+dependencies {
+    compileOnly 'androidx.annotation:annotation:1.9.1'
+    implementation 'androidx.media3:media3-exoplayer:1.5.1'
+    implementation 'androidx.media3:media3-exoplayer-hls:1.5.1'
+}
