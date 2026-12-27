@@ -23,11 +23,14 @@ fmt: setup
 lint: setup
     bun run typecheck
     bun run lint
+    bun x oxfmt --check app
 
 check-isolation:
-    @test -z "$(find lim -type f \( -name '*.luau' -o -name 'selene.toml' -o -name 'stylua.toml' \) -print -quit)"
+    @test -z "$(find . \( -name .git -o -name target -o -name node_modules -o -name artifacts \) -prune -o \( -name '*.luau' -o -name '*mlua*' -o -name 'selene.toml' -o -name 'stylua.toml' -o -name 'rokit.toml' -o -name '.luaurc' -o -name 'lim_luau.yml' \) -print -quit)"
     @test ! -d lim/bindings/luau && test ! -d lim/bindings/lim-mlua
+    @test -f Cargo.lock && test -f lim/Cargo.lock
     @! grep -Eq '^name = "(mlua|lim-mlua)"' Cargo.lock
+    @! grep -Eq '^name = "(mlua|lim-mlua)"' lim/Cargo.lock
 
 check: lint check-isolation
     bun test ./app
@@ -37,9 +40,12 @@ check: lint check-isolation
 
 # Validate the pinned framework independently from the client.
 check-lim:
-    cd lim && cargo +1.95.0 test --workspace
-    cd lim && cargo +1.95.0 clippy --workspace --all-targets -- -D warnings
-    cd lim && RUSTDOCFLAGS="-D warnings" cargo +1.95.0 doc --workspace --no-deps
+    cd lim && cargo +1.95.0 test --locked --workspace
+    cd lim && cargo +1.95.0 test --locked -p lim-ui-core --features profiling,ganesh
+    cd lim && cargo +1.95.0 clippy --locked --workspace --all-targets -- -D warnings
+    cd lim && cargo +1.95.0 clippy --locked -p lim-ui-core --all-targets --features profiling,ganesh -- -D warnings
+    cd lim && RUSTDOCFLAGS="-D warnings" cargo +1.95.0 doc --locked --workspace --no-deps
+    cd lim/bindings/js && bun install --frozen-lockfile && bun run fmt:check && bun run lint && bun run typecheck && bun test
 
 # Linux, Android SDK/NDK and the Android test dependencies documented in extensions/mbx.
 check-mbx: setup

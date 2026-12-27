@@ -1,0 +1,13 @@
+{
+  "singleQuote": true,
+  "semi": true,
+  "trailingComma": "all",
+  "printWidth": 100,
+  "tabWidth": 2,
+  "ignorePatterns": [
+    "apps/verre/app/dist/**",
+    "shells/web/**",
+    "dist/**",
+    "target/**"
+  ]
+}

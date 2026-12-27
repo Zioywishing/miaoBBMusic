@@ -1,0 +1,8 @@
+[package]
+name = "lim-fs-rquickjs"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lim-rquickjs.workspace = true
+lim-fs.workspace = true

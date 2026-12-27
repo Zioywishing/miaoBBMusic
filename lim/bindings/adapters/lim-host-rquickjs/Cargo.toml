@@ -1,0 +1,9 @@
+[package]
+name = "lim-host-rquickjs"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lim-rquickjs.workspace = true
+lim-host.workspace = true
+lim-input.workspace = true

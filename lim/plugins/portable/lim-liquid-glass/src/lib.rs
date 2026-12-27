@@ -679,6 +679,95 @@ mod tests {
     }
 
     #[test]
+    fn device_backdrop_preserves_single_pixel_stripes_at_fractional_and_integer_dpr() {
+        let effects = GlassEffects::compile().unwrap();
+        for dpr in [1.0, 2.25, 3.0] {
+            // The host has already cancelled the viewport scale for this layer.
+            // Clip and canvas are in pixels. Optical geometry remains in dp.
+            let (w, h) = (160.0, 80.0);
+            let (pw, ph) = ((w * dpr) as i32, (h * dpr) as i32);
+            let mut engine = UiEngine::new();
+            let vp = ViewportId(1);
+            let root = engine
+                .create_viewport(
+                    vp,
+                    sk::Size::new(pw as f32, ph as f32),
+                    1.0,
+                    taffy::Style::default(),
+                )
+                .unwrap();
+            let spec = GlassBackdropSpec {
+                tier: GlassTier::Ultra,
+                material: GlassMaterial::Clear,
+                envelope: sk::Rect::from_wh(w, h),
+                sigma_override: None,
+                dpr,
+            };
+            let slots = make_backdrop_slots(&mut engine, w, h, 36.0);
+            let (a, b) = glass_optics_vectors(spec.material, 36.0, spec.tier, None);
+            engine.set_slot(slots.optics_a, a).unwrap();
+            engine.set_slot(slots.optics_b, b).unwrap();
+            let filter = effects.build_device_backdrop(&spec, &slots).unwrap();
+            let glass = engine
+                .create_node(
+                    vp,
+                    taffy::Style {
+                        size: taffy::Size {
+                            width: taffy::Dimension::length(pw as f32),
+                            height: taffy::Dimension::length(ph as f32),
+                        },
+                        ..Default::default()
+                    },
+                    VisualSpec {
+                        underlay: vec![DrawOp::Backdrop {
+                            filter,
+                            tile_mode: sk::TileMode::Clamp,
+                            bounds: BoundsPolicy::Envelope(sk::Rect::from_wh(pw as f32, ph as f32)),
+                        }],
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+
+            engine.append_child(root, glass).unwrap();
+            let mut surface = sk::surfaces::raster_n32_premul((pw, ph)).unwrap();
+            let canvas = surface.canvas();
+            canvas.clear(sk::Color::BLACK);
+            let white = sk::Paint::new(sk::Color4f::new(1., 1., 1., 1.), None);
+            for x in (0..pw).step_by(2) {
+                canvas.draw_rect(sk::Rect::from_xywh(x as f32, 0., 1., ph as f32), &white);
+            }
+            let frame = engine.prepare_frame(vp).unwrap();
+            frame
+                .replay_frame(
+                    canvas,
+                    ReplayRequest {
+                        repaint: RepaintRegion::Full,
+                        background: Background::Restored,
+                    },
+                )
+                .unwrap();
+            frame.commit_frame();
+            let info = sk::ImageInfo::new(
+                (32, 1),
+                sk::ColorType::RGBA8888,
+                sk::AlphaType::Premul,
+                None,
+            );
+            let mut row = [0_u8; 128];
+            assert!(surface.read_pixels(&info, &mut row, 128, (pw / 2 - 16, ph / 2)));
+            // A missing filter would preserve the original contrast of 255.
+            for pair in row.chunks_exact(8) {
+                let contrast = i32::from(pair[0]) - i32::from(pair[4]);
+                assert!(
+                    contrast > 120 && contrast < 255,
+                    "dpr={dpr}, contrast={contrast}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn effects_compile_and_lock_sample_radius_invariants_across_tiers_and_dpr() {
         let effects = GlassEffects::compile().expect("all 5 Liquid Glass SkSL shaders must compile");
         let mut engine = UiEngine::new();

@@ -1,0 +1,6 @@
+[package]
+name = "lim-motion"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

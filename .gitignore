@@ -2,7 +2,6 @@
 /target/
 /artifacts/
 /lim/target/
-/lim/Cargo.lock
 **/node_modules/
 **/__pycache__/
 *.log

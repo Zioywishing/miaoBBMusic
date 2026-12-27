@@ -14,6 +14,7 @@ resolver = "3"
 unsafe_code = "forbid"
 
 [features]
+ganesh = ["lim-ui-core/ganesh"]
 profiling = ["lim-ui-core/profiling"]
 fixtures = ["miaobb-native-host/test-fixtures"]
 
@@ -50,7 +51,7 @@ name = "miaobili_lim"
 crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(target_os = "android")'.dependencies]
-lim-host = { path = "lim/plugins/platform/lim-host" }
+lim-host = { path = "lim/plugins/platform/lim-host", features = ["android-gl"] }
 lim-clipboard = { path = "lim/plugins/platform/lim-clipboard" }
 lim-text-input = { path = "lim/plugins/portable/lim-text-input" }
 lim-input = { path = "lim/plugins/platform/lim-input" }

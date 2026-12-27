@@ -7,7 +7,7 @@ edition.workspace = true
 default = []
 a11y = ["dep:lim-a11y"]
 macos-metal = [
-    "skia-safe/ganesh",
+    "lim-ui-core/ganesh",
     "skia-safe/metal",
     "dep:metal",
     "dep:objc2",
@@ -18,9 +18,9 @@ macos-metal = [
     "dep:core-graphics-types",
 ]
 macos-a11y = ["macos-metal", "a11y", "dep:accesskit_macos"]
-android-gl = ["skia-safe/ganesh", "skia-safe/gl"]
-android-vulkan = ["skia-safe/ganesh", "skia-safe/vulkan"]
-web-gl = ["skia-safe/ganesh", "skia-safe/gl"]
+android-gl = ["lim-ui-core/ganesh", "skia-safe/gl"]
+android-vulkan = ["lim-ui-core/ganesh", "skia-safe/vulkan"]
+web-gl = ["lim-ui-core/ganesh", "skia-safe/gl"]
 
 [dependencies]
 lim-ui-core.workspace = true

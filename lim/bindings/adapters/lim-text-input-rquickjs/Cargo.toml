@@ -1,0 +1,8 @@
+[package]
+name = "lim-text-input-rquickjs"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lim-rquickjs.workspace = true
+lim-text-input.workspace = true

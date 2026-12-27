@@ -1,0 +1,14 @@
+[package]
+name = "lim-codecs-android"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = []
+gl = ["skia-safe/ganesh", "skia-safe/gl"]
+vulkan = ["skia-safe/ganesh", "skia-safe/vulkan"]
+
+[dependencies]
+lim-ui-core.workspace = true
+lim-codecs.workspace = true
+skia-safe.workspace = true

@@ -15,7 +15,7 @@ Keep guards lexically nested. Use constant, short labels with ASCII letters, dig
 
 ## Offline flame graph
 
-Save one or more callbacks in this shape. The optional Android adapter also accepts `runs[].native.callbacks[]` from the MiaoBili collector.
+Save one or more callbacks in this shape. The optional Android adapter also accepts `runs[].native.callbacks[]`.
 
 ```json
 {"callbacks":[{"total_ns":13000000,"native_ns":11000000,"done_offset_ms":24,"painted":true,"scopes":[[0,"Draw",1,10000000],[1,"Layout",3,4000000],[1,"Replay",1,5000000]]}]}

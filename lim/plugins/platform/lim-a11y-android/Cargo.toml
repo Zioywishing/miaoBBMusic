@@ -1,0 +1,11 @@
+[package]
+name = "lim-a11y-android"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lim-a11y.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+accesskit_android.workspace = true
+jni-sys.workspace = true

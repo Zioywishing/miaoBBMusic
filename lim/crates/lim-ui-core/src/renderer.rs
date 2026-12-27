@@ -1229,6 +1229,7 @@ fn draw_native_shape(canvas: &sk::Canvas, shape: &NodeShape, self_size: sk::Size
 // A page with a rectangular cutout is otherwise sent through Skia's general
 // path clip. On GLES that can allocate a fresh alpha mask for every child.
 // Recognize only two nested, closed, clockwise, axis-aligned rectangles.
+#[cfg(any(feature = "ganesh", test))]
 fn rectangular_frame(path: &sk::Path) -> Option<(sk::Rect, sk::Rect)> {
     use sk::PathVerb as V;
     if path.fill_type() != sk::PathFillType::EvenOdd
@@ -1298,17 +1299,18 @@ fn clip_native_shape(
         }
         NodeShape::Path(p) => {
             // Keep hit geometry, CPU rendering and all other paths unchanged.
-            if let Some((outer, inner)) = rectangular_frame(p)
-                && canvas.local_to_device_as_3x3().is_scale_translate()
+            #[cfg(feature = "ganesh")]
+            if canvas.local_to_device_as_3x3().is_scale_translate()
+                && let Some((outer, inner)) = rectangular_frame(p)
                 && canvas.recording_context().is_some()
             {
                 canvas.clip_rect(outer, sk::ClipOp::Intersect, true);
                 canvas.clip_rect(inner, sk::ClipOp::Difference, true);
                 stats.clip_rect_calls += 2;
-            } else {
-                canvas.clip_path(p, sk::ClipOp::Intersect, true);
-                stats.clip_path_calls += 1;
+                return;
             }
+            canvas.clip_path(p, sk::ClipOp::Intersect, true);
+            stats.clip_path_calls += 1;
         }
     }
 }

@@ -1,0 +1,9 @@
+[package]
+name = "lim-scroll-rquickjs"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lim-rquickjs.workspace = true
+lim-scroll.workspace = true
+lim-scroll-store.workspace = true
