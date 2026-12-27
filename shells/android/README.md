@@ -43,7 +43,7 @@ just sign
 
 ## 运行边界
 
-Activity 主线程负责 LIM 的帧调度、输入和 Media3 调用。默认由 Skia Ganesh 通过 EGL 和 OpenGL ES 在透明 TextureView 上绘制，初始化或提交失败时切换到可复用位图。LIM 按逻辑尺寸布局。视频使用同一坐标原点的底层 TextureView，首帧就绪后由 LIM 在视频区域留出透明窗口。
+标准不透明 `GLSurfaceView` 的独立 GL 线程通过 `AndroidAppDriver` / `AndroidGlHost` 负责 LIM 帧调度与 Skia Ganesh（EGL / OpenGL ES）绘制，所有 Rust/QuickJS JNI 均在 GL 线程执行且不反向同步阻塞主线程。LIM 按逻辑尺寸布局。Media3 与 MBX 2 解码视频帧经 `VideoGlImporter` 导入 3 槽 `GL_TEXTURE_2D` 环后由 Skia 直接参与合成与液态玻璃取样。
 
 界面使用沉浸模式，LIM 按屏幕开孔和系统手势区域避让控件。键盘独立调整可视高度。播放器全屏时遵循系统旋转偏好，旋转时复用播放器。LIM 绘制输入框外观与按钮，lim-input 的原生 LimEditText 覆盖实际文本区域，处理组词、光标、选区手柄和编辑菜单。lim-text-input 校验文字和选择范围。可使用[真机输入回归](../../tests/ime-probe/README.md)核对。
 
@@ -53,15 +53,17 @@ Activity 主线程负责 LIM 的帧调度、输入和 Media3 调用。默认由 
 
 导入备份和本地歌词时通过系统文件选择器获取单个文件的临时授权，随后由后台任务复制到应用私有缓存。导出 JSON、M3U8、LRC 和截图时可指定保存位置。用户取消会清理应用创建的临时文件。外部文件提供方在写入失败时可能留下不完整的目标文件。
 
-只在可调试包中，启动前创建应用私有的 `files/trace-frames` 可记录触摸抬起、帧回调、首个 EGL 交换返回和 Media3 的首帧事件。创建 `files/force-raster` 可强制走位图路径。测试后删除标记并重新启动应用。详细步骤见[性能工具](../../tests/README.md)。
+只在可调试包中，启动前创建应用私有的 `files/trace-frames` 可记录触摸抬起、帧回调、首个 EGL 交换返回和 Media3 的首帧事件。测试后删除标记并重新启动应用。详细步骤见[性能工具](../../tests/README.md)。
 
 `eglSwapBuffers` 返回表示已提交给缓冲队列。系统合成时间、实际可见帧数和解码器首帧时间需要分别记录。底层视频已经就绪时，应用仍会按 320 毫秒的原始时间线完成封面过渡。
 
 ## 应用内插件
 
-LIM 0.2.2（versionCode 7）使用 [MBX 2](../../extensions/mbx/README.md)。主程序默认仅带通用加载器、媒体适配和控制器。进入「设置 → 音效与插件」导入独立发行的 `interpolation.mbx`、`separation.mbx` 等，确认来源后启用。逐帧视频处理需 Android 10 或以上、ARM64 和可用的 GLES 3 与共享缓冲。
+LIM 0.3.0（versionCode 8）使用 [MBX 2](../../extensions/mbx/README.md)。主程序默认仅带通用加载器、媒体适配和控制器。进入「设置 → 音效与插件」导入独立发行的 `interpolation.mbx`、`separation.mbx` 等，确认来源后启用。逐帧视频处理需 Android 10 或以上、ARM64 和可用的 GLES 3 与共享缓冲。
 
-0.2.2 允许直播和点播使用相同的逐帧插件，修复插帧时暂停玻璃取错画面的问题。已启用插帧的设备升级后即可使用。[测试方法和实测数据](../../docs/architecture/lim-mbx-2.md#022-直播与暂停玻璃)。
+0.3.0 升级至标准 LIM `HostApp` / `AndroidAppDriver` 宿主架构与独立 GL 线程 `GLSurfaceView`，视频帧通过 `VideoGlImporter` 直接导入 Skia Ganesh 合成，并统一应用版本源（`versionCode 8`）；维持 MBX 2 插件协议兼容。
+
+0.2.2（versionCode 7）允许直播和点播使用相同的逐帧插件，修复插帧时暂停玻璃取错画面的问题。已启用插帧的设备升级后即可使用。[测试方法和实测数据](../../docs/architecture/lim-mbx-2.md#022-直播与暂停玻璃)。
 
 0.2.1 修复了高帧率播放时插帧结果占满缓冲区的问题。解码帧交付超时后会重建输入并自动重试。使用视频插帧 2.0.0 或 2.0.1 的设备均可直接升级宿主，保留插件和配置。
 

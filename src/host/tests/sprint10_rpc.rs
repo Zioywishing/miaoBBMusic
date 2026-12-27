@@ -450,7 +450,7 @@ async fn sprint10_diagnostics_summary_is_strictly_allowlisted_with_zero_secret_o
         .await
         .unwrap();
     assert_eq!(summary["appName"], "MiaoBili");
-    assert_eq!(summary["appVersion"], "1.0.0");
+    assert_eq!(summary["appVersion"], env!("CARGO_PKG_VERSION"));
     assert_eq!(summary["platform"], "desktop");
     assert!(!summary["arch"].as_str().unwrap().is_empty());
     assert!(summary["storageBytes"].as_u64().is_some());

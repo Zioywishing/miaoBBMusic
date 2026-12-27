@@ -1,5 +1,6 @@
 {
   "name": "miaobili-lim",
+  "version": "0.3.0",
   "private": true,
   "workspaces": [
     "lim/bindings/js/ui-core",

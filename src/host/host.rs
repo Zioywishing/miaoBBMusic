@@ -5034,7 +5034,7 @@ impl NativeHost {
         };
         Ok(json!({
             "appName": "MiaoBili",
-            "appVersion": "1.0.0",
+            "appVersion": env!("CARGO_PKG_VERSION"),
             "platform": platform,
             "arch": std::env::consts::ARCH,
             "storageBytes": storage_bytes,
