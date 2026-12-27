@@ -9,13 +9,22 @@ import org.json.JSONObject;
 /** Keep the last working scene and named snapshots. Parse and validate before publication. */
 final class MbxRouting {
     private final String owner, key;
+    private final JSONArray presets;
+    interface Revisions { String get(String id); }
+    private final MbxGraph.Resolver resolver;
+    private final Revisions revisions;
+    private JSONObject bindings = new JSONObject();
     private final SharedPreferences prefs;
     private final JSONArray parameters;
     private final boolean mixPresets;
     private JSONObject active = new JSONObject(), saved = new JSONObject();
     private String label = "原始分轨";
     MbxGraph graph;
-    MbxRouting(SharedPreferences prefs, ExtensionCatalog.Entry entry) {
+    MbxRouting(SharedPreferences prefs, ExtensionCatalog.Entry entry,
+               MbxGraph.Resolver resolver, Revisions revisions) {
+        this.revisions = revisions;
+        this.resolver=resolver;
+        presets=entry.metadata.optJSONArray("graphPresets");
         this.prefs = prefs;
         owner = entry.id;
         parameters = entry.metadata.optJSONArray("parameters");
@@ -26,11 +35,26 @@ final class MbxRouting {
             if (data.has("saved")) saved = data.getJSONObject("saved");
             if (data.has("active")) {
                 JSONObject previous = data.getJSONObject("active");
-                graph = MbxGraph.compile(previous, owner);
+                if (data.has("bindings")) bindings = data.getJSONObject("bindings");
                 active = previous;
                 label = data.optString("label", label);
-            } else active = MbxGraph.preset("dry", owner);
+            } else active = new JSONObject().put("preset","dry");
         } catch (JSONException ignored) { /* An unavailable scene never disables dry audio. */ }
+    }
+
+    // Catalog scans must not execute code from a disabled scene or implicitly
+    // approve a replacement package. Explicit scene selection binds new versions.
+    void connect() {
+        try {
+            graph = MbxGraph.compile(active, owner, (id, values) -> {
+                if (!bindings.getString(id).equals(revisions.get(id)))
+                    throw new JSONException("场景音效已更新");
+                return resolver.create(id, values);
+            });
+        } catch (JSONException unavailable) {
+            graph = null;
+            label = "原始分轨，音效已变更，请重新选择场景";
+        }
     }
 
     JSONObject state() throws JSONException {
@@ -53,20 +77,32 @@ final class MbxRouting {
                 else if (op.equals("remove")) saved.remove(arg);
                 else scene = saved.getJSONObject(arg).getJSONObject("scene");
             } else if (op.equals("preset")) {
-                scene = MbxGraph.preset(arg,owner);
-                switch (arg) {
-                    case "room": title = "人声空间"; break;
-                    case "pitch": title = "人声升调"; break;
-                    case "music": title = "伴奏增强"; break;
-                    default: title = "原始分轨";
+                if(arg.equals("dry")){
+                    scene=new JSONObject().put("preset","dry");
+                    title="原始分轨";
+                } else if(presets!=null) {
+                    for(int i=0;i<presets.length();i++){
+                        JSONObject preset=presets.getJSONObject(i);
+                        if(arg.equals(preset.getString("id"))){
+                            scene=preset;
+                            title=preset.getString("label");
+                            break;
+                        }
+                    }
                 }
+                if(scene==null)return "未找到插件预设";
             } else if (op.equals("import")) {
                 scene = ExtensionCatalog.object(arg, 16384);
                 title = scene.optString("name", "自定义场景").trim();
                 if (title.length() > 64 || title.isEmpty()) return "无效的场景名称";
             } else return "未知场景操作";
             if (scene != null) {
-                MbxGraph next = MbxGraph.compile(scene, owner);
+                JSONObject nextBindings = new JSONObject();
+                MbxGraph next = MbxGraph.compile(scene, owner, (id, params) -> {
+                    MbxGraph.Effect instance = resolver.create(id, params);
+                    nextBindings.put(id, revisions.get(id));
+                    return instance;
+                });
                 float[] updated = values.clone();
                 if (op.equals("restore")) {
                     JSONObject levels = saved.getJSONObject(arg).getJSONObject("levels");
@@ -88,7 +124,7 @@ final class MbxRouting {
                     }
                     if (mixPresets && updated.length >= 3) updated[2] = 0;
                 } else if (updated.length >= 2 && op.equals("preset") && !arg.equals("dry")) {
-                    int index = arg.equals("music") ? 1 : 0;
+                    int index = scene.optInt("bus")==1 ? 1 : 0;
                     if (mixPresets && updated.length >= 3) {
                         int mode = Math.round(updated[2]*3);
                         if (mode != 0) {
@@ -101,11 +137,12 @@ final class MbxRouting {
                 }
                 System.arraycopy(updated, 0, values, 0, updated.length);
                 graph = next;
+                bindings = nextBindings;
                 active = scene;
                 label = title;
             }
             prefs.edit().putString(key,new JSONObject().put("active",active).put("label",label)
-                    .put("saved",saved).toString()).apply();
+                    .put("bindings",bindings).put("saved",saved).toString()).apply();
             return "";
         } catch (JSONException invalid) {
             String error = invalid.getMessage();

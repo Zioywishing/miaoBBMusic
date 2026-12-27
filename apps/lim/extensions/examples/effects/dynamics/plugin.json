@@ -1,0 +1,96 @@
+{
+  "api": 2,
+  "id": "org.miaobb.dynamics",
+  "version": "2.0.0",
+  "author": "MiaoBili",
+  "name": "动态处理",
+  "description": "调节压缩、耳机串音和人声清晰度。",
+  "requires": [
+    "audio.effect"
+  ],
+  "effect": {
+    "node": "dynamics",
+    "android": "mbx.effect.Processor",
+    "presetSlot": 5
+  },
+  "parameters": [
+    {
+      "id": "compression",
+      "label": "压缩",
+      "default": 0.7,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "unit": "%",
+      "slot": 1
+    },
+    {
+      "id": "crossfeed",
+      "label": "耳机串音",
+      "default": 0.35,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "unit": "%",
+      "slot": 2
+    },
+    {
+      "id": "vocalClarity",
+      "label": "人声清晰度",
+      "default": 0.2,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "unit": "%",
+      "slot": 3
+    },
+    {
+      "id": "limiter",
+      "label": "限幅",
+      "default": 1.0,
+      "min": 0,
+      "max": 1,
+      "step": 1,
+      "unit": "",
+      "slot": 4
+    }
+  ],
+  "presets": [
+    {
+      "id": "bypass",
+      "label": "直通",
+      "values": {
+        "compression": 0.0,
+        "crossfeed": 0.0,
+        "vocalClarity": 0.0
+      }
+    },
+    {
+      "id": "night",
+      "label": "夜间",
+      "values": {
+        "compression": 0.7,
+        "crossfeed": 0.35,
+        "vocalClarity": 0.2
+      }
+    },
+    {
+      "id": "headphone",
+      "label": "耳机",
+      "values": {
+        "compression": 0.2,
+        "crossfeed": 0.8,
+        "vocalClarity": 0.1
+      }
+    },
+    {
+      "id": "clarity",
+      "label": "清晰",
+      "values": {
+        "compression": 0.45,
+        "crossfeed": 0.2,
+        "vocalClarity": 0.75
+      }
+    }
+  ]
+}

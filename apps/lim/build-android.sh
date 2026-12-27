@@ -82,7 +82,7 @@ apk="$build/outputs/apk/$variant/app-$variant.apk"
 if [[ "$variant" == release ]]; then apk="${apk%.apk}-unsigned.apk"; fi
 unzip -Z1 "$apk" | grep -Fx "lib/$abi/$library" >/dev/null
 unzip -Z1 "$apk" | grep -Fx "lib/$abi/libmbxrunner.so" >/dev/null
-if [[ "${LIM_MBX_EMPTY:-0}" != 1 ]]; then
+if [[ "${LIM_MBX_EMPTY:-0}" != 1 && ( -n "${LIM_BUILTIN_MBX:-}" || "${LIM_BUNDLE_SEPARATION:-0}" == 1 ) ]]; then
     unzip -Z1 "$apk" | grep -Fx 'assets/builtin.mbx' >/dev/null
 fi
 if [[ "$variant" == fixtures ]]; then

@@ -152,7 +152,8 @@ public abstract class AudioPluginService extends Service {
         public static final int BYTES = 64 * 1024;
         public static final int MAX_FRAMES = 4096;
         public static final int MAX_CHANNELS = 32;
-        public static final int MAX_PARAMETERS = 16;
+        // An entire 16 KiB manifest cannot declare this many non-empty controls.
+        public static final int MAX_PARAMETERS = 16384 / 16;
         public static final int MAX_ID = 128;
         public static final int MAX_RESULT = 16 * 1024;
 

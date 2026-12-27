@@ -68,14 +68,14 @@ def setup():
     check("settings-storage", "settings", has="go.plugins", shot=True)
     tap("go.plugins")
     check("plugins", "plugins", has="extension.refresh", shot=True)
-    # A loaded MBX collection can push the built-in effects below the fold.
-    scroll_to("go.plugin", {"id": "org.miaobb.equalizer"})
-    tap("go.plugin", {"id": "org.miaobb.equalizer"})
-    check("plugin-equalizer", "plugin", has="ui.effect", shot=True)
-    key()
-    # Back restores the scroll offset, so the header may now be off-screen.
-    check("plugins-return", "plugins", pred=lambda s: hits(
-        s, "go.plugin", {"id": "org.miaobb.equalizer"}))
+    # A stock 0.2 host has no effects. A populated fixture can also open an installed package.
+    if hits(read(), "go.plugin"):
+        target = hits(read(), "go.plugin")[0][1]
+        scroll_to("go.plugin", target)
+        tap("go.plugin", target)
+        check("plugin-detail", "plugin", has="extension.refresh", shot=True)
+        key()
+        check("plugins-return", "plugins", pred=lambda s: hits(s, "go.plugin", target))
     nav("home")
     check("home-categories", "home", has="replace.home", shot=True)
 

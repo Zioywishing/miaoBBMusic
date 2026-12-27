@@ -1,0 +1,135 @@
+{
+  "api": 2,
+  "id": "org.miaobb.reverb",
+  "version": "2.0.0",
+  "author": "MiaoBili",
+  "name": "混响",
+  "description": "调节空间大小、余响、预延时和声场。",
+  "requires": [
+    "audio.effect"
+  ],
+  "effect": {
+    "node": "reverb",
+    "android": "mbx.effect.Processor",
+    "presetSlot": 7
+  },
+  "parameters": [
+    {
+      "id": "wet",
+      "label": "混响量",
+      "default": 0.225,
+      "min": 0,
+      "max": 80,
+      "step": 1,
+      "unit": "%",
+      "slot": 1
+    },
+    {
+      "id": "roomSize",
+      "label": "房间大小",
+      "default": 0.30555556,
+      "min": 0.2,
+      "max": 0.92,
+      "step": 0.01,
+      "unit": "",
+      "slot": 2
+    },
+    {
+      "id": "damping",
+      "label": "阻尼",
+      "default": 0.69333333,
+      "min": 0.1,
+      "max": 0.85,
+      "step": 0.01,
+      "unit": "",
+      "slot": 3
+    },
+    {
+      "id": "preDelayMs",
+      "label": "预延时",
+      "default": 0.13333333,
+      "min": 0,
+      "max": 60,
+      "step": 1,
+      "unit": " ms",
+      "slot": 4
+    },
+    {
+      "id": "width",
+      "label": "空间宽度",
+      "default": 0.85,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "unit": "%",
+      "slot": 5
+    },
+    {
+      "id": "limiter",
+      "label": "限幅",
+      "default": 1.0,
+      "min": 0,
+      "max": 1,
+      "step": 1,
+      "unit": "",
+      "slot": 6
+    }
+  ],
+  "presets": [
+    {
+      "id": "bypass",
+      "label": "直通",
+      "values": {
+        "wet": 0.0,
+        "roomSize": 0.41666667,
+        "damping": 0.53333333,
+        "preDelayMs": 0.0,
+        "width": 0.85
+      }
+    },
+    {
+      "id": "studio",
+      "label": "录音室",
+      "values": {
+        "wet": 0.225,
+        "roomSize": 0.30555556,
+        "damping": 0.69333333,
+        "preDelayMs": 0.13333333,
+        "width": 0.85
+      }
+    },
+    {
+      "id": "livehouse",
+      "label": "现场",
+      "values": {
+        "wet": 0.375,
+        "roomSize": 0.61111111,
+        "damping": 0.46666667,
+        "preDelayMs": 0.3,
+        "width": 0.85
+      }
+    },
+    {
+      "id": "hall",
+      "label": "大厅",
+      "values": {
+        "wet": 0.525,
+        "roomSize": 0.86111111,
+        "damping": 0.33333333,
+        "preDelayMs": 0.53333333,
+        "width": 0.95
+      }
+    },
+    {
+      "id": "ktv",
+      "label": "KTV",
+      "values": {
+        "wet": 0.45,
+        "roomSize": 0.72222222,
+        "damping": 0.50666667,
+        "preDelayMs": 0.4,
+        "width": 0.85
+      }
+    }
+  ]
+}

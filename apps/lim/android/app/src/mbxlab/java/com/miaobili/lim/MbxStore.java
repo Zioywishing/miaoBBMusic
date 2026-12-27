@@ -32,7 +32,7 @@ final class MbxStore {
     private final Path root, cache;
 
     MbxStore(Path noBackup, Path cacheDir) {
-        root = noBackup.resolve("mbx");
+        root = noBackup.resolve("mbx2");
         cache = cacheDir.resolve("mbx");
     }
 

@@ -1,4 +1,4 @@
-//! Account, preferences and plugin management inside the shell's PageFrame.
+//! Account and preferences inside the shell's PageFrame.
 //! Dimensions here include borders. The caller owns the scroll offset and page padding.
 use crate::model::{Action, Block, Button, Page, Route};
 use crate::ui::{Palette, Ui};
@@ -52,14 +52,6 @@ fn control_h(ui: &Ui<'_>) -> f32 {
 
 fn pill_h(ui: &Ui<'_>) -> f32 {
     if compact(ui) { 40.0 } else { 36.0 }
-}
-
-fn plugin_pill_h(ui: &Ui<'_>) -> f32 {
-    if compact(ui) {
-        rem(2.65)
-    } else {
-        control_h(ui)
-    }
 }
 
 fn s(value: &Value) -> &str {
@@ -207,10 +199,8 @@ pub(crate) enum TextRole {
     Wrap,
     Hint,
     InlineMessage,
-    Intro,
     Mono,
     Title,
-    Tracked,
 }
 
 pub(crate) type SettingsStyle = (f32, i32, Color, TextAlign, TextRole);
@@ -237,7 +227,6 @@ impl Label {
             TextRole::Button => size * 1.25,
             TextRole::Hint => HINT_LINE,
             TextRole::InlineMessage => rem(0.8125 * 1.6),
-            TextRole::Intro => rem(0.8 * 1.7),
             _ => size * 1.5,
         };
         let w = w.max(1.);
@@ -267,7 +256,6 @@ impl Label {
                         .set_color(color);
                     let tracking = match role {
                         TextRole::Title => -0.015,
-                        TextRole::Tracked => 0.02,
                         _ => 0.0,
                     };
                     style.set_letter_spacing(tracking * size);
@@ -278,7 +266,7 @@ impl Label {
                         .set_apply_rounding_hack(false);
                     if !matches!(
                         role,
-                        TextRole::Wrap | TextRole::Hint | TextRole::Intro | TextRole::InlineMessage
+                        TextRole::Wrap | TextRole::Hint | TextRole::InlineMessage
                     ) {
                         ps.set_max_lines(1).set_ellipsis("…");
                     }
@@ -369,29 +357,10 @@ fn styled_line(
     label.draw(ui, r.left, r.center_y() - label.h * 0.5);
 }
 
-fn heading(ui: &mut Ui<'_>, title: &str, x: f32, y: f32, w: f32) {
-    let role = if ui.route.name == "settings" {
-        TextRole::Tracked
-    } else {
-        TextRole::Line
-    };
-    styled_line(
-        ui,
-        title,
-        area(x + rem(0.35), y, w - 2.0 * rem(0.35), 18.0),
-        MICRO,
-        500,
-        ui.p.muted,
-        TextAlign::Left,
-        role,
-    );
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Tone {
     Normal,
     Primary,
-    Danger,
     Link,
 }
 
@@ -403,7 +372,6 @@ fn busy_button(ui: &mut Ui<'_>, label: &str, r: Rect, tone: Tone, action: Action
     let (bg, border, ink) = match tone {
         Tone::Normal => (ui.p.soft, Some(ui.p.line), ui.p.ink),
         Tone::Primary => (ui.p.cta, None, ui.p.on_cta),
-        Tone::Danger => (danger_soft(ui), None, ui.p.danger),
         Tone::Link => (Color::TRANSPARENT, None, ui.p.muted),
     };
     let disabled =
@@ -556,28 +524,11 @@ pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
     if ui.route.name == "login" {
         return login(ui, page, x, y, w);
     }
-    let playback = ui.route.name == "plugin"
-        && (ui.route.params["mode"] == "playback" || ui.route.params["playback"] == true);
-    let width = if playback || ui.route.name == "settings" {
-        w
-    } else {
-        w.min(640.0)
-    };
-    let x = x + (w - width) / 2.0;
-    let top = if playback {
-        0.0
-    } else if compact(ui) {
-        4.0
-    } else {
-        12.0
-    };
-    let content = match ui.route.name {
-        "settings" => settings(ui, page, x, y + top, width),
-        "plugins" => plugins(ui, page, x, y + top, width),
-        "plugin" => plugin_detail(ui, page, x, y + top, width, playback),
-        _ => return 0.0,
-    };
-    top + content + 24.0
+    if ui.route.name != "settings" {
+        return 0.;
+    }
+    let top = if compact(ui) { 4.0 } else { 12.0 };
+    top + settings(ui, page, x, y + top, w) + 24.0
 }
 
 // LoginPageView.vue. An expired ticket can remain in the previous page
@@ -883,10 +834,11 @@ const PLAYBACK: &[Setting] = &[
 ];
 
 const STORAGE: &[Setting] = &[
-    #[cfg(target_os = "android")]
-    ("音效与插件", "", Link("plugins", "管理内置音效与独立插件")),
-    #[cfg(not(target_os = "android"))]
-    ("扩展插件", "", Link("plugins", "管理插件与插件数据")),
+    (
+        "音效与插件",
+        "",
+        Link("plugins", "导入与管理音效、视频及其他插件"),
+    ),
     ("离线缓存", "", Link("downloads", "管理已缓存视频与音频")),
     // Give SkParagraph the same optional break before the leading dot as CSS.
     (
@@ -1688,7 +1640,7 @@ fn diagnostics(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, draw: bool)
         "mobile" | "android" => "Android",
         _ => s(&data["platform"]),
     };
-    let plugins = list(&data["plugins"]);
+    let plugins = list(&ui.settings["installedMbx"]);
     let (plugin_title, plugin_names) = if plugins.is_empty() {
         ("已安装插件".to_owned(), "未安装扩展插件".to_owned())
     } else {
@@ -2268,575 +2220,6 @@ fn blocklist(ui: &mut Ui<'_>, rules: &Value, x: f32, y: f32, w: f32, draw: bool)
     h
 }
 
-// plugins/index.vue and plugin-detail/index.vue
-mod effects;
-
-fn plugin_header(
-    ui: &mut Ui<'_>,
-    title: &str,
-    x: f32,
-    y: f32,
-    w: f32,
-    detail: bool,
-    playback: bool,
-) -> f32 {
-    let h = if detail { 44.0 } else { control_h(ui) };
-    let back = area(
-        x - rem(0.4),
-        y + (h - control_h(ui)) * 0.5,
-        40.0,
-        control_h(ui),
-    );
-    ui.icon(
-        "back",
-        back.center_x() - 8.8,
-        back.center_y() - 8.8,
-        17.6,
-        ui.p.ink,
-    );
-    hit(ui, back, Action::Back);
-    if detail || ui.w > 750.0 {
-        let reserve = if playback {
-            40.0
-        } else if detail {
-            0.0
-        } else {
-            96.4
-        };
-        styled_line(
-            ui,
-            title,
-            area(x + 44.0, y, w - 44.0 - reserve, h),
-            if playback { 15.0 } else { 20.0 },
-            600,
-            ui.p.ink,
-            TextAlign::Left,
-            TextRole::Title,
-        );
-    }
-    h
-}
-
-fn plugin_loading(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
-    let h = 42.0 + 6.0 * rem(0.8) + 5.0 * rem(0.65);
-    card(ui, area(x, y, w, h));
-    skeleton(ui, x + 17.0, y + 21.0, w - 34.0, 6);
-    h
-}
-
-fn plugin_message(ui: &mut Ui<'_>, text: &str, x: f32, y: f32, w: f32) -> f32 {
-    let message = Label::new(
-        ui,
-        text,
-        w - 34.0,
-        META,
-        400,
-        ui.p.muted,
-        TextAlign::Left,
-        TextRole::Wrap,
-    );
-    let pad = rem(0.65) + 1.0;
-    let r = area(x, y, w, message.h + pad * 2.0);
-    shadow(ui, r, 12.0, false);
-    fill(ui, r, 12.0, ui.p.surface, Some(ui.p.line));
-    message.draw(ui, x + 17.0, y + pad);
-    r.height()
-}
-
-fn plugin_list(ui: &mut Ui<'_>, items: &[Value], x: f32, y: f32, w: f32) -> f32 {
-    if items.is_empty() {
-        let text = Label::new(
-            ui,
-            "还没有安装插件。导入插件包或订阅 GitHub 仓库。",
-            w - 42.0,
-            BODY,
-            400,
-            ui.p.muted,
-            TextAlign::Center,
-            TextRole::Wrap,
-        );
-        let h = 74.0 + text.h;
-        card(ui, area(x, y, w, h));
-        text.draw(ui, x + 21.0, y + 37.0);
-        return h;
-    }
-    heading(ui, &format!("已安装插件 · {}", items.len()), x, y, w);
-    let pad = rem(0.85);
-    let gap = rem(0.35);
-    let pill_h = 2.0 * (1.0 + rem(0.1)) + rem(1.05);
-    let info_w = w - 66.0;
-    let mut rows = Vec::with_capacity(items.len());
-    let mut height = 2.0;
-    for item in items {
-        let manifest = &item["manifest"];
-        let version = format!("v{}", s(&manifest["version"]));
-        let status = if item["enabled"] != true {
-            "已停用"
-        } else if item["pendingVersion"].is_string() {
-            "有更新"
-        } else {
-            ""
-        };
-        let vw = (intrinsic(ui, &version, 11.2, 400) + 18.0).min(info_w);
-        let sw = intrinsic(ui, status, 11.2, if status == "有更新" { 550 } else { 400 }) + 18.0;
-        let wrap = !status.is_empty() && vw + gap + sw > info_w;
-        let h = (pad * 2.0 + 21.0 + gap + pill_h + if wrap { gap + pill_h } else { 0.0 }).max(68.0);
-        height += h;
-        rows.push((manifest, version, status, vw, sw, wrap, h));
-    }
-    card(ui, area(x, y + 26.0, w, height));
-    let mut top = y + 27.0;
-    for (i, (manifest, version, status, vw, sw, wrap, h)) in rows.into_iter().enumerate() {
-        if i > 0 {
-            divider(ui, x + 17.0, top, w - 18.0);
-        }
-        line(
-            ui,
-            s(&manifest["name"]),
-            area(x + 17.0, top + pad, info_w, 21.0),
-            BODY,
-            550,
-            ui.p.ink,
-            TextAlign::Left,
-        );
-        let pill = area(x + 17.0, top + pad + 21.0 + gap, vw, pill_h);
-        fill(ui, pill, pill_h * 0.5, ui.p.soft, Some(ui.p.line));
-        line(ui, &version, pill, 11.2, 400, ui.p.muted, TextAlign::Center);
-        if !status.is_empty() {
-            let r = if wrap {
-                area(pill.left, pill.bottom + gap, sw, pill_h)
-            } else {
-                area(pill.right + gap, pill.top, sw, pill_h)
-            };
-            let update = status == "有更新";
-            fill(
-                ui,
-                r,
-                pill_h * 0.5,
-                ui.p.soft,
-                Some(if update { ui.p.strong } else { ui.p.line }),
-            );
-            line(
-                ui,
-                status,
-                r,
-                11.2,
-                if update { 550 } else { 400 },
-                if update { ui.p.ink } else { ui.p.muted },
-                TextAlign::Center,
-            );
-        }
-        chevron(ui, x + w - 33.0, top + h * 0.5, 16.0, false);
-        hit(
-            ui,
-            area(x + 1.0, top, w - 2.0, h),
-            Action::Go(Route::new("plugin", json!({"id":manifest["id"]}))),
-        );
-        top += h;
-    }
-    26.0 + height
-}
-
-fn repository_submit(input: &str) -> Action {
-    let repo = input.trim();
-    let path = repo.strip_prefix("https://github.com/").unwrap_or(repo);
-    let path = path.strip_suffix('/').unwrap_or(path);
-    let part = |v: &str| {
-        !matches!(v, "" | "." | "..")
-            && v.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    };
-    if path
-        .split_once('/')
-        .is_some_and(|(user, name)| part(user) && part(name))
-    {
-        Action::Run("plugins.addRepository", json!({"repository":repo}))
-    } else {
-        params(json!({"repositoryError":"请输入 owner/repository 或 GitHub 仓库地址。"}))
-    }
-}
-
-fn plugins(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
-    let gap = rem(1.35);
-    let bh = plugin_pill_h(ui);
-    let mut h = plugin_header(ui, "插件", x, y, w, false, false);
-    let import = command(page, "plugins.import").unwrap_or(Action::None);
-    let spinner = if ui.pending { SPINNER_WIDTH } else { 0.0 };
-    let import_w = 86.0 + spinner;
-    busy_button(
-        ui,
-        "导入插件",
-        area(x + w - import_w, y + (h - bh) * 0.5, import_w, bh),
-        Tone::Primary,
-        import,
-        ui.pending,
-    );
-    h += gap;
-    let state = &ui.route.params;
-    let message = s(&state["repositoryError"]);
-    if !message.is_empty() {
-        h += plugin_message(ui, message, x, y + h, w) + gap;
-    }
-    if ui.loading && !page.extra["items"].is_array() {
-        h += plugin_loading(ui, x, y + h, w);
-    } else {
-        h += plugin_list(ui, list(&page.extra["items"]), x, y + h, w);
-    }
-    h += gap;
-    heading(ui, "扩展来源", x, y + h, w);
-    h += 26.0;
-    let open = state["subscriptionOpen"] == true;
-    let form_h = control_h(ui).max(21.0 + 2.0 * (1.0 + rem(0.65)));
-    let height = 2.0 + ACCORDION + if open { 4.0 + form_h + 16.0 } else { 0.0 };
-    card(ui, area(x, y + h, w, height));
-    let trigger_r = area(x + 17.0, y + h + 1.0, w - 34.0, ACCORDION);
-    trigger(ui, trigger_r, "订阅 GitHub 仓库", "subscriptionOpen", open);
-    if open {
-        let repo = s(&state["repository"]);
-        let submit_w = 60.0 + spinner;
-        let field = area(
-            trigger_r.left,
-            trigger_r.bottom + 4.0,
-            trigger_r.width() - submit_w - rem(0.55),
-            form_h,
-        );
-        let edit = input(
-            "GitHub 插件仓库",
-            repo,
-            params(json!({"repository":"$input","repositoryError":""})),
-        );
-        text_field(ui, field, repo, "owner/repository", BODY, edit);
-        let subscribe = repository_submit(repo);
-        let tone = if repo.trim().is_empty() {
-            Tone::Normal
-        } else {
-            Tone::Primary
-        };
-        busy_button(
-            ui,
-            "订阅",
-            area(
-                trigger_r.right - submit_w,
-                field.center_y() - bh * 0.5,
-                submit_w,
-                bh,
-            ),
-            tone,
-            subscribe,
-            ui.pending,
-        );
-    }
-    h + height
-}
-
-fn state_card(ui: &mut Ui<'_>, text: &str, x: f32, y: f32, w: f32, enable: Option<Action>) -> f32 {
-    let pad = 1.0 + rem(1.15);
-    let message = Label::new(
-        ui,
-        text,
-        w - 2.0 * pad,
-        BODY,
-        400,
-        ui.p.muted,
-        TextAlign::Left,
-        TextRole::Wrap,
-    );
-    let h = message.h
-        + 42.0
-        + if enable.is_some() {
-            12.0 + control_h(ui)
-        } else {
-            0.0
-        };
-    card(ui, area(x, y, w, h));
-    message.draw(ui, x + pad, y + 21.0);
-    if let Some(enable) = enable {
-        button(
-            ui,
-            "启用插件",
-            area(x + pad, y + 33.0 + message.h, 90.0, control_h(ui)),
-            Tone::Primary,
-            enable,
-        );
-    }
-    h
-}
-
-fn management_card(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
-    let entry = &page.extra;
-    let source = &entry["source"];
-    let version = s(&entry["manifest"]["version"]);
-    let repo = format!("{}/{}", s(&source["owner"]), s(&source["repository"]));
-    let value_w = w - 34.0 - 28.0 - 16.0;
-    let version = Label::new(
-        ui,
-        version,
-        value_w,
-        META,
-        400,
-        ui.p.muted,
-        TextAlign::Right,
-        TextRole::Wrap,
-    );
-    let repo = Label::new(
-        ui,
-        &repo,
-        value_w,
-        META,
-        400,
-        ui.p.muted,
-        TextAlign::Right,
-        TextRole::Wrap,
-    );
-    let pad = rem(0.85);
-    let ver_h = (2.0 * pad + version.h).max(56.0);
-    let switch_h = 2.0 * pad + SWITCH_H;
-    let source_h = if source.is_object() {
-        (2.0 * pad + repo.h).max(56.0)
-    } else {
-        0.0
-    };
-    let height = ver_h + switch_h + source_h + 2.0;
-    card(ui, area(x, y, w, height));
-    let left = x + 17.0;
-    let right = x + w - 17.0;
-    let row_y = y + 1.0;
-    line(
-        ui,
-        "版本",
-        area(left, row_y, 36.0, ver_h),
-        BODY,
-        450,
-        ui.p.ink,
-        TextAlign::Left,
-    );
-    version.draw(ui, right - value_w, row_y + (ver_h - version.h) * 0.5);
-    let top = row_y + ver_h;
-    divider(ui, left, top, w - 18.0);
-    line(
-        ui,
-        "启用插件",
-        area(left, top, w - 90.0, switch_h),
-        BODY,
-        450,
-        ui.p.ink,
-        TextAlign::Left,
-    );
-    switch(
-        ui,
-        right - SWITCH_W,
-        top + switch_h * 0.5,
-        entry["enabled"] == true,
-        1.0,
-    );
-    if let Some(action) = command(page, "plugins.setEnabled") {
-        hit(
-            ui,
-            area(right - SWITCH_W, top + pad, SWITCH_W, SWITCH_H),
-            action,
-        );
-    }
-    if source_h > 0.0 {
-        let top = top + switch_h;
-        divider(ui, left, top, w - 18.0);
-        line(
-            ui,
-            "来源",
-            area(left, top, 36.0, source_h),
-            BODY,
-            450,
-            ui.p.ink,
-            TextAlign::Left,
-        );
-        repo.draw(ui, right - value_w, top + (source_h - repo.h) * 0.5);
-        if let Some(action @ Action::Input { .. }) = command(page, "plugins.subscribe") {
-            hit(ui, area(right - value_w, top, value_w, source_h), action);
-        }
-    }
-    height
-}
-
-fn update_actions(page: &Page) -> Vec<Button> {
-    let mut result = Vec::new();
-    if let Some(version) = page.extra["pendingVersion"].as_str()
-        && let Some(action) = command(page, "plugins.activatePending")
-    {
-        result.push(Button::new(format!("更新至 {version}"), action).active(true));
-    }
-    if page.extra["source"].is_object() {
-        if let Some(check) = buttons(page).find(|b| b.label == "检查更新") {
-            result.push(check.clone());
-        }
-        if let Some(lock) = buttons(page).find(
-            |b| matches!(&b.action,Action::Run("plugins.subscribe",p) if p["source"].is_object()),
-        ) {
-            // Both lock states use the same secondary pill in plugin-detail.
-            result.push(Button::new(&lock.label, lock.action.clone()));
-        }
-    }
-    result
-}
-
-fn action_bar(ui: &mut Ui<'_>, items: Vec<Button>, x: f32, y: f32, w: f32) -> f32 {
-    let h = plugin_pill_h(ui);
-    let mut dx = 0.0;
-    let mut dy = 0.0;
-    let spinner = if ui.pending { SPINNER_WIDTH } else { 0.0 };
-    for item in items {
-        let bw = (spinner
-            + intrinsic(ui, &item.label, META, if item.active { 550 } else { 500 })
-            + 2.0 * (1.0 + rem(0.95)))
-        .min(w);
-        if dx > 0.0 && dx + bw > w {
-            dx = 0.0;
-            dy += h + 8.0;
-        }
-        let tone = if item.active {
-            Tone::Primary
-        } else {
-            Tone::Normal
-        };
-        busy_button(
-            ui,
-            &item.label,
-            area(x + dx, y + dy, bw, h),
-            tone,
-            item.action,
-            ui.pending,
-        );
-        dx += bw + 8.0;
-    }
-    dy + h
-}
-
-fn uninstall(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
-    let hint = "保留插件数据，重新安装后可继续使用。";
-    let bh = plugin_pill_h(ui);
-    let bw = 52.0 + 2.0 * (1.0 + rem(0.95)) + if ui.pending { SPINNER_WIDTH } else { 0.0 };
-    let inner = w - 34.0;
-    let wrap = intrinsic(ui, hint, MICRO, 400) + 16.0 + bw > inner;
-    let info = Label::new(
-        ui,
-        hint,
-        if wrap { inner } else { inner - bw - 16.0 },
-        MICRO,
-        400,
-        ui.p.muted,
-        TextAlign::Left,
-        TextRole::Hint,
-    );
-    let label_h = 21.0 + rem(0.2) + info.h;
-    let content_h = if wrap {
-        label_h + 12.0 + bh
-    } else {
-        label_h.max(bh)
-    };
-    let height = 2.0 * (rem(0.9) + 1.0) + content_h;
-    card(ui, area(x, y, w, height));
-    let top = y + rem(0.9) + 1.0;
-    let left = x + 17.0;
-    let label_y = top
-        + if wrap {
-            0.0
-        } else {
-            (content_h - label_h) * 0.5
-        };
-    line(
-        ui,
-        "卸载插件",
-        area(left, label_y, info.w, 21.0),
-        BODY,
-        500,
-        ui.p.ink,
-        TextAlign::Left,
-    );
-    info.draw(ui, left, label_y + 21.0 + rem(0.2));
-    let r = if wrap {
-        area(left, top + label_h + 12.0, bw, bh)
-    } else {
-        area(left + inner - bw, top + (content_h - bh) * 0.5, bw, bh)
-    };
-    let action = command(page, "plugins.uninstall").unwrap_or(Action::None);
-    busy_button(ui, "卸载插件", r, Tone::Danger, action, ui.pending);
-    height
-}
-
-fn plugin_detail(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, playback: bool) -> f32 {
-    let entry = &page.extra;
-    let manifest = &entry["manifest"];
-    let title = field(manifest, "name", "插件");
-    let mut h = plugin_header(ui, title, x, y, w, true, playback) + 20.0;
-    let end_pad = if playback { 0.0 } else { 24.0 };
-    if !manifest.is_object() {
-        h += if ui.loading {
-            plugin_loading(ui, x, y + h, w)
-        } else {
-            state_card(ui, "找不到此插件，请返回插件列表。", x, y + h, w, None)
-        };
-        return h + end_pad;
-    }
-    if entry["enabled"] != true {
-        let enable = if playback {
-            command(page, "plugins.setEnabled")
-        } else {
-            None
-        };
-        h += state_card(ui, "此插件已停用。", x, y + h, w, enable);
-    } else if let Some(reason) = crate::plugin_support::capabilities(entry).reason {
-        h += state_card(ui, reason, x, y + h, w, None);
-    } else if let Some(panel_h) = effects::render(ui, entry, x, y + h, w, playback) {
-        h += panel_h;
-    } else {
-        let label = if !s(&manifest["ui"]).is_empty() {
-            "此插件提供的是网页面板，当前原生界面仅支持管理插件包。"
-        } else {
-            "此插件没有额外设置。"
-        };
-        h += state_card(ui, label, x, y + h, w, None);
-    }
-    if playback || entry["builtin"] == true {
-        return h + end_pad;
-    }
-    let gap = rem(0.85);
-    h += 24.0;
-    heading(ui, "插件管理", x, y + h, w);
-    h += 18.0 + gap;
-    h += management_card(ui, page, x, y + h, w);
-    let actions = update_actions(page);
-    if !actions.is_empty() {
-        h += gap;
-        h += action_bar(ui, actions, x, y + h, w);
-    }
-    if ui.route.params["check"] == true {
-        for block in &page.blocks {
-            match block {
-                Block::Row {
-                    title,
-                    meta,
-                    buttons,
-                    ..
-                } if buttons.iter().any(|b| {
-                    method(&b.action) == Some("plugins.downloadUpdate")
-                        || matches!(b.action, Action::Refresh)
-                }) =>
-                {
-                    h += gap;
-                    h += plugin_message(ui, &format!("{title} · {meta}"), x, y + h, w) + 8.0;
-                    h += action_bar(ui, buttons.clone(), x, y + h, w);
-                }
-                Block::Text(msg) if msg == "暂无可下载的更新。" => {
-                    h += gap;
-                    h += plugin_message(ui, msg, x, y + h, w);
-                }
-                _ => {}
-            }
-        }
-    }
-    h += gap;
-    h += uninstall(ui, page, x, y + h, w);
-    h + end_pad
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3025,30 +2408,6 @@ mod tests {
                 Some("blocklist.addKeyword"),
                 "{pattern}"
             );
-        }
-    }
-
-    #[test]
-    fn subscription_checks_the_same_repository_shape_as_the_plugin_page() {
-        for input in [
-            "owner/repo",
-            "https://github.com/owner/plugin-name/",
-            " author/v1.0_dev ",
-        ] {
-            assert_eq!(
-                repository_submit(input),
-                Action::Run("plugins.addRepository", json!({"repository":input.trim()}))
-            );
-        }
-        for input in [
-            "",
-            "owner/",
-            "../plugin",
-            "a/b/c",
-            "https://example.com/a/b",
-            "owner/repo?tag=v1",
-        ] {
-            assert_eq!(method(&repository_submit(input)), Some("ui.params"));
         }
     }
 }

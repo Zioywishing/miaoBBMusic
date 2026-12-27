@@ -96,6 +96,6 @@ int32_t profile(void *p, const char *id, const float *, uint32_t, char *out,
     return written > 0 && uint32_t(written) < capacity ? MB_OK : MB_ERROR;
 }
 
-const MbPlugin api{1, sizeof(MbPlugin), create, destroy, reset, process, nullptr, nullptr, profile};
+const MbPlugin api{2, sizeof(MbPlugin), create, destroy, reset, process, nullptr, nullptr, profile};
 } // namespace
-extern "C" const MbPlugin *mb_plugin_v1() { return &api; }
+MBX_EXPORT_TABLE("mbx.audio", api)

@@ -4,12 +4,12 @@
 #[path = "android.rs"]
 pub(crate) mod android;
 mod cover;
+#[cfg(not(target_os = "android"))]
+pub(crate) mod desktop_store;
 mod discussion;
 #[cfg(target_os = "android")]
 mod documents;
-#[cfg(target_os = "android")]
 mod extension_controllers;
-#[cfg(target_os = "android")]
 mod extensions;
 mod following;
 pub(crate) use discussion::Discussion;
@@ -83,9 +83,9 @@ struct Notice {
 pub struct App {
     #[cfg(target_os = "android")]
     document: Option<documents::Pending>,
-    #[cfg(target_os = "android")]
+    #[cfg(not(target_os = "android"))]
+    desktop_plugins: desktop_store::Store,
     extensions: crate::extensions::Extensions,
-    #[cfg(target_os = "android")]
     controllers: crate::extension_controller::Controllers,
     // Keep any softened home image tied to exactly the same scene and GPU lifetime.
     prepared_page: Option<(sk::Surface, Option<sk::Picture>)>,
@@ -234,9 +234,9 @@ impl App {
         let mut app = Self {
             #[cfg(target_os = "android")]
             document: None,
-            #[cfg(target_os = "android")]
+            #[cfg(not(target_os = "android"))]
+            desktop_plugins: desktop_store::Store::open(&path),
             extensions: Default::default(),
-            #[cfg(target_os = "android")]
             controllers: Default::default(),
             following: Following::new(&mut scene.engine),
             discussion: Discussion::new(&mut scene.engine),
@@ -326,6 +326,8 @@ impl App {
             app.images
                 .set_fixture_cover(&app.path.join("fixture-cover.jpg"))?;
         }
+        #[cfg(not(target_os = "android"))]
+        app.extensions_changed();
         app.load(false);
         Ok(app)
     }
@@ -564,7 +566,6 @@ impl App {
         self.last_tick = sample;
         #[cfg(target_os = "android")]
         self.wake.clear_signal();
-        #[cfg(target_os = "android")]
         self.poll_extensions(now);
         while let Ok(e) = self.rx.try_recv() {
             self.receive(e)
@@ -727,7 +728,6 @@ impl Drop for App {
         if let Some(task) = self.extras.take() {
             task.abort()
         }
-        self.save_effects();
         self.player.stop()
     }
 }

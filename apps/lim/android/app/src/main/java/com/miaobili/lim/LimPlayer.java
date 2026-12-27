@@ -45,7 +45,6 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
-import java.util.ArrayList;
 import java.util.Arrays;
 
 /**
@@ -66,6 +65,7 @@ final class LimPlayer implements Player.Listener {
     private ExoPlayer player;
     private TextureView texture;
     final MbxVideo video;
+    final MbxFrameHost frames;
     private SurfaceTexture renderedTexture;
     private int x, y, width, height;
     private float aspect;
@@ -77,13 +77,13 @@ final class LimPlayer implements Player.Listener {
     private boolean listenOnly;
     private boolean unsupportedTrack;
     private long bufferingSince;
-    private float pitch = 1f;
 
     LimPlayer(Context context, FrameLayout container) {
         traceFrames = (context.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
                 && new File(context.getFilesDir(), "trace-frames").isFile();
         stems = new StemMixer(traceFrames);
         video = new MbxVideo(context);
+        frames = new MbxFrameHost(context);
         this.context = context.getApplicationContext();
         this.container = container;
         container.setBackgroundColor(Color.BLACK);
@@ -289,6 +289,7 @@ final class LimPlayer implements Player.Listener {
 
     private void updateScreen(Player current) {
         int playbackState = current.getPlaybackState();
+        updateFrameOutput();
         container.setKeepScreenOn(!background && texture != null && !audioOnly && current.getPlayWhenReady()
                 && (playbackState == Player.STATE_BUFFERING || playbackState == Player.STATE_READY));
     }
@@ -304,7 +305,7 @@ final class LimPlayer implements Player.Listener {
     private MediaSource mediaSource(String video, String audio, boolean hls) {
         if (hls) return new HlsMediaSource.Factory(http).createMediaSource(MediaItem.fromUri(video));
         ProgressiveMediaSource.Factory factory = vodTrace == null
-                ? new ProgressiveMediaSource.Factory(http) : vodTrace.factory(false);
+                ? new ProgressiveMediaSource.Factory(new androidx.media3.datasource.DefaultDataSource.Factory(context, http)) : vodTrace.factory(false);
         if (video.isEmpty()) return factory.createMediaSource(MediaItem.fromUri(audio));
         MediaSource primary = factory.createMediaSource(MediaItem.fromUri(video));
         if (audio.isEmpty() || audio.equals(video)) return primary;
@@ -345,9 +346,17 @@ final class LimPlayer implements Player.Listener {
             long started = traceFrames ? System.nanoTime() : 0;
             DefaultRenderersFactory renderers = new DefaultRenderersFactory(context) {
                 @Override
+                protected void buildVideoRenderers(Context ctx, int mode,
+                        androidx.media3.exoplayer.mediacodec.MediaCodecSelector selector, boolean fallback,
+                        android.os.Handler handler, androidx.media3.exoplayer.video.VideoRendererEventListener listener,
+                        long joining, java.util.ArrayList<androidx.media3.exoplayer.Renderer> out) {
+                    out.add(new MbxFrameRenderer(ctx,getCodecAdapterFactory(),selector,joining,
+                            fallback,handler,listener,frames));
+                }
+                @Override
                 protected AudioSink buildAudioSink(Context ctx, boolean floatOutput, boolean trackParams) {
                     // Keep Media3's Sonic processor, media clock mapping and speed
-                    // changes. Run the rest of the scene after its pitch stage.
+                    // changes. Enabled block processors run in the selected order.
                     AudioSink sink = new DefaultAudioSink.Builder(ctx)
                             .setEnableFloatOutput(false)
                             .setEnableAudioTrackPlaybackParams(false)
@@ -394,6 +403,7 @@ final class LimPlayer implements Player.Listener {
         }
         live = startMs < 0;
         audioOnly = video.isEmpty();
+        updateFrameOutput();
         MediaSource source = mediaSource(video, audio, hls);
         if (live) player.setMediaSource(source);
         else player.setMediaSource(source, startMs);
@@ -421,7 +431,7 @@ final class LimPlayer implements Player.Listener {
     }
 
     void setSpeed(float speed) {
-        player.setPlaybackParameters(new PlaybackParameters(speed, pitch));
+        player.setPlaybackParameters(new PlaybackParameters(speed));
     }
 
     private final PauseBackdrop pauseBackdrop = new PauseBackdrop();
@@ -436,9 +446,13 @@ final class LimPlayer implements Player.Listener {
                 || texture.getSurfaceTexture() != renderedTexture || !texture.isAvailable()) return null;
         contentSize(stageWidth, stageHeight, displaySize);
         VideoSize videoSize = player.getVideoSize();
+        // PixelCopy's crop is in producer pixels. The content aspect and
+        // the size of the buffer containing those pixels are independent.
+        android.util.Size buffer=frames.displayedBuffer;
         try {
             return pauseBackdrop.sample(texture, side, displaySize.x, displaySize.y,
-                    videoSize.width, videoSize.height, mirror);
+                    buffer==null ? videoSize.width : buffer.getWidth(),
+                    buffer==null ? videoSize.height : buffer.getHeight(), mirror);
         } catch (IllegalStateException detached) {
             pauseBackdrop.reset();
             return null;
@@ -538,25 +552,15 @@ final class LimPlayer implements Player.Listener {
     }
 
     // The manager owns lifetimes. Adding a block effect must not reset the window decoder.
-    void setExtensions(ExtensionAudio splitter, ExtensionAudio[] blocks) {
+    void setExtensions(ExtensionAudio splitter, MbxProcessor[] blocks) {
         if (effects.extension != splitter) {
             stems.reset();
             effects.extension = splitter;
         }
         if (!Arrays.equals(effects.blocks, blocks)) {
             effects.blocks = blocks;
-            for (ExtensionAudio effect : blocks) effect.reset();
+            for (MbxProcessor effect : blocks) effect.reset();
         }
-    }
-
-    void setEffects(float[] slots) {
-        LimAudioScene scene = new LimAudioScene(slots, effects.sampleRate);
-        if (player != null && scene.pitch != pitch) {
-            player.setPlaybackParameters(new PlaybackParameters(
-                    player.getPlaybackParameters().speed, scene.pitch));
-        }
-        pitch = scene.pitch;
-        effects.requested = scene;
     }
 
     private static final class SceneChain extends DefaultAudioSink.DefaultAudioProcessorChain {
@@ -575,21 +579,14 @@ final class LimPlayer implements Player.Listener {
     }
 
     private static final class SceneProcessor extends BaseAudioProcessor {
-        // Publish a complete scene from the UI. Filter history is touched only
-        // by Media3's playback thread, with no locks or JNI calls per sample.
-        volatile int sampleRate = 48000;
-        volatile LimAudioScene requested = new LimAudioScene(new float[0], sampleRate);
+        private int sampleRate = 48000;
         volatile ExtensionAudio extension;
-        volatile ExtensionAudio[] blocks = new ExtensionAudio[0];
+        volatile MbxProcessor[] blocks = new MbxProcessor[0];
         private final ByteBuffer chain = ByteBuffer.allocateDirect(256 * 1024).order(java.nio.ByteOrder.nativeOrder());
-        private LimAudioScene current;
-        private LimAudioScene previous;
-        private int fade;
-
         void resetExtension() {
             ExtensionAudio active = extension;
             if (active != null) active.reset();
-            for (ExtensionAudio effect : blocks) effect.reset();
+            for (MbxProcessor effect : blocks) effect.reset();
         }
 
         @Override
@@ -602,52 +599,21 @@ final class LimPlayer implements Player.Listener {
         protected void onFlush() {
             // A seek or decoder switch must not leak old delay lines into new audio.
             resetExtension();
-            previous = current = null;
-            fade = 0;
-            if (inputAudioFormat.sampleRate > 0) {
-                sampleRate = inputAudioFormat.sampleRate;
-                current = new LimAudioScene(requested.slots, sampleRate);
-            }
+            if (inputAudioFormat.sampleRate > 0) sampleRate = inputAudioFormat.sampleRate;
         }
 
         @Override
         public void queueInput(ByteBuffer input) {
             if (!input.hasRemaining()) return;
-            LimAudioScene next = requested;
-            if (current == null || current.slots != next.slots) {
-                previous = current;
-                current = next.rate == sampleRate ? next : new LimAudioScene(next.slots, sampleRate);
-                fade = previous == null ? 0 : 64;
-            }
             ByteBuffer output = replaceOutputBuffer(input.remaining());
             int channels = inputAudioFormat.channelCount;
-            if (!current.bypass() || previous != null) {
-                while (input.remaining() >= channels * 2) {
-                    double l = input.getShort() / 32768.0;
-                    double r = channels > 1 ? input.getShort() / 32768.0 : l;
-                    LimAudioScene.Frame sample = current.process(l, r, channels > 1);
-                    if (previous != null) {
-                        LimAudioScene.Frame old = previous.process(l, r, channels > 1);
-                        double t = fade / 64.0;
-                        sample.l += (old.l - sample.l) * t;
-                        sample.r += (old.r - sample.r) * t;
-                        if (--fade == 0) previous = null;
-                    }
-                    if (channels == 1) {
-                        output.putShort(pcm((sample.l + sample.r) * 0.5));
-                    } else {
-                        output.putShort(pcm(sample.l)).putShort(pcm(sample.r));
-                        for (int ch = 2; ch < channels; ch++) output.putShort(input.getShort());
-                    }
-                }
-            }
             output.put(input);
             output.flip();
-            ExtensionAudio[] active = blocks;
+            MbxProcessor[] active = blocks;
             if (active.length == 0 || channels <= 0 || sampleRate <= 0) return;
             int bytes = output.remaining();
             if (bytes == 0 || bytes > chain.capacity() || bytes % (2 * channels) != 0) {
-                for (ExtensionAudio effect : active) effect.reset();
+                for (MbxProcessor effect : active) effect.reset();
                 return;
             }
             long duration = bytes / (2 * channels) * 1_000_000_000L / sampleRate;
@@ -657,22 +623,21 @@ final class LimPlayer implements Player.Listener {
             chain.put(output);
             chain.flip();
             output.position(origin);
-            for (ExtensionAudio effect : active) {
+            for (MbxProcessor effect : active) {
                 if (!effect.process(chain, sampleRate, channels, deadline)) {
                     // All-or-dry. Never expose a partially processed chain or a split buffer.
-                    for (ExtensionAudio e : active) e.reset();
+                    for (MbxProcessor e : active) e.reset();
                     return;
                 }
             }
-            if (blocks == active && System.nanoTime() <= deadline) {
+            // The worker transport has its own read deadline. Once every node has
+            // produced a block, discarding it would only introduce a dry glitch.
+            if (blocks == active) {
                 output.put(chain);
                 output.position(origin);
-            } else for (ExtensionAudio e : active) e.reset();
+            } else for (MbxProcessor e : active) e.reset();
         }
 
-        private static short pcm(double v) {
-            return (short) Math.max(-32768L, Math.min(32767L, Math.round(v * 32768)));
-        }
     }
 
     // Borrowed synchronously from the UI thread. Keep field order in sync with
@@ -722,18 +687,26 @@ final class LimPlayer implements Player.Listener {
         pauseBackdrop.reset();
         cancelWarm();
         background = true;
+        frames.allowed = false;
         bufferingSince = 0;
         container.setKeepScreenOn(false);
     }
 
     void onResume() {
         background = false;
+        updateFrameOutput();
         bufferingSince = 0;
         if (player != null) updateScreen(player);
         else container.postDelayed(scheduleWarm, 450);
     }
 
+    private void updateFrameOutput() {
+        frames.allowed = !background && !audioOnly && texture != null;
+        if (container.getDisplay() != null) frames.refreshHz = container.getDisplay().getRefreshRate();
+    }
+
     void stop() {
+        frames.allowed = false;
         pauseBackdrop.reset();
         stems.source(null);
         vodTrace = null;
@@ -748,6 +721,7 @@ final class LimPlayer implements Player.Listener {
         if (texture != null) { video.attach(null); container.removeView(texture); }
         texture = null;
         renderedTexture = null;
+        frames.displayedBuffer = null;
         unsupportedTrack = false;
         audioOnly = false;
         aspect = 0;
@@ -755,337 +729,16 @@ final class LimPlayer implements Player.Listener {
     }
 
     void release() {
-        setExtensions(null, new ExtensionAudio[0]);
+        setExtensions(null, new MbxProcessor[0]);
         stems.release();
         video.close();
+        frames.close();
         cancelWarm();
         stop();
         if (player != null) {
             player.removeListener(this);
             player.release();
             player = null;
-        }
-    }
-}
-
-/**
- * PCM kernels for the built-in audio scene slots in plugins/{pitch,equalizer,
- * dynamics,reverb}/web/dsp.js. A frame in always yields a frame out. All taps,
- * coefficients and delay buffers are prepared outside the sample loop.
- */
-final class LimAudioScene {
-    private static final int STRIDE = 15; // stage followed by 14 parameter slots
-    private static final double KNEE = 0.8912509381337456; // -1 dBFS
-    final float[] slots;
-    final int rate;
-    final float pitch;
-
-    static final class Frame {
-        double l, r;
-    }
-
-    private final Frame frame = new Frame();
-    private final Stage[] stages;
-
-    LimAudioScene(float[] slots, int rate) {
-        this.slots = slots;
-        this.rate = rate;
-        ArrayList<Stage> chain = new ArrayList<>();
-        double shift = 0;
-        for (int offset = 0; offset < slots.length; offset += STRIDE) {
-            float[] p = Arrays.copyOfRange(slots, offset + 1, offset + STRIDE);
-            switch ((int) slots[offset]) {
-                case 250:
-                    if (p[4] >= 0.5) {
-                        shift += p[0] + p[1] / 100.0;
-                        if (p[2] >= 0.5 || p[5] >= 0.5) chain.add(new Leveler(rate, p));
-                    }
-                    break;
-                case 300:
-                    if (p[12] >= 0.5) {
-                        Equalizer eq = new Equalizer(rate, p);
-                        if (eq.bands.length != 0 || eq.width != 1) chain.add(eq);
-                    }
-                    break;
-                case 325:
-                    if (p[0] >= 0.5 && (p[1] > 0 || p[2] > 0 || p[3] > 0)) {
-                        chain.add(new Dynamics(rate, p));
-                    }
-                    break;
-                case 350:
-                    if (p[0] >= 0.5 && p[1] > 0) chain.add(new Reverb(rate, p));
-                    break;
-                default:
-                    throw new IllegalArgumentException("Unknown audio stage");
-            }
-        }
-        stages = chain.toArray(new Stage[0]);
-        pitch = (float) Math.pow(2, shift / 12);
-    }
-
-    boolean bypass() {
-        return stages.length == 0;
-    }
-
-    Frame process(double left, double right, boolean stereo) {
-        frame.l = left;
-        frame.r = right;
-        for (Stage stage : stages) {
-            stage.apply(frame, stereo);
-            if (stage.limit) {
-                frame.l = limit(frame.l);
-                frame.r = limit(frame.r);
-            }
-        }
-        return frame;
-    }
-
-    private static double limit(double input) {
-        double magnitude = Math.abs(input);
-        if (magnitude <= KNEE) return input;
-        double limited = KNEE + (1 - KNEE) * Math.tanh((magnitude - KNEE) / (1 - KNEE));
-        return Math.copySign(limited, input);
-    }
-
-    private abstract static class Stage {
-        final boolean limit;
-
-        Stage(float limiter) {
-            limit = limiter >= 0.5;
-        }
-
-        abstract void apply(Frame frame, boolean stereo);
-    }
-
-    // Direct form II transposed, with independent channel memory.
-    private static final class Biquad {
-        final double b0, b1, b2, a1, a2;
-        private double l1, l2, r1, r2;
-
-        Biquad(double b0, double b1, double b2, double a0, double a1, double a2) {
-            this.b0 = b0 / a0;
-            this.b1 = b1 / a0;
-            this.b2 = b2 / a0;
-            this.a1 = a1 / a0;
-            this.a2 = a2 / a0;
-        }
-
-        static Biquad bell(int rate, int freq, double db, double q) {
-            double w = 2 * Math.PI * Math.min(freq, rate * 0.45) / rate;
-            double a = Math.pow(10, db / 40);
-            double alpha = Math.sin(w) / (2 * q);
-            double c = -2 * Math.cos(w);
-            return new Biquad(1 + alpha * a, c, 1 - alpha * a, 1 + alpha / a, c, 1 - alpha / a);
-        }
-
-        static Biquad bass(int rate, double db) {
-            double w = 2 * Math.PI * 85 / rate;
-            double a = Math.pow(10, db / 40);
-            double c = Math.cos(w), t = Math.sqrt(2 * a) * Math.sin(w);
-            double b = a + 1 - (a - 1) * c;
-            double d = a + 1 + (a - 1) * c;
-            return new Biquad(a * (b + t), 2 * a * (a - 1 - (a + 1) * c), a * (b - t),
-                    d + t, -2 * (a - 1 + (a + 1) * c), d - t);
-        }
-
-        static Biquad highPass(int rate) {
-            double w = 2 * Math.PI * 80 / rate;
-            double c = Math.cos(w), a = Math.sin(w) / Math.sqrt(2);
-            return new Biquad((1 + c) / 2, -1 - c, (1 + c) / 2, 1 + a, -2 * c, 1 - a);
-        }
-
-        void apply(Frame x) {
-            double l = b0 * x.l + l1;
-            l1 = b1 * x.l - a1 * l + l2;
-            l2 = b2 * x.l - a2 * l;
-            double r = b0 * x.r + r1;
-            r1 = b1 * x.r - a1 * r + r2;
-            r2 = b2 * x.r - a2 * r;
-            x.l = l;
-            x.r = r;
-        }
-    }
-
-    private static final class Leveler extends Stage {
-        private static final double MAX_GAIN = Math.pow(10, 14.0 / 20);
-        final Biquad highPass;
-        final Frame detector = new Frame();
-        final double target, smooth, attack, release;
-        double power, gain = 1;
-
-        Leveler(int rate, float[] p) {
-            super(p[5]);
-            highPass = p[2] >= 0.5 ? Biquad.highPass(rate) : null;
-            target = Math.pow(10, p[3] / 20.0);
-            smooth = 1 - Math.exp(-1 / (rate * 0.28));
-            attack = 1 - Math.exp(-1 / (rate * 0.14));
-            release = 1 - Math.exp(-1 / (rate * 0.45));
-        }
-
-        @Override
-        void apply(Frame x, boolean stereo) {
-            if (highPass == null) return;
-            detector.l = x.l;
-            detector.r = x.r;
-            highPass.apply(detector);
-            double energy = (detector.l * detector.l + detector.r * detector.r) * 0.5;
-            if (energy >= 0.000016 || power >= 0.000016) {
-                power = power == 0 ? energy : power + smooth * (energy - power);
-                if (power >= 0.000016) {
-                    double wanted = Math.min(MAX_GAIN, Math.max(1 / MAX_GAIN, target / Math.sqrt(power)));
-                    gain += (wanted < gain ? attack : release) * (wanted - gain);
-                }
-            }
-            x.l *= gain;
-            x.r *= gain;
-        }
-    }
-
-    private static final class Equalizer extends Stage {
-        static final int[] HZ = {31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000};
-        final Biquad[] bands;
-        final double width;
-
-        Equalizer(int rate, float[] p) {
-            super(p[13]);
-            ArrayList<Biquad> filters = new ArrayList<>();
-            for (int i = 0; i < HZ.length; i++) {
-                if (p[i] != 0) filters.add(Biquad.bell(rate, HZ[i], p[i], 1.4));
-            }
-            if (p[10] != 0) filters.add(Biquad.bass(rate, p[10] * 0.09));
-            bands = filters.toArray(new Biquad[0]);
-            width = p[11] / 100.0;
-        }
-
-        @Override
-        void apply(Frame x, boolean stereo) {
-            for (Biquad filter : bands) filter.apply(x);
-            if (stereo && width != 1) {
-                double mid = 0.5 * (x.l + x.r);
-                double side = 0.5 * (x.l - x.r) * width;
-                x.l = mid + side;
-                x.r = mid - side;
-            }
-        }
-    }
-
-    private static final class Delay {
-        final float[] samples;
-        int cursor;
-        double filtered;
-
-        Delay(int length) {
-            samples = new float[Math.max(1, length)];
-        }
-
-        double exchange(double value) {
-            double old = samples[cursor];
-            samples[cursor] = (float) value;
-            if (++cursor == samples.length) cursor = 0;
-            return old;
-        }
-    }
-
-    private static final class Dynamics extends Stage {
-        final double threshold, slope, makeup, attack, release, feed, lowPass;
-        final Delay left, right;
-        final Biquad presence;
-        double envelope;
-
-        Dynamics(int rate, float[] p) {
-            super(p[4]);
-            double c = p[1] / 100.0;
-            threshold = -10 - 18 * c;
-            slope = 1 / (1 + 4.5 * c) - 1;
-            makeup = Math.min(10, threshold * slope * 0.42);
-            attack = Math.exp(-1 / (rate * 0.008));
-            release = Math.exp(-1 / (rate * 0.18));
-            feed = p[2] / 100.0 * Math.pow(10, -4.5 / 20);
-            lowPass = 1 - Math.exp(-2 * Math.PI * 700 / rate);
-            left = new Delay(Math.round(rate * 0.00025f));
-            right = new Delay(left.samples.length);
-            presence = p[3] > 0 ? Biquad.bell(rate, 3000, p[3] * 0.04, 0.9) : null;
-        }
-
-        @Override
-        void apply(Frame x, boolean stereo) {
-            if (slope != 0) {
-                double peak = Math.max(Math.abs(x.l), Math.abs(x.r));
-                envelope = peak + (peak > envelope ? attack : release) * (envelope - peak);
-                double delta = 20 * Math.log10(envelope + 1e-12) - threshold;
-                double knee = delta <= -3 ? 0 : delta < 3 ? (delta + 3) * (delta + 3) / 12 : delta;
-                double gain = Math.pow(10, (makeup + slope * knee) / 20);
-                x.l *= gain;
-                x.r *= gain;
-            }
-            if (stereo && feed != 0) {
-                left.filtered += lowPass * (left.exchange(x.l) - left.filtered);
-                right.filtered += lowPass * (right.exchange(x.r) - right.filtered);
-                x.l = (x.l + right.filtered * feed) / (1 + feed);
-                x.r = (x.r + left.filtered * feed) / (1 + feed);
-            }
-            if (presence != null) presence.apply(x);
-        }
-    }
-
-    private static final class Reverb extends Stage {
-        static final int[] COMBS = {1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617};
-        static final int[] ALLPASS = {556, 441, 341, 225};
-        final Delay[] left, right;
-        final Delay preL, preR;
-        final double feedback, damping, dry, direct, cross;
-
-        Reverb(int rate, float[] p) {
-            super(p[6]);
-            left = taps(rate, 0);
-            right = taps(rate, 23);
-            int delay = Math.round(p[4] * rate / 1000);
-            preL = delay > 0 ? new Delay(delay) : null;
-            preR = delay > 0 ? new Delay(delay) : null;
-            feedback = 0.28 + p[2] * 0.67;
-            damping = p[3] * 0.85;
-            dry = Math.cos(p[1] * Math.PI / 200);
-            double wet = 2.8 * Math.sin(p[1] * Math.PI / 200);
-            direct = wet * (1 + p[5] / 100.0) / 2;
-            cross = wet - direct;
-        }
-
-        private static Delay[] taps(int rate, int offset) {
-            Delay[] taps = new Delay[COMBS.length + ALLPASS.length];
-            for (int i = 0; i < taps.length; i++) {
-                int len = i < COMBS.length ? COMBS[i] : ALLPASS[i - COMBS.length];
-                taps[i] = new Delay(Math.round((len + offset) * (rate / 44100f)));
-            }
-            return taps;
-        }
-
-        private double diffuse(double input, Delay[] taps) {
-            double sum = 0;
-            for (int i = 0; i < COMBS.length; i++) {
-                Delay tap = taps[i];
-                double old = tap.samples[tap.cursor];
-                tap.filtered = old + damping * (tap.filtered - old);
-                tap.exchange(input + tap.filtered * feedback);
-                sum += old;
-            }
-            for (int i = COMBS.length; i < taps.length; i++) {
-                Delay tap = taps[i];
-                double old = tap.samples[tap.cursor];
-                double value = sum + 0.5 * old;
-                tap.exchange(value);
-                sum = old - 0.5 * value;
-            }
-            return sum;
-        }
-
-        @Override
-        void apply(Frame x, boolean stereo) {
-            double l = (0.75 * x.l + 0.25 * x.r) * 0.022;
-            double r = (0.75 * x.r + 0.25 * x.l) * 0.022;
-            l = diffuse(preL == null ? l : preL.exchange(l), left);
-            r = diffuse(preR == null ? r : preR.exchange(r), right);
-            x.l = dry * x.l + direct * l + cross * r;
-            x.r = dry * x.r + direct * r + cross * l;
         }
     }
 }

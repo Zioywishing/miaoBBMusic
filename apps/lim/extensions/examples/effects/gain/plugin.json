@@ -1,0 +1,60 @@
+{
+  "api": 2,
+  "id": "org.miaobb.gain",
+  "version": "2.0.0",
+  "author": "MiaoBili",
+  "name": "增益",
+  "description": "独立调节整段音频或任意分轨的增益。",
+  "requires": [
+    "audio.effect"
+  ],
+  "effect": {
+    "node": "gain",
+    "android": "mbx.effect.Processor"
+  },
+  "parameters": [
+    {
+      "id": "gain",
+      "label": "增益",
+      "default": 0.25,
+      "min": 0,
+      "max": 4,
+      "step": 0.01,
+      "unit": " ×",
+      "slot": 0
+    },
+    {
+      "id": "limiter",
+      "label": "限幅",
+      "default": 1.0,
+      "min": 0,
+      "max": 1,
+      "step": 1,
+      "unit": "",
+      "slot": 1
+    }
+  ],
+  "presets": [
+    {
+      "id": "half",
+      "label": "减半",
+      "values": {
+        "gain": 0.125
+      }
+    },
+    {
+      "id": "unity",
+      "label": "原音量",
+      "values": {
+        "gain": 0.25
+      }
+    },
+    {
+      "id": "double",
+      "label": "加倍",
+      "values": {
+        "gain": 0.5
+      }
+    }
+  ]
+}

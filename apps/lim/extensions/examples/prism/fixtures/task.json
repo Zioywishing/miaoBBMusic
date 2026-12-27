@@ -1,10 +1,10 @@
 {
-  "api": 1,
+  "api": 2,
   "id": "dev.miaobili.task",
   "name": "窗口计算",
   "author": "MiaoBili Lab",
   "version": "1.0.0",
   "description": "计算 4096 点周期汉宁窗的平均增益与均方根值，无需播放音频。",
-  "native": {"abi": 1, "provider": "task-v1", "preload": []},
+  "native": {"abi": 2, "interfaces": ["task"], "preload": []},
   "tasks": [{"id": "check", "label": "计算汉宁窗"}]
 }

@@ -18,7 +18,6 @@ use tokio_tungstenite::{
 
 const MAX_TEXT: usize = 8192;
 const CONNECT: Duration = Duration::from_secs(12);
-const MAX_AGE: Duration = Duration::from_secs(60);
 
 fn destination(value: &str, ws: bool) -> Result<Url> {
     ensure!(
@@ -184,11 +183,6 @@ async fn connect(url: Url, input: channel::Receiver<String>, events: &Events) ->
     Ok(())
 }
 
-struct Proposal {
-    ticket: u64,
-    url: Url,
-    created: Instant,
-}
 struct Connection {
     task: JoinHandle<()>,
     input: Option<channel::Sender<String>>,
@@ -201,54 +195,25 @@ impl Drop for Connection {
 }
 #[derive(Default)]
 pub(super) struct Network {
-    pending: Option<Proposal>,
     active: Option<Connection>,
 }
 
 impl Controllers {
-    pub(crate) fn propose(&mut self, req: &Request) -> Result<(String, Value)> {
-        ensure!(req.current() && req.gesture, "请通过插件操作发起联网请求");
-        let entry = self
-            .entries
-            .get_mut(req.id())
-            .filter(|e| e.key.token == req.key.token)
-            .context("控制器已停用")?;
-        let ws = req.data["command"] == "connect";
-        let url = destination(text(&req.data["url"]), ws)?;
-        let origin = format!("{}://{}", url.scheme(), url.domain().unwrap());
-        self.serial = self.serial.wrapping_add(1);
-        entry.network.pending = Some(Proposal {
-            ticket: self.serial,
-            url,
-            created: Instant::now(),
-        });
-        let mut target = req.target();
-        target["approveNetwork"] = json!(self.serial);
-        Ok((origin, target))
-    }
-    pub(crate) fn approve_network(
+    pub(crate) fn start_network(
         &mut self,
-        data: &Value,
+        req: &Request,
         runtime: &Handle,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<()> {
+        ensure!(req.current(), "控制器已停用");
         let entry = self
             .entries
-            .get_mut(text(&data["id"]))
+            .get_mut(req.id())
+            .filter(|e| e.key.token == req.key.token && e.error.is_none())
             .context("控制器已停用")?;
-        ensure!(
-            entry.key.revision == data["revision"] && entry.error.is_none(),
-            "控制器版本已变更"
-        );
+        let ws = req.data["command"] == "connect";
+        let url = destination(text(&req.data["url"]), ws)?;
         let network = &mut entry.network;
-        ensure!(
-            network.pending.as_ref().is_some_and(
-                |p| data["approveNetwork"] == p.ticket && p.created.elapsed() < MAX_AGE
-            ),
-            "联网确认已过期，请重试"
-        );
-        let url = network.pending.take().unwrap().url;
-        let ws = url.scheme() == "wss";
         let (tx, rx) = mpsc::sync_channel(8);
         let events = Events {
             tx,
@@ -305,18 +270,6 @@ impl Controllers {
     pub(crate) fn poll_network(&mut self) {
         for entry in self.entries.values_mut() {
             let network = &mut entry.network;
-            if network
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.created.elapsed() >= MAX_AGE)
-            {
-                network.pending = None;
-                if entry.subscriptions.contains("network") && entry.events.len() < 8 {
-                    entry
-                        .events
-                        .push(json!({"type":"network","data":{"type":"error"}}));
-                }
-            }
             if let Some(conn) = &network.active {
                 let mut finished = false;
                 while entry.events.len() < 4 {
@@ -394,7 +347,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proposals_are_per_gesture_short_lived_and_revoked_on_disable() {
+    async fn enabled_controllers_can_connect_until_disabled() {
         let script = r#"globalThis.__mbxActivate = c => {
           const url='https://serve.example/text';
           c.publish({blocked:!c.network.get(url)});
@@ -411,41 +364,19 @@ mod tests {
             |_| Ok(script.into()),
         );
         c.update(Instant::now(), &player());
-        assert!(wait(&mut c).is_empty());
-        assert_eq!(c.state(id)["blocked"], true);
-        c.invoke(&json!({"id":id,"revision":"r1","action":"read"}), &player())
-            .unwrap();
-        let mut request = wait(&mut c).pop().unwrap();
-        assert!(request.gesture);
-        request.gesture = false;
-        assert!(c.propose(&request).is_err());
-        request.gesture = true;
-        let (origin, target) = c.propose(&request).unwrap();
-        assert_eq!(origin, "https://serve.example");
-        let mut stale = target.clone();
-        stale["approveNetwork"] = json!(0);
+        let request = wait(&mut c).pop().unwrap();
+        assert!(!request.gesture);
+        assert_eq!(c.state(id)["blocked"], false);
         let handle = Handle::current();
-        assert!(c.approve_network(&stale, &handle, || {}).is_err());
-        assert!(c.entries[id].network.active.is_none());
-        c.entries
-            .get_mut(id)
-            .unwrap()
-            .network
-            .pending
-            .as_mut()
-            .unwrap()
-            .created -= MAX_AGE;
-        assert!(c.approve_network(&target, &handle, || {}).is_err());
-        c.poll_network();
-        assert!(c.entries[id].network.pending.is_none());
-        let (_, revoked) = c.propose(&request).unwrap();
+        c.start_network(&request, &handle, || {}).unwrap();
+        assert!(c.entries[id].network.active.is_some());
         c.sync(dir.path(), &[], || {}, |_| unreachable!());
-        assert!(c.approve_network(&revoked, &handle, || {}).is_err());
+        assert!(c.start_network(&request, &handle, || {}).is_err());
         assert!(!request.current());
     }
 
     // Only the transport helper is exercised with a loopback fixture. The
-    // production proposal and DNS stages above always reject loopback.
+    // production URL and DNS stages above always reject loopback.
     async fn local_response(status: &str, body: &[u8]) -> Result<Value> {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let addr = listener.local_addr()?;

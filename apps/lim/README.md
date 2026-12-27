@@ -2,6 +2,10 @@
 
 这个客户端从 LIM 的 `template/ts-signals` 分支起步，和原有 Vue 客户端共享 NativeHost。普通构建使用真实数据源。`fixtures` 和 `mbxlab` 测试包使用隔离数据库和合成视频。测试包与常规包可并存，均不继承原客户端登录状态。
 
+## 正式版与测试版
+
+正式版在 `apps/lim` 下依次执行 `./build-android.sh release`、`./sign-release.sh`。交付前用 `./sign-release.sh --verify 文件.apk` 检查正式证书。下面的平板命令仅适用于使用本机调试证书的设备。
+
 ## 在平板上运行
 
 [Android 构建说明](android/README.md)列出了工具版本、签名、各变体包名和输出目录。在仓库根目录执行以下命令可安装使用优化后 Rust 动态库的调试签名包。
@@ -40,11 +44,11 @@ adb shell am start -n com.miaobili.lim/com.miaobili.lim.MainActivity
 
 MiaoBili 的应用插件用于扩展播放器和其他产品功能。上面的 LIM 框架插件负责输入、绘制、滚动等通用能力。应用插件的安装、授权、版本和播放策略由 MiaoBili 管理，框架核心不识别具体音效和业务插件。
 
-### 应用内插件 MBX
+### 应用内插件 MBX 2
 
-日常版和两个隔离变体均使用 [MBX 运行时](extensions/mbx/README.md)。Android 8.1 以上的 ARM64 设备只需安装主程序。人声分离随包提供，也能按作者签名单独升级。用户在「设置 → 音效与插件」导入和管理 `.mbx`，在播放时从「更多 → 音效与音频插件」启用。请先看[使用和信任说明](extensions/README.md)。
+LIM 0.2.2 使用 [MBX 2](extensions/mbx/README.md)。默认安装包不含算法插件、推理引擎或模型。Android 在「设置 → 音效与插件」导入 `.mbx`，确认来源后启用。旧 MBX 1 需重打包。详见[使用说明](extensions/README.md)和[跨平台方案与验证范围](../../docs/architecture/lim-mbx-2.md)。
 
-播放器保留原音、音视频时钟和最后输出。支持多项短块音效、一个长窗分离器、分轨混音图、控制器、LIM 面板、可取消任务和视频调色。控制器 API 见[类型声明](extensions/sdk/controller.ts)，测试覆盖和扩展方向见[架构文档](../../docs/architecture/lim-player-plugins.md)。
+移调、均衡器、动态、混响和增益分别作为[独立插件](extensions/examples/effects/README.md)分发。Android 从插件加载 DSP，桌面由插件生成 libmpv 滤镜。控制器、LIM 面板、服务发现和原生服务客户端可跨平台复用。Android 播放器支持短块、长窗、分轨、调色及基于真实解码帧的处理。独立的[插帧插件](extensions/examples/interpolation/README.md)自行选择运动估计、工作分辨率和请求帧率。桌面主程序支持 `--import-mbx 文件` 预览包，桌面视频帧适配仍待接入。
 
 ## 验证
 

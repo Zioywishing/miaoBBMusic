@@ -1,4 +1,4 @@
-// Probe the adapter's metadata contract. With OLD_TABLE, even a non-null
+// Probe the adapter's metadata contract. With SHORT_TABLE, even a non-null
 // function outside the advertised table is inaccessible to the host.
 #include "mb_plugin.h"
 #include <math.h>
@@ -25,6 +25,16 @@ static int32_t task(void *p, const char *id, const float *args, uint32_t count,
     return n < 0 || (unsigned)n >= capacity;
 }
 static int32_t ports(void *p, const MbPorts *r, const MbCall *call) {
+    if (r->input_count == 2 && r->output_count == 3) {
+        if (strcmp(r->inputs[0].id, "left") || strcmp(r->inputs[1].id,"right")) return MB_ERROR;
+        for (unsigned k=0;k<3;k++) {
+            const MbInput *input=r->inputs+(k&1);
+            MbOutput *output=r->outputs+k;
+            output->frames=input->frames;
+            for (unsigned i=0;i<input->frames*2;i++) output->samples[i]=input->samples[i];
+        }
+        return MB_OK;
+    }
     if (r->output_count == 2 && r->param_count == 1) {
         // No non-successful call may publish this partial result.
         r->outputs[0].samples[0] = NAN;
@@ -49,11 +59,13 @@ static int32_t prepare_model(void *p, const char *model, const char *cache, cons
     return prepare(p, model, cache, call) || strcmp(model, "selected");
 }
 static const MbPlugin api = {
-#ifdef OLD_TABLE
-    1, offsetof(MbPlugin, ports),
-#else
+#ifdef INVALID_ABI
     1, sizeof(MbPlugin),
+#elif defined(SHORT_TABLE)
+    2, offsetof(MbPlugin, ports),
+#else
+    2, sizeof(MbPlugin),
 #endif
     create, free, reset, NULL, prepare, window, task, ports, prepare_model
 };
-const MbPlugin *mb_plugin_v1(void) { return &api; }
+MBX_EXPORT_TABLE("mbx.audio",api)

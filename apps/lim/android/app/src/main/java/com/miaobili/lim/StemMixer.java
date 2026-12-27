@@ -87,11 +87,7 @@ final class StemMixer {
         volatile float speed;
         volatile Thread thread;
         volatile StemDecoder decoder;
-        // Explicit SKIP may span an entire silent passage. Bound only failed
-        // attempts. A new source or seek creates a fresh session and budget.
-        private static final int MAX_UNAVAILABLE = 3;
         volatile int windowsReady, windowsSkipped, windowErrors;
-        private int consecutiveUnavailable;
         volatile String phase = "正在准备人声模型";
         private long lastReport, lastTrace, lastProcessed;
         private int lastSkipped, lastErrors;
@@ -229,7 +225,6 @@ final class StemMixer {
                             StemMix.timeUs(reader.startFrame, reader.rate), cancel);
                     if (!active()) return true;
                     if (voice == null) throw new IllegalStateException("Missing output");
-                    consecutiveUnavailable = 0;
                     if (voice.length == 0) {
                         // No cache entry for this interval. StemMix plays dry
                         // samples and fades into the next available window.
@@ -249,10 +244,6 @@ final class StemMixer {
                     if (!active()) return true;
                     windowErrors++;
                     windowsSkipped++;
-                    if (++consecutiveUnavailable >= MAX_UNAVAILABLE) {
-                        phase = "连续 " + MAX_UNAVAILABLE + " 段未就绪，已停止分离并使用原音";
-                        return true;
-                    }
                     phase = "插件暂未就绪，此段使用原音";
                 }
                 // Missing windows obey the normal look-ahead limit too. In

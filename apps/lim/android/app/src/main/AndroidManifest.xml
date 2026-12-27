@@ -18,7 +18,10 @@
         android:theme="@android:style/Theme.Material.NoActionBar"
         android:usesCleartextTraffic="false">
         <uses-native-library android:name="libOpenCL.so" android:required="false" />
+        <uses-native-library android:name="libcdsprpc.so" android:required="false" />
+        <uses-native-library android:name="libadsprpc.so" android:required="false" />
         <service android:name=".MbxVideoService" android:exported="false" android:process=":plugins" android:enabled="@bool/mbx_available" tools:targetApi="27" />
+        <service android:name=".MbxFrameService" android:exported="false" android:process=":mbxframes" android:enabled="@bool/mbx_available" tools:targetApi="27" />
         <service android:name=".MbxService" android:exported="false" android:process=":plugins" android:enabled="@bool/mbx_available" tools:targetApi="27" />
         <service
             android:name=".LimPlaybackService"

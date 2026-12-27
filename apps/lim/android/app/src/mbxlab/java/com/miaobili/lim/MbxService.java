@@ -15,21 +15,17 @@ import org.json.JSONObject;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 
 /** Only this private process loads author code. The URI names a binding, not a package. */
 @RequiresApi(27)
 public final class MbxService extends AudioPluginService {
-    // The old MNN provider needs exclusive device access. Never serialize plain
-    // effects or independent tasks behind the lifetime of a loaded model.
-    private static final Semaphore DEVICE = new Semaphore(1, true);
     private static final int PCM = 1, TASK = 2, WINDOW = 4, PORTS = 8;
     // Return codes from MbPlugin.ports, never inferred from the sample data.
     private static final int OK = 0, SKIP = 1, NOT_READY = 2, CANCELLED = 3, UNSUPPORTED = 4;
 
     private static native long open(String[] libs, String assets, String cache, String model, int flags,
-                                    String[] portIds, int rates, CancellationSignal signal);
+                                    String[] portIds, int[] routes, int rates, CancellationSignal signal);
     private static native void reset(long ref);
     private static native void processBlock(long ref, ByteBuffer pcm, int frames, int rate,
                                             int channels, long epoch, long position,
@@ -85,6 +81,7 @@ public final class MbxService extends AudioPluginService {
         private final MbxApplication.Bundle bundle;
         private final int flags;
         private final String[] ids;
+        private final int[] routes;
         private final int rateMask;
         private final CancellationSignal lifetime = new CancellationSignal();
         private long ref, epoch;
@@ -96,41 +93,35 @@ public final class MbxService extends AudioPluginService {
             this.bundle = bundle;
             int mode, rates = 0;
             String[] names = null;
+            int[] buses = null;
             switch (bundle.provider) {
-                case "stereo-stem-v1": mode = WINDOW; break;
-                case "pcm-v1": mode = PCM; break;
-                case "task-v1": mode = TASK; break;
-                case "ports-v1":
+                case "audio.window": mode = WINDOW; break;
+                case "audio.block": mode = PCM; break;
+                case "task": mode = TASK; break;
+                case "audio.ports":
                     JSONObject manifest = bundle.manifest;
                     JSONArray inputs = manifest.getJSONArray("inputs");
                     JSONArray outputs = manifest.getJSONArray("outputs");
-                    if (inputs.length() != 1 || outputs.length() < 1 || outputs.length() > 2) {
-                        throw new IllegalArgumentException("Unsupported port layout");
+                    boolean window=bundle.entry.metadata.optBoolean("window");
+                    names=new String[inputs.length()+outputs.length()];
+                    buses=new int[1+names.length];
+                    buses[0]=inputs.length();
+                    rates=3;
+                    for(int i=0;i<names.length;i++){
+                        boolean input=i<inputs.length();
+                        int index=input?i:i-inputs.length();
+                        JSONObject port=(input?inputs:outputs).getJSONObject(index);
+                        names[i]=port.getString("id");
+                        rates &= rates(manifest,port);
+                        buses[i+1]=input ? java.util.Arrays.asList("stereo","left","right","mid","side")
+                                .indexOf(port.optString("source","stereo")) : port.optInt("bus",window && index>0?1:0);
                     }
-                    names = new String[1 + outputs.length()];
-                    names[0] = inputs.getJSONObject(0).getString("id");
-                    rates = rates(manifest, inputs.getJSONObject(0));
-                    for (int i = 0; i < outputs.length(); i++) {
-                        JSONObject output = outputs.getJSONObject(i);
-                        names[i + 1] = output.getString("id");
-                        rates &= rates(manifest, output);
-                    }
-                    if (rates == 0) throw new IllegalArgumentException("No common sample rate");
-                    if (outputs.length() == 2) {
-                        if (!"original".equals(names[0])
-                                || !("vocal".equals(names[1]) && "backing".equals(names[2])
-                                || "backing".equals(names[1]) && "vocal".equals(names[2]))) {
-                            throw new IllegalArgumentException("Expected original to vocal and backing");
-                        }
-                        // Shared memory is always vocal first, even for a reversed declaration.
-                        names[1] = "vocal";
-                        names[2] = "backing";
-                        mode = WINDOW | PORTS;
-                    } else mode = PCM | PORTS;
+                    mode=(window?WINDOW:PCM)|PORTS;
                     break;
                 default: throw new IllegalArgumentException("No native provider");
             }
             ids = names;
+            routes = buses;
             rateMask = rates;
             flags = mode | (bundle.entry.tasks.isEmpty() ? 0 : TASK);
             // Keep lazy window loading and GPU work on the window worker.
@@ -141,28 +132,16 @@ public final class MbxService extends AudioPluginService {
             signal.throwIfCanceled();
             if (ref != 0) return;
             System.loadLibrary("mbxrunner");
-            boolean device = "stereo-stem-v1".equals(bundle.provider);
-            if (device) {
-                long start = SystemClock.elapsedRealtime();
-                while (!DEVICE.tryAcquire(25, TimeUnit.MILLISECONDS)) {
-                    signal.throwIfCanceled();
-                    if (SystemClock.elapsedRealtime() - start > 25000) throw new IllegalStateException("Busy");
-                }
-            }
-            try {
-                signal.throwIfCanceled();
-                Path cache = getCacheDir().toPath().resolve("mbx").resolve(bundle.entry.revision)
-                        .resolve(Integer.toHexString(Build.FINGERPRINT.hashCode()));
-                if (model != null) cache = cache.resolve(model.getFileName());
-                Files.createDirectories(cache);
-                Log.i("MBX.Lab", "worker=" + android.os.Process.myPid() + " rev=" + bundle.entry.revision
-                        + " provider=" + bundle.provider);
-                ref = open(bundle.preload, bundle.path.resolve("assets").toString(), cache.toString(),
-                        model == null ? null : model.toString(), flags, ids, rateMask, signal);
-                if (ref == 0) throw new IllegalStateException("Module rejected");
-            } finally {
-                if (device && ref == 0) DEVICE.release();
-            }
+            signal.throwIfCanceled();
+            Path cache = getCacheDir().toPath().resolve("mbx").resolve(bundle.entry.revision)
+                    .resolve(Integer.toHexString(Build.FINGERPRINT.hashCode()));
+            if (model != null) cache = cache.resolve(model.getFileName());
+            Files.createDirectories(cache);
+            Log.i("MBX.Lab", "worker=" + android.os.Process.myPid() + " rev=" + bundle.entry.revision
+                    + " provider=" + bundle.provider);
+            ref = open(bundle.preload, bundle.path.resolve("assets").toString(), cache.toString(),
+                    model == null ? null : model.toString(), flags, ids, routes, rateMask, signal);
+            if (ref == 0) throw new IllegalStateException("Module rejected");
         }
 
         @Override public void reset(int sampleRate, int channels) {
@@ -256,7 +235,6 @@ public final class MbxService extends AudioPluginService {
             try { destroy(ref); }
             finally {
                 ref = 0;
-                if ("stereo-stem-v1".equals(bundle.provider)) DEVICE.release();
             }
         }
     }

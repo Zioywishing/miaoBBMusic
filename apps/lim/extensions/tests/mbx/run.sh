@@ -24,7 +24,8 @@ common=(-Wall -Wextra -Werror -fPIC -shared -O2 -I../../mbx)
 "${CC:-cc}" -std=c17 "${common[@]}" -I"$work" -I"$jdk/include" -I"$jdk/include/linux" \
     "$src/cpp/runner.c" -ldl -lm -o "$work/runner.so"
 "${CC:-cc}" -std=c17 "${common[@]}" probe.c -o "$work/probe.so"
-"${CC:-cc}" -std=c17 "${common[@]}" -DOLD_TABLE probe.c -o "$work/legacy.so"
+"${CC:-cc}" -std=c17 "${common[@]}" -DSHORT_TABLE probe.c -o "$work/shortTable.so"
+"${CC:-cc}" -std=c17 "${common[@]}" -DINVALID_ABI probe.c -o "$work/invalid.so"
 for kind in prism dual task; do
     srcfile="fixtures/$kind.cpp"
     if [[ $kind == prism ]]; then srcfile=mbx.cpp; fi
@@ -58,3 +59,8 @@ cp WindowPolicy.java.in "$work/WindowPolicy.java"
 "$jdk/bin/javac" -d "$work" "$work/WindowPolicy.java" "$work/CancellationSignal.java" \
     "$work/Log.java" "$work/UnstableApi.java" "$main/StemMixer.java" "$main/StemMix.java"
 timeout 15 "$jdk/bin/java" -ea -cp "$work" com.miaobili.lim.WindowPolicy
+
+"$jdk/bin/javac" -d "$work" "$main/MbxFrameCadence.java" "$main/MbxFrameInput.java" \
+    "$main/MbxFramePacing.java" CadenceTest.java FrameInputTest.java
+"$jdk/bin/java" -ea -cp "$work" com.miaobili.lim.CadenceTest
+"$jdk/bin/java" -ea -cp "$work" com.miaobili.lim.FrameInputTest

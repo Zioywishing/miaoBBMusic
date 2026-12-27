@@ -19,7 +19,7 @@ final class MbxService {
     private static String root;
 
     private static long load(String name, int flags, String... ids) {
-        return open(new String[]{root + "/" + name + ".so"}, root, root, null, flags, ids, 3, live);
+        return open(new String[]{root + "/" + name + ".so"}, root, root, null, flags, ids, ids.length==3?new int[]{1,0,0,1}:new int[]{1,0,0}, 3, live);
     }
     private static void reject(Runnable bad) {
         try {
@@ -121,8 +121,8 @@ final class MbxService {
             }
         } finally { destroy(ref); }
     }
-    private static void legacy() {
-        long ref = load("legacy", WINDOW | TASK);
+    private static void shortTable() {
+        long ref = load("shortTable", WINDOW | TASK);
         try {
             reset(ref);
             float[] in = {1, -1}, out = new float[2];
@@ -130,7 +130,7 @@ final class MbxService {
             assert Arrays.equals(out, new float[]{.25f, -.25f});
             assert task(ref, "status", empty, live).equals("{\"resets\":1}");
         } finally { destroy(ref); }
-        reject(() -> load("legacy", WINDOW | PORTS, "original", "vocal", "backing"));
+        reject(() -> load("shortTable", WINDOW | PORTS, "original", "vocal", "backing"));
         reject(() -> load("task", PCM));
         reject(() -> load("dual", WINDOW));
     }
@@ -151,17 +151,26 @@ final class MbxService {
     public static void main(String[] args) throws Exception {
         root = args[0];
         System.load(root + "/runner.so");
-        long model = open(new String[]{root + "/probe.so"}, root, root, "selected", WINDOW, null, 3, live);
+        long model = open(new String[]{root + "/probe.so"}, root, root, "selected", WINDOW, null, null, 3, live);
         assert model != 0;
         destroy(model);
-        reject(() -> open(new String[]{root + "/legacy.so"}, root, root, "selected", WINDOW, null, 3, live));
+        reject(() -> open(new String[]{root + "/shortTable.so"}, root, root, "selected", WINDOW, null, null, 3, live));
         prism();
-        legacy();
+        shortTable();
+        reject(() -> load("invalid", TASK));
+        long multi = open(new String[]{root + "/probe.so"},root,root,null,PCM|PORTS,
+                new String[]{"left","right","a","b","c"},new int[]{2,1,2,0,0,0},3,live);
+        try {
+            reset(multi);
+            ByteBuffer pair = stereo((short)1000,(short)-800);
+            processBlock(multi,pair,1,48000,2,7,48000,empty,live);
+            assert pair.getShort(0)==1200 && pair.getShort(2)==1200;
+        } finally { destroy(multi); }
         dual();
         skippedWindows();
         blockPorts();
         standalone();
         System.out.println("MBX JNI passed: PCM/reset, concurrent profile/cancel, independent sessions, "
-                + "old ABI, dual windows, short ports, output checks, standalone tasks");
+                + "MBX 1 refusal, 2-in/3-out, short table, dual windows, short ports, output checks, standalone tasks");
     }
 }

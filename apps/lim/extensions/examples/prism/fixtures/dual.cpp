@@ -37,6 +37,6 @@ int32_t split(void *, const MbPorts *ports, const MbCall *call) noexcept {
     return MB_OK;
 }
 
-const MbPlugin api{1, sizeof(MbPlugin), create, destroy, nullptr, nullptr, nullptr, nullptr, nullptr, split};
+const MbPlugin api{2, sizeof(MbPlugin), create, destroy, nullptr, nullptr, nullptr, nullptr, nullptr, split};
 }
-extern "C" const MbPlugin *mb_plugin_v1() { return &api; }
+MBX_EXPORT_TABLE("mbx.audio", api)

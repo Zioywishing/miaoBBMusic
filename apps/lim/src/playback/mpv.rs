@@ -65,8 +65,9 @@ macro_rules! api {
                 // SAFETY: only the platform's versioned libmpv ABI is loaded.
                 // Each symbol's type below matches its exported C signature.
                 unsafe {
-                    let lib = Library::new("libmpv.so.2")
-                        .map_err(|_| "无法加载 libmpv.so.2，请安装 libmpv2 后重启应用".to_owned())?;
+                    let name = if cfg!(windows) { "libmpv-2.dll" } else { "libmpv.so.2" };
+                    let lib = Library::new(name)
+                        .map_err(|_| format!("无法加载 {name}，请安装 libmpv 后重启应用"))?;
                     Ok(Self {
                         $($name: *lib.get(concat!(stringify!($name), "\0").as_bytes())
                             .map_err(|e| format!("libmpv 接口不兼容：{e}"))?,)*
@@ -534,7 +535,6 @@ mod tests {
     #[test]
     #[ignore = "requires ffmpeg and libmpv2"]
     fn checks_real_pcm_after_equalization_and_pitch_shift() {
-        use super::super::filters;
         use serde_json::json;
         use std::{
             process::Command,
@@ -563,7 +563,31 @@ mod tests {
                 .success()
         );
         let render = |nodes: &[serde_json::Value]| {
-            let (_, af) = filters::compile(nodes.to_vec()).unwrap();
+            let graph = nodes
+                .iter()
+                .enumerate()
+                .map(|(index, n)| {
+                    let name = n["pluginId"]
+                        .as_str()
+                        .unwrap()
+                        .split('.')
+                        .next_back()
+                        .unwrap();
+                    let m = crate::app::desktop_store::effect_fixture(
+                        name,
+                        n["configuration"].clone(),
+                        n["parameters"].clone(),
+                        index as u64,
+                    );
+                    m["filter"].as_str().unwrap().to_owned()
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let af = if graph.is_empty() {
+                graph
+            } else {
+                format!("lavfi=[{graph}]")
+            };
             let mut player = Player::configured(
                 input.to_str().unwrap(),
                 None,
@@ -610,6 +634,19 @@ mod tests {
             json!({"pluginId":"org.miaobb.equalizer","nodeId":"eq","parameters":{"4":6,"13":0}}),
         ]);
         assert!((boosted / raw - 2.).abs() < 0.05);
+        let (gained, _) = render(&[
+            json!({"pluginId":"org.miaobb.gain","configuration":{"gain":3.0,"limiter":false}}),
+        ]);
+        assert!((gained / raw - 3.).abs() < 0.05);
+        let (limited, _) = render(&[
+            json!({"pluginId":"org.miaobb.gain","configuration":{"gain":4.0,"limiter":false}}),
+            json!({"pluginId":"org.miaobb.gain","configuration":{"gain":4.0,"limiter":true}}),
+        ]);
+        assert!(
+            limited / raw > 8. && limited / raw < 11.,
+            "limiter ratio {}",
+            limited / raw
+        );
         let (processed, shifted) = render(&[
             json!({"pluginId":"org.miaobb.reverb","nodeId":"reverb","configuration":{"preset":"hall"}}),
             json!({"pluginId":"org.miaobb.dynamics","nodeId":"dynamics","configuration":{"preset":"night"}}),

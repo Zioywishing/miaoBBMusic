@@ -104,10 +104,9 @@ impl Panel {
 fn snapshot(input: &Value) -> Result<(Vec<u8>, usize)> {
     let values = input["values"].as_array().context("missing panel values")?;
     ensure!(
-        values.len() <= 16
-            && values
-                .iter()
-                .all(|v| { v.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)) }),
+        values
+            .iter()
+            .all(|v| { v.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)) }),
         "invalid panel parameters"
     );
     let stats = &input["stats"];

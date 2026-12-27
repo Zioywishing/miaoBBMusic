@@ -1,6 +1,6 @@
 #ifndef MIAOBILI_MBX_VIDEO_H
 #define MIAOBILI_MBX_VIDEO_H
-#include <stdint.h>
+#include "../../mbx/mbx.h"
 #ifdef __ANDROID__
 #include <android/hardware_buffer.h>
 #else
@@ -12,7 +12,7 @@ extern "C" {
 #endif
 
 /*
- * video-v1. Only the worker loads this table. Supply an Android 4x5 row-major
+ * video.matrix. Only the worker loads this table. Supply an Android 4x5 row-major
  * RGBA matrix, with additive offsets in 0..255 units and an unchanged alpha
  * row. Inputs are borrowed for the duration of the call.
  *
@@ -28,9 +28,6 @@ typedef struct {
     int32_t (*frame)(AHardwareBuffer *input, AHardwareBuffer *output,
                      const float rgba[20], int64_t deadline_ns);
 } MbVideo;
-
-typedef const MbVideo *(*MbVideoEntry)(void);
-__attribute__((visibility("default"))) const MbVideo *mb_video_v1(void);
 
 #ifdef __cplusplus
 }

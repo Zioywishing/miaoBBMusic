@@ -1,12 +1,12 @@
 /**
- * MBX controller API v1. Export a synchronous default function taking
+ * MBX controller API v2. Export a synchronous default function taking
  * PluginContext from main.ts. The MBX packer bundles the function into main.js.
  *
  * The controller lives for the enabled package revision, independently of
  * the panel. Do not retain a playback epoch across media changes. The host
  * rechecks it when a command reaches the player. No DOM, shared LIM runtime,
- * raw paths, fetch, timers or audio samples are exposed. File and network
- * commands go through the host's picker and approval dialogs.
+ * raw paths, fetch, timers or audio samples are exposed. File selection uses
+ * the system picker. Enabling a trusted plugin authorizes its network requests.
  */
 export type Json = string | number | boolean | null | readonly Json[] | { readonly [key: string]: Json };
 export type Fields = Readonly<Record<string, Json>>;
@@ -72,6 +72,10 @@ export interface PlayerSnapshot {
 
 /** Read-only capabilities reported by the host on its last device update. */
 export interface DeviceSnapshot {
+  readonly platform: string;
+  readonly hostApi: number;
+  readonly features: readonly string[];
+  readonly frameProcessing: boolean;
   readonly abis: readonly string[];
   readonly sdk: number;
   readonly lowRam: boolean;
@@ -141,13 +145,51 @@ export interface NetworkEvent {
 
 export interface CommandResult {
   readonly command: 'play' | 'pause' | 'seek' | 'speed' | 'volume' | 'next' | 'previous' |
-    'quality' | 'audioQuality' | 'select' | 'set' | 'run' | 'cancel' | 'open' | 'save' |
+    'quality' | 'audioQuality' | 'select' | 'set' | 'setMany' | 'resetParameters' | 'run' | 'cancel' | 'open' | 'save' |
     'overlay' | 'get' | 'connect' | 'send' | 'close';
   /** accepted means handed to the host, not that a background task has finished. */
   readonly status: 'accepted' | 'stale' | 'unavailable' | 'invalid' | 'busy';
 }
 
+/** Counters belong only to this revision. Unused counters are zero. */
+export interface RuntimeStats {
+  readonly connected: boolean;
+  readonly ready: boolean;
+  readonly frames: number;
+  readonly changed: number;
+  readonly errors: number;
+  readonly windowsReady: number;
+  readonly processedFrames: number;
+  readonly changedFrames: number;
+  readonly submitted: number;
+  readonly completed: number;
+  readonly bypassed: number;
+  readonly late: number;
+  readonly inserted: number;
+  /** Host EGL submissions, not physical display scans. */
+  readonly presented: number;
+  readonly lastUs: number;
+  readonly width: number;
+  readonly height: number;
+  /** Request from the plugin, and the display-limited scheduling target. */
+  readonly targetFps: number;
+  readonly effectiveFps: number;
+  readonly coalesced: number;
+  readonly epoch: number;
+}
+
+export interface ServiceDescriptor {
+  readonly provider: string;
+  readonly name: string;
+  readonly version: number;
+}
+export type ServiceReply =
+  | { readonly ok: true; readonly value: Json }
+  | { readonly ok: false; readonly error: string };
 export interface ControllerEvents {
+  services: readonly ServiceDescriptor[];
+  broadcast: { readonly sender: string; readonly topic: string; readonly value: Json };
+  readonly stats: RuntimeStats;
   /** Changed snapshots are sampled at up to four times a second. */
   readonly player: PlayerSnapshot;
   readonly position: number;
@@ -168,7 +210,7 @@ export interface ControllerEvents {
 export interface PlayerController {
   snapshot(): PlayerSnapshot;
   queue(): QueueSnapshot;
-  /** Register up to 16 menu actions. The returned function removes this action. */
+  /** Register menu actions. The returned function removes this action. */
   action(id: string, label: string, handler: () => void): Unsubscribe;
   /** Commands return false when rejected locally. Use the result event for host validation. */
   play(epoch: number): boolean;
@@ -188,6 +230,20 @@ export interface PlayerController {
 }
 
 export interface PluginContext {
+  readonly services: {
+    list(): readonly ServiceDescriptor[];
+    provide(name: string, version: number,
+      handle: (method: string, value: Json, caller: string) => Json): Unsubscribe;
+    /** Replies arrive on a subsequent dispatch, never reentrantly. */
+    call(provider: string, name: string, version: number, method: string,
+      value: Json, done: (result: ServiceReply) => void, timeoutMs?: number): boolean;
+    broadcast(topic: string, value: Json): boolean;
+  };
+  readonly host: {
+    api(): number;
+    supports(feature: string): boolean;
+    stats(): RuntimeStats;
+  };
   readonly player: PlayerController;
   readonly media: { snapshot(): CurrentMedia | null };
   readonly device: { snapshot(): DeviceSnapshot };
@@ -203,7 +259,7 @@ export interface PluginContext {
     save(name: string, text: string): boolean;
   };
   readonly network: {
-    /** Each HTTPS request or WSS connection requires explicit user approval. */
+    /** One active HTTPS or WSS connection per instance, independent of app credentials. */
     get(url: string): boolean;
     connect(url: string): boolean;
     send(text: string): boolean;
@@ -214,6 +270,9 @@ export interface PluginContext {
     get(id: string): number | undefined;
     /** Normalized parameter value from 0 to 1. */
     set(id: string, value: number): boolean;
+    /** All-or-nothing partial patch by parameter ID. */
+    setMany(values: Readonly<Record<string, number>>): boolean;
+    reset(): boolean;
   };
   readonly task: {
     snapshot(): TaskSnapshot;

@@ -16,6 +16,11 @@ cp -- "$rust" "$lib/libmiaobili_lim.so"
 if [[ -z "${LIM_BUILTIN_MBX:-}" && -z "${LIM_EXTRA_MBX_DIR:-}" ]]; then export LIM_MBX_EMPTY=1; fi
 "$here/stage-host.sh" mbxlab
 cp -- "${LIM_FIXTURE_MEDIA:-"$app/build/generated/fixtureAssets/fixture-media.mp4"}" "$assets/fixture-media.mp4"
+if [[ -n "${LIM_LAB_HD_MEDIA:-}" ]]; then
+    cp -- "$LIM_LAB_HD_MEDIA" "$assets/hd.mp4"
+elif [[ -f "$assets/hd.mp4" ]]; then
+    rm -- "$assets/hd.mp4"
+fi
 gradle="${GRADLE:-}"
 if [[ -z "$gradle" ]]; then
     for bin in "${GRADLE_USER_HOME:-$HOME/.gradle}"/wrapper/dists/gradle-9.1.0-{all,bin}/*/gradle-9.1.0/bin/gradle; do

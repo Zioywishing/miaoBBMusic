@@ -64,15 +64,6 @@ public final class StoreTest {
         check(MbxModels.local(folder), "offline reuse failed");
         MbxStore.deleteTree(folder);
         check(!MbxModels.local(folder), "offline removal failed");
-        Path old = root.resolve("previous");
-        JSONObject fast = new JSONObject(spec.toString()).put("id", "uvr-karaoke-fast");
-        Path migrated = MbxModels.directory(app, builtin, fast);
-        Files.createDirectories(old.resolve("assets/fast"));
-        Files.write(old.resolve("assets/fast/kara.mnn"), source);
-        MbxModels.retainFast(app, builtin, old, fast);
-        MbxStore.deleteTree(old);
-        check(Arrays.equals(Files.readAllBytes(migrated.resolve("ready")),source), "lost Fast on upgrade");
-        MbxStore.deleteTree(migrated);
     }
 
     public static void main(String[] args) throws Exception {
@@ -83,7 +74,7 @@ public final class StoreTest {
         check(stock.id.equals(builtin) && stock.metadata.getBoolean("bundled"), "separation first");
         check(!stock.metadata.getBoolean("rollback") && stock.metadata.getBoolean("signed"), "signed builtin");
         check(!stock.controller.isEmpty() && stock.script.isEmpty(), "main without panel");
-        check(stock.defaults.length == 16 && stock.tasks.size() == 16, "16 controls and tasks");
+        check(stock.defaults.length == 24 && stock.tasks.size() == 24, "24 controls and tasks");
         rejected(() -> app.remove(stock), "delete stock");
         rejected(() -> install("bad-builtin"), "foreign signer for builtin");
         rejected(() -> install("unsigned-builtin"), "unsigned builtin update");
@@ -123,7 +114,7 @@ public final class StoreTest {
         check(brokenAssets.discover().entries.size() == 3 && brokenAssets.current(v1), "bad asset isolation");
         Files.delete(badAsset);
         for (String name : Arrays.asList("traversal", "duplicate", "tampered", "bad-proof", "stripped",
-                "wrong-abi", "bad-elf", "missing-dep", "invalid-json", "missing-script")) {
+                "wrong-abi", "bad-elf", "missing-dep", "invalid-json", "legacy", "missing-script")) {
             rejected(() -> install(name), name);
             check(app.current(v1) && entry(user).revision.equals(v1.revision), name + " touched live version");
         }
@@ -200,7 +191,7 @@ public final class StoreTest {
             ExtensionCatalog.Entry video = entry("dev.miaobili.silver");
             check(video.metadata.getBoolean("video") && !video.metadata.getBoolean("pcm")
                     && !video.metadata.getBoolean("window"), "video bypasses audio bindings");
-            check(app.resolve(video.id, video.revision).provider.equals("video-v1"), "video-v1 native ABI");
+            check(app.resolve(video.id, video.revision).provider.equals("video.matrix"), "video.matrix native ABI");
         }
         if (Files.exists(root.resolve("real.mbx"))) {
             // Includes a multi-megabyte native model and C++ preload order.
@@ -210,8 +201,8 @@ public final class StoreTest {
             lab.install(uri("real"));
             ExtensionCatalog.Entry nativeEntry = lab.discover().entries.get(0);
             MbxApplication.Bundle b = lab.resolve(nativeEntry.id, nativeEntry.revision);
-            check(b.preload.length == 3 && b.presets && b.provider.equals("stereo-stem-v1")
-                    && b.entry.metadata.getBoolean("window"), "legacy native compatibility");
+            check(b.preload.length == 4 && b.presets && b.provider.equals("audio.window")
+                    && b.entry.metadata.getBoolean("window"), "audio module dependency order");
         }
         if (Files.isDirectory(root.resolve("distribution/assets"))) {
             System.setProperty("mbx.test.dir", root.resolve("distribution").toString());

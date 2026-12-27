@@ -164,6 +164,6 @@ int32_t task(void *p, const char *name, const float *, uint32_t, char *out, uint
         require(n > 0 && uint32_t(n) < cap, "TASK_OUTPUT");
     });
 }
-const MbPlugin api{1, sizeof(MbPlugin), create, destroy, nullptr, nullptr, nullptr, processWindow, task, nullptr, prepare};
+const MbPlugin api{2, sizeof(MbPlugin), create, destroy, nullptr, nullptr, nullptr, processWindow, task, nullptr, prepare};
 } // namespace
-extern "C" const MbPlugin *mb_plugin_v1() { return &api; }
+MBX_EXPORT_TABLE("mbx.audio", api)

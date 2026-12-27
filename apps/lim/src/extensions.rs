@@ -160,7 +160,6 @@ impl Extensions {
     pub fn release(&mut self) {
         self.session = None;
         self.controller = Default::default();
-        self.next_stats = None;
     }
     pub fn sync_panel(
         &mut self,
@@ -245,22 +244,6 @@ impl Extensions {
         let mut cy = top + 60.;
         if id.is_empty() {
             cy += self.catalog(ui, x, cy, w, false, attached);
-            cy += 14.;
-            ui.text("内置音效", x + 3., cy, w - 6., 13., true, ui.p.muted, 1);
-            cy += 26.;
-            for (id, name, note) in crate::plugin_support::BUILTINS {
-                tile(
-                    ui,
-                    x,
-                    cy,
-                    w,
-                    name,
-                    note,
-                    "",
-                    Action::Go(Route::new("plugin", json!({"id":id}))),
-                );
-                cy += 76.;
-            }
         } else {
             cy += self.detail(ui, &id, x, cy, w, dpr, playing);
         }
@@ -316,6 +299,8 @@ impl Extensions {
                 ) + 10.;
                 let warning = if preview["signerChanged"] == true {
                     "作者签名已变化。请核实来源，继续会替换当前版本并停用原有实例。"
+                } else if preview["effect"].is_object() {
+                    "音效将处理播放音频。请确认来源可信，安装后需单独启用。"
                 } else if preview["native"] == true {
                     "含原生代码，启用后可能读取应用私有数据。只安装可信来源。"
                 } else {
@@ -396,7 +381,7 @@ impl Extensions {
                 );
                 cy += 51.;
                 cy += ui.text(
-                    "可同时启用分轨、实时音效和播放控制。点开插件可管理版本。",
+                    "点开插件可启用功能、调整选项或管理版本。",
                     x + 3.,
                     cy,
                     w - 6.,
@@ -406,6 +391,9 @@ impl Extensions {
                     3,
                 ) + 12.;
             }
+        }
+        if self.items().is_empty() && self.state["preview"].is_object() && !drawer {
+            return cy - y + 4.;
         }
         ui.text(
             "应用内插件",
@@ -435,6 +423,8 @@ impl Extensions {
         if self.items().is_empty() && error.is_empty() {
             let label = if self.state["loading"] == true {
                 "正在读取应用内插件…"
+            } else if mbx && !drawer {
+                "还没有安装插件。可从本机导入音效、视频处理或控制器。"
             } else if mbx {
                 "请在设置的「音效与插件」里导入 .mbx 文件。"
             } else {
@@ -453,6 +443,8 @@ impl Extensions {
                 (true, _, _) => "分轨",
                 (_, true, _) => "实时音效",
                 (_, _, "task") => "后台任务",
+                (_, _, "service") => "插件服务",
+                (_, _, "video") => "视频处理",
                 _ => "播放控制",
             };
             let origin = if item["bundled"] == true {
@@ -536,15 +528,17 @@ impl Extensions {
                     .any(|p| p["window"] == true && p["enabled"] == true)
             {
                 "启用后将替换当前分轨效果。原生插件可访问应用私有数据，确认信任并启用？"
+            } else if item["effect"].is_object() {
+                "此音效会处理播放音频，插件代码以应用权限运行。确认信任并启用？"
             } else if item["native"] == true {
-                "此插件含原生代码，可访问应用私有数据。确认信任来源并启用？"
+                "此插件含原生代码，可联网并访问应用私有数据。确认信任来源并启用？"
             } else {
-                "此插件可读取播放状态并控制播放器。确认信任来源并启用？"
+                "此插件可读取播放状态、控制播放器和联网。确认信任来源并启用？"
             };
             let mut prompt = prompt.to_owned();
             if let Some(model) = active.filter(|v| v["local"] != true) {
                 prompt = format!(
-                    "将从 Hugging Face 下载 {}（{:.1} MB），直连失败时使用 hf-mirror.com。{}",
+                    "将从插件指定的来源下载 {}（{:.1} MB）。{}",
                     s(&model["name"]),
                     model["size_bytes"].as_f64().unwrap_or(0.) / 1e6,
                     prompt
@@ -739,6 +733,15 @@ impl Extensions {
             model.to_owned()
         } else if item["video"] == true {
             s(&item["videoStatus"]).to_string()
+        } else if item["kind"] == "service" {
+            "插件服务已启用".into()
+        } else if item["effect"].is_object() {
+            if playing {
+                "正在处理播放音频"
+            } else {
+                "音效已启用，等待播放"
+            }
+            .into()
         } else if item["native"] == false {
             "控制器已启用".into()
         } else if item["kind"] == "task" {
@@ -750,6 +753,20 @@ impl Extensions {
         };
         ui.text(&state, x + 3., cy, w - 6., 13., false, p.muted, 1);
         cy += 30.;
+        let video = &item["stats"];
+        if item["enabled"] == true
+            && item["frameMode"] == "interpolate"
+            && video["frames"].as_u64().unwrap_or(0) > 0
+        {
+            let detail = format!(
+                "{} · 目标 {:.0} fps · 已插入 {} 帧 · 迟到 {} 帧",
+                s(&video["detail"]),
+                video["effectiveFps"].as_f64().unwrap_or(0.),
+                video["inserted"].as_u64().unwrap_or(0),
+                video["late"].as_u64().unwrap_or(0)
+            );
+            cy += ui.text(&detail, x + 3., cy, w - 6., 13., false, p.muted, 3) + 8.;
+        }
         if self.controller.0 == id {
             if let Some(e) = &self.controller.3 {
                 cy += ui.text(e, x + 3., cy, w - 6., 13., false, p.danger, 3) + 8.;
@@ -921,13 +938,69 @@ impl Extensions {
 
 fn default_controls(ui: &mut Ui<'_>, item: &Value, x: f32, y: f32, w: f32, ready: bool) -> f32 {
     let mut cy = y;
+    let presets = list(&item["presets"]);
+    if !presets.is_empty() {
+        let cols = if w > 460. { 4 } else { 3 };
+        let width = (w - 8. * (cols - 1) as f32) / cols as f32;
+        for (i, preset) in presets.iter().enumerate() {
+            let mut arg = target(item);
+            arg["values"] = preset["values"].clone();
+            let selected = preset["values"].as_object().is_some_and(|map| {
+                map.iter().all(|(key, value)| {
+                    list(&item["parameters"])
+                        .iter()
+                        .position(|p| p["id"] == *key)
+                        .is_some_and(|n| {
+                            (item["values"][n].as_f64().unwrap_or(-1.)
+                                - value.as_f64().unwrap_or(-2.))
+                            .abs()
+                                < 0.00001
+                        })
+                })
+            });
+            pill(
+                ui,
+                x + (i % cols) as f32 * (width + 8.),
+                cy + (i / cols) as f32 * 48.,
+                width,
+                s(&preset["label"]),
+                if ready {
+                    Action::Run("extension.setMany", arg)
+                } else {
+                    Action::None
+                },
+                selected,
+            );
+        }
+        cy += presets.len().div_ceil(cols) as f32 * 48. + 6.;
+    }
     for (index, param) in list(&item["parameters"]).iter().enumerate() {
         let f = item["values"][index]
             .as_f64()
             .unwrap_or_default()
             .clamp(0., 1.) as f32;
+        let lo = param["min"].as_f64().unwrap_or(0.);
+        let hi = param["max"].as_f64().unwrap_or(1.);
+        let step = param["step"].as_f64().unwrap_or(0.);
+        let display = if step == 1. && lo == 0. && hi == 1. {
+            if f >= 0.5 {
+                "开".to_owned()
+            } else {
+                "关".to_owned()
+            }
+        } else if param["min"].is_number() {
+            let val = crate::plugin_support::physical(param, f as f64);
+            let text = format!("{val:.2}");
+            format!(
+                "{}{}",
+                text.trim_end_matches('0').trim_end_matches('.'),
+                s(&param["unit"])
+            )
+        } else {
+            format!("{:.0}%", f * 100.)
+        };
         ui.text(
-            &format!("{}    {:.0}%", s(&param["label"]), f * 100.),
+            &format!("{}    {display}", s(&param["label"])),
             x + 3.,
             cy,
             w - 6.,
@@ -944,7 +1017,13 @@ fn default_controls(ui: &mut Ui<'_>, item: &Value, x: f32, y: f32, w: f32, ready
         arg["index"] = index.into();
         ui.slider(x + 10., cy + 16., rail, 44., move |next| {
             let mut payload = arg.clone();
-            payload["value"] = next.clamp(0., 1.).into();
+            let value = next.clamp(0., 1.) as f64;
+            payload["value"] = if hi > lo && step > 0. {
+                ((value * (hi - lo) / step).round() * step / (hi - lo)).clamp(0., 1.)
+            } else {
+                value
+            }
+            .into();
             Action::Run("extension.set", payload)
         });
         cy += 64.;
@@ -995,12 +1074,14 @@ fn routing(ui: &mut Ui<'_>, item: &Value, x: f32, y: f32, w: f32) -> f32 {
         2,
     ) + 10.;
     let tw = (w - 8.) / 2.;
-    let presets = [
-        ("原始分轨", "dry"),
-        ("人声空间", "room"),
-        ("人声升调", "pitch"),
-        ("伴奏增强", "music"),
-    ];
+    let presets = std::iter::once(("原始分轨", "dry"))
+        .chain(
+            list(&item["graphPresets"])
+                .iter()
+                .map(|p| (s(&p["label"]), s(&p["id"]))),
+        )
+        .collect::<Vec<_>>();
+    let rows = presets.len().div_ceil(2);
     for (i, (l, v)) in presets.into_iter().enumerate() {
         pill(
             ui,
@@ -1012,7 +1093,7 @@ fn routing(ui: &mut Ui<'_>, item: &Value, x: f32, y: f32, w: f32) -> f32 {
             l == active || (active.is_empty() && i == 0),
         );
     }
-    cy += 100.;
+    cy += 50. * rows as f32;
     let mut choices = vec![Button::new(
         "粘贴场景 JSON",
         Action::Input {

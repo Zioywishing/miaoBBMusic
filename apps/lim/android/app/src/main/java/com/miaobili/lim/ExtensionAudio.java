@@ -31,10 +31,9 @@ import java.util.function.Consumer;
  * arrives in time. Only the IPC worker and the reply handler touch shared PCM.
  */
 @TargetApi(27)
-final class ExtensionAudio implements AutoCloseable {
+final class ExtensionAudio implements AutoCloseable, MbxProcessor {
     private static final long OPEN_NS = TimeUnit.SECONDS.toNanos(5);
     private static final long STALL_NS = TimeUnit.MILLISECONDS.toNanos(500);
-    private static final long TASK_NS = TimeUnit.SECONDS.toNanos(60);
     private static final ScheduledThreadPoolExecutor TIMER = new ScheduledThreadPoolExecutor(
             1, r -> new Thread(r, "LIM audio watchdog"));
     static {
@@ -82,7 +81,6 @@ final class ExtensionAudio implements AutoCloseable {
     private final Object regionLock = new Object();
     private ByteBuffer mapping;
     private long stream, position; // Only accessed on Media3's thread.
-    private int consecutiveMisses;
     private volatile int rate, channels;
     private volatile long frames, changed, blocks, bypassed, resets, misses, lastUs, peakUs, peakLateUs;
     private final AtomicLong errors = new AtomicLong();
@@ -112,14 +110,11 @@ final class ExtensionAudio implements AutoCloseable {
     private final class Task {
         final long id;
         final AtomicBoolean replied = new AtomicBoolean();
-        final ScheduledFuture<?> timeout;
         final Consumer<String> done;
 
         Task(long id, Consumer<String> done) {
             this.id = id;
             this.done = done;
-            timeout = TIMER.schedule(() -> taskFailed(this, "插件后台任务超时", true),
-                    TASK_NS, TimeUnit.NANOSECONDS);
         }
     }
 
@@ -135,7 +130,7 @@ final class ExtensionAudio implements AutoCloseable {
 
     private static float[] normalized(float[] incoming) {
         if (incoming == null) return new float[0];
-        float[] copy = Arrays.copyOf(incoming, Math.min(incoming.length, Wire.MAX_PARAMETERS));
+        float[] copy = incoming.clone();
         for (int i = 0; i < copy.length; i++) {
             copy[i] = Float.isFinite(copy[i]) ? Math.max(0f, Math.min(1f, copy[i])) : 0f;
         }
@@ -210,7 +205,7 @@ final class ExtensionAudio implements AutoCloseable {
     }
 
     /** The next accepted block starts a fresh DSP stream, even at the same rate. */
-    void reset() {
+    @Override public void reset() {
         generation.incrementAndGet();
     }
 
@@ -348,7 +343,7 @@ final class ExtensionAudio implements AutoCloseable {
     }
 
     /** Process complete interleaved PCM16 frames without consuming the output buffer. */
-    boolean process(ByteBuffer pcm, int sampleRate, int channelCount, long deadline) {
+    @Override public boolean process(ByteBuffer pcm, int sampleRate, int channelCount, long deadline) {
         if (!pcm.hasRemaining() || closed.get() || windowMode) return false;
         if (sampleRate <= 0 || channelCount <= 0 || channelCount > Wire.MAX_CHANNELS) {
             fail("音频插件不支持当前音频格式");
@@ -399,11 +394,9 @@ final class ExtensionAudio implements AutoCloseable {
                 }
                 if (!answered) {
                     misses++;
-                    if (++consecutiveMisses >= 6) fail("插件持续超出处理时限，已恢复原音");
                     break;
                 }
                 if (!block.complete || closed.get() || generation.get() != epoch) break;
-                consecutiveMisses = 0;
                 int diff = 0;
                 for (int i = 0; i < block.bytes; i += 2) {
                     if (dry[i] != wet[i] || dry[i + 1] != wet[i + 1]) diff++;
@@ -442,7 +435,6 @@ final class ExtensionAudio implements AutoCloseable {
         }
         Task next = new Task(ticket.incrementAndGet(), Objects.requireNonNull(done));
         if (!task.compareAndSet(null, next)) {
-            next.timeout.cancel(false);
             EVENTS.execute(() -> done.accept(Wire.error("请先完成当前任务")));
             return;
         }
@@ -479,13 +471,11 @@ final class ExtensionAudio implements AutoCloseable {
 
     private void finish(Task current, String json) {
         if (!task.compareAndSet(current, null)) return;
-        current.timeout.cancel(false);
         current.done.accept(json);
     }
 
     private void taskFailed(Task current, String message, boolean cancel) {
         if (!task.compareAndSet(current, null)) return;
-        current.timeout.cancel(false);
         if (cancel && !closed.get()) {
             try {
                 control.execute(() -> {

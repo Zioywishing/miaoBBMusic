@@ -235,8 +235,8 @@ pub fn render(
     plugins: &[serde_json::Value],
     stage: [f32; 4],
     popup: &mut crate::app::popup::Popup,
-    #[cfg(target_os = "android")] extensions: &mut crate::extensions::Extensions,
-    #[cfg(target_os = "android")] dpr: f32,
+    extensions: &mut crate::extensions::Extensions,
+    dpr: f32,
 ) {
     let [sx, sy, sw, sh] = stage;
     if sw <= 0. || sh <= 0. {
@@ -358,7 +358,6 @@ pub fn render(
             y: start,
             w: inner,
         };
-        #[cfg(target_os = "android")]
         if section == "extension" {
             let id = extensions.drawer_id.clone();
             flow.y += extensions.detail(
@@ -373,7 +372,6 @@ pub fn render(
             return flow.y + bottom;
         } else if matches!(section, "plugins" | "audioScenes" | "scenes") {
             flow.y += extensions.catalog(flow.ui, inset, flow.y, inner, true, false);
-            flow.label("内置音效");
             flow.y += 4.;
         }
         if batch {
@@ -1733,50 +1731,6 @@ impl Drawer<'_> {
                 hit(ui, btn, Action::Run("player.pluginBypass", json!(n > 0)));
             });
             f.y += 10.4;
-        }
-        if self.plugins.is_empty() {
-            f.notice("还没有安装插件。");
-        }
-        for plugin in self.plugins {
-            let manifest = plugin.get("manifest").unwrap_or(plugin);
-            let id = s(&manifest["id"]);
-            let name = manifest["name"].as_str().unwrap_or(id);
-            let state = if plugin["enabled"] == false {
-                "已停用"
-            } else if crate::plugin_support::unavailable(id).is_some() {
-                "暂不支持"
-            } else if nodes.iter().any(|node| node["pluginId"] == id)
-                || nodes.is_empty() && (names.contains(&name) || plugin["active"] == true)
-            {
-                "使用中"
-            } else {
-                ""
-            };
-            f.row(53.6, |ui, b @ [x, y, w, h]| {
-                if !state.is_empty() {
-                    let r = [x + w - 90.8, y + (h - 21.1) / 2., 50.6, 21.1];
-                    ui.rect(r[0], r[1], r[2], r[3], 11., theme.soft);
-                    center(ui, r, state, (11.52, 400, theme.muted));
-                }
-                left(
-                    ui,
-                    [
-                        x + 13.8,
-                        y,
-                        w - if state.is_empty() { 54. } else { 115. },
-                        h,
-                    ],
-                    name,
-                    (14., 500, theme.ink),
-                );
-                chevron(ui, x + w - 29.8, y + h / 2., theme.muted);
-                hit(
-                    ui,
-                    b,
-                    Action::Go(Route::new("plugin", json!({"id":id,"mode":"playback"}))),
-                );
-            });
-            f.y += 4.8;
         }
         if n > 1 {
             let expanded = self.route["drawerPluginOrder"] == true;

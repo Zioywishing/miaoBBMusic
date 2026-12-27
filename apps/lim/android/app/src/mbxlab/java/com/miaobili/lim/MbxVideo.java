@@ -26,7 +26,7 @@ import java.util.concurrent.Executors;
  * buffers crossing IPC are 16x16 synthetic conformance samples on activation.
  */
 final class MbxVideo implements AutoCloseable {
-    static final String TOKEN = "com.miaobili.lim.video.v1";
+    static final String TOKEN = "com.miaobili.lim.video.v2";
     static final int APPLY = IBinder.FIRST_CALL_TRANSACTION;
     static final int RESULT = APPLY + 1;
     private static final int TIMEOUT_MS = 4000;

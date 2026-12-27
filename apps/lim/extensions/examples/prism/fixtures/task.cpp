@@ -25,6 +25,6 @@ int32_t task(void *p, const char *id, const float *, uint32_t, char *out,
         count, frames, sum / frames, std::sqrt(squares / frames));
     return n > 0 && uint32_t(n) < capacity ? MB_OK : MB_ERROR;
 }
-const MbPlugin api{1, sizeof(MbPlugin), create, destroy, nullptr, nullptr, nullptr, nullptr, task};
+const MbPlugin api{2, sizeof(MbPlugin), create, destroy, nullptr, nullptr, nullptr, nullptr, task};
 }
-extern "C" const MbPlugin *mb_plugin_v1() { return &api; }
+MBX_EXPORT_TABLE("mbx.audio", api)

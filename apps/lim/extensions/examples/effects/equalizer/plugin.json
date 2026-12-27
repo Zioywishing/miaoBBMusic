@@ -1,0 +1,285 @@
+{
+  "api": 2,
+  "id": "org.miaobb.equalizer",
+  "version": "2.0.0",
+  "author": "MiaoBili",
+  "name": "均衡器",
+  "description": "十段均衡、低音增强与立体声宽度。",
+  "requires": [
+    "audio.effect"
+  ],
+  "effect": {
+    "node": "eq",
+    "android": "mbx.effect.Processor"
+  },
+  "parameters": [
+    {
+      "id": "band0",
+      "label": "31 Hz",
+      "default": 0.5,
+      "min": -12,
+      "max": 12,
+      "step": 0.5,
+      "unit": " dB",
+      "slot": 0,
+      "source": "/bands/0"
+    },
+    {
+      "id": "band1",
+      "label": "62 Hz",
+      "default": 0.5,
+      "min": -12,
+      "max": 12,
+      "step": 0.5,
+      "unit": " dB",
+      "slot": 1,
+      "source": "/bands/1"
+    },
+    {
+      "id": "band2",
+      "label": "125 Hz",
+      "default": 0.5,
+      "min": -12,
+      "max": 12,
+      "step": 0.5,
+      "unit": " dB",
+      "slot": 2,
+      "source": "/bands/2"
+    },
+    {
+      "id": "band3",
+      "label": "250 Hz",
+      "default": 0.5,
+      "min": -12,
+      "max": 12,
+      "step": 0.5,
+      "unit": " dB",
+      "slot": 3,
+      "source": "/bands/3"
+    },
+    {
+      "id": "band4",
+      "label": "500 Hz",
+      "default": 0.5,
+      "min": -12,
+      "max": 12,
+      "step": 0.5,
+      "unit": " dB",
+      "slot": 4,
+      "source": "/bands/4"
+    },
+    {
+      "id": "band5",
+      "label": "1000 Hz",
+      "default": 0.5,
+      "min": -12,
+      "max": 12,
+      "step": 0.5,
+      "unit": " dB",
+      "slot": 5,
+      "source": "/bands/5"
+    },
+    {
+      "id": "band6",
+      "label": "2000 Hz",
+      "default": 0.5,
+      "min": -12,
+      "max": 12,
+      "step": 0.5,
+      "unit": " dB",
+      "slot": 6,
+      "source": "/bands/6"
+    },
+    {
+      "id": "band7",
+      "label": "4000 Hz",
+      "default": 0.5,
+      "min": -12,
+      "max": 12,
+      "step": 0.5,
+      "unit": " dB",
+      "slot": 7,
+      "source": "/bands/7"
+    },
+    {
+      "id": "band8",
+      "label": "8000 Hz",
+      "default": 0.5,
+      "min": -12,
+      "max": 12,
+      "step": 0.5,
+      "unit": " dB",
+      "slot": 8,
+      "source": "/bands/8"
+    },
+    {
+      "id": "band9",
+      "label": "16000 Hz",
+      "default": 0.5,
+      "min": -12,
+      "max": 12,
+      "step": 0.5,
+      "unit": " dB",
+      "slot": 9,
+      "source": "/bands/9"
+    },
+    {
+      "id": "bassBoost",
+      "label": "低音增强",
+      "default": 0.0,
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "unit": "%",
+      "slot": 10
+    },
+    {
+      "id": "stereoWidth",
+      "label": "立体声宽度",
+      "default": 0.5,
+      "min": 0,
+      "max": 200,
+      "step": 1,
+      "unit": "%",
+      "slot": 11
+    },
+    {
+      "id": "limiter",
+      "label": "限幅",
+      "default": 1.0,
+      "min": 0,
+      "max": 1,
+      "step": 1,
+      "unit": "",
+      "slot": 13
+    }
+  ],
+  "presets": [
+    {
+      "id": "flat",
+      "label": "平直",
+      "values": {
+        "band0": 0.5,
+        "band1": 0.5,
+        "band2": 0.5,
+        "band3": 0.5,
+        "band4": 0.5,
+        "band5": 0.5,
+        "band6": 0.5,
+        "band7": 0.5,
+        "band8": 0.5,
+        "band9": 0.5,
+        "bassBoost": 0.0,
+        "stereoWidth": 0.5
+      }
+    },
+    {
+      "id": "vocal",
+      "label": "人声",
+      "values": {
+        "band0": 0.41666667,
+        "band1": 0.4375,
+        "band2": 0.45833333,
+        "band3": 0.52083333,
+        "band4": 0.58333333,
+        "band5": 0.64583333,
+        "band6": 0.66666667,
+        "band7": 0.625,
+        "band8": 0.5625,
+        "band9": 0.52083333,
+        "bassBoost": 0.0,
+        "stereoWidth": 0.5
+      }
+    },
+    {
+      "id": "live",
+      "label": "现场",
+      "values": {
+        "band0": 0.60416667,
+        "band1": 0.58333333,
+        "band2": 0.54166667,
+        "band3": 0.5,
+        "band4": 0.47916667,
+        "band5": 0.52083333,
+        "band6": 0.58333333,
+        "band7": 0.625,
+        "band8": 0.64583333,
+        "band9": 0.60416667,
+        "bassBoost": 0.15,
+        "stereoWidth": 0.65
+      }
+    },
+    {
+      "id": "pop",
+      "label": "流行",
+      "values": {
+        "band0": 0.5625,
+        "band1": 0.60416667,
+        "band2": 0.58333333,
+        "band3": 0.52083333,
+        "band4": 0.47916667,
+        "band5": 0.52083333,
+        "band6": 0.58333333,
+        "band7": 0.625,
+        "band8": 0.60416667,
+        "band9": 0.5625,
+        "bassBoost": 0.15,
+        "stereoWidth": 0.55
+      }
+    },
+    {
+      "id": "rock",
+      "label": "摇滚",
+      "values": {
+        "band0": 0.64583333,
+        "band1": 0.625,
+        "band2": 0.5625,
+        "band3": 0.45833333,
+        "band4": 0.4375,
+        "band5": 0.52083333,
+        "band6": 0.60416667,
+        "band7": 0.64583333,
+        "band8": 0.64583333,
+        "band9": 0.60416667,
+        "bassBoost": 0.2,
+        "stereoWidth": 0.575
+      }
+    },
+    {
+      "id": "bass",
+      "label": "低音",
+      "values": {
+        "band0": 0.75,
+        "band1": 0.72916667,
+        "band2": 0.66666667,
+        "band3": 0.58333333,
+        "band4": 0.5,
+        "band5": 0.47916667,
+        "band6": 0.5,
+        "band7": 0.52083333,
+        "band8": 0.54166667,
+        "band9": 0.52083333,
+        "bassBoost": 0.55,
+        "stereoWidth": 0.5
+      }
+    },
+    {
+      "id": "edm",
+      "label": "电子",
+      "values": {
+        "band0": 0.70833333,
+        "band1": 0.6875,
+        "band2": 0.60416667,
+        "band3": 0.47916667,
+        "band4": 0.41666667,
+        "band5": 0.47916667,
+        "band6": 0.5625,
+        "band7": 0.64583333,
+        "band8": 0.6875,
+        "band9": 0.66666667,
+        "bassBoost": 0.4,
+        "stereoWidth": 0.625
+      }
+    }
+  ]
+}

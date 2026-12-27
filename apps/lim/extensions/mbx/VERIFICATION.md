@@ -1,4 +1,6 @@
-# MiaoBili 应用内插件与平板验收
+# MBX 1 历史记录 · MiaoBili 应用内插件与平板验收
+
+本文记录 0.1 系列。0.2.0 使用 [MBX 2](README.md)，默认安装包已移除算法和模型。
 
 2026-12-26　小米平板 M2105K81AC · Android 13 · ARM64 · Adreno OpenCL
 

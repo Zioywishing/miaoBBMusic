@@ -30,6 +30,7 @@ mod cli {
         fixture: bool,
         data_dir: Option<PathBuf>,
         screenshot: Option<PathBuf>,
+        mbx: Option<PathBuf>,
         route: Option<&'static str>,
         params: Option<Value>,
         size: Option<(i32, i32)>,
@@ -84,6 +85,7 @@ mod cli {
                 "--fixture" => opts.fixture = true,
                 "--data-dir" => opts.data_dir = Some(value()?.into()),
                 "--screenshot" => opts.screenshot = Some(value()?.into()),
+                "--import-mbx" => opts.mbx = Some(value()?.into()),
                 "--route" => opts.route = Some(route_name(&text()?)?),
                 "--params" => {
                     let params: Value =
@@ -182,7 +184,7 @@ mod cli {
     pub(super) fn run() -> Result<()> {
         let Some(opts) = parse(env::args_os().skip(1))? else {
             println!(
-                "miaobili-lim [--fixture] [--data-dir DIR] [--route NAME] [--params JSON]
+                "miaobili-lim [--fixture] [--data-dir DIR] [--import-mbx FILE] [--route NAME] [--params JSON]
              [--coarse] [--reduced-motion] [--dark]
              [--screenshot PATH [--size 1280x800] [--wait-ms N]]
 
@@ -197,6 +199,9 @@ Available routes include {ROUTES}."
             None => default_data_dir(opts.fixture)?,
         };
         let mut app = App::new(dir, opts.fixture)?;
+        if let Some(file) = opts.mbx.as_deref() {
+            app.import_mbx(file)?;
+        }
         app.set_coarse(opts.coarse);
         if opts.dark {
             app.force_dark();

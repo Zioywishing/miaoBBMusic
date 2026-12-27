@@ -1,0 +1,11 @@
+{
+  "api": 2,
+  "id": "dev.miaobili.interpolation",
+  "name": "视频插帧",
+  "version": "2.0.2",
+  "author": "MiaoBili",
+  "description": "在相邻画面之间合成新帧。自动选择高通运动估计或通用 GPU 块匹配，跟随屏幕刷新率和实际处理耗时调整。支持 SDR 点播，LIM 0.2.2 起也支持 SDR 直播。",
+  "native": {"abi": 2, "interfaces": ["video.frames"]},
+  "frames": {"mode": "interpolate", "targetFps": 120},
+  "requires": ["video.interpolate"]
+}

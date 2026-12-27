@@ -23,6 +23,6 @@
   "include": [
     "app/**/*.ts",
     "extensions/sdk/**/*.ts",
-    "extensions/examples/prism/**/*.ts"
+    "extensions/examples/**/*.ts"
   ]
 }

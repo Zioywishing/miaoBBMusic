@@ -36,10 +36,10 @@ public final class MbxVideoService extends Service {
                     target = HardwareBuffer.CREATOR.createFromParcel(data);
                 }
                 long remaining = deadlineNs - System.nanoTime();
-                if (remaining <= 0 || remaining > 5_000_000_000L || values == null || values.length > 16)
+                if (remaining <= 0 || remaining > 5_000_000_000L || values == null)
                     throw new IllegalArgumentException();
                 MbxApplication.Bundle plugin = ((MbxApplication) getApplication()).resolve(id, revision);
-                if (!"video-v1".equals(plugin.provider) || plugin.entry.defaults.length != values.length)
+                if (!"video.matrix".equals(plugin.provider) || plugin.entry.defaults.length != values.length)
                     throw new IllegalArgumentException();
                 System.loadLibrary("mbxvideo");
                 mode = evaluate(plugin.preload, values, source, target, deadlineNs, matrix);

@@ -21,17 +21,22 @@ fn queue_item(item: &Value) -> Value {
 impl App {
     pub(super) fn sync_controllers(&mut self) {
         self.controllers.set_device(self.extensions.device());
+        #[cfg(target_os = "android")]
         let wake = self.wake.handle();
         let changed = self.controllers.sync(
             &self.path,
             &self.extensions.inventory(),
             move || {
+                #[cfg(target_os = "android")]
                 wake.wake();
             },
             |target| {
                 // The Android manager has already read and checked this
                 // bundle. Read its in-memory script once per enabled revision.
+                #[cfg(target_os = "android")]
                 let reply = android::extension_command("controller", target)?;
+                #[cfg(not(target_os = "android"))]
+                let reply = self.desktop_plugins.command("controller", target)?;
                 reply["script"].as_str().map(str::to_owned).ok_or_else(|| {
                     reply["error"]
                         .as_str()
@@ -143,18 +148,6 @@ impl App {
         {
             return;
         }
-        if data["approveNetwork"].is_u64() {
-            let wake = self.wake.handle();
-            if let Err(error) =
-                self.controllers
-                    .approve_network(&data, self.runtime.handle(), move || {
-                        wake.wake();
-                    })
-            {
-                self.notify(error.to_string());
-            }
-            return;
-        }
         // A message may originate only from the mounted panel. Registered
         // menu actions are also available when that panel is closed.
         if data.get("message").is_some() {
@@ -242,29 +235,20 @@ impl App {
         // Only a declared parameter or task of this exact package can be
         // changed. No script-provided method name reaches the JNI bridge.
         match key {
-            "connect" | "get" if request.gesture => {
-                let name = label(s(&item["name"]));
-                match self.controllers.propose(request) {
-                    Ok((origin, data)) => {
-                        let purpose = if key == "connect" {
-                            "建立双向文字连接"
-                        } else {
-                            "读取文本"
-                        };
-                        let prompt = format!(
-                            "允许「{name}」连接 {origin} {purpose}？插件可能发送播放信息及你导入的文本。此次授权仅用于本次连接。"
-                        );
-                        self.dispatch(Action::Confirm(
-                            prompt,
-                            Box::new(Action::Run("extension.controller", data)),
-                        ));
-                        return "accepted";
-                    }
-                    Err(error) => {
-                        self.notify(error.to_string());
-                        return "invalid";
-                    }
-                }
+            "connect" | "get" => {
+                #[cfg(target_os = "android")]
+                let wake = self.wake.handle();
+                return match self.controllers.start_network(
+                    request,
+                    self.runtime.handle(),
+                    move || {
+                        #[cfg(target_os = "android")]
+                        wake.wake();
+                    },
+                ) {
+                    Ok(()) => "accepted",
+                    Err(_) => "invalid",
+                };
             }
             "send" | "close" => return self.controllers.socket_command(request),
             "open" | "save" if request.gesture => {
@@ -279,6 +263,28 @@ impl App {
                         "invalid"
                     }
                 };
+            }
+            "setMany" => {
+                let Some(patch) = value.as_object() else {
+                    return "invalid";
+                };
+                if patch.is_empty()
+                    || patch.iter().any(|(key, v)| {
+                        !v.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n))
+                            || !items(&item["parameters"])
+                                .iter()
+                                .any(|p| p["id"] == key.as_str())
+                    })
+                {
+                    return "invalid";
+                }
+                target["values"] = value.clone();
+                self.extension_request("setMany", &target);
+                return "accepted";
+            }
+            "resetParameters" => {
+                self.extension_request("resetParameters", &target);
+                return "accepted";
             }
             "set" => {
                 let Some(index) = items(&item["parameters"])

@@ -35,42 +35,67 @@ final class MbxStoreNative {
         if (api == null) {
             for (String path : integrity.hashes.keySet())
                 if (path.startsWith("native/")) throw new IOException("插件未声明原生代码");
-            provider = "controller-v1";
-            kind = "controller";
-            window = pcm = presets = false;
+            pcm=manifest.has("effect");
+            if(pcm && (!integrity.hashes.containsKey("assets/classes.dex") ||
+                    !manifest.getJSONObject("effect").getString("android").matches("[a-zA-Z_$][a-zA-Z0-9_$.]*")))
+                throw new IOException("缺少可用的 Android 音效模块");
+            provider = pcm ? "audio.effect" : "controller";
+            kind = pcm ? "effect" : "controller";
+            window = presets = false;
             preload = new String[0];
             return;
         }
-        if (!(api.opt("abi") instanceof Number abi) || abi.doubleValue() != 1)
-            throw new IOException("仅支持原生 ABI 1");
+        JSONArray interfaces = api.getJSONArray("interfaces");
+        Set<String> declared = new HashSet<>();
+        for (int i=0; i<interfaces.length(); i++) {
+            Object key = interfaces.get(i);
+            if (!(key instanceof String name) || !name.matches("[a-z][a-z0-9._-]*") || !declared.add(name))
+                throw new IOException("插件接口声明无效或重复");
+        }
+        if (declared.isEmpty()) throw new IOException("缺少插件接口");
+        if (!(api.opt("abi") instanceof Number abi) || abi.doubleValue() != 2)
+            throw new IOException("原生 ABI 与插件接口不匹配");
         if (!Arrays.asList(Build.SUPPORTED_ABIS).contains("arm64-v8a") || Build.VERSION.SDK_INT < 27)
             throw new IOException("此原生插件需要 ARM64 和 Android 8.1 或更高版本");
-        provider = api.getString("provider");
+        // A module can also expose private interfaces. Choose the built-in media
+        // adapter independently of any services registered by the controller.
+        String adapter = "service";
+        for (String key : new String[]{"video.frames","video.matrix","audio.ports","audio.window","audio.block","task"})
+            if (declared.contains(key)) { adapter = key; break; }
+        provider = adapter;
         boolean dual = false;
         switch (provider) {
-            case "stereo-stem-v1": kind = "stem"; break;
-            case "pcm-v1": kind = "pcm"; break;
-            case "ports-v1":
+            case "audio.window": kind = "stem"; break;
+            case "audio.block": kind = "pcm"; break;
+            case "audio.ports":
                 kind = "ports";
                 JSONObject formats = manifest.getJSONObject("formats");
                 JSONArray inputs = manifest.getJSONArray("inputs"), outputs = manifest.getJSONArray("outputs");
-                int mask = ports(inputs, formats, 1) & ports(outputs, formats, 2);
-                if (mask == 0) throw new IOException("音频端口采样率不匹配");
-                dual = outputs.length() == 2;
-                if (dual && (!"original".equals(inputs.getJSONObject(0).getString("id"))
-                        || !Arrays.asList("vocal", "backing").contains(outputs.getJSONObject(0).getString("id"))
-                        || !Arrays.asList("vocal", "backing").contains(outputs.getJSONObject(1).getString("id"))))
-                    throw new IOException("双输出端口需要 original、vocal 和 backing");
+                if ((ports(inputs,formats) & ports(outputs,formats))==0)
+                    throw new IOException("音频端口采样率不匹配");
+                JSONObject schedule=manifest.optJSONObject("schedule");
+                String mode=schedule==null ? "block" : schedule.optString("mode","block");
+                dual=mode.equals("window");
+                if (!dual && !mode.equals("block")) throw new IOException("音频处理方式无效");
+                for(int i=0;i<inputs.length();i++) {
+                    String source=inputs.getJSONObject(i).optString("source","stereo");
+                    if(!Arrays.asList("stereo","left","right","mid","side").contains(source))
+                        throw new IOException("无效的输入通道");
+                }
+                for(int i=0;i<outputs.length();i++){
+                    JSONObject out=outputs.getJSONObject(i);
+                    if(out.has("bus")) MbxStoreCapabilities.integer(out,"bus",0,dual?1:0);
+                }
                 break;
-            case "task-v1": kind = "task"; break;
-            case "video-v1": kind = "video"; break;
-            default: throw new IOException("不支持的原生插件接口");
+            case "task": kind = "task"; break;
+            case "video.frames":
+            case "video.matrix": kind = "video"; break;
+            default: kind = "service"; break;
         }
-        window = provider.equals("stereo-stem-v1") || dual;
-        pcm = provider.equals("pcm-v1") || (kind.equals("ports") && !dual);
+        window = provider.equals("audio.window") || dual;
+        pcm = provider.equals("audio.block") || (kind.equals("ports") && !dual);
         presets = api.optBoolean("mixPresets");
         JSONArray libs = api.has("preload") ? api.getJSONArray("preload") : new JSONArray();
-        if (libs.length() > 12) throw new IOException("动态依赖过多");
         preload = new String[libs.length() + 1];
         Set<String> loaded = new HashSet<>(SYSTEM);
         for (int i = 0; i < preload.length; i++) {
@@ -80,7 +105,7 @@ final class MbxStoreNative {
             if (!MbxStoreArchive.LIB.matcher(lib).matches() || loaded.contains(lib)
                     || !integrity.hashes.containsKey(file)) throw new IOException("原生依赖缺失或重名");
             Path path = root.resolve(file);
-            checkElf(path, loaded, plugin ? (kind.equals("video") ? "mb_video_v1" : "mb_plugin_v1") : null);
+            checkElf(path, loaded, plugin ? "mbx_query" : null);
             loaded.add(lib);
             preload[i] = path.toString();
             if (!plugin) dependencies.put(lib, integrity.hashes.get(file));
@@ -92,8 +117,8 @@ final class MbxStoreNative {
                 throw new IOException("存在未声明的动态库");
     }
 
-    private static int ports(JSONArray list, JSONObject formats, int max) throws Exception {
-        if (list.length() < 1 || list.length() > max) throw new IOException("不支持的音频端口数量");
+    private static int ports(JSONArray list, JSONObject formats) throws Exception {
+        if (list.length() < 1) throw new IOException("不支持的音频端口数量");
         Set<String> names = new HashSet<>();
         int common = 3;
         for (int i = 0; i < list.length(); i++) {

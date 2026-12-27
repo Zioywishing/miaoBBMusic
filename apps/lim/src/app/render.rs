@@ -69,10 +69,10 @@ fn screen(
     bottom: f32,
     error: Option<(&str, Action)>,
     playing: bool,
-    #[cfg(target_os = "android")] extensions: &mut crate::extensions::Extensions,
-    #[cfg(target_os = "android")] dpr: f32,
-    #[cfg(target_os = "android")] audible: bool,
-    #[cfg(target_os = "android")] attached: bool,
+    extensions: &mut crate::extensions::Extensions,
+    dpr: f32,
+    audible: bool,
+    attached: bool,
 ) -> Option<[f32; 4]> {
     let _scope = lim_ui_core::profile::scope("Body");
     let Layout { x, y, w, h, .. } = *layout;
@@ -112,7 +112,6 @@ fn screen(
                 "search" => crate::search_ui::render(ui, page, x, y, w),
                 "library" if ui.route.name == "me" => crate::me::render(ui, page, x, y, w),
                 "library" => crate::library_ui::render(ui, page, x, y, w),
-                #[cfg(target_os = "android")]
                 "settings"
                     if ui.route.name == "plugins"
                         || ui.route.name == "plugin" && ui.route.params["extension"] == true =>
@@ -417,7 +416,6 @@ fn stage_picture(
             c.draw_picture(pic, Some(&sk::Matrix::translate(at)), None);
         }
     }
-    #[cfg(target_os = "android")]
     for overlay in app.controllers.overlays(app.media.controller_epoch, pos) {
         let text = s(&overlay["text"]);
         let color = overlay["color"].as_u64().unwrap_or(0xffffffff) as u32;
@@ -602,6 +600,17 @@ impl App {
             None
         };
         let current = backing.unwrap_or(&self.screen);
+        if current.route.name == "settings" {
+            settings["installedMbx"] = Value::Array(
+                self.extensions
+                    .items()
+                    .iter()
+                    .map(
+                        |p| json!({"name":p["name"],"version":p["version"],"enabled":p["enabled"]}),
+                    )
+                    .collect(),
+            );
+        }
         let mut route = current.route.clone();
         let in_stage = self.stage_matches(current);
         let playing = self.media.playing();
@@ -627,11 +636,8 @@ impl App {
                 "activePluginCount":self.player.active_nodes().len(),
                 "reducedMotion":self.reduced}),
             );
-            #[cfg(target_os = "android")]
             if self.extensions.connected() {
-                data["activePluginCount"] = (self.player.active_nodes().len()
-                    + self.extensions.active_audio_count())
-                .into();
+                data["activePluginCount"] = (self.extensions.active_audio_count()).into();
                 data["externalEffect"] = true.into();
             }
             if let Some(author) = current.page.extra["detail"]["authorName"]
@@ -649,12 +655,13 @@ impl App {
                     .player
                     .active_nodes()
                     .iter()
-                    .map(|v| match s(&v["pluginId"]) {
-                        "org.miaobb.pitch" => "变调",
-                        "org.miaobb.equalizer" => "均衡器",
-                        "org.miaobb.reverb" => "混响",
-                        "org.miaobb.dynamics" => "动态处理",
-                        other => other,
+                    .map(|node| {
+                        self.extensions
+                            .items()
+                            .iter()
+                            .find(|i| i["id"] == node["pluginId"])
+                            .map(|i| s(&i["name"]))
+                            .unwrap_or_else(|| s(&node["pluginId"]))
                     })
                     .collect::<Vec<_>>();
                 merge(
@@ -823,11 +830,9 @@ impl App {
                 }
             } else if route.name == "plugin" {
                 let page = page.to_mut();
-                page.extra["pluginSettings"] = self.media.effects.clone();
                 page.extra["activeNodes"] = json!(self.player.active_nodes());
                 page.extra["hasSource"] = playing.into();
             }
-            #[cfg(target_os = "android")]
             if route.name == "settings" && page.extra["diagnostics"].is_object() {
                 // Do not put service state or the author's task results in diagnostics.
                 page.to_mut().extra["diagnostics"]["plugins"]=Value::Array(self.extensions.items().iter()
@@ -880,14 +885,10 @@ impl App {
                     bottom + mini_h + reserve + sb,
                     if drawer { None } else { error },
                     in_stage,
-                    #[cfg(target_os = "android")]
                     &mut self.extensions,
-                    #[cfg(target_os = "android")]
                     self.dpr,
-                    #[cfg(target_os = "android")]
-                    (playing && !self.player.status.paused && !self.player.status.ended),
-                    #[cfg(target_os = "android")]
-                    (playing && !self.player.status.ended),
+                    playing && !self.player.status.paused && !self.player.status.ended,
+                    playing && !self.player.status.ended,
                 )
             };
             if route.name == "search" {
@@ -1241,9 +1242,7 @@ impl App {
                             self.media.rect.unwrap_or([0., 0., w, h])
                         },
                         &mut self.popup,
-                        #[cfg(target_os = "android")]
                         &mut self.extensions,
-                        #[cfg(target_os = "android")]
                         self.dpr,
                     );
                 } else {

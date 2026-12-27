@@ -212,9 +212,6 @@ async fn detail(host: &Host, entry: &Value, check: bool) -> Result<Page> {
                 .push(Block::Text(format!("声明的权限  {}", caps.join("、"))));
         }
     }
-    if let Some(reason) = crate::plugin_support::unavailable(s(&manifest["id"])) {
-        p.blocks.push(Block::Text(reason.into()));
-    }
     Ok(p)
 }
 

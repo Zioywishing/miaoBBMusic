@@ -1,15 +1,15 @@
 #ifndef MIAOBILI_MBX_PLUGIN_H
 #define MIAOBILI_MBX_PLUGIN_H
-#include <stdint.h>
+#include "mbx.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Experimental v1. No JNI types, C++ ownership or pointers across processes.
+/* MBX 2 mbx.audio. No JNI types, C++ ownership or pointers across processes.
  * Borrowed buffers, paths and callbacks are valid only during the call.
  * All fallible calls return zero on success. Never propagate C++ exceptions.
- * One create/destroy pair per binding. For pcm-v1 the host serializes reset
+ * One create/destroy pair per binding. For audio.block the host serializes reset
  * and process. A task may inspect that same instance concurrently: synchronize
  * shared meters without blocking process. For window providers prepare,
  * window/ports and task are serialized. The host waits for calls to retire
@@ -38,18 +38,16 @@ typedef struct {
     int64_t pts_us;
 } MbWindow;
 
-/* Optional ports-v1 ABI. Audio is interleaved, native little-endian F32.
+/* Optional audio.ports ABI. Audio is interleaved, native little-endian F32.
  * The ID identifies the declared port, independent of its array position.
  * Inputs are immutable. Fill each requested output and set frames to its
  * valid length. Leave IDs, addresses, formats, capacities and PTS unchanged.
- * The current stereo window adapter requests original -> vocal + backing,
- * all at the same PTS, rate and frame count. No gain is applied by the author.
- * Short blocks use one declared input and one declared output with PCM16
- * conversion in host-owned scratch buffers. Inspect the requested arrays.
+ * Inputs can be stereo, dual-mono L/R, mid or side views. Each output
+ * is summed onto its declared destination, either the short-block stereo
+ * mix or one of the two long-window buses. Inspect the requested arrays.
  * Only MB_OK publishes samples. MB_SKIP intentionally leaves a dry interval.
- * MB_NOT_READY and a local MB_CANCELLED are transient for windows. After
- * three consecutive missed deadlines/unavailable windows, this stream plays
- * dry. MB_UNSUPPORTED or MB_ERROR stops window processing immediately.
+ * MB_NOT_READY and a local MB_CANCELLED are transient for windows. A later
+ * window may still succeed. MB_UNSUPPORTED or MB_ERROR stops processing.
  * Explicit host cancellation discards the call regardless of its return.
  */
 enum { MB_PCM_F32LE = 1 };
@@ -91,7 +89,7 @@ typedef struct MbPlugin {
     int32_t (*window)(void *, const MbWindow *, const MbCall *);
     int32_t (*task)(void *, const char *id, const float *params, uint32_t count,
                     char *json, uint32_t capacity, const MbCall *);
-    /* Optional tail. Set size to sizeof(MbPlugin). Older tables end at task.
+    /* Optional tail. Set size to sizeof(MbPlugin). A short MBX 2 table may end at task.
      * The C++ default keeps existing aggregate initializers warning-free. */
     int32_t (*ports)(void *, const MbPorts *, const MbCall *)
 #if defined(__cplusplus) && __cplusplus >= 201402L
@@ -107,8 +105,6 @@ typedef struct MbPlugin {
 #endif
         ;
 } MbPlugin;
-typedef const MbPlugin *(*MbEntry)(void);
-__attribute__((visibility("default"))) const MbPlugin *mb_plugin_v1(void);
 #ifdef __cplusplus
 }
 #endif

@@ -95,8 +95,6 @@ pub(super) enum Event {
     Portal(u64, crate::model::Result<Value>),
     Unread(u64, crate::model::Result<Value>),
     Suggested(u64, String, Value),
-    #[cfg(not(target_os = "android"))]
-    Plugins(Value),
 }
 fn library_route(name: &str) -> bool {
     matches!(
@@ -198,7 +196,6 @@ impl App {
                 self.screen.edit().extra["unread"] = self.inbox.counts.clone();
             }
         }
-        #[cfg(target_os = "android")]
         if self.load_extension_page(&route) {
             self.invalidate();
             return;
@@ -537,11 +534,6 @@ impl App {
             {
                 self.screen.route.params["_suggestions"] = v;
                 self.invalidate();
-            }
-            #[cfg(not(target_os = "android"))]
-            Event::Plugins(v) => {
-                self.media.plugins = v["items"].as_array().cloned().unwrap_or_default();
-                self.invalidate()
             }
             Event::Mutated(id, method, result) => {
                 let prev = self.mutation.take();
@@ -890,7 +882,6 @@ impl App {
         }
     }
     pub(super) fn back(&mut self) -> bool {
-        #[cfg(target_os = "android")]
         if matches!(&self.modal,Some(Modal::Drawer(t)) if t=="extension") {
             self.media_action("player.more", json!("plugins"));
             return true;
@@ -1137,7 +1128,6 @@ impl App {
             a @ Action::Play { .. } | a @ Action::Live { .. } => self.start_media(a),
             Action::Run(key, v) => match key {
                 _ if key.starts_with("watch.") => self.watch_action(key, v),
-                #[cfg(target_os = "android")]
                 _ if key.starts_with("extension.") => self.extension_action(key, v),
                 _ if key.starts_with("audioScenes.") => self.audio_scene(key, v),
                 "player.downloadBatch" => self.mutate(key, v),

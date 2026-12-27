@@ -39,14 +39,12 @@ pub(super) struct Media {
     pub boost: bool,
     pub brightness: f32,
     pub plugins: Vec<Value>,
-    pub effects: Value,
     pub timer: Option<Instant>,
     pub stop_at: Option<String>,
     pub bypassed: Vec<Value>,
     pub last_cue: String,
     pub moving_comments: bool,
     pub last_volume: f32,
-    pub save_after: Option<Instant>,
     pub surface: super::render::Stage,
     pub video_node: Option<lim_ui_core::NodeId>,
     pub frame: Option<sk::Image>,
@@ -54,12 +52,7 @@ pub(super) struct Media {
     pub poster: Option<sk::Image>,
 }
 impl Media {
-    pub fn new(path: &std::path::Path) -> Self {
-        let effects = std::fs::read(path.join("lim-audio.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .filter(Value::is_object)
-            .unwrap_or(json!({}));
+    pub fn new(_path: &std::path::Path) -> Self {
         Self {
             downloads: Value::Null,
             download_job: 0,
@@ -85,14 +78,12 @@ impl Media {
             boost: false,
             brightness: 1.,
             plugins: vec![],
-            effects,
             timer: None,
             stop_at: None,
             bypassed: vec![],
             last_cue: String::new(),
             moving_comments: false,
             last_volume: 1.,
-            save_after: None,
             surface: Default::default(),
             video_node: None,
             frame: None,
@@ -226,7 +217,6 @@ impl App {
         self.media.dormant_dismissed = false;
         self.media.scene_job = self.media.scene_job.wrapping_add(1);
         if !same || matches!(&a, Action::Live { .. }) {
-            #[cfg(target_os = "android")]
             self.finish_extension_update();
             self.media.controller_epoch = self.media.controller_epoch.wrapping_add(1);
         }
@@ -269,7 +259,6 @@ impl App {
         self.media.controller_epoch = self.media.controller_epoch.wrapping_add(1);
         self.media.scene_job = self.media.scene_job.wrapping_add(1);
         self.player.stop();
-        #[cfg(target_os = "android")]
         self.finish_extension_update();
         self.tracks.clear();
         let _ = self.queue.handle("queue.close", Value::Null, 0);
@@ -318,7 +307,6 @@ impl App {
             if let Some(ms) = self.queue.loop_seek(pos) {
                 self.player.seek(ms)
             } else if !ended && self.player.status.ended {
-                #[cfg(target_os = "android")]
                 self.finish_extension_update();
                 let until_queue = self.media.stop_at.as_deref() == Some("end-of-queue");
                 let end_queue = until_queue && {
@@ -442,48 +430,26 @@ impl App {
             }
             self.notify("定时播放已结束")
         }
-        if self.media.save_after.is_some_and(|t| now >= t) {
-            self.save_effects()
-        }
     }
-    pub(super) fn save_effects(&mut self) {
-        if self.media.save_after.take().is_none() {
-            return;
-        }
-        let tmp = self.path.join("lim-audio.tmp");
-        if let Err(e) = std::fs::write(&tmp, self.media.effects.to_string())
-            .and_then(|_| std::fs::rename(tmp, self.path.join("lim-audio.json")))
+    fn apply_effects(&mut self, nodes: Vec<Value>) -> crate::model::Result<()> {
+        let targets = crate::plugin_support::select(&nodes, self.extensions.items())?;
+        self.extension_request("effects", &json!({"items":targets}));
+        let applied =
+            crate::plugin_support::select(self.player.active_nodes(), self.extensions.items())?;
+        if applied.len() != targets.len()
+            || applied.iter().zip(&targets).any(|(a, t)| {
+                a["id"] != t["id"]
+                    || t["values"].as_object().is_none_or(|fields| {
+                        fields.iter().any(|(name, value)| {
+                            (a["values"][name].as_f64().unwrap_or(-1.)
+                                - value.as_f64().unwrap_or(-2.))
+                            .abs()
+                                > 0.00001
+                        })
+                    })
+            })
         {
-            self.notify(format!("未能保存音效：{e}"))
-        }
-    }
-    fn effect(&mut self, v: Value, remove: bool) -> crate::model::Result<()> {
-        let id = s(&v["pluginId"]);
-        if id.is_empty() {
-            return Err("缺少插件 ID".into());
-        }
-        let p = &mut self.screen.route.params;
-        if remove || p["mode"] == "playback" || p["playback"] == true {
-            let mut nodes = self.player.active_nodes().to_vec();
-            if let Some(i) = nodes.iter().position(|n| n["pluginId"] == id) {
-                if remove {
-                    nodes.remove(i);
-                } else {
-                    merge(&mut nodes[i], v.clone())
-                }
-            } else if !remove {
-                nodes.push(v.clone())
-            }
-            self.player.set_nodes(nodes)?;
-            self.media.bypassed.clear();
-        }
-        if !remove {
-            let cfg = &v["configuration"];
-            if cfg["preset"].is_string() && cfg["preset"] != "custom" {
-                p["effectBaseline"] = cfg["preset"].clone()
-            }
-            self.media.effects[id] = cfg.clone();
-            self.media.save_after = Some(Instant::now() + Duration::from_millis(300));
+            return Err("音效场景未能应用".into());
         }
         Ok(())
     }
@@ -568,12 +534,12 @@ impl App {
             "player.pluginBypass" => {
                 if v == true {
                     let nodes = self.player.active_nodes().to_vec();
-                    result = self.player.set_nodes(vec![]);
+                    result = self.apply_effects(vec![]);
                     if result.is_ok() {
                         self.media.bypassed = nodes
                     }
                 } else {
-                    result = self.player.set_nodes(self.media.bypassed.clone());
+                    result = self.apply_effects(self.media.bypassed.clone());
                     if result.is_ok() {
                         self.media.bypassed.clear()
                     }
@@ -587,7 +553,7 @@ impl App {
                 {
                     let entry = nodes.remove(a as usize);
                     nodes.insert(b as usize, entry);
-                    result = self.player.set_nodes(nodes.clone());
+                    result = self.apply_effects(nodes.clone());
                     if result.is_ok() && self.player.active_nodes() != nodes {
                         self.notify("已按插件的处理顺序要求排列。")
                     }
@@ -632,19 +598,8 @@ impl App {
                 if matches!(tab, "plugins" | "scenes" | "audioScenes") {
                     self.audio_scene("audioScenes.list", json!({}))
                 }
-                #[cfg(target_os = "android")]
                 if matches!(tab, "plugins" | "scenes" | "audioScenes" | "extension") {
-                    self.media.plugins = crate::plugin_support::builtins();
                     self.extensions_changed();
-                }
-                #[cfg(not(target_os = "android"))]
-                {
-                    let (tx, host) = (self.tx.clone(), self.host.clone());
-                    self.runtime.spawn(async move {
-                        if let Ok(v) = call(&host, "plugins.list", json!({})).await {
-                            let _ = tx.send(Event::Plugins(v));
-                        }
-                    });
                 }
             }
             "ui.enqueueAll" | "ui.playAll" | "ui.playChart" | "ui.queueAdd" => {
@@ -666,7 +621,6 @@ impl App {
                     self.notify("已加入播放队列")
                 }
             }
-            "ui.effect" | "ui.effectRemove" => result = self.effect(v, key == "ui.effectRemove"),
             _ if key.starts_with("queue.") => {
                 result = self.queue.handle(key, v, ms);
                 if key == "queue.insertNext" && result.is_ok() {
@@ -733,7 +687,7 @@ impl App {
                 self.notify("此场景没有可用的音效，已保留当前设置");
                 return;
             };
-            match self.player.set_nodes(nodes.clone()) {
+            match self.apply_effects(nodes.clone()) {
                 Ok(()) => {
                     self.media.bypassed.clear();
                     self.notify("已应用音效场景")
@@ -745,8 +699,10 @@ impl App {
         let (tx, host, id) = (self.tx.clone(), self.host.clone(), self.generation);
         self.media.scene_job = self.media.scene_job.wrapping_add(1);
         let job = self.media.scene_job;
+        let installed = self.extensions.items().to_vec();
         self.runtime.spawn(async move {
-            let result = crate::plugin_support::scene_action(&host, method, payload).await;
+            let result =
+                crate::plugin_support::scene_action(&host, &installed, method, payload).await;
             let _ = tx.send(Event::Scenes(id, job, method, result));
         });
     }

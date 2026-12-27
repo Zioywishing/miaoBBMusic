@@ -41,7 +41,7 @@ fn is_option(action: &Action) -> bool {
             (route.name == "favorites" && route.params.get("folderId").is_some())
                 || (route.name == "ranking" && route.params.get("weeklyNumber").is_some())
         }
-        Action::Run("settings.update" | "downloads.setQuota" | "ui.effect", _) => true,
+        Action::Run("settings.update" | "downloads.setQuota", _) => true,
         Action::Run("ui.params" | "ui.watch", v) => {
             v.get("localSort").is_some() || v.get("watchSection").is_some()
         }

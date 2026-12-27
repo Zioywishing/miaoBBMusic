@@ -1,0 +1,10 @@
+{
+  "api": 2,
+  "id": "dev.miaobili.meter",
+  "name": "检查信号分析服务",
+  "version": "2.0.0",
+  "author": "MiaoBili",
+  "description": "先启用信号分析服务。点击测量后，按钮会显示原生服务算出的测试信号峰值和当前播放时间。",
+  "main": "main.js",
+  "requires": ["services"]
+}

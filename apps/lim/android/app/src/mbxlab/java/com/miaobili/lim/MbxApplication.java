@@ -10,6 +10,7 @@ import com.miaobili.lim.MbxStore.Ref;
 import com.miaobili.lim.MbxStore.Slot;
 
 import org.json.JSONObject;
+import org.json.JSONArray;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -66,18 +67,31 @@ public final class MbxApplication extends Application implements ExtensionCatalo
                     throw new IOException("插件签名信息不匹配");
             }
             String panel = script(root, manifest, "panel", "panel.js");
-            controller = script(root, manifest, "main", "main.js");
+            String main = script(root, manifest, "main", "main.js");
+            JSONArray interfaces = manifest.has("native") ? manifest.getJSONObject("native").getJSONArray("interfaces") : new JSONArray();
+            boolean service = false;
+            for (int i=0;i<interfaces.length();i++) service |= "mbx.service".equals(interfaces.getString(i));
+            controller = service && main.isEmpty() ? "globalThis.__mbxActivate=()=>{}" : main;
             MbxStoreNative api = new MbxStoreNative(manifest, root, integrity);
-            if (api.preload.length == 0 && controller.isEmpty()) throw new IOException("缺少插件控制器或原生入口");
+            if (api.preload.length == 0 && controller.isEmpty() && !api.provider.equals("audio.effect")) throw new IOException("缺少插件控制器或原生入口");
             preload = api.preload;
             presets = api.presets;
             provider = api.provider;
             dependencies = api.dependencies;
             entry = new ExtensionCatalog.Entry(new ComponentName(app, MbxService.class),
                     id, ref.revision, version, manifest, panel);
+            MbxStoreCapabilities.check(manifest, entry.metadata, provider);
             entry.controller = controller;
+            if (provider.equals("audio.effect")) entry.metadata
+                    .put("effectFile",root.resolve("assets/classes.dex").toString())
+                    .put("effect",manifest.getJSONObject("effect"));
+            for (String key:new String[]{"presets","graphPresets"}) if (manifest.has(key))
+                entry.metadata.put(key,manifest.getJSONArray(key));
+            if (service) entry.metadata.put("nativeService",new JSONObject()
+                    .put("assets",root.resolve("assets").toString()).put("libraries",new JSONArray(preload)));
+            if (manifest.has("native")) entry.metadata.put("interfaces", manifest.getJSONObject("native").getJSONArray("interfaces"));
             entry.metadata.put("provider", provider).put("kind", api.kind)
-                    .put("mixPresets",presets).put("native", preload.length > 0).put("controller", !controller.isEmpty())
+                    .put("mixPresets",presets).put("native", preload.length > 0 || provider.equals("audio.effect")).put("controller", !controller.isEmpty())
                     .put("window", api.window).put("pcm", api.pcm).put("video", api.kind.equals("video"))
                     .put("signed", !ref.signer.isEmpty()).put("signer", ref.signer)
                     .put("sizeBytes", ref.size);
@@ -95,7 +109,7 @@ public final class MbxApplication extends Application implements ExtensionCatalo
 
         Bundle describe(Slot slot) throws Exception {
             boolean fromApk = slot.builtin != null && slot.builtin.revision.equals(entry.revision);
-            if (fromApk && manifest.has("models"))
+            if (manifest.has("models"))
                 MbxModels.describe(app, entry, manifest.getJSONArray("models"));
             entry.metadata.put("bundled", fromApk).put("hasBuiltin", slot.builtin != null)
                     .put("rollback", slot.active.revision.equals(entry.revision) && slot.fallback() != null);
@@ -245,12 +259,6 @@ public final class MbxApplication extends Application implements ExtensionCatalo
                 if (previous == null || previous.same(old.builtin) || !authorized(previous, c.ref, key))
                     previous = c.ref;
                 next = new Slot(old.active, previous, c.ref);
-            }
-            if (old != null && old.builtin != null && c.id.equals("dev.miaobili.separation")
-                    && old.builtin.revision.equals("f00b90f4065645a294b77d76bb752b6c58a0e1db3d9dfdabdaf508795a658b85")
-                    && c.bundle.manifest.has("models")) {
-                MbxModels.retainFast(this, c.id, db.folder(c.id).resolve(old.builtin.revision),
-                        c.bundle.manifest.getJSONArray("models").optJSONObject(0));
             }
             db.promote(c.id, c.ref, c.bundle.path, next);
         } finally { c.close(); }
@@ -437,9 +445,21 @@ public final class MbxApplication extends Application implements ExtensionCatalo
     private void debugInbox() throws Exception {
         if (checkedInbox || (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) == 0) return;
         checkedInbox = true;
-        Path receipt = getFilesDir().toPath().resolve("import.sha256");
+        debugImport("import");
+        try (java.nio.file.DirectoryStream<Path> files =
+                     Files.newDirectoryStream(getFilesDir().toPath(), "import-*.sha256")) {
+            for (Path receipt : files) {
+                String name = receipt.getFileName().toString();
+                if (name.matches("import-[0-9]+[.]sha256"))
+                    debugImport(name.substring(0, name.length() - 7));
+            }
+        }
+    }
+
+    private void debugImport(String base) throws Exception {
+        Path receipt = getFilesDir().toPath().resolve(base + ".sha256");
         if (!Files.exists(receipt)) return;
-        Path archive = getFilesDir().toPath().resolve("import.mbx");
+        Path archive = getFilesDir().toPath().resolve(base + ".mbx");
         Candidate c;
         try (InputStream in = Files.newInputStream(archive)) {
             c = unpack(in, MbxStoreArchive.text(receipt, 66).trim());
@@ -488,7 +508,7 @@ public final class MbxApplication extends Application implements ExtensionCatalo
             }
             result.complete = dependencyIndexReady = !Thread.currentThread().isInterrupted();
             result.entries.sort(Comparator.comparingInt(entry ->
-                    entry.id.equals("dev.miaobili.separation") ? 0 : entry.metadata.optBoolean("bundled") ? 1 : 2));
+                    entry.metadata.optBoolean("bundled") ? 0 : 1));
         } catch (Exception invalid) {
             Log.w("MBX.Store", "catalog unavailable");
             result.error = "无法读取内置插件或安装记录";

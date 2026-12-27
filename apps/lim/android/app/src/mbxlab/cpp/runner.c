@@ -11,20 +11,25 @@
 #include <time.h>
 
 #define JNI(name) Java_com_miaobili_lim_MbxService_##name
-#define MAX_LIBS 13
-#define MAX_PARAMS 16
+// More than fit in the 16 KiB metadata envelope. Keep PCM stack-only.
+#define MAX_PARAMS (16384/16)
 #define MAX_FRAMES 4096
-// Check each optional member independently. Old ABI 1 tables end before ports.
+// Check each optional member independently. Only requested functions must be present.
 #define HAS(api, member) ((api)->size >= offsetof(MbPlugin, member) + sizeof((api)->member) && (api)->member)
 // Keep these flags in sync with MbxService. A provider can also expose tasks.
 enum { PCM = 1, TASK = 2, WINDOW = 4, PORTS = 8 };
 
 typedef struct {
-    void *libs[MAX_LIBS];
+    void **libs;
+    int nlibs;
     const MbPlugin *api;
     void *state;
     int flags, rates;
-    char ids[3][129];
+    char (*ids)[129];
+    jint *routes; // input count, source channels, output buses
+    MbInput *inputs;
+    MbOutput *outputs;
+    uint32_t ni, no;
     float *scratch; // Preallocated only for a short-block float adapter.
 } Session;
 typedef struct {
@@ -66,14 +71,19 @@ static void report(Context *c) {
 
 static void dispose(Session *s) {
     if (s->state) s->api->destroy(s->state);
-    for (int i = MAX_LIBS - 1; i >= 0; --i)
+    for (int i = s->nlibs - 1; i >= 0; --i)
         if (s->libs[i]) dlclose(s->libs[i]);
+    free(s->libs);
+    free(s->routes);
+    free(s->inputs);
+    free(s->outputs);
+    free(s->ids);
     free(s->scratch);
     free(s);
 }
 
 static int supports(const MbPlugin *api, int flags) {
-    if (!api || api->abi != 1 || !HAS(api, create) || !HAS(api, destroy)) return 0;
+    if (!api || api->abi != 2 || !HAS(api, create) || !HAS(api, destroy)) return 0;
     if ((flags & TASK) && !HAS(api, task)) return 0;
     switch (flags & ~TASK) {
         case 0: return flags == TASK;
@@ -96,19 +106,35 @@ static int parameters(JNIEnv *env, jfloatArray values, float *out) {
 }
 
 JNIEXPORT jlong JNICALL JNI(open)(JNIEnv *env, jclass type, jobjectArray libs, jstring assets,
-                                   jstring cache, jstring model, jint flags, jobjectArray ids, jint rates,
+                                   jstring cache, jstring model, jint flags, jobjectArray ids, jintArray routes, jint rates,
                                    jobject signal) {
     (void)type;
     const jsize count = (*env)->GetArrayLength(env, libs);
     Context ctx;
     MbCall call = start(&ctx, env, signal);
-    if (!ctx.cancelled || count < 1 || count > MAX_LIBS) { fail(env, "Invalid arguments"); return 0; }
+    if (!ctx.cancelled || count < 1) { fail(env, "Invalid arguments"); return 0; }
     Session *s = calloc(1, sizeof *s);
     if (!s) { fail(env, "Memory"); return 0; }
+    s->libs = calloc(count, sizeof(*s->libs));
+    if (!s->libs) goto error;
+    s->nlibs = count;
     s->flags = flags;
     if (flags & PORTS) {
-        const int n = flags & WINDOW ? 3 : 2;
-        if (!ids || (*env)->GetArrayLength(env, ids) != n || !(rates & 3)) goto error;
+        const int n = ids ? (*env)->GetArrayLength(env, ids) : 0;
+        if (n < 2 || !routes || (*env)->GetArrayLength(env,routes) != n+1 || !(rates & 3)) goto error;
+        s->ids=calloc(n,sizeof(*s->ids));
+        s->routes=calloc(n+1,sizeof(jint));
+        if (!s->ids || !s->routes) goto error;
+        (*env)->GetIntArrayRegion(env,routes,0,n+1,s->routes);
+        if ((*env)->ExceptionCheck(env) || s->routes[0]<1 || s->routes[0]>=n) goto error;
+        s->ni=s->routes[0]; s->no=n-s->ni;
+        s->inputs=calloc(s->ni,sizeof(MbInput));
+        s->outputs=calloc(s->no,sizeof(MbOutput));
+        if (!s->inputs || !s->outputs) goto error;
+        for(int i=0;i<n;i++) {
+            int upper = i<s->routes[0] ? 4 : ((flags & WINDOW) ? 1 : 0);
+            if (s->routes[i+1]<0 || s->routes[i+1]>upper) goto error;
+        }
         s->rates = rates;
         for (int i = 0; i < n; ++i) {
             jstring id = (*env)->GetObjectArrayElement(env, ids, i);
@@ -118,10 +144,11 @@ JNIEXPORT jlong JNICALL JNI(open)(JNIEnv *env, jclass type, jobjectArray libs, j
             size_t len = strlen(name);
             if (len < sizeof s->ids[i]) memcpy(s->ids[i], name, len + 1);
             (*env)->ReleaseStringUTFChars(env, id, name);
+            (*env)->DeleteLocalRef(env,id);
             if (!len || len >= sizeof s->ids[i]) goto error;
         }
         if (flags & PCM) {
-            s->scratch = malloc(MAX_FRAMES * 4 * sizeof(float));
+            s->scratch = calloc((size_t)MAX_FRAMES * 2 * (2+s->ni+s->no),sizeof(float));
             if (!s->scratch) goto error;
         }
     }
@@ -136,10 +163,11 @@ JNIEXPORT jlong JNICALL JNI(open)(JNIEnv *env, jclass type, jobjectArray libs, j
             fail(env, why ? why : "dlopen");
         }
         (*env)->ReleaseStringUTFChars(env, name, path);
+        (*env)->DeleteLocalRef(env,name);
         if (!s->libs[i]) goto error;
     }
-    MbEntry entry = (MbEntry)dlsym(s->libs[count - 1], "mb_plugin_v1");
-    s->api = entry ? entry() : NULL;
+    MbxQuery entry = (MbxQuery)dlsym(s->libs[count - 1], "mbx_query");
+    s->api = entry ? entry("mbx.audio", 2, env) : NULL;
     const MbPlugin *api = s->api;
     if (!supports(api, flags)) goto error;
     s->state = api->create();
@@ -173,27 +201,41 @@ static int rate_allowed(Session *s, int hz) {
     return (hz == 44100 && (s->rates & 1)) || (hz == 48000 && (s->rates & 2));
 }
 
-// A window or block has precisely one read-only plane and one or two requested
-// planes. Validate lengths, formats and finite output before publishing anything.
+// Plugins see independent named planes. The playback adapter mixes the
+// published outputs to one stereo bus (block) or two stereo buses (window).
 static int ports(Session *s, const MbCall *call, uint64_t epoch, int64_t deadline,
                  const float *params, uint32_t count, float *samples,
                  uint32_t frames, uint32_t hz, int64_t pts) {
-    const uint32_t n = frames * 2, planes = (s->flags & WINDOW) ? 2 : 1;
-    const MbInput input = {s->ids[0], samples, MB_PCM_F32LE, 2, hz, frames, frames, pts};
-    MbOutput outputs[2];
-    memset(samples + n, 0, planes * n * sizeof(float));
-    for (uint32_t i = 0; i < planes; ++i)
-        outputs[i] = (MbOutput){s->ids[i + 1], samples + (i + 1) * n,
-                                MB_PCM_F32LE, 2, hz, frames, 0, pts};
-    const MbPorts request = {sizeof(MbPorts), epoch, deadline, params, count, &input, 1, outputs, planes};
-    int result = s->api->ports(s->state, &request, call);
-    if (result != MB_OK) return result;
-    for (uint32_t i = 0; i < planes; ++i) {
-        const MbOutput *out = outputs + i;
-        if (out->samples != samples + (i + 1) * n || out->id != s->ids[i + 1] ||
-            out->capacity_frames != frames || out->frames != frames || out->sample_rate != hz ||
-            out->channels != 2 || out->format != MB_PCM_F32LE || out->pts_us != pts) return MB_ERROR;
-        for (uint32_t j = 0; j < n; ++j) if (!isfinite(out->samples[j])) return MB_ERROR;
+    const size_t n=(size_t)frames*2, buses=(s->flags & WINDOW)?2:1;
+    float *in=samples+(1+buses)*n, *out=in+s->ni*n;
+    for (uint32_t i=0;i<s->ni;i++) {
+        float *plane=in+i*n;
+        int channel=s->routes[i+1];
+        if (channel==0) memcpy(plane,samples,n*sizeof(float));
+        else for (size_t j=0;j<n;j+=2) {
+            float l=samples[j],r=samples[j+1];
+            float mono=channel==1?l:channel==2?r:channel==3?(l+r)*.5f:(l-r)*.5f;
+            plane[j]=plane[j+1]=mono;
+        }
+        s->inputs[i]=(MbInput){s->ids[i],plane,MB_PCM_F32LE,2,hz,frames,frames,pts};
+    }
+    memset(out,0,s->no*n*sizeof(float));
+    for (uint32_t i=0;i<s->no;i++)
+        s->outputs[i]=(MbOutput){s->ids[s->ni+i],out+i*n,MB_PCM_F32LE,2,hz,frames,0,pts};
+    const MbPorts request={sizeof(MbPorts),epoch,deadline,params,count,s->inputs,s->ni,s->outputs,s->no};
+    int result=s->api->ports(s->state,&request,call);
+    if (result!=MB_OK) return result;
+    memset(samples+n,0,buses*n*sizeof(float));
+    for (uint32_t i=0;i<s->no;i++) {
+        const MbOutput *plane=s->outputs+i;
+        if (plane->samples!=out+i*n || plane->id!=s->ids[s->ni+i] ||
+            plane->capacity_frames!=frames || plane->frames!=frames || plane->sample_rate!=hz ||
+            plane->channels!=2 || plane->format!=MB_PCM_F32LE || plane->pts_us!=pts) return MB_ERROR;
+        float *bus=samples+(1+s->routes[1+s->ni+i])*n;
+        for (size_t j=0;j<n;j++) {
+            bus[j]+=plane->samples[j];
+            if (!isfinite(bus[j])) return MB_ERROR;
+        }
     }
     return MB_OK;
 }
@@ -257,7 +299,7 @@ JNIEXPORT jint JNICALL JNI(render)(JNIEnv *env, jclass type, jlong ptr, jfloatAr
         fail(env, "Window format"); return MB_ERROR;
     }
     // Copy into host-owned scratch memory. Do not pin the Java heap during inference.
-    float *tmp = calloc((size_t)(n + length), sizeof(float));
+    float *tmp = calloc((size_t)(n + length) + (size_t)n*(s->ni+s->no), sizeof(float));
     if (!tmp) { fail(env, "Memory"); return MB_ERROR; }
     (*env)->GetFloatArrayRegion(env, in, 0, n, tmp);
     int status = MB_ERROR;
@@ -272,7 +314,7 @@ JNIEXPORT jint JNICALL JNI(render)(JNIEnv *env, jclass type, jlong ptr, jfloatAr
         }
     }
     // A typed skip never publishes the untouched or partially written planes.
-    // Legacy window callbacks only distinguish zero/success from failure.
+    // Single-output window callbacks only distinguish zero/success from failure.
     if (cancelled(&ctx)) report(&ctx);
     else if (status == MB_OK) (*env)->SetFloatArrayRegion(env, out, 0, length, tmp + n);
     else if (!dual || status < MB_SKIP || status > MB_UNSUPPORTED) report(&ctx);

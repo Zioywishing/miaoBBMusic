@@ -59,8 +59,8 @@ def build_packages(root):
     extra.mkdir(parents=True)
 
     def build(out, plugin="lab.external", version="1", content="first", key=apple):
-        fields = [{"id": str(i), "label": f"按钮 {i}", "default": i / 16} for i in range(16)]
-        data = {"api": 1, "id": plugin, "version": version, "name": "离线测试", "main": "main.js",
+        fields = [{"id": str(i), "label": f"按钮 {i}", "default": i / 24} for i in range(24)]
+        data = {"api": 2, "id": plugin, "version": version, "name": "离线测试", "main": "main.js",
                 "parameters": fields, "tasks": fields}
         (src / "plugin.json").write_text(json.dumps(data))
         (src / "main.js").write_text(f"globalThis.__mbxActivate=()=>'{content}';")
@@ -107,6 +107,26 @@ def build_packages(root):
     assert json.loads(cli("sign", unsigned, root / "signed.mbx", "--key", apple))["signed"]
     assert (root / "signed.mbx").read_bytes() == old.read_bytes()
 
+    # A plugin author may release just one platform. No placeholder entry required.
+    fx = root / "effects"
+    (fx / "assets").mkdir(parents=True)
+    entry = fx / "plugin.json"
+    manifest = dict(api=2, id="lab.test.echo", version="1", name="Echo", effect=dict(node="echo"))
+    entry.write_text(json.dumps(manifest))
+    target = root / "echo.mbx"
+    rejects(cli, fx, target)
+    js = fx / "assets/filter.js"
+    js.write_text("params=>[]")
+    cli(fx, target)
+    cli("verify", target)
+    js.unlink()
+    manifest["effect"]["android"] = "test.Echo"
+    entry.write_text(json.dumps(manifest))
+    rejects(cli, fx, target)
+    (fx / "assets/classes.dex").write_bytes(b"dex\n035\0")
+    cli(fx, target)
+    cli("verify", target)
+
     def malformed(name, files):
         with warnings.catch_warnings(), zipfile.ZipFile(root / (name + ".mbx"), "w") as out:
             warnings.simplefilter("ignore", UserWarning)
@@ -121,13 +141,16 @@ def build_packages(root):
     malformed("stripped", [(k, v) for k, v in contents.items() if k != pack.PROOF])
     malformed("invalid-json", [("plugin.json", b'{"api":1,"api":1}')])
     development = pack.read_archive(unsigned)
+    legacy = json.loads(development["plugin.json"])
+    legacy["api"] = 1
+    malformed("legacy", [("plugin.json", json.dumps(legacy)), ("main.js", "x")])
     malformed("missing-script", [("plugin.json", development["plugin.json"])])
-    for label, abi, preloads in [("wrong-abi", 2, []), ("bad-elf", 1, []), ("missing-dep", 1, ["libdep.so"])]:
+    for label, abi, preloads in [("wrong-abi", 1, []), ("bad-elf", 2, []), ("missing-dep", 2, ["libdep.so"])]:
         data = json.loads(development["plugin.json"])
-        data["native"] = {"abi": abi, "provider": "pcm-v1", "preload": preloads}
+        data["native"] = {"abi": abi, "interfaces": ["audio.block"], "preload": preloads}
         malformed(label, [("plugin.json", json.dumps(data)), ("main.js", "x"),
                           (pack.LIBS + "libplugin.so", b"not an ELF")])
-    upgrades = LIM.parents[1] / "artifacts/lim-migration/mbx-next/upgrades"
+    upgrades = LIM.parents[1] / "artifacts/lim-migration/mbx-020/upgrades"
     for major in (1, 2, 3):
         source = upgrades / f"upgrade-{major}.0.0.mbx"
         if source.exists():
@@ -136,13 +159,13 @@ def build_packages(root):
             out = build(f"upgrade-{major}", "dev.miaobili.upgrade", f"{major}.0.0")
             if major == 3:
                 files = pack.read_archive(out)
-                files[pack.PROOF] = files[pack.PROOF].replace(b"V1", b"X1")
+                files[pack.PROOF] = files[pack.PROOF].replace(b"V2", b"X2")
                 pack.write(files, out)
     ndk = Path(os.environ.get("ANDROID_NDK_HOME", SDK / "ndk/28.2.13676358"))
     if ndk.is_dir() and (LIM / "extensions/examples/video/build-mbx.sh").is_file():
         subprocess.run([LIM / "extensions/examples/video/build-mbx.sh", root / "video.mbx",
                         "--key", apple], check=True, env={**os.environ, "ANDROID_NDK_HOME": str(ndk)})
-    real = LIM.parents[1] / "artifacts/lim-migration/mbx/separation.mbx"
+    real = LIM.parents[1] / "artifacts/lim-migration/mbx-020/packages/separation.mbx"
     if real.is_file():
         cli("verify", real)
         shutil.copyfile(real, root / "real.mbx")

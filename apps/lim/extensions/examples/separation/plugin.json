@@ -1,5 +1,5 @@
 {
-  "api": 1,
+  "api": 2,
   "name": "人声分离",
   "author": "MiaoBili Lab",
   "description": "用设备上的 Fast 模型分离人声和伴奏。可切换伴奏、原唱、只人声或手动混音。首次使用需要预热。需要支持长窗处理的播放器和 ARM64 OpenCL 驱动。",

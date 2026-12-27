@@ -21,9 +21,8 @@ import java.util.function.IntConsumer;
 
 import javax.net.ssl.HttpsURLConnection;
 
-/** User-requested downloads for the APK's model catalog. No playback or startup network path. */
+/** User-requested downloads for a plugin's versioned assets. No playback or startup network path. */
 final class MbxModels {
-    private static final String HF = "https://huggingface.co/";
 
     static Path directory(Context context, String plugin, JSONObject model) throws JSONException {
         return context.getNoBackupFilesDir().toPath().resolve("offline-models").resolve(plugin)
@@ -44,38 +43,17 @@ final class MbxModels {
         return null;
     }
 
-    // Limit this feature to the APK's trusted manifest. Never accept a URL or path from panel JS.
+    // Resource locations come from the installed manifest; never a panel-provided path.
     static void describe(Context context, ExtensionCatalog.Entry entry, JSONArray models) throws JSONException {
         for (int i = 0; i < models.length(); i++) {
             JSONObject model = models.getJSONObject(i);
             if (!model.getString("id").matches("[a-z0-9-]{1,64}") ||
                     !model.getString("sha256").matches("[0-9a-f]{64}") ||
-                    !model.getString("url").startsWith(HF)) throw new JSONException("模型配置无效");
+                    !model.getString("url").startsWith("https://") || model.getLong("size_bytes")<=0 ||
+                    (model.has("mirror") && !model.getString("mirror").startsWith("https://"))) throw new JSONException("模型配置无效");
             model.put("local", local(directory(context, entry.id, model)));
         }
         entry.metadata.put("models", models);
-    }
-
-    // 0.1.1 unpacked Fast with the built-in MBX. Copy before the old revision is retired.
-    // Android may deny hard links even inside this app's own storage.
-    static void retainFast(Context context, String plugin, Path previous, JSONObject fast) {
-        if (fast == null || !"uvr-karaoke-fast".equals(fast.optString("id"))) return;
-        try {
-            Path dir = directory(context, plugin, fast);
-            Path file = previous.resolve("assets/fast/kara.mnn");
-            if (!local(dir) && Files.isRegularFile(file)) {
-                Files.createDirectories(dir);
-                Path part = dir.resolve("upgrade.part");
-                try {
-                    Files.copy(file, part, StandardCopyOption.REPLACE_EXISTING);
-                    Files.move(part, dir.resolve("ready"), StandardCopyOption.ATOMIC_MOVE);
-                } finally {
-                    Files.deleteIfExists(part);
-                }
-            }
-        } catch (IOException | JSONException | UnsupportedOperationException ignored) {
-            // Optional upgrade optimization. New installs use the normal download.
-        }
     }
 
     static synchronized void install(Context context, Path dir, JSONObject model, Uri file,
@@ -96,8 +74,9 @@ final class MbxModels {
                     download(url, part, model, signal, progress);
                 } catch (IOException unavailable) {
                     signal.throwIfCanceled();
+                    if (!model.has("mirror")) throw unavailable;
                     progress.accept(0);
-                    download("https://hf-mirror.com/" + url.substring(HF.length()),
+                    download(model.getString("mirror"),
                             part, model, signal, progress);
                 }
             }

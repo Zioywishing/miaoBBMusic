@@ -37,6 +37,17 @@ export interface PanelState {
   readonly running: boolean;
   readonly task: Readonly<Record<string, unknown>>;
   readonly stats: {
+    readonly submitted?: number;
+    readonly completed?: number;
+    readonly inserted?: number;
+    readonly bypassed?: number;
+    readonly late?: number;
+    readonly presented?: number;
+    readonly lastUs?: number;
+    readonly width?: number;
+    readonly height?: number;
+    readonly targetFps?: number;
+    readonly epoch?: number;
     readonly frames: number;
     readonly changed: number;
     /** Decoded-window processors publish these counters per active source. */

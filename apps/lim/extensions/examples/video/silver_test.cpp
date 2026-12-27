@@ -6,8 +6,8 @@
 #include <limits>
 
 int main() {
-    const MbVideo *api = mb_video_v1();
-    assert(api && api->abi == 1 && api->size == sizeof(MbVideo) && api->matrix);
+    const MbVideo *api = static_cast<const MbVideo *>(mbx_query("video.matrix", 2, nullptr));
+    assert(api && api->abi == 2 && api->size == sizeof(MbVideo) && api->matrix);
     constexpr uint32_t w = 16, h = 16, in_stride = 19, out_stride = 23;
     std::array<uint8_t, in_stride * h * 4> src{};
     std::array<uint8_t, out_stride * h * 4> dst{};

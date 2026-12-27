@@ -22,9 +22,20 @@ bun install --frozen-lockfile
 | `fixtures` | `com.miaobili.lim.fixtures` | `fixtures/app-fixtures.apk`，调试签名 |
 | `release` | `com.miaobili.lim` | `release/app-release-unsigned.apk`，发布前需签名 |
 
-在平板上测量时使用 `LIM_OPTIMIZED=1 ./build-android.sh debug` 或 `LIM_OPTIMIZED=1 ./build-android.sh fixtures`。这两种构建使用优化后的 Rust 动态库和调试签名。正式发布需自行完成 release 签名。
+在平板上测量时使用 `LIM_OPTIMIZED=1 ./build-android.sh debug` 或 `LIM_OPTIMIZED=1 ./build-android.sh fixtures`。这两种构建使用优化后的 Rust 动态库和调试签名。调试包与正式包使用相同包名，但证书不同。保留设备原有的签名渠道以便原地升级。
 
 发布包使用 R8、资源精简和原生库无损压缩。安装时系统会提取原生库，安装后占用的降幅小于下载体积的降幅。直接调用 Gradle 时可以用 `-PlimCompressNative=false` 关闭压缩。设置 `-PlimVerifyRelease=true` 可让隔离的 fixtures 变体使用发布优化和不可调试的配置，仍保留测试签名及独立包名。
+
+## 正式签名
+
+在 `apps/lim` 下执行。发布脚本读取刚刚生成的 R8 未签名包与对应的 `mapping.txt`，使用项目的 PKCS12 签名，再核对包名、版本、证书和 16 KiB 对齐。缺少正式签名材料会直接报错。输出保存在仓库的 `artifacts/releases/lim/<版本>/`，含 APK、`SHA256SUMS` 和映射表。
+
+```sh
+./build-android.sh release
+./sign-release.sh
+```
+
+可用 `LIM_RELEASE_KEYSTORE` 和 `LIM_RELEASE_PASSWORD_FILE` 指定密钥库与密码文件的路径。密钥与密码文件均保存在仓库之外。`./sign-release.sh --verify 文件.apk` 可以独立复核成品，无需私钥。0.1.0 起正式证书为 `CN=MiaoBili LIM Release`，SHA-256 为 `33337527e4e68ff5ceba33807a3d0fe542b2d1b1bd5de51da785bb470eb79eef`。
 
 ## 离线测试
 
@@ -50,6 +61,12 @@ Activity 主线程负责 LIM 的帧调度、输入和 Media3 调用。默认由 
 
 ## 应用内插件
 
-直接从播放器「更多 → 音效与音频插件 → 人声分离」启用内置算法。第三方作者提供 `.mbx`，由「设置 → 音效与插件」从系统文件选择器导入。设备最低 Android 8.1。原生包与主程序共用 UID，应只启用可信代码。测试包、作者密钥和离线模型的构建说明见 [MBX](../extensions/mbx/README.md#构建)。
+LIM 0.2.2（versionCode 7）使用 [MBX 2](../extensions/mbx/README.md)。主程序默认仅带通用加载器、媒体适配和控制器。进入「设置 → 音效与插件」导入独立发行的 `interpolation.mbx`、`separation.mbx` 等，确认来源后启用。逐帧视频处理需 Android 10 或以上、ARM64 和可用的 GLES 3 与共享缓冲。
 
-构建脚本会检查插件包、生成 `libmbxrunner.so` 和 `libmbxvideo.so`，按变体放置内置文件。默认需要本地 MNN 及转换工具链，模型由用户启用时下载或手动导入。已有可信的成品可设置 `LIM_BUILTIN_MBX` 指向绝对路径，空包构建设置 `LIM_MBX_EMPTY=1`。更换大型内置资源后如增量打包保留空洞，可重新生成该变体的 APK。
+0.2.2 允许直播和点播使用相同的逐帧插件，修复插帧时暂停玻璃取错画面的问题。已启用插帧的设备升级后即可使用。[测试方法和实测数据](../../../docs/architecture/lim-mbx-2.md#022-直播与暂停玻璃)。
+
+0.2.1 修复了高帧率播放时插帧结果占满缓冲区的问题。解码帧交付超时后会重建输入并自动重试。使用视频插帧 2.0.0 或 2.0.1 的设备均可直接升级宿主，保留插件和配置。
+
+[五个音效](../extensions/examples/effects/README.md)分别安装。主链和分轨图按清单加载独立实例。导入后默认停用。
+
+仅构建宿主无需 MNN。开发测试可用 `LIM_BUILTIN_MBX` 指定要预装的包，或显式使用 `LIM_BUNDLE_SEPARATION=1` 构建含人声分离的版本。隔离实验包还可使用 `LIM_EXTRA_MBX_DIR`。插帧回归见[测试步骤](../extensions/examples/interpolation/README.md)。测试 Activity 仅在 mbxlab 中注册。

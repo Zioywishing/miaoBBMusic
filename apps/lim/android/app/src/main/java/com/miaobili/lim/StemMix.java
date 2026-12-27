@@ -79,6 +79,7 @@ final class StemMix {
         apply(available, pcm, start, rate, channels, floating, parameters, null);
     }
 
+    private final float[] mixResult=new float[2];
     private static float side(Window window, int at, int ch, int channels, float dry, float v) {
         if (window.offset == 0) return dry - v;
         at += window.offset;
@@ -129,15 +130,27 @@ final class StemMix {
                     music += (side(b,bi,ch,channels,dry,other) - music) * blend;
                     voice += (other - voice) * blend;
                 }
-                // Preserve bit-perfect bypass for the original single-estimate model.
-                float value;
-                if (graph != null) {
-                    value = dry + weight * (graph.sample(voice,music,ch,rate,vocal,backing)-dry);
-                } else if (a.offset != 0) {
-                    value = dry + weight * (vocal*voice + backing*music - dry);
-                } else {
-                    value = dry + weight * ((backing - 1f) * dry + (vocal - backing) * voice);
+                if(graph!=null) graph.input(ch,voice,music);
+                else mixResult[ch] = a.offset!=0 ? dry+weight*(vocal*voice+backing*music-dry)
+                        : dry+weight*((backing-1f)*dry+(vocal-backing)*voice);
+            }
+            if(graph!=null){
+                try {
+                    double[] result=graph.run(rate,channels>1,vocal,backing);
+                    for(int ch=0;ch<channels;ch++){
+                        int at=pcm.position()+i*stride+ch*width;
+                        float dry=floating?pcm.getFloat(at):pcm.getShort(at)/32768f;
+                        mixResult[ch]=(float)(dry+weight*(result[ch]-dry));
+                    }
+                } catch(RuntimeException | LinkageError error) {
+                    nextFrame=Long.MIN_VALUE;
+                    break;
                 }
+            }
+            for (int ch=0;ch<channels;ch++) {
+                int at=pcm.position()+i*stride+ch*width;
+                float dry=floating?pcm.getFloat(at):pcm.getShort(at)/32768f;
+                float value=mixResult[ch];
                 if (!Float.isFinite(value)) continue;
                 if (floating) {
                     float output = Math.max(-1f, Math.min(1f, value));

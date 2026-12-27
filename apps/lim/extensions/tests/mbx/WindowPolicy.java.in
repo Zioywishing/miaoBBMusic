@@ -22,7 +22,8 @@ final class StemDecoder implements AutoCloseable {
 }
 final class MbxGraph {
     void reset() {}
-    float sample(float v, float m, int channel, int rate, float voice, float backing) {
+    void input(int ch,float v,float m) {}
+    double[] run(int rate,boolean stereo,float voice,float backing) {
         throw new AssertionError("No graph in this test");
     }
 }
@@ -60,7 +61,7 @@ final class WindowPolicy {
         check("SSSSO", 5, 1, 4, 0); // Intentional skips never exhaust the budget.
         check("NNONNO", 6, 2, 4, 4);
         check("NNSNNO", 6, 1, 5, 4);
-        check("ONNNO", 4, 1, 3, 3);
+        check("ONNNNNO", 7, 2, 5, 5);
         check("OUO", 2, 1, 0, 1);
         check("OXO", 2, 1, 0, 1);
         StemMix mix = check("OSO", 3, 2, 1, 0).mix;
@@ -74,6 +75,6 @@ final class WindowPolicy {
         assert dry.getShort(4094) == 8192 && mix.processed == 0;
         mix.apply(mix.windows, dry, 12L * rate, rate, 2, false, gains);
         assert dry.getShort(4094) == 0 && mix.processed == 1024;
-        System.out.println("Window policy passed: dry gaps, recovery, three-miss limit, fatal output, counters");
+        System.out.println("Window policy passed: dry gaps, recovery, recovery after five unavailable windows, fatal output, counters");
     }
 }

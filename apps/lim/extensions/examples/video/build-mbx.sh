@@ -10,7 +10,7 @@ ndk=${ANDROID_NDK_HOME:-"${ANDROID_HOME:-$HOME/Android/Sdk}/ndk/28.2.13676358"}
 tools="$ndk/toolchains/llvm/prebuilt/${NDK_HOST_TAG:-linux-x86_64}/bin"
 work=$(mktemp -d "$(dirname -- "$dest")/video.XXXXXXXX")
 trap 'python3 -B -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$work"' EXIT
-arm="$work/native/arm64-v8a"
+arm="$work/native/android-arm64"
 mkdir -p "$arm"
 cp -- plugin.json "$work/plugin.json"
 "$tools/aarch64-linux-android27-clang++" -std=c++17 -O2 -fPIC -shared \
@@ -19,5 +19,5 @@ cp -- plugin.json "$work/plugin.json"
     -Wl,--no-undefined,-soname,libplugin.so,-z,max-page-size=16384 \
     -Wl,--version-script=video.map silver.cpp -landroid -lm -o "$arm/libplugin.so"
 "$tools/llvm-strip" --strip-unneeded "$arm/libplugin.so"
-test "$("$tools/llvm-nm" -D --defined-only --format=posix "$arm/libplugin.so" | cut -d' ' -f1)" = mb_video_v1
+test "$("$tools/llvm-nm" -D --defined-only --format=posix "$arm/libplugin.so" | cut -d' ' -f1)" = mbx_query
 READELF="$tools/llvm-readelf" python3 -B ../../mbx/pack.py "$work" "$dest" "$@"

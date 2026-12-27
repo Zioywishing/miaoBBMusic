@@ -1,0 +1,145 @@
+[
+  {
+    "id": "room",
+    "label": "人声空间",
+    "bus": 0,
+    "nodes": [
+      {
+        "instanceId": "split",
+        "pluginId": "$owner"
+      },
+      {
+        "instanceId": "reverb",
+        "pluginId": "org.miaobb.reverb",
+        "parameters": {
+          "wet": 0.3625
+        }
+      },
+      {
+        "instanceId": "mix",
+        "pluginId": "host.mixer"
+      }
+    ],
+    "edges": [
+      [
+        "source.audio",
+        "split.original"
+      ],
+      [
+        "split.vocal",
+        "reverb.in"
+      ],
+      [
+        "reverb.out",
+        "mix.voice"
+      ],
+      [
+        "split.backing",
+        "mix.music"
+      ],
+      [
+        "mix.out",
+        "output.audio"
+      ]
+    ]
+  },
+  {
+    "id": "pitch",
+    "label": "人声升调",
+    "bus": 0,
+    "nodes": [
+      {
+        "instanceId": "split",
+        "pluginId": "$owner"
+      },
+      {
+        "instanceId": "pitch",
+        "pluginId": "org.miaobb.pitch",
+        "parameters": {
+          "semitones": 0.5833333333333334
+        }
+      },
+      {
+        "instanceId": "reverb",
+        "pluginId": "org.miaobb.reverb",
+        "parameters": {
+          "wet": 0.3625
+        }
+      },
+      {
+        "instanceId": "mix",
+        "pluginId": "host.mixer"
+      }
+    ],
+    "edges": [
+      [
+        "source.audio",
+        "split.original"
+      ],
+      [
+        "split.vocal",
+        "pitch.in"
+      ],
+      [
+        "pitch.out",
+        "reverb.in"
+      ],
+      [
+        "reverb.out",
+        "mix.voice"
+      ],
+      [
+        "split.backing",
+        "mix.music"
+      ],
+      [
+        "mix.out",
+        "output.audio"
+      ]
+    ]
+  },
+  {
+    "id": "music",
+    "label": "伴奏增强",
+    "bus": 1,
+    "nodes": [
+      {
+        "instanceId": "split",
+        "pluginId": "$owner"
+      },
+      {
+        "instanceId": "equalizer",
+        "pluginId": "org.miaobb.equalizer",
+        "parameters": {
+          "bassBoost": 0.35
+        }
+      },
+      {
+        "instanceId": "mix",
+        "pluginId": "host.mixer"
+      }
+    ],
+    "edges": [
+      [
+        "source.audio",
+        "split.original"
+      ],
+      [
+        "split.backing",
+        "equalizer.in"
+      ],
+      [
+        "split.vocal",
+        "mix.voice"
+      ],
+      [
+        "equalizer.out",
+        "mix.music"
+      ],
+      [
+        "mix.out",
+        "output.audio"
+      ]
+    ]
+  }
+]

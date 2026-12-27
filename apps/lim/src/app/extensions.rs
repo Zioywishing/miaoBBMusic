@@ -8,7 +8,11 @@ impl App {
     }
 
     pub(super) fn extension_request(&mut self, method: &str, data: &Value) {
-        match android::extension_command(method, data) {
+        #[cfg(target_os = "android")]
+        let reply = android::extension_command(method, data);
+        #[cfg(not(target_os = "android"))]
+        let reply = self.desktop_plugins.command(method, data);
+        match reply {
             Ok(state) => {
                 if !state["items"].is_array() {
                     if method != "state" {
@@ -25,6 +29,14 @@ impl App {
                 let complete = state["scanned"] == true && state["complete"] == true;
                 let changed = self.extensions.update(state);
                 if complete && changed {
+                    self.player.sync_effects(self.extensions.items());
+                    self.media.plugins = self
+                        .extensions
+                        .items()
+                        .iter()
+                        .filter(|i| i["effect"].is_object())
+                        .cloned()
+                        .collect();
                     self.sync_controllers();
                 }
                 if changed
@@ -45,13 +57,9 @@ impl App {
         }
         self.screen.page = Page::default().into();
         self.screen.stale = false;
-        if route.name == "plugin" && route.params["extension"] != true {
-            if let Some(entry) = crate::plugin_support::builtins()
-                .into_iter()
-                .find(|entry| entry["manifest"]["id"] == route.params["id"])
-            {
-                self.screen.edit().extra = entry;
-            }
+        if route.name == "plugin" {
+            self.screen.route.params["extension"] = true.into();
+            self.extensions_changed();
         } else if route.name == "plugins" {
             self.extension_request("refresh", &json!({}));
         } else {
@@ -68,14 +76,21 @@ impl App {
                 .is_some_and(|(t, _)| t == "extension");
         let in_page =
             self.screen.route.name == "plugin" && self.screen.route.params["extension"] == true;
-        if !in_drawer && !in_page {
+        let visible = in_drawer || in_page;
+        if !visible {
             self.extensions.release();
-            return;
+            if !self.controllers.watches_stats() {
+                self.extensions.next_stats = None;
+                return;
+            }
         }
         let due = self.extensions.next_stats.is_none_or(|t| now >= t);
         if due && self.pointer.is_none() {
             self.extensions.next_stats = Some(now + Duration::from_millis(750));
             self.extensions_changed();
+        }
+        if !visible {
+            return;
         }
         let id = if in_drawer {
             self.extensions.drawer_id.clone()
@@ -95,7 +110,10 @@ impl App {
             self.invalidate();
         }
         if self.extensions.sync_panel(&id, |target| {
+            #[cfg(target_os = "android")]
             let reply = android::extension_command("panel", target)?;
+            #[cfg(not(target_os = "android"))]
+            let reply = self.desktop_plugins.command("panel", target)?;
             reply["script"].as_str().map(str::to_owned).ok_or_else(|| {
                 reply["error"]
                     .as_str()
@@ -164,8 +182,8 @@ impl App {
                 self.extensions.release();
                 self.invalidate();
             }
-            "enable" | "disable" | "set" | "run" | "cancel" | "modelSelect" | "modelRemove"
-            | "modelImport" | "modelCancel" => {
+            "enable" | "disable" | "set" | "setMany" | "resetParameters" | "run" | "cancel"
+            | "modelSelect" | "modelRemove" | "modelImport" | "modelCancel" => {
                 // UI hits from a stale, hidden or unloaded panel have no authority.
                 let id = s(&arg["id"]);
                 let shown = matches!(&self.modal,Some(Modal::Drawer(t)) if t=="extension" && self.extensions.drawer_id==id)
@@ -174,6 +192,14 @@ impl App {
                         && self.screen.route.params["id"] == id);
                 if !shown {
                     return;
+                }
+                #[cfg(target_os = "android")]
+                if method == "enable"
+                    && let Some(item) = self.extensions.items().iter().find(|i| i["id"] == id)
+                    && let Some(initial) =
+                        crate::plugin_support::previous_settings(&self.path, item)
+                {
+                    arg["initial"] = initial;
                 }
                 if method == "set" {
                     let Some(v) = arg["value"].as_f64().filter(|v| v.is_finite()) else {

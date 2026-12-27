@@ -1,6 +1,6 @@
 [package]
 name = "miaobili-lim"
-version = "0.1.0"
+version = "0.2.2"
 edition = "2024"
 publish = false
 
@@ -13,6 +13,7 @@ profiling = ["lim-ui-core/profiling"]
 fixtures = ["miaobb-native-host/test-fixtures"]
 
 [dependencies]
+mbx-runtime = { path = "mbx-runtime" }
 taffy = { version = "0.16", default-features = false, features = ["taffy_tree"] }
 lim-gestures = { path = "../../vendor/lim/plugins/portable/lim-gestures" }
 lim-input-router = { path = "../../vendor/lim/plugins/portable/lim-input-router" }
@@ -51,6 +52,8 @@ lim-input = { path = "../../vendor/lim/plugins/platform/lim-input" }
 jni = "0.21"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
+mbx-runtime = { path = "mbx-runtime", features = ["archive"] }
+tempfile = "3.27"
 winit = "0.30"
 softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
 arboard = { version = "3.6", default-features = false, features = ["wayland-data-control"] }
@@ -60,7 +63,6 @@ bytemuck = "1"
 [dev-dependencies]
 lim-text-input = { path = "../../vendor/lim/plugins/portable/lim-text-input" }
 lim-input = { path = "../../vendor/lim/plugins/platform/lim-input" }
-tempfile = "3"
 miaobb-native-host = { path = "../../native/host", features = ["test-fixtures"] }
 
 [profile.dev]

@@ -67,9 +67,10 @@ final class LimExtensions implements AutoCloseable {
                     .put("availableMiB",info.availMem >> 20).put("pressure",info.lowMemory)
                     .put("glesVersion",mgr.getDeviceConfigurationInfo().getGlEsVersion())
                     .put("hardwareBuffer",supported).put("pcm16",supported).put("windowF32",supported)
-                    .put("videoMatrix",supported).put("providers",supported ?
-                            new JSONArray().put("controller-v1").put("pcm-v1").put("ports-v1")
-                                    .put("stereo-stem-v1").put("task-v1").put("video-v1") : new JSONArray());
+                    .put("videoMatrix",supported).put("hostApi",MbxStoreCapabilities.API)
+                    .put("frameProcessing",MbxStoreCapabilities.frames())
+                    .put("providers",MbxStoreCapabilities.providers())
+                    .put("features",MbxStoreCapabilities.features());
             lastMemoryRead = android.os.SystemClock.elapsedRealtime();
         } catch (JSONException | RuntimeException unavailable) { /* Keep the last valid snapshot. */ }
     }
@@ -89,9 +90,21 @@ final class LimExtensions implements AutoCloseable {
         int modelProgress;
         boolean importing;
         Link link;
-        final boolean worker, stem, pcm, video;
+        final boolean worker, stem, pcm, video, frames;
         final String key;
-        final MbxRouting routing;
+        MbxRouting routing;
+        final boolean effect;
+        MbxEffect.Factory factory;
+        MbxEffect processor;
+
+        MbxEffect instance(float[] params) throws JSONException {
+            try {
+                if (factory==null) factory=new MbxEffect.Factory(entry);
+                return factory.open(params);
+            } catch (Exception | LinkageError e) {
+                throw new JSONException("无法加载音效 "+entry.id);
+            }
+        }
 
         Item(ExtensionCatalog.Entry entry) {
             this.entry = entry;
@@ -102,15 +115,16 @@ final class LimExtensions implements AutoCloseable {
                     selectedModel = models.optJSONObject(0).optString("id");
             }
             String provider = entry.metadata.optString("provider");
+            frames = MbxStoreCapabilities.FRAMES.equals(provider);
             video = entry.metadata.optBoolean("video");
-            worker = !video && entry.metadata.optBoolean("native", !provider.equals("controller-v1"));
+            effect = provider.equals("audio.effect");
+            worker = !effect && !video && !provider.equals("service") && entry.metadata.optBoolean("native", !provider.equals("controller"));
             stem = entry.metadata.optBoolean("window");
             pcm = entry.metadata.optBoolean("pcm");
-            routing = stem ? new MbxRouting(prefs,entry) : null;
             boolean pending = entry.metadata.optBoolean("rollback") &&
                     entry.revision.equals(prefs.getString("checking."+entry.id, ""));
             pendingController = pending && !entry.controller.isEmpty();
-            pendingNative = pending && (worker || video);
+            pendingNative = pending && (worker || video || effect);
             key = "values." + entry.grant();
             values = entry.defaults.clone();
             // Exact version for rollback, ID map for migrations. Never map by list position.
@@ -134,7 +148,7 @@ final class LimExtensions implements AutoCloseable {
             for (int i = 0; i < values.length; i++) data.put(paramId(i), values[i]);
             prefs.edit().putString(key, data.toString()).putString("last." + entry.id, data.toString()).apply();
         }
-        boolean connected() { return enabled && (video ? player.video.error().isEmpty() :
+        boolean connected() { return enabled && (frames ? player.frames.ready() : video ? player.video.error().isEmpty() :
                 !worker || link != null && link.audio != null); }
         void checked(boolean controller, boolean ok) {
             if (closed || !enabled || items.get(entry.id) != this ||
@@ -194,8 +208,10 @@ final class LimExtensions implements AutoCloseable {
         }
         void stop() {
             cancelModel();
-            if (video && enabled) player.video.set(null,null);
+            if (frames && enabled) player.frames.set(null,null);
+            else if (video && enabled) player.video.set(null,null);
             enabled = false;
+            processor=null;
             modelState = "";
             Link old = link;
             link = null;
@@ -204,6 +220,7 @@ final class LimExtensions implements AutoCloseable {
         void disable() {
             prefs.edit().remove("active." + entry.id).apply();
             stop();
+            if(effect)publish();
         }
         void enable(boolean user) {
             if (enabled || transfer != null || !store.current(entry)) return;
@@ -215,15 +232,29 @@ final class LimExtensions implements AutoCloseable {
                 return;
             }
             if (stem || video) for (Item other : items.values()) {
-                if (other != this && other.enabled && (stem && other.stem || video && other.video)) other.disable();
+                if (other != this && other.enabled && (stem && other.stem || video && other.video && frames == other.frames)) other.disable();
             }
+            if (routing != null) routing.connect();
             enabled = true;
             error = "";
-            if (worker) {
+            if (effect) {
+                try {
+                    processor=instance(values);
+                    publish();
+                    checked(false,true);
+                    if(!pendingController)
+                        prefs.edit().putString("active."+entry.id,entry.revision).apply();
+                } catch(JSONException e) {
+                    error=e.getMessage();
+                    checked(false,false);
+                    enabled=false;
+                }
+            } else if (worker) {
                 link = new Link(this, user);
                 link.bind();
             } else {
-                if (video) player.video.set(entry,values.clone());
+                if (frames) player.frames.set(entry,values);
+                else if (video) player.video.set(entry,values.clone());
                 if (!pendingNative && !pendingController)
                     prefs.edit().putString("active." + entry.id, entry.revision).apply();
             }
@@ -233,9 +264,17 @@ final class LimExtensions implements AutoCloseable {
     LimExtensions(MainActivity activity, LimPlayer player) {
         this.activity = activity;
         this.player = player;
+        player.frames.changed = () -> {
+            if (closed) return;
+            for (Item item:items.values()) if (item.enabled && item.frames && item.pendingNative) {
+                if (!player.frames.error().isEmpty()) item.checked(false,false);
+                else if (player.frames.ready()) item.checked(false,true);
+            }
+            activity.extensionsChanged();
+        };
         player.video.onChanged(() -> {
             if (closed) return;
-            for (Item item:items.values()) if (item.enabled && item.video && item.pendingNative) {
+            for (Item item:items.values()) if (item.enabled && item.video && !item.frames && item.pendingNative) {
                 if (!player.video.error().isEmpty()) item.checked(false,false);
                 else if (!player.video.status().isEmpty() && !player.video.status().startsWith("正在"))
                     item.checked(false,true);
@@ -243,7 +282,7 @@ final class LimExtensions implements AutoCloseable {
             activity.extensionsChanged();
         });
         store = (MbxApplication) activity.getApplicationContext();
-        prefs = activity.getSharedPreferences("mbx_session_v1", Context.MODE_PRIVATE);
+        prefs = activity.getSharedPreferences("mbx_session_v2", Context.MODE_PRIVATE);
         try {
             JSONArray ids = new JSONArray(prefs.getString("order", "[]"));
             for (int i = 0; i < ids.length(); i++) {
@@ -297,7 +336,14 @@ final class LimExtensions implements AutoCloseable {
         for (Item old : items.values()) if (next.get(old.entry.id) != old) old.stop();
         items.clear();
         items.putAll(next);
-        order.retainAll(items.keySet());
+        order.removeIf(id->!items.containsKey(id) || !items.get(id).pcm);
+        for(Item item:items.values()) if(item.stem) {
+            item.routing = new MbxRouting(prefs, item.entry, this::resolveEffect,
+                    id -> items.containsKey(id) ? items.get(id).entry.revision : null);
+            if (item.enabled) item.routing.connect();
+            if(item.link!=null && item.link.audio!=null)
+                item.link.audio.route(item.values,item.routing.graph);
+        }
         for (Item item : items.values()) {
             if (item.pcm && !order.contains(item.entry.id)) order.add(item.entry.id);
             if (item.entry.revision.equals(prefs.getString("active." + item.entry.id, ""))) item.enable(false);
@@ -308,15 +354,64 @@ final class LimExtensions implements AutoCloseable {
         activity.extensionsChanged();
     }
 
+    private MbxGraph.Effect resolveEffect(String id,JSONObject values) throws JSONException {
+        Item item=items.get(id);
+        if(item==null || !item.effect) throw new JSONException("场景未应用，请先安装 "+id);
+        return item.instance(values.length()==0?item.entry.defaults:item.entry.patch(item.entry.defaults,values));
+    }
+
+    // Build every requested instance before switching the audible chain. Existing
+    // non-effect modules retain their relative order and their worker sessions.
+    private String effects(JSONArray requested) throws JSONException {
+        if(loading || preview!=null || picking) return "插件清单正在更新";
+        LinkedHashMap<String,float[]> patches=new LinkedHashMap<>();
+        LinkedHashMap<String,MbxEffect> next=new LinkedHashMap<>();
+        for(int i=0;i<requested.length();i++) {
+            JSONObject spec=requested.getJSONObject(i);
+            String id=spec.getString("id");
+            Item item=items.get(id);
+            if(item==null || !item.effect || !item.entry.revision.equals(spec.getString("revision"))
+                    || !store.current(item.entry) || next.containsKey(id)) return STALE;
+            float[] params=item.entry.patch(item.entry.defaults,spec.getJSONObject("values"));
+            next.put(id,item.instance(params));
+            patches.put(id,params);
+        }
+        SharedPreferences.Editor edit=prefs.edit();
+        ArrayList<String> sequence=new ArrayList<>(next.keySet());
+        for(String id:order) {
+            Item item=items.get(id);
+            if(item==null || !item.effect)continue;
+            item.processor=next.get(id);
+            item.enabled=item.processor!=null;
+            item.error="";
+            if(item.enabled){
+                float[] params=patches.get(id);
+                System.arraycopy(params,0,item.values,0,params.length);
+                item.save();
+                edit.putString("active."+id,item.entry.revision);
+                item.pendingNative=false;
+                edit.remove("checking."+id);
+            }else{
+                sequence.add(id);
+                edit.remove("active."+id);
+            }
+        }
+        int idx=0;
+        for(int i=0;i<order.size();i++)if(items.get(order.get(i)).effect) order.set(i,sequence.get(idx++));
+        edit.putString("order",new JSONArray(order).toString()).apply();
+        publish();
+        return "";
+    }
+
     private void publish() {
         ExtensionAudio stem = null;
-        ArrayList<ExtensionAudio> pcm = new ArrayList<>();
+        ArrayList<MbxProcessor> pcm = new ArrayList<>();
         for (Item v : items.values()) if (v.stem && v.connected()) stem = v.link.audio;
         for (String id : order) {
             Item v = items.get(id);
-            if (v != null && v.pcm && v.connected()) pcm.add(v.link.audio);
+            if (v != null && v.pcm && v.connected()) pcm.add(v.effect?v.processor:v.link.audio);
         }
-        player.setExtensions(stem, pcm.toArray(new ExtensionAudio[0]));
+        player.setExtensions(stem, pcm.toArray(new MbxProcessor[0]));
     }
 
     boolean onActivityResult(int code, int result, Intent data) {
@@ -452,6 +547,7 @@ final class LimExtensions implements AutoCloseable {
             JSONObject args = ExtensionCatalog.object(payload, 65536);
             if (method.equals("import") || method.equals("install") || method.equals("discard"))
                 return state(install(method, args));
+            if(method.equals("effects"))return state(effects(args.getJSONArray("items")));
             Item item = items.get(args.optString("id"));
             if (item == null || !item.entry.revision.equals(args.optString("revision"))
                     || !store.current(item.entry)) return script ? fail(STALE) : state(STALE);
@@ -498,6 +594,11 @@ final class LimExtensions implements AutoCloseable {
         }
         if (method.equals("enable")) {
             if (loading || picking || preview != null) return "请先完成当前插件操作";
+            if (item.effect && args.has("initial") && !prefs.contains("last." + item.entry.id)) {
+                float[] initial = item.entry.patch(item.values, args.getJSONObject("initial"));
+                System.arraycopy(initial, 0, item.values, 0, initial.length);
+                item.save();
+            }
             item.enable(true);
             return item.enabled || item.transfer != null ? "" : item.error;
         }
@@ -507,14 +608,22 @@ final class LimExtensions implements AutoCloseable {
             item.checked(true, args.optBoolean("ok"));
             return "";
         }
-        if (method.equals("set")) {
-            if (!(args.opt("index") instanceof Number n) || n.doubleValue() != n.intValue()
-                    || n.intValue() < 0 || n.intValue() >= item.values.length) return "参数序号无效";
-            float value = ExtensionCatalog.normalized(args.opt("value"));
-            if (item.values[n.intValue()] == value) return "";
-            item.values[n.intValue()] = value;
+        if (method.equals("set") || method.equals("setMany") || method.equals("resetParameters")) {
+            float[] next;
+            if (method.equals("resetParameters")) next = item.entry.defaults;
+            else if (method.equals("setMany")) next = item.entry.patch(item.values, args.getJSONObject("values"));
+            else {
+                if (!(args.opt("index") instanceof Number n) || n.doubleValue() != n.intValue()
+                        || n.intValue() < 0 || n.intValue() >= item.values.length) return "参数序号无效";
+                next = item.values.clone();
+                next[n.intValue()] = ExtensionCatalog.normalized(args.opt("value"));
+            }
+            if (java.util.Arrays.equals(next, item.values)) return "";
+            System.arraycopy(next, 0, item.values, 0, next.length);
             item.save();
-            if (item.video) player.video.set(item.entry,item.values.clone());
+            if(item.processor!=null)item.processor.set(item.values);
+            if (item.frames) player.frames.set(item.entry,item.values);
+            else if (item.video) player.video.set(item.entry,item.values.clone());
             if (item.link != null && item.link.audio != null) item.link.audio.parameters(item.values);
             return "";
         }
@@ -559,7 +668,10 @@ final class LimExtensions implements AutoCloseable {
                 JSONObject stats = connected && item.worker ? item.link.stats(idle) : idle;
                 if (item.stem && item.enabled && !item.modelState.isEmpty() && !stats.has("windowState"))
                     stats.put("modelState",item.modelState);
-                if (item.video) item.entry.metadata.put("videoStatus",item.enabled ? player.video.status() : "");
+                if(item.processor!=null)item.processor.stats(stats);
+                if (item.frames && item.enabled) player.frames.stats(stats);
+                if (item.video) item.entry.metadata.put("videoStatus",!item.enabled ? "" :
+                        item.frames ? player.frames.status() : player.video.status());
                 if (item.routing != null) item.entry.metadata.put("graph", item.routing.state());
                 if (!item.selectedModel.isEmpty()) item.entry.metadata.put("selectedModel",item.selectedModel)
                         .put("modelProgress",item.transfer == null ? null : Integer.valueOf(item.modelProgress))
@@ -569,7 +681,7 @@ final class LimExtensions implements AutoCloseable {
                         .put("pendingController",item.pendingController)
                         .put("enabled",item.enabled).put("connected",connected)
                         .put("running",item.running).put("task",item.task)
-                        .put("stats",stats).put("error",item.video && item.enabled ? player.video.error() : item.error));
+                        .put("stats",stats).put("error",item.video && item.enabled ? (item.frames ? player.frames.error() : player.video.error()) : item.error));
             }
             JSONObject state = new JSONObject().put("items",all).put("loading",loading)
                     .put("scanned", scanned).put("complete",complete).put("unavailable",unavailable).put("mbx",true).put("device",device)

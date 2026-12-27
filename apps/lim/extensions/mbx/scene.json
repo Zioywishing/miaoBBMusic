@@ -7,15 +7,24 @@
     },
     {
       "instanceId": "pitch",
-      "pluginId": "host.pitch"
+      "pluginId": "org.miaobb.pitch",
+      "parameters": {
+        "semitones": 0.5833333333333334
+      }
     },
     {
       "instanceId": "room",
-      "pluginId": "host.reverb"
+      "pluginId": "org.miaobb.reverb",
+      "parameters": {
+        "wet": 0.3625
+      }
     },
     {
       "instanceId": "eq",
-      "pluginId": "host.equalizer"
+      "pluginId": "org.miaobb.equalizer",
+      "parameters": {
+        "bassBoost": 0.35
+      }
     },
     {
       "instanceId": "mix",

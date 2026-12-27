@@ -26,9 +26,9 @@ import zipfile
 
 LIMIT = 256 << 20
 PROOF = "META-INF/MBX.SIG"
-LIBS = "native/arm64-v8a/"
+LIBS = "native/android-arm64/"
 LIB = re.compile(r"lib[a-zA-Z0-9_+.-]+\.so")
-PROVIDERS = {"stereo-stem-v1", "pcm-v1", "ports-v1", "task-v1", "video-v1"}
+DESKTOP = re.compile(r"native/(linux|windows)-(x86_64|arm64)/([a-zA-Z0-9_.+-]+)")
 SYSTEM = set("""libandroid.so libc.so libdl.so liblog.so libm.so libstdc++.so libz.so
     libEGL.so libGLESv1_CM.so libGLESv2.so libGLESv3.so libOpenSLES.so libOpenMAXAL.so
     libaaudio.so libcamera2ndk.so libjnigraphics.so libmediandk.so libnativewindow.so
@@ -61,7 +61,7 @@ def digest(path):
 
 
 def contents(files):
-    index = ["MBX-PAYLOAD-V1\n"]
+    index = ["MBX-PAYLOAD-V2\n"]
     for name, data in sorted(files.items()):
         if name != PROOF:
             index.append(f"{sha(data)} {len(data)} {name}\n")
@@ -75,9 +75,9 @@ def validate_name(name, directory=False):
     require(len(parts) <= 32 and all(p not in ("", ".", "..") and len(p) <= 255 for p in parts),
             f"invalid path {name!r}")
     if directory:
-        allowed = name in {"native/", LIBS, "META-INF/"} or name.startswith("assets/")
+        allowed = re.fullmatch(r"native/(linux|windows)-(x86_64|arm64)/", name) or name in {"native/", LIBS, "META-INF/"} or name.startswith("assets/")
     else:
-        allowed = (name in MAX_SIZE or name.startswith("assets/") or
+        allowed = (DESKTOP.fullmatch(name) or name in MAX_SIZE or name.startswith("assets/") or
                    name.startswith(LIBS) and LIB.fullmatch(name[len(LIBS):]))
     require(allowed, f"unsupported runtime file {name!r}")
 
@@ -144,9 +144,9 @@ def check_elf(name, data, loaded, symbol=None):
 
 def check_ports(manifest):
     masks = []
-    for key, maximum in [("inputs", 1), ("outputs", 2)]:
+    for key in ("inputs", "outputs"):
         ports = manifest[key]
-        require(isinstance(ports, list) and 1 <= len(ports) <= maximum, f"invalid {key}")
+        require(isinstance(ports, list) and len(ports) >= 1, f"invalid {key}")
         ids = set()
         for port in ports:
             name = port["id"]
@@ -158,9 +158,12 @@ def check_ports(manifest):
                     "expected interleaved F32LE stereo ports")
             masks.append(set(fmt["rates"]))
     require(set.intersection({44100, 48000}, *masks), "ports have no common 44.1/48 kHz rate")
-    if len(manifest["outputs"]) == 2:
-        require(manifest["inputs"][0]["id"] == "original" and ids == {"vocal", "backing"},
-                "window providers need original -> vocal and backing")
+    for port in manifest["inputs"]:
+        require(port.get("source","stereo") in ("stereo","left","right","mid","side"), "invalid input source")
+    mode = manifest.get("schedule", {}).get("mode", "block")
+    require(mode in ("block","window"), "invalid schedule")
+    for port in manifest["outputs"]:
+        require(port.get("bus",0) in ([0,1] if mode=="window" else [0]), "invalid output bus")
 
 
 def validate(files):
@@ -170,7 +173,33 @@ def validate(files):
         validate_name(path)
         require(len(payload) <= MAX_SIZE.get(path, LIMIT), f"{path} exceeds size limit")
     manifest = parse_manifest(files["plugin.json"])
-    require(type(manifest["api"]) in (int, float) and manifest["api"] == 1, "api must be 1")
+    require(type(manifest["api"]) is int and manifest["api"] == 2, "MBX 2 required, rebuild this plugin")
+    native = manifest.get("native", {})
+    require(isinstance(native, dict), "expected native object")
+    interfaces = native.get("interfaces", [])
+    require(isinstance(interfaces, list) and all(isinstance(i, str) and
+            re.fullmatch("[a-z][a-z0-9._-]*", i) for i in interfaces)
+            and len(interfaces) == len(set(interfaces)), "invalid or duplicate interfaces")
+    frames = "video.frames" in interfaces
+    seen = set()
+    for key in ("requires", "optional"):
+        names = manifest.get(key, [])
+        require(isinstance(names, list) and len(names) <= 32, f"invalid {key}")
+        for name in names:
+            require(isinstance(name, str) and re.fullmatch("[a-z][a-z0-9.-]{0,63}", name)
+                    and name not in seen, f"invalid or duplicate capability {name!r}")
+            seen.add(name)
+    require(frames == ("frames" in manifest), "frames requires video.frames and vice versa")
+    if frames:
+        config = manifest["frames"]
+        mode = config["mode"]
+        require(mode in ("filter", "temporal", "interpolate"), "invalid frame mode")
+        if mode == "interpolate":
+            fps = config["targetFps"]
+            require(type(fps) in (int, float) and 1 <= fps <= 65535 and fps == int(fps)
+                    and len(config) == 2, "invalid targetFps")
+        else:
+            require(len(config) == 1, "unexpected video field")
     require(re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}", manifest["id"]), "invalid plugin id")
     require(re.fullmatch("[a-zA-Z0-9._+-]{1,64}", manifest["version"]), "invalid plugin version")
     text(manifest["name"], 80)
@@ -178,7 +207,7 @@ def validate(files):
     text(manifest.get("description", ""), 512, True)
     for field in ("parameters", "tasks"):
         fields = manifest.get(field, [])
-        require(isinstance(fields, list) and len(fields) <= 16, f"expected up to 16 {field}")
+        require(isinstance(fields, list), f"invalid {field}")
         ids = set()
         for entry in fields:
             key = entry["id"]
@@ -196,16 +225,46 @@ def validate(files):
             code = files[name].decode("utf8")
             require(code.strip() and "\0" not in code, f"invalid script {name}")
     provided = {key[len(LIBS):] for key in files if key.startswith(LIBS)}
+    desktops = {name.rsplit("/", 1)[0] for name in files if DESKTOP.fullmatch(name)}
+    effect = manifest.get("effect")
+    if effect is not None:
+        require(isinstance(effect, dict) and isinstance(effect.get("node"), str)
+                and re.fullmatch("[A-Za-z][a-zA-Z0-9._-]*", effect["node"]), "invalid effect node")
+        android = effect.get("android")
+        desktop = files.get("assets/filter.js")
+        require(android is not None or desktop, "no audio effect entry")
+        if android is not None:
+            require(isinstance(android, str) and re.fullmatch("[a-zA-Z_$][a-zA-Z0-9_$.]*", android)
+                    and files.get("assets/classes.dex", b"").startswith(b"dex\n"),
+                    "invalid Android audio effect")
+        if desktop is not None:
+            require(desktop.decode("utf8").strip() and b"\0" not in desktop, "invalid desktop audio effect")
     if "native" not in manifest:
-        require("main.js" in files and not provided, "expected main.js or a declared native entry")
+        require(("main.js" in files or effect is not None) and not provided and not desktops, "expected main.js or a declared native entry")
         return manifest
-    native = manifest["native"]
-    require(type(native["abi"]) in (int, float) and native["abi"] == 1 and
-            native["provider"] in PROVIDERS, "unsupported native ABI or provider")
-    if native["provider"] == "ports-v1":
+    require(native.get("abi") == 2 and interfaces, "native ABI 2 and interfaces required")
+    require(provided or desktops, "no native module")
+    for folder in desktops:
+        platform = folder.split("/")[1]
+        windows = platform.startswith("windows-")
+        library = "plugin.dll" if windows else "libplugin.so"
+        binary = files.get(folder + "/" + library, b"")
+        if windows:
+            offset = int.from_bytes(binary[60:64], "little")
+            machine = 0xaa64 if platform.endswith("arm64") else 0x8664
+            require(binary[:2] == b"MZ" and binary[offset:offset+6] == b"PE\0\0" + machine.to_bytes(2,"little"),
+                    f"invalid {platform} module")
+        else:
+            machine = 183 if platform.endswith("arm64") else 62
+            require(binary[:6] == b"\x7fELF\x02\x01" and binary[16:20] == b"\x03\x00" + machine.to_bytes(2,"little"),
+                    f"invalid {platform} module")
+        require(b"mbx_query\0" in binary, "missing mbx_query")
+    if not provided:
+        return manifest
+    if "audio.ports" in interfaces:
         check_ports(manifest)
     preloads = native.get("preload", [])
-    require(isinstance(preloads, list) and len(preloads) <= 12, "too many native libraries")
+    require(isinstance(preloads, list), "invalid preload list")
     libs = preloads + ["libplugin.so"]
     require(len(set(libs)) == len(libs) and provided == set(libs) and not provided.intersection(SYSTEM),
             "missing, duplicate or undeclared native library")
@@ -213,7 +272,7 @@ def validate(files):
     for lib in libs:
         symbol = None
         if lib == "libplugin.so":
-            symbol = "mb_video_v1" if native["provider"] == "video-v1" else "mb_plugin_v1"
+            symbol = "mbx_query"
         check_elf(lib, files[LIBS + lib], loaded, symbol)
         loaded.add(lib)
     return manifest
@@ -314,7 +373,7 @@ def sign(files, key):
     manifest["signing"] = {"algorithm": "SHA256withRSA", "keySha256": fingerprint}
     files["plugin.json"] = encode_manifest(manifest)
     signature = run(["openssl", "dgst", "-sha256", "-sign", key], contents(files))
-    files[PROOF] = (b"MBX-RSA-SHA256-V1\n" + base64.b64encode(pub) + b"\n"
+    files[PROOF] = (b"MBX-RSA-SHA256-V2\n" + base64.b64encode(pub) + b"\n"
                     + base64.b64encode(signature) + b"\n")
 
 
@@ -323,7 +382,7 @@ def verify(files, manifest, expected=None):
         require(not expected and "signing" not in manifest, "missing author signature")
         return ""
     fields = files[PROOF].split(b"\n")
-    require(len(fields) == 4 and not fields[-1] and fields[0] == b"MBX-RSA-SHA256-V1", "bad proof")
+    require(len(fields) == 4 and not fields[-1] and fields[0] == b"MBX-RSA-SHA256-V2", "bad proof")
     public = base64.b64decode(fields[1], validate=True)
     signature = base64.b64decode(fields[2], validate=True)
     fingerprint = check_public(public)

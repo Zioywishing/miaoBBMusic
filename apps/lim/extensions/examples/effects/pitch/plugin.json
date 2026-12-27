@@ -1,0 +1,123 @@
+{
+  "api": 2,
+  "id": "org.miaobb.pitch",
+  "version": "2.0.0",
+  "author": "MiaoBili",
+  "name": "移调",
+  "description": "单独调整音高和音分，可开启响度补偿。",
+  "requires": [
+    "audio.effect"
+  ],
+  "effect": {
+    "node": "pitch",
+    "android": "mbx.effect.Processor"
+  },
+  "parameters": [
+    {
+      "id": "semitones",
+      "label": "半音",
+      "default": 0.5,
+      "min": -12,
+      "max": 12,
+      "step": 1,
+      "unit": " st",
+      "slot": 0
+    },
+    {
+      "id": "cents",
+      "label": "音分",
+      "default": 0.5,
+      "min": -50,
+      "max": 50,
+      "step": 5,
+      "unit": " ct",
+      "slot": 1
+    },
+    {
+      "id": "leveling",
+      "label": "响度补偿",
+      "default": 0.0,
+      "min": 0,
+      "max": 1,
+      "step": 1,
+      "unit": "",
+      "slot": 2
+    },
+    {
+      "id": "targetLufs",
+      "label": "目标响度",
+      "default": 0.5,
+      "min": -20,
+      "max": -12,
+      "step": 1,
+      "unit": " LUFS",
+      "slot": 3
+    },
+    {
+      "id": "limiter",
+      "label": "限幅",
+      "default": 1.0,
+      "min": 0,
+      "max": 1,
+      "step": 1,
+      "unit": "",
+      "slot": 5
+    }
+  ],
+  "presets": [
+    {
+      "id": "down",
+      "label": "降 2 半音",
+      "values": {
+        "semitones": 0.41666667,
+        "cents": 0.5
+      }
+    },
+    {
+      "id": "natural",
+      "label": "原调",
+      "values": {
+        "semitones": 0.5,
+        "cents": 0.5
+      }
+    },
+    {
+      "id": "up",
+      "label": "升 2 半音",
+      "values": {
+        "semitones": 0.58333333,
+        "cents": 0.5
+      }
+    },
+    {
+      "id": "soft",
+      "label": "轻柔",
+      "values": {
+        "semitones": 0.5,
+        "cents": 0.5,
+        "leveling": 1.0,
+        "targetLufs": 0.0
+      }
+    },
+    {
+      "id": "normal",
+      "label": "标准",
+      "values": {
+        "semitones": 0.5,
+        "cents": 0.5,
+        "leveling": 1.0,
+        "targetLufs": 0.5
+      }
+    },
+    {
+      "id": "loud",
+      "label": "响亮",
+      "values": {
+        "semitones": 0.5,
+        "cents": 0.5,
+        "leveling": 1.0,
+        "targetLufs": 1.0
+      }
+    }
+  ]
+}

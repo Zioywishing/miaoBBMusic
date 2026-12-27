@@ -1,0 +1,11 @@
+{
+  "api": 2,
+  "id": "dev.miaobili.metrics",
+  "name": "信号分析服务",
+  "version": "2.0.0",
+  "author": "MiaoBili",
+  "description": "提供原生采样峰值与均方根计算，以及由控制器定义的时间格式服务。",
+  "main": "main.js",
+  "requires": ["services","mbx.service"],
+  "native": {"abi": 2, "interfaces": ["mbx.service"]}
+}

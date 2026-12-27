@@ -70,7 +70,7 @@ int32_t frame(AHardwareBuffer *in, AHardwareBuffer *out, const float *m, int64_t
 #else
 constexpr auto frame = nullptr;
 #endif
-const MbVideo api{1, sizeof(MbVideo), matrix, frame};
+const MbVideo api{2, sizeof(MbVideo), matrix, frame};
 } // namespace
 
-extern "C" const MbVideo *mb_video_v1() { return &api; }
+MBX_EXPORT_TABLE("video.matrix", api)

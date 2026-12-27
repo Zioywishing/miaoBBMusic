@@ -9,11 +9,12 @@
 #include <cstdint>
 #include <ctime>
 #include <dlfcn.h>
+#include <vector>
 #include <jni.h>
 
 namespace {
 constexpr unsigned EDGE = 16;
-constexpr int MAX_LIBS = 13, MAX_PARAMS = 16;
+
 
 int64_t now() {
     timespec timestamp{};
@@ -30,14 +31,15 @@ bool valid(const float *m) {
 }
 
 struct Handles {
-    void *libs[MAX_LIBS]{};
+    std::vector<void*> libs;
     ~Handles() {
-        for (int i = MAX_LIBS - 1; i >= 0; --i) if (libs[i]) dlclose(libs[i]);
+        for (int i = int(libs.size()) - 1; i >= 0; --i) if (libs[i]) dlclose(libs[i]);
     }
 
     const MbVideo *open(JNIEnv *env, jobjectArray paths) {
         int count = paths ? env->GetArrayLength(paths) : 0;
-        if (count <= 0 || count > MAX_LIBS) return nullptr;
+        if (count <= 0) return nullptr;
+        libs.resize(count);
         for (int i = 0; i < count; ++i) {
             auto str = static_cast<jstring>(env->GetObjectArrayElement(paths, i));
             if (!str) return nullptr;
@@ -48,8 +50,8 @@ struct Handles {
             env->DeleteLocalRef(str);
             if (!libs[i]) return nullptr;
         }
-        auto entry = reinterpret_cast<MbVideoEntry>(dlsym(libs[count - 1], "mb_video_v1"));
-        return entry ? entry() : nullptr;
+        auto entry = reinterpret_cast<MbxQuery>(dlsym(libs[count - 1], "mbx_query"));
+        return entry ? static_cast<const MbVideo *>(entry("video.matrix",2,env)) : nullptr;
     }
 };
 
@@ -132,14 +134,14 @@ Java_com_miaobili_lim_MbxVideoService_evaluate(
         jobject output, jlong deadline, jfloatArray destination) {
     if (!values || !destination || env->GetArrayLength(destination) != 20 || now() >= deadline) return -1;
     int count = env->GetArrayLength(values);
-    if (count > MAX_PARAMS) return -1;
-    float params[MAX_PARAMS]{}, rgba[20]{};
+    std::vector<float> storage(count);
+    float *params=storage.data(), rgba[20]{};
     if (count) env->GetFloatArrayRegion(values, 0, count, params);
     if (env->ExceptionCheck()) return -1;
     for (int i = 0; i < count; ++i) if (!(params[i] >= 0 && params[i] <= 1)) return -1;
     Handles handles;
     const MbVideo *api = handles.open(env, libs);
-    if (!api || api->abi != 1 || api->size < offsetof(MbVideo, frame) || !api->matrix ||
+    if (!api || api->abi != 2 || api->size < offsetof(MbVideo, frame) || !api->matrix ||
         now() >= deadline || api->matrix(params, count, rgba) != 0 || !valid(rgba)) return -1;
     int status = 0;
     if (input && output && api->size >= sizeof(MbVideo) && api->frame) {

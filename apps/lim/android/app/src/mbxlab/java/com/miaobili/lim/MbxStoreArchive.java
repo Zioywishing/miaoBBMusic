@@ -25,11 +25,11 @@ import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
-/** MBX v1 wire format, also implemented by extensions/mbx/pack.py. No plugin code runs here. */
+/** MBX 2 wire format, also implemented by extensions/mbx/pack.py. No plugin code runs here. */
 final class MbxStoreArchive {
     static final long LIMIT = 256L << 20;
     static final String PROOF = "META-INF/MBX.SIG";
-    static final String LIBS = "native/arm64-v8a/";
+    static final String LIBS = "native/android-arm64/";
     static final Pattern LIB = Pattern.compile("lib[a-zA-Z0-9_+.-]+\\.so");
     private static final Pattern NAME = Pattern.compile("[a-zA-Z0-9._+/-]{1,384}");
     private static final int MAX_FILES = 1024;
@@ -104,6 +104,7 @@ final class MbxStoreArchive {
         for (String part : parts)
             if (part.equals("..") || part.equals(".") || part.length() > 255)
                 throw new IOException("安装包路径无效");
+        if (name.matches("native/(linux|windows)-(x86_64|arm64)/" + (dir ? "" : "[a-zA-Z0-9_.+-]+"))) return;
         if (dir) {
             if (name.equals("native/") || name.equals(LIBS) || name.equals("META-INF/")
                     || name.startsWith("assets/")) return;
@@ -203,7 +204,7 @@ final class MbxStoreArchive {
                 sizes.put(name, size);
             }
         }
-        StringBuilder inventory = new StringBuilder("MBX-PAYLOAD-V1\n");
+        StringBuilder inventory = new StringBuilder("MBX-PAYLOAD-V2\n");
         for (Map.Entry<String, String> e : hashes.entrySet())
             inventory.append(e.getValue()).append(' ').append(sizes.get(e.getKey())).append(' ')
                     .append(e.getKey()).append('\n');
@@ -215,7 +216,7 @@ final class MbxStoreArchive {
     private static String validateProof(String proof, byte[] bytes) throws IOException {
         try {
             String[] fields = proof.split("\n", -1);
-            if (fields.length != 4 || !fields[3].isEmpty() || !fields[0].equals("MBX-RSA-SHA256-V1"))
+            if (fields.length != 4 || !fields[3].isEmpty() || !fields[0].equals("MBX-RSA-SHA256-V2"))
                 throw new IllegalArgumentException();
             byte[] encoded = Base64.getDecoder().decode(fields[1]);
             RSAPublicKey key = (RSAPublicKey) KeyFactory.getInstance("RSA")

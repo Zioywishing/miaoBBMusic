@@ -13,27 +13,31 @@ if [[ ! -f "$headers/MNN/Interpreter.hpp" && -z ${MNN_INCLUDE:-} ]]; then header
 work=$(mktemp -d "$(dirname "$dest")/mbx.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 bash build-native.sh "$work/native" --assets-only
-arm="$work/native/arm64-v8a"
+arm="$work/native/android-arm64"
+mv "$work/native/arm64-v8a" "$arm"
 "$tools/aarch64-linux-android27-clang++" -std=c++17 -O3 -fPIC -shared \
     -Wall -Wextra -Werror -fvisibility=hidden -fvisibility-inlines-hidden -ffp-contract=off \
     -isystem "$headers" -isystem "${MNN_CONVERTER_INCLUDE:-$target/mnn-source/tools/converter/include}" -I"$sdk" -Wl,--no-undefined,-soname,libplugin.so,-z,max-page-size=16384 \
     -Wl,--version-script="$sdk/plugin.map" mbx.cpp -L"$arm" -lMNNConvertDeps -lMNN -llog -lm -o "$arm/libplugin.so"
 "$tools/llvm-strip" --strip-unneeded "$arm/libplugin.so"
-test "$("$tools/llvm-nm" -D --defined-only --format=posix "$arm/libplugin.so" | cut -d' ' -f1)" = mb_plugin_v1
+test "$("$tools/llvm-nm" -D --defined-only --format=posix "$arm/libplugin.so" | cut -d' ' -f1)" = mbx_query
 bun build ./panel.ts --target=browser --format=iife --minify --outfile "$work/panel.js"
 python3 -IB - "$work" "$dest" <<'PY'
 import hashlib, json, os, pathlib, sys, zipfile
 work, dest = map(pathlib.Path, sys.argv[1:])
 manifest = json.loads(pathlib.Path('plugin.json').read_text())
 manifest.update(id='dev.miaobili.separation', version='2.1.0', name='人声分离',
-                native={'abi':1, 'preload':['libc++_shared.so','libMNN.so','libMNNConvertDeps.so'],
-                        'provider':'stereo-stem-v1','mixPresets':True})
+                native={'abi':2, 'preload':['libc++_shared.so','libMNN.so','libMNNConvertDeps.so'],
+                        "interfaces": ["audio.window"],'mixPresets':True})
 # Use the same source pins as the web plugin, but include only supported DSP profiles.
 catalog = pathlib.Path(os.environ.get('FAST_CATALOG', '../../../../../plugins/separation/models.json'))
 profiles = ['uvr-karaoke-fast', 'uvr-karaoke-v2', 'uvr-inst-hq3']
 models = {m['id']: m for m in json.loads(catalog.read_text())}
+manifest["graphPresets"]=json.loads(pathlib.Path('../effects/graph-presets.json').read_text().replace('$owner',manifest['id']))
 manifest['models'] = [{k:models[id][k] for k in ('id','name','filename','url','size_bytes','sha256')} for id in profiles]
 for profile in manifest['models']:
+    if profile['url'].startswith('https://huggingface.co/'):
+        profile['mirror'] = profile['url'].replace('https://huggingface.co/', 'https://hf-mirror.com/', 1)
     if profile['id'] == 'uvr-inst-hq3':
         profile['name'] = 'UVR Inst HQ 3 · 高负载'
     m = models[profile['id']]

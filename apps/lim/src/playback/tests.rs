@@ -447,65 +447,41 @@ async fn live_fails_over_to_extensionless_hls_and_skips_watch_history() {
 }
 
 #[tokio::test]
-async fn effects_follow_stage_order_and_reject_untrusted_filters_atomically() {
+async fn effects_follow_user_order_and_only_packages_build_filters() {
+    use crate::app::desktop_store::effect_fixture as effect;
     let dir = tempfile::tempdir().unwrap();
     let mut player = Playback::new(host(dir.path()).await, Handle::current());
-    let nodes = vec![
-        json!({"pluginId":"org.miaobb.reverb","nodeId":"reverb","configuration":{"preset":"studio"}}),
-        json!({"pluginId":"org.miaobb.equalizer","nodeId":"eq","parameters":{"1":44,"3":"1,volume=100"},"configuration":{"preset":"vocal"}}),
-        json!({"pluginId":"org.miaobb.pitch","nodeId":"pitch","parameters":{"0":-12}}),
-        json!({"pluginId":"org.miaobb.dynamics","nodeId":"dynamics","configuration":{"preset":"headphone"}}),
+    let mut chain = vec![
+        effect("reverb", json!({"preset":"studio"}), Value::Null, 3),
+        effect(
+            "equalizer",
+            json!({"preset":"vocal"}),
+            json!({"1":44,"3":"1,volume=100"}),
+            1,
+        ),
+        effect("pitch", Value::Null, json!({"0":-12}), 0),
+        effect("dynamics", json!({"preset":"headphone"}), Value::Null, 2),
     ];
-    player.set_nodes(nodes.clone()).unwrap();
-    let expected = [2usize, 1, 3, 0].map(|i| nodes[i].clone());
-    assert_eq!(player.active_nodes(), expected.as_slice());
+    player.sync_effects(&chain);
+    assert_eq!(player.active_nodes().len(), 4);
     let graph = player.filters.as_ref();
-    assert!(!graph.contains("volume"));
-    let ordered = [
+    assert!(!graph.contains("volume=100"));
+    let positions = [
         "rubberband=pitch=0.50000000",
-        "equalizer=f=62:t=q:w=1.4:g=12.",
+        "equalizer=f=62:t=q:w=1.4:g=12",
         "acompressor=",
         "afir=",
     ]
-    .map(|marker| graph.find(marker).unwrap());
-    assert!(ordered.windows(2).all(|pair| pair[0] < pair[1]));
-    assert!(
-        player
-            .set_nodes(vec![
-                json!({"pluginId":"org.miaobb.separation","nodeId":"mix"})
-            ])
-            .is_err()
-    );
-    assert_eq!(player.active_nodes(), expected.as_slice());
-    player.set_nodes(vec![]).unwrap();
+    .map(|k| graph.find(k).unwrap());
+    assert!(positions.windows(2).all(|p| p[0] < p[1]));
+    chain[2]["order"] = 4.into();
+    player.sync_effects(&chain);
+    assert!(player.filters.find("afir=").unwrap() < player.filters.find("rubberband=").unwrap());
+    player.sync_effects(&[]);
     assert!(player.filters.is_empty());
-    let flat =
-        json!({"pluginId":"org.miaobb.equalizer","nodeId":"eq","configuration":{"preset":"flat"}});
-    let disabled =
-        json!({"pluginId":"org.miaobb.dynamics","nodeId":"dynamics","parameters":{"0":0}});
-    let (_, graph) = filters::compile(vec![flat, disabled]).unwrap();
-    assert!(graph.is_empty());
-
-    // Moving one pitch instance ahead of the other must change both the
-    // presented node list and the actual filter order, leaving EQ last.
-    let mut high = nodes[2].clone();
-    high["parameters"]["0"] = json!(12);
-    let low = nodes[2].clone();
-    for (first, second, first_ratio, second_ratio) in [
-        (&high, &low, "pitch=2.00000000", "pitch=0.50000000"),
-        (&low, &high, "pitch=0.50000000", "pitch=2.00000000"),
-    ] {
-        player
-            .set_nodes(vec![first.clone(), nodes[1].clone(), second.clone()])
-            .unwrap();
-        assert_eq!(
-            player.active_nodes(),
-            &[first.clone(), second.clone(), nodes[1].clone()]
-        );
-        let graph = player.filters.as_ref();
-        assert!(graph.find(first_ratio).unwrap() < graph.find(second_ratio).unwrap());
-        assert!(graph.find(second_ratio).unwrap() < graph.find("equalizer=").unwrap());
-    }
+    let flat = effect("equalizer", json!({"preset":"flat"}), Value::Null, 0);
+    player.sync_effects(&[flat]);
+    assert!(player.filters.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -554,7 +530,12 @@ async fn failed_decoder_releases_source_and_can_retry_into_audio_only_playback()
     assert!(player.set_audio_only(true).is_ok());
     assert!(player.set_audio_only(false).is_err());
     assert!(player.snapshot(&dir.path().join("audio.png")).is_err());
-    player.set_nodes(vec![json!({"pluginId":"org.miaobb.equalizer","nodeId":"eq","configuration":{"preset":"rock"}})]).unwrap();
+    player.sync_effects(&[crate::app::desktop_store::effect_fixture(
+        "equalizer",
+        json!({"preset":"rock"}),
+        Value::Null,
+        0,
+    )]);
     let before = player.status.position_ms;
     until(&mut player, |p| p.status.position_ms > before + 230).await;
     player.change_audio_quality(30232);
@@ -563,7 +544,7 @@ async fn failed_decoder_releases_source_and_can_retry_into_audio_only_playback()
     })
     .await;
     assert_eq!(player.active_nodes().len(), 1);
-    player.set_nodes(vec![]).unwrap();
+    player.sync_effects(&[]);
     let mut from_start = request();
     from_start["startMs"] = json!(0);
     player.play(from_start);

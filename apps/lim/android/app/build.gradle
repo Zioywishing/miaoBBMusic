@@ -15,8 +15,8 @@ android {
         applicationId = 'com.miaobili.lim'
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = '0.1.3'
+        versionCode = 7
+        versionName = '0.2.2'
         ndk {
             abiFilters.add('arm64-v8a')
         }
@@ -36,6 +36,12 @@ android {
         mbxlab {
             initWith(debug)
             applicationIdSuffix = '.mbxlab.fixtures'
+            if (verifyRelease) {
+                debuggable = false
+                minifyEnabled = true
+                shrinkResources = true
+                proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            }
             matchingFallbacks = ['debug']
         }
         fixtures {
@@ -55,7 +61,7 @@ android {
     sourceSets {
         // Keep a single package manager and native worker across all variants.
         main.java.srcDir('src/mbxlab/java')
-        mbxlab.java.setSrcDirs([])
+        mbxlab.java.setSrcDirs(['src/frameTest/java'])
         main.java.srcDir('../../extensions/sdk/java')
         debug.assets.srcDir('build/generated/mbxAssets/debug')
         release.assets.srcDir('build/generated/mbxAssets/release')
@@ -79,7 +85,7 @@ dependencies {
 // The native extension worker uses Android SharedMemory (API 27).
 androidComponents {
     onVariants(selector().all()) { variant ->
-        if (variant.buildType == 'release' || (variant.buildType == 'fixtures' && verifyRelease)) {
+        if (variant.buildType == 'release' || (variant.buildType in ['fixtures', 'mbxlab'] && verifyRelease)) {
             // A direct APK download can compress the native code losslessly.
             // Android extracts it to nativeLibraryDir at install time.
             variant.packaging.jniLibs.useLegacyPackaging.set(compressNative)

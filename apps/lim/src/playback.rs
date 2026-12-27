@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 
-mod filters;
 mod mpv;
 mod stream;
 #[cfg(test)]
@@ -128,17 +127,29 @@ impl Playback {
 
     /// Apply the same node and numeric parameter format as audioScenes.list.
     /// Reject an unsupported chain before changing the current one.
-    pub fn set_nodes(&mut self, nodes: Vec<Value>) -> Result<(), String> {
-        crate::plugin_support::validate(&nodes)?;
-        let (nodes, graph) = filters::compile(nodes)?;
-        self.nodes = nodes;
+    pub fn sync_effects(&mut self, items: &[Value]) {
+        self.nodes = crate::plugin_support::active(items);
+        let mut effects: Vec<_> = items
+            .iter()
+            .filter(|i| i["enabled"] == true && i["effect"].is_object())
+            .collect();
+        effects.sort_by_key(|i| i["order"].as_i64().unwrap_or_default());
+        let graph = effects
+            .into_iter()
+            .filter_map(|i| i["filter"].as_str().filter(|v| !v.is_empty()))
+            .collect::<Vec<_>>()
+            .join(",");
+        let graph = if graph.is_empty() {
+            graph
+        } else {
+            format!("lavfi=[{graph}]")
+        };
         if graph != self.filters.as_ref() {
             self.filters = graph.into();
             if let Some(active) = &self.active {
                 active.lock().unwrap().filters = self.filters.clone();
             }
         }
-        Ok(())
     }
 
     pub fn active_nodes(&self) -> &[Value] {

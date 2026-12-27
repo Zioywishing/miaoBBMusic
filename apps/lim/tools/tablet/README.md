@@ -37,6 +37,32 @@ apps/lim/tools/tablet/run.sh accept community links gestures modes lifecycle fal
 
 如已按[文字编辑测试说明](../ime-probe/README.md)安装独立的输入测试 APK，可以把 `ime` 加到命令末尾。这个可选组也会暂存并恢复测试包的数据。完成后可移除输入测试 APK。另见[帧时序采集](../README.md)。帧率采集宜单独执行，截图和查询界面树会扰动时序。
 
+## 暂停玻璃和直播插帧
+
+[frame_probe.py](frame_probe.py) 只启动 [MBX Lab 仪器测试](../../android/app/src/frameTest/java/com/miaobili/lim/MbxFrameProbe.java)。它在独立虚拟显示上播放静音测试图，使用真正的 Media3、逐帧服务、插帧包和 EGL 输出。无需触碰前台页面或账户。测试包名为 `com.miaobili.lim.mbxlab.fixtures`，安装前通过 `ANDROID_SERIAL` 选定设备。
+
+在 `apps/lim` 运行，要求本机有 FFmpeg、libx264、Android 工具链和可用的 ADB 反向端口转发。使用已有插帧包时可把它复制到下方的 `plugins/` 目录，跳过打包命令。
+
+```bash
+work=$(mktemp -d)
+extensions/examples/interpolation/build-mbx.sh "$work/plugins/interpolation.mbx"
+for spec in '864x480:rate=30000/1001' '1920x1080:rate=24'; do
+    ffmpeg -nostdin -loglevel error -f lavfi -i "testsrc2=size=$spec" \
+        -f lavfi -i anullsrc=r=48000:cl=stereo -t 10 -c:v libx264 -preset ultrafast \
+        -threads 3 -c:a aac -movflags +faststart "$work/${spec%:*}.mp4"
+done
+./build-android.sh fixtures
+LIM_EXTRA_MBX_DIR="$work/plugins" LIM_FIXTURE_MEDIA="$work/864x480.mp4" \
+    LIM_LAB_HD_MEDIA="$work/1920x1080.mp4" ORG_GRADLE_PROJECT_limVerifyRelease=true \
+    extensions/mbx/build-lab.sh
+adb install -r android/app/build/outputs/apk/mbxlab/app-mbxlab.apk
+python3 -B tools/tablet/frame_probe.py
+python3 -B tools/tablet/frame_probe.py --live 90
+python3 -B tools/tablet/frame_probe.py --live 80 --stream flv
+```
+
+无参数时比较玻璃取样和独立读取的视频中心，含缩放镜像、暂停关闭插件和恢复直出。直播模式通过临时回环地址分别提供滚动 HLS 或无固定长度的 HTTP-FLV。每五秒检查插帧计数，结束时移除该次反向转发。输出 `PASS` 后再核对 `late`、`errors` 和 `decoderResets`。测试范围及局限见[实测结果](../../../../docs/architecture/lim-mbx-2.md#022-直播与暂停玻璃)。
+
 ## 连续操作的火焰图
 
 启用 [LIM 帧追踪](../README.md) 后，按 PID 和 `MiaoBiliLIM` 标签采集单次前台会话。将下例的文件名替换为本地采集文件。每次抬指开启一组数据，图中可选某次操作的首帧或耗时最长的一帧。若只需要最后两个操作，可以给转换命令加 `--last 2 --labels search home`。

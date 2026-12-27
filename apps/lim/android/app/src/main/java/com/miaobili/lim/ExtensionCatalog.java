@@ -48,9 +48,9 @@ final class ExtensionCatalog {
             this.id = id;
             this.revision = revision;
             this.script = script;
-            if (!(manifest.opt("api") instanceof Number api) || api.doubleValue() != 1
+            if (!(manifest.opt("api") instanceof Number api) || api.doubleValue() != 2
                     || script.indexOf(0) >= 0) {
-                throw new JSONException("不支持的插件格式");
+                throw new JSONException("需要 MBX 2，请用新 SDK 重新打包");
             }
             JSONArray parameters = fields(manifest, "parameters", new HashSet<>());
             defaults = new float[parameters.length()];
@@ -65,6 +65,23 @@ final class ExtensionCatalog {
                     .put("parameters", parameters).put("tasks", fields(manifest, "tasks", tasks));
         }
 
+        // Build the whole update before publishing. A bad key must never change an earlier one.
+        float[] patch(float[] current, JSONObject patch) throws JSONException {
+            if (patch.length() < 1 || patch.length() > defaults.length || current.length != defaults.length)
+                throw new JSONException("参数数量无效");
+            float[] next = current.clone();
+            JSONArray fields = metadata.getJSONArray("parameters");
+            int matched = 0;
+            for (int i = 0; i < next.length; ++i) {
+                String name = fields.getJSONObject(i).getString("id");
+                if (!patch.has(name)) continue;
+                next[i] = normalized(patch.get(name));
+                ++matched;
+            }
+            if (matched != patch.length()) throw new JSONException("参数不存在");
+            return next;
+        }
+
         String grant() { return id + "@" + revision; }
     }
 
@@ -72,14 +89,17 @@ final class ExtensionCatalog {
         JSONArray out = new JSONArray();
         if (!manifest.has(key)) return out;
         JSONArray list = manifest.getJSONArray(key);
-        if (list.length() > 16) throw new JSONException("插件项目过多");
         for (int i = 0; i < list.length(); i++) {
             JSONObject item = list.getJSONObject(i);
             String id = text(item, "id", 40, false);
             if (!ID.matcher(id).matches() || !ids.add(id)) throw new JSONException("插件标识无效");
             JSONObject field = new JSONObject().put("id", id).put("label", text(item, "label", 64, false));
             // Entry validates defaults when building the audio parameter array.
-            if ("parameters".equals(key)) field.put("default", item.get("default"));
+            if ("parameters".equals(key)) {
+                field.put("default",item.get("default"));
+                for(String meta:new String[]{"min","max","step","unit","slot","source"})
+                    if(item.has(meta))field.put(meta,item.get(meta));
+            }
             out.put(field);
         }
         return out;

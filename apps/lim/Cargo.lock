@@ -1726,6 +1726,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
+name = "mbx-runtime"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "libloading",
+ "ring",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "zip",
+]
+
+[[package]]
 name = "md-5"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1820,7 +1834,7 @@ dependencies = [
 
 [[package]]
 name = "miaobili-lim"
-version = "0.1.0"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1844,6 +1858,7 @@ dependencies = [
  "lim-text-input",
  "lim-text-rquickjs",
  "lim-ui-core",
+ "mbx-runtime",
  "miaobb-native-core",
  "miaobb-native-host",
  "regex",

@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 mod files;
 #[path = "app/controller_network.rs"]
 mod network;
+mod services;
 pub(crate) use files::Dialog;
 use std::{
     cell::Cell,
@@ -31,9 +32,7 @@ const MAX_STATE: usize = 8 * 1024;
 const MAX_MESSAGE: usize = 4 * 1024;
 const MAX_INPUT: usize = 256 * 1024;
 const MAX_OUTPUT: usize = 128 * 1024;
-const MAX_CONTROLLERS: usize = 8;
 const MAX_COMMANDS: usize = 12;
-const MAX_ACTIONS: usize = 16;
 const LOAD_TIME: Duration = Duration::from_millis(200);
 const EVENT_TIME: Duration = Duration::from_millis(40);
 const SAMPLE_PERIOD: Duration = Duration::from_millis(250);
@@ -65,8 +64,27 @@ const DRIVER: &str = r#"
   }
   const parse = JSON.parse, encode = JSON.stringify, freeze = Object.freeze;
   const own = (o,k) => Object.prototype.hasOwnProperty.call(o,k);
-  const events = new Map(['player','position','media','queue','parameters','task','message','result','tracks','file','network','device'].map(k => [k, new Set()]));
-  const actions = new Map();
+  const events = new Map(['player','position','media','queue','parameters','task','message','result','tracks','file','network','device','stats','services','broadcast'].map(k => [k, new Set()]));
+  const actions = new Map(), exports = new Map(), calls = new Map();
+  let nextTicket = 0;
+  function route(event) {
+    const d = event.data;
+    if (event.type === '$reply') {
+      const done = calls.get(d.ticket);
+      calls.delete(d.ticket);
+      if (done) synchronous(done(d));
+    } else if (event.type === '$call') {
+      const handler = exports.get(d.name+'@'+d.version)?.handler;
+      let reply;
+      try {
+        if (!handler) throw Error('service removed');
+        const value = handler(d.method,d.value,d.caller);
+        synchronous(value);
+        reply = {ok:true,value:clone(value ?? null)};
+      } catch(e) {reply={ok:false,error:String(e).slice(0,256)};}
+      if (!enqueue({command:'$return',serial:d.serial,...reply})) throw Error('service reply overflow');
+    } else dispatch(event.type,d);
+  }
   let current, store, state, changedStore, changedState, commands, subscribed = 0;
   const jobs = new Map(), now = Date.now;
   let job, task, artifact, taskChanged, gesture = false;
@@ -163,7 +181,7 @@ const DRIVER: &str = r#"
       action(id,label,callback) {
         if (typeof id !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(id) ||
             typeof label !== 'string' || !label.trim() || label.length > 64 ||
-            typeof callback !== 'function' || actions.has(id) || actions.size >= 16) throw Error('Invalid action');
+            typeof callback !== 'function' || actions.has(id)) throw Error('Invalid action');
         actions.set(id,{label:label.trim(),callback});
         return () => { if (actions.get(id)?.callback === callback) actions.delete(id); };
       },
@@ -184,8 +202,37 @@ const DRIVER: &str = r#"
         return !!row && player('select',epoch,{index,videoId:row.videoId,partId:row.partId});
       }
     },
+    services: {
+      list: () => current.services || freeze([]),
+      provide(name,version,handler) {
+        validKey(name);
+        const key=name+'@'+version;
+        if (!Number.isSafeInteger(version) || version<1 || typeof handler!=='function' ||
+            name==='mbx.service' || exports.has(key)) throw Error('Invalid or duplicate service');
+        exports.set(key,{name,version,handler});
+        return () => { if (exports.get(key)?.handler===handler) exports.delete(key); };
+      },
+      call(provider,name,version,method,value,done,timeoutMs) {
+        validKey(provider);validKey(name);validKey(method);
+        if (!Number.isSafeInteger(version) || version<1 || typeof done!=='function' ||
+            (timeoutMs!==undefined && (!Number.isSafeInteger(timeoutMs)||timeoutMs<=0))) return false;
+        const ticket=++nextTicket;
+        if (!enqueue({command:'$call',provider,name,version,method,value:clone(value),ticket,timeoutMs})) return false;
+        calls.set(ticket,done);
+        return true;
+      },
+      broadcast(topic,value) {
+        validKey(topic);
+        return enqueue({command:'$emit',topic,value:clone(value)});
+      }
+    },
     media:{ snapshot: () => current.player.media },
     device:{ snapshot: () => current.device },
+    host:{
+      api: () => current.device.hostApi,
+      supports: name => current.device.features.includes(name),
+      stats: () => current.stats
+    },
     tracks:{snapshot: () => current.player.tracks},
     overlay:{
       set: (cues,epoch) => Array.isArray(cues) && cues.length <= 128 && player('overlay',epoch,cues),
@@ -196,13 +243,21 @@ const DRIVER: &str = r#"
       save: exportText
     },
     network:{
-      get: url => gesture && typeof url === 'string' && enqueue({command:'get',url}),
-      connect: url => gesture && typeof url === 'string' && enqueue({command:'connect',url}),
+      get: url => typeof url === 'string' && enqueue({command:'get',url}),
+      connect: url => typeof url === 'string' && enqueue({command:'connect',url}),
       send: text => typeof text === 'string' && text.length <= 4096 && enqueue({command:'send',text}),
       close: () => enqueue({command:'close'})
     },
     parameters:{
       snapshot: () => current.parameters,
+      setMany(values) {
+        if (!values || typeof values !== 'object' || Array.isArray(values)) return false;
+        const patch = Object.entries(values);
+        return patch.length > 0 &&
+          patch.every(([key,v]) => own(current.parameters,key) && Number.isFinite(v) && v >= 0 && v <= 1) &&
+          enqueue({command:'setMany',value:Object.fromEntries(patch)});
+      },
+      reset: () => enqueue({command:'resetParameters'}),
       get: id => own(current.parameters,id) ? current.parameters[id] : undefined,
       set: (id,value) => typeof id === 'string' && own(current.parameters,id) && Number.isFinite(value) &&
         value >= 0 && value <= 1 && enqueue({command:'set',id,value})
@@ -211,7 +266,7 @@ const DRIVER: &str = r#"
       snapshot: () => immutable({...current.task,...(current.task.running ? null : task),ids:[...current.task.ids,...jobs.keys()]}),
       define(id,handler) {
         validKey(id);
-        if (jobs.has(id) || current.task.ids.includes(id) || jobs.size >= 16 || typeof handler !== 'function')
+        if (jobs.has(id) || current.task.ids.includes(id) || typeof handler !== 'function')
           throw Error('Invalid task registration');
         jobs.set(id,handler);
       },
@@ -252,11 +307,13 @@ const DRIVER: &str = r#"
       changed('tracks',old.tracks,p.tracks);
       changed('parameters',prior.parameters,current.parameters);
       changed('device',prior.device,current.device);
+      changed('stats',prior.stats,current.stats);
+      changed('services',prior.services,current.services);
       changed('task',prior.task,current.task);
       changed('position',old.positionMs,p.positionMs);
       changed('player',old,p);
       for (const result of packet.results) dispatch('result',result);
-      for (const event of packet.events || []) dispatch(event.type,event.data);
+      for (const event of packet.events || []) route(event);
       const active = job;
       gesture = true;
       if (own(packet,'message')) dispatch('message',packet.message);
@@ -279,6 +336,7 @@ const DRIVER: &str = r#"
     }
     if (taskChanged) dispatch('task',api.task.snapshot());
     return encode({
+      services:Array.from(exports.values(),s=>[s.name,s.version]),
       actions:Array.from(actions,([id,a]) => [id,a.label]),
       subscriptions:Array.from(events).filter(([_,v]) => v.size > 0).map(([k]) => k),
       state:changedState ? state : undefined,
@@ -348,6 +406,7 @@ impl Session {
 
 #[derive(Default, Debug)]
 struct Output {
+    exports: Value,
     actions: Vec<(String, String)>,
     state: Option<Value>,
     store: Option<Vec<u8>>,
@@ -362,10 +421,6 @@ impl Output {
             "控制器返回格式错误"
         );
         let mut out = Self::default();
-        ensure!(
-            rows(&raw["actions"]).len() <= MAX_ACTIONS,
-            "控制器操作项过多"
-        );
         for action in rows(&raw["actions"]) {
             let id = text(&action[0]);
             let label = text(&action[1]).trim();
@@ -410,6 +465,7 @@ impl Output {
             .iter()
             .filter_map(|v| v.as_str().map(str::to_owned))
             .collect();
+        out.exports = raw["services"].take();
         out.commands = rows(&raw["commands"]).to_vec();
         Ok(out)
     }
@@ -566,12 +622,46 @@ fn plugin_state(item: &Value) -> Value {
             .unwrap_or_default();
         parameters.insert(text(&p["id"]).to_owned(), json!(value.clamp(0., 1.)));
     }
+    // Only publish bounded, numeric counters from the current revision.
+    let mut stats = serde_json::Map::new();
+    for key in [
+        "frames",
+        "changed",
+        "errors",
+        "processedFrames",
+        "changedFrames",
+        "windowsReady",
+        "submitted",
+        "completed",
+        "bypassed",
+        "late",
+        "inserted",
+        "presented",
+        "lastUs",
+        "width",
+        "height",
+        "targetFps",
+        "effectiveFps",
+        "coalesced",
+        "epoch",
+    ] {
+        stats.insert(
+            key.into(),
+            item["stats"][key]
+                .as_number()
+                .cloned()
+                .map(Value::Number)
+                .unwrap_or(json!(0)),
+        );
+    }
+    stats.insert("ready".into(), json!(item["stats"]["ready"] == true));
+    stats.insert("connected".into(), json!(item["connected"] == true));
     let ids: Vec<_> = rows(&item["tasks"])
         .iter()
         .filter_map(|t| t["id"].as_str())
         .collect();
     json!({
-        "parameters":parameters,
+        "parameters":parameters, "stats":stats,
         "task":{"ids":ids,"running":item["running"]==true,
             "result":item["task"].as_object().cloned().unwrap_or_default(),
             "failed":!text(&item["error"]).is_empty()}
@@ -579,10 +669,12 @@ fn plugin_state(item: &Value) -> Value {
 }
 
 struct Entry {
+    exports: Value,
+    directory: Value,
+    native: Option<services::Native>,
     network: network::Network,
     key: Key,
     script: Option<String>,
-    waiting: bool,
     check_activation: bool,
     cancelling: bool,
     plugin: Value,
@@ -601,6 +693,7 @@ struct Entry {
 }
 impl Entry {
     fn fail(&mut self, reason: String) {
+        self.native = None;
         self.network = Default::default();
         self.key.cancelled.store(true, Ordering::Relaxed);
         self.error = Some(reason);
@@ -614,7 +707,10 @@ impl Entry {
         self.overlays.clear();
     }
     fn due(&self, sample: bool) -> bool {
-        if self.error.is_some() || self.pending != 0 {
+        if self.error.is_some()
+            || self.pending != 0
+            || self.native.as_ref().is_some_and(|n| !n.ready)
+        {
             return false;
         }
         self.script.is_some()
@@ -629,6 +725,7 @@ impl Entry {
     }
     fn send(&mut self, worker: &Worker, player: &Value, mut packet: Value) -> bool {
         let mut frame = self.plugin.clone();
+        frame["services"] = self.directory.clone();
         frame["player"] = player.clone();
         frame["device"] = self.device.clone();
         packet["snapshot"] = frame;
@@ -668,6 +765,7 @@ impl Request {
 
 #[derive(Default)]
 pub(crate) struct Controllers {
+    bus: services::Bus,
     device: Value,
     activation_results: Vec<(Key, bool)>,
     overlay_window: Option<(u64, u64, u64)>,
@@ -688,6 +786,11 @@ impl Drop for Controllers {
     }
 }
 impl Controllers {
+    pub(crate) fn watches_stats(&self) -> bool {
+        self.entries
+            .values()
+            .any(|entry| entry.error.is_none() && entry.subscriptions.contains("stats"))
+    }
     /// A host-provided capability list describes available interfaces.
     /// It is not evidence that a specific accelerator accepted a model.
     pub(crate) fn set_device(&mut self, source: &Value) {
@@ -700,7 +803,7 @@ impl Controllers {
                 .collect()
         };
         let device = json!({
-            "abis":strings("abis"), "sdk":source["sdk"].as_u64().unwrap_or_default(),
+            "platform":mbx_runtime::target(), "abis":strings("abis"), "sdk":source["sdk"].as_u64().unwrap_or_default(),
             "lowRam":source["lowRam"] == true,
             "memoryClassMiB":source["memoryClassMiB"].as_u64().unwrap_or_default(),
             "availableMiB":source["availableMiB"].as_u64().unwrap_or_default(),
@@ -708,7 +811,9 @@ impl Controllers {
             "glesVersion":text(&source["glesVersion"]).chars().take(32).collect::<String>(),
             "hardwareBuffer":source["hardwareBuffer"] == true,
             "pcm16":source["pcm16"] == true, "windowF32":source["windowF32"] == true,
-            "videoMatrix":source["videoMatrix"] == true, "providers":strings("providers")
+            "videoMatrix":source["videoMatrix"] == true, "providers":strings("providers"),
+            "hostApi":source["hostApi"].as_u64().unwrap_or(mbx_runtime::API.into()),
+            "features":strings("features"), "frameProcessing":source["frameProcessing"] == true
         });
         if device == self.device {
             return;
@@ -841,9 +946,10 @@ impl Controllers {
         &mut self,
         directory: &Path,
         items: &[Value],
-        wake: impl Fn() + Send + 'static,
+        wake: impl Fn() + Send + Sync + 'static,
         mut load: impl FnMut(&Value) -> std::result::Result<String, String>,
     ) -> bool {
+        let wake = Arc::new(wake);
         let installed: BTreeSet<_> = items
             .iter()
             .map(|v| text(&v["id"]))
@@ -862,7 +968,8 @@ impl Controllers {
         let removed: Vec<_> = self.installed.difference(&installed).cloned().collect();
         self.installed = installed;
         if self.worker.is_none() && (!enabled.is_empty() || !removed.is_empty()) {
-            self.worker = Worker::spawn(directory.join("mbx-controllers"), wake).ok();
+            let wake = wake.clone();
+            self.worker = Worker::spawn(directory.join("mbx-controllers"), move || wake()).ok();
         }
         let mut changed = false;
         self.entries.retain(|id, entry| {
@@ -883,17 +990,10 @@ impl Controllers {
                 let _ = w.tx.send(Work::Purge(id));
             }
         }
-        let mut active = self
-            .entries
-            .values()
-            .filter(|entry| entry.error.is_none())
-            .count();
         for item in enabled {
             let id = text(&item["id"]);
             let plugin = plugin_state(item);
-            if let Some(current) = self.entries.get_mut(id)
-                && (!current.waiting || active >= MAX_CONTROLLERS)
-            {
+            if let Some(current) = self.entries.get_mut(id) {
                 if current.plugin != plugin {
                     current.plugin = plugin;
                     current.updated = true;
@@ -907,11 +1007,8 @@ impl Controllers {
                 token: self.serial,
                 cancelled: Arc::default(),
             };
-            let waiting = active >= MAX_CONTROLLERS;
             let loaded = if self.worker.is_none() {
                 Err("无法启动控制器线程".to_owned())
-            } else if waiting {
-                Err("同时启用的控制器超过 8 个".to_owned())
             } else {
                 load(&json!({"id":key.id,"revision":key.revision})).and_then(|script| {
                     if script.is_empty() || script.len() > MAX_SCRIPT {
@@ -921,26 +1018,41 @@ impl Controllers {
                     }
                 })
             };
-            let (script, error) = match loaded {
-                Ok(script) => {
-                    active += 1;
-                    (Some(script), None)
-                }
+            let (script, mut error) = match loaded {
+                Ok(script) => (Some(script), None),
                 Err(e) => (None, Some(e)),
+            };
+            let native = if error.is_none() && item["nativeService"].is_object() {
+                match services::Native::start(
+                    &item["nativeService"],
+                    directory.join("mbx-service-cache").join(id),
+                    key.clone(),
+                    wake.clone(),
+                ) {
+                    Ok(service) => Some(service),
+                    Err(e) => {
+                        error = Some(format!("原生服务启动失败 · {e}"));
+                        None
+                    }
+                }
+            } else {
+                None
             };
             // A new version is probationary only when the platform says so.
             // Waiting for a free slot is not an activation failure.
-            let check_activation = !waiting && item["pendingController"] == true;
+            let check_activation = item["pendingController"] == true;
             if check_activation && error.is_some() {
                 self.activation_results.push((key.clone(), false));
             }
             self.entries.insert(
                 id.into(),
                 Entry {
+                    exports: json!([]),
+                    directory: self.bus.catalogue.clone(),
+                    native,
                     network: Default::default(),
                     key,
                     script,
-                    waiting,
                     check_activation: check_activation && error.is_none(),
                     cancelling: false,
                     plugin,
@@ -1077,6 +1189,7 @@ impl Controllers {
                             // Never publish a late artifact or its commands.
                             continue;
                         }
+                        entry.exports = result.exports;
                         entry.subscriptions = result.subscriptions;
                         if let Some(task) = result.task
                             && task != entry.task
@@ -1105,6 +1218,8 @@ impl Controllers {
                 }
             }
         }
+        changed |= self.poll_services();
+        commands.retain(|r| !self.route_service(r));
         (changed, commands)
     }
     pub(crate) fn ack(&mut self, request: &Request, status: &str) {
@@ -1137,6 +1252,39 @@ mod tests {
     }
     pub(super) fn session(script: &str) -> Session {
         Session::new(script, Arc::default()).unwrap()
+    }
+
+    #[test]
+    fn api2_caps_batch_and_stats_are_scoped() {
+        let vm = session(
+            r#"globalThis.__mbxActivate = ctx => {
+          if (ctx.host.api() !== 2 || !ctx.host.supports('parameters.batch') ||
+              ctx.host.supports('secret') || !Object.isFrozen(ctx.host.stats()) ||
+              ctx.host.stats().path !== undefined) throw Error('bad capability or stats');
+          ctx.on('stats', s => ctx.publish({frames:s.frames}));
+          ctx.player.action('set','Apply', () => {
+            if (ctx.parameters.setMany({x:0,gain:1}) || ctx.parameters.setMany({gain:NaN}) ||
+                ctx.parameters.setMany({}) || !ctx.parameters.setMany({gain:0.25}) ||
+                !ctx.parameters.reset()) throw Error('batch validation');
+          });
+        };"#,
+        );
+        let mut input = packet();
+        let plugin = plugin_state(&json!({"stats":{"frames":8, "path":"hidden"}}));
+        input["snapshot"]["stats"] = plugin["stats"].clone();
+        input["snapshot"]["device"] = json!({"hostApi":2,"features":["parameters.batch"]});
+        vm.run(&input).unwrap();
+        input["snapshot"]["stats"]["frames"] = json!(9);
+        input["action"] = json!("set");
+        let out = vm.run(&input).unwrap();
+        assert_eq!(
+            out.commands,
+            vec![
+                json!({"command":"setMany","value":{"gain":0.25}}),
+                json!({"command":"resetParameters"})
+            ]
+        );
+        assert_eq!(out.state, Some(json!({"frames":9})));
     }
 
     #[test]
@@ -1445,17 +1593,15 @@ mod tests {
             wait(c);
             assert_eq!(
                 c.entries.values().filter(|v| v.error.is_none()).count(),
-                MAX_CONTROLLERS
+                items.len()
             );
         };
-        let mut enabled: Vec<_> = (0..MAX_CONTROLLERS)
-            .map(|i| item(&format!("test.{i}"), "1"))
-            .collect();
+        let mut enabled: Vec<_> = (0..12).map(|i| item(&format!("test.{i}"), "1")).collect();
         sync(&mut c, &enabled);
         let first = c.entries["test.0"].key.token;
         enabled.insert(0, item("test.waiting", "1"));
         sync(&mut c, &enabled);
-        assert!(c.error("test.waiting").is_some());
+        assert!(c.error("test.waiting").is_none());
         assert_eq!(c.entries["test.0"].key.token, first);
         enabled.pop();
         sync(&mut c, &enabled);

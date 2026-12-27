@@ -15,9 +15,9 @@ mkdir -p "$native" "$assets"
   -I"$sdk" "$app/src/mbxlab/cpp/runner.c" -llog -ldl -lm -o "$native/libmbxrunner.so"
 "$clang++" -std=c++17 -O2 -fPIC -shared -fvisibility=hidden -fno-exceptions -fno-rtti -static-libstdc++ \
   -Wl,--no-undefined,--exclude-libs,ALL,-soname,libmbxvideo.so,-z,max-page-size=16384 \
-  "$app/src/mbxlab/cpp/video.cpp" -landroid -ldl -o "$native/libmbxvideo.so"
+  -I"$sdk" "$app/src/mbxlab/cpp/video.cpp" "$app/src/mbxlab/cpp/frames.cpp" -landroid -ldl -lEGL -lGLESv3 -o "$native/libmbxvideo.so"
 rm -f -- "$assets/builtin.mbx" "$assets/builtin.sha256"
-if [[ "${LIM_MBX_EMPTY:-0}" != 1 ]]; then
+if [[ "${LIM_MBX_EMPTY:-0}" != 1 && ( -n "${LIM_BUILTIN_MBX:-}" || "${LIM_BUNDLE_SEPARATION:-0}" == 1 ) ]]; then
     if [[ -n "${LIM_BUILTIN_MBX:-}" ]]; then
         cp -- "$LIM_BUILTIN_MBX" "$assets/builtin.mbx"
     else
