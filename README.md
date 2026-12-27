@@ -20,6 +20,8 @@
 | `just verify 文件.apk` | 检查正式包签名、版本、包名与对齐 |
 | `just sdk` | 导出 MBX 作者 SDK 到 `artifacts/` |
 
+离屏回归默认使用封面占位图。要检查图片加载和转场，把测试图放到 `artifacts/fixtures/fixture-cover.jpg`，再运行 `just headless artifacts/home.png --data-dir artifacts/fixtures`。也可以在同一数据目录下创建 `fixture-covers/`，按文件名顺序轮用前 16 张 JPEG 或 PNG。
+
 请先阅读 [Android 工具链和签名](shells/android/README.md)、[UI 规范](docs/ui-guidelines.md)及[平板回归](tests/tablet/README.md)。正式包与普通调试包使用相同包名，签名不同的设备请选用 `fixtures`。
 
 ## 代码分工

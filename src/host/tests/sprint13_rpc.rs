@@ -85,7 +85,12 @@ impl SourceAdapter for Sprint13MockSource {
             return Err(SourceError::PartNotFound);
         }
         Ok(VideoDetail {
-            summary: sample_video(video_id, "离线测试视频", None),
+            // Offline downloads fetch nonempty cover URLs before reading the
+            // in-memory streams. Keep this fixture independent of the live CDN.
+            summary: VideoSummary {
+                cover_url: String::new(),
+                ..sample_video(video_id, "离线测试视频", None)
+            },
             description: "在线详情".into(),
             parts: vec![
                 VideoPart {
