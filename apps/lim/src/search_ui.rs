@@ -375,11 +375,17 @@ fn jump(raw: &str) -> Option<Jump> {
         .or_else(|| dest.ep_id.map(|n| format!("ep{n}")))
         .or_else(|| dest.season_id.map(|n| format!("ss{n}")))?;
     let part = dest.page.unwrap_or(1);
-    let seconds = url
+    let start = url
         .query_pairs()
-        .find(|(key, _)| key == "t")
-        .and_then(|(_, value)| timestamp(value.trim()))
-        .unwrap_or_default();
+        .filter(|(key, _)| key == "t")
+        .find_map(|(_, value)| {
+            let raw = value.trim();
+            raw.bytes()
+                .any(|b| b.is_ascii_digit())
+                .then(|| timestamp(raw))
+                .flatten()
+        });
+    let seconds = start.unwrap_or_default();
     let verb = if dest.target_kind == "pgc" {
         "打开剧集"
     } else {
@@ -402,7 +408,8 @@ fn jump(raw: &str) -> Option<Jump> {
         action: Action::Go(Route::new(
             "detail",
             json!({
-                "videoId":id, "partNumber":part, "startMs":seconds.saturating_mul(1000)
+                "videoId":id, "partNumber":dest.page,
+                "startMs":start.map(|s| s.saturating_mul(1000))
             }),
         )),
         direct: !bare,
@@ -429,13 +436,101 @@ pub(crate) fn submit(route: &Route, draft: &str) -> Action {
     keyword(route, draft, tab(p))
 }
 
-fn idle_padding(width: f32, height: f32, discovery: bool) -> f32 {
-    match (width <= 600., discovery) {
-        (true, true) => 8.,
-        (false, true) => (height * 0.06).clamp(12., 48.),
-        (true, false) => (height * 0.18).clamp(48., 112.),
-        (false, false) => (height * 0.22).clamp(72., 160.),
+pub(crate) use crate::motion::transform;
+
+// Follow the field's lower edge without scaling the list or its hit targets.
+// Let the gap open slightly in flight and close as the field comes to rest.
+pub(crate) fn body_transform(from: Rect, current: Rect, to: Rect, t: f32) -> skia_safe::Matrix {
+    let distance = (from.bottom - to.bottom).max(0.);
+    let trailing = (distance * 0.25).min(48.) * t;
+    skia_safe::Matrix::translate((
+        0.,
+        (current.bottom - to.bottom).max(0.) + trailing * (1. - t),
+    ))
+}
+
+// Retain a softened backdrop. The quality preset keeps the original device pixels.
+// This avoids filtering a live video grid on every keystroke or animation frame.
+pub(crate) fn soften(
+    canvas: &skia_safe::Canvas,
+    source: &skia_safe::Picture,
+    w: f32,
+    h: f32,
+    flat: bool,
+    scale: f32,
+) -> Option<skia_safe::Picture> {
+    use skia_safe as sk;
+    let mut recorder = sk::PictureRecorder::new();
+    let dest = recorder.begin_recording(Rect::from_wh(w, h), false);
+    let mut paint = Paint::default();
+    if flat {
+        paint.set_alpha(50);
+        dest.draw_picture(source, None, Some(&paint));
+    } else {
+        let dim = ((w * scale).ceil() as i32, (h * scale).ceil() as i32);
+        let info = sk::ImageInfo::new_n32_premul(dim, None);
+        let mut small = canvas
+            .new_surface(&info, None)
+            .or_else(|| sk::surfaces::raster_n32_premul(dim))?;
+        let c = small.canvas();
+        c.clear(Color::TRANSPARENT);
+        c.scale((scale, scale));
+        c.draw_picture(source, None, None);
+        return soften_image(canvas, small.image_snapshot(), scale);
     }
+    recorder.finish_recording_as_picture(None)
+}
+
+pub(crate) fn soften_image(
+    canvas: &skia_safe::Canvas,
+    source: skia_safe::Image,
+    scale: f32,
+) -> Option<skia_safe::Picture> {
+    use skia_safe as sk;
+    let dim = (source.width(), source.height());
+    let info = sk::ImageInfo::new_n32_premul(dim, None);
+    let mut filtered = canvas
+        .new_surface(&info, None)
+        .or_else(|| sk::surfaces::raster_n32_premul(dim))?;
+    let f = filtered.canvas();
+    f.clear(Color::TRANSPARENT);
+    let mut paint = Paint::default();
+    paint.set_image_filter(sk::image_filters::blur(
+        (11. * scale, 11. * scale),
+        TileMode::Clamp,
+        None,
+        None,
+    )?);
+    f.draw_image(source, (0., 0.), Some(&paint));
+    let mut recorder = sk::PictureRecorder::new();
+    let dest = recorder.begin_recording(
+        Rect::from_wh(dim.0 as f32 / scale, dim.1 as f32 / scale),
+        false,
+    );
+    dest.scale((1. / scale, 1. / scale));
+    let mut overlay = Paint::default();
+    overlay.set_alpha(102);
+    dest.draw_image_with_sampling_options(
+        filtered.image_snapshot(),
+        (0., 0.),
+        sk::SamplingOptions::new(sk::FilterMode::Linear, sk::MipmapMode::None),
+        Some(&overlay),
+    );
+    recorder.finish_recording_as_picture(None)
+}
+
+pub(crate) fn trailing(clear: bool, editing: bool) -> f32 {
+    if clear && editing {
+        88.
+    } else if clear {
+        44.
+    } else {
+        16.
+    }
+}
+
+fn idle_padding(height: f32, top: f32) -> f32 {
+    (height * 0.24 - top).clamp(0., (height - top - 344.).max(0.))
 }
 
 pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
@@ -450,53 +545,68 @@ pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
         && (page.blocks.iter().any(|b| matches!(b, Block::Buttons(buttons) if buttons.iter().any(|b| b.label == "按关键词搜索")))
             || (ui.loading && short && draft == query));
     let idle = query.is_empty() || link_page;
-    let discover = ui.settings["showSearchDiscovery"]
-        .as_bool()
-        .or_else(|| page.extra["showSearchDiscovery"].as_bool())
-        .unwrap_or(false);
-    let field_w = w.min(if idle && !discover { 576. } else { 640. });
-    let field_x = x + (w - field_w) / 2.;
+    let field_w = w.min(640.);
+    let field_x = x + (w - field_w) * 0.5;
+    let field_h = if idle { 52. } else { 48. };
+    let top = ui.settings["safeAreaInsetTop"].as_f64().unwrap_or(0.) as f32;
     let field_y = y + if idle {
-        layout_px(idle_padding(ui.w, ui.h, discover))
+        idle_padding(ui.h, top + y)
     } else {
         0.
     };
-    // At 16px the input's 24px line and .4rem padding exceed its 36px minimum.
-    let field_h = if ui.w <= 600. {
-        34. + 2. * layout_px(6.4)
+    let [leading, rect, _, trailing] = crate::components::row(
+        Rect::from_xywh(field_x, field_y, field_w, field_h),
+        [
+            Some(if idle { 0. } else { 44. }),
+            None,
+            Some(if idle { 12. } else { 0. }),
+            Some(if idle { field_h } else { 0. }),
+        ],
+    );
+    let input_x = rect.left;
+    let input_w = rect.width().max(1.);
+    ui.scene.search_rect = Some(rect);
+    let cancel = Action::Run("ui.cancelSearch", Value::Null);
+    if idle {
+        crate::glass::plate(ui, trailing, [0.; 4], !ui.p.dark);
+        crate::components::icon_button(ui, trailing, "close", 20., ui.p.ink, cancel);
     } else {
-        46.
-    };
-    ui.search_input(field_x, field_y, field_w, field_h);
-    let mut bottom = field_y + field_h;
-    if let Some(preview) = &preview {
-        bottom += 12.;
-        bottom += quick_jump(
+        crate::components::icon_button(
             ui,
-            preview,
-            link_page.then_some(page),
-            field_x,
-            bottom,
-            field_w,
+            leading.with_offset((-6., 0.)),
+            "back",
+            20.,
+            ui.p.ink,
+            cancel,
         );
     }
-    let effective = if draft.is_empty() { query } else { draft };
-    if !idle || !draft.is_empty() {
-        bottom += 12.;
-        bottom += tabs(ui, effective, active, field_x, bottom, field_w);
-    }
-    if idle {
-        if discover {
-            bottom += discovery(ui, page, field_x, bottom, field_w);
+    ui.search_input(input_x, field_y, input_w, field_h);
+    let mut bottom = field_y + field_h;
+    crate::controls::layer(ui, Some(ui.scene.search_body_shift), None, true, |ui| {
+        if let Some(preview) = &preview {
+            bottom += 12.;
+            bottom += quick_jump(
+                ui,
+                preview,
+                link_page.then_some(page),
+                field_x,
+                bottom,
+                field_w,
+            );
         }
-    } else {
-        bottom += 20.;
-        bottom += results(ui, page, effective, active, x, bottom, w);
-    }
-    if preview.is_none() && !draft.is_empty() {
-        let panel_bottom = suggestions(ui, field_x, field_y + layout_px(53.6), field_w);
-        bottom = bottom.max(panel_bottom);
-    }
+        if idle {
+            if draft.is_empty() && preview.is_none() {
+                bottom += discovery(ui, page, field_x, bottom, field_w);
+            }
+        } else {
+            bottom += 8.;
+            bottom += tabs(ui, query, active, x, bottom, w) + 12.;
+            bottom += results(ui, page, query, active, x, bottom, w);
+        }
+        if preview.is_none() && !draft.is_empty() && ui.editing {
+            bottom = bottom.max(suggestions(ui, field_x, field_y + field_h + 12., field_w));
+        }
+    });
     bottom - y + GAP
 }
 
@@ -646,40 +756,51 @@ impl Pill {
 }
 
 fn tabs(ui: &mut Ui<'_>, query: &str, active: &str, x: f32, y: f32, w: f32) -> f32 {
-    let (size, pad, gap, h) = if ui.w <= 360. {
-        (12., 7.2, 2., 38.)
-    } else if ui.w <= 420. {
-        (12.48, 8., 2.4, 38.)
-    } else {
-        (13., 14., 5.6, if touch(ui) { 40. } else { 34. })
-    };
-    let gap = layout_px(gap);
-    let padding = 2. * (layout_px(pad) + 1.);
-    let pills: Vec<_> = TABS
-        .iter()
-        .map(|&(id, label)| (id, Pill::new(ui, label, id == active, size, 1.3)))
-        .collect();
-    let stretch = if ui.w <= 420. {
-        let used: f32 = pills
-            .iter()
-            .map(|(_, pill)| pill.caption.width + padding)
-            .sum();
-        let count = pills.len() as f32;
-        ((w - used - gap * (count - 1.)) / count).max(0.)
+    let filter = !filters(active).is_empty();
+    let bw = if filter {
+        if w < 320. { 48. } else { 62. }
     } else {
         0.
     };
-    let mut left = x;
-    let top = y + layout_px(2.4);
-    for (id, pill) in pills {
-        let width = pill.caption.width + padding + stretch;
-        pill.draw(ui, Rect::from_xywh(left, top, width, h), true);
-        if !pill.selected {
-            ui.hit(left, top, width, h, keyword(ui.route, query, id));
+    const N: usize = TABS.len();
+    let span = (w - bw).clamp(0., N as f32 * 80.);
+    let slots = crate::components::row(Rect::from_xywh(x, y, span, 44.), [None; N]);
+    for (&(id, label), r) in TABS.iter().zip(slots) {
+        let selected = id == active;
+        let item = crate::tabs::TabItem::new(r, selected);
+        item.label(ui, label, if w < 320. { 13. } else { 15. }, 10., 0.);
+        if selected {
+            crate::tabs::route_line(ui, "search", x, y + 36., w, [r.left - x + 4., 22.]);
+        } else {
+            let action = keyword(ui.route, query, id);
+            item.hit(ui, || action);
         }
-        left += width + gap;
     }
-    h + 2. * layout_px(2.4)
+    if filter {
+        let open = ui.route.params["filterOpen"] == true;
+        let xx = x + w - bw;
+        if w >= 320. {
+            ui.icon("sliders", xx, y + 13., 16., ui.p.ink);
+        }
+        ui.center(
+            if open { "收起" } else { "筛选" },
+            xx + bw - 40.,
+            y,
+            40.,
+            42.,
+            14.,
+            open,
+            ui.p.ink,
+        );
+        ui.hit(
+            xx,
+            y,
+            bw,
+            44.,
+            Action::Run("ui.params", json!({"filterOpen":!open})),
+        );
+    }
+    44.
 }
 
 fn fade(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, h: f32, left: bool) {
@@ -1024,13 +1145,7 @@ fn suggestions(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
     let active = route.params["_activeSuggestion"]
         .as_u64()
         .map(|i| i as usize);
-    let bottom_nav = match s(&ui.settings["mobileNavPosition"]) {
-        "top" => false,
-        "bottom" => ui.w <= 750.,
-        _ => ui.w <= 600.,
-    };
-    let chrome = if bottom_nav { 56. } else { 0. };
-    let max_h = (ui.h - 152. - chrome).clamp(54., 352.);
+    let max_h = (ui.h - y - 20.).clamp(58., 234.);
     let pitch = 40. + layout_px(2.4);
     let count = (((max_h - 14. + layout_px(2.4)) / pitch).floor() as usize)
         .max(1)
@@ -1042,9 +1157,8 @@ fn suggestions(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
         .min(values.len() - count);
     let height = (14. + pitch * values.len() as f32 - layout_px(2.4)).min(max_h);
     let p = ui.p;
-    shadow(ui, x, y, w, height, 16., true);
-    ui.rect(x, y, w, height, 16., surface3(ui));
-    ui.border(x, y, w, height, 16., p.line);
+    shadow(ui, x, y, w, height, 20., true);
+    ui.rect(x, y, w, height, 20., p.surface);
     ui.hit(
         x,
         y,
@@ -1080,42 +1194,16 @@ fn suggestions(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
     y + height
 }
 
-fn heading(ui: &mut Ui<'_>, history: bool, x: f32, y: f32, w: f32) -> f32 {
-    let (icon, title) = if history {
-        ("history", "搜索历史")
-    } else {
-        ("ranking", "热门搜索")
-    };
-    let p = ui.p;
-    let h = if !history {
-        line_height(13.12, 1.5)
-    } else if ui.w <= 600. {
-        40.
-    } else {
-        36.
-    };
-    ui.icon(icon, x + 2.4, y + (h - 14.4) / 2., 14.4, p.muted);
+fn hot_heading(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let h = line_height(13.12, 1.5);
+    ui.icon("ranking", x + 2.4, y + (h - 14.4) / 2., 14.4, ui.p.muted);
     line(
         ui,
-        title,
+        "热门搜索",
         Rect::from_xywh(x + 23.2, y, w - 23.2, h),
         (13.12, 1.5, 600),
-        p.muted,
+        ui.p.muted,
     );
-    if history {
-        let width = ui.measure("清空", 12.48, false) + 19.2;
-        let left = x + w - 2.4 - width;
-        ui.center("清空", left, y, width, h, 12.48, false, p.muted);
-        if !ui.pending {
-            ui.hit(
-                left,
-                y,
-                width,
-                h,
-                Action::Run("search.history.clear", json!({})),
-            );
-        }
-    }
     h + 12.
 }
 
@@ -1124,63 +1212,64 @@ fn discovery(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
     let mobile = ui.w <= 600.;
     let mut bottom = y;
     let history = items(&page.extra["history"]);
-    if !history.is_empty() {
-        bottom += 28.;
-        bottom += heading(ui, true, x, bottom, w);
-        let remove_w = if mobile { 40. } else { 32. };
-        let h = if mobile { 42. } else { 36. };
-        let mut left = x;
-        for value in history {
-            let term = s(value);
-            let main = (ui.measure(term, 13.12, false) + 16.8)
-                .min(224.)
-                .min(w - remove_w - 2.);
-            let width = main + remove_w + 2.;
-            if left > x && left + width > x + w {
-                left = x;
-                bottom += h + 8.;
-            }
-            ui.rect(left, bottom, width, h, h / 2., p.soft);
-            ui.border(left, bottom, width, h, h / 2., p.line);
-            line(
-                ui,
-                term,
-                Rect::from_xywh(left + 14.6, bottom, main - 16.8, h),
-                (13.12, 1.5, 400),
-                p.ink,
-            );
+    if !history.is_empty() && ui.settings["showSearchHistory"] != false {
+        bottom += 12.;
+        let count = history.len().min(if mobile { 4 } else { 6 });
+        let h = 46. + count as f32 * 48.;
+        shadow(ui, x, bottom, w, h, 20., true);
+        ui.rect(x, bottom, w, h, 20., p.surface);
+        ui.text(
+            "搜索历史",
+            x + 18.,
+            bottom + 12.,
+            w - 100.,
+            14.,
+            true,
+            p.ink,
+            1,
+        );
+        ui.center("清空", x + w - 62., bottom, 56., 44., 13., false, p.muted);
+        if !ui.pending {
             ui.hit(
-                left + 1.,
-                bottom + 1.,
-                main,
-                h - 2.,
-                keyword(ui.route, term, tab(&ui.route.params)),
+                x + w - 64.,
+                bottom,
+                60.,
+                44.,
+                Action::Run("search.history.clear", json!({})),
             );
-            let close_x = left + 1. + main;
-            ui.icon(
-                "close",
-                close_x + (remove_w - 12.8) / 2.,
-                bottom + (h - 12.8) / 2.,
-                12.8,
-                p.muted,
-            );
-            if !ui.pending {
-                ui.hit(
-                    close_x,
-                    bottom + 1.,
-                    remove_w,
-                    h - 2.,
-                    Action::Run("search.history.remove", json!({"keyword":term})),
-                );
-            }
-            left += width + 8.;
         }
+        ui.scroll("search-history", x, bottom + 40., w, h - 46., |ui| {
+            for (index, value) in history.iter().enumerate() {
+                let term = s(value);
+                let y = index as f32 * 48.;
+                ui.icon("history", 18., y + 16., 16., p.muted);
+                ui.text(term, 48., y + 11., w - 100., 15., false, p.ink, 1);
+                ui.hit(
+                    4.,
+                    y,
+                    w - 52.,
+                    48.,
+                    keyword(ui.route, term, tab(&ui.route.params)),
+                );
+                ui.icon("close", w - 32., y + 17., 14., p.muted);
+                if !ui.pending {
+                    ui.hit(
+                        w - 48.,
+                        y,
+                        48.,
+                        48.,
+                        Action::Run("search.history.remove", json!({"keyword":term})),
+                    );
+                }
+            }
+            history.len() as f32 * 48.
+        });
         bottom += h;
     }
     let hot = items(&page.extra["hot"]);
     if !hot.is_empty() {
         bottom += 28.;
-        bottom += heading(ui, false, x, bottom, w);
+        bottom += hot_heading(ui, x, bottom, w);
         let columns = if mobile { 1 } else { 2 };
         let rows = hot.len().div_ceil(columns);
         let pad = if mobile { layout_px(5.6) + 1. } else { 9. };
@@ -1231,16 +1320,14 @@ fn discovery(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
 
 fn spinner(ui: &mut Ui<'_>, x: f32, y: f32, size: f32, color: Color) {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let rotation = if ui.settings["reducedMotion"] == true {
-        0.
-    } else {
-        let time = START
-            .get_or_init(std::time::Instant::now)
-            .elapsed()
-            .as_secs_f64();
-        (time % 0.96 / 0.96 * 360.) as f32
-    };
-    ui.paint(x, y, size, size, |canvas| {
+    let reduced = ui.settings["reducedMotion"] == true;
+    let draw = move |canvas: &skia_safe::Canvas| {
+        let rotation = if reduced {
+            0.
+        } else {
+            let time = crate::motion::elapsed(START.get_or_init(crate::motion::now)).as_secs_f64();
+            (time % 0.96 / 0.96 * 360.) as f32
+        };
         let mut paint = Paint::default();
         paint
             .set_anti_alias(true)
@@ -1254,7 +1341,12 @@ fn spinner(ui: &mut Ui<'_>, x: f32, y: f32, size: f32, color: Color) {
             false,
             &paint,
         );
-    });
+    };
+    if reduced {
+        ui.paint(x, y, size, size, draw);
+    } else {
+        crate::controls::indicator(ui, [x, y, size, size], draw);
+    }
 }
 
 fn status(active: &str, total: u64, loading: bool) -> String {
@@ -1330,20 +1422,22 @@ fn results(ui: &mut Ui<'_>, page: &Page, query: &str, active: &str, x: f32, y: f
         .iter()
         .any(|row| row.selected(&ui.route.params) != row.options[0].0);
     let mut top = y;
-    if !rows.is_empty() {
+    if !rows.is_empty() && ui.route.params["filterOpen"] == true {
         top += filter_panel(ui, query, active, reset, x, top, w) + gap;
     }
     let p = ui.p;
-    let label = status(active, number(&page.extra["total"]), ui.loading);
-    let inset = layout_px(3.2);
-    line(
-        ui,
-        &label,
-        Rect::from_xywh(x + inset, top, w - 2. * inset, line_height(12.48, 1.5)),
-        (12.48, 1.5, 400),
-        p.muted,
-    );
-    top += 24. + gap;
+    if ui.loading {
+        let label = status(active, number(&page.extra["total"]), ui.loading);
+        let inset = layout_px(3.2);
+        line(
+            ui,
+            &label,
+            Rect::from_xywh(x + inset, top, w - 2. * inset, line_height(12.48, 1.5)),
+            (12.48, 1.5, 400),
+            p.muted,
+        );
+        top += 24. + gap;
+    }
     let has_results = if active == "video" {
         let row_gap = if ui.w <= 600. { 16. } else { 24. };
         let mut grids = page
@@ -1625,30 +1719,14 @@ fn user_card(ui: &mut Ui<'_>, item: &Item<'_>, x: f32, y: f32, w: f32) -> f32 {
     let avatar_y = y + layout_px((h - avatar) / 2.);
     let name = s(&dto["name"]);
     let url = s(&dto["avatarResourceId"]);
-    ui.rect(x + px, avatar_y, avatar, avatar, avatar / 2., p.soft);
-    if ui.image_failed(url) {
-        let initial = name
-            .chars()
-            .next()
-            .unwrap_or('U')
-            .to_uppercase()
-            .to_string();
-        Caption::inline(ui, &initial, (15.2, 1.5, 600), p.muted).align(
-            ui,
-            Rect::from_xywh(x + px, avatar_y, avatar, avatar),
-            true,
-        );
-    } else {
-        ui.image_layer(
-            url,
-            x + px + 1.,
-            avatar_y + 1.,
-            avatar - 2.,
-            avatar - 2.,
-            avatar / 2. - 1.,
-        );
-    }
-    ui.border(x + px, avatar_y, avatar, avatar, avatar / 2., p.line);
+    crate::components::avatar(
+        ui,
+        x + px,
+        avatar_y,
+        avatar,
+        if ui.image_failed(url) { "" } else { url },
+        crate::components::Avatar::Creator(name, 15.2),
+    );
     let left = x + px + avatar + gap;
     let width = (button_x - gap - left).max(0.);
     let live =
@@ -2288,6 +2366,23 @@ mod tests {
     }
 
     #[test]
+    fn link_preserves_absence_of_time_and_part() {
+        let link = |query: &str| {
+            let url = format!("https://www.bilibili.com/video/BV1xx411c7mD{query}");
+            let Action::Go(r) = submit(&Route::root("search"), &url) else {
+                panic!("expected detail");
+            };
+            r.params
+        };
+        assert!(link("")["partNumber"].is_null());
+        assert!(link("")["startMs"].is_null());
+        assert!(link("?t=")["startMs"].is_null());
+        assert_eq!(link("?p=1&t=0")["partNumber"], 1);
+        assert_eq!(link("?t=0")["startMs"], 0);
+        assert_eq!(link("?p=2&t=17")["startMs"], 17_000);
+    }
+
+    #[test]
     fn only_valid_bilibili_links_replace_suggestions() {
         for term in [
             "普通关键词",
@@ -2319,11 +2414,50 @@ mod tests {
     }
 
     #[test]
+    fn search_field_maps_both_corners_to_the_button_and_results() {
+        let button = Rect::from_xywh(24., 442., 60., 60.);
+        let input = Rect::from_xywh(249., 145., 576., 52.);
+        let results = Rect::from_xywh(293., 24., 596., 48.);
+        for (from, to) in [(button, input), (input, results), (results, button)] {
+            let start = transform(from, to, 0.);
+            let end = transform(from, to, 1.);
+            for (p, q) in [
+                ((to.left, to.top), (from.left, from.top)),
+                ((to.right, to.bottom), (from.right, from.bottom)),
+            ] {
+                let point = start.map_point(p);
+                assert!((point.x - q.0).abs() < 0.001 && (point.y - q.1).abs() < 0.001);
+                assert_eq!(end.map_point(p), p.into());
+            }
+        }
+    }
+
+    #[test]
+    fn history_and_categories_remain_below_the_moving_field() {
+        for (w, h) in [(390., 844.), (1138., 711.), (1440., 900.)] {
+            let button = crate::chrome::Dock::at(w, h, [0.; 4], true).search;
+            let input = Rect::from_xywh(16., h * 0.24, w.min(672.) - 96., 52.);
+            let result = Rect::from_xywh(60., 16., w.min(672.) - 76., 48.);
+            for (from, to) in [(button, input), (input, result)] {
+                for frame in 0..=10 {
+                    let t = crate::chrome::ease(frame as f32 * 16.);
+                    let bottom = transform(from, to, t).map_point((to.left, to.bottom)).y;
+                    let body = body_transform(from, transform(from, to, t).map_rect(to).0, to, t);
+                    let y = body.map_point((to.left, to.bottom + 8.)).y;
+                    assert!(y >= bottom + 7.99);
+                    if frame == 10 {
+                        assert!((y - to.bottom - 8.).abs() < 0.01);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn layout_uses_viewport_for_breakpoints_and_content_width_for_columns() {
-        assert_eq!(idle_padding(390., 844., false), 112.);
-        assert_eq!(idle_padding(1280., 800., false), 160.);
-        assert_eq!(layout_px(idle_padding(1138., 711., false)), 156.40625);
-        assert_eq!(idle_padding(390., 844., true), 8.);
+        assert_eq!(idle_padding(400., 56.), 0.);
+        assert!((idle_padding(844., 16.) - 186.56).abs() < 0.01);
+
         assert_eq!(Grid::new("user", 719., 679.).columns, 1);
         assert_eq!(Grid::new("user", 720., 680.).columns, 2);
         assert_eq!(Grid::new("bangumi", 750., 710.).columns, 2);

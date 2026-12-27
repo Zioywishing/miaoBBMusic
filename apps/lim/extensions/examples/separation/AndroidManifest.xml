@@ -1,0 +1,17 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.miaobili.separation" android:versionCode="4" android:versionName="1.1.1">
+    <uses-sdk android:minSdkVersion="27" android:targetSdkVersion="35" />
+    <application android:label="人声分离" android:hasCode="true"
+        android:extractNativeLibs="true" android:allowBackup="false">
+        <uses-native-library android:name="libOpenCL.so" android:required="false" />
+        <activity android:name="com.miaobili.extension.ActivationActivity"
+            android:exported="true" android:theme="@android:style/Theme.NoDisplay"
+            android:excludeFromRecents="true" />
+        <service android:name=".SeparationService" android:exported="true"
+            android:process=":model">
+            <intent-filter>
+                <action android:name="com.miaobili.lim.AUDIO_PLUGIN_V1" />
+            </intent-filter>
+        </service>
+    </application>
+</manifest>

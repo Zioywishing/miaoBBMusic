@@ -162,8 +162,11 @@ pub(super) async fn search(host: &Host, route: &Route) -> Result<Page> {
     );
     if q.is_empty() {
         out.blocks.push(Block::Buttons(vec![search_button]));
+        let history = stored["value"]["showSearchHistory"] != false;
         if yes(&stored["value"]["showSearchDiscovery"]) || !s(&p["suggest"]).is_empty() {
-            discovery(host, route, &mut out).await;
+            discovery(host, route, &mut out, history).await;
+        } else if history && let Ok(data) = call(host, "search.history.list", json!({})).await {
+            out.extra["history"] = data["items"].clone();
         }
         return Ok(out);
     }
@@ -308,7 +311,7 @@ pub(super) async fn search(host: &Host, route: &Route) -> Result<Page> {
     Ok(out)
 }
 
-async fn discovery(host: &Host, route: &Route, out: &mut Page) {
+async fn discovery(host: &Host, route: &Route, out: &mut Page, history_enabled: bool) {
     let term = s(&route.params["suggest"]);
     if !term.is_empty() {
         match call(host, "search.suggest", json!({"term":term})).await {
@@ -330,7 +333,13 @@ async fn discovery(host: &Host, route: &Route, out: &mut Page) {
         return;
     }
     let (history, hot) = tokio::join!(
-        call(host, "search.history.list", json!({})),
+        async {
+            if history_enabled {
+                call(host, "search.history.list", json!({})).await
+            } else {
+                Ok(Value::Null)
+            }
+        },
         call(host, "search.hot", json!({}))
     );
     match history {
@@ -563,10 +572,10 @@ pub async fn search_jump(host: &Host, query: &str) -> Option<Result<(String, Act
                 label.push_str(&format!("  ·  {}", clock(start_ms)));
             }
             let mut params = json!({"videoId":id});
-            if part > 1 {
+            if part > 0 {
                 params["partNumber"] = json!(part);
             }
-            if start_ms > 0 {
+            if target["startSeconds"].as_u64().is_some() {
                 params["startMs"] = json!(start_ms);
             }
             (label, go("detail", params))

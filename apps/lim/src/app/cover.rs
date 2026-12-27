@@ -7,6 +7,34 @@ use crate::script::Motion;
 // 320 ms flight. Recording canvases, transformed canvases, color-managed
 // destinations and larger displays use the normal layered LIM replay.
 pub(super) const MAX_PIXELS: i64 = 4 * 1024 * 1024;
+
+/// Only the outgoing picture is static during a paused return. Keep the
+/// controls, incoming page and mini player in their original live layers.
+pub(super) fn frozen_picture(
+    canvas: &sk::Canvas,
+    picture: &sk::Picture,
+    dpr: f32,
+) -> Option<sk::Image> {
+    let info = canvas.image_info();
+    if !canvas.local_to_device_as_3x3().is_identity()
+        || canvas.recording_context().is_none()
+        || info.color_space().is_some()
+        || !matches!(
+            info.color_type(),
+            sk::ColorType::RGBA8888 | sk::ColorType::BGRA8888
+        )
+        || i64::from(info.width()) * i64::from(info.height()) > MAX_PIXELS
+    {
+        return None;
+    }
+    let mut surface = canvas.new_surface(&info, Some(&crate::surface_props()))?;
+    let c = surface.canvas();
+    c.clear(sk::Color::TRANSPARENT);
+    c.scale((dpr, dpr));
+    c.draw_picture(picture, None, None);
+    Some(surface.image_snapshot())
+}
+
 /// At most one shared copy of the already masked GPU texture. Only reuse it
 /// for the same unmodified feed and anchor. Resizing or losing EGL drops it.
 pub(super) struct ReturnPage {
@@ -79,7 +107,7 @@ impl Composite {
 
     pub fn draw(&mut self, scene: &mut Scene, c: &sk::Canvas, m: &Motion) -> Result<()> {
         if self.image.is_none() {
-            scene.render(self.target.canvas(), self.bg)?;
+            scene.render_page(self.target.canvas(), self.bg)?;
             self.image = Some(self.target.image_snapshot());
         }
         // The snapshots are already at the target scale. No filtering, no

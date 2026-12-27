@@ -28,6 +28,8 @@ import {
 } from '@lim/signals-runtime';
 
 export interface PanelState {
+  /** Latest view published by this package's optional controller. */
+  readonly controller?: unknown;
   readonly dark: boolean;
   readonly playing: boolean;
   /** Normalized values in manifest order, indexed from zero. */
@@ -37,6 +39,11 @@ export interface PanelState {
   readonly stats: {
     readonly frames: number;
     readonly changed: number;
+    /** Decoded-window processors publish these counters per active source. */
+    readonly windowState?: string;
+    readonly windowsReady?: number;
+    readonly processedFrames?: number;
+    readonly changedFrames?: number;
     readonly errors: number;
     readonly ready: boolean;
   };
@@ -46,6 +53,7 @@ export type Interaction =
   | { readonly kind: 'set'; readonly index: number; readonly value: number }
   | { readonly kind: 'slider'; readonly index: number }
   | { readonly kind: 'task'; readonly id: string }
+  | { readonly kind: 'message'; readonly message: unknown }
   | { readonly kind: 'cancel' };
 
 /** A click assigns a normalized value in [0, 1] to a declared parameter. */
@@ -56,6 +64,9 @@ export const slider = (index: number): Interaction => ({ kind: 'slider', index }
 export const task = (id: string): Interaction => ({ kind: 'task', id });
 /** Cancel this plug-in's running task. */
 export const cancel = (): Interaction => ({ kind: 'cancel' });
+
+/** Deliver a small JSON value only on a real activation of this hit region. */
+export const message = (payload: unknown): Interaction => ({ kind: 'message', message: payload });
 
 type ActionSource = Interaction | Accessor<Interaction | null | undefined>;
 

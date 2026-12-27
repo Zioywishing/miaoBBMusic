@@ -1226,6 +1226,48 @@ fn draw_native_shape(canvas: &sk::Canvas, shape: &NodeShape, self_size: sk::Size
     }
 }
 
+// A page with a rectangular cutout is otherwise sent through Skia's general
+// path clip. On GLES that can allocate a fresh alpha mask for every child.
+// Recognize only two nested, closed, clockwise, axis-aligned rectangles.
+fn rectangular_frame(path: &sk::Path) -> Option<(sk::Rect, sk::Rect)> {
+    use sk::PathVerb as V;
+    if path.fill_type() != sk::PathFillType::EvenOdd
+        || path.verbs()
+            != [
+                V::Move,
+                V::Line,
+                V::Line,
+                V::Line,
+                V::Close,
+                V::Move,
+                V::Line,
+                V::Line,
+                V::Line,
+                V::Close,
+            ]
+    {
+        return None;
+    }
+    fn rect(v: &[sk::Point]) -> Option<sk::Rect> {
+        let [a, b, c, d] = v else { return None };
+        if !(a.x < c.x && a.y < c.y && a.y == b.y && c.x == b.x && c.y == d.y && a.x == d.x) {
+            return None;
+        }
+        let r = sk::Rect::new(a.x, a.y, c.x, c.y);
+        r.is_finite().then_some(r)
+    }
+    let pts = path.points();
+    if pts.len() != 8 {
+        return None;
+    }
+    let r = rect(&pts[..4])?;
+    let hole = rect(&pts[4..])?;
+    if !(hole.left > r.left && hole.top > r.top && hole.right < r.right && hole.bottom < r.bottom) {
+        return None;
+    }
+    Some((r, hole))
+}
+
 fn clip_native_shape(
     canvas: &sk::Canvas,
     shape: &NodeShape,
@@ -1255,8 +1297,58 @@ fn clip_native_shape(
             }
         }
         NodeShape::Path(p) => {
-            canvas.clip_path(p, sk::ClipOp::Intersect, true);
-            stats.clip_path_calls += 1;
+            // Keep hit geometry, CPU rendering and all other paths unchanged.
+            if let Some((outer, inner)) = rectangular_frame(p)
+                && canvas.local_to_device_as_3x3().is_scale_translate()
+                && canvas.recording_context().is_some()
+            {
+                canvas.clip_rect(outer, sk::ClipOp::Intersect, true);
+                canvas.clip_rect(inner, sk::ClipOp::Difference, true);
+                stats.clip_rect_calls += 2;
+            } else {
+                canvas.clip_path(p, sk::ClipOp::Intersect, true);
+                stats.clip_path_calls += 1;
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod rectangular_frame_tests {
+    use super::*;
+    #[test]
+    fn recognizes_only_strictly_nested_even_odd_pairs() {
+        use sk::{PathBuilder, PathFillType as F, Rect};
+        let page = Rect::from_wh(1138., 711.);
+        let hole = Rect::from_xywh(32., 118.59375, 674., 379.125);
+        let pair = |kind, b| {
+            let mut p = PathBuilder::new_with_fill_type(kind);
+            p.add_rect(page, None, None)
+                .add_rect(b, None, None)
+                .detach()
+        };
+        assert_eq!(
+            rectangular_frame(&pair(F::EvenOdd, hole)),
+            Some((page, hole))
+        );
+        for r in [
+            page,
+            Rect::from_xywh(0., 1., 10., 10.),
+            Rect::from_xywh(-4., 1., 80., 90.),
+            Rect::from_xywh(5., 600., 440., 380.),
+        ] {
+            assert_eq!(rectangular_frame(&pair(F::EvenOdd, r)), None);
+        }
+        for k in [F::Winding, F::InverseWinding, F::InverseEvenOdd] {
+            assert_eq!(rectangular_frame(&pair(k, hole)), None);
+        }
+        let mut p = PathBuilder::new_with_fill_type(F::EvenOdd);
+        p.add_rect(page, None, None)
+            .move_to((1., 2.))
+            .line_to((4., 3.))
+            .line_to((3., 4.))
+            .line_to((2., 4.))
+            .close();
+        assert_eq!(rectangular_frame(&p.detach()), None);
     }
 }

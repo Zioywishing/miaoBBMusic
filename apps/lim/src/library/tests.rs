@@ -87,6 +87,9 @@ async fn qr_is_kept_for_polling_and_not_shared_between_hosts() {
     account::set_deadlines(&host, false).await;
     let account = view(&host, "login", Value::Null).await;
     assert_eq!(account.refresh_ms, None);
+    assert_eq!(account.extra["qrCompleted"], true);
+    let revisit = view(&host, "login", Value::Null).await;
+    assert!(revisit.extra["qrCompleted"].is_null());
     assert!(rows(&account).any(|(name, _)| name == "喵春"));
     assert!(matches!(button(&account, "退出登录"), Action::Confirm(..)));
     assert_eq!(
@@ -382,11 +385,11 @@ async fn default_cloud_selection_can_import_without_invalid_items() {
 }
 
 #[tokio::test]
-async fn settings_have_default_navigation_choices_and_private_diagnostics() {
+async fn settings_have_default_material_choices_and_private_diagnostics() {
     let (_dir, host) = fixture().await;
     let settings = view(&host, "settings", Value::Null).await;
     assert_eq!(settings.extra["settings"]["showHomeCategories"], false);
-    assert_eq!(settings.extra["settings"]["mobileNavPosition"], "auto");
+    assert_eq!(settings.extra["settings"]["glassMode"], "auto");
     assert_eq!(settings.extra["settings"]["enablePlayerGestures"], true);
     assert_eq!(settings.extra["settings"]["syncCloudHistory"], true);
     assert!(settings.extra["blocklist"]["keywords"].is_array());
@@ -399,14 +402,26 @@ async fn settings_have_default_navigation_choices_and_private_diagnostics() {
     for private in ["fixture-user", "喵春", "Cookie", "127.0.0.1", "/home/"] {
         assert!(!summary.contains(private));
     }
-    execute(&host, button(&settings, "底部")).await;
+    for (label, key) in [
+        ("液态玻璃 · 性能", "liquidPerformance"),
+        ("液态玻璃 · 质量", "liquid"),
+    ] {
+        execute(&host, button(&settings, label)).await;
+        assert_eq!(snapshot(&host).await.unwrap()["settings"]["glassMode"], key);
+    }
+    execute(&host, button(&settings, "半透明底色")).await;
     let (_, toggle) = rows(&settings)
         .find(|(name, _)| *name == "首页分类栏")
         .unwrap();
     execute(&host, toggle).await;
     let after = snapshot(&host).await.unwrap();
     assert_eq!(after["settings"]["showHomeCategories"], true);
-    assert_eq!(after["settings"]["mobileNavPosition"], "bottom");
+    assert_eq!(after["settings"]["glassMode"], "tint");
+    let _ = run(&host, "settings.update", json!({"glassMode":"invalid"})).await;
+    assert_eq!(
+        snapshot(&host).await.unwrap()["settings"]["glassMode"],
+        "tint"
+    );
     assert!(
         run(&host, "blocklist.addUp", json!({"mid":"invalid"}))
             .await

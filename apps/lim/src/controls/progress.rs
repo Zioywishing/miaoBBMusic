@@ -154,7 +154,6 @@ pub struct TransportClock {
     rails: Vec<Rail>,
     mini: Option<MiniRail>,
     indicators: Vec<NodeId>,
-    live_dot: Option<(NodeId, Instant)>,
     timeline: Option<Timeline>,
     hover: bool,
     hover_motion: Tween,
@@ -169,7 +168,6 @@ impl TransportClock {
         self.rails.clear();
         self.label = None;
         self.indicators.clear();
-        self.live_dot = None;
         self.mini = None;
         self.timeline = None;
         self.hover = false;
@@ -179,9 +177,6 @@ impl TransportClock {
     /// was asleep. Ordinary playback rails and labels never schedule frames.
     pub fn active(&self) -> bool {
         !self.indicators.is_empty()
-            || self
-                .live_dot
-                .is_some_and(|(_, last)| last.elapsed() >= Duration::from_millis(80))
             || (self.timeline.is_some() && self.hover_motion.start.is_some())
             || self
                 .mini
@@ -194,7 +189,7 @@ impl TransportClock {
     }
 
     pub fn advance(&mut self, position_ms: u64, engine: &mut UiEngine) -> anyhow::Result<()> {
-        self.advance_at(position_ms, engine, Instant::now())
+        self.advance_at(position_ms, engine, crate::motion::now())
     }
 
     fn advance_at(
@@ -205,10 +200,6 @@ impl TransportClock {
     ) -> anyhow::Result<()> {
         for &node in &self.indicators {
             engine.invalidate_node_visual(node, false)?;
-        }
-        if let Some((node, last)) = &mut self.live_dot {
-            *last = now;
-            engine.invalidate_node_visual(*node, false)?;
         }
         if let Some(mini) = &mut self.mini {
             let changed = mini
@@ -279,16 +270,9 @@ fn mount(ui: &mut Ui<'_>, [x, y, w, h]: Bounds, draw: impl Fn(&Canvas) + 'static
     )
 }
 
-pub(super) fn indicator(ui: &mut Ui<'_>, bounds: Bounds, draw: impl Fn(&Canvas) + 'static) {
+pub(crate) fn indicator(ui: &mut Ui<'_>, bounds: Bounds, draw: impl Fn(&Canvas) + 'static) {
     let node = mount(ui, bounds, draw);
     ui.scene.clock.indicators.push(node);
-}
-
-// Use the existing playback poll rate for the subtle live status pulse.
-// Unlike an active spinner, a live room can stay open indefinitely.
-pub(super) fn live_dot(ui: &mut Ui<'_>, bounds: Bounds, draw: impl Fn(&Canvas) + 'static) {
-    let node = mount(ui, bounds, draw);
-    ui.scene.clock.live_dot = Some((node, Instant::now()));
 }
 
 #[derive(Clone, Copy, PartialEq)]

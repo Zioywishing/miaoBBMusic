@@ -34,6 +34,7 @@ pub(super) struct Editor {
     pub text: String,
     pub preedit: String,
     pub cursor: usize,
+    pub anchor: Option<usize>,
 }
 impl Editor {
     pub fn input(text: String) -> Self {
@@ -53,6 +54,24 @@ impl Editor {
         e.active = false;
         e
     }
+    fn replace_selection(&mut self) -> bool {
+        if self.all {
+            self.text.clear();
+            self.cursor = 0;
+            self.all = false;
+            self.anchor = None;
+            return true;
+        }
+        if let Some(a) = self.anchor.take()
+            && a != self.cursor
+        {
+            let start = a.min(self.cursor);
+            self.text.replace_range(start..a.max(self.cursor), "");
+            self.cursor = start;
+            return true;
+        }
+        false
+    }
     fn before(&self) -> usize {
         self.text[..self.cursor]
             .char_indices()
@@ -66,6 +85,27 @@ impl Editor {
             .map_or(self.cursor, |c| self.cursor + c.len_utf8())
     }
 }
+// A pull belongs to one contact. Home can only qualify at touch-down, before
+// begin_drag cancels inertia and before the list can reach the top.
+enum Pull {
+    Inactive,
+    Home { armed: bool },
+    Following { offset: f32 },
+}
+impl Pull {
+    fn armed(&self) -> bool {
+        match *self {
+            Self::Home { armed } => armed,
+            Self::Following { offset } => offset > 48.,
+            Self::Inactive => false,
+        }
+    }
+}
+
+const HOME_PULL_SLOP: f32 = 12.;
+const HOME_PULL_TRIGGER: f32 = 120.;
+const HOME_PULL_CANCEL: f32 = 90.;
+
 pub(super) struct Pointer {
     start: (f32, f32),
     last: (f32, f32),
@@ -77,11 +117,47 @@ pub(super) struct Pointer {
     vertical: Option<&'static str>,
     horizontal: Option<&'static str>,
     lane: Option<&'static str>,
+    pull: Pull,
     video: bool,
     mini: Option<bool>,
     boost: Option<f64>,
     time: u64,
     volume: f32,
+}
+impl Pointer {
+    // While pulling, a reversal retracts the indicator first. Only motion
+    // past the original touch point goes back into the list's scroll physics.
+    fn page_drag_y(&mut self, y: f32, at_top: bool) -> f32 {
+        let dy = y - self.start.1;
+        let delta = self.last.1 - y;
+        match &mut self.pull {
+            Pull::Home { armed } if at_top && dy > 0. => {
+                *armed = dy >= HOME_PULL_TRIGGER || (*armed && dy > HOME_PULL_CANCEL);
+                return 0.;
+            }
+            Pull::Home { .. } => {
+                self.pull = Pull::Inactive;
+                if at_top {
+                    return delta.min(-dy);
+                }
+            }
+            Pull::Following { offset } if at_top => *offset = (dy * 0.45).clamp(0., 84.),
+            _ => {}
+        }
+        delta
+    }
+
+    pub(super) fn pull_indicator(&self) -> Option<(f32, bool)> {
+        let offset = match self.pull {
+            Pull::Home { .. } if self.lane == Some("page") => {
+                let dy = self.last.1 - self.start.1;
+                ((dy - HOME_PULL_SLOP) * 0.45).clamp(0., 84.)
+            }
+            Pull::Following { offset } => offset,
+            _ => return None,
+        };
+        (offset > 0.).then_some((offset, self.pull.armed()))
+    }
 }
 fn replace(v: &mut Value, text: &str) {
     match v {
@@ -117,7 +193,6 @@ impl App {
         self.focus = None;
         self.hover = None;
         self.suggest_at = None;
-        self.pull = 0.;
         self.editor = Editor::from_route(&self.screen.route);
         self.pip = false;
         self.media.fullscreen = false;
@@ -159,6 +234,12 @@ impl App {
         self.editor.active.then_some(self.editor.text.as_str())
     }
     pub fn ime_position(&self) -> (f32, f32) {
+        if self.modal.is_none()
+            && self.screen.route.name == "search"
+            && let Some(r) = self.scene.search_rect
+        {
+            return (r.left + 44., r.bottom.min(self.h - 10.));
+        }
         let mut y = if self.modal.is_some() {
             self.h / 2.
         } else if self.screen.route.params["query"].is_null() {
@@ -187,20 +268,22 @@ impl App {
         }
     }
     pub fn text(&mut self, t: &str) {
-        if !self.editor.active {
+        if !self.editor.active || self.discussion.sending {
             return;
         }
         let edit = &mut self.editor;
-        if edit.all {
-            edit.text.clear();
-            edit.cursor = 0;
-            edit.all = false;
-        }
+        edit.replace_selection();
         let input: String = t
             .chars()
             .filter(|c| !c.is_control() || (*c == '\n' && self.modal.is_some()))
             .take(65536)
             .collect();
+        if self.discussion.composer.is_some()
+            && input.encode_utf16().count() + edit.text.encode_utf16().count() > 65536
+        {
+            self.notify("评论内容过长，请缩短后再试");
+            return;
+        }
         edit.text.insert_str(edit.cursor, &input);
         edit.cursor += input.len();
         edit.preedit.clear();
@@ -220,6 +303,10 @@ impl App {
         self.invalidate()
     }
     pub(super) fn submit(&mut self) {
+        if self.discussion.composer.is_some() {
+            self.send_comment();
+            return;
+        }
         let action = match self.modal.take() {
             Some(Modal::Confirm(_, a)) => a,
             Some(Modal::Input(_, mut a)) => {
@@ -237,12 +324,79 @@ impl App {
         self.dismiss();
         self.dispatch(action)
     }
+    pub(super) fn reveal_focus(&mut self, lane: &str) {
+        let Some(id) = self.focus.and_then(|i| self.scene.order.get(i)).copied() else {
+            return;
+        };
+        let Some(view) = self.scene.lanes.get(lane).map(|l| l.node) else {
+            return;
+        };
+        let (Some(rect), Some(view)) = (self.scene.bounds(id), self.scene.bounds(view)) else {
+            return;
+        };
+        let delta = (rect.top - view.top).min(0.) + (rect.bottom - view.bottom).max(0.);
+        if delta != 0.
+            && self.scene.scroll(lane, |state| {
+                state.jump_to([0., state.offset()[1] + delta])?;
+                Ok(())
+            })
+        {
+            self.moved()
+        }
+    }
+
+    fn menu_focus(&mut self, key: Key) -> bool {
+        if !matches!(self.modal, Some(Modal::Menu(..)))
+            || !matches!(
+                key,
+                Key::Tab | Key::ShiftTab | Key::Up | Key::Down | Key::Home | Key::End
+            )
+        {
+            return false;
+        }
+        // The backdrop dismisses on touch but is never a menu selection.
+        let order = &self.scene.order;
+        let first = order
+            .iter()
+            .rposition(|id| {
+                matches!(
+                    self.scene.actions.get(id),
+                    Some(Action::Run("ui.dismiss", _))
+                )
+            })
+            .map_or(0, |i| i + 1);
+        if first >= order.len() {
+            self.focus = None;
+            return true;
+        }
+        let last = order.len() - 1;
+        let current = self.focus.filter(|i| (first..=last).contains(i));
+        self.focus = Some(match key {
+            Key::Home => first,
+            Key::End => last,
+            Key::Up | Key::ShiftTab => current.filter(|&i| i > first).map_or(last, |i| i - 1),
+            _ => current.filter(|&i| i < last).map_or(first, |i| i + 1),
+        });
+        self.reveal_focus("action.menu");
+        self.dirty = true;
+        true
+    }
     pub fn key(&mut self, key: Key) -> bool {
         if matches!(key, Key::Back | Key::Escape) {
             return self.back();
         }
+        if self.discussion.sending {
+            return true;
+        }
+        if self.discussion.composer.is_some() && key == Key::Enter {
+            self.text("\n");
+            return true;
+        }
         if self.editor.active {
             let e = &mut self.editor;
+            if !matches!(key, Key::Backspace | Key::Delete) {
+                e.anchor = None;
+            }
             match key {
                 Key::SelectAll => e.all = true,
                 Key::Enter => {
@@ -250,26 +404,52 @@ impl App {
                     return true;
                 }
                 Key::Backspace | Key::Delete => {
-                    if e.all {
-                        e.text.clear();
-                        e.cursor = 0;
-                        e.all = false
-                    } else if key == Key::Backspace {
-                        let n = e.before();
+                    if e.replace_selection() {
+                        self.edited();
+                        return true;
+                    }
+                    if key == Key::Backspace {
+                        let n = self
+                            .discussion
+                            .emotes
+                            .before(&e.text, e.cursor)
+                            .unwrap_or_else(|| e.before());
                         e.text.replace_range(n..e.cursor, "");
                         e.cursor = n;
                     } else {
-                        e.text.replace_range(e.cursor..e.after(), "")
+                        e.text.replace_range(
+                            e.cursor
+                                ..self
+                                    .discussion
+                                    .emotes
+                                    .after(&e.text, e.cursor)
+                                    .unwrap_or_else(|| e.after()),
+                            "",
+                        )
                     }
                     self.edited();
                     return true;
                 }
                 Key::Left => {
-                    e.cursor = if e.all { 0 } else { e.before() };
+                    e.cursor = if e.all {
+                        0
+                    } else {
+                        self.discussion
+                            .emotes
+                            .before(&e.text, e.cursor)
+                            .unwrap_or_else(|| e.before())
+                    };
                     e.all = false
                 }
                 Key::Right => {
-                    e.cursor = if e.all { e.text.len() } else { e.after() };
+                    e.cursor = if e.all {
+                        e.text.len()
+                    } else {
+                        self.discussion
+                            .emotes
+                            .after(&e.text, e.cursor)
+                            .unwrap_or_else(|| e.after())
+                    };
                     e.all = false
                 }
                 Key::Home => {
@@ -297,6 +477,15 @@ impl App {
                 _ => return false,
             }
             self.invalidate();
+            return true;
+        }
+        if self.menu_focus(key) {
+            return true;
+        }
+        if matches!(self.modal, Some(Modal::Menu(..)))
+            && matches!(key, Key::Left | Key::Right | Key::Space | Key::Enter)
+            && self.focus.is_none()
+        {
             return true;
         }
         match key {
@@ -327,7 +516,13 @@ impl App {
                     .and_then(|id| self.scene.actions.get(id))
                     .cloned()
                 {
-                    self.dispatch(a)
+                    // Scrubbing needs a pointer coordinate. With the timeline
+                    // focused, arrows seek and the activation key toggles playback.
+                    if matches!(a, Action::Run("player.scrub", _)) {
+                        self.dispatch(run("player.toggle"))
+                    } else {
+                        self.dispatch(a)
+                    }
                 }
             }
             Key::Enter if self.modal.is_some() => self.submit(),
@@ -366,6 +561,9 @@ impl App {
         match &self.modal {
             Some(Modal::Menu(..)) => id == "action.menu",
             Some(Modal::Drawer(_)) => id == "drawer" || id.starts_with("drawer-"),
+            Some(Modal::Input(..)) if self.discussion.composer.is_some() => {
+                matches!(id, "comment.packs" | "comment.emotes")
+            }
             Some(_) => false,
             None => true,
         }
@@ -486,6 +684,20 @@ impl App {
         };
         let vertical = lane(false);
         let horizontal = lane(true);
+        let pull = match (vertical, self.screen.route.name) {
+            (Some("page"), "home")
+                if !self.fetching
+                    && self
+                        .scene
+                        .lanes
+                        .get("page")
+                        .is_some_and(|l| l.state.is_idle() && l.state.offset()[1] <= 0.) =>
+            {
+                Pull::Home { armed: false }
+            }
+            (Some("page"), "following") => Pull::Following { offset: 0. },
+            _ => Pull::Inactive,
+        };
         let video = matches!(
             target.as_ref().map(|t| &t.action),
             Some(Action::Run("player.controls", _))
@@ -497,6 +709,12 @@ impl App {
             && target.as_ref().is_some_and(|t| t.slider.is_some());
         if !defer_slider && let Some(t) = &target {
             self.slide(t, &mapping, x, y, false);
+        }
+        if self.modal.is_none()
+            && crate::chrome::primary(&self.screen.route)
+            && let Some(target) = &target
+        {
+            self.navigation.down(target.node, x, y);
         }
         let now = Instant::now();
         self.pointer = Some(Pointer {
@@ -510,6 +728,7 @@ impl App {
             vertical,
             horizontal,
             lane: None,
+            pull,
             video,
             mini: (self.modal.is_none()
                 && x >= 28.
@@ -568,6 +787,13 @@ impl App {
         };
         self.scene
             .route(Contact::touch_move(0, sk::Point::new(x, y)));
+        if self.navigation.tracking() {
+            p.gesture.moved(x, y, Instant::now());
+            self.navigation.drag(x, y);
+            self.dirty = true;
+            self.pointer = Some(p);
+            return;
+        }
         let (dx, dy) = (x - p.start.0, y - p.start.1);
         if !p.defer_slider
             && let Some(t) = &p.target
@@ -647,19 +873,14 @@ impl App {
             self.invalidate()
         } else if let Some(id) = p.lane {
             let dt = p.at.elapsed().as_secs_f32().clamp(0.005, 0.1);
-            if id == "page"
-                && self
-                    .scene
-                    .lanes
-                    .get(id)
-                    .is_some_and(|l| l.state.offset()[1] <= 0.)
-                && matches!(self.screen.route.name, "home" | "following")
-            {
-                self.pull = (dy * 0.45).clamp(0., 84.);
-            }
             self.scene.scroll(id, |s| {
                 if s.is_dragging() {
-                    s.drag_by([p.last.0 - x, p.last.1 - y], dt)?;
+                    let scroll_y = if id == "page" {
+                        p.page_drag_y(y, s.offset()[1] <= 0.)
+                    } else {
+                        p.last.1 - y
+                    };
+                    s.drag_by([p.last.0 - x, scroll_y], dt)?;
                 }
                 Ok(())
             });
@@ -677,6 +898,23 @@ impl App {
         self.scene.route(Contact::touch_up(0, sk::Point::new(x, y)));
         self.mouse = (x, y);
         self.dirty = true;
+        if self.navigation.tracking() {
+            self.hover = None;
+            if self.modal.is_some() || !crate::chrome::primary(&self.screen.route) {
+                self.navigation.cancel();
+                return;
+            }
+            let route = self.navigation.release(
+                x,
+                y,
+                end == gesture::End::Tap,
+                matches!(end, gesture::End::Drag(_)),
+            );
+            if let Some(route) = route {
+                self.dispatch(Action::Go(route));
+            }
+            return;
+        }
         if p.mini == Some(true) {
             self.overlays.mini_drag(0.);
             let dx = x - p.start.0;
@@ -701,19 +939,31 @@ impl App {
             self.invalidate();
             return;
         }
+        let mut refresh = false;
         if let Some(lane) = p.lane {
             self.scene.scroll(lane, |s| {
                 if s.is_dragging() {
+                    // Up may carry a final reversal that had no Move sample.
+                    refresh = p.pull.armed()
+                        && match p.pull {
+                            Pull::Home { .. } => {
+                                s.offset()[1] <= 0. && y - p.start.1 > HOME_PULL_CANCEL
+                            }
+                            _ => true,
+                        };
                     s.end_drag()?;
                 }
                 Ok(())
             });
             self.moved();
         }
-        if self.pull > 48. && !self.fetching {
+        if refresh
+            && end == gesture::End::Drag(gesture::Axis::Vertical)
+            && !self.fetching
+            && self.modal.is_none()
+        {
             self.refresh_page()
         }
-        self.pull = 0.;
         if p.defer_slider {
             if matches!(
                 end,
@@ -768,6 +1018,7 @@ impl App {
         }
     }
     pub fn pointer_cancel(&mut self) {
+        self.navigation.cancel();
         if let Some(mut p) = self.pointer.take() {
             self.scene.route(Contact::Cancel { pointer_id: 0 });
             p.gesture.cancel();
@@ -786,7 +1037,6 @@ impl App {
             self.media.boost = false;
             self.media.gesture = Value::Null;
             self.media.scrub = None;
-            self.pull = 0.;
             self.dirty = true;
         }
     }

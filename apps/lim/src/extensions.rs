@@ -1,9 +1,9 @@
-//! Android audio extensions are separate packages. A private LIM view can only
+//! The platform owns plugin discovery and storage. A private LIM view can only
 //! change its own parameters or run its own declared tasks. Playback, navigation,
 //! authorization and file access stay with the host.
 use crate::{
     extension_panel::{Frame, Interaction, Panel},
-    model::{Action, Route},
+    model::{Action, Button, Route},
     ui::Ui,
 };
 use serde_json::{Value, json};
@@ -29,6 +29,8 @@ fn same(a: &Value, b: &Value) -> bool {
 fn status(item: &Value) -> &'static str {
     if !s(&item["error"]).is_empty() {
         "需要检查"
+    } else if item["modelProgress"].is_number() {
+        "下载中"
     } else if item["running"] == true {
         "处理中"
     } else if item["connected"] == true && item["stats"]["ready"] == true {
@@ -66,15 +68,52 @@ struct Session {
 #[derive(Default)]
 pub(crate) struct Extensions {
     state: Value,
+    deferred: Option<Value>,
+    controller: (String, Vec<(String, String)>, Value, Option<String>, Value),
     pub(crate) drawer_id: String,
     pub(crate) next_stats: Option<Instant>,
     session: Option<Session>,
 }
 impl Extensions {
-    pub fn connected(&self) -> bool {
-        list(&self.state["items"])
+    pub fn active_audio_count(&self) -> usize {
+        self.items()
             .iter()
-            .any(|p| p["connected"] == true && p["enabled"] == true)
+            .filter(|p| {
+                p["connected"] == true
+                    && p["enabled"] == true
+                    && (p["window"] == true || p["pcm"] == true)
+            })
+            .count()
+    }
+    pub fn connected(&self) -> bool {
+        self.active_audio_count() != 0
+    }
+    pub fn controller_view(
+        &mut self,
+        id: &str,
+        actions: Vec<(String, String)>,
+        data: Value,
+        error: Option<String>,
+        task: Value,
+    ) -> bool {
+        let next = (id.to_owned(), actions, data, error, task);
+        if self.controller == next {
+            return false;
+        }
+        self.controller = next;
+        true
+    }
+    pub fn device(&self) -> &Value {
+        &self.state["device"]
+    }
+    /// Corrupt revisions are stopped, but retain per-author storage until the
+    /// user actually removes the plugin. Keep missing records out of the menu.
+    pub fn inventory(&self) -> std::borrow::Cow<'_, [Value]> {
+        let mut inventory = std::borrow::Cow::Borrowed(self.items());
+        for id in list(&self.state["unavailable"]) {
+            inventory.to_mut().push(json!({"id":id,"enabled":false}));
+        }
+        inventory
     }
     pub fn items(&self) -> &[Value] {
         list(&self.state["items"])
@@ -89,14 +128,38 @@ impl Extensions {
         {
             self.session = None;
         }
+        if self
+            .deferred
+            .as_ref()
+            .is_some_and(|key| !same(key, &state["preview"]))
+        {
+            self.deferred = None;
+        }
         self.state = state;
         true
+    }
+    // Only the exact replacement that the user confirmed can cross the
+    // playback boundary. The Android store rechecks the staged archive and
+    // base revision before publishing it. Never persist pending consent.
+    pub fn defer(&mut self, key: &Value) -> bool {
+        let preview = &self.state["preview"];
+        if !same(key, preview) || find(&self.state, s(&key["id"])).is_none() {
+            return false;
+        }
+        self.deferred = Some(target(preview));
+        true
+    }
+    pub fn take_deferred(&mut self) -> Option<Value> {
+        self.deferred
+            .take()
+            .filter(|key| same(key, &self.state["preview"]))
     }
     pub fn accepts(&self, arg: &Value) -> bool {
         find(&self.state, s(&arg["id"])).is_some_and(|i| same(i, arg))
     }
     pub fn release(&mut self) {
         self.session = None;
+        self.controller = Default::default();
         self.next_stats = None;
     }
     pub fn sync_panel(
@@ -104,7 +167,9 @@ impl Extensions {
         id: &str,
         load: impl FnOnce(&Value) -> Result<String, String>,
     ) -> bool {
-        let Some(item) = find(&self.state, id).filter(|item| item["enabled"] == true) else {
+        let Some(item) =
+            find(&self.state, id).filter(|item| item["enabled"] == true && item["panel"] != false)
+        else {
             return self.session.take().is_some();
         };
         if self
@@ -119,7 +184,7 @@ impl Extensions {
             if script.is_empty() || script.len() > 256 * 1024 {
                 return Err("面板文件大小不正确".into());
             }
-            Panel::new(&script).map_err(|e| format!("面板加载失败 · {e}"))
+            Panel::new(&script).map_err(|e| format!("面板加载失败 · {e:#}"))
         });
         self.session = Some(Session {
             key,
@@ -137,6 +202,7 @@ impl Extensions {
         width: f32,
         dpr: f32,
         playing: bool,
+        attached: bool,
     ) -> f32 {
         let w = width.min(640.);
         let x = x + (width - w) * 0.5;
@@ -152,20 +218,33 @@ impl Extensions {
             "播放器插件"
         };
         let top = y + 10.;
-        ui.icon("back", x + 5., top + 12., 19., ui.p.ink);
-        ui.hit(x - 8., top, 44., 44., Action::Back);
-        ui.text(title, x + 38., top + 9., w - 114., 19., true, ui.p.ink, 1);
-        ui.icon("refresh", x + w - 30., top + 12., 18., ui.p.muted);
-        ui.hit(
-            x + w - 44.,
-            top,
+        let bar = crate::components::TopBar::layout(
+            skia_safe::Rect::from_xywh(x - 8., top, w + 8., 44.),
             44.,
-            44.,
+            2.,
+        );
+        bar.back(ui, ui.p.ink);
+        ui.text(
+            title,
+            bar.title.left,
+            top + 9.,
+            (bar.title.width() - 8.).max(1.),
+            19.,
+            true,
+            ui.p.ink,
+            1,
+        );
+        crate::components::icon_button(
+            ui,
+            bar.actions,
+            "refresh",
+            18.,
+            ui.p.muted,
             Action::Run("extension.refresh", Value::Null),
         );
         let mut cy = top + 60.;
         if id.is_empty() {
-            cy += self.catalog(ui, x, cy, w, false);
+            cy += self.catalog(ui, x, cy, w, false, attached);
             cy += 14.;
             ui.text("内置音效", x + 3., cy, w - 6., 13., true, ui.p.muted, 1);
             cy += 26.;
@@ -188,10 +267,148 @@ impl Extensions {
         cy - y + 28.
     }
     /// Returns the same extent during the bottom sheet's measurement and paint passes.
-    pub fn catalog(&self, ui: &mut Ui<'_>, x: f32, y: f32, w: f32, drawer: bool) -> f32 {
+    pub fn catalog(
+        &self,
+        ui: &mut Ui<'_>,
+        x: f32,
+        y: f32,
+        w: f32,
+        drawer: bool,
+        attached: bool,
+    ) -> f32 {
         let mut cy = y;
+        let mbx = self.state["mbx"] == true;
+        if mbx && !drawer {
+            let busy = self.state["loading"] == true;
+            let preview = &self.state["preview"];
+            if preview.is_object() {
+                let replace = find(&self.state, s(&preview["id"])).is_some();
+                let bytes = preview["sizeBytes"].as_u64().unwrap_or(0);
+                let size = if bytes < 1024 {
+                    format!("{bytes} B")
+                } else if bytes < 1024 * 1024 {
+                    format!("{:.1} KiB", bytes as f64 / 1024.)
+                } else {
+                    format!("{:.1} MiB", bytes as f64 / 1048576.)
+                };
+                let text = format!(
+                    "{}  ·  {}  ·  {size}",
+                    s(&preview["name"]),
+                    s(&preview["version"])
+                );
+                cy += ui.text(&text, x + 3., cy, w - 6., 16., true, ui.p.ink, 2) + 8.;
+                let author = s(&preview["author"]);
+                let signer = s(&preview["signer"]);
+                let badge = if preview["signed"] == true {
+                    format!("签名 {}…", signer.chars().take(12).collect::<String>())
+                } else {
+                    "未签名".to_owned()
+                };
+                cy += ui.text(
+                    &format!("{author}  ·  {badge}  ·  {}", s(&preview["id"])),
+                    x + 3.,
+                    cy,
+                    w - 6.,
+                    12.,
+                    false,
+                    ui.p.secondary,
+                    3,
+                ) + 10.;
+                let warning = if preview["signerChanged"] == true {
+                    "作者签名已变化。请核实来源，继续会替换当前版本并停用原有实例。"
+                } else if preview["native"] == true {
+                    "含原生代码，启用后可能读取应用私有数据。只安装可信来源。"
+                } else {
+                    "脚本可控制播放。安装后需单独启用。"
+                };
+                cy += ui.text(warning, x + 3., cy, w - 6., 13., false, ui.p.muted, 4) + 10.;
+                let confirm = |action| {
+                    if preview["signerChanged"] == true {
+                        Action::Confirm("确认更换作者签名并替换当前插件？".into(), Box::new(action))
+                    } else {
+                        action
+                    }
+                };
+                let next = confirm(Action::Run("extension.install", target(preview)));
+                pill(
+                    ui,
+                    x,
+                    cy,
+                    110.,
+                    if replace {
+                        "确认更新"
+                    } else {
+                        "确认安装"
+                    },
+                    next,
+                    true,
+                );
+                pill(
+                    ui,
+                    x + 120.,
+                    cy,
+                    88.,
+                    "取消",
+                    Action::Run("extension.discard", target(preview)),
+                    false,
+                );
+                cy += 55.;
+                if self.deferred.is_some() {
+                    cy += ui.text(
+                        "本次播放结束或切换曲目时更新。退出应用将取消预约。",
+                        x + 3.,
+                        cy,
+                        w - 6.,
+                        13.,
+                        false,
+                        ui.p.muted,
+                        3,
+                    ) + 12.;
+                } else if replace && attached {
+                    pill(
+                        ui,
+                        x,
+                        cy,
+                        w,
+                        "本次播放结束后更新",
+                        confirm(Action::Run("extension.defer", target(preview))),
+                        false,
+                    );
+                    cy += 52.;
+                }
+            } else {
+                pill(
+                    ui,
+                    x,
+                    cy,
+                    112.,
+                    if busy {
+                        "正在读取…"
+                    } else {
+                        "导入 .mbx"
+                    },
+                    if busy {
+                        Action::None
+                    } else {
+                        Action::Run("extension.import", Value::Null)
+                    },
+                    true,
+                );
+                cy += 51.;
+                cy += ui.text(
+                    "可同时启用分轨、实时音效和播放控制。点开插件可管理版本。",
+                    x + 3.,
+                    cy,
+                    w - 6.,
+                    12.,
+                    false,
+                    ui.p.muted,
+                    3,
+                ) + 12.;
+            }
+        }
         ui.text(
-            "独立插件",
+            "应用内插件",
             x + 3.,
             cy + 4.,
             w - 62.,
@@ -217,16 +434,35 @@ impl Extensions {
         }
         if self.items().is_empty() && error.is_empty() {
             let label = if self.state["loading"] == true {
-                "正在查找本机插件…"
+                "正在读取应用内插件…"
+            } else if mbx {
+                "请在设置的「音效与插件」里导入 .mbx 文件。"
             } else {
-                "安装音频插件 APK 后，返回这里即可启用。"
+                "当前设备尚未提供插件运行环境。"
             };
             ui.rect(x, cy, w, 68., 12., ui.p.surface);
             ui.text(label, x + 14., cy + 15., w - 28., 13., false, ui.p.muted, 2);
             cy += 76.;
         }
         for item in self.items() {
-            let note = format!("{}  ·  {}", s(&item["author"]), s(&item["version"]));
+            let kind = match (
+                item["window"] == true,
+                item["pcm"] == true,
+                s(&item["kind"]),
+            ) {
+                (true, _, _) => "分轨",
+                (_, true, _) => "实时音效",
+                (_, _, "task") => "后台任务",
+                _ => "播放控制",
+            };
+            let origin = if item["bundled"] == true {
+                "内置"
+            } else if item["signed"] == true {
+                "已签名"
+            } else {
+                "本地"
+            };
+            let note = format!("{kind}  ·  {origin}  ·  {}", s(&item["version"]));
             let open = if drawer {
                 Action::Run("extension.open", target(item))
             } else {
@@ -267,7 +503,16 @@ impl Extensions {
         let p = ui.p;
         let mut cy = y;
         let name = s(&item["name"]);
-        let button = if enabled { "停用" } else { "启用" };
+        let models = list(&item["models"]);
+        let active = models.iter().find(|m| m["id"] == item["selectedModel"]);
+        let progress = item["modelProgress"].as_u64();
+        let button = if progress.is_some() {
+            "取消"
+        } else if enabled {
+            "停用"
+        } else {
+            "启用"
+        };
         ui.text(name, x + 3., cy + 2., w - 92., 17., true, p.ink, 1);
         ui.text(
             &format!("{}  ·  {}", s(&item["author"]), s(&item["version"])),
@@ -279,16 +524,34 @@ impl Extensions {
             p.muted,
             1,
         );
-        let toggle = if enabled {
+        let toggle = if progress.is_some() {
+            Action::Run("extension.modelCancel", target(item))
+        } else if enabled {
             Action::Run("extension.disable", target(item))
         } else {
-            let prompt = if self.items().iter().any(|p| p["enabled"] == true) {
-                "切换并允许新插件处理播放音频？将停止当前插件，可能短暂打开新插件。"
+            let prompt = if item["window"] == true
+                && self
+                    .items()
+                    .iter()
+                    .any(|p| p["window"] == true && p["enabled"] == true)
+            {
+                "启用后将替换当前分轨效果。原生插件可访问应用私有数据，确认信任并启用？"
+            } else if item["native"] == true {
+                "此插件含原生代码，可访问应用私有数据。确认信任来源并启用？"
             } else {
-                "允许插件接收和处理播放音频？系统可能短暂打开插件。可随时停用。"
+                "此插件可读取播放状态并控制播放器。确认信任来源并启用？"
             };
+            let mut prompt = prompt.to_owned();
+            if let Some(model) = active.filter(|v| v["local"] != true) {
+                prompt = format!(
+                    "将从 Hugging Face 下载 {}（{:.1} MB），直连失败时使用 hf-mirror.com。{}",
+                    s(&model["name"]),
+                    model["size_bytes"].as_f64().unwrap_or(0.) / 1e6,
+                    prompt
+                );
+            }
             Action::Confirm(
-                prompt.into(),
+                prompt,
                 Box::new(Action::Run("extension.enable", target(item))),
             )
         };
@@ -298,6 +561,155 @@ impl Extensions {
         let err = s(&item["error"]);
         if !err.is_empty() {
             cy += ui.text(err, x + 3., cy, w - 6., 13., false, p.danger, 3) + 9.;
+        }
+        if ui.route.name == "plugin" && self.state["mbx"] == true {
+            let sign = if item["signed"] == true {
+                format!(
+                    "作者签名  {}…",
+                    s(&item["signer"]).chars().take(16).collect::<String>()
+                )
+            } else if item["bundled"] == true {
+                "随应用安装".into()
+            } else {
+                "本地导入 · 未签名".into()
+            };
+            cy += ui.text(&sign, x + 3., cy, w - 6., 12., false, p.muted, 2) + 10.;
+            if item["bundled"] != true || item["rollback"] == true {
+                let mut bx = x;
+                if item["bundled"] != true {
+                    let label = if item["hasBuiltin"] == true {
+                        "恢复内置版"
+                    } else {
+                        "移除插件"
+                    };
+                    pill(
+                        ui,
+                        bx,
+                        cy,
+                        112.,
+                        label,
+                        Action::Confirm(
+                            format!("{}「{}」并清理已安装的外部版本及其配置？", label, name),
+                            Box::new(Action::Run("extension.remove", target(item))),
+                        ),
+                        false,
+                    );
+                    bx += 120.;
+                }
+                if item["rollback"] == true {
+                    pill(
+                        ui,
+                        bx,
+                        cy,
+                        112.,
+                        "回退版本",
+                        Action::Confirm(
+                            "切回上一个版本并恢复其参数？".into(),
+                            Box::new(Action::Run("extension.rollback", target(item))),
+                        ),
+                        false,
+                    );
+                }
+                cy += 54.;
+            }
+        }
+        if let Some(current) = active {
+            if let Some(percent) = progress {
+                let verb = if item["modelImport"] == true {
+                    "导入"
+                } else {
+                    "下载"
+                };
+                let note = format!("正在{verb} {}  ·  {percent}%", s(&current["name"]));
+                ui.text(&note, x + 3., cy, w - 6., 14., true, p.ink, 1);
+                ui.rect(x + 3., cy + 30., w - 6., 4., 2., p.line);
+                if percent > 0 {
+                    ui.rect(
+                        x + 3.,
+                        cy + 30.,
+                        (w - 6.) * percent as f32 / 100.,
+                        4.,
+                        2.,
+                        p.cta,
+                    );
+                }
+                cy += 52.;
+            } else if enabled {
+                let note = format!("{}  ·  停用后可切换模型", s(&current["name"]));
+                cy += ui.text(&note, x + 3., cy, w - 6., 13., false, p.secondary, 2) + 12.;
+            } else {
+                ui.text("离线模型", x + 3., cy, w - 6., 15., true, p.ink, 1);
+                cy += 32.;
+                for model in models {
+                    let selected = current["id"] == model["id"];
+                    let size = model["size_bytes"].as_f64().unwrap_or(0.) / 1e6;
+                    let state = if model["local"] == true {
+                        "已下载"
+                    } else {
+                        "启用时下载"
+                    };
+                    ui.text(
+                        s(&model["name"]),
+                        x + 3.,
+                        cy,
+                        w - 88.,
+                        14.,
+                        selected,
+                        p.ink,
+                        1,
+                    );
+                    ui.text(
+                        &format!("{size:.1} MB  ·  {state}"),
+                        x + 3.,
+                        cy + 23.,
+                        w - 88.,
+                        12.,
+                        false,
+                        p.muted,
+                        1,
+                    );
+                    let mut arg = target(item);
+                    arg["model"] = model["id"].clone();
+                    pill(
+                        ui,
+                        x + w - 76.,
+                        cy + 1.,
+                        76.,
+                        if selected { "已选" } else { "选用" },
+                        Action::Run("extension.modelSelect", arg),
+                        selected,
+                    );
+                    cy += 55.;
+                }
+                let mut arg = target(item);
+                arg["model"] = current["id"].clone();
+                let (label, action) = if current["local"] == true {
+                    (
+                        "移除所选模型",
+                        Action::Confirm(
+                            format!(
+                                "移除 {} 的离线文件？下次使用时需要重新下载。",
+                                s(&current["name"])
+                            ),
+                            Box::new(Action::Run("extension.modelRemove", arg)),
+                        ),
+                    )
+                } else {
+                    cy += ui.text(
+                        s(&current["filename"]),
+                        x + 3.,
+                        cy,
+                        w - 6.,
+                        12.,
+                        false,
+                        p.muted,
+                        2,
+                    ) + 8.;
+                    ("导入本地文件", Action::Run("extension.modelImport", arg))
+                };
+                pill(ui, x, cy, 132., label, action, false);
+                cy += 56.;
+            }
         }
         if !enabled {
             cy += ui.text(
@@ -318,6 +730,19 @@ impl Extensions {
             status(item).into()
         } else if item["running"] == true {
             "后台任务运行中".to_string()
+        } else if let Some(phase) = item["stats"]["windowState"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+        {
+            phase.to_owned()
+        } else if let Some(model) = item["stats"]["modelState"].as_str() {
+            model.to_owned()
+        } else if item["video"] == true {
+            s(&item["videoStatus"]).to_string()
+        } else if item["native"] == false {
+            "控制器已启用".into()
+        } else if item["kind"] == "task" {
+            "可运行后台任务".into()
         } else if playing && item["stats"]["frames"].as_u64().unwrap_or_default() > 0 {
             "正在处理播放音频".into()
         } else {
@@ -325,10 +750,87 @@ impl Extensions {
         };
         ui.text(&state, x + 3., cy, w - 6., 13., false, p.muted, 1);
         cy += 30.;
+        if self.controller.0 == id {
+            if let Some(e) = &self.controller.3 {
+                cy += ui.text(e, x + 3., cy, w - 6., 13., false, p.danger, 3) + 8.;
+            }
+            let task = &self.controller.4;
+            if task.as_object().is_some_and(|v| !v.is_empty()) {
+                let msg = if task["running"] == true {
+                    format!(
+                        "{} · {:.0}%",
+                        s(&task["message"]),
+                        task["progress"].as_f64().unwrap_or(0.) * 100.
+                    )
+                } else if task["cancelled"] == true {
+                    "任务已取消".to_string()
+                } else if !s(&task["message"]).is_empty() {
+                    s(&task["message"]).to_string()
+                } else if task["failed"] == true {
+                    "任务未完成".into()
+                } else {
+                    "任务已完成".into()
+                };
+                cy += ui.text(
+                    &msg,
+                    x + 3.,
+                    cy,
+                    w - 6.,
+                    13.,
+                    false,
+                    if task["failed"] == true {
+                        p.danger
+                    } else {
+                        p.muted
+                    },
+                    3,
+                ) + 8.;
+                if task["running"] == true || task["artifact"].is_object() {
+                    let mut arg = target(item);
+                    let running = task["running"] == true;
+                    arg[if running {
+                        "cancelTask"
+                    } else {
+                        "saveArtifact"
+                    }] = true.into();
+                    pill(
+                        ui,
+                        x,
+                        cy,
+                        w,
+                        if running {
+                            "取消任务"
+                        } else {
+                            "导出结果"
+                        },
+                        Action::Run("extension.controller", arg),
+                        false,
+                    );
+                    cy += 50.;
+                }
+            }
+            for (key, label) in &self.controller.1 {
+                let mut arg = target(item);
+                arg["action"] = key.clone().into();
+                pill(
+                    ui,
+                    x,
+                    cy,
+                    w,
+                    label,
+                    Action::Run("extension.controller", arg),
+                    true,
+                );
+                cy += 50.;
+            }
+        }
+        if item["panel"] == false {
+            cy += default_controls(ui, item, x, cy, w, ready);
+        }
         if let Some(session) = &mut self.session
             && same(item, &session.key)
         {
-            let model = json!({"dark":p.dark, "playing":playing, "values":item["values"],
+            let model = json!({"controller":self.controller.2,"dark":p.dark, "playing":playing, "values":item["values"],
                 "running":item["running"]==true, "task":item["task"].as_object().cloned().unwrap_or_default(),
                 "stats":item["stats"].as_object().cloned().unwrap_or_default()});
             let input = (model, w, dpr);
@@ -363,6 +865,44 @@ impl Extensions {
                 cy += 52.;
             }
         }
+        if item["window"] == true && ready {
+            cy += routing(ui, item, x, cy, w);
+        }
+        if item["pcm"] == true && ready {
+            let order = item["order"].as_u64().unwrap_or(0) as usize;
+            let count = self.items().iter().filter(|i| i["pcm"] == true).count();
+            if count > 1 {
+                cy += ui.text(
+                    &format!("实时音效顺序  {} / {}", order + 1, count),
+                    x + 3.,
+                    cy,
+                    w - 6.,
+                    13.,
+                    true,
+                    p.ink,
+                    1,
+                ) + 8.;
+                for (dx, delta, name, show) in [
+                    (0., -1, "上移", order > 0),
+                    (100., 1, "下移", order + 1 < count),
+                ] {
+                    if show {
+                        let mut arg = target(item);
+                        arg["delta"] = delta.into();
+                        pill(
+                            ui,
+                            x + dx,
+                            cy,
+                            94.,
+                            name,
+                            Action::Run("extension.move", arg),
+                            false,
+                        );
+                    }
+                }
+                cy += 50.;
+            }
+        }
         if item["running"] == true {
             pill(
                 ui,
@@ -377,6 +917,138 @@ impl Extensions {
         }
         cy - y + 8.
     }
+}
+
+fn default_controls(ui: &mut Ui<'_>, item: &Value, x: f32, y: f32, w: f32, ready: bool) -> f32 {
+    let mut cy = y;
+    for (index, param) in list(&item["parameters"]).iter().enumerate() {
+        let f = item["values"][index]
+            .as_f64()
+            .unwrap_or_default()
+            .clamp(0., 1.) as f32;
+        ui.text(
+            &format!("{}    {:.0}%", s(&param["label"]), f * 100.),
+            x + 3.,
+            cy,
+            w - 6.,
+            14.,
+            true,
+            ui.p.ink,
+            1,
+        );
+        let rail = w - 20.;
+        ui.rect(x + 10., cy + 36., rail, 4., 2., ui.p.soft);
+        ui.rect(x + 10., cy + 36., rail * f, 4., 2., ui.p.cta);
+        ui.rect(x + 2. + rail * f, cy + 30., 16., 16., 8., ui.p.cta);
+        let mut arg = target(item);
+        arg["index"] = index.into();
+        ui.slider(x + 10., cy + 16., rail, 44., move |next| {
+            let mut payload = arg.clone();
+            payload["value"] = next.clamp(0., 1.).into();
+            Action::Run("extension.set", payload)
+        });
+        cy += 64.;
+    }
+    for t in list(&item["tasks"]) {
+        let a = if ready {
+            task(item, s(&t["id"]))
+        } else {
+            Action::None
+        };
+        pill(ui, x, cy, w, s(&t["label"]), a, false);
+        cy += 50.;
+    }
+    if item["task"].as_object().is_some_and(|v| !v.is_empty()) {
+        let result = item["task"]["message"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| item["task"].to_string());
+        cy += ui.text(&result, x + 3., cy, w - 6., 13., false, ui.p.secondary, 6) + 12.;
+    }
+    cy - y
+}
+
+fn routing(ui: &mut Ui<'_>, item: &Value, x: f32, y: f32, w: f32) -> f32 {
+    let mut cy = y + 6.;
+    let active = s(&item["graph"]["active"]);
+    let act = |op: &str, value: &str| {
+        let mut arg = target(item);
+        arg["op"] = op.into();
+        arg["preset"] = value.into();
+        Action::Run("extension.graph", arg)
+    };
+    cy += ui.text(
+        &format!(
+            "分轨效果  ·  {}",
+            if active.is_empty() {
+                "原始分轨"
+            } else {
+                active
+            }
+        ),
+        x + 3.,
+        cy,
+        w - 6.,
+        14.,
+        true,
+        ui.p.ink,
+        2,
+    ) + 10.;
+    let tw = (w - 8.) / 2.;
+    let presets = [
+        ("原始分轨", "dry"),
+        ("人声空间", "room"),
+        ("人声升调", "pitch"),
+        ("伴奏增强", "music"),
+    ];
+    for (i, (l, v)) in presets.into_iter().enumerate() {
+        pill(
+            ui,
+            x + (i % 2) as f32 * (tw + 8.),
+            cy + 50. * (i / 2) as f32,
+            tw,
+            l,
+            act("preset", v),
+            l == active || (active.is_empty() && i == 0),
+        );
+    }
+    cy += 100.;
+    let mut choices = vec![Button::new(
+        "粘贴场景 JSON",
+        Action::Input {
+            label: "输入或粘贴分轨场景 JSON".into(),
+            initial: String::new(),
+            submit: Box::new(act("import", "$input")),
+        },
+    )];
+    if !active.is_empty() {
+        choices.push(Button::new(
+            "保存当前场景",
+            Action::Input {
+                label: "场景名称（同名覆盖）".into(),
+                initial: active.to_owned(),
+                submit: Box::new(act("save", "$input")),
+            },
+        ));
+    }
+    for scene in list(&item["graph"]["saved"])
+        .iter()
+        .filter_map(Value::as_str)
+    {
+        choices.push(Button::new(
+            format!("应用 · {scene}"),
+            act("restore", scene),
+        ));
+        choices.push(Button::new(
+            format!("删除 · {scene}"),
+            Action::Confirm(
+                format!("删除场景「{scene}」？"),
+                Box::new(act("remove", scene)),
+            ),
+        ));
+    }
+    pill(ui, x, cy, w, "管理分轨场景", Action::Menu(choices), false);
+    cy + 52. - y
 }
 
 fn pill(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, text: &str, action: Action, primary: bool) {
@@ -476,6 +1148,11 @@ fn draw_panel(ui: &mut Ui<'_>, item: &Value, frame: &Frame, x: f32, y: f32, w: f
             }
             Interaction::Set(index, value) => parameter(item, *index, *value),
             Interaction::Task(id) => task(item, id),
+            Interaction::Message(data) => {
+                let mut arg = target(item);
+                arg["message"] = data.clone();
+                Action::Run("extension.controller", arg)
+            }
             Interaction::Cancel if item["running"] == true => {
                 Action::Run("extension.cancel", target(item))
             }
@@ -492,8 +1169,46 @@ mod tests {
     use super::*;
 
     fn sample() -> Value {
-        json!({"id":"test.external","revision":"signed-1","enabled":true,"connected":true,
+        json!({"id":"test.external","revision":"signed-1","enabled":true,"connected":true,"pcm":true,
             "values":[0.5],"parameters":[{"id":"gain"}],"tasks":[{"id":"test"}]})
+    }
+
+    #[test]
+    fn only_enabled_audio_paths_count_toward_the_playback_badge() {
+        let mut host = Extensions::default();
+        let mut item = sample();
+        item["pcm"] = false.into();
+        item["controller"] = true.into();
+        host.update(json!({"items":[item],"unavailable":["example.broken"]}));
+        assert_eq!(host.active_audio_count(), 0);
+        assert_eq!(host.items().len(), 1);
+        let inventory = host.inventory();
+        assert_eq!(inventory.len(), 2);
+        assert_eq!(inventory[1], json!({"id":"example.broken","enabled":false}));
+        item["window"] = true.into();
+        host.update(json!({"items":[item,sample()]}));
+        assert_eq!(host.active_audio_count(), 2);
+        item["connected"] = false.into();
+        host.update(json!({"items":[item]}));
+        assert!(!host.connected());
+    }
+
+    #[test]
+    fn update_consent_is_one_shot_and_cannot_follow_a_changed_preview() {
+        let mut host = Extensions::default();
+        let new = json!({"id":"test.external","revision":"signed-2"});
+        host.update(json!({"items":[sample()],"preview":new}));
+        assert!(!host.defer(&target(&sample())));
+        assert!(host.defer(&new));
+        assert_eq!(host.take_deferred(), Some(new.clone()));
+        assert!(host.take_deferred().is_none());
+        assert!(host.defer(&new));
+        host.update(
+            json!({"items":[sample()],"preview":{"id":"test.external","revision":"signed-3"}}),
+        );
+        assert!(host.take_deferred().is_none());
+        host.update(json!({"items":[],"preview":new}));
+        assert!(!host.defer(&new));
     }
 
     #[test]

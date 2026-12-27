@@ -15,7 +15,6 @@ use tokio::{
 };
 
 const MIB: usize = 1024 * 1024;
-const CACHE_BYTES: usize = 48 * MIB;
 const MAX_ENTRIES: usize = 512;
 // Match the default NativeMediaGateway registry. A large offline list must
 // not evict its first failures on every refresh and start them all over.
@@ -37,6 +36,36 @@ struct Source {
 
 impl Source {
     fn parse(url: &str, qr: bool) -> Option<Self> {
+        // The reply catalogue is intentionally kept out of the host's finite
+        // media registry. Only panel entries can opt into this CDN path.
+        if !qr && let Some(raw) = url.strip_prefix("emote:") {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let uri = reqwest::Url::parse(raw).ok()?;
+            if uri.scheme() != "https"
+                || !uri.username().is_empty()
+                || uri.password().is_some()
+                || uri.port().is_some()
+                || !matches!(
+                    uri.host_str()?,
+                    "i0.hdslb.com"
+                        | "i1.hdslb.com"
+                        | "i2.hdslb.com"
+                        | "i0.biliimg.com"
+                        | "i1.biliimg.com"
+                        | "i2.biliimg.com"
+                )
+                || !uri.path().starts_with("/bfs/")
+            {
+                return None;
+            }
+            let mut hash = DefaultHasher::new();
+            raw.hash(&mut hash);
+            return Some(Self {
+                port: 0,
+                token: hash.finish() as u128,
+                qr,
+            });
+        }
         let (port, token) = url
             .strip_prefix("http://127.0.0.1:")?
             .split_once("/media/")?;
@@ -56,6 +85,8 @@ impl Source {
 }
 
 pub struct Images {
+    // Shared raster handles only. Live from teardown to the next visibility scan.
+    remount: HashMap<Source, sk::Image>,
     runtime: Handle,
     client: reqwest::Client,
     decode: Arc<Semaphore>,
@@ -80,6 +111,7 @@ impl Images {
             .timeout(Duration::from_secs(15))
             .build()?;
         Ok(Self {
+            remount: HashMap::new(),
             runtime,
             client,
             decode: Arc::new(Semaphore::new(1)),
@@ -88,7 +120,7 @@ impl Images {
             deferred: false,
             qr: None,
             failed: HashMap::new(),
-            cache: DecodedImageCache::new(CACHE_BYTES)?,
+            cache: DecodedImageCache::default(),
             keys: HashMap::new(),
             next_id: 0,
             #[cfg(any(test, feature = "fixtures"))]
@@ -166,12 +198,49 @@ impl Images {
         Ok(())
     }
 
+    #[cfg(any(test, target_os = "android"))]
+    pub(crate) fn set_pressure(&mut self, pressure: lim_image::ImageCachePressure) -> usize {
+        if self.cache.set_pressure(pressure) != 0 {
+            self.keys.retain(|_, key| self.cache.peek(key).is_some());
+        }
+        self.cache.max_bytes() / MIB
+    }
+
+    pub fn retain_for_remount(&mut self, scene: &crate::scene::Scene) {
+        // A bounds correction may immediately remount an unpainted window.
+        // In that case the last painted window is still the correct source.
+        if !self.remount.is_empty() {
+            return;
+        }
+        for item in &scene.images {
+            if item.qr || !item.bound {
+                continue;
+            }
+            if let Some(source) = Source::parse(item.url.trim(), false)
+                && let Some(image) = item
+                    .preview
+                    .as_ref()
+                    .and_then(|p| p.original())
+                    .or_else(|| scene.engine.get_slot(item.slot).ok()?.as_ref())
+            {
+                self.remount.insert(source, image.clone());
+            }
+        }
+    }
+
+    pub fn finish_remount(&mut self) {
+        self.remount.clear();
+    }
+
     /// Return a retained CPU raster, or start a load and leave the slot empty.
     pub fn request(&mut self, url: &str, qr: bool) -> Option<sk::Image> {
         let url = url.trim();
         let source = Source::parse(url, qr)?;
         #[cfg(any(test, feature = "fixtures"))]
-        if !qr && let Some(image) = self.fixture_covers.front().cloned() {
+        if source.port != 0
+            && !qr
+            && let Some(image) = self.fixture_covers.front().cloned()
+        {
             self.fixture_covers.rotate_left(1);
             return Some(image);
         }
@@ -186,6 +255,45 @@ impl Images {
         {
             return Some(image);
         }
+        if let Some(image) = self.remount.get(&source) {
+            return Some(image.clone());
+        }
+        // Fixture URLs (doge.png, miao.png) are synthetic. Keep this
+        // package offline and exercise the same raster and native span path.
+        #[cfg(any(test, feature = "fixtures"))]
+        if source.port == 0 && !self.fixture_covers.is_empty() {
+            let mut surface = sk::surfaces::raster_n32_premul((88, 88))?;
+            let canvas = surface.canvas();
+            canvas.clear(sk::Color::TRANSPARENT);
+            let mut paint = sk::Paint::default();
+            let cat = url.ends_with("miao.png") || url.contains("07c5bb");
+            paint
+                .set_anti_alias(true)
+                .set_color(sk::Color::from(if cat { 0xffff926a } else { 0xffffce43 }));
+            canvas.draw_circle((44., 44.), 40., &paint);
+            paint.set_color(sk::Color::from(0xff60341e));
+            for x in [29., 59.] {
+                canvas.draw_circle((x, 37.), 5., &paint);
+            }
+            paint
+                .set_style(sk::PaintStyle::Stroke)
+                .set_stroke_width(5.)
+                .set_stroke_cap(sk::PaintCap::Round);
+            if cat {
+                canvas.draw_circle((44., 56.), 7., &paint);
+            } else {
+                canvas.draw_arc(
+                    sk::Rect::from_xywh(26., 32., 36., 32.),
+                    25.,
+                    130.,
+                    false,
+                    &paint,
+                );
+            }
+            let image = surface.image_snapshot();
+            self.insert(source, image.clone()).ok()?;
+            return Some(image);
+        }
         if self.active.values().any(|&s| s == source) || self.failed.contains_key(&source) {
             return None;
         }
@@ -196,11 +304,27 @@ impl Images {
             self.deferred = true;
             return None;
         }
-        let request = self.client.get(url);
+        let request = if let Some(cdn) = url.strip_prefix("emote:") {
+            self.client
+                .get(cdn)
+                .header(reqwest::header::REFERER, "https://www.bilibili.com/")
+        } else {
+            self.client.get(url)
+        };
         let decode = self.decode.clone();
         let job = self.jobs.spawn_on(
             async move {
-                let bytes = fetch(request, if qr { MAX_QR_BYTES } else { MAX_COVER_BYTES }).await?;
+                let bytes = fetch(
+                    request,
+                    if qr {
+                        MAX_QR_BYTES
+                    } else if source.port == 0 {
+                        MIB
+                    } else {
+                        MAX_COVER_BYTES
+                    },
+                )
+                .await?;
                 // Full-size input rasters can be much larger than the cached result.
                 let permit = decode.acquire_owned().await?;
                 tokio::task::spawn_blocking(move || {
@@ -230,7 +354,7 @@ impl Images {
             let source = self.active.remove(&id).expect("registered image job");
             changed |= std::mem::take(&mut self.deferred);
             #[cfg(any(test, feature = "fixtures"))]
-            if !source.qr && !self.fixture_covers.is_empty() {
+            if source.port != 0 && !source.qr && !self.fixture_covers.is_empty() {
                 continue;
             }
             if source.qr && self.qr != Some(source) {
@@ -271,23 +395,27 @@ impl Images {
 
     fn insert(&mut self, source: Source, image: sk::Image) -> Result<()> {
         // The plugin evicts by bytes. Bound the URL index and tiny rasters too.
-        if self.keys.len() == MAX_ENTRIES {
-            self.keys.retain(|_, key| self.cache.peek(key).is_some());
-            if self.keys.len() == MAX_ENTRIES
-                && let Some((&oldest, &key)) = self.keys.iter().min_by_key(|(_, k)| k.source_id)
-            {
-                self.keys.remove(&oldest);
-                self.cache.remove(&key);
+        let key = if let Some(key) = self.keys.get(&source) {
+            *key
+        } else {
+            if self.keys.len() == MAX_ENTRIES {
+                self.keys.retain(|_, key| self.cache.peek(key).is_some());
+                if self.keys.len() == MAX_ENTRIES
+                    && let Some(oldest) = self.cache.least_recent_key()
+                {
+                    self.cache.remove(&oldest);
+                    self.keys.retain(|_, key| *key != oldest);
+                }
             }
-        }
-        self.next_id += 1;
-        let key = ImageCacheKey {
-            source_id: self.next_id,
-            revision: 0,
-            target_size: None,
-            subset: None,
-            frame_index: 0,
-            color_variant: 0,
+            self.next_id += 1;
+            ImageCacheKey {
+                source_id: self.next_id,
+                revision: 0,
+                target_size: None,
+                subset: None,
+                frame_index: 0,
+                color_variant: 0,
+            }
         };
         ensure!(
             self.cache.insert(key, image),
@@ -451,6 +579,106 @@ mod tests {
     fn raster(width: u32, height: u32) -> sk::Image {
         let bytes = vec![255; (width * height * 4) as usize];
         lim_image::image_from_rgba8888(width, height, true, &bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn adaptive_budget_and_gateway_index_follow_pressure() -> Result<()> {
+        use lim_image::ImageCachePressure::*;
+        let mut images = Images::new(Handle::current())?;
+        assert_eq!(images.cache.current_bytes(), 0);
+        assert_eq!(images.set_pressure(Normal), 256);
+        // Distinct keys account for 4 MiB each without allocating 512 MiB in CI.
+        let tile = raster(1024, 1024);
+        let source = |token| Source {
+            port: 1,
+            token,
+            qr: false,
+        };
+        for token in 1..=129 {
+            images.insert(source(token), tile.clone())?;
+            let expected = match token {
+                1..=64 => 256,
+                65..=96 => 384,
+                _ => 512,
+            };
+            assert_eq!(images.cache.max_bytes(), expected * MIB);
+        }
+        assert_eq!(images.cache.len(), 128);
+        assert_eq!(images.set_pressure(Reduced), 128);
+        assert_eq!(images.keys.len(), 32);
+        assert_eq!(images.set_pressure(Background), 64);
+        assert_eq!(images.keys.len(), 16);
+        assert_eq!(images.set_pressure(Critical), 16);
+        assert_eq!(images.keys.len(), 4);
+        assert_eq!(images.set_pressure(Normal), 256);
+        assert_eq!(images.cache.current_bytes(), 16 * MIB);
+        assert!(images.keys.contains_key(&source(129)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tiny_images_also_keep_recently_revisited_covers() -> Result<()> {
+        let mut images = Images::new(Handle::current())?;
+        let source = |token| Source {
+            port: 1,
+            token,
+            qr: false,
+        };
+        let tile = raster(1, 1);
+        for id in 1..=MAX_ENTRIES {
+            images.insert(source(id as u128), tile.clone())?;
+        }
+        let first = images.keys[&source(1)];
+        assert!(images.cache.get(&first).is_some());
+        images.insert(source(1), tile.clone())?;
+        images.insert(source(0), tile)?;
+        assert_eq!(images.cache.len(), MAX_ENTRIES);
+        assert!(images.keys.contains_key(&source(1)));
+        assert!(!images.keys.contains_key(&source(2)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remount_keeps_evicted_original_for_one_scan_only() -> Result<()> {
+        let mut images = Images::new(Handle::current())?;
+        let mut scene = crate::scene::Scene::new()?;
+        let url = "http://127.0.0.1:12345/media/00000000000000000000000000000001";
+        let source = Source::parse(url, false).unwrap();
+        let original = raster(1, 1);
+        images.cache = DecodedImageCache::new(4)?;
+        images.insert(source, original.clone())?;
+        let slot = scene.engine.create_slot(Some(original.clone()));
+        scene.images.push(crate::scene::ImageRef {
+            node: scene.root,
+            url: url.into(),
+            qr: false,
+            slot,
+            preview: None,
+            w: 1.,
+            h: 1.,
+            bound: true,
+            card: None,
+        });
+        images.insert(Source { token: 2, ..source }, raster(1, 1))?;
+        let evicted = images.keys[&source];
+        assert!(images.cache.get(&evicted).is_none());
+        images.retain_for_remount(&scene);
+        scene.clear()?;
+        images.retain_for_remount(&scene);
+        assert_eq!(
+            images.request(url, false).unwrap().unique_id(),
+            original.unique_id()
+        );
+        assert!(images.jobs.is_empty());
+        assert_eq!(images.remount.len(), 1);
+        assert!(!images.remount.contains_key(&Source { qr: true, ..source }));
+        assert!(!images.remount.contains_key(&Source {
+            port: 12346,
+            ..source
+        }));
+        images.finish_remount();
+        assert!(images.remount.is_empty());
+        Ok(())
     }
 
     #[test]
@@ -643,6 +871,24 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn only_catalogued_cdn_paths_are_additional_image_sources() {
+        let raw = "https://i0.hdslb.com/bfs/emote/test.png";
+        assert!(Source::parse(raw, false).is_none());
+        let url = format!("emote:{raw}");
+        assert!(Source::parse(&url, false).is_some());
+        assert!(Source::parse(&url, true).is_none());
+        for invalid in [
+            "http://i0.hdslb.com/bfs/x",
+            "https://i0.hdslb.com.evil.example/bfs/x",
+            "https://x@i0.hdslb.com/bfs/x",
+            "https://i0.hdslb.com:8080/bfs/x",
+            "https://i0.hdslb.com/bfs/../private",
+            "https://127.0.0.1/bfs/test",
+        ] {
+            assert!(Source::parse(&format!("emote:{invalid}"), false).is_none());
+        }
+    }
     #[test]
     fn rejects_non_gateway_urls_and_unbounded_inputs() {
         let token = "0123456789abcdef0123456789abcdef";

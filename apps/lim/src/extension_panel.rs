@@ -37,6 +37,7 @@ pub(crate) enum Interaction {
     Set(usize, f32),
     Slider(usize),
     Task(String),
+    Message(Value),
     Cancel,
 }
 
@@ -110,7 +111,8 @@ fn snapshot(input: &Value) -> Result<(Vec<u8>, usize)> {
         "invalid panel parameters"
     );
     let stats = &input["stats"];
-    let state = json!({
+    let mut state = json!({
+        "controller": input["controller"],
         "dark": input["dark"].as_bool().unwrap_or_default(),
         "playing": input["playing"].as_bool().unwrap_or_default(),
         "values": values,
@@ -123,6 +125,21 @@ fn snapshot(input: &Value) -> Result<(Vec<u8>, usize)> {
             "ready": stats["ready"].as_bool().unwrap_or_default()
         },
     });
+    // Only publish the host's aggregate window metrics. Do not expose
+    // sample buffers, source locations, Binder identities or raw errors.
+    if let Some(phase) = stats["windowState"].as_str().filter(|s| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.chars()
+                .all(|c| c.is_alphanumeric() || " ，、".contains(c))
+    }) {
+        state["stats"]["windowState"] = json!(phase);
+        for key in ["windowsReady", "processedFrames", "changedFrames"] {
+            if let Some(n) = stats[key].as_u64() {
+                state["stats"][key] = json!(n);
+            }
+        }
+    }
     let bytes = serde_json::to_vec(&state)?;
     ensure!(bytes.len() <= MAX_STATE, "panel state exceeds budget");
     Ok((bytes, values.len()))
@@ -184,6 +201,10 @@ impl Session {
                 max_stack_size: 256 * 1024,
             },
         )?;
+        // Building a platform font collection can perform cold system I/O. Do it
+        // before starting the untrusted script clock. Keep the entire JS budget
+        // (including bridge installation and native callbacks) unchanged.
+        let store = Rc::new(RefCell::new(panel_text_store()));
         // Check time both at QuickJS interrupt points and on native calls.
         // Even a short JS loop might otherwise request many paragraph layouts.
         let deadline = Rc::new(Cell::new(Instant::now() + LOAD_TIME));
@@ -191,22 +212,18 @@ impl Session {
         vm.runtime()
             .set_interrupt_handler(Some(Box::new(move || Instant::now() >= clock.get())));
         let render = run(&vm, deadline.get(), |ctx| {
-            lim_text_rquickjs::install(
-                ctx,
-                handle.clone(),
-                Rc::new(RefCell::new(panel_text_store())),
-            )?;
-            let install: Function = ctx.eval(BRIDGE)?;
+            lim_text_rquickjs::install(ctx, handle.clone(), store).context("安装文字接口失败")?;
+            let install: Function = ctx.eval(BRIDGE).context("注册面板接口失败")?;
             let clock = deadline.clone();
             let in_time = Function::new(ctx.clone(), move || Instant::now() < clock.get())?;
             let driver: Function = install.call((MAX_NODES, MAX_HITS, in_time))?;
-            ctx.eval::<(), _>(script)?;
+            ctx.eval::<(), _>(script).context("执行面板脚本失败")?;
             // Seal registration before the first frame. The driver itself is
             // retained only in Rust, so a bundle cannot reset its own limits.
             driver.call::<_, ()>((0,))?;
             Ok(Persistent::save(ctx, driver))
         })
-        .context("load panel IIFE")?;
+        .context("初始化面板")?;
         Ok(Self {
             render,
             vm,
@@ -314,6 +331,11 @@ impl Interaction {
                     "invalid task id"
                 );
                 Self::Task(id)
+            }
+            "message" => {
+                let payload: String = hit.get("message")?;
+                ensure!(payload.len() <= 4096, "message too large");
+                Self::Message(serde_json::from_str(&payload)?)
             }
             "cancel" => Self::Cancel,
             _ => return Err(anyhow!("invalid panel interaction")),
@@ -590,7 +612,9 @@ const BRIDGE: &str = r#"
       const node = item.node, kind = a.kind, id = a.id;
       check(known(node) && typeof kind === 'string' && kind.length <= 8);
       check(id == null || (typeof id === 'string' && id.length <= 40));
-      hits[i] = {node, kind, id, index: a.index, value: a.value};
+      const message = kind === "message" ? JSON.stringify(a.message) : undefined;
+      check(message === undefined || message.length <= 4096);
+      hits[i] = {node, kind, id, index: a.index, value: a.value, message};
     }
     active = false;
     check(!failed);
@@ -691,6 +715,27 @@ mod tests {
             assert_eq!(pixels.get_color((right + 1, 12)), sk::Color::GREEN);
             assert_eq!(pixels.get_color((12, 30)), sk::Color::GREEN);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn window_counters_are_optional_and_do_not_forward_private_values() -> Result<()> {
+        let mut data = state();
+        let projected = |input: &Value| -> Result<Value> {
+            let (bytes, _) = snapshot(input)?;
+            Ok(serde_json::from_slice::<Value>(&bytes)?["stats"].clone())
+        };
+        assert!(projected(&data)?.get("windowState").is_none());
+        data["stats"] = json!({"ready":true,"windowState":"已分离 2 段","windowsReady":2,
+            "processedFrames":9000,"changedFrames":8900,"private":"anything","pcm":[0.2]});
+        let stats = projected(&data)?;
+        assert_eq!(stats["windowState"], "已分离 2 段");
+        assert_eq!(stats["processedFrames"], 9000);
+        assert_eq!(stats["changedFrames"], 8900);
+        assert_eq!(stats["windowsReady"], 2);
+        assert!(stats.get("private").is_none() && stats.get("pcm").is_none());
+        data["stats"]["windowState"] = json!("http://localhost/");
+        assert!(projected(&data)?.get("windowState").is_none());
         Ok(())
     }
 

@@ -23,6 +23,20 @@ pub struct ImageCacheKey {
     pub color_variant: u8,
 }
 
+/// Host-reported pressure for decoded images. No platform or process polling
+/// runs in the portable cache. A non-normal signal only tightens the limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageCachePressure {
+    /// Return to the foreground allowance and allow on-demand growth.
+    Normal,
+    /// Constrained device or moderate pressure: at most half the initial budget.
+    Reduced,
+    /// UI is hidden: at most a quarter of the initial budget.
+    Background,
+    /// Severe pressure: keep at most a sixteenth of the initial budget.
+    Critical,
+}
+
 struct Node {
     key: ImageCacheKey,
     image: sk::Image,
@@ -38,6 +52,9 @@ struct Node {
 /// Evicting an entry releases only the cache's own reference; any `skia_safe::Image` currently
 /// held by a `Slot<Option<sk::Image>>` or in-flight GPU frame remains alive via Skia refcounting.
 pub struct DecodedImageCache {
+    initial_bytes: usize,
+    growth_limit: usize,
+    growth_suspended: bool,
     max_bytes: usize,
     current_bytes: usize,
     map: HashMap<ImageCacheKey, usize>,
@@ -47,14 +64,36 @@ pub struct DecodedImageCache {
     tail: Option<usize>, // Least recently used
 }
 
+impl Default for DecodedImageCache {
+    /// A lazy 256 MiB budget with a 512 MiB ceiling. No raster memory is
+    /// allocated until images arrive. Use [Self::new] for a fixed budget.
+    fn default() -> Self {
+        Self::with_growth(256 << 20, 512 << 20).expect("valid default cache bounds")
+    }
+}
+
 impl DecodedImageCache {
     /// Creates an empty cache with a strict `max_bytes` byte budget (`max_bytes > 0`).
     pub fn new(max_bytes: usize) -> Result<Self, ImageError> {
-        if max_bytes == 0 {
+        Self::with_growth(max_bytes, max_bytes)
+    }
+
+    /// Start at `initial_bytes` and grow in 50% steps on admission, never
+    /// above `growth_limit`. Pressure suspends growth until a Normal signal.
+    pub fn with_growth(initial_bytes: usize, growth_limit: usize) -> Result<Self, ImageError> {
+        if initial_bytes == 0 {
             return Err(ImageError::InvalidCapacity("max_bytes must be > 0"));
         }
+        if growth_limit < initial_bytes {
+            return Err(ImageError::InvalidCapacity(
+                "growth_limit must be >= initial_bytes",
+            ));
+        }
         Ok(Self {
-            max_bytes,
+            initial_bytes,
+            growth_limit,
+            growth_suspended: false,
+            max_bytes: initial_bytes,
             current_bytes: 0,
             map: HashMap::new(),
             nodes: Vec::new(),
@@ -123,7 +162,7 @@ impl DecodedImageCache {
     /// byte budget is satisfied.
     ///
     /// Returns `true` if the image was cached, or `false` if the single image alone exceeds
-    /// [`Self::max_bytes`] (in which case all existing entries — including any prior entry at
+    /// the active ceiling (in which case all existing entries — including any prior entry at
     /// `key` — are preserved untouched).
     pub fn insert(&mut self, key: ImageCacheKey, image: sk::Image) -> bool {
         let original_size = image.dimensions();
@@ -141,15 +180,27 @@ impl DecodedImageCache {
     /// EXIF orientation metadata across cache hits).
     pub fn insert_decoded(&mut self, key: ImageCacheKey, decoded: DecodedImage) -> bool {
         let bytes = Self::estimate_image_bytes(&decoded.image);
-        if bytes > self.max_bytes {
+        let ceiling = if self.growth_suspended {
+            self.max_bytes
+        } else {
+            self.growth_limit
+        };
+        if bytes > ceiling {
             return false;
         }
 
+        // Reject oversize images before changing anything. Discount the
+        // previous raster before deciding whether a replacement needs growth.
         if let Some(existing_idx) = self.map.remove(&key) {
             self.remove_index(existing_idx);
         }
+        let needed = self.current_bytes.saturating_add(bytes);
+        if needed > self.max_bytes && self.max_bytes < ceiling {
+            let step = self.max_bytes.saturating_add((self.max_bytes / 2).max(1));
+            self.max_bytes = needed.max(step).min(ceiling);
+        }
 
-        while self.current_bytes.saturating_add(bytes) > self.max_bytes {
+        while self.current_bytes > self.max_bytes - bytes {
             let Some(lru_idx) = self.tail else {
                 break;
             };
@@ -205,6 +256,14 @@ impl DecodedImageCache {
         self.nodes[idx].as_ref().map(|n| &n.image)
     }
 
+    /// Current eviction candidate, without changing recency. Hosts may also
+    /// bound metadata for tiny images by removing this key at an entry cap.
+    pub fn least_recent_key(&self) -> Option<ImageCacheKey> {
+        self.tail
+            .and_then(|idx| self.nodes[idx].as_ref())
+            .map(|n| n.key)
+    }
+
     /// Removes `key` from the cache, returning the evicted image if present.
     pub fn remove(&mut self, key: &ImageCacheKey) -> Option<sk::Image> {
         let idx = self.map.remove(key)?;
@@ -239,18 +298,49 @@ impl DecodedImageCache {
         self.current_bytes
     }
 
-    /// Configured maximum byte budget.
+    /// Current eviction threshold. For adaptive caches this can grow up to
+    /// [Self::growth_limit] while memory pressure is normal.
     #[inline]
     pub fn max_bytes(&self) -> usize {
         self.max_bytes
     }
 
-    /// Updates the maximum byte budget, immediately evicting least-recently-used entries until
+    /// The hard cap before any temporary host pressure restrictions.
+    pub fn growth_limit(&self) -> usize {
+        self.growth_limit
+    }
+
+    /// Apply a host pressure signal and return the number of LRU evictions.
+    /// A weaker signal never undoes a stronger one. Normal re-enables growth
+    /// without repopulating the cache or shrinking a healthy warm cache.
+    pub fn set_pressure(&mut self, pressure: ImageCachePressure) -> usize {
+        let divisor = match pressure {
+            ImageCachePressure::Normal => {
+                self.growth_suspended = false;
+                self.max_bytes = self.initial_bytes.max(self.max_bytes);
+                return 0;
+            }
+            ImageCachePressure::Reduced => 2,
+            ImageCachePressure::Background => 4,
+            ImageCachePressure::Critical => 16,
+        };
+        self.growth_suspended = true;
+        self.trim_to(self.max_bytes.min((self.initial_bytes / divisor).max(1)))
+    }
+
+    /// Switch to a fixed budget, immediately evicting least-recently-used entries until
     /// `current_bytes <= max_bytes`. Returns the number of evicted entries.
     pub fn set_max_bytes(&mut self, max_bytes: usize) -> Result<usize, ImageError> {
         if max_bytes == 0 {
             return Err(ImageError::InvalidCapacity("max_bytes must be > 0"));
         }
+        self.initial_bytes = max_bytes;
+        self.growth_limit = max_bytes;
+        self.growth_suspended = false;
+        Ok(self.trim_to(max_bytes))
+    }
+
+    fn trim_to(&mut self, max_bytes: usize) -> usize {
         self.max_bytes = max_bytes;
         let mut evicted = 0;
         while self.current_bytes > self.max_bytes {
@@ -261,7 +351,7 @@ impl DecodedImageCache {
             self.map.remove(&removed.key);
             evicted += 1;
         }
-        Ok(evicted)
+        evicted
     }
 
     /// Evicts ONLY GPU texture-backed images (`image.is_texture_backed() == true`), preserving all

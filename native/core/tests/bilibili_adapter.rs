@@ -373,6 +373,31 @@ async fn fetches_related_videos_and_authenticated_video_relation() {
 }
 
 #[tokio::test]
+async fn numeric_comment_continuations_never_restart_at_the_first_wbi_page() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/v2/reply/wbi/main")).respond_with(ResponseTemplate::new(500))
+        .expect(0).mount(&server).await;
+    for cursor in 2..=4 {
+        Mock::given(method("GET"))
+            .and(path("/x/v2/reply/main"))
+            .and(wiremock::matchers::query_param("next", cursor.to_string()))
+            .and(wiremock::matchers::query_param("mode", "2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0, "data":{"replies":[], "cursor":{
+                    "all_count":80, "next":cursor+1, "is_end":cursor==4
+                }}
+            }))).expect(1).mount(&server).await;
+    }
+    let client=BilibiliClient::for_test(server.uri()).unwrap();
+    for cursor in 2..=4 {
+        let page=client.comments_main(777,"time",cursor,None).await.unwrap();
+        assert_eq!(page.next,cursor+1);
+        assert_eq!(page.is_end,cursor==4);
+    }
+}
+
+#[tokio::test]
 async fn fetches_comments_replies_and_posts_or_likes_with_csrf() {
     use wiremock::matchers::body_string_contains;
 
@@ -3504,6 +3529,64 @@ async fn messages_unread_reply_at_like_and_system_sanitize_markup_and_extract_ta
     assert!(!sys.items[0].content.contains("#{"));
     assert!(!sys.items[0].content.contains('<'));
     assert!(sys.items[0].time > 1_700_000_000);
+    // A partial response must never advance past a missing source.
+    assert_eq!(sys.read_cursor, None);
+}
+
+#[tokio::test]
+async fn system_notifications_read_only_the_newest_displayed_cursor() {
+    use wiremock::matchers::query_param;
+    let server = MockServer::start().await;
+    let client = BilibiliClient::for_test_with_session(
+        server.uri(), Some("SESSDATA=ok; bili_jct=sample")
+    ).unwrap();
+    for (path_name, size, list) in [
+        ("query_unified_notify", "10", serde_json::json!([
+            {"id": 7, "cursor": "9007199254740993"}, {"id": 42, "cursor": 31}
+        ])),
+        ("query_user_notify", "20", serde_json::json!([
+            {"id": 99, "cursor": "32"}, {"id": 42, "cursor": 31}
+        ])),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/x/sys-msg/{path_name}")))
+            .and(query_param("page_size", size))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0, "data": {"cursor": 20, "system_notify_list": list}
+            })))
+            .expect(1).mount(&server).await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/x/sys-msg/query_notify_list"))
+        .and(query_param("cursor", "31"))
+        .and(query_param("data_type", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0, "data": [{"id": 22, "cursor": "12"}]
+        })))
+        .expect(1).mount(&server).await;
+    let page = client.messages_system(None).await.unwrap();
+    assert_eq!(page.items.iter().map(|v| v.id).collect::<Vec<_>>(), [7, 99, 42]);
+    assert_eq!(page.read_cursor, Some(9_007_199_254_740_993));
+    assert_eq!(page.cursor_id, Some(31));
+    let more = client.messages_system(page.cursor_id).await.unwrap();
+    assert_eq!(more.read_cursor, None);
+    assert_eq!(more.items[0].id, 22);
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    Mock::given(method("GET"))
+        .and(path("/x/sys-msg/update_cursor"))
+        .and(query_param("cursor", "9007199254740993"))
+        .and(query_param("has_up", "0"))
+        .and(query_param("csrf", "sample"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"code":0})))
+        .expect(1).mount(&server).await;
+    client.messages_read_system(page.read_cursor.unwrap()).await.unwrap();
+    Mock::given(method("GET"))
+        .and(path("/x/sys-msg/update_cursor"))
+        .and(query_param("cursor", "31"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"code":-101})))
+        .expect(1).mount(&server).await;
+    assert!(client.messages_read_system(31).await.is_err());
+    assert!(client.messages_read_system(0).await.is_err());
 }
 
 #[tokio::test]

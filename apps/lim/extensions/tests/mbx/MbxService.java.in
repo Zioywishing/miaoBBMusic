@@ -1,0 +1,167 @@
+package com.miaobili.lim;
+
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.Arrays;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+
+final class MbxService {
+    private static final int PCM = 1, TASK = 2, WINDOW = 4, PORTS = 8;
+    private static final class CancellationSignal {
+        volatile boolean cancelled;
+        public boolean isCanceled() { return cancelled; }
+    }
+    // NATIVE_DECLARATIONS
+
+    private static final CancellationSignal live = new CancellationSignal();
+    private static final float[] empty = {};
+    private static String root;
+
+    private static long load(String name, int flags, String... ids) {
+        return open(new String[]{root + "/" + name + ".so"}, root, root, null, flags, ids, 3, live);
+    }
+    private static void reject(Runnable bad) {
+        try {
+            bad.run();
+            throw new AssertionError("Accepted invalid provider or output");
+        } catch (IllegalStateException expected) { /* expected rejection by JNI */ }
+    }
+    private static ByteBuffer stereo(short left, short right) {
+        ByteBuffer b = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder());
+        b.putShort(0, left);
+        b.putShort(2, right);
+        return b;
+    }
+    private static void prism() throws Exception {
+        long a = load("prism", PCM | TASK);
+        long b = load("prism", PCM | TASK);
+        try {
+            reset(a);
+            reset(b);
+            float[] mono = {0, 1}, unchanged = {.5f, 1};
+            ByteBuffer first = stereo((short)900, (short)-100);
+            processBlock(a, first, 1, 48000, 2, 1, 0, mono, live);
+            assert first.getShort(0) == 400 && first.getShort(2) == 400;
+            ByteBuffer second = stereo((short)900, (short)-100);
+            processBlock(b, second, 1, 48000, 2, 1, 0, unchanged, live);
+            assert second.getShort(0) == 900 && second.getShort(2) == -100;
+            reject(() -> processBlock(a, first, 2, 48000, 2, 1, 0, mono, live));
+            reject(() -> processBlock(a, first, 1, 48000, 2, 1, 0, new float[]{Float.NaN}, live));
+            reject(() -> processBlock(a, ByteBuffer.allocate(4), 1, 48000, 2, 1, 0, mono, live));
+
+            // A reset must discard the ramp's previous gain and width.
+            reset(a);
+            ByteBuffer meter = ByteBuffer.allocateDirect(4096 * 4).order(ByteOrder.nativeOrder());
+            for (int i = 0; i < meter.capacity(); i += 4) {
+                meter.putShort(i, (short)16384);
+                meter.putShort(i + 2, (short)-16384);
+            }
+            FutureTask<String> profile = new FutureTask<>(() -> task(a, "profile", unchanged, live));
+            new Thread(profile).start();
+            for (int block = 0; block < 500 && !profile.isDone(); ++block) {
+                processBlock(a, meter, 4096, 48000, 2, 2, block * 4096L, unchanged, live);
+                assert meter.getShort(0) == 16384 && meter.getShort(2) == -16384;
+                Thread.sleep(1);
+            }
+            String result = profile.get(1, TimeUnit.SECONDS);
+            assert result.contains("\"rmsDb\":-6.0") && result.contains("\"peakDb\":-6.0") : result;
+            CancellationSignal stop = new CancellationSignal();
+            FutureTask<Boolean> cancelled = new FutureTask<>(() -> {
+                try { task(a, "profile", unchanged, stop); return false; }
+                catch (android.os.OperationCanceledException expected) { return true; }
+            });
+            new Thread(cancelled).start();
+            Thread.sleep(40);
+            stop.cancelled = true;
+            assert cancelled.get(1, TimeUnit.SECONDS);
+        } finally {
+            destroy(a);
+            destroy(b);
+        }
+    }
+    private static void dual() {
+        long ref = load("dual", WINDOW | PORTS, "original", "vocal", "backing");
+        try {
+            reset(ref);
+            float[] in = {.5f, -.25f, 1, 1, .2f, -.2f, -.7f, .1f};
+            float[] out = new float[in.length * 2];
+            long deadline = System.nanoTime() + 1_000_000_000L;
+            render(ref, in, out, 44100, 250000, 1, deadline, new float[]{1, 1}, live);
+            assert out[0] == .125f && out[1] == .125f;
+            assert out[in.length] == .375f && out[in.length + 1] == -.375f;
+            for (int i = 0; i < in.length; ++i) assert Math.abs(in[i] - out[i] - out[in.length + i]) < 1e-6;
+            reject(() -> render(ref, in, in, 48000, 0, 1, deadline, empty, live));
+            reject(() -> render(ref, in, out, 32000, 0, 1, deadline, empty, live));
+        } finally { destroy(ref); }
+    }
+    private static void skippedWindows() {
+        long ref = load("probe", WINDOW | PORTS, "original", "vocal", "backing");
+        try {
+            float[] in = {1, -1}, out = {42, 42, 42, 42};
+            long deadline = System.nanoTime() + 1_000_000_000L;
+            for (int status = 1; status <= 4; ++status) {
+                assert render(ref, in, out, 48000, 0, 1, deadline, new float[]{status / 4f}, live) == status;
+                for (float value : out) assert value == 42;
+            }
+        } finally { destroy(ref); }
+    }
+    private static void blockPorts() {
+        long ref = load("probe", PCM | PORTS, "in", "out");
+        try {
+            reset(ref);
+            ByteBuffer pcm = stereo((short)2000, (short)-1600);
+            processBlock(ref, pcm, 1, 48000, 2, 7, 48000, new float[]{.5f}, live);
+            assert pcm.getShort(0) == 1000 && pcm.getShort(2) == -800;
+            processBlock(ref, pcm, 1, 48000, 2, 7, 48000, new float[]{0}, live);
+            // SKIP, a malformed length and non-finite samples must never publish a partial plane.
+            for (float value : new float[]{.75f, 1}) {
+                reject(() -> processBlock(ref, pcm, 1, 48000, 2, 7, 48000, new float[]{value}, live));
+                assert pcm.getShort(0) == 1000 && pcm.getShort(2) == -800;
+            }
+        } finally { destroy(ref); }
+    }
+    private static void legacy() {
+        long ref = load("legacy", WINDOW | TASK);
+        try {
+            reset(ref);
+            float[] in = {1, -1}, out = new float[2];
+            render(ref, in, out, 48000, 0, 1, 0, null, live);
+            assert Arrays.equals(out, new float[]{.25f, -.25f});
+            assert task(ref, "status", empty, live).equals("{\"resets\":1}");
+        } finally { destroy(ref); }
+        reject(() -> load("legacy", WINDOW | PORTS, "original", "vocal", "backing"));
+        reject(() -> load("task", PCM));
+        reject(() -> load("dual", WINDOW));
+    }
+    private static void standalone() {
+        long a = load("task", TASK), b = load("task", TASK);
+        try {
+            assert task(a, "check", empty, live).contains("\"runs\":1");
+            assert task(a, "check", empty, live).contains("\"runs\":2");
+            String report = task(b, "check", empty, live);
+            assert report.contains("\"runs\":1") && report.contains("\"gain\":0.500000")
+                    && report.contains("\"rms\":0.612372") : report;
+            reject(() -> task(b, "not-declared", empty, live));
+        } finally {
+            destroy(a);
+            destroy(b);
+        }
+    }
+    public static void main(String[] args) throws Exception {
+        root = args[0];
+        System.load(root + "/runner.so");
+        long model = open(new String[]{root + "/probe.so"}, root, root, "selected", WINDOW, null, 3, live);
+        assert model != 0;
+        destroy(model);
+        reject(() -> open(new String[]{root + "/legacy.so"}, root, root, "selected", WINDOW, null, 3, live));
+        prism();
+        legacy();
+        dual();
+        skippedWindows();
+        blockPorts();
+        standalone();
+        System.out.println("MBX JNI passed: PCM/reset, concurrent profile/cancel, independent sessions, "
+                + "old ABI, dual windows, short ports, output checks, standalone tasks");
+    }
+}

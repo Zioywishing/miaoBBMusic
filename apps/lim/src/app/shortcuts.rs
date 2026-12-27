@@ -114,9 +114,10 @@ impl Shortcuts {
         }
         // Match render.rs: a wide fullscreen drawer sits alongside the
         // stage. Its controls and the player's both remain keyboard targets.
-        let split = matches!(app.modal, Some(Modal::Drawer(_)))
-            && (app.fullscreen() || app.pip())
-            && app.w >= 960.;
+        let split = app
+            .modal
+            .as_ref()
+            .is_some_and(|m| m.split(app.fullscreen() || app.pip(), app.w, app.player.status.live));
         if app.modal.is_some() && !split {
             return match binding {
                 S::Key(key) => app.modal_key(key),
@@ -251,6 +252,11 @@ impl App {
     }
 
     fn modal_key(&mut self, key: Key) -> bool {
+        if matches!(self.modal, Some(Modal::Menu(..)))
+            && matches!(key, Key::Down | Key::Up | Key::Home | Key::End)
+        {
+            return self.key(key);
+        }
         let lane = match self.modal {
             Some(Modal::Menu(..)) => "action.menu",
             Some(Modal::Drawer(..)) => "drawer",
@@ -286,27 +292,6 @@ impl App {
                 true
             }
             _ => false,
-        }
-    }
-
-    fn reveal_focus(&mut self, lane: &str) {
-        let Some(id) = self.focus.and_then(|i| self.scene.order.get(i)).copied() else {
-            return;
-        };
-        let Some(view) = self.scene.lanes.get(lane).map(|l| l.node) else {
-            return;
-        };
-        let (Some(rect), Some(view)) = (self.scene.bounds(id), self.scene.bounds(view)) else {
-            return;
-        };
-        let delta = (rect.top - view.top).min(0.) + (rect.bottom - view.bottom).max(0.);
-        if delta != 0.
-            && self.scene.scroll(lane, |state| {
-                state.jump_to([0., state.offset()[1] + delta])?;
-                Ok(())
-            })
-        {
-            self.moved()
         }
     }
 
@@ -457,16 +442,7 @@ impl App {
                 "home shouye discover 发现 推荐",
                 Route::root("home"),
             ),
-            (
-                "打开全站排行榜",
-                "ranking rank chart hot precious 榜单",
-                Route::root("ranking"),
-            ),
-            (
-                "打开直播广场",
-                "live zhibo stream room 直播间",
-                Route::root("live"),
-            ),
+            ("前往我的", "me wode 个人中心", Route::root("me")),
             (
                 "前往关注动态",
                 "following dynamic dongtai 更新",

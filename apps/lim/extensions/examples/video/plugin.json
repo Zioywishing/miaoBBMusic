@@ -1,0 +1,13 @@
+{
+  "api": 1,
+  "id": "dev.miaobili.silver",
+  "name": "银幕色调",
+  "version": "1.0.0",
+  "author": "MiaoBili",
+  "description": "给视频画面添加黑白或暖调效果。将强度调到零可恢复原画，字幕和播放器控件保持原色。",
+  "native": { "abi": 1, "provider": "video-v1" },
+  "parameters": [
+    { "id": "amount", "label": "滤镜强度", "default": 0.85 },
+    { "id": "warmth", "label": "冷暖色调", "default": 0.72 }
+  ]
+}

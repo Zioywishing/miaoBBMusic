@@ -127,7 +127,10 @@ pub(super) async fn load(host: &Host) -> Result<Page> {
     let login = login(host);
     let mut state = login.lock().await;
     let core = snapshot(host).await?;
-    if core["auth"]["status"] == "authenticated" {
+    // During renewal the previous local user remains available until the
+    // new QR is approved. Its snapshot must not short-circuit the QR poll.
+    let renewing = core["auth"]["status"] == "authenticated" && host.session_rejection().is_some();
+    if core["auth"]["status"] == "authenticated" && !renewing {
         *state = LoginStatus::Idle;
         return Ok(signed_in(&core["auth"]));
     }
@@ -139,13 +142,19 @@ pub(super) async fn load(host: &Host) -> Result<Page> {
             Err(_) => error = Some("登录二维码生成失败，请检查网络后重试。"),
         },
         LoginStatus::Waiting(ticket)
-            if ticket.expires <= now_ms() || core["auth"]["status"] != "waiting" =>
+            if ticket.expires <= now_ms() || (!renewing && core["auth"]["status"] != "waiting") =>
         {
             *state = LoginStatus::Expired;
         }
         LoginStatus::Waiting(ticket) if ticket.next_poll <= now_ms() => {
             match poll(host, &mut state).await {
-                Ok(auth) if auth["status"] == "authenticated" => return Ok(signed_in(&auth)),
+                Ok(auth) if auth["status"] == "authenticated" => {
+                    // The user may have left the QR page while a ticket was pending.
+                    // Returning can complete it on the first load of a fresh screen.
+                    let mut page = signed_in(&auth);
+                    page.extra["qrCompleted"] = true.into();
+                    return Ok(page);
+                }
                 Err(_) => error = Some("暂时无法刷新登录状态，请检查网络后重试。"),
                 _ => {}
             }

@@ -4,16 +4,20 @@ pub mod model;
 mod icons;
 mod images;
 mod library;
+mod motion;
 #[cfg(not(target_os = "android"))]
 mod playback;
 mod thumbs;
 
 pub mod app;
 mod chrome;
+mod components;
 mod controls;
 #[cfg(not(target_os = "android"))]
 pub mod desktop;
+mod glass;
 mod library_ui;
+mod me;
 #[cfg(target_os = "android")]
 #[path = "android_playback.rs"]
 mod playback;
@@ -22,6 +26,7 @@ mod scene;
 mod script;
 mod search_ui;
 mod settings_ui;
+mod tabs;
 mod tiles;
 mod tracks;
 mod ui;
@@ -30,6 +35,9 @@ mod watch;
 pub(crate) use app::android;
 mod download_batch;
 mod drawer;
+#[cfg(any(target_os = "android", test))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod extension_controller;
 #[cfg(any(target_os = "android", test))]
 mod extension_panel;
 #[cfg(any(target_os = "android", test))]

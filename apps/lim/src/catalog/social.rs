@@ -1,68 +1,36 @@
 use super::*;
 
+pub(crate) async fn following_portal(host: &Host) -> Result<Value> {
+    let (portal, blocked) = tokio::join!(
+        call(host, "following.portal", json!({})),
+        Blocklist::read(host)
+    );
+    let mut portal = portal?;
+    let blocked = blocked?;
+    for key in ["items", "liveUsers"] {
+        if let Some(users) = portal[key].as_array_mut() {
+            users.retain(|user| !blocked.creators.contains(&num(&user["mid"])));
+        }
+    }
+    Ok(portal)
+}
+
 pub(super) async fn following(host: &Host, route: &Route) -> Result<Page> {
     let mut out = page("关注动态");
     let p = &route.params;
     let kind = s(&p["feedType"]).if_empty("all");
     let payload = json!({"feedType":kind,"offset":p["offset"],"hostMid":p["hostMid"]});
-    let (portal, feed, blocked) = tokio::join!(
-        call(host, "following.portal", json!({})),
-        call(host, "following.feed", payload),
-        Blocklist::read(host)
-    );
+    let (feed, blocked) =
+        tokio::join!(call(host, "following.feed", payload), Blocklist::read(host));
     let blocked = blocked?;
     out.blocks.push(tabs(
         route,
         "feedType",
         &[("all", "全部动态"), ("video", "视频"), ("draw", "图文")],
     ));
-    if let Ok(mut portal) = portal {
-        for key in ["items", "liveUsers"] {
-            if let Some(users) = portal[key].as_array_mut() {
-                users.retain(|user| !blocked.creators.contains(&num(&user["mid"])));
-            }
-        }
-        out.extra["portal"] = portal.clone();
-        let selected = num(&p["hostMid"]);
-        let users = items(&portal["items"]);
-        let mut authors = vec![
-            Button::new("全部 UP 主", filter(route, json!({"hostMid":null}))).active(selected == 0),
-        ];
-        for user in users {
-            let label = s(&user["name"]);
-            let label = if yes(&user["hasUpdate"]) {
-                format!("• {label}")
-            } else {
-                label.to_owned()
-            };
-            authors.push(
-                Button::new(label, filter(route, json!({"hostMid":user["mid"]})))
-                    .active(selected == num(&user["mid"])),
-            );
-        }
-        if authors.len() > 1 {
-            out.blocks.push(Block::Buttons(authors));
-        }
-        let live: Vec<_> = items(&portal["liveUsers"])
-            .iter()
-            .filter(|user| num(&user["roomId"]) > 0)
-            .map(|user| {
-                Button::new(
-                    format!("{} 在直播", s(&user["name"])),
-                    go("live", json!({"roomId":user["roomId"]})),
-                )
-            })
-            .collect();
-        if !live.is_empty() {
-            out.blocks.push(Block::Buttons(live));
-        }
-    } else if let Err(error) = portal
-        && feed.is_ok()
-    {
-        unavailable(&mut out, "关注列表", error);
-    }
     match feed {
         Ok(data) => {
+            out.extra["feedLoaded"] = true.into();
             out.extra["dynamics"] = data["dynamics"].clone();
             if data["dynamics"].is_array() {
                 dynamics(&mut out, route, &data, "dynamics", &blocked);

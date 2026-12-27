@@ -94,6 +94,11 @@ pub fn draw(canvas: &Canvas, name: &str, x: f32, y: f32, size: f32, color: Color
              l-1.683-1.682a2.414 2.414 0 0 1 0-3.414L4.39 8.61a1 1 0 0 1 1.68.474 \
              2.5 2.5 0 1 0 3.014-3.015 1 1 0 0 1-.474-1.68l1.683-1.682a2.414 2.414 0 0 1 3.414 0Z"
         ),
+        "sliders" => {
+            path!("M3 7H7 M13 7H21 M3 17H12 M18 17H21");
+            canvas.draw_circle((10., 7.), 2.75, &paint);
+            canvas.draw_circle((15., 17.), 2.75, &paint);
+        }
         "settings" => {
             path!(
                 "M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 \
@@ -108,6 +113,9 @@ pub fn draw(canvas: &Canvas, name: &str, x: f32, y: f32, size: f32, color: Color
             canvas.draw_circle((12.0, 7.0), 4.0, &paint);
             path!("M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2");
         }
+        "down" => path!("M5 9l7 7 7-7"),
+        "up" => path!("M5 15l7-7 7 7"),
+        "chevron" => path!("M9 5l7 7-7 7"),
         "back" => path!("M12 19 5 12 12 5 M5 12H19"),
         "menu" => path!("M4 5H20 M4 12H20 M4 19H20"),
         "refresh" => path!(
@@ -203,6 +211,7 @@ mod tests {
         "downloads",
         "plugins",
         "settings",
+        "sliders",
         "login",
         "back",
         "menu",

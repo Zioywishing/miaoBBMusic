@@ -453,6 +453,7 @@ impl SourceAdapter for Sprint22MockSource {
         _cursor_time: Option<u64>,
     ) -> Result<MessagesPage, SourceError> {
         Ok(MessagesPage {
+            read_cursor: None,
             items: vec![MessageItem {
                 id: 22_001,
                 kind: "reply".into(),

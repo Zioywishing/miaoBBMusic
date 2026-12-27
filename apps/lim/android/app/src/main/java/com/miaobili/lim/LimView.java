@@ -1,9 +1,16 @@
 package com.miaobili.lim;
 
 import android.animation.ValueAnimator;
+import android.app.ActivityManager;
+import android.content.ComponentCallbacks2;
 import android.content.pm.ApplicationInfo;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.drawable.BitmapDrawable;
+import android.text.Editable;
+import android.text.Spanned;
+import android.text.style.ImageSpan;
 import android.graphics.Canvas;
 import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
@@ -38,11 +45,14 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
 
     private native void nativeCreate(MainActivity activity);
     private static native void nativeDestroy();
-    private static native void nativeResize(float width, float height, float density,
+    private static final int IMAGE_NORMAL = 0, IMAGE_REDUCED = 1,
+            IMAGE_BACKGROUND = 2, IMAGE_CRITICAL = 3;
+    private static native int nativeImageMemory(int pressure);
+    private static native void nativeResize(float width, float height, float density, float ime,
                                             boolean dark, boolean reducedMotion,
                                             float top, float right, float bottom, float left);
     // nativeFrame packs the next tick (milliseconds) above a pixels-changed bit.
-    private native long nativeFrame(Bitmap target, boolean newTarget, boolean tracing);
+    private native long nativeFrame(Bitmap target, boolean newTarget, boolean tracing, long lateNs);
     private native int nativeMedia(String command, long positionMs);
     private static native boolean nativeArtwork(Bitmap target);
     private static native void nativePointer(int action, float x, float y, long timeNs, int device,
@@ -59,6 +69,8 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
     private boolean awaitSwap;
     private final Choreographer clock = Choreographer.getInstance();
     private final Rect safe = new Rect();
+    private int keyboardInset;
+    private boolean commentGrid;
     private final Rect editorClip = new Rect();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable backgroundTick = () -> syncMedia(null, 0);
@@ -110,9 +122,11 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
         }
     }
 
-    void safeArea(int left, int top, int right, int bottom) {
-        if (safe.left == left && safe.top == top && safe.right == right && safe.bottom == bottom) return;
+    void viewportInsets(int left, int top, int right, int bottom, int ime) {
+        if (safe.left == left && safe.top == top && safe.right == right && safe.bottom == bottom
+                && keyboardInset == ime) return;
         safe.set(left, top, right, bottom);
+        keyboardInset = ime;
         configure();
     }
 
@@ -137,7 +151,8 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
         }
         boolean dark = (config.uiMode & Configuration.UI_MODE_NIGHT_MASK)
                 == Configuration.UI_MODE_NIGHT_YES;
-        nativeResize(getWidth() / density, getHeight() / density, density,
+        // LIM positions a comment editor over the IME without shrinking the stage.
+        nativeResize(getWidth() / density, getHeight() / density, density, keyboardInset / density,
                 dark, !ValueAnimator.areAnimatorsEnabled(),
                 safe.top / density, safe.right / density, safe.bottom / density, safe.left / density);
     }
@@ -223,23 +238,70 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
         newTarget = true;
     }
 
+    private final Runnable recheckMemory = () -> {
+        if (running && !closed) imageMemory(0);
+    };
+
+    // No binder calls in draw or touch processing. A pressure event lowers
+    // the allowance synchronously, then a quiet interval permits recovery.
+    void imageMemory(int trim) {
+        if (closed) return;
+        main.removeCallbacks(recheckMemory);
+        ActivityManager manager = activity.getSystemService(ActivityManager.class);
+        if (manager == null) return;
+        ActivityManager.MemoryInfo info = new ActivityManager.MemoryInfo();
+        manager.getMemoryInfo(info);
+        int pressure;
+        if (info.lowMemory || info.availMem <= info.threshold
+                || trim >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
+                || (trim >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+                    && trim < ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)) {
+            pressure = IMAGE_CRITICAL;
+        } else if (trim >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            pressure = IMAGE_BACKGROUND;
+        } else if (manager.isLowRamDevice() || trim > 0) {
+            // A healthy low-RAM foreground app can recover from a stronger trim.
+            if (trim == 0) nativeImageMemory(IMAGE_NORMAL);
+            pressure = IMAGE_REDUCED;
+        } else {
+            pressure = IMAGE_NORMAL;
+        }
+        int budget = nativeImageMemory(pressure);
+        if (traceFrames) {
+            Log.i("MiaoBiliLIM", "image_budget_mib=" + budget + " trim=" + trim
+                    + " total_mib=" + (info.totalMem >> 20) + " available_mib=" + (info.availMem >> 20)
+                    + " threshold_mib=" + (info.threshold >> 20));
+        }
+        if (running && (trim > 0 || pressure == IMAGE_CRITICAL)) {
+            main.postDelayed(recheckMemory, 60_000);
+        }
+    }
+
     void resume() {
         if (closed) return;
         main.removeCallbacks(backgroundTick);
         LimPlaybackService.onAppResumed();
         running = true;
+        imageMemory(0);
         configure();
     }
 
     void pause() {
         if (editor != null) editor.flush();
         running = false;
+        clearRefresh.run();
+        main.removeCallbacks(recheckMemory);
         clock.removeFrameCallback(this);
         scheduled = NONE;
         cancelPointer();
         releaseGpu();
         main.removeCallbacks(backgroundTick);
-        if (!closed) syncMedia(null, 0);
+        if (!closed) {
+            syncMedia(null, 0);
+            // Even when Rust coalesced the last steady-state update, publish
+            // the newest frame's session before losing foreground privileges.
+            flushSession();
+        }
     }
 
     void close() {
@@ -248,6 +310,7 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
         main.removeCallbacks(workerFrame);
         main.removeCallbacks(extensionUpdate);
         pause();
+        discardSession();
         LimPlaybackService.detach(this);
         bitmap = artwork = null;
         if (editor != null) editor.unbind();
@@ -264,6 +327,7 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
     }
 
     private void mediaStopped() {
+        discardSession();
         LimPlaybackService.detach(this);
         artworkKey = "";
         artwork = null;
@@ -275,19 +339,45 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
         requestFrame();
     }
 
-    // Called after releasing the Rust App borrow. Cover pixels
-    // come from the existing LIM image cache, never from a notification URL.
+    // Android service startup, notification IPC and a cover resize can all
+    // block. Never put them between a Ganesh flush and the window swap. Only
+    // the UI looper touches the pending state, the Rust image or the service.
+    private Runnable pendingSession;
+    private final Runnable publishSession = this::flushSession;
+
+    private void discardSession() {
+        pendingSession = null;
+        main.removeCallbacks(publishSession);
+    }
+
+    private void flushSession() {
+        Runnable sync = pendingSession;
+        if (sync == null) return;
+        discardSession();
+        if (!closed) sync.run();
+    }
+
     private void mediaState(String title, String artist, String cover, long position, long duration,
                             float speed, boolean playing, boolean loading, boolean live,
                             boolean previous, boolean next) {
-        if (!artworkKey.equals(cover)) {
-            artworkKey = cover;
-            artwork = cover.isEmpty() ? null : Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888);
-            hasArtwork = false;
-        }
-        if (!hasArtwork && artwork != null) hasArtwork = nativeArtwork(artwork);
-        LimPlaybackService.sync(this, new LimPlaybackService.State(title, artist, position, duration,
-                speed, playing, loading, live, previous, next, hasArtwork ? artwork : null));
+        if (closed) return;
+        boolean enqueue = pendingSession == null;
+        long sampled = android.os.SystemClock.elapsedRealtime();
+        pendingSession = () -> {
+            if (!artworkKey.equals(cover)) {
+                artworkKey = cover;
+                artwork = cover.isEmpty() ? null : Bitmap.createBitmap(256, 256, Bitmap.Config.ARGB_8888);
+                hasArtwork = false;
+            }
+            if (!hasArtwork && artwork != null) hasArtwork = nativeArtwork(artwork);
+            long elapsed = android.os.SystemClock.elapsedRealtime() - sampled;
+            long clockPosition = playing && !loading ? position + Math.round(elapsed * speed) : position;
+            if (duration > 0) clockPosition = Math.min(clockPosition, duration);
+            LimPlaybackService.sync(this, new LimPlaybackService.State(title, artist, clockPosition,
+                    duration, speed, playing, loading, live, previous, next, hasArtwork ? artwork : null));
+        };
+        if (!running) flushSession();
+        else if (enqueue) main.post(publishSession);
     }
 
     // Wake the App for input without forcing a raster pass. It may be a
@@ -315,6 +405,63 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
     private void wakeFromWorker() {
         workerPending = true;
         main.post(workerFrame);
+    }
+
+    // A window-local hint, never a display-mode override. Debounce release so
+    // a fling, the next drag and the following transition share one request.
+    private boolean highRefresh;
+    private long lastMotion;
+    private final Runnable clearRefresh = new Runnable() {
+        @Override public void run() {
+            main.removeCallbacks(this);
+            if (!highRefresh) return;
+            long left = lastMotion + 750 - android.os.SystemClock.uptimeMillis();
+            if (running && left > 0) {
+                main.postDelayed(this, left);
+                return;
+            }
+            highRefresh = false;
+            setRefreshHint(0f, 0);
+        }
+    };
+    private void setRefreshHint(float hz, int modeId) {
+        android.view.Window window = activity.getWindow();
+        android.view.WindowManager.LayoutParams p = window.getAttributes();
+        if (p.preferredRefreshRate != hz || p.preferredDisplayModeId != modeId) {
+            p.preferredDisplayModeId = modeId;
+            p.preferredRefreshRate = hz;
+            window.setAttributes(p);
+        }
+    }
+    private void preferHighRefresh() {
+        lastMotion = android.os.SystemClock.uptimeMillis();
+        if (highRefresh || getDisplay() == null) return;
+        android.view.Display display = getDisplay();
+        android.view.Display.Mode current = display.getMode();
+        float hz = current.getRefreshRate();
+        int modeId = current.getModeId();
+        for (android.view.Display.Mode m : display.getSupportedModes()) {
+            if (m.getPhysicalWidth() == current.getPhysicalWidth()
+                    && m.getPhysicalHeight() == current.getPhysicalHeight()) {
+                if (m.getRefreshRate() > hz) {
+                    hz = m.getRefreshRate();
+                    modeId = m.getModeId();
+                }
+            }
+        }
+        highRefresh = true;
+        if (hz > 60.5f) {
+            // Only request a specific mode when Android explicitly advertises
+            // a seamless switch. The display policy still decides the rate.
+            boolean seamless = current.getModeId() == modeId;
+            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                for (float alternate : current.getAlternativeRefreshRates()) {
+                    if (Math.abs(alternate - hz) < .1f) seamless = true;
+                }
+            }
+            setRefreshHint(hz, seamless ? modeId : 0);
+        }
+        main.postDelayed(clearRefresh, 750);
     }
 
     private void requestFrame() {
@@ -345,7 +492,7 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
             // or draw must still advance the next callback.
             workerPending = false;
             long nativeStart = tracing ? System.nanoTime() : 0;
-            result = nativeFrame(bitmap, initialize, tracing);
+            result = nativeFrame(bitmap, initialize, tracing, System.nanoTime() - frameTimeNanos);
             long nativeNs = tracing ? System.nanoTime() - nativeStart : 0;
             if ((result & 1) != 0) {
                 if (gpu != null) {
@@ -377,8 +524,18 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
             return;
         }
         if (scheduled != NONE || !running || !hasViewport()) return;
+        if ((result >>> 1) == 0) {
+            preferHighRefresh();
+            requestFrame();
+            return;
+        }
+        // Polls and deadlines may wake the app without forcing a paint.
         // Pick the target vsync before subtracting draw time. Otherwise an
         // 8 ms draw on a 120 Hz panel can turn a 16 ms tick into an 8 ms tick.
+        if (getDisplay() != null) {
+            float hz = getDisplay().getRefreshRate();
+            if (hz > 0) frameIntervalNanos = Math.round(1_000_000_000d / hz);
+        }
         long interval = (result >>> 1) * 1_000_000L;
         long slots = (interval + frameIntervalNanos - 1) / frameIntervalNanos;
         long elapsed = System.nanoTime() - frameTimeNanos;
@@ -429,6 +586,7 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
         }
         if (action == MotionEvent.ACTION_DOWN) {
             cancelPointer();
+            preferHighRefresh();
             pointer = event.getPointerId(0);
             downX = event.getX();
             downY = event.getY();
@@ -513,12 +671,14 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
         }
         @Override public void focus(long id, boolean focused) {
             if (closed || editor == null || id != editor.connection) return;
+            if (commentGrid) return;
             nativeEditorFocus(id, focused);
             requestFrame();
         }
     };
 
     void onKeyboardHidden() {
+        if (commentGrid) return;
         // Dismiss the IME without submitting a query or throwing away a dialog draft.
         if (running && editor != null && editor.hasFocus() && hasWindowFocus()) {
             editor.flush();
@@ -552,16 +712,38 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
         return field;
     }
 
+    // Leave the literal server tokens in the Editable. IME selection, copying
+    // and restoring drafts keep the same UTF-16 offsets when the image arrives.
+    private void decorateComment(String token, byte[] png) {
+        if (editor == null || token.isEmpty()) return;
+        Bitmap bitmap = BitmapFactory.decodeByteArray(png, 0, png.length);
+        if (bitmap == null) return;
+        Editable text = editor.getText();
+        int side = Math.round(editor.getTextSize() * 1.25f);
+        String value = text.toString();
+        for (int i = value.indexOf(token); i >= 0; i = value.indexOf(token, i + token.length())) {
+            int end = i + token.length();
+            for (ImageSpan old : text.getSpans(i, end, ImageSpan.class)) text.removeSpan(old);
+            BitmapDrawable icon = new BitmapDrawable(getResources(), bitmap);
+            icon.setBounds(0, 0, side, side);
+            text.setSpan(new ImageSpan(icon, ImageSpan.ALIGN_BOTTOM), i, end,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
+    }
+
     // Only a new LIM connection seeds the Editable. Repainting the view,
     // moving a dialog or reflowing around the keyboard must not reset an IME.
     private void positionEditor(long id, String initial, String hint, float x, float y, float w, float h,
-                                float textSize, float clipTop, int ink, int muted,
-                                boolean active, boolean search, boolean multiline) {
+                                float textSize, float clipTop, float alpha, int ink, int muted,
+                                boolean active, boolean search, boolean multiline,
+                                boolean comment, boolean grid, boolean sending, int caret) {
+        boolean wasGrid = commentGrid;
+        commentGrid = grid;
         if (editor != null && id != editor.connection) {
             LimEditText old = editor;
             old.unbind();
             editor = null;
-            if (old.hasFocus() && !active) {
+            if (!active) {
                 keyboard.hideSoftInputFromWindow(getWindowToken(), 0);
                 requestFocus();
             }
@@ -572,15 +754,33 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
         boolean created = editor == null;
         if (created) {
             editor = createEditor(id, initial, hint, search, multiline);
+            if (comment) {
+                editor.setGravity(Gravity.START | Gravity.TOP);
+                editor.setSelection(Math.min(caret, editor.length()));
+                editor.setOnTouchListener((v, event) -> {
+                    if (commentGrid && event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                        nativeEditorFocus(id, true);
+                        requestFrame();
+                    }
+                    return false;
+                });
+            }
             addView(editor, new LayoutParams(width, height));
         }
         LimEditText field = editor;
+        field.setShowSoftInputOnFocus(!grid);
+        if (comment) {
+            field.setCursorVisible(!sending);
+            if (grid && (!wasGrid || keyboardInset > 0))
+                keyboard.hideSoftInputFromWindow(getWindowToken(), 0);
+        }
         LayoutParams layout = (LayoutParams) field.getLayoutParams();
         if (layout.width != width || layout.height != height) {
             layout.width = width;
             layout.height = height;
             field.setLayoutParams(layout);
         }
+        field.setAlpha(alpha);
         field.setTranslationX(x * density);
         field.setTranslationY(y * density);
         int top = Math.min(height, Math.max(0, Math.round((clipTop - y) * density)));
@@ -595,10 +795,11 @@ final class LimView extends FrameLayout implements Choreographer.FrameCallback,
             field.setHintTextColor(muted);
             field.setHighlightColor((ink & 0x00ffffff) | 0x38000000);
         }
-        if (active && !field.hasFocus()) {
+        if (active && (!field.hasFocus() || (wasGrid && !grid))) {
             field.requestFocus();
+            if (grid) return;
             field.post(() -> {
-                if (editor == field && field.hasFocus() && running)
+                if (editor == field && !commentGrid && field.hasFocus() && running)
                     keyboard.showSoftInput(field, InputMethodManager.SHOW_IMPLICIT);
             });
         } else if (!active && field.hasFocus()) {

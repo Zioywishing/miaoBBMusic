@@ -21,6 +21,7 @@ pub(super) struct Media {
     pub track_saving: bool,
     pub track_revision: u64,
     pub scene_job: u64,
+    pub controller_epoch: u64,
     pub scenes: Value,
     pub dormant_dismissed: bool,
     pub route: Option<Route>,
@@ -67,6 +68,7 @@ impl Media {
             track_revision: 0,
             scenes: Value::Null,
             scene_job: 0,
+            controller_epoch: 0,
             dormant_dismissed: false,
             route: None,
             current: None,
@@ -223,6 +225,11 @@ impl App {
         };
         self.media.dormant_dismissed = false;
         self.media.scene_job = self.media.scene_job.wrapping_add(1);
+        if !same || matches!(&a, Action::Live { .. }) {
+            #[cfg(target_os = "android")]
+            self.finish_extension_update();
+            self.media.controller_epoch = self.media.controller_epoch.wrapping_add(1);
+        }
         self.media.current = Some(a);
         self.media.route = Some(route.clone());
         self.media.show();
@@ -259,8 +266,11 @@ impl App {
         }
     }
     pub(super) fn stop_media(&mut self) {
+        self.media.controller_epoch = self.media.controller_epoch.wrapping_add(1);
         self.media.scene_job = self.media.scene_job.wrapping_add(1);
         self.player.stop();
+        #[cfg(target_os = "android")]
+        self.finish_extension_update();
         self.tracks.clear();
         let _ = self.queue.handle("queue.close", Value::Null, 0);
         self.drawer_parent = None;
@@ -308,6 +318,8 @@ impl App {
             if let Some(ms) = self.queue.loop_seek(pos) {
                 self.player.seek(ms)
             } else if !ended && self.player.status.ended {
+                #[cfg(target_os = "android")]
+                self.finish_extension_update();
                 let until_queue = self.media.stop_at.as_deref() == Some("end-of-queue");
                 let end_queue = until_queue && {
                     let q = self.queue.extra();
@@ -335,7 +347,6 @@ impl App {
                     || status.quality != current.quality
                     || status.line != current.line
                     || (self.modal.is_some() && status.stream_info != current.stream_info);
-                let elapsed = self.last_draw.elapsed().as_millis();
                 if stage {
                     #[cfg(not(target_os = "android"))]
                     if self
@@ -364,12 +375,8 @@ impl App {
                         self.dirty = true
                     }
                     self.media.moving_comments = moving;
-                    if self.media.visible
-                        && elapsed >= 160
-                        && current.position_ms != status.position_ms
-                    {
+                    if self.media.visible && current.position_ms != status.position_ms {
                         self.dirty = true;
-                        self.last_draw = now;
                     }
                     // Timestamp-dependent watch lists still need their active row updated.
                     visual |= status.position_ms / 1000 != pos / 1000
@@ -380,9 +387,10 @@ impl App {
                                     "subtitles" | "chapters" | "tracks" | "lyrics"
                                 )
                             }));
-                } else if elapsed >= 900 && current.position_ms != status.position_ms {
+                } else if current.position_ms != status.position_ms
+                    && self.settings["enableMiniPlayer"] != false
+                {
                     self.dirty = true;
-                    self.last_draw = now;
                 }
                 if visual {
                     self.invalidate()
@@ -399,7 +407,7 @@ impl App {
             let start = match t {
                 Transition::Full { start, .. } | Transition::Cover { start, .. } => *start,
             };
-            if now.saturating_duration_since(start) >= Duration::from_millis(320) {
+            if crate::motion::elapsed(&start) >= Duration::from_millis(320) {
                 if matches!(t, Transition::Cover { reverse: true, .. }) {
                     self.return_page = None;
                 }
@@ -410,7 +418,11 @@ impl App {
                 self.dirty = true
             }
         }
-        if self.media.visible
+        if !self.media.visible && self.keep_video_controls() && self.in_stage() {
+            self.media.show();
+            self.invalidate();
+        } else if self.media.visible
+            && !self.keep_video_controls()
             && self.in_stage()
             && !self.player.status.paused
             && !self.player.status.loading
@@ -475,18 +487,31 @@ impl App {
         }
         Ok(())
     }
+    fn keep_video_controls(&self) -> bool {
+        !self.fullscreen()
+            && !self.pip
+            && !self.player.status.live
+            && matches!(self.screen.route.name, "detail" | "player")
+    }
+
     pub(super) fn media_action(&mut self, key: &'static str, v: Value) {
         let n = v.as_f64().unwrap_or_default();
         let ms = self.player.status.position_ms;
         let mut result = Ok(());
         let kept = self.media.visible;
+        if matches!(key, "player.quality" | "player.line")
+            && matches!(&self.modal, Some(Modal::Drawer(tab))
+                if crate::drawer::live_selector(self.player.status.live, tab))
+        {
+            self.dismiss();
+        }
         self.media.show();
         match key {
             "player.toggle" if !self.media.playing() && self.queue.dormant_item().is_some() => {
                 result = self.queue.handle("queue.current", Value::Null, 0)
             }
             "player.toggle" => self.player.toggle(),
-            "player.controls" => self.media.visible = !kept,
+            "player.controls" => self.media.visible = self.keep_video_controls() || !kept,
             "player.close" if !self.media.playing() => self.media.dormant_dismissed = true,
             "player.close" => self.stop_media(),
             "player.pip" => self.set_pip(!self.pip),

@@ -36,6 +36,9 @@ fn native_node(plugin_id: &str) -> Result<&'static str, &'static str> {
         "org.miaobb.equalizer" => Ok("eq"),
         "org.miaobb.dynamics" => Ok("dynamics"),
         "org.miaobb.reverb" => Ok("reverb"),
+        #[cfg(target_os = "android")]
+        "org.miaobb.separation" => Err("旧版场景节点不可用，请在音效与插件中启用独立人声分离插件"),
+        #[cfg(not(target_os = "android"))]
         "org.miaobb.separation" => Err("当前播放器暂不支持人声分离所需的 WebGPU 和 WASM 处理"),
         "$host" => Err("当前播放器暂不支持自定义处理图节点"),
         "" => Err("缺少插件 ID"),

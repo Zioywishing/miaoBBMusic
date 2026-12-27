@@ -29,7 +29,7 @@ describe('native route selection', () => {
       ranking: ['ranking'],
       search: ['search'],
       watch: ['detail', 'player'],
-      library: ['favorites', 'history', 'downloads', 'messages', 'later'],
+      library: ['favorites', 'history', 'downloads', 'me', 'messages', 'later'],
       settings: ['login', 'settings', 'plugins', 'plugin'],
       social: [
         'following',
@@ -81,41 +81,41 @@ describe('native route selection', () => {
 describe('PageFrame', () => {
   test('reference desktop, Android tablet, phone and mini player in logical units', () => {
     const ui = createShell(state(), false);
-    expect(ui.frame()).toMatchObject({ side: 47, top: 81, bottom: 56, limit: 1248 });
+    expect(ui.frame()).toMatchObject({ side: 32, left: 124, top: 93, bottom: 0, limit: 1248 });
     ui.update(state({ w: 1138, h: 711, dpr: 2, top: 57, coarse: true }), 1);
-    expect(ui.frame()).toMatchObject({ side: 32, top: 73, bottom: 56 });
+    expect(ui.frame()).toMatchObject({ side: 24, left: 108, top: 81, bottom: 0 });
     const phone = state({ w: 390, h: 844, dpr: 3, top: 51, bottom: 56, mini: 56 });
     ui.update(phone, 2);
-    expect(ui.frame()).toMatchObject({ side: 14, top: 63, bottom: 144 });
+    expect(ui.frame()).toMatchObject({ side: 16, left: 16, top: 67, bottom: 56 });
     ui.update({ ...phone, route: 'detail', bottom: 0, mini: 0 }, 3);
-    expect(ui.frame()).toMatchObject({ side: 14, top: 55, bottom: 0 });
+    expect(ui.frame()).toMatchObject({ side: 0, left: 0, top: 51, bottom: 0 });
     ui.update({ ...phone, w: 600, route: 'live', params: { roomId: '123' }, mini: 0 }, 4);
-    expect(ui.frame()).toMatchObject({ side: 20, top: 51, bottom: 88 });
+    expect(ui.frame()).toMatchObject({ side: 0, left: 0, top: 51, bottom: 56 });
     ui.update({ ...phone, route: 'player', fullscreen: true, top: 0, bottom: 0, mini: 0 }, 5);
     expect(ui.frame()).toMatchObject({ side: 0, top: 0, bottom: 0, limit: 390 });
   });
 
-  test('watch frame excludes desktop gutters and honors the 999px breakpoint', () => {
+  test('watch frame uses the full viewport on both sides of the layout breakpoint', () => {
     const ui = createShell(state({ route: 'detail', w: 999 }), false);
-    expect(ui.frame()).toMatchObject({ side: 32, top: 66.59375, bottom: 12 });
+    expect(ui.frame()).toMatchObject({ side: 0, top: 61, bottom: 0, limit: 999 });
     ui.update(state({ route: 'player', w: 1000 }), 1);
-    expect(ui.frame()).toMatchObject({ side: 32, top: 73, bottom: 12 });
+    expect(ui.frame()).toMatchObject({ side: 0, top: 61, bottom: 0, limit: 1000 });
     ui.update(state({ route: 'detail', w: 750, bottom: 20 }), 2);
-    expect(ui.frame()).toMatchObject({ side: 20, top: 66.59375, bottom: 20 });
+    expect(ui.frame()).toMatchObject({ side: 0, top: 61, bottom: 20 });
   });
 
   test('source changes select the right width without triggering navigation', () => {
     for (const route of ['history', 'favorites']) {
       const ui = createShell(state({ route }), false);
-      expect(ui.frame().limit).toBe(976);
+      expect(ui.frame().limit).toBe(route === 'favorites' ? 1248 : 832);
       ui.update(state({ route, params: { tab: 'cloud' } }), 1);
       expect(ui.frame().limit).toBe(1248);
       expect(ui.animating()).toBeFalse();
       ui.update(state({ route, params: { tab: 'local' } }), 2);
-      expect(ui.frame().limit).toBe(976);
+      expect(ui.frame().limit).toBe(route === 'favorites' ? 1248 : 832);
     }
     expect(createShell(state({ route: 'later' }), true).frame().limit).toBe(1248);
-    expect(createShell(state({ route: 'settings' }), true).frame().limit).toBe(976);
+    expect(createShell(state({ route: 'settings' }), true).frame().limit).toBe(832);
   });
 
   test('unrelated updates leave Taffy styles stable and update the toast and activity', () => {
@@ -227,7 +227,7 @@ describe('reference motion', () => {
     expect(a.incomingDx).toBe(0);
     expect(a.outgoingDx).toBe(0);
     near(a.rect, [39.7757, 272.8241, 539.7017, 290.5785]);
-    near(a.image, [39.7757, 266.3239, 539.7017, 303.5789]);
+    near(a.image, [51.3345, 272.8241, 516.584, 290.5785]);
     near([a.incomingAlpha, a.incomingFrameAlpha, a.outgoingAlpha], [0.483573, 0.743958, 0.516427]);
     expect(a.clip).toEqual([0, 61, 1280, 739]);
     expect(a.radius).toBe(12);
@@ -266,7 +266,7 @@ describe('reference motion', () => {
     const a = ui.animation();
     expect(a.back).toBeTrue();
     near(a.rect, [43.4659, 348.6723, 408.5779, 223.4637]);
-    near(a.image, [43.4659, 345.4945, 408.5779, 229.8193]);
+    near(a.image, [49.1205, 348.6723, 397.2688, 223.4637]);
     near(
       [a.incomingAlpha, a.incomingFrameAlpha, a.outgoingAlpha, a.outgoingFrameAlpha],
       [1, 1, 0.232716, 0.232716],

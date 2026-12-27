@@ -7,3 +7,9 @@
 升级时请同步两个目录的源码版本，保留 Android 桥和回归测试，重跑应用的 [Android 输入检查](../../apps/lim/tools/ime-probe/README.md)。
 
 可选的 `lim-ui-core/profiling` 在帧内按父子调用统计耗时，默认关闭。[离线火焰图工具](tools/README.md) 只需要 Python 标准库。文本插件的 [LayoutCache](plugins/portable/lim-text/src/cache.rs) 按条目数和文本长度限制布局复用，调用方负责把字体、字号、可用宽度、颜色等影响排版和绘制的属性纳入键，并在账号或字体环境改变时失效。
+
+## 解码图片缓存
+
+[lim-image](plugins/portable/lim-image/src/cache.rs) 提供共享的 `DecodedImageCache::default()`。缓存初始为空，前台按需从 256 MiB 扩到 384 MiB、512 MiB。达到上限才按最近使用顺序逐出。不同应用可以直接用默认值，也可以通过 `with_growth(initial_bytes, growth_limit)` 自定范围。`new(bytes)` 和 `set_max_bytes(bytes)` 保持固定预算。
+
+宿主通过 `set_pressure` 传入 `Reduced`、`Background`、`Critical`，默认分别缩到 128、64、16 MiB。重复通知只会收紧预算。恢复时传 `Normal` 重新允许扩容，不主动请求已淘汰的图片。缓存只释放自己的引用，当前可见节点、GPU 和视频缓冲另计。

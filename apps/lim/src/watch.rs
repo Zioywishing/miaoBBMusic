@@ -1,9 +1,13 @@
-//! Native watch page. The media anchor and the tab bars are siblings of the
-//! scroll surfaces so replacing the artwork with the live stage never reflows
-//! the page. Dimensions follow VideoDetailView.vue and its child components.
+//! Native watch page. The media anchor stays outside the information lane.
+//! Only its tab strip counter-scrolls when the information has folded away.
+mod comments;
+mod editor;
+mod rail;
 use crate::model::{Action, Block, Button, Card, Page, Route};
 use crate::ui::Ui;
 use chrono::{DateTime, Local};
+pub(crate) use editor::comment_editor;
+pub(crate) use rail::Rail;
 use regex::Regex;
 use serde_json::{Value, json};
 use skia_safe::textlayout::{
@@ -19,8 +23,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const DESKTOP: f32 = 1000.;
-const COLUMN_GAP: f32 = 24.;
+const DESKTOP: f32 = crate::chrome::NARROW;
 const TAB_GAP: f32 = 4.;
 
 // Keep the same 1/64px precision as PageFrame for repeated CSS lengths.
@@ -143,75 +146,28 @@ struct Layout {
     rail: f32,
     height: f32,
     stage: [f32; 4],
-    back_height: f32,
-    back_y: f32,
 }
-
 impl Layout {
-    fn new(vw: f32, vh: f32, body: [f32; 4], side: bool, large_targets: bool) -> Self {
-        let [x, y, w, h] = body;
-        let desktop = vw >= DESKTOP;
-        let max_width = if !desktop {
-            768.
-        } else if side {
-            1248.
-        } else {
-            928.
-        };
-        let width = w.min(max_width);
-        let left = x + (w - width) * 0.5;
-        let rail = if !desktop || !side {
-            0.
-        } else if vw >= 1360. {
-            400.
-        } else {
-            376.
-        };
-        let main = if rail > 0. {
-            width - rail - COLUMN_GAP
-        } else {
-            width
-        }
-        .max(0.);
-        let back_height = if large_targets { 44. } else { 32. };
-        let pad = if desktop { 0. } else { 1.6 };
-        let bar = if desktop {
-            back_height
-        } else {
-            f32::max(36., back_height + pad)
-        };
-        let back_y = y + (bar + pad - back_height) * 0.5;
-        let gap = if !desktop || (vh <= 760. && side) {
-            5.6
-        } else {
-            8.
-        };
-        let top = y + bar + gap;
-        let height = (y + h - top).max(0.);
-        // .media-sticky-shell extends through the PageFrame gutters on phones.
-        let bleed = if vw <= 480. {
-            14.
-        } else if vw <= 750. {
-            20.
+    fn new(w: f32, h: f32) -> Self {
+        let wide = w > DESKTOP;
+        let rail = if wide {
+            crate::chrome::rail_width(w)
         } else {
             0.
         };
-        let stage_w = main + bleed * 2.;
-        let cap = if desktop {
-            (vh * 0.54).clamp(192., 576.)
+        let main = (w - rail).max(1.);
+        let stage_h = if wide {
+            h
         } else {
-            vh * 0.4
+            (w * 9. / 16.).min(h * 0.52)
         };
-        let stage_h = (stage_w * 9. / 16.).min(cap).min(height);
         Self {
-            left,
-            top,
+            left: if wide { main } else { 0. },
+            top: if wide { 0. } else { stage_h },
             main,
             rail,
-            height,
-            back_height,
-            back_y,
-            stage: [left - bleed, top, stage_w, stage_h],
+            height: if wide { h } else { h - stage_h },
+            stage: [0., 0., main, stage_h],
         }
     }
 }
@@ -350,50 +306,26 @@ pub fn render(
         return (h.max(0.), None);
     }
     let watch = Watch::new(ui, page, playing);
-    let desktop = ui.w >= DESKTOP;
-    let tabs = watch.tabs(desktop, &ui.route.params);
-    let layout = Layout::new(ui.w, ui.h, [x, y, w, h], !tabs.is_empty(), touch(ui));
+    let layout = Layout::new(ui.w, ui.h);
     let p = ui.p;
-    let bx = layout.left - if desktop { 6.4 } else { 5.6 };
-    let bh = layout.back_height;
-    let tw = advance(ui, "返回", 13., false);
-    let bw = 6.4 + 16. + 7.2 + tw + 10.4;
-    let hover = ui.hovered(bx, layout.back_y, bw, bh);
-    let color = if hover { p.ink } else { p.muted };
-    if hover {
-        ui.rect(bx, layout.back_y, bw, bh, bh * 0.5, p.soft);
-    }
-    ui.icon(
-        "back",
-        bx + 6.4,
-        layout.back_y + (bh - 16.) * 0.5,
-        16.,
-        color,
-    );
-    let back = paragraph(ui, "返回", tw, 13., 1.25, false, color);
-    let line = 13. * 1.25;
-    paint_lines(
-        ui,
-        &back,
-        bx + 29.6,
-        layout.back_y + (bh - line) * 0.5,
-        tw,
-        line,
-    );
-    ui.hit(bx, layout.back_y, bw, bh, Action::Back);
-
-    if layout.height <= 0. || layout.main <= 0. {
-        return (h, None);
-    }
     if watch.hero.is_none() && !watch.loading {
-        ui.scroll("watch-error", x, layout.top, w, layout.height, |ui| {
-            detail_error(ui, page, w)
-        });
+        let safe = crate::components::window(ui, false);
+        let row = crate::components::video_row(ui, [x, y, w, h]);
+        let top = row.bottom + 4.;
+        ui.scroll(
+            "watch-error",
+            safe.left,
+            top,
+            safe.width(),
+            (safe.bottom - top).max(1.),
+            |ui| detail_error(ui, page, safe.width()),
+        );
+        crate::components::TopBar::layout(row, 0., 0.).back(ui, p.ink);
         return (h, None);
     }
 
     let [sx, sy, sw, sh] = layout.stage;
-    let radius = if ui.w <= 750. { 0. } else { 12. };
+    let radius = 0.;
     if let Some(hero) = watch.hero {
         // Keep the transition anchor even if the network artwork is missing.
         ui.cover(hero, sx, sy, sw, sh, radius);
@@ -403,36 +335,11 @@ pub fn render(
     } else {
         ui.rect(sx, sy, sw, sh, radius, p.soft);
     }
-    if radius == 0. {
-        ui.rect(sx, sy + sh - 1., sw, 1., 0., p.line);
-    } else {
-        ui.border(
-            sx - 1.,
-            sy - 1.,
-            sw + 2.,
-            sh + 2.,
-            radius + 1.,
-            p.line.with_a(20),
-        );
+    if !playing {
+        let row = crate::components::video_row(ui, layout.stage);
+        crate::components::TopBar::layout(row, 0., 0.).back(ui, Color::WHITE);
     }
-
-    if desktop {
-        if layout.height > sh {
-            ui.scroll(
-                "watch-main",
-                layout.left,
-                sy + sh,
-                layout.main,
-                layout.height - sh,
-                |ui| watch.info(ui, 12., (layout.main - 4.).max(1.), true) + 24.,
-            );
-        }
-        if layout.rail > 0. {
-            watch.rail(ui, &layout, &tabs);
-        }
-    } else {
-        watch.mobile(ui, &layout, &tabs);
-    }
+    watch.content(ui, &layout);
     // Return the original slot even when docked. The player host uses exactly
     // this rectangle for both ends of the fullscreen transition.
     (h, Some(layout.stage))
@@ -530,8 +437,7 @@ fn panel(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, h: f32, radius: f32, border: C
 
 fn pill(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, h: f32, label: &str, size: f32, bold: bool) {
     let p = ui.p;
-    ui.rect(x, y, w, h, h * 0.5, p.soft);
-    ui.border(x, y, w, h, h * 0.5, p.line);
+    crate::components::pill(ui, Rect::from_xywh(x, y, w, h), p.soft, Some(p.line));
     ui.center(label, x, y, w, h, size, bold, p.ink);
 }
 
@@ -816,20 +722,14 @@ fn line_label(
 }
 
 fn avatar(ui: &mut Ui<'_>, name: &str, url: &str, x: f32, y: f32, size: f32, font: f32) {
-    let p = ui.p;
-    ui.rect(x, y, size, size, size * 0.5, p.soft);
-    let initial = name
-        .trim()
-        .chars()
-        .next()
-        .unwrap_or('U')
-        .to_uppercase()
-        .to_string();
-    ui.center(&initial, x, y, size, size, font, true, p.muted);
-    if !url.is_empty() {
-        ui.image(url, x + 1., y + 1., size - 2., size - 2., (size - 2.) * 0.5);
-    }
-    ui.border(x, y, size, size, size * 0.5, p.line.with_a(20));
+    crate::components::avatar(
+        ui,
+        x,
+        y,
+        size,
+        url,
+        crate::components::Avatar::Initial(name, font),
+    );
 }
 
 // Additional Lucide paths used by VideoInteractBar and CommentItem, under
@@ -842,12 +742,14 @@ enum Glyph {
     Follow,
     Following,
     Heart,
+    Pen,
     Down,
+    Keyboard,
+    Erase,
     CornerDownRight,
     Info,
     Reply,
     Smile,
-    Send,
     Enqueue,
     Repeat,
     RepeatOne,
@@ -889,7 +791,7 @@ fn glyph(ui: &mut Ui<'_>, kind: Glyph, x: f32, y: f32, size: f32, color: Color, 
                 else { draw!("M16 11l2 2 4-4"); }
             }
             Glyph::Heart => draw!("M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5Z"),
-            Glyph::Down => draw!("M6 9l6 6 6-6"),
+            Glyph::Pen => draw!("M16 4q2-2 4 0t0 4L8 20l-5 1 1-5ZM14 6l4 4"),
             Glyph::CornerDownRight => draw!("M15 10l5 5-5 5 M4 4v7a4 4 0 0 0 4 4h12"),
             Glyph::Info => {
                 c.draw_circle((12.,12.),10.,&pen);
@@ -909,7 +811,9 @@ fn glyph(ui: &mut Ui<'_>, kind: Glyph, x: f32, y: f32, size: f32, color: Color, 
                 c.draw_circle((12.,12.),10.,&pen);
                 draw!("M8 14s1.5 2 4 2 4-2 4-2 M9 9h.01 M15 9h.01");
             }
-            Glyph::Send => draw!("M3.714 3.048a.498.498 0 0 0-.683.627l2.843 7.627a2 2 0 0 1 0 1.396l-2.842 7.627a.498.498 0 0 0 .682.627l18-8.5a.5.5 0 0 0 0-.904z M6 12h16"),
+            Glyph::Down => draw!("M6 9l6 6 6-6"),
+            Glyph::Keyboard => draw!("M4 5H20Q22 5 22 7V17Q22 19 20 19H4Q2 19 2 17V7Q2 5 4 5ZM6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15.5h8"),
+            Glyph::Erase => draw!("M8 5h12q2 0 2 2v10q0 2-2 2H8L2 12ZM12 9l6 6M18 9l-6 6"),
         }
     });
 }
@@ -918,7 +822,6 @@ struct Tab {
     id: &'static str,
     title: &'static str,
     count: String,
-    dot: bool,
 }
 
 impl Tab {
@@ -927,17 +830,11 @@ impl Tab {
             id,
             title,
             count: String::new(),
-            dot: false,
         }
     }
 
     fn counted(id: &'static str, title: &'static str, count: String) -> Self {
-        Self {
-            id,
-            title,
-            count,
-            dot: false,
-        }
+        Self { id, title, count }
     }
 }
 
@@ -948,28 +845,18 @@ fn selected<'a>(tabs: &'a [Tab], value: &str) -> &'a str {
         .map_or("", |t| t.id)
 }
 
-// .mobile-tab uses flex: 1 1 auto, so the label and optional count contribute
-// to the basis before remaining space is distributed across tabs.
-fn tab_strip(ui: &mut Ui<'_>, tabs: &[Tab], key: &str, active: &str, w: f32, h: f32) -> f32 {
-    let mobile = key == "watchMobile";
-    let compact = key == "watchQueue" && ui.w <= 380.;
-    let pad = if mobile {
-        4.8
-    } else if compact {
-        8.8
-    } else {
-        12.
-    };
-    let gap = if mobile { 3.52 } else { 4.8 };
+// Secondary queue filters scroll with the list. Their tap targets stay 44 dp.
+fn tab_strip(ui: &mut Ui<'_>, tabs: &[Tab], active: &str, h: f32) -> f32 {
+    let compact = ui.w <= 380.;
+    let pad = if compact { 9. } else { 12. };
+    let gap = 4.;
     let size = if compact { 12.48 } else { 13. };
     let p = ui.p;
     let mut total = TAB_GAP * tabs.len().saturating_sub(1) as f32;
     let mut widths = Vec::with_capacity(tabs.len());
     for tab in tabs {
         let title = advance(ui, tab.title, size, active == tab.id);
-        let counter = if tab.dot {
-            5. + gap
-        } else if compact || tab.count.is_empty() {
+        let counter = if compact || tab.count.is_empty() {
             0.
         } else {
             advance(ui, &tab.count, 11.52, active == tab.id) + gap
@@ -977,18 +864,20 @@ fn tab_strip(ui: &mut Ui<'_>, tabs: &[Tab], key: &str, active: &str, w: f32, h: 
         widths.push((title, counter));
         total += title + counter + pad * 2.;
     }
-    let share = if mobile {
-        (w - total) / tabs.len().max(1) as f32
-    } else {
-        0.
-    };
     let mut x = 0.;
     for (tab, (title, counter)) in tabs.iter().zip(widths) {
         let current = active == tab.id;
-        let width = (title + counter + pad * 2. + share).max(0.);
+        let width = (title + counter + pad * 2.).max(0.);
+        let cell = crate::tabs::TabItem::new(Rect::from_xywh(x, 0., width, h), current);
         let hover = ui.hovered(x, 0., width, h);
-        if current || hover && !mobile {
-            ui.rect(x, 0., width, h, if mobile { 9. } else { h * 0.5 }, p.soft);
+        if current {
+            let fill = Color::from(if p.dark { 0xff292a2e } else { 0xfff4f4f1 });
+            crate::components::pill(
+                ui,
+                Rect::from_xywh(x, (h - 30.) / 2., width, 30.),
+                fill,
+                None,
+            );
         }
         let counter = if width < title + counter { 0. } else { counter };
         let text_x = x + ((width - title - counter) * 0.5).max(0.);
@@ -1005,193 +894,168 @@ fn tab_strip(ui: &mut Ui<'_>, tabs: &[Tab], key: &str, active: &str, w: f32, h: 
             if current || hover { p.ink } else { p.muted },
         );
         if counter > 0. {
-            if tab.dot {
-                ui.rect(text_x + title + gap, (h - 5.) * 0.5, 5., 5., 2.5, p.accent);
-            } else {
-                ui.center(
-                    &tab.count,
-                    text_x + title + gap,
-                    0.,
-                    counter - gap,
-                    h,
-                    11.52,
-                    current,
-                    p.muted,
-                );
-            }
+            ui.center(
+                &tab.count,
+                text_x + title + gap,
+                0.,
+                counter - gap,
+                h,
+                11.52,
+                current,
+                p.muted,
+            );
         }
-        if !current {
-            let mut patch = json!({(key):tab.id});
-            if active == "comments" || tab.id == "comments" {
-                patch["watchCommentsSeen"] = json!(true);
-            }
-            ui.hit(x, 0., width, h, local(patch));
-        }
+        cell.hit(ui, || local(json!({"watchQueue":tab.id})));
         x += width + TAB_GAP;
     }
     total
 }
 
 impl Watch<'_> {
-    fn tabs(&self, desktop: bool, params: &Value) -> Vec<Tab> {
-        let mut tabs = vec![];
-        if !desktop {
-            tabs.push(Tab::new("info", "简介"));
-        }
+    fn tabs(&self) -> Vec<Tab> {
+        let mut tabs = Vec::new();
         if self.comments {
-            // The mobile CommentSection mounts only on first selection.
-            // Until then Vue shows stats.reply, even when our catalog has
-            // already prefetched the comment page and its live count.
-            let opened = desktop
-                || params["watchCommentsSeen"] == true
-                || params["watchMobile"] == "comments"
-                || params["tab"] == "comments"
-                || n(&params["focusRpid"]) > 0
-                || n(&params["focusRootRpid"]) > 0;
-            let total = if opened {
-                self.total()
-            } else {
-                self.detail["stats"]["reply"]
-                    .as_u64()
-                    .unwrap_or_else(|| self.total())
-            };
+            let n = self.total();
             tabs.push(Tab::counted(
                 "comments",
                 "评论",
-                if total > 0 {
-                    count(total, true)
-                } else {
-                    String::new()
-                },
+                if n > 0 { count(n, true) } else { String::new() },
             ));
         }
-        if desktop && (self.queue() || self.related) {
-            let label = if !self.related {
-                "选集"
-            } else if self.queue() {
-                "相关与选集"
-            } else {
-                "相关"
-            };
-            tabs.push(Tab::new("browse", label));
-        } else if !desktop && self.queue() {
-            let label = if self.parts.len() > 1 || self.detail["pgc"].is_object() && self.season {
-                "选集"
-            } else if self.season {
-                "合集"
-            } else if !self.chapters.is_empty() {
-                "章节"
-            } else {
-                "队列"
-            };
-            tabs.push(Tab::new("queue", label));
+        if self.queue() {
+            tabs.push(Tab::new("queue", "选集"))
         }
-        if self.subtitles {
-            tabs.push(Tab {
-                dot: !self.tracks.primary.is_empty(),
-                ..Tab::new("subtitles", "字幕")
-            });
+        if self.related {
+            tabs.push(Tab::new("related", "推荐"))
         }
         tabs
     }
 
-    fn rail(&self, ui: &mut Ui<'_>, layout: &Layout, tabs: &[Tab]) {
-        let p = ui.p;
-        let x = layout.left + layout.main + COLUMN_GAP;
-        let y = layout.top;
-        let width = layout.rail;
-        let active = selected(tabs, s(&ui.route.params["watchSide"]));
-        let header = if tabs.len() > 1 { 50. } else { 0. };
-        panel(ui, x, y, width, layout.height, 16., ui.p.line);
-        if header > 0. {
-            let sort = if active == "comments" && !self.disabled() {
-                comment_sort(ui, x + width - 15., y + 10.5, true) + 8.
+    fn content(&self, ui: &mut Ui<'_>, layout: &Layout) {
+        let wide = layout.rail > 0.;
+        let tabs = self.tabs();
+        let params = &ui.route.params;
+        let key = if wide { "watchSide" } else { "watchMobile" };
+        let chosen = s(&params[key]);
+        // Subtitle tools are reached from the player, not a fourth main tab.
+        let active = if self.subtitles && chosen == "subtitles" {
+            "subtitles"
+        } else {
+            selected(&tabs, chosen)
+        };
+        let top = layout.top
+            + if wide {
+                ui.settings["safeAreaInsetTop"].as_f64().unwrap_or_default() as f32
             } else {
                 0.
             };
-            let available = width - 30. - sort;
-            ui.hscroll("watch-side-tabs", x + 15., y + 9.5, available, 32., |ui| {
-                tab_strip(ui, tabs, "watchSide", active, available, 32.)
-            });
-            ui.rect(x + 1., y + header, width - 2., 1., 0., p.line);
-        }
-        let height = layout.height - header - 2.;
-        if height <= 0. {
+        let bottom = ui.settings["safeAreaInsetBottom"]
+            .as_f64()
+            .unwrap_or_default() as f32;
+        let width = if wide { layout.rail } else { layout.main };
+        let pad = if !wide {
+            16.
+        } else if ui.w < 1280. {
+            20.
+        } else {
+            24.
+        };
+        let inner = (width - 2. * pad).max(1.);
+        let room = (layout.height - (top - layout.top) - bottom).max(1.);
+        ui.scene.watch.remember(ui.offsets);
+        let closed = s(&self.extra["commentsError"]).contains("关闭评论区")
+            || s(&self.extra["commentsError"]).contains("评论区已不存在");
+        if ui.discussion.is_some_and(|v| v.thread.is_some()) && active == "comments" {
+            self.thread_panel(ui, layout.left, top, width, room, pad, bottom);
             return;
         }
-        let id = match active {
-            "comments" => "watch-side-comments",
-            "browse" => "watch-side-browse",
-            _ => "watch-side-subtitles",
+        let compose =
+            active == "comments" && !self.disabled() && !closed && room > 168. && !self.loading;
+        let foot = if compose { 64. } else { 0. };
+        let id = match (wide, active) {
+            (true, "comments") => "watch-side-comments",
+            (true, "queue") => "watch-side-queue",
+            (true, "subtitles") => "watch-side-subtitles",
+            (true, _) => "watch-side-browse",
+            (false, "comments") => "watch-mobile-comments",
+            (false, "queue") => "watch-mobile-queue",
+            (false, "subtitles") => "watch-mobile-subtitles",
+            _ => "watch-mobile-related",
         };
-        ui.scroll(id, x + 1., y + header + 1., width - 2., height, |ui| {
-            let w = width - 30.;
-            let mut y = 13.6;
-            match active {
-                "comments" => y = self.comment_list(ui, 14., y, w, true, header > 0.),
-                "browse" => {
-                    if self.queue() {
-                        y = self.queue_panel(ui, 14., y, w);
-                        if self.related {
-                            y += 16.;
-                        }
-                    }
-                    if self.related {
-                        y = self.related_list(ui, 14., y, w);
-                    }
-                }
-                _ => y = self.subtitle_panel(ui, 14., y, w),
-            }
-            y + 16.
-        });
-    }
-
-    fn mobile(&self, ui: &mut Ui<'_>, layout: &Layout, tabs: &[Tab]) {
-        let p = ui.p;
-        let x = layout.left;
-        let w = layout.main;
-        let params = &ui.route.params;
-        let requested = s(&params["watchMobile"]);
-        let focused = params["tab"] == "comments"
-            || n(&params["focusRpid"]) > 0
-            || n(&params["focusRootRpid"]) > 0;
-        let active = selected(
-            tabs,
-            if requested.is_empty() && focused {
-                "comments"
+        // The bottom edge belongs to the viewport, never the mounted row window.
+        ui.rect(
+            layout.left,
+            top,
+            width,
+            room + bottom,
+            0.,
+            if tabs.is_empty() || self.loading {
+                ui.p.bg
             } else {
-                requested
+                ui.p.surface
             },
         );
-        let mut y = layout.top + layout.stage[3] + 8.;
-        if tabs.len() > 1 {
-            let h = if ui.w <= 600. { 44. } else { 40. };
-            ui.rect(x, y, w, h + 10., 12., p.surface);
-            ui.border(x, y, w, h + 10., 12., p.line);
-            ui.hscroll("watch-mobile-tabs", x + 5., y + 5., w - 10., h, |ui| {
-                tab_strip(ui, tabs, "watchMobile", active, w - 10., h)
+        ui.scroll(id, layout.left, top, width, room - foot, |ui| {
+            let parent = ui.parent;
+            // Record the information once, then insert its measured background below.
+            let bg = ui.p.bg;
+            let header = ui.scene.watch.height;
+            ui.scene.add(
+                parent,
+                Rect::from_wh(width, room),
+                lim_ui_core::VisualSpec {
+                    hit: lim_ui_core::HitMode::IgnoreSubtree,
+                    shape: lim_ui_core::Reactive::dynamic([header.into()], move |ctx| {
+                        Ok(lim_ui_core::NodeShape::Rect(Rect::from_wh(
+                            width,
+                            *ctx.read(header)?,
+                        )))
+                    }),
+                    content: vec![lim_ui_core::DrawOp::Shape {
+                        geometry: None,
+                        paint: lim_ui_core::Reactive::Static(crate::scene::fill(bg)),
+                        bounds: lim_ui_core::BoundsPolicy::Auto,
+                    }],
+                    ..Default::default()
+                },
+            );
+            ui.parent = ui.scene.add(
+                parent,
+                Rect::from_xywh(pad, 0., inner, room),
+                lim_ui_core::VisualSpec {
+                    hit: lim_ui_core::HitMode::PassThroughSelf,
+                    ..Default::default()
+                },
+            );
+            let y = self.info(ui, if wide { 20. } else { 16. }, inner, wide) + 10.;
+            ui.parent = parent;
+            if let Err(e) = ui.scene.engine.set_slot(header, y) {
+                ui.scene.error = Some(e.into());
+            }
+            if tabs.is_empty() || self.loading {
+                return y + 24.;
+            }
+            let pos = ui.scene.watch.mount(ui.offsets, id, active, y);
+            if let Some((_, dy, _)) = ui.window.as_mut() {
+                *dy = pos;
+            }
+            let mut end = y + 52.;
+            crate::tabs::body(ui, ui.discussion.map(|d| &d.tabs), |ui| {
+                end = match active {
+                    "comments" => self.comment_list(ui, pad, end, inner),
+                    "queue" => self.queue_panel(ui, pad, end + 6., inner),
+                    "subtitles" => self.subtitle_panel(ui, pad, end + 6., inner),
+                    _ => self.related_list(ui, pad, end + 8., inner),
+                };
             });
-            y += h + 18.;
-        }
-        let height = layout.top + layout.height - y;
-        if height <= 0. {
-            return;
-        }
-        let id = match active {
-            "comments" => "watch-mobile-comments",
-            "queue" => "watch-mobile-queue",
-            "subtitles" => "watch-mobile-subtitles",
-            _ => "watch-mobile-info",
-        };
-        ui.scroll(id, x, y, w, height, |ui| {
-            let bottom = match active {
-                "comments" => self.comment_list(ui, 0., 4., w, false, true),
-                "queue" => self.queue_panel(ui, 0., 4., w),
-                "subtitles" => self.subtitle_panel(ui, 0., 4., w),
-                _ => self.info(ui, 4., w, false),
-            };
-            bottom + 24.
+            self.tabs_header(ui, &tabs, active, y, pad, inner);
+            (end + 24.).max(y + room - foot)
         });
+        if compose {
+            let y = top + room - foot;
+            ui.rect(layout.left, y, width, foot + bottom, 0., ui.p.surface);
+            self.composer(ui, layout.left + pad, y + 8., inner, pad);
+        }
     }
 }
 
@@ -1200,10 +1064,33 @@ impl Watch<'_> {
     fn info(&self, ui: &mut Ui<'_>, mut y: f32, w: f32, desktop: bool) -> f32 {
         let p = ui.p;
         let title = self.hero.map_or("", |card| card.title.trim());
+        let expanded = ui.route.params["expandedInfo"] == true;
         if !title.is_empty() {
-            let size = if ui.w <= 600. { 17. } else { 20. };
-            let para = paragraph(ui, title, w, size, 1.38, true, p.ink);
-            y += paint_lines(ui, &para, 0., y, w, size * 1.38);
+            let h = ui.text(
+                title,
+                0.,
+                y,
+                (w - 32.).max(1.),
+                18.,
+                true,
+                p.ink,
+                if expanded { 8 } else { 2 },
+            );
+            ui.icon(
+                if expanded { "up" } else { "down" },
+                w - 21.,
+                y + 4.,
+                18.,
+                p.muted,
+            );
+            ui.hit(
+                0.,
+                y - 6.,
+                w,
+                (h + 10.).max(44.),
+                local(json!({"expandedInfo":!expanded})),
+            );
+            y += h;
         } else {
             y = skeleton(ui, 0., y, w, 2);
         }
@@ -1226,7 +1113,7 @@ impl Watch<'_> {
         } else if self.detail.is_object() {
             y = self.interactions(ui, y + 5.6, w);
             let staff = rows(&self.detail["staff"]);
-            if !self.detail["pgc"].is_object() && staff.len() > 1 {
+            if expanded && !self.detail["pgc"].is_object() && staff.len() > 1 {
                 y = staff_strip(ui, staff, y + 10.4, w);
             }
             if self.detail["pgc"]["isPreview"] == true {
@@ -1258,8 +1145,11 @@ impl Watch<'_> {
             if let Some((part, ms)) = self.resume_candidate(ui) {
                 y = self.resume_bar(ui, y + 12., w, part, ms);
             }
-            y = self.description(ui, y + 14., w);
-            if self.authenticated(ui)
+            if expanded {
+                y = self.description(ui, y + 12., w);
+            }
+            if expanded
+                && self.authenticated(ui)
                 && !self.detail["pgc"].is_object()
                 && !s(&self.detail["bvid"]).is_empty()
                 && !s(&self.extra["partId"]).is_empty()
@@ -1283,9 +1173,6 @@ impl Watch<'_> {
                 }
             }
             return y;
-        }
-        if !desktop && self.related {
-            y = self.related_list(ui, 0., y, w);
         }
         y
     }
@@ -1371,18 +1258,14 @@ impl Watch<'_> {
             "加入播放队列",
             Action::Run("ui.enqueueAll", json!({"items":[item]})),
         ));
-        if let Some(b) = actions.iter().find(|b| {
-            matches!(
-                b.action,
-                Action::Run("watchLater.add" | "watchLater.remove", _)
-            )
+        if let Some(item) = actions.iter().find_map(|button| match &button.action {
+            Action::Run("watchLater.add" | "watchLater.remove", item) => Some(item),
+            _ => None,
         }) {
-            let label = if matches!(b.action, Action::Run("watchLater.remove", _)) {
-                "移出稍后再看"
-            } else {
-                "加入稍后再看"
-            };
-            buttons.push(Button::new(label, self.login_or(ui, b.action.clone())).active(b.active));
+            // Resolve membership only if this menu is actually opened. Until
+            // then the detail DTO carries the video identity, not membership.
+            let action = Action::Run("ui.detailLater", item.clone());
+            buttons.push(Button::new("加入稍后再看", self.login_or(ui, action)));
         }
         if !s(&self.detail["bvid"]).is_empty() || n(&self.detail["pgc"]["epId"]) > 0 {
             buttons.push(Button::new("复制视频链接", copy(&self.share_url(0))));
@@ -1402,7 +1285,11 @@ impl Watch<'_> {
         if self.detail["offline"] != true {
             buttons.push(Button::new(
                 "下载",
-                detail_change(ui.route, json!({"tab":"download"})),
+                if self.playing {
+                    Action::Run("player.more", json!("download"))
+                } else {
+                    detail_change(ui.route, json!({"tab":"download"}))
+                },
             ));
         }
         Action::Menu(buttons)
@@ -1506,10 +1393,9 @@ impl Watch<'_> {
         if views > 0 {
             meta.push(format!("{}播放", count(views, false)));
         }
-        if ui.settings["showDanmaku"] == true
-            && let Some(total) = stats["danmaku"]
-                .as_u64()
-                .or_else(|| d["danmakuCount"].as_u64())
+        if let Some(total) = stats["danmaku"]
+            .as_u64()
+            .or_else(|| d["danmakuCount"].as_u64())
         {
             meta.push(format!("{}弹幕", count(total, false)));
         }
@@ -1523,8 +1409,19 @@ impl Watch<'_> {
             meta.push(format!("{rating}分"));
         }
         if !meta.is_empty() {
-            let stats = paragraph(ui, &meta.join(" · "), w, 13., 1.45, false, p.muted);
-            y += paint_lines(ui, &stats, 0., y, w, 13. * 1.45) + 10.;
+            line_label(
+                ui,
+                &meta.join(" · "),
+                0.,
+                y,
+                w,
+                19.,
+                13.,
+                1.45,
+                false,
+                p.muted,
+            );
+            y += 29.;
         }
         y += 2.4;
 
@@ -1558,9 +1455,9 @@ impl Watch<'_> {
             .collect::<Vec<_>>()
             .join(" · ");
         let follow = self.follow(ui);
-        let compact = ui.w <= 480.;
-        let small = ui.w <= 360.;
-        let stack = ui.w <= 640.;
+        let compact = w <= 480.;
+        let small = w <= 320.;
+        let stack = true;
         let large = touch(ui);
         let following = follow.as_ref().is_some_and(|btn| btn.active);
         let caret = pgc.is_object() && following;
@@ -1577,7 +1474,7 @@ impl Watch<'_> {
                 + 2. * follow_pad
                 + if caret { 18.4 } else { 0. }
         });
-        let follow_h: f32 = if large { 44. } else { 34. };
+        let follow_h: f32 = 34.;
         let text_w = advance(ui, name, 14., true)
             .max(advance(ui, &subtitle, 12., false))
             .min(224.);
@@ -1639,7 +1536,7 @@ impl Watch<'_> {
             (14., 6.4, 13., 8.)
         };
         let outer_gap = if compact { 5.6 } else { 8. };
-        let icon = if compact { 14.4 } else { 15.2 };
+        let icon = if compact { 19. } else { 20. };
         let mut widths = actions
             .each_ref()
             .map(|(_, text, on, _)| advance(ui, text, size, *on) + icon + icon_gap + 2. * pad + 2.);
@@ -1745,44 +1642,16 @@ impl Watch<'_> {
                 );
             }
             if !ui.pending {
-                ui.hit(x, fy, follow_w, follow_h, btn.action);
+                ui.hit(x, cy - 22., follow_w, 44., btn.action);
             }
         }
-        let ay = if wrap {
-            y + row + if stack { 10. } else { 12. }
-        } else {
-            cy - h * 0.5
-        };
+        let ay = if wrap { y + row + 4. } else { cy - h * 0.5 };
         let mut x = if wrap { 0. } else { w - actions_w };
         for ((kind, text, on, action), width) in actions.into_iter().zip(widths) {
             let disabled = action == Action::None || self.disabled();
             let hover = !disabled && !ui.pending && ui.hovered(x, ay, width, h);
             let color = if on || hover { p.ink } else { p.secondary };
             let ink = if disabled { color.with_a(107) } else { color };
-            ui.rect(
-                x,
-                ay,
-                width,
-                h,
-                h * 0.5,
-                if hover {
-                    p.hover
-                } else if on {
-                    p.accent.with_a(if p.dark { 33 } else { 26 })
-                } else {
-                    p.soft
-                },
-            );
-            if !on || hover {
-                ui.border(
-                    x,
-                    ay,
-                    width,
-                    h,
-                    h * 0.5,
-                    if hover { p.strong } else { p.line },
-                );
-            }
             let tw = advance(ui, &text, size, on).min((width - icon - icon_gap - 4.).max(0.));
             let left = x + (width - icon - icon_gap - tw) * 0.5;
             glyph(
@@ -1818,29 +1687,12 @@ impl Watch<'_> {
         } else {
             x - gap + outer_gap
         };
-        let hover = ui.hovered(mx, ay, more_w, h);
-        ui.rect(
-            mx,
-            ay,
-            more_w,
-            h,
-            h * 0.5,
-            if hover { p.hover } else { p.soft },
-        );
-        ui.border(
-            mx,
-            ay,
-            more_w,
-            h,
-            h * 0.5,
-            if hover { p.strong } else { p.line },
-        );
         ui.icon(
             "more",
             mx + (more_w - icon) * 0.5,
             ay + (h - icon) * 0.5,
             icon,
-            if hover { p.ink } else { p.secondary },
+            p.secondary,
         );
         ui.hit(mx, ay, more_w, h, self.more(ui));
         (ay + h).max(y + row)
@@ -2002,22 +1854,18 @@ fn message_key(item: &Value, width: f32, sub: bool, failed: impl Fn(&str) -> boo
 }
 
 impl<'a> Rich<'a> {
-    fn new(ui: &Ui<'_>, raw: &'a str, w: f32, comment: Option<&'a Value>, sub: bool) -> Self {
-        let size = if sub { 13. } else { 13.5 };
+    fn new(ui: &Ui<'_>, raw: &'a str, w: f32, comment: Option<&'a Value>, _sub: bool) -> Self {
+        let size = if comment.is_some() { 15. } else { 13.5 };
         let large = touch(ui);
         let body = comment.is_none();
         let line = if !body {
-            1.58
+            22. / 15.
         } else if large {
             1.95
         } else {
             1.65
         };
-        let color = if body || sub {
-            ui.p.secondary
-        } else {
-            ui.p.ink
-        };
+        let color = if body { ui.p.secondary } else { ui.p.ink };
         let mut builder = text_builder(ui, size, line, false, color, None);
         let mut spans = Vec::new();
         let mut links = Vec::new();
@@ -2657,35 +2505,16 @@ impl Watch<'_> {
         y + height
     }
 
-    fn related_list(&self, ui: &mut Ui<'_>, x: f32, mut y: f32, w: f32) -> f32 {
+    fn auto_next(&self, ui: &mut Ui<'_>, right: f32, y: f32) {
         let p = ui.p;
         let queue_auto = self.extra["queue"]["autoNext"].as_bool();
         let auto = queue_auto
             .or_else(|| ui.settings["autoNext"].as_bool())
             .unwrap_or(ui.settings["autoPlayNext"] == true);
-        let tx = x + w - 40.;
-        let tw = advance(ui, "自动连播", 12., false);
-        line_label(ui, "相关推荐", x, y, w - 108., 44., 14., 1.5, true, p.ink);
-        ui.center("自动连播", tx - 7.2 - tw, y, tw, 44., 12., false, p.muted);
-        ui.rect(
-            tx,
-            y + 11.,
-            40.,
-            22.,
-            11.,
-            if auto { p.cta } else { p.soft },
-        );
-        if !auto {
-            ui.border(tx, y + 11., 40., 22., 11., p.strong);
-        }
-        ui.rect(
-            tx + if auto { 21. } else { 3. },
-            y + 14.,
-            16.,
-            16.,
-            8.,
-            if auto { p.on_cta } else { p.muted },
-        );
+        let tx = right - 40.;
+        let tw = advance(ui, "连播", 12., false);
+        ui.center("连播", tx - 7.2 - tw, y, tw, 44., 12., false, p.muted);
+        crate::components::switch(ui, tx, y + 22., auto, 1., false);
         if !ui.pending {
             ui.hit(
                 tx - 7.2 - tw,
@@ -2702,8 +2531,9 @@ impl Watch<'_> {
                 },
             );
         }
-        ui.rect(x, y + 49.6, w, 1., 0., p.line);
-        y += 58.6;
+    }
+    fn related_list(&self, ui: &mut Ui<'_>, x: f32, mut y: f32, w: f32) -> f32 {
+        let p = ui.p;
         let related = rows(&self.extra["related"]);
         if self.loading
             || self.extra["supplemented"] != true
@@ -2725,8 +2555,8 @@ impl Watch<'_> {
             return y + 59.5;
         }
         let large = touch(ui);
-        let pad = if large { 8. } else { 0. };
-        let left = x + pad;
+        let pad = 0.;
+        let left = x;
         let text_x = left + 130.4;
         let text_w = (w - pad * 2. - 130.4).max(1.);
         let dot = list_advance(ui, "·", 12., false);
@@ -3525,7 +3355,7 @@ impl Watch<'_> {
         if tabs.len() > 1 {
             let h = if large { 44. } else { 32. };
             ui.hscroll("watch-queue-tabs", x, y, w, h, |ui| {
-                tab_strip(ui, &tabs, "watchQueue", active, w, h)
+                tab_strip(ui, &tabs, active, h)
             });
             y += h + 5.6;
             ui.rect(x, y, w, 1., 0., p.line);
@@ -4124,8 +3954,7 @@ fn list_filter(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, active: &str) -> (f32, S
     let p = ui.p;
     let query = s(&ui.route.params[key]).to_string();
     let h = if touch(ui) { 44. } else { 36. };
-    ui.rect(x, y, w, h, h * 0.5, p.soft);
-    ui.border(x, y, w, h, h * 0.5, p.line);
+    crate::components::pill(ui, Rect::from_xywh(x, y, w, h), p.soft, Some(p.line));
     ui.icon("search", x + 13., y + (h - 14.08) * 0.5, 14.08, p.muted);
     let (caption, color) = if query.is_empty() {
         (title, p.muted)
@@ -4154,47 +3983,6 @@ fn list_filter(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, active: &str) -> (f32, S
     )
 }
 
-fn comment_sort(ui: &mut Ui<'_>, right: f32, y: f32, rail: bool) -> f32 {
-    let p = ui.p;
-    let time = ui.route.params["commentSort"] == "time";
-    let (pad, gap, sep, h) = if rail {
-        (5.12, 2.4, 11.84, 30.)
-    } else {
-        (5.6, 3.2, 12., if touch(ui) { 40. } else { 32. })
-    };
-    let mut x = right;
-    for (id, name, on) in [("time", "按时间", time), ("hot", "按热度", !time)] {
-        let bw = advance(ui, name, 12.48, on) + 2. * pad;
-        x -= bw;
-        let hover = ui.hovered(x, y, bw, h);
-        if hover {
-            ui.rect(x, y, bw, h, 6., p.soft);
-        }
-        line_label(
-            ui,
-            name,
-            x + pad,
-            y,
-            bw - 2. * pad,
-            h,
-            12.48,
-            1.5,
-            on,
-            if on || hover { p.ink } else { p.muted },
-        );
-        if !on {
-            let change = local(json!({"commentSort":id,"commentNext":null,"commentOffset":null}));
-            ui.hit(x, y, bw, h, change);
-        }
-        if id == "time" {
-            let sw = advance(ui, "/", sep, false);
-            x -= sw + 2. * gap;
-            ui.center("/", x + gap, y, sw, h, sep, false, p.tertiary);
-        }
-    }
-    right - x
-}
-
 impl Watch<'_> {
     fn comment_target(&self) -> Value {
         let page = &self.extra["comments"];
@@ -4205,123 +3993,7 @@ impl Watch<'_> {
         }
     }
 
-    fn compose(&self, root: u64, parent: u64, name: &str) -> Action {
-        let mut payload = self.comment_target();
-        payload["message"] = json!("$input");
-        if root > 0 {
-            payload["root"] = json!(root);
-            payload["parent"] = json!(parent);
-        }
-        Action::Input {
-            label: if parent > 0 {
-                format!("回复 {name}")
-            } else {
-                "发表评论".into()
-            },
-            initial: if parent != root {
-                format!("回复 @{name}：")
-            } else {
-                String::new()
-            },
-            submit: Box::new(Action::Run("comments.post", payload)),
-        }
-    }
-
-    fn composer(&self, ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
-        let p = ui.p;
-        let large = touch(ui);
-        if !self.authenticated(ui) {
-            let text = "登录后即可发表评论、点赞和回复";
-            let h = if large { 40. } else { 34. };
-            let bw = advance(ui, "去登录", 14., true) + 27.6;
-            let tw = advance(ui, text, 13., false);
-            let wrap = tw + bw + 10.4 > w - 29.2;
-            let dy = if wrap { 29.9 } else { 0. };
-            let height = h + 19.6 + dy;
-            let bx = if wrap { x + 14.6 } else { x + w - 14.6 - bw };
-            ui.rect(x, y, w, height, 12., p.soft);
-            ui.border(x, y, w, height, 12., p.line);
-            label(
-                ui,
-                text,
-                x + 14.6,
-                y + 9.8,
-                w - 29.2,
-                if wrap { 19.5 } else { h },
-                13.,
-                false,
-                p.muted,
-            );
-            ui.center("去登录", bx, y + 9.8 + dy, bw, h, 14., true, p.ink);
-            ui.hit(bx, y + 9.8 + dy, bw, h, Action::Go(Route::root("login")));
-            return y + height;
-        }
-        let small = ui.w <= 420.;
-        let bw = if large { 40. } else { 32. };
-        let h = if large { 48.4 } else { 44.4 };
-        let gap = if small { 3.2 } else { 5.6 };
-        let left = x + if small { 13. } else { 16.2 };
-        let sx = x + w - bw - if small { 5. } else { 6.6 };
-        let emote = sx - gap - bw;
-        let cy = y + h * 0.5;
-        ui.rect(x, y, w, h, h * 0.5, p.soft);
-        let hover = ui.hovered(x, y, w, h);
-        ui.border(x, y, w, h, h * 0.5, if hover { p.strong } else { p.line });
-        // The textarea's min-height is 2.25rem, with .45rem padding.
-        line_label(
-            ui,
-            "发一条友善的评论...",
-            left,
-            cy - 18. + 7.2,
-            emote - left - gap,
-            19.6,
-            14.,
-            1.4,
-            false,
-            p.tertiary,
-        );
-        glyph(
-            ui,
-            Glyph::Smile,
-            emote + (bw - 16.) * 0.5,
-            cy - 8.,
-            16.,
-            p.muted,
-            false,
-        );
-        glyph(
-            ui,
-            Glyph::Send,
-            sx + (bw - 15.2) * 0.5,
-            cy - 7.6,
-            15.2,
-            p.muted.with_a(107),
-            false,
-        );
-        if !self.loading && !ui.pending {
-            ui.hit(x, y, w, h, self.compose(0, 0, ""));
-            let mut params = self.comment_target();
-            params["emotes"] = json!(true);
-            ui.hit(
-                emote,
-                cy - bw * 0.5,
-                bw,
-                bw,
-                Action::Go(Route::new("comments", params)),
-            );
-        }
-        y + h
-    }
-
-    fn comment_list(
-        &self,
-        ui: &mut Ui<'_>,
-        x: f32,
-        mut y: f32,
-        w: f32,
-        desktop: bool,
-        embedded: bool,
-    ) -> f32 {
+    fn comment_list(&self, ui: &mut Ui<'_>, x: f32, mut y: f32, w: f32) -> f32 {
         let p = ui.p;
         let data = &self.extra["comments"];
         let params = &ui.route.params;
@@ -4330,31 +4002,7 @@ impl Watch<'_> {
         let error = s(&self.extra["commentsError"]);
         let terminal =
             !switching_sort && (error.contains("关闭评论区") || error.contains("评论区已不存在"));
-        let sort = !self.disabled() && !terminal;
         let large = touch(ui);
-        if !embedded {
-            let height = if large { 40. } else { 32. };
-            label(ui, "评论", x, y, 32., height, 15., true, p.ink);
-            if sort {
-                label(
-                    ui,
-                    &count(self.total(), false),
-                    x + 36.4,
-                    y,
-                    80.,
-                    height,
-                    13.,
-                    false,
-                    p.muted,
-                );
-                comment_sort(ui, x + w, y, false);
-            }
-            ui.rect(x, y + height + 5.6, w, 1., 0., p.line);
-            y += height + 18.6;
-        } else if !desktop && sort {
-            comment_sort(ui, x + w, y - 3.2, false);
-            y += if large { 44.8 } else { 36.8 };
-        }
         if self.disabled() {
             ui.center("该剧集暂未开放评论", x, y, w, 160., 14., false, p.muted);
             return y + 160.;
@@ -4374,7 +4022,6 @@ impl Watch<'_> {
             ui.center(error, x + 20., y + 62.8, w - 40., 21., 14., false, p.muted);
             return y + 115.8;
         }
-        y = self.composer(ui, x, y, w) + 12.;
         if self.loading
             || switching_sort
             || !data.is_object() && error.is_empty() && self.extra["supplemented"] != true
@@ -4485,7 +4132,7 @@ impl Watch<'_> {
                             y,
                             w - 24.,
                             40.,
-                            Action::Go(Route::new("comments", target)),
+                            Action::Run("watch.thread", json!({"payload":target})),
                         );
                     }
                     y += 40.;
@@ -4501,7 +4148,7 @@ impl Watch<'_> {
                 if rpid > 0 && seen.insert(rpid) {
                     y = self.comment(ui, x, y, w, item, 0, band);
                     if band.visible(ui, y, 1.) {
-                        ui.rect(x, y, w, 1., 0., p.line);
+                        ui.rect(x + 44., y, w - 44., 0.7, 0., p.line);
                     }
                     y += 1.;
                 }
@@ -4535,25 +4182,7 @@ impl Watch<'_> {
                 ui.hit(x + w - bw, by, bw, bh, change);
                 y += height;
             } else {
-                let pending = data["next"] == params["commentNext"]
-                    && data["nextOffset"] == params["commentOffset"];
-                ui.center(
-                    if pending {
-                        "加载中…"
-                    } else {
-                        "加载更多评论"
-                    },
-                    x,
-                    y + 12.,
-                    w,
-                    h,
-                    14.,
-                    false,
-                    p.secondary,
-                );
-                if !pending {
-                    ui.hit(x, y + 12., w, h, change);
-                }
+                ui.center("加载中…", x, y + 12., w, h, 14., false, p.secondary);
                 y += 12. + h;
             }
         } else if seen.is_empty() {
@@ -4574,8 +4203,6 @@ impl Watch<'_> {
         y
     }
 
-    // Walk each component in the original layout order, including nested
-    // previews. A long thread can show a child while its parent is offscreen.
     fn comment(
         &self,
         ui: &mut Ui<'_>,
@@ -4588,17 +4215,9 @@ impl Watch<'_> {
     ) -> f32 {
         let p = ui.p;
         let sub = root > 0;
-        let rpid = n(&item["rpid"]);
         let name = s(&item["memberName"]);
         let badges = ui.settings["showCommentBadges"] == true;
-        let compact = ui.w <= 420.;
-        let (pad, inset, diameter, gap) = if !sub {
-            (13.6, 2.4, 32., 10.4)
-        } else if compact {
-            (8.8, 0., 24., 7.2)
-        } else {
-            (8.8, 0., 26.4, 8.)
-        };
+        let (pad, inset, diameter, gap) = (16., 0., 32., 12.);
         let left = x + inset + diameter + gap;
         let width = (x + w - inset - left).max(1.);
         y += pad;
@@ -4620,7 +4239,7 @@ impl Watch<'_> {
                 diameter,
                 11.84,
             );
-            label(ui, name, left, y, dx, 21.6, 13., true, p.ink);
+            label(ui, name, left, y, dx, 21.6, 13., true, p.muted);
             let author = space(&item["memberMid"]);
             if author != Action::None {
                 ui.hit(x + inset, y, diameter, diameter, author.clone());
@@ -4682,9 +4301,9 @@ impl Watch<'_> {
             }
             dx += bw;
         }
-        y += 26.4;
+        y += 24.;
         let key = message_key(item, width, sub, |url| ui.image_failed(url));
-        let line_height = (if sub { 13. } else { 13.5 }) * 1.58;
+        let line_height = 22.;
         let (height, rich) = band.measure(ui, band.index, key, y, || {
             let raw = item["message"].as_str().unwrap_or_default();
             let rich = Rich::new(ui, raw, width, Some(item), sub);
@@ -4748,271 +4367,11 @@ impl Watch<'_> {
             }
             y += 19.392;
         }
-        y = self.comment_footer(ui, left, y + 6.4, width, item, root, band);
-        let replies = rows(&item["repliesPreview"]);
-        let total = n(&item["replyCount"]);
-        if !sub && (total > 0 || !replies.is_empty()) {
-            y += 12.;
-            let start = y;
-            y += 1.6;
-            let margin = if compact { 0. } else { 1.6 };
-            let indent = margin + 2. + if compact { 10.4 } else { 12. };
-            let child_x = left + indent;
-            let child_w = width - indent;
-            for (index, reply) in replies.iter().enumerate() {
-                // .is-sub:last-of-type has no bottom border.
-                if index > 0 {
-                    if band.visible(ui, y, 1.) {
-                        ui.rect(child_x, y, child_w, 1., 0., p.line);
-                    }
-                    y += 1.;
-                }
-                y = self.comment(ui, child_x, y, child_w, reply, rpid, band);
-            }
-            if total > 0 {
-                let h = if touch(ui) { 40. } else { 34. };
-                if band.visible(ui, y + 2.4, h) {
-                    let text = format!("查看全部 {total} 条回复");
-                    let tw = list_advance(ui, &text, 12., false).min((child_w - 29.6).max(0.));
-                    let bw = tw + 37.6;
-                    let hover = ui.hovered(child_x - 8., y + 2.4, bw, h);
-                    if hover {
-                        ui.rect(child_x - 8., y + 2.4, bw, h, h * 0.5, p.soft);
-                    }
-                    let color = if hover { p.ink } else { p.muted };
-                    label(ui, &text, child_x, y + 2.4, tw, h, 12., false, color);
-                    glyph(
-                        ui,
-                        Glyph::Down,
-                        child_x + tw + 4.,
-                        y + 2.4 + (h - 17.6) * 0.5,
-                        17.6,
-                        color,
-                        false,
-                    );
-                    let mut target = self.comment_target();
-                    target["root"] = json!(rpid);
-                    ui.hit(
-                        child_x - 8.,
-                        y + 2.4,
-                        bw,
-                        h,
-                        Action::Go(Route::new("comments", target)),
-                    );
-                }
-                y += h + 2.4;
-            }
-            y += 2.4;
-            if band.visible(ui, start, y - start) {
-                ui.rect(left + margin, start, 2., y - start, 0., p.strong);
-            }
+        y = self.comment_footer(ui, left, y, width, item, root, band);
+        if !sub && !ui.discussion.is_some_and(|d| d.thread.is_some()) {
+            y = self.previews(ui, left, y, width, item, band);
         }
-        y + pad
-    }
-
-    fn comment_footer(
-        &self,
-        ui: &mut Ui<'_>,
-        x: f32,
-        mut y: f32,
-        w: f32,
-        item: &Value,
-        root: u64,
-        band: &RowBand,
-    ) -> f32 {
-        let p = ui.p;
-        let large = touch(ui);
-        let compact = ui.w <= 420.;
-        let sub = root > 0;
-        let h = if large { 40. } else { 32. };
-        let pad = if sub || compact {
-            4.
-        } else if large {
-            5.12
-        } else {
-            6.4
-        };
-        let gap = if sub {
-            3.2
-        } else if compact {
-            1.6
-        } else {
-            2.4
-        };
-        let font = if compact { 11.52 } else { 12. };
-        let icon_size = if compact { 12.48 } else { 13.12 };
-        let icon_advance = icon_size + if sub || compact { 3.2 } else { 4. };
-        let rpid = n(&item["rpid"]);
-        let mut stamp = date(n(&item["ctime"]), true);
-        let location = s(&item["location"]);
-        if !location.is_empty() && ui.settings["showCommentBadges"] == true {
-            if !stamp.is_empty() {
-                stamp.push_str(" · ");
-            }
-            if !location.starts_with("IP属地") {
-                stamp.push_str("IP属地：");
-            }
-            stamp.push_str(location);
-        }
-        let liked = item["liked"] == true;
-        let likes = n(&item["likeCount"]);
-        let like_text = if likes == 0 {
-            "赞".to_string()
-        } else {
-            count(likes, false)
-        };
-        // Measure the same wrapping controls even when offscreen. Defer
-        // building actions (in particular the full copy payload) until paint.
-        #[derive(Clone, Copy, PartialEq)]
-        enum Control {
-            Like,
-            Reply,
-            Copy,
-            Delete,
-        }
-        let account = n(&ui.auth["user"]["id"]);
-        let own = account > 0 && account == n(&item["memberMid"]);
-        let buttons = [
-            (Control::Like, like_text.as_str(), Some(Glyph::Like)),
-            (
-                Control::Reply,
-                "回复",
-                (!compact && !sub).then_some(Glyph::Reply),
-            ),
-            (Control::Copy, "复制", None),
-            (Control::Delete, "删除", None),
-        ];
-        let buttons = &buttons[..if own { 4 } else { 3 }];
-        let mut widths = [0.; 4];
-        for (&(control, text, icon), width) in buttons.iter().zip(&mut widths) {
-            let selected = liked && control == Control::Like;
-            let bw = list_advance(ui, text, font, selected)
-                + pad * 2.
-                + if icon.is_some() { icon_advance } else { 0. };
-            *width = if control == Control::Copy {
-                bw.max(font * 2.6)
-            } else {
-                bw
-            };
-        }
-        let mut dx = 0.;
-        if !stamp.is_empty() {
-            let font = if sub { 11.52 } else { 12. };
-            let tw = list_advance(ui, &stamp, font, false).min(w);
-            let sw = if sub {
-                4.8
-            } else if compact {
-                4.
-            } else {
-                5.6
-            };
-            let wrap = tw + sw + widths.iter().sum::<f32>() + gap * (buttons.len() - 1) as f32 > w;
-            let stamp_height = if wrap { font * 1.5 } else { h };
-            if band.visible(ui, y, stamp_height) {
-                label(ui, &stamp, x, y, tw, stamp_height, font, false, p.muted);
-            }
-            if wrap {
-                y += font * 1.5 + if compact && !sub { 4. } else { 2.4 };
-            } else {
-                dx = tw + sw;
-            }
-        }
-        for (&(control, text, icon), bw) in buttons.iter().zip(widths) {
-            if dx + bw > w + 0.5 && dx > 0. {
-                dx = 0.;
-                y += h + 2.4;
-            }
-            if !band.visible(ui, y, h) {
-                dx += bw + gap;
-                continue;
-            }
-            let selected = liked && control == Control::Like;
-            let enabled = !ui.pending || control == Control::Copy;
-            let hover = enabled && ui.hovered(x + dx, y, bw, h);
-            if hover {
-                ui.rect(x + dx, y, bw, h, 6., p.soft);
-            }
-            let color = if selected {
-                if p.dark {
-                    p.accent
-                } else {
-                    Color::from_rgb(189, 51, 93)
-                }
-            } else if hover {
-                if control == Control::Delete {
-                    p.danger
-                } else {
-                    p.ink
-                }
-            } else {
-                p.muted
-            };
-            if let Some(icon) = icon {
-                let tint = if selected { p.accent } else { color };
-                glyph(
-                    ui,
-                    icon,
-                    x + dx + pad,
-                    y + (h - icon_size) * 0.5,
-                    icon_size,
-                    tint,
-                    selected,
-                );
-                label(
-                    ui,
-                    text,
-                    x + dx + pad + icon_advance,
-                    y,
-                    bw - 2. * pad - icon_advance,
-                    h,
-                    font,
-                    selected,
-                    color,
-                );
-            } else {
-                label(
-                    ui,
-                    text,
-                    x + dx + pad,
-                    y,
-                    bw - 2. * pad,
-                    h,
-                    font,
-                    false,
-                    color,
-                );
-            }
-            if enabled {
-                let action = match control {
-                    Control::Like => {
-                        let mut like = self.comment_target();
-                        like["rpid"] = json!(rpid);
-                        like["liked"] = json!(!liked);
-                        self.login_or(ui, Action::Run("comments.like", like))
-                    }
-                    Control::Reply => {
-                        let reply = self.compose(
-                            if sub { root } else { rpid },
-                            rpid,
-                            s(&item["memberName"]),
-                        );
-                        self.login_or(ui, reply)
-                    }
-                    Control::Copy => copy(item["message"].as_str().unwrap_or_default()),
-                    Control::Delete => {
-                        let mut target = self.comment_target();
-                        target["rpid"] = json!(rpid);
-                        Action::Confirm(
-                            "确定删除这条评论？".into(),
-                            Box::new(Action::Run("comments.delete", target)),
-                        )
-                    }
-                };
-                ui.hit(x + dx, y, bw, h, action);
-            }
-            dx += bw + gap;
-        }
-        y + h
+        y + 4.
     }
 }
 
@@ -5114,7 +4473,7 @@ mod tests {
         let route = Route::root("detail");
         let settings = json!({"coarsePointer":true,"showCommentBadges":true});
         let auth = json!({"status":"authenticated","user":{"id":"3"}});
-        let mut mount = |page: &Page, offset: Option<f32>| {
+        let mut mount = |page: &Page, offset: Option<f32>, thread: bool| {
             scene.clear().unwrap();
             let mut ui = Ui {
                 window: offset.map(|v| ("watch-mobile-comments", v, 160.)),
@@ -5129,6 +4488,8 @@ mod tests {
                 h: 844.,
                 route: &route,
                 settings: &settings,
+                following: None,
+                discussion: None,
                 auth: &auth,
                 loading: false,
                 pending: false,
@@ -5140,15 +4501,23 @@ mod tests {
                 cursor: 0,
             };
             let watch = Watch::new(&ui, page, true);
-            let end = watch.comment_list(&mut ui, 0., 4., 314., false, true);
+            let end = if thread {
+                windowed_rows(&mut ui, |ui, band| {
+                    rows(&page.extra["comments"]["items"][0]["repliesPreview"])
+                        .iter()
+                        .fold(4., |y, r| watch.comment(ui, 0., y, 314., r, 9, band))
+                })
+            } else {
+                watch.comment_list(&mut ui, 0., 4., 314.)
+            };
             let actions = scene.actions.values().cloned().collect::<Vec<_>>();
             (end, actions)
         };
-        let (end, top) = mount(&page, Some(0.));
-        let (full, all) = mount(&page, None);
+        let (end, top) = mount(&page, Some(0.), true);
+        let (full, all) = mount(&page, None, true);
         assert_eq!(end, full);
         assert!(top.len() < all.len() / 2);
-        let (middle, hits) = mount(&page, Some(end * 0.5));
+        let (middle, hits) = mount(&page, Some(end * 0.5), true);
         assert_eq!(middle, full);
         assert!(hits.len() < all.len() / 2);
         assert!(
@@ -5159,94 +4528,79 @@ mod tests {
             hits.iter()
                 .any(|a| matches!(a, Action::Go(r) if r.name=="space" && r.params["mid"]==200))
         );
-        assert!(hits.iter().any(|a| matches!(a, Action::Input{submit,..}
-            if matches!(submit.as_ref(),Action::Run("comments.post",v) if v["root"]==9 && n(&v["parent"])>100))));
+        assert!(hits.iter().any(|a| matches!(a,Action::Run("watch.compose",v) if v["payload"]["root"]==9 && n(&v["payload"]["parent"])>100)));
+        let compact = mount(&page, None, false).0;
+        page.extra["comments"]["items"][0]["repliesPreview"][2]["message"] =
+            json!("超过预览范围".repeat(20));
+        assert_eq!(compact, mount(&page, None, false).0);
         let children = page.extra["comments"]["items"][0]["repliesPreview"]
             .as_array_mut()
             .unwrap();
         children[0]["message"] = json!("段落变化".repeat(60));
         children[1]["pictures"] = json!(["a", "b", "c", "d"]);
-        let changed = mount(&page, Some(end * 0.5)).0;
+        let changed = mount(&page, Some(end * 0.5), true).0;
         assert!(changed > full);
-        assert_eq!(changed, mount(&page, None).0);
+        assert_eq!(changed, mount(&page, None, true).0);
 
         // The old offset is far beyond the shortened thread. The final
-        // nested action and the opaque cursor must both work immediately.
+        // nested action must work without a manual "load more" target.
         page.extra["comments"]["items"][0]["repliesPreview"]
             .as_array_mut()
             .unwrap()
             .truncate(2);
-        let (short, hits) = mount(&page, Some(end));
-        assert_eq!(short, mount(&page, None).0);
+        let (short, hits) = mount(&page, Some(end), false);
+        assert_eq!(short, mount(&page, None, false).0);
         assert_eq!(
             hits.iter()
-                .filter(|a| matches!(a,Action::Go(r) if r.name=="comments" && r.params["root"]==9))
+                .filter(|a| matches!(a,Action::Run("watch.thread",v) if v["payload"]["root"]==9))
                 .count(),
             1
         );
-        assert!(hits.iter().any(
+        assert!(!hits.iter().any(
             |a| matches!(a,Action::Run("ui.params",v) if v["commentNext"]==22 && v["commentOffset"]=="opaque")
         ));
     }
 
     #[test]
-    fn pointer_override_changes_tablet_targets_without_changing_columns() {
+    fn pointer_override_is_independent_of_screen_width() {
         assert_eq!(coarse_pointer(&Value::Null), cfg!(target_os = "android"));
-        let tablet = |setting| {
-            let coarse = coarse_pointer(&json!({"coarsePointer":setting}));
-            Layout::new(1138., 711., [32., 69., 1074., 630.], true, coarse)
-        };
-        let touch = tablet(true);
-        let mouse = tablet(false);
-        near(touch.top, 118.6);
-        near(mouse.top, 106.6);
-        near(touch.main, mouse.main);
-        near(touch.rail, mouse.rail);
+        for coarse in [true, false] {
+            assert_eq!(coarse_pointer(&json!({"coarsePointer":coarse})), coarse);
+        }
     }
 
     #[test]
-    fn phone_gutters_cancel_only_for_media() {
-        for (vw, inset) in [(320., 14.), (480., 14.), (481., 20.), (750., 20.)] {
-            let frame = Layout::new(vw, 844., [inset, 64., vw - inset * 2., 740.], true, true);
-            near(frame.left, inset);
-            near(frame.main, vw - inset * 2.);
-            near(frame.stage[0], 0.);
-            near(frame.stage[1], 64. + 1.6 + 44. + 5.6);
-            near(frame.stage[2], vw);
-            near(frame.stage[3], (vw * 9. / 16.).min(844. * 0.4));
+    fn phone_stage_is_flush_and_content_begins_below_it() {
+        for vw in [320., 480., 481., 750.] {
+            let frame = Layout::new(vw, 844.);
+            near(frame.left, 0.);
+            assert_eq!(frame.stage, [0., 0., vw, vw * 9. / 16.]);
+            near(frame.top, frame.stage[3]);
+            near(frame.top + frame.height, 844.);
             near(frame.rail, 0.);
         }
     }
-
     #[test]
-    fn desktop_uses_viewport_for_breakpoints_and_body_for_columns() {
-        let tablet = Layout::new(999., 800., [32., 20., 935., 700.], true, false);
-        near(tablet.main, 768.);
-        near(tablet.left, 115.5);
-        near(tablet.stage[3], 320.);
-        for (vw, rail) in [(1000., 376.), (1359., 376.), (1360., 400.), (1920., 400.)] {
-            let frame = Layout::new(vw, 740., [88., 72., 920., 620.], true, false);
+    fn wide_player_and_rail_share_the_full_height_without_overlap() {
+        for (vw, rail) in [
+            (751., 368.),
+            (1138., 368.),
+            (1279., 368.),
+            (1280., 416.),
+            (1920., 416.),
+        ] {
+            let frame = Layout::new(vw, 740.);
             near(frame.rail, rail);
-            near(frame.main + 24. + rail, 920.);
-            near(frame.top, 72. + 32. + 5.6);
-            near(frame.stage[3], frame.main * 9. / 16.);
-            near(frame.top + frame.height, 692.);
+            near(frame.left + rail, vw);
+            near(frame.height, 740.);
+            near(frame.top, 0.);
+            assert_eq!(frame.stage, [0., 0., frame.left, 740.]);
         }
-        let zen = Layout::new(1600., 760., [176., 40., 1248., 700.], false, false);
-        near(zen.left, 336.);
-        near(zen.main, 928.);
-        near(zen.rail, 0.);
-        near(zen.top, 80.);
-        near(zen.stage[3], 760. * 0.54);
     }
-
     #[test]
-    fn stage_clamps_on_short_landscape_windows() {
-        let phone = Layout::new(844., 390., [32., 56., 780., 302.], true, true);
-        near(phone.stage[3], 156.);
-        let wide = Layout::new(1440., 350., [96., 50., 1248., 284.], true, false);
-        near(wide.stage[3], 192.);
-        assert!(wide.height > wide.stage[3]);
+    fn stage_clamps_only_on_short_narrow_windows() {
+        near(Layout::new(600., 300.).stage[3], 156.);
+        near(Layout::new(844., 390.).stage[3], 390.);
     }
 
     #[test]

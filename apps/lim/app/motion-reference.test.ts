@@ -69,18 +69,7 @@ function settled(ui: Shell) {
 
 describe('Vue route keys, order and depth', () => {
   test('every ordered tab pair slides toward its index, with the entering frame in front', () => {
-    const tabs = [
-      'home',
-      'ranking',
-      'following',
-      'live',
-      'search',
-      'history',
-      'favorites',
-      'messages',
-      'downloads',
-      'settings',
-    ];
+    const tabs = ['home', 'following', 'messages', 'me'];
     for (const [i, from] of tabs.entries()) {
       for (const [j, to] of tabs.entries()) {
         if (i === j) continue;
@@ -115,9 +104,10 @@ describe('Vue route keys, order and depth', () => {
       expect(back.incomingFrameAlpha).toBe(1);
       expect(back.outgoingFrameAlpha).toBeCloseTo(0.232716, 6);
     }
-    // Login has neither motionDepth nor motionOrder in the original router.
-    const login = seek(createShell(search, true), tablet('login'), { kind: 'page' }, 0);
-    expect(login).toMatchObject({ back: false, incomingDx: -18 });
+    for (const child of ['search', 'history', 'favorites', 'downloads', 'settings', 'login']) {
+      const back = seek(createShell(tablet(child), true), tablet('me'), { kind: 'page' }, 0);
+      expect(back).toMatchObject({ back: true, incomingDx: -18 });
+    }
   });
 
   test('siblings use the default positive direction, even for a shrinking shared cover', () => {
@@ -264,17 +254,46 @@ describe('recorded page and media motion', () => {
     }
   });
 
-  test('1280×800 keeps the image crop separate from the card at half time in both directions', () => {
+  test('1280×800 preserves the card trajectory with a centered fitted poster in both directions', () => {
     const list = { ...search, w: 1280, h: 800, top: 61, coarse: false };
     const watch = { ...list, route: 'detail', params: detail.params };
     const from = [47, 421.3125, 283, 159.1875] as const;
     const to = [32, 113, 816, 432] as const;
     const open = seek(createShell(list, false), watch, { ...expand, from, to }, 160);
     box(open.rect, [32.607, 125.4772, 794.4299, 420.9595]);
-    box(open.image, [32.607, 112.5242, 794.4299, 446.8654]);
+    box(open.image, [55.6357, 125.4772, 748.3724, 420.9595]);
     const close = seek(createShell(watch, false), list, { ...shrink, from: to, to: from }, 160);
     box(close.rect, [46.393, 408.8353, 304.5701, 170.2281]);
-    box(close.image, [46.393, 408.293, 304.5701, 171.3127]);
+    box(close.image, [47.3642, 408.8353, 302.6277, 170.2281]);
+  });
+
+  test('portrait, landscape and ultrawide art meet the same poster at either stage boundary', () => {
+    const stage = [24, 0, 738, 711] as const;
+    for (const image of [
+      [360, 640],
+      [640, 360],
+      [1000, 320],
+    ] as const) {
+      const open = createShell(search, true);
+      const close = createShell(detail, true);
+      const scale = Math.min(stage[2] / image[0], stage[3] / image[1]);
+      const expected = [
+        stage[0] + (stage[2] - image[0] * scale) / 2,
+        (stage[3] - image[1] * scale) / 2,
+        image[0] * scale,
+        image[1] * scale,
+      ];
+      for (const ms of [0, 40, 80, 160, 240, 319.99]) {
+        const m = seek(open, detail, { ...expand, image, to: stage }, ms);
+        const [x, y, w, h] = m.image!;
+        const r = m.rect!;
+        expect(w / h).toBeCloseTo(image[0] / image[1], 6);
+        expect(x + w / 2).toBeCloseTo(r[0] + r[2] / 2, 5);
+        expect(y + h / 2).toBeCloseTo(r[1] + r[3] / 2, 5);
+        if (ms > 319) box(m.image, expected);
+      }
+      box(seek(close, search, { ...shrink, image, from: stage }, 0).image, expected);
+    }
   });
 
   test('390×844 uses the outer cover for navigation and the inner player for fullscreen', () => {
@@ -341,7 +360,7 @@ describe('recorded page and media motion', () => {
 });
 
 describe('Vue mediaTransition.ts visibility and cancellation', () => {
-  test('playing detail keeps the cover fit and radius while the live surface stays visible', () => {
+  test('playing detail fits the stage and preserves radius and live surface visibility', () => {
     const ui = createShell(search, true);
     const wide = [32, 113, 816, 432] as const;
     const arrive = { ...expand, to: wide, toLive: true };
@@ -354,7 +373,7 @@ describe('Vue mediaTransition.ts visibility and cancellation', () => {
     expect(ui.hiddenSource()).toEqual(card);
     expect(ui.hiddenTarget()).toBeNull();
     const start = seek(ui, search, leave, 0);
-    box(start.image, [32, 99.5, 816, 459]);
+    box(start.image, [56, 113, 768, 432]);
     expect(start.alpha).toBe(0);
     expect(ui.hiddenSource()).toBeNull();
     expect(ui.hiddenTarget()).toEqual(card);
@@ -373,7 +392,7 @@ describe('Vue mediaTransition.ts visibility and cancellation', () => {
     expect(ui.hiddenSource()).toEqual(card);
     seek(ui, search, off, 55);
     settled(ui);
-    seek(ui, tablet('ranking'), off, 170);
+    seek(ui, tablet('home'), off, 170);
     settled(ui);
     const next = seek(ui, tablet('following'), { kind: 'page' }, 0);
     expect(next).toMatchObject({ kind: 'page', back: false, incomingDx: 18 });

@@ -1,7 +1,7 @@
 //! Account, preferences and plugin management inside the shell's PageFrame.
 //! Dimensions here include borders. The caller owns the scroll offset and page padding.
 use crate::model::{Action, Block, Button, Page, Route};
-use crate::ui::Ui;
+use crate::ui::{Palette, Ui};
 use serde_json::{Value, json};
 use skia_safe::{
     BlurStyle, Color, FontStyle, MaskFilter, Paint, PaintCap, PaintJoin, PaintStyle, Path, Rect,
@@ -191,8 +191,7 @@ fn shadow(ui: &mut Ui<'_>, r: Rect, radius: f32, medium: bool) {
 }
 
 fn card(ui: &mut Ui<'_>, r: Rect) {
-    shadow(ui, r, 16.0, false);
-    fill(ui, r, 16.0, ui.p.surface, Some(ui.p.line));
+    fill(ui, r, 20., ui.p.surface, None);
 }
 
 fn divider(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) {
@@ -295,6 +294,10 @@ impl Label {
     }
 
     fn draw(&self, ui: &mut Ui<'_>, x: f32, y: f32) {
+        self.draw_offset(ui, x, y, self.w, 0.0);
+    }
+
+    fn draw_offset(&self, ui: &mut Ui<'_>, x: f32, y: f32, w: f32, dx: f32) {
         if self.h > 0.0 {
             let mut dy = (self.h - self.paragraph.height()) * 0.5;
             // CSS puts the odd pixel of leading below the baseline. Centering
@@ -311,8 +314,8 @@ impl Label {
                 // Split any accumulated rounding error across wrapped lines.
                 dy += (lines - 1.0) * (line - first.height as f32) * 0.5;
             }
-            ui.paint(x, y, self.w, self.h, |canvas| {
-                self.paragraph.paint(canvas, (0.0, dy))
+            ui.paint(x, y, w, self.h, |canvas| {
+                self.paragraph.paint(canvas, (dx, dy))
             });
         }
     }
@@ -407,13 +410,7 @@ fn busy_button(ui: &mut Ui<'_>, label: &str, r: Rect, tone: Tone, action: Action
         busy || matches!(action, Action::None) || (ui.pending && method(&action).is_some());
     let a = if disabled { 0.42 } else { 1.0 };
     if tone != Tone::Link {
-        fill(
-            ui,
-            r,
-            r.height() * 0.5,
-            opacity(bg, a),
-            border.map(|v| opacity(v, a)),
-        );
+        crate::components::pill(ui, r, opacity(bg, a), border.map(|v| opacity(v, a)));
     }
     let weight = match tone {
         Tone::Primary => 550,
@@ -467,32 +464,7 @@ fn busy_button(ui: &mut Ui<'_>, label: &str, r: Rect, tone: Tone, action: Action
 }
 
 fn switch(ui: &mut Ui<'_>, x: f32, cy: f32, on: bool, alpha: f32) {
-    let p = ui.p;
-    let track = area(x, cy - 11.0, SWITCH_W, 22.0);
-    fill(
-        ui,
-        track,
-        11.0,
-        opacity(if on { p.cta } else { p.soft }, alpha),
-        (!on).then(|| opacity(p.strong, alpha)),
-    );
-    let left = x + 3.0 + if on { 18.0 } else { 0.0 };
-    ui.paint(left - 3.0, cy - 11.0, 22.0, 23.0, |c| {
-        let mut paint = Paint::default();
-        paint
-            .set_anti_alias(true)
-            .set_color(opacity(Color::BLACK, 0.24 * alpha))
-            .set_mask_filter(MaskFilter::blur(BlurStyle::Normal, 1.0, true));
-        c.draw_circle((11.0, 12.0), 8.0, &paint);
-    });
-    ui.rect(
-        left,
-        cy - 8.0,
-        16.0,
-        16.0,
-        8.0,
-        opacity(if on { p.on_cta } else { p.muted }, alpha),
-    );
+    crate::components::switch(ui, x, cy, on, alpha, true);
 }
 
 fn chevron(ui: &mut Ui<'_>, x: f32, cy: f32, size: f32, down: bool) {
@@ -586,7 +558,11 @@ pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
     }
     let playback = ui.route.name == "plugin"
         && (ui.route.params["mode"] == "playback" || ui.route.params["playback"] == true);
-    let width = if playback { w } else { w.min(640.0) };
+    let width = if playback || ui.route.name == "settings" {
+        w
+    } else {
+        w.min(640.0)
+    };
     let x = x + (w - width) / 2.0;
     let top = if playback {
         0.0
@@ -766,7 +742,13 @@ fn qr_icon(ui: &mut Ui<'_>, x: f32, y: f32) {
 // optional host query is pending or the "comment badges" switch is disabled.
 type Options = &'static [(&'static str, &'static str)];
 const THEMES: Options = &[("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")];
-const NAV_POSITION: Options = &[("auto", "自动"), ("bottom", "底部"), ("top", "顶部")];
+const GLASS: Options = &[
+    ("auto", "自动"),
+    ("liquid", "液态玻璃 · 质量"),
+    ("liquidPerformance", "液态玻璃 · 性能"),
+    ("blur", "高斯模糊"),
+    ("tint", "半透明底色"),
+];
 const VIDEO: Options = &[
     ("auto", "自动"),
     ("2160p", "4K"),
@@ -800,52 +782,28 @@ use Control::*;
 const ACCOUNT: &[Setting] = &[
     ("账号", "", Account),
     ("外观", "", Segments("themeMode", THEMES)),
+    (
+        "材质",
+        "质量版以全分辨率渲染，性能版降低模糊层采样精度",
+        Select("glassMode", GLASS),
+    ),
     ("快捷键说明", "", Accordion("shortcutsOpen")),
 ];
 
-const NAV: &[Setting] = &[
-    (
-        "顶栏显示「动态」",
-        "在导航栏显示关注 UP 主动态入口",
-        Toggle("showFollowingNav"),
-    ),
-    (
-        "显示排行榜入口",
-        "在导航栏显示全站与分区 14 榜入口",
-        Toggle("showRankingNav"),
-    ),
-    (
-        "显示直播入口",
-        "在导航栏显示直播广场与关注主播开播入口",
-        Toggle("showLiveNav"),
-    ),
-    (
-        "显示消息中心入口",
-        "在顶部导航栏显示未读消息与回复通知入口",
-        Toggle("showMessagesNav"),
-    ),
-    (
-        "显示离线缓存入口",
-        "在导航栏显示本地离线视频与音频缓存入口",
-        Toggle("showDownloadsNav"),
-    ),
-];
-
 const CONTENT: &[Setting] = &[
-    (
-        "手机端导航位置",
-        "自动在手机屏幕启用底部单手导航，或固定在顶部",
-        Segments("mobileNavPosition", NAV_POSITION),
-    ),
-    ("导航栏入口定制", "", Accordion("navOpen")),
     (
         "首页分类栏",
         "在首页顶部显示分区切换",
         Toggle("showHomeCategories"),
     ),
     (
-        "搜索热榜与历史",
-        "搜索页空白时展示搜索历史与热门词",
+        "搜索历史",
+        "打开搜索时列出最近的搜索记录",
+        Toggle("showSearchHistory"),
+    ),
+    (
+        "热门搜索",
+        "在历史记录下方显示热门词",
         Toggle("showSearchDiscovery"),
     ),
     (
@@ -956,7 +914,8 @@ fn selected<'a>(settings: &'a Value, key: &str) -> &'a str {
 fn setting_on(settings: &Value, key: &str) -> bool {
     settings[key].as_bool().unwrap_or_else(|| match key {
         "autoPlayNext" => settings["autoNext"] == true,
-        "showComments"
+        "showSearchHistory"
+        | "showComments"
         | "showRelated"
         | "enableMiniPlayer"
         | "enablePlayerGestures"
@@ -990,17 +949,16 @@ fn segments(ui: &mut Ui<'_>, r: Rect, key: &str, items: Options, value: &str) {
         let w =
             intrinsic(ui, label, META, if active { 600 } else { 500 }) + 2.0 * (1.0 + rem(0.65));
         let rect = area(left, r.top + 1.0 + gap, w, 36.0);
+        let cell = crate::tabs::TabItem::new(rect, active);
         if active {
-            shadow(ui, rect, 18.0, false);
-            fill(
+            shadow(ui, rect, 18., false);
+            cell.pill(
                 ui,
-                rect,
-                18.0,
                 elevated(ui),
                 Some(if ui.p.dark { ui.p.strong } else { ui.p.line }),
             );
-        } else {
-            hit(ui, rect, update(key, id));
+        } else if !ui.pending {
+            cell.hit(ui, || update(key, id));
         }
         line(
             ui,
@@ -1161,7 +1119,6 @@ fn accordion(ui: &mut Ui<'_>, page: &Page, key: &str, title: &str, r: Rect, draw
     let (x, y, w) = (r.left, r.bottom + 8.0, r.width());
     let h = match key {
         "shortcutsOpen" => shortcuts(ui, x, y, w, draw),
-        "navOpen" => setting_rows(ui, page, NAV, x, y, w, true, draw) + 4.0,
         "blocklistOpen" => blocklist(ui, &page.extra["blocklist"], x, y, w, draw),
         "diagnosticsOpen" => diagnostics(ui, page, x, y, w, draw) + 4.0,
         _ => 0.0,
@@ -1366,26 +1323,179 @@ fn setting_rows(
     dy
 }
 
-fn settings(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
-    let mut h = 0.0;
-    for (title, rows) in [
-        ("账号与外观", ACCOUNT),
-        ("界面精简", CONTENT),
-        ("播放体验", PLAYBACK),
-        ("插件与存储", STORAGE),
-    ] {
-        if h > 0.0 {
-            h += if compact(ui) { 20.0 } else { 24.0 };
-        }
-        heading(ui, title, x, y + h, w);
-        h += 26.0;
-        let height =
-            setting_rows(ui, page, rows, x + 1.0, y + h + 1.0, w - 2.0, false, false) + 2.0;
-        card(ui, area(x, y + h, w, height));
-        setting_rows(ui, page, rows, x + 1.0, y + h + 1.0, w - 2.0, false, true);
-        h += height;
-    }
+fn preference_group(ui: &mut Ui<'_>, page: &Page, rows: &[Setting], x: f32, y: f32, w: f32) -> f32 {
+    let h = setting_rows(ui, page, rows, x + 1., y + 1., w - 2., false, false) + 2.;
+    card(ui, area(x, y, w, h));
+    setting_rows(ui, page, rows, x + 1., y + 1., w - 2., false, true);
     h
+}
+
+fn appearance(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
+    let current = selected(ui.settings, "themeMode");
+    let cw = (w - 24.) / 3.;
+    let ch = (cw * 1.26).clamp(108., 172.);
+    let p = ui.p;
+    for (i, &(id, label)) in THEMES.iter().enumerate() {
+        let left = x + (cw + 12.) * i as f32;
+        let active = id == current;
+        if active {
+            ui.border(left - 3., y - 3., cw + 6., ch + 6., 18., p.ink);
+        }
+        for side in 0..2 {
+            let theme = Palette::new(id == "dark" || id == "system" && side == 1);
+            let rx = left + cw / 2. * side as f32;
+            let tw = cw / 2.;
+            ui.paint(rx, y, tw, ch, |c| {
+                c.clip_rect(Rect::from_wh(tw, ch), skia_safe::ClipOp::Intersect, false);
+                c.draw_round_rect(
+                    area(left - rx, 0., cw, ch),
+                    15.,
+                    15.,
+                    &crate::scene::fill(theme.surface),
+                );
+            });
+            let bx = rx + if side == 0 { 8. } else { 3. };
+            let bw = tw - 11.;
+            ui.rect(
+                bx,
+                y + 14.,
+                bw,
+                ch * 0.31,
+                6.,
+                Color::from(if side == 0 { 0xff81a4a0 } else { 0xffd1a374 }),
+            );
+            ui.rect(bx, y + ch * 0.31 + 21., bw * 0.9, 4., 2., theme.ink);
+            ui.rect(bx, y + ch * 0.31 + 30., bw * 0.56, 3., 1.5, theme.muted);
+        }
+        ui.rect(left + cw * 0.24, y + ch - 30., cw * 0.52, 20., 10., p.soft);
+        for n in 0..3 {
+            ui.rect(
+                left + cw * (0.37 + 0.13 * n as f32) - 2.,
+                y + ch - 22.,
+                4.,
+                4.,
+                2.,
+                p.secondary,
+            );
+        }
+        ui.center(label, left, y + ch + 8., cw, 28., 14., active, p.ink);
+        if !ui.pending {
+            ui.hit(left, y, cw, ch + 36., update("themeMode", id));
+        }
+    }
+    let mut top = y + ch + 60.;
+    ui.text("玻璃效果", x, top, w, 16., true, p.ink, 1);
+    top += 36.;
+    top += preference_group(ui, page, &ACCOUNT[2..3], x, top, w);
+    top - y
+}
+
+fn settings(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
+    let state = &ui.route.params;
+    let section = state["section"]
+        .as_str()
+        .or_else(|| state["tab"].as_str())
+        .unwrap_or("");
+    let rows = match section {
+        "appearance" => return appearance(ui, page, x, y, w),
+        "content" => &CONTENT[..CONTENT.len() - 1],
+        "playback" => PLAYBACK,
+        "storage" => &STORAGE[3..4],
+        "backup" => &STORAGE[2..3],
+        "diagnostics" | "about" => return diagnostics(ui, page, x, y, w, true),
+        "shortcuts" => return shortcuts(ui, x, y, w, true),
+        "blocklist" => return blocklist(ui, &page.extra["blocklist"], x, y, w, true),
+        _ => &[],
+    };
+    if !rows.is_empty() {
+        return preference_group(ui, page, rows, x, y, w);
+    }
+    let p = ui.p;
+    let auth = ui.auth;
+    let user = &auth["user"];
+    let signed = auth["status"] == "authenticated";
+    let name = if signed { s(&user["name"]) } else { "登录" };
+    let tip = if signed {
+        format!(
+            "UID {}",
+            user["id"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| user["id"].to_string())
+        )
+    } else {
+        "登录后同步账号数据".into()
+    };
+    card(ui, area(x, y, w, 84.));
+    crate::components::avatar(
+        ui,
+        x + 16.,
+        y + 16.,
+        52.,
+        user["avatarResourceId"].as_str().unwrap_or_default(),
+        crate::components::Avatar::Profile(p.soft),
+    );
+    ui.text(name, x + 84., y + 14., w - 122., 17., true, p.ink, 1);
+    ui.text(&tip, x + 84., y + 44., w - 122., 13., false, p.muted, 1);
+    ui.icon("chevron", x + w - 36., y + 33., 18., p.muted);
+    ui.hit(x, y, w, 84., Action::Go(Route::root("login")));
+    let groups: &[&[(&str, &str)]] = &[
+        &[
+            ("appearance", "外观"),
+            ("content", "界面与内容"),
+            ("shortcuts", "快捷键说明"),
+        ],
+        &[
+            ("playback", "播放体验"),
+            ("blocklist", "屏蔽管理"),
+            ("plugins", "插件管理"),
+        ],
+        &[
+            ("storage", "存储空间"),
+            ("downloads", "离线缓存"),
+            ("backup", "备份与迁移"),
+        ],
+        &[("diagnostics", "关于与诊断")],
+    ];
+    let mut top = y + 84.;
+    let gap = if ui.w >= 1280. { 32. } else { 24. };
+    for items in groups {
+        top += gap;
+        card(ui, area(x, top, w, items.len() as f32 * 56.));
+        for (idx, &(key, label)) in items.iter().enumerate() {
+            if idx > 0 {
+                divider(ui, x + 16., top, w - 32.);
+            }
+            ui.text(label, x + 16., top + 16., w - 66., 15., false, p.ink, 1);
+            ui.icon("chevron", x + w - 34., top + 19., 18., p.muted);
+            let value = match key {
+                "appearance" => THEMES
+                    .iter()
+                    .find(|(k, _)| *k == selected(ui.settings, "themeMode"))
+                    .map_or("", |v| v.1)
+                    .to_owned(),
+                "blocklist" => {
+                    let rules = &page.extra["blocklist"];
+                    format!(
+                        "{} 条规则",
+                        list(&rules["keywords"]).len() + list(&rules["ups"]).len()
+                    )
+                }
+                _ => String::new(),
+            };
+            if !value.is_empty() {
+                ui.center(&value, x + w - 122., top, 84., 56., 13., false, p.muted);
+            }
+            let target = match key {
+                "plugins" => Route::root("plugins"),
+                "downloads" => Route::root("downloads"),
+                _ => Route::new("settings", json!({"section":key})),
+            };
+            ui.hit(x, top, w, 56., Action::Go(target));
+            top += 56.;
+        }
+    }
+    top - y
 }
 
 type ShortcutGroup = (&'static str, &'static [(&'static str, &'static str)]);
@@ -1480,28 +1590,44 @@ fn shortcuts(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, draw: bool) -> f32 {
             let row_h = rem(2.35)
                 .max(2.0 * rem(0.35) + detail.h.max(KEY_H) + if i > 0 { 1.0 } else { 0.0 });
             height += row_h;
-            rows.push((keys, key_w, detail, row_h));
+            rows.push((keys, key, key_w, detail, row_h));
         }
         if draw {
             fill(ui, area(x, y + h, w, height), 12.0, ui.p.soft, None);
             let mut top = y + h + 4.0;
-            for (i, (keys, key_w, desc, row_h)) in rows.into_iter().enumerate() {
+            for (i, (keys, measured, key_w, desc, row_h)) in rows.into_iter().enumerate() {
                 if i > 0 {
                     divider(ui, x + 12.0, top, w - 24.0);
                 }
                 let cy = top + (row_h + if i > 0 { 1.0 } else { 0.0 }) * 0.5;
                 let key = area(x + 12.0, cy - KEY_H * 0.5, key_w, KEY_H);
                 fill(ui, key, 6.0, ui.p.surface, Some(ui.p.line));
-                styled_line(
-                    ui,
-                    keys,
-                    key,
-                    11.52,
-                    400,
-                    ui.p.ink,
-                    TextAlign::Center,
-                    TextRole::Mono,
-                );
+                // A complete, single-line key can be centered inside the same picture
+                // without shaping it again. Keep the original fallback for truncation.
+                if !measured.paragraph.did_exceed_max_lines()
+                    && measured.paragraph.line_number() == 1
+                    && measured.paragraph.max_intrinsic_width() <= measured.w
+                {
+                    let dx = (key.width() - measured.paragraph.longest_line()) * 0.5;
+                    measured.draw_offset(
+                        ui,
+                        key.left,
+                        key.center_y() - measured.h * 0.5,
+                        key.width(),
+                        dx,
+                    );
+                } else {
+                    styled_line(
+                        ui,
+                        keys,
+                        key,
+                        11.52,
+                        400,
+                        ui.p.ink,
+                        TextAlign::Center,
+                        TextRole::Mono,
+                    );
+                }
                 desc.draw(ui, x + w - 12.0 - desc.w, cy - desc.h * 0.5);
                 top += row_h;
             }
@@ -2729,9 +2855,8 @@ mod tests {
     #[test]
     fn all_switches_send_native_settings_keys_and_match_vue_fallbacks() {
         let settings = Value::Null;
-        let toggles: Vec<_> = NAV
+        let toggles: Vec<_> = CONTENT
             .iter()
-            .chain(CONTENT)
             .chain(PLAYBACK)
             .filter_map(|(_, _, control)| {
                 if let Toggle(key) = control {
@@ -2741,7 +2866,7 @@ mod tests {
                 }
             })
             .collect();
-        assert_eq!(toggles.len(), 19);
+        assert_eq!(toggles.len(), 15);
         assert_eq!(
             toggles
                 .iter()
@@ -2749,6 +2874,7 @@ mod tests {
                 .filter(|key| setting_on(&settings, key))
                 .collect::<Vec<_>>(),
             [
+                "showSearchHistory",
                 "showComments",
                 "showRelated",
                 "enableMiniPlayer",
@@ -2776,7 +2902,7 @@ mod tests {
             ),
             "dark"
         );
-        assert_eq!(selected(&settings, "mobileNavPosition"), "auto");
+        assert_eq!(selected(&settings, "glassMode"), "auto");
         assert_eq!(selected(&settings, "preferredVideoQuality"), "auto");
         assert_eq!(selected(&settings, "preferredAudioQuality"), "auto");
         assert!(setting_on(&json!({"autoNext":true}), "autoPlayNext"));

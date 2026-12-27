@@ -2,6 +2,7 @@ package com.miaobili.lim;
 
 import android.annotation.TargetApi;
 import android.os.Binder;
+import android.os.CancellationSignal;
 import android.os.IBinder;
 import android.os.Parcel;
 import android.os.RemoteException;
@@ -54,6 +55,21 @@ final class ExtensionAudio implements AutoCloseable {
     private final ScheduledFuture<?> openTimeout;
     private volatile boolean ready;
     private volatile float[] parameters;
+    private final ExtensionWindows windows = new ExtensionWindows(this::send);
+    private volatile boolean windowMode;
+    private boolean mixPresets, dualStems;
+    // One release-store publishes matched gains, preset and graph at a PCM block boundary.
+    static final class Routing {
+        final float[] levels;
+        final MbxGraph graph;
+        Routing(float[] params, boolean presets, MbxGraph requested) {
+            levels = Wire.windowGains(params, presets);
+            graph = presets && levels.length >= 3 && Math.round(levels[2]*3f)==2 ? null : requested;
+        }
+    }
+    private MbxGraph requestedGraph;
+    volatile Routing routing;
+    volatile String windowStats = ""; // Optional JSON fields, including their leading comma.
 
     // There is never a queue of old PCM. A late reply releases the slot but
     // cannot supply the output of a later request or a different binding.
@@ -126,8 +142,71 @@ final class ExtensionAudio implements AutoCloseable {
         return copy;
     }
 
-    void parameters(float[] parameters) {
+    synchronized void parameters(float[] parameters) {
         this.parameters = normalized(parameters);
+        routing = new Routing(this.parameters,mixPresets,requestedGraph);
+    }
+    synchronized void route(float[] values, MbxGraph graph) {
+        requestedGraph = graph;
+        parameters(values);
+    }
+
+    private synchronized void negotiate(Parcel data) {
+        if (ready) return;
+        if (data.dataAvail() == 12 && data.readInt() == Wire.VOCAL_WINDOW
+                && data.readInt() == Wire.WINDOW_VERSION) {
+            int flags = data.readInt();
+            dualStems = (flags & Wire.DUAL_STEMS) != 0;
+            mixPresets = (flags & Wire.MIX_PRESETS) != 0;
+            routing = new Routing(parameters,mixPresets,requestedGraph);
+            windowMode = true;
+        }
+        ready = true;
+    }
+
+    boolean supportsWindows() {
+        return ready && windowMode && !closed.get();
+    }
+
+    // The optional first load check and model warmup must never occupy Binder,
+    // the UI looper or either real-time thread.
+    void checkStartup(boolean prepare, Consumer<Boolean> result) {
+        Thread worker = new Thread(() -> {
+            boolean ok = false;
+            try {
+                if (opened.await(OPEN_NS,TimeUnit.NANOSECONDS) && ready && !closed.get()) {
+                    if (prepare) prepareWindows(new CancellationSignal());
+                    ok = true;
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } catch (Exception failed) {
+                // Without a pending upgrade the user can retry from the player.
+            }
+            if (!closed.get()) result.accept(ok);
+        }, "LIM plugin startup");
+        worker.start();
+    }
+
+    float[] windowParameters() { return routing.levels; }
+
+    private void checkWindowSession(CancellationSignal cancel) {
+        cancel.throwIfCanceled();
+        if (!supportsWindows()) throw new IllegalStateException("长窗插件未就绪或已停用");
+    }
+
+    void prepareWindows(CancellationSignal cancel) throws Exception {
+        checkWindowSession(cancel);
+        windows.prepare(cancel);
+        checkWindowSession(cancel);
+    }
+
+    float[] separateWindow(float[] stereo, int sampleRate, long startUs, CancellationSignal cancel)
+            throws Exception {
+        checkWindowSession(cancel);
+        float[] result = windows.separate(stereo, sampleRate, startUs, cancel, dualStems, parameters);
+        checkWindowSession(cancel);
+        return result;
     }
 
     /** The next accepted block starts a fresh DSP stream, even at the same rate. */
@@ -139,7 +218,7 @@ final class ExtensionAudio implements AutoCloseable {
         @Override
         protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
                 throws RemoteException {
-            if (code < Wire.READY || code > Wire.RESULT) {
+            if (code < Wire.READY || code > Wire.WINDOW_RESULT) {
                 return super.onTransact(code, data, reply, flags);
             }
             if (closed.get()) return true;
@@ -151,9 +230,18 @@ final class ExtensionAudio implements AutoCloseable {
                 long id = data.readLong();
                 switch (code) {
                     case Wire.READY:
-                        ready = true;
+                        if (id != 0) throw new IllegalArgumentException();
+                        negotiate(data);
                         openTimeout.cancel(false);
                         opened.countDown();
+                        break;
+                    case Wire.WINDOW_RESULT:
+                        if (!supportsWindows()) break;
+                        String error = data.readString();
+                        if (error == null || error.length() > 256 || data.dataAvail() != 0) {
+                            throw new IllegalArgumentException();
+                        }
+                        windows.finish(id, error);
                         break;
                     case Wire.PROCESSED:
                         receive(id);
@@ -260,11 +348,11 @@ final class ExtensionAudio implements AutoCloseable {
     }
 
     /** Process complete interleaved PCM16 frames without consuming the output buffer. */
-    void process(ByteBuffer pcm, int sampleRate, int channelCount) {
-        if (!pcm.hasRemaining() || closed.get()) return;
+    boolean process(ByteBuffer pcm, int sampleRate, int channelCount, long deadline) {
+        if (!pcm.hasRemaining() || closed.get() || windowMode) return false;
         if (sampleRate <= 0 || channelCount <= 0 || channelCount > Wire.MAX_CHANNELS) {
             fail("音频插件不支持当前音频格式");
-            return;
+            return false;
         }
         int stride = channelCount * 2;
         int total = pcm.remaining() / stride;
@@ -275,18 +363,21 @@ final class ExtensionAudio implements AutoCloseable {
             channels = channelCount;
             position = 0;
         }
-        if (!ready || pending.get() != null || pcm.remaining() % stride != 0) {
+        if (!ready || windowMode || pending.get() != null || pcm.remaining() % stride != 0) {
             position = 0;
             bypassed += total;
-            return;
+            return false;
         }
 
         // One budget for the entire Media3 buffer, including splits. A wedged
         // remote costs at most the first wait, then following buffers pass dry.
         long start = System.nanoTime();
-        // Leave at least a quarter of a typical block to the sink. At 48 kHz
-        // and 1024 frames this tolerates a scheduling slip up to 16 ms.
-        long budget = Math.min(16_000_000L, Math.max(3_000_000L, total * 750_000_000L / sampleRate));
+        long budget = deadline - start;
+        if (budget <= 0) {
+            position = 0;
+            bypassed += total;
+            return false;
+        }
         int origin = pcm.position();
         int left = total;
         try {
@@ -341,6 +432,7 @@ final class ExtensionAudio implements AutoCloseable {
                 bypassed += left;
             }
         }
+        return left == 0 && !closed.get() && generation.get() == epoch;
     }
 
     void startTask(String id, float[] parameters, Consumer<String> done) {
@@ -419,7 +511,7 @@ final class ExtensionAudio implements AutoCloseable {
                 + ",\"sampleRate\":" + rate + ",\"channels\":" + channels
                 + ",\"lastUs\":" + lastUs + ",\"peakUs\":" + peakUs
                 + ",\"peakLateUs\":" + peakLateUs
-                + ",\"taskErrors\":" + taskErrors.get() + "}";
+                + ",\"taskErrors\":" + taskErrors.get() + windowStats + "}";
     }
 
     private void fail(String reason) {
@@ -434,6 +526,7 @@ final class ExtensionAudio implements AutoCloseable {
     private void shutdown(String reason) {
         if (!closed.compareAndSet(false, true)) return;
         ready = false;
+        windows.close();
         openTimeout.cancel(false);
         opened.countDown();
         Block block = pending.getAndSet(null);

@@ -157,7 +157,7 @@ impl Script {
         );
         let handle = self.vm.engine();
         let json = serde_json::to_vec(state)?;
-        let now = self.clock.elapsed().as_secs_f64() * 1000.0;
+        let now = crate::motion::elapsed(&self.clock).as_secs_f64() * 1000.0;
         let (layout, animating) = self.call(engine, |ctx, app| {
             let update: Function = app.get("update")?;
             let result: Object = update.call((
@@ -233,7 +233,7 @@ mod tests {
         let (mut script, mut engine, root, mut state) = scene()?;
         let home = script.update(&mut engine, root, &state)?;
         assert_eq!(home.view, "home");
-        assert_eq!([home.x, home.y, home.w, home.h], [14., 63., 362., 693.]);
+        assert_eq!([home.x, home.y, home.w, home.h], [16., 67., 358., 721.]);
         let parents = [home.body, home.chrome, home.overlay];
         let mut widgets = Vec::new();
         for parent in parents {
@@ -256,7 +256,7 @@ mod tests {
         assert_eq!(history.view, "library");
         assert_eq!(
             [history.x, history.y, history.w, history.h],
-            [152., 81., 976., 593.]
+            [224., 93., 832., 707.]
         );
         assert_eq!([history.body, history.chrome, history.overlay], parents);
         for (parent, widget) in parents.into_iter().zip(widgets) {
@@ -272,10 +272,7 @@ mod tests {
         state["mini"] = json!(0);
         let watch = script.update(&mut engine, root, &state)?;
         assert_eq!(watch.view, "watch");
-        assert_eq!(
-            [watch.x, watch.y, watch.w, watch.h],
-            [32., 73., 1216., 715.]
-        );
+        assert_eq!([watch.x, watch.y, watch.w, watch.h], [0., 61., 1280., 739.]);
         assert!(script.animating());
         state["reduced"] = json!(true);
         script.update(&mut engine, root, &state)?;
@@ -291,10 +288,10 @@ mod tests {
         let (mut script, mut engine, root, mut state) = scene()?;
         state["bottom"] = json!(0);
         for (w, h, top, coarse, expected) in [
-            (1280, 800, 61, false, [47., 81., 1186., 663.]),
-            (1138, 711, 57, true, [32., 73., 1074., 582.]),
-            (1600, 900, 61, false, [176., 81., 1248., 763.]),
-            (390, 44, 51, true, [14., 44., 362., 0.]),
+            (1280, 800, 61, false, [124., 93., 1124., 707.]),
+            (1138, 711, 57, true, [108., 81., 1006., 630.]),
+            (1600, 900, 61, false, [222., 93., 1248., 807.]),
+            (390, 44, 51, true, [16., 44., 358., 0.]),
         ] {
             state["w"] = json!(w);
             state["h"] = json!(h);
@@ -343,8 +340,8 @@ mod tests {
         )?;
         frame.commit_frame();
         let pix = surface.peek_pixels().unwrap();
-        assert_eq!(pix.get_color((0, 0)), sk::Color::from_rgb(246, 247, 249));
-        assert_eq!(pix.get_color((100, 51)), sk::Color::from_rgb(224, 78, 120));
+        assert_eq!(pix.get_color((0, 0)), sk::Color::from_rgb(240, 240, 231));
+        assert_eq!(pix.get_color((100, 51)), sk::Color::from_rgb(24, 26, 31));
         let text = (734..763).flat_map(|y| (100..290).map(move |x| (x, y)));
         assert!(text.clone().any(|pt| pix.get_color(pt).r() < 40));
         assert!(text.clone().any(|pt| pix.get_color(pt).r() == 255));
@@ -444,7 +441,7 @@ mod tests {
             "kind":"cover-in","from":[140,170,100,60],"to":[0,106,390,219],
             "image":[640,360],"elapsedMs":0
         });
-        let canvas = sk::Color::from_rgb(246, 247, 249);
+        let canvas = sk::Color::from_rgb(240, 240, 231);
         script.update(&mut engine, root, &state)?;
         assert_eq!(sample(&mut engine)?, canvas);
         state["transition"]["elapsedMs"] = json!(240);

@@ -578,6 +578,15 @@ async fn resume_prefers_a_recent_local_seek_and_respects_explicit_links() {
     entry.extra["resume"]["watchedAt"] = json!(1);
     let stale = detail_supplement(&host, r, &entry.extra).await.unwrap();
     apply_detail_supplement(&mut entry, stale);
+    // The initial play decision is stable even when the local seek ages out.
+    assert_eq!(entry.extra["partId"], "1002");
+    assert!(
+        matches!(&hero(&entry).action,Action::Play{part_id,start_ms:12_000,..} if part_id == "1002")
+    );
+    // Exercise the legacy, not-yet-checked path separately.
+    entry.extra["progressChecked"] = json!(false);
+    let deferred = detail_supplement(&host, r, &entry.extra).await.unwrap();
+    apply_detail_supplement(&mut entry, deferred);
     assert_eq!(entry.extra["partId"], "1000");
     assert!(
         matches!(&hero(&entry).action,Action::Play{part_id,start_ms:88_000,..} if part_id == "1000")
@@ -634,5 +643,28 @@ async fn anonymous_real_media_keeps_its_identity_across_gateway_sessions() {
             let response = reqwest::get(url).await.unwrap().error_for_status().unwrap();
             assert!(response.bytes().await.unwrap().len() > 64);
         }
+    }
+}
+
+#[test]
+fn comment_retry_is_bounded_to_transient_network_errors() {
+    for e in [
+        "timeout",
+        "加载超时，请重试",
+        "502 Bad Gateway",
+        "connection reset by peer",
+    ] {
+        assert!(transient_page_error(e));
+    }
+    for e in [
+        "403 forbidden",
+        "429",
+        "-352 风控",
+        "已关闭评论",
+        "请先登录",
+        "参数错误",
+        "加载过于频繁",
+    ] {
+        assert!(!transient_page_error(e));
     }
 }

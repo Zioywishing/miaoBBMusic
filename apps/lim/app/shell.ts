@@ -7,6 +7,8 @@ export interface ShellState {
   top: number;
   bottom: number;
   mini: number;
+  safeLeft?: number;
+  safeRight?: number;
   route: string;
   params: Record<string, unknown> | null;
   settings: { themeMode?: string; followSystem?: boolean } | null;
@@ -27,24 +29,31 @@ interface Page {
   view: View;
   key: string;
   // PageFrame.vue defaults absent motionDepth and motionOrder to zero.
-  depth?: 1 | 2;
+  depth?: 1 | 2 | 3 | 4;
   order?: number;
   wide: boolean;
   sticky?: boolean;
 }
 
-// Mirror the RouterView key in App.vue. Query changes, playback parts and
-// nested player plug-ins keep their parent page. /plugins/:id is a new page.
+// Only four primary destinations have a horizontal order. The editor,
+// result list and settings sections are distinct from their parent screens.
 function resolvePage({ route, params }: ShellState): Page {
   const tab = params?.tab;
   switch (route) {
     case 'home':
-    case 'ranking':
+      return { view: route, key: route, order: 0, wide: true };
     case 'search':
       return {
         view: route,
+        key: params?.searchResults ? 'search/results' : route,
+        depth: 1,
+        wide: true,
+      };
+    case 'ranking':
+      return {
+        view: route,
         key: route,
-        order: route === 'home' ? 0 : route === 'ranking' ? 0.25 : 1,
+        depth: 1,
         wide: true,
       };
     case 'detail':
@@ -52,35 +61,45 @@ function resolvePage({ route, params }: ShellState): Page {
       return {
         view: 'watch',
         key: route === 'player' ? 'player' : 'video/' + (params?.videoId ?? ''),
-        depth: route === 'detail' ? 1 : 2,
+        depth: route === 'detail' ? 3 : 4,
         wide: true,
       };
     case 'favorites':
     case 'later':
       return {
         view: 'library',
-        key: 'favorites',
-        order: 3,
+        key: params?.folder ? 'favorites/items' : 'favorites',
+        depth: params?.folder ? 2 : 1,
         wide:
           route === 'later' ||
+          tab == null ||
+          tab === 'local' ||
           ['cloud', 'later', 'watch-later', 'pgc', 'pgc-follow', 'bangumi', 'timeline'].includes(
             String(tab),
           ),
       };
     case 'history':
-      return { view: 'library', key: route, order: 2, wide: tab === 'cloud' };
+      return { view: 'library', key: route, depth: 1, wide: tab === 'cloud' };
+    case 'me':
     case 'messages':
+      return { view: 'library', key: route, order: route === 'me' ? 3 : 2, wide: false };
     case 'downloads':
-      return { view: 'library', key: route, order: route === 'messages' ? 3.5 : 3.75, wide: false };
+      return { view: 'library', key: route, depth: 1, wide: false };
     case 'settings':
+      return {
+        view: 'settings',
+        key: route + '/' + (params?.section ?? ''),
+        depth: params?.section ? 2 : 1,
+        wide: false,
+      };
     case 'login':
-      return { view: 'settings', key: route, order: route === 'settings' ? 4 : 0, wide: false };
+      return { view: 'settings', key: route, depth: 1, wide: false };
     case 'plugins':
     case 'plugin':
       return {
         view: 'settings',
         key: route === 'plugin' ? 'plugin/' + (params?.id ?? params?.pluginId ?? '') : route,
-        depth: route === 'plugin' ? 2 : 1,
+        depth: route === 'plugin' ? 3 : 2,
         wide: false,
       };
     case 'following':
@@ -95,13 +114,13 @@ function resolvePage({ route, params }: ShellState): Page {
       };
     case 'live':
       return Number(params?.roomId) > 0
-        ? { view: 'social', key: 'live/' + params?.roomId, depth: 1, wide: true, sticky: true }
+        ? { view: 'social', key: 'live/' + params?.roomId, depth: 2, wide: true, sticky: true }
         : { view: 'social', key: 'live', order: 0.75, wide: true };
     case 'collection':
       return {
         view: 'social',
         key: `collection/${params?.mid ?? ''}/${params?.id ?? ''}`,
-        depth: 2,
+        depth: 3,
         wide: true,
       };
     case 'space':
@@ -110,7 +129,7 @@ function resolvePage({ route, params }: ShellState): Page {
       return {
         view: 'social',
         key: route + '/' + (params?.mid ?? ''),
-        depth: route === 'space' ? 1 : 2,
+        depth: route === 'space' ? 2 : 3,
         wide: true,
       };
     default:
@@ -138,32 +157,31 @@ function pageOrigin(before: ShellState, from: Page, to: Page): Origin {
   };
 }
 
-// PageFrame.vue in logical pixels. The host supplies the complete chrome
-// heights including borders and safe areas. Only the mini player is extra.
-function pageFrame(s: ShellState, page: Page, touch: boolean) {
-  const { w, h, fullscreen } = s;
-  const watch = page.view === 'watch';
-  const mobile = w <= 750;
-  const narrow = w <= 480;
-  // Stable gutters on both edges in the fine-pointer desktop reference.
-  const gutter = watch || mobile || (s.coarse ?? touch) ? 0 : 15;
-  const side = fullscreen ? 0 : (narrow ? 14 : mobile ? 20 : 32) + gutter;
-  let above = narrow ? 12 : mobile || h <= 760 ? 16 : 20;
-  if (watch) {
-    // .35rem at the reference's 1/64px layout precision.
-    above = narrow ? 4 : w <= 999 ? Math.floor(0.35 * 16 * 64) / 64 : 12;
-  }
-  if (fullscreen || (page.sticky && w <= 999)) above = 0;
-  const below = fullscreen ? 0 : watch ? (mobile ? 0 : 12) : mobile ? 32 : 56;
-  const top = Math.min(h, s.top + above);
-  return {
-    width: w,
-    height: h,
-    side: Math.min(w / 2, side),
-    top,
-    bottom: Math.min(h - top, s.bottom + s.mini + below),
-    limit: fullscreen ? w : page.wide ? 1248 : 976,
-  };
+// Floating controls never shorten the scroll viewport. The end padding
+// belongs to the content, so covers can pass underneath the glass.
+function pageFrame(s: ShellState, page: Page) {
+  const { w, h, fullscreen, route } = s;
+  const primary = ['home', 'following', 'messages', 'me'].includes(route);
+  const flush = fullscreen || page.view === 'watch' || page.sticky;
+  const edge = flush ? 0 : w <= 750 ? 16 : w < 1280 ? 24 : 32;
+  const rail = primary && w > 750 && !fullscreen ? 60 + edge : 0;
+  const left = Math.min(w / 2, edge + rail + (flush ? 0 : (s.safeLeft ?? 0)));
+  const side = Math.min(w / 2, edge + (flush ? 0 : (s.safeRight ?? 0)));
+  const top = Math.min(h, s.top + edge);
+  const limit = flush
+    ? w
+    : page.wide
+      ? w < 1280
+        ? 1032
+        : 1248
+      : route === 'messages'
+        ? w < 1280
+          ? 780
+          : 828
+        : w < 1280
+          ? 768
+          : 832;
+  return { width: w, height: h, left, side, top, bottom: Math.min(h - top, s.bottom), limit };
 }
 
 // Samples are in logical viewport coordinates, including the page's top offset.
@@ -268,29 +286,24 @@ function coverGeometry(
   to: Rect,
   image: readonly [number, number],
   time: number,
-  fromPlayer: boolean,
-  toPlayer: boolean,
+  entering: boolean,
 ) {
   let i = 1;
   while (coverStops[i]!.time < time) i++;
   const a = coverStops[i - 1]!;
   const b = coverStops[i]!;
   const fraction = (time - a.time) / (b.time - a.time);
-  const rect = interpolate(from, to, mix(a.p, b.p, fraction));
+  const progress = mix(a.p, b.p, fraction);
+  const rect = interpolate(from, to, progress);
 
-  // The poster has its own transform inside the card. Blend its local
-  // scales on exactly the same timeline, then map once into the viewport.
+  // Preserve the measured frame path. Match the feed thumbnail crop at one
+  // end and the player's centered, aspect-preserving poster at the other.
   const [iw, ih] = image;
-  // A docked, playing detail still uses its cover crop. Only the standalone
-  // player changes the fitting mode to contain (mediaTransition.ts).
-  const start = (fromPlayer ? Math.min : Math.max)(from[2] / iw, from[3] / ih);
-  const end = (toPlayer ? Math.min : Math.max)(to[2] / iw, to[3] / ih);
-  function extent(axis: 2 | 3, pixels: number) {
-    const relative = (p: number) => mix(start, end, p) / mix(from[axis], to[axis], p);
-    return rect[axis] * pixels * mix(relative(a.p), relative(b.p), fraction);
-  }
-  const w = extent(2, iw);
-  const h = extent(3, ih);
+  const start = (entering ? Math.max : Math.min)(from[2] / iw, from[3] / ih);
+  const end = (entering ? Math.min : Math.max)(to[2] / iw, to[3] / ih);
+  const scale = mix(start, end, progress);
+  const w = iw * scale;
+  const h = ih * scale;
   const poster: Rect = [rect[0] + (rect[2] - w) / 2, rect[1] + (rect[3] - h) / 2, w, h];
   return { rect, image: poster };
 }
@@ -356,7 +369,7 @@ function sampleMotion(state: ShellState, request: Transition, origin: Origin | u
       outgoingAlpha: 1 - p,
       incomingFrameAlpha: back ? 1 : Math.min(1, p / 0.65),
       outgoingFrameAlpha: back ? 1 - p : 1,
-      ...coverGeometry(from, to, image, time, fromPlayer, toPlayer),
+      ...coverGeometry(from, to, image, time, kind === 'cover-in'),
       alpha: Math.min(1, fromLive ? fade / 0.3 : 1, toLive ? (1 - fade) / 0.3 : 1),
       clip: [0, clipTop, w, h - clipTop],
       radius: toPlayer ? 0 : (request.radius ?? radius),
@@ -381,7 +394,7 @@ function sampleMotion(state: ShellState, request: Transition, origin: Origin | u
   };
 }
 
-export function createShell(initial: ShellState, touch: boolean) {
+export function createShell(initial: ShellState, _touch: boolean) {
   const state = signal(initial);
   const page = computed(() => resolvePage(state()));
   const view = computed(() => page().view);
@@ -391,12 +404,13 @@ export function createShell(initial: ShellState, touch: boolean) {
     return mode === 'dark' || (mode === 'system' && systemDark);
   });
   const frame = computed<ReturnType<typeof pageFrame>>((last) => {
-    const f = pageFrame(state(), page(), touch);
+    const f = pageFrame(state(), page());
     // Keep styles and the Taffy measurement stable on playback/animation ticks.
     return last &&
       last.width === f.width &&
       last.height === f.height &&
       last.side === f.side &&
+      last.left === f.left &&
       last.top === f.top &&
       last.bottom === f.bottom &&
       last.limit === f.limit

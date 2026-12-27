@@ -8,8 +8,7 @@ use crate::{
 };
 use lim_ui_core::{BoundsPolicy, DrawOp, NodeId, NodeShape, Reactive, VisualSpec};
 use skia_safe::{
-    BlurStyle, Color, FontStyle, MaskFilter, Paint, PaintCap, PaintJoin, PaintStyle, Path, RRect,
-    Rect,
+    Color, FontStyle, Paint, PaintCap, PaintJoin, PaintStyle, Path, RRect, Rect,
     font_style::{Slant, Width},
     textlayout::{Paragraph, ParagraphBuilder, ParagraphStyle, TextStyle},
 };
@@ -685,31 +684,7 @@ impl<'a> Line<'a> {
             &hint,
             Rect::from_xywh(dp(10.4), top + dp(16.9) + 2., available, dp(14.85)),
         );
-        ui.rect(
-            bx,
-            y - 11.,
-            40.,
-            22.,
-            11.,
-            if active { p.cta } else { p.soft },
-        );
-        if !active {
-            ui.border(bx, y - 11., 40., 22., 11., p.strong);
-        }
-        let tx = bx + if active { 21. } else { 3. };
-        ui.paint(tx - 3., y - 10., 22., 22., |canvas| {
-            let mut shade = fill(Color::from_argb(61, 0, 0, 0));
-            shade.set_mask_filter(MaskFilter::blur(BlurStyle::Normal, 1., None));
-            canvas.draw_circle((11., 11.), 8., &shade);
-        });
-        ui.rect(
-            tx,
-            y - 8.,
-            16.,
-            16.,
-            8.,
-            if active { p.on_cta } else { p.muted },
-        );
+        crate::components::switch(ui, bx, y, active, 1., true);
         ui.hit(bx, y - 22., 40., 44., self.entry.button.action.clone());
     }
 }

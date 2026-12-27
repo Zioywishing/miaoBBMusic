@@ -75,7 +75,7 @@ final class LimDocuments {
         switch (kind) {
             case "plugin": kind = "mbplugin"; break;
             case "subtitle": kind = "lyrics"; break;
-            case "mbplugin": case "json": case "lyrics": case "lrc": case "srt": break;
+            case "controller": case "mbplugin": case "json": case "lyrics": case "lrc": case "srt": break;
             default: return "不支持此导入格式";
         }
         // Providers disagree on the MIME types of .mbplugin, .lrc and .srt.
@@ -95,7 +95,8 @@ final class LimDocuments {
             case "png": type = "image/png"; break;
             case "m3u8": type = "application/vnd.apple.mpegurl"; break;
             // text/plain can cause DocumentsUI to append .txt to .lrc.
-            case "lrc": type = "application/octet-stream"; break;
+            case "txt": type = "text/plain"; break;
+            case "srt": case "vtt": case "lrc": type = "application/octet-stream"; break;
             default: return "仅支持另存为 JSON、M3U8、LRC 或 PNG";
         }
         return launch(new Request(id, kind, path), new Intent(Intent.ACTION_CREATE_DOCUMENT)
@@ -260,13 +261,17 @@ final class LimDocuments {
             if (size >= 0 && !cursor.isNull(size)) declared = cursor.getLong(size);
         }
         String kind = extension(name);
-        if ("lyrics".equals(request.kind)) {
+        if ("controller".equals(request.kind)) {
+            if (!("json".equals(kind) || "txt".equals(kind) || "srt".equals(kind)
+                    || "vtt".equals(kind) || "lrc".equals(kind)))
+                throw new Rejected("请选择 JSON、TXT、LRC、SRT 或 VTT 文件");
+        } else if ("lyrics".equals(request.kind)) {
             if (!"lrc".equals(kind) && !"srt".equals(kind)) throw new Rejected("请选择 .lrc 或 .srt 字幕文件");
         } else if (!request.kind.equals(kind)) {
             throw new Rejected("请选择 ." + request.kind + " 文件");
         }
         // Match the host's backup and subtitle limits. Model plugins may be much larger.
-        int limit = ("mbplugin".equals(kind) ? 256 : "json".equals(kind) ? 5 : 1) * MIB;
+        int limit = "controller".equals(request.kind) ? 32768 : ("mbplugin".equals(kind) ? 256 : "json".equals(kind) ? 5 : 1) * MIB;
         if (declared > limit) throw tooLarge(limit);
         request.signal.throwIfCanceled();
         File cache = app.getCacheDir();
@@ -365,6 +370,14 @@ final class LimDocuments {
             }
             if ("m3u8".equals(kind)) {
                 if (!"#EXTM3U".equals(text.readLine())) throw invalid;
+                return;
+            }
+            if ("txt".equals(kind) || "vtt".equals(kind)) {
+                String first = text.readLine();
+                if (first == null || first.indexOf('\0') >= 0
+                        || "vtt".equals(kind) && !first.replace("\uFEFF","").startsWith("WEBVTT")) throw invalid;
+                String rest;
+                while ((rest = text.readLine()) != null) if (rest.indexOf('\0') >= 0) throw invalid;
                 return;
             }
             Pattern time = "lrc".equals(kind) ? LRC_TIME : SRT_TIME;

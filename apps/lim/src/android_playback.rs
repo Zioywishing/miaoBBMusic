@@ -84,6 +84,28 @@ fn apply_scene(slots: &[f32]) -> Result<(), String> {
     })
 }
 
+pub(crate) fn pause_sample([diameter, width, height]: [i32; 3]) -> Option<skia_safe::Image> {
+    let bytes = with_player(|env, player| {
+        let result = env
+            .call_method(
+                player,
+                "pauseSample",
+                "(III)[B",
+                &[diameter.into(), width.into(), height.into()],
+            )?
+            .l()?;
+        if result.is_null() {
+            return Ok(Vec::new());
+        }
+        env.convert_byte_array(jni::objects::JByteArray::from(result))
+    })
+    .ok()?;
+    if diameter <= 0 || bytes.len() != (diameter as usize).pow(2) * 4 {
+        return None;
+    }
+    lim_image::image_from_rgba8888(diameter as u32, diameter as u32, false, &bytes).ok()
+}
+
 fn capture_png(path: &Path) -> Result<(), String> {
     let path = path.to_str().ok_or("截图路径无效")?;
     let message = with_player(|env, player| {
@@ -1373,7 +1395,9 @@ mod scenes {
                 (350., 8)
             }
             ("org.miaobb.separation", _) => {
-                return Err("Android 暂不支持人声分离，请移除该节点后重试".into());
+                return Err(
+                    "请从场景中移除旧版人声分离节点，在播放器的音效与插件中启用独立插件".into(),
+                );
             }
             (plugin, effect) => {
                 return Err(format!("不支持音效 {plugin}/{effect}，请移除该节点后重试"));

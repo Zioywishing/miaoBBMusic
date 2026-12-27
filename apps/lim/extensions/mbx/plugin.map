@@ -1,0 +1,1 @@
+{ global: mb_plugin_v1; local: *; };

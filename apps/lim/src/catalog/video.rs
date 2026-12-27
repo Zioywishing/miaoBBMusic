@@ -596,9 +596,36 @@ fn set_watch_comments(
         Ok(Some(mut page)) => {
             if append {
                 let previous = &mut extra["comments"];
-                let stalled = page["isEnd"] == false
-                    && previous["next"] == page["next"]
-                    && previous["nextOffset"] == page["nextOffset"];
+                let same_target = previous["oidStr"] == page["oidStr"]
+                    && previous["replyType"] == page["replyType"];
+                // Match the cursor the adapter will actually consume. Some
+                // responses advance a counter but repeat the same opaque token.
+                let cursor = |p: &Value| {
+                    if s(&p["nextOffset"]).trim().is_empty() {
+                        json!(num(&p["next"]))
+                    } else {
+                        p["nextOffset"].clone()
+                    }
+                };
+                let current = cursor(previous);
+                let next = cursor(&page);
+                let mut used = previous
+                    .get("_recentCursors")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                used.push(current);
+                let stalled =
+                    same_target && page["isEnd"] == false && (used.contains(&next) || next == 0);
+                if same_target && page["isEnd"] == false {
+                    if stalled {
+                        page["next"] = previous["next"].clone();
+                        page["nextOffset"] = previous["nextOffset"].clone();
+                        used.pop();
+                    }
+                    used.drain(..used.len().saturating_sub(8));
+                    page["_recentCursors"] = Value::Array(used);
+                }
                 append_watch_comments(previous, &mut page);
                 if stalled {
                     // A repeated cursor is retryable, never turn it into
@@ -673,7 +700,7 @@ pub async fn detail_supplement(host: &Host, route: &Route, extra: &Value) -> Res
         &comments,
         (settings["showComments"] != false || focus_comment) && can_interact,
     );
-    if yes(&extra["supplemented"]) && (append || sort_changed) {
+    if yes(&extra["supplemented"]) && (append || sort_changed || p["_refreshComments"] == true) {
         // Paging the rail must not restart unrelated requests or change
         // the current part when a different cloud position has arrived.
         let (page, blocked) = tokio::join!(comment_request, Blocklist::read(host));
@@ -747,7 +774,10 @@ pub async fn detail_supplement(host: &Host, route: &Route, extra: &Value) -> Res
             Err(error) => result[err_key] = json!(error),
         }
     }
+    // A checkpoint already used for autoplay must not be re-evaluated
+    // after the local seek's freshness window expires during panel loading.
     if yes(&extra["autoResume"])
+        && !yes(&extra["progressChecked"])
         && result["cloudProgress"].is_object()
         && let Some((idx, ms)) = resume_candidate(
             data,
@@ -820,6 +850,9 @@ async fn panel(host: &Host, method: &str, payload: &Value, enabled: bool) -> Res
     if !enabled {
         return Ok(None);
     }
+    if method == "comments.list" {
+        return read_discussion(host, method, payload).await.map(Some);
+    }
     let timeout_ms = if method == "video.cloudProgress" {
         1500
     } else {
@@ -887,5 +920,23 @@ mod tests {
         assert_eq!(extra["commentsError"], "offline");
         set_watch_comments(&mut extra, Ok(None), false, &blocked);
         assert!(extra["commentsError"].is_null());
+    }
+}
+
+#[cfg(test)]
+mod continuation_tests {
+    use super::*;
+    #[test]
+    fn a_repeated_offset_is_detected_even_if_the_counter_advances() {
+        let data = |next, offset: &str| json!({"oidStr":"17","replyType":1,"next":next,"nextOffset":offset,"isEnd":false,"items":[{"rpid":next}]});
+        let mut extra = json!({"comments":data(1,"a")});
+        let blocked = Blocklist::default();
+        set_watch_comments(&mut extra, Ok(Some(data(2, "b"))), true, &blocked);
+        set_watch_comments(&mut extra, Ok(Some(data(3, "a"))), true, &blocked);
+        assert!(extra["commentsMoreError"].is_string());
+        assert_eq!(extra["comments"]["nextOffset"], "b");
+        set_watch_comments(&mut extra, Ok(Some(data(4, "c"))), true, &blocked);
+        assert!(extra["commentsMoreError"].is_null());
+        assert_eq!(extra["comments"]["nextOffset"], "c");
     }
 }

@@ -1,6 +1,6 @@
 # MiaoBili LIM
 
-这个客户端从 LIM 的 `template/ts-signals` 分支起步，和原有 Vue 客户端共享 NativeHost。普通构建使用真实数据源。只有显式选择 `fixtures` 的测试包才使用隔离数据库和合成视频。测试包与常规包可并存，均不继承原客户端登录状态。
+这个客户端从 LIM 的 `template/ts-signals` 分支起步，和原有 Vue 客户端共享 NativeHost。普通构建使用真实数据源。`fixtures` 和 `mbxlab` 测试包使用隔离数据库和合成视频。测试包与常规包可并存，均不继承原客户端登录状态。
 
 ## 在平板上运行
 
@@ -32,13 +32,19 @@ adb shell am start -n com.miaobili.lim/com.miaobili.lim.MainActivity
 - `lim-host` 合并后台任务的唤醒信号。`lim-clipboard` 接 Android 系统剪贴板，输入框粘贴仍由系统菜单处理。`lim-text` 和 `lim-image` 负责正文和图片。
 - Media3 负责分离音视频合流、直播、后台播放和播放时钟。当前 LIM Android 编解码适配器仍需宿主运行解码指令，倍速和 PCM 读取未完整实现。客户端保留 Media3，避免影响这些功能。
 
+### 图片缓存
+
+应用共享一份 [lim-image 解码缓存](../../vendor/lim/README.md#解码图片缓存)，以 256 MiB 为起始预算，按需增长到 384 和 512 MiB。启动时不预分配这部分内存。Android 在前后台切换和系统内存告警时调整预算。可见封面先于屏外预取，滚动重建时允许同一来源复用上轮的原图。登录二维码独立处理。缓存只统计解码后的图片，不含播放缓冲和 GPU 纹理。
+
 ## 应用插件
 
 MiaoBili 的应用插件用于扩展播放器和其他产品功能。上面的 LIM 框架插件负责输入、绘制、滚动等通用能力。应用插件的安装、授权、版本和播放策略由 MiaoBili 管理，框架核心不识别具体音效和业务插件。
 
-Android 8.1 以上支持[独立插件 APK](extensions/README.md)。作者用 TypeScript 编写 LIM Signals 面板，用 Java 或 JNI 编写实时音效和后台任务。安装新 APK 后主程序自动发现，用户在设置或播放器内确认后才加载面板并绑定服务。面板运行于单独的 QuickJS 和 LIM 视口，音频通过共享内存交给插件自己的服务进程。桌面端保持原有实现。
+### 应用内插件 MBX
 
-移调、均衡器、动态处理与混响直接内置。可同时启用一个外部音效，任务可在面板关闭后继续运行。旧 HTML 面板与 `.mbplugin` 包不参与 Android 插件发现。请参阅[棱镜声场](extensions/examples/prism)以及[安装与开发说明](extensions/README.md)。
+日常版和两个隔离变体均使用 [MBX 运行时](extensions/mbx/README.md)。Android 8.1 以上的 ARM64 设备只需安装主程序。人声分离随包提供，也能按作者签名单独升级。用户在「设置 → 音效与插件」导入和管理 `.mbx`，在播放时从「更多 → 音效与音频插件」启用。请先看[使用和信任说明](extensions/README.md)。
+
+播放器保留原音、音视频时钟和最后输出。支持多项短块音效、一个长窗分离器、分轨混音图、控制器、LIM 面板、可取消任务和视频调色。控制器 API 见[类型声明](extensions/sdk/controller.ts)，测试覆盖和扩展方向见[架构文档](../../docs/architecture/lim-player-plugins.md)。
 
 ## 验证
 
@@ -49,10 +55,10 @@ cargo +1.95.0 test --locked --features fixtures
 npm --prefix ../web run check:ui-rules
 ```
 
-[平板输入回归](tools/ime-probe/README.md)使用单独的测试 APK。转场测试见[性能工具](tools/README.md)。对比时分开记录手指抬起、首个应用提交、系统实际呈现和播放器首帧。应分别看首次打开和再次打开，网络和解码时间会影响后者的首帧指标。
+[平板操作回归](tools/tablet/README.md)通过实际点击、按键和滑动验证页面、下载和播放器。读回接口仅在测试包编译。[平板输入回归](tools/ime-probe/README.md)使用单独的测试 APK。转场测试见[性能工具](tools/README.md)。对比时分开记录手指抬起、首个应用提交、系统实际呈现和播放器首帧。应分别看首次打开和再次打开，网络和解码时间会影响后者的首帧指标。
 
 ## 迁移边界
 
 - 当前实现了原生页面、播放控制、字幕和弹幕、队列、文件导入导出与插件管理。部分表单、选择器和菜单的交互仍与 Vue 有差异。登录、云端写入、后台恢复及不同厂商输入法仍需更多实机覆盖。
-- Android 音效场景只保存内置节点。自定义处理图、长时离线推理和人声分离仍待实现。
+- 分轨场景支持同一效果重复使用和独立参数。长窗目前支持 44.1 / 48 kHz 点播单声道或双声道。Fast 模型需要可用的 ARM64 OpenCL FP32 后端，预热或缺窗时保留原音。直播不走分离。
 - 默认使用透明 GPU 图层叠加视频。位图回退路径在高分辨率平板上仍有整帧回放成本。长列表按可见范围挂载，首次遇到的可变高度文本仍需测量。

@@ -2,6 +2,7 @@
 //! The owner of the video surface also owns the clock, gestures and visibility.
 //! Optional session UI state lives under route.params.playerUi, never in the decoder.
 mod progress;
+pub(crate) use progress::indicator;
 
 use progress::Playhead;
 pub use progress::TransportClock;
@@ -79,7 +80,7 @@ fn delta_clock(ms: i64) -> String {
 
 fn seconds() -> f64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
-    EPOCH.get_or_init(Instant::now).elapsed().as_secs_f64()
+    crate::motion::elapsed(EPOCH.get_or_init(crate::motion::now)).as_secs_f64()
 }
 
 // Sample the CSS easing curve for the repeating indicator animations. The
@@ -108,6 +109,58 @@ fn coarse(props: &Value) -> bool {
     props["coarsePointer"]
         .as_bool()
         .unwrap_or(cfg!(target_os = "android"))
+}
+
+pub(crate) fn pause_diameter(view_width: f32, [_, _, w, h]: Bounds, full: bool) -> f32 {
+    match (view_width <= crate::chrome::NARROW, full) {
+        (true, false) => 60_f32,
+        (true, true) => 72.,
+        (false, false) => 76.,
+        (false, true) => 88.,
+    }
+    .min(h * 0.44)
+    .min(w * 0.44)
+}
+
+pub(crate) fn pause_badge(
+    ui: &mut Ui<'_>,
+    [x, y, w, h]: Bounds,
+    size: f32,
+    active: bool,
+    matrix: Slot<skia_safe::Matrix>,
+    plate: &mut crate::glass::PausePlate,
+    video: bool,
+    foreground: Option<Slot<f32>>,
+) {
+    let stage = [x, y, w, h];
+    let (x, y) = (x + (w - size) / 2., y + (h - size) / 2.);
+    layer(ui, Some(matrix), foreground, false, |ui| {
+        theme_shadow(ui, [x, y, size, size], size * 0.5, false);
+        if !video {
+            capsule(ui, [x, y, size, size], alpha(BASE, 0.42), 0.35);
+        }
+    });
+    if video {
+        plate.mount(ui, stage, size);
+    } else {
+        plate.clear();
+    }
+    layer(ui, Some(matrix), foreground, false, |ui| {
+        let bar = size * 0.09;
+        for dx in [-0.1, 0.1] {
+            ui.rect(
+                x + size * (0.5 + dx) - bar / 2.,
+                y + size * 0.32,
+                bar,
+                size * 0.36,
+                bar / 2.,
+                INK,
+            );
+        }
+    });
+    if active {
+        ui.hit(x, y, size, size, run("player.toggle"))
+    }
 }
 
 fn paused(status: &Status) -> bool {
@@ -402,17 +455,9 @@ fn button(
     color: Color,
     action: Action,
 ) {
-    icon(
-        ui,
-        name,
-        x + (w - size) / 2.,
-        y + (h - size) / 2.,
-        size,
-        color,
-    );
-    if action != Action::None {
-        ui.hit(x, y, w, h, action);
-    }
+    crate::components::icon_action(ui, Rect::from_xywh(x, y, w, h), size, action, |ui, x, y| {
+        icon(ui, name, x, y, size, color)
+    });
 }
 
 /// Container queries use the current stage, including during expansion.
@@ -563,15 +608,7 @@ pub(crate) fn render(
         props,
         fullscreen,
         pip,
-        radius: if fullscreen || pip {
-            0.
-        } else if status.live {
-            if ui.w <= 999. { 0. } else { 12. }
-        } else if ui.w <= 750. {
-            4.
-        } else {
-            12.
-        },
+        radius: 0.,
     };
     // The surface stays interactive while the chrome is hidden. All specific
     // controls are registered afterwards, so they win over this hit target.
@@ -594,7 +631,7 @@ pub(crate) fn render(
             );
         }
     }
-    if mounted && !status.live && props["boostActive"] != true && (fullscreen || !drawer_open) {
+    if mounted && props["boostActive"] != true && (fullscreen || !drawer_open) {
         layer(ui, None, opacity, shown, |ui| stage.header(ui, title));
     }
     if let Some(message) = error {
@@ -604,21 +641,6 @@ pub(crate) fn render(
         }
     } else if status.loading {
         stage.spinner(ui);
-    } else if !status.live && paused(status) && !drawer_open {
-        let (d, lift) = if h <= 240. { (48., 8.8) } else { (60., 0.) };
-        let left = x + (w - d) / 2.;
-        let top = y + (h - d) / 2. - lift;
-        let bounds = [left, top, d, d];
-        theme_shadow(ui, bounds, d / 2., false);
-        capsule(ui, bounds, alpha(BASE, 0.68), 0.16);
-        ui.icon(
-            "play",
-            left + (d - 24.) / 2. + 1.,
-            top + (d - 24.) / 2.,
-            24.,
-            INK,
-        );
-        ui.hit(left, top, d, d, run("player.toggle"));
     }
     stage.hud(ui);
     if !status.live && !pip {
@@ -661,101 +683,146 @@ impl Stage<'_> {
         let pip = p["pipSupported"] == true;
         let loop_a = p["loopA"].as_u64();
         let loop_b = p["loopB"].as_u64();
-        let back = if w <= 520. { 44. } else { 38. };
-        let row_h: f32 = if self.fullscreen { back } else { 0. };
-        let row_h = if loop_a.is_some() {
-            row_h.max(if self.fullscreen { 42. } else { 38. })
+        let area = crate::components::video_row(ui, self.rect);
+        let compact = area.width() <= 480.;
+        let pip = pip && area.width() > 496.;
+        let sleep = if compact && p["sleepMode"] == "end-of-track" && !sleep.is_empty() {
+            "终"
         } else {
-            row_h.max(36.)
+            sleep
         };
-        let (pad, top) = if self.fullscreen {
-            (16., 12.)
-        } else {
-            (12., 10.4)
-        };
-        let cy = y + top + row_h / 2.;
-        let mut right = x + w - pad;
-        if self.fullscreen {
-            shade(ui, self.rect, top + row_h + 32., 0., Edge::Header);
-            button(
-                ui,
-                [x + pad, cy - back / 2., back, back],
-                "back",
-                18.,
-                INK,
-                Action::Back,
-            );
-        }
-        if pip {
-            let bounds = [right - 36., cy - 18., 36., 36.];
-            capsule(ui, bounds, alpha(BASE, 0.58), 0.14);
-            button(ui, bounds, "pip", 18., alpha(INK, 0.92), run("player.pip"));
-            right -= 44.;
-        }
-        if !sleep.is_empty() {
-            let label = if w <= 480. && p["sleepMode"] == "end-of-track" {
-                "终"
-            } else {
-                sleep
-            };
-            let tw = ui.measure(label, 12., false) + 45.2;
-            let sx = right - tw;
-            capsule(ui, [sx, cy - 18., tw, 36.], alpha(BASE, 0.66), 0.14);
-            ui.icon("history", sx + 13., cy - 6.8, 13.6, INK);
-            center(
-                ui,
-                [sx + 32.2, cy - 18., tw - 45.2, 36.],
-                (label, 12., 500, INK),
-            );
-            ui.hit(sx, cy - 18., tw, 36., run("player.sleep"));
-            right -= tw + 8.;
-        }
-        if let Some(a) = loop_a {
-            let count = p["loopCount"].as_u64().unwrap_or(0);
-            let mut label = match (loop_b, w <= 480.) {
+        let loop_label = loop_a.map(|a| {
+            let mut text = match (loop_b, compact) {
                 (None, true) => "A".into(),
                 (None, false) => format!("A {} – …", clock(a)),
                 (Some(_), true) => "A-B".into(),
                 (Some(b), false) => format!("A-B {}–{}", clock(a), clock(b)),
             };
-            if loop_b.is_some() && count > 0 {
-                label.push_str(&format!(" · ×{count}"));
+            if let Some(count) = p["loopCount"]
+                .as_u64()
+                .filter(|&c| c > 0 && loop_b.is_some())
+            {
+                text.push_str(&format!(" · ×{count}"));
             }
-            let d = if self.fullscreen { 40. } else { 36. };
-            let mw = ui.measure(&label, 12., false) + 22.4;
-            let sx = right - mw - d - 2.;
-            capsule(
-                ui,
-                [sx, cy - d / 2. - 1., mw + d + 2., d + 2.],
-                alpha(BASE, 0.72),
-                0.14,
+            text
+        });
+        let d = if self.fullscreen { 40. } else { 36. };
+        let lw = loop_label
+            .as_ref()
+            .map_or(0., |label| ui.measure(label, 12., false) + 24.4 + d);
+        let tw = if sleep.is_empty() {
+            0.
+        } else {
+            ui.measure(sleep, 12., false) + 45.2
+        };
+        let tools = lw + tw + if lw > 0. { 8. } else { 0. } + if pip { 48. } else { 0. };
+        let wrap = tools + 96. > area.width();
+        let bar = crate::components::TopBar::layout(area, 44. + if wrap { 0. } else { tools }, 8.);
+        let cy = area.center_y();
+        shade(
+            ui,
+            self.rect,
+            area.bottom - y + if wrap { 76. } else { 32. },
+            0.,
+            Edge::Header,
+        );
+        button(
+            ui,
+            [
+                bar.back.left,
+                bar.back.top,
+                bar.back.width(),
+                bar.back.height(),
+            ],
+            "back",
+            22.,
+            INK,
+            Action::Back,
+        );
+        let settings = bar.actions.right - 44.;
+        button(
+            ui,
+            [settings, cy - 22., 44., 44.],
+            "settings",
+            22.,
+            INK,
+            run("player.more"),
+        );
+        let extras = |ui: &mut Ui<'_>, x: f32, cy: f32| {
+            let [loop_slot, _, sleep_slot, pip_slot] = crate::components::row(
+                Rect::from_xywh(x, cy - 22., tools, 44.),
+                [Some(lw), None, Some(tw), Some(if pip { 48. } else { 0. })],
             );
-            center(ui, [sx + 1.8, cy - d / 2., mw, d], (&label, 12., 500, INK));
-            ui.hit(sx + 1., cy - d / 2., mw, d, more("loop"));
-            ui.rect(
-                right - d - 1.,
-                cy - d / 2.,
-                1.,
-                d,
-                0.,
-                alpha(Color::WHITE, 0.12),
+            if pip {
+                button(
+                    ui,
+                    [pip_slot.left + 8., cy - 18., 36., 36.],
+                    "pip",
+                    18.,
+                    alpha(INK, 0.92),
+                    run("player.pip"),
+                );
+            }
+            if tw > 0. {
+                let sx = sleep_slot.left;
+                capsule(ui, [sx, cy - 18., tw, 36.], alpha(BASE, 0.66), 0.14);
+                ui.icon("history", sx + 13., cy - 6.8, 13.6, INK);
+                center(
+                    ui,
+                    [sx + 32.2, cy - 18., tw - 45.2, 36.],
+                    (sleep, 12., 500, INK),
+                );
+                ui.hit(sx, cy - 22., tw, 44., run("player.sleep"));
+            }
+            if let Some(label) = &loop_label {
+                let sx = loop_slot.left;
+                let mw = lw - d - 2.;
+                capsule(
+                    ui,
+                    [sx, cy - d / 2. - 1., lw, d + 2.],
+                    alpha(BASE, 0.72),
+                    0.14,
+                );
+                center(ui, [sx + 1.8, cy - d / 2., mw, d], (label, 12., 500, INK));
+                ui.hit(sx + 1., cy - 22., mw, 44., more("loop"));
+                let split = loop_slot.right - d - 1.;
+                ui.rect(split, cy - d / 2., 1., d, 0., alpha(Color::WHITE, 0.12));
+                button(
+                    ui,
+                    [split, cy - d / 2., d, d],
+                    "close",
+                    13.6,
+                    alpha(INK, 0.74),
+                    run("player.clearLoop"),
+                );
+            }
+        };
+        if wrap && tools > 0. {
+            ui.hscroll(
+                "stage.tools",
+                area.left,
+                area.bottom,
+                area.width(),
+                44.,
+                |ui| {
+                    extras(ui, 0., 22.);
+                    tools
+                },
             );
-            button(
-                ui,
-                [right - d - 1., cy - d / 2., d, d],
-                "close",
-                13.6,
-                alpha(INK, 0.74),
-                run("player.clearLoop"),
-            );
-            right = sx - 8.;
+        } else if tools > 0. {
+            extras(ui, bar.actions.left, cy);
         }
         if self.fullscreen {
-            let left = x + pad + back + 8.;
             let size = if w <= 860. { 13. } else { 14. };
+            let r = bar.title;
             line(
                 ui,
-                [left, cy - row_h / 2., right - left, row_h],
+                [
+                    r.left,
+                    r.top,
+                    (r.width() - if tools > 0. { 8. } else { 0. }).max(0.),
+                    r.height(),
+                ],
                 &[(title, size, 500, alpha(INK, 0.92))],
                 TextAlign::Left,
             );
@@ -811,7 +878,7 @@ impl Stage<'_> {
             run("player.toggle"),
         );
         left += step;
-        if (self.pip || w > 860.) && p["canNext"] == true {
+        if (self.pip || w >= 360.) && p["canNext"] == true {
             button(ui, [left, row, d, d], "next", size, INK, run("player.next"));
             left += step;
         }
@@ -838,23 +905,15 @@ impl Stage<'_> {
                 run("player.fullscreen"),
             );
             right -= step;
-            button(
-                ui,
-                [right, row, d, d],
-                "more",
-                size,
-                INK,
-                run("player.more"),
-            );
+            let rate = if (s.speed - 1.).abs() < 0.001 {
+                "倍速".to_string()
+            } else {
+                format!("{}×", s.speed)
+            };
+            center(ui, [right, row, d, d], (&rate, 13., 550, INK));
+            ui.hit(right, row, d, d, more("speed"));
             let cc = ui.settings["showSubtitles"] == true;
             let active = cc && p["subtitleActive"] == true;
-            if active
-                || p["activePluginCount"].as_u64().unwrap_or(0) > 0
-                || (p["loopA"].is_number() && p["loopB"].is_number())
-                || sleep_active(p)
-            {
-                ui.rect(right + d - 12.2, row + 7.2, 5., 5., 2.5, ui.p.accent);
-            }
             if cc && w > 639. {
                 right -= step;
                 button(
@@ -1122,7 +1181,7 @@ impl Stage<'_> {
             self.props["waitReason"].as_str().unwrap_or("")
         };
         let d = if live { 22.4 } else { 24. };
-        let top = y + (h - d) / 2. - if reason.is_empty() { 0. } else { 17.3 };
+        let top = y + (h * 0.10).clamp(12., 40.);
         self.ring(
             ui,
             x + (w - d) / 2.,
@@ -1326,7 +1385,7 @@ impl Stage<'_> {
             if p["reducedMotion"] == true || ui.settings["reducedMotion"] == true {
                 ui.rect(bounds[0], bounds[1], 6., 6., 3., dot);
             } else {
-                progress::live_dot(ui, bounds, move |canvas| {
+                progress::indicator(ui, bounds, move |canvas| {
                     let opacity = 1. - 0.55 * pulse(2.2, [0.42, 0., 0.58, 1.]);
                     canvas.draw_circle((3., 3.), 3., &crate::scene::fill(alpha(dot, opacity)));
                 });
@@ -1395,6 +1454,7 @@ impl Stage<'_> {
         }
         for (label, menu, width) in switches.into_iter().flatten() {
             let bounds = [right, cy - text_h / 2., width, text_h];
+            ui.scene.live_anchors[usize::from(menu == "quality")] = Some(bounds);
             capsule(ui, bounds, alpha(BASE, 0.62), 0.14);
             center(ui, bounds, (label, size, 500, INK));
             ui.hit(right, cy - text_h / 2., width, text_h, more(menu));
@@ -1757,45 +1817,22 @@ struct MiniLayout {
 }
 
 impl MiniLayout {
-    fn new(viewport: f32, touch: bool, dormant: bool) -> Self {
-        let mobile = viewport <= 750.;
-        let compact = viewport <= 420.;
-        let tiny = viewport <= 340.;
-        let pad = if tiny {
-            6.4
-        } else if compact {
-            8.
-        } else {
-            12.
-        };
-        let (cover_w, cover_h) = if tiny {
-            (44., 28.)
-        } else if compact {
-            (48., 30.)
-        } else {
-            (60., 36.)
-        };
+    fn new(viewport: f32, height: f32, touch: bool, dormant: bool) -> Self {
+        let mobile = viewport <= crate::chrome::NARROW;
+        let cover = (height / 2. + 8.).clamp(36., 44.);
         Self {
             border: if mobile { 0. } else { 1. },
-            radius: if mobile { 0. } else { 16. },
-            pad_left: if mobile { pad } else { 10. },
-            pad_right: pad,
-            gap: if tiny {
-                4.
-            } else if compact {
-                5.6
-            } else if mobile {
-                8.
-            } else {
-                14.
-            },
-            cover_w,
-            cover_h,
-            compact,
-            show_next: !compact,
-            show_sleep: viewport > 519. && !dormant,
+            radius: if mobile { height / 2. } else { 24. },
+            pad_left: if mobile { 8. } else { 10. },
+            pad_right: if mobile { 10. } else { 12. },
+            gap: if mobile { 8. } else { 14. },
+            cover_w: if mobile { cover } else { 60. },
+            cover_h: if mobile { cover } else { 36. },
+            compact: mobile,
+            show_next: !mobile,
+            show_sleep: !mobile && !dormant,
             button: if mobile || touch { 44. } else { 36. },
-            button_gap: if compact { 2. } else { 4. },
+            button_gap: if mobile { 0. } else { 4. },
         }
     }
 
@@ -1889,7 +1926,7 @@ pub(crate) fn mini(
     let title = data.title.as_str();
     let cover = data.cover.as_str();
     let dormant = data.dormant;
-    let l = MiniLayout::new(ui.w, data.coarse, dormant);
+    let l = MiniLayout::new(ui.w, h, data.coarse, dormant);
     let palette = ui.p;
     let surface = if palette.dark {
         Color::new(0xff272932)
@@ -1901,21 +1938,15 @@ pub(crate) fn mini(
     // Consume the gaps and the disabled Next target above the page.
     ui.hit(x, y, w, h, Action::None);
 
-    let width = w - l.border * 2.;
+    let width = (w - 2. * l.radius).max(1.);
     let animate = data.animate;
-    let inner_r = (l.radius - l.border).max(0.);
-    let clip =
-        (inner_r > 0.).then(|| RRect::new_rect_xy(Rect::from_wh(width, h - 2.), inner_r, inner_r));
     let mut base = Paint::default();
     base.set_color(palette.line);
     let mut played = Paint::default();
     played.set_color(palette.cta);
-    let rail = [x + l.border, y + 1., width, 2.];
+    let rail = [x + l.radius, y + h - 4., width, 2.];
     let paint_rail = move |canvas: &skia_safe::Canvas, ratio: f32| {
         let canvas = AutoCanvasRestore::guard(canvas, true);
-        if let Some(clip) = clip {
-            canvas.clip_rrect(clip, None, true);
-        }
         canvas.draw_rect(Rect::from_wh(width, 2.), &base);
         let fill = Rect::from_wh(width * ratio, 2.);
         if animate {
@@ -1937,11 +1968,9 @@ pub(crate) fn mini(
     );
     if l.border > 0. {
         ui.border(x, y, w, h, l.radius, palette.strong);
-    } else {
-        ui.rect(x, y, w, 1., 0., palette.strong);
     }
 
-    let cy = y + 1. + (h - 1. - l.border).min(56.) / 2.;
+    let cy = y + h / 2.;
     let main_left = x + l.border + l.pad_left;
     let controls_left = x + w - l.border - l.pad_right - l.controls_width();
     let main_w = (controls_left - l.gap - main_left).max(0.);
@@ -1972,7 +2001,7 @@ pub(crate) fn mini(
     }
     let cover_x = main_left + if l.compact { 2.4 } else { 4. };
     let cover_y = cy - l.cover_h / 2.;
-    let r = if l.compact { 8. } else { 10. };
+    let r = if l.compact { l.cover_h / 2. } else { 12. };
     ui.rect(cover_x, cover_y, l.cover_w, l.cover_h, r, palette.soft);
     if cover.is_empty() {
         ui.icon(
@@ -2054,7 +2083,12 @@ pub(crate) fn mini(
             };
             line(
                 ui,
-                [left + author_w + 4., sub_top, extra_w - 4., sub_h],
+                [
+                    left + author_w + 4.,
+                    sub_top,
+                    (extra_w - 4.).min((meta_w - author_w - 4.).max(0.)),
+                    sub_h,
+                ],
                 &[(&extra, 12., 400, tint)],
                 TextAlign::Left,
             );
@@ -2161,21 +2195,18 @@ mod tests {
 
     #[test]
     fn mini_bar_visibility_and_touch_targets() {
-        let tiny = MiniLayout::new(340., true, false);
-        close(tiny.cover_w, 44.);
-        close(tiny.cover_h, 28.);
-        let small = MiniLayout::new(390., true, false);
-        close(small.controls_width(), 136.);
-        close(390. - small.pad_right - small.controls_width(), 246.);
-        assert!(!small.show_next && !small.show_sleep);
-        assert!(!MiniLayout::new(420., false, false).show_next);
-        assert!(MiniLayout::new(421., false, false).show_next);
-        assert!(!MiniLayout::new(519., false, false).show_sleep);
-        assert!(MiniLayout::new(520., false, false).show_sleep);
-        assert!(!MiniLayout::new(520., false, true).show_sleep);
-        close(MiniLayout::new(750., false, false).button, 44.);
-        close(MiniLayout::new(1138., true, false).button, 44.);
-        let desktop = MiniLayout::new(1280., false, false);
+        for (viewport, h) in [(320., 56.), (390., 72.), (750., 64.)] {
+            let m = MiniLayout::new(viewport, h, true, false);
+            close(m.radius, h / 2.);
+            close(m.cover_w, m.cover_h);
+            close(m.button, 44.);
+            close(m.controls_width(), 132.);
+            assert!(!m.show_next && !m.show_sleep);
+        }
+        let tablet = MiniLayout::new(1138., 64., true, false);
+        assert!(tablet.show_next && tablet.show_sleep);
+        close(tablet.button, 44.);
+        let desktop = MiniLayout::new(1280., 64., false, false);
         close(desktop.controls_width(), 196.);
         close(
             48. + 1184. - desktop.border - desktop.pad_right - desktop.controls_width(),

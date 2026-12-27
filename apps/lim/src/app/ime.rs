@@ -12,7 +12,8 @@ use lim_text_input::{
 impl App {
     pub(super) fn input_connection(&mut self) -> Result<(u64, bool, bool)> {
         let search = self.modal.is_none() && self.screen.route.name == "search";
-        let multiline = matches!(&self.modal,Some(Modal::Input(_, Action::Run("tracks.lyrics",p))) if p["op"]=="paste");
+        let multiline = self.discussion.composer.is_some()
+            || matches!(&self.modal,Some(Modal::Input(_, Action::Run("tracks.lyrics",p))) if p["op"]=="paste");
         let config = ImeConfig {
             action: if search {
                 ImeAction::Search
@@ -56,6 +57,32 @@ impl App {
         if !self.editor.active || self.ime.active_connection() != Some(conn) {
             return Ok(None);
         }
+        // Some IMEs issue deleteSurroundingText(1, 0) even over a
+        // ReplacementSpan. Normalize that exact edit before reconciliation.
+        let mut text = text;
+        let mut selection = selection;
+        let mut fix = false;
+        if self.discussion.composer.is_some() && self.discussion.sending {
+            return Ok(Some(self.editor.document.value().clone()));
+        }
+        let old = &self.editor.text;
+        if self.discussion.composer.is_some()
+            && self.editor.anchor.is_none()
+            && composing[0] < 0
+            && selection[0] == selection[1]
+            && text.len() + 1 == old.len()
+            && let Ok(at) = utf16_to_utf8(&text, selection[1].max(0) as u32)
+            && let Some(end) = at
+                .checked_add(1)
+                .filter(|&v| v <= old.len() && old.is_char_boundary(v))
+            && let Some(start) = self.discussion.emotes.before(old, end)
+            && old.get(..at) == text.get(..at)
+            && old[end..] == text[at..]
+        {
+            text.replace_range(start..at, "");
+            selection = [text[..start].encode_utf16().count() as i32; 2];
+            fix = true;
+        }
         if android_reconcile_editable_for_connection(
             &mut self.ime,
             conn,
@@ -79,7 +106,7 @@ impl App {
             composing: state.composing.map(|r| TextRange::new(r.start, r.end)),
         })?;
         let state = self.editor.document.value();
-        let correction = effects.sync_to_ime.then(|| state.clone());
+        let correction = (fix || effects.sync_to_ime).then(|| state.clone());
         if effects.sync_to_ime {
             self.ime.set_state(
                 conn,
@@ -100,8 +127,21 @@ impl App {
         self.editor.all = pos.base != pos.extent
             && (pos.base == 0 || pos.extent == 0)
             && utf16_to_utf8(&state.text, pos.base.max(pos.extent))? == state.text.len();
+        self.editor.anchor = if self.discussion.composer.is_some() && pos.base != pos.extent {
+            Some(utf16_to_utf8(&state.text, pos.base)?)
+        } else {
+            None
+        };
         let composing = state.composing.is_some();
         if self.editor.text != state.text || self.editor.composing != composing {
+            #[cfg(target_os = "android")]
+            if self.discussion.composer.is_some() {
+                self.discussion.emotes.decorated.retain(|token| {
+                    correction.is_none()
+                        && self.editor.text.matches(token.as_str()).count()
+                            == state.text.matches(token.as_str()).count()
+                });
+            }
             self.editor.text.clone_from(&state.text);
             self.editor.composing = composing;
             self.edited();

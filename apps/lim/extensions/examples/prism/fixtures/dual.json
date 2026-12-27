@@ -1,0 +1,19 @@
+{
+  "api": 1,
+  "id": "dev.miaobili.dual",
+  "name": "中置与侧声道",
+  "author": "MiaoBili Lab",
+  "version": "1.0.0",
+  "description": "将立体声拆为中置与侧声道，验证两个独立输出。人声通道对应中置，伴奏通道对应侧声道。两者相加还原原声，此示例不使用人声模型。",
+  "native": {"abi": 1, "provider": "ports-v1", "preload": []},
+  "schedule": {"mode": "window", "windowUs": 5780000, "overlapUs": 200000},
+  "formats": {
+    "stereo": {"type": "audio.pcm", "sample": "f32le", "channels": 2, "layout": "interleaved", "rates": [44100, 48000]}
+  },
+  "inputs": [{"id": "original", "format": "stereo"}],
+  "outputs": [{"id": "vocal", "format": "stereo"}, {"id": "backing", "format": "stereo"}],
+  "parameters": [
+    {"id": "vocals", "label": "中置音量", "default": 1, "target": "mix"},
+    {"id": "instrumental", "label": "侧声音量", "default": 1, "target": "mix"}
+  ]
+}

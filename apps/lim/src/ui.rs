@@ -65,9 +65,9 @@ impl Palette {
         let c = |a, b| Color::from(if dark { b } else { a });
         Self {
             dark,
-            bg: c(0xfff6f7f9, 0xff0e0f12),
+            bg: c(0xfff0f0e7, 0xff0e0f12),
             surface: c(0xffffffff, 0xff16171c),
-            soft: c(0xffeceef2, 0xff1f2128),
+            soft: c(0xffe9e9e2, 0xff1f2128),
             hover: c(0xffe3e6ec, 0xff242630),
             line: c(0x120f172a, 0x12ffffff),
             strong: c(0x240f172a, 0x21ffffff),
@@ -77,7 +77,7 @@ impl Palette {
             tertiary: c(0xff676d79, 0xff878c99),
             cta: c(0xff181a1f, 0xffedeef0),
             on_cta: c(0xffffffff, 0xff0e0f12),
-            accent: c(0xffe04e78, 0xfffb7299),
+            accent: c(0xff181a1f, 0xffedeef0),
             danger: c(0xffc53932, 0xfff07a74),
             scrim: c(0x6b0f172a, 0xad07080a),
         }
@@ -97,6 +97,8 @@ pub struct Ui<'a> {
     pub route: &'a Route,
     pub settings: &'a Value,
     pub auth: &'a Value,
+    pub following: Option<&'a crate::app::Following>,
+    pub discussion: Option<&'a crate::app::Discussion>,
     pub loading: bool,
     pub pending: bool,
     pub draft: &'a str,
@@ -146,13 +148,14 @@ pub(crate) fn image_visual(
     h: f32,
     radius: f32,
     qr: bool,
+    contain: bool,
 ) -> VisualSpec {
     let bounds = Rect::from_wh(w, h);
     let dst = Reactive::dynamic([slot.into()], move |ctx| {
         Ok(ctx
             .read(slot)?
             .as_ref()
-            .map_or(bounds, |img| crop(w, h, img, qr)))
+            .map_or(bounds, |img| crop(w, h, img, qr || contain)))
     });
     let filter = if qr {
         sk::FilterMode::Nearest
@@ -344,7 +347,23 @@ impl Ui<'_> {
             return;
         }
         if qr || card.is_some() || r * 2. < w.min(h) {
-            self.rect(x, y, w, h, r, if qr { Color::WHITE } else { self.p.soft });
+            let stage = card.is_some()
+                && r == 0.
+                && matches!(self.route.name, "detail" | "live" | "player");
+            self.rect(
+                x,
+                y,
+                w,
+                h,
+                r,
+                if qr {
+                    Color::WHITE
+                } else if stage {
+                    Color::BLACK
+                } else {
+                    self.p.soft
+                },
+            );
         }
         self.bind_image(url, x, y, w, h, r, qr, card)
     }
@@ -368,7 +387,9 @@ impl Ui<'_> {
             return;
         }
         let slot = self.scene.engine.create_slot(None::<sk::Image>);
-        let mut visual = image_visual(slot, w, h, r, qr);
+        let stage =
+            card.is_some() && r == 0. && matches!(self.route.name, "detail" | "live" | "player");
+        let mut visual = image_visual(slot, w, h, r, qr, stage);
         let preview = (matches!(self.window, Some(("page", _, _)))
             && matches!(self.route.name, "home" | "ranking")
             && card.is_some()
@@ -393,7 +414,28 @@ impl Ui<'_> {
         self.img(url, x, y, w, h, r, false, None)
     }
     pub fn cover(&mut self, card: &Card, x: f32, y: f32, w: f32, h: f32, r: f32) {
-        self.img(&card.cover, x, y, w, h, r, false, Some(card.clone()))
+        if w <= 0. || h <= 0. {
+            return;
+        }
+        if !matches!(card.action, Action::Go(_) | Action::Replace(_)) {
+            return self.img(&card.cover, x, y, w, h, r, false, Some(card.clone()));
+        }
+        let slot = self.scene.engine.create_slot(sk::Matrix::new_identity());
+        self.scene.cover_slots.push((self.scene.images.len(), slot));
+        let parent = self.parent;
+        self.parent = self.visual(
+            x,
+            y,
+            w,
+            h,
+            VisualSpec {
+                transform: lim_ui_core::Prop::Slot(slot),
+                hit: HitMode::IgnoreSubtree,
+                ..Default::default()
+            },
+        );
+        self.img(&card.cover, 0., 0., w, h, r, false, Some(card.clone()));
+        self.parent = parent;
     }
     pub fn hit(&mut self, x: f32, y: f32, w: f32, h: f32, action: Action) {
         if w <= 0. || h <= 0. {
@@ -486,7 +528,9 @@ impl Ui<'_> {
         // A nested horizontal rail uses local coordinates for culling, but
         // remount decisions must compare the vertical lane's own offset.
         if !horizontal && let Some(origin) = self.scene.windows.get_mut().get_mut(id) {
-            *origin = (dy, h);
+            // A measured sticky header may restore the destination's own
+            // offset while the list is being built.
+            *origin = (self.offsets.get(id).map_or(dy, |pos| pos[1]), h);
         }
         // Only the main vertical card list can snap. Exclude mixed content,
         // horizontal strips, editor rows and every other scroll surface.
@@ -685,69 +729,58 @@ impl Ui<'_> {
     }
     pub fn search_input(&mut self, x: f32, y: f32, w: f32, h: f32) {
         let p = self.p;
-        if self.editing {
-            self.rect(x - 3., y - 3., w + 6., h + 6., h / 2. + 3., p.soft)
-        }
-        self.rect(x, y + 1., w, h, h / 2., p.line);
-        self.rect(
-            x,
-            y,
-            w,
-            h,
-            h / 2.,
-            if p.dark {
-                if self.editing {
-                    Color::from(0xff272932)
-                } else {
-                    p.soft
-                }
-            } else {
-                p.surface
+        crate::glass::search_plate(self, Rect::from_xywh(x, y, w, h), !p.dark);
+        crate::controls::layer(self, Some(self.scene.search_shift), None, true, |ui| {
+            ui.hit(x, y, w, h, Action::Run("ui.focus", Value::Null));
+        });
+        crate::controls::layer(
+            self,
+            Some(self.scene.search_icon_shift),
+            None,
+            false,
+            |ui| {
+                ui.icon("search", x + 16., y + (h - 20.) / 2., 20., p.ink);
             },
         );
-        self.border(
-            x,
-            y,
-            w,
-            h,
-            h / 2.,
-            if self.editing { p.strong } else { p.line },
-        );
-        self.icon("search", x + 17.8, y + (h - 16.8) / 2., 16.8, p.muted);
-        self.hit(x, y, w, h, Action::Run("ui.focus", Value::Null));
         let clear = !self.draft.is_empty();
-        self.field(
-            x + 46.6,
-            y,
-            w - if clear { 141. } else { 98. },
-            h,
-            "搜索视频、番剧、影视或粘贴链接",
-            if self.w <= 600. { 16. } else { 14.72 },
-        );
+        let submit = clear && self.editing;
+        let trailing = crate::search_ui::trailing(clear, self.editing);
+        crate::controls::layer(self, Some(self.scene.search_text_shift), None, true, |ui| {
+            ui.field(
+                x + 44.,
+                y,
+                (w - 44. - trailing).max(1.),
+                h,
+                "搜索视频、UP 主或粘贴链接",
+                16.,
+            );
+        });
         if clear {
-            self.icon("close", x + w - 76., y + h / 2. - 7.2, 14.4, p.muted);
-            self.hit(x + w - 87., y, 42., h, Action::Run("ui.clear", Value::Null));
+            self.icon(
+                "close",
+                x + w - trailing + 14.,
+                y + h / 2. - 8.,
+                16.,
+                p.muted,
+            );
+            self.hit(
+                x + w - trailing,
+                y,
+                44.,
+                h,
+                Action::Run("ui.clear", Value::Null),
+            );
         }
-        self.rect(
-            x + w - 42.6,
-            y + h / 2. - 18.,
-            36.,
-            36.,
-            18.,
-            if p.dark {
-                Color::from(0xff272932)
-            } else {
-                p.soft
-            },
-        );
-        self.icon("arrow-right", x + w - 33.4, y + h / 2. - 8.8, 17.6, p.ink);
-        self.hit(
-            x + w - 45.,
-            y,
-            45.,
-            h,
-            Action::Run("ui.submit", Value::Null),
-        );
+        if submit {
+            self.icon("arrow-right", x + w - 34., y + h / 2. - 10., 20., p.ink);
+            self.hit(
+                x + w - 44.,
+                y,
+                44.,
+                h,
+                Action::Run("ui.submit", Value::Null),
+            );
+        }
     }
 }
 /// The small CSS shadow appears around many different panel sizes. Retain

@@ -927,6 +927,8 @@ async fn sprint5_settings_last_feed_category_and_mobile_nav_position_persist_and
     // 1. Fresh DB defaults: mobileNavPosition == "auto", lastFeedCategory omitted, all 11 switches intact
     let snap0 = unwrap_result(&envelope_call(&host, "app.getCoreSnapshot", json!({})).await);
     assert_eq!(snap0["settings"]["mobileNavPosition"], "auto");
+    assert_eq!(snap0["settings"]["glassMode"], "auto");
+    assert_eq!(snap0["settings"]["showSearchHistory"], true);
     assert!(snap0["settings"].get("lastFeedCategory").is_none());
     assert_eq!(snap0["settings"]["showHomeCategories"], false);
     assert_eq!(snap0["settings"]["showFollowingNav"], false);
@@ -940,12 +942,15 @@ async fn sprint5_settings_last_feed_category_and_mobile_nav_position_persist_and
             json!({
                 "lastFeedCategory": "music",
                 "mobileNavPosition": "bottom",
+                "glassMode": "blur",
+                "showSearchHistory": false,
             }),
         )
         .await,
     );
     assert_eq!(updated["lastFeedCategory"], "music");
     assert_eq!(updated["mobileNavPosition"], "bottom");
+    assert_eq!(updated["glassMode"], "blur");
 
     // 3. Invalid enum strings or wrong types are silently ignored without overwriting valid values
     let invalid = unwrap_result(
@@ -955,12 +960,16 @@ async fn sprint5_settings_last_feed_category_and_mobile_nav_position_persist_and
             json!({
                 "lastFeedCategory": "nonexistent-tab",
                 "mobileNavPosition": "left",
+                "glassMode": "unsupported",
+                "showSearchDiscovery": true,
             }),
         )
         .await,
     );
     assert_eq!(invalid["lastFeedCategory"], "music");
     assert_eq!(invalid["mobileNavPosition"], "bottom");
+    assert_eq!(invalid["glassMode"], "blur");
+    assert_eq!(invalid["showSearchHistory"], false);
 
     let non_string = unwrap_result(
         &envelope_call(
@@ -988,6 +997,8 @@ async fn sprint5_settings_last_feed_category_and_mobile_nav_position_persist_and
     let snap1 = unwrap_result(&envelope_call(&restarted, "app.getCoreSnapshot", json!({})).await);
     assert_eq!(snap1["settings"]["lastFeedCategory"], "music");
     assert_eq!(snap1["settings"]["mobileNavPosition"], "bottom");
+    assert_eq!(snap1["settings"]["glassMode"], "blur");
+    assert_eq!(snap1["settings"]["showSearchHistory"], false);
 
     // 5. Passing null clears lastFeedCategory and resets mobileNavPosition back to "auto"
     let reset = unwrap_result(
@@ -997,10 +1008,12 @@ async fn sprint5_settings_last_feed_category_and_mobile_nav_position_persist_and
             json!({
                 "lastFeedCategory": null,
                 "mobileNavPosition": null,
+                "glassMode": null,
             }),
         )
         .await,
     );
     assert!(reset.get("lastFeedCategory").is_none());
     assert_eq!(reset["mobileNavPosition"], "auto");
+    assert_eq!(reset["glassMode"], "auto");
 }

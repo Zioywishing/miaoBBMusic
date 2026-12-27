@@ -22,6 +22,18 @@ fn ago(value: &Value) -> String {
     }
 }
 
+pub(super) async fn recent(host: &Host) -> Result<Page> {
+    let mut page = page("我的");
+    let history = call(host, "history.list", json!({})).await?;
+    for item in list(&history["items"]).iter().take(12) {
+        let (label, action) = progress(item);
+        page.blocks
+            .push(row(s(&item["title"]), label, cover(item), action, vec![]));
+    }
+    page.extra = json!({"recent": list(&history["items"]).iter().take(12).collect::<Vec<_>>()});
+    Ok(page)
+}
+
 fn progress(item: &Value) -> (String, Action) {
     let id = video_id(item);
     let business = s(&item["business"]);
@@ -440,7 +452,8 @@ fn message_row(item: &Value) -> Block {
 
 pub(super) async fn messages(host: &Host, params: &Value) -> Result<Page> {
     let mut p = page("消息");
-    if login_required(&mut p, &snapshot(host).await?["auth"]) {
+    let account = snapshot(host).await?;
+    if login_required(&mut p, &account["auth"]) {
         return Ok(p);
     }
     let kind = params["tab"].as_str().unwrap_or("reply");
@@ -456,7 +469,13 @@ pub(super) async fn messages(host: &Host, params: &Value) -> Result<Page> {
             method,
             json!({"cursorId":params["cursorId"],"cursorTime":params["cursorTime"]})
         ),
-        call(host, "messages.unread", json!({})),
+        async {
+            if params["cursorId"].is_null() {
+                call(host, "messages.unread", json!({})).await
+            } else {
+                Ok(Value::Null)
+            }
+        },
     );
     let data = data?;
     let counts = counts.unwrap_or_default();
@@ -496,6 +515,7 @@ pub(super) async fn messages(host: &Host, params: &Value) -> Result<Page> {
     }
     p.extra = data;
     p.extra["unread"] = counts;
+    p.extra["inboxUser"] = account["auth"]["user"]["id"].clone();
     Ok(p)
 }
 

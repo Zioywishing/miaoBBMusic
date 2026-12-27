@@ -353,6 +353,24 @@ pub async fn state(host: &Host, item: &Value) -> Value {
     })
 }
 
+/// Resolve only the matching action. Never propose an add when the host
+/// cannot tell whether the video is already in the account's list.
+pub async fn later_button(host: &Host, item: &Value) -> Button {
+    let state = state(host, item).await;
+    if state["authenticated"] == false {
+        return Button::new("登录后查看稍后再看", Action::Go(Route::root("login")));
+    }
+    if let Some(present) = state["inWatchLater"].as_bool()
+        && let Some(button) = buttons(item, Some(&state)).into_iter().find(|b| {
+            matches!(b.action, Action::Run("watchLater.add" | "watchLater.remove", _))
+        })
+        && button.active == present
+    {
+        return button;
+    }
+    Button::new("稍后再看状态暂不可用", Action::None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,6 +476,7 @@ mod tests {
         assert_eq!(first["aid"], 100001);
         let before = listing(&host, "fixture-user");
         let menu = buttons(&item, Some(&first));
+        assert_eq!(later_button(&host, &item).await, menu[2]);
         for i in [2, 4] {
             let Action::Run(method, payload) = &menu[i].action else {
                 panic!()
@@ -467,6 +486,10 @@ mod tests {
         }
         let next = state(&host, &item).await;
         assert_eq!(next["inWatchLater"], false);
+        assert!(matches!(
+            later_button(&host, &item).await.action,
+            Action::Run("watchLater.add", _)
+        ));
         assert_eq!(next["isAuthorBlocked"], true);
         assert!(Arc::ptr_eq(&before, &listing(&host, "fixture-user")));
         call(&host, "auth.logout", json!({})).await.unwrap();

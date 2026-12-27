@@ -4,6 +4,13 @@
 //! Zero networking, zero horizontal plugin dependencies, and `#![forbid(unsafe_code)]`. Decoded
 //! images are materialized as native `skia_safe::Image` values ready for `lim-ui-core`'s unified
 //! renderer (`DrawOp::Image` + `Slot<Option<sk::Image>>`).
+//!
+//! A shared [DecodedImageCache::default] grows on demand from a 256 MiB
+//! allowance to a 512 MiB ceiling. Neither amount is reserved up front.
+//! Hosts can forward lifecycle and memory signals using
+//! [DecodedImageCache::set_pressure]. Send [ImageCachePressure::Normal]
+//! after recovery to resume growth. For application-specific bounds use
+//! [DecodedImageCache::with_growth] or a fixed [DecodedImageCache::new].
 
 #![forbid(unsafe_code)]
 
@@ -19,7 +26,7 @@ use skia_safe as sk;
 pub use async_decoder::{
     AsyncDecoderConfig, AsyncImageDecoder, DecodeCompletion, DecodeId, DecoderExecutionMode,
 };
-pub use cache::{DecodedImageCache, ImageCacheKey};
+pub use cache::{DecodedImageCache, ImageCacheKey, ImageCachePressure};
 pub use thumbhash::{
     decode_thumbhash, decode_thumbhash_rgba, encode_thumbhash, thumbhash_aspect_ratio,
 };

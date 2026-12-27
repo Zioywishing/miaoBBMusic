@@ -100,9 +100,28 @@ impl ApplicationHandler for Desktop {
             view.sync(&mut self.app);
             view.request_redraw();
         }
-        let minimum = if view.visible() { 1 } else { 100 };
-        let interval = self.app.next_tick().max(Duration::from_millis(minimum));
-        let deadline = now + interval;
+        let work = self.app.next_tick();
+        let deadline = if !view.visible() {
+            now + work.max(Duration::from_millis(100))
+        } else if work.is_zero() {
+            // Softbuffer has no compositor callback. Track the current monitor
+            // and preserve phase across late wakeups, including monitor moves.
+            let mhz = view
+                .window
+                .current_monitor()
+                .and_then(|m| m.refresh_rate_millihertz())
+                .filter(|&hz| hz > 0)
+                .unwrap_or(60_000);
+            let period = Duration::from_secs_f64(1000. / mhz as f64);
+            let due_at = view.next_tick + period;
+            if due_at > now {
+                due_at.min(now + period)
+            } else {
+                now + period
+            }
+        } else {
+            now + work
+        };
         if due || deadline < view.next_tick {
             view.next_tick = deadline;
         }

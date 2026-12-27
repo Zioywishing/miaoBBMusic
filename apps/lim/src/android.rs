@@ -26,6 +26,9 @@ use crate::playback;
 mod android_gpu;
 #[path = "android_documents.rs"]
 pub(crate) mod documents;
+#[cfg(feature = "fixtures")]
+#[path = "android_inspect.rs"]
+mod inspect;
 
 pub async fn new_host(config: HostConfig) -> Result<crate::model::Host> {
     #[cfg(feature = "fixtures")]
@@ -253,6 +256,27 @@ pub extern "system" fn Java_com_miaobili_lim_LimView_nativeCreate(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_miaobili_lim_LimView_nativeImageMemory(
+    env: JNIEnv,
+    _: JClass,
+    pressure: jint,
+) -> jint {
+    use lim_image::ImageCachePressure;
+    entry(env, |_| {
+        with_app(|app| {
+            let pressure = match pressure {
+                0 => ImageCachePressure::Normal,
+                1 => ImageCachePressure::Reduced,
+                2 => ImageCachePressure::Background,
+                3 => ImageCachePressure::Critical,
+                _ => anyhow::bail!("invalid image cache pressure"),
+            };
+            Ok(app.images.set_pressure(pressure) as jint)
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_miaobili_lim_LimView_nativeDestroy(env: JNIEnv, _: JClass) {
     entry(env, |_| {
         // Playback::drop may still need the Java player to close the stream.
@@ -274,6 +298,7 @@ pub extern "system" fn Java_com_miaobili_lim_LimView_nativeResize(
     w: jfloat,
     h: jfloat,
     density: jfloat,
+    ime: jfloat,
     dark: jboolean,
     reduced: jboolean,
     top: jfloat,
@@ -283,6 +308,15 @@ pub extern "system" fn Java_com_miaobili_lim_LimView_nativeResize(
 ) {
     entry(env, |_| {
         with_app(|app| {
+            let resized = app.w != w || app.dpr != density;
+            if app.keyboard.update(ime, h, resized) {
+                app.invalidate();
+            }
+            if app.keyboard.height > 0. {
+                app.discussion.waiting_ime = None;
+            }
+            // The window, dock, outgoing snapshots and video stay in the
+            // same coordinate space. Editors consume the occlusion locally.
             app.resize(w, h, density);
             app.set_safe_area(top, right, bottom, left);
             app.set_dark(dark != 0);
@@ -306,12 +340,16 @@ struct EditorFrame {
     id: u64,
     bounds: [f32; 4],
     top: f32,
+    alpha: f32,
     size: f32,
     ink: i32,
     muted: i32,
     active: bool,
     search: bool,
     multiline: bool,
+    comment: bool,
+    grid: bool,
+    sending: bool,
     hint: &'static str,
 }
 
@@ -320,11 +358,24 @@ fn editor_frame(app: &mut App) -> Result<Option<EditorFrame>> {
         app.close_input_session();
         return Ok(None);
     };
-    let rect = app
+    let mut rect = app
         .scene
         .bounds(node)
         .context("input node is no longer mounted")?;
     let (id, search, multiline) = app.input_connection()?;
+    // Translate the view at the transformed centre. The editable's own size
+    // comes from Taffy, so a spring or opening dialog never reflows the IME.
+    let size_on_page = app.scene.engine.layout(node)?.size;
+    rect = Rect::from_xywh(
+        if search {
+            rect.left
+        } else {
+            rect.center_x() - size_on_page.width * 0.5
+        },
+        rect.center_y() - size_on_page.height * 0.5,
+        size_on_page.width,
+        size_on_page.height,
+    );
     let argb = |c: skia_safe::Color| i32::from_be_bytes([c.a(), c.r(), c.g(), c.b()]);
     Ok(Some(EditorFrame {
         id,
@@ -335,11 +386,19 @@ fn editor_frame(app: &mut App) -> Result<Option<EditorFrame>> {
             0.
         },
         size,
+        alpha: if search && app.previous.is_some() {
+            app.search_flight.as_ref().map_or(1., |f| f.text_alpha())
+        } else {
+            1.
+        },
         ink: argb(ink),
         muted: argb(muted),
         active: app.wants_text(),
         search,
         multiline,
+        comment: app.discussion.composer.is_some(),
+        grid: app.discussion.grid,
+        sending: app.discussion.sending,
         hint,
     }))
 }
@@ -351,10 +410,18 @@ pub extern "system" fn Java_com_miaobili_lim_LimView_nativeFrame(
     bitmap: JObject,
     new_target: jboolean,
     tracing: jboolean,
+    late_ns: jlong,
 ) -> jlong {
     entry(env, |env| {
+        let now = Instant::now();
+        let vsync = now
+            .checked_sub(std::time::Duration::from_nanos(late_ns.max(0) as u64))
+            .unwrap_or(now);
+        let _frame = crate::motion::Frame::at(vsync);
         let mut presentation = None;
         let mut editor = None;
+        let mut spans = Vec::new();
+        let mut caret = 0i32;
         #[cfg(feature = "profiling")]
         let recording = (tracing != 0)
             .then(lim_ui_core::profile::Recording::start)
@@ -400,6 +467,38 @@ pub extern "system" fn Java_com_miaobili_lim_LimView_nativeFrame(
                 }
                 let previous = old.and_then(|(_, f)| f);
                 let rescale = old.is_some_and(|(w, _)| w.density != window.density);
+                let created = field.map(|f| f.id) != previous.map(|f| f.id);
+                if field.is_some_and(|f| f.comment) {
+                    if created || rescale {
+                        app.discussion.emotes.decorated.clear();
+                    }
+                    for (token, item) in &app.discussion.emotes.used {
+                        if app.discussion.emotes.decorated.contains(token)
+                            || !app.editor.text.contains(token)
+                        {
+                            continue;
+                        }
+                        let Some(url) = item["url"].as_str() else {
+                            continue;
+                        };
+                        if let Some(image) = app.images.request(url, false)
+                            && let Some(data) =
+                                image.encode(None, skia_safe::EncodedImageFormat::PNG, 100)
+                        {
+                            spans.push((token.clone(), data));
+                            app.discussion.emotes.decorated.insert(token.clone());
+                        }
+                    }
+                    if created {
+                        caret = app
+                            .editor
+                            .text
+                            .get(..app.editor.cursor)
+                            .unwrap_or(&app.editor.text)
+                            .encode_utf16()
+                            .count() as i32;
+                    }
+                }
                 if previous != field || (rescale && field.is_some()) {
                     // A new session is the only reason to seed the Editable.
                     // Never write an echo over selection or composing spans.
@@ -412,19 +511,7 @@ pub extern "system" fn Java_com_miaobili_lim_LimView_nativeFrame(
                     editor = Some((field.unwrap_or_default(), input));
                 }
             }
-            // Follow each display vsync during short GPU transitions and flings.
-            // A fixed 16 ms deadline would skip alternate frames at 120 Hz.
-            let delay = if bitmap.is_null()
-                && (app.media.transition.is_some()
-                    || app.previous.is_some()
-                    || app.popup.active()
-                    || app.overlays.active()
-                    || app.scene.lanes.values().any(|l| l.state.is_animating()))
-            {
-                1
-            } else {
-                app.next_tick().as_millis().clamp(1, i32::MAX as u128) as jlong
-            };
+            let delay = app.next_tick().as_millis().min(i32::MAX as u128) as jlong;
             Ok((
                 delay,
                 painted,
@@ -464,7 +551,7 @@ pub extern "system" fn Java_com_miaobili_lim_LimView_nativeFrame(
             env.call_method(
                 &view,
                 "positionEditor",
-                "(JLjava/lang/String;Ljava/lang/String;FFFFFFIIZZZ)V",
+                "(JLjava/lang/String;Ljava/lang/String;FFFFFFFIIZZZZZZI)V",
                 &[
                     (f.id as jlong).into(),
                     JValue::Object(&input),
@@ -475,12 +562,27 @@ pub extern "system" fn Java_com_miaobili_lim_LimView_nativeFrame(
                     h.into(),
                     f.size.into(),
                     f.top.into(),
+                    f.alpha.into(),
                     f.ink.into(),
                     f.muted.into(),
                     f.active.into(),
                     f.search.into(),
                     f.multiline.into(),
+                    f.comment.into(),
+                    f.grid.into(),
+                    f.sending.into(),
+                    caret.into(),
                 ],
+            )?;
+        }
+        for (token, png) in spans {
+            let text = env.auto_local(env.new_string(token)?);
+            let data = env.auto_local(env.byte_array_from_slice(png.as_bytes())?);
+            env.call_method(
+                &view,
+                "decorateComment",
+                "(Ljava/lang/String;[B)V",
+                &[JValue::Object(&text), JValue::Object(&data)],
             )?;
         }
         // Avoid synchronous service startup and artwork scaling during the
@@ -894,7 +996,13 @@ pub extern "system" fn Java_com_miaobili_lim_LimView_nativeEditorFocus(
     entry(env, |_| {
         with_app(|app| {
             if app.ime.active_connection() == Some(lim_input::ImeConnectionId(id as u64)) {
-                if focus != 0 {
+                if app.discussion.composer.is_some() {
+                    if focus != 0 && app.discussion.grid {
+                        app.show_grid(false);
+                    } else if focus == 0 && !app.discussion.grid && !app.discussion.sending {
+                        app.close_comment(true);
+                    }
+                } else if focus != 0 {
                     app.focus_search()
                 } else if app.wants_text() {
                     app.blur()

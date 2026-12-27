@@ -1,0 +1,10 @@
+{
+  "api": 1,
+  "id": "dev.miaobili.cuenotes",
+  "name": "练习标注",
+  "author": "MiaoBili",
+  "version": "1.0.0",
+  "description": "在当前视频生成练习标注，支持取消、保存 VTT 和从文本文件导入一句临时字幕。",
+  "main": "main.js",
+  "parameters": [{ "id": "height", "label": "字幕高度", "default": 0.8 }]
+}

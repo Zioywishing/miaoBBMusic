@@ -46,10 +46,22 @@ pub struct Target {
     pub slider: Option<Slider>,
 }
 pub struct Scene {
+    pub tab_line: crate::tabs::RouteLine,
+    pub reduced: bool,
+    pub glass_notice: Option<&'static str>,
+    pub glass_warned: bool,
+    pub watch: crate::watch::Rail,
     pub clock: crate::controls::TransportClock,
     pub occluded: Slot<f32>,
+    pub glass: crate::glass::Materials,
     pub bottom_shift: Slot<sk::Matrix>,
-    pub nav_fade: [Slot<f32>; 2],
+    pub search_plate: crate::glass::SearchPlate,
+    pub search_shift: Slot<sk::Matrix>,
+    pub search_icon_shift: Slot<sk::Matrix>,
+    pub search_text_shift: Slot<sk::Matrix>,
+    pub search_body_shift: Slot<sk::Matrix>,
+    pub search_rect: Option<Rect>,
+    pub mini_shift: Slot<sk::Matrix>,
     pub tile_captions: lim_text::LayoutCache<(bool, Option<usize>, bool, Color, Color)>,
     pub tile_labels: lim_text::LayoutCache<sk::textlayout::TextStyle>,
     pub library_text: lim_text::LayoutCache<crate::library_ui::LibraryStyle>,
@@ -65,11 +77,16 @@ pub struct Scene {
     pub layers: Vec<NodeId>,
     pub actions: HashMap<NodeId, Action>,
     pub order: Vec<NodeId>,
+    // Line / quality triggers, in window coordinates. Avoid forcing a spatial
+    // snapshot between building the controls and attaching the popup.
+    pub live_anchors: [Option<[f32; 4]>; 2],
     pub sliders: HashMap<NodeId, Slider>,
     pub windows: std::cell::RefCell<HashMap<&'static str, (f32, f32)>>,
     pub momentum: HashMap<&'static str, ScrollState>,
     pub lanes: HashMap<&'static str, Lane>,
     pub images: Vec<ImageRef>,
+    pub cover_slots: Vec<(usize, Slot<sk::Matrix>)>,
+    active_cover: Option<(Slot<sk::Matrix>, f32)>,
     previews: crate::thumbs::Cache,
     pub fonts: sk::textlayout::FontCollection,
     pub error: Option<anyhow::Error>,
@@ -129,14 +146,26 @@ impl Scene {
         let mut fonts = sk::textlayout::FontCollection::new();
         fonts.set_default_font_manager(sk::FontMgr::new(), None);
         Ok(Self {
+            tab_line: crate::tabs::RouteLine::new(&mut engine),
+            reduced: false,
+            glass_notice: None,
+            glass_warned: false,
+            watch: crate::watch::Rail::new(&mut engine),
             clock: Default::default(),
             tile_captions: lim_text::LayoutCache::new(96, 512),
             tile_labels: lim_text::LayoutCache::new(144, 160),
             library_text: lim_text::LayoutCache::new(160, 512),
             settings_text: lim_text::LayoutCache::new(192, 512),
             occluded: engine.create_slot(0.),
+            glass: Default::default(),
             bottom_shift: engine.create_slot(sk::Matrix::new_identity()),
-            nav_fade: [engine.create_slot(0.), engine.create_slot(1.)],
+            search_plate: crate::glass::SearchPlate::new(&mut engine),
+            search_shift: engine.create_slot(sk::Matrix::new_identity()),
+            search_icon_shift: engine.create_slot(sk::Matrix::new_identity()),
+            search_text_shift: engine.create_slot(sk::Matrix::new_identity()),
+            search_body_shift: engine.create_slot(sk::Matrix::new_identity()),
+            search_rect: None,
+            mini_shift: engine.create_slot(sk::Matrix::new_identity()),
             router: Default::default(),
             #[cfg(target_os = "android")]
             field: None,
@@ -148,7 +177,10 @@ impl Scene {
             fonts,
             layers: vec![],
             images: vec![],
+            cover_slots: vec![],
+            active_cover: None,
             order: vec![],
+            live_anchors: [None; 2],
             actions: HashMap::new(),
             lanes: HashMap::new(),
             windows: Default::default(),
@@ -194,10 +226,13 @@ impl Scene {
         node
     }
     pub fn offsets(&self) -> Offsets {
-        self.lanes
+        let mut out = self
+            .lanes
             .iter()
             .map(|(&k, l)| (k, l.state.offset()))
-            .collect()
+            .collect();
+        self.watch.save(&mut out);
+        out
     }
     pub fn clear_text(&self) {
         self.tile_labels.clear();
@@ -208,6 +243,10 @@ impl Scene {
     pub fn clear(&mut self) -> Result<()> {
         let _scope = lim_ui_core::profile::scope("Clear");
         self.clock.clear();
+        self.tab_line.remount();
+        self.watch.clear();
+        self.glass.reset();
+        self.search_rect = None;
         self.router.on_nodes_removed(&self.layers);
         #[cfg(target_os = "android")]
         {
@@ -215,6 +254,10 @@ impl Scene {
         }
         for id in self.layers.drain(..) {
             self.engine.remove_node(id)?;
+        }
+        self.active_cover = None;
+        for (_, slot) in self.cover_slots.drain(..) {
+            self.engine.destroy_slot(slot)?;
         }
         for i in self.images.drain(..) {
             self.engine.destroy_slot(i.slot)?;
@@ -228,8 +271,48 @@ impl Scene {
         self.windows.get_mut().clear();
         self.actions.clear();
         self.order.clear();
+        self.live_anchors.fill(None);
         self.sliders.clear();
         Ok(())
+    }
+    // Only the cover scales. The original target and the route anchor stay fixed.
+    pub fn feedback(&mut self, action: Option<&Action>, scale: f32) -> Result<()> {
+        let selected = action.and_then(|action| {
+            self.cover_slots.iter().find_map(|&(i, slot)| {
+                let v = &self.images[i];
+                (v.card.as_ref().is_some_and(|c| &c.action == action)).then_some((slot, v.w, v.h))
+            })
+        });
+        if let Some((old, s)) = self.active_cover.take() {
+            if selected.is_some_and(|(slot, _, _)| slot == old) && s == scale {
+                self.active_cover = Some((old, s));
+                return Ok(());
+            }
+            self.engine.set_slot(old, sk::Matrix::new_identity())?;
+        }
+        if let Some((slot, w, h)) = selected {
+            let mut m = sk::Matrix::new_identity();
+            m.set_scale_translate(
+                (scale, scale),
+                ((1. - scale) * w * 0.5, (1. - scale) * h * 0.5),
+            );
+            self.engine.set_slot(slot, m)?;
+            self.active_cover = Some((slot, scale));
+        }
+        Ok(())
+    }
+    /// Floating controls must not be baked into either endpoint of a cover flight.
+    pub fn render_page(&mut self, canvas: &sk::Canvas, bg: Color) -> Result<()> {
+        let saved = *self.engine.get_slot(self.bottom_shift)?;
+        let mini = *self.engine.get_slot(self.mini_shift)?;
+        let hidden = sk::Matrix::translate((-32768., 0.));
+        self.engine.set_slot(self.bottom_shift, hidden)?;
+        self.engine.set_slot(self.mini_shift, hidden)?;
+        self.feedback(None, 1.)?;
+        let result = self.render(canvas, bg);
+        self.engine.set_slot(self.bottom_shift, saved)?;
+        self.engine.set_slot(self.mini_shift, mini)?;
+        result
     }
     pub fn render(&mut self, canvas: &sk::Canvas, bg: Color) -> Result<()> {
         let _scope = lim_ui_core::profile::scope("Scene");
@@ -334,18 +417,32 @@ impl Scene {
         if self.images.iter().all(|i| i.bound) {
             return Ok(false);
         }
-        let view = Rect::from_xywh(0., -h * 0.6, w, h * 2.2);
+        let viewport = Rect::from_wh(w, h);
+        let preload = Rect::from_xywh(0., -h * 0.6, w, h * 2.2);
         let snapshot = self.engine.spatial_snapshot(VP)?;
         let mut ready = Vec::new();
+        let mut next = Vec::new();
         for (idx, i) in self.images.iter().enumerate() {
             if i.bound || i.url.is_empty() {
                 continue;
             }
-            let visible = snapshot
-                .map_rect(Some(i.node), None, Rect::from_wh(i.w, i.h))
-                .is_ok_and(|r| view.intersects(r));
-            if visible && let Some(img) = images.request(&i.url, i.qr) {
-                ready.push((idx, img))
+            let Ok(rect) = snapshot.map_rect(Some(i.node), None, Rect::from_wh(i.w, i.h)) else {
+                continue;
+            };
+            // Give onscreen covers the available fetches before offscreen
+            // rows. Map each node once, retaining the same preload distance.
+            if viewport.intersects(rect) {
+                if let Some(img) = images.request(&i.url, i.qr) {
+                    ready.push((idx, img));
+                }
+            } else if preload.intersects(rect) {
+                next.push(idx);
+            }
+        }
+        for idx in next {
+            let i = &self.images[idx];
+            if let Some(img) = images.request(&i.url, i.qr) {
+                ready.push((idx, img));
             }
         }
         let changed = !ready.is_empty();

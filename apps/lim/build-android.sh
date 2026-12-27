@@ -75,11 +75,16 @@ if ! "$toolchain/bin/llvm-nm" -D --defined-only "$native" | grep -F ' Java_com_m
     exit 1
 fi
 install -Dm755 "$native" "$build/generated/jniLibs/$variant/$abi/$library"
+"$root/extensions/mbx/stage-host.sh" "$variant"
 "$gradle" --max-workers=2 -p "$root/android" ":app:assemble${variant^}"
 
 apk="$build/outputs/apk/$variant/app-$variant.apk"
 if [[ "$variant" == release ]]; then apk="${apk%.apk}-unsigned.apk"; fi
 unzip -Z1 "$apk" | grep -Fx "lib/$abi/$library" >/dev/null
+unzip -Z1 "$apk" | grep -Fx "lib/$abi/libmbxrunner.so" >/dev/null
+if [[ "${LIM_MBX_EMPTY:-0}" != 1 ]]; then
+    unzip -Z1 "$apk" | grep -Fx 'assets/builtin.mbx' >/dev/null
+fi
 if [[ "$variant" == fixtures ]]; then
     unzip -Z1 "$apk" | grep -Fx 'assets/fixture-media.mp4' >/dev/null
 elif unzip -Z1 "$apk" | grep -Fx 'assets/fixture-media.mp4' >/dev/null; then

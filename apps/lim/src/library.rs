@@ -17,6 +17,7 @@ pub async fn load(host: &Host, route: &Route) -> Result<Page> {
     let params = &route.params;
     match route.name {
         "favorites" => favorites::load(host, params).await,
+        "me" => activity::recent(host).await,
         "history" => activity::history(host, params).await,
         "later" => activity::later(host, params).await,
         "messages" => activity::messages(host, params).await,

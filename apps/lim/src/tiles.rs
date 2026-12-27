@@ -15,7 +15,7 @@ use skia_safe::{
 };
 use std::{borrow::Cow, cell::RefCell, rc::Rc};
 
-const MOBILE: f32 = 600.0;
+const MOBILE: f32 = crate::chrome::NARROW;
 const META_GAP: f32 = layout_px(5.6);
 const CAPTION_GAP: f32 = 4.0;
 const COVER_RATIO: f32 = 9.0 / 16.0;
@@ -65,32 +65,26 @@ struct Grid {
 
 impl Grid {
     fn new(route: &str, viewport: f32, width: f32) -> Self {
-        let (minimum, column_gap, row_gap) = match route {
-            "ranking" | "space" | "collection" => (244.0, 18.0, 24.0),
-            "search" | "live" => (248.0, 18.0, 24.0),
-            "history" => (216.0, 20.0, 28.0),
-            _ => (216.0, 16.0, 21.6),
+        let column_gap = if viewport <= MOBILE { 12. } else { 16. };
+        let max_cols = if viewport <= MOBILE {
+            2
+        } else if viewport < 1280. {
+            4
+        } else {
+            5
         };
-        if viewport <= MOBILE {
-            return Self {
-                columns: 1,
-                cell: width,
-                column_gap: 0.0,
-                row_gap: if route == "history" {
-                    layout_px(18.4)
-                } else {
-                    16.0
-                },
-            };
-        }
-        let columns = ((width + column_gap) / (minimum + column_gap))
-            .floor()
-            .max(1.0);
+        let columns = if viewport <= MOBILE && width >= 268. {
+            2
+        } else {
+            (((width + column_gap) / (if route == "history" { 210. } else { 196. } + column_gap))
+                .floor() as usize)
+                .clamp(1, max_cols)
+        };
         Self {
-            columns: columns as usize,
-            cell: (width - (columns - 1.0) * column_gap) / columns,
+            columns,
+            cell: (width - column_gap * (columns - 1) as f32) / columns as f32,
             column_gap,
-            row_gap: layout_px(row_gap),
+            row_gap: if viewport <= MOBILE { 20. } else { 24. },
         }
     }
 
@@ -114,29 +108,13 @@ struct TileBox {
 
 impl TileBox {
     fn new(viewport: f32, x: f32, y: f32, w: f32, skeleton: bool) -> Self {
-        let mobile = viewport <= MOBILE;
-        // Both skeleton styles keep the 7.5rem column even at <=360px.
-        let (cover_w, gap) = if !mobile {
-            (w, 0.0)
-        } else if viewport <= 360.0 && !skeleton {
-            (104.0_f32.min(w), 10.0)
-        } else {
-            (120.0_f32.min(w), 12.0)
-        };
-        let cover = Rect::from_xywh(x, y, cover_w, layout_px(cover_w * COVER_RATIO));
-        let caption_x = if mobile { cover.right + gap } else { x };
-        let caption_y = if !mobile {
-            cover.bottom + 10.0
-        } else if skeleton {
-            y
-        } else {
-            y + layout_px(0.8)
-        };
+        let _ = (viewport, skeleton);
+        let cover = Rect::from_xywh(x, y, w, layout_px(w * COVER_RATIO));
         Self {
             cover,
-            caption_x,
-            caption_y,
-            caption_w: (x + w - caption_x).max(0.0),
+            caption_x: x,
+            caption_y: cover.bottom + 8.,
+            caption_w: w,
         }
     }
 
@@ -449,7 +427,7 @@ impl<'a> Wrapped<'a> {
 }
 
 fn draw_cover(ui: &mut Ui<'_>, card: &Card, item: &Value, cover: Rect) {
-    let radius = if ui.w <= MOBILE { 8.0 } else { 12.0 };
+    let radius = 16.;
     let (x, y, w, h) = (cover.left, cover.top, cover.width(), cover.height());
     ui.cover(card, x, y, w, h, radius);
     let progress = item["progressPercent"]
@@ -572,7 +550,7 @@ impl<'a> Caption<'a> {
         if w <= 0.0 || height <= 0.0 {
             return;
         }
-        let size = if ui.w <= MOBILE { 12.0 } else { 13.0 };
+        let size = if ui.w <= MOBILE { 11.5 } else { 13.0 };
         let date = self
             .published
             .map(|d| d.with_timezone(&Local).format("%Y-%m-%d").to_string());
@@ -582,7 +560,8 @@ impl<'a> Caption<'a> {
         let stats = [plays.as_deref().unwrap_or(""), self.meta]
             .map(|text| (!text.is_empty()).then(|| Label::new(ui, text, &stat_style)));
         let mut dot = Label::new(ui, "·", &text_style(size, 1.4, 400, ui.p.tertiary));
-        let separator = dot.width + 2.0 * META_GAP;
+        let meta_gap = if ui.w <= MOBILE { 3. } else { META_GAP };
+        let separator = dot.width + 2.0 * meta_gap;
         let mut cursor = x;
         // Only the author flex item shrinks. Keep stats and separators at
         // intrinsic width even when a long author has to be ellipsized.
@@ -614,7 +593,7 @@ impl<'a> Caption<'a> {
         }
         for mut stat in stats.into_iter().flatten() {
             if cursor > x {
-                dot.draw(ui, cursor + META_GAP + dx, y + dy, dot.width, height);
+                dot.draw(ui, cursor + meta_gap + dx, y + dy, dot.width, height);
                 cursor += separator;
             }
             stat.draw(ui, cursor + dx, y + dy, rect.right - cursor, height);
@@ -679,7 +658,7 @@ impl<'a> Tile<'a> {
         let (x, y, w) = (bounds.caption_x, bounds.caption_y, bounds.caption_w);
         let menu = (w > 0.0 && !string(&params["videoId"]).is_empty())
             .then(|| bounds.menu(large_controls(ui)));
-        let title_w = menu.map_or(w, |anchor| (anchor.left - CAPTION_GAP - x).max(0.0));
+        let title_w = w;
         let title = Wrapped::new(
             ui,
             index,
@@ -696,7 +675,13 @@ impl<'a> Tile<'a> {
         let caption = Caption::from_card(ui.route, card, item);
         let meta_h = if w > 0.0 { caption.height(ui.w) } else { 0.0 };
         let meta_y = y + head + if meta_h > 0.0 { CAPTION_GAP } else { 0.0 };
-        let meta = Rect::from_xywh(x, meta_y, w, meta_h);
+        let meta = Rect::from_xywh(
+            x,
+            meta_y,
+            (w - if menu.is_some() { 30. } else { 0. }).max(1.),
+            meta_h,
+        );
+        let menu = menu.map(|_| Rect::from_xywh(x + w - 34., meta_y + meta_h / 2. - 22., 44., 44.));
         let note = string(&item["editorialNote"]);
         let note = (w > 0.0 && rank.is_some() && !note.is_empty()).then(|| {
             let top = meta.bottom + CAPTION_GAP + layout_px(2.4);
@@ -868,7 +853,7 @@ fn placeholders(ui: &mut Ui<'_>, x: f32, y: f32, layout: Grid) -> f32 {
             top,
             cover.width(),
             cover.height(),
-            12.0,
+            16.0,
             ui.p.soft,
         );
         ui.rect(cx, cy, cw, line, 6.0, ui.p.soft);
@@ -1031,6 +1016,10 @@ fn tab_strip(ui: &mut Ui<'_>, buttons: &[Button], bounds: Rect, ranked: bool) {
             let mut label =
                 Label::new(ui, &button.label, &text_style(size, leading, weight, color));
             let bw = label.width + 2.0 * padding;
+            let cell = crate::tabs::TabItem::new(
+                Rect::from_xywh(content, inset, bw, tab_h),
+                button.active,
+            );
             let radius = tab_h * 0.5;
             if button.active {
                 selected_end = content + bw;
@@ -1042,15 +1031,10 @@ fn tab_strip(ui: &mut Ui<'_>, buttons: &[Button], bounds: Rect, ranked: bool) {
                 if !ranked && !ui.p.dark {
                     shadow(ui, Rect::from_xywh(content, inset, bw, tab_h), radius);
                 }
-                ui.rect(content, inset, bw, tab_h, radius, bg);
-                if !ranked || ui.p.dark {
-                    ui.border(content, inset, bw, tab_h, radius, ui.p.line);
-                }
+                cell.pill(ui, bg, (!ranked || ui.p.dark).then_some(ui.p.line));
             }
             label.draw(ui, content + padding, inset, label.width, tab_h);
-            if !button.active {
-                ui.hit(content, inset, bw, tab_h, button.action.clone());
-            }
+            cell.hit(ui, || button.action.clone());
             content += bw;
         }
         // Initialize a restored category just inside the fade. A subsequent
@@ -1344,7 +1328,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn desktop_tracks_and_row_pitch_match_chromium() {
+    fn desktop_tracks_and_row_pitch_keep_even_intervals() {
         // 1280 x 800, 47px side insets. A partial final row keeps five tracks.
         let home = Grid::new("home", 1280.0, 1186.0);
         assert_eq!(home.columns, 5);
@@ -1354,54 +1338,43 @@ mod tests {
         let tile = TileBox::new(1280.0, x, 81.0, w, false);
         assert_eq!(tile.cover.left, 1008.59375);
         assert_eq!(tile.cover.height(), 126.21875);
-        assert_eq!(tile.caption_y, 217.21875);
+        assert_eq!(tile.caption_y, 215.21875);
         let next = tile.caption_y + 26.0 + CAPTION_GAP + layout_px(13.0 * 1.4) + home.row_gap;
-        assert_eq!(next, 287.0);
-        assert_eq!(
-            Grid::new("ranking", 1280.0, 1186.0).column(47.0, 1),
-            (348.0, 283.0)
-        );
-        assert_eq!(Grid::new("ranking", 800.0, 506.0).columns, 2);
-        assert_eq!(Grid::new("search", 800.0, 506.0).columns, 1);
-        assert_eq!(Grid::new("search", 800.0, 514.0).columns, 2);
-        assert_eq!(Grid::new("home", 600.0, 570.0).columns, 1);
-        assert_eq!(Grid::new("home", 601.0, 570.0).columns, 2);
+        assert_eq!(next, 287.40625);
+        for route in ["search", "home", "ranking"] {
+            assert_eq!(Grid::new(route, 800., 506.).columns, 2);
+            assert_eq!(Grid::new(route, 390., 358.).columns, 2);
+            assert_eq!(Grid::new(route, 300., 267.).columns, 1);
+        }
     }
-
     #[test]
-    fn mobile_caption_and_expanded_hit_area_use_the_parent_origin() {
-        let tile = TileBox::new(390.0, 14.0, 63.0, 362.0, false);
-        assert_eq!(tile.cover, Rect::from_xywh(14.0, 63.0, 120.0, 67.5));
-        assert_eq!(tile.caption_x, 146.0);
-        assert_eq!(tile.caption_w, 230.0);
-        assert_eq!(
-            tile.menu(true),
-            Rect::from_xywh(340.0, 53.796875, 44.0, 44.0)
-        );
-        let small = TileBox::new(360.0, 14.0, 10.0, 332.0, false);
-        assert_eq!(small.cover.height(), 58.5);
-        assert_eq!(small.caption_x, 128.0);
-        let placeholder = TileBox::new(360.0, 14.0, 10.0, 332.0, true);
-        assert_eq!(placeholder.cover.height(), 67.5);
-        assert_eq!(placeholder.caption_x, 146.0);
-        assert_eq!(placeholder.caption_y, 10.0);
+    fn phone_skeleton_and_loaded_cover_align_in_two_columns() {
+        let grid = Grid::new("home", 390., 358.);
+        assert_eq!(grid.column(16., 1), (201., 173.));
+        for skeleton in [true, false] {
+            let tile = TileBox::new(390., 16., 16., 173., skeleton);
+            assert_eq!(tile.cover, Rect::from_xywh(16., 16., 173., 97.3125));
+            assert_eq!(tile.caption_x, 16.);
+            assert_eq!(tile.caption_y, 121.3125);
+            assert_eq!(tile.menu(true), Rect::from_xywh(153., 111.3125, 44., 44.));
+        }
     }
 
     #[test]
     fn tablet_menu_geometry_and_text_origin_follow_distinct_rules() {
         let tile = TileBox::new(1138.0, 32.0, 73.0, 256.5, false);
         let large = tile.menu(true);
-        assert_eq!(large, Rect::from_xywh(252.5, 217.28125, 44.0, 44.0));
+        assert_eq!(large, Rect::from_xywh(252.5, 215.28125, 44.0, 44.0));
         assert_eq!(menu_hit(large), large);
         let fine = tile.menu(false);
-        assert_eq!(fine, Rect::from_xywh(262.5, 223.28125, 30.0, 30.0));
+        assert_eq!(fine, Rect::from_xywh(262.5, 221.28125, 30.0, 30.0));
         assert_eq!(
             menu_hit(fine),
-            Rect::from_xywh(257.5, 218.28125, 40.0, 40.0)
+            Rect::from_xywh(257.5, 216.28125, 40.0, 40.0)
         );
         let next = TileBox::new(1138.0, 304.5, 182.1875, 255.0, false);
         assert_eq!(text_offset(next.cover), (0.5, -0.1875));
-        assert_eq!(next.caption_y, 335.625);
+        assert_eq!(next.caption_y, 333.625);
     }
 
     #[test]

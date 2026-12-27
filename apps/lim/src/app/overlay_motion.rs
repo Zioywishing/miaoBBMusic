@@ -85,25 +85,35 @@ impl Fade {
     }
 }
 
+fn pause_scale(t: f32) -> f32 {
+    // A short ease-out back curve; the exit reads the same curve backwards.
+    let u = t - 1.;
+    1. + 0.74 * (2.65 * u * u * u + 1.65 * u * u)
+}
+
 fn stage_matrix(base: Option<[f32; 4]>, moving: Option<[f32; 4]>) -> Matrix {
-    let mut matrix = Matrix::new_identity();
-    let (Some([x, y, w, h]), Some([left, top, width, height])) = (base, moving) else {
-        return matrix;
+    let (Some(from), Some(to)) = (base, moving) else {
+        return Matrix::new_identity();
     };
-    if w > 0. && h > 0. && width > 0. && height > 0. {
-        let (sx, sy) = (width / w, height / h);
-        let (dx, dy) = (left - x * sx, top - y * sy);
-        if sx > 0. && sy > 0. && [sx, sy, dx, dy].into_iter().all(f32::is_finite) {
-            matrix.set_scale_translate((sx, sy), (dx, dy));
-        }
+    if from.into_iter().chain(to).any(|v| !v.is_finite())
+        || [from[2], from[3], to[2], to[3]]
+            .into_iter()
+            .any(|v| v <= 0.)
+    {
+        return Matrix::new_identity();
     }
-    matrix
+    let rect = |[x, y, w, h]: [f32; 4]| skia_safe::Rect::from_xywh(x, y, w, h);
+    crate::motion::transform(rect(to), rect(from), 0.)
 }
 
 pub(super) struct OverlayMotion {
     stage: Option<[f32; 4]>,
     stage_matrix: Slot<Matrix>,
     bars: Fade,
+    pause: Fade,
+    pause_matrix: Slot<Matrix>,
+    pause_alpha: Slot<f32>,
+    pub(super) pause_plate: crate::glass::PausePlate,
     bars_before_sync: Fade,
     bars_alpha: Slot<f32>,
     mini: Fade,
@@ -121,6 +131,10 @@ impl OverlayMotion {
             stage: None,
             stage_matrix: engine.create_slot(Matrix::new_identity()),
             bars: Fade::default(),
+            pause: Fade::default(),
+            pause_matrix: engine.create_slot(Matrix::new_identity()),
+            pause_alpha: engine.create_slot(1.),
+            pause_plate: crate::glass::PausePlate::new(engine),
             bars_before_sync: Fade::default(),
             bars_alpha: engine.create_slot(0f32),
             mini: Fade::default(),
@@ -134,7 +148,7 @@ impl OverlayMotion {
     }
 
     pub(super) fn sync(&mut self, controls: bool, mini: bool, reduced: bool) {
-        let now = Instant::now();
+        let now = crate::motion::now();
         self.stage = None;
         self.reduced = reduced;
         self.bars_before_sync = self.bars;
@@ -151,15 +165,33 @@ impl OverlayMotion {
         }
     }
 
+    pub(super) fn clear_pause(&mut self) {
+        self.pause = Fade::default();
+        self.pause_plate.clear();
+    }
+
+    #[cfg(target_os = "android")]
+    pub(super) fn refresh_pause(&mut self, engine: &mut UiEngine) -> bool {
+        let first = self.pause_plate.waiting();
+        let changed = self.pause_plate.refresh(engine);
+        if first && changed && self.pause.shown && !self.reduced {
+            self.pause.start = Some(crate::motion::now());
+        }
+        changed
+    }
     pub(super) fn active(&self) -> bool {
-        self.bars.start.is_some() || self.mini.start.is_some() || self.drag.release.is_some()
+        self.pause_plate.waiting()
+            || self.pause.start.is_some()
+            || self.bars.start.is_some()
+            || self.mini.start.is_some()
+            || self.drag.release.is_some()
     }
 
     /// Input already applied the pointer multiplier. A held drag only
     /// repaints on pointer events, the return trip owns its own clock.
     pub(super) fn mini_drag(&mut self, dx: f32) {
         if !self.reduced && self.mini.shown {
-            self.drag.set(dx, Instant::now());
+            self.drag.set(dx, crate::motion::now());
         }
     }
 
@@ -168,10 +200,20 @@ impl OverlayMotion {
     }
 
     pub(super) fn finished(&mut self) -> bool {
-        self.finish_at(Instant::now())
+        self.finish_at(crate::motion::now())
     }
 
     fn finish_at(&mut self, now: Instant) -> bool {
+        let pause_done = self
+            .pause
+            .start
+            .is_some_and(|start| now.saturating_duration_since(start) >= DURATION * 2);
+        if pause_done {
+            self.pause.start = None;
+            if !self.pause.shown {
+                self.pause_plate.clear();
+            }
+        }
         let bars_done = self.bars.finish(now);
         let mini_done = self.mini.finish(now);
         let drag_done = self.drag.finish(now);
@@ -179,7 +221,7 @@ impl OverlayMotion {
             self.snapshot = None;
             self.drag = Drag::default();
         }
-        bars_done || mini_done || drag_done
+        pause_done || bars_done || mini_done || drag_done
     }
 
     pub(super) fn sample(
@@ -187,7 +229,7 @@ impl OverlayMotion {
         engine: &mut UiEngine,
         motion_rect: Option<[f32; 4]>,
     ) -> anyhow::Result<()> {
-        self.sample_at(engine, motion_rect, Instant::now())
+        self.sample_at(engine, motion_rect, crate::motion::now())
     }
 
     fn sample_at(
@@ -198,6 +240,28 @@ impl OverlayMotion {
     ) -> anyhow::Result<()> {
         engine.set_slot(self.stage_matrix, stage_matrix(self.stage, motion_rect))?;
         engine.set_slot(self.bars_alpha, self.bars.value(now))?;
+        if let Some([x, y, w, h]) = self.stage {
+            let t = self.pause.start.map_or(1., |start| {
+                (now.saturating_duration_since(start).as_secs_f32() / (DURATION * 2).as_secs_f32())
+                    .clamp(0., 1.)
+            });
+            let a = if self.pause_plate.waiting() {
+                0.
+            } else if self.pause.shown {
+                t
+            } else {
+                1. - t
+            };
+            let scale = pause_scale(a);
+            let mut matrix = Matrix::new_identity();
+            matrix.set_scale_translate(
+                (scale, scale),
+                ((x + w * 0.5) * (1. - scale), (y + h * 0.5) * (1. - scale)),
+            );
+            self.pause_plate.sample(engine, scale)?;
+            engine.set_slot(self.pause_matrix, matrix)?;
+            engine.set_slot(self.pause_alpha, (a * 3.).min(1.))?;
+        }
         let a = self.mini.value(now);
         engine.set_slot(self.mini_alpha, a)?;
         engine.set_slot(
@@ -226,11 +290,56 @@ impl OverlayMotion {
             // The stage knows about pause, buffering and the open drawer. If
             // these override the raw timeout flag, don't restart an active fade.
             self.bars = self.bars_before_sync;
-            self.bars.sync(shown, self.reduced, Instant::now());
+            self.bars.sync(shown, self.reduced, crate::motion::now());
+        }
+        let paused = status.paused
+            && !status.ended
+            && !status.live
+            && !status.loading
+            && status.error.is_none()
+            && !ui.route.params["playerUi"]["sidebar"].is_boolean();
+        let now = crate::motion::now();
+        if self.pause.shown != paused {
+            // On interruption reverse the spring from its current position.
+            self.pause.start = Some(self.pause.start.map_or(now, |s| {
+                now - (DURATION * 2).saturating_sub(now.saturating_duration_since(s))
+            }));
+            self.pause.shown = paused;
+        }
+        if self.reduced {
+            self.pause.start = None;
+        }
+        if !paused && self.pause.start.is_none() {
+            self.pause_plate.clear();
         }
         let opacity = self.bars.start.map(|_| self.bars_alpha);
         controls::layer(ui, Some(self.stage_matrix), None, true, |ui| {
             controls::render(ui, stage, status, title, full, shown, opacity);
+            if paused || self.pause.start.is_some() {
+                controls::layer(
+                    ui,
+                    None,
+                    // A desktop backdrop reads the already drawn video. An
+                    // alpha layer here would isolate it on transparent black.
+                    cfg!(target_os = "android").then_some(self.pause_alpha),
+                    paused,
+                    |ui| {
+                        let size = controls::pause_diameter(ui.w, stage, full);
+                        let video = !status.audio_only && status.video_ready;
+                        controls::pause_badge(
+                            ui,
+                            stage,
+                            size,
+                            paused,
+                            self.pause_matrix,
+                            &mut self.pause_plate,
+                            video,
+                            (!cfg!(target_os = "android") && self.pause.start.is_some())
+                                .then_some(self.pause_alpha),
+                        );
+                    },
+                );
+            }
         });
     }
 
@@ -274,7 +383,11 @@ impl OverlayMotion {
             moving.then_some(self.mini_matrix),
             moving.then_some(self.mini_alpha),
             self.mini.shown,
-            |ui| controls::mini(ui, data, !self.mini.shown, self.drag_matrix),
+            |ui| {
+                controls::layer(ui, Some(ui.scene.mini_shift), None, true, |ui| {
+                    controls::mini(ui, data, !self.mini.shown, self.drag_matrix)
+                })
+            },
         );
     }
 }
@@ -287,6 +400,13 @@ mod tests {
 
     fn close(actual: f32, expected: f32) {
         assert!((actual - expected).abs() < 0.001, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn pause_has_one_soft_overshoot_and_returns_to_unscaled_size() {
+        close(pause_scale(0.), 0.26);
+        close(pause_scale(1.), 1.);
+        assert!((1.04..1.09).contains(&pause_scale(0.6)));
     }
 
     #[test]
@@ -409,6 +529,8 @@ mod tests {
             h: 640.,
             route: &Route::root("player"),
             settings: &Value::Null,
+            following: None,
+            discussion: None,
             auth: &Value::Null,
             loading: false,
             pending: false,

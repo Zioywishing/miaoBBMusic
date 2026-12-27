@@ -38,19 +38,19 @@ const ignore = fixed({ hit: HitMode.IgnoreSubtree });
 const pass = HitMode.PassThroughSelf;
 
 function canvasFill(dark: boolean) {
-  return [{ op: 'shape', paint: { color: hexColor4f(dark ? '#0e0f12' : '#f6f7f9') } }] as const;
+  return [{ op: 'shape', paint: { color: hexColor4f(dark ? '#0e0f12' : '#f0f0e7') } }] as const;
 }
 
 function PageFrame(ui: Shell, capture: (node: NodeHandle) => void) {
   return LimNode(
     {
       style: () => {
-        const { side, top, bottom } = ui.frame();
+        const { left, side, top, bottom } = ui.frame();
         return {
           ...screen,
           flexDirection: t.FlexDirection.Column,
           alignItems: t.AlignItems.Center,
-          padding: { left: pad(side), right: pad(side), top: pad(top), bottom: pad(bottom) },
+          padding: { left: pad(left), right: pad(side), top: pad(top), bottom: pad(bottom) },
         };
       },
       visual: () => ({
@@ -85,7 +85,7 @@ function Activity(ui: Shell) {
           transform: offset.handle,
           hit: HitMode.IgnoreSubtree,
           content: [
-            { op: 'shape', paint: { color: hexColor4f(ui.dark() ? '#fb7299' : '#e04e78') } },
+            { op: 'shape', paint: { color: hexColor4f(ui.dark() ? '#edeef0' : '#181a1f') } },
           ],
         }),
       });

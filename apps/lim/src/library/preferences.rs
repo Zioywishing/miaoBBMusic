@@ -120,13 +120,9 @@ fn switches(p: &mut Page, settings: &Value, title: &str, options: &[(&str, &str)
         let toggle =
             Button::new(if value { "已开启" } else { "已关闭" }, action.clone()).active(value);
         let hint = match key {
-            "showFollowingNav" => "在导航栏显示关注 UP 主动态入口",
-            "showRankingNav" => "在导航栏显示全站与分区 14 榜入口",
-            "showLiveNav" => "在导航栏显示直播广场与关注主播开播入口",
-            "showMessagesNav" => "在顶部导航栏显示未读消息与回复通知入口",
-            "showDownloadsNav" => "在导航栏显示本地离线视频与音频缓存入口",
             "showHomeCategories" => "在首页顶部显示分区切换",
-            "showSearchDiscovery" => "搜索页空白时展示搜索历史与热门词",
+            "showSearchHistory" => "打开搜索时列出最近的搜索记录",
+            "showSearchDiscovery" => "在历史记录下方显示热门词",
             "showComments" => "在播放页下方展示评论与回复",
             "showCommentBadges" => "在评论中显示用户等级与 IP 属地",
             "showRelated" => "在播放页展示相关视频推荐",
@@ -217,21 +213,15 @@ fn content(p: &mut Page, settings: &Value) {
     p.blocks.push(Block::Section("界面精简".into()));
     choices(
         p,
-        "手机端导航位置",
-        "mobileNavPosition",
-        s(&settings["mobileNavPosition"]),
-        &[("auto", "自动"), ("bottom", "底部"), ("top", "顶部")],
-    );
-    switches(
-        p,
-        settings,
-        "导航栏入口定制",
+        "玻璃效果",
+        "glassMode",
+        s(&settings["glassMode"]),
         &[
-            ("showFollowingNav", "顶栏显示「动态」"),
-            ("showRankingNav", "显示排行榜入口"),
-            ("showLiveNav", "显示直播入口"),
-            ("showMessagesNav", "显示消息中心入口"),
-            ("showDownloadsNav", "显示离线缓存入口"),
+            ("auto", "自动"),
+            ("liquid", "液态玻璃 · 质量"),
+            ("liquidPerformance", "液态玻璃 · 性能"),
+            ("blur", "高斯模糊"),
+            ("tint", "半透明底色"),
         ],
     );
     switches(
@@ -240,7 +230,8 @@ fn content(p: &mut Page, settings: &Value) {
         "内容显示",
         &[
             ("showHomeCategories", "首页分类栏"),
-            ("showSearchDiscovery", "搜索热榜与历史"),
+            ("showSearchHistory", "搜索历史"),
+            ("showSearchDiscovery", "热门搜索"),
             ("showComments", "显示评论区"),
             ("showCommentBadges", "评论等级与属地"),
             ("showRelated", "显示相关推荐"),

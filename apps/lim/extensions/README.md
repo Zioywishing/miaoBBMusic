@@ -1,55 +1,36 @@
-# MiaoBili 播放器插件 SDK v1
+# MiaoBili 播放器插件
 
-一个插件是一个独立签名的 Android APK。作者在 APK 内提供 LIM Signals 面板、音频算法和后台任务。宿主按协议发现服务，新增插件无需改动或重装 MiaoBili。面板由 LIM 和 Skia 绘制，没有 WebView。宿主没有给面板提供 DOM、文件、网络、剪贴板、账号或通用 RPC 接口。
+Android 日常版、标准测试版和 MBX 实验版共用同一套插件运行时。用户只安装 MiaoBili。随包提供的「人声分离」和作者发布的 `.mbx` 都由应用管理，第三方升级无需重装主程序。
 
-## 从一个能运行的插件开始
+[平板验收记录与性能数据](mbx/VERIFICATION.md) · [开发接口与复测步骤](mbx/README.md)
 
-[棱镜声场](examples/prism)提供完整源码。它用 C++ 调节声场宽度和输出音量，后台任务可测量约 5 秒的 PCM 输出，返回 RMS 与峰值，单位为 dBFS。它只保留累计数值。单声道只有音量会改变。
+## 在平板上使用
 
-在 Linux x86_64 上准备 Bun、JDK 17、Android SDK 35、Build Tools 35.0.0、NDK 28.2.13676358、zip 与 adb。SDK 默认取 `$ANDROID_HOME` 或 `$HOME/Android/Sdk`。纯 Java 算法可省略 NDK 和 `build-native.sh`。在解压后的 SDK 根目录或仓库的 `apps/lim` 中运行以下命令。
+1. 打开点播视频，从播放器「更多 → 音效与音频插件 → 人声分离」进入。点「启用」并核对来源。
+2. 第一次启用时下载所选模型，也可先导入本地 ONNX。完成转换后支持离线使用。准备模型时会提前解码音轨。这段时间继续播原音。「已分离」表示有可用窗口，「已改变」表示播放队列内确实有采样被替换。
+3. 选「伴奏」「原唱」「只人声」或「手动」。原唱用于对照，手动模式下可以分别拖动两轨音量。展开「分轨效果」可选人声空间、升调或伴奏增强，管理菜单可粘贴场景、保存、恢复和删除。
+4. 安装作者的独立功能时，到「设置 → 音效与插件」导入本地 `.mbx`。预览来源、版本和签名，确认后再启用。外部插件可删除，内置插件可停用，内置插件的外部更新可以移除。
+5. 更新可立即切换。播放中也可选「本次播放结束后更新」，结束、关闭或切歌时执行，切换到后台仍可播放。彻底退出当前应用会取消预约。新版需重新确认，启动检查失败时可恢复旧版。
+
+**信任提示**　原生代码有自己的工作进程，和主应用共享 Android UID，能访问应用私有数据。请只启用可信来源。卸载主应用会移除它管理的插件、私有安装副本和缓存。原始下载文件、用户主动导出的内容和过去独立安装的 APK 由系统另行管理。新版不发现、不绑定旧 APK，也不执行旧网页插件。
+
+## 给插件作者
+
+先读 [MBX 接口与实机测试](mbx/README.md) 和 [打包、更新与签名](mbx/pack.md)。仓库根目录执行下面两行即可得到第一个插件。
 
 ```sh
-bun install --frozen-lockfile
-./node_modules/.bin/tsc -p extensions/tsconfig.json
-./extensions/build-plugin.sh extensions/examples/prism /tmp/prism.apk
-adb install -r /tmp/prism.apk
+python3 -B apps/lim/extensions/mbx/pack.py apps/lim/extensions/examples/rewind /tmp/rewind.mbx
+python3 -B apps/lim/extensions/mbx/pack.py verify /tmp/rewind.mbx
 ```
 
-示例含 ARM64 原生库。插件需要 Android 8.1 或更高版本，两端通过 Android SharedMemory 交换音频。安装后进入 **设置 → 音效与插件**，或在播放时进入 **更多 → 音效与音频插件**。选择插件，核对包名与来源，确认启用。部分设备第一次连接时会短暂打开插件。要卸载插件，在 Android 应用管理中移除对应 APK。应用本身可单独升级。
-
-调试构建自动创建单独的本机开发密钥。发布时请指定自己的 `PLUGIN_KEYSTORE`、`PLUGIN_ALIAS`、`PLUGIN_STORE_PASS` 和可选 `PLUGIN_KEY_PASS`，并保管好密钥。脚本会执行作者目录中的 `build-native.sh`，只构建你信任的源码。SDK 不含签名私钥或宿主应用。复制示例改名时也要改包名、服务类和 JNI 导出符号。
-
-## 一个插件包含什么
-
-| 入口 | 约定 |
+| 示例 | 可复用的入口 |
 | --- | --- |
-| [AndroidManifest.xml](examples/prism/AndroidManifest.xml) | 每个包只导出一个处理服务，声明 `com.miaobili.lim.AUDIO_PLUGIN_V1`。示例在隔离进程运行，未申请网络或存储权限。可选的 `ActivationActivity` 仅在用户确认启用且直接绑定失败时用于前台交接。 |
-| [plugin.json](examples/prism/plugin.json) | `api` 为 1。填写名称、作者和描述。参数与任务各最多 16 项，各自有唯一的 `id` 和 `label`。标识使用 1 至 40 个 ASCII 字母、数字、点、下划线或连字符。参数默认值为 0 至 1 的有限数。参数按数组顺序编号，从 0 开始。 |
-| [panel.ts](examples/prism/panel.ts) | 使用 [panel.ts SDK](sdk/panel.ts) 和内附的 LIM Signals 组件。构建结果与清单分别放在 `assets/miaobili/panel.js` 和 `assets/miaobili/plugin.json`。两个文件上限分别为 256 KiB 和 16 KiB。 |
-| [PrismService.java](examples/prism/PrismService.java) | 继承 [AudioPluginService](sdk/java/com/miaobili/extension/AudioPluginService.java)。在 `createProcessor()` 中创建处理器，在 `runTask` 中处理任务。协议、共享内存和线程由 SDK 管理。 |
-| [prism.cpp](examples/prism/prism.cpp) | 可选 JNI 入口。算法也可直接写在 Java 中，或调用作者随包交付的其他原生库。 |
+| [回退 10 秒](examples/rewind/main.ts) | 纯 TypeScript 按钮，读取点按瞬间的播放进度和播放代号 |
+| [练习标注](examples/rewind/demo/main.ts) | 生成可取消的 VTT、用系统选择器导入导出、临时字幕、插件私有计数 |
+| [棱镜](examples/prism/mbx.cpp) | 原生短块音效、并发测量任务、[LIM 面板](examples/prism/panel.ts) |
+| [人声分离](examples/separation/mbx.cpp) | MNN、OpenCL FP32、离线模型、长窗推理、缓存和播放混音 |
+| [中置与侧声道](examples/prism/fixtures/dual.cpp) | 具名端口、一个输入和两个独立输出 |
+| [独立任务](examples/prism/fixtures/task.cpp) | 仅使用原生任务和宿主默认控件 |
+| [银幕色调](examples/video/README.md) | 播放器视频层的硬件调色和独立硬件缓冲校验 |
 
-### 面板
-
-调用一次 `definePanel`，返回 `{ height, content }`。`content` 是真实的 `LimChild`，可组合 `LimNode`、`For`、`Show` 和 `LimText`。在 Signals 的访问器内读取 `width()`、`dpr()` 和 `state()`，以适应设置页、窄抽屉、旋转和状态更新。面板高度可用数字或访问器，范围 1 到 768 逻辑像素。宿主提供外层滚动、标题、授权与停用。
-
-在有几何尺寸的节点上展开 `...hit(slider(0))`、`...hit(set(0, 0.5))` 或 `...hit(() => state().running ? cancel() : task('profile'))`。最多 64 个交互区域，可返回 `null` 暂时关闭交互。水平拖动按节点宽度映射至 0 到 1。宿主复查版本、当前可见面板和清单声明。面板不能自行发送操作。
-
-`state()` 提供 `dark`、`playing`、`values`、`running`、`task` 与 `stats`。统计包含是否就绪、处理的音频帧数、改变的采样点数和错误数。`task` 是本次会话的结果对象。面板只能同步更新，不能依赖浏览器 API、异步 Promise、动态加载或宿主定时器。保持树浅且小，最多 384 个节点（含根）、深度 24。每个面板使用独立 QuickJS 运行时和 LIM 引擎，带内存、时间、绘制与交互限制。它仍运行在应用进程中，只应启用可信插件。
-
-### 音频与任务
-
-- 处理器按序收到原生字节序、交错、有符号 PCM16 的直接缓冲区。每声道每帧 2 字节。只在回调期间原地处理，不保留缓冲区或指针。首次处理、跳转、格式切换或旁路后会调用 `reset`，`positionFrames` 从零累计。
-- 每次调用都给出本块参数快照。避免在音频线程分配大对象、读取文件、等待锁或发起网络请求。参数应平滑切换，支持不同采样率和声道数。超时会直通原音，持续异常会断开连接。外部处理位于内置音效之后。
-- `runTask` 在插件单独的工作线程运行，可与音频处理并发。定期调用 `cancellation.throwIfCanceled()`。结果为小型 JSON 对象，建议 UTF-8 小于 16 KiB。一次只运行一个任务，限时 60 秒。退出面板可继续，停用、换插件、服务断开或宿主销毁会结束任务。后台任务没有跨进程死亡的持久化保证。
-- 同时只允许一个外部插件接收音频。移调、均衡器、动态处理和混响是内置功能，可与外部插件叠加。音效场景只保存内置节点。APK 更新、重新安装或签名变化需要重新确认。授权以本机安装版本为界，旧面板和回执不能控制新版本。
-- 这版着重实时音频和短时后台计算。尚未提供多轨路由、原始视频帧、任意文件导出或长时离线推理协议。旧 `.mbplugin` 和 HTML 面板不参与 Android 插件发现。
-
-## 快速验证
-
-```sh
-c++ -std=c++17 -O2 extensions/tests/prism.cpp -o /tmp/prism-test
-/tmp/prism-test
-```
-
-先打开宿主的插件列表，再安装新 APK，确认应用未重启、服务在同意前没有启动。播放自有测试音频，调整音量，开始测量，关闭面板并在 5 秒后重开。再检查任务取消、停用、重装后的重新授权。调试签名的宿主可在应用私有目录创建 `files/trace-extensions` 并重启，通过 `MiaoBiliExt` 日志查看累计帧数、改变的采样数、超时和旁路。删除标记并重启即关闭。
+[控制器类型](sdk/controller.ts) · [面板 SDK](sdk/panel.ts) · [音频 C ABI](mbx/mb_plugin.h) · [视频 C ABI](examples/video/mb_video.h) · [架构和验收计划](../../../docs/architecture/lim-player-plugins.md) · [历史独立 APK 方案](legacy-apk.md)

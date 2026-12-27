@@ -1,0 +1,49 @@
+# 安卓平板操作回归
+
+这组测试用 ADB 向前台测试包发送点按、拖动、按键和文本。在真机上使用实际 LIM 命中区域、Android 编辑器、Media3 和插件服务。每次输入前都检查前台包名。测试包的只读 `dumpsys activity … lim-fixture-tree` 接口返回可点位置、脱敏参数、播放状态、队列和统计量，不能导航、派发业务动作或修改数据。常规包不编译该 JNI 入口。
+
+## 准备与运行
+
+准备一台 2560×1600 横屏 ARM64 平板，启用 ADB，保持解锁。使用 [Android 构建说明](../../android/README.md) 安装 `com.miaobili.lim.fixtures`，以及 [扩展说明](../../extensions/README.md) 中的棱镜声场和人声分离 APK。测试机需要支持人声分离模型所用的 OpenCL。主机安装 Python 3、FFmpeg、libx264 和 espeak-ng。
+
+在仓库根目录执行下列命令。先记录设备原有方向和旋转策略，测试后恢复原值。脚本要求一个全新的输出目录。
+
+```bash
+export ANDROID_SERIAL="已连接的设备序列号"
+adb shell wm user-rotation
+adb shell wm user-rotation lock 1
+export LIM_TEST_OUT="artifacts/lim-migration/tablet-$(date +%s)"
+apps/lim/tools/tablet/run.sh accept community links gestures modes lifecycle fallback prism vocals
+```
+
+`run.sh` 在本地用测试图、合成语音和粉红噪声生成 72 秒的 H.264 / AAC 样片。它对每组分别暂存并在退出时恢复测试包的数据库、媒体文件和偏好，保留常规包的登录状态。第一次启用插件会通过面板里的确认按钮。一组执行中断时，先检查测试包私有目录 `files/.lim-tablet-original` 和 `files/.lim-tablet-scratch`。前者存放原有数据，后者只用于回收本轮生成的数据。脚本遇到未恢复的目录会停止。若宿主机异常中止，确认上一轮进程已结束，且原有数据仍在 .lim-tablet-original 内、有 ready 标记、没有 .lim-tablet-scratch，可执行 `apps/lim/tools/tablet/run.sh restore` 恢复。该命令将移除本轮测试产生的临时数据。没有 ready 标记或已有 scratch 时保持现场，切勿直接清除应用数据。
+
+| 参数 | 核验范围 |
+| --- | --- |
+| navigation | 360 dpi 平板横竖屏按住滑选、反向拖动、越界取消、连续点按、收紧后跨页切换，核对节点、透镜位置和五个按钮的实际命中范围 |
+| home-refresh | 360 dpi 平板上重复点首页、从列表中间回顶、短拉、拉过阈值后回推取消、松手刷新，逐次核对推荐批次和滚动位置 |
+| search-ime | 横屏使用系统软键盘。打开搜索、输入联想、提交、查看历史和收起键盘时，核对可用高度及首列封面在搜索背景中是否仍可见。请使用停靠在屏幕底部的软键盘。 |
+| accept | 主题、设置、导航、滚动、键盘焦点、搜索、榜单、空间、动态、消息、收藏、历史、播放、分 P、字幕、下载和回放、直播样片、游客与模拟扫码恢复 |
+| community | 本人空间、关注分组、合集和系列、动态正文、多图浏览、缩放、编辑回复后取消 |
+| links | 时长筛选、无结果提示、BV 号预览、同一分 P 链接带时间、无时间与显式从头播放 |
+| gestures | 实际长按倍速与松手、横滑进度、竖滑音量、全屏进退 |
+| modes | 连点切页、暂停听视频与恢复、换画质、定时、队列编辑和取消 |
+| lifecycle | 旋转、应用切后台、指定 MediaSession 暂停和继续、恢复画面 |
+| fallback | 无封面时进入详情、恢复列表、关闭迷你播放器 |
+| prism | 滑杆、预设、取消和重试、关面板后完成任务、PCM 写入量 |
+| vocals | 首窗、伴奏、原唱直通、只人声、跳播废弃旧窗、连续混音与缓存轮换 |
+
+各组生成操作记录 `events.jsonl`、检查点截图和日志。多次进入同一个检查点会记录多次状态，截图保留最后一次。未通过时检查该组日志最后一个条件及当时的可点击项。直播各房间和清晰度都使用同一份样片，测试覆盖切换逻辑，不能衡量 CDN、网络波动或真实直播延时。音频断言检查播放通道中的处理结果，不能衡量分离听感。
+
+如已按[文字编辑测试说明](../ime-probe/README.md)安装独立的输入测试 APK，可以把 `ime` 加到命令末尾。这个可选组也会暂存并恢复测试包的数据。完成后可移除输入测试 APK。另见[帧时序采集](../README.md)。帧率采集宜单独执行，截图和查询界面树会扰动时序。
+
+## 连续操作的火焰图
+
+启用 [LIM 帧追踪](../README.md) 后，按 PID 和 `MiaoBiliLIM` 标签采集单次前台会话。将下例的文件名替换为本地采集文件。每次抬指开启一组数据，图中可选某次操作的首帧或耗时最长的一帧。若只需要最后两个操作，可以给转换命令加 `--last 2 --labels search home`。
+
+```bash
+python3 -B apps/lim/tools/tablet/touch_trace.py session.log -o session.json
+python3 -B vendor/lim/tools/flame.py session.json -o session.html --folded session.folded
+```
+
+耗时是回调内的墙钟时间。父节点包含子节点，不能将两者相加。GPU 提交可能包含驱动等待，实际呈现时间另看 SurfaceFlinger。丢失输入标记的日志不能推算手指到显示的延迟。

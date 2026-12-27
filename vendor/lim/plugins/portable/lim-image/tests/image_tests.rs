@@ -360,3 +360,78 @@ fn oversize_insert_preserves_existing_key_and_set_max_bytes_evicts() {
     assert_eq!(evicted, 1);
     assert!(cache.is_empty());
 }
+
+fn adaptive_key(source_id: u64) -> ImageCacheKey {
+    ImageCacheKey {
+        source_id,
+        revision: 0,
+        target_size: None,
+        subset: None,
+        frame_index: 0,
+        color_variant: 0,
+    }
+}
+
+#[test]
+fn adaptive_cache_grows_on_demand_before_evicting_the_lru() {
+    assert!(DecodedImageCache::with_growth(0, 128).is_err());
+    assert!(DecodedImageCache::with_growth(128, 127).is_err());
+    let mut cache = DecodedImageCache::with_growth(128, 256).unwrap();
+    let tile = image_from_rgba8888(4, 4, true, &[255; 64]).unwrap();
+    assert_eq!(cache.current_bytes(), 0);
+    assert!(cache.insert(adaptive_key(1), tile.clone()));
+    assert!(cache.insert(adaptive_key(2), tile.clone()));
+    assert!(cache.insert(adaptive_key(1), tile.clone()));
+    assert_eq!(
+        cache.max_bytes(),
+        128,
+        "replacing the same size cannot grow"
+    );
+    assert_eq!(cache.least_recent_key(), Some(adaptive_key(2)));
+    let oversized = image_from_rgba8888(9, 8, true, &[0; 288]).unwrap();
+    assert!(!cache.insert(adaptive_key(2), oversized));
+    assert_eq!(cache.least_recent_key(), Some(adaptive_key(2)));
+    assert_eq!(cache.max_bytes(), 128);
+    assert!(cache.insert(adaptive_key(3), tile.clone()));
+    assert_eq!(cache.max_bytes(), 192);
+    assert!(cache.insert(adaptive_key(4), tile.clone()));
+    assert_eq!(cache.max_bytes(), 256);
+    assert!(cache.get(&adaptive_key(2)).is_some());
+    assert!(cache.insert(adaptive_key(5), tile));
+    assert_eq!(cache.current_bytes(), cache.growth_limit());
+    assert!(cache.peek(&adaptive_key(1)).is_none());
+    assert_eq!(cache.len(), 4);
+}
+
+#[test]
+fn pressure_evicts_cold_entries_and_blocks_growth_until_recovery() {
+    use lim_image::ImageCachePressure::*;
+    let mut cache = DecodedImageCache::with_growth(256, 512).unwrap();
+    let tile = image_from_rgba8888(4, 4, true, &[255; 64]).unwrap();
+    for id in 1..=8 {
+        assert!(cache.insert(adaptive_key(id), tile.clone()));
+    }
+    assert_eq!(cache.set_pressure(Normal), 0);
+    assert_eq!(cache.max_bytes(), 512);
+    assert_eq!(cache.set_pressure(Reduced), 6);
+    assert_eq!(cache.set_pressure(Background), 1);
+    assert_eq!(cache.max_bytes(), 64);
+    let active = cache.get(&adaptive_key(8)).unwrap();
+    assert!(cache.insert(adaptive_key(9), tile.clone()));
+    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.set_pressure(Critical), 1);
+    assert_eq!(cache.set_pressure(Background), 0);
+    assert_eq!(cache.max_bytes(), 16);
+    assert!(!cache.insert(adaptive_key(10), tile.clone()));
+    assert_eq!(active.dimensions(), sk::ISize::new(4, 4));
+    assert_eq!(cache.set_pressure(Normal), 0);
+    assert_eq!((cache.max_bytes(), cache.current_bytes()), (256, 0));
+    for id in 0..5 {
+        assert!(cache.insert(adaptive_key(id), tile.clone()));
+    }
+    assert_eq!(cache.max_bytes(), 384);
+    assert!(cache.set_max_bytes(0).is_err());
+    assert_eq!(cache.set_max_bytes(64).unwrap(), 4);
+    assert!(cache.insert(adaptive_key(5), tile));
+    assert_eq!((cache.max_bytes(), cache.growth_limit()), (64, 64));
+}

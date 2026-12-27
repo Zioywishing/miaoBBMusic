@@ -1,16 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:tools="http://schemas.android.com/tools" xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <queries>
-        <intent>
-            <action android:name="com.miaobili.lim.AUDIO_PLUGIN_V1" />
-        </intent>
-    </queries>
     <application
+        android:name=".MbxApplication"
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:enableOnBackInvokedCallback="true"
@@ -21,6 +17,9 @@
         android:networkSecurityConfig="@xml/network_security_config"
         android:theme="@android:style/Theme.Material.NoActionBar"
         android:usesCleartextTraffic="false">
+        <uses-native-library android:name="libOpenCL.so" android:required="false" />
+        <service android:name=".MbxVideoService" android:exported="false" android:process=":plugins" android:enabled="@bool/mbx_available" tools:targetApi="27" />
+        <service android:name=".MbxService" android:exported="false" android:process=":plugins" android:enabled="@bool/mbx_available" tools:targetApi="27" />
         <service
             android:name=".LimPlaybackService"
             android:exported="false"

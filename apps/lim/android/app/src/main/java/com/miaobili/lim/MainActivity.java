@@ -34,11 +34,30 @@ import java.nio.file.StandardCopyOption;
 
 @OptIn(markerClass = UnstableApi.class)
 public final class MainActivity extends Activity {
+    // Read-only, on-demand test inspection. No production native entry point.
+    private static native String nativeFixtureSnapshot();
+
+    private boolean fixturePackage() {
+        String name = getPackageName();
+        return "com.miaobili.lim.fixtures".equals(name)
+                || "com.miaobili.lim.mbxlab.fixtures".equals(name);
+    }
+
+    @Override
+    public void dump(String prefix, java.io.FileDescriptor fd, java.io.PrintWriter output, String[] args) {
+        if (fixturePackage() && lim != null
+                && args != null && java.util.Arrays.asList(args).contains("lim-fixture-tree")) {
+            output.println("LIM_FIXTURE " + nativeFixtureSnapshot());
+            return;
+        }
+        super.dump(prefix, fd, output, args);
+    }
+
     private final LimDocuments documents = new LimDocuments(this);
 
     @Override
     protected void onActivityResult(int code, int result, Intent data) {
-        if (extensions != null && extensions.onActivityResult(code, result)) return;
+        if (extensions != null && extensions.onActivityResult(code, result, data)) return;
         if (!documents.onActivityResult(code, result, data)) {
             super.onActivityResult(code, result, data);
         }
@@ -98,8 +117,9 @@ public final class MainActivity extends Activity {
                     bottom = Math.max(bottom, gestures.bottom);
                 }
             }
-            if (view.getPaddingBottom() != ime) view.setPadding(0, 0, 0, ime);
-            lim.safeArea(left, top, right, Math.max(0, bottom - ime));
+            // Resizing the root for the keyboard would detach both TextureViews
+            // and discard the GPU snapshot underneath the search field.
+            lim.viewportInsets(left, top, right, bottom, ime);
             if (keyboardVisible != (ime > 0)) {
                 keyboardVisible = ime > 0;
                 lim.removeCallbacks(restoreBars);
@@ -120,6 +140,9 @@ public final class MainActivity extends Activity {
         lim = new LimView(this);
         root.addView(lim);
         setContentView(root);
+        // Own initial focus so the first hardware D-pad event reaches the app.
+        // The platform editor takes focus only after its field is activated.
+        lim.requestFocus();
         immersive();
         lim.start();
     }
@@ -129,7 +152,7 @@ public final class MainActivity extends Activity {
     private String extensionCommand(String method, String payload) {
         String reply = extensions.command(method, payload);
         // Debug opt-in. Never log script, parameters, identifiers, audio or task results.
-        if (traceExtensions && !"panel".equals(method)) {
+        if (traceExtensions && !"panel".equals(method) && !"controller".equals(method)) {
             try {
                 org.json.JSONArray items = new org.json.JSONObject(reply).optJSONArray("items");
                 boolean active = false;
@@ -159,8 +182,8 @@ public final class MainActivity extends Activity {
 
     // Check the Rust feature against the installed variant before opening any store.
     private String dataDirectory(boolean fixtures) {
-        String id = fixtures ? "com.miaobili.lim.fixtures" : "com.miaobili.lim";
-        if (!id.equals(getPackageName())) throw new IllegalStateException("Native build variant mismatch");
+        if (fixtures ? !fixturePackage() : !"com.miaobili.lim".equals(getPackageName()))
+            throw new IllegalStateException("Native build variant mismatch");
         File directory = new File(getFilesDir(), fixtures ? "fixtures" : "native");
         if (fixtures) {
             File media = new File(directory, "fixture-media.mp4");
@@ -302,6 +325,28 @@ public final class MainActivity extends Activity {
         player.onPause();
         lim.pause();
         super.onPause();
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (extensions != null && level != TRIM_MEMORY_UI_HIDDEN) {
+            extensions.deviceChanged();
+            extensionsChanged();
+        }
+        if (lim != null && level > 0) lim.imageMemory(level);
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        if (lim != null) lim.imageMemory(TRIM_MEMORY_RUNNING_CRITICAL);
+    }
+
+    @Override
+    protected void onStop() {
+        if (lim != null) lim.imageMemory(TRIM_MEMORY_UI_HIDDEN);
+        super.onStop();
     }
 
     @Override

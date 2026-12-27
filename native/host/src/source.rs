@@ -806,6 +806,9 @@ pub trait SourceAdapter: Send + Sync {
     async fn messages_system(&self, _cursor: Option<u64>) -> Result<MessagesPage, SourceError> {
         Err(SourceError::NotAuthenticated)
     }
+    async fn messages_read_system(&self, _cursor: u64) -> Result<(), SourceError> {
+        Err(SourceError::NotAuthenticated)
+    }
     async fn ranking_board(&self, board: &str, page: u32) -> Result<FeedPage, SourceError> {
         self.recommended_feed(board, page, page).await
     }
@@ -2030,6 +2033,9 @@ impl SourceAdapter for BilibiliSource {
 
     async fn messages_system(&self, cursor: Option<u64>) -> Result<MessagesPage, SourceError> {
         Ok(self.client.messages_system(cursor).await?)
+    }
+    async fn messages_read_system(&self, cursor: u64) -> Result<(), SourceError> {
+        Ok(self.client.messages_read_system(cursor).await?)
     }
 
     async fn ranking_board(&self, board: &str, page: u32) -> Result<FeedPage, SourceError> {

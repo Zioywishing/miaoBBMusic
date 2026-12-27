@@ -1,0 +1,79 @@
+package com.miaobili.lim;
+
+import android.os.CancellationSignal;
+import java.nio.ByteBuffer;
+import java.util.concurrent.TimeoutException;
+
+/** Deterministic decoder and transport for the production StemMixer + StemMix. */
+final class StemDecoder implements AutoCloseable {
+    static final int RATE = 44100, STEP = RATE * 558 / 100;
+    final int rate = RATE;
+    long startFrame, endFrame;
+    int remaining;
+    StemDecoder(String source, long pts, CancellationSignal cancel) { remaining = source.length(); }
+    float[] next() {
+        if (remaining-- == 0) return null;
+        startFrame = endFrame == 0 ? 0 : startFrame + STEP;
+        endFrame = startFrame + RATE * 578 / 100;
+        return new float[(int)(endFrame - startFrame) * 2];
+    }
+    void abort() {}
+    public void close() {}
+}
+final class MbxGraph {
+    void reset() {}
+    float sample(float v, float m, int channel, int rate, float voice, float backing) {
+        throw new AssertionError("No graph in this test");
+    }
+}
+final class ExtensionAudio {
+    StemMixer.Session owner;
+    String windowStats;
+    int calls;
+    boolean supportsWindows() { return true; }
+    void prepareWindows(CancellationSignal cancel) throws Exception {}
+    float[] separateWindow(float[] pcm, int rate, long ptsUs, CancellationSignal cancel) throws Exception {
+        owner.positionUs = ptsUs + 5_580_000; // Simulate playback progressing with each window.
+        switch (owner.source.charAt(calls++)) {
+            case 'N': throw new TimeoutException();
+            case 'S': return new float[0];
+            case 'U': throw new UnsupportedOperationException();
+            case 'X': return new float[1];
+            case 'O': return pcm;
+            default: throw new AssertionError();
+        }
+    }
+}
+final class WindowPolicy {
+    static StemMixer.Session check(String plan, int calls, int ready, int skipped, int errors) {
+        ExtensionAudio audio = new ExtensionAudio();
+        StemMixer.Session s = audio.owner = new StemMixer.Session(audio, plan, false);
+        s.run();
+        s.report();
+        assert audio.calls == calls && s.windowsReady == ready && s.windowsSkipped == skipped
+                && s.windowErrors == errors : plan + " " + audio.calls + " " + audio.windowStats;
+        assert audio.windowStats.contains("\"windowsSkipped\":" + skipped);
+        assert audio.windowStats.contains("\"windowErrors\":" + errors);
+        return s;
+    }
+    public static void main(String[] args) {
+        check("SSSSO", 5, 1, 4, 0); // Intentional skips never exhaust the budget.
+        check("NNONNO", 6, 2, 4, 4);
+        check("NNSNNO", 6, 1, 5, 4);
+        check("ONNNO", 4, 1, 3, 3);
+        check("OUO", 2, 1, 0, 1);
+        check("OXO", 2, 1, 0, 1);
+        StemMix mix = check("OSO", 3, 2, 1, 0).mix;
+        int rate = StemDecoder.RATE;
+        assert !StemMix.intersects(mix.windows, 8L * rate, 1024, rate);
+        assert StemMix.intersects(mix.windows, 12L * rate, 1024, rate);
+        ByteBuffer dry = ByteBuffer.allocate(4096);
+        for (int i = 0; i < dry.capacity(); i += 2) dry.putShort(i, (short)8192);
+        float[] gains = {1, 0};
+        mix.apply(mix.windows, dry, 8L * rate, rate, 2, false, gains);
+        assert dry.getShort(4094) == 8192 && mix.processed == 0;
+        mix.apply(mix.windows, dry, 12L * rate, rate, 2, false, gains);
+        assert dry.getShort(4094) == 0 && mix.processed == 1024;
+        System.out.println("Window policy passed: dry gaps, recovery, three-miss limit, fatal output, counters");
+    }
+}

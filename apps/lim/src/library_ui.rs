@@ -422,9 +422,7 @@ fn shadow(ui: &mut Ui<'_>, b: Strip, h: f32, r: f32) {
 }
 
 fn panel(ui: &mut Ui<'_>, b: Strip, h: f32, r: f32) {
-    shadow(ui, b, h, r);
-    b.fill(ui, h, r, ui.p.surface);
-    b.edge(ui, h, r, ui.p.line);
+    b.fill(ui, h, if r == 16. { 20. } else { r }, ui.p.surface);
 }
 
 fn inner_color(ui: &Ui<'_>) -> Color {
@@ -576,10 +574,12 @@ fn field(
 }
 
 fn pill(ui: &mut Ui<'_>, b: Strip, h: f32, label: &str, primary: bool, a: Action) {
-    b.fill(ui, h, h * 0.5, if primary { ui.p.cta } else { ui.p.soft });
-    if !primary {
-        b.edge(ui, h, h * 0.5, ui.p.line);
-    }
+    crate::components::pill(
+        ui,
+        Rect::from_xywh(b.x, b.y, b.w, h),
+        if primary { ui.p.cta } else { ui.p.soft },
+        (!primary).then_some(ui.p.line),
+    );
     b.label(
         ui,
         label,
@@ -733,7 +733,6 @@ fn footer(ui: &mut Ui<'_>, b: Strip, page: &Page, text: &str, top: f32, bottom: 
 #[derive(Clone, Copy, PartialEq)]
 enum Tabs {
     Favorites,
-    History,
     Order,
     Business,
     Follow,
@@ -749,7 +748,7 @@ fn tabs(ui: &mut Ui<'_>, b: Strip, variant: Tabs, items: &[Button]) -> (f32, f32
     let (font, pad, gap, height, inset) = match variant {
         Tabs::Favorites if tiny => (11.52, 3.88, 1.6, 36., 2.4),
         Tabs::Favorites if ui.w <= 420. => (12.48, 7.4, 2.4, 36., 2.4),
-        Tabs::Favorites | Tabs::History => (13., 15., 5.6, if touch { 40. } else { 34. }, 2.4),
+        Tabs::Favorites => (13., 15., 5.6, if touch { 40. } else { 34. }, 2.4),
         Tabs::Order if ui.w <= 600. => (13., 11.4, 4., 44., 2.4),
         Tabs::Order => (12.8, 13., 4., if touch { 44. } else { 32. }, 2.4),
         Tabs::Business if tiny => (12., 8., 2.4, 36., 0.),
@@ -795,6 +794,8 @@ fn tabs(ui: &mut Ui<'_>, b: Strip, variant: Tabs, items: &[Button]) -> (f32, f32
         let mut dx = outer;
         for (i, &w) in items.iter().zip(&widths) {
             let pill = base.at(dx, inset, w);
+            let cell =
+                crate::tabs::TabItem::new(Rect::from_xywh(pill.x, pill.y, w, height), i.active);
             if i.active {
                 match variant {
                     Tabs::Status => pill
@@ -815,13 +816,7 @@ fn tabs(ui: &mut Ui<'_>, b: Strip, variant: Tabs, items: &[Button]) -> (f32, f32
                         } else {
                             ui.p.surface
                         };
-                        pill.fill(ui, height, height * 0.5, bg);
-                        pill.edge(
-                            ui,
-                            height,
-                            height * 0.5,
-                            if strong { ui.p.strong } else { ui.p.line },
-                        );
+                        cell.pill(ui, bg, Some(if strong { ui.p.strong } else { ui.p.line }));
                     }
                 }
             }
@@ -838,9 +833,7 @@ fn tabs(ui: &mut Ui<'_>, b: Strip, variant: Tabs, items: &[Button]) -> (f32, f32
                 tab_weight(i.active),
                 if i.active { ui.p.ink } else { ui.p.muted },
             );
-            if !i.active {
-                pill.hit(ui, height, i.action.clone());
-            }
+            cell.hit(ui, || i.action.clone());
             dx += w + gap;
         }
     };
@@ -1786,41 +1779,36 @@ fn later(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
         return videos(ui, b, &[], Source::Later, 8);
     }
     let mobile = ui.w <= 600.;
-    let count = n(&data["total"]).max(all.len() as u64);
-    let label = format!("共 {count} 个视频");
     let controls = groups(page).next().unwrap_or_default();
-    let mut menu = vec![];
-    if count > 0 {
-        menu.push(Button::new("清除已看完", action(controls, "清理已看完")));
-        menu.push(Button::new("清空稍后再看", action(controls, "清空列表")));
-        // Keep the native host's pending-only filter available in the menu.
-        menu.extend(
-            controls
-                .iter()
-                .filter(|b| matches!(b.action, Action::Replace(_)))
-                .cloned(),
+    let menu: Vec<Button> = controls
+        .iter()
+        .filter(|b| !matches!(b.action, Action::Replace(_)))
+        .cloned()
+        .collect();
+    for (i, button) in controls.iter().take(2).enumerate() {
+        let left = b.x + 104. * i as f32;
+        ui.text(
+            &button.label,
+            left,
+            b.y + 9.,
+            104.,
+            15.,
+            button.active,
+            if button.active { ui.p.ink } else { ui.p.muted },
+            1,
         );
+        if button.active {
+            ui.rect(left + 4., b.y + 38., 24., 3., 1.5, ui.p.ink);
+        } else {
+            ui.hit(left, b.y, 104., 44., button.action.clone());
+        }
     }
-    let bar = QueueBar::new(ui, Source::Later, count > 0);
-    let inner = b.inset(if mobile { dp(13.8) } else { 17. }, dp(11.4));
-    let wrap = mobile || ui.measure(&label, 13., false) + 16. + bar.width() > inner.w;
-    let h = bar.height() + 2. * dp(11.4) + if wrap { dp(29.9) } else { 0. };
-    panel(ui, b, h, 16.);
-    inner.line(
-        ui,
-        &label,
-        if wrap { 19.5 } else { bar.height() },
-        13.,
-        false,
-        ui.p.muted,
-    );
-    let tools = if wrap {
-        inner.down(dp(29.9))
-    } else {
-        inner.right(bar.width())
-    };
-    bar.draw(ui, tools, &entries, menu);
-    let y = h + if mobile { 16. } else { 20. };
+    let bar = QueueBar::new(ui, Source::Later, !menu.is_empty());
+    let mut y = 56.;
+    if !all.is_empty() {
+        bar.draw(ui, b.down(y), &entries, menu);
+        y += bar.height() + if mobile { 16. } else { 20. };
+    }
     y + if entries.is_empty() {
         if pending {
             empty(
@@ -1857,7 +1845,135 @@ fn folder_paths<'a>(node: &'a Value, prefix: &str, out: &mut Vec<(&'a Value, Str
     }
 }
 
+fn folder_cards(
+    ui: &mut Ui<'_>,
+    b: Strip,
+    title: &str,
+    folders: &[Row<'_>],
+    create: Action,
+) -> f32 {
+    let p = ui.p;
+    let cw = (b.w - 12.) * 0.5;
+    let ch = (cw * 9. / 16.).min(182.);
+    let pitch = ch + 84.;
+    b.line(ui, title, 44., 15., true, p.ink);
+    if !matches!(create, Action::None) {
+        b.right(44.).icon(ui, "plus", 44., 19., p.ink);
+        b.right(44.).hit(ui, 44., create);
+    }
+    for (index, row) in folders.iter().enumerate() {
+        let left = b.x + (index % 2) as f32 * (cw + 12.);
+        let top = b.y + 56. + (index / 2) as f32 * pitch;
+        ui.rect(left + 14., top - 8., cw - 28., ch, 13., p.strong);
+        ui.rect(left + 7., top - 4., cw - 14., ch, 15., p.surface);
+        ui.rect(left, top, cw, ch, 16., p.soft);
+        if row.image.is_empty() {
+            ui.icon(
+                "favorites",
+                left + cw / 2. - 13.,
+                top + ch / 2. - 13.,
+                26.,
+                p.muted,
+            );
+        } else {
+            ui.image(row.image, left, top, cw, ch, 16.);
+        }
+        let label_w = if row.buttons.is_empty() { cw } else { cw - 36. };
+        ui.text(row.title, left, top + ch + 8., label_w, 15., true, p.ink, 1);
+        let meta = row
+            .meta
+            .split('·')
+            .map(str::trim)
+            .find(|v| v.contains("个视频"))
+            .unwrap_or(row.meta);
+        ui.text(meta, left, top + ch + 32., label_w, 13., false, p.muted, 1);
+        ui.hit(left, top, cw, ch + 56., row.open.clone());
+        if !row.buttons.is_empty() {
+            ui.icon("more", left + cw - 22., top + ch + 12., 18., p.muted);
+            ui.hit(
+                left + cw - 38.,
+                top + ch,
+                42.,
+                44.,
+                Action::Menu(row.buttons.to_vec()),
+            );
+        }
+    }
+    56. + folders.len().div_ceil(2) as f32 * pitch
+}
+
 fn local_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
+    let folders: Vec<_> = rows(page)
+        .filter(|row| row.route().is_some_and(|r| r.name == "favorites"))
+        .collect();
+    let wide = ui.w > crate::chrome::NARROW;
+    if folders.is_empty() || (!wide && !ui.route.params["folderId"].is_null()) {
+        return local_detail(ui, b, page);
+    }
+    let root = &page.extra["favorites"];
+    let add = input(
+        "收藏夹名称",
+        "",
+        Action::Run(
+            "favorite.createFolder",
+            json!({"parentId":root["id"],"name":"$input"}),
+        ),
+    );
+    if !wide {
+        return folder_cards(ui, b, "我的收藏夹", &folders, add);
+    }
+    let width = (b.w * 0.28).clamp(180., 256.);
+    let rail = b.at(0., 0., width);
+    rail.line(ui, "我的收藏夹", 44., 15., true, ui.p.ink);
+    rail.right(44.).icon(ui, "plus", 44., 18., ui.p.ink);
+    rail.right(44.).hit(ui, 44., add);
+    let rh = 64.;
+    let height = (folders.len() as f32 * rh).min((ui.h - 216.).max(144.));
+    ui.scroll("local-folders", rail.x, rail.y + 52., width, height, |ui| {
+        for (i, row) in folders.iter().enumerate() {
+            let route = row.route().unwrap();
+            let y = i as f32 * rh;
+            let selected = route.params["folderId"] == page.extra["folderId"];
+            if selected {
+                ui.rect(0., y, width, rh - 4., 16., ui.p.surface);
+            }
+            if row.image.is_empty() {
+                ui.icon("favorites", 20., y + 18., 22., ui.p.muted);
+            } else {
+                ui.image(row.image, 10., y + 10., 40., 40., 10.);
+            }
+            ui.text(
+                row.title,
+                60.,
+                y + 6.,
+                width - 68.,
+                14.,
+                selected,
+                ui.p.ink,
+                1,
+            );
+            ui.text(
+                row.meta.split('·').next().unwrap_or(""),
+                60.,
+                y + 30.,
+                width - 68.,
+                12.,
+                false,
+                ui.p.muted,
+                1,
+            );
+            ui.hit(0., y, width, rh - 4., Action::Replace(route.clone()));
+        }
+        folders.len() as f32 * rh
+    });
+    (height + 52.).max(local_detail(
+        ui,
+        b.at(width + 24., 0., b.w - width - 24.),
+        page,
+    ))
+}
+
+fn local_detail(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
     let data = &page.extra;
     let mobile = ui.w <= 600.;
     let tiny = ui.w <= 360.;
@@ -1988,7 +2104,7 @@ fn local_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
     let query = s(&ui.route.params["localQuery"]).to_string();
     let key = s(&ui.route.params["localSort"]).to_string();
     let reset = param("localQuery", "");
-    if entries.len() >= 12 || !query.is_empty() {
+    if !entries.is_empty() || !query.is_empty() {
         let options = [
             ("added", "默认顺序"),
             ("title", "标题"),
@@ -2734,7 +2850,36 @@ fn cloud_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
         .find(|(f, _)| n(&f["id"]) == selected)
         .copied();
     let public = ui.route.params["readOnly"] == true && ui.route.params["subscribed"] != true;
-    let mobile = ui.w <= 899.;
+    let mobile = ui.w <= crate::chrome::NARROW;
+    if !public && mobile && n(&ui.route.params["folderId"]) == 0 && !folder_rows.is_empty() {
+        let mut height = 0.;
+        for subscribed in [false, true] {
+            let group: Vec<_> = folder_rows
+                .iter()
+                .filter(|(f, _)| (f["ownership"] == "collected") == subscribed)
+                .map(|(_, r)| *r)
+                .collect();
+            if subscribed && group.is_empty() {
+                continue;
+            }
+            height += folder_cards(
+                ui,
+                b.down(height),
+                if subscribed {
+                    "我订阅的"
+                } else {
+                    "我创建的"
+                },
+                &group,
+                if subscribed {
+                    Action::None
+                } else {
+                    create_cloud(page)
+                },
+            );
+        }
+        return height;
+    }
     if !public && !ui.loading && folder_rows.is_empty() && selected == 0 {
         return empty(
             ui,
@@ -3564,132 +3709,37 @@ const MESSAGE_TABS: [(&str, &str, &str); 4] = [
 ];
 
 fn message_tabs(ui: &mut Ui<'_>, b: Strip, page: &Page, active: usize) -> f32 {
-    let even = ui.w > 380. && ui.w <= 420.;
-    let mobile = ui.w <= 600.;
-    let inset = if even { 4. } else { 5. };
-    let gap = if even { 2. } else { dp(3.2) };
-    let dot_gap = if even { 4. } else { dp(5.6) };
-    let h = if ui.w <= 420. {
-        40.
-    } else if mobile {
-        44.
-    } else {
-        34.
-    };
-    let font = if even {
-        12.
-    } else if ui.w <= 380. {
-        12.8
-    } else {
-        13.44
-    };
     let controls = groups(page).next().unwrap_or_default();
-    let mut widths = [0.; 4];
-    let mut unread = [false; 4];
-    for (i, (key, label, _)) in MESSAGE_TABS.iter().enumerate() {
-        unread[i] = i != active && n(&page.extra["unread"][*key]) > 0;
-        widths[i] = if even {
-            (b.w - 2. * inset - 3. * gap) / 4.
+    let font = if b.w < 325. { 13. } else { 15. };
+    let step = ((b.w - 4. * font - 8.) / 3.).clamp(56., 116.);
+    let slots = crate::components::row(Rect::from_xywh(b.x, b.y, b.w, 44.), [Some(step); 4]);
+    for (i, (&(key, label, _), r)) in MESSAGE_TABS.iter().zip(slots).enumerate() {
+        let left = r.left;
+        let selected = i == active;
+        let tab = crate::tabs::TabItem::new(r, selected);
+        tab.label(ui, label, font, 9., 4.);
+        if selected {
+            let start = left - b.x + (ui.measure(label, font, true) - 24.) / 2.;
+            crate::tabs::route_line(ui, "messages", b.x, b.y + 38., b.w, [start, 24.]);
         } else {
-            width(ui, label, font, tab_weight(i == active))
-                + if mobile { 24. } else { 28. }
-                + if unread[i] { dot_gap + 6. } else { 0. }
-        };
-    }
-    let track_h = h + inset * 2.;
-    let full_w = widths.iter().sum::<f32>() + 3. * gap;
-    let track = b.at(
-        0.,
-        0.,
-        if ui.w <= 420. {
-            b.w
-        } else {
-            b.w.min(full_w + inset * 2.)
-        },
-    );
-    track.fill(
-        ui,
-        track_h,
-        track_h * 0.5,
-        if ui.p.dark { ui.p.surface } else { ui.p.soft },
-    );
-    track.edge(ui, track_h, track_h * 0.5, ui.p.line);
-    let inside = track.inset(inset, inset);
-    let draw = |ui: &mut Ui<'_>, inner: Strip| {
-        let mut x = 0.;
-        for (i, &(key, label, _)) in MESSAGE_TABS.iter().enumerate() {
-            let target = inner.at(x, 0., widths[i]);
-            if i == active {
-                if !ui.p.dark {
-                    shadow(ui, target, h, h * 0.5);
-                }
-                target.fill(
-                    ui,
-                    h,
-                    h * 0.5,
-                    if ui.p.dark { ui.p.soft } else { ui.p.surface },
+            if n(&page.extra["unread"][key]) > 0 {
+                ui.rect(
+                    left + ui.measure(label, font, false) + 2.,
+                    b.y + 8.,
+                    6.,
+                    6.,
+                    3.,
+                    live_color(ui),
                 );
-                if ui.p.dark {
-                    target.edge(ui, h, h * 0.5, ui.p.line);
-                }
             }
-            let extra = if unread[i] { 6. + dot_gap } else { 0. };
-            target.at(0., 0., widths[i] - extra).weighted(
-                ui,
-                label,
-                h,
-                font,
-                1.5,
-                tab_weight(i == active),
-                if i == active { ui.p.ink } else { ui.p.muted },
+            let action = controls.get(i).map_or_else(
+                || Action::Replace(Route::new("messages", json!({"tab":key}))),
+                |btn| btn.action.clone(),
             );
-            if unread[i] {
-                let after = (widths[i] - extra + width(ui, label, font, Weight::MEDIUM)) * 0.5;
-                target
-                    .at(after + dot_gap, (h - 6.) * 0.5, 6.)
-                    .fill(ui, 6., 3., live_color(ui));
-            }
-            if i != active {
-                let a = controls.get(i).map_or_else(
-                    || Action::Replace(Route::new("messages", json!({"tab":key}))),
-                    |btn| btn.action.clone(),
-                );
-                target.hit(ui, h, a);
-            }
-            x += widths[i] + gap;
+            tab.hit(ui, || action);
         }
-    };
-    if full_w > inside.w + 0.1 {
-        let start = widths[..active].iter().sum::<f32>() + gap * active as f32;
-        let offset = ui.rail_offset(
-            "messages.rail",
-            (start + (widths[active] - inside.w) * 0.5).round(),
-            full_w,
-            inside.w,
-        );
-        ui.hscroll("messages.rail", inside.x, inside.y, inside.w, h, |ui| {
-            draw(
-                ui,
-                Strip {
-                    x: 0.,
-                    y: 0.,
-                    w: full_w,
-                },
-            );
-            full_w
-        });
-        let (left, right) = (offset > 1., offset + inside.w < full_w - 1.);
-        let mask = if left && right { 20. } else { 24. };
-        if left {
-            rail_fade(ui, track, track_h, mask, true);
-        }
-        if right {
-            rail_fade(ui, track, track_h, mask, false);
-        }
-    } else {
-        draw(ui, inside);
     }
-    track_h
+    44.
 }
 
 fn relative_time(stamp: &Value, now: &DateTime<Local>) -> String {
@@ -3772,13 +3822,7 @@ impl<'a> Message<'a> {
     ) -> Self {
         let mobile = ui.w <= 600.;
         let touch = touch_controls(ui);
-        let px = dp(if ui.w <= 400. {
-            13.6
-        } else if mobile {
-            15.2
-        } else {
-            18.4
-        });
+        let px = 0.;
         let pad = dp(if ui.w <= 400. {
             13.6
         } else if mobile {
@@ -3786,14 +3830,13 @@ impl<'a> Message<'a> {
         } else {
             16.
         });
-        let avatar = if mobile { 34. } else { 38. };
+        let avatar = if mobile { 40. } else { 44. };
         let gap = dp(if mobile { 11.2 } else { 12.8 });
         let system = item["kind"] == "system";
-        let thumb = !system && ui.w > 400. && !cover(&item["target"]).is_empty();
+        let thumb = !system && ui.w >= 360. && !cover(&item["target"]).is_empty();
         let left = px + if system { 0. } else { avatar + gap };
         // The empty auto thumbnail track still contributes a grid gap.
-        let right =
-            px + if system || ui.w <= 400. { 0. } else { gap } + if thumb { 72. } else { 0. };
+        let right = px + if thumb { 72. + gap } else { 0. };
         let body = b.at(left, pad, b.w - left - right);
         let time = relative_time(&item["time"], now);
         let time_w = if time.is_empty() {
@@ -3934,37 +3977,21 @@ impl<'a> Message<'a> {
             ..self.body
         };
         if !self.system {
-            let px = dp(if ui.w <= 400. {
-                13.6
-            } else if ui.w <= 600. {
-                15.2
-            } else {
-                18.4
-            });
+            let px = 0.;
             let avatar = b.at(px, self.pad, self.avatar);
             let side = self.avatar;
-            avatar.fill(ui, side, side * 0.5, ui.p.soft);
-            let initial = s(&self.item["actorName"])
-                .chars()
-                .next()
-                .unwrap_or('B')
-                .to_uppercase()
-                .to_string();
-            avatar.label(ui, &initial, side, 13.12, true, ui.p.muted);
-            if !row.image.is_empty() {
-                ui.image(
-                    row.image,
-                    avatar.x + 1.,
-                    avatar.y + 1.,
-                    side - 2.,
-                    side - 2.,
-                    side * 0.5 - 1.,
-                );
-            }
-            avatar.edge(ui, side, side * 0.5, ui.p.line);
+            let name = s(&self.item["actorName"]);
+            crate::components::avatar(
+                ui,
+                avatar.x,
+                avatar.y,
+                side,
+                row.image,
+                crate::components::Avatar::Creator(if name.is_empty() { "B" } else { name }, 13.12),
+            );
             avatar.hit(ui, side, actor);
             if self.thumb {
-                let t = b.at(b.w - px - 72., self.pad, 72.);
+                let t = b.at(b.w - px - 72., self.pad + 24., 72.);
                 t.fill(ui, 42., 10., ui.p.soft);
                 ui.image(cover(&self.item["target"]), t.x, t.y, 72., 42., 10.);
                 t.edge(ui, 42., 10., inner_color(ui));
@@ -4077,12 +4104,11 @@ fn messages(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
         );
         return h;
     }
-    let b = b.limit(768.);
     let active = MESSAGE_TABS
         .iter()
         .position(|(key, _, _)| ui.route.params["tab"] == *key)
         .unwrap_or(0);
-    let mut top = message_tabs(ui, b, page, active) + 16.;
+    let mut top = message_tabs(ui, b, page, active) + 8.;
     if ui.route.params["messageNotice"] == "unsupported" {
         let box_ = b.down(top);
         let copy = box_.at(
@@ -4153,7 +4179,7 @@ fn messages(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
     let h = 2.
         + messages.iter().map(|item| item.h).sum::<f32>()
         + messages.len().saturating_sub(1) as f32;
-    panel(ui, list_box, h, r);
+
     let mut at = list_box.inset(1., 1.);
     for (index, msg) in messages.iter().enumerate() {
         if index > 0 {
@@ -4431,25 +4457,19 @@ fn download_tabs(
     for (i, (label, count)) in labels.iter().enumerate() {
         let on = complete == (i == 0);
         let tab = b.at(x, inset, widths[i]);
+        let cell = crate::tabs::TabItem::new(Rect::from_xywh(tab.x, tab.y, tab.w, h), on);
         if on {
             if !ui.p.dark {
                 shadow(ui, tab, h, h * 0.5);
             }
-            tab.fill(
+            cell.pill(
                 ui,
-                h,
-                h * 0.5,
                 if ui.p.dark {
                     Color::from_rgb(39, 41, 50)
                 } else {
                     ui.p.surface
                 },
-            );
-            tab.edge(
-                ui,
-                h,
-                h * 0.5,
-                if ui.p.dark { ui.p.strong } else { ui.p.line },
+                Some(if ui.p.dark { ui.p.strong } else { ui.p.line }),
             );
         } else {
             let category = if i == 0 { "completed" } else { "active" };
@@ -4460,7 +4480,7 @@ fn download_tabs(
                     || Action::Replace(Route::new("downloads", json!({"tab":category}))),
                     |btn| btn.action.clone(),
                 );
-            tab.hit(ui, h, a);
+            cell.hit(ui, || a);
         }
         let padding = (pad - overflow * 0.25).max(1.);
         let left = tab.inset(padding, 0.);
@@ -4779,31 +4799,67 @@ pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
     if name == "messages" {
         return messages(ui, b.limit(976.), page) + 16.;
     }
+    if name == "later" {
+        return later(ui, b, page) + 16.;
+    }
     let history_page = name == "history";
     let wide = if history_page {
         tab == "cloud"
     } else {
         name == "later" || !matches!(tab.as_str(), "" | "local")
     };
-    let b = b.limit(if wide { 1248. } else { 976. });
+    let b = b.limit(if wide || name == "favorites" {
+        1248.
+    } else {
+        976.
+    });
     let picker_view =
         !s(&ui.route.params["pick"]).is_empty() || n(&ui.route.params["srcFolderId"]) > 0;
     let source = routes(ui, page, history_page);
-    let (_, height) = tabs(
-        ui,
-        b,
-        if history_page {
-            Tabs::History
-        } else {
-            Tabs::Favorites
-        },
-        &source,
-    );
-    let start = height + 20.;
+    let height = if tab == "pgc" || tab == "timeline" {
+        tabs(ui, b, Tabs::Favorites, &source).1
+    } else {
+        for (i, entry) in source.iter().take(2).enumerate() {
+            let left = b.x + i as f32 * 96.;
+            let label = if history_page {
+                if i == 0 { "本地" } else { "B 站云端" }
+            } else {
+                entry.label.as_str()
+            };
+            ui.text(
+                label,
+                left,
+                b.y + 9.,
+                94.,
+                16.,
+                entry.active,
+                if entry.active { ui.p.ink } else { ui.p.muted },
+                1,
+            );
+            if entry.active {
+                ui.rect(
+                    left + (ui.measure(label, 16., true) - 24.) / 2.,
+                    b.y + 38.,
+                    24.,
+                    3.,
+                    1.5,
+                    ui.p.ink,
+                );
+            } else {
+                ui.hit(left, b.y, 96., 44., entry.action.clone());
+            }
+        }
+        if source.len() > 2 {
+            b.right(44.).icon(ui, "more", 44., 20., ui.p.ink);
+            b.right(44.)
+                .hit(ui, 44., Action::Menu(source[2..].to_vec()));
+        }
+        44.
+    };
+    let start = height + 16.;
     let body = b.down(start);
     let content = match name {
         "history" => history(ui, body, page),
-        "later" => later(ui, body, page),
         _ if picker_view && !is_gate(page) => picker(ui, body, page, tab == "cloud"),
         _ => match tab.as_str() {
             "cloud" => cloud_favorites(ui, body, page),

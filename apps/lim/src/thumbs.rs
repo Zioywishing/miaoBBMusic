@@ -516,7 +516,7 @@ mod tests {
         let rect = Rect::from_xywh(18.25, TOP - 8., 120., 67.5);
         let (w, h) = (rect.width(), rect.height());
         let image = scene.engine.create_slot(Some(source()));
-        let mut visual = image_visual(image, w, h, 8., false);
+        let mut visual = image_visual(image, w, h, 8., false, false);
         let preview = Binding::attach(&mut scene.engine, &mut visual, w, h, 8.);
         let cover = scene.add(node, rect, visual);
         let action = Action::Go(Route::new("detail", json!({"videoId":"BV1"})));

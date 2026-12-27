@@ -10,6 +10,9 @@ use jni::{
 };
 use skia_safe::{Canvas, ColorType, Surface, gpu};
 
+#[path = "android_gpu/fullscreen.rs"]
+mod fullscreen;
+
 #[link(name = "EGL")]
 unsafe extern "C" {
     fn eglGetCurrentContext() -> *mut c_void;
@@ -20,6 +23,8 @@ struct Renderer {
     surface: Surface,
     context: gpu::DirectContext,
     egl: *mut c_void,
+    fullscreen: fullscreen::Warmup,
+    cover_warmed: bool,
 }
 
 thread_local! {
@@ -61,6 +66,8 @@ impl Renderer {
             surface,
             context,
             egl,
+            fullscreen: fullscreen::Warmup::new(samples),
+            cover_warmed: samples > 1,
         })
     }
 
@@ -117,6 +124,7 @@ pub extern "system" fn Java_com_miaobili_lim_LimGpu_nativeDetach(
                 app.animation = None;
                 app.media.transition = None;
                 app.outgoing = None;
+                app.search_background = None;
                 app.previous = None;
                 app.leaving_dialog = None;
                 app.invalidate();
@@ -126,27 +134,82 @@ pub extern "system" fn Java_com_miaobili_lim_LimGpu_nativeDetach(
     });
 }
 
-/// Prepare just the last stable page once, outside the tap and fling paths.
-/// No CPU readback. Every visual mutation, scroll or context change drops it.
+/// Called only on an existing GPU tick with no frame to paint. Video uses
+/// this opportunity for a single offscreen draw instead of a page snapshot.
 pub(super) fn prepare_page(app: &mut super::App) {
-    if app.prepared_page.is_some()
-        || app.pointer.is_some()
+    if app.pointer.is_some()
         || app.reduced
-        || app.media.playing()
         || app.modal.is_some()
         || app.toast.is_some()
         || app.notice.is_some()
         || !app.settled()
-        || !matches!(
-            app.screen.route.name,
-            "home" | "ranking" | "search" | "favorites" | "later" | "history"
-        )
-        || !app.scene.images.iter().any(|i| i.card.is_some())
         || app
             .scene
             .lanes
             .values()
             .any(|lane| lane.state.is_dragging() || lane.state.is_animating())
+    {
+        return;
+    }
+    if let Some((page, blurred)) = &mut app.prepared_page {
+        // Use the next idle callback, not the input or page capture callback.
+        // Rendering a texture with alpha and a rounded clip otherwise first
+        // happens on the first cover transition. Never touch the window here.
+        RENDERER.with_borrow_mut(|slot| {
+            if let Some(renderer) = slot
+                && !renderer.cover_warmed
+                && renderer.current()
+            {
+                renderer.cover_warmed = true;
+                warm_cover(&mut renderer.context, page);
+            } else if let Some(renderer) = slot
+                && renderer.current()
+                && blurred.is_none()
+                && app.screen.route.name == "home"
+                && matches!(
+                    app.settings["glassMode"].as_str(),
+                    None | Some("auto" | "liquid")
+                )
+            {
+                // Reuse the existing full-resolution surface directly. Warm
+                // blur pipelines in an idle callback, off the search tap.
+                let source = page.image_snapshot();
+                *blurred = crate::search_ui::soften_image(page.canvas(), source, app.dpr);
+                if renderer.context.flush_and_submit().is_err() {
+                    *blurred = None;
+                }
+            }
+        });
+        return;
+    }
+    if app.media.playing() {
+        let status = &app.player.status;
+        let full = app.fullscreen();
+        if app.w > 750.
+            && app.in_stage()
+            && !app.pip
+            && app.media.rect.is_some()
+            && status.video_ready
+            && !status.live
+            && !status.audio_only
+            && !status.loading
+            && status.error.is_none()
+        {
+            RENDERER.with_borrow_mut(|slot| {
+                if let Some(renderer) = slot
+                    && renderer.fullscreen.pending(full)
+                    && renderer.current()
+                {
+                    renderer.fullscreen.step(&mut renderer.context, full);
+                }
+            });
+        }
+        return;
+    }
+    if !matches!(
+        app.screen.route.name,
+        "home" | "ranking" | "search" | "favorites" | "later" | "history"
+    ) || !app.scene.images.iter().any(|i| i.card.is_some())
     {
         return;
     }
@@ -169,15 +232,52 @@ pub(super) fn prepare_page(app: &mut super::App) {
         else {
             return;
         };
-        if app.scene.render(page.canvas(), palette.bg).is_ok()
+        if app.scene.render_page(page.canvas(), palette.bg).is_ok()
             && renderer
                 .context
                 .flush_and_submit_surface(&mut page, gpu::SyncCpu::No)
                 .is_ok()
         {
-            app.prepared_page = Some(page);
+            app.prepared_page = Some((page, None));
         }
     });
+}
+
+fn warm_cover(context: &mut gpu::DirectContext, page: &mut Surface) {
+    use skia_safe::{AlphaType, ClipOp, FilterMode, ImageInfo, Paint, RRect, Rect};
+    if context.abandoned()
+        || context.is_device_lost()
+        || context
+            .resource_cache_limit()
+            .saturating_sub(context.resource_cache_usage().resource_bytes)
+            < 64 * 64 * 4
+    {
+        return;
+    }
+    let _scope = lim_ui_core::profile::scope("WarmCover");
+    let info = ImageInfo::new((64, 64), ColorType::RGBA8888, AlphaType::Premul, None);
+    let Some(mut tile) = gpu::surfaces::render_target(
+        context,
+        gpu::Budgeted::Yes,
+        &info,
+        0,
+        gpu::SurfaceOrigin::BottomLeft,
+        Some(&crate::surface_props()),
+        false,
+        false,
+    ) else {
+        return;
+    };
+    let image = page.image_snapshot();
+    let canvas = tile.canvas();
+    canvas.draw_image(&image, (0., 0.), None);
+    let mut paint = Paint::default();
+    paint.set_alpha_f(0.6);
+    canvas.draw_image(&image, (0., 0.), Some(&paint));
+    let bounds = Rect::from_xywh(3.25, 8., 55.5, 38.);
+    canvas.clip_rrect(RRect::new_rect_xy(bounds, 7., 7.), ClipOp::Intersect, true);
+    canvas.draw_image_rect_with_sampling_options(&image, None, bounds, FilterMode::Linear, &paint);
+    let _ = context.flush_and_submit_surface(&mut tile, gpu::SyncCpu::No);
 }
 
 /// A TextureView can be between surfaces during the first layout or rotation.
@@ -190,10 +290,17 @@ pub(super) fn draw(render: impl FnOnce(&Canvas) -> Result<()>) -> Result<bool> {
         ensure!(renderer.current(), "EGL context changed");
         render(renderer.surface.canvas())?;
         let _scope = lim_ui_core::profile::scope("GpuSubmit");
-        renderer
-            .context
-            .flush_and_submit_surface(&mut renderer.surface, gpu::SyncCpu::No)
-            .map_err(|_| anyhow::anyhow!("Ganesh submission failed"))?;
+        // Keep the original flush_and_submit_surface order and async mode.
+        // The flush includes program creation and recording GL draw calls.
+        let flushed = {
+            let _scope = lim_ui_core::profile::scope("GpuFlush");
+            renderer.context.flush_surface(&mut renderer.surface)
+        };
+        let submitted = {
+            let _scope = lim_ui_core::profile::scope("GpuSend");
+            renderer.context.submit(gpu::SyncCpu::No)
+        };
+        ensure!(flushed.is_ok() && submitted, "Ganesh submission failed");
         ensure!(!renderer.context.is_device_lost(), "GPU context lost");
         Ok(true)
     })

@@ -1,0 +1,17 @@
+{
+  "api": 1,
+  "name": "人声分离",
+  "author": "MiaoBili Lab",
+  "description": "用设备上的 Fast 模型分离人声和伴奏。可切换伴奏、原唱、只人声或手动混音。首次使用需要预热。需要支持长窗处理的播放器和 ARM64 OpenCL 驱动。",
+  "parameters": [
+    { "id": "vocals", "label": "人声音量", "default": 0 },
+    { "id": "instrumental", "label": "伴奏音量", "default": 1 },
+    { "id": "mix", "label": "混音预设", "default": 0 }
+  ],
+  "tasks": [
+    { "id": "cold", "label": "启动耗时" },
+    { "id": "startup", "label": "查看启动记录" },
+    { "id": "warm", "label": "热推理三次" },
+    { "id": "window", "label": "分离 5.78 秒测试窗" }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "api": 1,
+  "id": "dev.miaobili.rewind",
+  "name": "回退 10 秒",
+  "version": "1.0.0",
+  "author": "MiaoBili",
+  "description": "在播放器的插件菜单加入回退按钮。仅作用于当前可跳转的点播视频。",
+  "main": "main.js"
+}

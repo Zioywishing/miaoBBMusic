@@ -13,6 +13,7 @@ profiling = ["lim-ui-core/profiling"]
 fixtures = ["miaobb-native-host/test-fixtures"]
 
 [dependencies]
+taffy = { version = "0.16", default-features = false, features = ["taffy_tree"] }
 lim-gestures = { path = "../../vendor/lim/plugins/portable/lim-gestures" }
 lim-input-router = { path = "../../vendor/lim/plugins/portable/lim-input-router" }
 lim-ui-core = { path = "../../vendor/lim/crates/lim-ui-core" }
@@ -21,6 +22,7 @@ lim-text-rquickjs = { path = "../../vendor/lim/bindings/adapters/lim-text-rquick
 lim-text = { path = "../../vendor/lim/plugins/portable/lim-text" }
 lim-scroll = { path = "../../vendor/lim/plugins/portable/lim-scroll" }
 lim-image = { path = "../../vendor/lim/plugins/portable/lim-image" }
+lim-liquid-glass = { path = "../../vendor/lim/plugins/portable/lim-liquid-glass" }
 skia-safe = { version = "=0.158.0", features = ["gl", "textlayout"] }
 miaobb-native-host = { path = "../../native/host" }
 miaobb-native-core = { path = "../../native/core" }

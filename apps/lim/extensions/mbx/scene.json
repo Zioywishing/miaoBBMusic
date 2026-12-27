@@ -1,0 +1,63 @@
+{
+  "name": "人声混响与伴奏均衡",
+  "nodes": [
+    {
+      "instanceId": "split",
+      "pluginId": "dev.miaobili.separation"
+    },
+    {
+      "instanceId": "pitch",
+      "pluginId": "host.pitch"
+    },
+    {
+      "instanceId": "room",
+      "pluginId": "host.reverb"
+    },
+    {
+      "instanceId": "eq",
+      "pluginId": "host.equalizer"
+    },
+    {
+      "instanceId": "mix",
+      "pluginId": "host.mixer",
+      "gains": {
+        "voice": "split.vocals",
+        "music": "split.instrumental"
+      }
+    }
+  ],
+  "edges": [
+    [
+      "source.audio",
+      "split.original"
+    ],
+    [
+      "split.vocal",
+      "pitch.in"
+    ],
+    [
+      "pitch.out",
+      "room.in"
+    ],
+    [
+      "room.out",
+      "mix.voice"
+    ],
+    [
+      "split.backing",
+      "eq.in"
+    ],
+    [
+      "eq.out",
+      "mix.music"
+    ],
+    [
+      "mix.out",
+      "output.audio"
+    ]
+  ],
+  "values": {
+    "split.vocals": 0.8,
+    "split.instrumental": 1.0
+  }
+}

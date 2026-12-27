@@ -55,16 +55,16 @@ impl Popup {
         }
         let kind = modal.or(self.closing.as_ref()).map(|v| match v {
             Modal::Drawer(_) => Kind::Sheet,
-            Modal::Menu(..) | Modal::More => Kind::Menu,
+            Modal::Menu(..) => Kind::Menu,
             _ => Kind::Dialog,
         });
         if kind != self.kind {
             self.origin = 0.;
-            self.started = kind.filter(|_| !reduced).map(|_| Instant::now());
+            self.started = kind.filter(|_| !reduced).map(|_| crate::motion::now());
             self.kind = kind;
         } else if let Some(value) = reopening {
             self.origin = value;
-            self.started = Some(Instant::now());
+            self.started = Some(crate::motion::now());
         }
         if reduced {
             self.started = None;
@@ -76,7 +76,7 @@ impl Popup {
         }
         self.origin = self.progress();
         self.closing = Some(modal);
-        self.started = Some(Instant::now());
+        self.started = Some(crate::motion::now());
     }
     pub(super) fn cancel(&mut self) {
         self.kind = None;
@@ -86,7 +86,7 @@ impl Popup {
     pub(super) fn finished(&mut self) -> bool {
         if self
             .started
-            .is_some_and(|start| start.elapsed() >= Duration::from_millis(160))
+            .is_some_and(|start| crate::motion::elapsed(&start) >= Duration::from_millis(160))
         {
             self.started = None;
             if self.closing.take().is_some() {
@@ -98,7 +98,7 @@ impl Popup {
     }
     fn progress(&self) -> f32 {
         let progress = self.started.map_or(1., |t| {
-            crate::chrome::ease(t.elapsed().as_secs_f32() * 1000.)
+            crate::chrome::ease(crate::motion::elapsed(&t).as_secs_f32() * 1000.)
         });
         if self.closing.is_some() {
             self.origin * (1. - progress)
@@ -138,9 +138,10 @@ impl Popup {
         engine.set_slot(self.opacity, a)?;
         Ok(())
     }
-    pub(super) fn group(&mut self, ui: &mut Ui<'_>, dialog: bool, anchor: (f32, f32)) {
+    pub(crate) fn group(&mut self, ui: &mut Ui<'_>, dialog: bool, anchor: (f32, f32)) {
         self.travel = if dialog {
-            Travel::Dialog(ui.w / 2., ui.h / 2.)
+            let window = crate::components::window(ui, true);
+            Travel::Dialog(window.center_x(), window.center_y())
         } else {
             Travel::Menu(anchor.0, anchor.1)
         };

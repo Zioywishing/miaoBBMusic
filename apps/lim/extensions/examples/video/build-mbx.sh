@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Build the ARM64 library independently of the Android application.
+set -euo pipefail
+umask 077
+dest=$(realpath -m -- "${1:-silver.mbx}")
+if (( $# )); then shift; fi
+mkdir -p -- "$(dirname -- "$dest")"
+cd -- "$(dirname -- "$0")"
+ndk=${ANDROID_NDK_HOME:-"${ANDROID_HOME:-$HOME/Android/Sdk}/ndk/28.2.13676358"}
+tools="$ndk/toolchains/llvm/prebuilt/${NDK_HOST_TAG:-linux-x86_64}/bin"
+work=$(mktemp -d "$(dirname -- "$dest")/video.XXXXXXXX")
+trap 'python3 -B -c "import shutil,sys; shutil.rmtree(sys.argv[1])" "$work"' EXIT
+arm="$work/native/arm64-v8a"
+mkdir -p "$arm"
+cp -- plugin.json "$work/plugin.json"
+"$tools/aarch64-linux-android27-clang++" -std=c++17 -O2 -fPIC -shared \
+    -Wall -Wextra -Werror -fvisibility=hidden -fvisibility-inlines-hidden \
+    -fno-exceptions -fno-rtti -static-libstdc++ -ffp-contract=off \
+    -Wl,--no-undefined,-soname,libplugin.so,-z,max-page-size=16384 \
+    -Wl,--version-script=video.map silver.cpp -landroid -lm -o "$arm/libplugin.so"
+"$tools/llvm-strip" --strip-unneeded "$arm/libplugin.so"
+test "$("$tools/llvm-nm" -D --defined-only --format=posix "$arm/libplugin.so" | cut -d' ' -f1)" = mb_video_v1
+READELF="$tools/llvm-readelf" python3 -B ../../mbx/pack.py "$work" "$dest" "$@"

@@ -15,16 +15,6 @@ use skia_safe::{
 };
 
 type Box4 = [f32; 4];
-const INK: Color = Color::new(0xfff2f3f5);
-const MUTED: Color = Color::new(0xff9498a3);
-const SECONDARY: Color = Color::new(0xffb4b8c2);
-const SURFACE: Color = Color::new(0xff16171c);
-const SOFT: Color = Color::new(0xff1f2128);
-const RAISED: Color = Color::new(0xff272932);
-const LINE: Color = Color::new(0x12ffffff);
-const STRONG: Color = Color::new(0x24ffffff);
-const CTA: Color = Color::new(0xffedeef0);
-const BASE: Color = Color::new(0xff0e0f12);
 const RATES: [f64; 9] = [0.5, 0.6, 0.75, 0.8, 0.9, 1., 1.25, 1.5, 2.];
 const RATIOS: [(&str, &str); 4] = [
     ("fit", "适应"),
@@ -137,7 +127,8 @@ fn panel(ui: &mut Ui<'_>, [x, y, w, h]: Box4, r: f32, fill: Color, stroke: Color
     }
 }
 fn card(ui: &mut Ui<'_>, b: Box4) {
-    panel(ui, b, 12., SOFT, LINE);
+    let theme = ui.p;
+    panel(ui, b, 12., theme.soft, theme.line);
 }
 fn glyph(ui: &mut Ui<'_>, path: &str, x: f32, y: f32, d: f32, color: Color) {
     ui.paint(x, y, d, d, |c| {
@@ -172,20 +163,7 @@ fn knob(ui: &mut Ui<'_>, x: f32, y: f32, r: f32, blur: f32, alpha: u8, color: Co
 }
 fn switch(ui: &mut Ui<'_>, right: f32, cy: f32, on: bool, action: Action) {
     let x = right - 40.;
-    if on {
-        ui.rect(x, cy - 11., 40., 22., 11., CTA);
-    } else {
-        panel(ui, [x, cy - 11., 40., 22.], 11., SOFT, STRONG);
-    }
-    knob(
-        ui,
-        x + if on { 29. } else { 11. },
-        cy,
-        8.,
-        2.,
-        61,
-        if on { BASE } else { MUTED },
-    );
+    crate::components::switch(ui, x, cy, on, 1., true);
     hit(ui, [x, cy - 22., 40., 44.], action);
 }
 fn slider(
@@ -196,13 +174,14 @@ fn slider(
     fraction: f32,
     change: impl Fn(f32) -> Action + 'static,
 ) {
+    let theme = ui.p;
     if w <= 13. {
         return;
     }
     let v = fraction.clamp(0., 1.);
-    ui.rect(x, cy - 2., w, 4., 2., STRONG);
-    ui.rect(x, cy - 2., w * v, 4., 2., CTA);
-    knob(ui, x + 6.4 + (w - 12.8) * v, cy, 6.4, 3., 89, CTA);
+    ui.rect(x, cy - 2., w, 4., 2., theme.strong);
+    ui.rect(x, cy - 2., w * v, 4., 2., theme.cta);
+    knob(ui, x + 6.4 + (w - 12.8) * v, cy, 6.4, 3., 89, theme.cta);
     ui.slider(x, cy - 16., w, 32., move |at| {
         change(((at * w - 6.4) / (w - 12.8)).clamp(0., 1.))
     });
@@ -225,12 +204,13 @@ impl Flow<'_, '_> {
         self.y += h;
     }
     fn label(&mut self, title: &str) {
+        let theme = self.ui.p;
         self.row(18., |ui, [x, y, w, h]| {
-            left(ui, [x + 4., y, w - 8., h], title, (12., 500, MUTED))
+            left(ui, [x + 4., y, w - 8., h], title, (12., 500, theme.muted))
         });
     }
     fn notice(&mut self, value: &str) {
-        self.row(67.5, |ui, b| center(ui, b, value, (13., 400, MUTED)));
+        self.row(67.5, |ui, b| center(ui, b, value, (13., 400, ui.p.muted)));
     }
 }
 
@@ -278,21 +258,19 @@ pub fn render(
                 .as_bool()
                 .unwrap_or(cfg!(target_os = "android")),
     };
-    let full = props["fullscreen"]
-        .as_bool()
-        .unwrap_or(sw >= ui.w - 1. && sh >= ui.h - 1.);
-    let split = full && ui.w >= 960. && sw >= 768.;
-    // A narrow embedded stage can need a sheet even on a wide tablet.
-    let sheet = props["desktopMini"] != true
-        && props["bottomSheet"]
-            .as_bool()
-            .unwrap_or(sw < 600. || !full && sh > 0. && sh < 300.);
-    let width = if sheet {
-        ui.w
-    } else if split {
-        360.
+    let full = props["fullscreen"] == true;
+    let embedded = !full
+        && matches!(ui.route.name, "detail" | "player" | "live")
+        && (sw < ui.w - 1. || sh < ui.h - 1.);
+    let docked = embedded && sw < ui.w - 1.;
+    let split = full && ui.w >= 960.;
+    let sheet = !full && !docked;
+    let width = if docked {
+        ui.w - sx - sw
+    } else if sheet {
+        if embedded { ui.w } else { ui.w.min(640.) }
     } else {
-        (sw * 0.88).min(352.)
+        (ui.w * 0.88).min(360.)
     };
     let candidates = if section == "download" {
         download_candidates(props).unwrap_or_default()
@@ -325,52 +303,41 @@ pub fn render(
     };
     let start = top + if batch { 46. } else { 52. };
     let old = ui.p;
-    ui.p = Palette {
-        ink: INK,
-        muted: MUTED,
-        strong: STRONG,
-        ..Palette::new(true)
-    };
-    let height = if sheet {
-        let limit = if full {
-            ui.h * 0.74
-        } else {
-            (ui.h * 0.62).min(ui.h - (sy + sh).ceil())
-        };
-        if batch {
-            if full { limit.min(544.) } else { limit }
-        } else if cfg!(target_os = "android")
-            && matches!(section, "extension" | "plugins" | "audioScenes" | "scenes")
-        {
-            limit
-        } else {
-            let mut f = Flow {
-                ui,
-                draw: false,
-                x: inset,
-                y: start,
-                w: inner,
-            };
-            d.content(&mut f);
-            (f.y + bottom).min(limit)
-        }
+    if full {
+        ui.p = Palette::new(true);
+    }
+    if full && live_selector(status.live, section) {
+        d.live_options(ui, popup, stage);
+        ui.p = old;
+        return;
+    }
+    let height = if docked || full {
+        ui.h
+    } else if embedded {
+        ui.h - sy - sh
     } else {
-        sh
+        (ui.h * 0.74).min(620.)
     };
     if height <= 0. {
         ui.p = old;
         return;
     }
-    let (x, y) = if sheet {
-        (0., ui.h - height)
+    let (x, y) = if docked {
+        (sx + sw, 0.)
+    } else if sheet {
+        ((ui.w - width) / 2., ui.h - height)
     } else {
-        (sx + sw - width, sy)
+        (ui.w - width, 0.)
     };
-    if sheet {
-        popup.scrim(ui, Color::new(0x9e07080a));
+    if sheet && !embedded {
+        popup.scrim(ui, ui.p.scrim);
     }
     popup.drawer(ui, [x, y, width, height], sheet);
-    backdrop(ui, [x, y, width, height], sheet, split, full);
+    if embedded {
+        ui.rect(x, y, width, height, 0., ui.p.surface);
+    } else {
+        backdrop(ui, [x, y, width, height], sheet, split, full);
+    }
     ui.hit(x, y, width, height, Action::None);
     ui.scroll("drawer", x, y, width, height, |ui| {
         if sheet {
@@ -380,7 +347,7 @@ pub fn render(
                 36.,
                 4.,
                 2.,
-                Color::new(0x3dffffff),
+                ui.p.strong,
             );
         }
         d.header(ui, inset, top, inner);
@@ -405,7 +372,7 @@ pub fn render(
             );
             return flow.y + bottom;
         } else if matches!(section, "plugins" | "audioScenes" | "scenes") {
-            flow.y += extensions.catalog(flow.ui, inset, flow.y, inner, true);
+            flow.y += extensions.catalog(flow.ui, inset, flow.y, inner, true, false);
             flow.label("内置音效");
             flow.y += 4.;
         }
@@ -420,8 +387,9 @@ pub fn render(
 }
 
 fn backdrop(ui: &mut Ui<'_>, [x, y, w, h]: Box4, sheet: bool, split: bool, full: bool) {
-    let fill = if split {
-        SURFACE
+    let theme = ui.p;
+    let fill = if split || !full {
+        theme.surface
     } else {
         Color::new(0xf5111318)
     };
@@ -824,6 +792,7 @@ impl Drawer<'_> {
     }
 
     fn header(&self, ui: &mut Ui<'_>, x: f32, y: f32, w: f32) {
+        let theme = ui.p;
         let title = match self.section {
             "extension" => "播放器插件",
             "plugins" | "scenes" | "audioScenes" => "音效与插件",
@@ -844,7 +813,7 @@ impl Drawer<'_> {
         };
         let back = title != "播放器设置" && self.props["sidebarFromHub"] != false;
         if back {
-            ui.icon("back", x + 3.6, y + 10., 18., INK);
+            ui.icon("back", x + 3.6, y + 10., 18., theme.ink);
             ui.hit(
                 x - 6.4,
                 y,
@@ -858,8 +827,13 @@ impl Drawer<'_> {
             );
         }
         let dx = if back { 29.2 } else { 0. };
-        left(ui, [x + dx, y, w - dx - 39.6, 38.], title, (15., 600, INK));
-        ui.icon("close", x + w - 21.6, y + 10., 18., INK);
+        left(
+            ui,
+            [x + dx, y, w - dx - 39.6, 38.],
+            title,
+            (15., 600, theme.ink),
+        );
+        ui.icon("close", x + w - 21.6, y + 10., 18., theme.ink);
         ui.hit(x + w - 31.6, y, 38., 38., run("ui.dismiss"));
     }
 
@@ -882,58 +856,7 @@ impl Drawer<'_> {
     fn hub(&self, f: &mut Flow<'_, '_>) {
         use HubRow::*;
         let st = self.status;
-        let n = self.active_plugins() + usize::from(self.props["externalEffect"] == true);
-        let meta = if n == 0 {
-            "未启用".into()
-        } else {
-            format!("已启用 {n} 项")
-        };
-        self.group(
-            f,
-            "音效与插件",
-            vec![Link("音效与音频插件", meta, more("plugins"))],
-        );
-        f.y += 14.;
-        let mut tools = vec![AudioFocus(self.audio_focus())];
-        if !st.live {
-            if self.settings["showSubtitles"] == true {
-                tools.push(Link("字幕", self.subtitle_meta().into(), more("tracks")));
-            }
-            let bookmarks = list(&self.queue.extra["bookmarks"]).len();
-            let range = match self.points() {
-                [Some(a), Some(b)] => format!("{}–{}", time(a), time(b)),
-                _ if bookmarks > 0 => format!("{bookmarks} 个书签"),
-                _ => "未设置".into(),
-            };
-            tools.push(Link("区间循环与书签", range, more("loop")));
-        }
-        let label = self.props["sleepLabel"]
-            .as_str()
-            .filter(|l| !l.is_empty())
-            .unwrap_or("关闭");
-        tools.push(Link("定时关闭", label.into(), more("sleep")));
-        self.group(f, "扩展与工具", tools);
-        f.y += 14.;
-        let mut play = vec![Volume(st.volume.clamp(0., 1.))];
-        if !st.live && self.settings["showDanmaku"] == true {
-            let count = self.danmaku_count();
-            let enabled = self.props["danmakuEnabled"]
-                .as_bool()
-                .unwrap_or_else(|| button(self.tracks, "tracks.danmaku").is_some_and(|b| b.active));
-            play.push(Link(
-                "弹幕设置与发送",
-                if enabled {
-                    format!("已开 · {count}")
-                } else {
-                    "已关".into()
-                },
-                more("danmaku"),
-            ));
-        }
-        if !st.live {
-            let (title, meta) = self.queue_label();
-            play.push(Link(title, meta, more("queue")));
-        }
+        let mut play = Vec::new();
         let available = |ok: bool, tab: &str| {
             if ok && self.props["qualityPending"] != true {
                 more(tab)
@@ -956,6 +879,26 @@ impl Drawer<'_> {
                 available(!st.audio_qualities.is_empty(), "audio"),
             ));
             play.push(Link("倍速", format!("{}×", st.speed), more("speed")));
+        }
+        play.push(Volume(st.volume.clamp(0., 1.)));
+        if !st.live && self.settings["showDanmaku"] == true {
+            let count = self.danmaku_count();
+            let enabled = self.props["danmakuEnabled"]
+                .as_bool()
+                .unwrap_or_else(|| button(self.tracks, "tracks.danmaku").is_some_and(|b| b.active));
+            play.push(Link(
+                "弹幕设置与发送",
+                if enabled {
+                    format!("已开 · {count}")
+                } else {
+                    "已关".into()
+                },
+                more("danmaku"),
+            ));
+        }
+        if !st.live {
+            let (title, meta) = self.queue_label();
+            play.push(Link(title, meta, more("queue")));
         }
         play.push(Link(
             "截取当前画面",
@@ -995,10 +938,40 @@ impl Drawer<'_> {
             self.video_quality()
         };
         play.push(Link("媒体信息", source, more("info")));
-        self.group(f, "播放与弹幕", play);
+        self.group(f, "播放", play);
+        f.y += 14.;
+        let mut tools = vec![AudioFocus(self.audio_focus())];
+        if !st.live {
+            if self.settings["showSubtitles"] == true {
+                tools.push(Link("字幕", self.subtitle_meta().into(), more("tracks")));
+            }
+            let bookmarks = list(&self.queue.extra["bookmarks"]).len();
+            let range = match self.points() {
+                [Some(a), Some(b)] => format!("{}–{}", time(a), time(b)),
+                _ if bookmarks > 0 => format!("{bookmarks} 个书签"),
+                _ => "未设置".into(),
+            };
+            tools.push(Link("区间循环与书签", range, more("loop")));
+        }
+        let label = self.props["sleepLabel"]
+            .as_str()
+            .filter(|l| !l.is_empty())
+            .unwrap_or("关闭");
+        tools.push(Link("定时关闭", label.into(), more("sleep")));
+        self.group(f, "扩展与工具", tools);
+        f.y += 14.;
+        let n = self.active_plugins() + usize::from(self.props["externalEffect"] == true);
+        let meta = if n == 0 {
+            "未启用".into()
+        } else {
+            format!("已启用 {n} 项")
+        };
+        self.group(f, "插件", vec![Link("管理插件", meta, more("plugins"))]);
+        f.y += 14.;
     }
 
     fn group(&self, f: &mut Flow<'_, '_>, title: &str, rows: Vec<HubRow<'_>>) {
+        let theme = f.ui.p;
         f.label(title);
         f.y += 6.;
         let height = 2. + rows.iter().map(HubRow::height).sum::<f32>();
@@ -1008,21 +981,21 @@ impl Drawer<'_> {
             for (i, row) in rows.into_iter().enumerate() {
                 let h = row.height();
                 if i > 0 {
-                    ui.rect(x + 15., y, w - 16., 1., 0., LINE);
+                    ui.rect(x + 15., y, w - 16., 1., 0., theme.line);
                 }
                 match row {
                     HubRow::Link(label, value, action) => {
                         let (ink, muted) = if action == Action::None {
-                            (INK.with_a(102), MUTED.with_a(102))
+                            (theme.ink.with_a(102), theme.muted.with_a(102))
                         } else {
-                            (INK, MUTED)
+                            (theme.ink, theme.muted)
                         };
                         let label_w = (ui.measure(label, 13., false) + 1.).min(w - 52.);
                         left(ui, [x + 15., y, label_w, h], label, (13., 400, ink));
                         if matches!(action, Action::Run("player.screenshot", _)) && !self.touch {
                             let hint = [x + w - 60.2, y + (h - 19.1) / 2., 23.2, 19.1];
-                            panel(ui, hint, 6., RAISED, STRONG);
-                            center(ui, hint, "S", (11.2, 400, SECONDARY));
+                            panel(ui, hint, 6., theme.hover, theme.strong);
+                            center(ui, hint, "S", (11.2, 400, theme.secondary));
                         } else {
                             right(
                                 ui,
@@ -1039,7 +1012,7 @@ impl Drawer<'_> {
                             ui,
                             [x + 15., y, w - 75., h],
                             "纯听省电模式",
-                            (13., 400, INK),
+                            (13., 400, theme.ink),
                         );
                         switch(
                             ui,
@@ -1051,12 +1024,12 @@ impl Drawer<'_> {
                     }
                     HubRow::Volume(v) => {
                         let r = [x + 15., y + 10., w - 30., 19.5];
-                        left(ui, r, "音量", (13., 400, INK));
+                        left(ui, r, "音量", (13., 400, theme.ink));
                         right(
                             ui,
                             r,
                             &format!("{}%", (v * 100.).round() as u32),
-                            (12., 400, MUTED),
+                            (12., 400, theme.muted),
                         );
                         slider(ui, x + 15., y + 47.9, w - 30., v, |value| {
                             Action::Run("player.volume", json!((value * 20.).round() as f64 / 20.))
@@ -1070,19 +1043,20 @@ impl Drawer<'_> {
 }
 
 fn option(f: &mut Flow<'_, '_>, label: &str, active: bool, action: Action, h: f32) {
+    let theme = f.ui.p;
     f.row(h, |ui, b @ [x, y, w, h]| {
         if active {
-            panel(ui, b, 10., SOFT, STRONG);
-            ui.icon("check", x + w - 31., y + h / 2. - 8., 16., INK);
+            panel(ui, b, 10., theme.soft, theme.strong);
+            ui.icon("check", x + w - 31., y + h / 2. - 8., 16., theme.ink);
         }
         left(
             ui,
             [x + 15., y, w - if active { 54. } else { 30. }, h],
             label,
             if active {
-                (14., 600, INK)
+                (14., 600, theme.ink)
             } else {
-                (14., 400, SECONDARY)
+                (14., 400, theme.secondary)
             },
         );
         hit(ui, b, action);
@@ -1091,8 +1065,15 @@ fn option(f: &mut Flow<'_, '_>, label: &str, active: bool, action: Action, h: f3
 }
 
 fn segments(ui: &mut Ui<'_>, b @ [x, y, w, h]: Box4, items: &[Button], size: f32) {
+    let theme = ui.p;
     let pill = size == 13.;
-    panel(ui, b, if pill { h / 2. } else { 10. }, SOFT, LINE);
+    panel(
+        ui,
+        b,
+        if pill { h / 2. } else { 10. },
+        theme.soft,
+        theme.line,
+    );
     let intrinsic: Vec<_> = items
         .iter()
         .map(|t| ui.measure(&t.label, size, t.active))
@@ -1108,16 +1089,22 @@ fn segments(ui: &mut Ui<'_>, b @ [x, y, w, h]: Box4, items: &[Button], size: f32
         };
         let r = [dx, y + 4.2, tw, h - 8.4];
         if t.active {
-            panel(ui, r, if pill { h / 2. } else { 7. }, RAISED, STRONG);
+            panel(
+                ui,
+                r,
+                if pill { h / 2. } else { 7. },
+                theme.hover,
+                theme.strong,
+            );
         }
         center(
             ui,
             r,
             &t.label,
             if t.active {
-                (size, 600, INK)
+                (size, 600, theme.ink)
             } else {
-                (size, 500, MUTED)
+                (size, 500, theme.muted)
             },
         );
         hit(ui, r, t.action.clone());
@@ -1248,17 +1235,25 @@ fn scene_tab(
     add: bool,
     action: Action,
 ) -> f32 {
+    let theme = ui.p;
     let style = if active {
-        (13.12, 600, INK)
+        (13.12, 600, theme.ink)
     } else {
-        (13.12, 400, MUTED)
+        (13.12, 400, theme.muted)
     };
     let label = paragraph(ui, name, 1e6, style, TextAlign::Left, false);
     let prefix = if add { 13.6 + 4. } else { 0. };
     let w = prefix + (label.longest_line() * 64.).ceil() / 64.;
     let hovered = !active && ui.hovered(x, 0., w, h);
     let label = if hovered {
-        paragraph(ui, name, 1e6, (13.12, 400, INK), TextAlign::Left, false)
+        paragraph(
+            ui,
+            name,
+            1e6,
+            (13.12, 400, theme.ink),
+            TextAlign::Left,
+            false,
+        )
     } else {
         label
     };
@@ -1269,20 +1264,136 @@ fn scene_tab(
             x,
             (h - 13.6) / 2.,
             13.6,
-            if hovered { INK } else { MUTED },
+            if hovered { theme.ink } else { theme.muted },
         );
     }
     ui.paint(x, 0., w, h, |canvas| {
         label.paint(canvas, (prefix, (h - label.height()) / 2.))
     });
     if active {
-        ui.rect(x, h - 1.5, w, 1.5, 0., INK);
+        ui.rect(x, h - 1.5, w, 1.5, 0., theme.ink);
     }
     hit(ui, [x, 0., w, h], action);
     x + w
 }
 
+pub(crate) fn live_selector(live: bool, section: &str) -> bool {
+    live && matches!(section, "quality" | "line")
+}
+
 impl Drawer<'_> {
+    fn live_options(&self, ui: &mut Ui<'_>, popup: &mut crate::app::popup::Popup, stage: Box4) {
+        let theme = ui.p;
+        let st = self.status;
+        let quality = self.section == "quality";
+        let count = if quality {
+            st.qualities.len()
+        } else {
+            st.lines.len()
+        };
+        let [sx, sy, sw, sh] = stage;
+        let [ax, ay, aw, _] = ui.scene.live_anchors[usize::from(quality)].unwrap_or([
+            sx + sw - 16.,
+            sy + sh - 60.,
+            0.,
+            0.,
+        ]);
+        let narrow = ui.w <= 600.;
+        let row = if narrow || self.touch { 44. } else { 36. };
+        let extent = ((row + 2.) * count as f32 - 2.).max(row);
+        let (x, y, width, height, header) = if narrow {
+            let safe = self.props["safeBottom"].as_f64().unwrap_or_default() as f32;
+            let w = (ui.w - 24.).clamp(1., 416.);
+            let h = (extent + 66.).min(ui.h * 0.65).min(384.);
+            let y = (ui.h - h - safe.max(12.)).max(0.);
+            popup.scrim(ui, Color::new(0x8f000000));
+            popup.drawer(ui, [0., y, ui.w, ui.h - y], true);
+            ((ui.w - w) / 2., y, w, h, 56.)
+        } else {
+            let w = 96_f32.max(aw + 12.);
+            let h = (extent + 10.).min(224.).min(ui.h * 0.48);
+            let x = (ax + aw - w).clamp(8., (ui.w - w - 8.).max(8.));
+            let y = (ay - 8. - h).clamp(6., (ui.h - h - 6.).max(6.));
+            popup.group(ui, false, (x + w, y + h));
+            (x, y, w, h, 0.)
+        };
+        let r = if narrow { 16. } else { 12. };
+        let color = if narrow { 0xff1a1c23 } else { 0xff22242c };
+        ui.rect(x, y, width, height, r, Color::new(color));
+        ui.border(x, y, width, height, r, theme.strong);
+        ui.hit(x, y, width, height, Action::None);
+        if narrow {
+            let title = if quality {
+                "直播画质"
+            } else {
+                "直播线路"
+            };
+            ui.text(
+                title,
+                x + 16.,
+                y + 16.,
+                width - 80.,
+                15.,
+                true,
+                theme.ink,
+                1,
+            );
+            ui.icon("close", x + width - 40., y + 18., 20., theme.ink);
+            ui.hit(
+                x + width - 56.,
+                y + 4.,
+                48.,
+                48.,
+                Action::Run("ui.dismiss", Value::Null),
+            );
+            ui.rect(x + 1., y + header - 1., width - 2., 1., 0., theme.line);
+        }
+        let inner = width - 10.;
+        ui.scroll(
+            "drawer",
+            x + 5.,
+            y + header + 5.,
+            inner,
+            (height - header - 10.).max(1.),
+            |ui| {
+                for i in 0..count {
+                    let (label, active, action) = if quality {
+                        let q = st.qualities[i];
+                        (
+                            live_quality(q).to_owned(),
+                            q == self.video_quality_id(),
+                            Action::Run("player.quality", json!(q)),
+                        )
+                    } else {
+                        (
+                            live_line(&st.lines, i).into_owned(),
+                            i == st.line,
+                            Action::Run("player.line", json!(i)),
+                        )
+                    };
+                    let y = (row + 2.) * i as f32;
+                    if active {
+                        ui.rect(0., y, inner, row, 8., Color::new(0x1fffffff));
+                    }
+                    ui.text(
+                        &label,
+                        10.4,
+                        y + (row - 18.) / 2.,
+                        inner - 16.,
+                        13.,
+                        active,
+                        if active { theme.ink } else { theme.secondary },
+                        1,
+                    );
+                    ui.hit(0., y, inner, row, action);
+                }
+                if count == 0 {
+                    ui.center("加载中", 0., 0., inner, row, 13., false, theme.muted);
+                }
+                extent
+            },
+        );
+    }
     fn options(&self, f: &mut Flow<'_, '_>) {
         let st = self.status;
         let first = f.y;
@@ -1338,6 +1449,7 @@ impl Drawer<'_> {
     }
 
     fn sleep(&self, f: &mut Flow<'_, '_>) {
+        let theme = f.ui.p;
         let mode = s(&self.props["sleepMode"]);
         let label = s(&self.props["sleepLabel"]);
         let fading = self.props["sleepFading"] == true;
@@ -1358,18 +1470,23 @@ impl Drawer<'_> {
             f.row(
                 if self.touch { 59.6 } else { 51.6 },
                 |ui, b @ [x, y, w, h]| {
-                    panel(ui, b, 12., SOFT, STRONG);
+                    panel(ui, b, 12., theme.soft, theme.strong);
                     let bw = if fading { 74. } else { 50. };
                     let r = [x + w - bw - 13., y + 9.8, bw, h - 19.6];
-                    panel(ui, r, 20., SURFACE, LINE);
+                    panel(ui, r, 20., theme.surface, theme.line);
                     center(
                         ui,
                         r,
                         if fading { "取消定时" } else { "取消" },
-                        (12., 500, INK),
+                        (12., 500, theme.ink),
                     );
                     hit(ui, r, Action::Run("player.timer", json!(0)));
-                    left(ui, [x + 15., y, w - bw - 40., h], &summary, (13., 500, INK));
+                    left(
+                        ui,
+                        [x + 15., y, w - bw - 40., h],
+                        &summary,
+                        (13., 500, theme.ink),
+                    );
                 },
             );
             f.y += 12.;
@@ -1415,6 +1532,7 @@ impl Drawer<'_> {
     }
 
     fn audio_scenes(&self, f: &mut Flow<'_, '_>, nodes: &[Value], items: &[Value]) {
+        let theme = f.ui.p;
         use miaobb_native_core::infrastructure::storage::sqlite::MAX_AUDIO_SCENES;
 
         // PlayerPluginList.vue uses the viewport breakpoint, not the width
@@ -1430,13 +1548,13 @@ impl Drawer<'_> {
         f.row(
             if items.is_empty() { 32. } else { size },
             |ui, [x, y, w, h]| {
-                left(ui, [x, y, w, h], "声效场景", (11.84, 400, MUTED));
+                left(ui, [x, y, w, h], "声效场景", (11.84, 400, theme.muted));
                 if !items.is_empty() {
                     let end = x + w - size;
                     let color = if ui.hovered(end, y, size, h) {
-                        INK
+                        theme.ink
                     } else {
-                        MUTED
+                        theme.muted
                     };
                     right(
                         ui,
@@ -1455,7 +1573,7 @@ impl Drawer<'_> {
                             end - size / 2. - 7.6,
                             y + h / 2. - 7.6,
                             15.2,
-                            MUTED,
+                            theme.muted,
                         );
                         hit(
                             ui,
@@ -1468,7 +1586,7 @@ impl Drawer<'_> {
         );
         f.y += 4.;
         if manage {
-            f.row(1., |ui, [x, y, w, h]| ui.rect(x, y, w, h, 0., LINE));
+            f.row(1., |ui, [x, y, w, h]| ui.rect(x, y, w, h, 0., theme.line));
             for item in items {
                 f.row(48., |ui, [x, y, w, h]| {
                     if !ui.visible_band(y, h) {
@@ -1484,7 +1602,7 @@ impl Drawer<'_> {
                         ui,
                         name,
                         available,
-                        (13.44, 500, INK),
+                        (13.44, 500, theme.ink),
                         TextAlign::Left,
                         false,
                     );
@@ -1501,17 +1619,23 @@ impl Drawer<'_> {
                             h,
                         ],
                         &count,
-                        (11.84, 400, MUTED),
+                        (11.84, 400, theme.muted),
                     );
                     let center = y + h / 2.;
-                    ui.icon("more", x + space + size / 2. - 8., center - 8., 16., MUTED);
+                    ui.icon(
+                        "more",
+                        x + space + size / 2. - 8.,
+                        center - 8.,
+                        16.,
+                        theme.muted,
+                    );
                     hit(ui, [x, y, w - size, h], scene_menu(item, &active, room));
                     let delete = [x + w - size, center - size / 2., size, size];
                     let color = if ui.hovered(delete[0], delete[1], size, size) {
-                        ui.rect(delete[0], delete[1], size, size, 4., SOFT);
+                        ui.rect(delete[0], delete[1], size, size, 4., theme.soft);
                         ui.p.danger
                     } else {
-                        MUTED
+                        theme.muted
                     };
                     glyph(
                         ui,
@@ -1522,7 +1646,7 @@ impl Drawer<'_> {
                         color,
                     );
                     hit(ui, delete, scene_remove(item));
-                    ui.rect(x, y + h - 1., w, 1., 0., LINE);
+                    ui.rect(x, y + h - 1., w, 1., 0., theme.line);
                 });
             }
         } else {
@@ -1562,13 +1686,14 @@ impl Drawer<'_> {
                     }
                     end
                 });
-                ui.rect(x, y + size, w, 1., 0., LINE);
+                ui.rect(x, y + size, w, 1., 0., theme.line);
             });
         }
         f.y += 8.;
     }
 
     fn plugins(&self, f: &mut Flow<'_, '_>) {
+        let theme = f.ui.p;
         let nodes = list(&self.props["activeNodes"]);
         let items = list(&self.props["audioScenes"]["items"]);
         let scenes = !nodes.is_empty() || !items.is_empty();
@@ -1591,10 +1716,10 @@ impl Drawer<'_> {
                     ui,
                     [x + 13., y, w - 118., h],
                     &description,
-                    (12., 500, MUTED),
+                    (12., 500, theme.muted),
                 );
                 let btn = [x + w - 93., y + 9.8, 80., 36.];
-                panel(ui, btn, 18., SURFACE, LINE);
+                panel(ui, btn, 18., theme.surface, theme.line);
                 center(
                     ui,
                     btn,
@@ -1603,7 +1728,7 @@ impl Drawer<'_> {
                     } else {
                         "全部直通"
                     },
-                    (12., 500, INK),
+                    (12., 500, theme.ink),
                 );
                 hit(ui, btn, Action::Run("player.pluginBypass", json!(n > 0)));
             });
@@ -1630,8 +1755,8 @@ impl Drawer<'_> {
             f.row(53.6, |ui, b @ [x, y, w, h]| {
                 if !state.is_empty() {
                     let r = [x + w - 90.8, y + (h - 21.1) / 2., 50.6, 21.1];
-                    ui.rect(r[0], r[1], r[2], r[3], 11., SOFT);
-                    center(ui, r, state, (11.52, 400, MUTED));
+                    ui.rect(r[0], r[1], r[2], r[3], 11., theme.soft);
+                    center(ui, r, state, (11.52, 400, theme.muted));
                 }
                 left(
                     ui,
@@ -1642,9 +1767,9 @@ impl Drawer<'_> {
                         h,
                     ],
                     name,
-                    (14., 500, INK),
+                    (14., 500, theme.ink),
                 );
-                chevron(ui, x + w - 29.8, y + h / 2., MUTED);
+                chevron(ui, x + w - 29.8, y + h / 2., theme.muted);
                 hit(
                     ui,
                     b,
@@ -1656,14 +1781,19 @@ impl Drawer<'_> {
         if n > 1 {
             let expanded = self.route["drawerPluginOrder"] == true;
             f.row(44., |ui, b @ [x, y, w, h]| {
-                left(ui, [x + 14., y, w - 56., h], "调整顺序", (13., 500, INK));
-                chevron(ui, x + w - 29., y + h / 2., MUTED);
+                left(
+                    ui,
+                    [x + 14., y, w - 56., h],
+                    "调整顺序",
+                    (13., 500, theme.ink),
+                );
+                chevron(ui, x + w - 29., y + h / 2., theme.muted);
                 hit(ui, b, params(json!({"drawerPluginOrder":!expanded})));
             });
             if expanded {
                 for (i, name) in names.iter().enumerate() {
                     f.row(44., |ui, [x, y, w, h]| {
-                        left(ui, [x + 14., y, w - 108., h], name, (13., 400, INK));
+                        left(ui, [x + 14., y, w - 108., h], name, (13., 400, theme.ink));
                         for (dx, to, path) in [
                             (88., i.checked_sub(1), "M12 19V5 M5 12l7-7 7 7"),
                             (
@@ -1678,7 +1808,11 @@ impl Drawer<'_> {
                                 x + w - dx + 14.,
                                 y + 14.,
                                 16.,
-                                if to.is_some() { INK } else { MUTED.with_a(100) },
+                                if to.is_some() {
+                                    theme.ink
+                                } else {
+                                    theme.muted.with_a(100)
+                                },
                             );
                             if let Some(to) = to {
                                 ui.hit(
@@ -1700,13 +1834,14 @@ impl Drawer<'_> {
                     ui,
                     b,
                     &format!("当前处理链：{}", names.join(" → ")),
-                    (12., 400, MUTED),
+                    (12., 400, theme.muted),
                 )
             });
         }
     }
 
     fn display(&self, f: &mut Flow<'_, '_>) {
+        let theme = f.ui.p;
         f.label("画面比例");
         f.y += 8.;
         let options = RATIOS.map(|(v, title)| {
@@ -1722,13 +1857,13 @@ impl Drawer<'_> {
                 ui,
                 [x + 15., y + 14.55, w - 82., 19.5],
                 "水平镜像",
-                (13., 400, INK),
+                (13., 400, theme.ink),
             );
             left(
                 ui,
                 [x + 15., y + 36.45, w - 82., 17.4],
                 "仅翻转视频画面，不倒置弹幕与字幕",
-                (12., 400, MUTED),
+                (12., 400, theme.muted),
             );
             let on = self.mirror();
             hit(ui, b, params(json!({"mirrorHorizontal":!on})));
@@ -1737,6 +1872,7 @@ impl Drawer<'_> {
     }
 
     fn info(&self, f: &mut Flow<'_, '_>) {
+        let theme = f.ui.p;
         let info = self.stream();
         let st = self.status;
         let mut rows = Vec::new();
@@ -1809,9 +1945,9 @@ impl Drawer<'_> {
         let mut lines = Vec::new();
         for (title, value) in rows {
             let style = if title == "音轨状态" {
-                (12., 400, MUTED)
+                (12., 400, theme.muted)
             } else {
-                (13., 400, INK)
+                (13., 400, theme.ink)
             };
             let p = paragraph(f.ui, &value, width, style, TextAlign::Right, true);
             let h = (24. + p.height()).max(48.);
@@ -1823,9 +1959,14 @@ impl Drawer<'_> {
             let mut y = top + 1.;
             for (title, value, h) in lines {
                 if y > top + 1. {
-                    ui.rect(x + 15., y, w - 16., 1., 0., LINE);
+                    ui.rect(x + 15., y, w - 16., 1., 0., theme.line);
                 }
-                left(ui, [x + 15., y + 12., 88., 19.5], title, (13., 400, MUTED));
+                left(
+                    ui,
+                    [x + 15., y + 12., 88., 19.5],
+                    title,
+                    (13., 400, theme.muted),
+                );
                 ui.paint(x + 115., y + 12., width, h - 24., |c| {
                     value.paint(c, (0., 0.))
                 });
@@ -1851,6 +1992,7 @@ fn payload(action: &Action) -> &Value {
 
 impl Drawer<'_> {
     fn practice(&self, f: &mut Flow<'_, '_>) {
+        let theme = f.ui.p;
         let blocks = &self.queue.blocks;
         let points = self.points();
         let active = matches!(points,[Some(a),Some(b)] if b>a);
@@ -1869,12 +2011,12 @@ impl Drawer<'_> {
                 ui,
                 [x + 2.4, y, w - if clear.is_some() { 108. } else { 4.8 }, h],
                 &summary,
-                (13., 400, MUTED),
+                (13., 400, theme.muted),
             );
             if let Some(b) = clear {
                 let r = [x + w - 102.4, y, 100., h];
-                panel(ui, r, h / 2., SOFT, LINE);
-                center(ui, r, "清除循环 (X)", (12., 500, INK));
+                panel(ui, r, h / 2., theme.soft, theme.line);
+                center(ui, r, "清除循环 (X)", (12., 500, theme.ink));
                 hit(ui, r, b.action.clone());
             }
         });
@@ -1882,7 +2024,7 @@ impl Drawer<'_> {
         let row_h = if self.touch { 60. } else { 56.6 };
         f.row(2. + row_h * 2., |ui, b @ [x, y, w, _]| {
             card(ui, b);
-            ui.rect(x + 13., y + 1. + row_h, w - 14., 1., 0., LINE);
+            ui.rect(x + 13., y + 1. + row_h, w - 14., 1., 0., theme.line);
             for (i, (name, mark, nudge)) in [
                 ("A 点", "queue.loopA", "queue.nudgeA"),
                 ("B 点", "queue.loopB", "queue.nudgeB"),
@@ -1896,13 +2038,13 @@ impl Drawer<'_> {
                     ui,
                     [x + 13., cy - 20.3, w - 192., 18.],
                     name,
-                    (12., 400, MUTED),
+                    (12., 400, theme.muted),
                 );
                 left(
                     ui,
                     [x + 13., cy - 0.7, w - 192., 21.],
                     &stamp,
-                    (14., 600, INK),
+                    (14., 600, theme.ink),
                 );
                 let h = if self.touch { 44. } else { 34. };
                 let set = button(blocks, mark).map_or_else(|| run(mark), |b| b.action.clone());
@@ -1918,9 +2060,9 @@ impl Drawer<'_> {
                             12.,
                             400,
                             if points[i].is_some() {
-                                MUTED
+                                theme.muted
                             } else {
-                                MUTED.with_a(89)
+                                theme.muted.with_a(89)
                             },
                         ),
                     );
@@ -1931,8 +2073,8 @@ impl Drawer<'_> {
                     }
                 }
                 let r = [x + w - 68.6, cy - h / 2., 55.6, h];
-                panel(ui, r, 8., RAISED, LINE);
-                center(ui, r, "设当前", (12., 550, INK));
+                panel(ui, r, 8., theme.hover, theme.line);
+                center(ui, r, "设当前", (12., 550, theme.ink));
                 hit(ui, r, set);
             }
         });
@@ -1941,8 +2083,13 @@ impl Drawer<'_> {
         f.y += 14.;
         let bookmarks = list(&self.queue.extra["bookmarks"]);
         f.row(19.5, |ui, b| {
-            left(ui, b, "片段书签", (13., 500, MUTED));
-            right(ui, b, &format!("{}/50", bookmarks.len()), (12., 400, MUTED));
+            left(ui, b, "片段书签", (13., 500, theme.muted));
+            right(
+                ui,
+                b,
+                &format!("{}/50", bookmarks.len()),
+                (12., 400, theme.muted),
+            );
         });
         f.y += 10.;
         if active {
@@ -1953,7 +2100,7 @@ impl Drawer<'_> {
             f.row(
                 if self.touch { 52.4 } else { 42.4 },
                 |ui, b @ [x, y, w, h]| {
-                    panel(ui, b, h / 2., SOFT, LINE);
+                    panel(ui, b, h / 2., theme.soft, theme.line);
                     left(
                         ui,
                         [x + 15., y, w - 83., h],
@@ -1967,7 +2114,11 @@ impl Drawer<'_> {
                         r[2],
                         r[3],
                         h / 2.,
-                        if save.is_some() { CTA } else { CTA.with_a(115) },
+                        if save.is_some() {
+                            theme.cta
+                        } else {
+                            theme.cta.with_a(115)
+                        },
                     );
                     center(
                         ui,
@@ -1977,7 +2128,7 @@ impl Drawer<'_> {
                         } else {
                             "保存中"
                         },
-                        (12., 550, BASE),
+                        (12., 550, theme.on_cta),
                     );
                     if let Some(btn) = save {
                         hit(ui, b, btn.action.clone());
@@ -1991,12 +2142,12 @@ impl Drawer<'_> {
             );
         } else {
             f.row(40.8, |ui, b @ [x, y, w, h]| {
-                panel(ui, b, 10., SOFT, LINE);
+                panel(ui, b, 10., theme.soft, theme.line);
                 left(
                     ui,
                     [x + 14.6, y, w - 29.2, h],
                     "设定 A-B 区间后可保存常用片段",
-                    (12., 400, MUTED),
+                    (12., 400, theme.muted),
                 );
             });
         }
@@ -2004,7 +2155,7 @@ impl Drawer<'_> {
         for b in blocks {
             match b {
                 Block::Text(t) if t.contains("书签") => {
-                    f.row(34., |ui, r| left(ui, r, t, (12., 400, MUTED)))
+                    f.row(34., |ui, r| left(ui, r, t, (12., 400, theme.muted)))
                 }
                 Block::Buttons(items)
                     if items.iter().any(|v| {
@@ -2054,27 +2205,27 @@ impl Drawer<'_> {
                         b,
                         10.,
                         if meta.starts_with("循环中") {
-                            RAISED
+                            theme.hover
                         } else {
-                            SOFT
+                            theme.soft
                         },
-                        LINE,
+                        theme.line,
                     );
                     left(
                         ui,
                         [x + 13., y + h / 2. - 20., w - 70., 20.],
                         title,
-                        (13., 500, INK),
+                        (13., 500, theme.ink),
                     );
                     left(
                         ui,
                         [x + 13., y + h / 2. + 1., w - 70., 18.],
                         meta,
-                        (12., 400, MUTED),
+                        (12., 400, theme.muted),
                     );
                     hit(ui, b, Action::Run("queue.bookmarkApply", args.clone()));
                     if let Some(delete) = buttons.first() {
-                        glyph(ui, TRASH, x + w - 34.6, y + h / 2. - 7.6, 15.2, MUTED);
+                        glyph(ui, TRASH, x + w - 34.6, y + h / 2. - 7.6, 15.2, theme.muted);
                         ui.hit(x + w - 49., y, 44., h, delete.action.clone());
                     }
                 },
@@ -2083,6 +2234,7 @@ impl Drawer<'_> {
     }
 
     fn practice_rates(&self, f: &mut Flow<'_, '_>) {
+        let theme = f.ui.p;
         let rate = (self.status.speed.clamp(0.5, 2.) * 100.).round() / 100.;
         let step = if self.touch { 44. } else { 32. };
         let cell = if self.touch { 44. } else { 34. };
@@ -2095,15 +2247,15 @@ impl Drawer<'_> {
                     ui,
                     [x + 13., y + 13., w - 190., stepper],
                     "播放倍速",
-                    (13., 500, MUTED),
+                    (13., 500, theme.muted),
                 );
                 let sx = x + w - 165.4;
                 panel(
                     ui,
                     [sx, y + 13., 152.4, stepper],
                     stepper / 2.,
-                    SURFACE,
-                    LINE,
+                    theme.surface,
+                    theme.line,
                 );
                 for (dx, width, label, next) in [
                     (3.4, 41.9, "-0.05", rate - 0.05),
@@ -2115,7 +2267,15 @@ impl Drawer<'_> {
                         ui,
                         r,
                         label,
-                        (12., 400, if enabled { MUTED } else { MUTED.with_a(82) }),
+                        (
+                            12.,
+                            400,
+                            if enabled {
+                                theme.muted
+                            } else {
+                                theme.muted.with_a(82)
+                            },
+                        ),
                     );
                     if enabled {
                         hit(
@@ -2127,14 +2287,22 @@ impl Drawer<'_> {
                 }
                 let readout = [sx + 47.7, y + 16.4, 54.6, step];
                 if rate != 1. {
-                    ui.rect(readout[0], readout[1], 54.6, step, step / 2., RAISED);
+                    ui.rect(readout[0], readout[1], 54.6, step, step / 2., theme.hover);
                     hit(ui, readout, Action::Run("player.speed", json!(1.)));
                 }
                 center(
                     ui,
                     readout,
                     &format!("{rate:.2}×"),
-                    (13., 600, if rate == 1. { INK.with_a(115) } else { INK }),
+                    (
+                        13.,
+                        600,
+                        if rate == 1. {
+                            theme.ink.with_a(115)
+                        } else {
+                            theme.ink
+                        },
+                    ),
                 );
                 let cw = (w - 26. - 3. * 5.6) / 4.;
                 for (i, &v) in RATES[..8].iter().enumerate() {
@@ -2145,9 +2313,9 @@ impl Drawer<'_> {
                         cell,
                     ];
                     if rate == v {
-                        ui.rect(r[0], r[1], cw, cell, 8., CTA);
+                        ui.rect(r[0], r[1], cw, cell, 8., theme.cta);
                     } else {
-                        panel(ui, r, 8., SURFACE, LINE);
+                        panel(ui, r, 8., theme.surface, theme.line);
                     }
                     let label = if v == 1. {
                         "1.0×".into()
@@ -2159,9 +2327,9 @@ impl Drawer<'_> {
                         r,
                         &label,
                         if rate == v {
-                            (12., 600, BASE)
+                            (12., 600, theme.on_cta)
                         } else {
-                            (12., 500, MUTED)
+                            (12., 500, theme.muted)
                         },
                     );
                     hit(ui, r, Action::Run("player.speed", json!(v)));
@@ -2174,6 +2342,7 @@ impl Drawer<'_> {
 // Action objects are opaque here. In particular, a lyrics import can carry
 // Confirm -> Input -> Run with a media/version guard and an input placeholder.
 fn chips(f: &mut Flow<'_, '_>, items: &[Button], h: f32, download: bool) {
+    let theme = f.ui.p;
     let gap = if download { 6. } else { 6.4 };
     let (mut dx, mut dy) = (0., 0.);
     for item in items {
@@ -2186,9 +2355,17 @@ fn chips(f: &mut Flow<'_, '_>, items: &[Button], h: f32, download: bool) {
         if f.draw {
             let r = [f.x + dx, f.y + dy, width, h];
             let (bg, border, color) = if item.active {
-                (RAISED, STRONG, INK)
+                (theme.hover, theme.strong, theme.ink)
             } else {
-                (SOFT, LINE, if download { MUTED } else { SECONDARY })
+                (
+                    theme.soft,
+                    theme.line,
+                    if download {
+                        theme.muted
+                    } else {
+                        theme.secondary
+                    },
+                )
             };
             panel(f.ui, r, h / 2., bg, border);
             center(
@@ -2217,6 +2394,7 @@ fn chips(f: &mut Flow<'_, '_>, items: &[Button], h: f32, download: bool) {
 }
 
 fn controls_block(f: &mut Flow<'_, '_>, b: &Block, touch: bool) {
+    let theme = f.ui.p;
     let h = if touch { 44. } else { 32. };
     match b {
         Block::Buttons(items) => chips(f, items, h, false),
@@ -2228,14 +2406,31 @@ fn controls_block(f: &mut Flow<'_, '_>, b: &Block, touch: bool) {
             ..
         } => {
             f.row(48., |ui, r @ [x, y, w, _]| {
-                left(ui, [x + 4., y + 2., w - 8., 21.], title, (14., 500, INK));
-                left(ui, [x + 4., y + 25., w - 8., 18.], meta, (12., 400, MUTED));
+                left(
+                    ui,
+                    [x + 4., y + 2., w - 8., 21.],
+                    title,
+                    (14., 500, theme.ink),
+                );
+                left(
+                    ui,
+                    [x + 4., y + 25., w - 8., 18.],
+                    meta,
+                    (12., 400, theme.muted),
+                );
                 hit(ui, r, action.clone());
             });
             chips(f, buttons, h, false);
         }
         Block::Text(v) | Block::Empty(v) => {
-            let p = paragraph(f.ui, v, f.w - 8., (13., 400, MUTED), TextAlign::Left, true);
+            let p = paragraph(
+                f.ui,
+                v,
+                f.w - 8.,
+                (13., 400, theme.muted),
+                TextAlign::Left,
+                true,
+            );
             f.row(p.height() + 14., |ui, [x, y, w, h]| {
                 ui.paint(x + 4., y + 7., w - 8., h - 14., |c| p.paint(c, (0., 0.)))
             });
@@ -2280,6 +2475,7 @@ fn group_buttons<'a>(blocks: &'a [Block], key: &str) -> &'a [Button] {
 
 impl Drawer<'_> {
     fn subtitles(&self, f: &mut Flow<'_, '_>) {
+        let theme = f.ui.p;
         let toggle = button(self.tracks, "tracks.subtitles");
         let blocks = track_blocks(self.tracks, "字幕与歌词", "章节");
         let blocks = if blocks.is_empty() && toggle.is_none() {
@@ -2321,7 +2517,7 @@ impl Drawer<'_> {
                 } else {
                     ui.measure(&progress, 11.52, false) + 8.
                 };
-                right(ui, [x, y, w, h], &progress, (11.52, 400, MUTED));
+                right(ui, [x, y, w, h], &progress, (11.52, 400, theme.muted));
                 ui.hscroll("drawer-subtitles", x, y, w - tail, h, |ui| {
                     let mut dx = 0.;
                     for b in toggle.into_iter().chain(primary) {
@@ -2331,16 +2527,16 @@ impl Drawer<'_> {
                         let width = ui.measure(label, 13., on) + 24.;
                         let r = [dx, 0., width, h];
                         if on {
-                            ui.rect(dx, 0., width, h, h / 2., SOFT);
+                            ui.rect(dx, 0., width, h, h / 2., theme.soft);
                         }
                         center(
                             ui,
                             r,
                             label,
                             if on {
-                                (13., 600, INK)
+                                (13., 600, theme.ink)
                             } else {
-                                (13., 400, MUTED)
+                                (13., 400, theme.muted)
                             },
                         );
                         if !on {
@@ -2352,11 +2548,16 @@ impl Drawer<'_> {
                 });
             });
             f.y += 7.2;
-            f.row(1., |ui, [x, y, w, h]| ui.rect(x, y, w, h, 0., LINE));
+            f.row(1., |ui, [x, y, w, h]| ui.rect(x, y, w, h, 0., theme.line));
         } else if let Some(btn) = toggle {
             f.row(58.4, |ui, b @ [x, y, w, h]| {
                 card(ui, b);
-                left(ui, [x + 15., y, w - 75., h], "字幕与歌词", (13., 400, INK));
+                left(
+                    ui,
+                    [x + 15., y, w - 75., h],
+                    "字幕与歌词",
+                    (13., 400, theme.ink),
+                );
                 switch(ui, x + w - 13., y + h / 2., btn.active, btn.action.clone());
             });
             f.y += 8.;
@@ -2371,22 +2572,27 @@ impl Drawer<'_> {
                         &selected.label
                     };
                     let width = (ui.measure(value, 13., false) + 62.).min(w - 180.);
-                    left(ui, [x, y, 26., h], "双语", (12., 400, MUTED));
+                    left(ui, [x, y, 26., h], "双语", (12., 400, theme.muted));
                     let r = [x + 30.4, y, width, h];
-                    panel(ui, r, h / 2., SOFT, LINE);
-                    left(ui, [x + 45.4, y, width - 44., h], value, (13., 500, INK));
+                    panel(ui, r, h / 2., theme.soft, theme.line);
+                    left(
+                        ui,
+                        [x + 45.4, y, width - 44., h],
+                        value,
+                        (13., 500, theme.ink),
+                    );
                     glyph(
                         ui,
                         "M6 9l6 6 6-6",
                         x + width + 3.,
                         y + h / 2. - 7.5,
                         15.,
-                        MUTED,
+                        theme.muted,
                     );
                     hit(ui, r, Action::Menu(secondary.to_vec()));
                 }
                 if offsets.len() >= 3 {
-                    right(ui, [x, y, w - 123.2, h], "偏移", (12., 400, MUTED));
+                    right(ui, [x, y, w - 123.2, h], "偏移", (12., 400, theme.muted));
                     let label = offsets[1]
                         .label
                         .trim_start_matches("复位（")
@@ -2407,15 +2613,15 @@ impl Drawer<'_> {
                         let r = [x + w - dx, y, width, h];
                         let disabled = i == 1 && label == "已同步";
                         let tint = |c: Color| if disabled { c.with_a(c.a() / 2) } else { c };
-                        panel(ui, r, h / 2., tint(SOFT), tint(LINE));
+                        panel(ui, r, h / 2., tint(theme.soft), tint(theme.line));
                         center(
                             ui,
                             r,
                             title,
                             if i == 1 {
-                                (12., 400, tint(MUTED))
+                                (12., 400, tint(theme.muted))
                             } else {
-                                (14., 400, SECONDARY)
+                                (14., 400, theme.secondary)
                             },
                         );
                         hit(ui, r, offsets[i].action.clone());
@@ -2423,7 +2629,7 @@ impl Drawer<'_> {
                 }
             });
             f.y += 7.2;
-            f.row(1., |ui, [x, y, w, h]| ui.rect(x, y, w, h, 0., LINE));
+            f.row(1., |ui, [x, y, w, h]| ui.rect(x, y, w, h, 0., theme.line));
         }
 
         let mut line_index = 0_usize;
@@ -2465,9 +2671,9 @@ impl Drawer<'_> {
                         title,
                         width,
                         if on {
-                            (13.5, 600, INK)
+                            (13.5, 600, theme.ink)
                         } else {
-                            (13.5, 400, MUTED)
+                            (13.5, 400, theme.muted)
                         },
                         TextAlign::Left,
                         true,
@@ -2477,7 +2683,7 @@ impl Drawer<'_> {
                             f.ui,
                             translation,
                             width,
-                            (12., 400, MUTED),
+                            (12., 400, theme.muted),
                             TextAlign::Left,
                             true,
                         )
@@ -2491,7 +2697,7 @@ impl Drawer<'_> {
                         if looping {
                             panel(ui, b, 10., ui.p.accent.with_a(26), ui.p.accent.with_a(61));
                         } else if on {
-                            panel(ui, b, 10., SOFT, LINE);
+                            panel(ui, b, 10., theme.soft, theme.line);
                         }
                         let stamp = meta.split(" · ").next().unwrap_or_default();
                         left(
@@ -2501,7 +2707,7 @@ impl Drawer<'_> {
                             (
                                 11.52,
                                 if on { 600 } else { 400 },
-                                if on { ui.p.accent } else { MUTED },
+                                if on { ui.p.accent } else { theme.muted },
                             ),
                         );
                         ui.paint(x + 63.4, y + 8.68, width, text_h, |c| {
@@ -2539,6 +2745,7 @@ impl Drawer<'_> {
         matches!(self.points(),[Some(x),Some(y)] if x.abs_diff(a)<=250 && y.abs_diff(b)<=250)
     }
     fn loop_button(&self, ui: &mut Ui<'_>, r @ [x, y, w, h]: Box4, a: u64, b: u64) {
+        let theme = ui.p;
         let end = b.max(a.saturating_add(600));
         let end = if self.status.duration_ms > 0 {
             end.min(self.status.duration_ms)
@@ -2552,7 +2759,11 @@ impl Drawer<'_> {
             x + (w - 14.72) / 2.,
             y + (h - 14.72) / 2.,
             14.72,
-            if on { ui.p.accent } else { MUTED.with_a(156) },
+            if on {
+                ui.p.accent
+            } else {
+                theme.muted.with_a(156)
+            },
         );
         hit(
             ui,
@@ -2601,6 +2812,7 @@ impl Drawer<'_> {
     }
 
     fn queue(&self, f: &mut Flow<'_, '_>) {
+        let theme = f.ui.p;
         let extra = &self.queue.extra;
         let queue_len = self.queue_count();
         let season_len = self.episodes();
@@ -2660,12 +2872,12 @@ impl Drawer<'_> {
             };
             let bw=ui.measure(label,13.,false)+48.4;
             let b=[x+8.2,y+11.6,bw,34.];
-            panel(ui,b,17.,SURFACE,LINE);
-            glyph(ui,path,x+21.2,y+21.,15.2,INK);
-            left(ui,[x+43.6,y,bw-47.,h],label,(13.,500,INK));
+            panel(ui,b,17.,theme.surface,theme.line);
+            glyph(ui,path,x+21.2,y+21.,15.2,theme.ink);
+            left(ui,[x+43.6,y,bw-47.,h],label,(13.,500,theme.ink));
             hit(ui,b,run("queue.mode"));
             let on=extra["autoNext"].as_bool().unwrap_or(self.settings["autoPlayNext"]==true);
-            left(ui,[x+w-113.,y,54.,h],"自动连播",(13.,400,SECONDARY));
+            left(ui,[x+w-113.,y,54.,h],"自动连播",(13.,400,theme.secondary));
             ui.hit(x+w-113.,y,100.,h,Action::Run("queue.autoNext",json!({"enabled":!on})));
             switch(ui,x+w-13.,y+h/2.,on,Action::None);
         });
@@ -2709,6 +2921,7 @@ impl Drawer<'_> {
     }
 
     fn season_head(&self, f: &mut Flow<'_, '_>) -> &[Value] {
+        let theme = f.ui.p;
         let season = self.season();
         let sections = list(&season["sections"]);
         let vid = self.video_id();
@@ -2736,22 +2949,22 @@ impl Drawer<'_> {
                 ui,
                 [x + 13., y + 13., w - 100., 21.],
                 s(&season["title"]),
-                (14., 600, INK),
+                (14., 600, theme.ink),
             );
             right(
                 ui,
                 [x + 13., y + 13., w - 26., 21.],
                 &progress,
-                (12., 400, MUTED),
+                (12., 400, theme.muted),
             );
             if sections.len() > 1 {
                 let r = [x + 13., y + 42., w - 128., cy];
-                panel(ui, r, cy / 2., SOFT, STRONG);
+                panel(ui, r, cy / 2., theme.soft, theme.strong);
                 left(
                     ui,
                     [x + 28., y + 42., w - 177., cy],
                     s(&section["title"]),
-                    (13., 500, INK),
+                    (13., 500, theme.ink),
                 );
                 glyph(
                     ui,
@@ -2759,7 +2972,7 @@ impl Drawer<'_> {
                     x + w - 145.,
                     y + 42. + cy / 2. - 7.,
                     14.,
-                    MUTED,
+                    theme.muted,
                 );
                 let choices = sections
                     .iter()
@@ -2776,16 +2989,21 @@ impl Drawer<'_> {
             }
             let h = if self.touch { 40. } else { 34. };
             let r = [x + w - 107., y + 42. + (cy - h) / 2., 94., h];
-            panel(ui, r, h / 2., SURFACE, LINE);
+            panel(ui, r, h / 2., theme.surface, theme.line);
             glyph(
                 ui,
                 "M16 5H3 M11 12H3 M16 19H3 M18 9v6 M21 12h-6",
                 x + w - 94.,
                 r[1] + h / 2. - 7.2,
                 14.4,
-                INK,
+                theme.ink,
             );
-            left(ui, [x + w - 74., r[1], 50., h], "加入队列", (12., 500, INK));
+            left(
+                ui,
+                [x + w - 74., r[1], 50., h],
+                "加入队列",
+                (12., 500, theme.ink),
+            );
             hit(
                 ui,
                 r,
@@ -2797,6 +3015,7 @@ impl Drawer<'_> {
     }
 
     fn episode_list(&self, f: &mut Flow<'_, '_>, kind: &str, items: &[Value]) {
+        let theme = f.ui.p;
         let chapter = kind == "chapters";
         let part = kind == "parts";
         let query = if items.len() >= 15 {
@@ -2815,13 +3034,21 @@ impl Drawer<'_> {
             f.row(
                 if self.touch { 46. } else { 38. },
                 |ui, b @ [x, y, w, h]| {
-                    panel(ui, b, h / 2., SOFT, LINE);
-                    ui.icon("search", x + 12., y + h / 2. - 7.6, 15.2, MUTED);
+                    panel(ui, b, h / 2., theme.soft, theme.line);
+                    ui.icon("search", x + 12., y + h / 2. - 7.6, 15.2, theme.muted);
                     left(
                         ui,
                         [x + 34., y, w - 76., h],
                         if query.is_empty() { hint } else { &query },
-                        (13., 400, if query.is_empty() { MUTED } else { INK }),
+                        (
+                            13.,
+                            400,
+                            if query.is_empty() {
+                                theme.muted
+                            } else {
+                                theme.ink
+                            },
+                        ),
                     );
                     hit(
                         ui,
@@ -2833,7 +3060,7 @@ impl Drawer<'_> {
                         },
                     );
                     if !query.is_empty() {
-                        ui.icon("close", x + w - 28., y + h / 2. - 7., 14., MUTED);
+                        ui.icon("close", x + w - 28., y + h / 2. - 7., 14., theme.muted);
                         ui.hit(x + w - 42., y, 42., h, params(json!({"drawerQuery":""})));
                     }
                 },
@@ -2875,11 +3102,11 @@ impl Drawer<'_> {
                 }else{
                     (item["videoId"]==vid,Action::Go(Route::new("detail",json!({"videoId":item["videoId"],"partId":item["partId"],"tile":item}))))
                 };
-                if on{panel(ui,b,10.,SOFT,STRONG);}
+                if on{panel(ui,b,10.,theme.soft,theme.strong);}
                 hit(ui,b,action);
                 let weight=if on{600}else{400};
                 let indent=if chapter || part{ui.measure(&idx,12.,on)+8.8}else{36.};
-                left(ui,[x+12.2,y,indent,h],&idx,(12.,weight,MUTED));
+                left(ui,[x+12.2,y,indent,h],&idx,(12.,weight,theme.muted));
                 let mut tail=12.2;
                 if chapter{
                     let from=ms(&item["fromMs"]);
@@ -2889,18 +3116,18 @@ impl Drawer<'_> {
                 }else{
                     let duration=ms(&item["durationMs"]);
                     let stamp=if duration>0 || part{time(duration)}else{String::new()};
-                    right(ui,[x+w-97.,y,84.8,h],&stamp,(12.,weight,MUTED));
+                    right(ui,[x+w-97.,y,84.8,h],&stamp,(12.,weight,theme.muted));
                     tail+=ui.measure(&stamp,12.,on)+8.;
                     let badge:String=s(&item["badge"]).chars().take(4).collect();
                     if !badge.is_empty(){
                         let width=ui.measure(&badge,11.,false)+10.;
                         let pill=[x+w-tail-width,y+h/2.-9.,width,18.];
-                        panel(ui,pill,5.,RAISED,LINE);
-                        center(ui,pill,&badge,(11.,400,SECONDARY));
+                        panel(ui,pill,5.,theme.hover,theme.line);
+                        center(ui,pill,&badge,(11.,400,theme.secondary));
                         tail+=width+6.;
                     }
                 }
-                left(ui,[x+12.2+indent,y,w-indent-tail-12.2,h],name,(13.,weight,INK));
+                left(ui,[x+12.2+indent,y,w-indent-tail-12.2,h],name,(13.,weight,theme.ink));
             });
         }
         if !any {
@@ -2915,6 +3142,7 @@ impl Drawer<'_> {
     }
 
     fn queue_items(&self, f: &mut Flow<'_, '_>) {
+        let theme = f.ui.p;
         let count = self.queue_count();
         let extra = &self.queue.extra;
         let reorder = count > 1 && self.route["drawerReorder"] == true;
@@ -2934,23 +3162,29 @@ impl Drawer<'_> {
                 ui,
                 [x + 3.2, y, w - 116., h],
                 &format!("播放队列 ({count})"),
-                (12., 500, MUTED),
+                (12., 500, theme.muted),
             );
             let mut dx = x + w - 3.2;
             if let Some(button) = clear.filter(|_| !reorder) {
                 dx -= 44.8;
                 let r = [dx, y, 44.8, h];
-                center(ui, r, "清空", (12., 500, MUTED));
+                center(ui, r, "清空", (12., 500, theme.muted));
                 hit(ui, r, button.action.clone());
             }
             if count > 1 {
                 let r = [dx - 58., y, 54., h];
-                panel(ui, r, h / 2., if reorder { RAISED } else { SOFT }, LINE);
+                panel(
+                    ui,
+                    r,
+                    h / 2.,
+                    if reorder { theme.hover } else { theme.soft },
+                    theme.line,
+                );
                 center(
                     ui,
                     r,
                     if reorder { "完成" } else { "排序" },
-                    (12., 500, if reorder { INK } else { MUTED }),
+                    (12., 500, if reorder { theme.ink } else { theme.muted }),
                 );
                 hit(ui, r, params(json!({"drawerReorder":!reorder})));
             }
@@ -2994,15 +3228,20 @@ impl Drawer<'_> {
                         };
                         let width = w - 24. - if reorder { size * 2. + 4. } else { size };
                         if on {
-                            panel(ui, b, 10., SOFT, STRONG);
+                            panel(ui, b, 10., theme.soft, theme.strong);
                         }
                         left(
                             ui,
                             [x + 13., y + 8.6, width, 24.],
                             title,
-                            (16., if on { 600 } else { 400 }, INK),
+                            (16., if on { 600 } else { 400 }, theme.ink),
                         );
-                        left(ui, [x + 13., y + 35., width, 18.], &sub, (12., 400, MUTED));
+                        left(
+                            ui,
+                            [x + 13., y + 35., width, 18.],
+                            &sub,
+                            (12., 400, theme.muted),
+                        );
                         hit(ui, b, action.clone());
                         let menu = match buttons.first().map(|v| &v.action) {
                             Some(Action::Menu(opts)) => opts.as_slice(),
@@ -3026,9 +3265,9 @@ impl Drawer<'_> {
                                     y + h / 2. - 8.,
                                     16.,
                                     if button.is_some() {
-                                        INK
+                                        theme.ink
                                     } else {
-                                        MUTED.with_a(90)
+                                        theme.muted.with_a(90)
                                     },
                                 );
                                 ui.hit(
@@ -3041,7 +3280,14 @@ impl Drawer<'_> {
                             }
                         } else if let Some(remove) = get("queue.remove") {
                             let sx = x + w - size - 5.;
-                            glyph(ui, TRASH, sx + size / 2. - 8., y + h / 2. - 8., 16., MUTED);
+                            glyph(
+                                ui,
+                                TRASH,
+                                sx + size / 2. - 8.,
+                                y + h / 2. - 8.,
+                                16.,
+                                theme.muted,
+                            );
                             ui.hit(sx, y, size, h, remove.action.clone());
                         }
                     });
@@ -3059,7 +3305,7 @@ impl Drawer<'_> {
                     ui,
                     b,
                     "队列为空，可从视频详情或收藏添加。",
-                    (13., 400, MUTED),
+                    (13., 400, theme.muted),
                 );
             });
         }
@@ -3083,17 +3329,18 @@ impl Drawer<'_> {
     }
 
     fn danmaku(&self, f: &mut Flow<'_, '_>) {
+        let theme = f.ui.p;
         let settings = &self.settings["danmaku"];
         let toggle = button(self.tracks, "tracks.danmaku");
         let enabled = toggle.map_or(self.props["danmakuEnabled"] == true, |t| t.active);
         f.row(62., |ui, b @ [x, y, w, h]| {
             card(ui, b);
-            left(ui, [x + 15., y, 60., h], "弹幕显示", (14., 600, INK));
+            left(ui, [x + 15., y, 60., h], "弹幕显示", (14., 600, theme.ink));
             left(
                 ui,
                 [x + 79., y, w - 146., h],
                 &format!("共 {} 条弹幕", self.danmaku_count()),
-                (12., 400, MUTED),
+                (12., 400, theme.muted),
             );
             let action = toggle.map_or_else(|| run("player.danmaku"), |v| v.action.clone());
             switch(ui, x + w - 15., y + h / 2., enabled, action);
@@ -3102,18 +3349,18 @@ impl Drawer<'_> {
         let mode = self.route["drawerDmMode"].as_u64().unwrap_or(1);
         let color = self.route["drawerDmColor"].as_str().unwrap_or("#FFFFFF");
         f.row(40.4,|ui,b @ [x,y,w,h]|{
-            panel(ui,b,h/2.,SOFT,LINE);
+            panel(ui,b,h/2.,theme.soft,theme.line);
             let guest=ui.auth["status"]=="anonymous";
             let hint=if guest{"登录后发送弹幕"}else{"发一条友善的弹幕…"};
             left(ui,[x+17.,y,w-82.,h],hint,(13.,400,ui.p.tertiary));
-            right(ui,[x+17.,y,w-36.,h],"发送",(12.,550,MUTED.with_a(140)));
+            right(ui,[x+17.,y,w-36.,h],"发送",(12.,550,theme.muted.with_a(140)));
             let send=Action::Run("danmaku.send",json!({"cid":self.part_id(),"partId":self.part_id(),"videoId":self.video_id(),
                 "bvid":self.video_id(),"text":"$input","timeMs":self.status.position_ms,"color":color,"mode":mode,"fontSize":25}));
             hit(ui,b,if guest{Action::Go(Route::root("login"))}else{Action::Input{label:hint.into(),initial:String::new(),submit:Box::new(send)}});
         });
         f.y += 9.6;
         f.row(38.8, |ui, b @ [x, y, w, h]| {
-            panel(ui, b, h / 2., SOFT, LINE);
+            panel(ui, b, h / 2., theme.soft, theme.line);
             let width = (w - 14.8) / 3.;
             for (i, (k, label)) in [(1, "滚动"), (5, "顶部"), (4, "底部")]
                 .into_iter()
@@ -3121,16 +3368,16 @@ impl Drawer<'_> {
             {
                 let r = [x + 4.2 + i as f32 * (width + 3.2), y + 4.2, width, h - 8.4];
                 if mode == k {
-                    panel(ui, r, h / 2., RAISED, STRONG);
+                    panel(ui, r, h / 2., theme.hover, theme.strong);
                 }
                 center(
                     ui,
                     r,
                     label,
                     if mode == k {
-                        (12., 600, INK)
+                        (12., 600, theme.ink)
                     } else {
-                        (12., 500, MUTED)
+                        (12., 500, theme.muted)
                     },
                 );
                 hit(ui, r, params(json!({"drawerDmMode":k})));
@@ -3146,8 +3393,8 @@ impl Drawer<'_> {
                 let left = x + 2.4 + i as f32 * (w - 26.8) / 7.;
                 let top = y + 3.2;
                 if color == value {
-                    ui.rect(left - 4., top - 4., 30., 30., 15., INK);
-                    ui.rect(left - 2., top - 2., 26., 26., 13., SURFACE);
+                    ui.rect(left - 4., top - 4., 30., 30., 15., theme.ink);
+                    ui.rect(left - 2., top - 2., 26., 26., 13., theme.surface);
                 }
                 panel(
                     ui,
@@ -3213,8 +3460,8 @@ impl Drawer<'_> {
                 ),
             ] {
                 let row = [x + 15., y + dy, tw, 19.5];
-                left(ui, row, title, (13., 400, SECONDARY));
-                right(ui, row, &label, (12., 400, MUTED));
+                left(ui, row, title, (13., 400, theme.secondary));
+                right(ui, row, &label, (12., 400, theme.muted));
                 slider(
                     ui,
                     x + 15.,
@@ -3233,10 +3480,10 @@ impl Drawer<'_> {
                 ui,
                 [x + 15., y + 84.1, tw, 19.5],
                 "显示区域",
-                (13., 400, SECONDARY),
+                (13., 400, theme.secondary),
             );
             let ty = y + 109.2;
-            ui.border(x + 15., ty, tw, area_h, area_h / 2., LINE);
+            ui.border(x + 15., ty, tw, area_h, area_h / 2., theme.line);
             let width = (tw - 18.) / 4.;
             for (i, label) in ["1/4", "1/2", "3/4", "全屏"].into_iter().enumerate() {
                 let value = (i + 1) as f32 / 4.;
@@ -3247,16 +3494,16 @@ impl Drawer<'_> {
                     area_h - 8.4,
                 ];
                 if area == value {
-                    panel(ui, r, area_h / 2., SURFACE, LINE);
+                    panel(ui, r, area_h / 2., theme.surface, theme.line);
                 }
                 center(
                     ui,
                     r,
                     label,
                     if area == value {
-                        (13., 600, INK)
+                        (13., 600, theme.ink)
                     } else {
-                        (13., 500, MUTED)
+                        (13., 500, theme.muted)
                     },
                 );
                 hit(
@@ -3291,9 +3538,14 @@ impl Drawer<'_> {
                 );
                 let top = y + 1. + 55.2 * i as f32;
                 if i > 0 {
-                    ui.rect(x + 15., top, w - 16., 1., 0., LINE);
+                    ui.rect(x + 15., top, w - 16., 1., 0., theme.line);
                 }
-                left(ui, [x + 15., top, w - 75., 55.2], label, (13., 400, INK));
+                left(
+                    ui,
+                    [x + 15., top, w - 75., 55.2],
+                    label,
+                    (13., 400, theme.ink),
+                );
                 switch(
                     ui,
                     x + w - 15.,
@@ -3482,13 +3734,14 @@ impl Drawer<'_> {
         chips(f, &buttons, h, true);
     }
     fn download(&self, f: &mut Flow<'_, '_>) {
+        let theme = f.ui.p;
         let item = match download_candidates(self.props) {
             Ok(items) => &items[0],
             Err(message) => {
                 f.notice(message);
                 if download_loading(self.props) {
                     for _ in 0..2 {
-                        f.row(40., |ui, b| panel(ui, b, 20., SOFT, LINE));
+                        f.row(40., |ui, b| panel(ui, b, 20., theme.soft, theme.line));
                         f.y += 8.;
                     }
                 } else {
@@ -3524,6 +3777,7 @@ impl Drawer<'_> {
     }
 
     fn batch_download(&self, f: &mut Flow<'_, '_>, height: f32, items: &[Value]) {
+        let theme = f.ui.p;
         let start = f.y;
         let pending = self.props["downloadPending"] == true;
         let audio = self.route["drawerAudio"] == true;
@@ -3570,13 +3824,13 @@ impl Drawer<'_> {
                     } else {
                         "全选未缓存"
                     },
-                    (12.8, 500, SECONDARY),
+                    (12.8, 500, theme.secondary),
                 );
                 right(
                     ui,
                     b,
                     &format!("已选 {n} / {BATCH_LIMIT}"),
-                    (12., 400, MUTED),
+                    (12., 400, theme.muted),
                 );
                 if !pending && !all.is_empty() {
                     ui.hit(x, y, 86., h, update(if full { &[] } else { all }, false));
@@ -3594,7 +3848,7 @@ impl Drawer<'_> {
         let footer = if notice.is_empty() { 56.2 } else { 80.2 };
         let room = (height - (f.y - start) - footer).max(72.);
         f.row(room, |ui, b @ [x, y, w, h]| {
-            panel(ui, b, 10., SOFT, LINE);
+            panel(ui, b, 10., theme.soft, theme.line);
             ui.scroll("drawer-downloads", x + 5., y + 5., w - 10., h - 10., |ui| {
                 let mut y = 0.;
                 let w = w - 10.;
@@ -3603,14 +3857,14 @@ impl Drawer<'_> {
                     let enabled = selectable(item, mode) && !pending;
                     let on = chosen.iter().any(|v| v["key"] == item["key"]);
                     if on {
-                        panel(ui, [0., y, w, h], 7., SURFACE, STRONG);
+                        panel(ui, [0., y, w, h], 7., theme.surface, theme.strong);
                     }
                     let top = y + (h - 18.) / 2.;
                     if on {
-                        ui.rect(9.6, top, 18., 18., 5., CTA);
-                        ui.icon("check", 12.6, top + 3., 12., BASE);
+                        ui.rect(9.6, top, 18., 18., 5., theme.cta);
+                        ui.icon("check", 12.6, top + 3., 12., theme.on_cta);
                     } else {
-                        ui.border(9.6, top, 18., 18., 5., STRONG);
+                        ui.border(9.6, top, 18., 18., 5., theme.strong);
                     }
                     let label = match download_status(item, mode) {
                         "" => time(ms(&item["durationMs"])),
@@ -3621,7 +3875,15 @@ impl Drawer<'_> {
                         ui,
                         [36.4, y, w - tail - 45.2, h],
                         s(&item["displayTitle"]),
-                        (13., 400, if enabled { INK } else { INK.with_a(133) }),
+                        (
+                            13.,
+                            400,
+                            if enabled {
+                                theme.ink
+                            } else {
+                                theme.ink.with_a(133)
+                            },
+                        ),
                     );
                     right(
                         ui,
@@ -3646,7 +3908,7 @@ impl Drawer<'_> {
             });
         });
         f.y += 8.;
-        f.row(1., |ui, [x, y, w, h]| ui.rect(x, y, w, h, 0., LINE));
+        f.row(1., |ui, [x, y, w, h]| ui.rect(x, y, w, h, 0., theme.line));
         f.y += 7.2;
         f.row(40., |ui, b| {
             let title = if pending {
@@ -3658,7 +3920,7 @@ impl Drawer<'_> {
             download_button(ui, b, &title, true, action);
         });
         if !notice.is_empty() {
-            f.row(24., |ui, b| center(ui, b, notice, (12., 400, MUTED)));
+            f.row(24., |ui, b| center(ui, b, notice, (12., 400, theme.muted)));
         }
     }
 }
@@ -3670,6 +3932,7 @@ fn download_button(
     primary: bool,
     action: Action,
 ) {
+    let theme = ui.p;
     let disabled = action == Action::None;
     if primary {
         ui.rect(
@@ -3678,21 +3941,25 @@ fn download_button(
             w,
             h,
             h / 2.,
-            if disabled { CTA.with_a(115) } else { CTA },
+            if disabled {
+                theme.cta.with_a(115)
+            } else {
+                theme.cta
+            },
         );
     } else {
-        panel(ui, b, h / 2., SOFT, LINE);
+        panel(ui, b, h / 2., theme.soft, theme.line);
     }
     center(
         ui,
         b,
         label,
         if primary {
-            (14., 550, BASE)
+            (14., 550, theme.on_cta)
         } else if disabled {
-            (14., 500, MUTED)
+            (14., 500, theme.muted)
         } else {
-            (14., 500, INK)
+            (14., 500, theme.ink)
         },
     );
     hit(ui, b, action);

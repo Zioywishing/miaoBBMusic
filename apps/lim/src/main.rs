@@ -22,7 +22,7 @@ mod cli {
     };
 
     const ROUTES: &str = "home ranking search live following groups dynamic article space collection \
-                          detail comments image player favorites history later messages downloads \
+                          detail comments image player favorites history later messages me downloads \
                           settings plugins plugin login";
 
     #[derive(Default)]

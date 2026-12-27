@@ -4,13 +4,20 @@
 #[path = "android.rs"]
 pub(crate) mod android;
 mod cover;
+mod discussion;
 #[cfg(target_os = "android")]
 mod documents;
 #[cfg(target_os = "android")]
+mod extension_controllers;
+#[cfg(target_os = "android")]
 mod extensions;
+mod following;
+pub(crate) use discussion::Discussion;
+pub(crate) use following::Following;
 mod gesture;
 #[cfg(any(test, target_os = "android"))]
 mod ime;
+mod inbox;
 mod input;
 mod media;
 mod navigation;
@@ -78,7 +85,10 @@ pub struct App {
     document: Option<documents::Pending>,
     #[cfg(target_os = "android")]
     extensions: crate::extensions::Extensions,
-    prepared_page: Option<sk::Surface>,
+    #[cfg(target_os = "android")]
+    controllers: crate::extension_controller::Controllers,
+    // Keep any softened home image tied to exactly the same scene and GPU lifetime.
+    prepared_page: Option<(sk::Surface, Option<sk::Picture>)>,
     return_page: Option<cover::ReturnPage>,
     scene: Scene,
     images: Images,
@@ -92,8 +102,11 @@ pub struct App {
     leaving_dialog: Option<Screen>,
     dialog_motion: popup::DialogMotion,
     outgoing: Option<sk::Picture>,
+    search_background: Option<(sk::Picture, bool)>,
+    search_flight: Option<render::SearchFlight>,
     last_leave: Option<Instant>,
     fills: u8,
+    navigation: crate::chrome::NavigationBar,
     generation: u64,
     loading: bool,
     fetching: bool,
@@ -110,7 +123,10 @@ pub struct App {
     modal: Option<Modal>,
     settings: Value,
     auth: Value,
-    unread: u64,
+    dismissed_session: Option<u64>,
+    inbox: inbox::Inbox,
+    following: Following,
+    discussion: Discussion,
     read_at: Instant,
     pip: bool,
     pub(crate) w: f32,
@@ -129,6 +145,8 @@ pub struct App {
     rebuild: bool,
     scan: bool,
     offsets: Option<Offsets>,
+    frame_time: Option<Instant>,
+    keyboard: crate::motion::Keyboard,
     last_tick: Instant,
     pointer: Option<Pointer>,
     mouse: (f32, f32),
@@ -141,9 +159,7 @@ pub struct App {
     #[cfg(target_os = "android")]
     contacts: lim_input::PointerNormalizer,
     editor: Editor,
-    pull: f32,
     suggest_at: Option<Instant>,
-    last_draw: Instant,
     safe: [f32; 4],
     live_chat: crate::live_chat::LiveChat,
     player: Playback,
@@ -220,6 +236,11 @@ impl App {
             document: None,
             #[cfg(target_os = "android")]
             extensions: Default::default(),
+            #[cfg(target_os = "android")]
+            controllers: Default::default(),
+            following: Following::new(&mut scene.engine),
+            discussion: Discussion::new(&mut scene.engine),
+            navigation: crate::chrome::NavigationBar::new(&mut scene.engine),
             popup: popup::Popup::new(&mut scene.engine),
             dialog_motion: popup::DialogMotion::new(&mut scene.engine),
             overlays: overlay_motion::OverlayMotion::new(&mut scene.engine),
@@ -234,6 +255,8 @@ impl App {
             previous: None,
             leaving_dialog: None,
             outgoing: None,
+            search_background: None,
+            search_flight: None,
             last_leave: None,
             fills: 0,
             generation: 0,
@@ -252,7 +275,8 @@ impl App {
             modal: None,
             settings,
             auth: snapshot["auth"].clone(),
-            unread: 0,
+            dismissed_session: None,
+            inbox: Default::default(),
             read_at: now,
             pip: false,
             w: 1.,
@@ -267,6 +291,8 @@ impl App {
             rebuild: true,
             scan: true,
             offsets: None,
+            frame_time: None,
+            keyboard: Default::default(),
             last_tick: now,
             pointer: None,
             mouse: (-1., -1.),
@@ -279,9 +305,7 @@ impl App {
             #[cfg(target_os = "android")]
             wake,
             editor: Editor::default(),
-            pull: 0.,
             suggest_at: None,
-            last_draw: now,
             safe: [0.; 4],
             live_chat: Default::default(),
             player: Playback::new(host.clone(), handle.clone()),
@@ -295,7 +319,10 @@ impl App {
             path,
         };
         #[cfg(any(test, feature = "fixtures"))]
-        if fixture && app.path.join("fixture-cover.jpg").is_file() {
+        if fixture && app.path.join("fixture-covers").is_dir() {
+            app.images
+                .set_fixture_cover(&app.path.join("fixture-covers"))?;
+        } else if fixture && app.path.join("fixture-cover.jpg").is_file() {
             app.images
                 .set_fixture_cover(&app.path.join("fixture-cover.jpg"))?;
         }
@@ -345,12 +372,30 @@ impl App {
         if (self.w, self.h, self.dpr) == (w, h, dpr) {
             return;
         }
+        let keyboard_resize = self.w == w
+            && self.dpr == dpr
+            && self.previous.as_ref().is_some_and(|(from, _)| {
+                (self.screen.route.name == "search"
+                    && (from.name == "search" || crate::chrome::primary(from)))
+                    || (from.name == "search" && crate::chrome::primary(&self.screen.route))
+            });
+        if self.w != w || self.dpr != dpr {
+            self.search_background = None;
+        }
+        if self.w != w {
+            self.keyboard.last = self.keyboard.height;
+            self.discussion.waiting_ime = None;
+        }
         self.w = w;
         self.h = h;
         self.dpr = dpr;
         self.return_page = None;
         self.outgoing = None;
-        self.previous = None;
+        // A host resize can coincide with editing or split view. Keep the
+        // search and dock clock through height-only changes.
+        if !keyboard_resize {
+            self.previous = None;
+        }
         self.leaving_dialog = None;
         self.animation = None;
         self.pointer_cancel();
@@ -367,13 +412,25 @@ impl App {
     pub fn set_safe_area(&mut self, top: f32, right: f32, bottom: f32, left: f32) {
         let safe = [top, right, bottom, left].map(|x| x.max(0.).min(256.));
         if safe != self.safe {
+            self.pointer_cancel();
             self.safe = safe;
             self.return_page = None;
             self.invalidate()
         }
     }
     pub fn settled(&self) -> bool {
-        !self.popup.active()
+        !self.navigation.active()
+            && !(self.scene.tab_line.motion.active()
+                || self.following.transition.active()
+                || self.discussion.tabs.active()
+                || self.discussion.panel.active())
+            && !(self.screen.route.name == "following" && self.following.loading)
+            && !self.discussion.thread.as_ref().is_some_and(|v| v.loading)
+            && !(self.discussion.grid && self.discussion.emotes.pending)
+            && !self.discussion.sending
+            && !self.inbox.pending
+            && self.previous.is_none()
+            && !self.popup.active()
             && !self.overlays.active()
             && !self.fetching
             && !self.appending
@@ -437,11 +494,17 @@ impl App {
         self.fullscreen()
             || self.pip
             || self.modal.is_some()
+            || self.discussion.thread.is_some()
             || self.editor.active
             || !self.stack.is_empty()
     }
-    pub fn next_tick(&self) -> Duration {
-        let fast = self.popup.active()
+    pub(crate) fn animated(&self) -> bool {
+        let fast = self.navigation.active()
+            || (self.scene.tab_line.motion.active()
+                || self.following.transition.active()
+                || self.discussion.tabs.active()
+                || self.discussion.panel.active())
+            || self.popup.active()
             || self.scene.clock.active()
             || self.overlays.active()
             || self.scene.script.animating()
@@ -455,28 +518,35 @@ impl App {
             && (self.media.moving_comments || (!cfg!(target_os = "android") && status.video_ready));
         #[cfg(target_os = "android")]
         if self.wake.is_signalled() {
-            return Duration::from_millis(1);
+            return true;
         }
-        let poll = Duration::from_millis(if self.dirty {
-            1
-        } else if fast || continuous {
-            16
-        } else if self.fetching
-            || self.mutation.is_some()
-            || self.images.pending()
-            || self.pointer.is_some()
-            || status.loading
-        {
-            24
-        } else if self.media.playing() {
-            80
-        } else if cfg!(target_os = "android") {
-            240
-        } else {
-            120
-        });
+        fast || continuous
+    }
+    /// Zero requests the next display callback. Only non-visual work has
+    /// a millisecond deadline (polls, network timeouts and notifications).
+    pub fn next_tick(&self) -> Duration {
+        if self.animated() || self.dirty {
+            return Duration::ZERO;
+        }
+        let status = &self.player.status;
+        let poll = Duration::from_millis(
+            if self.fetching
+                || self.mutation.is_some()
+                || self.images.pending()
+                || self.pointer.is_some()
+                || status.loading
+            {
+                24
+            } else if self.media.playing() {
+                80
+            } else if cfg!(target_os = "android") {
+                240
+            } else {
+                120
+            },
+        );
         let now = Instant::now();
-        [self.suggest_at, self.refresh]
+        [self.suggest_at, self.refresh, self.discussion.waiting_ime]
             .into_iter()
             .flatten()
             .filter(|t| *t > now)
@@ -484,14 +554,28 @@ impl App {
     }
     pub fn tick(&mut self) -> bool {
         let now = Instant::now();
-        let dt = (now - self.last_tick).as_secs_f32().min(0.1);
-        self.last_tick = now;
+        let sample = crate::motion::now().max(self.last_tick);
+        let _frame = crate::motion::Frame::at(sample);
+        self.frame_time = Some(sample);
+        let dt = sample
+            .saturating_duration_since(self.last_tick)
+            .as_secs_f32()
+            .min(0.1);
+        self.last_tick = sample;
         #[cfg(target_os = "android")]
         self.wake.clear_signal();
         #[cfg(target_os = "android")]
         self.poll_extensions(now);
         while let Ok(e) = self.rx.try_recv() {
             self.receive(e)
+        }
+        let rejected = self.host.session_rejection();
+        let expired = self.auth["status"] == "authenticated"
+            && rejected.is_some()
+            && rejected != self.dismissed_session;
+        if (self.settings["sessionExpired"] == true) != expired {
+            self.settings["sessionExpired"] = json!(expired);
+            self.invalidate();
         }
         if self.images.pending() {
             let failed = self.images.failure_stamp();
@@ -509,6 +593,10 @@ impl App {
                 self.invalidate()
             }
         }
+        if self.discussion.waiting_ime.is_some_and(|end| now >= end) {
+            self.discussion.waiting_ime = None;
+            self.invalidate();
+        }
         if self.notice.as_ref().is_some_and(|n| now >= n.expires) {
             self.notice = None;
             self.invalidate()
@@ -517,6 +605,27 @@ impl App {
             self.toast = None;
             self.invalidate()
         }
+        if self.scene.tab_line.motion.finish()
+            | self.following.transition.finish()
+            | self.discussion.tabs.finish()
+            | self.discussion.panel.finish()
+        {
+            self.invalidate()
+        } else if self.scene.tab_line.motion.active()
+            || self.following.transition.active()
+            || self.discussion.tabs.active()
+            || self.discussion.panel.active()
+        {
+            self.dirty = true;
+        }
+        #[cfg(target_os = "android")]
+        if self.overlays.refresh_pause(&mut self.scene.engine) {
+            self.dirty = true;
+        }
+        if let Some(message) = self.scene.glass_notice.take() {
+            self.scene.glass_warned = true;
+            self.notify(message);
+        }
         if self.overlays.finished() {
             self.invalidate()
         } else if self.overlays.active() {
@@ -524,6 +633,7 @@ impl App {
         }
         let closing = self.popup.closing().is_some();
         if self.popup.finished() {
+            self.discussion.closing = None;
             if closing {
                 self.invalidate()
             } else {
@@ -537,18 +647,22 @@ impl App {
         if self.scene.animate(dt) {
             self.moved()
         }
-        if self.scene.script.animating() || self.scene.clock.active() {
+        if self.navigation.active() || self.scene.script.animating() || self.scene.clock.active() {
             self.dirty = true
         }
         if let Some((_, at)) = &self.previous {
-            if self.reduced
-                || at.elapsed().as_millis()
+            let done = if let Some(flight) = &self.search_flight {
+                flight.finished() || crate::motion::elapsed(at) > Duration::from_millis(700)
+            } else {
+                crate::motion::elapsed(at).as_millis()
                     >= if self.media.transition.is_some() {
                         320
                     } else {
                         160
                     }
-            {
+            };
+            if self.reduced || done {
+                self.search_flight = None;
                 self.previous = None;
                 self.leaving_dialog = None;
                 self.outgoing = None;
@@ -567,14 +681,7 @@ impl App {
         }
         if self.read_at <= now {
             self.read_at = now + Duration::from_secs(60);
-            if self.settings["showMessagesNav"] == true && self.auth["status"] == "authenticated" {
-                let (host, tx) = (self.host.clone(), self.tx.clone());
-                self.runtime.spawn(async move {
-                    if let Ok(v) = call(&host, "messages.unread", json!({})).await {
-                        let _ = tx.send(Event::Unread(v));
-                    }
-                });
-            }
+            self.poll_unread();
         }
         if self.screen.route.name != "live" {
             self.live_chat.disconnect();
@@ -588,6 +695,7 @@ impl App {
         }
         self.poll_input(now);
         self.poll_media(now);
+        self.page_discussion();
         #[cfg(target_os = "android")]
         self.poll_document();
         if !self.rebuild

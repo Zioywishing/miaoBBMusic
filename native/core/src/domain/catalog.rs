@@ -851,6 +851,8 @@ pub struct MessageItem {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MessagesPage {
+    /// Newest item on a complete system-notifications first page. Never a pagination cursor.
+    pub read_cursor: Option<u64>,
     pub items: Vec<MessageItem>,
     pub cursor_id: Option<u64>,
     pub cursor_time: Option<u64>,

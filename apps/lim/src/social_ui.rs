@@ -293,46 +293,23 @@ impl Area {
         self.edge(ui, h, r, ui.p.line.with_a(20));
     }
     fn avatar(self, ui: &mut Ui<'_>, url: &str, name: &str, font: f32) {
-        let r = self.w / 2.;
-        self.fill(ui, self.w, r, ui.p.soft);
-        if name.is_empty() {
-            ui.icon(
-                "login",
-                self.x + r - 8.8,
-                self.y + r - 8.8,
-                17.6,
-                ui.p.muted,
-            );
-        } else {
-            self.center(
-                ui,
-                &name.chars().take(1).collect::<String>().to_uppercase(),
-                self.w,
-                font,
-                true,
-                ui.p.muted,
-            );
-        }
-        if !url.is_empty() {
-            with_image_background(ui, Color::TRANSPARENT, |ui| {
-                ui.image(
-                    url,
-                    self.x + 1.,
-                    self.y + 1.,
-                    self.w - 2.,
-                    self.w - 2.,
-                    r - 1.,
-                )
-            });
-        }
-        self.edge(ui, self.w, r, ui.p.line);
+        crate::components::avatar(
+            ui,
+            self.x,
+            self.y,
+            self.w,
+            url,
+            crate::components::Avatar::Creator(name, font),
+        );
     }
     fn action(self, ui: &mut Ui<'_>, label: &str, h: f32, primary: bool, action: Action) {
         let p = ui.p;
-        self.fill(ui, h, h / 2., if primary { p.cta } else { p.soft });
-        if !primary {
-            self.edge(ui, h, h / 2., p.line);
-        }
+        crate::components::pill(
+            ui,
+            Rect::from_xywh(self.x, self.y, self.w, h),
+            if primary { p.cta } else { p.soft },
+            (!primary).then_some(p.line),
+        );
         self.center(
             ui,
             label,
@@ -712,35 +689,31 @@ fn rail(ui: &mut Ui<'_>, a: Area, id: &'static str, variant: Tabs, items: &[Butt
     let offset = ui.rail_offset(id, desired, total, a.w);
     ui.hscroll(id, a.x, a.y, a.w, h + 4.78125, |ui| {
         for (item, b) in items.iter().zip(positions) {
+            let tab = crate::tabs::TabItem::new(Rect::from_xywh(b.x, b.y, b.w, h), item.active);
             let color = match variant {
                 Tabs::Parent if item.active => {
-                    b.fill(ui, h, h / 2., p.cta);
+                    tab.pill(ui, p.cta, None);
                     p.on_cta
                 }
                 Tabs::Parent => {
-                    b.fill(ui, h, h / 2., p.soft);
-                    b.edge(ui, h, h / 2., p.line);
+                    tab.pill(ui, p.soft, Some(p.line));
                     p.secondary
                 }
                 Tabs::Sub if item.active => {
-                    b.fill(ui, h, h / 2., if p.dark { surface3(ui) } else { p.soft });
-                    b.edge(ui, h, h / 2., p.line);
+                    tab.pill(ui, if p.dark { surface3(ui) } else { p.soft }, Some(p.line));
                     p.ink
                 }
                 _ if item.active => {
                     if !p.dark {
                         b.shadow(ui, h, h / 2.);
                     }
-                    b.fill(ui, h, h / 2., if p.dark { p.soft } else { p.surface });
-                    b.edge(ui, h, h / 2., p.line);
+                    tab.pill(ui, if p.dark { p.soft } else { p.surface }, Some(p.line));
                     p.ink
                 }
                 _ => p.muted,
             };
             b.center(ui, &item.label, h, size, item.active, color);
-            if !item.active {
-                b.hit(ui, h, item.action.clone());
-            }
+            tab.hit(ui, || item.action.clone());
         }
         total
     });
@@ -2040,118 +2013,104 @@ fn stream(ui: &mut Ui<'_>, page: &Page, a: Area, entries: &[(&Value, bool)], no_
     h
 }
 
-fn up_strip(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
-    let portal = &page.extra["portal"];
-    let selected = n(&ui.route.params["hostMid"]);
-    let live: Vec<_> = list(&portal["liveUsers"])
+fn up_strip(ui: &mut Ui<'_>, a: Area) -> f32 {
+    let Some(state) = ui.following else { return 0. };
+    let portal = &state.portal;
+    let loading = state.loading && portal.is_null();
+    let mut seen = std::collections::HashSet::new();
+    let creators: Vec<_> = list(&portal["liveUsers"])
         .iter()
         .filter(|v| n(&v["roomId"]) > 0)
-        .map(|v| (v, go("live", json!({"roomId":v["roomId"]}))))
+        .map(|v| (v, true))
+        .chain(list(&portal["items"]).iter().map(|v| (v, false)))
+        .filter(|(v, _)| n(&v["mid"]) > 0 && seen.insert(n(&v["mid"])))
         .collect();
-    let mut ups = Vec::new();
-    let users = list(&portal["items"]);
-    if !users.is_empty() {
-        let all = filter(ui.route, json!({"hostMid":null}));
-        ups.push((&Value::Null, all.clone()));
-        for v in users {
-            let action = if selected == n(&v["mid"]) {
-                all.clone()
-            } else {
-                filter(ui.route, json!({"hostMid":v["mid"]}))
-            };
-            ups.push((v, action));
-        }
-    }
-    if ups.is_empty() && live.is_empty() {
-        return 0.;
-    }
+    let account = ui.auth["user"]["id"].clone();
     let mobile = ui.w <= MOBILE;
     let gap = if mobile { 9.59375 } else { 13.59375 };
     let side = if mobile { 44. } else { 48. };
     let name_y = 8.78125 + side + 6.390625;
-    let height = name_y + 15.390625 + 8.78125 + if live.is_empty() { 0. } else { 15.875 };
+    let height = name_y + 24.;
     let mut total = 0.;
     ui.hscroll("following.ups", a.x, a.y, a.w, height, |ui| {
         let p = ui.p;
-        let mut left = 4.;
-        for (on, group) in [(true, &live), (false, &ups)] {
-            if !on && !live.is_empty() && !ups.is_empty() {
-                ui.rect(left + 1.59375, 11.1875, 1., 40., 0., p.line);
-                left += 4.1875 + gap;
-            }
-            for (v, action) in group {
-                let all = v.is_null();
-                let name = if all { "全部" } else { s(&v["name"]) };
-                let active = !on && selected == n(&v["mid"]);
-                let w = (inline_width(ui, name, 11.84, active) + 6.375).clamp(64., 76.);
-                let b = Area {
-                    x: left,
-                    y: 5.59375,
-                    w,
-                };
-                let av = b.at((w - side) / 2., 3.1875, side);
-                if active {
-                    av.inset(-3.5, -3.5)
-                        .fill(ui, side + 7., side / 2. + 3.5, p.cta);
-                    av.inset(-2., -2.).fill(ui, side + 4., side / 2. + 2., p.bg);
-                }
-                if all {
-                    av.fill(ui, side, side / 2., p.soft);
-                    av.edge(ui, side, side / 2., if active { p.strong } else { p.line });
-                    glyph(
-                        ui,
-                        "users",
-                        av.x + (side - 18.4) / 2.,
-                        av.y + (side - 18.4) / 2.,
-                        18.4,
-                        if active { p.ink } else { p.muted },
+        let mut left = 0.;
+        let w = if mobile { 64. } else { 72. };
+        let all_action = go(
+            "space",
+            json!({"mid":account,"tab":"followings","standalone":true}),
+        );
+        for (v, on) in std::iter::once((&Value::Null, false)).chain(creators) {
+            let all = v.is_null();
+            let name = if all { "全部" } else { s(&v["name"]) };
+            let action = if all {
+                all_action.clone()
+            } else {
+                go("space", json!({"mid":v["mid"]}))
+            };
+            let b = Area {
+                x: left,
+                y: 5.59375,
+                w,
+            };
+            let av = b.at((w - side) / 2., 3.1875, side);
+            if all {
+                av.fill(ui, side, side / 2., p.soft);
+                for k in 0..4 {
+                    ui.rect(
+                        av.x + side / 2. - 10. + (k % 2) as f32 * 12.,
+                        av.y + side / 2. - 10. + (k / 2) as f32 * 12.,
+                        8.,
+                        8.,
+                        2.,
+                        p.ink,
                     );
-                } else {
-                    av.avatar(
-                        ui,
-                        first(v, &["avatarResourceId", "avatarUrl"]),
-                        name,
-                        14.72,
-                    );
-                    if on {
-                        av.inset(-2., -2.)
-                            .edge(ui, side + 4., side / 2. + 2., p.accent);
-                        av.inset(-1., -1.)
-                            .edge(ui, side + 2., side / 2. + 1., p.accent);
-                        av.edge(ui, side, side / 2., p.bg);
-                        av.inset(1., 1.).edge(ui, side - 2., side / 2. - 1., p.bg);
-                        let dot = av.at(side - 11., side - 11., 10.);
-                        dot.fill(ui, 10., 5., p.bg);
-                        dot.inset(2., 2.).fill(ui, 6., 3., live_color(ui));
-                    } else if v["hasUpdate"] == true {
-                        let dot = av.at(side - 9., 1., 8.);
-                        dot.fill(ui, 8., 4., p.bg);
-                        dot.inset(2., 2.).fill(ui, 4., 2., p.accent);
-                    }
                 }
-                b.at(0., name_y - 5.6, w).center(
+            } else {
+                av.avatar(
                     ui,
+                    first(v, &["avatarResourceId", "avatarUrl"]),
                     name,
-                    15.392,
-                    11.84,
-                    active,
-                    if active || on { p.ink } else { p.muted },
+                    14.72,
                 );
                 if on {
-                    b.down(name_y - 5.6 + 15.392 + 3.2).center(
-                        ui,
-                        "直播中",
-                        12.672,
-                        10.56,
-                        false,
-                        accent_ink(ui),
-                    );
+                    av.inset(-2., -2.)
+                        .edge(ui, side + 4., side / 2. + 2., p.accent);
+                    av.inset(-1., -1.)
+                        .edge(ui, side + 2., side / 2. + 1., p.accent);
+                    av.edge(ui, side, side / 2., p.bg);
+                    av.inset(1., 1.).edge(ui, side - 2., side / 2. - 1., p.bg);
+                    let dot = av.at(side - 11., side - 11., 10.);
+                    dot.fill(ui, 10., 5., p.bg);
+                    dot.inset(2., 2.).fill(ui, 6., 3., live_color(ui));
+                } else if v["hasUpdate"] == true {
+                    let dot = av.at(side - 9., 1., 8.);
+                    dot.fill(ui, 8., 4., p.bg);
+                    dot.inset(2., 2.).fill(ui, 4., 2., p.accent);
                 }
-                b.hit(
-                    ui,
-                    height - 11.2 - if !on && !live.is_empty() { 15.875 } else { 0. },
-                    action.clone(),
+            }
+            b.at(0., name_y - 5.6, w).center(
+                ui,
+                name,
+                15.392,
+                11.84,
+                false,
+                if all || on { p.ink } else { p.muted },
+            );
+            b.hit(ui, height - 6., action);
+            left += w + gap;
+        }
+        if loading {
+            while left < a.w {
+                ui.rect(
+                    left + (w - side) * 0.5,
+                    8.78125,
+                    side,
+                    side,
+                    side * 0.5,
+                    p.soft,
                 );
+                ui.rect(left + (w - 36.) * 0.5, name_y + 4., 36., 8., 4., p.soft);
                 left += w + gap;
             }
         }
@@ -2162,6 +2121,23 @@ fn up_strip(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     rail_fades(ui, a, height, offset, total, "following.ups");
     height
 }
+const FEED_TABS: [(&str, &str, f32, f32); 3] = [
+    ("video", "视频", 64., 24.),
+    ("all", "全部动态", 88., 52.),
+    ("draw", "图文", 64., 24.),
+];
+
+pub(crate) fn indicator(kind: &str) -> [f32; 2] {
+    let mut x = 4.;
+    for (key, _, step, width) in FEED_TABS {
+        if kind == key {
+            return [x, width];
+        }
+        x += step;
+    }
+    [4., 24.]
+}
+
 fn following(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     if !signed_in(ui)
         && (ui.auth["status"].is_string()
@@ -2170,17 +2146,39 @@ fn following(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
         return login_gate(ui, a, false);
     }
     let gap = if ui.w <= MOBILE { 16. } else { 18.390625 };
-    let mut h = up_strip(ui, page, a);
-    if h > 0. {
-        h += gap;
+    let mut h = up_strip(ui, a) + gap;
+    let extent = FEED_TABS.iter().map(|t| t.2).sum::<f32>();
+    let slots = crate::components::row(
+        Rect::from_xywh(a.x, a.y + h, extent, 44.),
+        FEED_TABS.map(|t| Some(t.2)),
+    );
+    for ((key, label, _, _), r) in FEED_TABS.into_iter().zip(slots) {
+        let active = fallback(s(&ui.route.params["feedType"]), "video") == key;
+        let item = crate::tabs::TabItem::new(r, active);
+        item.label(ui, label, 16., 6., 0.);
+        if active {
+            crate::tabs::underline(
+                ui,
+                a.x,
+                a.y + h + 36.,
+                extent,
+                indicator(key),
+                ui.following.map(|v| &v.transition),
+            );
+        } else {
+            let action = filter(ui.route, json!({"feedType":key}));
+            item.hit(ui, || action);
+        }
     }
-    h += tabs(
-        ui,
-        a.down(h),
-        "following.types",
-        "feedType",
-        &[("all", "全部"), ("video", "视频"), ("draw", "图文")],
-    ) + gap;
+    h += 44. + gap;
+    crate::tabs::body(ui, ui.following.map(|v| &v.transition), |ui| {
+        h += following_body(ui, page, a.down(h), gap);
+    });
+    h
+}
+
+fn following_body(ui: &mut Ui<'_>, page: &Page, a: Area, gap: f32) -> f32 {
+    let mut h = 0.;
     h += error_blocks(ui, page, a.down(h));
     if !page.extra["dynamics"].is_array()
         && page
@@ -2196,20 +2194,10 @@ fn following(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
         return h;
     }
     let entries = posts(page, "dynamics");
-    let selected = n(&ui.route.params["hostMid"]);
-    let name = list(&page.extra["portal"]["items"])
-        .iter()
-        .find(|v| n(&v["mid"]) == selected)
-        .map_or("", |v| s(&v["name"]));
     if ui.route.params["feedType"] != "video"
         && (page.extra["dynamics"].is_array() || cards(page).next().is_none())
     {
-        let msg = if name.is_empty() {
-            "关注动态暂时为空".into()
-        } else {
-            format!("{name} 近期暂无动态")
-        };
-        return h + stream(ui, page, a.down(h), &entries, &msg);
+        return h + stream(ui, page, a.down(h), &entries, "关注动态暂时为空");
     }
     let clips: Vec<_> = if page.extra["dynamics"].is_array() {
         entries
@@ -2229,12 +2217,7 @@ fn following(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
         if ui.loading {
             return h + grid_skeleton(ui, a.down(h), 216., 8);
         }
-        let msg = if name.is_empty() {
-            "关注列表暂时没有新的视频投稿".into()
-        } else {
-            format!("{name} 近期暂无新投稿")
-        };
-        return h + empty(ui, a.down(h), &msg);
+        return h + empty(ui, a.down(h), "关注列表暂时没有新的视频投稿");
     }
     h +=
         crate::tiles::grid(ui, &clips, a.x, a.y + h, a.w) - if ui.w <= MOBILE { 16. } else { 21.6 };
@@ -2560,11 +2543,7 @@ fn profile(ui: &mut Ui<'_>, page: &Page, a: Area, v: &Value) -> f32 {
     h
 }
 fn space_head(ui: &mut Ui<'_>, page: &Page, a: Area, tab: &str) -> f32 {
-    ui.icon("back", a.x + 8.8, a.y + 9.2, 17.6, ui.p.muted);
-    a.at(33.6, 0., 28.)
-        .center(ui, "返回", 36., 14., false, ui.p.muted);
-    a.at(0., 0., 74.375).hit(ui, 36., Action::Back);
-    let mut h = 56.;
+    let mut h = 0.;
     let data = if page.extra["profile"].is_object() {
         &page.extra["profile"]
     } else {
@@ -2804,6 +2783,9 @@ fn folders(ui: &mut Ui<'_>, page: &Page, a: Area, fav: bool) -> f32 {
 }
 fn space(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     let tab = fallback(s(&ui.route.params["tab"]), "videos");
+    if matches!(tab, "followings" | "followers") {
+        return relations(ui, page, a);
+    }
     let mut h = space_head(ui, page, a, tab);
     if tab == "videos" {
         let mobile = ui.w <= MOBILE;
@@ -3809,67 +3791,42 @@ fn chat(ui: &mut Ui<'_>, page: &Page, a: Area, online: bool) -> f32 {
     }
     height
 }
-// Bounds are shared with the native host so the artwork, hit target, and
-// playing surface can use exactly the same 16:9 slot.
+// The underlay and controls always use the exact same media rectangle.
 pub fn live_stage(ui: &Ui<'_>, x: f32, y: f32, w: f32) -> [f32; 4] {
-    if ui.w <= 999. {
-        let bleed = if ui.w <= 480. {
-            14.
-        } else if ui.w <= 750. {
-            20.
-        } else {
-            32.
-        };
-        let width = w + bleed * 2.;
-        [x - bleed, y + 40., width, (width * RATIO).min(ui.h * 0.44)]
+    if ui.w <= crate::chrome::NARROW {
+        [x, y, w, (w * RATIO).min(ui.h * 0.52)]
     } else {
-        let width = (w - 392.).max(1.);
-        [
-            x,
-            y + if touch(ui) { 56. } else { 52. },
-            width,
-            width * RATIO,
-        ]
+        [x, y, (w - crate::chrome::rail_width(ui.w)).max(1.), ui.h]
     }
 }
 fn live_room(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
     let p = ui.p;
     let v = &page.extra["room"];
-    let mobile = ui.w <= 999.;
-    let bar = if !mobile && touch(ui) { 44. } else { 40. };
-    ui.icon("back", a.x + 5.4, a.y + bar / 2. - 9., 18., p.ink);
-    a.at(-5.6, 0., 40.).hit(ui, bar, Action::Back);
-    let title = fallback(s(&v["title"]), &page.title);
-    a.at(42.4, 0., a.w - 42.4 - if signed_in(ui) { 108. } else { 0. })
-        .line(ui, title, bar, 13., false, p.muted);
-    if signed_in(ui) {
-        let w = if touch(ui) { 94. } else { 99. };
-        let btn = a.at(a.w - w, (bar - 36.) / 2., w);
-        btn.edge(ui, 36., 18., p.line);
-        ui.icon("following", btn.x + 12., btn.y + 10., 16., p.secondary);
-        btn.at(33.6, 0., w - 44.).center(
-            ui,
-            "在播关注",
-            36.,
-            if touch(ui) { 12.48 } else { 13. },
-            false,
-            p.secondary,
-        );
-        btn.hit(ui, 36., go("live", json!({"tab":"followed"})));
-    }
+    let mobile = ui.w <= crate::chrome::NARROW;
     let [x, y, w, h] = live_stage(ui, a.x, a.y, a.w);
     let stage = Area { x, y, w };
+    let top = if mobile { y + h } else { y };
+    let side = if mobile { x } else { x + w };
+    let info_w = if mobile { w } else { a.w - w };
+    let safe = ui.settings["safeAreaInsetBottom"].as_f64().unwrap_or(0.) as f32;
+    let viewport = (ui.h - top - safe).max(0.);
+    let r = 0.;
     if !v.is_object() {
-        if let Some(h) = initial_error(ui, page, a.down(bar)) {
-            return bar + h;
-        }
-        if !ui.loading {
-            return bar + error_blocks(ui, page, a.down(bar));
-        }
-        stage.fill(ui, h, 12., p.soft);
-        return y - a.y + h + 12. + skeleton_lines(ui, a.down(y - a.y + h + 12.), 3);
+        let b = Area {
+            x: side + 16.,
+            y: top + 16.,
+            w: info_w - 32.,
+        };
+        stage.fill(ui, h, r, p.soft);
+        let row = crate::components::video_row(ui, [x, y, w, h]);
+        crate::components::TopBar::layout(row, 0., 0.).back(ui, p.ink);
+        return top
+            + if ui.loading {
+                skeleton_lines(ui, b, 3)
+            } else {
+                initial_error(ui, page, b).unwrap_or_else(|| error_blocks(ui, page, b))
+            };
     }
-    let r = if mobile { 0. } else { 12. };
     stage.fill(ui, h, r, Color::from_rgb(11, 12, 15));
     let online = n(&v["liveStatus"]) == 1;
     let white = Color::from_rgb(242, 243, 245);
@@ -3896,34 +3853,20 @@ fn live_room(ui: &mut Ui<'_>, page: &Page, a: Area) -> f32 {
         link.center(ui, "前往主播空间", 38., 13., false, white);
         link.hit(ui, 38., user(&v["uid"]));
     }
-    // The player and room toolbar are sticky. The description and chat
-    // occupy the remaining viewport, with a separate scroll for messages.
-    let gap = if mobile { 12. } else { 14. };
-    let top = y + h;
-    let safe = ui.settings["safeAreaInsetBottom"].as_f64().unwrap_or(0.) as f32;
-    let viewport = (ui.h - top - safe).max(0.);
-    let info_w = if mobile { a.w } else { w };
+    let row = crate::components::video_row(ui, [x, y, w, h]);
+    crate::components::TopBar::layout(row, 0., 0.).back(ui, white);
     let mut content_h = 0.;
-    ui.scroll("live.info", a.x, top, info_w, viewport, |ui| {
+    ui.scroll("live.info", side, top, info_w, viewport, |ui| {
         let b = Area {
-            x: 0.,
-            y: gap,
-            w: info_w,
+            x: 16.,
+            y: 16.,
+            w: info_w - 32.,
         };
         let info = live_info(ui, page, b, v);
-        content_h = gap + info;
-        if mobile {
-            content_h += gap + chat(ui, page, b.down(info + gap), online);
-        }
-        content_h += if ui.w <= 750. { 32. } else { 56. };
+        content_h = 32. + info + chat(ui, page, b.down(info + 16.), online) + 16.;
         content_h
     });
-    let mut total = top - a.y + content_h;
-    if !mobile {
-        let chat_h = chat(ui, page, a.at(w + 24., y - a.y, 368.), online);
-        total = total.max(y - a.y + chat_h);
-    }
-    total
+    top - a.y + content_h
 }
 
 // DynamicArticleDrawer. A full-text request can return fewer byline or
@@ -5049,7 +4992,9 @@ fn lightbox(ui: &mut Ui<'_>, a: Area) -> f32 {
 
 pub fn is_drawer(route: &Route) -> bool {
     matches!(route.name, "dynamic" | "comments" | "image")
-        || route.name == "space" && matches!(s(&route.params["tab"]), "followers" | "followings")
+        || route.name == "space"
+            && route.params["standalone"] != true
+            && matches!(s(&route.params["tab"]), "followers" | "followings")
 }
 fn drawer_title(ui: &Ui<'_>, page: &Page) -> String {
     match ui.route.name {

@@ -3,6 +3,7 @@ package com.miaobili.lim;
 import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.graphics.Point;
 import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
 import android.os.SystemClock;
@@ -60,9 +61,11 @@ final class LimPlayer implements Player.Listener {
     private final DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory();
     private final long[] state = new long[8];
     private final SceneProcessor effects = new SceneProcessor();
+    private final StemMixer stems;
 
     private ExoPlayer player;
     private TextureView texture;
+    final MbxVideo video;
     private SurfaceTexture renderedTexture;
     private int x, y, width, height;
     private float aspect;
@@ -79,6 +82,8 @@ final class LimPlayer implements Player.Listener {
     LimPlayer(Context context, FrameLayout container) {
         traceFrames = (context.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
                 && new File(context.getFilesDir(), "trace-frames").isFile();
+        stems = new StemMixer(traceFrames);
+        video = new MbxVideo(context);
         this.context = context.getApplicationContext();
         this.container = container;
         container.setBackgroundColor(Color.BLACK);
@@ -142,22 +147,32 @@ final class LimPlayer implements Player.Listener {
         layoutVideo();
     }
 
+    // Share the aspect and crop calculation between the video and pause lens.
+    private final Point displaySize = new Point();
+
+    private void contentSize(int width, int height, Point out) {
+        float ratio = "16:9".equals(aspectMode) ? 16f / 9
+                : "4:3".equals(aspectMode) ? 4f / 3 : aspect;
+        if (ratio > 0 && Float.isFinite(ratio)) {
+            boolean fill = "fill".equals(aspectMode);
+            int scaledWidth = Math.max(1, Math.round(height * ratio));
+            int scaledHeight = Math.max(1, Math.round(width / ratio));
+            out.set(fill ? Math.max(width, scaledWidth) : Math.min(width, scaledWidth),
+                    fill ? Math.max(height, scaledHeight) : Math.min(height, scaledHeight));
+        } else {
+            out.set(width, height);
+        }
+    }
+
     private void layoutVideo() {
         if (texture == null) return;
         // A fully clipped TextureView may never create a surface. Until LIM has
         // a rect, keep one pixel behind its opaque cover so preparation can finish.
         boolean visible = width > 0 && height > 0;
-        int w = visible ? width : 1;
-        int h = visible ? height : 1;
-        float ratio = "16:9".equals(aspectMode) ? 16f / 9
-                : "4:3".equals(aspectMode) ? 4f / 3 : aspect;
-        if (visible && ratio > 0 && Float.isFinite(ratio)) {
-            boolean fill = "fill".equals(aspectMode);
-            int scaledWidth = Math.max(1, Math.round(height * ratio));
-            int scaledHeight = Math.max(1, Math.round(width / ratio));
-            w = fill ? Math.max(width, scaledWidth) : Math.min(width, scaledWidth);
-            h = fill ? Math.max(height, scaledHeight) : Math.min(height, scaledHeight);
-        }
+        if (visible) contentSize(width, height, displaySize);
+        else displaySize.set(1, 1);
+        int w = displaySize.x;
+        int h = displaySize.y;
         // Keep a single, window-sized TextureView. Animating layout params
         // requests traversal and resizes the decoder surface on each vsync.
         // View properties affect presentation only, leaving getBitmap intact.
@@ -193,6 +208,7 @@ final class LimPlayer implements Player.Listener {
 
     @Override
     public void onRenderedFirstFrame() {
+        pauseBackdrop.reset();
         if (texture != null && !audioOnly) {
             renderedTexture = texture.getSurfaceTexture();
             if (traceFrames) {
@@ -265,6 +281,10 @@ final class LimPlayer implements Player.Listener {
     @Override
     public void onEvents(Player current, Player.Events events) {
         updateScreen(current);
+        if (effects.extension != null && !live) {
+            stems.tick(effects.extension, current.getCurrentPosition(), current.getDuration(),
+                    current.isPlaying(), current.getPlaybackParameters().speed);
+        }
     }
 
     private void updateScreen(Player current) {
@@ -328,11 +348,12 @@ final class LimPlayer implements Player.Listener {
                 protected AudioSink buildAudioSink(Context ctx, boolean floatOutput, boolean trackParams) {
                     // Keep Media3's Sonic processor, media clock mapping and speed
                     // changes. Run the rest of the scene after its pitch stage.
-                    return new DefaultAudioSink.Builder(ctx)
+                    AudioSink sink = new DefaultAudioSink.Builder(ctx)
                             .setEnableFloatOutput(false)
                             .setEnableAudioTrackPlaybackParams(false)
                             .setAudioProcessorChain(new SceneChain(effects))
                             .build();
+                    return new StemSink(sink, stems);
                 }
             }.setEnableDecoderFallback(true);
             player = new ExoPlayer.Builder(context, renderers)
@@ -357,6 +378,7 @@ final class LimPlayer implements Player.Listener {
         ensurePlayer();
         if (!video.isEmpty()) {
             texture = new TextureView(container.getContext());
+            this.video.attach(texture);
             texture.setImportantForAccessibility(TextureView.IMPORTANT_FOR_ACCESSIBILITY_NO);
             texture.setPivotX(0f);
             texture.setPivotY(0f);
@@ -379,6 +401,7 @@ final class LimPlayer implements Player.Listener {
         setSpeed(speed);
         setPaused(paused);
         player.prepare();
+        stems.source(live ? null : audio.isEmpty() ? video : audio);
         if (traceFrames) android.util.Log.i("MiaoBiliLIM", "player_open_ns=" + (System.nanoTime() - started));
     }
 
@@ -388,6 +411,7 @@ final class LimPlayer implements Player.Listener {
 
     void seek(long positionMs) {
         bufferingSince = 0;
+        stems.reset();
         effects.resetExtension();
         player.seekTo(positionMs);
     }
@@ -398,6 +422,27 @@ final class LimPlayer implements Player.Listener {
 
     void setSpeed(float speed) {
         player.setPlaybackParameters(new PlaybackParameters(speed, pitch));
+    }
+
+    private final PauseBackdrop pauseBackdrop = new PauseBackdrop();
+
+    // Polled only while the lens is visible. Null means no new source frame.
+    byte[] pauseSample(int side, int stageWidth, int stageHeight) {
+        if (side <= 0) {
+            pauseBackdrop.reset();
+            return null;
+        }
+        if (background || audioOnly || texture == null || renderedTexture == null
+                || texture.getSurfaceTexture() != renderedTexture || !texture.isAvailable()) return null;
+        contentSize(stageWidth, stageHeight, displaySize);
+        VideoSize videoSize = player.getVideoSize();
+        try {
+            return pauseBackdrop.sample(texture, side, displaySize.x, displaySize.y,
+                    videoSize.width, videoSize.height, mirror);
+        } catch (IllegalStateException detached) {
+            pauseBackdrop.reset();
+            return null;
+        }
     }
 
     // Called synchronously from the Activity thread. Only publish a complete
@@ -492,13 +537,16 @@ final class LimPlayer implements Player.Listener {
         }
     }
 
-    // The UI owns the binding. Media3 observes one fully initialized endpoint
-    // at a time; disabling it leaves the built-in scene and clock untouched.
-    void setExtension(ExtensionAudio next) {
-        ExtensionAudio old = effects.extension;
-        if (old == next) return;
-        effects.extension = next;
-        if (old != null) old.close();
+    // The manager owns lifetimes. Adding a block effect must not reset the window decoder.
+    void setExtensions(ExtensionAudio splitter, ExtensionAudio[] blocks) {
+        if (effects.extension != splitter) {
+            stems.reset();
+            effects.extension = splitter;
+        }
+        if (!Arrays.equals(effects.blocks, blocks)) {
+            effects.blocks = blocks;
+            for (ExtensionAudio effect : blocks) effect.reset();
+        }
     }
 
     void setEffects(float[] slots) {
@@ -532,6 +580,8 @@ final class LimPlayer implements Player.Listener {
         volatile int sampleRate = 48000;
         volatile LimAudioScene requested = new LimAudioScene(new float[0], sampleRate);
         volatile ExtensionAudio extension;
+        volatile ExtensionAudio[] blocks = new ExtensionAudio[0];
+        private final ByteBuffer chain = ByteBuffer.allocateDirect(256 * 1024).order(java.nio.ByteOrder.nativeOrder());
         private LimAudioScene current;
         private LimAudioScene previous;
         private int fade;
@@ -539,6 +589,7 @@ final class LimPlayer implements Player.Listener {
         void resetExtension() {
             ExtensionAudio active = extension;
             if (active != null) active.reset();
+            for (ExtensionAudio effect : blocks) effect.reset();
         }
 
         @Override
@@ -592,8 +643,31 @@ final class LimPlayer implements Player.Listener {
             }
             output.put(input);
             output.flip();
-            ExtensionAudio active = extension;
-            if (active != null) active.process(output, inputAudioFormat.sampleRate, channels);
+            ExtensionAudio[] active = blocks;
+            if (active.length == 0 || channels <= 0 || sampleRate <= 0) return;
+            int bytes = output.remaining();
+            if (bytes == 0 || bytes > chain.capacity() || bytes % (2 * channels) != 0) {
+                for (ExtensionAudio effect : active) effect.reset();
+                return;
+            }
+            long duration = bytes / (2 * channels) * 1_000_000_000L / sampleRate;
+            long deadline = System.nanoTime() + Math.min(16_000_000L, duration * 3 / 4);
+            int origin = output.position();
+            chain.clear();
+            chain.put(output);
+            chain.flip();
+            output.position(origin);
+            for (ExtensionAudio effect : active) {
+                if (!effect.process(chain, sampleRate, channels, deadline)) {
+                    // All-or-dry. Never expose a partially processed chain or a split buffer.
+                    for (ExtensionAudio e : active) e.reset();
+                    return;
+                }
+            }
+            if (blocks == active && System.nanoTime() <= deadline) {
+                output.put(chain);
+                output.position(origin);
+            } else for (ExtensionAudio e : active) e.reset();
         }
 
         private static short pcm(double v) {
@@ -631,6 +705,10 @@ final class LimPlayer implements Player.Listener {
         }
         state[0] = Math.max(0, player.getCurrentPosition());
         state[1] = live ? 0 : Math.max(0, player.getDuration());
+        if (effects.extension != null && !live) {
+            stems.tick(effects.extension, state[0], state[1], player.isPlaying(),
+                    player.getPlaybackParameters().speed);
+        }
         state[2] = player.getPlayWhenReady() ? 0 : 1;
         state[3] = waiting ? 1 : 0;
         state[4] = playbackState == Player.STATE_ENDED ? 1 : 0;
@@ -641,6 +719,7 @@ final class LimPlayer implements Player.Listener {
     }
 
     void onPause() {
+        pauseBackdrop.reset();
         cancelWarm();
         background = true;
         bufferingSince = 0;
@@ -655,6 +734,8 @@ final class LimPlayer implements Player.Listener {
     }
 
     void stop() {
+        pauseBackdrop.reset();
+        stems.source(null);
         vodTrace = null;
         bufferingSince = 0;
         live = false;
@@ -664,7 +745,7 @@ final class LimPlayer implements Player.Listener {
             player.clearMediaItems();
             if (texture != null) player.clearVideoTextureView(texture);
         }
-        if (texture != null) container.removeView(texture);
+        if (texture != null) { video.attach(null); container.removeView(texture); }
         texture = null;
         renderedTexture = null;
         unsupportedTrack = false;
@@ -674,7 +755,9 @@ final class LimPlayer implements Player.Listener {
     }
 
     void release() {
-        setExtension(null);
+        setExtensions(null, new ExtensionAudio[0]);
+        stems.release();
+        video.close();
         cancelWarm();
         stop();
         if (player != null) {

@@ -3455,6 +3455,11 @@ impl BilibiliClient {
             "time" | "latest" | "2" => "2",
             _ => "3",
         };
+        // The WBI endpoint only consumes an opaque offset. Sending an empty
+        // one for a numeric continuation silently returns page one again.
+        if next > 0 && offset.is_none_or(|v| v.trim().is_empty()) {
+            return self.fetch_comments_legacy_main(oid, reply_type, mode, next).await;
+        }
         let wbi_result = self
             .fetch_comments_wbi_main(oid, reply_type, mode, offset)
             .await;
@@ -3466,6 +3471,8 @@ impl BilibiliClient {
                     ..
                 },
             ) => Err(err),
+            // Do not retry an offset-only cursor as numeric page zero.
+            Err(err) if next == 0 && offset.is_some_and(|s| !s.trim().is_empty()) => Err(err),
             Err(_) => {
                 self.fetch_comments_legacy_main(oid, reply_type, mode, next)
                     .await
@@ -6078,7 +6085,7 @@ impl BilibiliClient {
             .error_for_status()?
             .json()
             .await?;
-        let data = response.optional_data()?.unwrap_or_default();
+        let data = response.data()?;
         Ok(MessagesUnread {
             reply: data.reply,
             at: data.at,
@@ -6148,6 +6155,7 @@ impl BilibiliClient {
         let cursor = data.cursor.unwrap_or_default();
         let has_more = !cursor.is_end && !items.is_empty();
         Ok(MessagesPage {
+            read_cursor: None,
             items,
             cursor_id: (cursor.id > 0).then_some(cursor.id),
             cursor_time: (cursor.time > 0).then_some(cursor.time),
@@ -6210,6 +6218,7 @@ impl BilibiliClient {
         let cursor = data.cursor.unwrap_or_default();
         let has_more = !cursor.is_end && !items.is_empty();
         Ok(MessagesPage {
+            read_cursor: None,
             items,
             cursor_id: (cursor.id > 0).then_some(cursor.id),
             cursor_time: (cursor.time > 0).then_some(cursor.time),
@@ -6271,11 +6280,34 @@ impl BilibiliClient {
         }
         let has_more = !cursor.is_end && !items.is_empty();
         Ok(MessagesPage {
+            read_cursor: None,
             items,
             cursor_id: (cursor.id > 0).then_some(cursor.id),
             cursor_time: (cursor.time > 0).then_some(cursor.time),
             has_more,
         })
+    }
+
+    async fn system_notify_list(
+        &self,
+        path: &str,
+        size: &str,
+    ) -> Result<Vec<RawSystemNotifyItem>, BilibiliError> {
+        let response: ApiResponse<RawSystemNotifyData> = self
+            .client
+            .get(self.message_url(path))
+            .header(REFERER, "https://message.bilibili.com/")
+            .header(ORIGIN, "https://message.bilibili.com")
+            .query(&[("page_size", size), ("build", "0"), ("mobi_app", "web")])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(response
+            .optional_data()?
+            .unwrap_or_default()
+            .system_notify_list)
     }
 
     pub async fn messages_system(
@@ -6285,29 +6317,52 @@ impl BilibiliClient {
         if self.session().is_none() {
             return Err(BilibiliError::NotAuthenticated);
         }
-        let mut query = vec![
-            ("page_size", "20".to_owned()),
-            ("build", "0".to_owned()),
-            ("mobi_app", "web".to_owned()),
-        ];
-        if let Some(c) = cursor.filter(|&v| v > 0) {
-            query.push(("cursor", c.to_string()));
+        let cursor = cursor.filter(|&v| v > 0);
+        let (mut entries, complete) = if let Some(before) = cursor {
+            let response: ApiResponse<Vec<RawSystemNotifyItem>> = self
+                .client
+                .get(self.message_url("/x/sys-msg/query_notify_list"))
+                .header(REFERER, "https://message.bilibili.com/")
+                .header(ORIGIN, "https://message.bilibili.com")
+                .query(&[
+                    ("cursor", before.to_string().as_str()),
+                    ("data_type", "1"),
+                    ("build", "0"),
+                    ("mobi_app", "web"),
+                ])
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            (response.optional_data()?.unwrap_or_default(), false)
+        } else {
+            let (unified, personal) = tokio::join!(
+                self.system_notify_list("/x/sys-msg/query_unified_notify", "10"),
+                self.system_notify_list("/x/sys-msg/query_user_notify", "20"),
+            );
+            match (unified, personal) {
+                (Ok(mut a), Ok(b)) => {
+                    a.extend(b);
+                    (a, true)
+                }
+                // Keep the accessible notifications visible, but do not acknowledge unseen ones.
+                (Ok(items), Err(_)) | (Err(_), Ok(items)) if !items.is_empty() => (items, false),
+                (Err(e), _) | (_, Err(e)) => return Err(e),
+            }
+        };
+        entries.sort_by_key(|item| std::cmp::Reverse(item.cursor));
+        let mut seen = HashSet::new();
+        entries.retain(|item| item.id == 0 || seen.insert(item.id));
+        if let Some(before) = cursor {
+            entries.retain(|item| item.cursor < before);
         }
-        let response: ApiResponse<RawSystemNotifyData> = self
-            .client
-            .get(self.message_url("/x/sys-msg/query_user_notify"))
-            .header(REFERER, "https://message.bilibili.com/")
-            .header(ORIGIN, "https://message.bilibili.com")
-            .query(&query)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        let data = response.optional_data()?.unwrap_or_default();
-        let next_cursor = (data.cursor > 0).then_some(data.cursor);
-        let items: Vec<MessageItem> = data
-            .system_notify_list
+        let next_cursor = entries.last().map(|item| item.cursor).filter(|&c| c > 0);
+        let read_cursor = entries
+            .first()
+            .map(|item| item.cursor)
+            .filter(|_| complete && next_cursor.is_some());
+        let items: Vec<MessageItem> = entries
             .into_iter()
             .map(|entry| {
                 let title_clean = strip_html(entry.title.trim());
@@ -6328,13 +6383,41 @@ impl BilibiliClient {
                 }
             })
             .collect();
-        let has_more = items.len() >= 20 && next_cursor.is_some();
         Ok(MessagesPage {
-            items,
+            read_cursor,
             cursor_id: next_cursor,
             cursor_time: None,
-            has_more,
+            has_more: next_cursor.is_some() && !items.is_empty(),
+            items,
         })
+    }
+
+    pub async fn messages_read_system(&self, cursor: u64) -> Result<(), BilibiliError> {
+        if cursor == 0 {
+            return Err(BilibiliError::InvalidInput("missing system cursor".into()));
+        }
+        let csrf = self.csrf_token().ok_or(BilibiliError::NotAuthenticated)?;
+        let response: ApiResponse<Value> = self
+            .client
+            .get(self.message_url("/x/sys-msg/update_cursor"))
+            .header(REFERER, "https://message.bilibili.com/")
+            .header(ORIGIN, "https://message.bilibili.com")
+            .query(&[
+                ("cursor", cursor.to_string().as_str()),
+                ("has_up", "0"),
+                ("build", "0"),
+                ("mobi_app", "web"),
+                ("csrf", &csrf),
+                ("csrf_token", &csrf),
+            ])
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(reqwest::Error::without_url)?
+            .json()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        response.check_ok()
     }
 
     pub async fn live_areas(&self) -> Result<Vec<LiveParentArea>, BilibiliError> {
@@ -10628,14 +10711,14 @@ struct RawMsgFeedTarget {
 
 #[derive(Default, Deserialize)]
 struct RawSystemNotifyData {
-    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
-    cursor: u64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     system_notify_list: Vec<RawSystemNotifyItem>,
 }
 
 #[derive(Default, Deserialize)]
 struct RawSystemNotifyItem {
+    #[serde(default, deserialize_with = "deserialize_u64_lenient")]
+    cursor: u64,
     #[serde(default, deserialize_with = "deserialize_u64_lenient")]
     id: u64,
     #[serde(default, deserialize_with = "deserialize_null_default")]

@@ -33,6 +33,15 @@ use crate::source::{
     SourceUser, audio_quality_rank,
 };
 
+pub(crate) mod android_live;
+
+// Android profile routes and comment ownership use a decimal MID. Keep the
+// existing test identity for consumers that key their stored fixtures by it.
+#[cfg(target_os = "android")]
+const FIXTURE_USER_ID: &str = "900999";
+#[cfg(not(target_os = "android"))]
+const FIXTURE_USER_ID: &str = "fixture-user";
+
 pub struct FixtureSource {
     media: Option<std::path::PathBuf>,
     pgc_following: Mutex<HashSet<u64>>,
@@ -42,6 +51,7 @@ pub struct FixtureSource {
     cloud_history: Mutex<Vec<CloudHistoryItem>>,
     cloud_history_paused: Mutex<bool>,
     subscribed_folders: Mutex<HashSet<u64>>,
+    system_read: Mutex<bool>,
     watch_later_cleared: Mutex<bool>,
     pgc_follow_status: Mutex<HashMap<u64, u8>>,
     relation_tags: Mutex<Vec<RelationTag>>,
@@ -55,6 +65,7 @@ impl FixtureSource {
         let (_, private_items) = fixture_cloud_folder_items(3_709_891_228);
         Self {
             media,
+            system_read: Mutex::new(false),
             pgc_following: Mutex::new(HashSet::new()),
             pgc_unfollowed: Mutex::new(HashSet::new()),
             cloud_folders: Mutex::new(vec![
@@ -735,7 +746,7 @@ impl SourceAdapter for FixtureSource {
             content_type: "audio/wav".into(),
             cookie_header: None,
             referer: None,
-            bytes: Some(fixture_wav()),
+            bytes: Some(fixture_wav(60)),
             quality: 64,
         })
     }
@@ -1650,8 +1661,36 @@ impl SourceAdapter for FixtureSource {
         aid: u64,
         _sort: &str,
         next: u64,
-        _offset: Option<&str>,
+        offset: Option<&str>,
     ) -> Result<CommentsPage, SourceError> {
+        // Reserved paging fixture: alternating numeric and opaque cursors.
+        if aid == 456_789_012_345 {
+            let index = match (next, offset.unwrap_or_default()) {
+                (0, "") => 1,
+                (0, "cursor-b") => 2,
+                (3, "") => 3,
+                (0, "cursor-d") => 4,
+                _ => return Err(SourceError::Bilibili(BilibiliError::Api {
+                    code: -400,
+                    message: "错误的分页游标".into(),
+                })),
+            };
+            return Ok(CommentsPage {
+                aid,
+                oid_str: aid.to_string(),
+                reply_type: 1,
+                total: 4,
+                next: if index == 2 { 3 } else { 0 },
+                next_offset: match index {
+                    1 => Some("cursor-b".into()),
+                    3 => Some("cursor-d".into()),
+                    _ => None,
+                },
+                is_end: index == 4,
+                pinned: None,
+                items: vec![fixture_comment(980_000 + index, 0, "连续分页", false)],
+            });
+        }
         let pinned = fixture_comment(900_001, 0, "欢迎来到现场音乐评论区", true);
         let mut sub_reply = fixture_comment(900_003, 900_002, "回复 @乐迷小安：同感，循环了一整晚", false);
         sub_reply.member_mid = "10002".into();
@@ -1733,6 +1772,17 @@ impl SourceAdapter for FixtureSource {
         page: u32,
         page_size: u32,
     ) -> Result<CommentRepliesPage, SourceError> {
+        if aid == 456_789_012_345 {
+            return Ok(CommentRepliesPage {
+                aid,
+                root: Some(fixture_comment(root, 0, "连续分页", false)),
+                items: vec![fixture_comment(990_000 + u64::from(page), root, "回复分页", false)],
+                page,
+                page_size,
+                total: 3,
+                has_more: page < 3,
+            });
+        }
         if root == 999_999_999 {
             return Err(SourceError::Bilibili(BilibiliError::Api {
                 code: 12006,
@@ -1761,7 +1811,7 @@ impl SourceAdapter for FixtureSource {
             rpid: 900_999,
             root: root.unwrap_or(0),
             parent: parent.unwrap_or(0),
-            member_mid: "fixture-user".into(),
+            member_mid: FIXTURE_USER_ID.into(),
             member_name: "喵春".into(),
             member_avatar: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
             member_level: 6,
@@ -1856,7 +1906,7 @@ impl SourceAdapter for FixtureSource {
     async fn space_profile(&self, mid: &str) -> Result<SpaceProfile, SourceError> {
         Ok(SpaceProfile {
             mid: mid.to_owned(),
-            name: "音乐现场".into(),
+            name: if mid == FIXTURE_USER_ID { fixture_user().name } else { "音乐现场".into() },
             avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
             sign: "高质量现场演出精选".into(),
             level: 6,
@@ -2838,12 +2888,13 @@ impl SourceAdapter for FixtureSource {
     }
 
     async fn messages_unread(&self) -> Result<MessagesUnread, SourceError> {
+        let system = u64::from(!*self.system_read.lock().unwrap());
         Ok(MessagesUnread {
             reply: 2,
             at: 1,
             like: 3,
-            system: 1,
-            total: 7,
+            system,
+            total: 6 + system,
         })
     }
 
@@ -2853,6 +2904,7 @@ impl SourceAdapter for FixtureSource {
         _cursor_time: Option<u64>,
     ) -> Result<MessagesPage, SourceError> {
         Ok(MessagesPage {
+            read_cursor: None,
             items: vec![MessageItem {
                 id: 7001,
                 kind: "reply".into(),
@@ -2890,6 +2942,7 @@ impl SourceAdapter for FixtureSource {
         _cursor_time: Option<u64>,
     ) -> Result<MessagesPage, SourceError> {
         Ok(MessagesPage {
+            read_cursor: None,
             items: vec![MessageItem {
                 id: 7002,
                 kind: "at".into(),
@@ -2927,6 +2980,7 @@ impl SourceAdapter for FixtureSource {
         _cursor_time: Option<u64>,
     ) -> Result<MessagesPage, SourceError> {
         Ok(MessagesPage {
+            read_cursor: None,
             items: vec![MessageItem {
                 id: 7003,
                 kind: "like".into(),
@@ -2983,11 +3037,20 @@ impl SourceAdapter for FixtureSource {
         })
     }
 
+    async fn messages_read_system(&self, cursor: u64) -> Result<(), SourceError> {
+        if cursor != 9_007_199_254_740_993 {
+            return Err(SourceError::NotAuthenticated);
+        }
+        *self.system_read.lock().unwrap() = true;
+        Ok(())
+    }
+
     async fn messages_system(
         &self,
         _cursor: Option<u64>,
     ) -> Result<MessagesPage, SourceError> {
         Ok(MessagesPage {
+            read_cursor: Some(9_007_199_254_740_993),
             items: vec![MessageItem {
                 id: 7004,
                 kind: "system".into(),
@@ -3765,12 +3828,11 @@ impl SourceAdapter for FixtureSource {
     fn logout(&self) {}
 }
 
-fn fixture_wav() -> Vec<u8> {
+fn fixture_wav(seconds: usize) -> Vec<u8> {
     const SAMPLE_RATE: u32 = 44_100;
     const CHANNELS: u16 = 2;
     const BITS_PER_SAMPLE: u16 = 16;
-    const DURATION_SECONDS: usize = 60;
-    let samples = vec![0_u8; SAMPLE_RATE as usize * CHANNELS as usize * 2 * DURATION_SECONDS];
+    let samples = vec![0_u8; SAMPLE_RATE as usize * CHANNELS as usize * 2 * seconds];
     let size = 36 + samples.len() as u32;
     let mut wav = Vec::with_capacity(44 + samples.len());
     wav.extend_from_slice(b"RIFF");
@@ -3791,7 +3853,7 @@ fn fixture_wav() -> Vec<u8> {
 
 fn fixture_user() -> SourceUser {
     SourceUser {
-        id: "fixture-user".into(),
+        id: FIXTURE_USER_ID.into(),
         name: "喵春".into(),
         avatar_url: "https://i0.hdslb.com/fixture-avatar.jpg".into(),
     }

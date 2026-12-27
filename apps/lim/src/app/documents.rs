@@ -11,6 +11,7 @@ pub(super) struct Pending {
 }
 enum Phase {
     Choosing(Action),
+    Controller(u64),
     Processing {
         path: PathBuf,
         method: &'static str,
@@ -26,6 +27,34 @@ impl Pending {
     }
 }
 impl App {
+    pub(super) fn controller_open_document(&mut self, ticket: u64) {
+        self.controller_dialog(ticket, None);
+    }
+    pub(super) fn controller_save_document(&mut self, ticket: u64, path: PathBuf, name: String) {
+        self.controller_dialog(ticket, Some((path, name)));
+    }
+    fn controller_dialog(&mut self, ticket: u64, save: Option<(PathBuf, String)>) {
+        if self.document.is_some() || self.mutation.is_some() {
+            self.controller_document_result(ticket, Err("请先完成当前文件操作".into()));
+            return;
+        }
+        let request = NEXT.fetch_add(1, Ordering::Relaxed);
+        let result = match save {
+            Some((path, name)) => android::documents::save(request, &path, &name),
+            None => android::documents::open(request, "controller"),
+        };
+        match result {
+            Ok(()) => {
+                self.document = Some(Pending {
+                    request,
+                    generation: self.generation,
+                    phase: Phase::Controller(ticket),
+                })
+            }
+            Err(error) => self.controller_document_result(ticket, Err(error)),
+        }
+    }
+
     pub(super) fn pick_document(&mut self, submit: &Action) -> bool {
         let Action::Run(method, v) = submit else {
             return false;
@@ -179,6 +208,10 @@ impl App {
             return;
         }
         let pending = self.document.take().unwrap();
+        if let Phase::Controller(ticket) = pending.phase {
+            self.controller_document_result(ticket, result);
+            return;
+        }
         match result {
             Ok(Some(path)) => match pending.phase {
                 Phase::Choosing(action) if pending.generation == self.generation => {

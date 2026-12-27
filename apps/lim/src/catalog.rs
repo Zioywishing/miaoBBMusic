@@ -7,8 +7,57 @@ use std::collections::HashSet;
 
 mod browse;
 mod comments;
+
+// Only idempotent page reads qualify. Never resubmit a post, bypass a
+// service rejection, or spin on an exhausted cursor.
+fn transient_page_error(e: &str) -> bool {
+    let e = e.to_lowercase();
+    !["429", "403", "412", "-352", "-412", "风控", "频繁", "登录"]
+        .iter()
+        .any(|k| e.contains(k))
+        && [
+            "timeout",
+            "timed out",
+            "超时",
+            "connection reset",
+            "connection closed",
+            "502 bad gateway",
+            "503 service unavailable",
+            "504 gateway timeout",
+        ]
+        .iter()
+        .any(|k| e.contains(k))
+}
+async fn read_discussion(host: &Host, method: &str, payload: &Value) -> Result<Value> {
+    debug_assert!(matches!(method, "comments.list" | "comments.replies"));
+    let read = || async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            call(host, method, payload.clone()),
+        )
+        .await
+        .map_err(|_| "加载超时，请重试".to_owned())?
+    };
+    match read().await {
+        Err(e) if transient_page_error(&e) => {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            read().await
+        }
+        result => result,
+    }
+}
+pub(crate) async fn video_replies(host: &Host, payload: Value) -> Result<Value> {
+    let (data, blocked) = tokio::join!(
+        read_discussion(host, "comments.replies", &payload),
+        Blocklist::read(host)
+    );
+    let mut page = data?;
+    blocked?.filter_comments(&mut page);
+    Ok(page)
+}
 mod groups;
 mod social;
+pub(crate) use social::following_portal;
 #[cfg(test)]
 mod tests;
 mod video;

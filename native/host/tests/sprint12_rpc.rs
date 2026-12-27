@@ -494,6 +494,7 @@ impl SourceAdapter for Sprint12MockSource {
             return Err(SourceError::NotAuthenticated);
         }
         Ok(MessagesPage {
+            read_cursor: None,
             items: vec![MessageItem {
                 id: 1,
                 kind: "reply".into(),
@@ -552,6 +553,7 @@ impl SourceAdapter for Sprint12MockSource {
             return Err(SourceError::NotAuthenticated);
         }
         Ok(MessagesPage {
+            read_cursor: None,
             items: vec![MessageItem {
                 id: 99,
                 kind: "system".into(),

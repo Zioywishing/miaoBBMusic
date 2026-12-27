@@ -1,4 +1,5 @@
 use super::*;
+use crate::chrome;
 fn changes_page(old: &Route, new: &Route) -> bool {
     let library = |r: &Route| matches!(r.name, "favorites" | "later");
     if old.name != new.name {
@@ -13,6 +14,12 @@ fn changes_page(old: &Route, new: &Route) -> bool {
             .to_owned()
     };
     match new.name {
+        "favorites" => a["folderId"].is_null() != b["folderId"].is_null(),
+        "settings" => a["section"] != b["section"],
+        "search" => {
+            a["query"].as_str().unwrap_or_default().is_empty()
+                != b["query"].as_str().unwrap_or_default().is_empty()
+        }
         "detail" => a["videoId"] != b["videoId"],
         "live" => a["roomId"] != b["roomId"],
         "space" => a["mid"] != b["mid"],
@@ -64,19 +71,29 @@ pub(super) enum Modal {
     Input(String, Action),
     Confirm(String, Action),
     Menu(Vec<Button>, (f32, f32)),
-    More,
     Drawer(String),
+}
+impl Modal {
+    pub(super) fn split(&self, full: bool, w: f32, live: bool) -> bool {
+        full && w >= 960.
+            && matches!(self, Self::Drawer(tab) if !crate::drawer::live_selector(live, tab))
+    }
 }
 pub(super) enum Event {
     Loaded(u64, crate::model::Result<Page>, bool),
-    Extra(u64, crate::model::Result<Value>),
+    Extra(u64, u64, crate::model::Result<Value>),
+    Posted(u64, Value),
     Mutated(u64, &'static str, crate::model::Result<String>),
     Scenes(u64, u64, &'static str, crate::model::Result<Value>),
     Tile(u64, u64, Value, Value),
+    LaterButton(u64, u64, Value, usize, Button),
     TrackSaved(crate::model::Result<Value>),
     DownloadOptions(u64, u64, crate::model::Result<Value>),
     Snapshot(u64, u64, Value),
-    Unread(Value),
+    Replies(u64, bool, crate::model::Result<Value>),
+    Emotes(u64, crate::model::Result<Value>),
+    Portal(u64, crate::model::Result<Value>),
+    Unread(u64, crate::model::Result<Value>),
     Suggested(u64, String, Value),
     #[cfg(not(target_os = "android"))]
     Plugins(Value),
@@ -85,6 +102,7 @@ fn library_route(name: &str) -> bool {
     matches!(
         name,
         "favorites"
+            | "me"
             | "history"
             | "later"
             | "messages"
@@ -171,6 +189,15 @@ impl App {
                 .unwrap_or_else(|| Route::root("home"));
         }
         self.cancel_requests();
+        if route.name == "following" {
+            self.ensure_portal(false);
+        }
+        if route.name == "messages" {
+            self.inbox.load_epoch = self.inbox.epoch;
+            if self.inbox.counts.is_object() && self.screen.stale {
+                self.screen.edit().extra["unread"] = self.inbox.counts.clone();
+            }
+        }
         #[cfg(target_os = "android")]
         if self.load_extension_page(&route) {
             self.invalidate();
@@ -214,7 +241,7 @@ impl App {
                 .abort_handle(),
         );
     }
-    fn cancel_requests(&mut self) {
+    pub(super) fn cancel_requests(&mut self) {
         self.fills = 0;
         self.generation += 1;
         for task in [&mut self.request, &mut self.extras] {
@@ -229,6 +256,20 @@ impl App {
         self.refresh = None;
     }
     fn supplement(&mut self) {
+        self.request_extra(false, None)
+    }
+    pub(super) fn refresh_comments(&mut self) {
+        self.request_extra(true, None)
+    }
+    pub(super) fn fetch_comment_page(&mut self, next: Value, offset: Value) {
+        if self.extras.is_some() {
+            return;
+        }
+        self.screen.edit().extra["commentsMoreError"] = Value::Null;
+        self.request_extra(true, Some((next, offset)));
+        self.invalidate();
+    }
+    fn request_extra(&mut self, comments_only: bool, cursor: Option<(Value, Value)>) {
         if self.screen.page.extra["detail"].is_null() {
             return;
         }
@@ -242,11 +283,22 @@ impl App {
             self.screen.route.clone(),
             self.screen.page.extra.clone(),
         );
+        let mut route = route;
+        if let Some((next, offset)) = cursor {
+            route.params["commentNext"] = next;
+            route.params["commentOffset"] = offset;
+        }
+        if comments_only {
+            route.params["_refreshComments"] = json!(true);
+        }
+        self.discussion.supplement += 1;
+        let serial = self.discussion.supplement;
         self.extras = Some(
             self.runtime
                 .spawn(async move {
                     let _ = tx.send(Event::Extra(
                         id,
+                        serial,
                         catalog::detail_supplement(&host, &route, &extra).await,
                     ));
                 })
@@ -270,14 +322,16 @@ impl App {
                             append_page(self.screen.edit(), page);
                         } else {
                             if name == "login"
-                                && self.screen.page.extra["auth"]["status"] == "waiting"
                                 && page.extra["auth"]["status"] == "authenticated"
+                                && (page.extra["qrCompleted"] == true
+                                    || self.screen.page.extra["auth"]["status"] == "waiting")
                             {
                                 self.scene.clear_text();
                                 crate::tile_menu::changed(&self.host, "auth.logout", &Value::Null);
                                 for old in &mut self.stack {
                                     old.stale = true
                                 }
+                                self.reset_account_views();
                                 self.auth = page.extra["auth"].clone();
                                 self.navigate(Route::root("search"), true);
                                 return;
@@ -295,6 +349,9 @@ impl App {
                             }
                             self.screen.page = page.into();
                             self.screen.stale = false;
+                            if name == "messages" {
+                                self.inbox_loaded();
+                            }
                             if matches!(name, "detail" | "player") {
                                 if initial
                                     && let Some(Block::Hero(card)) = self.screen.page.blocks.first()
@@ -302,10 +359,11 @@ impl App {
                                     let a = card.action.clone();
                                     if !self.media.same(&a) {
                                         self.start_media(a);
-                                    } else if let Some(ms) =
-                                        self.screen.route.params["startMs"].as_u64()
+                                    } else if self.screen.route.params["startMs"].as_u64().is_some()
+                                        && let Action::Play { start_ms, .. } = a
                                     {
-                                        self.player.seek(ms);
+                                        // Use the same duration check as a fresh start.
+                                        self.player.seek(start_ms);
                                     }
                                 }
                                 if self.in_stage() {
@@ -340,7 +398,17 @@ impl App {
                 }
                 self.invalidate()
             }
-            Event::Extra(id, result) if id == self.generation => {
+            Event::Replies(id, append, result) => self.replies_received(id, append, result),
+            Event::Emotes(id, result) => self.emotes_received(id, result),
+            Event::Posted(id, comment) => {
+                if id == self.generation && self.discussion.sending {
+                    self.discussion.receipt = Some(comment);
+                }
+                self.receive(Event::Mutated(id, "comments.post", Ok("评论已发送".into())));
+            }
+            Event::Extra(id, serial, result)
+                if id == self.generation && serial == self.discussion.supplement =>
+            {
                 self.extras = None;
                 match result {
                     Ok(extra) => {
@@ -357,6 +425,17 @@ impl App {
                 if id == self.generation && job == self.media.scene_job =>
             {
                 self.receive_scene(key, result);
+            }
+            Event::LaterButton(id, menu_id, auth, index, button)
+                if id == self.generation && menu_id == self.menu_id && auth == self.auth =>
+            {
+                if let Some(Modal::Menu(items, _)) = &mut self.modal
+                    && let Some(target) = items.get_mut(index)
+                    && matches!(target.action, Action::None)
+                {
+                    *target = button;
+                    self.invalidate();
+                }
             }
             Event::Tile(id, menu_id, item, state)
                 if id == self.generation
@@ -412,6 +491,7 @@ impl App {
                 if self.auth["user"]["id"] != v["auth"]["user"]["id"]
                     || self.auth["status"] != v["auth"]["status"]
                 {
+                    self.reset_account_views();
                     self.scene.clear_text();
                     crate::tile_menu::changed(&self.host, "auth.logout", &Value::Null);
                     for old in &mut self.stack {
@@ -434,15 +514,19 @@ impl App {
                     self.invalidate()
                 }
             }
-            Event::Unread(v) => {
-                let count = v["total"].as_u64().unwrap_or_else(|| {
-                    v.as_object()
-                        .map_or(0, |m| m.values().filter_map(Value::as_u64).sum())
-                });
-                if self.unread != count {
-                    self.unread = count;
-                    self.invalidate()
+            Event::Portal(epoch, data) if epoch == self.following.epoch => {
+                self.following.loading = false;
+                if let Ok(portal) = data {
+                    self.following.portal = portal;
+                } else if self.screen.route.name == "following" {
+                    self.notify("关注列表加载失败，点按关注可重试");
                 }
+                if self.screen.route.name == "following" {
+                    self.invalidate();
+                }
+            }
+            Event::Unread(epoch, counts) if epoch == self.inbox.epoch => {
+                self.received_counts(counts);
             }
             Event::Suggested(id, term, v)
                 if id == self.generation
@@ -491,13 +575,34 @@ impl App {
                         } else {
                             self.notify(msg);
                         }
+                        let changes_following = method.starts_with("blocklist.")
+                            || method == "video.interact"
+                                && prev.as_ref().is_some_and(|(_, v)| {
+                                    matches!(s(&v["action"]), "follow" | "unfollow")
+                                });
+                        if changes_following {
+                            self.following.clear();
+                        } else if method == "dynamic.like" {
+                            self.following.tabs.clear();
+                        }
                         for old in &mut self.stack {
-                            if library_route(old.route.name)
+                            if (changes_following && old.route.name == "following")
+                                || library_route(old.route.name)
                                 || old.route.name == "detail"
                                 || (old.route.name == "home"
-                                    && (method.starts_with("blocklist.")
-                                        || method.starts_with("auth.")
-                                        || method == "settings.update"))
+                                    && (method.starts_with("auth.") || method == "settings.update"))
+                                || (method.starts_with("blocklist.")
+                                    && matches!(
+                                        old.route.name,
+                                        "home"
+                                            | "ranking"
+                                            | "search"
+                                            | "following"
+                                            | "space"
+                                            | "collection"
+                                            | "live"
+                                            | "comments"
+                                    ))
                             {
                                 old.stale = true;
                             }
@@ -506,6 +611,13 @@ impl App {
                             return;
                         }
                         match method {
+                            "comments.like" | "comments.delete" | "comments.post"
+                                if matches!(self.screen.route.name, "detail" | "player") =>
+                            {
+                                if let Some((_, payload)) = prev {
+                                    self.comment_changed(method, &payload);
+                                }
+                            }
                             "watchLater.add" | "watchLater.remove"
                                 if !matches!(
                                     self.screen.route.name,
@@ -523,7 +635,7 @@ impl App {
                                 self.scene.clear_text();
                                 self.stack.clear();
                                 self.auth = Value::Null;
-                                self.unread = 0;
+                                self.reset_account_views();
                                 self.navigate(Route::root("login"), true)
                             }
                             "favorite.applySelection" => {
@@ -545,6 +657,15 @@ impl App {
                         }
                     }
                     Err(e) => {
+                        if method == "comments.post"
+                            && self.discussion.sending
+                            && id == self.generation
+                        {
+                            self.discussion.sending = false;
+                            self.discussion.failed = true;
+                            self.notify(e);
+                            return;
+                        }
                         if method == "favorite.applySelection" {
                             for old in &mut self.stack {
                                 old.stale = true
@@ -569,6 +690,16 @@ impl App {
     fn begin_change(&mut self, next: &Route) -> bool {
         let now = Instant::now();
         let changed = changes_page(&self.screen.route, next);
+        self.following.transition.stop();
+        if self.screen.route.params["videoId"] != next.params["videoId"]
+            || !matches!(next.name, "detail" | "player")
+        {
+            self.discussion.leave()
+        }
+        self.search_flight = None;
+        if next.name != "search" || !s(&next.params["query"]).is_empty() {
+            self.search_background = None;
+        }
         let interrupted = self.previous.is_some()
             || self.media.transition.is_some()
             || self
@@ -582,9 +713,25 @@ impl App {
         self.previous = None;
         self.leaving_dialog = None;
         self.outgoing = None;
-        changed && !self.reduced && !interrupted
+        let animate = changed && !self.reduced && !interrupted;
+        if animate
+            && self.screen.route.name == "search"
+            && (next.name == "search" || chrome::primary(next))
+        {
+            self.search_flight = self.scene.search_rect.map(render::SearchFlight::new);
+        }
+        animate
     }
     pub fn navigate(&mut self, mut route: Route, replace: bool) {
+        // Recognize a Home tab re-tap even during loading or after a refresh
+        // has added pagination parameters to the current route.
+        let home_tab = self.screen.route.name == "home" && route == Route::root("home");
+        if route.name == "following" && route.params["feedType"].is_null() {
+            route.params["feedType"] = json!("video");
+        }
+        if replace && self.switch_following(&route) {
+            return;
+        }
         if route.name == "live"
             && route.params["roomId"].is_null()
             && route.params["tab"].is_null()
@@ -599,7 +746,11 @@ impl App {
             route.params["category"] = self.settings["lastFeedCategory"].clone()
         }
         if route.name == "player" {
-            if let Some(r) = self.media.route.clone() {
+            if let Some(mut r) = self.media.route.clone() {
+                // Dock the current session. Its original start is not a new seek.
+                if let Some(params) = r.params.as_object_mut() {
+                    params.remove("startMs");
+                }
                 self.navigate(r, false);
                 return;
             }
@@ -609,7 +760,8 @@ impl App {
             }
         }
         if !replace
-            && (self.screen.route == route
+            && (home_tab
+                || self.screen.route == route
                 || (route.params["freshIdx"].is_null()
                     && route.params["page"].is_null()
                     && self.screen.matches_feed(&route, &self.settings)))
@@ -622,11 +774,12 @@ impl App {
                 self.moved()
             } else if route.name == "search" {
                 self.focus_search()
-            } else {
+            } else if route.name == "following" {
                 self.refresh_page()
             }
             return;
         }
+        let _ = self.scene.feedback(None, 1.);
         let changes_view = self.begin_change(&route);
         self.return_page = None;
         let mut new = Screen::new(route);
@@ -664,7 +817,7 @@ impl App {
                     .push(Block::Hero(hero));
                 if changes_view && let Some(img) = img {
                     let snapshot = self.prepared_page.take().zip(self.retained).map(
-                        |(mut page, (palette, _))| {
+                        |((mut page, _), (palette, _))| {
                             let c = page.canvas();
                             c.scale((self.dpr, self.dpr));
                             c.draw_rect(rect, &crate::scene::fill(palette.bg));
@@ -696,8 +849,23 @@ impl App {
         {
             self.stop_media()
         }
-        if changes_view && !crate::social_ui::is_drawer(&new.route) {
-            self.freeze_page()
+        let opening_search = new.route.name == "search"
+            && s(&new.route.params["query"]).is_empty()
+            && chrome::primary(&self.screen.route);
+        if (changes_view || opening_search) && !crate::social_ui::is_drawer(&new.route) {
+            let ready = self.prepared_page.as_mut().and_then(|(_, pic)| pic.take());
+            self.freeze_page();
+            if opening_search {
+                self.search_background = ready
+                    .map(|pic| (pic, true))
+                    .or_else(|| self.outgoing.clone().map(|pic| (pic, false)));
+                if changes_view {
+                    let button = self.navigation.dock(self.w, self.h, self.safe, true).search;
+                    self.search_flight = Some(render::SearchFlight::new(button));
+                } else {
+                    self.outgoing = None;
+                }
+            }
         }
         self.screen.offsets = self.scene.offsets();
         let old = std::mem::replace(&mut self.screen, new);
@@ -709,6 +877,9 @@ impl App {
             }
         }
         self.reset_input();
+        if self.screen.route.name == "search" && s(&self.screen.route.params["query"]).is_empty() {
+            self.focus_search();
+        }
         self.offsets = Some(self.screen.offsets.clone());
         if self.screen.stale {
             self.load(false);
@@ -738,6 +909,10 @@ impl App {
         }
         if self.fullscreen() {
             self.set_fullscreen(false);
+            return true;
+        }
+        if self.discussion.thread.is_some() {
+            self.thread_back();
             return true;
         }
         let Some(prev) = self.stack.pop() else {
@@ -810,6 +985,9 @@ impl App {
     }
     pub(super) fn refresh_page(&mut self) {
         self.images.retry_failed();
+        if self.screen.route.name == "following" {
+            self.ensure_portal(true);
+        }
         if self.screen.route.name == "home" {
             let p = &mut self.screen.route.params;
             p["freshIdx"] = json!(p["freshIdx"].as_u64().unwrap_or(1) + 1);
@@ -836,6 +1014,12 @@ impl App {
         }
     }
     pub(super) fn dismiss(&mut self) {
+        if self.discussion.composer.is_some() {
+            if !self.discussion.sending {
+                self.close_comment(true);
+            }
+            return;
+        }
         self.close_input_session();
         self.suggest_at = None;
         if let Some(old) = self.modal.take()
@@ -849,7 +1033,7 @@ impl App {
         self.focus = None;
         self.invalidate()
     }
-    fn mutate(&mut self, key: &'static str, payload: Value) {
+    pub(super) fn mutate(&mut self, key: &'static str, payload: Value) {
         if self.mutation.is_some() {
             self.notify("上一项操作正在保存，请稍候再试");
             return;
@@ -861,8 +1045,17 @@ impl App {
             || key.starts_with("settings.")
             || key.starts_with("favorite.")
             || key.starts_with("auth.");
+        let post = key == "comments.post" && self.discussion.sending;
         self.runtime.spawn(async move {
-            let res = if key == "player.downloadBatch" {
+            let res = if post {
+                match call(&host, key, payload).await {
+                    Ok(mut data) => {
+                        let _ = send.send(Event::Posted(id, data["comment"].take()));
+                        return;
+                    }
+                    Err(error) => Err(error),
+                }
+            } else if key == "player.downloadBatch" {
                 crate::download_batch::start(&host, payload).await
             } else if key == "downloads.start" {
                 crate::download_batch::start(&host, json!({"items":[payload]})).await
@@ -879,7 +1072,7 @@ impl App {
         });
     }
     pub fn dispatch(&mut self, action: Action) {
-        if matches!(self.modal, Some(Modal::Menu(..) | Modal::More))
+        if matches!(self.modal, Some(Modal::Menu(..)))
             && !matches!(action, Action::None | Action::Run("ui.dismiss", _))
         {
             self.modal = None;
@@ -898,8 +1091,26 @@ impl App {
                 self.back();
             }
             Action::Refresh => self.refresh_page(),
-            Action::Menu(items) => {
+            Action::Menu(mut items) => {
                 self.menu_id = self.menu_id.wrapping_add(1);
+                for (index, button) in items.iter_mut().enumerate() {
+                    if let Action::Run("ui.detailLater", value) = &button.action {
+                        let mut item = value.clone();
+                        item["auth"] = self.auth.clone();
+                        *button = Button::new("正在查询稍后再看…", Action::None);
+                        let (tx, host, id, menu) = (
+                            self.tx.clone(),
+                            self.host.clone(),
+                            self.generation,
+                            self.menu_id,
+                        );
+                        self.runtime.spawn(async move {
+                            let next = crate::tile_menu::later_button(&host, &item).await;
+                            let auth = item["auth"].take();
+                            let _ = tx.send(Event::LaterButton(id, menu, auth, index, next));
+                        });
+                    }
+                }
                 self.focus = None;
                 self.scene.scroll("action.menu", |s| {
                     s.jump_to([0., 0.])?;
@@ -925,6 +1136,7 @@ impl App {
             }
             a @ Action::Play { .. } | a @ Action::Live { .. } => self.start_media(a),
             Action::Run(key, v) => match key {
+                _ if key.starts_with("watch.") => self.watch_action(key, v),
                 #[cfg(target_os = "android")]
                 _ if key.starts_with("extension.") => self.extension_action(key, v),
                 _ if key.starts_with("audioScenes.") => self.audio_scene(key, v),
@@ -935,6 +1147,15 @@ impl App {
                     Action::Go(Route::root("login")),
                     3500,
                 ),
+                "ui.retrySystem" => {
+                    if self.screen.route.name == "messages"
+                        && self.screen.route.params["tab"] == "system"
+                    {
+                        self.refresh_page()
+                    } else {
+                        self.navigate(Route::new("messages", json!({"tab":"system"})), false)
+                    }
+                }
                 "ui.notice" => {
                     if let Some(n) = self.notice.take() {
                         self.invalidate();
@@ -946,6 +1167,12 @@ impl App {
                 "ui.dismiss" => self.dismiss(),
                 "ui.submit" => self.submit(),
                 "ui.focus" => self.focus_search(),
+                "ui.cancelSearch" => {
+                    self.blur();
+                    if !self.back() {
+                        self.navigate(Route::root("home"), true);
+                    }
+                }
                 "ui.clear" => {
                     self.navigate(Route::root("search"), true);
                     self.focus_search()
@@ -954,15 +1181,37 @@ impl App {
                     self.error = None;
                     self.append()
                 }
-                "ui.more" => {
-                    self.modal = Some(Modal::More);
-                    self.invalidate()
-                }
                 "ui.dismissSessionExpired" => {
+                    self.dismissed_session = self.host.session_rejection();
                     self.settings["sessionExpired"] = json!(false);
                     self.invalidate()
                 }
                 "ui.params" | "ui.watch" => {
+                    if v.get("commentSort").is_none()
+                        && (v["commentNext"].is_number() || v["commentOffset"].is_string())
+                    {
+                        let data = &self.screen.page.extra["comments"];
+                        if data["next"] == v["commentNext"]
+                            && data["nextOffset"] == v["commentOffset"]
+                        {
+                            self.fetch_comment_page(
+                                v["commentNext"].clone(),
+                                v["commentOffset"].clone(),
+                            );
+                        }
+                        return;
+                    }
+                    if v.get("commentSort").is_some() {
+                        if v["commentSort"] == self.screen.route.params["commentSort"]
+                            || v["commentSort"] == "hot"
+                                && self.screen.route.params["commentSort"] != "time"
+                        {
+                            return;
+                        }
+                        let mut pos = self.scene.offsets();
+                        pos.remove("watch.read.comments");
+                        self.offsets = Some(pos);
+                    }
                     let comments = v.get("commentSort").is_some()
                         || v.get("commentOffset").is_some()
                         || v.get("commentNext").is_some();

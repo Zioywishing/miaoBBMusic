@@ -1,5 +1,7 @@
 # MiaoBili LIM Android
 
+日常版和两个测试变体共用 [MBX 加载器](../extensions/mbx/README.md)。第三个变体 `mbxlab` 包名为 `com.miaobili.lim.mbxlab.fixtures`，可用空目录或多包测试。下文主要描述常规版和标准测试版。
+
 支持 Android 8.0 及以上的 ARM64 设备。常规版与测试版可同时安装，两者的账号、缓存、播放记录和原客户端均相互隔离。两个版本的入口类均为 `com.miaobili.lim.MainActivity`。
 
 ## 构建
@@ -21,6 +23,8 @@ bun install --frozen-lockfile
 | `release` | `com.miaobili.lim` | `release/app-release-unsigned.apk`，发布前需签名 |
 
 在平板上测量时使用 `LIM_OPTIMIZED=1 ./build-android.sh debug` 或 `LIM_OPTIMIZED=1 ./build-android.sh fixtures`。这两种构建使用优化后的 Rust 动态库和调试签名。正式发布需自行完成 release 签名。
+
+发布包使用 R8、资源精简和原生库无损压缩。安装时系统会提取原生库，安装后占用的降幅小于下载体积的降幅。直接调用 Gradle 时可以用 `-PlimCompressNative=false` 关闭压缩。设置 `-PlimVerifyRelease=true` 可让隔离的 fixtures 变体使用发布优化和不可调试的配置，仍保留测试签名及独立包名。
 
 ## 离线测试
 
@@ -44,6 +48,8 @@ Activity 主线程负责 LIM 的帧调度、输入和 Media3 调用。默认由 
 
 `eglSwapBuffers` 返回表示已提交给缓冲队列。系统合成时间、实际可见帧数和解码器首帧时间需要分别记录。底层视频已经就绪时，应用仍会按 320 毫秒的原始时间线完成封面过渡。
 
-## 安装独立音频插件
+## 应用内插件
 
-Android 8.1 及以上设备可安装[独立音频插件](../extensions/README.md)。在系统中安装作者的 APK，再进入设置里的“音效与插件”或播放器里的“音效与音频插件”，核对包名和来源后确认启用。应用不申请代装 APK 的权限。部分系统在首次绑定时要求前台启动，只有明确点按启用才会触发这个步骤。更新或重装插件需要重新授权。Android 8.0 仍可使用内置音效。
+直接从播放器「更多 → 音效与音频插件 → 人声分离」启用内置算法。第三方作者提供 `.mbx`，由「设置 → 音效与插件」从系统文件选择器导入。设备最低 Android 8.1。原生包与主程序共用 UID，应只启用可信代码。测试包、作者密钥和离线模型的构建说明见 [MBX](../extensions/mbx/README.md#构建)。
+
+构建脚本会检查插件包、生成 `libmbxrunner.so` 和 `libmbxvideo.so`，按变体放置内置文件。默认需要本地 MNN 及转换工具链，模型由用户启用时下载或手动导入。已有可信的成品可设置 `LIM_BUILTIN_MBX` 指向绝对路径，空包构建设置 `LIM_MBX_EMPTY=1`。更换大型内置资源后如增量打包保留空洞，可重新生成该变体的 APK。

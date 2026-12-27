@@ -59,6 +59,7 @@ pub enum HostError {
 struct NativeSource {urls:Vec<String>}
 struct HostState {auth:Option<SourceUser>,qr_key:Option<String>,revision:u64,videos:HashMap<String,VideoDetail>,video_summaries:HashMap<String,VideoSummary>,video_aids:HashMap<String,u64>,cover_urls:HashMap<String,String>,cloud_folder_meta:HashMap<u64,(String,bool)>,subtitle_cache:HashMap<String,Vec<SubtitleCue>>,subtitle_cache_order:VecDeque<String>,conditions:Value}
 pub struct NativeHost {
+    session_health: crate::session_health::SessionHealth,
     events:Arc<crate::events::Events>,
     native_sources:Mutex<HashMap<String,NativeSource>>,
     live_sources:Mutex<HashMap<String,Vec<String>>>,
@@ -87,7 +88,7 @@ impl NativeHost {
         let downloads=OfflineDownloadManager::new(&config.data_dir,events.clone()).map_err(|e|HostError::Storage(e.to_string()))?;
         let _=downloads.recover_on_startup(&store);
         let auth=source.current_user().await.unwrap_or(None).map(|mut user| {user.avatar_url=gateway.register_remote(&user.avatar_url,"image/jpeg",source.session().as_deref()).unwrap_or_default();user});
-        let host=Arc::new(Self {events,native_sources:Mutex::new(HashMap::new()),live_sources:Mutex::new(HashMap::new()),plugins:crate::plugin_service::PluginService::new(&config.data_dir)?,config,source,store:Arc::new(Mutex::new(store)),downloads,cache,gateway,
+        let host=Arc::new(Self {session_health:Default::default(),events,native_sources:Mutex::new(HashMap::new()),live_sources:Mutex::new(HashMap::new()),plugins:crate::plugin_service::PluginService::new(&config.data_dir)?,config,source,store:Arc::new(Mutex::new(store)),downloads,cache,gateway,
             state:Arc::new(Mutex::new(HostState {auth,qr_key:None,revision:1,videos:HashMap::new(),video_summaries:HashMap::new(),video_aids:HashMap::new(),cover_urls:HashMap::new(),cloud_folder_meta:HashMap::new(),subtitle_cache:HashMap::new(),subtitle_cache_order:VecDeque::new(),conditions:json!({"charging":false,"unmetered":false,"idle":false})})),_directory_lock:directory_lock});
         Ok(host)
     }
@@ -274,8 +275,18 @@ impl NativeHost {
     }
     pub(crate) fn release_source(&self,id:&str) {if let Some(source)=self.native_sources.lock().unwrap().remove(id) {for url in source.urls {self.gateway.unregister(&url);}}}
 
+    /// A stable identifier for the current session's auth rejection, if any.
+    /// The consumer decides whether it had an authenticated user to notify.
+    pub fn session_rejection(&self) -> Option<u64> {
+        self.session_health.rejection()
+    }
+
     pub async fn dispatch(&self,method:&str,payload:Value)->Result<Value,HostError> {
+        let session = self.session_health.revision();
         let result=self.dispatch_inner(method,payload).await;
+        if let Err(error) = &result {
+            self.session_health.observe(session, error);
+        }
         if result.is_ok() {
             if method == "library.importJson" {
                 self.events.publish("favorites");
@@ -461,6 +472,7 @@ impl NativeHost {
             "messages.at" => self.messages_at(&payload).await,
             "messages.like" => self.messages_like(&payload).await,
             "messages.system" => self.messages_system(&payload).await,
+            "messages.readSystem" => self.messages_read_system(&payload).await,
             "blocklist.get" => self.blocklist_get(),
             "blocklist.addKeyword" => self.blocklist_add_keyword(&payload),
             "blocklist.removeKeyword" => self.blocklist_remove_keyword(&payload),
@@ -568,7 +580,7 @@ impl NativeHost {
             LoginState::Authenticated(mut user)=>{
                 user.avatar_url=self.proxy_image(&user.avatar_url);
                 if let Some(session)=self.source.session() {self.store.lock().unwrap().save_session(&session).map_err(|error|HostError::Storage(error.to_string()))?;}
-                let mut state=self.state.lock().unwrap();state.auth=Some(user);state.qr_key=None;bump(&mut state);Ok(auth_dto(state.auth.as_ref(),false))
+                let mut state=self.state.lock().unwrap();state.auth=Some(user);self.session_health.replaced();state.qr_key=None;bump(&mut state);Ok(auth_dto(state.auth.as_ref(),false))
             },
         }
     }
@@ -582,6 +594,7 @@ impl NativeHost {
             .map_err(|error| HostError::Storage(error.to_string()))?;
         let mut state = self.state.lock().expect("state lock poisoned");
         state.auth = None;
+        self.session_health.replaced();
         state.qr_key = None;
         bump(&mut state);
         Ok(auth_dto(None, false))
@@ -2304,7 +2317,23 @@ impl NativeHost {
         let cursor = optional_u64_field(payload, "cursor")
             .or_else(|| optional_u64_field(payload, "cursorId"));
         let page = self.source.messages_system(cursor).await?;
-        Ok(self.messages_page_dto(&page))
+        let mut dto = self.messages_page_dto(&page);
+        if cursor.is_none() {
+            dto["readCursor"] = json!(page.read_cursor.map(|v| v.to_string()));
+        }
+        Ok(dto)
+    }
+
+    async fn messages_read_system(&self, payload: &Value) -> Result<Value, HostError> {
+        let cursor = optional_u64_field(payload, "cursor")
+            .filter(|c| *c > 0)
+            .ok_or(HostError::InvalidPayload)?;
+        let user = optional_string_or_u64(payload, "userId").ok_or(HostError::InvalidPayload)?;
+        if !self.state.lock().expect("state lock poisoned").auth.as_ref().is_some_and(|u| u.id == user) {
+            return Err(SourceError::NotAuthenticated.into());
+        }
+        self.source.messages_read_system(cursor).await?;
+        Ok(json!({}))
     }
 
     fn messages_page_dto(&self, page: &MessagesPage) -> Value {
@@ -3910,6 +3939,8 @@ impl NativeHost {
     }
 
     fn live_room_summary_dto(&self, room: &LiveRoomSummary) -> Value {
+        #[cfg(feature = "test-fixtures")]
+        let room = crate::fixture::android_live::summary(&self.config, room);
         let cover = self.proxy_image(&room.cover_url);
         let avatar = self.proxy_image(&room.avatar_url);
         json!({
@@ -3999,6 +4030,8 @@ impl NativeHost {
             .filter(|&v| v > 0)
             .ok_or(HostError::InvalidPayload)?;
         let detail = self.source.live_room_detail(room_id).await?;
+        #[cfg(feature = "test-fixtures")]
+        let detail = crate::fixture::android_live::detail(&self.config, detail);
         let cover = self.proxy_image(&detail.cover_url);
         let avatar = self.proxy_image(&detail.avatar_url);
         let keyframe = self.proxy_opt_image(detail.keyframe_url.as_deref());
@@ -4030,6 +4063,12 @@ impl NativeHost {
             .filter(|&v| v > 0)
             .ok_or(HostError::InvalidPayload)?;
         let qn = optional_u64_field(payload, "qn").map(|v| v as u32);
+        #[cfg(feature = "test-fixtures")]
+        if crate::fixture::android_live::enabled(&self.config) {
+            return crate::fixture::android_live::play_info(
+                &self.config.data_dir, &self.gateway, &self.live_sources, room_id, qn,
+            );
+        }
         let info = self.source.live_play_info(room_id, qn).await?;
 
         struct PlannedLine {
@@ -5121,6 +5160,16 @@ impl NativeHost {
             settings.follow_system = value;
         }
 
+        // Old clients combined history and trending in one switch. Snapshot the
+        // inherited history preference before the trending switch first changes.
+        if payload["showSearchDiscovery"].is_boolean()
+            && !settings.extra.contains_key("showSearchHistory")
+        {
+            let history = settings.extra.get("showSearchDiscovery") != Some(&Value::Bool(false));
+            settings
+                .extra
+                .insert("showSearchHistory".into(), json!(history));
+        }
         for &key in SETTINGS_EXTRA_KEYS {
             if let Some(value) = payload.get(key) {
                 if value.is_null() {
@@ -5132,6 +5181,10 @@ impl NativeHost {
                 } else if key == "lastFeedCategory" {
                     if let Some(category) = value.as_str().filter(|v| is_valid_feed_category(v)) {
                         settings.extra.insert(key.to_owned(), json!(category));
+                    }
+                } else if key == "glassMode" {
+                    if matches!(value.as_str(), Some("auto" | "liquid" | "liquidPerformance" | "blur" | "tint")) {
+                        settings.extra.insert(key.to_owned(), value.clone());
                     }
                 } else if key == "mobileNavPosition" {
                     if let Some(pos) = value.as_str().filter(|v| is_valid_mobile_nav_position(v)) {
@@ -5290,6 +5343,7 @@ fn favorite_dto(node: &miaobb_native_core::domain::favorites::FavoriteNode) -> V
 const SETTINGS_FEATURE_DEFAULTS: &[(&str, bool)] = &[
     ("showHomeCategories", false),
     ("showSearchDiscovery", false),
+    ("showSearchHistory", true),
     ("showDanmaku", false),
     ("showSubtitles", false),
     ("autoPlayNext", false),
@@ -5318,12 +5372,14 @@ const SETTINGS_EXTRA_KEYS: &[&str] = &[
     "subtitlePreferredLan",
     "lastFeedCategory",
     "mobileNavPosition",
+    "glassMode",
     "preferredVideoQuality",
     "preferredAudioQuality",
     "preferredLiveQuality",
     "restoreQueueOnLaunch",
     "showHomeCategories",
     "showSearchDiscovery",
+    "showSearchHistory",
     "showDanmaku",
     "showSubtitles",
     "autoPlayNext",
@@ -5410,6 +5466,10 @@ fn settings_dto(settings: &AppSettings) -> Value {
                 if let Some(category) = value.as_str().filter(|v| is_valid_feed_category(v)) {
                     object.insert(key.to_owned(), json!(category));
                 }
+            } else if key == "glassMode" {
+                if matches!(value.as_str(), Some("auto" | "liquid" | "liquidPerformance" | "blur" | "tint")) {
+                    object.insert(key.to_owned(), value.clone());
+                }
             } else if key == "mobileNavPosition" {
                 if let Some(pos) = value.as_str().filter(|v| is_valid_mobile_nav_position(v)) {
                     object.insert(key.to_owned(), json!(pos));
@@ -5435,6 +5495,15 @@ fn settings_dto(settings: &AppSettings) -> Value {
             }
         }
     }
+    // Preserve explicit opt-outs from the old combined history and trending switch.
+    if settings.extra.get("showSearchDiscovery") == Some(&Value::Bool(false)) {
+        object
+            .entry("showSearchHistory".to_owned())
+            .or_insert(json!(false));
+    }
+    object
+        .entry("glassMode".to_owned())
+        .or_insert_with(|| json!(if cfg!(target_os = "android") { "liquid" } else { "auto" }));
     object
         .entry("mobileNavPosition".to_owned())
         .or_insert_with(|| json!("auto"));
