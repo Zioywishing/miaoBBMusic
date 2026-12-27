@@ -257,6 +257,12 @@ impl App {
     /// Strips any uncommitted IME composition range from `editor.document` and
     /// `editor.text` when focus is lost or the window is occluded.
     pub(super) fn cancel_composition(&mut self) {
+        // Android's native `LimEditText` owns its Editable and survives
+        // `onPause` (`Occluded(true)`). Silently stripping composing text in
+        // Rust would desync Rust state from the visible `LimEditText`.
+        if self.platform.uses_native_editor() {
+            return;
+        }
         if !self.editor.composing && self.editor.preedit.is_empty() {
             return;
         }
@@ -304,6 +310,8 @@ impl App {
         let Some(conn) = self.host_io.active_ime_connection() else {
             return;
         };
+        self.editor.composing = false;
+        self.editor.preedit.clear();
         let state = self.current_ime_state();
         let pos = state.selection.unwrap_or_else(|| {
             ImeSelection::collapsed(utf8_to_utf16(&state.text, state.text.len()).unwrap_or(0))

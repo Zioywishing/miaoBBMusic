@@ -982,3 +982,81 @@ fn desktop_focused_false_strips_uncommitted_ime_and_releases_right_boost() {
     h.driver.on_close_requested();
     assert_eq!(h.driver.engine().slot_count(), 0);
 }
+
+#[test]
+fn android_occluded_preserves_native_editor_composing_text() {
+    let mut h = Harness::new_android([412, 915], 2.0, true);
+    h.settle();
+
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        app.app_mut().unwrap().dispatch(
+            engine,
+            Action::Run(
+                "watch.compose",
+                json!({"name": "同学", "payload": {"aid": 42, "root": 66, "parent": 68}}),
+            ),
+        );
+    }
+    let (conn_id, _, _) = h
+        .driver
+        .app_mut()
+        .input_connection()
+        .unwrap()
+        .expect("active composer");
+    let _ = h.driver.app_mut().drain_platform_commands();
+
+    // Simulate active CJK composition in Android LimEditText.
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        app.push_platform_event(
+            engine,
+            PlatformEvent::EditorSnapshot {
+                id: conn_id,
+                revision: 1,
+                text: "测试nihao".into(),
+                base: 7,
+                extent: 7,
+                comp_start: 2,
+                comp_end: 7,
+            },
+        );
+    }
+    assert_eq!(h.driver.app().app().unwrap().input_text(), Some("测试nihao"));
+
+    // Activity.onPause() delivers Occluded(true); native LimEditText stays intact.
+    h.driver
+        .on_event(HostEvent::Occluded(true))
+        .expect("occluded");
+    assert_eq!(
+        h.driver.app().app().unwrap().input_text(),
+        Some("测试nihao"),
+        "Android Occluded(true) must not silently truncate native LimEditText composing text"
+    );
+
+    // Programmatic emote insert clears composing flags and emits CorrectEditor(revision=0).
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        app.app_mut().unwrap().dispatch(
+            engine,
+            Action::Run("watch.emote", json!({"text": "[妙啊]"})),
+        );
+    }
+    let cmds = h.driver.app_mut().drain_platform_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            PlatformCommand::CorrectEditor {
+                id,
+                revision: 0,
+                comp_start: -1,
+                comp_end: -1,
+                ..
+            } if *id == conn_id
+        )),
+        "expected CorrectEditor(revision=0) clearing composing range, got {cmds:?}"
+    );
+
+    h.driver.on_close_requested();
+    assert_eq!(h.driver.engine().slot_count(), 0);
+}
