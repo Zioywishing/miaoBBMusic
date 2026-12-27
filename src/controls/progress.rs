@@ -257,6 +257,7 @@ impl<F: Fn(&Canvas)> NativeDraw for Draw<F> {
 
 fn mount(ui: &mut Ui<'_>, [x, y, w, h]: Bounds, draw: impl Fn(&Canvas) + 'static) -> NodeId {
     ui.scene.add(
+        ui.engine,
         ui.parent,
         Rect::from_xywh(x, y, w, h),
         VisualSpec {
@@ -470,7 +471,7 @@ impl Playhead {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene::VP;
+    const VP: lim_ui_core::ViewportId = lim_ui_core::ViewportId(0);
 
     #[test]
     fn mini_linear_fill_does_not_feed_its_own_frame_loop() -> anyhow::Result<()> {

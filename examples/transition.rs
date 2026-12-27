@@ -1,20 +1,37 @@
-//! Headless, fixed-input click-to-video timing. Rendering is synchronous here.
+//! Headless, fixed-input click-to-video timing on standard `HeadlessHost` + `HostDriver`.
 //! The first CLI argument must be a synthetic fixture MP4, the second its cover.
-use miaobili_lim::app::App;
-use skia_safe::{self as sk, surfaces};
+use lim_host::{
+    GpuImportContext, HeadlessHost, HostDriver, PlatformSettings, ViewMetrics,
+};
+use lim_input::{PointerData, PointerKind, PointerPhase, pointer_buttons};
+use lim_ui_core::{ViewportId, skia_safe::ColorType};
+use miaobili_lim::{LaunchOptions, MiaoBiliHostApp, platform::HeadlessPlatform};
 use std::{
     fs,
     path::Path,
     thread,
     time::{Duration, Instant},
 };
+
+fn draw_once(
+    driver: &mut HostDriver<MiaoBiliHostApp>,
+    host: &mut HeadlessHost,
+    now_ns: u64,
+) {
+    driver.step_frame_at(now_ns).unwrap();
+    let mut gpu = GpuImportContext::raster(host.pump().gpu_generation());
+    driver.run_gpu_import(&mut gpu).unwrap();
+    let bg = driver.background();
+    host.draw_frame(driver.engine_mut(), bg).unwrap();
+}
+
 fn main() {
     let args = std::env::args().collect::<Vec<_>>();
     assert!(
         args.len() == 3,
         "transition <fixture.mp4> <fixture-cover.jpg>"
     );
-    for (width, height, density) in [(1280, 800, 1f32), (2560, 1600, 2.25), (780, 1688, 2.)] {
+    for (width, height, density) in [(1280u32, 800u32, 1f32), (2560, 1600, 2.25), (780, 1688, 2.)] {
         let data = tempfile::tempdir().unwrap();
         for (f, label) in [
             (&args[1], "fixture-media.mp4"),
@@ -22,29 +39,73 @@ fn main() {
         ] {
             fs::copy(Path::new(f), data.path().join(label)).unwrap();
         }
-        let mut app = App::new(data.path().to_owned(), true).unwrap();
-        app.set_coarse(density > 1.);
-        app.resize(width as f32 / density, height as f32 / density, density);
-        let info = sk::ImageInfo::new_n32_premul((width, height), None);
-        let mut raster =
-            surfaces::raster(&info, None, Some(&miaobili_lim::surface_props())).unwrap();
-        let canvas = raster.canvas();
+        let vp = ViewportId(0);
+        let metrics = ViewMetrics::new([width, height], density);
+        let opts = LaunchOptions {
+            data_dir: data.path().to_owned(),
+            fixture: true,
+            coarse: density > 1.,
+            reduced_motion: false,
+            force_dark: false,
+            initial_route: None,
+            import_mbx: None,
+            raster_color_type: Some(ColorType::RGBA8888),
+            renderer_is_gpu: false,
+        };
+        let platform = Box::new(HeadlessPlatform::new(data.path()));
+        let mut host = HeadlessHost::new(vp, metrics, 2).unwrap();
+        let mut driver = HostDriver::new(vp, MiaoBiliHostApp::new(opts, platform));
+        driver
+            .attach_view(host.view_token(), metrics, &PlatformSettings::default())
+            .unwrap();
+
+        let origin = Instant::now();
+        let now_ns = || origin.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        draw_once(&mut driver, &mut host, 0);
+
         for repeat in 0..3 {
             let until = Instant::now() + Duration::from_secs(7);
             while Instant::now() < until {
-                if app.tick() {
-                    app.draw(canvas).unwrap()
+                let ns = now_ns();
+                let mut hint = driver.schedule_hint();
+                if hint.has_due_async_work(ns) {
+                    let _ = driver.step_async_at(ns).unwrap();
+                    hint = driver.schedule_hint();
                 }
-                if app.settled() {
+                if hint.continuous_redraw || hint.has_ready_work {
+                    draw_once(&mut driver, &mut host, ns);
+                }
+                if driver.app().is_settled() {
                     break;
                 }
                 thread::sleep(Duration::from_millis(4));
             }
-            assert!(app.settled());
+            assert!(driver.app().is_settled());
             let start = Instant::now();
             let elapsed = || start.elapsed().as_secs_f64() * 1000.;
-            app.pointer_down(94., 106.);
-            app.pointer_up(94., 106.);
+            let pos = [94.0 * f64::from(density), 106.0 * f64::from(density)];
+            driver
+                .push_pointer_data(PointerData::new(
+                    now_ns(),
+                    1,
+                    0,
+                    PointerKind::Mouse,
+                    PointerPhase::Down,
+                    pos,
+                    pointer_buttons::PRIMARY,
+                ))
+                .unwrap();
+            driver
+                .push_pointer_data(PointerData::new(
+                    now_ns(),
+                    1,
+                    0,
+                    PointerKind::Mouse,
+                    PointerPhase::Up,
+                    pos,
+                    0,
+                ))
+                .unwrap();
             let event = elapsed();
             let mut done = Vec::new();
             let mut draw_ms = Vec::new();
@@ -55,8 +116,16 @@ fn main() {
                     thread::sleep(Duration::from_secs_f64((next - elapsed()).max(0.) / 1000.));
                 }
                 let begin = elapsed();
-                if app.tick() {
-                    app.draw(canvas).unwrap();
+                let ns = now_ns();
+                let mut hint = driver.schedule_hint();
+                let mut draw = hint.continuous_redraw || hint.has_ready_work;
+                if hint.has_due_async_work(ns) {
+                    draw |= driver.step_async_at(ns).unwrap();
+                    hint = driver.schedule_hint();
+                    draw |= hint.continuous_redraw || hint.has_ready_work;
+                }
+                if draw {
+                    draw_once(&mut driver, &mut host, ns);
                     let end = elapsed();
                     if end <= 320. {
                         done.push(end);
@@ -64,7 +133,7 @@ fn main() {
                     if begin <= 320. {
                         draw_ms.push(end - begin);
                     }
-                    if app.video_rect().is_some() {
+                    if driver.app().video_rect().is_some() {
                         video.get_or_insert(end);
                     }
                 }
@@ -83,14 +152,28 @@ fn main() {
                 deltas.last().unwrap_or(&0.)
             );
             assert!(video.is_some());
-            app.set_reduced_motion(true);
-            assert!(app.key(miaobili_lim::app::Key::Back));
-            app.dispatch(miaobili_lim::model::Action::Run(
-                "player.close",
-                serde_json::Value::Null,
-            ));
-            app.draw(canvas).unwrap();
-            app.set_reduced_motion(false);
+            driver
+                .on_platform_settings_changed(PlatformSettings {
+                    reduced_motion: Some(true),
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(driver.push_back_requested().unwrap().handled);
+            {
+                let (engine, host_app) = driver.engine_and_app_mut();
+                host_app.app_mut().unwrap().dispatch(
+                    engine,
+                    miaobili_lim::model::Action::Run("player.close", serde_json::Value::Null),
+                );
+            }
+            draw_once(&mut driver, &mut host, now_ns());
+            driver
+                .on_platform_settings_changed(PlatformSettings {
+                    reduced_motion: Some(false),
+                    ..Default::default()
+                })
+                .unwrap();
         }
+        driver.on_close_requested();
     }
 }

@@ -150,6 +150,7 @@ struct Feed {
     messages: VecDeque<Value>,
     unpublished: usize,
     dirty: bool,
+    wake: crate::wakeup::WakeupHub,
 }
 type Shared = Arc<Mutex<Feed>>;
 
@@ -189,8 +190,15 @@ impl Feed {
     }
 }
 fn update(shared: &Shared, change: impl FnOnce(&mut Feed)) {
-    if let Ok(mut feed) = shared.lock() {
+    let wake = {
+        let Ok(mut feed) = shared.lock() else {
+            return;
+        };
         change(&mut feed);
+        feed.dirty.then(|| feed.wake.clone())
+    };
+    if let Some(wake) = wake {
+        wake.wake();
     }
 }
 
@@ -213,9 +221,30 @@ impl Drop for Session {
 #[derive(Default)]
 pub struct LiveChat {
     active: Option<Session>,
+    wake: crate::wakeup::WakeupHub,
 }
 
 impl LiveChat {
+    pub(crate) fn set_wakeup(&mut self, wake: crate::wakeup::WakeupHub) {
+        self.wake = wake.clone();
+        if let Some(active) = &self.active
+            && let Ok(mut feed) = active.feed.lock()
+        {
+            feed.wake = wake;
+        }
+    }
+
+    pub(crate) fn next_deadline(&self) -> Option<std::time::Instant> {
+        let active = self.active.as_ref()?;
+        let feed = active.feed.lock().ok()?;
+        if !feed.dirty {
+            return None;
+        }
+        let now = Instant::now();
+        let remaining = active.publish_at.saturating_duration_since(now);
+        Some(std::time::Instant::now() + remaining)
+    }
+
     pub fn disconnect(&mut self) {
         self.active = None;
     }
@@ -250,6 +279,7 @@ impl LiveChat {
             let feed = Arc::new(Mutex::new(Feed {
                 status: "connecting",
                 dirty: true,
+                wake: self.wake.clone(),
                 ..Feed::default()
             }));
             let task = runtime.spawn(subscribe(host.clone(), room, feed.clone()));

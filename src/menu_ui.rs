@@ -3,10 +3,10 @@
 use crate::{
     chrome,
     model::{Action, Button},
-    scene::{Scene, VP, fill},
+    scene::{Scene, fill},
     ui::{Palette, Ui},
 };
-use lim_ui_core::{BoundsPolicy, DrawOp, NodeId, NodeShape, Reactive, VisualSpec};
+use lim_ui_core::{BoundsPolicy, DrawOp, NodeId, NodeShape, Reactive, UiEngine, VisualSpec};
 use skia_safe::{
     Color, FontStyle, Paint, PaintCap, PaintJoin, PaintStyle, Path, RRect, Rect,
     font_style::{Slant, Width},
@@ -294,12 +294,12 @@ fn trigger(
             _ => None,
         })
         .collect();
-    if !candidates.is_empty() && ui.scene.engine.spatial_snapshot(VP).is_ok() {
+    if !candidates.is_empty() && ui.engine.spatial_snapshot(ui.scene.viewport).is_ok() {
         let mut first = None;
         for id in candidates {
             let Some(hit) = ui
                 .scene
-                .bounds(id)
+                .bounds(ui.engine, id)
                 .filter(|r| r.width() > 0. && r.height() > 0.)
             else {
                 continue;
@@ -826,6 +826,7 @@ pub fn render(ui: &mut Ui<'_>, items: &[Button], mouse: (f32, f32)) {
 /// Called before Scene::render on hover/keyboard changes. Only update the
 /// state of the affected hit nodes. The page and scroll lane stay mounted.
 pub fn highlight(
+    engine: &mut UiEngine,
     scene: &mut Scene,
     items: &[Button],
     p: Palette,
@@ -854,8 +855,7 @@ pub fn highlight(
     for (i, (&id, row)) in nodes.iter().zip(enabled()).enumerate() {
         let focused = focus == Some(id);
         let lit = focused || hover == Some(id) || initial == Some(i);
-        if scene
-            .engine
+        if engine
             .visual(id)
             .is_ok_and(|v| (!v.content.is_empty(), !v.overlay.is_empty()) == (lit, focused))
         {
@@ -864,7 +864,7 @@ pub fn highlight(
         if scene.actions.get(&id) != Some(&row.button.action) || row.switch() {
             continue;
         }
-        let Ok(layout) = scene.engine.layout(id) else {
+        let Ok(layout) = engine.layout(id) else {
             continue;
         };
         let size = layout.size;
@@ -899,7 +899,7 @@ pub fn highlight(
             stroke.set_stroke(true).set_stroke_width(1.5);
             visual.overlay.push(rounded(0.75, stroke));
         }
-        if let Err(error) = scene.engine.set_visual(id, visual) {
+        if let Err(error) = engine.set_visual(id, visual) {
             scene.error = Some(error.into());
             break;
         }

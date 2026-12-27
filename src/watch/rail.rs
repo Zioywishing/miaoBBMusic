@@ -33,6 +33,13 @@ impl Rail {
         self.header = None;
         self.saved.clear();
     }
+    pub fn teardown(&mut self, engine: &mut UiEngine) -> anyhow::Result<()> {
+        engine.destroy_slot(self.height)?;
+        engine.destroy_slot(self.shift)?;
+        engine.destroy_slot(self.corners)?;
+        self.clear();
+        Ok(())
+    }
     pub(crate) fn remember(&mut self, pos: &Offsets) {
         for id in READING.into_iter().chain([FOLD]) {
             if let Some(&v) = pos.get(id) {
@@ -77,15 +84,13 @@ impl Rail {
     }
 }
 impl crate::scene::Scene {
-    pub fn sync_watch_header(&mut self) -> anyhow::Result<()> {
+    pub fn sync_watch_header(&mut self, engine: &mut UiEngine) -> anyhow::Result<()> {
         if let Some((id, _, height)) = self.watch.header
             && let Some(lane) = self.lanes.get(id)
         {
             let delta = lane.state.offset()[1] - height;
-            self.engine
-                .set_slot(self.watch.shift, Matrix::translate((0., delta.max(0.))))?;
-            self.engine
-                .set_slot(self.watch.corners, (-delta / 20.).clamp(0., 1.))?;
+            engine.set_slot(self.watch.shift, Matrix::translate((0., delta.max(0.))))?;
+            engine.set_slot(self.watch.corners, (-delta / 20.).clamp(0., 1.))?;
         }
         Ok(())
     }

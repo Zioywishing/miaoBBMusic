@@ -50,6 +50,7 @@ pub(super) struct Media {
     pub frame: Option<sk::Image>,
     pub serial: Option<u64>,
     pub poster: Option<sk::Image>,
+    pub color_matrix: Option<[f32; 20]>,
 }
 impl Media {
     pub fn new(_path: &std::path::Path) -> Self {
@@ -72,7 +73,7 @@ impl Media {
             fullscreen: false,
             visible: true,
             transition: None,
-            last: Instant::now(),
+            last: crate::motion::now(),
             scrub: None,
             gesture: Value::Null,
             boost: false,
@@ -89,13 +90,14 @@ impl Media {
             frame: None,
             serial: None,
             poster: None,
+            color_matrix: None,
         }
     }
     pub fn playing(&self) -> bool {
         self.current.is_some()
     }
     pub fn show(&mut self) {
-        self.last = Instant::now();
+        self.last = crate::motion::now();
         self.visible = true
     }
     pub fn expand(
@@ -114,7 +116,7 @@ impl Media {
             img,
             reverse,
             from_live,
-            start: Instant::now(),
+            start: crate::motion::now(),
             snapshot,
         })
     }
@@ -142,7 +144,7 @@ impl Media {
             &mut v,
             json!({"scrubMs":self.scrub,"gestureHud":self.gesture,"stageBrightness":self.brightness,"boostActive":self.boost,
           "coarsePointer":coarse,"danmakuEnabled":tracks.danmaku_enabled(),"subtitleActive":tracks.subtitles_enabled(),
-          "sleepLabel":self.timer.map(|end|format!("{} 分钟",end.saturating_duration_since(Instant::now()).as_secs().div_ceil(60)))}),
+          "sleepLabel":self.timer.map(|end|format!("{} 分钟",end.saturating_duration_since(crate::motion::now()).as_secs().div_ceil(60)))}),
         );
         v
     }
@@ -166,7 +168,7 @@ impl App {
             _ => false,
         }
     }
-    pub(super) fn start_media(&mut self, a: Action) {
+    pub(super) fn start_media(&mut self, engine: &mut UiEngine, a: Action) {
         let same = self.media.same(&a);
         let stage = self.in_stage();
         self.drawer_parent = None;
@@ -236,7 +238,7 @@ impl App {
             }
         }
         if !self.in_stage() {
-            self.navigate(route, stage)
+            self.navigate(engine, route, stage)
         } else if !same
             && route.name == "detail"
             && self.screen.page.extra["partId"] != route.params["partId"]
@@ -266,7 +268,10 @@ impl App {
         self.pip = false;
         self.media.current = None;
         self.media.route = None;
-        self.media.fullscreen = false;
+        if self.media.fullscreen {
+            self.media.fullscreen = false;
+            self.host_io.request_fullscreen(false);
+        }
         self.media.rect = None;
         self.media.frame = None;
         self.media.poster = None;
@@ -286,7 +291,7 @@ impl App {
         } else {
             self.media.rect.map(|from| Transition::Full {
                 from,
-                start: Instant::now(),
+                start: crate::motion::now(),
             })
         };
         self.pip = false;
@@ -295,10 +300,21 @@ impl App {
         self.outgoing = None;
         self.animation = None;
         self.media.fullscreen = value;
+        self.host_io.request_fullscreen(value);
         self.media.show();
         self.invalidate()
     }
-    pub(super) fn poll_media(&mut self, now: Instant) {
+    pub(super) fn sync_os_fullscreen(&mut self, enabled: bool) {
+        if self.media.fullscreen != enabled {
+            self.media.fullscreen = enabled;
+            if enabled {
+                self.pip = false;
+            }
+            self.media.transition = None;
+            self.invalidate();
+        }
+    }
+    pub(super) fn poll_media(&mut self, engine: &mut UiEngine, now: Instant) {
         let ended = self.player.status.ended;
         let ready = self.player.status.video_ready;
         let status = self.player.status.clone();
@@ -389,7 +405,7 @@ impl App {
             self.invalidate()
         }
         if let Some(a) = self.queue.take_action() {
-            self.dispatch(a)
+            self.dispatch(engine, a)
         }
         if let Some(t) = &self.media.transition {
             let start = match t {
@@ -417,7 +433,7 @@ impl App {
             && !self.player.status.ended
             && self.modal.is_none()
             && self.pointer.is_none()
-            && self.media.last.elapsed().as_millis()
+            && now.saturating_duration_since(self.media.last).as_millis()
                 >= if self.player.status.live { 2500 } else { 2400 }
         {
             self.media.visible = false;
@@ -460,7 +476,7 @@ impl App {
             && matches!(self.screen.route.name, "detail" | "player")
     }
 
-    pub(super) fn media_action(&mut self, key: &'static str, v: Value) {
+    pub(super) fn media_action(&mut self, engine: &mut UiEngine, key: &'static str, v: Value) {
         let n = v.as_f64().unwrap_or_default();
         let ms = self.player.status.position_ms;
         let mut result = Ok(());
@@ -524,10 +540,11 @@ impl App {
                     .and_then(|_| self.player.snapshot(&path));
                 if result.is_ok() {
                     self.modal = None;
-                    #[cfg(target_os = "android")]
-                    self.save_document(path);
-                    #[cfg(not(target_os = "android"))]
-                    self.notify(format!("截图已保存至 {}", path.display()));
+                    if self.platform.uses_native_document_picker() {
+                        self.save_document(path);
+                    } else {
+                        self.notify(format!("截图已保存至 {}", path.display()));
+                    }
                 }
             }
             "player.audioFocus" => result = self.player.set_audio_only(v == true),
@@ -567,7 +584,7 @@ impl App {
             "player.timer" => {
                 self.media.stop_at = None;
                 self.media.timer =
-                    (n > 0.).then(|| Instant::now() + Duration::from_secs((n * 60.) as u64));
+                    (n > 0.).then(|| crate::motion::now() + Duration::from_secs((n * 60.) as u64));
                 self.modal = None
             }
             "player.cancelAutoNext" => result = self.queue.handle("queue.cancelAutoNext", v, ms),
@@ -589,7 +606,7 @@ impl App {
                         .tracks
                         .handle("tracks.showStyle", json!({"enabled":true}));
                 }
-                self.scene.scroll("drawer", |s| {
+                self.scene.scroll(engine, "drawer", |s| {
                     s.jump_to([0., 0.])?;
                     Ok(())
                 });
@@ -706,7 +723,12 @@ impl App {
             let _ = tx.send(Event::Scenes(id, job, method, result));
         });
     }
-    pub(super) fn receive_scene(&mut self, method: &str, result: crate::model::Result<Value>) {
+    pub(super) fn receive_scene(
+        &mut self,
+        engine: &mut UiEngine,
+        method: &str,
+        result: crate::model::Result<Value>,
+    ) {
         let data = match result {
             Ok(data) => data,
             Err(e) => {
@@ -723,10 +745,13 @@ impl App {
                 if data["nodes"].as_array().is_none_or(Vec::is_empty) {
                     self.notify("场景的音效均不可用，已保留当前设置");
                 } else if skipped > 0 {
-                    self.dispatch(Action::Confirm(
-                        format!("有 {skipped} 项音效不可用。应用其余音效？"),
-                        Box::new(Action::Run("audioScenes.apply", data)),
-                    ));
+                    self.dispatch(
+                        engine,
+                        Action::Confirm(
+                            format!("有 {skipped} 项音效不可用。应用其余音效？"),
+                            Box::new(Action::Run("audioScenes.apply", data)),
+                        ),
+                    );
                 } else {
                     self.audio_scene("audioScenes.apply", data)
                 }

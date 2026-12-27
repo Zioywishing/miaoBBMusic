@@ -35,7 +35,6 @@ pub(crate) struct Emotes {
     pub recent: Vec<Value>,
     pub shown: Vec<Value>,
     pub used: HashMap<String, Value>,
-    #[cfg(target_os = "android")]
     pub decorated: std::collections::HashSet<String>,
     pub epoch: u64,
 }
@@ -106,6 +105,12 @@ impl Discussion {
             epoch: 0,
             fetch: None,
         }
+    }
+    pub fn teardown(&mut self, engine: &mut UiEngine) -> Result<()> {
+        self.reset();
+        self.tabs.teardown(engine)?;
+        self.panel.teardown(engine)?;
+        Ok(())
     }
     pub fn close_thread(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
@@ -412,11 +417,11 @@ impl App {
         let d = &mut self.discussion;
         // A hardware keyboard can keep the IME hidden. Limit how long the
         // replacement panel reserves its height when switching back to text.
-        d.waiting_ime = (cfg!(target_os = "android")
+        d.waiting_ime = (self.platform.uses_native_editor()
             && !grid
             && self.keyboard.height == 0.
             && (d.grid || self.keyboard.last > 0.))
-            .then(|| Instant::now() + Duration::from_millis(380));
+            .then(|| crate::motion::now() + Duration::from_millis(380));
         d.grid = grid;
         if grid {
             d.panel.slide(self.reduced, [0., 14.]);
@@ -578,7 +583,7 @@ impl App {
         );
         self.refresh_comments()
     }
-    pub(super) fn watch_action(&mut self, key: &str, v: Value) {
+    pub(super) fn watch_action(&mut self, engine: &mut UiEngine, key: &str, v: Value) {
         match key {
             "watch.tab" => {
                 let at = |k: &str| {
@@ -589,7 +594,7 @@ impl App {
                 };
                 self.discussion
                     .tabs
-                    .start(&self.scene.engine, self.reduced, at("from"), at("to"));
+                    .start(engine, self.reduced, at("from"), at("to"));
                 let name = s(&v["tab"]);
                 merge(
                     &mut self.screen.route.params,
@@ -633,7 +638,7 @@ impl App {
                 self.text(&token);
             }
             "watch.erase" => {
-                self.key(Key::Backspace);
+                self.key(engine, Key::Backspace);
             }
             "watch.send" => self.send_comment(),
             _ => return,

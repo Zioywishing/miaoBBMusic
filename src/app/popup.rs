@@ -41,6 +41,12 @@ impl Popup {
             origin: 0.,
         }
     }
+    pub(super) fn teardown(&mut self, engine: &mut UiEngine) -> Result<()> {
+        engine.destroy_slot(self.matrix)?;
+        engine.destroy_slot(self.opacity)?;
+        self.cancel();
+        Ok(())
+    }
     pub(super) fn closing(&self) -> Option<&Modal> {
         self.closing.as_ref()
     }
@@ -162,6 +168,7 @@ impl Popup {
         let bounds = Rect::from_wh(ui.w, ui.h);
         if let Some(clip) = clip {
             ui.parent = ui.scene.add(
+                ui.engine,
                 ui.parent,
                 bounds,
                 VisualSpec {
@@ -173,6 +180,7 @@ impl Popup {
             );
         }
         ui.parent = ui.scene.add(
+            ui.engine,
             ui.parent,
             bounds,
             VisualSpec {
@@ -201,6 +209,7 @@ impl Popup {
 fn animated_scrim(ui: &mut Ui<'_>, color: sk::Color, alpha: Slot<f32>) {
     let bounds = Rect::from_wh(ui.w, ui.h);
     ui.scene.add(
+        ui.engine,
         ui.parent,
         bounds,
         VisualSpec {
@@ -230,6 +239,11 @@ impl DialogMotion {
             matrix: engine.create_slot(sk::Matrix::new_identity()),
             opacity: engine.create_slot(1.),
         }
+    }
+    pub fn teardown(&mut self, engine: &mut UiEngine) -> Result<()> {
+        engine.destroy_slot(self.matrix)?;
+        engine.destroy_slot(self.opacity)?;
+        Ok(())
     }
     pub fn sample(&self, engine: &mut UiEngine, w: f32, h: f32, a: f32) -> Result<()> {
         let k = 1. - a;

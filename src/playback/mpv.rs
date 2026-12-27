@@ -10,12 +10,64 @@ use serde_json::{Value, json};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::null_mut;
 use std::sync::{
-    Arc, OnceLock,
+    Arc, Condvar, Mutex, OnceLock,
     atomic::{AtomicU64, Ordering},
 };
+use std::time::Duration;
 
 type Ptr = *mut c_void;
 type Str = *const c_char;
+type WakeupFn = unsafe extern "C" fn(Ptr);
+
+/// Event-driven wakeup primitive shared between libmpv callbacks, UI control
+/// commands, and the playback worker loop (replacing fixed 5/25ms sleep polling).
+pub(super) struct Waiter {
+    notified: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Waiter {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            notified: Mutex::new(false),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub(super) fn notify(&self) {
+        let mut flag = self.notified.lock().unwrap_or_else(|p| p.into_inner());
+        if !*flag {
+            *flag = true;
+            self.cv.notify_one();
+        }
+    }
+
+    pub(super) fn clear(&self) {
+        let mut flag = self.notified.lock().unwrap_or_else(|p| p.into_inner());
+        *flag = false;
+    }
+
+    pub(super) fn wait_timeout(&self, timeout: Duration) {
+        let mut flag = self.notified.lock().unwrap_or_else(|p| p.into_inner());
+        if !*flag && !timeout.is_zero() {
+            let (guard, _) = self
+                .cv
+                .wait_timeout_while(flag, timeout, |signalled| !*signalled)
+                .unwrap_or_else(|p| p.into_inner());
+            flag = guard;
+        }
+        *flag = false;
+    }
+}
+
+unsafe extern "C" fn signal_waiter(ctx: Ptr) {
+    // SAFETY: `ctx` is an `Arc::as_ptr` to `Player::waiter`. Callbacks are
+    // cleared and libmpv threads terminated in `Player::drop` before `waiter`
+    // is dropped, and this callback invokes zero libmpv API functions.
+    if let Some(waiter) = unsafe { ctx.cast::<Waiter>().as_ref() } {
+        waiter.notify();
+    }
+}
 
 #[repr(C)]
 struct RawEvent {
@@ -87,7 +139,9 @@ api! {
     mpv_observe_property: fn(Ptr, u64, Str, c_int) -> c_int,
     mpv_command_async: fn(Ptr, u64, *const Str) -> c_int,
     mpv_wait_event: fn(Ptr, f64) -> *const RawEvent,
+    mpv_set_wakeup_callback: fn(Ptr, Option<WakeupFn>, Ptr),
     mpv_render_context_create: fn(*mut Ptr, Ptr, *mut Param) -> c_int,
+    mpv_render_context_set_update_callback: fn(Ptr, Option<WakeupFn>, Ptr),
     mpv_render_context_update: fn(Ptr) -> u64,
     mpv_render_context_render: fn(Ptr, *mut Param) -> c_int,
     mpv_render_context_free: fn(Ptr),
@@ -127,16 +181,28 @@ pub(super) struct Player {
     height: i64,
     redraw_first: bool,
     buffers: Vec<Arc<[u8]>>,
+    waiter: Arc<Waiter>,
 }
 
 impl Player {
+    #[cfg(test)]
     pub(super) fn open(
         url: &str,
         audio: Option<&str>,
         status: &Status,
         filters: &str,
     ) -> Result<Self, String> {
-        Self::configured(url, audio, status, filters, &[])
+        Self::open_with_waiter(url, audio, status, filters, Waiter::new())
+    }
+
+    pub(super) fn open_with_waiter(
+        url: &str,
+        audio: Option<&str>,
+        status: &Status,
+        filters: &str,
+        waiter: Arc<Waiter>,
+    ) -> Result<Self, String> {
+        Self::configured(url, audio, status, filters, &[], waiter)
     }
 
     fn configured(
@@ -145,6 +211,7 @@ impl Player {
         status: &Status,
         filters: &str,
         output: &[(&CStr, &str)],
+        waiter: Arc<Waiter>,
     ) -> Result<Self, String> {
         static API: OnceLock<Result<Api, String>> = OnceLock::new();
         let api = API.get_or_init(Api::load).as_ref().map_err(Clone::clone)?;
@@ -162,6 +229,7 @@ impl Player {
             height: 0,
             redraw_first: false,
             buffers: Vec::new(),
+            waiter,
         };
         for (name, value) in [
             (c"config", "no"),
@@ -240,6 +308,9 @@ impl Player {
                 params.as_mut_ptr(),
             ))?;
             player.render = render;
+            let waiter_ptr = Arc::as_ptr(&player.waiter).cast_mut().cast();
+            (api.mpv_set_wakeup_callback)(core, Some(signal_waiter), waiter_ptr);
+            (api.mpv_render_context_set_update_callback)(render, Some(signal_waiter), waiter_ptr);
         }
         player.command(&["loadfile", url])?;
         Ok(player)
@@ -486,10 +557,13 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
-        // SAFETY: each successful creation is owned by this Player. Release
-        // the render context before the core, as required by libmpv.
+        // SAFETY: each successful creation is owned by this Player. Clear
+        // wakeup callbacks and free render context before terminating core so
+        // no callback can observe `self.waiter` after drop.
         unsafe {
+            (self.api.mpv_set_wakeup_callback)(self.core, None, null_mut());
             if !self.render.is_null() {
+                (self.api.mpv_render_context_set_update_callback)(self.render, None, null_mut());
                 (self.api.mpv_render_context_free)(self.render);
             }
             (self.api.mpv_terminate_destroy)(self.core);
@@ -594,6 +668,7 @@ mod tests {
                 &Status::default(),
                 &af,
                 &[(c"ao", "pcm"), (c"ao-pcm-file", wave.to_str().unwrap())],
+                Waiter::new(),
             )
             .unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);

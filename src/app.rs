@@ -1,5 +1,6 @@
 //! Native host and input lifecycle for the mounted TS Signals application.
-//! I/O runs on Tokio. Only the window thread may touch QuickJS or retained nodes.
+//! I/O runs on Tokio. Only the single UI/Engine owner thread may touch QuickJS
+//! or retained `UiEngine` nodes (owned exclusively by `lim_host::HostDriver`).
 #[cfg(target_os = "android")]
 #[path = "android.rs"]
 pub(crate) mod android;
@@ -7,7 +8,6 @@ mod cover;
 #[cfg(not(target_os = "android"))]
 pub(crate) mod desktop_store;
 mod discussion;
-#[cfg(target_os = "android")]
 mod documents;
 mod extension_controllers;
 mod extensions;
@@ -15,7 +15,6 @@ mod following;
 pub(crate) use discussion::Discussion;
 pub(crate) use following::Following;
 mod gesture;
-#[cfg(any(test, target_os = "android"))]
 mod ime;
 mod inbox;
 mod input;
@@ -24,52 +23,58 @@ mod navigation;
 mod overlay_motion;
 pub(crate) mod popup;
 mod render;
-#[cfg(not(target_os = "android"))]
-mod shortcuts;
+pub(crate) mod shortcuts;
 
 use crate::{
     catalog,
     images::Images,
     library,
     model::{Action, Block, Button, Host, Page, Route, call},
+    platform::{PlatformBridge, PlatformCommand, PlatformEvent},
     playback::Playback,
     queue::Queue,
-    scene::{Offsets, Scene, Target, VP, media_key},
+    scene::{Offsets, Scene, Target, media_key},
     tracks::Tracks,
     ui::{Palette, Ui},
+    wakeup::WakeupHub,
 };
 use anyhow::Result;
 pub use input::Key;
 use input::{Editor, Pointer};
+use lim_host::{
+    Brightness, EventResult, FrameTiming, GpuImportContext, HostApp, HostCursor, HostError,
+    HostEvent, HostImeCommand, HostIo, HostScheduleHint, HostTextMenuCommand, HostWakeup,
+    HostWindowCommand, PlatformSettings, ViewMetrics, ViewToken,
+};
+use lim_ui_core::{NodeId, UiEngine};
 use media::Media;
 use miaobb_native_host::HostConfig;
 #[cfg(not(target_os = "android"))]
 use miaobb_native_host::NativeHost;
 use navigation::{Event, Modal, Screen};
 use serde_json::{Value, json};
+pub use shortcuts::vendor_keys;
 use skia_safe::{self as sk, Rect};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender},
     time::{Duration, Instant},
 };
 use tokio::{runtime::Runtime, task::AbortHandle};
 
-#[cfg(not(target_os = "android"))]
-type UiSender = Sender<Event>;
-
-#[cfg(target_os = "android")]
 #[derive(Clone)]
 struct UiSender {
     send: Sender<Event>,
-    wake: lim_host::HostWakeup,
+    wake: WakeupHub,
 }
-#[cfg(target_os = "android")]
 impl UiSender {
-    fn send(&self, event: Event) -> std::result::Result<(), mpsc::SendError<Event>> {
-        self.send.send(event)?;
-        self.wake.wake();
-        Ok(())
+    fn send(&self, event: Event) -> bool {
+        if self.send.send(event).is_ok() {
+            self.wake.wake();
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -80,11 +85,455 @@ struct Notice {
     expires: Instant,
 }
 
+/// First-stage launch configuration handed to [`MiaoBiliHostApp`] before
+/// `HostApp::on_init` attaches the view and `UiEngine`.
+#[derive(Clone, Debug)]
+pub struct LaunchOptions {
+    pub data_dir: PathBuf,
+    pub fixture: bool,
+    pub coarse: bool,
+    pub reduced_motion: bool,
+    pub force_dark: bool,
+    pub initial_route: Option<Route>,
+    pub import_mbx: Option<PathBuf>,
+    pub raster_color_type: Option<sk::ColorType>,
+    pub renderer_is_gpu: bool,
+}
+
+impl Default for LaunchOptions {
+    fn default() -> Self {
+        Self {
+            data_dir: PathBuf::new(),
+            fixture: false,
+            coarse: cfg!(target_os = "android"),
+            reduced_motion: false,
+            force_dark: false,
+            initial_route: None,
+            import_mbx: None,
+            raster_color_type: Some(sk::ColorType::N32),
+            renderer_is_gpu: false,
+        }
+    }
+}
+
+/// Standard `lim_host::HostApp` adapter owning MiaoBili's two-stage mount
+/// (`LaunchOptions` -> `on_init` -> `CloseRequested` teardown) with zero
+/// duplicate `UiEngine` ownership.
+pub struct MiaoBiliHostApp {
+    options: Option<LaunchOptions>,
+    platform: Option<Box<dyn PlatformBridge>>,
+    wakeup: WakeupHub,
+    app: Option<App>,
+}
+
+impl MiaoBiliHostApp {
+    #[must_use]
+    pub fn new(options: LaunchOptions, platform: Box<dyn PlatformBridge>) -> Self {
+        Self {
+            options: Some(options),
+            platform: Some(platform),
+            wakeup: WakeupHub::new(),
+            app: None,
+        }
+    }
+
+    #[must_use]
+    pub fn app(&self) -> Option<&App> {
+        self.app.as_ref()
+    }
+
+    #[must_use]
+    pub fn app_mut(&mut self) -> Option<&mut App> {
+        self.app.as_mut()
+    }
+
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        self.app.as_ref().is_some_and(App::settled)
+    }
+
+    #[must_use]
+    pub fn pip(&self) -> bool {
+        self.app.as_ref().is_some_and(App::pip)
+    }
+
+    pub fn set_pip(&mut self, on: bool) {
+        if let Some(app) = self.app.as_mut() {
+            app.set_pip(on);
+        }
+    }
+
+    #[must_use]
+    pub fn fullscreen(&self) -> bool {
+        self.app.as_ref().is_some_and(App::fullscreen)
+    }
+
+    #[must_use]
+    pub fn wants_text(&self) -> bool {
+        self.app.as_ref().is_some_and(App::wants_text)
+    }
+
+    #[must_use]
+    pub fn playing(&self) -> bool {
+        self.app.as_ref().is_some_and(|a| a.media.playing())
+    }
+
+    #[must_use]
+    pub fn video_rect(&self) -> Option<[f32; 4]> {
+        self.app.as_ref().and_then(App::video_rect)
+    }
+
+    #[must_use]
+    pub fn pointer_active(&self) -> bool {
+        self.app.as_ref().is_some_and(App::pointer_active)
+    }
+
+    /// Returns or opens the active IME connection metadata `(connection_id, is_search, multiline)`
+    /// for native editable view hosts (Commit 3 Android bridge).
+    pub fn input_connection(&mut self) -> Result<Option<(u64, bool, bool)>> {
+        match self.app.as_mut() {
+            Some(app) if app.wants_text() => Ok(Some(app.input_connection()?)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Delivers a host-to-engine asynchronous [`PlatformEvent`] (Commit 3 Android bridge).
+    pub fn push_platform_event(&mut self, engine: &mut UiEngine, event: PlatformEvent) -> bool {
+        let Some(app) = self.app.as_mut() else {
+            return false;
+        };
+        let now = app.event_instant();
+        let _frame = crate::motion::Frame::at(now);
+        let changed = app.handle_platform_event(engine, event);
+        app.sync_host_outputs(engine);
+        changed
+    }
+
+    /// Drains all outbound [`PlatformCommand`]s enqueued for the native shell (Commit 3 Android bridge).
+    pub fn drain_platform_commands(&mut self) -> Vec<PlatformCommand> {
+        self.app
+            .as_mut()
+            .map_or_else(Vec::new, |app| app.platform.drain_commands())
+    }
+
+    /// Supplies an externally imported GPU/CPU video frame `sk::Image` (Android Route B in Commit 3).
+    pub fn set_external_video_frame(&mut self, frame: sk::Image) {
+        if let Some(app) = self.app.as_mut() {
+            app.pending_external_video = Some(frame);
+            app.dirty = true;
+            app.wake.wake();
+        }
+    }
+
+    /// Serializes a compact route/playback/settled diagnostic JSON snapshot for host inspection.
+    #[must_use]
+    pub fn fixture_snapshot_json(&self) -> Option<String> {
+        let app = self.app.as_ref()?;
+        Some(
+            json!({
+                "route": app.screen.route.name,
+                "params": app.screen.route.params,
+                "settled": app.settled(),
+                "loading": app.loading,
+                "modal": app.modal.is_some(),
+                "fullscreen": app.fullscreen(),
+                "pip": app.pip(),
+                "playing": app.media.playing(),
+                "canBack": app.can_back(),
+                "wantsText": app.wants_text(),
+                "videoRect": app.video_rect(),
+                "size": [app.w, app.h],
+                "dpr": app.dpr,
+            })
+            .to_string(),
+        )
+    }
+}
+
+impl HostApp for MiaoBiliHostApp {
+    fn on_wakeup_attached(&mut self, _view: ViewToken, wakeup: HostWakeup) {
+        self.wakeup.attach(wakeup);
+    }
+
+    fn on_init(
+        &mut self,
+        engine: &mut UiEngine,
+        view: ViewToken,
+        metrics: &ViewMetrics,
+        settings: &PlatformSettings,
+    ) -> std::result::Result<(), HostError> {
+        let options = self.options.take().ok_or(HostError::InvalidConfig(
+            "MiaoBiliHostApp::on_init called twice without fresh LaunchOptions",
+        ))?;
+        let platform = self.platform.take().ok_or(HostError::InvalidConfig(
+            "MiaoBiliHostApp::on_init missing PlatformBridge",
+        ))?;
+        let mut app = App::mount(
+            engine,
+            view,
+            metrics,
+            settings,
+            options,
+            platform,
+            self.wakeup.clone(),
+        )
+        .map_err(|e| HostError::Window(e.to_string()))?;
+        app.sync_host_outputs(engine);
+        self.app = Some(app);
+        Ok(())
+    }
+
+    fn on_metrics_changed(
+        &mut self,
+        engine: &mut UiEngine,
+        view: ViewToken,
+        metrics: &ViewMetrics,
+    ) -> std::result::Result<(), HostError> {
+        engine.set_viewport_size(
+            view.viewport,
+            metrics.logical_sk_size(),
+            metrics.device_pixel_ratio,
+        )?;
+        if let Some(app) = self.app.as_mut() {
+            let now = app.event_instant();
+            let _frame = crate::motion::Frame::at(now);
+            app.apply_metrics(engine, metrics);
+            app.sync_host_outputs(engine);
+        }
+        Ok(())
+    }
+
+    fn on_platform_settings_changed(
+        &mut self,
+        engine: &mut UiEngine,
+        _view: ViewToken,
+        settings: &PlatformSettings,
+    ) -> std::result::Result<(), HostError> {
+        if let Some(app) = self.app.as_mut() {
+            let now = app.event_instant();
+            let _frame = crate::motion::Frame::at(now);
+            app.apply_platform_settings(settings);
+            app.sync_host_outputs(engine);
+        }
+        Ok(())
+    }
+
+    fn on_event(
+        &mut self,
+        engine: &mut UiEngine,
+        _view: ViewToken,
+        event: HostEvent,
+    ) -> std::result::Result<EventResult, HostError> {
+        if matches!(event, HostEvent::CloseRequested) {
+            self.wakeup.detach();
+            if let Some(mut app) = self.app.take() {
+                app.teardown(engine);
+            }
+            return Ok(EventResult::HANDLED);
+        }
+        let Some(app) = self.app.as_mut() else {
+            return Ok(EventResult::IGNORED);
+        };
+        let now = app.event_instant();
+        let _frame = crate::motion::Frame::at(now);
+        let result = match event {
+            HostEvent::MetricsChanged(metrics) => {
+                app.apply_metrics(engine, &metrics);
+                EventResult::REDRAW
+            }
+            HostEvent::PlatformSettingsChanged(settings) => {
+                app.apply_platform_settings(&settings);
+                EventResult::REDRAW
+            }
+            HostEvent::Pointer(ev) => app.handle_pointer_event(engine, ev),
+            HostEvent::Key(ev) => {
+                let mut shortcuts = std::mem::take(&mut app.shortcuts);
+                let res = shortcuts.handle_key_event(app, engine, &ev);
+                app.shortcuts = shortcuts;
+                res
+            }
+            HostEvent::Ime(ev) => {
+                let handled = app
+                    .handle_ime_event(engine, ev)
+                    .map_err(|e| HostError::Window(e.to_string()))?;
+                EventResult {
+                    handled,
+                    needs_redraw: handled || app.dirty,
+                }
+            }
+            HostEvent::BackRequested => {
+                let handled = app.back(engine);
+                EventResult {
+                    handled,
+                    needs_redraw: handled || app.dirty,
+                }
+            }
+            HostEvent::WindowStateChanged(state) => {
+                app.host_io.apply_window_state(state);
+                app.sync_os_fullscreen(state.fullscreen_actual);
+                EventResult {
+                    handled: true,
+                    needs_redraw: app.dirty,
+                }
+            }
+            HostEvent::WindowCommandResult(outcome) => {
+                app.host_io.push_window_outcome(outcome);
+                EventResult::HANDLED
+            }
+            HostEvent::Focused(false) | HostEvent::Occluded(true) => {
+                let mut shortcuts = std::mem::take(&mut app.shortcuts);
+                shortcuts.release_right(app);
+                app.shortcuts = shortcuts;
+                app.active_contact = None;
+                app.pointer_cancel(engine);
+                if app.editor.composing || !app.editor.preedit.is_empty() {
+                    app.editor.composing = false;
+                    app.editor.preedit.clear();
+                    app.invalidate();
+                }
+                EventResult {
+                    handled: true,
+                    needs_redraw: app.dirty,
+                }
+            }
+            HostEvent::Focused(true) | HostEvent::Occluded(false) => {
+                app.dirty = true;
+                EventResult::REDRAW
+            }
+            HostEvent::SurfaceLost { .. } => {
+                app.invalidate();
+                EventResult::REDRAW
+            }
+            HostEvent::GpuContextLost { .. } => {
+                app.on_gpu_context_lost();
+                EventResult::REDRAW
+            }
+            HostEvent::TextMenu(_) | HostEvent::PredictiveBack(_) | HostEvent::CloseRequested => {
+                EventResult::IGNORED
+            }
+        };
+        app.sync_host_outputs(engine);
+        Ok(result)
+    }
+
+    fn on_async_tick(
+        &mut self,
+        engine: &mut UiEngine,
+        _view: ViewToken,
+        now_ns: u64,
+    ) -> std::result::Result<bool, HostError> {
+        let Some(app) = self.app.as_mut() else {
+            return Ok(false);
+        };
+        let now = app.instant_for_ns(now_ns);
+        let _frame = crate::motion::Frame::at(now);
+        let needs_redraw = app.tick_async(engine, now);
+        app.sync_host_outputs(engine);
+        Ok(needs_redraw)
+    }
+
+    fn on_frame(
+        &mut self,
+        engine: &mut UiEngine,
+        _view: ViewToken,
+        timing: FrameTiming,
+    ) -> std::result::Result<(), HostError> {
+        let Some(app) = self.app.as_mut() else {
+            return Ok(());
+        };
+        let sample = app.instant_for_ns(timing.frame_time_ns);
+        let _frame = crate::motion::Frame::at(sample);
+        app.tick_frame(engine, sample);
+        app.prepare_scene(engine, true)
+            .map_err(|e| HostError::Window(e.to_string()))?;
+        app.maybe_autofill();
+        app.sync_host_outputs(engine);
+        Ok(())
+    }
+
+    fn on_gpu_import(
+        &mut self,
+        engine: &mut UiEngine,
+        _view: ViewToken,
+        gpu: &mut GpuImportContext<'_>,
+    ) -> std::result::Result<(), HostError> {
+        let Some(app) = self.app.as_mut() else {
+            return Ok(());
+        };
+        let now = app.current_instant();
+        let _frame = crate::motion::Frame::at(now);
+        app.run_gpu_import(engine, gpu)
+            .map_err(|e| HostError::GpuContext(e.to_string()))
+    }
+
+    fn on_gpu_context_lost(
+        &mut self,
+        _engine: &mut UiEngine,
+        _view: ViewToken,
+        _gpu_generation: u64,
+    ) -> std::result::Result<(), HostError> {
+        if let Some(app) = self.app.as_mut() {
+            app.on_gpu_context_lost();
+        }
+        Ok(())
+    }
+
+    fn wants_continuous_redraw(&self) -> bool {
+        self.app.as_ref().is_some_and(App::animated)
+    }
+
+    fn schedule_hint(&self) -> HostScheduleHint {
+        self.app
+            .as_ref()
+            .map_or(HostScheduleHint::IDLE, App::schedule_hint)
+    }
+
+    fn cursor(&self) -> HostCursor {
+        self.app
+            .as_ref()
+            .map_or(HostCursor::Default, |a| a.host_io.cursor())
+    }
+
+    fn background(&self) -> sk::Color4f {
+        self.app.as_ref().map_or_else(
+            || sk::Color4f::new(1.0, 1.0, 1.0, 1.0),
+            App::background_color,
+        )
+    }
+
+    fn owns_back_navigation(&self) -> bool {
+        self.app
+            .as_ref()
+            .is_some_and(|a| a.host_io.owns_back_navigation())
+    }
+
+    fn take_ime_commands(&mut self) -> Vec<HostImeCommand> {
+        self.app
+            .as_mut()
+            .map_or_else(Vec::new, |a| a.host_io.take_ime_commands())
+    }
+
+    fn take_text_menu_commands(&mut self) -> Vec<HostTextMenuCommand> {
+        self.app
+            .as_mut()
+            .map_or_else(Vec::new, |a| a.host_io.take_text_menu_commands())
+    }
+
+    fn take_window_commands(&mut self) -> Vec<HostWindowCommand> {
+        self.app
+            .as_mut()
+            .map_or_else(Vec::new, |a| a.host_io.take_window_commands())
+    }
+}
+
 pub struct App {
-    #[cfg(target_os = "android")]
+    platform: Box<dyn PlatformBridge>,
+    wake: WakeupHub,
+    host_io: HostIo,
+    shortcuts: shortcuts::Shortcuts,
     document: Option<documents::Pending>,
-    #[cfg(not(target_os = "android"))]
-    desktop_plugins: desktop_store::Store,
+    ext_bridge: extensions::ExtensionBridgeState,
+    controller_next_due: Option<Instant>,
     extensions: crate::extensions::Extensions,
     controllers: crate::extension_controller::Controllers,
     // Keep any softened home image tied to exactly the same scene and GPU lifetime.
@@ -103,6 +552,14 @@ pub struct App {
     dialog_motion: popup::DialogMotion,
     outgoing: Option<sk::Picture>,
     search_background: Option<(sk::Picture, bool)>,
+    search_bg_draw: render::PictureHandle,
+    search_bg_node: Option<NodeId>,
+    pending_search_soften: Option<render::PendingSearchSoften>,
+    outgoing_draw: render::OutgoingDraw,
+    outgoing_node: Option<NodeId>,
+    pending_freeze_outgoing: Option<(sk::Picture, f32)>,
+    pending_composite: Option<cover::PendingComposite>,
+    pending_external_video: Option<sk::Image>,
     search_flight: Option<render::SearchFlight>,
     last_leave: Option<Instant>,
     fills: u8,
@@ -132,6 +589,8 @@ pub struct App {
     pub(crate) w: f32,
     pub(crate) h: f32,
     dpr: f32,
+    renderer_is_gpu: bool,
+    raster_color_type: Option<sk::ColorType>,
     override_dark: bool,
     system_dark: bool,
     reduced: bool,
@@ -145,19 +604,16 @@ pub struct App {
     rebuild: bool,
     scan: bool,
     offsets: Option<Offsets>,
-    frame_time: Option<Instant>,
+    clock_origin: Instant,
+    clock_base_ns: Option<u64>,
+    last_clock_ns: u64,
     keyboard: crate::motion::Keyboard,
     last_tick: Instant,
+    active_contact: Option<(u64, u64)>,
     pointer: Option<Pointer>,
     mouse: (f32, f32),
     hover: Option<Target>,
     focus: Option<usize>,
-    #[cfg(any(test, target_os = "android"))]
-    ime: lim_input::ImeSession,
-    #[cfg(target_os = "android")]
-    wake: lim_host::HostWakeupController,
-    #[cfg(target_os = "android")]
-    contacts: lim_input::PointerNormalizer,
     editor: Editor,
     suggest_at: Option<Instant>,
     safe: [f32; 4],
@@ -191,9 +647,17 @@ fn merge(base: &mut Value, patch: Value) {
     }
 }
 impl App {
-    pub fn new(path: PathBuf, fixture: bool) -> Result<Self> {
+    pub(crate) fn mount(
+        engine: &mut UiEngine,
+        view: ViewToken,
+        metrics: &ViewMetrics,
+        platform_settings: &PlatformSettings,
+        options: LaunchOptions,
+        platform: Box<dyn PlatformBridge>,
+        wake: WakeupHub,
+    ) -> Result<Self> {
         anyhow::ensure!(
-            !fixture || cfg!(any(test, feature = "fixtures")),
+            !options.fixture || cfg!(any(test, feature = "fixtures")),
             "fixture support was not compiled in"
         );
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -202,14 +666,9 @@ impl App {
             .build()?;
         let handle = runtime.handle().clone();
         let config = HostConfig {
-            data_dir: path.clone(),
-            platform: if cfg!(target_os = "android") {
-                "android"
-            } else {
-                "desktop"
-            }
-            .into(),
-            source_mode: fixture.then(|| "fixture".into()),
+            data_dir: options.data_dir.clone(),
+            platform: platform.platform_id().into(),
+            source_mode: options.fixture.then(|| "fixture".into()),
         };
         #[cfg(target_os = "android")]
         let host = runtime.block_on(android::new_host(config))?;
@@ -222,40 +681,61 @@ impl App {
             home.params = json!({"category":settings["lastFeedCategory"]});
         }
         let (tx, rx) = mpsc::channel();
-        #[cfg(target_os = "android")]
-        let wake = lim_host::HostWakeupController::new(lim_host::ViewToken::new(VP, 1), None);
-        #[cfg(target_os = "android")]
         let tx = UiSender {
             send: tx,
-            wake: wake.handle(),
+            wake: wake.clone(),
         };
         let now = Instant::now();
-        let mut scene = Scene::new()?;
+        let scene = Scene::new_at(engine, view.viewport, now)?;
+        let mut images = Images::new(handle.clone())?;
+        images.set_wakeup(wake.clone());
+        let mut player = Playback::new(host.clone(), handle.clone());
+        #[cfg(not(target_os = "android"))]
+        player.set_wakeup(wake.clone());
+        let mut tracks = Tracks::new(host.clone(), handle.clone());
+        tracks.set_wakeup(wake.clone());
+        let queue = Queue::with_wakeup(host.clone(), handle, wake.clone());
+        let mut live_chat = crate::live_chat::LiveChat::default();
+        live_chat.set_wakeup(wake.clone());
+
+        let mut host_io = HostIo::new(view.to_input_view_token());
+        host_io.set_metrics(*metrics);
         let mut app = Self {
-            #[cfg(target_os = "android")]
+            platform,
+            wake,
+            host_io,
+            shortcuts: shortcuts::Shortcuts::default(),
             document: None,
-            #[cfg(not(target_os = "android"))]
-            desktop_plugins: desktop_store::Store::open(&path),
+            ext_bridge: extensions::ExtensionBridgeState::default(),
+            controller_next_due: None,
             extensions: Default::default(),
             controllers: Default::default(),
-            following: Following::new(&mut scene.engine),
-            discussion: Discussion::new(&mut scene.engine),
-            navigation: crate::chrome::NavigationBar::new(&mut scene.engine),
-            popup: popup::Popup::new(&mut scene.engine),
-            dialog_motion: popup::DialogMotion::new(&mut scene.engine),
-            overlays: overlay_motion::OverlayMotion::new(&mut scene.engine),
+            following: Following::new(engine),
+            discussion: Discussion::new(engine),
+            navigation: crate::chrome::NavigationBar::new(engine),
+            popup: popup::Popup::new(engine),
+            dialog_motion: popup::DialogMotion::new(engine),
+            overlays: overlay_motion::OverlayMotion::new(engine),
             menu_id: 0,
             animation: None,
             prepared_page: None,
             return_page: None,
             scene,
-            images: Images::new(handle.clone())?,
+            images,
             screen: Screen::new(home),
             stack: vec![],
             previous: None,
             leaving_dialog: None,
             outgoing: None,
             search_background: None,
+            search_bg_draw: render::PictureHandle::default(),
+            search_bg_node: None,
+            pending_search_soften: None,
+            outgoing_draw: render::OutgoingDraw::default(),
+            outgoing_node: None,
+            pending_freeze_outgoing: None,
+            pending_composite: None,
+            pending_external_video: None,
             search_flight: None,
             last_leave: None,
             fills: 0,
@@ -282,55 +762,359 @@ impl App {
             w: 1.,
             h: 1.,
             dpr: 1.,
-            override_dark: false,
+            renderer_is_gpu: options.renderer_is_gpu,
+            raster_color_type: options.raster_color_type,
+            override_dark: options.force_dark,
             system_dark: false,
-            reduced: false,
-            coarse: cfg!(target_os = "android"),
+            reduced: options.reduced_motion,
+            coarse: options.coarse,
             retained: None,
             dirty: true,
             rebuild: true,
             scan: true,
             offsets: None,
-            frame_time: None,
+            clock_origin: now,
+            clock_base_ns: None,
+            last_clock_ns: 0,
             keyboard: Default::default(),
             last_tick: now,
+            active_contact: None,
             pointer: None,
             mouse: (-1., -1.),
             hover: None,
             focus: None,
-            #[cfg(any(test, target_os = "android"))]
-            ime: lim_input::ImeSession::new(lim_input::InputViewToken::new(1, 1)),
-            #[cfg(target_os = "android")]
-            contacts: Default::default(),
-            #[cfg(target_os = "android")]
-            wake,
             editor: Editor::default(),
             suggest_at: None,
             safe: [0.; 4],
-            live_chat: Default::default(),
-            player: Playback::new(host.clone(), handle.clone()),
-            tracks: Tracks::new(host.clone(), handle.clone()),
-            queue: Queue::new(host.clone(), handle),
-            media: Media::new(&path),
+            live_chat,
+            player,
+            tracks,
+            queue,
+            media: Media::new(&options.data_dir),
             runtime,
             host,
             tx,
             rx,
-            path,
+            path: options.data_dir,
         };
         #[cfg(any(test, feature = "fixtures"))]
-        if fixture && app.path.join("fixture-covers").is_dir() {
+        if options.fixture && app.path.join("fixture-covers").is_dir() {
             app.images
                 .set_fixture_cover(&app.path.join("fixture-covers"))?;
-        } else if fixture && app.path.join("fixture-cover.jpg").is_file() {
+        } else if options.fixture && app.path.join("fixture-cover.jpg").is_file() {
             app.images
                 .set_fixture_cover(&app.path.join("fixture-cover.jpg"))?;
         }
-        #[cfg(not(target_os = "android"))]
-        app.extensions_changed();
-        app.load(false);
+        let imported_mbx = if let Some(mbx) = options.import_mbx.as_deref() {
+            app.import_mbx(mbx)?;
+            true
+        } else {
+            if app.platform.platform_id() != "android" {
+                app.extensions_changed();
+            }
+            false
+        };
+        app.apply_platform_settings(platform_settings);
+        app.apply_metrics(engine, metrics);
+        if let Some(route) = options.initial_route {
+            app.navigate(engine, route, true);
+        } else if imported_mbx {
+            app.navigate(engine, Route::root("plugins"), false);
+        } else {
+            app.load(false);
+        }
         Ok(app)
     }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        path: PathBuf,
+        fixture: bool,
+        engine: &mut UiEngine,
+    ) -> Result<Self> {
+        let platform = Box::new(crate::platform::HeadlessPlatform::new(&path));
+        let options = LaunchOptions {
+            data_dir: path,
+            fixture,
+            coarse: false,
+            reduced_motion: false,
+            force_dark: false,
+            initial_route: None,
+            import_mbx: None,
+            raster_color_type: Some(sk::ColorType::RGBA8888),
+            renderer_is_gpu: false,
+        };
+        Self::mount(
+            engine,
+            ViewToken::new(lim_ui_core::ViewportId(0), 1),
+            &ViewMetrics::new([1280, 800], 1.0),
+            &PlatformSettings::default(),
+            options,
+            platform,
+            WakeupHub::new(),
+        )
+    }
+
+    pub fn import_mbx(&mut self, file: &Path) -> Result<()> {
+        self.platform.import_mbx(file)?;
+        self.extensions_changed();
+        Ok(())
+    }
+
+    pub(crate) fn physical_size(&self) -> [u32; 2] {
+        [
+            (self.w * self.dpr).round().max(1.0) as u32,
+            (self.h * self.dpr).round().max(1.0) as u32,
+        ]
+    }
+
+    fn instant_for_ns(&mut self, now_ns: u64) -> Instant {
+        let base = match self.clock_base_ns {
+            Some(base) => base,
+            None => {
+                self.clock_base_ns = Some(now_ns);
+                self.clock_origin = Instant::now();
+                self.last_clock_ns = now_ns;
+                now_ns
+            }
+        };
+        self.last_clock_ns = self.last_clock_ns.max(now_ns);
+        self.clock_origin + Duration::from_nanos(self.last_clock_ns.saturating_sub(base))
+    }
+
+    fn current_instant(&self) -> Instant {
+        match self.clock_base_ns {
+            Some(base) => {
+                self.clock_origin + Duration::from_nanos(self.last_clock_ns.saturating_sub(base))
+            }
+            None => self.clock_origin,
+        }
+    }
+
+    fn event_instant(&self) -> Instant {
+        Instant::now().max(self.last_tick)
+    }
+
+    fn instant_to_ns(&self, instant: Instant) -> u64 {
+        let base = self.clock_base_ns.unwrap_or(0);
+        let delta = instant.saturating_duration_since(self.clock_origin);
+        base.saturating_add(delta.as_nanos().min(u64::MAX as u128) as u64)
+    }
+
+    pub(crate) fn background_color(&self) -> sk::Color4f {
+        self.retained
+            .map_or_else(
+                || Palette::new(self.override_dark || self.system_dark).bg,
+                |v| v.0.bg,
+            )
+            .into()
+    }
+
+    fn sync_host_outputs(&mut self, engine: &mut UiEngine) {
+        let mut shortcuts = std::mem::take(&mut self.shortcuts);
+        shortcuts.sync(self, engine);
+        self.shortcuts = shortcuts;
+        self.sync_ime_host(engine);
+        self.host_io.set_owns_back_navigation(self.can_back());
+        self.host_io.set_cursor(if self.pointer_active() {
+            HostCursor::Pointer
+        } else {
+            HostCursor::Default
+        });
+    }
+
+    fn apply_metrics(&mut self, engine: &mut UiEngine, metrics: &ViewMetrics) {
+        self.host_io.set_metrics(*metrics);
+        let [w, h] = metrics.logical_size();
+        self.resize(engine, w, h, metrics.device_pixel_ratio);
+        let pad = metrics.view_padding;
+        self.set_safe_area(engine, pad.top, pad.right, pad.bottom, pad.left);
+        let ime_height = metrics.view_insets.bottom.clamp(0.0, h.max(0.0));
+        let prev_ime = self.keyboard.height;
+        self.keyboard.height = ime_height;
+        if ime_height > 0.0 {
+            self.keyboard.last = ime_height;
+        }
+        if (ime_height - prev_ime).abs() > 1e-3 {
+            self.discussion.waiting_ime = None;
+            self.invalidate();
+        }
+    }
+
+    fn apply_platform_settings(&mut self, settings: &PlatformSettings) {
+        if let Some(brightness) = settings.brightness {
+            self.set_dark(brightness == Brightness::Dark);
+        }
+        if let Some(reduced) = settings.reduced_motion {
+            self.set_reduced_motion(reduced);
+        }
+    }
+
+    fn handle_platform_event(&mut self, engine: &mut UiEngine, event: PlatformEvent) -> bool {
+        match event {
+            PlatformEvent::DocumentResult { request_id, result } => {
+                self.document_result(engine, request_id, result);
+                true
+            }
+            PlatformEvent::MediaSnapshot(snap) => {
+                let st = &mut self.player.status;
+                let pos = snap.base_position_ms.max(0) as u64;
+                let dur = snap.duration_ms.max(0) as u64;
+                let speed = f64::from(snap.speed);
+                let paused = snap.paused();
+                let loading = snap.buffering();
+                let ended = snap.ended();
+                let live = snap.live();
+                let video_ready = snap.video_ready();
+                let audio_only = snap.audio_only();
+                let error = (snap.error_code != 0).then(|| format!("播放失败 ({})", snap.error_code));
+                let changed = st.position_ms != pos
+                    || st.duration_ms != dur
+                    || st.paused != paused
+                    || st.loading != loading
+                    || st.ended != ended
+                    || st.live != live
+                    || st.video_ready != video_ready
+                    || st.audio_only != audio_only
+                    || (st.speed - speed).abs() > 1e-4
+                    || st.error != error
+                    || (!snap.stream_info.is_null() && st.stream_info != snap.stream_info);
+                if changed {
+                    let structural = st.paused != paused
+                        || st.loading != loading
+                        || st.ended != ended
+                        || st.live != live
+                        || st.video_ready != video_ready
+                        || st.audio_only != audio_only
+                        || st.error != error;
+                    st.position_ms = pos;
+                    st.duration_ms = dur;
+                    st.paused = paused;
+                    st.loading = loading;
+                    st.ended = ended;
+                    st.live = live;
+                    st.video_ready = video_ready;
+                    st.audio_only = audio_only;
+                    st.speed = speed;
+                    st.error = error;
+                    if !snap.stream_info.is_null() {
+                        st.stream_info = snap.stream_info;
+                    }
+                    if structural {
+                        self.invalidate();
+                    } else {
+                        self.dirty = true;
+                    }
+                }
+                changed
+            }
+            PlatformEvent::MediaSessionAction {
+                command,
+                position_ms,
+            } => {
+                match command.as_str() {
+                    "play" | "pause" | "toggle" => self.dispatch(engine, run("player.toggle")),
+                    "next" => self.dispatch(engine, run("player.next")),
+                    "prev" => self.dispatch(engine, run("player.prev")),
+                    "seek" => {
+                        self.dispatch(
+                            engine,
+                            Action::Run("player.seek", json!(position_ms.max(0) as u64)),
+                        );
+                    }
+                    "stop" => self.dispatch(engine, run("player.stop")),
+                    _ => return false,
+                }
+                true
+            }
+            PlatformEvent::VideoColorMatrix(matrix) => {
+                if self.media.color_matrix != matrix {
+                    self.media.color_matrix = matrix;
+                    self.dirty = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            PlatformEvent::ExtensionsState(state) => {
+                self.apply_extension_reply("state", Ok(state));
+                true
+            }
+            PlatformEvent::ExtensionReply { seq, method, reply } => {
+                self.on_extension_reply(seq, method, reply);
+                true
+            }
+            PlatformEvent::EditorSnapshot {
+                id,
+                revision,
+                text,
+                base,
+                extent,
+                comp_start,
+                comp_end,
+            } => {
+                if let Ok(Some(correction)) =
+                    self.editable_snapshot(id, text, [base, extent], [comp_start, comp_end])
+                {
+                    self.platform.push_command(PlatformCommand::CorrectEditor {
+                        id,
+                        revision,
+                        text: correction.text,
+                        base: correction.selection.base as i32,
+                        extent: correction.selection.extent as i32,
+                        comp_start: correction.composing.map_or(-1, |r| r.start as i32),
+                        comp_end: correction.composing.map_or(-1, |r| r.end as i32),
+                    });
+                }
+                self.dirty
+            }
+            PlatformEvent::EditorFocus { id, focused } => {
+                if !focused
+                    && self.host_io.active_ime_connection() == Some(lim_input::ImeConnectionId(id))
+                {
+                    self.blur();
+                    true
+                } else {
+                    false
+                }
+            }
+            PlatformEvent::ImageMemoryPressure(pressure) => {
+                self.images.set_pressure(pressure);
+                false
+            }
+        }
+    }
+
+    pub(crate) fn teardown(&mut self, engine: &mut UiEngine) {
+        self.wake.detach();
+        if let Some(task) = self.request.take() {
+            task.abort();
+        }
+        if let Some(task) = self.extras.take() {
+            task.abort();
+        }
+        self.player.stop();
+        self.live_chat.disconnect();
+        self.prepared_page = None;
+        self.return_page = None;
+        self.animation = None;
+        self.outgoing = None;
+        self.search_background = None;
+        self.pending_search_soften = None;
+        self.pending_freeze_outgoing = None;
+        self.pending_composite = None;
+        self.pending_external_video = None;
+        self.search_bg_draw.set(None);
+        self.outgoing_draw.set(None);
+        let _ = self.scene.teardown(engine);
+        let _ = self.following.teardown(engine);
+        let _ = self.discussion.teardown(engine);
+        let _ = self.navigation.teardown(engine);
+        let _ = self.popup.teardown(engine);
+        let _ = self.dialog_motion.teardown(engine);
+        let _ = self.overlays.teardown(engine);
+    }
+
     fn invalidate(&mut self) {
         self.prepared_page = None;
         self.dirty = true;
@@ -348,13 +1132,13 @@ impl App {
             text: text.into(),
             label,
             action,
-            expires: Instant::now() + Duration::from_millis(lifetime),
+            expires: crate::motion::now() + Duration::from_millis(lifetime),
         });
         self.invalidate()
     }
     fn notify(&mut self, text: impl Into<String>) {
         self.notice = None;
-        self.toast = Some((text.into(), Instant::now() + Duration::from_secs(3)));
+        self.toast = Some((text.into(), crate::motion::now() + Duration::from_secs(3)));
         self.invalidate()
     }
     fn moved(&mut self) {
@@ -367,7 +1151,7 @@ impl App {
         self.dirty = true;
         self.hover = None;
     }
-    pub fn resize(&mut self, w: f32, h: f32, dpr: f32) {
+    pub fn resize(&mut self, engine: &mut UiEngine, w: f32, h: f32, dpr: f32) {
         if w < 1. || h < 1. || dpr <= 0. || !(w + h + dpr).is_finite() {
             return;
         }
@@ -400,21 +1184,24 @@ impl App {
         }
         self.leaving_dialog = None;
         self.animation = None;
-        self.pointer_cancel();
+        self.pointer_cancel(engine);
         self.media.transition = None;
-        if let Err(e) = self
-            .scene
-            .engine
-            .set_viewport_size(VP, sk::Size::new(w, h), dpr)
-        {
+        if let Err(e) = engine.set_viewport_size(self.scene.viewport, sk::Size::new(w, h), dpr) {
             self.scene.error = Some(e.into())
         }
         self.invalidate();
     }
-    pub fn set_safe_area(&mut self, top: f32, right: f32, bottom: f32, left: f32) {
-        let safe = [top, right, bottom, left].map(|x| x.max(0.).min(256.));
+    pub fn set_safe_area(
+        &mut self,
+        engine: &mut UiEngine,
+        top: f32,
+        right: f32,
+        bottom: f32,
+        left: f32,
+    ) {
+        let safe = [top, right, bottom, left].map(|x| x.clamp(0., 256.));
         if safe != self.safe {
-            self.pointer_cancel();
+            self.pointer_cancel(engine);
             self.safe = safe;
             self.return_page = None;
             self.invalidate()
@@ -422,12 +1209,12 @@ impl App {
     }
     pub fn settled(&self) -> bool {
         !self.navigation.active()
-            && !(self.scene.tab_line.motion.active()
-                || self.following.transition.active()
-                || self.discussion.tabs.active()
-                || self.discussion.panel.active())
+            && !self.scene.tab_line.motion.active()
+            && !self.following.transition.active()
+            && !self.discussion.tabs.active()
+            && !self.discussion.panel.active()
             && !(self.screen.route.name == "following" && self.following.loading)
-            && !self.discussion.thread.as_ref().is_some_and(|v| v.loading)
+            && self.discussion.thread.as_ref().is_none_or(|v| !v.loading)
             && !(self.discussion.grid && self.discussion.emotes.pending)
             && !self.discussion.sending
             && !self.inbox.pending
@@ -453,7 +1240,7 @@ impl App {
     }
     pub fn set_pip(&mut self, on: bool) {
         if self.pip == on
-            || on && (!self.in_stage() || self.player.status.live || cfg!(target_os = "android"))
+            || on && (!self.in_stage() || self.player.status.live || !self.platform.supports_pip())
         {
             return;
         }
@@ -517,58 +1304,74 @@ impl App {
         let playing = self.media.playing() && !status.paused && !status.ended;
         let continuous = playing
             && self.in_stage()
-            && (self.media.moving_comments || (!cfg!(target_os = "android") && status.video_ready));
-        #[cfg(target_os = "android")]
-        if self.wake.is_signalled() {
-            return true;
-        }
+            && (self.media.moving_comments || status.video_ready);
         fast || continuous
     }
-    /// Zero requests the next display callback. Only non-visual work has
-    /// a millisecond deadline (polls, network timeouts and notifications).
-    pub fn next_tick(&self) -> Duration {
-        if self.animated() || self.dirty {
-            return Duration::ZERO;
-        }
+
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        let continuous = self.animated();
         let status = &self.player.status;
-        let poll = Duration::from_millis(
-            if self.fetching
-                || self.mutation.is_some()
-                || self.images.pending()
-                || self.pointer.is_some()
-                || status.loading
-            {
-                24
-            } else if self.media.playing() {
-                80
-            } else if cfg!(target_os = "android") {
-                240
-            } else {
-                120
-            },
-        );
-        let now = Instant::now();
-        [self.suggest_at, self.refresh, self.discussion.waiting_ime]
-            .into_iter()
-            .flatten()
-            .filter(|t| *t > now)
-            .fold(poll, |d, t| d.min(t.saturating_duration_since(now)))
+        let playing_non_continuous =
+            self.media.playing() && !status.paused && !status.ended && !continuous;
+        let hide = (self.media.visible
+            && self.in_stage()
+            && !status.paused
+            && !status.ended
+            && self.modal.is_none()
+            && self.pointer.is_none())
+        .then(|| self.media.last + Duration::from_millis(if status.live { 2500 } else { 2400 }));
+        let unread = (self.auth["status"] == "authenticated").then_some(self.read_at);
+        let tracks_fallback = self
+            .tracks
+            .has_unhooked_loading()
+            .then(|| self.last_tick + Duration::from_millis(80));
+        let audio_progress =
+            playing_non_continuous.then(|| self.last_tick + Duration::from_millis(250));
+
+        [
+            self.suggest_at,
+            self.refresh,
+            self.discussion.waiting_ime,
+            self.notice.as_ref().map(|n| n.expires),
+            self.toast.as_ref().map(|t| t.1),
+            self.pointer_boost_deadline(),
+            hide,
+            self.media.timer,
+            self.controller_next_due,
+            self.queue.next_deadline(),
+            self.live_chat.next_deadline(),
+            unread,
+            tracks_fallback,
+            audio_progress,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
-    pub fn tick(&mut self) -> bool {
-        let now = Instant::now();
-        let sample = crate::motion::now().max(self.last_tick);
-        let _frame = crate::motion::Frame::at(sample);
-        self.frame_time = Some(sample);
-        let dt = sample
-            .saturating_duration_since(self.last_tick)
-            .as_secs_f32()
-            .min(0.1);
-        self.last_tick = sample;
-        #[cfg(target_os = "android")]
-        self.wake.clear_signal();
-        self.poll_extensions(now);
+
+    /// 4-concept scheduling hint separating continuous GPU animation, immediately
+    /// ready work, and the earliest future monotonic deadline (returns `IDLE`
+    /// with `next_deadline_ns: None` when settled and idle — zero polling).
+    pub(crate) fn schedule_hint(&self) -> HostScheduleHint {
+        let continuous_redraw = self.animated();
+        let has_ready_work = self.dirty || self.rebuild;
+        let next_deadline_ns = if continuous_redraw || has_ready_work {
+            None
+        } else {
+            self.next_deadline().map(|t| self.instant_to_ns(t))
+        };
+        HostScheduleHint {
+            continuous_redraw,
+            has_ready_work,
+            next_deadline_ns,
+        }
+    }
+
+    /// Non-visual async queue draining and due timer dispatch (zero GPU access).
+    pub(crate) fn tick_async(&mut self, engine: &mut UiEngine, now: Instant) -> bool {
+        self.poll_extensions(engine, now);
         while let Ok(e) = self.rx.try_recv() {
-            self.receive(e)
+            self.receive(engine, e)
         }
         let rejected = self.host.session_rejection();
         let expired = self.auth["status"] == "authenticated"
@@ -606,6 +1409,43 @@ impl App {
             self.toast = None;
             self.invalidate()
         }
+        if self.refresh.is_some_and(|at| now >= at)
+            && !self.fetching
+            && self.mutation.is_none()
+            && self.modal.is_none()
+        {
+            self.load(true)
+        }
+        if self.auth["status"] == "authenticated" && self.read_at <= now {
+            self.read_at = now + Duration::from_secs(60);
+            self.poll_unread();
+        }
+        if self.screen.route.name != "live" {
+            self.live_chat.disconnect();
+        } else if self.live_chat.poll(
+            &self.host,
+            self.runtime.handle(),
+            &self.screen.route,
+            std::rc::Rc::make_mut(&mut self.screen.page),
+        ) {
+            self.invalidate()
+        }
+        self.poll_input(now);
+        self.poll_media(engine, now);
+        self.page_discussion();
+        self.poll_document();
+        self.dirty || self.rebuild
+    }
+
+    /// Per-frame visual transition and scroll physics tick invoked in `HostApp::on_frame`.
+    pub(crate) fn tick_frame(&mut self, engine: &mut UiEngine, sample: Instant) -> bool {
+        let sample = sample.max(self.last_tick);
+        let dt = sample
+            .saturating_duration_since(self.last_tick)
+            .as_secs_f32()
+            .min(0.1);
+        self.last_tick = sample;
+        self.tick_async(engine, sample);
         if self.scene.tab_line.motion.finish()
             | self.following.transition.finish()
             | self.discussion.tabs.finish()
@@ -617,10 +1457,6 @@ impl App {
             || self.discussion.tabs.active()
             || self.discussion.panel.active()
         {
-            self.dirty = true;
-        }
-        #[cfg(target_os = "android")]
-        if self.overlays.refresh_pause(&mut self.scene.engine) {
             self.dirty = true;
         }
         if let Some(message) = self.scene.glass_notice.take() {
@@ -645,7 +1481,7 @@ impl App {
         } else if self.popup.active() {
             self.dirty = true
         }
-        if self.scene.animate(dt) {
+        if self.scene.animate(engine, dt) {
             self.moved()
         }
         if self.navigation.active() || self.scene.script.animating() || self.scene.clock.active() {
@@ -673,32 +1509,10 @@ impl App {
                 self.dirty = true
             }
         }
-        if self.refresh.is_some_and(|at| now >= at)
-            && !self.fetching
-            && self.mutation.is_none()
-            && self.modal.is_none()
-        {
-            self.load(true)
-        }
-        if self.read_at <= now {
-            self.read_at = now + Duration::from_secs(60);
-            self.poll_unread();
-        }
-        if self.screen.route.name != "live" {
-            self.live_chat.disconnect();
-        } else if self.live_chat.poll(
-            &self.host,
-            self.runtime.handle(),
-            &self.screen.route,
-            std::rc::Rc::make_mut(&mut self.screen.page),
-        ) {
-            self.invalidate()
-        }
-        self.poll_input(now);
-        self.poll_media(now);
-        self.page_discussion();
-        #[cfg(target_os = "android")]
-        self.poll_document();
+        self.dirty
+    }
+
+    pub(crate) fn maybe_autofill(&mut self) {
         if !self.rebuild
             && self.fills < 2
             && self.screen.page.next.is_some()
@@ -715,13 +1529,11 @@ impl App {
             self.fills += 1;
             self.append();
         }
-        self.dirty
     }
 }
 impl Drop for App {
     fn drop(&mut self) {
-        #[cfg(target_os = "android")]
-        self.wake.invalidate();
+        self.wake.detach();
         if let Some(task) = self.request.take() {
             task.abort()
         }

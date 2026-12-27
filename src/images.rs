@@ -88,6 +88,7 @@ pub struct Images {
     // Shared raster handles only. Live from teardown to the next visibility scan.
     remount: HashMap<Source, sk::Image>,
     runtime: Handle,
+    wake: crate::wakeup::WakeupHub,
     client: reqwest::Client,
     decode: Arc<Semaphore>,
     jobs: JoinSet<Result<sk::Image>>,
@@ -113,6 +114,7 @@ impl Images {
         Ok(Self {
             remount: HashMap::new(),
             runtime,
+            wake: crate::wakeup::WakeupHub::new(),
             client,
             decode: Arc::new(Semaphore::new(1)),
             jobs: JoinSet::new(),
@@ -198,7 +200,10 @@ impl Images {
         Ok(())
     }
 
-    #[cfg(any(test, target_os = "android"))]
+    pub(crate) fn set_wakeup(&mut self, wake: crate::wakeup::WakeupHub) {
+        self.wake = wake;
+    }
+
     pub(crate) fn set_pressure(&mut self, pressure: lim_image::ImageCachePressure) -> usize {
         if self.cache.set_pressure(pressure) != 0 {
             self.keys.retain(|_, key| self.cache.peek(key).is_some());
@@ -206,7 +211,20 @@ impl Images {
         self.cache.max_bytes() / MIB
     }
 
-    pub fn retain_for_remount(&mut self, scene: &crate::scene::Scene) {
+    pub(crate) fn evict_gpu_backed(&mut self) -> usize {
+        let evicted = self.cache.evict_gpu_backed();
+        if evicted != 0 {
+            self.keys.retain(|_, key| self.cache.peek(key).is_some());
+        }
+        self.remount.retain(|_, img| !img.is_texture_backed());
+        evicted
+    }
+
+    pub fn retain_for_remount(
+        &mut self,
+        engine: &lim_ui_core::UiEngine,
+        scene: &crate::scene::Scene,
+    ) {
         // A bounds correction may immediately remount an unpainted window.
         // In that case the last painted window is still the correct source.
         if !self.remount.is_empty() {
@@ -221,7 +239,7 @@ impl Images {
                     .preview
                     .as_ref()
                     .and_then(|p| p.original())
-                    .or_else(|| scene.engine.get_slot(item.slot).ok()?.as_ref())
+                    .or_else(|| engine.get_slot(item.slot).ok()?.as_ref())
             {
                 self.remount.insert(source, image.clone());
             }
@@ -312,30 +330,36 @@ impl Images {
             self.client.get(url)
         };
         let decode = self.decode.clone();
+        let wake = self.wake.clone();
         let job = self.jobs.spawn_on(
             async move {
-                let bytes = fetch(
-                    request,
-                    if qr {
-                        MAX_QR_BYTES
-                    } else if source.port == 0 {
-                        MIB
-                    } else {
-                        MAX_COVER_BYTES
-                    },
-                )
-                .await?;
-                // Full-size input rasters can be much larger than the cached result.
-                let permit = decode.acquire_owned().await?;
-                tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    if qr {
-                        decode_qr(&bytes)
-                    } else {
-                        decode_cover(bytes)
-                    }
-                })
-                .await?
+                let res = async {
+                    let bytes = fetch(
+                        request,
+                        if qr {
+                            MAX_QR_BYTES
+                        } else if source.port == 0 {
+                            MIB
+                        } else {
+                            MAX_COVER_BYTES
+                        },
+                    )
+                    .await?;
+                    // Full-size input rasters can be much larger than the cached result.
+                    let permit = decode.acquire_owned().await?;
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        if qr {
+                            decode_qr(&bytes)
+                        } else {
+                            decode_cover(bytes)
+                        }
+                    })
+                    .await?
+                }
+                .await;
+                wake.wake();
+                res
             },
             &self.runtime,
         );
@@ -641,13 +665,14 @@ mod tests {
     #[tokio::test]
     async fn remount_keeps_evicted_original_for_one_scan_only() -> Result<()> {
         let mut images = Images::new(Handle::current())?;
-        let mut scene = crate::scene::Scene::new()?;
+        let mut engine = lim_ui_core::UiEngine::new();
+        let mut scene = crate::scene::Scene::new(&mut engine, lim_ui_core::ViewportId(0))?;
         let url = "http://127.0.0.1:12345/media/00000000000000000000000000000001";
         let source = Source::parse(url, false).unwrap();
         let original = raster(1, 1);
         images.cache = DecodedImageCache::new(4)?;
         images.insert(source, original.clone())?;
-        let slot = scene.engine.create_slot(Some(original.clone()));
+        let slot = engine.create_slot(Some(original.clone()));
         scene.images.push(crate::scene::ImageRef {
             node: scene.root,
             url: url.into(),
@@ -662,9 +687,9 @@ mod tests {
         images.insert(Source { token: 2, ..source }, raster(1, 1))?;
         let evicted = images.keys[&source];
         assert!(images.cache.get(&evicted).is_none());
-        images.retain_for_remount(&scene);
-        scene.clear()?;
-        images.retain_for_remount(&scene);
+        images.retain_for_remount(&engine, &scene);
+        scene.clear(&mut engine)?;
+        images.retain_for_remount(&engine, &scene);
         assert_eq!(
             images.request(url, false).unwrap().unique_id(),
             original.unique_id()
@@ -678,6 +703,7 @@ mod tests {
         }));
         images.finish_remount();
         assert!(images.remount.is_empty());
+        scene.teardown(&mut engine)?;
         Ok(())
     }
 

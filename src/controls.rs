@@ -549,6 +549,7 @@ pub(crate) fn layer(
     let parent = ui.parent;
     let order = ui.scene.order.len();
     ui.parent = ui.scene.add(
+        ui.engine,
         parent,
         Rect::from_wh(ui.w, ui.h),
         VisualSpec {
@@ -1980,6 +1981,7 @@ pub(crate) fn mini(
     if !dormant {
         let bounds = Rect::from_wh(ui.w, ui.h);
         let clip = ui.scene.add(
+            ui.engine,
             parent,
             bounds,
             VisualSpec {
@@ -1990,6 +1992,7 @@ pub(crate) fn mini(
             },
         );
         ui.parent = ui.scene.add(
+            ui.engine,
             clip,
             bounds,
             VisualSpec {

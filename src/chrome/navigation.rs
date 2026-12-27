@@ -173,6 +173,17 @@ impl NavigationBar {
         }
     }
 
+    pub fn teardown(&mut self, engine: &mut UiEngine) -> Result<()> {
+        if let Some(old) = self.mount.take() {
+            let _ = engine.remove_node(old.root);
+        }
+        self.materials.teardown(engine)?;
+        engine.destroy_slot(self.button_matrix)?;
+        engine.destroy_slot(self.face)?;
+        engine.destroy_slot(self.tone)?;
+        Ok(())
+    }
+
     pub fn active(&self) -> bool {
         self.position.active()
             || self.press.active()
@@ -361,11 +372,12 @@ impl NavigationBar {
     fn mount(&mut self, ui: &mut Ui<'_>, key: Key, light: bool) -> Result<()> {
         if let Some(old) = self.mount.take() {
             ui.scene.router.on_nodes_removed(&[old.root]);
-            ui.scene.engine.remove_node(old.root)?;
+            ui.engine.remove_node(old.root)?;
         }
         self.materials.reset();
         let saved = ui.parent;
         let root = ui.scene.add(
+            ui.engine,
             key.parent,
             Rect::from_wh(ui.w, ui.h),
             VisualSpec {
@@ -381,6 +393,7 @@ impl NavigationBar {
                 key.dock.track
             };
             ui.parent = ui.scene.add(
+                ui.engine,
                 root,
                 Rect::from_wh(ui.w, ui.h),
                 VisualSpec {
@@ -416,6 +429,7 @@ impl NavigationBar {
                     .ok_or(lim_ui_core::ResolveError::InvalidSkiaObject("navigation"))
             });
             let node = ui.scene.add(
+                ui.engine,
                 ui.parent,
                 r,
                 VisualSpec {
@@ -437,7 +451,7 @@ impl NavigationBar {
                 .dock
                 .button(i)
                 .with_offset((-key.dock.track.left, -key.dock.track.top));
-            ui.scene.add(track, b, VisualSpec::default())
+            ui.scene.add(ui.engine, track, b, VisualSpec::default())
         });
         ui.parent = saved;
         self.mount = Some(Mount {
@@ -452,7 +466,13 @@ impl NavigationBar {
         Ok(())
     }
 
-    pub fn sample(&mut self, scene: &mut Scene, w: f32, safe: [f32; 4]) -> Result<()> {
+    pub fn sample(
+        &mut self,
+        engine: &mut UiEngine,
+        scene: &mut Scene,
+        w: f32,
+        safe: [f32; 4],
+    ) -> Result<()> {
         let now = crate::motion::now();
         let pos = self
             .position
@@ -466,7 +486,7 @@ impl NavigationBar {
             .step(now, DURATION * 1.5, Curve::Smooth, self.reduced);
         let Some(m) = &self.mount else { return Ok(()) };
         let base = m.key.dock;
-        let e = &mut scene.engine;
+        let e = engine;
         let hidden = Matrix::translate((-32768., 0.));
         if shown <= 0. {
             e.set_slot(scene.bottom_shift, hidden)?;

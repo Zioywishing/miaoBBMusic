@@ -3,10 +3,10 @@
 //! Both image draws are prebound. The visible slot contains either a linearly
 //! sampled original or a 1:1 raster with baked-in edge coverage.
 //! Switching leaves the visual, Taffy geometry and scroll physics intact.
-use crate::scene::{ImageRef, Lane, VP, crop};
+use crate::scene::{ImageRef, Lane, crop};
 use anyhow::Result;
 use lim_ui_core::{
-    BoundsPolicy, DrawOp, ImageSource, NodeShape, Reactive, Slot, UiEngine, VisualSpec,
+    BoundsPolicy, DrawOp, ImageSource, NodeShape, Reactive, Slot, UiEngine, ViewportId, VisualSpec,
 };
 use skia_safe::{self as sk, Rect};
 use std::{
@@ -241,20 +241,24 @@ struct Target {
 }
 
 impl Target {
-    fn for_lane(engine: &mut UiEngine, lane: &Lane, canvas: &sk::Canvas) -> Result<Option<Self>> {
-        let Some(format) = raster_format(canvas) else {
+    fn for_lane(
+        engine: &mut UiEngine,
+        viewport: ViewportId,
+        logical_size: [f32; 2],
+        dpr: f32,
+        lane: &Lane,
+        format: sk::ColorType,
+    ) -> Result<Option<Self>> {
+        if !matches!(format, sk::ColorType::RGBA8888 | sk::ColorType::BGRA8888) {
             return Ok(None);
-        };
-        // Borrow the real viewport metrics. Dropping this prepared frame
-        // leaves the previous presentation's damage baseline intact.
-        let frame = engine.prepare_frame(VP)?;
-        let dpr = frame.dpr();
+        }
         let mut scroll = lane.state.offset();
         let Some(y) = snap(scroll[1], dpr) else {
             return Ok(None);
         };
         scroll[1] = y;
-        let Ok(matrix) = frame.spatial().world_matrix(lane.node) else {
+        let snapshot = engine.spatial_snapshot(viewport)?;
+        let Ok(matrix) = snapshot.world_matrix(lane.node) else {
             return Ok(None);
         };
         if !matrix.is_translate() {
@@ -263,8 +267,7 @@ impl Target {
         let origin = [matrix.translate_x(), matrix.translate_y()];
         let [w, h] = lane.state.viewport_size();
         let mut clip = Rect::from_xywh(origin[0], origin[1], w, h);
-        let view = frame.viewport_size();
-        if !clip.intersect(Rect::from_wh(view.width, view.height)) {
+        if !clip.intersect(Rect::from_wh(logical_size[0], logical_size[1])) {
             return Ok(None);
         }
         Ok(Some(Self {
@@ -300,6 +303,14 @@ pub(crate) struct Cache {
     entries: VecDeque<Rc<Preview>>,
     bytes: usize,
     active: bool,
+}
+
+pub(crate) struct PreviewViewport {
+    pub viewport: ViewportId,
+    pub logical_size: [f32; 2],
+    pub dpr: f32,
+    pub raster_format: Option<sk::ColorType>,
+    pub animating_shell: bool,
 }
 
 impl Cache {
@@ -369,25 +380,53 @@ impl Cache {
         Ok(Some(preview))
     }
 
-    pub fn update(
+    pub fn clear_active(
         &mut self,
         engine: &mut UiEngine,
         images: &mut [ImageRef],
         feed: Option<&Lane>,
-        canvas: &sk::Canvas,
-        animating_shell: bool,
+    ) -> Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        for image in images {
+            if let Some(binding) = &mut image.preview {
+                binding.show(engine, image.slot, None)?;
+            }
+        }
+        if let Some(lane) = feed {
+            engine.set_slot(lane.slot, lane.state.offset())?;
+        }
+        self.active = false;
+        Ok(())
+    }
+
+    pub fn update(
+        &mut self,
+        engine: &mut UiEngine,
+        view: PreviewViewport,
+        images: &mut [ImageRef],
+        feed: Option<&Lane>,
     ) -> Result<()> {
         let Some(lane) = feed else {
             self.active = false;
             return Ok(());
         };
-        let target = if lane.card_feed
+        let target = if let Some(format) = view.raster_format
+            && lane.card_feed
             && !lane.horizontal
             && !lane.state.is_idle()
             && lane.state.max_offset()[1] > 0.
-            && !animating_shell
+            && !view.animating_shell
         {
-            Target::for_lane(engine, lane, canvas)?
+            Target::for_lane(
+                engine,
+                view.viewport,
+                view.logical_size,
+                view.dpr,
+                lane,
+                format,
+            )?
         } else {
             None
         };
@@ -415,18 +454,6 @@ impl Cache {
         self.active = active;
         Ok(())
     }
-}
-
-fn raster_format(canvas: &sk::Canvas) -> Option<sk::ColorType> {
-    if !canvas.local_to_device_as_3x3().is_identity() {
-        return None;
-    }
-    let pixels = canvas.peek_pixels()?;
-    let info = pixels.info();
-    let format = info.color_type();
-    (matches!(format, sk::ColorType::RGBA8888 | sk::ColorType::BGRA8888)
-        && info.color_space().is_none())
-    .then_some(format)
 }
 
 fn snap(y: f32, dpr: f32) -> Option<f32> {
@@ -463,6 +490,8 @@ mod tests {
     const TOP: f32 = 124.25;
     const FORMAT: sk::ColorType = sk::ColorType::RGBA8888;
 
+    const TEST_VP: ViewportId = ViewportId(0);
+
     fn raster() -> sk::Surface {
         let info = sk::ImageInfo::new((540, 585), FORMAT, sk::AlphaType::Premul, None);
         sk::surfaces::raster(&info, None, None).unwrap()
@@ -477,10 +506,12 @@ mod tests {
         original.image_snapshot()
     }
 
-    fn scrolling_scene() -> Result<(Scene, usize)> {
-        let mut scene = Scene::new()?;
+    fn scrolling_scene() -> Result<(UiEngine, Scene, usize)> {
+        let mut engine = UiEngine::new();
+        let mut scene = Scene::new(&mut engine, TEST_VP)?;
         let layout = scene.script.update(
-            &mut scene.engine,
+            &mut engine,
+            TEST_VP,
             scene.root,
             &json!({
                 "w":240, "h":260, "dpr":DPR, "top":0, "bottom":0, "mini":0,
@@ -488,10 +519,11 @@ mod tests {
                 "fullscreen":false, "reduced":false, "loading":false
             }),
         )?;
-        let slots = scene.engine.slot_count();
-        let layer = scene.layer(layout.body, 240., 260.);
-        let slot = scene.engine.create_slot([0f32; 2]);
+        let slots = engine.slot_count();
+        let layer = scene.layer(&mut engine, layout.body, 240., 260.);
+        let slot = engine.create_slot([0f32; 2]);
         let node = scene.add(
+            &mut engine,
             layer,
             Rect::from_xywh(0., 8., 240., 246.),
             VisualSpec {
@@ -515,12 +547,12 @@ mod tests {
 
         let rect = Rect::from_xywh(18.25, TOP - 8., 120., 67.5);
         let (w, h) = (rect.width(), rect.height());
-        let image = scene.engine.create_slot(Some(source()));
+        let image = engine.create_slot(Some(source()));
         let mut visual = image_visual(image, w, h, 8., false, false);
-        let preview = Binding::attach(&mut scene.engine, &mut visual, w, h, 8.);
-        let cover = scene.add(node, rect, visual);
+        let preview = Binding::attach(&mut engine, &mut visual, w, h, 8.);
+        let cover = scene.add(&mut engine, node, rect, visual);
         let action = Action::Go(Route::new("detail", json!({"videoId":"BV1"})));
-        let hit = scene.add(node, rect, VisualSpec::default());
+        let hit = scene.add(&mut engine, node, rect, VisualSpec::default());
         scene.actions.insert(hit, action.clone());
         scene.images.push(ImageRef {
             node: cover,
@@ -539,50 +571,75 @@ mod tests {
                 action,
             }),
         });
-        scene.scroll("page", |l| {
+        scene.scroll(&mut engine, "page", |l| {
             l.begin_drag();
             l.drag_by([0., 13.375], 1. / 60.)?;
             Ok(())
         });
-        Ok((scene, slots))
+        Ok((engine, scene, slots))
+    }
+
+    fn present_test_frame(
+        engine: &mut UiEngine,
+        scene: &mut Scene,
+        surface: &mut sk::Surface,
+        bg: sk::Color,
+        format: Option<sk::ColorType>,
+    ) -> Result<()> {
+        scene.update_previews(engine, [240., 260.], DPR, format)?;
+        let frame = engine.prepare_frame(scene.viewport)?;
+        frame.replay_frame(
+            surface.canvas(),
+            lim_ui_core::ReplayRequest {
+                repaint: lim_ui_core::RepaintRegion::Full,
+                background: lim_ui_core::Background::Clear(bg.into()),
+            },
+        )?;
+        frame.commit_frame();
+        Ok(())
     }
 
     #[test]
     fn fractional_fling_preserves_motion_hit_geometry_and_shared_cover() -> Result<()> {
-        let (mut scene, slots) = scrolling_scene()?;
-        scene.scroll("page", |l| {
+        let (mut engine, mut scene, slots) = scrolling_scene()?;
+        scene.scroll(&mut engine, "page", |l| {
             l.end_drag_with_velocity([0., 312.75])?;
             Ok(())
         });
         let mut expected = scene.lanes["page"].state.clone();
         let scroll = scene.lanes["page"].slot;
         let image = scene.images[0].slot;
-        let original = scene.engine.get_slot(image)?.as_ref().unwrap().unique_id();
+        let original = engine.get_slot(image)?.as_ref().unwrap().unique_id();
         let mut surface = raster();
-        scene.engine.spatial_snapshot(VP)?;
-        let stats = scene.engine.viewport_stats(VP)?;
+        engine.spatial_snapshot(TEST_VP)?;
+        let stats = engine.viewport_stats(TEST_VP)?;
         let mut raster_id = None;
         let mut frames = 0;
         while expected.is_animating() {
             expected.step(1. / 60.)?;
-            assert!(scene.animate(1. / 60.));
-            scene.render(surface.canvas(), sk::Color::WHITE)?;
+            assert!(scene.animate(&mut engine, 1. / 60.));
+            present_test_frame(
+                &mut engine,
+                &mut scene,
+                &mut surface,
+                sk::Color::WHITE,
+                Some(FORMAT),
+            )?;
             let logical = expected.offset()[1];
-            let presented = scene.engine.get_slot(scroll)?[1];
+            let presented = engine.get_slot(scroll)?[1];
             assert_eq!(scene.offsets()["page"], expected.offset());
             assert!((f64::from(presented) - f64::from(logical)).abs() * f64::from(DPR) <= 0.5);
-            let (endpoint, poster, _) = scene.media("BV1").unwrap();
+            let (endpoint, poster, _) = scene.media(&mut engine, "BV1").unwrap();
             assert_eq!(poster.unwrap().unique_id(), original);
-            assert_eq!(scene.engine.get_slot(scroll)?[1], presented);
+            assert_eq!(engine.get_slot(scroll)?[1], presented);
             assert!((endpoint.top - (TOP - logical)).abs() < 0.0001);
-            let hit = scene.hit(50., TOP - presented + 0.001).unwrap();
+            let hit = scene.hit(&mut engine, 50., TOP - presented + 0.001).unwrap();
             assert!((hit.rect.top - (TOP - presented)).abs() < 0.0001);
-            assert!(scene.hit(50., TOP - presented - 0.001).is_none());
+            assert!(scene.hit(&mut engine, 50., TOP - presented - 0.001).is_none());
             let binding = scene.images[0].preview.as_ref().unwrap();
             if expected.is_animating() {
                 assert_eq!(presented, snap(logical, DPR).unwrap());
-                let id = scene
-                    .engine
+                let id = engine
                     .get_slot(binding.raster)?
                     .as_ref()
                     .unwrap()
@@ -592,36 +649,38 @@ mod tests {
             } else {
                 assert_eq!(presented, logical);
                 assert!(binding.original().is_none());
-                assert!(scene.engine.get_slot(binding.raster)?.is_none());
+                assert!(engine.get_slot(binding.raster)?.is_none());
                 assert_eq!(
-                    scene.engine.get_slot(image)?.as_ref().unwrap().unique_id(),
+                    engine.get_slot(image)?.as_ref().unwrap().unique_id(),
                     original
                 );
             }
         }
         assert!(frames > 20);
-        let after = scene.engine.viewport_stats(VP)?;
+        let after = engine.viewport_stats(TEST_VP)?;
         assert_eq!(stats.total_plan_compiles, after.total_plan_compiles);
         assert_eq!(stats.total_layout_passes, after.total_layout_passes);
-        scene.clear()?;
-        assert_eq!(scene.engine.slot_count(), slots);
+        scene.clear(&mut engine)?;
+        assert_eq!(engine.slot_count(), slots);
+        scene.teardown(&mut engine)?;
         Ok(())
     }
 
     #[test]
     fn recording_and_ineligible_lanes_always_use_the_original() -> Result<()> {
-        let (mut scene, slots) = scrolling_scene()?;
+        let (mut engine, mut scene, slots) = scrolling_scene()?;
         let scroll = scene.lanes["page"].slot;
         let logical = scene.offsets()["page"];
         let mut surface = raster();
         let bg = sk::Color::WHITE;
-        scene.render(surface.canvas(), bg)?;
-        assert_ne!(*scene.engine.get_slot(scroll)?, logical);
+        present_test_frame(&mut engine, &mut scene, &mut surface, bg, Some(FORMAT))?;
+        assert_ne!(*engine.get_slot(scroll)?, logical);
 
+        // Offscreen capture uses original full-resolution sources and aborts without commit.
         let mut recorder = sk::PictureRecorder::new();
         let c = recorder.begin_recording(Rect::from_wh(540., 585.), false);
-        scene.render(c, bg)?;
-        assert_eq!(*scene.engine.get_slot(scroll)?, logical);
+        scene.capture_page_offscreen(&mut engine, c, bg)?;
+        assert_eq!(*engine.get_slot(scroll)?, logical);
         assert!(
             scene.images[0]
                 .preview
@@ -635,43 +694,44 @@ mod tests {
         let captured = surface.peek_pixels().unwrap().bytes().unwrap().to_vec();
         let mut other = raster();
         scene.lanes.get_mut("page").unwrap().card_feed = false;
-        scene.render(other.canvas(), bg)?;
-        assert_eq!(*scene.engine.get_slot(scroll)?, logical);
+        present_test_frame(&mut engine, &mut scene, &mut other, bg, Some(FORMAT))?;
+        assert_eq!(*engine.get_slot(scroll)?, logical);
         assert!(captured == other.peek_pixels().unwrap().bytes().unwrap());
 
         scene.lanes.get_mut("page").unwrap().card_feed = true;
-        scene.render(surface.canvas(), bg)?;
-        assert_ne!(*scene.engine.get_slot(scroll)?, logical);
-        surface.canvas().scale((0.75, 0.75));
-        scene.render(surface.canvas(), bg)?;
-        assert_eq!(*scene.engine.get_slot(scroll)?, logical);
-        scene.render(other.canvas(), bg)?;
-        scene.clear()?;
-        assert_eq!(scene.engine.slot_count(), slots);
+        present_test_frame(&mut engine, &mut scene, &mut surface, bg, Some(FORMAT))?;
+        assert_ne!(*engine.get_slot(scroll)?, logical);
+        // GPU / None format restores exact logical offset and full originals.
+        present_test_frame(&mut engine, &mut scene, &mut surface, bg, None)?;
+        assert_eq!(*engine.get_slot(scroll)?, logical);
+        scene.clear(&mut engine)?;
+        assert_eq!(engine.slot_count(), slots);
+        scene.teardown(&mut engine)?;
         Ok(())
     }
 
     #[test]
     fn pending_images_and_shell_transitions_skip_snapping() -> Result<()> {
-        let (mut scene, _) = scrolling_scene()?;
+        let (mut engine, mut scene, _) = scrolling_scene()?;
         let scroll = scene.lanes["page"].slot;
         let logical = scene.offsets()["page"];
         let slot = scene.images[0].slot;
         let mut surface = raster();
         let bg = sk::Color::WHITE;
         scene.images[0].bound = false;
-        scene.engine.set_slot(slot, None)?;
-        scene.render(surface.canvas(), bg)?;
-        assert_eq!(*scene.engine.get_slot(scroll)?, logical);
+        engine.set_slot(slot, None)?;
+        present_test_frame(&mut engine, &mut scene, &mut surface, bg, Some(FORMAT))?;
+        assert_eq!(*engine.get_slot(scroll)?, logical);
 
         let original = source();
         scene.images[0].bound = true;
-        scene.engine.set_slot(slot, Some(original.clone()))?;
-        scene.render(surface.canvas(), bg)?;
-        assert_ne!(*scene.engine.get_slot(scroll)?, logical);
-        let endpoint = scene.media("BV1").unwrap().0;
+        engine.set_slot(slot, Some(original.clone()))?;
+        present_test_frame(&mut engine, &mut scene, &mut surface, bg, Some(FORMAT))?;
+        assert_ne!(*engine.get_slot(scroll)?, logical);
+        let endpoint = scene.media(&mut engine, "BV1").unwrap().0;
         scene.script.update(
-            &mut scene.engine,
+            &mut engine,
+            TEST_VP,
             scene.root,
             &json!({
                 "w":240, "h":260, "dpr":DPR, "top":0, "bottom":0, "mini":0,
@@ -682,13 +742,14 @@ mod tests {
             }),
         )?;
         assert!(scene.script.animating());
-        scene.render(surface.canvas(), bg)?;
-        assert_eq!(*scene.engine.get_slot(scroll)?, logical);
+        present_test_frame(&mut engine, &mut scene, &mut surface, bg, Some(FORMAT))?;
+        assert_eq!(*engine.get_slot(scroll)?, logical);
         assert_eq!(
-            scene.engine.get_slot(slot)?.as_ref().unwrap().unique_id(),
+            engine.get_slot(slot)?.as_ref().unwrap().unique_id(),
             original.unique_id()
         );
-        assert_eq!(scene.media("BV1").unwrap().0, endpoint);
+        assert_eq!(scene.media(&mut engine, "BV1").unwrap().0, endpoint);
+        scene.teardown(&mut engine)?;
         Ok(())
     }
 

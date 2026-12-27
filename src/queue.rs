@@ -48,6 +48,7 @@ struct Countdown {
 pub struct Queue {
     host: Host,
     runtime: Handle,
+    wake: crate::wakeup::WakeupHub,
     store: Store,
     list: List,
     context: Context,
@@ -75,11 +76,21 @@ pub struct Queue {
 }
 
 impl Queue {
+    #[cfg(test)]
     pub fn new(host: Host, runtime: Handle) -> Self {
+        Self::with_wakeup(host, runtime, crate::wakeup::WakeupHub::new())
+    }
+
+    pub(crate) fn with_wakeup(
+        host: Host,
+        runtime: Handle,
+        wake: crate::wakeup::WakeupHub,
+    ) -> Self {
         Self {
-            store: Store::new(host.clone(), &runtime),
+            store: Store::new(host.clone(), &runtime, wake.clone()),
             host,
             runtime,
+            wake,
             list: List::default(),
             context: Context::default(),
             settings: Settings::default(),
@@ -352,6 +363,7 @@ impl Queue {
         let host = self.host.clone();
         let video_id = target.video_id.clone();
         let payload = json!({"videoId":video_id});
+        let wake = self.wake.clone();
         let (send, result) = oneshot::channel();
         let task = self.runtime.spawn(async move {
             let request = call(&host, "video.getDetail", payload);
@@ -359,6 +371,7 @@ impl Queue {
                 .await
                 .unwrap_or_else(|_| Err("获取视频详情超时".into()));
             let _ = send.send(detail);
+            wake.wake();
         });
         self.lookup = Some(Lookup {
             video_id,
@@ -472,6 +485,19 @@ impl Queue {
             "coverResourceId":current.cover_id, "authorName":current.author_name, "authorId":current.author_id,
             "durationMs":duration, "positionMs":position
         })));
+    }
+
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        let mut next = None;
+        if self.ready && self.updates.is_empty() {
+            next = self.save_at;
+        }
+        if let Some(countdown) = &self.countdown {
+            let step = 3u64.saturating_sub(countdown.seconds) + 1;
+            let tick = countdown.started + Duration::from_secs(step.min(3));
+            next = Some(next.map_or(tick, |cur| cur.min(tick)));
+        }
+        next
     }
 
     pub fn poll(&mut self) -> bool {

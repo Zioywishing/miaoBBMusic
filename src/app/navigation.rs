@@ -302,7 +302,7 @@ impl App {
                 .abort_handle(),
         );
     }
-    pub(super) fn receive(&mut self, event: Event) {
+    pub(super) fn receive(&mut self, engine: &mut UiEngine, event: Event) {
         match event {
             Event::Loaded(id, result, append) if id == self.generation => {
                 let initial = self.loading;
@@ -314,7 +314,7 @@ impl App {
                         let name = self.screen.route.name;
                         self.refresh = page
                             .refresh_ms
-                            .map(|ms| Instant::now() + Duration::from_millis(ms.max(250)));
+                            .map(|ms| crate::motion::now() + Duration::from_millis(ms.max(250)));
                         if append {
                             append_page(self.screen.edit(), page);
                         } else {
@@ -330,7 +330,7 @@ impl App {
                                 }
                                 self.reset_account_views();
                                 self.auth = page.extra["auth"].clone();
-                                self.navigate(Route::root("search"), true);
+                                self.navigate(engine, Route::root("search"), true);
                                 return;
                             }
                             if name == "search"
@@ -341,7 +341,7 @@ impl App {
                                     ..
                                 }) = page.blocks.iter().find(|b| matches!(b, Block::Row { .. }))
                             {
-                                self.navigate(r.clone(), false);
+                                self.navigate(engine, r.clone(), false);
                                 return;
                             }
                             self.screen.page = page.into();
@@ -355,7 +355,7 @@ impl App {
                                 {
                                     let a = card.action.clone();
                                     if !self.media.same(&a) {
-                                        self.start_media(a);
+                                        self.start_media(engine, a);
                                     } else if self.screen.route.params["startMs"].as_u64().is_some()
                                         && let Action::Play { start_ms, .. } = a
                                     {
@@ -373,7 +373,7 @@ impl App {
                                 && self.screen.route.params["roomId"].as_u64().is_some()
                                 && let Some(Block::Hero(card)) = self.screen.page.blocks.first()
                             {
-                                self.start_media(card.action.clone())
+                                self.start_media(engine, card.action.clone())
                             }
                         }
                     }
@@ -401,7 +401,10 @@ impl App {
                 if id == self.generation && self.discussion.sending {
                     self.discussion.receipt = Some(comment);
                 }
-                self.receive(Event::Mutated(id, "comments.post", Ok("评论已发送".into())));
+                self.receive(
+                    engine,
+                    Event::Mutated(id, "comments.post", Ok("评论已发送".into())),
+                );
             }
             Event::Extra(id, serial, result)
                 if id == self.generation && serial == self.discussion.supplement =>
@@ -421,7 +424,7 @@ impl App {
             Event::Scenes(id, job, key, result)
                 if id == self.generation && job == self.media.scene_job =>
             {
-                self.receive_scene(key, result);
+                self.receive_scene(engine, key, result);
             }
             Event::LaterButton(id, menu_id, auth, index, button)
                 if id == self.generation && menu_id == self.menu_id && auth == self.auth =>
@@ -538,9 +541,11 @@ impl App {
             Event::Mutated(id, method, result) => {
                 let prev = self.mutation.take();
                 self.invalidate();
-                #[cfg(target_os = "android")]
-                if self
-                    .processed_document(method, result.as_ref().map(|_| ()).map_err(Clone::clone))
+                if self.platform.uses_native_document_picker()
+                    && self.processed_document(
+                        method,
+                        result.as_ref().map(|_| ()).map_err(Clone::clone),
+                    )
                 {
                     return;
                 }
@@ -628,10 +633,10 @@ impl App {
                                 self.stack.clear();
                                 self.auth = Value::Null;
                                 self.reset_account_views();
-                                self.navigate(Route::root("login"), true)
+                                self.navigate(engine, Route::root("login"), true)
                             }
                             "favorite.applySelection" => {
-                                if !self.back() {
+                                if !self.back(engine) {
                                     self.load(true)
                                 }
                             }
@@ -679,7 +684,7 @@ impl App {
     /// One gate for push, replace and pop. A filter change within a page and a
     /// second navigation during a flight must not record either partly drawn tree.
     fn begin_change(&mut self, next: &Route) -> bool {
-        let now = Instant::now();
+        let now = crate::motion::now();
         let changed = changes_page(&self.screen.route, next);
         self.following.transition.stop();
         if self.screen.route.params["videoId"] != next.params["videoId"]
@@ -713,14 +718,14 @@ impl App {
         }
         animate
     }
-    pub fn navigate(&mut self, mut route: Route, replace: bool) {
+    pub fn navigate(&mut self, engine: &mut UiEngine, mut route: Route, replace: bool) {
         // Recognize a Home tab re-tap even during loading or after a refresh
         // has added pagination parameters to the current route.
         let home_tab = self.screen.route.name == "home" && route == Route::root("home");
         if route.name == "following" && route.params["feedType"].is_null() {
             route.params["feedType"] = json!("video");
         }
-        if replace && self.switch_following(&route) {
+        if replace && self.switch_following(engine, &route) {
             return;
         }
         if route.name == "live"
@@ -742,11 +747,11 @@ impl App {
                 if let Some(params) = r.params.as_object_mut() {
                     params.remove("startMs");
                 }
-                self.navigate(r, false);
+                self.navigate(engine, r, false);
                 return;
             }
             if self.queue.dormant_item().is_some() {
-                self.media_action("queue.current", Value::Null);
+                self.media_action(engine, "queue.current", Value::Null);
                 return;
             }
         }
@@ -758,7 +763,7 @@ impl App {
                     && self.screen.matches_feed(&route, &self.settings)))
             && matches!(route.name, "home" | "following" | "search")
         {
-            if self.scene.scroll("page", |s| {
+            if self.scene.scroll(engine, "page", |s| {
                 s.jump_to([0., 0.])?;
                 Ok(())
             }) {
@@ -770,7 +775,7 @@ impl App {
             }
             return;
         }
-        let _ = self.scene.feedback(None, 1.);
+        let _ = self.scene.feedback(engine, None, 1.);
         let changes_view = self.begin_change(&route);
         self.return_page = None;
         let mut new = Screen::new(route);
@@ -794,7 +799,8 @@ impl App {
         }
         if new.route.name == "detail" {
             let id = s(&new.route.params["videoId"]);
-            if let Some((rect, img, card)) = self.scene.visible_media(id, self.page_viewport()) {
+            let viewport = self.page_viewport();
+            if let Some((rect, img, card)) = self.scene.visible_media(engine, id, viewport) {
                 let mut hero = card;
                 hero.action = Action::Play {
                     video_id: id.into(),
@@ -845,7 +851,7 @@ impl App {
             && chrome::primary(&self.screen.route);
         if (changes_view || opening_search) && !crate::social_ui::is_drawer(&new.route) {
             let ready = self.prepared_page.as_mut().and_then(|(_, pic)| pic.take());
-            self.freeze_page();
+            self.freeze_page(engine);
             if opening_search {
                 self.search_background = ready
                     .map(|pic| (pic, true))
@@ -860,14 +866,14 @@ impl App {
         }
         self.screen.offsets = self.scene.offsets();
         let old = std::mem::replace(&mut self.screen, new);
-        self.previous = changes_view.then(|| (old.route.clone(), Instant::now()));
+        self.previous = changes_view.then(|| (old.route.clone(), crate::motion::now()));
         if !replace {
             self.stack.push(old);
             if self.stack.len() > 32 {
                 self.stack.remove(0);
             }
         }
-        self.reset_input();
+        self.reset_input(engine);
         if self.screen.route.name == "search" && s(&self.screen.route.params["query"]).is_empty() {
             self.focus_search();
         }
@@ -880,9 +886,9 @@ impl App {
             self.invalidate();
         }
     }
-    pub(super) fn back(&mut self) -> bool {
-        if matches!(&self.modal,Some(Modal::Drawer(t)) if t=="extension") {
-            self.media_action("player.more", json!("plugins"));
+    pub(super) fn back(&mut self, engine: &mut UiEngine) -> bool {
+        if matches!(&self.modal, Some(Modal::Drawer(t)) if t == "extension") {
+            self.media_action(engine, "player.more", json!("plugins"));
             return true;
         }
         if self.modal.is_some() {
@@ -923,7 +929,8 @@ impl App {
             && !id.is_empty()
             && matches!(self.screen.route.name, "detail" | "player")
         {
-            let hero = self.scene.visible_media(&id, self.page_viewport());
+            let viewport = self.page_viewport();
+            let hero = self.scene.visible_media(engine, &id, viewport);
             let poster = hero
                 .as_ref()
                 .and_then(|x| x.1.clone())
@@ -941,9 +948,9 @@ impl App {
         let closing_dialog = changes_view && crate::social_ui::is_drawer(&self.screen.route);
         if changes_view {
             if !closing_dialog {
-                self.freeze_page();
+                self.freeze_page(engine);
             }
-            self.previous = Some((self.screen.route.clone(), Instant::now()));
+            self.previous = Some((self.screen.route.clone(), crate::motion::now()));
         }
         if stop {
             self.stop_media()
@@ -960,12 +967,12 @@ impl App {
             self.leaving_dialog = Some(old);
         }
         self.offsets = Some(self.screen.offsets.clone());
-        self.reset_input();
+        self.reset_input(engine);
         self.invalidate();
         if self.screen.stale {
             self.load(!self.screen.page.blocks.is_empty())
         } else {
-            self.refresh = self.screen.page.refresh_ms.map(|_| Instant::now());
+            self.refresh = self.screen.page.refresh_ms.map(|_| crate::motion::now());
             if self.screen.route.name == "detail" && self.screen.page.extra["supplemented"] != true
             {
                 self.supplement()
@@ -1061,7 +1068,7 @@ impl App {
             let _ = send.send(Event::Mutated(id, key, res));
         });
     }
-    pub fn dispatch(&mut self, action: Action) {
+    pub fn dispatch(&mut self, engine: &mut UiEngine, action: Action) {
         if matches!(self.modal, Some(Modal::Menu(..)))
             && !matches!(action, Action::None | Action::Run("ui.dismiss", _))
         {
@@ -1075,10 +1082,10 @@ impl App {
             self.invalidate()
         }
         match action {
-            Action::Go(r) => self.navigate(r, false),
-            Action::Replace(r) => self.navigate(r, true),
+            Action::Go(r) => self.navigate(engine, r, false),
+            Action::Replace(r) => self.navigate(engine, r, true),
             Action::Back => {
-                self.back();
+                self.back(engine);
             }
             Action::Refresh => self.refresh_page(),
             Action::Menu(mut items) => {
@@ -1102,7 +1109,7 @@ impl App {
                     }
                 }
                 self.focus = None;
-                self.scene.scroll("action.menu", |s| {
+                self.scene.scroll(engine, "action.menu", |s| {
                     s.jump_to([0., 0.])?;
                     Ok(())
                 });
@@ -1114,8 +1121,8 @@ impl App {
                 initial,
                 submit,
             } => {
-                #[cfg(target_os = "android")]
-                if self.pick_document(&submit) {
+                if self.platform.uses_native_document_picker() && self.pick_document(engine, &submit)
+                {
                     self.return_to_drawer();
                     return;
                 }
@@ -1124,10 +1131,10 @@ impl App {
                 self.editor = Editor::input(initial);
                 self.open_prompt(Modal::Input(label, *submit))
             }
-            a @ Action::Play { .. } | a @ Action::Live { .. } => self.start_media(a),
+            a @ Action::Play { .. } | a @ Action::Live { .. } => self.start_media(engine, a),
             Action::Run(key, v) => match key {
-                _ if key.starts_with("watch.") => self.watch_action(key, v),
-                _ if key.starts_with("extension.") => self.extension_action(key, v),
+                _ if key.starts_with("watch.") => self.watch_action(engine, key, v),
+                _ if key.starts_with("extension.") => self.extension_action(engine, key, v),
                 _ if key.starts_with("audioScenes.") => self.audio_scene(key, v),
                 "player.downloadBatch" => self.mutate(key, v),
                 "ui.loginHint" => self.offer(
@@ -1142,28 +1149,28 @@ impl App {
                     {
                         self.refresh_page()
                     } else {
-                        self.navigate(Route::new("messages", json!({"tab":"system"})), false)
+                        self.navigate(engine, Route::new("messages", json!({"tab":"system"})), false)
                     }
                 }
                 "ui.notice" => {
                     if let Some(n) = self.notice.take() {
                         self.invalidate();
-                        if Instant::now() < n.expires {
-                            self.dispatch(n.action)
+                        if crate::motion::now() < n.expires {
+                            self.dispatch(engine, n.action)
                         }
                     }
                 }
                 "ui.dismiss" => self.dismiss(),
-                "ui.submit" => self.submit(),
+                "ui.submit" => self.submit(engine),
                 "ui.focus" => self.focus_search(),
                 "ui.cancelSearch" => {
                     self.blur();
-                    if !self.back() {
-                        self.navigate(Route::root("home"), true);
+                    if !self.back(engine) {
+                        self.navigate(engine, Route::root("home"), true);
                     }
                 }
                 "ui.clear" => {
-                    self.navigate(Route::root("search"), true);
+                    self.navigate(engine, Route::root("search"), true);
                     self.focus_search()
                 }
                 "ui.append" => {
@@ -1204,17 +1211,7 @@ impl App {
                     let comments = v.get("commentSort").is_some()
                         || v.get("commentOffset").is_some()
                         || v.get("commentNext").is_some();
-                    #[cfg(target_os = "android")]
-                    let display =
-                        v.get("aspectRatio").is_some() || v.get("mirrorHorizontal").is_some();
                     merge(&mut self.screen.route.params, v);
-                    #[cfg(target_os = "android")]
-                    if display {
-                        self.player.display(
-                            s(&self.screen.route.params["aspectRatio"]),
-                            self.screen.route.params["mirrorHorizontal"] == true,
-                        )
-                    }
                     self.invalidate();
                     if comments {
                         self.supplement()
@@ -1222,9 +1219,9 @@ impl App {
                 }
                 "ui.copy" | "ui.openUrl" => {
                     let result = if key == "ui.copy" {
-                        copy(s(&v["text"]))
+                        self.copy_text(s(&v["text"]))
                     } else {
-                        open(s(&v["url"]))
+                        self.platform.open_external_url(s(&v["url"]))
                     };
                     self.notify(match result {
                         Ok(()) => {
@@ -1240,7 +1237,7 @@ impl App {
                 "ui.tile" => {
                     let mut item = v;
                     item["auth"] = self.auth.clone();
-                    self.dispatch(Action::Menu(crate::tile_menu::buttons(&item, None)));
+                    self.dispatch(engine, Action::Menu(crate::tile_menu::buttons(&item, None)));
                     let (tx, host, id, menu_id) = (
                         self.tx.clone(),
                         self.host.clone(),
@@ -1259,55 +1256,25 @@ impl App {
                     || key.starts_with("queue.")
                     || key.starts_with("ui.") =>
                 {
-                    self.media_action(key, v)
+                    self.media_action(engine, key, v)
                 }
                 _ => self.mutate(key, v),
             },
             Action::None => {}
         }
     }
-}
-#[cfg(target_os = "android")]
-fn copy(text: &str) -> crate::model::Result<()> {
-    crate::android::copy_text(text)
-}
-#[cfg(target_os = "android")]
-fn open(url: &str) -> crate::model::Result<()> {
-    crate::android::open_url(url)
-}
-#[cfg(not(target_os = "android"))]
-fn copy(text: &str) -> crate::model::Result<()> {
-    thread_local! {static CLIP:std::cell::RefCell<Option<arboard::Clipboard>>=const{std::cell::RefCell::new(None)};}
-    CLIP.with(|c| {
-        let mut clip = c.borrow_mut();
-        if clip.is_none() {
-            *clip = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?)
+
+    pub(super) fn copy_text(&mut self, text: &str) -> crate::model::Result<()> {
+        if self.platform.platform_id() == "android" {
+            self.platform
+                .push_command(crate::platform::PlatformCommand::CopyText(text.to_owned()));
+            let _ = self.platform.clipboard().write_text(text);
+            Ok(())
+        } else {
+            self.platform
+                .clipboard()
+                .write_text(text)
+                .map_err(|e| e.to_string())
         }
-        clip.as_mut()
-            .unwrap()
-            .set_text(text)
-            .map_err(|e| e.to_string())
-    })
-}
-#[cfg(not(target_os = "android"))]
-fn open(url: &str) -> crate::model::Result<()> {
-    let url = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
-    let host = url.host_str().unwrap_or_default();
-    if url.scheme() != "https"
-        || !(matches!(host, "bilibili.com" | "b23.tv" | "www.b23.tv")
-            || host.ends_with(".bilibili.com"))
-        || url.port().is_some()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return Err("仅支持 B 站 HTTPS 链接".into());
     }
-    let mut child = std::process::Command::new("xdg-open")
-        .arg(url.as_str())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
 }

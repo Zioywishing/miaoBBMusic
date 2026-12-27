@@ -451,8 +451,31 @@ pub(crate) fn body_transform(from: Rect, current: Rect, to: Rect, t: f32) -> ski
 
 // Retain a softened backdrop. The quality preset keeps the original device pixels.
 // This avoids filtering a live video grid on every keystroke or animation frame.
-pub(crate) fn soften(
-    canvas: &skia_safe::Canvas,
+fn offscreen_surface(
+    direct_context: &mut Option<&mut skia_safe::gpu::DirectContext>,
+    dim: (i32, i32),
+) -> Option<skia_safe::Surface> {
+    use skia_safe as sk;
+    let info = sk::ImageInfo::new_n32_premul(dim, None);
+    if let Some(ctx) = direct_context.as_deref_mut()
+        && let Some(surface) = sk::gpu::surfaces::render_target(
+            ctx,
+            sk::gpu::Budgeted::Yes,
+            &info,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    {
+        return Some(surface);
+    }
+    sk::surfaces::raster_n32_premul(dim)
+}
+
+pub(crate) fn soften_with_context(
+    mut direct_context: Option<&mut skia_safe::gpu::DirectContext>,
     source: &skia_safe::Picture,
     w: f32,
     h: f32,
@@ -467,20 +490,56 @@ pub(crate) fn soften(
         paint.set_alpha(50);
         dest.draw_picture(source, None, Some(&paint));
     } else {
-        let dim = ((w * scale).ceil() as i32, (h * scale).ceil() as i32);
-        let info = sk::ImageInfo::new_n32_premul(dim, None);
-        let mut small = canvas
-            .new_surface(&info, None)
-            .or_else(|| sk::surfaces::raster_n32_premul(dim))?;
+        let dim = (
+            (w * scale).ceil().max(1.) as i32,
+            (h * scale).ceil().max(1.) as i32,
+        );
+        let mut small = offscreen_surface(&mut direct_context, dim)?;
         let c = small.canvas();
         c.clear(Color::TRANSPARENT);
         c.scale((scale, scale));
         c.draw_picture(source, None, None);
-        return soften_image(canvas, small.image_snapshot(), scale);
+        return soften_image_with_context(direct_context, small.image_snapshot(), scale);
     }
     recorder.finish_recording_as_picture(None)
 }
 
+pub(crate) fn soften_image_with_context(
+    mut direct_context: Option<&mut skia_safe::gpu::DirectContext>,
+    source: skia_safe::Image,
+    scale: f32,
+) -> Option<skia_safe::Picture> {
+    use skia_safe as sk;
+    let dim = (source.width(), source.height());
+    let mut filtered = offscreen_surface(&mut direct_context, dim)?;
+    let f = filtered.canvas();
+    f.clear(Color::TRANSPARENT);
+    let mut paint = Paint::default();
+    paint.set_image_filter(sk::image_filters::blur(
+        (11. * scale, 11. * scale),
+        TileMode::Clamp,
+        None,
+        None,
+    )?);
+    f.draw_image(source, (0., 0.), Some(&paint));
+    let mut recorder = sk::PictureRecorder::new();
+    let dest = recorder.begin_recording(
+        Rect::from_wh(dim.0 as f32 / scale, dim.1 as f32 / scale),
+        false,
+    );
+    dest.scale((1. / scale, 1. / scale));
+    let mut overlay = Paint::default();
+    overlay.set_alpha(102);
+    dest.draw_image_with_sampling_options(
+        filtered.image_snapshot(),
+        (0., 0.),
+        sk::SamplingOptions::new(sk::FilterMode::Linear, sk::MipmapMode::None),
+        Some(&overlay),
+    );
+    recorder.finish_recording_as_picture(None)
+}
+
+#[cfg(target_os = "android")]
 pub(crate) fn soften_image(
     canvas: &skia_safe::Canvas,
     source: skia_safe::Image,

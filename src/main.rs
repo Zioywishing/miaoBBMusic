@@ -8,16 +8,24 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(not(target_os = "android"))]
 mod cli {
-    use anyhow::{Context, Result, bail, ensure};
-    use miaobili_lim::{app::App, desktop, model::Route};
+    use anyhow::{Context, Result, anyhow, bail, ensure};
+    use lim_host::{
+        GpuImportContext, HeadlessHost, HostDriver, PlatformSettings, ViewMetrics,
+    };
+    use lim_ui_core::ViewportId;
+    #[cfg(not(all(target_os = "macos", feature = "macos-metal")))]
+    use miaobili_lim::desktop;
+    use miaobili_lim::{
+        LaunchOptions, MiaoBiliHostApp, model::Route, platform::HeadlessPlatform,
+    };
     use serde_json::{Value, json};
-    use skia_safe::{EncodedImageFormat, surfaces};
+    use skia_safe::{AlphaType, ColorType, Data, EncodedImageFormat, ImageInfo, images};
     use std::{
         env,
         ffi::OsString,
         fs,
         path::{Path, PathBuf},
-        thread,
+        sync::{Arc, Condvar, Mutex},
         time::{Duration, Instant},
     };
 
@@ -129,32 +137,91 @@ mod cli {
         }))
     }
 
-    fn screenshot(app: &mut App, path: &Path, size: (i32, i32), wait: Duration) -> Result<()> {
+    fn screenshot(
+        mut launch: LaunchOptions,
+        path: &Path,
+        size: (i32, i32),
+        wait: Duration,
+    ) -> Result<()> {
         const TIMEOUT: Duration = Duration::from_secs(5);
         const GRACE: Duration = Duration::from_millis(80);
 
-        let mut surface = surfaces::raster(
-            &skia_safe::ImageInfo::new_n32_premul(size, None),
-            None,
-            Some(&miaobili_lim::surface_props()),
-        )
-        .context("Could not allocate Skia raster")?;
-        app.resize(size.0 as f32, size.1 as f32, 1.0);
-        let canvas = surface.canvas();
+        let viewport = ViewportId(0);
+        let physical = [u32::try_from(size.0)?, u32::try_from(size.1)?];
+        let metrics = ViewMetrics::new(physical, 1.0);
+        launch.raster_color_type = Some(ColorType::RGBA8888);
+        launch.renderer_is_gpu = false;
+
+        let platform = Box::new(HeadlessPlatform::new(&launch.data_dir));
+        let mut host = HeadlessHost::new(viewport, metrics, 2)
+            .map_err(|err| anyhow!("create HeadlessHost: {err}"))?;
+        let mut driver = HostDriver::new(viewport, MiaoBiliHostApp::new(launch, platform));
+
+        let wake_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let wake_clone = Arc::clone(&wake_signal);
+        let on_wakeup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let (lock, cvar) = &*wake_clone;
+            if let Ok(mut woken) = lock.lock() {
+                *woken = true;
+                cvar.notify_one();
+            }
+        });
+
+        driver
+            .attach_view_with_wakeup(
+                host.view_token(),
+                metrics,
+                &PlatformSettings::default(),
+                Some(on_wakeup),
+            )
+            .map_err(|err| anyhow!("attach headless view: {err}"))?;
+
         let start = Instant::now();
-        // The first layout schedules the visible images even when tick reports no changes.
-        app.draw(canvas)?;
+        let draw_once = |driver: &mut HostDriver<MiaoBiliHostApp>,
+                         host: &mut HeadlessHost,
+                         now_ns: u64|
+         -> Result<()> {
+            driver
+                .step_frame_at(now_ns)
+                .map_err(|err| anyhow!("headless step_frame: {err}"))?;
+            let mut gpu = GpuImportContext::raster(host.pump().gpu_generation());
+            driver
+                .run_gpu_import(&mut gpu)
+                .map_err(|err| anyhow!("headless gpu import: {err}"))?;
+            let bg = driver.background();
+            host.draw_frame(driver.engine_mut(), bg)
+                .map_err(|err| anyhow!("headless draw_frame: {err}"))?;
+            Ok(())
+        };
+
+        // First layout schedules visible images even before async completions arrive.
+        draw_once(&mut driver, &mut host, 0)?;
+
         let mut ready_at = TIMEOUT;
         let mut capture_at = None;
         loop {
-            if app.tick() {
-                app.draw(canvas)?;
-            }
             let elapsed = start.elapsed();
-            // Restart the grace period when another image or transition starts.
-            // Once ready, keep pumping frames for the requested extra delay.
+            let now_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+            let mut hint = driver.schedule_hint();
+            let mut needs_draw = hint.continuous_redraw || hint.has_ready_work;
+            if hint.has_due_async_work(now_ns) {
+                if driver
+                    .step_async_at(now_ns)
+                    .map_err(|err| anyhow!("headless step_async: {err}"))?
+                {
+                    needs_draw = true;
+                }
+                hint = driver.schedule_hint();
+                needs_draw |= hint.continuous_redraw || hint.has_ready_work;
+            }
+            if needs_draw {
+                draw_once(&mut driver, &mut host, now_ns)?;
+                hint = driver.schedule_hint();
+            }
+
+            let elapsed = start.elapsed();
             if capture_at.is_none() {
-                ready_at = if app.settled() {
+                ready_at = if driver.app().is_settled() {
                     ready_at.min(elapsed + GRACE)
                 } else {
                     TIMEOUT
@@ -167,18 +234,53 @@ mod cli {
             if remaining.is_zero() {
                 break;
             }
-            thread::sleep(remaining.min(Duration::from_millis(16)));
+
+            let now_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+            let sleep_for = if hint.continuous_redraw {
+                remaining.min(Duration::from_millis(16))
+            } else if hint.has_ready_work {
+                Duration::ZERO
+            } else if let Some(deadline_ns) = hint.next_deadline_ns {
+                remaining.min(Duration::from_nanos(deadline_ns.saturating_sub(now_ns)))
+            } else {
+                // Zero polling: sleep on Condvar until WakeupHub signals or grace/wait expires.
+                remaining
+            };
+
+            if !sleep_for.is_zero() {
+                let (lock, cvar) = &*wake_signal;
+                if let Ok(mut woken) = lock.lock() {
+                    if !*woken {
+                        let (mut guard, _) = cvar
+                            .wait_timeout(woken, sleep_for)
+                            .unwrap_or_else(|e| e.into_inner());
+                        *guard = false;
+                    } else {
+                        *woken = false;
+                    }
+                }
+            }
         }
 
-        let png = surface
-            .peek_pixels()
-            .context("Could not read the Skia raster")?
-            .encode(EncodedImageFormat::PNG, None)
+        let rgba = host
+            .read_presented_rgba()
+            .map_err(|err| anyhow!("read headless RGBA pixels: {err}"))?;
+        let info = ImageInfo::new(size, ColorType::RGBA8888, AlphaType::Premul, None);
+        let row_bytes = usize::try_from(size.0)? * 4;
+        let image = images::raster_from_data(&info, Data::new_copy(&rgba), row_bytes)
+            .context("wrap headless RGBA pixels as Skia image")?;
+        let png = image
+            .encode(None, EncodedImageFormat::PNG, None)
             .context("Could not encode the screenshot as PNG")?;
-        if let Some(parent) = path.parent() {
+        driver.on_close_requested();
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             fs::create_dir_all(parent).with_context(|| format!("Creating {}", parent.display()))?;
         }
-        fs::write(path, png).with_context(|| format!("Writing screenshot to {}", path.display()))
+        fs::write(path, png.as_bytes())
+            .with_context(|| format!("Writing screenshot to {}", path.display()))
     }
 
     pub(super) fn run() -> Result<()> {
@@ -198,26 +300,48 @@ Available routes include {ROUTES}."
             Some(path) => path,
             None => default_data_dir(opts.fixture)?,
         };
-        let mut app = App::new(dir, opts.fixture)?;
-        if let Some(file) = opts.mbx.as_deref() {
-            app.import_mbx(file)?;
-        }
-        app.set_coarse(opts.coarse);
-        if opts.dark {
-            app.force_dark();
-        }
-        app.set_reduced_motion(opts.reduced_motion);
-        // App::new already loads home with the user's saved category.
-        if opts.route.is_some() || opts.params.is_some() {
-            let route = Route::new(
+        let initial_route = if opts.route.is_some() || opts.params.is_some() {
+            Some(Route::new(
                 opts.route.unwrap_or("home"),
                 opts.params.unwrap_or_else(|| json!({})),
-            );
-            app.navigate(route, true);
-        }
+            ))
+        } else {
+            None
+        };
+        let launch = LaunchOptions {
+            data_dir: dir.clone(),
+            fixture: opts.fixture,
+            coarse: opts.coarse,
+            reduced_motion: opts.reduced_motion,
+            force_dark: opts.dark,
+            initial_route,
+            import_mbx: opts.mbx,
+            raster_color_type: Some(ColorType::N32),
+            renderer_is_gpu: cfg!(all(target_os = "macos", feature = "macos-metal")),
+        };
         match opts.screenshot {
-            Some(path) => screenshot(&mut app, &path, opts.size.unwrap_or((1280, 800)), opts.wait),
-            None => desktop::run(app),
+            Some(path) => screenshot(launch, &path, opts.size.unwrap_or((1280, 800)), opts.wait),
+            None => {
+                #[cfg(all(target_os = "macos", feature = "macos-metal"))]
+                {
+                    use lim_host::WindowConfig;
+                    use miaobili_lim::platform::DesktopPlatform;
+                    let platform = Box::new(DesktopPlatform::new(&dir));
+                    let app = MiaoBiliHostApp::new(launch, platform);
+                    let config = WindowConfig {
+                        title: "MiaoBili".into(),
+                        logical_size: [1440, 940],
+                        viewport: ViewportId(0),
+                        ..Default::default()
+                    };
+                    lim_host::macos::run_macos_app(config, app)
+                        .map_err(|err| anyhow!("run macOS Metal host: {err}"))
+                }
+                #[cfg(not(all(target_os = "macos", feature = "macos-metal")))]
+                {
+                    desktop::run(launch)
+                }
+            }
         }
     }
 

@@ -58,6 +58,7 @@ enum Choice {
 pub struct Tracks {
     host: Host,
     runtime: Handle,
+    wake: crate::wakeup::WakeupHub,
     media: Target,
     settings: Load<Settings>,
     settings_patch: Option<Value>,
@@ -81,6 +82,7 @@ impl Tracks {
         Self {
             host,
             runtime,
+            wake: crate::wakeup::WakeupHub::new(),
             media: Target::default(),
             settings: Load::Idle,
             settings_patch: None,
@@ -100,6 +102,31 @@ impl Tracks {
         }
     }
 
+    pub(crate) fn set_wakeup(&mut self, wake: crate::wakeup::WakeupHub) {
+        self.wake = wake;
+    }
+
+    fn start_load<T: Send + 'static>(
+        &self,
+        work: impl std::future::Future<Output = Result<T>> + Send + 'static,
+    ) -> Load<T> {
+        let wake = self.wake.clone();
+        Load::start(&self.runtime, async move {
+            let res = work.await;
+            wake.wake();
+            res
+        })
+    }
+
+    pub(crate) fn has_unhooked_loading(&self) -> bool {
+        let remote_loading = self.catalog.get().is_some_and(|cat| {
+            cat.tracks
+                .iter()
+                .any(|t| matches!(t.cues, Load::Loading(_)))
+        });
+        remote_loading || self.editor.busy()
+    }
+
     pub fn open(&mut self, video_id: &str, part_id: &str) {
         self.clear();
         self.media = Target {
@@ -114,13 +141,15 @@ impl Tracks {
 
     pub fn clear(&mut self) {
         let had_video = !self.media.video_id.is_empty();
+        let wake = self.wake.clone();
         *self = Self::new(self.host.clone(), self.runtime.clone());
+        self.wake = wake;
         self.dirty = had_video;
     }
 
     fn load_settings(&mut self) {
         let host = self.host.clone();
-        self.settings = Load::start(&self.runtime, async move {
+        self.settings = self.start_load(async move {
             let snapshot = call(&host, "app.getCoreSnapshot", json!({})).await?;
             if !snapshot["settings"].is_object() {
                 return Err("无法读取播放设置".into());
@@ -227,10 +256,8 @@ impl Tracks {
         let chapters = self.chapters_enabled();
         if prefs.danmaku {
             if self.comments.idle() {
-                self.comments = Load::start(
-                    &self.runtime,
-                    Stream::load(self.host.clone(), self.media.payload()),
-                );
+                self.comments =
+                    self.start_load(Stream::load(self.host.clone(), self.media.payload()));
             }
             if let Load::Ready(stream) = &mut self.comments {
                 stream.layout(prefs.style, subtitles);
@@ -241,12 +268,10 @@ impl Tracks {
 
         if subtitles {
             if self.catalog.idle() {
-                self.catalog =
-                    Load::start(&self.runtime, self.media.clone().catalog(self.host.clone()));
+                self.catalog = self.start_load(self.media.clone().catalog(self.host.clone()));
             }
             if self.lyrics.idle() {
-                self.lyrics =
-                    Load::start(&self.runtime, self.media.clone().lyrics(self.host.clone()));
+                self.lyrics = self.start_load(self.media.clone().lyrics(self.host.clone()));
             }
             if self.primary.is_none() {
                 if let Some(lyrics) = self.local() {
@@ -270,10 +295,7 @@ impl Tracks {
         if !chapters {
             self.chapters.cancel();
         } else if self.chapters.idle() && !matches!(self.catalog, Load::Loading(_)) {
-            self.chapters = Load::start(
-                &self.runtime,
-                self.media.clone().chapters(self.host.clone()),
-            );
+            self.chapters = self.start_load(self.media.clone().chapters(self.host.clone()));
         }
 
         if let Load::Ready(catalog) = &mut self.catalog {

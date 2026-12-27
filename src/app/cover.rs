@@ -1,33 +1,55 @@
 //! Cache only static page layers at the destination resolution. The Signals timeline,
 //! moving cover, clipping geometry and hit tree stay live at every frame.
+//!
+//! Offscreen surface allocation happens strictly inside `HostApp::on_gpu_import`
+//! using `GpuImportContext`, and target page capture uses `Scene::capture_page_offscreen`
+//! (`abort_frame()`) so the primary `FramePump` damage baseline is never corrupted.
 use super::*;
 use crate::script::Motion;
+use lim_ui_core::NativeDraw;
+use std::{cell::RefCell, rc::Rc};
 
 // 32 MiB for the two temporary 32-bit layers, dropped at the end of the
-// 320 ms flight. Recording canvases, transformed canvases, color-managed
-// destinations and larger displays use the normal layered LIM replay.
+// 320 ms flight. Larger displays use the normal layered LIM replay.
 pub(super) const MAX_PIXELS: i64 = 4 * 1024 * 1024;
+
+fn alloc_surface(
+    direct_context: &mut Option<&mut sk::gpu::DirectContext>,
+    info: &sk::ImageInfo,
+) -> Option<sk::Surface> {
+    let props = crate::surface_props();
+    if let Some(ctx) = direct_context.as_deref_mut() {
+        sk::gpu::surfaces::render_target(
+            ctx,
+            sk::gpu::Budgeted::Yes,
+            info,
+            None,
+            None,
+            Some(&props),
+            None,
+            None,
+        )
+    } else {
+        sk::surfaces::raster(info, None, Some(&props))
+    }
+}
 
 /// Only the outgoing picture is static during a paused return. Keep the
 /// controls, incoming page and mini player in their original live layers.
-pub(super) fn frozen_picture(
-    canvas: &sk::Canvas,
+pub(super) fn frozen_picture_with_context(
+    mut direct_context: Option<&mut sk::gpu::DirectContext>,
     picture: &sk::Picture,
+    physical_size: [u32; 2],
     dpr: f32,
 ) -> Option<sk::Image> {
-    let info = canvas.image_info();
-    if !canvas.local_to_device_as_3x3().is_identity()
-        || canvas.recording_context().is_none()
-        || info.color_space().is_some()
-        || !matches!(
-            info.color_type(),
-            sk::ColorType::RGBA8888 | sk::ColorType::BGRA8888
-        )
-        || i64::from(info.width()) * i64::from(info.height()) > MAX_PIXELS
-    {
+    direct_context.as_ref()?;
+    let w = i32::try_from(physical_size[0]).ok()?;
+    let h = i32::try_from(physical_size[1]).ok()?;
+    if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > MAX_PIXELS {
         return None;
     }
-    let mut surface = canvas.new_surface(&info, Some(&crate::surface_props()))?;
+    let info = sk::ImageInfo::new_n32_premul((w, h), None);
+    let mut surface = alloc_surface(&mut direct_context, &info)?;
     let c = surface.canvas();
     c.clear(sk::Color::TRANSPARENT);
     c.scale((dpr, dpr));
@@ -36,106 +58,137 @@ pub(super) fn frozen_picture(
 }
 
 /// At most one shared copy of the already masked GPU texture. Only reuse it
-/// for the same unmodified feed and anchor. Resizing or losing EGL drops it.
+/// for the same unmodified feed and anchor. Resizing or losing GPU context drops it.
 pub(super) struct ReturnPage {
     pub page: std::rc::Weak<Page>,
     pub anchor: Rect,
     pub image: sk::Image,
     pub background: sk::Color,
 }
-pub(super) struct Composite {
-    old: sk::Image,
-    target: sk::Surface,
-    image: Option<sk::Image>,
-    bg: sk::Color,
-    dpr: f32,
+
+/// Immutable per-frame payload rendered inside `UiEngine` via [`CompositeDraw`].
+#[derive(Clone)]
+pub(super) struct CompositeFrame {
+    pub old: sk::Image,
+    pub target: sk::Image,
+    pub bg: sk::Color,
+    pub dpr: f32,
+    pub motion: Motion,
 }
-impl Composite {
-    pub fn new(
-        canvas: &sk::Canvas,
-        pic: &sk::Picture,
-        anchor: Rect,
-        dpr: f32,
-        bg: sk::Color,
-        snapshot: Option<&sk::Image>,
-    ) -> Option<Self> {
-        if !canvas.local_to_device_as_3x3().is_identity() {
-            return None;
-        }
-        let info = canvas.image_info();
-        if !matches!(
-            info.color_type(),
-            sk::ColorType::RGBA8888 | sk::ColorType::BGRA8888
-        ) || info.color_space().is_some()
-            || i64::from(info.width()) * i64::from(info.height()) > MAX_PIXELS
-        {
-            return None;
-        }
-        let props = crate::surface_props();
-        let gpu = canvas.recording_context().is_some();
-        if !gpu && canvas.peek_pixels().is_none() {
-            return None;
-        }
-        let surface = || {
-            if gpu {
-                canvas.new_surface(&info, Some(&props))
-            } else {
-                sk::surfaces::raster(&info, None, Some(&props))
-            }
-        };
-        let target = surface()?;
-        let old = if let Some(img) = snapshot.filter(|i| gpu && i.dimensions() == info.dimensions())
-        {
-            img.clone()
-        } else {
-            let mut previous = surface()?;
-            let c = previous.canvas();
-            c.clear(bg);
-            c.scale((dpr, dpr));
-            c.draw_picture(pic, None, None);
-            c.draw_rect(anchor, &crate::scene::fill(bg));
-            previous.image_snapshot()
-        };
-        Some(Self {
-            old,
-            target,
-            image: None,
-            bg,
-            dpr,
-        })
+
+/// Deferred offscreen capture queued during `on_frame` and executed in `on_gpu_import`.
+pub(super) struct PendingComposite {
+    pub pic: sk::Picture,
+    pub anchor: Rect,
+    pub dpr: f32,
+    pub bg: sk::Color,
+    pub snapshot: Option<sk::Image>,
+    pub physical_size: [u32; 2],
+    pub motion: Motion,
+    pub handle: CompositeDraw,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct CompositeDraw(pub(super) Rc<RefCell<Option<CompositeFrame>>>);
+
+impl CompositeDraw {
+    pub(super) fn set_frame(&self, frame: Option<CompositeFrame>) {
+        *self.0.borrow_mut() = frame;
     }
 
-    pub fn draw(&mut self, scene: &mut Scene, c: &sk::Canvas, m: &Motion) -> Result<()> {
-        if self.image.is_none() {
-            scene.render_page(self.target.canvas(), self.bg)?;
-            self.image = Some(self.target.image_snapshot());
+    pub(super) fn update_motion(&self, motion: &Motion) -> bool {
+        let mut guard = self.0.borrow_mut();
+        if let Some(frame) = guard.as_mut() {
+            frame.motion = motion.clone();
+            true
+        } else {
+            false
         }
-        // The snapshots are already at the target scale. No filtering, no
-        // readback from a GPU and no reliance on the previous window buffer.
-        c.draw_image(self.image.as_ref().unwrap(), (0., 0.), None);
-        let Some([x, y, w, h]) = m.clip else {
-            return Ok(());
+    }
+}
+
+impl NativeDraw for CompositeDraw {
+    fn draw(&self, c: &sk::Canvas) {
+        let guard = self.0.borrow();
+        let Some(frame) = guard.as_ref() else {
+            return;
         };
-        let (old, bg) = weights(m);
+        let inv_dpr = 1. / frame.dpr.max(f32::EPSILON);
+        // The snapshots are already at physical resolution; draw in logical space
+        // under UiEngine's DPR transform so 1:1 device pixels are preserved.
         c.save();
-        c.clip_rect(
-            Rect::from_xywh(x * self.dpr, y * self.dpr, w * self.dpr, h * self.dpr),
-            sk::ClipOp::Intersect,
-            false,
-        );
+        c.scale((inv_dpr, inv_dpr));
+        c.draw_image(&frame.target, (0., 0.), None);
+        c.restore();
+
+        let Some([x, y, w, h]) = frame.motion.clip else {
+            return;
+        };
+        let (old, bg) = weights(&frame.motion);
+        c.save();
+        c.clip_rect(Rect::from_xywh(x, y, w, h), sk::ClipOp::Intersect, false);
         if bg > 0. {
             let mut p = sk::Paint::default();
-            p.set_color(self.bg).set_alpha_f(bg);
+            p.set_color(frame.bg).set_alpha_f(bg);
             c.draw_paint(&p);
         }
         if old > 0. {
             let mut p = sk::Paint::default();
             p.set_alpha_f(old);
-            c.draw_image(&self.old, (0., 0.), Some(&p));
+            c.save();
+            c.scale((inv_dpr, inv_dpr));
+            c.draw_image(&frame.old, (0., 0.), Some(&p));
+            c.restore();
         }
         c.restore();
-        Ok(())
     }
+}
+
+pub(super) fn build_and_capture(
+    pending: PendingComposite,
+    mut direct_context: Option<&mut sk::gpu::DirectContext>,
+    scene: &mut Scene,
+    engine: &mut UiEngine,
+) -> Result<bool> {
+    let w = i32::try_from(pending.physical_size[0]).unwrap_or(0);
+    let h = i32::try_from(pending.physical_size[1]).unwrap_or(0);
+    if w <= 0 || h <= 0 || i64::from(w) * i64::from(h) > MAX_PIXELS {
+        return Ok(false);
+    }
+    let info = sk::ImageInfo::new_n32_premul((w, h), None);
+    let Some(mut target) = alloc_surface(&mut direct_context, &info) else {
+        return Ok(false);
+    };
+    let gpu = direct_context.is_some();
+    let old = if let Some(img) = pending
+        .snapshot
+        .filter(|i| gpu && i.dimensions() == info.dimensions())
+    {
+        img
+    } else {
+        let Some(mut previous) = alloc_surface(&mut direct_context, &info) else {
+            return Ok(false);
+        };
+        let c = previous.canvas();
+        c.clear(pending.bg);
+        c.scale((pending.dpr, pending.dpr));
+        c.draw_picture(&pending.pic, None, None);
+        c.draw_rect(pending.anchor, &crate::scene::fill(pending.bg));
+        previous.image_snapshot()
+    };
+
+    // Ensure composite draw payload is empty during capture so target captures the live scene.
+    pending.handle.set_frame(None);
+    scene.capture_page_offscreen(engine, target.canvas(), pending.bg)?;
+    let frame = CompositeFrame {
+        old,
+        target: target.image_snapshot(),
+        bg: pending.bg,
+        dpr: pending.dpr,
+        motion: pending.motion,
+    };
+    pending.handle.set_frame(Some(frame));
+    Ok(true)
 }
 
 // Flatten the two nested source-over groups to the same three opaque

@@ -28,10 +28,39 @@ impl Pending {
 }
 impl App {
     pub(super) fn controller_open_document(&mut self, ticket: u64) {
-        self.controller_dialog(ticket, None);
+        if self.platform.uses_native_document_picker() {
+            self.controller_dialog(ticket, None);
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let result = (|| -> Result<_> {
+                let Some(src) = super::desktop_store::pick_desktop_file(None)? else {
+                    return Ok(None);
+                };
+                let path = self.path.join(format!("mbx-picked-{ticket}.txt"));
+                std::fs::copy(src, &path)?;
+                Ok(Some(path))
+            })();
+            self.controller_document_result(ticket, result.map_err(|e| e.to_string()));
+        }
     }
     pub(super) fn controller_save_document(&mut self, ticket: u64, path: PathBuf, name: String) {
-        self.controller_dialog(ticket, Some((path, name)));
+        if self.platform.uses_native_document_picker() {
+            self.controller_dialog(ticket, Some((path, name)));
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let result = (|| -> Result<_> {
+                let Some(dest) = super::desktop_store::pick_desktop_file(Some(&name))? else {
+                    return Ok(None);
+                };
+                std::fs::copy(path, &dest)?;
+                Ok(Some(dest))
+            })();
+            self.controller_document_result(ticket, result.map_err(|e| e.to_string()));
+        }
     }
     fn controller_dialog(&mut self, ticket: u64, save: Option<(PathBuf, String)>) {
         if self.document.is_some() || self.mutation.is_some() {
@@ -40,8 +69,8 @@ impl App {
         }
         let request = NEXT.fetch_add(1, Ordering::Relaxed);
         let result = match save {
-            Some((path, name)) => android::documents::save(request, &path, &name),
-            None => android::documents::open(request, "controller"),
+            Some((path, name)) => self.platform.save_document(request, &path, &name),
+            None => self.platform.open_document(request, "controller"),
         };
         match result {
             Ok(()) => {
@@ -55,7 +84,7 @@ impl App {
         }
     }
 
-    pub(super) fn pick_document(&mut self, submit: &Action) -> bool {
+    pub(super) fn pick_document(&mut self, engine: &mut UiEngine, submit: &Action) -> bool {
         let Action::Run(method, v) = submit else {
             return false;
         };
@@ -72,7 +101,7 @@ impl App {
         }
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         if let Some(kind) = kind {
-            match android::documents::open(id, kind) {
+            match self.platform.open_document(id, kind) {
                 Ok(()) => {
                     self.document = Some(Pending {
                         request: id,
@@ -90,11 +119,18 @@ impl App {
             };
             let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
             let path = self.path.join(format!("MiaoBili-{stamp}-{id}.{extension}"));
-            self.start_document(id, submit.clone(), path, true);
+            self.start_document(engine, id, submit.clone(), path, true);
         }
         true
     }
-    fn start_document(&mut self, id: i64, mut action: Action, path: PathBuf, export: bool) {
+    fn start_document(
+        &mut self,
+        engine: &mut UiEngine,
+        id: i64,
+        mut action: Action,
+        path: PathBuf,
+        export: bool,
+    ) {
         let Action::Run(method, ref mut data) = action else {
             return;
         };
@@ -124,11 +160,12 @@ impl App {
             self.notify("已有操作正在进行，请重试");
             return;
         } else {
-            self.dispatch(action);
+            self.dispatch(engine, action);
         }
         self.document = Some(pending);
     }
     pub(super) fn poll_document(&mut self) {
+        #[cfg(target_os = "android")]
         if let Some(Pending {
             phase:
                 Phase::Processing {
@@ -182,9 +219,9 @@ impl App {
             self.notify("请先完成当前文件操作");
             return;
         }
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        match android::documents::save(id, &path, &name) {
+        match self.platform.save_document(id, &path, &name) {
             Ok(()) => {
                 self.document = Some(Pending {
                     request: id,
@@ -200,6 +237,7 @@ impl App {
     }
     pub(crate) fn document_result(
         &mut self,
+        engine: &mut UiEngine,
         id: i64,
         result: std::result::Result<Option<PathBuf>, String>,
     ) {
@@ -214,7 +252,7 @@ impl App {
         match result {
             Ok(Some(path)) => match pending.phase {
                 Phase::Choosing(action) if pending.generation == self.generation => {
-                    self.start_document(id, action, path, false)
+                    self.start_document(engine, id, action, path, false)
                 }
                 Phase::Choosing(_) => {
                     let _ = std::fs::remove_file(path);

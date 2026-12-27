@@ -30,6 +30,11 @@ impl Following {
         self.tabs.clear();
         self.transition.stop();
     }
+
+    pub(super) fn teardown(&mut self, engine: &mut UiEngine) -> Result<()> {
+        self.clear();
+        self.transition.teardown(engine)
+    }
 }
 
 impl App {
@@ -48,7 +53,7 @@ impl App {
         });
     }
 
-    pub(super) fn switch_following(&mut self, target: &Route) -> bool {
+    pub(super) fn switch_following(&mut self, engine: &UiEngine, target: &Route) -> bool {
         let current = &self.screen.route;
         if current.name != "following"
             || target.name != "following"
@@ -71,7 +76,7 @@ impl App {
                 .insert(from.into(), (self.screen.page.clone(), offsets));
         }
         self.following.transition.start(
-            &self.scene.engine,
+            engine,
             self.reduced,
             crate::social_ui::indicator(from),
             crate::social_ui::indicator(to),

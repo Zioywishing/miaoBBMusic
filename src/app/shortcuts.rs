@@ -1,6 +1,137 @@
-//! Desktop-only keyboard policy. The same native actions drive pointer controls.
+//! Cross-platform hardware keyboard & shortcut policy driven purely by `lim_input::KeyEvent`.
 use super::*;
-use crate::desktop::{Shortcut, Shortcuts};
+use lim_host::EventResult;
+use lim_input::{KeyEvent, KeyPhase, LogicalKey, Modifiers};
+use lim_ui_core::UiEngine;
+
+/// Vendor logical keys for platform media/browser/clipboard keys outside `lim_input`'s core table.
+pub mod vendor_keys {
+    use lim_input::LogicalKey;
+
+    const TAG: u8 = b'M';
+
+    pub const BROWSER_BACK: LogicalKey = LogicalKey::from_platform_unknown(TAG, 1);
+    pub const BROWSER_SEARCH: LogicalKey = LogicalKey::from_platform_unknown(TAG, 2);
+    pub const BROWSER_REFRESH: LogicalKey = LogicalKey::from_platform_unknown(TAG, 3);
+    pub const MEDIA_PLAY_PAUSE: LogicalKey = LogicalKey::from_platform_unknown(TAG, 4);
+    pub const COPY: LogicalKey = LogicalKey::from_platform_unknown(TAG, 5);
+    pub const PASTE: LogicalKey = LogicalKey::from_platform_unknown(TAG, 6);
+}
+
+/// Per-view keyboard shortcut & palette state.
+#[derive(Default)]
+pub(crate) struct Shortcuts {
+    pub(crate) palette: Option<u64>,
+    pub(crate) right_held: bool,
+    pub(crate) restore_speed: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shortcut {
+    Key(Key),
+    Palette,
+    Help,
+    Pip,
+    RefreshList,
+    MoveQueue(i8),
+    Seek(i64),
+    Jump(u8),
+    StepRate(i8),
+    Player(&'static str),
+}
+
+pub(crate) fn shortcut_binding(
+    key: LogicalKey,
+    mods: Modifiers,
+    editing: bool,
+) -> Option<Shortcut> {
+    use Shortcut::*;
+    let command = mods.control() || mods.meta();
+    if mods.alt() {
+        if command || mods.shift() {
+            return None;
+        }
+        return match key {
+            LogicalKey::ARROW_LEFT => Some(Key(crate::app::Key::Back)),
+            LogicalKey::ARROW_UP if !editing => Some(MoveQueue(-1)),
+            LogicalKey::ARROW_DOWN if !editing => Some(MoveQueue(1)),
+            _ => None,
+        };
+    }
+    if command {
+        if let Some(ch) = key.as_char() {
+            match ch {
+                'k' | 'K' if !mods.shift() => return Some(Palette),
+                'm' | 'M' if mods.shift() && !editing => return Some(Pip),
+                _ => {}
+            }
+        }
+    } else if !editing
+        && let Some(ch) = key.as_char()
+    {
+        let shortcut = match ch {
+            'k' | 'K' => Player("player.toggle"),
+            'j' | 'J' => Seek(-10_000),
+            'l' | 'L' => Seek(10_000),
+            '0'..='9' if !mods.shift() => Jump((ch as u8) - b'0'),
+            '[' | '<' => StepRate(-1),
+            ']' | '>' => StepRate(1),
+            'm' | 'M' => Player("player.volume"),
+            'd' | 'D' => Player("player.danmaku"),
+            'c' | 'C' => Player("player.subtitles"),
+            's' | 'S' => Player("player.screenshot"),
+            'a' | 'A' => Player("queue.loopA"),
+            'b' | 'B' => Player("queue.loopB"),
+            'x' | 'X' => Player("queue.loopClear"),
+            'n' | 'N' => Player("player.next"),
+            'p' | 'P' => Player("player.prev"),
+            'r' | 'R' if !mods.shift() => RefreshList,
+            '?' => Help,
+            _ => return key_binding(key, mods, editing).map(Key),
+        };
+        return Some(shortcut);
+    }
+    key_binding(key, mods, editing).map(Key)
+}
+
+pub(crate) fn key_binding(key: LogicalKey, mods: Modifiers, editing: bool) -> Option<Key> {
+    if mods.control() || mods.meta() {
+        return match key.as_char() {
+            Some('a' | 'A') if editing => Some(Key::SelectAll),
+            Some('f' | 'F') => Some(Key::Search),
+            Some('k' | 'K') if editing => Some(Key::Search),
+            Some('r' | 'R') => Some(Key::Refresh),
+            _ => None,
+        };
+    }
+    Some(match key {
+        vendor_keys::BROWSER_BACK => Key::Back,
+        LogicalKey::ESCAPE => Key::Escape,
+        LogicalKey::ENTER => Key::Enter,
+        LogicalKey::SPACE | vendor_keys::MEDIA_PLAY_PAUSE if !editing => Key::Space,
+        LogicalKey::TAB if mods.shift() => Key::ShiftTab,
+        LogicalKey::TAB => Key::Tab,
+        LogicalKey::BACKSPACE if !editing => Key::Back,
+        LogicalKey::BACKSPACE => Key::Backspace,
+        LogicalKey::DELETE => Key::Delete,
+        LogicalKey::ARROW_LEFT => Key::Left,
+        LogicalKey::ARROW_RIGHT => Key::Right,
+        LogicalKey::ARROW_UP => Key::Up,
+        LogicalKey::ARROW_DOWN => Key::Down,
+        LogicalKey::HOME => Key::Home,
+        LogicalKey::END => Key::End,
+        LogicalKey::PAGE_UP => Key::PageUp,
+        LogicalKey::PAGE_DOWN => Key::PageDown,
+        vendor_keys::BROWSER_SEARCH => Key::Search,
+        LogicalKey::F5 | vendor_keys::BROWSER_REFRESH => Key::Refresh,
+        LogicalKey::F11 => Key::Fullscreen,
+        _ => match key.as_char() {
+            Some('/') if !editing => Key::Search,
+            Some('f' | 'F') if !editing => Key::Fullscreen,
+            _ => return None,
+        },
+    })
+}
 
 const RATES: [f64; 9] = [0.5, 0.6, 0.75, 0.8, 0.9, 1., 1.25, 1.5, 2.];
 
@@ -36,7 +167,7 @@ impl Shortcuts {
         true
     }
 
-    pub(crate) fn sync(&mut self, app: &mut App) {
+    pub(crate) fn sync(&mut self, app: &mut App, engine: &mut UiEngine) {
         if self.right_held && !app.can_boost() {
             self.release_right(app);
         }
@@ -51,22 +182,100 @@ impl Shortcuts {
                     app.invalidate();
                 }
             } else {
-                app.update_commands();
+                app.update_commands(engine);
             }
         }
     }
 
-    pub(crate) fn ime_position(&self, app: &App) -> (f32, f32) {
+    pub(crate) fn ime_position(&self, app: &App, engine: &UiEngine) -> (f32, f32) {
         if self.palette.is_some()
             && let Some(node) = app.scene.lanes.get("action.menu")
-            && let Ok(layout) = app.scene.engine.layout(node.node)
+            && let Ok(layout) = engine.layout(node.node)
         {
             return (layout.location.x + 16., layout.location.y + 30.);
         }
         app.ime_position()
     }
 
-    pub(crate) fn press(&mut self, app: &mut App, binding: Shortcut, repeat: bool) -> bool {
+    pub(crate) fn handle_key_event(
+        &mut self,
+        app: &mut App,
+        engine: &mut UiEngine,
+        ev: &KeyEvent,
+    ) -> EventResult {
+        // A release may be synthetic after focus loss or arrive while the IME
+        // owns key presses. Always unwind a held Right arrow.
+        if ev.phase == KeyPhase::Up {
+            if ev.logical == LogicalKey::ARROW_RIGHT && self.release_right(app) {
+                return EventResult::HANDLED_REDRAW;
+            }
+            return EventResult::IGNORED;
+        }
+        if ev.synthesized || app.editor.composing {
+            return EventResult::IGNORED;
+        }
+        let repeat = ev.phase == KeyPhase::Repeat;
+        let mods = ev.modifiers;
+        let ctrl = mods.control() || mods.meta();
+        let shift = mods.shift();
+        let editing = app.wants_text();
+        if editing && !mods.alt() && !repeat {
+            let copy = ev.logical == vendor_keys::COPY
+                || (ctrl
+                    && (matches!(ev.logical.as_char(), Some('c' | 'C'))
+                        || ev.logical == LogicalKey::INSERT));
+            let paste = ev.logical == vendor_keys::PASTE
+                || (ctrl && matches!(ev.logical.as_char(), Some('v' | 'V')))
+                || (!ctrl && shift && ev.logical == LogicalKey::INSERT);
+            if copy {
+                if let Some(text) = app.input_text().map(str::to_owned) {
+                    let _ = app.platform.clipboard().write_text(&text);
+                }
+                return EventResult::HANDLED;
+            }
+            if paste {
+                match app.platform.clipboard().read_text() {
+                    Ok(Some(text)) => {
+                        app.text(&text);
+                        return EventResult::HANDLED_REDRAW;
+                    }
+                    Ok(None) | Err(_) => return EventResult::HANDLED,
+                }
+            }
+        }
+        if let Some(binding) = shortcut_binding(ev.logical, mods, editing) {
+            let handled = self.press(app, engine, binding, repeat);
+            return EventResult {
+                handled,
+                needs_redraw: handled || app.dirty,
+            };
+        }
+        if editing && !ctrl && !mods.alt() {
+            // On macOS Metal, `LimMacView` forwards unhandled keyDown events
+            // into `interpretKeyEvents:` when an IME session is open so both
+            // ASCII and CJK composition flow through `NSTextInputClient`.
+            #[cfg(all(target_os = "macos", feature = "macos-metal"))]
+            if app.host_io.is_ime_open() {
+                return EventResult::IGNORED;
+            }
+            if let Some(text) = ev.text.as_deref()
+                && !text.is_empty()
+                && !text.chars().any(char::is_control)
+            {
+                app.text(text);
+                return EventResult::HANDLED_REDRAW;
+            }
+        }
+        EventResult::IGNORED
+    }
+
+    pub(crate) fn press(
+        &mut self,
+        app: &mut App,
+        engine: &mut UiEngine,
+        binding: Shortcut,
+        repeat: bool,
+    ) -> bool {
         use Shortcut as S;
         if repeat
             && !matches!(
@@ -91,26 +300,26 @@ impl Shortcuts {
             return match binding {
                 S::Palette | S::Key(Key::Back | Key::Escape) => {
                     self.palette = None;
-                    app.key(Key::Escape)
+                    app.key(engine, Key::Escape)
                 }
                 S::Key(Key::Enter) => {
                     self.palette = None;
-                    app.execute_command()
+                    app.execute_command(engine)
                 }
-                S::Key(Key::Up | Key::ShiftTab) => app.select_command(false),
-                S::Key(Key::Down | Key::Tab) => app.select_command(true),
-                S::Key(key) => app.key(key),
+                S::Key(Key::Up | Key::ShiftTab) => app.select_command(engine, false),
+                S::Key(Key::Down | Key::Tab) => app.select_command(engine, true),
+                S::Key(key) => app.key(engine, key),
                 _ => false,
             };
         }
         if app.wants_text() {
             return match binding {
-                S::Key(key) => app.key(key),
+                S::Key(key) => app.key(engine, key),
                 _ => false,
             };
         }
         if let S::MoveQueue(direction) = binding {
-            return app.move_focused_row(direction);
+            return app.move_focused_row(engine, direction);
         }
         // Match render.rs: a wide fullscreen drawer sits alongside the
         // stage. Its controls and the player's both remain keyboard targets.
@@ -120,32 +329,32 @@ impl Shortcuts {
             .is_some_and(|m| m.split(app.fullscreen() || app.pip(), app.w, app.player.status.live));
         if app.modal.is_some() && !split {
             return match binding {
-                S::Key(key) => app.modal_key(key),
+                S::Key(key) => app.modal_key(engine, key),
                 _ => false,
             };
         }
         match binding {
             S::Palette => {
                 self.release_right(app);
-                app.open_commands();
+                app.open_commands(engine);
                 self.palette = Some(app.menu_id);
             }
-            S::RefreshList if app.list_refreshable() => return app.key(Key::Refresh),
+            S::RefreshList if app.list_refreshable() => return app.key(engine, Key::Refresh),
             S::Key(Key::Right) if app.in_stage() && !app.player.status.live => {
                 if !repeat {
                     self.right_held = app.can_boost();
-                    app.key(Key::Right);
+                    app.key(engine, Key::Right);
                     app.notify("快进 5s");
                 } else if self.right_held && self.restore_speed.is_none() && app.can_boost() {
                     self.restore_speed = Some(app.player.status.speed);
                     app.media.boost = true;
-                    app.dispatch(Action::Run("player.speed", json!(2.)));
+                    app.dispatch(engine, Action::Run("player.speed", json!(2.)));
                 } else {
                     return false;
                 }
             }
             S::Key(Key::Left) if app.in_stage() && !app.player.status.live => {
-                app.key(Key::Left);
+                app.key(engine, Key::Left);
                 app.notify("快退 5s");
             }
             S::Key(key @ (Key::Up | Key::Down)) if app.in_stage() => {
@@ -153,27 +362,27 @@ impl Shortcuts {
                 let percent = (app.player.status.volume * 100. + delta)
                     .round()
                     .clamp(0., 100.);
-                app.dispatch(Action::Run("player.volume", json!(percent / 100.)));
+                app.dispatch(engine, Action::Run("player.volume", json!(percent / 100.)));
                 app.volume_notice();
             }
             S::Key(Key::Back) if !app.can_back() => return false,
-            S::Key(key) => return app.key(key),
+            S::Key(key) => return app.key(engine, key),
             _ if !app.in_stage() => return false,
             S::Player("player.volume") => {
-                app.dispatch(run("player.volume"));
+                app.dispatch(engine, run("player.volume"));
                 app.volume_notice();
             }
-            S::Player("player.toggle") => app.dispatch(run("player.toggle")),
+            S::Player("player.toggle") => app.dispatch(engine, run("player.toggle")),
             _ if app.player.status.live => return false,
-            S::Pip => app.dispatch(run("player.pip")),
+            S::Pip => app.dispatch(engine, run("player.pip")),
             S::Help => {
                 self.release_right(app);
                 app.set_pip(false);
-                app.open_shortcut_menu(help_buttons());
+                app.open_shortcut_menu(engine, help_buttons());
             }
             S::Seek(delta) => {
                 let target = app.player.status.position_ms.saturating_add_signed(delta);
-                app.dispatch(Action::Run("player.seek", json!(target)));
+                app.dispatch(engine, Action::Run("player.seek", json!(target)));
                 app.notify(if delta < 0 {
                     "快退 10s"
                 } else {
@@ -182,13 +391,13 @@ impl Shortcuts {
             }
             S::Jump(tenth) if app.player.status.duration_ms > 0 => {
                 let ms = jump_ms(app.player.status.duration_ms, tenth);
-                app.dispatch(Action::Run("player.seek", json!(ms)));
+                app.dispatch(engine, Action::Run("player.seek", json!(ms)));
                 app.notify(format!("跳转 {}%", tenth * 10));
             }
             S::StepRate(direction) => {
                 let speed = step_rate(app.player.status.speed, direction);
                 self.release_right(app);
-                app.dispatch(Action::Run("player.speed", json!(speed)));
+                app.dispatch(engine, Action::Run("player.speed", json!(speed)));
                 app.notify(format!("倍速 {speed}×"));
             }
             S::Player(name) => {
@@ -207,7 +416,7 @@ impl Shortcuts {
                 if matches!(name, "player.next" | "player.prev") {
                     self.release_right(app);
                 }
-                app.dispatch(run(name));
+                app.dispatch(engine, run(name));
             }
             _ => return false,
         }
@@ -251,11 +460,11 @@ impl App {
             }
     }
 
-    fn modal_key(&mut self, key: Key) -> bool {
+    fn modal_key(&mut self, engine: &mut UiEngine, key: Key) -> bool {
         if matches!(self.modal, Some(Modal::Menu(..)))
             && matches!(key, Key::Down | Key::Up | Key::Home | Key::End)
         {
-            return self.key(key);
+            return self.key(engine, key);
         }
         let lane = match self.modal {
             Some(Modal::Menu(..)) => "action.menu",
@@ -263,17 +472,17 @@ impl App {
             _ => "",
         };
         match key {
-            Key::Back | Key::Escape | Key::Enter => self.key(key),
-            Key::Space if self.focus.is_some() => self.key(key),
+            Key::Back | Key::Escape | Key::Enter => self.key(engine, key),
+            Key::Space if self.focus.is_some() => self.key(engine, key),
             Key::Tab | Key::ShiftTab => {
-                self.key(key);
-                self.reveal_focus(lane);
+                self.key(engine, key);
+                self.reveal_focus(engine, lane);
                 true
             }
             Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Home | Key::End
                 if !lane.is_empty() =>
             {
-                if self.scene.scroll(lane, |state| {
+                if self.scene.scroll(engine, lane, |state| {
                     let height = state.viewport_size()[1];
                     let offset = state.offset()[1];
                     let y = match key {
@@ -295,7 +504,7 @@ impl App {
         }
     }
 
-    fn move_focused_row(&mut self, direction: i8) -> bool {
+    fn move_focused_row(&mut self, engine: &mut UiEngine, direction: i8) -> bool {
         if let Some(modal) = &self.modal
             && !matches!(modal, Modal::Drawer(section) if section == "queue")
         {
@@ -326,27 +535,31 @@ impl App {
         // must never move whatever replaced it at the same index.
         let mut payload = row.clone();
         payload["to"] = json!(to);
-        self.dispatch(Action::Run("queue.move", payload));
+        self.dispatch(engine, Action::Run("queue.move", payload));
         self.focus = Some(next);
-        self.reveal_focus(if self.modal.is_some() {
-            "drawer"
-        } else {
-            "page"
-        });
+        self.reveal_focus(
+            engine,
+            if self.modal.is_some() {
+                "drawer"
+            } else {
+                "page"
+            },
+        );
         true
     }
 
-    fn open_shortcut_menu(&mut self, items: Vec<Button>) {
-        self.dispatch(Action::Menu(items));
+    fn open_shortcut_menu(&mut self, engine: &mut UiEngine, items: Vec<Button>) {
+        self.dispatch(engine, Action::Menu(items));
         if let Some(Modal::Menu(_, anchor)) = &mut self.modal {
             *anchor = ((self.w - 320.) * 0.5, self.h * 0.12);
         }
     }
 
-    fn open_commands(&mut self) {
+    fn open_commands(&mut self, engine: &mut UiEngine) {
         self.set_pip(false);
         self.editor = Editor::input(String::new());
-        self.open_shortcut_menu(self.command_buttons());
+        let buttons = self.command_buttons();
+        self.open_shortcut_menu(engine, buttons);
         // The first retained action is the dismiss region. The heading is
         // read-only, so menu item indices and focus indices start at one.
         self.focus = Some(1);
@@ -364,7 +577,7 @@ impl App {
         format!("快捷命令　{left}{}│{right}", edit.preedit)
     }
 
-    fn update_commands(&mut self) {
+    fn update_commands(&mut self, engine: &mut UiEngine) {
         let Some(Modal::Menu(items, _)) = &self.modal else {
             return;
         };
@@ -379,14 +592,14 @@ impl App {
             *items = buttons;
         }
         self.focus = Some(1);
-        self.scene.scroll("action.menu", |state| {
+        self.scene.scroll(engine, "action.menu", |state| {
             state.jump_to([0., 0.])?;
             Ok(())
         });
         self.invalidate();
     }
 
-    fn select_command(&mut self, down: bool) -> bool {
+    fn select_command(&mut self, engine: &mut UiEngine, down: bool) -> bool {
         let Some(Modal::Menu(items, _)) = &self.modal else {
             return false;
         };
@@ -397,12 +610,12 @@ impl App {
         let current = self.focus.unwrap_or(1).saturating_sub(1);
         let next = (current + if down { 1 } else { count - 1 }) % count;
         self.focus = Some(next + 1);
-        self.reveal_focus("action.menu");
+        self.reveal_focus(engine, "action.menu");
         self.dirty = true;
         true
     }
 
-    fn execute_command(&mut self) -> bool {
+    fn execute_command(&mut self, engine: &mut UiEngine) -> bool {
         let Some(Modal::Menu(items, _)) = &self.modal else {
             return false;
         };
@@ -413,12 +626,12 @@ impl App {
         self.editor = Editor::from_route(&self.screen.route);
         self.focus = None;
         match action {
-            Action::Menu(items) => self.open_shortcut_menu(items),
+            Action::Menu(items) => self.open_shortcut_menu(engine, items),
             Action::Go(ref route) if *route == Route::root("search") => {
                 self.modal = None;
-                self.key(Key::Search);
+                self.key(engine, Key::Search);
             }
-            _ => self.dispatch(action),
+            _ => self.dispatch(engine, action),
         }
         true
     }
@@ -700,12 +913,13 @@ mod tests {
     use super::*;
     use Shortcut as S;
 
-    fn fixture() -> (tempfile::TempDir, App, Shortcuts) {
+    fn fixture() -> (tempfile::TempDir, UiEngine, App, Shortcuts) {
         let dir = tempfile::tempdir().unwrap();
-        let mut app = App::new(dir.path().into(), true).unwrap();
-        app.resize(1280., 800., 1.);
+        let mut engine = UiEngine::new();
+        let mut app = App::new_for_test(dir.path().into(), true, &mut engine).unwrap();
+        app.resize(&mut engine, 1280., 800., 1.);
         app.set_reduced_motion(true);
-        (dir, app, Shortcuts::default())
+        (dir, engine, app, Shortcuts::default())
     }
 
     fn stage(app: &mut App) {
@@ -739,28 +953,155 @@ mod tests {
     }
 
     #[test]
+    fn plain_typing_never_triggers_player_or_search_shortcuts() {
+        for ch in ['f', 'K', '/', '中'] {
+            assert!(key_binding(LogicalKey::from_char(ch), Modifiers::empty(), true).is_none());
+        }
+        assert!(matches!(
+            key_binding(LogicalKey::from_char('k'), Modifiers::CONTROL, true),
+            Some(Key::Search)
+        ));
+        assert!(matches!(
+            key_binding(LogicalKey::TAB, Modifiers::SHIFT, false),
+            Some(Key::ShiftTab)
+        ));
+    }
+
+    #[test]
+    fn desktop_player_bindings_respect_logical_keys_and_modifier_isolation() {
+        let plain = Modifiers::empty();
+        let shift = Modifiers::SHIFT;
+        for (ch, action) in [
+            (' ', S::Key(Key::Space)),
+            ('k', S::Player("player.toggle")),
+            ('J', S::Seek(-10_000)),
+            ('l', S::Seek(10_000)),
+            ('[', S::StepRate(-1)),
+            (']', S::StepRate(1)),
+            ('<', S::StepRate(-1)),
+            ('>', S::StepRate(1)),
+            ('M', S::Player("player.volume")),
+            ('F', S::Key(Key::Fullscreen)),
+            ('D', S::Player("player.danmaku")),
+            ('c', S::Player("player.subtitles")),
+            ('S', S::Player("player.screenshot")),
+            ('a', S::Player("queue.loopA")),
+            ('B', S::Player("queue.loopB")),
+            ('x', S::Player("queue.loopClear")),
+            ('n', S::Player("player.next")),
+            ('P', S::Player("player.prev")),
+            ('r', S::RefreshList),
+            ('?', S::Help),
+            ('/', S::Key(Key::Search)),
+        ] {
+            let key = LogicalKey::from_char(ch);
+            assert_eq!(shortcut_binding(key, plain, false), Some(action));
+            assert_eq!(shortcut_binding(key, plain, true), None);
+            assert_eq!(shortcut_binding(key, Modifiers::ALT, false), None);
+        }
+        for digit in 0..10u8 {
+            let key = LogicalKey::from_char((b'0' + digit) as char);
+            assert_eq!(shortcut_binding(key, plain, false), Some(S::Jump(digit)));
+            assert_eq!(shortcut_binding(key, shift, false), None);
+            assert_eq!(shortcut_binding(key, plain, true), None);
+        }
+        assert_eq!(
+            shortcut_binding(LogicalKey::from_char('?'), shift, false),
+            Some(S::Help)
+        );
+        assert_eq!(
+            shortcut_binding(LogicalKey::from_char('R'), shift, false),
+            None
+        );
+        assert_eq!(shortcut_binding(LogicalKey::SPACE, plain, true), None);
+        for (named, key) in [
+            (LogicalKey::ARROW_LEFT, Key::Left),
+            (LogicalKey::ARROW_RIGHT, Key::Right),
+            (LogicalKey::ARROW_UP, Key::Up),
+            (LogicalKey::ARROW_DOWN, Key::Down),
+            (LogicalKey::ESCAPE, Key::Escape),
+            (LogicalKey::F11, Key::Fullscreen),
+            (vendor_keys::BROWSER_SEARCH, Key::Search),
+            (LogicalKey::F5, Key::Refresh),
+        ] {
+            assert_eq!(shortcut_binding(named, plain, false), Some(S::Key(key)));
+        }
+    }
+
+    #[test]
+    fn command_palette_search_pip_and_queue_have_distinct_chords() {
+        let alt = Modifiers::ALT;
+        for cmd in [Modifiers::CONTROL, Modifiers::META] {
+            assert_eq!(
+                shortcut_binding(LogicalKey::from_char('k'), cmd, false),
+                Some(Shortcut::Palette)
+            );
+            assert_eq!(
+                shortcut_binding(LogicalKey::from_char('f'), cmd, false),
+                Some(Shortcut::Key(Key::Search))
+            );
+            assert_eq!(
+                shortcut_binding(LogicalKey::from_char('a'), cmd, true),
+                Some(Shortcut::Key(Key::SelectAll))
+            );
+            assert_eq!(
+                shortcut_binding(LogicalKey::from_char('S'), cmd, false),
+                None
+            );
+            let chord = cmd | Modifiers::SHIFT;
+            assert_eq!(
+                shortcut_binding(LogicalKey::from_char('M'), chord, false),
+                Some(Shortcut::Pip)
+            );
+            assert_eq!(
+                shortcut_binding(LogicalKey::from_char('M'), chord, true),
+                None
+            );
+            assert_eq!(
+                shortcut_binding(LogicalKey::from_char('M'), chord | alt, false),
+                None
+            );
+            assert_eq!(
+                shortcut_binding(LogicalKey::from_char('K'), chord, false),
+                None
+            );
+        }
+        for (key, offset) in [(LogicalKey::ARROW_UP, -1), (LogicalKey::ARROW_DOWN, 1)] {
+            assert_eq!(
+                shortcut_binding(key, alt, false),
+                Some(Shortcut::MoveQueue(offset))
+            );
+            assert_eq!(shortcut_binding(key, alt, true), None);
+        }
+        assert_eq!(
+            shortcut_binding(LogicalKey::ARROW_LEFT, alt, false),
+            Some(Shortcut::Key(Key::Back))
+        );
+    }
+
+    #[test]
     fn right_repeat_boosts_once_and_restores_on_release_or_interruption() {
-        let (_dir, mut app, mut keys) = fixture();
+        let (_dir, mut engine, mut app, mut keys) = fixture();
         stage(&mut app);
         app.player.set_speed(1.25);
         let right = S::Key(Key::Right);
-        assert!(keys.press(&mut app, right, false));
+        assert!(keys.press(&mut app, &mut engine, right, false));
         assert_eq!(app.player.status.speed, 1.25);
-        assert!(keys.press(&mut app, right, true));
+        assert!(keys.press(&mut app, &mut engine, right, true));
         assert!(app.media.boost);
         assert_eq!(app.player.status.speed, 2.);
-        assert!(!keys.press(&mut app, right, true));
+        assert!(!keys.press(&mut app, &mut engine, right, true));
         assert!(keys.release_right(&mut app));
         assert!(!app.media.boost);
         assert_eq!(app.player.status.speed, 1.25);
         assert!(!keys.release_right(&mut app));
-        keys.press(&mut app, right, false);
-        keys.press(&mut app, right, true);
-        app.dispatch(Action::Menu(help_buttons()));
-        keys.sync(&mut app);
+        keys.press(&mut app, &mut engine, right, false);
+        keys.press(&mut app, &mut engine, right, true);
+        app.dispatch(&mut engine, Action::Menu(help_buttons()));
+        keys.sync(&mut app, &mut engine);
         assert!(app.modal.is_some() && !app.media.boost);
         assert_eq!(app.player.status.speed, 1.25);
-        keys.press(&mut app, S::Key(Key::Escape), false);
+        keys.press(&mut app, &mut engine, S::Key(Key::Escape), false);
         for (paused, audio_only, pip) in [
             (true, false, false),
             (false, true, false),
@@ -769,16 +1110,16 @@ mod tests {
             app.player.status.paused = paused;
             app.player.status.audio_only = audio_only;
             app.set_pip(pip);
-            keys.press(&mut app, right, false);
-            assert!(!keys.press(&mut app, right, true));
+            keys.press(&mut app, &mut engine, right, false);
+            assert!(!keys.press(&mut app, &mut engine, right, true));
             assert_eq!(app.player.status.speed, 1.25);
         }
     }
 
     #[test]
     fn player_actions_are_isolated_from_editors_and_modal_overlays() {
-        let (_dir, mut app, mut keys) = fixture();
-        assert!(!keys.press(&mut app, S::Player("player.volume"), false));
+        let (_dir, mut engine, mut app, mut keys) = fixture();
+        assert!(!keys.press(&mut app, &mut engine, S::Player("player.volume"), false));
         stage(&mut app);
         app.settings["showDanmaku"] = json!(false);
         app.settings["showSubtitles"] = json!(false);
@@ -788,20 +1129,20 @@ mod tests {
             "player.next",
             "player.prev",
         ] {
-            assert!(!keys.press(&mut app, S::Player(name), false));
+            assert!(!keys.press(&mut app, &mut engine, S::Player(name), false));
         }
-        keys.press(&mut app, S::Key(Key::Down), false);
+        keys.press(&mut app, &mut engine, S::Key(Key::Down), false);
         assert_eq!(app.player.status.volume, 0.95);
-        keys.press(&mut app, S::Player("player.volume"), false);
+        keys.press(&mut app, &mut engine, S::Player("player.volume"), false);
         assert_eq!(app.player.status.volume, 0.);
-        keys.press(&mut app, S::Player("player.volume"), false);
+        keys.press(&mut app, &mut engine, S::Player("player.volume"), false);
         assert_eq!(app.player.status.volume, 0.95);
-        keys.press(&mut app, S::Pip, false);
+        keys.press(&mut app, &mut engine, S::Pip, false);
         assert!(app.pip());
-        assert!(!keys.press(&mut app, S::Player("player.screenshot"), false));
-        keys.press(&mut app, S::Help, false);
+        assert!(!keys.press(&mut app, &mut engine, S::Player("player.screenshot"), false));
+        keys.press(&mut app, &mut engine, S::Help, false);
         assert!(!app.pip());
-        assert!(matches!(&app.modal,Some(Modal::Menu(items,_)) if items.len()==22+2));
+        assert!(matches!(&app.modal, Some(Modal::Menu(items, _)) if items.len() == 22 + 2));
         for action in [
             S::Pip,
             S::Palette,
@@ -811,10 +1152,10 @@ mod tests {
             S::Player("player.volume"),
             S::Key(Key::Refresh),
         ] {
-            assert!(!keys.press(&mut app, action, false));
+            assert!(!keys.press(&mut app, &mut engine, action, false));
         }
         assert_eq!(app.player.status.volume, 0.95);
-        keys.press(&mut app, S::Key(Key::Escape), false);
+        keys.press(&mut app, &mut engine, S::Key(Key::Escape), false);
         assert!(app.modal.is_none());
         app.editor = Editor::input("中文".into());
         app.preedit("pin");
@@ -826,7 +1167,7 @@ mod tests {
             S::RefreshList,
             S::StepRate(1),
         ] {
-            assert!(!keys.press(&mut app, action, false));
+            assert!(!keys.press(&mut app, &mut engine, action, false));
         }
         assert_eq!(app.input_text(), Some("中文"));
         assert_eq!(app.editor.preedit, "pin");
@@ -835,60 +1176,60 @@ mod tests {
 
     #[test]
     fn fullscreen_split_keeps_the_visible_stage_keyboard_accessible() {
-        let (_dir, mut app, mut keys) = fixture();
+        let (_dir, mut engine, mut app, mut keys) = fixture();
         stage(&mut app);
         app.set_fullscreen(true);
         app.modal = Some(Modal::Drawer("queue".into()));
-        app.resize(959., 600., 1.);
-        assert!(!keys.press(&mut app, S::Key(Key::Space), false));
-        assert!(!keys.press(&mut app, S::Player("player.volume"), false));
-        app.resize(960., 600., 1.);
-        assert!(keys.press(&mut app, S::Key(Key::Space), false));
-        assert!(keys.press(&mut app, S::Player("player.toggle"), false));
-        assert!(keys.press(&mut app, S::Player("player.volume"), false));
+        app.resize(&mut engine, 959., 600., 1.);
+        assert!(!keys.press(&mut app, &mut engine, S::Key(Key::Space), false));
+        assert!(!keys.press(&mut app, &mut engine, S::Player("player.volume"), false));
+        app.resize(&mut engine, 960., 600., 1.);
+        assert!(keys.press(&mut app, &mut engine, S::Key(Key::Space), false));
+        assert!(keys.press(&mut app, &mut engine, S::Player("player.toggle"), false));
+        assert!(keys.press(&mut app, &mut engine, S::Player("player.volume"), false));
         assert_eq!(app.player.status.volume, 0.);
         assert!(matches!(app.modal, Some(Modal::Drawer(_))));
-        assert!(keys.press(&mut app, S::Key(Key::Escape), false));
+        assert!(keys.press(&mut app, &mut engine, S::Key(Key::Escape), false));
         assert!(app.fullscreen() && app.modal.is_none());
         app.modal = Some(Modal::Confirm("确认".into(), Action::None));
-        assert!(!keys.press(&mut app, S::Player("player.toggle"), false));
+        assert!(!keys.press(&mut app, &mut engine, S::Player("player.toggle"), false));
     }
 
     #[test]
     fn palette_filters_committed_text_and_routes_search_and_media_links() {
-        let (_dir, mut app, mut keys) = fixture();
-        assert!(keys.press(&mut app, S::Palette, false));
+        let (_dir, mut engine, mut app, mut keys) = fixture();
+        assert!(keys.press(&mut app, &mut engine, S::Palette, false));
         assert!(app.wants_text());
         app.preedit("dong");
-        keys.sync(&mut app);
-        assert!(matches!(&app.modal,Some(Modal::Menu(items,_)) if items[0].label.contains("dong")));
+        keys.sync(&mut app, &mut engine);
+        assert!(matches!(&app.modal, Some(Modal::Menu(items, _)) if items[0].label.contains("dong")));
         app.text("动态");
-        keys.sync(&mut app);
+        keys.sync(&mut app, &mut engine);
         assert!(
-            matches!(&app.modal,Some(Modal::Menu(items,_)) if items[1].action==Action::Go(Route::root("following")))
+            matches!(&app.modal, Some(Modal::Menu(items, _)) if items[1].action == Action::Go(Route::root("following")))
         );
         app.replace_text("测试音乐");
-        keys.sync(&mut app);
+        keys.sync(&mut app, &mut engine);
         assert_eq!(app.focus, Some(1));
-        keys.press(&mut app, S::Key(Key::Up), false);
+        keys.press(&mut app, &mut engine, S::Key(Key::Up), false);
         assert_eq!(app.focus, Some(3));
-        keys.press(&mut app, S::Key(Key::Enter), false);
+        keys.press(&mut app, &mut engine, S::Key(Key::Enter), false);
         assert_eq!(app.screen.route.name, "search");
         assert_eq!(app.screen.route.params["tab"], "live");
         assert_eq!(app.screen.route.params["query"], "测试音乐");
         assert!(!app.wants_text() && app.modal.is_none());
         assert!(
-            matches!(jump("BV1xx411c7mD"),Some(Action::Go(r)) if r.name=="detail" && r.params["videoId"]=="BV1xx411c7mD")
+            matches!(jump("BV1xx411c7mD"), Some(Action::Go(r)) if r.name == "detail" && r.params["videoId"] == "BV1xx411c7mD")
         );
         assert!(
-            matches!(jump("https://live.bilibili.com/12345"),Some(Action::Go(r)) if r.name=="live" && r.params["roomId"]==12345)
+            matches!(jump("https://live.bilibili.com/12345"), Some(Action::Go(r)) if r.name == "live" && r.params["roomId"] == 12345)
         );
         assert!(jump("https://example.invalid/123").is_none());
     }
 
     #[test]
     fn alt_arrows_only_move_a_focused_queue_row_and_follow_it() {
-        let (_dir, mut app, mut keys) = fixture();
+        let (_dir, mut engine, mut app, mut keys) = fixture();
         stage(&mut app);
         app.queue.enqueue(
             vec![json!({"videoId":"BV1FIXTURE002","partId":"1000","title":"下一条"})],
@@ -901,20 +1242,20 @@ mod tests {
                 ..
             } = block
             {
-                let node = app.scene.layer(app.scene.root, 100., 40.);
+                let node = app.scene.layer(&mut engine, app.scene.root, 100., 40.);
                 app.scene.actions.insert(node, action);
                 app.scene.order.push(node);
             }
         }
         app.modal = Some(Modal::Drawer("queue".into()));
-        assert!(!keys.press(&mut app, S::MoveQueue(1), false));
+        assert!(!keys.press(&mut app, &mut engine, S::MoveQueue(1), false));
         app.focus = Some(0);
-        assert!(!keys.press(&mut app, S::MoveQueue(-1), false));
-        assert!(keys.press(&mut app, S::MoveQueue(1), false));
+        assert!(!keys.press(&mut app, &mut engine, S::MoveQueue(-1), false));
+        assert!(keys.press(&mut app, &mut engine, S::MoveQueue(1), false));
         assert_eq!(app.focus, Some(1));
         let queue = app.queue.extra();
         assert_eq!(queue["items"][1]["videoId"], "BV1FIXTURE001");
         assert_eq!(queue["currentIndex"], 1);
-        assert!(!keys.press(&mut app, S::MoveQueue(1), false));
+        assert!(!keys.press(&mut app, &mut engine, S::MoveQueue(1), false));
     }
 }

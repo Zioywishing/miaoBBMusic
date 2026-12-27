@@ -25,6 +25,13 @@ impl Motion {
             motion: None,
         }
     }
+    pub fn teardown(&mut self, engine: &mut UiEngine) -> Result<()> {
+        engine.destroy_slot(self.indicator)?;
+        engine.destroy_slot(self.opacity)?;
+        engine.destroy_slot(self.translate)?;
+        self.motion = None;
+        Ok(())
+    }
     pub fn start(&mut self, engine: &UiEngine, reduced: bool, from: [f32; 2], to: [f32; 2]) {
         if reduced {
             self.stop();
@@ -121,6 +128,7 @@ fn line(ui: &mut Ui<'_>, x: f32, y: f32, width: f32, at: [f32; 2], slot: Option<
         )))
     });
     ui.scene.add(
+        ui.engine,
         ui.parent,
         Rect::from_xywh(x, y, width, 3.),
         VisualSpec {
@@ -194,6 +202,9 @@ impl RouteLine {
             mounted: false,
         }
     }
+    pub fn teardown(&mut self, engine: &mut UiEngine) -> Result<()> {
+        self.motion.teardown(engine)
+    }
     pub fn remount(&mut self) {
         if !self.mounted {
             self.last = None;
@@ -229,11 +240,10 @@ pub(crate) fn route_line(
     width: f32,
     at: [f32; 2],
 ) {
-    let scene = &mut ui.scene;
-    scene
+    ui.scene
         .tab_line
-        .select(&scene.engine, key, width, at, scene.reduced);
-    let state = &scene.tab_line.motion;
+        .select(ui.engine, key, width, at, ui.scene.reduced);
+    let state = &ui.scene.tab_line.motion;
     let slot = state.active().then_some(state.indicator);
     line(ui, x, y, width, at, slot);
 }
@@ -242,26 +252,28 @@ pub(crate) fn route_line(
 mod tests {
     #[test]
     fn route_selection_retargets_and_does_not_leak_between_pages() {
-        let mut scene = crate::scene::Scene::new().unwrap();
+        let mut engine = lim_ui_core::UiEngine::new();
+        let mut scene = crate::scene::Scene::new(&mut engine, lim_ui_core::ViewportId(0)).unwrap();
         let line = &mut scene.tab_line;
-        line.select(&scene.engine, "search", 300., [4., 22.], false);
+        line.select(&engine, "search", 300., [4., 22.], false);
         assert!(!line.motion.active());
         line.remount();
-        line.select(&scene.engine, "search", 300., [56., 22.], false);
-        line.motion.sample(&mut scene.engine, false).unwrap();
+        line.select(&engine, "search", 300., [56., 22.], false);
+        line.motion.sample(&mut engine, false).unwrap();
         assert!(line.motion.active());
         let mid = [21., 22.];
-        scene.engine.set_slot(line.motion.indicator, mid).unwrap();
-        line.select(&scene.engine, "search", 300., [104., 22.], false);
-        line.motion.sample(&mut scene.engine, false).unwrap();
-        assert_eq!(*scene.engine.get_slot(line.motion.indicator).unwrap(), mid);
-        line.select(&scene.engine, "messages", 300., [4., 24.], false);
+        engine.set_slot(line.motion.indicator, mid).unwrap();
+        line.select(&engine, "search", 300., [104., 22.], false);
+        line.motion.sample(&mut engine, false).unwrap();
+        assert_eq!(*engine.get_slot(line.motion.indicator).unwrap(), mid);
+        line.select(&engine, "messages", 300., [4., 24.], false);
         assert!(!line.motion.active());
-        line.select(&scene.engine, "messages", 300., [66., 24.], true);
+        line.select(&engine, "messages", 300., [66., 24.], true);
         assert!(!line.motion.active());
         line.remount();
         line.remount();
-        line.select(&scene.engine, "messages", 300., [4., 24.], false);
+        line.select(&engine, "messages", 300., [4., 24.], false);
         assert!(!line.motion.active());
+        scene.teardown(&mut engine).unwrap();
     }
 }

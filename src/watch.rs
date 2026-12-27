@@ -1001,6 +1001,7 @@ impl Watch<'_> {
             let bg = ui.p.bg;
             let header = ui.scene.watch.height;
             ui.scene.add(
+                ui.engine,
                 parent,
                 Rect::from_wh(width, room),
                 lim_ui_core::VisualSpec {
@@ -1020,6 +1021,7 @@ impl Watch<'_> {
                 },
             );
             ui.parent = ui.scene.add(
+                ui.engine,
                 parent,
                 Rect::from_xywh(pad, 0., inner, room),
                 lim_ui_core::VisualSpec {
@@ -1029,7 +1031,7 @@ impl Watch<'_> {
             );
             let y = self.info(ui, if wide { 20. } else { 16. }, inner, wide) + 10.;
             ui.parent = parent;
-            if let Err(e) = ui.scene.engine.set_slot(header, y) {
+            if let Err(e) = ui.engine.set_slot(header, y) {
                 ui.scene.error = Some(e.into());
             }
             if tabs.is_empty() || self.loading {
@@ -4469,16 +4471,19 @@ mod tests {
             .build()
             .unwrap();
         let images = crate::images::Images::new(runtime.handle().clone()).unwrap();
-        let mut scene = crate::scene::Scene::new().unwrap();
+        let mut engine = lim_ui_core::UiEngine::new();
+        let mut scene = crate::scene::Scene::new(&mut engine, lim_ui_core::ViewportId(0)).unwrap();
         let route = Route::root("detail");
         let settings = json!({"coarsePointer":true,"showCommentBadges":true});
         let auth = json!({"status":"authenticated","user":{"id":"3"}});
         let mut mount = |page: &Page, offset: Option<f32>, thread: bool| {
-            scene.clear().unwrap();
+            scene.clear(&mut engine).unwrap();
+            let parent = scene.layer(&mut engine, scene.root, 390., 160.);
             let mut ui = Ui {
                 window: offset.map(|v| ("watch-mobile-comments", v, 160.)),
-                parent: scene.layer(scene.root, 390., 160.),
+                parent,
                 fonts: scene.fonts.clone(),
+                engine: &mut engine,
                 scene: &mut scene,
                 images: &images,
                 mouse: None,

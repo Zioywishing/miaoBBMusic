@@ -19,7 +19,7 @@ impl App {
             epoch: self.inbox.epoch + 1,
             ..Default::default()
         };
-        self.read_at = Instant::now();
+        self.read_at = crate::motion::now();
     }
 
     pub(super) fn poll_unread(&mut self) {
@@ -41,16 +41,14 @@ impl App {
             self.inbox.epoch += 1;
         }
         match result {
-            Ok(counts) if counts.is_object() => {
-                if self.inbox.counts != counts {
-                    self.inbox.counts = counts;
-                    for screen in std::iter::once(&mut self.screen).chain(&mut self.stack) {
-                        if screen.route.name == "messages" && !screen.stale {
-                            screen.edit().extra["unread"] = self.inbox.counts.clone();
-                        }
+            Ok(counts) if counts.is_object() && self.inbox.counts != counts => {
+                self.inbox.counts = counts;
+                for screen in std::iter::once(&mut self.screen).chain(&mut self.stack) {
+                    if screen.route.name == "messages" && !screen.stale {
+                        screen.edit().extra["unread"] = self.inbox.counts.clone();
                     }
-                    self.invalidate();
                 }
+                self.invalidate();
             }
             Err(error) if acknowledging => self.offer(error, "重试", run("ui.retrySystem"), 5000),
             _ => {}
@@ -105,9 +103,9 @@ impl App {
             }
             return;
         };
-        if !page["items"]
+        if page["items"]
             .as_array()
-            .is_some_and(|items| !items.is_empty())
+            .is_none_or(|items| items.is_empty())
         {
             return;
         }

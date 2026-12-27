@@ -7,7 +7,7 @@ use lim_text::{
     textlayout::{FontCollection, ParagraphBuilder, ParagraphStyle, TextAlign, TextStyle},
 };
 use lim_ui_core::{
-    BoundsPolicy, ClipScope, DrawOp, HitMode, ImageSource, NodeId, Reactive, VisualSpec,
+    BoundsPolicy, ClipScope, DrawOp, HitMode, ImageSource, NodeId, Reactive, UiEngine, VisualSpec,
 };
 use serde_json::Value;
 use skia_safe::{self as sk, Color, Rect};
@@ -87,6 +87,7 @@ pub struct Ui<'a> {
     pub window: Option<(&'static str, f32, f32)>,
     pub images: &'a crate::images::Images,
     pub mouse: Option<(f32, f32)>,
+    pub engine: &'a mut UiEngine,
     pub scene: &'a mut Scene,
     pub parent: NodeId,
     pub offsets: &'a mut Offsets,
@@ -196,8 +197,12 @@ impl Ui<'_> {
         self.images.failed(url)
     }
     fn visual(&mut self, x: f32, y: f32, w: f32, h: f32, v: VisualSpec) -> NodeId {
-        self.scene
-            .add(self.parent, Rect::from_xywh(x, y, w.max(0.), h.max(0.)), v)
+        self.scene.add(
+            self.engine,
+            self.parent,
+            Rect::from_xywh(x, y, w.max(0.), h.max(0.)),
+            v,
+        )
     }
     pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color) {
         if w <= 0. || h <= 0. {
@@ -386,7 +391,7 @@ impl Ui<'_> {
         if url.is_empty() && card.is_none() {
             return;
         }
-        let slot = self.scene.engine.create_slot(None::<sk::Image>);
+        let slot = self.engine.create_slot(None::<sk::Image>);
         let stage =
             card.is_some() && r == 0. && matches!(self.route.name, "detail" | "live" | "player");
         let mut visual = image_visual(slot, w, h, r, qr, stage);
@@ -396,7 +401,7 @@ impl Ui<'_> {
             && !qr
             && r > 0.
             && (80.0..=360.0).contains(&w))
-        .then(|| crate::thumbs::Binding::attach(&mut self.scene.engine, &mut visual, w, h, r));
+        .then(|| crate::thumbs::Binding::attach(self.engine, &mut visual, w, h, r));
         let node = self.visual(x, y, w, h, visual);
         self.scene.images.push(ImageRef {
             node,
@@ -420,7 +425,7 @@ impl Ui<'_> {
         if !matches!(card.action, Action::Go(_) | Action::Replace(_)) {
             return self.img(&card.cover, x, y, w, h, r, false, Some(card.clone()));
         }
-        let slot = self.scene.engine.create_slot(sk::Matrix::new_identity());
+        let slot = self.engine.create_slot(sk::Matrix::new_identity());
         self.scene.cover_slots.push((self.scene.images.len(), slot));
         let parent = self.parent;
         self.parent = self.visual(
@@ -499,7 +504,7 @@ impl Ui<'_> {
             return;
         }
         let old = self.parent;
-        let slot = self.scene.engine.create_slot([0f32; 2]);
+        let slot = self.engine.create_slot([0f32; 2]);
         let node = self.visual(
             x,
             y,
@@ -539,7 +544,7 @@ impl Ui<'_> {
             && id == "page"
             && !images.is_empty()
             && images.iter().all(|i| {
-                i.preview.is_some() && self.scene.engine.parent(i.node).ok() == Some(Some(node))
+                i.preview.is_some() && self.engine.parent(i.node).ok() == Some(Some(node))
             });
         self.window = window;
         self.mouse = mouse;
@@ -560,7 +565,7 @@ impl Ui<'_> {
                     Ok(())
                 }
             })
-            .and_then(|_| state.sync_slot(&mut self.scene.engine, slot))
+            .and_then(|_| state.sync_slot(self.engine, slot))
         {
             self.scene.error = Some(e.into())
         }
@@ -661,9 +666,8 @@ impl Ui<'_> {
         }
     }
     pub fn field(&mut self, x: f32, y: f32, w: f32, h: f32, placeholder: &'static str, size: f32) {
-        // Place the Android editable at the actual transformed LIM node. The native
-        // view owns shaping, caret, selection handles, scrolling and composition.
-        #[cfg(target_os = "android")]
+        // Place the native Android editable at the actual transformed LIM node.
+        // The native view owns shaping, caret, selection handles, scrolling and composition.
         if self.scene.show_field {
             let node = self.visual(
                 x,

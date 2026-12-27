@@ -17,6 +17,8 @@ unsafe_code = "forbid"
 ganesh = ["lim-ui-core/ganesh"]
 profiling = ["lim-ui-core/profiling"]
 fixtures = ["miaobb-native-host/test-fixtures"]
+macos-metal = ["lim-host/macos-metal"]
+android-gl = ["lim-host/android-gl"]
 
 [dependencies]
 mbx-runtime = { path = "extensions/runtime" }
@@ -24,9 +26,14 @@ taffy = { version = "0.16", default-features = false, features = ["taffy_tree"] 
 lim-gestures = { path = "lim/plugins/portable/lim-gestures" }
 lim-input-router = { path = "lim/plugins/portable/lim-input-router" }
 lim-ui-core = { path = "lim/crates/lim-ui-core" }
+lim-host = { path = "lim/plugins/platform/lim-host" }
+lim-input = { path = "lim/plugins/platform/lim-input" }
+lim-clipboard = { path = "lim/plugins/platform/lim-clipboard" }
 lim-rquickjs = { path = "lim/bindings/lim-rquickjs" }
+lim-host-rquickjs = { path = "lim/bindings/adapters/lim-host-rquickjs" }
 lim-text-rquickjs = { path = "lim/bindings/adapters/lim-text-rquickjs" }
 lim-text = { path = "lim/plugins/portable/lim-text" }
+lim-text-input = { path = "lim/plugins/portable/lim-text-input" }
 lim-scroll = { path = "lim/plugins/portable/lim-scroll" }
 lim-image = { path = "lim/plugins/portable/lim-image" }
 lim-liquid-glass = { path = "lim/plugins/portable/lim-liquid-glass" }
@@ -52,9 +59,7 @@ crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(target_os = "android")'.dependencies]
 lim-host = { path = "lim/plugins/platform/lim-host", features = ["android-gl"] }
-lim-clipboard = { path = "lim/plugins/platform/lim-clipboard" }
-lim-text-input = { path = "lim/plugins/portable/lim-text-input" }
-lim-input = { path = "lim/plugins/platform/lim-input" }
+lim-codecs-android = { path = "lim/plugins/platform/lim-codecs-android", features = ["gl"] }
 jni = "0.21"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
@@ -67,8 +72,6 @@ libloading = "0.8"
 bytemuck = "1"
 
 [dev-dependencies]
-lim-text-input = { path = "lim/plugins/portable/lim-text-input" }
-lim-input = { path = "lim/plugins/platform/lim-input" }
 miaobb-native-host = { path = "src/host", features = ["test-fixtures"] }
 
 [profile.dev]
@@ -76,3 +79,9 @@ debug = 1
 
 [profile.release]
 strip = true
+
+[profile.release.package.lim-ui-core]
+opt-level = 3
+
+[profile.release.package.taffy]
+opt-level = 3

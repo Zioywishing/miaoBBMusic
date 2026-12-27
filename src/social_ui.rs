@@ -4774,12 +4774,18 @@ impl PhotoFrame {
             .map_or([0., 0.], |i| [i.width() as f32, i.height() as f32]);
         self.bounds(decoded)
     }
-    fn bind(self, scene: &mut crate::scene::Scene, parent: lim_ui_core::NodeId, url: &str) {
+    fn bind(
+        self,
+        engine: &mut lim_ui_core::UiEngine,
+        scene: &mut crate::scene::Scene,
+        parent: lim_ui_core::NodeId,
+        url: &str,
+    ) {
         use lim_ui_core::{
             BoundsPolicy, ClipScope, DrawOp, ImageSource, NodeShape, Reactive, VisualSpec,
         };
         let (w, h) = (self.w + 2. * self.pan(), self.stage_h + 2. * self.pan());
-        let slot = scene.engine.create_slot(None::<skia_safe::Image>);
+        let slot = engine.create_slot(None::<skia_safe::Image>);
         let shape = Reactive::dynamic([slot.into()], move |ctx| {
             let dst = self.image_bounds(ctx.read(slot)?);
             let r = if self.zoomed { 20. } else { 10. };
@@ -4804,7 +4810,7 @@ impl PhotoFrame {
             }],
             ..Default::default()
         };
-        let node = scene.add(parent, Rect::from_wh(w, h), visual);
+        let node = scene.add(engine, parent, Rect::from_wh(w, h), visual);
         // A tap on the photo is inert. Only the surrounding backdrop closes.
         scene.actions.insert(node, Action::None);
         scene.images.push(crate::scene::ImageRef {
@@ -4830,7 +4836,7 @@ impl PhotoFrame {
             ui.scroll("image.pan-y", a.x, a.y, self.w, self.stage_h, |ui| {
                 let h = self.stage_h + 2. * pan;
                 ui.hscroll("image.pan-x", 0., 0., self.w, h, |ui| {
-                    self.bind(ui.scene, ui.parent, url);
+                    self.bind(ui.engine, ui.scene, ui.parent, url);
                     self.w + 2. * pan
                 });
                 h
@@ -4838,7 +4844,7 @@ impl PhotoFrame {
         } else {
             // This fixed stage also keeps wheel and drag events off the feed.
             ui.scroll("image.stage", a.x, a.y, self.w, self.stage_h, |ui| {
-                self.bind(ui.scene, ui.parent, url);
+                self.bind(ui.engine, ui.scene, ui.parent, url);
                 self.stage_h
             });
         }
@@ -5352,14 +5358,15 @@ mod tests {
     #[test]
     fn loaded_raster_updates_the_retained_hit_shape_and_leaves_the_backdrop_tappable()
     -> anyhow::Result<()> {
-        use crate::scene::{Scene, VP};
+        use crate::scene::Scene;
+        use lim_ui_core::{UiEngine, ViewportId};
         use skia_safe::{Size, surfaces};
-        let mut scene = Scene::new()?;
-        scene
-            .engine
-            .set_viewport_size(VP, Size::new(800., 600.), 1.)?;
-        let layer = scene.layer(scene.root, 800., 600.);
-        let backdrop = scene.add(layer, Rect::from_wh(800., 600.), Default::default());
+        let vp = ViewportId(0);
+        let mut engine = UiEngine::new();
+        let mut scene = Scene::new(&mut engine, vp)?;
+        engine.set_viewport_size(vp, Size::new(800., 600.), 1.)?;
+        let layer = scene.layer(&mut engine, scene.root, 800., 600.);
+        let backdrop = scene.add(&mut engine, layer, Rect::from_wh(800., 600.), Default::default());
         scene.actions.insert(backdrop, Action::Back);
         let frame = PhotoFrame {
             w: 800.,
@@ -5369,17 +5376,18 @@ mod tests {
             intrinsic: [0., 0.],
             zoomed: false,
         };
-        frame.bind(&mut scene, layer, "fixture");
+        frame.bind(&mut engine, &mut scene, layer, "fixture");
         let slot = scene.images[0].slot;
         let mut wide = surfaces::raster_n32_premul((320, 180)).unwrap();
-        scene.engine.set_slot(slot, Some(wide.image_snapshot()))?;
-        assert_eq!(scene.hit(400., 266.).unwrap().action, Action::None);
-        assert_eq!(scene.hit(530., 266.).unwrap().action, Action::None);
-        assert_eq!(scene.hit(400., 136.).unwrap().action, Action::Back);
+        engine.set_slot(slot, Some(wide.image_snapshot()))?;
+        assert_eq!(scene.hit(&mut engine, 400., 266.).unwrap().action, Action::None);
+        assert_eq!(scene.hit(&mut engine, 530., 266.).unwrap().action, Action::None);
+        assert_eq!(scene.hit(&mut engine, 400., 136.).unwrap().action, Action::Back);
         let mut tall = surfaces::raster_n32_premul((180, 320)).unwrap();
-        scene.engine.set_slot(slot, Some(tall.image_snapshot()))?;
-        assert_eq!(scene.hit(530., 266.).unwrap().action, Action::Back);
-        assert_eq!(scene.hit(400., 136.).unwrap().action, Action::None);
+        engine.set_slot(slot, Some(tall.image_snapshot()))?;
+        assert_eq!(scene.hit(&mut engine, 530., 266.).unwrap().action, Action::Back);
+        assert_eq!(scene.hit(&mut engine, 400., 136.).unwrap().action, Action::None);
+        scene.teardown(&mut engine)?;
         Ok(())
     }
 
