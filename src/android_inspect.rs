@@ -1,9 +1,13 @@
 //! Opt-in fixture inspection for ADB black-box interaction tests. Never built
-//! into a normal app. Reads mounted geometry; there is no action dispatcher.
-use super::*;
-use crate::app::navigation::Modal;
+//! into a normal app. Reads mounted geometry from the `UiEngine` owned by
+//! `AndroidAppDriver`; there is no action dispatcher and zero `unsafe` code.
+
+#![forbid(unsafe_code)]
+
+use crate::app::{App, navigation::Modal};
 use crate::model::Action;
-use serde_json::json;
+use lim_ui_core::UiEngine;
+use serde_json::{Value, json};
 
 fn safe_props(v: &Value) -> Value {
     // Avoid text, credentials, media URLs, identifiers from accounts, etc.
@@ -158,7 +162,7 @@ fn describe(action: &Action) -> (String, Value) {
     (name, props)
 }
 
-fn snapshot(app: &mut App) -> Value {
+pub(super) fn snapshot(engine: &mut UiEngine, app: &mut App) -> Value {
     let mut ids = app.scene.order.clone();
     ids.extend(app.scene.sliders.keys().copied());
     let focus = app
@@ -169,7 +173,7 @@ fn snapshot(app: &mut App) -> Value {
     let mut targets = vec![];
     let dpr = app.dpr;
     for id in ids {
-        let Some(r) = app.scene.bounds(id) else {
+        let Some(r) = app.scene.bounds(engine, id) else {
             continue;
         };
         let l = r.left.max(0.);
@@ -183,7 +187,11 @@ fn snapshot(app: &mut App) -> Value {
         let Some((x, y)) = [(0.5, 0.5), (0.22, 0.5), (0.8, 0.5), (0.5, 0.8), (0.5, 0.2)]
             .into_iter()
             .map(|(a, b)| (l + w * a, t + h * b))
-            .find(|&(x, y)| app.scene.hit(x, y).is_some_and(|target| target.node == id))
+            .find(|&(x, y)| {
+                app.scene
+                    .hit(engine, x, y)
+                    .is_some_and(|target| target.node == id)
+            })
         else {
             continue;
         };
@@ -254,15 +262,4 @@ fn snapshot(app: &mut App) -> Value {
         "images":app.scene.images.len(),"bound":app.scene.images.iter().filter(|i|i.bound).count(),
         "width":(app.w*dpr).round(),"height":(app.h*dpr).round(),
         "extensions":ext,"scroll":scroll,"targets":targets})
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_miaobili_lim_MainActivity_nativeFixtureSnapshot(
-    env: JNIEnv,
-    _: JClass,
-) -> sys::jstring {
-    entry(env, |env| {
-        let value = with_app(|app| Ok(snapshot(app)))?;
-        Ok(env.new_string(value.to_string())?.into_raw())
-    })
 }

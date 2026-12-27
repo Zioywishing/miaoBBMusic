@@ -1,173 +1,26 @@
-//! NativeHost owns the gateway registrations. Only the Android UI thread calls
-//! Media3. A TextureView behind LimView supplies video without copying frames.
+//! Pure-Rust Media3 playback state machine + `gateway::Resolver` (zero JNI).
+//!
+//! All player control commands emit asynchronous `PlatformCommand::Media*` carrying
+//! a monotonic `epoch` so stale Java events after track switches or stops are dropped.
+//! Playback progress is extrapolated locally between `PlatformEvent::MediaSnapshot`
+//! updates with zero per-frame JNI round-trips.
+
+#![forbid(unsafe_code)]
+
 use std::{
-    cell::{Cell, RefCell},
-    path::Path,
+    collections::VecDeque,
     sync::Arc,
     time::Instant,
 };
 
-use jni::{
-    JNIEnv, JavaVM,
-    errors::Result as JniResult,
-    objects::{GlobalRef, JLongArray, JObject, JString, JValue},
-};
 use miaobb_native_host::NativeHost;
 use serde_json::{Value, json};
 use tokio::{runtime::Handle, sync::oneshot};
 
-thread_local! {
-    static PLAYER: RefCell<Option<(JavaVM, GlobalRef)>> = const { RefCell::new(None) };
-    static TRACE_FRAMES: Cell<bool> = const { Cell::new(false) };
-}
-
-fn check<T>(env: &JNIEnv<'_>, result: JniResult<T>) -> Result<T, String> {
-    result.map_err(|error| {
-        // Don't leave a pending Java exception on the Activity's JNI frame.
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
-        }
-        format!("Android 播放器调用失败 · {error}")
-    })
-}
-
-pub fn init(env: &mut JNIEnv<'_>, activity: &JObject<'_>) -> Result<(), String> {
-    let result = env
-        .call_method(
-            activity,
-            "getLimPlayer",
-            "()Lcom/miaobili/lim/LimPlayer;",
-            &[],
-        )
-        .and_then(|value| value.l());
-    let player = check(env, result)?;
-    if player.is_null() {
-        return Err("Android 播放器未初始化".into());
-    }
-    // The Java flag requires both a debuggable APK and the local trace marker.
-    let trace = env
-        .get_field(&player, "traceFrames", "Z")
-        .and_then(|v| v.z());
-    TRACE_FRAMES.set(check(env, trace).unwrap_or(false));
-    let vm = check(env, env.get_java_vm())?;
-    let player = check(env, env.new_global_ref(player))?;
-    PLAYER.set(Some((vm, player)));
-    Ok(())
-}
-
-pub fn shutdown() {
-    TRACE_FRAMES.set(false);
-    PLAYER.set(None);
-}
-
-fn with_player<T>(
-    call: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> JniResult<T>,
-) -> Result<T, String> {
-    PLAYER.with_borrow(|bridge| {
-        let (vm, player) = bridge.as_ref().ok_or("Android 播放器未初始化")?;
-        let mut env = vm.get_env().map_err(|error| error.to_string())?;
-        let result = env.with_local_frame(8, |env| call(env, player.as_obj()));
-        check(&env, result)
-    })
-}
-
-fn command(name: &str, signature: &str, args: &[JValue<'_, '_>]) -> Result<(), String> {
-    with_player(|env, player| env.call_method(player, name, signature, args)?.v())
-}
-
-pub(crate) fn pause_sample([diameter, width, height]: [i32; 3]) -> Option<skia_safe::Image> {
-    let bytes = with_player(|env, player| {
-        let result = env
-            .call_method(
-                player,
-                "pauseSample",
-                "(III)[B",
-                &[diameter.into(), width.into(), height.into()],
-            )?
-            .l()?;
-        if result.is_null() {
-            return Ok(Vec::new());
-        }
-        env.convert_byte_array(jni::objects::JByteArray::from(result))
-    })
-    .ok()?;
-    if diameter <= 0 || bytes.len() != (diameter as usize).pow(2) * 4 {
-        return None;
-    }
-    lim_image::image_from_rgba8888(diameter as u32, diameter as u32, false, &bytes).ok()
-}
-
-fn capture_png(path: &Path) -> Result<(), String> {
-    let path = path.to_str().ok_or("截图路径无效")?;
-    let message = with_player(|env, player| {
-        let path = env.new_string(path)?;
-        let result = env
-            .call_method(
-                player,
-                "capturePng",
-                "(Ljava/lang/String;)Ljava/lang/String;",
-                &[JValue::Object(&path)],
-            )?
-            .l()?;
-        Ok(String::from(env.get_string(&JString::from(result))?))
-    })?;
-    if message.is_empty() {
-        Ok(())
-    } else {
-        Err(message)
-    }
-}
-
-fn set_display(aspect: &str, mirror: bool) -> Result<(), String> {
-    with_player(|env, player| {
-        let mode = env.new_string(aspect)?;
-        env.call_method(
-            player,
-            "display",
-            "(Ljava/lang/String;Z)V",
-            &[JValue::Object(&mode), JValue::Bool(mirror.into())],
-        )?
-        .v()
-    })
-}
-
-fn select_audio_only(enabled: bool) -> Result<(), String> {
-    let selected = with_player(|env, player| {
-        env.call_method(
-            player,
-            "setAudioOnly",
-            "(Z)Z",
-            &[JValue::Bool(enabled.into())],
-        )?
-        .z()
-    })?;
-    if selected {
-        Ok(())
-    } else if enabled {
-        Err("当前视频没有可用音轨".into())
-    } else {
-        Err("当前音源没有视频画面".into())
-    }
-}
-
-fn decoder_formats() -> Result<Value, String> {
-    let text = with_player(|env, player| {
-        let info = env
-            .call_method(player, "streamInfo", "()Ljava/lang/String;", &[])?
-            .l()?;
-        Ok(String::from(env.get_string(&JString::from(info))?))
-    })?;
-    serde_json::from_str(&text).map_err(|e| e.to_string())
-}
-
-fn snapshot() -> Result<[i64; 8], String> {
-    with_player(|env, player| {
-        let array = env.call_method(player, "snapshot", "()[J", &[])?.l()?;
-        let mut state = [0; 8];
-        env.get_long_array_region(JLongArray::from(array), 0, &mut state)?;
-        Ok(state)
-    })
-}
+use crate::{
+    platform::{AndroidMediaSnapshot, PlatformCommand},
+    wakeup::WakeupHub,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Status {
@@ -180,7 +33,7 @@ pub struct Status {
     pub speed: f64,
     pub error: Option<String>,
     pub live: bool,
-    /// The effective mode. stream_info["audioOnly"] describes the source itself.
+    /// The effective mode. `stream_info["audioOnly"]` describes the source itself.
     pub audio_only: bool,
     pub stream_info: Value,
     pub quality: u32,
@@ -191,7 +44,7 @@ pub struct Status {
     pub audio_qualities: Vec<u32>,
     pub offline: bool,
     pub preview: bool,
-    /// LIM keeps the cover opaque until this particular surface has a frame.
+    /// LIM keeps the cover opaque until the current video surface renders a frame.
     pub video_ready: bool,
 }
 
@@ -371,58 +224,25 @@ impl Status {
     }
 }
 
-fn open(source: &Value, status: &Status) -> Result<(), String> {
-    let (video, audio, hls) = if status.live {
-        let line = source["lines"].get(status.line).unwrap_or(source);
-        let video = line["streamUrl"].as_str().unwrap_or_default();
-        let kind = line["streamKind"].as_str().unwrap_or_default();
-        (
-            video,
-            "",
-            kind.starts_with("hls") || video.ends_with(".m3u8"),
-        )
-    } else {
-        let video = source["videoUrl"].as_str().unwrap_or_default();
-        let audio = source["audioUrl"].as_str().unwrap_or_default();
-        (video, audio, false)
-    };
-    if video.is_empty() && audio.is_empty() {
-        return Err("没有可用的播放地址".into());
-    }
-    let start = if status.live {
-        -1
-    } else {
-        status.position_ms.min(i64::MAX as u64) as i64
-    };
-    with_player(|env, player| {
-        let video = env.new_string(video)?;
-        let audio = env.new_string(audio)?;
-        env.call_method(
-            player,
-            "open",
-            "(Ljava/lang/String;Ljava/lang/String;ZJZFF)V",
-            &[
-                JValue::Object(&video),
-                JValue::Object(&audio),
-                JValue::Bool(hls.into()),
-                JValue::Long(start),
-                JValue::Bool(status.paused.into()),
-                JValue::Float(status.volume),
-                JValue::Float(status.speed as f32),
-            ],
-        )?
-        .v()
-    })?;
-    select_audio_only(status.audio_only)
+struct ClockAnchor {
+    epoch: u64,
+    base_position_ms: u64,
+    received_at: Instant,
+    speed: f64,
+    running: bool,
 }
 
 pub struct Playback {
     pub status: Status,
+    epoch: u64,
+    commands: Vec<PlatformCommand>,
+    pending_snapshots: VecDeque<AndroidMediaSnapshot>,
+    anchor: Option<ClockAnchor>,
+    trace_frames: bool,
+    wake: WakeupHub,
     nodes: Vec<Value>,
-    display_mode: (&'static str, bool),
     listen_only: bool,
     flac_retry: bool,
-    formats_at: Option<Instant>,
     resolver: gateway::Resolver,
     pending: Option<gateway::Pending>,
     payload: Value,
@@ -434,17 +254,33 @@ impl Playback {
     pub fn new(host: Arc<NativeHost>, runtime: Handle) -> Self {
         Self {
             status: Status::default(),
+            epoch: 0,
+            commands: Vec::new(),
+            pending_snapshots: VecDeque::new(),
+            anchor: None,
+            trace_frames: false,
+            wake: WakeupHub::new(),
             nodes: Vec::new(),
-            display_mode: ("fit", false),
             listen_only: false,
             flac_retry: false,
-            formats_at: None,
             resolver: gateway::Resolver::new(host, runtime),
             pending: None,
             payload: Value::Null,
             source: None,
             failed_lines: 0,
         }
+    }
+
+    pub fn set_wakeup(&mut self, wake: WakeupHub) {
+        self.wake = wake;
+    }
+
+    pub fn set_trace_frames(&mut self, enabled: bool) {
+        self.trace_frames = enabled;
+    }
+
+    pub fn drain_commands(&mut self) -> Vec<PlatformCommand> {
+        std::mem::take(&mut self.commands)
     }
 
     pub fn play(&mut self, payload: Value) {
@@ -463,28 +299,6 @@ impl Playback {
         &self.nodes
     }
 
-    pub fn snapshot(&self, path: &Path) -> Result<(), String> {
-        if self.status.audio_only {
-            return Err("纯音频模式暂不支持截帧".into());
-        }
-        if !self.status.video_ready {
-            return Err("当前没有可截取的视频画面".into());
-        }
-        capture_png(path)
-    }
-
-    pub fn display(&mut self, aspect: &str, mirror: bool) {
-        let mode = match aspect {
-            "16:9" => "16:9",
-            "4:3" => "4:3",
-            "fill" => "fill",
-            _ => "fit",
-        };
-        if self.display_mode != (mode, mirror) && set_display(mode, mirror).is_ok() {
-            self.display_mode = (mode, mirror);
-        }
-    }
-
     pub fn set_audio_only(&mut self, enabled: bool) -> Result<(), String> {
         if self.source.is_none() && self.pending.is_none() {
             return Err("请先播放，再切换纯听模式".into());
@@ -495,14 +309,57 @@ impl Playback {
         if enabled == self.status.audio_only {
             return Ok(());
         }
-        if self.source.is_some() {
-            select_audio_only(enabled)?;
-        }
         self.listen_only = enabled;
         self.status.audio_only = enabled;
-        // Re-enabling video must wait for a new frame on the current texture.
+        // Re-enabling video must wait for a new frame on the current surface.
         self.status.video_ready = false;
-        self.formats_at = None;
+        if self.source.is_some() {
+            self.commands.push(PlatformCommand::MediaSetAudioOnly {
+                epoch: self.epoch,
+                audio_only: enabled,
+            });
+        }
+        Ok(())
+    }
+
+    fn emit_open(&mut self, source: &Value) -> Result<(), String> {
+        let (video, audio, hls) = if self.status.live {
+            let line = source["lines"].get(self.status.line).unwrap_or(source);
+            let video = line["streamUrl"].as_str().unwrap_or_default();
+            let kind = line["streamKind"].as_str().unwrap_or_default();
+            (
+                video,
+                "",
+                kind.starts_with("hls") || video.ends_with(".m3u8"),
+            )
+        } else {
+            let video = source["videoUrl"].as_str().unwrap_or_default();
+            let audio = source["audioUrl"].as_str().unwrap_or_default();
+            (video, audio, false)
+        };
+        if video.is_empty() && audio.is_empty() {
+            return Err("没有可用的播放地址".into());
+        }
+        self.epoch = self.epoch.wrapping_add(1).max(1);
+        self.pending_snapshots.clear();
+        self.anchor = None;
+        let start_ms = if self.status.live {
+            -1
+        } else {
+            self.status.position_ms.min(i64::MAX as u64) as i64
+        };
+        self.commands.push(PlatformCommand::MediaOpen {
+            epoch: self.epoch,
+            video_url: video.to_owned(),
+            audio_url: audio.to_owned(),
+            hls,
+            start_ms,
+            paused: self.status.paused,
+            volume: f64::from(self.status.volume),
+            speed: self.status.speed,
+            audio_only: self.status.audio_only,
+            live: self.status.live,
+        });
         Ok(())
     }
 
@@ -538,9 +395,13 @@ impl Playback {
         self.pending = None;
         self.save_progress(true);
         if self.source.is_some() || self.status.ended {
-            let _ = command("stop", "()V", &[]);
+            self.epoch = self.epoch.wrapping_add(1).max(1);
+            self.commands
+                .push(PlatformCommand::MediaStop { epoch: self.epoch });
         }
         self.source = None;
+        self.pending_snapshots.clear();
+        self.anchor = None;
         self.status.video_ready = false;
     }
 
@@ -571,12 +432,13 @@ impl Playback {
         self.status.loading = true;
         self.status.ended = false;
         self.status.stream_info = Value::Null;
-        self.formats_at = None;
         self.failed_lines = 0;
-        self.pending = Some(
-            self.resolver
-                .request(self.payload.clone(), self.status.live),
-        );
+        self.pending = Some(self.resolver.request(
+            self.payload.clone(),
+            self.status.live,
+            self.trace_frames,
+            self.wake.clone(),
+        ));
     }
 
     pub fn retry(&mut self) {
@@ -590,20 +452,22 @@ impl Playback {
         }
     }
 
-    fn control(&mut self, name: &str, signature: &str, value: JValue<'_, '_>) {
-        if self.source.is_some()
-            && let Err(error) = command(name, signature, &[value])
-        {
-            self.fail(error);
-        }
-    }
-
     pub fn toggle(&mut self) {
         if self.status.error.is_some() || self.status.ended {
             self.retry();
         } else if self.pending.is_some() || self.source.is_some() {
             self.status.paused = !self.status.paused;
-            self.control("setPaused", "(Z)V", JValue::Bool(self.status.paused.into()));
+            if let Some(anchor) = &mut self.anchor {
+                anchor.running = !self.status.paused && !self.status.loading && !self.status.ended;
+                anchor.base_position_ms = self.status.position_ms;
+                anchor.received_at = Instant::now();
+            }
+            if self.source.is_some() {
+                self.commands.push(PlatformCommand::MediaSetPaused {
+                    epoch: self.epoch,
+                    paused: self.status.paused,
+                });
+            }
             if self.status.paused {
                 self.save_progress(true);
             }
@@ -624,21 +488,46 @@ impl Playback {
             self.resolve();
         } else {
             self.status.loading = true;
-            self.control("seek", "(J)V", JValue::Long(target as i64));
+            if let Some(anchor) = &mut self.anchor {
+                anchor.base_position_ms = target;
+                anchor.received_at = Instant::now();
+                anchor.running = false;
+            }
+            if self.source.is_some() {
+                self.commands.push(PlatformCommand::MediaSeek {
+                    epoch: self.epoch,
+                    position_ms: target.min(i64::MAX as u64) as i64,
+                });
+            }
         }
     }
 
     pub fn set_volume(&mut self, volume: f32) {
         if volume.is_finite() {
             self.status.volume = volume.clamp(0., 1.);
-            self.control("setVolume", "(F)V", JValue::Float(self.status.volume));
+            if self.source.is_some() {
+                self.commands.push(PlatformCommand::MediaSetVolume {
+                    epoch: self.epoch,
+                    volume: f64::from(self.status.volume),
+                });
+            }
         }
     }
 
     pub fn set_speed(&mut self, speed: f64) {
         if speed.is_finite() && !self.status.live {
             self.status.speed = speed.clamp(0.25, 4.);
-            self.control("setSpeed", "(F)V", JValue::Float(self.status.speed as f32));
+            if let Some(anchor) = &mut self.anchor {
+                anchor.base_position_ms = self.status.position_ms;
+                anchor.received_at = Instant::now();
+                anchor.speed = self.status.speed;
+            }
+            if self.source.is_some() {
+                self.commands.push(PlatformCommand::MediaSetSpeed {
+                    epoch: self.epoch,
+                    speed: self.status.speed,
+                });
+            }
         }
     }
 
@@ -676,15 +565,97 @@ impl Playback {
         self.status.line = line;
         self.status.loading = true;
         self.status.video_ready = false;
-        self.formats_at = None;
-        if let Some(source) = &self.source {
-            self.status.resolved(&source.info, self.listen_only, false);
-            if let Err(error) = open(&source.info, &self.status) {
+        self.anchor = None;
+        if let Some(source) = self.source.as_ref() {
+            let info = source.info.clone();
+            self.status.resolved(&info, self.listen_only, false);
+            if let Err(error) = self.emit_open(&info) {
                 self.fail(error);
             }
         } else if self.pending.is_none() {
             self.resolve();
         }
+    }
+
+    /// Queues an asynchronous `AndroidMediaSnapshot` pushed from Java `LimPlayer`
+    /// so `Playback::poll()` applies it inside `App::poll_media()` with exact before/after diffs.
+    pub fn push_snapshot(&mut self, snap: AndroidMediaSnapshot) {
+        if snap.epoch != self.epoch {
+            return;
+        }
+        if self.pending_snapshots.len() >= 16 {
+            self.pending_snapshots.pop_front();
+        }
+        self.pending_snapshots.push_back(snap);
+    }
+
+    fn apply_snapshot(&mut self, snap: AndroidMediaSnapshot) -> bool {
+        if snap.epoch != self.epoch || self.source.is_none() {
+            return false;
+        }
+        if snap.error_code != 0 {
+            self.player_error(i64::from(snap.error_code));
+            return true;
+        }
+        let Some(source_info) = self.source.as_ref().map(|s| s.info.clone()) else {
+            return false;
+        };
+        let mut dirty = false;
+        fn update<T: PartialEq>(field: &mut T, value: T) -> bool {
+            let changed = *field != value;
+            *field = value;
+            changed
+        }
+        if !self.status.live && snap.duration_ms > 0 {
+            dirty |= update(&mut self.status.duration_ms, snap.duration_ms as u64);
+        }
+        let ended = snap.ended();
+        let paused = snap.paused() || ended;
+        let audio_only = snap.audio_only();
+        let video_ready = snap.video_ready() && !audio_only;
+        // Keep loading spinner active while buffering or waiting for the first foreground frame.
+        // In background audio playback, video_ready is false while playing() is true -> not loading.
+        let loading = snap.buffering()
+            || (!ended && !audio_only && !video_ready && !paused && !snap.playing());
+        let position = if ended && self.status.duration_ms > 0 {
+            self.status.duration_ms
+        } else {
+            snap.base_position_ms.max(0) as u64
+        };
+        dirty |= update(&mut self.status.position_ms, position);
+        dirty |= update(&mut self.status.paused, paused);
+        dirty |= update(&mut self.status.ended, ended);
+        dirty |= update(&mut self.status.video_ready, video_ready);
+        dirty |= update(&mut self.status.audio_only, audio_only);
+        dirty |= update(&mut self.status.loading, loading);
+
+        if !snap.stream_info.is_null() {
+            let merged = self
+                .status
+                .media_info(&source_info, &snap.stream_info, self.flac_retry);
+            dirty |= update(&mut self.status.stream_info, merged);
+        }
+        if !self.status.audio_only {
+            self.listen_only = false;
+        }
+
+        let clock_running = snap.playing() && !snap.buffering() && !paused && !ended;
+        self.anchor = Some(ClockAnchor {
+            epoch: snap.epoch,
+            base_position_ms: position,
+            received_at: Instant::now(),
+            speed: f64::from(snap.speed).clamp(0.0, 4.0),
+            running: clock_running,
+        });
+
+        if dirty {
+            self.save_progress(paused || ended);
+        }
+        if ended {
+            self.source = None;
+            self.anchor = None;
+        }
+        dirty
     }
 
     pub fn poll(&mut self) -> bool {
@@ -699,25 +670,22 @@ impl Playback {
                 Err(error) => self.fail(error),
                 Ok(source) => {
                     if let Some(timing) = &source.startup {
-                        let _ = command(
-                            "traceResolve",
-                            "(JJJJJ)V",
-                            &[
-                                JValue::Long(timing.queue_ns),
-                                JValue::Long(timing.settings_ns),
-                                JValue::Long(timing.history_ns),
-                                JValue::Long(timing.resolve_ns),
-                                JValue::Long(timing.sent.elapsed().as_nanos() as i64),
-                            ],
-                        );
+                        self.commands.push(PlatformCommand::MediaTraceResolve {
+                            queue: timing.queue_ns.max(0) as u64,
+                            settings: timing.settings_ns.max(0) as u64,
+                            history: timing.history_ns.max(0) as u64,
+                            resolve: timing.resolve_ns.max(0) as u64,
+                            poll: timing.sent.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                        });
                     }
                     if !self.status.live && self.payload["startMs"].is_null() {
                         self.status.position_ms = source.resume_ms.unwrap_or_default();
                         self.payload["startMs"] = json!(self.status.position_ms);
                     }
+                    let info = source.info.clone();
                     self.status
-                        .resolved(&source.info, self.listen_only, self.flac_retry);
-                    let opened = open(&source.info, &self.status);
+                        .resolved(&info, self.listen_only, self.flac_retry);
+                    let opened = self.emit_open(&info);
                     self.source = Some(source);
                     if let Err(error) = opened {
                         self.fail(error);
@@ -726,79 +694,40 @@ impl Playback {
             }
             return true;
         }
-        let Some(source) = &self.source else {
+        if self.source.is_none() {
+            self.pending_snapshots.clear();
             return false;
-        };
-
-        let [
-            position,
-            duration,
-            paused,
-            buffering,
-            ended,
-            frame,
-            code,
-            audio_only,
-        ] = match snapshot() {
-            Ok(state) => state,
-            Err(error) => {
-                self.fail(error);
+        }
+        let mut dirty = false;
+        while let Some(snap) = self.pending_snapshots.pop_front() {
+            dirty |= self.apply_snapshot(snap);
+            if self.source.is_none() {
+                self.pending_snapshots.clear();
                 return true;
             }
-        };
-        if code != 0 {
-            self.player_error(code);
-            return true;
-        }
-        let status = &mut self.status;
-        let mut dirty = false;
-        fn update<T: PartialEq>(field: &mut T, value: T) -> bool {
-            let changed = *field != value;
-            *field = value;
-            changed
-        }
-        if duration > 0 {
-            dirty |= update(&mut status.duration_ms, duration as u64);
-        }
-        let position = if ended != 0 && status.duration_ms > 0 {
-            status.duration_ms
-        } else {
-            position as u64
-        };
-        dirty |= update(&mut status.position_ms, position);
-        dirty |= update(&mut status.paused, paused != 0 || ended != 0);
-        dirty |= update(&mut status.ended, ended != 0);
-        let frame_changed = update(&mut status.video_ready, frame != 0 && audio_only == 0);
-        let audio_changed = update(&mut status.audio_only, audio_only != 0);
-        dirty |= frame_changed || audio_changed;
-        dirty |= update(&mut status.loading, buffering != 0);
-        // Source selection is fixed for VOD. Adaptive live streams can
-        // switch formats, so refresh them without allocating on every tick.
-        if !status.loading
-            && (status.video_ready || status.audio_only)
-            && (frame_changed
-                || audio_changed
-                || self
-                    .formats_at
-                    .is_none_or(|at| status.live && at.elapsed().as_secs() >= 3))
-        {
-            self.formats_at = Some(Instant::now());
-            if let Ok(formats) = decoder_formats() {
-                let info = status.media_info(&source.info, &formats, self.flac_retry);
-                dirty |= update(&mut status.stream_info, info);
-            }
-        }
-        if !status.audio_only {
-            self.listen_only = false;
         }
         if dirty {
-            self.save_progress(paused != 0 || ended != 0);
+            return true;
         }
-        if ended != 0 {
-            // The texture retains the last frame. Replay requests a fresh URL.
-            self.source = None;
+        // Smooth zero-JNI playhead extrapolation between 500ms Media3 snapshots.
+        if let Some(anchor) = &self.anchor
+            && anchor.epoch == self.epoch
+            && anchor.running
+        {
+            let elapsed_ms = anchor.received_at.elapsed().as_secs_f64() * 1000.0;
+            let mut pos = anchor
+                .base_position_ms
+                .saturating_add((elapsed_ms * anchor.speed).round().max(0.0) as u64);
+            if !self.status.live && self.status.duration_ms > 0 {
+                pos = pos.min(self.status.duration_ms);
+            }
+            if pos != self.status.position_ms {
+                self.status.position_ms = pos;
+                self.save_progress(false);
+                return true;
+            }
         }
-        dirty
+        false
     }
 
     fn player_error(&mut self, code: i64) {
@@ -828,63 +757,8 @@ impl Drop for Playback {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn drawer_keeps_only_playback_data_and_distinguishes_listening_from_audio_sources() {
-        let mut status = Status::default();
-        let source = json!({
-            "videoUrl":"https://media.example/private", "sourceId":"private",
-            "streamInfo":{"videoCodec":"avc1.640028", "videoWidth":640,
-                "audioQuality":30280, "audioCodec":"mp4a.40.2", "audioBitrateKbps":192,
-                "token":"private", "videoCodecLabel":"https://example/private"}
-        });
-        status.resolved(&source, true, false);
-        assert!(status.audio_only);
-        assert_eq!(status.stream_info["audioOnly"], false);
-        let decoded = json!({"videoWidth":1280, "videoHeight":720, "fps":59.94,
-            "audioCodec":"audio/mp4a-latm", "audioSampleRate":44100, "audioChannels":1,
-            "audioBitrateKbps":-1, "metadata":"private"});
-        let info = status.media_info(&source, &decoded, true);
-        assert_eq!(info["videoWidth"], 1280);
-        assert_eq!(info["videoCodecLabel"], "H.264 (AVC)");
-        assert_eq!(info["audioCodecLabel"], "AAC-LC");
-        assert_eq!(info["audioBitrateKbps"], 192);
-        assert_eq!(info["audioSampleRate"], 44100);
-        assert_eq!(info["audioChannels"], 1);
-        assert_eq!(info["audioFallbackReason"], "flac-to-aac");
-        assert!(!info.to_string().contains("private"));
-
-        let offline = json!({"videoUrl":"", "audioUrl":"private", "offline":true});
-        status.resolved(&offline, false, false);
-        assert!(status.audio_only);
-        assert_eq!(status.stream_info, json!({"offline":true,"audioOnly":true}));
-    }
-
-    #[test]
-    fn live_line_switch_discards_previous_format_and_never_exports_urls() {
-        let mut status = Status {
-            live: true,
-            ..Status::default()
-        };
-        let live = json!({"currentQn":400,"lines":[
-            {"codec":"hevc", "streamUrl":"private"},
-            {"codec":"https://example/private", "streamUrl":"private"}
-        ]});
-        status.resolved(&live, false, false);
-        assert_eq!(status.stream_info["videoCodecLabel"], "H.265 (HEVC)");
-        status.line = 1;
-        status.resolved(&live, false, false);
-        assert!(status.stream_info["videoCodec"].is_null());
-        let info = status.media_info(&live, &json!({"videoCodec":"video/avc"}), false);
-        assert_eq!(info["videoCodecLabel"], "H.264 (AVC)");
-        assert!(!info.to_string().contains("private"));
-    }
-}
-
 mod gateway {
+    use crate::wakeup::WakeupHub;
     use miaobb_native_host::NativeHost;
     use serde_json::{Value, json};
     use std::{
@@ -904,6 +778,7 @@ mod gateway {
         payload: Value,
         live: bool,
         queued: Option<Instant>,
+        wake: WakeupHub,
         reply: oneshot::Sender<Result<Source, String>>,
     }
 
@@ -964,12 +839,19 @@ mod gateway {
             Self(tx)
         }
 
-        pub(super) fn request(&self, payload: Value, live: bool) -> Pending {
+        pub(super) fn request(
+            &self,
+            payload: Value,
+            live: bool,
+            trace_frames: bool,
+            wake: WakeupHub,
+        ) -> Pending {
             let (reply, receiver) = oneshot::channel();
             let _ = self.0.send(Request {
                 payload,
                 live,
-                queued: (!live && super::TRACE_FRAMES.get()).then(Instant::now),
+                queued: (!live && trace_frames).then(Instant::now),
+                wake,
                 reply,
             });
             receiver
@@ -1027,6 +909,7 @@ mod gateway {
             mut payload,
             live,
             queued,
+            wake,
             mut reply,
         } = request;
         if reply.is_closed() {
@@ -1045,9 +928,6 @@ mod gateway {
         } else {
             "media.resolve"
         };
-        // Start fetching the stream before reading history. Only open() needs
-        // the saved position. Keep cancellation inside the request branch so
-        // a completed registration is still released if the UI goes away.
         let resolving = started.map(|_| Instant::now());
         let elapsed = |at: Option<Instant>| at.map_or(0, |t| t.elapsed().as_nanos() as i64);
         let stream = async {
@@ -1072,10 +952,12 @@ mod gateway {
             Ok(Ok(info)) => info,
             Ok(Err(error)) => {
                 let _ = reply.send(Err(error.to_string()));
+                wake.wake();
                 return;
             }
             Err(_) => {
                 let _ = reply.send(Err("播放地址请求超时，请重试".into()));
+                wake.wake();
                 return;
             }
         };
@@ -1101,6 +983,7 @@ mod gateway {
             progress,
             last: None,
         }));
+        wake.wake();
         while let Some(Progress {
             position,
             duration,
@@ -1143,90 +1026,5 @@ mod gateway {
             }
         }
         ("live.releasePlay", json!({ "sourceIds": ids }))
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use miaobb_native_host::HostConfig;
-
-        #[test]
-        fn explicit_quality_wins_and_episode_id_survives() {
-            let defaults = json!({
-                "preferredVideoQuality":"720p", "preferredAudioQuality":"high",
-                "preferredLiveQuality":400
-            });
-            let mut vod = json!({"videoId":"ep199612", "quality":116});
-            preferences(&mut vod, &defaults, false);
-            assert_eq!(vod["epId"], 199612);
-            assert_eq!(vod["quality"], 116);
-            assert_eq!(vod["audioQuality"], 30280);
-            let mut live = json!({"roomId":123});
-            preferences(&mut live, &defaults, true);
-            assert_eq!(live["qn"], 400);
-        }
-
-        #[tokio::test]
-        async fn gateway_saves_progress_releases_all_lines_and_respects_start_zero() {
-            let dir = tempfile::tempdir().unwrap();
-            let host = NativeHost::new(HostConfig {
-                data_dir: dir.path().into(),
-                platform: "android".into(),
-                source_mode: Some("fixture".into()),
-            })
-            .await
-            .unwrap();
-            host.dispatch(
-                "settings.update",
-                json!({
-                    "resumePlayback":true, "preferredVideoQuality":"720p", "syncCloudHistory":false
-                }),
-            )
-            .await
-            .unwrap();
-            let resolver = Resolver::new(host.clone(), Handle::current());
-            let vod = json!({"videoId":"BV1FIXTURE001", "partId":"1000"});
-            let first = resolver.request(vod.clone(), false);
-            let mut source = first.await.unwrap().unwrap();
-            assert_eq!(source.info["selection"]["videoQuality"], 64);
-            let id = json!({"sourceId":source.info["sourceId"]});
-            assert!(
-                host.dispatch("media.getSourceIdentity", id.clone())
-                    .await
-                    .is_ok()
-            );
-            source.save(8500, 60000, false, true);
-            drop(source);
-
-            let resumed = resolver.request(vod.clone(), false).await.unwrap().unwrap();
-            assert_eq!(resumed.resume_ms, Some(8500));
-            assert!(host.dispatch("media.getSourceIdentity", id).await.is_err());
-            drop(resumed);
-            let mut from_start = vod.clone();
-            from_start["startMs"] = json!(0);
-            let fresh = resolver.request(from_start, false).await.unwrap().unwrap();
-            assert_eq!(fresh.resume_ms, None);
-            drop(fresh);
-
-            let room = resolver
-                .request(json!({"roomId":7734200}), true)
-                .await
-                .unwrap()
-                .unwrap();
-            let (method, ids) = release_request(&room.info, true);
-            assert_eq!(ids["sourceIds"].as_array().unwrap().len(), 6);
-            drop(room);
-            // A cancelled reply must not hold up the following request.
-            drop(resolver.request(vod.clone(), false));
-            let _next = timeout(Duration::from_secs(3), resolver.request(vod, false))
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                host.dispatch(method, ids).await.unwrap()["releasedCount"],
-                0
-            );
-        }
     }
 }

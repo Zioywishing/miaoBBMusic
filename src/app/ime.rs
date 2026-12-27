@@ -63,6 +63,9 @@ impl App {
     }
 
     pub(super) fn sync_ime_host(&mut self, engine: &UiEngine) {
+        if self.platform.uses_native_editor() {
+            return;
+        }
         if !self.editor.active {
             if self.host_io.is_ime_open() {
                 let _ = self.host_io.close_ime(ImeCloseReason::AppClosed);

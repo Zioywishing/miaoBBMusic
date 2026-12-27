@@ -539,45 +539,6 @@ pub(crate) fn soften_image_with_context(
     recorder.finish_recording_as_picture(None)
 }
 
-#[cfg(target_os = "android")]
-pub(crate) fn soften_image(
-    canvas: &skia_safe::Canvas,
-    source: skia_safe::Image,
-    scale: f32,
-) -> Option<skia_safe::Picture> {
-    use skia_safe as sk;
-    let dim = (source.width(), source.height());
-    let info = sk::ImageInfo::new_n32_premul(dim, None);
-    let mut filtered = canvas
-        .new_surface(&info, None)
-        .or_else(|| sk::surfaces::raster_n32_premul(dim))?;
-    let f = filtered.canvas();
-    f.clear(Color::TRANSPARENT);
-    let mut paint = Paint::default();
-    paint.set_image_filter(sk::image_filters::blur(
-        (11. * scale, 11. * scale),
-        TileMode::Clamp,
-        None,
-        None,
-    )?);
-    f.draw_image(source, (0., 0.), Some(&paint));
-    let mut recorder = sk::PictureRecorder::new();
-    let dest = recorder.begin_recording(
-        Rect::from_wh(dim.0 as f32 / scale, dim.1 as f32 / scale),
-        false,
-    );
-    dest.scale((1. / scale, 1. / scale));
-    let mut overlay = Paint::default();
-    overlay.set_alpha(102);
-    dest.draw_image_with_sampling_options(
-        filtered.image_snapshot(),
-        (0., 0.),
-        sk::SamplingOptions::new(sk::FilterMode::Linear, sk::MipmapMode::None),
-        Some(&overlay),
-    );
-    recorder.finish_recording_as_picture(None)
-}
-
 pub(crate) fn trailing(clear: bool, editing: bool) -> f32 {
     if clear && editing {
         88.

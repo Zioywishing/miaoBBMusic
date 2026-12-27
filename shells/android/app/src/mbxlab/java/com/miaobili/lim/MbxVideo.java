@@ -36,10 +36,17 @@ final class MbxVideo implements AutoCloseable {
     private static native boolean prepare(HardwareBuffer source);
     private static native boolean verify(HardwareBuffer source, HardwareBuffer result, float[] matrix);
 
+    interface MatrixSink {
+        void onColorMatrix(float[] matrix20OrNull);
+    }
+
     private final Context context;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor(r -> new Thread(r, "mbx-video-ipc"));
     private TextureView texture;
+    private MatrixSink matrixSink;
+    private boolean videoActive;
+    private float[] activeMatrix;
     private Paint paint;
     private ExtensionCatalog.Entry selected;
     private float[] values;
@@ -64,7 +71,19 @@ final class MbxVideo implements AutoCloseable {
         if (closed || texture == view) return;
         if (texture != null && paint != null) texture.setLayerPaint(null);
         texture = view;
-        if (paint != null) present();
+        if (activeMatrix != null) present();
+    }
+
+    void attachMatrixSink(MatrixSink sink) {
+        if (closed || matrixSink == sink) return;
+        matrixSink = sink;
+        if (activeMatrix != null) present();
+    }
+
+    void setVideoActive(boolean active) {
+        if (closed || videoActive == active) return;
+        videoActive = active;
+        if (matrixSink != null && activeMatrix != null) present();
     }
 
     void set(ExtensionCatalog.Entry entry, float[] parameters) {
@@ -84,7 +103,7 @@ final class MbxVideo implements AutoCloseable {
         ++generation;
         main.removeCallbacks(timeout);
         main.postDelayed(timeout, TIMEOUT_MS);
-        if (paint == null) report("正在准备调色，当前播放原画", "");
+        if (activeMatrix == null) report("正在准备调色，当前播放原画", "");
         if (connection == null) {
             connection = new Connection();
             try {
@@ -221,8 +240,8 @@ final class MbxVideo implements AutoCloseable {
                 }
                 main.removeCallbacks(timeout);
                 verified |= checked;
-                paint = new Paint();
-                paint.setColorFilter(new ColorMatrixColorFilter(verifiedMatrix));
+                activeMatrix = verifiedMatrix.clone();
+                paint = null;
                 present();
             });
             return true;
@@ -239,6 +258,15 @@ final class MbxVideo implements AutoCloseable {
     }
 
     private void present() {
+        if (matrixSink != null) {
+            matrixSink.onColorMatrix(activeMatrix == null ? null : activeMatrix.clone());
+            if (!videoActive) {
+                report("调色已就绪，等待视频画面", "");
+                return;
+            }
+            report(verified ? "调色已启用 · 硬件缓冲校验通过" : "硬件层调色已启用", "");
+            return;
+        }
         if (texture == null) {
             report("调色已就绪，等待视频画面", "");
             return;
@@ -246,6 +274,10 @@ final class MbxVideo implements AutoCloseable {
         if (texture.isAttachedToWindow() && !texture.isHardwareAccelerated()) {
             fail("当前窗口不支持硬件调色，已恢复原画");
             return;
+        }
+        if (paint == null && activeMatrix != null) {
+            paint = new Paint();
+            paint.setColorFilter(new ColorMatrixColorFilter(activeMatrix));
         }
         texture.setLayerPaint(paint);
         report(verified ? "调色已启用 · 硬件缓冲校验通过" : "硬件层调色已启用", "");
@@ -283,7 +315,9 @@ final class MbxVideo implements AutoCloseable {
             catch (IllegalArgumentException alreadyGone) { /* Worker exited during teardown. */ }
         }
         if (texture != null && paint != null) texture.setLayerPaint(null);
+        if (matrixSink != null && activeMatrix != null) matrixSink.onColorMatrix(null);
         paint = null;
+        activeMatrix = null;
         selected = null;
         values = null;
     }
@@ -292,6 +326,7 @@ final class MbxVideo implements AutoCloseable {
         if (closed) return;
         closed = true;
         reset();
+        matrixSink = null;
         texture = null;
         changed = null;
         io.shutdownNow();

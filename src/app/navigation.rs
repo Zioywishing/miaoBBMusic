@@ -95,6 +95,8 @@ pub(super) enum Event {
     Portal(u64, crate::model::Result<Value>),
     Unread(u64, crate::model::Result<Value>),
     Suggested(u64, String, Value),
+    #[cfg(target_os = "android")]
+    ScreenshotSaved(PathBuf, crate::model::Result<()>),
 }
 fn library_route(name: &str) -> bool {
     matches!(
@@ -480,6 +482,14 @@ impl App {
                 self.flush_track_settings();
                 self.invalidate()
             }
+            #[cfg(target_os = "android")]
+            Event::ScreenshotSaved(path, result) => match result {
+                Ok(()) => self.save_document(path),
+                Err(e) => {
+                    let _ = std::fs::remove_file(path);
+                    self.notify(e);
+                }
+            },
             Event::Snapshot(id, revision, mut v) if id == self.generation => {
                 if revision != self.media.track_revision || self.media.track_saving {
                     for k in ["danmaku", "subtitlePreferredLan"] {

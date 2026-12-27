@@ -242,6 +242,10 @@ impl App {
         result: std::result::Result<Option<PathBuf>, String>,
     ) {
         if self.document.as_ref().is_none_or(|p| p.request != id) {
+            #[cfg(target_os = "android")]
+            if let Ok(Some(path)) = result {
+                crate::android::documents::cleanup_stale_import(&path);
+            }
             return;
         }
         let pending = self.document.take().unwrap();

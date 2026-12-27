@@ -1711,6 +1711,8 @@ impl App {
             self.media.frame = Some(frame);
             self.update_stage_picture(engine)?;
         }
+        #[cfg(target_os = "android")]
+        self.capture_pending_screenshot(gpu.direct_context_mut());
         if let Some(req) = self.pending_search_soften.take()
             && let Some(pic) = crate::search_ui::soften_with_context(
                 gpu.direct_context_mut(),
@@ -1752,11 +1754,81 @@ impl App {
         {
             engine.invalidate_node_visual(node, false)?;
         }
+        if let Some(ctx) = gpu.direct_context_mut() {
+            self.step_gpu_warmup(engine, ctx);
+        }
         Ok(())
     }
 
+    #[cfg(target_os = "android")]
+    fn capture_pending_screenshot(&mut self, direct_context: Option<&mut sk::gpu::DirectContext>) {
+        let Some(path) = self.media.pending_screenshot.take() else {
+            return;
+        };
+        let Some(frame) = &self.media.frame else {
+            self.notify("当前没有可截取的视频画面");
+            return;
+        };
+        let (w, h) = (frame.width(), frame.height());
+        if w <= 0 || h <= 0 {
+            self.notify("当前没有可截取的视频画面");
+            return;
+        }
+        let info = sk::ImageInfo::new(
+            (w, h),
+            sk::ColorType::RGBA8888,
+            sk::AlphaType::Premul,
+            None,
+        );
+        let row_bytes = info.min_row_bytes();
+        let total = info.compute_byte_size(row_bytes);
+        if total == 0 || total > 128 * 1024 * 1024 {
+            self.notify("截图所需内存不足");
+            return;
+        }
+        let mut pixels = vec![0u8; total];
+        if !frame.read_pixels_with_context(
+            direct_context,
+            &info,
+            &mut pixels,
+            row_bytes,
+            (0, 0),
+            sk::image::CachingHint::Disallow,
+        ) {
+            self.notify("无法读取视频画面，请重试");
+            return;
+        }
+        let tx = self.tx.clone();
+        self.runtime.spawn_blocking(move || {
+            let outcome = (|| -> crate::model::Result<()> {
+                let info = sk::ImageInfo::new(
+                    (w, h),
+                    sk::ColorType::RGBA8888,
+                    sk::AlphaType::Premul,
+                    None,
+                );
+                let img = sk::images::raster_from_data(&info, sk::Data::new_copy(&pixels), row_bytes)
+                    .ok_or_else(|| "无法读取视频画面，请重试".to_owned())?;
+                let png = img
+                    .encode(None, sk::EncodedImageFormat::PNG, 100)
+                    .ok_or_else(|| "截图编码失败，请重试".to_owned())?;
+                let tmp = path.with_extension("png.tmp");
+                std::fs::write(&tmp, png.as_bytes())
+                    .map_err(|_| "无法保存截图，请检查剩余空间后重试".to_owned())?;
+                if let Err(_) = std::fs::rename(&tmp, &path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err("无法保存截图，请检查剩余空间后重试".into());
+                }
+                Ok(())
+            })();
+            let _ = tx.send(Event::ScreenshotSaved(path, outcome));
+        });
+    }
+
     pub(super) fn on_gpu_context_lost(&mut self) {
+        self.gpu_warmup.reset();
         self.prepared_page = None;
+        self.media.pending_screenshot = None;
         self.return_page = None;
         self.animation = None;
         self.media.transition = None;

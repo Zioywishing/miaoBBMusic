@@ -47,7 +47,13 @@ final class LimExtensions implements AutoCloseable {
     private final SharedPreferences prefs;
     private final Map<String, Item> items = new LinkedHashMap<>();
     private final ArrayList<String> order = new ArrayList<>();
+    private LimGlView glView;
+    private boolean traceExtensions;
     private boolean closed, loading, rescan, scanned, picking, complete;
+    private final Runnable pushStateRunnable = () -> {
+        if (closed || glView == null) return;
+        glView.sendExtensionsState(command("state", "{}"));
+    };
     private String scanError = "";
     private JSONObject device = new JSONObject();
     private JSONArray unavailable = new JSONArray();
@@ -292,6 +298,50 @@ final class LimExtensions implements AutoCloseable {
         } catch (JSONException bad) { order.clear(); }
     }
 
+    void attachGlView(LimGlView view, boolean trace) {
+        this.glView = view;
+        this.traceExtensions = trace;
+    }
+
+    void pushStateAsync() {
+        if (closed || glView == null) return;
+        main.removeCallbacks(pushStateRunnable);
+        main.post(pushStateRunnable);
+    }
+
+    void handleAsyncCommand(long seq, String method, String payload) {
+        if (closed || glView == null) return;
+        String reply = null;
+        String error = null;
+        try {
+            reply = command(method, payload);
+            if (traceExtensions && !"panel".equals(method) && !"controller".equals(method)) {
+                traceReply(method, reply);
+            }
+        } catch (RuntimeException failure) {
+            error = "插件通信失败";
+        }
+        glView.sendExtensionReply(seq, method, reply, error);
+    }
+
+    private static void traceReply(String method, String reply) {
+        // Debug opt-in. Never log script, parameters, identifiers, audio or task results.
+        try {
+            JSONArray all = new JSONObject(reply).optJSONArray("items");
+            boolean active = false;
+            for (int i = 0; all != null && i < all.length(); ++i) {
+                JSONObject item = all.getJSONObject(i);
+                if (!item.optBoolean("enabled")) continue;
+                active = true;
+                android.util.Log.i("MiaoBiliExt", method + " connected=" + item.optBoolean("connected")
+                        + " running=" + item.optBoolean("running") + " " + item.optJSONObject("stats"));
+            }
+            if (!active && !"state".equals(method)) android.util.Log.i("MiaoBiliExt", method + " inactive");
+        } catch (JSONException ignored) {
+            android.util.Log.w("MiaoBiliExt", "Missing counters");
+        }
+    }
+
     void onResume() {
         if (closed) return;
         deviceChanged();
@@ -302,6 +352,8 @@ final class LimExtensions implements AutoCloseable {
     @Override public void close() {
         if (closed) return;
         closed = true;
+        main.removeCallbacks(pushStateRunnable);
+        glView = null;
         scanner.execute(() -> {
             try { store.discardPreview(staged); } catch (IOException ignored) { }
         });

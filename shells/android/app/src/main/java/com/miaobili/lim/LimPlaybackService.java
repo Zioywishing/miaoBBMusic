@@ -55,7 +55,7 @@ public final class LimPlaybackService extends Service {
         }
     }
 
-    private static WeakReference<LimView> owner = new WeakReference<>(null);
+    private static WeakReference<LimGlView> owner = new WeakReference<>(null);
     private static State latest;
     private static LimPlaybackService service;
     private static boolean starting, startDenied;
@@ -76,7 +76,7 @@ public final class LimPlaybackService extends Service {
         Log.w("MiaoBiliLIM", "Cannot start background playback", error);
     }
 
-    static void sync(LimView view, State state) {
+    static void sync(LimGlView view, State state) {
         if (owner.get() != view) owner = new WeakReference<>(view);
         latest = state;
         if (service != null && service.foreground) {
@@ -92,7 +92,7 @@ public final class LimPlaybackService extends Service {
         }
     }
 
-    static void detach(LimView view) {
+    static void detach(LimGlView view) {
         if (owner.get() != view) return;
         owner.clear();
         latest = null;
@@ -102,8 +102,8 @@ public final class LimPlaybackService extends Service {
     }
 
     private static void command(String action, long position) {
-        LimView view = owner.get();
-        if (view != null) view.mediaCommand(action, position);
+        LimGlView view = owner.get();
+        if (view != null) view.sendMediaCommand(action, position);
     }
 
     @Override

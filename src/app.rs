@@ -12,6 +12,7 @@ mod documents;
 mod extension_controllers;
 mod extensions;
 mod following;
+mod gpu_warmup;
 pub(crate) use discussion::Discussion;
 pub(crate) use following::Following;
 mod gesture;
@@ -211,9 +212,11 @@ impl MiaoBiliHostApp {
 
     /// Drains all outbound [`PlatformCommand`]s enqueued for the native shell (Commit 3 Android bridge).
     pub fn drain_platform_commands(&mut self) -> Vec<PlatformCommand> {
-        self.app
-            .as_mut()
-            .map_or_else(Vec::new, |app| app.platform.drain_commands())
+        let Some(app) = self.app.as_mut() else {
+            return Vec::new();
+        };
+        app.flush_playback_commands();
+        app.platform.drain_commands()
     }
 
     /// Supplies an externally imported GPU/CPU video frame `sk::Image` (Android Route B in Commit 3).
@@ -222,6 +225,15 @@ impl MiaoBiliHostApp {
             app.pending_external_video = Some(frame);
             app.dirty = true;
             app.wake.wake();
+        }
+    }
+
+    /// Stages an externally imported video frame during an active `on_draw_frame` without
+    /// triggering a redundant cross-thread wakeup signal.
+    pub fn stage_external_video_frame(&mut self, frame: sk::Image) {
+        if let Some(app) = self.app.as_mut() {
+            app.pending_external_video = Some(frame);
+            app.dirty = true;
         }
     }
 
@@ -537,6 +549,7 @@ pub struct App {
     extensions: crate::extensions::Extensions,
     controllers: crate::extension_controller::Controllers,
     // Keep any softened home image tied to exactly the same scene and GPU lifetime.
+    gpu_warmup: gpu_warmup::GpuWarmup,
     prepared_page: Option<(sk::Surface, Option<sk::Picture>)>,
     return_page: Option<cover::ReturnPage>,
     scene: Scene,
@@ -690,7 +703,6 @@ impl App {
         let mut images = Images::new(handle.clone())?;
         images.set_wakeup(wake.clone());
         let mut player = Playback::new(host.clone(), handle.clone());
-        #[cfg(not(target_os = "android"))]
         player.set_wakeup(wake.clone());
         let mut tracks = Tracks::new(host.clone(), handle.clone());
         tracks.set_wakeup(wake.clone());
@@ -718,6 +730,7 @@ impl App {
             overlays: overlay_motion::OverlayMotion::new(engine),
             menu_id: 0,
             animation: None,
+            gpu_warmup: gpu_warmup::GpuWarmup::new(),
             prepared_page: None,
             return_page: None,
             scene,
@@ -910,7 +923,15 @@ impl App {
             .into()
     }
 
+    pub(crate) fn flush_playback_commands(&mut self) {
+        #[cfg(target_os = "android")]
+        for cmd in self.player.drain_commands() {
+            self.platform.push_command(cmd);
+        }
+    }
+
     fn sync_host_outputs(&mut self, engine: &mut UiEngine) {
+        self.flush_playback_commands();
         let mut shortcuts = std::mem::take(&mut self.shortcuts);
         shortcuts.sync(self, engine);
         self.shortcuts = shortcuts;
@@ -926,18 +947,32 @@ impl App {
     fn apply_metrics(&mut self, engine: &mut UiEngine, metrics: &ViewMetrics) {
         self.host_io.set_metrics(*metrics);
         let [w, h] = metrics.logical_size();
+        #[cfg(target_os = "android")]
+        let rotated = (self.w - w).abs() > 1e-3 || (self.dpr - metrics.device_pixel_ratio).abs() > 1e-3;
         self.resize(engine, w, h, metrics.device_pixel_ratio);
         let pad = metrics.view_padding;
         self.set_safe_area(engine, pad.top, pad.right, pad.bottom, pad.left);
-        let ime_height = metrics.view_insets.bottom.clamp(0.0, h.max(0.0));
-        let prev_ime = self.keyboard.height;
-        self.keyboard.height = ime_height;
-        if ime_height > 0.0 {
-            self.keyboard.last = ime_height;
+        #[cfg(target_os = "android")]
+        {
+            if self.keyboard.update(metrics.view_insets.bottom, h, rotated) {
+                self.invalidate();
+            }
+            if self.keyboard.height > 0.0 {
+                self.discussion.waiting_ime = None;
+            }
         }
-        if (ime_height - prev_ime).abs() > 1e-3 {
-            self.discussion.waiting_ime = None;
-            self.invalidate();
+        #[cfg(not(target_os = "android"))]
+        {
+            let ime_height = metrics.view_insets.bottom.clamp(0.0, h.max(0.0));
+            let prev_ime = self.keyboard.height;
+            self.keyboard.height = ime_height;
+            if ime_height > 0.0 {
+                self.keyboard.last = ime_height;
+            }
+            if (ime_height - prev_ime).abs() > 1e-3 {
+                self.discussion.waiting_ime = None;
+                self.invalidate();
+            }
         }
     }
 
@@ -957,72 +992,91 @@ impl App {
                 true
             }
             PlatformEvent::MediaSnapshot(snap) => {
-                let st = &mut self.player.status;
-                let pos = snap.base_position_ms.max(0) as u64;
-                let dur = snap.duration_ms.max(0) as u64;
-                let speed = f64::from(snap.speed);
-                let paused = snap.paused();
-                let loading = snap.buffering();
-                let ended = snap.ended();
-                let live = snap.live();
-                let video_ready = snap.video_ready();
-                let audio_only = snap.audio_only();
-                let error = (snap.error_code != 0).then(|| format!("播放失败 ({})", snap.error_code));
-                let changed = st.position_ms != pos
-                    || st.duration_ms != dur
-                    || st.paused != paused
-                    || st.loading != loading
-                    || st.ended != ended
-                    || st.live != live
-                    || st.video_ready != video_ready
-                    || st.audio_only != audio_only
-                    || (st.speed - speed).abs() > 1e-4
-                    || st.error != error
-                    || (!snap.stream_info.is_null() && st.stream_info != snap.stream_info);
-                if changed {
-                    let structural = st.paused != paused
+                #[cfg(target_os = "android")]
+                {
+                    self.player.push_snapshot(snap);
+                    let now = self.event_instant();
+                    self.poll_media(engine, now);
+                    self.dirty || self.rebuild
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    let st = &mut self.player.status;
+                    let pos = snap.base_position_ms.max(0) as u64;
+                    let dur = snap.duration_ms.max(0) as u64;
+                    let speed = f64::from(snap.speed);
+                    let paused = snap.paused();
+                    let loading = snap.buffering();
+                    let ended = snap.ended();
+                    let live = snap.live();
+                    let video_ready = snap.video_ready();
+                    let audio_only = snap.audio_only();
+                    let error = (snap.error_code != 0)
+                        .then(|| format!("播放失败 ({})", snap.error_code));
+                    let changed = st.position_ms != pos
+                        || st.duration_ms != dur
+                        || st.paused != paused
                         || st.loading != loading
                         || st.ended != ended
                         || st.live != live
                         || st.video_ready != video_ready
                         || st.audio_only != audio_only
-                        || st.error != error;
-                    st.position_ms = pos;
-                    st.duration_ms = dur;
-                    st.paused = paused;
-                    st.loading = loading;
-                    st.ended = ended;
-                    st.live = live;
-                    st.video_ready = video_ready;
-                    st.audio_only = audio_only;
-                    st.speed = speed;
-                    st.error = error;
-                    if !snap.stream_info.is_null() {
-                        st.stream_info = snap.stream_info;
+                        || (st.speed - speed).abs() > 1e-4
+                        || st.error != error
+                        || (!snap.stream_info.is_null() && st.stream_info != snap.stream_info);
+                    if changed {
+                        let structural = st.paused != paused
+                            || st.loading != loading
+                            || st.ended != ended
+                            || st.live != live
+                            || st.video_ready != video_ready
+                            || st.audio_only != audio_only
+                            || st.error != error;
+                        st.position_ms = pos;
+                        st.duration_ms = dur;
+                        st.paused = paused;
+                        st.loading = loading;
+                        st.ended = ended;
+                        st.live = live;
+                        st.video_ready = video_ready;
+                        st.audio_only = audio_only;
+                        st.speed = speed;
+                        st.error = error;
+                        if !snap.stream_info.is_null() {
+                            st.stream_info = snap.stream_info;
+                        }
+                        if structural {
+                            self.invalidate();
+                        } else {
+                            self.dirty = true;
+                        }
                     }
-                    if structural {
-                        self.invalidate();
-                    } else {
-                        self.dirty = true;
-                    }
+                    changed
                 }
-                changed
             }
             PlatformEvent::MediaSessionAction {
                 command,
                 position_ms,
             } => {
+                if !self.media.playing() {
+                    return false;
+                }
+                let s = &self.player.status;
+                let paused = s.paused || s.ended || s.error.is_some();
                 match command.as_str() {
-                    "play" | "pause" | "toggle" => self.dispatch(engine, run("player.toggle")),
-                    "next" => self.dispatch(engine, run("player.next")),
-                    "prev" => self.dispatch(engine, run("player.prev")),
-                    "seek" => {
-                        self.dispatch(
-                            engine,
-                            Action::Run("player.seek", json!(position_ms.max(0) as u64)),
-                        );
+                    "play" if paused => self.media_action(engine, "player.toggle", Value::Null),
+                    "pause" if !paused => self.media_action(engine, "player.toggle", Value::Null),
+                    "toggle" => self.media_action(engine, "player.toggle", Value::Null),
+                    "next" if self.queue.can_next() => {
+                        self.media_action(engine, "player.next", Value::Null)
                     }
-                    "stop" => self.dispatch(engine, run("player.stop")),
+                    "prev" if self.queue.can_prev() => {
+                        self.media_action(engine, "player.prev", Value::Null)
+                    }
+                    "seek" if !s.live && position_ms >= 0 => {
+                        self.media_action(engine, "player.seek", json!(position_ms as u64))
+                    }
+                    "stop" => self.media_action(engine, "player.close", Value::Null),
                     _ => return false,
                 }
                 true
@@ -1069,14 +1123,24 @@ impl App {
                 self.dirty
             }
             PlatformEvent::EditorFocus { id, focused } => {
-                if !focused
-                    && self.host_io.active_ime_connection() == Some(lim_input::ImeConnectionId(id))
-                {
-                    self.blur();
-                    true
-                } else {
-                    false
+                if self.host_io.active_ime_connection() == Some(lim_input::ImeConnectionId(id)) {
+                    if self.discussion.composer.is_some() {
+                        if focused && self.discussion.grid {
+                            self.show_grid(false);
+                            return true;
+                        } else if !focused && !self.discussion.grid && !self.discussion.sending {
+                            self.close_comment(true);
+                            return true;
+                        }
+                    } else if focused {
+                        self.focus_search();
+                        return true;
+                    } else if self.wants_text() {
+                        self.blur();
+                        return true;
+                    }
                 }
+                false
             }
             PlatformEvent::ImageMemoryPressure(pressure) => {
                 self.images.set_pressure(pressure);

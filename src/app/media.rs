@@ -51,6 +51,7 @@ pub(super) struct Media {
     pub serial: Option<u64>,
     pub poster: Option<sk::Image>,
     pub color_matrix: Option<[f32; 20]>,
+    pub pending_screenshot: Option<PathBuf>,
 }
 impl Media {
     pub fn new(_path: &std::path::Path) -> Self {
@@ -91,6 +92,7 @@ impl Media {
             serial: None,
             poster: None,
             color_matrix: None,
+            pending_screenshot: None,
         }
     }
     pub fn playing(&self) -> bool {
@@ -535,15 +537,35 @@ impl App {
                         .format("MiaoBili-%Y%m%d-%H%M%S-%3f.png")
                         .to_string(),
                 );
-                result = std::fs::create_dir_all(&folder)
-                    .map_err(|e| e.to_string())
-                    .and_then(|_| self.player.snapshot(&path));
-                if result.is_ok() {
-                    self.modal = None;
-                    if self.platform.uses_native_document_picker() {
-                        self.save_document(path);
+                #[cfg(target_os = "android")]
+                {
+                    if self.player.status.audio_only {
+                        result = Err("纯音频模式暂不支持截帧".into());
+                    } else if !self.player.status.video_ready || self.media.frame.is_none() {
+                        result = Err("当前没有可截取的视频画面".into());
+                    } else if self.document.is_some() || self.media.pending_screenshot.is_some() {
+                        result = Err("请先完成当前文件操作".into());
                     } else {
-                        self.notify(format!("截图已保存至 {}", path.display()));
+                        result = std::fs::create_dir_all(&folder).map_err(|e| e.to_string());
+                        if result.is_ok() {
+                            self.modal = None;
+                            self.media.pending_screenshot = Some(path);
+                            self.dirty = true;
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    result = std::fs::create_dir_all(&folder)
+                        .map_err(|e| e.to_string())
+                        .and_then(|_| self.player.snapshot(&path));
+                    if result.is_ok() {
+                        self.modal = None;
+                        if self.platform.uses_native_document_picker() {
+                            self.save_document(path);
+                        } else {
+                            self.notify(format!("截图已保存至 {}", path.display()));
+                        }
                     }
                 }
             }

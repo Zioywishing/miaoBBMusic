@@ -8,7 +8,9 @@
 
 use std::path::{Path, PathBuf};
 
-use lim_clipboard::{ClipboardBackend, ClipboardError, MemoryClipboard, PlatformClipboard};
+#[cfg(not(target_os = "android"))]
+use lim_clipboard::ClipboardError;
+use lim_clipboard::{ClipboardBackend, MemoryClipboard, PlatformClipboard};
 use serde_json::Value;
 
 /// Video presentation mode shared across all hosts.
