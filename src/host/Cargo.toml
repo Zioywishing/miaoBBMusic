@@ -1,0 +1,35 @@
+[package]
+name = "miaobb-native-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = []
+test-fixtures = []
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+async-trait = "0.1"
+miaobb-contracts = { path = "../contracts" }
+miaobb-native-core = { path = "../core" }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+axum = "0.8"
+tempfile = "3"
+
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"
+
+[lints.rust]
+unsafe_code = "allow"

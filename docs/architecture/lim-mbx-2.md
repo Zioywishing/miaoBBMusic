@@ -4,19 +4,19 @@
 
 这次升级只针对 LIM。Android 和桌面共用插件身份、控制器、面板、服务协议和音效描述。设备选择、算法、推理依赖和运行时调节由插件负责。默认安装包只带播放器适配和通用运行时。旧 MBX 1 需要从源码重新打包。Vue 客户端保持原状。
 
-开发从[使用说明](../../apps/lim/extensions/README.md)、[作者指南](../../apps/lim/extensions/mbx/README.md)和[包格式](../../apps/lim/extensions/mbx/pack.md)开始。旧实现与历史数据见 [MBX 1 架构记录](lim-player-plugins.md)。
+开发从[使用说明](../../extensions/README.md)、[作者指南](../../extensions/mbx/README.md)和[包格式](../../extensions/mbx/pack.md)开始。旧实现与历史数据见 [MBX 1 架构记录](lim-mbx-2.md)。
 
 独立插件能否串联、能否实现变分辨率超分，以及音频和字幕组合的现有限制，见[组合能力核对](lim-plugin-composition.md)。[多插件组合方案](lim-plugin-media-plan.md)尚待评审，未包含在 0.2.2 中。
 
 ## 0.2.2 直播与暂停玻璃
 
-**直播**　原来 [LimPlayer.updateFrameOutput](../../apps/lim/android/app/src/main/java/com/miaobili/lim/LimPlayer.java) 对直播统一禁用视频逐帧入口。现在前台有视频输出时走同一条链路。是否有连续可用的相邻帧、时间戳和显示时间决定能否插帧。后台、纯音频、受保护视频、HDR、旋转和现有缓冲格式限制仍按原逻辑处理。直播定位、音频长窗和点播功能没有改变。已有插帧插件继续有效，无需额外开启直播模式。
+**直播**　原来 [LimPlayer.updateFrameOutput](../../shells/android/app/src/main/java/com/miaobili/lim/LimPlayer.java) 对直播统一禁用视频逐帧入口。现在前台有视频输出时走同一条链路。是否有连续可用的相邻帧、时间戳和显示时间决定能否插帧。后台、纯音频、受保护视频、HDR、旋转和现有缓冲格式限制仍按原逻辑处理。直播定位、音频长窗和点播功能没有改变。已有插帧插件继续有效，无需额外开启直播模式。
 
-**玻璃**　[播放器和 LIM](../../apps/lim/android/app/src/main/java/com/miaobili/lim/MainActivity.java#L134) 使用不同的 TextureView。[普通半透明](../../apps/lim/src/glass.rs#L470) 直接透出视频。模糊和折射需要读取一片相邻像素。[LIM 背景滤镜](../../vendor/lim/crates/lim-ui-core/src/renderer.rs#L1160) 在自己的 Skia 画布上执行时，系统还没把下面的视频层合进来。因此沿用 [PauseBackdrop](../../apps/lim/android/app/src/main/java/com/miaobili/lim/PauseBackdrop.java) 的小区域取样，将真实像素交给同一套玻璃滤镜。只在需要玻璃时请求，有新画面或几何变化才更新。PixelCopy 不可用时沿用 TextureView 读回路径。
+**玻璃**　[播放器和 LIM](../../shells/android/app/src/main/java/com/miaobili/lim/MainActivity.java#L134) 使用不同的 TextureView。[普通半透明](../../src/glass.rs#L470) 直接透出视频。模糊和折射需要读取一片相邻像素。[LIM 背景滤镜](../../lim/crates/lim-ui-core/src/renderer.rs#L1160) 在自己的 Skia 画布上执行时，系统还没把下面的视频层合进来。因此沿用 [PauseBackdrop](../../shells/android/app/src/main/java/com/miaobili/lim/PauseBackdrop.java) 的小区域取样，将真实像素交给同一套玻璃滤镜。只在需要玻璃时请求，有新画面或几何变化才更新。PixelCopy 不可用时沿用 TextureView 读回路径。
 
 问题在于 PixelCopy 的裁剪矩形使用输出缓冲的像素坐标。解码器直出时可按视频尺寸定位。插帧路径把画面绘制到 EGL 窗口，窗口尺寸可能与片源完全不同。现在用绘制时已查询到的 EGL 宽高，在成功提交后记录。暂停时停用插件仍保留最后画面的尺寸，直到解码器重新交付直出帧才切回。没有增加逐帧读回或单独的插帧玻璃实现。
 
-**平板验证**　骁龙 870，Android 13，R8 隔离测试包，插帧 2.0.1。使用 [MBX Lab 测试方法](../../apps/lim/tools/tablet/README.md#暂停玻璃和直播插帧)。对照为修复前的宿主。以下直播来自本机实时编码的 720p30 测试图和静音音轨，虚拟显示为 1280×720、60 Hz。统计的是 EGL 提交的合成帧。未测公网直播间、物理屏幕帧率、端到端延迟或主力手机。
+**平板验证**　骁龙 870，Android 13，R8 隔离测试包，插帧 2.0.1。使用 [MBX Lab 测试方法](../../tests/tablet/README.md#暂停玻璃和直播插帧)。对照为修复前的宿主。以下直播来自本机实时编码的 720p30 测试图和静音音轨，虚拟显示为 1280×720、60 Hz。统计的是 EGL 提交的合成帧。未测公网直播间、物理屏幕帧率、端到端延迟或主力手机。
 
 | 测试 | 结果 |
 | --- | --- |
@@ -33,7 +33,7 @@
 - **视频缓冲区不足**。原帧和待呈现的合成结果共用 9 个硬件缓冲区。旧逻辑允许提前合成的画面取走最后一个空位，解码回调取不到位置就终止会话。现在为原帧预留一个位置，暂时没有空位时先保留输入或未到期任务。已过期任务跳过，原帧仍能呈现。
 - **解码器未交付视频帧**。旧代码跨线程两次读取等待时间，存在读到已清零时间的竞态，还将回调后的 GPU 等待算入解码超时。现在每个输入只允许到帧或超时其中之一生效。等待回调超过 500 毫秒时，先在 GL 线程确认可以重连，切回解码器直出，250 毫秒后自动尝试新输入。旧输入的迟到回调无法占用下一帧的时间戳。
 
-骁龙 870 平板上使用 R8 隔离包和截图同版的插帧插件 2.0.0 回归。虚拟显示的 120 Hz 参数用于检查调度压力，插件可动态调整。完整命令见[测试说明](../../apps/lim/extensions/examples/interpolation/README.md)。
+骁龙 870 平板上使用 R8 隔离包和截图同版的插帧插件 2.0.0 回归。虚拟显示的 120 Hz 参数用于检查调度压力，插件可动态调整。完整命令见[测试说明](../../extensions/examples/interpolation/README.md)。
 
 | 测试 | 结果 |
 | --- | --- |
@@ -53,9 +53,9 @@
 | --- | --- | --- |
 | 控制器和互调 | TypeScript、QuickJS、LIM 面板、设备快照、运行统计、命名服务、事件广播、按版本启停 | Linux 跑通安装、启用、服务调用和重启。x86_64 Release 在独立解压目录启动并预览移调包。Windows 验证插件运行库和服务调用 |
 | 原生扩展 | `mbx_query` 按名称和版本提供 C 接口，包内按系统和架构放置主库和依赖 | 同一份 `metrics.mbx` 在 Android ARM64、Linux x86_64 和 Wine 中的 Windows x86_64 程序分别得到峰值 0.75、均方根 0.467707 |
-| 音效 | [五个独立插件](../../apps/lim/extensions/examples/effects/README.md)各自提供参数、预设与算法。Android 通过 DEX 处理主链与分轨，桌面由脚本生成 libmpv 滤镜 | 平板实测 44.1 和 48 kHz 双声道、重置和实时增益过渡。Linux 验证了均衡、移调、增益、限幅和组合滤镜 |
+| 音效 | [五个独立插件](../../extensions/examples/effects/README.md)各自提供参数、预设与算法。Android 通过 DEX 处理主链与分轨，桌面由脚本生成 libmpv 滤镜 | 平板实测 44.1 和 48 kHz 双声道、重置和实时增益过渡。Linux 验证了均衡、移调、增益、限幅和组合滤镜 |
 | 分轨与长窗 | Android 的短块、长窗、分轨、离线模型和任务接口。分离器自带 MNN 和模型目录，分轨预设随包发布 | 分离模型按需获取。此次未在日常环境下载权重或重新评测分离质量 |
-| 视频 | Android 的调色、解码帧、时间戳、硬件缓冲和多目标插帧。首个[插帧实现](../../apps/lim/extensions/examples/interpolation/README.md)支持高通双向运动估计和 GLES 块匹配 | 骁龙 870 的 Media3 和 EGL 跑通，桌面解码帧尚未接入。桌面上能运行通用 GLES 的离屏像素测试 |
+| 视频 | Android 的调色、解码帧、时间戳、硬件缓冲和多目标插帧。首个[插帧实现](../../extensions/examples/interpolation/README.md)支持高通双向运动估计和 GLES 块匹配 | 骁龙 870 的 Media3 和 EGL 跑通，桌面解码帧尚未接入。桌面上能运行通用 GLES 的离屏像素测试 |
 | 发布 | 普通 APK 不预装音效、插帧、分离器、模型或厂商计算 SDK。SDK 提供构建、校验、签名工具和 15 个可独立构建的包 | 本机构建和独立 SDK 解压目录配合相同工具链与分离器外部依赖，15 个包逐字节一致 |
 
 用户从「设置 → 音效与插件」导入所需的包。主链从插件详情启用并调整，播放抽屉可调整顺序、旁路和保存场景。旧版用户的场景和编辑器设置可按清单中的参数 ID、数字槽位和映射读取。分轨场景的音效在该轨独立实例化，无需在主链重复启用。更换所依赖的包时，自动恢复先回到原始分轨，重新选定场景后再连接。
@@ -95,11 +95,11 @@ Rust 公共层      包与实例、服务发现、事件、资源引用、LIM �
 
 | 0.1.3 的行为 | MBX 2 的设计方向 |
 | --- | --- |
-| [插件控制器和面板](../../apps/lim/src/lib.rs)仅在 Android 或测试环境编译，[命令入口](../../apps/lim/src/app/extensions.rs)直接调用 Android | 把安装、实例管理、服务注册、脚本、面板和命令路由放进公共 Rust 层。各端实现平台提供的操作 |
-| [打包器](../../apps/lim/extensions/mbx/pack.py)枚举原生类型、ARM64 布局和依赖，[加载器](../../apps/lim/android/app/src/mbxlab/cpp/runner.c)按顺序加载库 | 一个入口可注册多项功能。按操作系统、架构和 ABI 选择原生组件，允许插件携带依赖并在运行时解析可选驱动接口 |
-| [Android 播放器](../../apps/lim/android/app/src/main/java/com/miaobili/lim/LimPlayer.java)持有解码和播放时钟，[现有视频插件](../../apps/lim/extensions/examples/video/README.md)只在真实画面上调色 | 增加按时间戳交付真实解码帧、提前取帧、交回多帧及按时呈现的接口。保留直接播放路径 |
-| [Linux 播放器](../../apps/lim/src/playback/mpv.rs)加载 `libmpv.so.2` 并采用软件渲染 | 可以从内存帧验证功能。高效插帧还需要支持提前获取相邻帧的输出路径，并验证 GPU 互操作。Windows 需要独立的加载和播放适配 |
-| [内置插件管理](../../apps/lim/android/app/src/mbxlab/java/com/miaobili/lim/MbxApplication.java)对随包模型有专门处理 | 宿主管理普通文件、资源引用与缓存。模型版本、下载来源、转换、预热和自检由插件维护 |
+| [插件控制器和面板](../../src/lib.rs)仅在 Android 或测试环境编译，[命令入口](../../src/app/extensions.rs)直接调用 Android | 把安装、实例管理、服务注册、脚本、面板和命令路由放进公共 Rust 层。各端实现平台提供的操作 |
+| [打包器](../../extensions/mbx/pack.py)枚举原生类型、ARM64 布局和依赖，[加载器](../../shells/android/app/src/mbxlab/cpp/runner.c)按顺序加载库 | 一个入口可注册多项功能。按操作系统、架构和 ABI 选择原生组件，允许插件携带依赖并在运行时解析可选驱动接口 |
+| [Android 播放器](../../shells/android/app/src/main/java/com/miaobili/lim/LimPlayer.java)持有解码和播放时钟，[现有视频插件](../../extensions/examples/video/README.md)只在真实画面上调色 | 增加按时间戳交付真实解码帧、提前取帧、交回多帧及按时呈现的接口。保留直接播放路径 |
+| [Linux 播放器](../../src/playback/mpv.rs)加载 `libmpv.so.2` 并采用软件渲染 | 可以从内存帧验证功能。高效插帧还需要支持提前获取相邻帧的输出路径，并验证 GPU 互操作。Windows 需要独立的加载和播放适配 |
+| [内置插件管理](../../shells/android/app/src/mbxlab/java/com/miaobili/lim/MbxApplication.java)对随包模型有专门处理 | 宿主管理普通文件、资源引用与缓存。模型版本、下载来源、转换、预热和自检由插件维护 |
 
 ### 插件与宿主的最小约定
 
@@ -146,9 +146,9 @@ metrics.mbx
 
 ### Android 上的骁龙
 
-- **Adreno GPU**。插件可以创建自己的图形上下文，查询 GLES、Vulkan 或 OpenCL 的实际支持。以 [高通运动估计扩展](https://registry.khronos.org/OpenGL/extensions/QCOM/QCOM_motion_estimation.txt)为例，插件读取块尺寸并调用 `glTexEstimateMotionQCOM` 得到运动向量。遮挡处理、切镜判断和中间帧合成都在插件内完成。现有[人声分离实测](../../apps/lim/extensions/mbx/VERIFICATION.md)已经验证 Android 原生插件能够用 OpenCL 做实际计算。
+- **Adreno GPU**。插件可以创建自己的图形上下文，查询 GLES、Vulkan 或 OpenCL 的实际支持。以 [高通运动估计扩展](https://registry.khronos.org/OpenGL/extensions/QCOM/QCOM_motion_estimation.txt)为例，插件读取块尺寸并调用 `glTexEstimateMotionQCOM` 得到运动向量。遮挡处理、切镜判断和中间帧合成都在插件内完成。现有人声分离实测（归档标签 `archive/pre-lim-template`）已经验证 Android 原生插件能够用 OpenCL 做实际计算。
 - **Hexagon NPU**。插件或独立计算服务可集成 [Qualcomm AI Engine Direct（QNN）](https://www.qualcomm.com/developer/software/qualcomm-ai-engine-direct-sdk)，在适用设备上选择 [HTP 后端](https://onnxruntime.ai/docs/execution-providers/QNN-ExecutionProvider.html)。插件负责匹配运行库、设备代际、模型格式和支持的算子，试跑代表性输入并核对执行记录及数值结果。部分算子回到 CPU 时应记录混合执行。不能只凭芯片名或初始化成功就标记为 NPU 加速。
-- **APK 声明是部署边界**。当前 [targetSdk 为 35](../../apps/lim/android/app/build.gradle)，[应用清单](../../apps/lim/android/app/src/main/AndroidManifest.xml)只声明了可选的 `libOpenCL.so`。按 [Android 对厂商原生库的规则](https://developer.android.com/guide/topics/manifest/uses-native-library-element)，面向 API 31 及以上的应用访问相应非 NDK 厂商库时需要在安装清单中声明。[QNN Android 示例](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/java/src/test/android/README.md)用到了 `libcdsprpc.so`。建议在 0.2.0 构建时将已验证需要的公共通信库列为可选依赖，缺库设备仍可安装。声明库名不会把推理引擎打进 APK。后装的 `.mbx` 无法改写已安装 APK 的清单，若将来需要新的此类声明，仍需重新打包应用。
+- **APK 声明是部署边界**。当前 [targetSdk 为 35](../../shells/android/app/build.gradle)，[应用清单](../../shells/android/app/src/main/AndroidManifest.xml)只声明了可选的 `libOpenCL.so`。按 [Android 对厂商原生库的规则](https://developer.android.com/guide/topics/manifest/uses-native-library-element)，面向 API 31 及以上的应用访问相应非 NDK 厂商库时需要在安装清单中声明。[QNN Android 示例](https://github.com/onnxruntime/onnxruntime-qnn/blob/main/java/src/test/android/README.md)用到了 `libcdsprpc.so`。建议在 0.2.0 构建时将已验证需要的公共通信库列为可选依赖，缺库设备仍可安装。声明库名不会把推理引擎打进 APK。后装的 `.mbx` 无法改写已安装 APK 的清单，若将来需要新的此类声明，仍需重新打包应用。
 
 ### Linux 上的 NVIDIA
 
@@ -197,13 +197,13 @@ Linux 原生插件可以自行加载驱动接口、枚举设备并选择 CUDA、
 
 ## 发布与验收
 
-同口径比较本地 ARM64 未签名 Release APK。0.1.3 为 24,957,354 字节（23.80 MiB），0.2.0 为 20,681,823 字节（19.72 MiB），减少约 17.1%。新包只有 LIM、通用 MBX 和视频适配三份原生库。正式 APK 用 0.1.0 至 0.1.3 的同一张 `MiaoBili LIM Release` 证书签名，大小为 20,695,318 字节。发布前用[签名脚本](../../apps/lim/sign-release.sh)复核。
+同口径比较本地 ARM64 未签名 Release APK。0.1.3 为 24,957,354 字节（23.80 MiB），0.2.0 为 20,681,823 字节（19.72 MiB），减少约 17.1%。新包只有 LIM、通用 MBX 和视频适配三份原生库。正式 APK 用 0.1.0 至 0.1.3 的同一张 `MiaoBili LIM Release` 证书签名，大小为 20,695,318 字节。发布前用[签名脚本](../../shells/android/sign-release.sh)复核。
 
 测试平板原有应用使用本机调试证书，沿用该证书从 0.1.0 原地升级，未清除用户数据。平板安装包为 20,691,222 字节，与正式包的应用代码和资源完全一致，签名不同。另行导入了 7 个默认关闭的包，包括插帧、分离和 5 个音效。
 
 ### 870 平板的播放验证
 
-**日常版真机播放**　骁龙 870 平板 M2105K81AC、Android 13、LIM 0.2.0。用播放器导入视频插帧 2.0.1，在 60 Hz 内屏全屏播放同一条 1080P SDR 点播，原始画面 1920×960、约 30 fps。插件详情显示高通双向运动估计 `QCOM ME`。在控件隐藏、没有录屏的情况下，采集 Android SurfaceFlinger 主窗口的实际呈现时间。主窗口更新次数会包含 UI 绘制，和插件面板里的合成帧提交计数要分开看。可用[采样脚本](../../apps/lim/extensions/examples/interpolation/display.py)复测。
+**日常版真机播放**　骁龙 870 平板 M2105K81AC、Android 13、LIM 0.2.0。用播放器导入视频插帧 2.0.1，在 60 Hz 内屏全屏播放同一条 1080P SDR 点播，原始画面 1920×960、约 30 fps。插件详情显示高通双向运动估计 `QCOM ME`。在控件隐藏、没有录屏的情况下，采集 Android SurfaceFlinger 主窗口的实际呈现时间。主窗口更新次数会包含 UI 绘制，和插件面板里的合成帧提交计数要分开看。可用[采样脚本](../../extensions/examples/interpolation/display.py)复测。
 
 | 测试 | 有效时长 | 平均更新率 | 最低 10 秒均值 | 间隔 P95 | 最长间隔 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -219,7 +219,7 @@ Linux 原生插件可以自行加载驱动接口、枚举设备并选择 CUDA、
 
 **隔离构建**　独立测试构建启用 R8。使用 20 秒 1080p、30 fps 的 SDR 测试片，走 Media3 解码、跨进程硬件缓冲、插件和 EGL 输出。两轮在第 6 秒记录到的播放位置分别为 5.563 秒和 5.545 秒，均提交画面 332 帧，其中合成 166 帧，迟到和处理错误均为 0。暂停、跳播、变速和重新启用后能继续输出。这里统计的是应用向虚拟显示提交的数量。
 
-同一隔离构建还验证了五种音效的加载与参数过渡、原始分轨、命名场景、无效场景保留旧图、停用时扫描、依赖换版和显式重新绑定。测试入口见 [MbxPlaybackTestActivity](../../apps/lim/android/app/src/frameTest/java/com/miaobili/lim/MbxPlaybackTestActivity.java)。
+同一隔离构建还验证了五种音效的加载与参数过渡、原始分轨、命名场景、无效场景保留旧图、停用时扫描、依赖换版和显式重新绑定。测试入口见 [MbxPlaybackTestActivity](../../shells/android/app/src/frameTest/java/com/miaobili/lim/MbxPlaybackTestActivity.java)。
 
 离屏位移测试分别检查目标 4、8、12 像素。高通路径亮度平均绝对误差为 0.064、0.055、0.060，直接沿用原画时约为 84 至 85。Linux 的通用 GLES 测试同三档误差均为 0.000。该测试可区分合成帧与原帧重复，不包含复杂遮挡。
 

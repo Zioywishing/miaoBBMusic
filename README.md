@@ -1,21 +1,64 @@
-# MiaoMusic
+# MiaoBili
 
-UI 实现遵守 [当前 UI 规范](docs/ui-guidelines.md)，全部 Web UI 统一使用 `border-box`，不设局部例外。
+基于 LIM `template/ts-signals` 的 Linux 和 Android 客户端。仓库根目录就是应用目录。页面使用 Rust、Taffy 和 Skia，TypeScript Signals 负责根节点、布局和转场。插件使用 [MBX 2](extensions/README.md)。
 
-本分支包含两个使用同一套 NativeHost 的客户端。
+## 从源码运行
 
-- [MiaoBili LIM](apps/lim/README.md) 在 Linux 和 Android 上使用 TS Signals、Rust 和 Skia 构建原生界面。这里可以找到构建、真机验证与迁移边界。
-- 原有 Vue 客户端使用 WebCodecs、Web Audio 和 WebGPU。Electron 和 Android WebView 复用同一套插件。以下命令适用于原有客户端。
+在 Linux 上准备 Git、just、Bun、Rust 1.95.0、Python 3、JDK 17 和 C/C++ 工具链。桌面播放需要 libmpv。在仓库根目录执行 `just` 查看命令，依赖按锁文件安装。
 
-[Web 插件流水线](docs/plugin-pipeline/README.md)记录原有 Vue 客户端的方案。MiaoBili LIM 的[插件设计边界](apps/lim/README.md#应用插件)独立维护。
+| 命令 | 用途 |
+| --- | --- |
+| `just dev` | 打开桌面客户端，使用真实数据源 |
+| `just headless` | 使用隔离测试数据生成 `artifacts/home.png` |
+| `just check` | 检查应用脚本、Rust 工作区、测试工具与插件加载器 |
+| `just check-lim` | 单独检查 LIM 框架的测试、Clippy 和 API 文档 |
+| `just check-mbx` | 验证插件包、原生服务、音频图和视频处理 |
+| `just apk` | 构建 Android ARM64 调试包 |
+| `just apk fixtures` | 构建带合成媒体、独立数据库和独立包名的测试版 |
+| `just apk release` | 构建未签名正式包 |
+| `just sign` | 使用本机正式密钥签名并归档，禁止覆盖已有版本 |
+| `just verify 文件.apk` | 检查正式包签名、版本、包名与对齐 |
+| `just sdk` | 导出 MBX 作者 SDK 到 `artifacts/` |
 
-```sh
-npm --prefix apps/web install
-npm --prefix apps/desktop install
-npm --prefix plugins/separation ci
-npm run dev
-npm run build:web
-npm run build:plugins -- --models=/path/to/models
-```
+请先阅读 [Android 工具链和签名](shells/android/README.md)、[UI 规范](docs/ui-guidelines.md)及[平板回归](tests/tablet/README.md)。正式包与普通调试包使用相同包名，签名不同的设备请选用 `fixtures`。
 
-Vue 客户端的插件是 manifestVersion 2 的通用 `.mbplugin`，可本地导入或订阅 GitHub Releases。主应用不包含人声分离模型/推理依赖；分离插件包自行携带 FP32 WebGPU 内核、WASM SIMD DSP、模型及许可证。插件通过标准接口自动声明子图；设置和播放使用各自的独立二级页面。
+## 代码分工
+
+| 位置 | 职责 |
+| --- | --- |
+| [app/main.ts](app/main.ts)、[app/shell.ts](app/shell.ts) | 在 QuickJS 上挂载 Signals 根节点。根据主题、视口和路由计算页面及导航层，控制新旧页面叠放、封面形变和全屏伸缩。 |
+| [src/script.rs](src/script.rs)、[src/scene.rs](src/scene.rs)、[src/ui.rs](src/ui.rs) | 把 TS 层与 LIM 视口连接，在页面节点下挂载 Rust 控件。维护可复用的图片槽、滚动区域、命中测试、文本和绘制。 |
+| [src/app](src/app)、[src/catalog](src/catalog)、[src/library](src/library) | 路由、编辑和手势、播放与队列状态、异步结果校验、数据查询与写入。首页、搜索、详情、设置等具体页面主要由 Rust 绘制。 |
+| [shells/android](shells/android)、[src/android.rs](src/android.rs) | Activity、JNI、原生文本编辑、系统文件选择器、屏幕旋转、EGL 和 Media3。 |
+| [lim](lim) | 随库固定的 Signals 发行版与对应的 Rust 核心、绑定、插件源码。来源与本地改动见[版本说明](lim/README.md)。 |
+| [src/core](src/core)、[src/host](src/host)、[src/contracts](src/contracts) | 数据源、离线存储、宿主请求与 Rust 协议类型 |
+| [extensions](extensions) | MBX 运行时、SDK、打包器、示例和验证工具 |
+| [tests](tests) | 离屏截图、帧分析和设备测试 |
+
+### 插件与输入
+
+- `lim-input` 归一化触摸、键盘和输入法事件。`lim-input-router` 根据命中路径分派事件，`lim-gestures` 仲裁点击、长按、水平和垂直拖动。`lim-scroll` 管理惯性和嵌套滚轮余量。
+- [LimEditText](lim/plugins/platform/lim-input/android/README.md) 直接覆盖文本内容区。系统绘制文字、光标和选区手柄。LIM 保留边框、图标、按钮和页面逻辑。每个编辑会话有独立 ID。旋转和软键盘改变视口时保留同一 Editable，旧会话的迟到消息会被丢弃。
+- [ime.rs](src/app/ime.rs) 把有方向的 UTF-16 选区和组词范围交给 `lim-text-input`。单行过滤等修正按 `sync_to_ime` 回写。仅移动光标不重建整页，组词完成后再请求搜索建议。
+- `lim-host` 合并后台任务的唤醒信号。`lim-clipboard` 接 Android 系统剪贴板，输入框粘贴仍由系统菜单处理。`lim-text` 和 `lim-image` 负责正文和图片。
+- Media3 负责分离音视频合流、直播、后台播放和播放时钟。当前 LIM Android 编解码适配器仍需宿主运行解码指令，倍速和 PCM 读取未完整实现。客户端保留 Media3，避免影响这些功能。
+
+### 图片缓存
+
+应用共享一份 [lim-image 解码缓存](lim/README.md#解码图片缓存)，以 256 MiB 为起始预算，按需增长到 384 和 512 MiB。启动时不预分配这部分内存。Android 在前后台切换和系统内存告警时调整预算。可见封面先于屏外预取，滚动重建时允许同一来源复用上轮的原图。登录二维码独立处理。缓存只统计解码后的图片，不含播放缓冲和 GPU 纹理。
+
+## 应用插件
+
+MiaoBili 的应用插件用于扩展播放器和其他产品功能。上面的 LIM 框架插件负责输入、绘制、滚动等通用能力。应用插件的安装、授权、版本和播放策略由 MiaoBili 管理，框架核心不识别具体音效和业务插件。
+
+### 应用内插件 MBX 2
+
+LIM 0.2.2 使用 [MBX 2](extensions/mbx/README.md)。默认安装包不含算法插件、推理引擎或模型。Android 在「设置 → 音效与插件」导入 `.mbx`，确认来源后启用。旧 MBX 1 需重打包。详见[使用说明](extensions/README.md)和[跨平台方案与验证范围](docs/architecture/lim-mbx-2.md)。
+
+移调、均衡器、动态、混响和增益分别作为[独立插件](extensions/examples/effects/README.md)分发。Android 从插件加载 DSP，桌面由插件生成 libmpv 滤镜。控制器、LIM 面板、服务发现和原生服务客户端可跨平台复用。Android 播放器支持短块、长窗、分轨、调色及基于真实解码帧的处理。独立的[插帧插件](extensions/examples/interpolation/README.md)自行选择运动估计、工作分辨率和请求帧率。桌面主程序支持 `--import-mbx 文件` 预览包，桌面视频帧适配仍待接入。
+
+## 支持范围
+
+- 当前实现了原生页面、播放控制、字幕和弹幕、队列、文件导入导出与插件管理。部分表单、选择器和菜单的交互仍与 Vue 有差异。登录、云端写入、后台恢复及不同厂商输入法仍需更多实机覆盖。
+- 分轨场景支持同一效果重复使用和独立参数。长窗目前支持 44.1 / 48 kHz 点播单声道或双声道。Fast 模型需要可用的 ARM64 OpenCL FP32 后端，预热或缺窗时保留原音。直播不走分离。
+- 默认使用透明 GPU 图层叠加视频。位图回退路径在高分辨率平板上仍有整帧回放成本。长列表按可见范围挂载，首次遇到的可变高度文本仍需测量。

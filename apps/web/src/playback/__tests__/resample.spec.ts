@@ -1,4 +1,0 @@
-import {it,expect} from 'vitest'
-import {resampleAudio} from '@plugin-dsp'
-it('preserves equal-rate PCM exactly and keeps a stable passband when rate conversion is needed',async()=>{const data=Float32Array.from({length:4410*2},(_,i)=>.5*Math.sin(2*Math.PI*1000*Math.floor(i/2)/44100));expect(await resampleAudio(data,44100,44100)).toBe(data);const output=await resampleAudio(data,44100,48000);let error=0;for(let i=64;i<output.length/2-64;i++)error=Math.max(error,Math.abs(output[i*2]!-.5*Math.sin(2*Math.PI*1000*i/48000)));expect(error).toBeLessThan(.002)})
-it('filters frequencies above the destination Nyquist limit instead of folding them into audible aliases',async()=>{const data=Float32Array.from({length:4800*2},(_,i)=>Math.sin(2*Math.PI*23600*Math.floor(i/2)/48000)),output=await resampleAudio(data,48000,44100);let energy=0,count=0;for(let i=64;i<output.length/2-64;i++){energy+=output[i*2]!**2;count++}expect(Math.sqrt(energy/count)).toBeLessThan(.01)})

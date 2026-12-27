@@ -1,0 +1,518 @@
+use super::*;
+use miaobb_native_host::{HostConfig, NativeHost};
+use tempfile::TempDir;
+
+async fn fixture() -> (TempDir, Host) {
+    let dir = tempfile::tempdir().unwrap();
+    let host = NativeHost::new(HostConfig {
+        data_dir: dir.path().into(),
+        platform: "desktop".into(),
+        source_mode: Some("fixture".into()),
+    })
+    .await
+    .unwrap();
+    (dir, host)
+}
+
+async fn view(host: &Host, name: &'static str, params: Value) -> Page {
+    load(host, &Route::new(name, params)).await.unwrap()
+}
+
+fn buttons(p: &Page) -> impl Iterator<Item = &Button> {
+    p.blocks.iter().flat_map(|b| match b {
+        Block::Row { buttons, .. } | Block::Buttons(buttons) => buttons.as_slice(),
+        _ => &[],
+    })
+}
+
+fn button<'a>(p: &'a Page, label: &str) -> &'a Action {
+    &buttons(p)
+        .find(|b| b.label == label)
+        .unwrap_or_else(|| panic!("Missing {label} on {}", p.title))
+        .action
+}
+
+fn rows(p: &Page) -> impl Iterator<Item = (&str, &Action)> {
+    p.blocks.iter().filter_map(|block| match block {
+        Block::Row { title, action, .. } => Some((title.as_str(), action)),
+        _ => None,
+    })
+}
+
+async fn execute(host: &Host, action: &Action) {
+    let Action::Run(method, payload) = action else {
+        panic!("Unexpected action {action:?}")
+    };
+    run(host, method, payload.clone()).await.unwrap();
+}
+
+#[tokio::test]
+async fn qr_is_kept_for_polling_and_not_shared_between_hosts() {
+    let (_dir, host) = fixture().await;
+    let (_other_dir, other) = fixture().await;
+    for h in [&host, &other] {
+        run(h, "auth.logout", json!({})).await.unwrap();
+    }
+    let waiting = view(&host, "login", Value::Null).await;
+    assert_eq!(waiting.refresh_ms, Some(2000));
+    let image = waiting
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::Qr(url) => Some(url),
+            _ => None,
+        })
+        .unwrap();
+    assert!(image.starts_with("http://127.0.0.1:"));
+    let svg = reqwest::get(image).await.unwrap().text().await.unwrap();
+    assert!(svg.contains("<svg"));
+    assert!(!svg.contains("fixture-key"));
+    assert_eq!(waiting.extra["auth"]["status"], "waiting");
+    assert_eq!(
+        snapshot(&other).await.unwrap()["auth"]["status"],
+        "anonymous"
+    );
+    assert!(matches!(
+        button(&waiting, "刷新状态"),
+        Action::Run("auth.pollQrLogin", _)
+    ));
+    account::set_deadlines(&host, true).await;
+    let expired = view(&host, "login", Value::Null).await;
+    assert_eq!(expired.refresh_ms, None);
+    assert_eq!(expired.extra["auth"]["status"], "expired");
+    execute(&host, button(&expired, "重新获取二维码")).await;
+    assert!(
+        matches!(button(&view(&other,"later",Value::Null).await,"扫码登录"), Action::Go(r) if r.name == "login")
+    );
+    account::set_deadlines(&host, false).await;
+    let account = view(&host, "login", Value::Null).await;
+    assert_eq!(account.refresh_ms, None);
+    assert_eq!(account.extra["qrCompleted"], true);
+    let revisit = view(&host, "login", Value::Null).await;
+    assert!(revisit.extra["qrCompleted"].is_null());
+    assert!(rows(&account).any(|(name, _)| name == "喵春"));
+    assert!(matches!(button(&account, "退出登录"), Action::Confirm(..)));
+    assert_eq!(
+        snapshot(&other).await.unwrap()["auth"]["status"],
+        "anonymous"
+    );
+}
+
+#[tokio::test]
+async fn local_picker_folder_and_backup_round_trip() {
+    let (dir, host) = fixture().await;
+    run(
+        &host,
+        "favorite.createFolder",
+        json!({"parentId":"root","name":"现场"}),
+    )
+    .await
+    .unwrap();
+    let p = view(&host, "favorites", Value::Null).await;
+    let Action::Go(folder) = rows(&p).find(|(name, _)| *name == "现场").unwrap().1 else {
+        panic!()
+    };
+    let mut input = folder.params.clone();
+    input["pick"] = json!("BV1FIXTURE001");
+    let picker = view(&host, "favorites", input).await;
+    execute(&host, button(&picker, "收藏")).await;
+    let saved = load(&host, folder).await.unwrap();
+    assert!(rows(&saved).any(|(title, action)| title.contains("晴天")
+        && matches!(action,Action::Go(r) if r.params["videoId"] == "BV1FIXTURE001")));
+    let path = dir.path().join("backup.json");
+    run(&host, "library.exportJson", json!({"path":path}))
+        .await
+        .unwrap();
+    let original = std::fs::read(&path).unwrap();
+    assert!(
+        run(&host, "library.exportJson", json!({"path":path}))
+            .await
+            .is_err()
+    );
+    assert_eq!(original, std::fs::read(&path).unwrap());
+    let m3u = dir.path().join("set.m3u8");
+    run(
+        &host,
+        "library.exportM3u8",
+        json!({"path":m3u,"nodeId":folder.params["folderId"]}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        std::fs::read_to_string(m3u)
+            .unwrap()
+            .contains("BV1FIXTURE001")
+    );
+    let (_dir2, other) = fixture().await;
+    run(&other, "library.importJson", json!({"path":path}))
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot(&other).await.unwrap()["favoriteVideos"][0]["id"],
+        "BV1FIXTURE001"
+    );
+}
+
+#[tokio::test]
+async fn cloud_picker_and_subscribed_folders_respect_ownership() {
+    let (_dir, host) = fixture().await;
+    let choose = view(
+        &host,
+        "favorites",
+        json!({"tab":"cloud","pick":"BV1FIXTURE001"}),
+    )
+    .await;
+    assert!(
+        matches!(button(&choose,"取消收藏"),Action::Run("cloudFavorites.deal",v) if v["delFolderIds"] == json!([3709891227_u64]))
+    );
+    assert_eq!(rows(&choose).count(), 2);
+    execute(&host, button(&choose, "收藏")).await;
+    let p = view(&host, "favorites", json!({"tab":"cloud"})).await;
+    let Action::Go(folder) = rows(&p)
+        .find(|(label, _)| label.contains("公开古典音乐"))
+        .unwrap()
+        .1
+    else {
+        panic!()
+    };
+    let public = load(&host, folder).await.unwrap();
+    assert!(rows(&public).count() > 0);
+    assert!(
+        !buttons(&public).any(|b| matches!(b.label.as_str(), "清理失效视频" | "移除" | "整理"))
+    );
+    let own = view(
+        &host,
+        "favorites",
+        json!({"tab":"cloud","folderId":3709891227_u64}),
+    )
+    .await;
+    let Action::Go(transfer) = button(&own, "整理") else {
+        panic!()
+    };
+    let targets = load(&host, transfer).await.unwrap();
+    assert_eq!(rows(&targets).count(), 1);
+    execute(&host, button(&targets, "复制到此")).await;
+}
+
+#[tokio::test]
+async fn local_and_cloud_progress_use_the_correct_media_identity() {
+    let (_dir, host) = fixture().await;
+    call(&host,"history.upsert",json!({"videoId":"BV1FIXTURE001","partId":"1000","title":"历史测试","positionMs":40500,"durationMs":60000})).await.unwrap();
+    let p = view(&host, "history", Value::Null).await;
+    assert!(
+        matches!(rows(&p).next().unwrap().1,Action::Go(r) if r.name=="detail" && r.params["partId"]=="1000" && r.params["startMs"]==40500)
+    );
+    execute(&host, button(&p, "移除")).await;
+    assert_eq!(rows(&view(&host, "history", Value::Null).await).count(), 0);
+    let cloud = view(&host, "history", json!({"tab":"cloud"})).await;
+    assert!(
+        rows(&cloud).any(
+            |(_, a)| matches!(a,Action::Go(r) if r.name=="live" && r.params["roomId"]==22637261)
+        )
+    );
+    assert!(rows(&cloud).any(|(_,a)| matches!(a,Action::Go(r) if r.params["videoId"]=="ep216794" && r.params["startMs"]==420000)));
+    assert!(rows(&cloud).any(|(_,a)| matches!(a,Action::Go(r) if r.params["videoId"]=="BV1FIXTURE002" && r.params["startMs"]==0)));
+    execute(&host, button(&cloud, "暂停云端记录")).await;
+    assert_eq!(
+        call(&host, "history.cloudShadowGet", json!({}))
+            .await
+            .unwrap()["paused"],
+        true
+    );
+    let search = view(
+        &host,
+        "history",
+        json!({"tab":"cloud","business":"pgc","keyword":"人生"}),
+    )
+    .await;
+    assert_eq!(rows(&search).count(), 1);
+    let later = view(&host, "later", json!({"pending":true})).await;
+    assert_eq!(rows(&later).count(), 1);
+    assert!(matches!(rows(&later).next().unwrap().1,Action::Go(r) if r.params["startMs"]==90000));
+    let Action::Confirm(_, clear) = button(&later, "清空列表") else {
+        panic!()
+    };
+    execute(&host, clear).await;
+    assert_eq!(rows(&view(&host, "later", Value::Null).await).count(), 0);
+}
+
+#[tokio::test]
+async fn message_links_preserve_root_and_full_width_dynamic_id() {
+    let (_dir, host) = fixture().await;
+    let p = view(&host, "messages", Value::Null).await;
+    let Action::Input { submit, .. } = button(&p, "回复") else {
+        panic!()
+    };
+    assert!(
+        matches!(&**submit,Action::Run("comments.post",v) if v["root"]==900002 && v["parent"]==900003 && v["oidStr"]=="100001")
+    );
+    execute(&host, button(&p, "点赞")).await;
+    let likes = view(&host, "messages", json!({"tab":"like"})).await;
+    assert!(rows(&likes).any(|(_,a)|matches!(a,Action::Go(r) if r.name=="dynamic" && r.params["dynamicId"]=="9876543210123456789")));
+    for tab in ["at", "system"] {
+        assert!(rows(&view(&host, "messages", json!({"tab":tab})).await).count() > 0);
+    }
+}
+
+#[tokio::test]
+async fn settings_and_quota_write_through_native_host() {
+    let (_dir, host) = fixture().await;
+    let p = view(&host, "settings", Value::Null).await;
+    execute(&host, button(&p, "深色")).await;
+    let playback = view(&host, "settings", json!({"tab":"playback"})).await;
+    execute(&host, button(&playback, "720P")).await;
+    let settings = snapshot(&host).await.unwrap();
+    assert_eq!(settings["settings"]["preferredVideoQuality"], "720p");
+    assert_eq!(settings["settings"]["themeMode"], "dark");
+    assert_eq!(settings["settings"]["followSystem"], false);
+    let downloads = view(&host, "downloads", Value::Null).await;
+    execute(&host, button(&downloads, "5 GB")).await;
+    assert_eq!(
+        call(&host, "downloads.list", json!({})).await.unwrap()["quotaBytes"],
+        5_u64 * 1024_u64.pow(3)
+    );
+    for tab in ["content", "blocklist", "storage", "diagnostics"] {
+        assert!(
+            view(&host, "settings", json!({"tab":tab}))
+                .await
+                .blocks
+                .len()
+                > 1
+        );
+    }
+    for tab in ["pgc", "timeline"] {
+        assert!(
+            view(&host, "favorites", json!({"tab":tab}))
+                .await
+                .blocks
+                .len()
+                > 2
+        );
+    }
+}
+
+#[tokio::test]
+async fn mbx_routes_do_not_use_the_retired_registry() {
+    let (_dir, host) = fixture().await;
+    for route in ["plugin", "plugins"] {
+        let screen = view(&host, route, json!({})).await;
+        assert!(screen.blocks.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn default_cloud_selection_can_import_without_invalid_items() {
+    let (_dir, host) = fixture().await;
+    let cloud = view(&host, "favorites", json!({"tab":"cloud"})).await;
+    assert_eq!(list(&cloud.extra["folders"]).len(), 3);
+    let folder_id = &cloud.extra["folderId"];
+    assert_eq!(*folder_id, cloud.extra["folders"][0]["id"]);
+    assert_eq!(list(&cloud.extra["items"]).len(), 15);
+    assert!(matches!(button(&cloud, "导入本地"), Action::Menu(_)));
+    run(
+        &host,
+        "cloudFavorites.importLocal",
+        json!({"folderId":folder_id,"parentId":"root","name":"本地副本"}),
+    )
+    .await
+    .unwrap();
+    let local = view(&host, "favorites", Value::Null).await;
+    let first = &local.extra["favorites"]["children"][0];
+    assert_eq!(first["name"], "本地副本");
+    assert_eq!(first["id"], local.extra["folderId"]);
+    assert_eq!(list(&first["videoIds"]).len(), 14);
+    assert!(
+        !list(&first["videoIds"])
+            .iter()
+            .any(|v| v == "BV1EXPIRED000")
+    );
+    let ids: Vec<_> = rows(&local)
+        .filter_map(|(_, a)| match a {
+            Action::Go(r) if r.name == "detail" => Some(r.params["videoId"].clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, list(&first["videoIds"]));
+    let second = run(
+        &host,
+        "cloudFavorites.importLocal",
+        json!({"folderId":folder_id,"targetId":first["id"]}),
+    )
+    .await
+    .unwrap();
+    assert!(second.starts_with("已导入 0 个视频，跳过 15 个"));
+    let saved = snapshot(&host).await.unwrap();
+    assert_eq!(list(&saved["favoriteVideos"]).len(), 14);
+    run(&host, "auth.logout", json!({})).await.unwrap();
+    let public = view(
+        &host,
+        "favorites",
+        json!({"tab":"cloud","folderId":folder_id,"readOnly":true}),
+    )
+    .await;
+    assert!(public.extra["folders"].is_null());
+    assert_eq!(list(&public.extra["items"]).len(), 15);
+    assert!(!buttons(&public).any(|b| b.label == "移除"));
+}
+
+#[tokio::test]
+async fn settings_have_default_material_choices_and_private_diagnostics() {
+    let (_dir, host) = fixture().await;
+    let settings = view(&host, "settings", Value::Null).await;
+    assert_eq!(settings.extra["settings"]["showHomeCategories"], false);
+    assert_eq!(settings.extra["settings"]["glassMode"], "auto");
+    assert_eq!(settings.extra["settings"]["enablePlayerGestures"], true);
+    assert_eq!(settings.extra["settings"]["syncCloudHistory"], true);
+    assert!(settings.extra["blocklist"]["keywords"].is_array());
+    assert!(settings.extra["storage"]["mediaCacheBytes"].is_number());
+    let Action::Run("ui.copy", data) = button(&settings, "复制诊断摘要") else {
+        panic!()
+    };
+    let summary = s(&data["text"]);
+    assert!(summary.contains("MiaoBili"));
+    for private in ["fixture-user", "喵春", "Cookie", "127.0.0.1", "/home/"] {
+        assert!(!summary.contains(private));
+    }
+    for (label, key) in [
+        ("液态玻璃 · 性能", "liquidPerformance"),
+        ("液态玻璃 · 质量", "liquid"),
+    ] {
+        execute(&host, button(&settings, label)).await;
+        assert_eq!(snapshot(&host).await.unwrap()["settings"]["glassMode"], key);
+    }
+    execute(&host, button(&settings, "半透明底色")).await;
+    let (_, toggle) = rows(&settings)
+        .find(|(name, _)| *name == "首页分类栏")
+        .unwrap();
+    execute(&host, toggle).await;
+    let after = snapshot(&host).await.unwrap();
+    assert_eq!(after["settings"]["showHomeCategories"], true);
+    assert_eq!(after["settings"]["glassMode"], "tint");
+    let _ = run(&host, "settings.update", json!({"glassMode":"invalid"})).await;
+    assert_eq!(
+        snapshot(&host).await.unwrap()["settings"]["glassMode"],
+        "tint"
+    );
+    assert!(
+        run(&host, "blocklist.addUp", json!({"mid":"invalid"}))
+            .await
+            .is_err()
+    );
+    assert!(
+        run(
+            &host,
+            "blocklist.addKeyword",
+            json!({"pattern":"[","isRegex":true})
+        )
+        .await
+        .is_err()
+    );
+    run(
+        &host,
+        "blocklist.addKeyword",
+        json!({"pattern":"广告","isRegex":false}),
+    )
+    .await
+    .unwrap();
+    let updated = view(&host, "settings", Value::Null).await;
+    assert_eq!(updated.extra["blocklist"]["keywords"][0]["pattern"], "广告");
+}
+
+#[tokio::test]
+async fn offline_download_completes_and_routes_to_the_requested_part() {
+    let (_dir, host) = fixture().await;
+    call(
+        &host,
+        "downloads.start",
+        json!({"videoId":"BV1FIXTURE002","partId":"1002","title":"测试分集",
+        "partTitle":"近景","durationMs":60000,"coverUrl":"fixture://no-cover","mode":"audio"}),
+    )
+    .await
+    .unwrap();
+    let completed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let downloads = view(&host, "downloads", Value::Null).await;
+            match s(&downloads.extra["items"][0]["status"]) {
+                "completed" => break downloads,
+                "failed" => panic!("offline fixture download failed"),
+                _ => assert_eq!(downloads.refresh_ms, Some(1500)),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(completed.refresh_ms, None);
+    assert!(
+        matches!(rows(&completed).next().unwrap().1,Action::Play{video_id,part_id,..} if video_id=="BV1FIXTURE002" && part_id=="1002")
+    );
+    let Action::Confirm(_, remove) = button(&completed, "删除") else {
+        panic!()
+    };
+    execute(&host, remove).await;
+    assert!(list(&view(&host, "downloads", Value::Null).await.extra["items"]).is_empty());
+}
+
+#[tokio::test]
+async fn timeline_opens_the_season_when_an_episode_is_delayed() {
+    let (_dir, host) = fixture().await;
+    let timeline = view(&host, "favorites", json!({"tab":"timeline"})).await;
+    assert!(
+        rows(&timeline)
+            .any(|(_, open)| matches!(open,Action::Go(r) if r.params["videoId"]=="ss45002"))
+    );
+    assert!(
+        rows(&timeline)
+            .any(|(_, open)| matches!(open,Action::Go(r) if r.params["videoId"]=="ep374625"))
+    );
+    assert_eq!(list(&timeline.extra["days"]).len(), 13);
+}
+
+#[tokio::test]
+async fn cloud_default_folder_can_change_intro_and_privacy_only() {
+    let (_dir, host) = fixture().await;
+    let p = view(&host, "favorites", json!({"tab":"cloud"})).await;
+    let default = &p.extra["folders"][0];
+    assert_eq!(default["isDefault"], true);
+    let actions = p
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            Block::Row { title, buttons, .. } if title == s(&default["title"]) => Some(buttons),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        !actions
+            .iter()
+            .any(|b| matches!(b.label.as_str(), "重命名" | "删除"))
+    );
+    let Action::Input { submit, .. } = button(&p, "编辑简介") else {
+        panic!()
+    };
+    let Action::Run(method, payload) = &**submit else {
+        panic!()
+    };
+    let mut payload = payload.clone();
+    payload["intro"] = json!("自定义简介");
+    run(&host, method, payload).await.unwrap();
+    let changed = view(&host, "favorites", json!({"tab":"cloud"})).await;
+    let private = default["isPrivate"] == true;
+    let Action::Confirm(_, toggle) = button(
+        &changed,
+        if private {
+            "设为公开"
+        } else {
+            "设为私密"
+        },
+    ) else {
+        panic!()
+    };
+    execute(&host, toggle).await;
+    let after = view(&host, "favorites", json!({"tab":"cloud"})).await;
+    let folder = &after.extra["folders"][0];
+    assert_eq!(folder["isDefault"], true);
+    assert_eq!(folder["title"], default["title"]);
+    assert_eq!(folder["intro"], "自定义简介");
+    assert_eq!(folder["isPrivate"], !private);
+}

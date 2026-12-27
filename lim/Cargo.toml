@@ -1,0 +1,41 @@
+# Selected native Rust crates from LIM ee4ef601123d. See README.md.
+[workspace]
+resolver = "2"
+members = ["crates/lim-ui-core", "plugins/portable/*", "plugins/platform/lim-input", "plugins/platform/lim-host", "plugins/platform/lim-clipboard", "bindings/lim-rquickjs", "bindings/adapters/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+lim-ui-core = { path = "crates/lim-ui-core" }
+taffy = { version = "0.16", default-features = false, features = [
+    "std",
+    "flexbox",
+    "flexbox_balance",
+    "grid",
+    "block_layout",
+    "calc",
+    "content_size",
+    "detailed_layout_info",
+] }
+# The vendored renderer queries Ganesh capabilities on Android and Linux.
+skia-safe = { version = "=0.158.0", features = ["gl"] }
+slotmap = "1.1"
+smallvec = "1.15"
+bitflags = "2"
+rquickjs = "0.15"
+lim-rquickjs = { path = "bindings/lim-rquickjs" }
+lim-text = { path = "plugins/portable/lim-text" }
+objc2 = "0.5"
+objc2-foundation = "0.2"
+objc2-app-kit = "0.2"
+lim-a11y = { path = "plugins/portable/lim-a11y" }
+lim-input = { path = "plugins/platform/lim-input" }
+metal = "0.33"
+objc2-quartz-core = "0.2"
+block2 = "0.5"
+core-graphics-types = "0.2"
+accesskit = "0.25"
+accesskit_consumer = "0.39"
+accesskit_macos = "0.27"

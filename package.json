@@ -1,16 +1,25 @@
 {
-  "name": "miaobbmusic",
-  "version": "0.2.0",
-  "description": "Bilibili 三端视频客户端",
-  "author": "miaoBBMusic",
-  "desktopName": "MiaoMusic.desktop",
+  "name": "miaobili-lim",
   "private": true,
-  "type": "module",
+  "workspaces": [
+    "lim/bindings/js/ui-core",
+    "lim/bindings/js/signals-runtime",
+    "lim/bindings/js/signals-widgets"
+  ],
   "scripts": {
-    "dev": "node tool/dev-desktop.mjs",
-    "build:web": "npm --prefix apps/web run build",
-    "build:native": "node tool/build-desktop-runtime.mjs",
-    "test:web": "npm --prefix apps/web test",
-    "build:plugins": "node tool/plugin-pipeline/build-web-plugins.mjs"
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint app extensions/sdk extensions/examples/prism",
+    "fmt": "oxfmt app"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.0",
+    "oxfmt": "^0.84.0",
+    "oxlint": "^1.99.0",
+    "typescript": "^5.7.0"
+  },
+  "dependencies": {
+    "@lim/ui-core": "workspace:*",
+    "@lim/signals-runtime": "workspace:*",
+    "@lim/signals-widgets": "workspace:*"
   }
 }

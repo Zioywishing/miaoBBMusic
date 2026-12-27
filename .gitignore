@@ -1,43 +1,31 @@
-# Rust build output and local verification artifacts
+# Local builds, test recordings and releases
 /target/
 /artifacts/
-
-# JavaScript dependencies and build output
+/lim/target/
+/lim/Cargo.lock
 **/node_modules/
-/apps/desktop/release/
-/apps/web/dist/
-/apps/web/coverage/
-/apps/web/playwright-report/
-/apps/web/test-results/
-/apps/web/public/build-provenance.json
+**/__pycache__/
+*.log
+*.pyc
+*.apk
+*.mbx
+*.aab
+*.tar.gz
+/.miaobb-data/
 
-# Flutter and Android generated files
-**/.dart_tool/
-/apps/mobile/build/
-/apps/mobile/coverage/
-/apps/mobile/.flutter-plugins-dependencies
-/apps/mobile/.idea/
-/apps/mobile/android/.gradle/
-/apps/mobile/android/.cxx/
-/apps/mobile/android/local.properties
-/apps/mobile/assets/web/
-/apps/mobile/release/
-/apps/mobile/android/app/src/**/jniLibs/**/*.so
-
-# Signing material and local configuration
+# Private signing material and local configuration
 *.jks
 *.keystore
+*.p12
+*.pem
+*.key
+*.pass
 **/key.properties
 .env
 .env.*
 !.env.example
 
-# Editor, OS, and tool caches
+# Editors
 .DS_Store
-*.log
-*.pyc
-**/__pycache__/
 /.vscode/
-/apps/lim/target/
-/vendor/lim/target/
-/vendor/lim/Cargo.lock
+/.idea/

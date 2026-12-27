@@ -6,7 +6,7 @@
 
 插件能带自己的原生库、模型和推理实现，可以借用输入纹理及 Android 硬件缓冲，选择设备上可用的计算后端。具体驱动、模型和加速器仍需逐机验证。
 
-目前的[帧接口](../../apps/lim/extensions/mbx/mb_video_v2.h)只有一组宽高。[分配端](../../apps/lim/android/app/src/main/java/com/miaobili/lim/MbxFrameGl.java)按解码尺寸建缓冲池，[原生端](../../apps/lim/android/app/src/mbxlab/cpp/frames.cpp)用相同宽高检查输入和输出。取 1280×720 的源，插件能做同尺寸去噪、修复或增强。即使内部计算了 2560×1440，交回播放器前仍须缩回 1280×720。最后由播放器放大到窗口，额外像素留不下来。
+目前的[帧接口](../../extensions/mbx/mb_video_v2.h)只有一组宽高。[分配端](../../shells/android/app/src/main/java/com/miaobili/lim/MbxFrameGl.java)按解码尺寸建缓冲池，[原生端](../../shells/android/app/src/mbxlab/cpp/frames.cpp)用相同宽高检查输入和输出。取 1280×720 的源，插件能做同尺寸去噪、修复或增强。即使内部计算了 2560×1440，交回播放器前仍须缩回 1280×720。最后由播放器放大到窗口，额外像素留不下来。
 
 ## 哪些组合会出问题
 
@@ -21,7 +21,7 @@
 | 同一包既做音频又做画面处理 | 可以导出多张接口表，但 Android 会按固定优先级选一个媒体适配器。控制器和通用服务可以共存，不能靠多声明一个接口自动接入两条媒体链 |
 | Android 逐帧插件带到 Linux、Windows | 桌面目前缺少逐帧适配，打包 NVIDIA 后端也还拿不到桌面播放器的解码帧 |
 
-可核对[插件启停与音频路由](../../apps/lim/android/app/src/main/java/com/miaobili/lim/LimExtensions.java)、[单实例帧服务](../../apps/lim/android/app/src/mbxlab/java/com/miaobili/lim/MbxFrameService.java)、[适配器选择](../../apps/lim/android/app/src/mbxlab/java/com/miaobili/lim/MbxStoreNative.java)、[文字叠加](../../apps/lim/src/extension_controller.rs)和[桌面能力表](../../apps/lim/src/app/desktop_store.rs)。
+可核对[插件启停与音频路由](../../shells/android/app/src/main/java/com/miaobili/lim/LimExtensions.java)、[单实例帧服务](../../shells/android/app/src/mbxlab/java/com/miaobili/lim/MbxFrameService.java)、[适配器选择](../../shells/android/app/src/mbxlab/java/com/miaobili/lim/MbxStoreNative.java)、[文字叠加](../../src/extension_controller.rs)和[桌面能力表](../../src/app/desktop_store.rs)。
 
 ## 这次修复改变了什么
 

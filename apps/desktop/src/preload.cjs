@@ -1,2 +1,0 @@
-const { contextBridge, ipcRenderer } = require('electron')
-contextBridge.exposeInMainWorld('miaoNative',Object.freeze({platform:'desktop',request:(method,payload)=>ipcRenderer.invoke('miao-native-request',method,payload),subscribe:listener=>{const handler=(_event,payload)=>listener(payload);ipcRenderer.on('miao-native-event',handler);return()=>ipcRenderer.removeListener('miao-native-event',handler)}}))
