@@ -29,13 +29,18 @@ pub(super) enum Load<T> {
 }
 
 impl<T: Send + 'static> Load<T> {
-    pub fn start(runtime: &Handle, work: impl Future<Output = Result<T>> + Send + 'static) -> Self {
+    pub fn start(
+        runtime: &Handle,
+        wake: crate::wakeup::WakeupHub,
+        work: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> Self {
         let (tx, rx) = oneshot::channel();
         let task = runtime.spawn(async move {
             let result = tokio::time::timeout(Duration::from_secs(25), work)
                 .await
                 .unwrap_or_else(|_| Err("请求超时".into()));
             let _ = tx.send(result);
+            wake.wake();
         });
         Self::Loading(Pending { task, rx })
     }
@@ -201,10 +206,10 @@ pub(super) struct Remote {
 }
 
 impl Remote {
-    pub fn fetch(&mut self, runtime: &Handle, host: &Host) {
+    pub fn fetch(&mut self, runtime: &Handle, host: &Host, wake: &crate::wakeup::WakeupHub) {
         let url = self.url.clone();
         let host = host.clone();
-        self.cues = Load::start(runtime, async move {
+        self.cues = Load::start(runtime, wake.clone(), async move {
             let mut result = call(&host, "subtitles.fetch", json!({"url": url})).await?;
             let cues =
                 serde_json::from_value(result["cues"].take()).map_err(|_| "字幕内容格式错误")?;

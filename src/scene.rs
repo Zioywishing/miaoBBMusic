@@ -765,6 +765,11 @@ impl Scene {
         let saved_hover_shift = *engine.get_slot(self.hover_more_shift)?;
         let saved_pull_shift = *engine.get_slot(self.pull_shift)?;
         let saved_poster = self.poster_draw.borrow_mut().take();
+        let saved_cover = if let Some((slot, scale)) = self.active_cover {
+            Some((slot, scale, *engine.get_slot(slot)?))
+        } else {
+            None
+        };
 
         engine.set_slot(self.bottom_shift, hidden_shift())?;
         engine.set_slot(self.mini_shift, hidden_shift())?;
@@ -772,7 +777,9 @@ impl Scene {
         engine.set_slot(self.focus_color, [0.; 4])?;
         engine.set_slot(self.hover_more_shift, hidden_shift())?;
         engine.set_slot(self.pull_shift, hidden_shift())?;
-        self.feedback(engine, None, 1.)?;
+        if saved_cover.is_some() {
+            self.feedback(engine, None, 1.)?;
+        }
 
         let result = (|| -> Result<()> {
             let frame = engine.prepare_frame(self.viewport)?;
@@ -790,6 +797,10 @@ impl Scene {
             Ok(())
         })();
 
+        if let Some((slot, scale, matrix)) = saved_cover {
+            engine.set_slot(slot, matrix)?;
+            self.active_cover = Some((slot, scale));
+        }
         *self.poster_draw.borrow_mut() = saved_poster;
         engine.set_slot(self.pull_shift, saved_pull_shift)?;
         engine.set_slot(self.hover_more_shift, saved_hover_shift)?;

@@ -110,21 +110,7 @@ impl Tracks {
         &self,
         work: impl std::future::Future<Output = Result<T>> + Send + 'static,
     ) -> Load<T> {
-        let wake = self.wake.clone();
-        Load::start(&self.runtime, async move {
-            let res = work.await;
-            wake.wake();
-            res
-        })
-    }
-
-    pub(crate) fn has_unhooked_loading(&self) -> bool {
-        let remote_loading = self.catalog.get().is_some_and(|cat| {
-            cat.tracks
-                .iter()
-                .any(|t| matches!(t.cues, Load::Loading(_)))
-        });
-        remote_loading || self.editor.busy()
+        Load::start(&self.runtime, self.wake.clone(), work)
     }
 
     pub fn open(&mut self, video_id: &str, part_id: &str) {
@@ -303,7 +289,7 @@ impl Tracks {
                 let choice = Some(Choice::Online(index));
                 if subtitles && (self.primary == choice || self.secondary == choice) {
                     if track.cues.idle() {
-                        track.fetch(&self.runtime, &self.host);
+                        track.fetch(&self.runtime, &self.host, &self.wake);
                     }
                 } else {
                     track.cues.cancel();

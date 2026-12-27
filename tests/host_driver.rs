@@ -8,15 +8,37 @@ use std::{
 };
 
 use lim_host::{
-    Brightness, GpuImportContext, HeadlessHost, HostDriver, HostFrameStats, HostImeCommand,
-    PlatformSettings, ViewMetrics,
+    Brightness, GpuImportContext, HeadlessHost, HostDriver, HostEvent, HostFrameStats,
+    HostImeCommand, PlatformSettings, ViewMetrics,
 };
 use lim_input::{
-    KeyEvent, KeyPhase, LogicalKey, Modifiers, PhysicalKey, PointerData, PointerKind, PointerPhase,
-    pointer_buttons,
+    ImeEvent, ImeSelection, ImeState, KeyEvent, KeyPhase, LogicalKey, Modifiers, PhysicalKey,
+    PointerData, PointerKind, PointerPhase, Utf16Range, pointer_buttons,
 };
-use lim_ui_core::{ViewportId, skia_safe::ColorType};
-use miaobili_lim::{LaunchOptions, MiaoBiliHostApp, platform::HeadlessPlatform};
+use lim_ui_core::{ViewportId, skia_safe as sk, skia_safe::ColorType};
+use miaobili_lim::{
+    LaunchOptions, MiaoBiliHostApp,
+    model::{Action, Route},
+    platform::{
+        AndroidBridgePlatform, AndroidMediaSnapshot, HeadlessPlatform, PlatformBridge,
+        PlatformCommand, PlatformEvent,
+    },
+};
+use serde_json::json;
+
+fn write_test_fixture_cover(dir: &std::path::Path) {
+    let cover = dir.join("fixture-cover.jpg");
+    if cover.exists() || dir.join("fixture-covers").exists() {
+        return;
+    }
+    let mut surface = sk::surfaces::raster_n32_premul((1, 1)).expect("1x1 surface");
+    surface.canvas().clear(sk::Color::from_rgb(0x66, 0x77, 0x88));
+    let jpeg = surface
+        .image_snapshot()
+        .encode(None, sk::EncodedImageFormat::JPEG, 80)
+        .expect("encode 1x1 jpeg");
+    std::fs::write(&cover, jpeg.as_bytes()).expect("write fixture-cover.jpg");
+}
 
 struct Harness {
     _dir: tempfile::TempDir,
@@ -24,17 +46,38 @@ struct Harness {
     driver: HostDriver<MiaoBiliHostApp>,
     wake: Arc<(Mutex<bool>, Condvar)>,
     start: Instant,
+    last_frame_ns: u64,
 }
 
 impl Harness {
     fn new(size: [u32; 2], dpr: f32, buffer_count: usize, reduced_motion: bool) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
+        let platform: Box<dyn PlatformBridge> = Box::new(HeadlessPlatform::new(dir.path()));
+        Self::with_platform(dir, size, dpr, buffer_count, reduced_motion, false, platform)
+    }
+
+    fn new_android(size: [u32; 2], dpr: f32, reduced_motion: bool) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let platform: Box<dyn PlatformBridge> = Box::new(AndroidBridgePlatform::new());
+        Self::with_platform(dir, size, dpr, 2, reduced_motion, true, platform)
+    }
+
+    fn with_platform(
+        dir: tempfile::TempDir,
+        size: [u32; 2],
+        dpr: f32,
+        buffer_count: usize,
+        reduced_motion: bool,
+        coarse: bool,
+        platform: Box<dyn PlatformBridge>,
+    ) -> Self {
+        write_test_fixture_cover(dir.path());
         let vp = ViewportId(0);
         let metrics = ViewMetrics::new(size, dpr);
         let opts = LaunchOptions {
             data_dir: dir.path().to_path_buf(),
             fixture: true,
-            coarse: false,
+            coarse,
             reduced_motion,
             force_dark: false,
             initial_route: None,
@@ -42,7 +85,6 @@ impl Harness {
             raster_color_type: Some(ColorType::RGBA8888),
             renderer_is_gpu: false,
         };
-        let platform = Box::new(HeadlessPlatform::new(dir.path()));
         let host = HeadlessHost::new(vp, metrics, buffer_count).expect("HeadlessHost");
         let mut driver = HostDriver::new(vp, MiaoBiliHostApp::new(opts, platform));
 
@@ -55,6 +97,7 @@ impl Harness {
                 cvar.notify_one();
             }
         });
+        let start = Instant::now();
         driver
             .attach_view_with_wakeup(
                 host.view_token(),
@@ -69,7 +112,8 @@ impl Harness {
             host,
             driver,
             wake,
-            start: Instant::now(),
+            start,
+            last_frame_ns: 0,
         }
     }
 
@@ -79,6 +123,7 @@ impl Harness {
 
     fn draw_once(&mut self) -> HostFrameStats {
         let now_ns = self.now_ns();
+        self.last_frame_ns = now_ns;
         self.driver.step_frame_at(now_ns).expect("step_frame_at");
         let mut gpu = GpuImportContext::raster(self.host.pump().gpu_generation());
         self.driver.run_gpu_import(&mut gpu).expect("run_gpu_import");
@@ -394,6 +439,545 @@ fn reduced_motion_dark_theme_and_gpu_context_loss_recover_cleanly() {
     assert!(stats.repaint_full);
     let rgba = h.host.read_presented_rgba().expect("rgba after loss");
     assert!(has_non_uniform_pixels(&rgba));
+
+    h.driver.on_close_requested();
+    assert_eq!(h.driver.engine().slot_count(), 0);
+}
+
+fn effect_catalog_item(id: &str, enabled: bool, gain: f64, order: u64) -> serde_json::Value {
+    json!({
+        "id": id,
+        "name": id,
+        "revision": "rev1",
+        "enabled": enabled,
+        "order": order,
+        "effect": {"kind": "dsp"},
+        "parameters": [
+            {"id": "gain", "name": "增益", "default": 0.5, "min": 0.0, "max": 1.0}
+        ],
+        "values": [gain],
+        "panel": true,
+        "controller": false
+    })
+}
+
+#[test]
+fn android_async_effects_bypass_and_scenes_commit_on_extension_reply() {
+    let mut h = Harness::new_android([412, 915], 2.0, true);
+    h.settle();
+
+    // Seed two active audio effects in the Android extension catalog.
+    let initial_state = json!({
+        "items": [
+            effect_catalog_item("org.test.a", true, 0.75, 0),
+            effect_catalog_item("org.test.b", true, 0.5, 1),
+        ],
+        "scanned": true,
+        "complete": true,
+        "error": ""
+    });
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        app.push_platform_event(engine, PlatformEvent::ExtensionsState(initial_state));
+    }
+    let _ = h.driver.app_mut().drain_platform_commands();
+
+    // Enter playback state so audioScenes.apply is permitted.
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        app.app_mut().unwrap().dispatch(
+            engine,
+            Action::Play {
+                video_id: "BV1FIXTURE001".into(),
+                part_id: "1000".into(),
+                title: "Fixture".into(),
+                cover: String::new(),
+                start_ms: 0,
+            },
+        );
+    }
+    let _ = h.driver.app_mut().drain_platform_commands();
+
+    // 1) Bypass ON: must NOT fail synchronously while Pending!
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        app.app_mut()
+            .unwrap()
+            .dispatch(engine, Action::Run("player.pluginBypass", json!(true)));
+    }
+    let cmds = h.driver.app_mut().drain_platform_commands();
+    let seq_bypass_on = cmds
+        .iter()
+        .find_map(|c| match c {
+            PlatformCommand::ExtensionCommand {
+                seq,
+                method,
+                payload,
+            } if method == "effects" => {
+                assert_eq!(payload["items"], json!([]));
+                Some(*seq)
+            }
+            _ => None,
+        })
+        .expect("expected pending effects command for bypass ON");
+
+    // Deliver Android ExtensionReply turning both effects off.
+    let all_off = json!({
+        "items": [
+            effect_catalog_item("org.test.a", false, 0.75, 0),
+            effect_catalog_item("org.test.b", false, 0.5, 1),
+        ],
+        "scanned": true,
+        "complete": true,
+        "error": ""
+    });
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        app.push_platform_event(
+            engine,
+            PlatformEvent::ExtensionReply {
+                seq: seq_bypass_on,
+                method: "effects".into(),
+                reply: Ok(all_off),
+            },
+        );
+    }
+
+    // 2) Bypass OFF fails on first try -> saved bypassed list MUST be preserved for retry!
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        app.app_mut()
+            .unwrap()
+            .dispatch(engine, Action::Run("player.pluginBypass", json!(false)));
+    }
+    let cmds = h.driver.app_mut().drain_platform_commands();
+    let seq_bypass_off_fail = cmds
+        .iter()
+        .find_map(|c| match c {
+            PlatformCommand::ExtensionCommand {
+                seq,
+                method,
+                payload,
+            } if method == "effects" => {
+                assert_eq!(
+                    payload["items"].as_array().map(Vec::len),
+                    Some(2),
+                    "bypassed nodes must have been saved on BypassOn reply"
+                );
+                Some(*seq)
+            }
+            _ => None,
+        })
+        .expect("expected pending effects command for bypass OFF");
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        app.push_platform_event(
+            engine,
+            PlatformEvent::ExtensionReply {
+                seq: seq_bypass_off_fail,
+                method: "effects".into(),
+                reply: Err("音频管线繁忙".into()),
+            },
+        );
+    }
+
+    // Retry bypass OFF -> must still send the exact 2 bypassed nodes!
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        app.app_mut()
+            .unwrap()
+            .dispatch(engine, Action::Run("player.pluginBypass", json!(false)));
+    }
+    let cmds = h.driver.app_mut().drain_platform_commands();
+    let seq_bypass_off_ok = cmds
+        .iter()
+        .find_map(|c| match c {
+            PlatformCommand::ExtensionCommand {
+                seq,
+                method,
+                payload,
+            } if method == "effects" => {
+                assert_eq!(payload["items"].as_array().map(Vec::len), Some(2));
+                Some(*seq)
+            }
+            _ => None,
+        })
+        .expect("expected retry effects command for bypass OFF");
+    let both_on = json!({
+        "items": [
+            effect_catalog_item("org.test.a", true, 0.75, 0),
+            effect_catalog_item("org.test.b", true, 0.5, 1),
+        ],
+        "scanned": true,
+        "complete": true,
+        "error": ""
+    });
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        app.push_platform_event(
+            engine,
+            PlatformEvent::ExtensionReply {
+                seq: seq_bypass_off_ok,
+                method: "effects".into(),
+                reply: Ok(both_on),
+            },
+        );
+    }
+
+    // 3) audioScenes.apply asynchronously confirms without false failure toast.
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        app.app_mut().unwrap().dispatch(
+            engine,
+            Action::Run(
+                "audioScenes.apply",
+                json!({"nodes": [{"pluginId": "org.test.a", "enabled": true, "values": {"gain": 0.25}}]}),
+            ),
+        );
+    }
+    let cmds = h.driver.app_mut().drain_platform_commands();
+    let seq_scene = cmds
+        .iter()
+        .find_map(|c| match c {
+            PlatformCommand::ExtensionCommand { seq, method, .. } if method == "effects" => {
+                Some(*seq)
+            }
+            _ => None,
+        })
+        .expect("expected pending effects command for audioScenes.apply");
+    let scene_applied = json!({
+        "items": [
+            effect_catalog_item("org.test.a", true, 0.25, 0),
+            effect_catalog_item("org.test.b", false, 0.5, 1),
+        ],
+        "scanned": true,
+        "complete": true,
+        "error": ""
+    });
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        app.push_platform_event(
+            engine,
+            PlatformEvent::ExtensionReply {
+                seq: seq_scene,
+                method: "effects".into(),
+                reply: Ok(scene_applied),
+            },
+        );
+    }
+
+    h.driver.on_close_requested();
+    assert_eq!(h.driver.engine().slot_count(), 0);
+}
+
+#[test]
+fn android_extension_script_errors_clear_on_reload_and_next_stats_schedules() {
+    let mut h = Harness::new_android([412, 915], 1.0, true);
+    h.settle();
+
+    let catalog = json!({
+        "items": [effect_catalog_item("org.test.panel", true, 0.5, 0)],
+        "scanned": true,
+        "complete": true,
+        "error": ""
+    });
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        app.push_platform_event(engine, PlatformEvent::ExtensionsState(catalog));
+    }
+    let _ = h.driver.app_mut().drain_platform_commands();
+
+    // Open plugin page -> schedules ~750ms `next_stats` and requests "panel" script.
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        app.app_mut().unwrap().navigate(
+            engine,
+            Route::new("plugin", json!({"id": "org.test.panel", "extension": true})),
+            true,
+        );
+    }
+    h.draw_once();
+    let frame_ns = h.last_frame_ns;
+    let hint = h.driver.schedule_hint();
+    let delay_ms = hint
+        .delay_until_wakeup_ns(frame_ns)
+        .expect("plugin page must schedule next_stats deadline")
+        / 1_000_000;
+    assert!(
+        delay_ms > 0 && delay_ms <= 900,
+        "expected ~750ms next_stats deadline, got {delay_ms}ms (frame_ns={frame_ns}, hint={hint:?})"
+    );
+
+    let cmds = h.driver.app_mut().drain_platform_commands();
+    let seq1 = cmds
+        .iter()
+        .find_map(|c| match c {
+            PlatformCommand::ExtensionCommand { seq, method, .. } if method == "panel" => {
+                Some(*seq)
+            }
+            _ => None,
+        })
+        .expect("expected initial panel script request");
+
+    // First load fails transiently: must NOT spam panel requests while open.
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        app.push_platform_event(
+            engine,
+            PlatformEvent::ExtensionReply {
+                seq: seq1,
+                method: "panel".into(),
+                reply: Err("瞬时读取失败".into()),
+            },
+        );
+    }
+    h.draw_once();
+    let cmds_after_err = h.driver.app_mut().drain_platform_commands();
+    assert!(
+        !cmds_after_err.iter().any(|c| matches!(
+            c,
+            PlatformCommand::ExtensionCommand { method, .. } if method == "panel"
+        )),
+        "failed script must not spam retries on every frame"
+    );
+
+    // User clicks reload -> clears cached error and re-issues panel request!
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        app.app_mut().unwrap().dispatch(
+            engine,
+            Action::Run(
+                "extension.reload",
+                json!({"id": "org.test.panel", "revision": "rev1"}),
+            ),
+        );
+    }
+    h.draw_once();
+    let cmds_after_reload = h.driver.app_mut().drain_platform_commands();
+    let seq2 = cmds_after_reload
+        .iter()
+        .find_map(|c| match c {
+            PlatformCommand::ExtensionCommand { seq, method, .. } if method == "panel" => {
+                Some(*seq)
+            }
+            _ => None,
+        })
+        .expect("extension.reload must clear error cache and re-request panel script");
+    assert_ne!(seq1, seq2);
+
+    // Leaving plugin page clears the 750ms stats timer cleanly.
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        app.app_mut()
+            .unwrap()
+            .navigate(engine, Route::root("home"), true);
+    }
+    h.settle();
+    let home_delay_ms = h
+        .driver
+        .schedule_hint()
+        .delay_until_wakeup_ns(h.now_ns())
+        .unwrap_or(u64::MAX)
+        / 1_000_000;
+    assert!(
+        home_delay_ms >= 30_000,
+        "home must not keep 750ms stats timer after leaving plugin page: {home_delay_ms}ms"
+    );
+
+    h.driver.on_close_requested();
+    assert_eq!(h.driver.engine().slot_count(), 0);
+}
+
+#[test]
+fn android_watch_emote_and_erase_emit_correct_editor_and_preserve_connection() {
+    let mut h = Harness::new_android([412, 915], 2.0, true);
+    h.settle();
+
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        app.app_mut().unwrap().dispatch(
+            engine,
+            Action::Run(
+                "watch.compose",
+                json!({"name": "同学", "payload": {"aid": 42, "root": 66, "parent": 68}}),
+            ),
+        );
+    }
+    let (conn_id, search, multi) = h
+        .driver
+        .app_mut()
+        .input_connection()
+        .expect("input_connection")
+        .expect("active composer");
+    assert!(!search && multi);
+    let _ = h.driver.app_mut().drain_platform_commands();
+
+    // Insert emote -> must emit CorrectEditor(revision = 0) and keep identical connection id.
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        app.app_mut().unwrap().dispatch(
+            engine,
+            Action::Run("watch.emote", json!({"text": "[妙啊]"})),
+        );
+    }
+    let (after_insert_id, _, _) = h
+        .driver
+        .app_mut()
+        .input_connection()
+        .unwrap()
+        .expect("still open");
+    assert_eq!(
+        after_insert_id, conn_id,
+        "watch.emote must not recreate LimEditText connection"
+    );
+    let cmds = h.driver.app_mut().drain_platform_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            PlatformCommand::CorrectEditor {
+                id,
+                revision: 0,
+                text,
+                base: 4,
+                extent: 4,
+                comp_start: -1,
+                comp_end: -1,
+            } if *id == conn_id && text == "[妙啊]"
+        )),
+        "expected CorrectEditor(revision=0) for watch.emote, got {cmds:?}"
+    );
+
+    // Erase whole emote -> must emit CorrectEditor(revision = 0) with empty text & same id.
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        app.app_mut()
+            .unwrap()
+            .dispatch(engine, Action::Run("watch.erase", json!(null)));
+    }
+    let (after_erase_id, _, _) = h
+        .driver
+        .app_mut()
+        .input_connection()
+        .unwrap()
+        .expect("still open");
+    assert_eq!(
+        after_erase_id, conn_id,
+        "watch.erase must not recreate LimEditText connection"
+    );
+    let cmds = h.driver.app_mut().drain_platform_commands();
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            PlatformCommand::CorrectEditor {
+                id,
+                revision: 0,
+                text,
+                base: 0,
+                extent: 0,
+                comp_start: -1,
+                comp_end: -1,
+            } if *id == conn_id && text.is_empty()
+        )),
+        "expected CorrectEditor(revision=0) for watch.erase, got {cmds:?}"
+    );
+
+    h.driver.on_close_requested();
+    assert_eq!(h.driver.engine().slot_count(), 0);
+}
+
+#[test]
+fn android_video_playback_does_not_lock_continuous_redraw() {
+    let mut h = Harness::new_android([412, 915], 1.0, true);
+    h.settle();
+
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        app.app_mut().unwrap().navigate(
+            engine,
+            Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+            true,
+        );
+    }
+    h.settle();
+
+    {
+        let (engine, app) = h.driver.engine_and_app_mut();
+        app.app_mut().unwrap().dispatch(
+            engine,
+            Action::Play {
+                video_id: "BV1FIXTURE001".into(),
+                part_id: "1000".into(),
+                title: "Fixture".into(),
+                cover: String::new(),
+                start_ms: 0,
+            },
+        );
+        app.push_platform_event(
+            engine,
+            PlatformEvent::MediaSnapshot(AndroidMediaSnapshot {
+                base_position_ms: 5_000,
+                duration_ms: 120_000,
+                speed: 1.0,
+                flags: AndroidMediaSnapshot::FLAG_VIDEO_READY,
+                video_width: 1280,
+                video_height: 720,
+                ..Default::default()
+            }),
+        );
+    }
+    h.settle();
+
+    let hint = h.driver.schedule_hint();
+    assert!(
+        !hint.continuous_redraw,
+        "Android 24/30fps playback without UI animation must not force 120Hz continuous redraw"
+    );
+    let frame_ns = h.last_frame_ns;
+    assert!(
+        hint.delay_until_wakeup_ns(frame_ns).is_none_or(|d| d > 0),
+        "Android playback schedule hint must never busy-spin with delay == 0 (frame_ns={frame_ns}, hint={hint:?})"
+    );
+
+    h.driver.on_close_requested();
+    assert_eq!(h.driver.engine().slot_count(), 0);
+}
+
+#[test]
+fn desktop_focused_false_strips_uncommitted_ime_and_releases_right_boost() {
+    let mut h = Harness::new([1280, 800], 1.0, 2, true);
+    h.settle();
+
+    // Navigate to search and open desktop IME.
+    h.click(62.0, 524.0);
+    h.settle();
+    let (conn, _, _) = h
+        .driver
+        .app_mut()
+        .input_connection()
+        .unwrap()
+        .expect("search ime open");
+
+    // Start composing text, then simulate focus loss without a prior clear_preedit.
+    h.driver
+        .on_ime_event(ImeEvent::StateChanged {
+            connection: lim_input::ImeConnectionId(conn),
+            state: ImeState {
+                text: "现场nihao".into(),
+                selection: Some(ImeSelection::new(2, 7)),
+                composing: Some(Utf16Range::new(2, 7)),
+            },
+        })
+        .expect("ime preedit");
+    assert_eq!(h.driver.app().app().unwrap().input_text(), Some("现场nihao"));
+
+    h.driver
+        .on_event(HostEvent::Focused(false))
+        .expect("focus lost");
+    assert_eq!(
+        h.driver.app().app().unwrap().input_text(),
+        Some("现场"),
+        "Focused(false) must strip uncommitted IME composing text"
+    );
 
     h.driver.on_close_requested();
     assert_eq!(h.driver.engine().slot_count(), 0);

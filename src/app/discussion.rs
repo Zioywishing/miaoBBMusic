@@ -636,9 +636,11 @@ impl App {
                 }
                 self.discussion.emotes.remember(v);
                 self.text(&token);
+                self.sync_native_programmatic_edit();
             }
             "watch.erase" => {
                 self.key(engine, Key::Backspace);
+                self.sync_native_programmatic_edit();
             }
             "watch.send" => self.send_comment(),
             _ => return,

@@ -410,6 +410,12 @@ impl ApplicationHandler<WinitWake> for WinitHostRunner {
             Ok(needs_redraw) => {
                 if let Some(view) = self.view.as_mut() {
                     view.sync_from_driver(&mut self.driver);
+                    if view.geometry_request == GeometryRequest::Apply
+                        && let Err(err) = view.apply_geometry(&mut self.driver, &mut self.pump)
+                    {
+                        self.fail(events, err);
+                        return;
+                    }
                     if needs_redraw || self.driver.schedule_hint().continuous_redraw {
                         view.request_redraw();
                     }
@@ -459,6 +465,12 @@ impl ApplicationHandler<WinitWake> for WinitHostRunner {
             match self.driver.step_async_at(now_ns) {
                 Ok(needs_redraw) => {
                     view.sync_from_driver(&mut self.driver);
+                    if view.geometry_request == GeometryRequest::Apply
+                        && let Err(err) = view.apply_geometry(&mut self.driver, &mut self.pump)
+                    {
+                        self.fail(events, err);
+                        return;
+                    }
                     if needs_redraw {
                         view.request_redraw();
                     }
@@ -662,7 +674,7 @@ struct WinitView {
     occluded: bool,
     next_vsync: Instant,
     fullscreen: bool,
-    fullscreen_pending: bool,
+    fullscreen_pending_since: Option<Instant>,
     windowed: Geometry,
     pip: bool,
     geometry_request: GeometryRequest,
@@ -735,7 +747,7 @@ impl WinitView {
             occluded: false,
             next_vsync: Instant::now(),
             fullscreen: false,
-            fullscreen_pending: false,
+            fullscreen_pending_since: None,
             pip: false,
             geometry_request: GeometryRequest::Idle,
             cursor_icon: CursorIcon::Default,
@@ -783,10 +795,22 @@ impl WinitView {
         Ok(())
     }
 
+    fn reconcile_fullscreen_pending(&mut self) {
+        let Some(since) = self.fullscreen_pending_since else {
+            return;
+        };
+        if self.window.fullscreen().is_some() == self.fullscreen
+            || since.elapsed() >= Duration::from_millis(500)
+        {
+            self.fullscreen_pending_since = None;
+        }
+    }
+
     fn remember_windowed(&mut self, position: Option<PhysicalPosition<i32>>) {
+        self.reconcile_fullscreen_pending();
         if self.pip
             || self.fullscreen
-            || self.fullscreen_pending
+            || self.fullscreen_pending_since.is_some()
             || self.geometry_request != GeometryRequest::Idle
         {
             return;
@@ -800,7 +824,7 @@ impl WinitView {
 
     fn set_fullscreen(&mut self, enabled: bool) {
         self.fullscreen = enabled;
-        self.fullscreen_pending = true;
+        self.fullscreen_pending_since = Some(Instant::now());
         self.window
             .set_fullscreen(enabled.then_some(Fullscreen::Borderless(None)));
     }
@@ -845,6 +869,7 @@ impl WinitView {
     }
 
     fn sync_from_driver(&mut self, driver: &mut HostDriver<MiaoBiliHostApp>) {
+        self.reconcile_fullscreen_pending();
         // Apply window commands queued by the app (fullscreen, etc.).
         let mut target_fullscreen = driver.app().fullscreen();
         for cmd in driver.take_window_commands() {
@@ -942,10 +967,11 @@ impl WinitView {
                 return Ok(());
             }
             WindowEvent::Resized(size) => {
+                self.reconcile_fullscreen_pending();
                 let fullscreen = self.window.fullscreen().is_some();
                 if fullscreen == self.fullscreen {
-                    self.fullscreen_pending = false;
-                } else if !self.fullscreen_pending {
+                    self.fullscreen_pending_since = None;
+                } else if self.fullscreen_pending_since.is_none() {
                     self.fullscreen = fullscreen;
                     let _ = driver.on_event(HostEvent::WindowStateChanged(WindowStateSnapshot {
                         fullscreen_actual: fullscreen,
@@ -1008,6 +1034,7 @@ impl WinitView {
                         let _ = driver.on_ime_event(ev);
                     }
                 } else {
+                    self.reconcile_fullscreen_pending();
                     self.ime.ime_area = None;
                 }
                 let res = driver
@@ -1533,5 +1560,47 @@ mod tests {
                 unit: ScrollUnit::PhysicalPixel,
             }
         );
+    }
+
+    #[test]
+    fn winit_ime_mirror_tracks_preedit_commit_and_focus_clear_without_residue() {
+        let view = ViewToken::new(ViewportId(0), 1).to_input_view_token();
+        let mut mirror = WinitImeMirror::new(view);
+        let conn = ImeConnectionId(7);
+        mirror.active_conn = Some(conn);
+        let _ = mirror.session.open(
+            lim_input::ImeConfig::default(),
+            lim_input::ImeState::from_text_end("前缀"),
+        );
+
+        // Full-highlighted preedit emits a composing range rather than committing.
+        let Some(ImeEvent::StateChanged { connection, state }) =
+            mirror.handle_preedit("nihao", Some((0, 5)))
+        else {
+            panic!("expected StateChanged for preedit");
+        };
+        assert_eq!(connection, conn);
+        assert!(mirror.composing);
+        assert_eq!(state.text, "前缀nihao");
+        assert_eq!(state.composing, Some(Utf16Range::new(2, 7)));
+        assert_eq!(state.selection, Some(lim_input::ImeSelection::new(2, 7)));
+
+        // Focus loss clears preedit cleanly with zero leftover composing bytes.
+        let Some(ImeEvent::StateChanged { state, .. }) = mirror.clear_preedit() else {
+            panic!("expected StateChanged for clear_preedit");
+        };
+        assert!(!mirror.composing);
+        assert_eq!(state.text, "前缀");
+        assert_eq!(state.composing, None);
+
+        // Preedit followed by Commit replaces marked text cleanly.
+        let _ = mirror.handle_preedit("zhong", Some((0, 5)));
+        assert!(mirror.composing);
+        let Some(ImeEvent::StateChanged { state, .. }) = mirror.handle_commit("中") else {
+            panic!("expected StateChanged for commit");
+        };
+        assert!(!mirror.composing);
+        assert_eq!(state.text, "前缀中");
+        assert_eq!(state.composing, None);
     }
 }

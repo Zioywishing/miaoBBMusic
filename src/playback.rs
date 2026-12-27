@@ -1041,7 +1041,7 @@ fn decode(
             return Ok(());
         }
         let now = Instant::now();
-        let mut wait = Duration::from_millis(if paused && !current.loading { 250 } else { 50 });
+        let mut wait = Duration::from_millis(if paused && !current.loading { 1000 } else { 50 });
         if filter_pending {
             wait = wait.min(next_filter_update.saturating_duration_since(now));
         }

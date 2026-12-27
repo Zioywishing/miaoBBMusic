@@ -117,7 +117,13 @@ macro_rules! api {
                 // SAFETY: only the platform's versioned libmpv ABI is loaded.
                 // Each symbol's type below matches its exported C signature.
                 unsafe {
-                    let name = if cfg!(windows) { "libmpv-2.dll" } else { "libmpv.so.2" };
+                    let name = if cfg!(windows) {
+                        "libmpv-2.dll"
+                    } else if cfg!(target_os = "macos") {
+                        "libmpv.2.dylib"
+                    } else {
+                        "libmpv.so.2"
+                    };
                     let lib = Library::new(name)
                         .map_err(|_| format!("无法加载 {name}，请安装 libmpv 后重启应用"))?;
                     Ok(Self {

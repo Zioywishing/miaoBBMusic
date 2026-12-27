@@ -60,7 +60,6 @@ pub async fn new_host(config: HostConfig) -> Result<crate::model::Host> {
 
 #[derive(Clone, Copy, PartialEq)]
 struct WindowSnapshot {
-    rect: [f32; 4],
     density: f32,
     back: bool,
     hand: bool,
@@ -171,6 +170,14 @@ impl AndroidHostState {
                     let _ = env.exception_clear();
                 }
             })));
+    }
+}
+
+impl Drop for AndroidHostState {
+    fn drop(&mut self) {
+        // Ensure DirectContext is abandoned BEFORE dropping gl_importer's Skia GPU staging_surface.
+        self.driver.gl_host_mut().abandon_gpu_resources();
+        self.gl_importer.on_gpu_context_lost();
     }
 }
 
@@ -294,7 +301,6 @@ fn collect_presentation_and_session(
     if after_paint {
         let status = &app.player.status;
         let window = WindowSnapshot {
-            rect: app.video_rect().unwrap_or_default(),
             density: app.dpr,
             back: app.can_back(),
             hand: app.pointer_active(),
@@ -307,9 +313,16 @@ fn collect_presentation_and_session(
                 && status.error.is_none(),
         };
         let prev_window = state.last_window.replace(window);
-        if prev_window != Some(window) {
+        // Only emit "present" when window-level attributes actually changed; ignore per-frame
+        // video rect interpolation during 320ms fullscreen/cover transitions.
+        if prev_window.is_none_or(|prev| {
+            prev.back != window.back
+                || prev.hand != window.hand
+                || prev.fullscreen != window.fullscreen
+                || prev.keep_screen_on != window.keep_screen_on
+        }) {
             out.push(PlatformCommand::PresentWindow {
-                video_rect: window.rect,
+                video_rect: app.video_rect().unwrap_or_default(),
                 back: window.back,
                 hand: window.hand,
                 fullscreen: window.fullscreen,
@@ -322,7 +335,45 @@ fn collect_presentation_and_session(
         let prev_active = prev_editor.filter(|e| e.id != 0);
         let rescale = prev_window.is_some_and(|w| (w.density - window.density).abs() > 1e-4);
         let created = field.map(|f| f.id) != prev_active.map(|f| f.id);
-        let mut caret = 0i32;
+        let caret = if field.is_some_and(|f| f.comment) && created {
+            app.editor
+                .text
+                .get(..app.editor.cursor)
+                .unwrap_or(&app.editor.text)
+                .encode_utf16()
+                .count() as i32
+        } else {
+            0
+        };
+
+        // Strictly emit PositionEditor BEFORE DecorateComment so HostCommandDispatcher creates or
+        // rescales the matching LimEditText before attaching comment emote ImageSpans.
+        if prev_active != field || (rescale && field.is_some()) {
+            let f = field.unwrap_or_default();
+            let (initial, hint) = if field.is_some() && created {
+                (Some(app.editor.text.clone()), Some(f.hint.to_owned()))
+            } else {
+                (None, None)
+            };
+            out.push(PlatformCommand::PositionEditor {
+                id: f.id,
+                initial,
+                hint,
+                bounds: f.bounds,
+                top: f.top,
+                alpha: f.alpha,
+                size: f.size,
+                ink: f.ink,
+                muted: f.muted,
+                active: f.active,
+                search: f.search,
+                multiline: f.multiline,
+                comment: f.comment,
+                grid: f.grid,
+                sending: f.sending,
+                caret,
+            });
+        }
 
         if let Some(f) = field
             && f.comment
@@ -350,42 +401,6 @@ fn collect_presentation_and_session(
                     app.discussion.emotes.decorated.insert(token.clone());
                 }
             }
-            if created {
-                caret = app
-                    .editor
-                    .text
-                    .get(..app.editor.cursor)
-                    .unwrap_or(&app.editor.text)
-                    .encode_utf16()
-                    .count() as i32;
-            }
-        }
-
-        if prev_active != field || (rescale && field.is_some()) {
-            let f = field.unwrap_or_default();
-            let (initial, hint) = if field.is_some() && created {
-                (Some(app.editor.text.clone()), Some(f.hint.to_owned()))
-            } else {
-                (None, None)
-            };
-            out.push(PlatformCommand::PositionEditor {
-                id: f.id,
-                initial,
-                hint,
-                bounds: f.bounds,
-                top: f.top,
-                alpha: f.alpha,
-                size: f.size,
-                ink: f.ink,
-                muted: f.muted,
-                active: f.active,
-                search: f.search,
-                multiline: f.multiline,
-                comment: f.comment,
-                grid: f.grid,
-                sending: f.sending,
-                caret,
-            });
         }
     }
 
@@ -905,9 +920,10 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeInit(
         let bridge_ref = env.new_global_ref(&bridge)?;
 
         // Drop any prior state cleanly before re-initializing.
+        // Abandon DirectContext BEFORE dropping gl_importer's Skia GPU staging_surface.
         if let Some(mut old) = HOST.take() {
-            old.gl_importer.on_gpu_context_lost();
             old.driver.destroy(false);
+            old.gl_importer.on_gpu_context_lost();
         }
         set_native_clipboard_bridge(None);
 
@@ -954,12 +970,15 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeSurfaceCreated(
 ) {
     entry(env, |_| {
         with_host(|state| {
-            // Release staging surface before abandoning old DirectContext.
-            state.gl_importer.on_gpu_context_lost();
+            // Abandon old DirectContext BEFORE dropping gl_importer's Skia GPU staging_surface
+            // so zero GLES destructors run against a newly created EGLContext.
             state.last_video_gen = 0;
             if state.driver.driver().is_initialized() {
                 state.driver.on_gpu_context_lost()?;
+            } else {
+                state.driver.gl_host_mut().abandon_gpu_resources();
             }
+            state.gl_importer.on_gpu_context_lost();
             Ok(())
         })
     });
@@ -1030,6 +1049,10 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeResize(
                         let (engine, app) = state.driver.driver_mut().engine_and_app_mut();
                         app.push_platform_event(engine, PlatformEvent::ExtensionsState(ext_state));
                     }
+                    // Clear any wakeup signal raised during on_init before install_wakeup_hook()
+                    // attached the bridge callback; subsequent wakes always route to nativeAsyncTick.
+                    let clock = state.driver.driver().clock_ns();
+                    let _ = state.driver.step_async_at(clock)?;
                 } else {
                     state
                         .driver
@@ -1106,13 +1129,17 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeSetSettings(
 pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeOnPause(env: JNIEnv, _: JClass) {
     entry(env, |env| {
         with_host(|state| {
-            // Release Skia staging surface BEFORE abandoning DirectContext.
-            state.gl_importer.on_gpu_context_lost();
+            // Abandon DirectContext BEFORE dropping gl_importer's Skia GPU staging_surface so
+            // pause/teardown never issues dangling GLES calls if the context was already lost.
             state.last_video_gen = 0;
             if state.driver.driver().is_initialized() {
                 let _ = state.driver.driver_mut().on_event(HostEvent::Occluded(true));
                 state.driver.on_gpu_context_lost()?;
+                state.gl_importer.on_gpu_context_lost();
                 flush_commands(env, state, false, true)?;
+            } else {
+                state.driver.gl_host_mut().abandon_gpu_resources();
+                state.gl_importer.on_gpu_context_lost();
             }
             Ok(())
         })
@@ -1128,16 +1155,23 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeReset(
     entry(env, |_| {
         if close != 0 {
             if let Some(mut state) = HOST.take() {
-                state.gl_importer.on_gpu_context_lost();
+                // Abandon DirectContext BEFORE dropping gl_importer's staging_surface.
                 state.driver.destroy(false);
+                state.gl_importer.on_gpu_context_lost();
             }
             set_native_clipboard_bridge(None);
-        } else if let Some(state) = HOST.with_borrow_mut(|slot| slot.as_mut().map(|s| {
-            s.gl_importer.on_gpu_context_lost();
-            s.last_video_gen = 0;
-            s.driver.on_gpu_context_lost()
-        })) {
-            state?;
+        } else {
+            let res = HOST.with_borrow_mut(|slot| {
+                slot.as_mut().map(|s| {
+                    s.last_video_gen = 0;
+                    let out = s.driver.on_gpu_context_lost();
+                    s.gl_importer.on_gpu_context_lost();
+                    out
+                })
+            });
+            if let Some(state) = res {
+                state?;
+            }
         }
         Ok(())
     });
@@ -1156,6 +1190,7 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeDraw(
     video_h: jint,
     video_gen: jint,
     video_updated: jboolean,
+    gl_state_dirty: jboolean,
     tracing: jboolean,
 ) -> jlong {
     entry(env, |env| {
@@ -1172,16 +1207,17 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeDraw(
                 .flatten();
             let begin = (tracing != 0).then(Instant::now);
 
+            // Advance authoritative monotonic clock directly; on_draw_frame -> step_frame ->
+            // tick_frame runs tick_async exactly once per rendered frame (avoiding double drain).
             let now_ns = state.monotonic_ns(vsync_ns);
-            // Clear coalesced wakeup signal and advance authoritative clock before frame step.
-            let _ = state.driver.step_async_at(now_ns)?;
-            let tick_ns = begin.map_or(0, |t| t.elapsed().as_nanos());
+            state.driver.driver_mut().set_clock_ns(now_ns);
 
             // Route B GPU video import: OES -> Java GL_TEXTURE_2D -> Skia-owned immutable sk::Image.
             let need_import = video_tex_id > 0
                 && video_w > 0
                 && video_h > 0
                 && (video_updated != 0 || state.last_video_gen != video_gen);
+            let must_reset_gl = gl_state_dirty != 0 || video_updated != 0;
             if need_import {
                 let imported = state.driver.gl_host_mut().with_gpu_import_context(|gpu| {
                     let Some(ctx) = gpu.direct_context_mut() else {
@@ -1220,13 +1256,23 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeDraw(
                         eprintln!("LIM Android GPU import scope failed: {err}");
                     }
                 }
-            } else if video_tex_id == 0
-                && let Some(app) = state.driver.driver_mut().app_mut().app_mut()
-                && app.media.frame.is_some()
-            {
-                app.media.frame = None;
-                app.dirty = true;
+            } else {
+                if must_reset_gl {
+                    let _ = state.driver.gl_host_mut().with_gpu_import_context(|gpu| {
+                        if let Some(ctx) = gpu.direct_context_mut() {
+                            ctx.reset(None);
+                        }
+                    });
+                }
+                if video_tex_id == 0
+                    && let Some(app) = state.driver.driver_mut().app_mut().app_mut()
+                    && app.media.frame.is_some()
+                {
+                    app.media.frame = None;
+                    app.dirty = true;
+                }
             }
+            let tick_ns = begin.map_or(0, |t| t.elapsed().as_nanos());
 
             // Standard 3-phase FramePump directly to FBO 0 (buffer_age = 0).
             let _stats = state.driver.on_draw_frame(0, 0, 0.0)?;
@@ -1329,6 +1375,7 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativePointer(
                 2 => PointerPhase::Move,
                 3 => PointerPhase::Cancel,
                 4 => PointerPhase::Hover,
+                5 => PointerPhase::Remove,
                 _ => return Ok(pack_status(state)),
             };
             let kind = match kind {

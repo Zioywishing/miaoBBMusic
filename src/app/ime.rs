@@ -47,11 +47,18 @@ impl App {
             extent
         };
         let composing = if self.editor.composing {
-            self.host_io
-                .ime_session()
-                .state()
-                .filter(|s| s.text == text)
-                .and_then(|s| s.composing)
+            let doc_val = self.editor.document.value();
+            if doc_val.text == text {
+                doc_val
+                    .composing
+                    .map(|r| Utf16Range::new(r.start, r.end))
+            } else {
+                self.host_io
+                    .ime_session()
+                    .state()
+                    .filter(|s| s.text == text)
+                    .and_then(|s| s.composing)
+            }
         } else {
             None
         };
@@ -219,17 +226,18 @@ impl App {
             self.host_io.update_ime_mirror_silent(mirror_state);
         }
         let pos = doc_val.selection;
+        let composing = doc_val.composing.is_some();
         self.editor.cursor = utf16_to_utf8(&doc_val.text, pos.extent)?;
-        self.editor.all = pos.base != pos.extent
+        self.editor.all = !composing
+            && pos.base != pos.extent
             && (pos.base == 0 || pos.extent == 0)
             && utf16_to_utf8(&doc_val.text, pos.base.max(pos.extent))? == doc_val.text.len();
-        self.editor.anchor = if self.discussion.composer.is_some() && pos.base != pos.extent {
+        self.editor.anchor = if pos.base != pos.extent {
             Some(utf16_to_utf8(&doc_val.text, pos.base)?)
         } else {
             None
         };
         self.editor.preedit.clear();
-        let composing = doc_val.composing.is_some();
         if self.editor.text != doc_val.text || self.editor.composing != composing {
             if self.discussion.composer.is_some() {
                 self.discussion.emotes.decorated.retain(|token| {
@@ -244,6 +252,85 @@ impl App {
         }
         // Caret movement and selection alone never trigger a page re-layout.
         Ok(correction)
+    }
+
+    /// Strips any uncommitted IME composition range from `editor.document` and
+    /// `editor.text` when focus is lost or the window is occluded.
+    pub(super) fn cancel_composition(&mut self) {
+        if !self.editor.composing && self.editor.preedit.is_empty() {
+            return;
+        }
+        self.editor.composing = false;
+        self.editor.preedit.clear();
+        let doc_val = self.editor.document.value().clone();
+        if let Some(comp) = doc_val.composing
+            && doc_val.text == self.editor.text
+            && let (Ok(start), Ok(end)) = (
+                utf16_to_utf8(&doc_val.text, comp.start),
+                utf16_to_utf8(&doc_val.text, comp.end),
+            )
+            && start <= end
+            && end <= doc_val.text.len()
+        {
+            let mut clean = doc_val.text;
+            clean.replace_range(start..end, "");
+            let next = TextEditingValue {
+                text: clean.clone(),
+                selection: TextSelection::collapsed(comp.start),
+                composing: None,
+            };
+            let _ = self.editor.document.apply_ime_value(next);
+            self.editor.text = clean;
+            self.editor.cursor = start.min(self.editor.text.len());
+            self.editor.anchor = None;
+            self.editor.all = false;
+            self.edited();
+        } else {
+            self.invalidate();
+        }
+        if !self.platform.uses_native_editor() && self.host_io.is_ime_open() {
+            let state = self.current_ime_state();
+            let _ = self.host_io.sync_ime_state(state);
+        }
+    }
+
+    /// Pushes programmatic comment edits (`watch.emote`, `watch.erase`) to the
+    /// active native editor via `CorrectEditor(revision = 0)` so Android keeps
+    /// the existing `LimEditText` connection alive instead of recreating it.
+    pub(super) fn sync_native_programmatic_edit(&mut self) {
+        if !self.platform.uses_native_editor() {
+            return;
+        }
+        let Some(conn) = self.host_io.active_ime_connection() else {
+            return;
+        };
+        let state = self.current_ime_state();
+        let pos = state.selection.unwrap_or_else(|| {
+            ImeSelection::collapsed(utf8_to_utf16(&state.text, state.text.len()).unwrap_or(0))
+        });
+        let _ = self.editor.document.apply_ime_value(TextEditingValue {
+            text: state.text.clone(),
+            selection: TextSelection::new(pos.base, pos.extent),
+            composing: None,
+        });
+        let mirror = ImeState {
+            text: state.text.clone(),
+            selection: Some(pos),
+            composing: None,
+        };
+        let _ = self.host_io.ime_session_mut().set_state(conn, mirror);
+        if self.discussion.composer.is_some() {
+            self.discussion.emotes.decorated.clear();
+        }
+        self.platform.push_command(PlatformCommand::CorrectEditor {
+            id: conn.0,
+            revision: 0,
+            text: state.text,
+            base: pos.base as i32,
+            extent: pos.extent as i32,
+            comp_start: -1,
+            comp_end: -1,
+        });
     }
 
     pub(super) fn handle_ime_event(

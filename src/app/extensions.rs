@@ -8,10 +8,55 @@ use super::*;
 use crate::platform::ExtensionOutcome;
 use std::collections::HashMap;
 
+pub(super) enum EffectsIntent {
+    ApplyScene,
+    BypassOn(Vec<Value>),
+    BypassOff,
+    Move(Vec<Value>),
+}
+
+pub(super) struct PendingEffects {
+    pub targets: Vec<Value>,
+    pub intent: EffectsIntent,
+}
+
 #[derive(Default)]
 pub(super) struct ExtensionBridgeState {
-    scripts: HashMap<(String, String, String), std::result::Result<String, String>>,
+    /// Positive revision-scoped script cache (`Ok` only — errors are never permanently locked).
+    scripts: HashMap<(String, String, String), String>,
+    /// Transient per-mount script load errors to avoid spamming retries on every tick;
+    /// cleared on `reload`, panel close, or catalog change.
+    script_errors: HashMap<(String, String, String), String>,
     pending_scripts: HashMap<u64, (String, String, String)>,
+    pub(super) pending_effects: HashMap<u64, PendingEffects>,
+    pub(super) latest_effects_seq: u64,
+}
+
+impl ExtensionBridgeState {
+    pub(super) fn invalidate_plugin(&mut self, id: &str) {
+        if id.is_empty() {
+            self.scripts.clear();
+            self.script_errors.clear();
+            self.pending_scripts.clear();
+        } else {
+            self.scripts.retain(|k, _| k.1 != id);
+            self.script_errors.retain(|k, _| k.1 != id);
+            self.pending_scripts.retain(|_, k| k.1 != id);
+        }
+    }
+
+    pub(super) fn clear_panel_errors(&mut self) {
+        self.script_errors.retain(|k, _| k.0 != "panel");
+    }
+
+    pub(super) fn prune_to_catalog(&mut self, items: &[Value]) {
+        self.script_errors.clear();
+        self.scripts.retain(|k, _| {
+            items
+                .iter()
+                .any(|item| item["id"] == k.1 && item["revision"] == k.2 && item["enabled"] == true)
+        });
+    }
 }
 
 fn script_key(kind: &str, target: &Value) -> (String, String, String) {
@@ -22,7 +67,10 @@ fn script_key(kind: &str, target: &Value) -> (String, String, String) {
     )
 }
 
-fn extract_script(reply: std::result::Result<Value, String>, fallback: &str) -> std::result::Result<String, String> {
+fn extract_script(
+    reply: std::result::Result<Value, String>,
+    fallback: &str,
+) -> std::result::Result<String, String> {
     let val = reply?;
     val["script"]
         .as_str()
@@ -37,25 +85,30 @@ impl App {
 
     pub(super) fn extension_request(&mut self, method: &str, data: &Value) {
         match self.platform.extension_command(method, data) {
-            ExtensionOutcome::Immediate(reply) => self.apply_extension_reply(method, reply),
+            ExtensionOutcome::Immediate(reply) => {
+                self.apply_extension_reply(method, reply);
+            }
             ExtensionOutcome::Pending(_) => {}
         }
     }
 
+    /// Applies an extension catalog reply and returns `true` if the reply
+    /// carried a valid `items` array with no error message.
     pub(super) fn apply_extension_reply(
         &mut self,
         method: &str,
         reply: std::result::Result<Value, String>,
-    ) {
+    ) -> bool {
         match reply {
             Ok(state) => {
                 if !state["items"].is_array() {
                     if method != "state" {
                         self.notify(state["error"].as_str().unwrap_or("无法读取插件状态"));
                     }
-                    return;
+                    return false;
                 }
-                if method != "state" && !s(&state["error"]).is_empty() {
+                let has_error = !s(&state["error"]).is_empty();
+                if method != "state" && has_error {
                     self.notify(s(&state["error"]).to_owned());
                 }
                 let was_active = self.extensions.active_audio_count();
@@ -64,6 +117,7 @@ impl App {
                 let complete = state["scanned"] == true && state["complete"] == true;
                 let changed = self.extensions.update(state);
                 if complete && changed {
+                    self.ext_bridge.prune_to_catalog(self.extensions.items());
                     self.player.sync_effects(self.extensions.items());
                     self.media.plugins = self
                         .extensions
@@ -81,9 +135,13 @@ impl App {
                 {
                     self.invalidate()
                 }
+                !has_error
             }
-            Err(e) if method != "state" => self.notify(e),
-            Err(_) => {}
+            Err(e) if method != "state" => {
+                self.notify(e);
+                false
+            }
+            Err(_) => false,
         }
     }
 
@@ -99,9 +157,18 @@ impl App {
             } else {
                 "未找到插件控制器"
             };
-            let script = extract_script(reply, fallback);
             let kind = key.0.clone();
-            self.ext_bridge.scripts.insert(key, script);
+            match extract_script(reply, fallback) {
+                Ok(script) => {
+                    self.ext_bridge.script_errors.remove(&key);
+                    self.ext_bridge.scripts.insert(key, script);
+                }
+                Err(err) => {
+                    // Never lock a failing script permanently into the positive cache.
+                    self.ext_bridge.scripts.remove(&key);
+                    self.ext_bridge.script_errors.insert(key, err);
+                }
+            }
             if kind == "panel" {
                 self.extensions.release();
                 self.invalidate();
@@ -110,7 +177,16 @@ impl App {
             }
             return;
         }
-        self.apply_extension_reply(&method, reply);
+        let pending_fx = self.ext_bridge.pending_effects.remove(&seq);
+        let ok = self.apply_extension_reply(&method, reply);
+        if let Some(pending) = pending_fx
+            && seq == self.ext_bridge.latest_effects_seq
+            && ok
+        {
+            let verified = self.verify_applied_effects(&pending.targets);
+            self.finish_effects(pending.intent, verified);
+            self.invalidate();
+        }
     }
 
     pub(super) fn fetch_extension_script(
@@ -121,7 +197,10 @@ impl App {
     ) -> Option<std::result::Result<String, String>> {
         let key = script_key(kind, target);
         if let Some(cached) = self.ext_bridge.scripts.get(&key) {
-            return Some(cached.clone());
+            return Some(Ok(cached.clone()));
+        }
+        if let Some(err) = self.ext_bridge.script_errors.get(&key) {
+            return Some(Err(err.clone()));
         }
         if self.ext_bridge.pending_scripts.values().any(|k| k == &key) {
             return None;
@@ -164,6 +243,7 @@ impl App {
         let visible = in_drawer || in_page;
         if !visible {
             self.extensions.release();
+            self.ext_bridge.clear_panel_errors();
             if !self.controllers.watches_stats() {
                 self.extensions.next_stats = None;
                 return;
@@ -219,11 +299,17 @@ impl App {
         }
     }
 
-    pub(super) fn extension_action(&mut self, engine: &mut UiEngine, key: &'static str, mut arg: Value) {
+    pub(super) fn extension_action(
+        &mut self,
+        engine: &mut UiEngine,
+        key: &'static str,
+        mut arg: Value,
+    ) {
         let Some(method) = key.strip_prefix("extension.") else {
             return;
         };
         if method == "refresh" {
+            self.ext_bridge.script_errors.clear();
             self.extension_request("refresh", &json!({}));
             return;
         }
@@ -243,6 +329,7 @@ impl App {
             if !arg.is_object() {
                 arg = json!({});
             }
+            self.ext_bridge.script_errors.clear();
             self.extension_request(method, &arg);
             return;
         }
@@ -253,6 +340,7 @@ impl App {
         }
         match method {
             "remove" | "rollback" if matches!(self.screen.route.name, "plugins" | "plugin") => {
+                self.ext_bridge.invalidate_plugin(s(&arg["id"]));
                 self.extension_request(method, &arg);
                 if self.screen.route.name == "plugin" {
                     self.dispatch(engine, Action::Back);
@@ -268,7 +356,9 @@ impl App {
                 self.media_action(engine, "player.more", json!("extension"));
             }
             "reload" => {
+                self.ext_bridge.invalidate_plugin(s(&arg["id"]));
                 self.extensions.release();
+                self.sync_controllers();
                 self.invalidate();
             }
             "enable" | "disable" | "set" | "setMany" | "resetParameters" | "run" | "cancel"
@@ -281,6 +371,9 @@ impl App {
                         && self.screen.route.params["id"] == id);
                 if !shown {
                     return;
+                }
+                if matches!(method, "enable" | "disable") {
+                    self.ext_bridge.invalidate_plugin(id);
                 }
                 if self.platform.platform_id() == "android"
                     && method == "enable"

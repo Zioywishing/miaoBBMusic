@@ -1085,6 +1085,19 @@ impl Controllers {
         self.entries.values().any(|entry| entry.due(sample))
     }
 
+    /// Exact next wake deadline for active controllers, or `None` when no
+    /// controller has pending work or periodic subscriptions (zero idle polling).
+    pub(crate) fn next_due(&self, now: Instant) -> Option<Instant> {
+        self.worker.as_ref()?;
+        if self.entries.values().any(|entry| entry.due(false)) {
+            return Some(now);
+        }
+        if self.entries.values().any(|entry| entry.due(true)) {
+            return Some(self.sample_at.unwrap_or(now));
+        }
+        None
+    }
+
     pub(crate) fn update(&mut self, now: Instant, player: &Value) {
         let sample = self.sample_at.is_none_or(|t| now >= t);
         if sample {

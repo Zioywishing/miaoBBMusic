@@ -237,12 +237,22 @@ impl LiveChat {
     pub(crate) fn next_deadline(&self) -> Option<std::time::Instant> {
         let active = self.active.as_ref()?;
         let feed = active.feed.lock().ok()?;
-        if !feed.dirty {
-            return None;
-        }
         let now = Instant::now();
-        let remaining = active.publish_at.saturating_duration_since(now);
+        let target = if feed.dirty {
+            Some(active.publish_at)
+        } else if !active.task.is_finished() {
+            // Renew the foreground poll lease before POLL_LEASE expires so a
+            // quiet paused stream never silently disconnects under zero-polling.
+            feed.last_poll.map(|t| t + POLL_LEASE / 2)
+        } else {
+            None
+        }?;
+        let remaining = target.saturating_duration_since(now);
         Some(std::time::Instant::now() + remaining)
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.active.as_ref().is_some_and(|s| s.enabled)
     }
 
     pub fn disconnect(&mut self) {
@@ -296,13 +306,13 @@ impl LiveChat {
             return false;
         };
         let now = Instant::now();
-        if !fresh && now < active.publish_at {
-            return false;
-        }
         let Ok(mut feed) = active.feed.lock() else {
             return false;
         };
         feed.last_poll = Some(now);
+        if !fresh && now < active.publish_at {
+            return false;
+        }
         if active.task.is_finished() {
             match feed.status {
                 "suspended" => {
@@ -659,9 +669,17 @@ async fn subscribe(host: Host, room: u64, feed: Shared) {
         tokio::select! {
             _ = &mut running => return,
             _ = time::sleep_until(expires) => {
-                let Ok(mut f) = feed.lock() else { return };
-                if f.last_poll == last_poll {
-                    f.status("suspended");
+                let wake = {
+                    let Ok(mut f) = feed.lock() else { return };
+                    if f.last_poll == last_poll {
+                        f.status("suspended");
+                        Some(f.wake.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(wake) = wake {
+                    wake.wake();
                     return;
                 }
             }

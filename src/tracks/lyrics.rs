@@ -234,10 +234,12 @@ impl Tracks {
         };
         self.editor.retry = Some(self.lyric_action(op, index, "请修改后重试", input));
         self.editor.notice = pending.into();
-        self.editor.job = Load::start(
-            &self.runtime,
-            apply(self.host.clone(), self.media.clone(), payload, export),
-        );
+        self.editor.job = self.start_load(apply(
+            self.host.clone(),
+            self.media.clone(),
+            payload,
+            export,
+        ));
         Ok(())
     }
 

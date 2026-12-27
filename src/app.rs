@@ -398,11 +398,7 @@ impl HostApp for MiaoBiliHostApp {
                 app.shortcuts = shortcuts;
                 app.active_contact = None;
                 app.pointer_cancel(engine);
-                if app.editor.composing || !app.editor.preedit.is_empty() {
-                    app.editor.composing = false;
-                    app.editor.preedit.clear();
-                    app.invalidate();
-                }
+                app.cancel_composition();
                 EventResult {
                     handled: true,
                     needs_redraw: app.dirty,
@@ -545,7 +541,6 @@ pub struct App {
     shortcuts: shortcuts::Shortcuts,
     document: Option<documents::Pending>,
     ext_bridge: extensions::ExtensionBridgeState,
-    controller_next_due: Option<Instant>,
     extensions: crate::extensions::Extensions,
     controllers: crate::extension_controller::Controllers,
     // Keep any softened home image tied to exactly the same scene and GPU lifetime.
@@ -572,6 +567,7 @@ pub struct App {
     outgoing_node: Option<NodeId>,
     pending_freeze_outgoing: Option<(sk::Picture, f32)>,
     pending_composite: Option<cover::PendingComposite>,
+    composite_failed: bool,
     pending_external_video: Option<sk::Image>,
     search_flight: Option<render::SearchFlight>,
     last_leave: Option<Instant>,
@@ -598,6 +594,7 @@ pub struct App {
     following: Following,
     discussion: Discussion,
     read_at: Instant,
+    audio_progress_at: Option<Instant>,
     pip: bool,
     pub(crate) w: f32,
     pub(crate) h: f32,
@@ -719,7 +716,6 @@ impl App {
             shortcuts: shortcuts::Shortcuts::default(),
             document: None,
             ext_bridge: extensions::ExtensionBridgeState::default(),
-            controller_next_due: None,
             extensions: Default::default(),
             controllers: Default::default(),
             following: Following::new(engine),
@@ -748,6 +744,7 @@ impl App {
             outgoing_node: None,
             pending_freeze_outgoing: None,
             pending_composite: None,
+            composite_failed: false,
             pending_external_video: None,
             search_flight: None,
             last_leave: None,
@@ -771,6 +768,7 @@ impl App {
             dismissed_session: None,
             inbox: Default::default(),
             read_at: now,
+            audio_progress_at: None,
             pip: false,
             w: 1.,
             h: 1.,
@@ -885,10 +883,15 @@ impl App {
         let base = match self.clock_base_ns {
             Some(base) => base,
             None => {
-                self.clock_base_ns = Some(now_ns);
-                self.clock_origin = Instant::now();
+                let elapsed_ns = self
+                    .clock_origin
+                    .elapsed()
+                    .as_nanos()
+                    .min(u64::MAX as u128) as u64;
+                let base = now_ns.saturating_sub(elapsed_ns);
+                self.clock_base_ns = Some(base);
                 self.last_clock_ns = now_ns;
-                now_ns
+                base
             }
         };
         self.last_clock_ns = self.last_clock_ns.max(now_ns);
@@ -905,13 +908,15 @@ impl App {
     }
 
     fn event_instant(&self) -> Instant {
-        Instant::now().max(self.last_tick)
+        Instant::now()
+            .max(self.current_instant())
+            .max(self.last_tick)
     }
 
-    fn instant_to_ns(&self, instant: Instant) -> u64 {
-        let base = self.clock_base_ns.unwrap_or(0);
+    fn instant_to_ns(&self, instant: Instant) -> Option<u64> {
+        let base = self.clock_base_ns?;
         let delta = instant.saturating_duration_since(self.clock_origin);
-        base.saturating_add(delta.as_nanos().min(u64::MAX as u128) as u64)
+        Some(base.saturating_add(delta.as_nanos().min(u64::MAX as u128) as u64))
     }
 
     pub(crate) fn background_color(&self) -> sk::Color4f {
@@ -1353,10 +1358,10 @@ impl App {
     }
     pub(crate) fn animated(&self) -> bool {
         let fast = self.navigation.active()
-            || (self.scene.tab_line.motion.active()
-                || self.following.transition.active()
-                || self.discussion.tabs.active()
-                || self.discussion.panel.active())
+            || self.scene.tab_line.motion.active()
+            || self.following.transition.active()
+            || self.discussion.tabs.active()
+            || self.discussion.panel.active()
             || self.popup.active()
             || self.scene.clock.active()
             || self.overlays.active()
@@ -1366,9 +1371,13 @@ impl App {
             || self.previous.is_some();
         let status = &self.player.status;
         let playing = self.media.playing() && !status.paused && !status.ended;
+        // On Android, decoded video frames arrive on demand via VideoGlImporter's
+        // SurfaceTexture.OnFrameAvailableListener, so regular 24/30fps playback
+        // must not force continuous 120Hz redraws when no UI animation is active.
+        let desktop_video = self.platform.platform_id() != "android" && status.video_ready;
         let continuous = playing
             && self.in_stage()
-            && (self.media.moving_comments || status.video_ready);
+            && (self.media.moving_comments || desktop_video);
         fast || continuous
     }
 
@@ -1377,35 +1386,37 @@ impl App {
         let status = &self.player.status;
         let playing_non_continuous =
             self.media.playing() && !status.paused && !status.ended && !continuous;
-        let hide = (self.media.visible
-            && self.in_stage()
-            && !status.paused
-            && !status.ended
-            && self.modal.is_none()
-            && self.pointer.is_none())
-        .then(|| self.media.last + Duration::from_millis(if status.live { 2500 } else { 2400 }));
+        let hide = self
+            .can_auto_hide_controls()
+            .then(|| self.media.last + Duration::from_millis(if status.live { 2500 } else { 2400 }));
+        let refresh = (!self.fetching && self.mutation.is_none() && self.modal.is_none())
+            .then_some(self.refresh)
+            .flatten();
         let unread = (self.auth["status"] == "authenticated").then_some(self.read_at);
-        let tracks_fallback = self
-            .tracks
-            .has_unhooked_loading()
-            .then(|| self.last_tick + Duration::from_millis(80));
-        let audio_progress =
-            playing_non_continuous.then(|| self.last_tick + Duration::from_millis(250));
+        let ext_stats = self
+            .pointer
+            .is_none()
+            .then_some(self.extensions.next_stats)
+            .flatten();
+        let audio_progress = playing_non_continuous.then(|| {
+            self.audio_progress_at
+                .unwrap_or_else(|| self.current_instant() + Duration::from_millis(250))
+        });
 
         [
             self.suggest_at,
-            self.refresh,
+            refresh,
             self.discussion.waiting_ime,
             self.notice.as_ref().map(|n| n.expires),
             self.toast.as_ref().map(|t| t.1),
             self.pointer_boost_deadline(),
             hide,
             self.media.timer,
-            self.controller_next_due,
+            self.controllers.next_due(self.current_instant()),
+            ext_stats,
             self.queue.next_deadline(),
             self.live_chat.next_deadline(),
             unread,
-            tracks_fallback,
             audio_progress,
         ]
         .into_iter()
@@ -1422,7 +1433,7 @@ impl App {
         let next_deadline_ns = if continuous_redraw || has_ready_work {
             None
         } else {
-            self.next_deadline().map(|t| self.instant_to_ns(t))
+            self.next_deadline().and_then(|t| self.instant_to_ns(t))
         };
         HostScheduleHint {
             continuous_redraw,
@@ -1496,6 +1507,26 @@ impl App {
         }
         self.poll_input(now);
         self.poll_media(engine, now);
+        let playing_non_continuous = {
+            let status = &self.player.status;
+            self.media.playing() && !status.paused && !status.ended && !self.animated()
+        };
+        if playing_non_continuous {
+            match self.audio_progress_at {
+                Some(at) if now >= at => {
+                    self.audio_progress_at = Some(now + Duration::from_millis(250));
+                    if self.platform.platform_id() == "android" {
+                        self.dirty = true;
+                    }
+                }
+                None => {
+                    self.audio_progress_at = Some(now + Duration::from_millis(250));
+                }
+                Some(_) => {}
+            }
+        } else {
+            self.audio_progress_at = None;
+        }
         self.page_discussion();
         self.poll_document();
         self.dirty || self.rebuild

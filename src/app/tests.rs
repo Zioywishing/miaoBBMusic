@@ -19,6 +19,16 @@ impl Bench {
     }
 
     fn with_dir(dir: tempfile::TempDir) -> Self {
+        let cover = dir.path().join("fixture-cover.jpg");
+        if !cover.exists() && !dir.path().join("fixture-covers").exists() {
+            let mut surface = surfaces::raster_n32_premul((1, 1)).unwrap();
+            surface.canvas().clear(sk::Color::from_rgb(0x66, 0x77, 0x88));
+            let jpeg = surface
+                .image_snapshot()
+                .encode(None, sk::EncodedImageFormat::JPEG, 80)
+                .unwrap();
+            std::fs::write(&cover, jpeg.as_bytes()).unwrap();
+        }
         let mut engine = UiEngine::new();
         let app = App::new_for_test(dir.path().into(), true, &mut engine).unwrap();
         let metrics = ViewMetrics::new([1280, 800], 1.0);
@@ -1825,5 +1835,222 @@ fn keyboard_only_shortens_the_owning_lane_even_when_cancel_precedes_ime_hide() {
     assert_eq!(
         b.app.navigation.dock(b.app.w, b.app.h, b.app.safe, true),
         dock
+    );
+}
+
+#[test]
+fn next_deadline_never_busy_spins_across_all_four_p0_1_paths() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+
+    // Path D: before the first clock sample anchors `clock_base_ns`,
+    // `schedule_hint()` must never emit a cross-domain 0-based absolute timestamp.
+    b.app.dirty = false;
+    b.app.rebuild = false;
+    assert_eq!(b.app.clock_base_ns, None);
+    assert_eq!(b.app.schedule_hint().next_deadline_ns, None);
+
+    // Anchor with a large monotonic clock (like Android `System.nanoTime()`),
+    // verifying `clock_origin` is preserved and `read_at` is never truncated to 0.
+    let mut now_ns: u64 = 1_000_000_000_000;
+    let now = b.app.instant_for_ns(now_ns);
+    b.app.tick_async(&mut b.engine, now);
+    b.app.dirty = false;
+    b.app.rebuild = false;
+    let unread_dl = b
+        .app
+        .schedule_hint()
+        .next_deadline_ns
+        .expect("authenticated unread deadline");
+    assert!(
+        unread_dl > now_ns + 30_000_000_000,
+        "unread deadline must remain ~60s ahead after anchoring: now={now_ns}, dl={unread_dl}"
+    );
+
+    // Path A (non-fullscreen VOD with keep_video_controls() == true) and
+    // Path B (audio_progress_at advancing inside tick_async without tick_frame).
+    b.app.screen = Screen::new(Route::new("detail", json!({"videoId": "BV1FIXTURE001"})));
+    b.app.screen.stale = false;
+    b.app.media.current = Some(Action::Play {
+        video_id: "BV1FIXTURE001".into(),
+        part_id: "1000".into(),
+        title: "Audio".into(),
+        cover: String::new(),
+        start_ms: 0,
+    });
+    b.app.player.status.paused = false;
+    b.app.player.status.ended = false;
+    b.app.player.status.loading = false;
+    b.app.player.status.video_ready = false;
+    b.app.player.status.audio_only = true;
+    b.app.media.visible = true;
+    b.app.media.last = now - Duration::from_secs(10);
+    b.app.dirty = false;
+    b.app.rebuild = false;
+    assert!(!b.app.can_auto_hide_controls());
+
+    // Advance by 300ms via tick_async only (no tick_frame): must advance audio_progress_at
+    // strictly into the future and never emit delay == 0.
+    now_ns += 300_000_000;
+    let t1 = b.app.instant_for_ns(now_ns);
+    b.app.tick_async(&mut b.engine, t1);
+    b.app.dirty = false;
+    b.app.rebuild = false;
+    let hint1 = b.app.schedule_hint();
+    assert!(!hint1.continuous_redraw);
+    let dl1 = hint1.next_deadline_ns.expect("audio_progress deadline");
+    assert!(
+        dl1 > now_ns,
+        "Path A/B must never busy-spin with delay == 0: now={now_ns}, dl={dl1}"
+    );
+
+    // Path A variant 2: fullscreen buffering (`loading == true`) with stale `media.last`.
+    b.app.media.fullscreen = true;
+    b.app.player.status.loading = true;
+    assert!(!b.app.can_auto_hide_controls());
+    now_ns += 300_000_000;
+    let t2 = b.app.instant_for_ns(now_ns);
+    b.app.tick_async(&mut b.engine, t2);
+    b.app.dirty = false;
+    b.app.rebuild = false;
+    let dl2 = b.app.schedule_hint().next_deadline_ns.unwrap();
+    assert!(
+        dl2 > now_ns,
+        "Path A (buffering) must never busy-spin: now={now_ns}, dl={dl2}"
+    );
+
+    // Path C: expired `self.refresh` while `modal.is_some()` blocks consumption.
+    b.app.media.current = None;
+    b.app.media.fullscreen = false;
+    b.app.player.status.paused = true;
+    b.app.refresh = Some(t2 - Duration::from_secs(5));
+    b.app.modal = Some(Modal::Confirm("确认？".into(), Action::Back));
+    b.app.tick_async(&mut b.engine, t2);
+    b.app.dirty = false;
+    b.app.rebuild = false;
+    let dl3 = b.app.schedule_hint().next_deadline_ns.unwrap();
+    assert!(
+        dl3 > now_ns,
+        "Path C (modal-blocked refresh) must not spin: now={now_ns}, dl={dl3}"
+    );
+}
+
+#[test]
+fn desktop_ime_preedit_selection_and_focus_loss_reconcile_cleanly() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.app.navigate(&mut b.engine, Route::root("search"), true);
+    b.app.focus_search();
+    b.app.sync_ime_host(&b.engine);
+    let conn = b.app.host_io.active_ime_connection().expect("open ime");
+
+    // Preedit spanning the entire buffer must NOT be misclassified as select-all.
+    b.app
+        .handle_ime_event(
+            &mut b.engine,
+            lim_input::ImeEvent::StateChanged {
+                connection: conn,
+                state: lim_input::ImeState {
+                    text: "nihao".into(),
+                    selection: Some(lim_input::ImeSelection::new(0, 5)),
+                    composing: Some(lim_input::Utf16Range::new(0, 5)),
+                },
+            },
+        )
+        .unwrap();
+    assert!(b.app.editor.composing);
+    assert!(!b.app.editor.all, "preedit highlight must not set editor.all");
+
+    // Non-comment partial selection must preserve `editor.anchor` across `sync_ime_host`.
+    b.app
+        .handle_ime_event(
+            &mut b.engine,
+            lim_input::ImeEvent::StateChanged {
+                connection: conn,
+                state: lim_input::ImeState {
+                    text: "hello world".into(),
+                    selection: Some(lim_input::ImeSelection::new(0, 5)),
+                    composing: None,
+                },
+            },
+        )
+        .unwrap();
+    assert!(!b.app.editor.composing);
+    assert!(!b.app.editor.all);
+    assert_eq!(b.app.editor.anchor, Some(0));
+    assert_eq!(b.app.editor.cursor, 5);
+    b.app.sync_ime_host(&b.engine);
+    assert_eq!(
+        b.app.host_io.ime_session().state().and_then(|s| s.selection),
+        Some(lim_input::ImeSelection::new(0, 5))
+    );
+
+    // Focus loss (`cancel_composition`) strips uncommitted composing text from `editor.text`.
+    b.app
+        .handle_ime_event(
+            &mut b.engine,
+            lim_input::ImeEvent::StateChanged {
+                connection: conn,
+                state: lim_input::ImeState {
+                    text: "前缀nihao".into(),
+                    selection: Some(lim_input::ImeSelection::new(2, 7)),
+                    composing: Some(lim_input::Utf16Range::new(2, 7)),
+                },
+            },
+        )
+        .unwrap();
+    assert_eq!(b.app.editor.text, "前缀nihao");
+    b.app.cancel_composition();
+    assert!(!b.app.editor.composing);
+    assert_eq!(b.app.editor.text, "前缀");
+    assert_eq!(b.app.editor.cursor, "前缀".len());
+}
+
+#[test]
+fn paused_stage_picture_skips_redundant_recording_on_unrelated_slot_sync() {
+    let mut b = Bench::new();
+    b.app.set_reduced_motion(true);
+    b.resize(1280., 800., 1.);
+    b.app.navigate(
+        &mut b.engine,
+        Route::new("detail", json!({"videoId": "BV1FIXTURE001"})),
+        true,
+    );
+    b.settled();
+
+    let mut surf = surfaces::raster_n32_premul((64, 36)).unwrap();
+    surf.canvas().clear(sk::Color::from_rgb(0x22, 0x44, 0x66));
+    b.app.media.frame = Some(surf.image_snapshot());
+    b.app.player.status.video_ready = true;
+    b.app.player.status.paused = true;
+    b.app.invalidate();
+    b.draw();
+
+    let pic_id_1 = b
+        .app
+        .media
+        .surface
+        .0
+        .borrow()
+        .as_ref()
+        .expect("stage picture recorded")
+        .unique_id();
+
+    // Trigger an unrelated redraw (pointer move / slot sync) while video is paused.
+    b.app.dirty = true;
+    b.draw();
+
+    let pic_id_2 = b
+        .app
+        .media
+        .surface
+        .0
+        .borrow()
+        .as_ref()
+        .expect("stage picture retained")
+        .unique_id();
+    assert_eq!(
+        pic_id_1, pic_id_2,
+        "paused stage picture must not be re-recorded when inputs are unchanged"
     );
 }

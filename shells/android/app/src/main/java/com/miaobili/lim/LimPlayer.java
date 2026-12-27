@@ -167,6 +167,24 @@ final class LimPlayer implements Player.Listener {
                 || player.getPlaybackState() != Player.STATE_IDLE);
     }
 
+    private void notifyCachedVideoSize() {
+        if (listener == null || released) return;
+        int w = lastVideoW;
+        int h = lastVideoH;
+        if ((w <= 0 || h <= 0) && player != null) {
+            VideoSize vs = player.getVideoSize();
+            if (vs.width > 0 && vs.height > 0) {
+                w = vs.width;
+                h = vs.height;
+                lastVideoW = w;
+                lastVideoH = h;
+            }
+        }
+        if (w > 0 && h > 0) {
+            listener.onVideoSizeChanged(w, h);
+        }
+    }
+
     /** Attaches the GL-owned Surface created by VideoGlImporter on onSurfaceCreated(). */
     void attachVideoSurface(Surface surface, int surfaceGen) {
         if (released || container != null) return;
@@ -179,10 +197,9 @@ final class LimPlayer implements Player.Listener {
         externalSurface = surface;
         renderedExternalFrame = false;
         if (!background && player != null && !audioOnly && hasActiveMedia()) {
-            if (lastVideoW > 0 && lastVideoH > 0 && listener != null) {
-                listener.onVideoSizeChanged(lastVideoW, lastVideoH);
-            }
+            notifyCachedVideoSize();
             player.setVideoSurface(surface);
+            video.setVideoActive(hasVideoTrackUrl);
             updateFrameOutput();
         }
     }
@@ -418,6 +435,7 @@ final class LimPlayer implements Player.Listener {
             if (audioOnly) {
                 player.clearVideoSurface();
             } else if (!background && externalSurface != null && externalSurface.isValid() && hasActiveMedia()) {
+                notifyCachedVideoSize();
                 player.setVideoSurface(externalSurface);
             }
             video.setVideoActive(!audioOnly && hasVideoTrackUrl);
@@ -1049,7 +1067,9 @@ final class LimPlayer implements Player.Listener {
             if (container != null) {
                 updateScreen(player);
             } else if (!audioOnly && hasActiveMedia() && externalSurface != null && externalSurface.isValid()) {
+                notifyCachedVideoSize();
                 player.setVideoSurface(externalSurface);
+                video.setVideoActive(hasVideoTrackUrl);
                 updateFrameOutput();
             }
         } else {

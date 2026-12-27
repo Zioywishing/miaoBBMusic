@@ -351,10 +351,34 @@ fn blit(canvas: &sk::Canvas, image: &sk::Image, dst: Rect, alpha: f32) {
         &paint,
     );
 }
+/// Content signature for [`Stage`] picture deduplication so paused/idle frames
+/// never re-record or falsely invalidate `video_node` on unrelated UI updates.
+#[derive(PartialEq)]
+pub(super) struct StageSignature {
+    node: NodeId,
+    viewport: [u32; 2],
+    size: [u32; 2],
+    radius: u32,
+    moving: Option<[u32; 4]>,
+    video_ready: bool,
+    frame_id: Option<u32>,
+    poster_id: Option<u32>,
+    aspect: String,
+    mirror: bool,
+    color_matrix: Option<[u32; 20]>,
+    controls_visible: bool,
+    subtitle: String,
+    danmaku_size: u32,
+    danmaku: Vec<(String, u32, u32, u32)>,
+    overlays: Vec<Value>,
+    live_paused_overlay: bool,
+    reduced: bool,
+}
+
 /// Frame content changes at video cadence. The node and its hit geometry
 /// stay mounted. The shell explicitly requests a replay for new content.
 #[derive(Clone, Default)]
-pub(super) struct Stage(std::rc::Rc<std::cell::RefCell<Option<sk::Picture>>>);
+pub(super) struct Stage(pub(super) std::rc::Rc<std::cell::RefCell<Option<sk::Picture>>>);
 impl NativeDraw for Stage {
     fn draw(&self, canvas: &sk::Canvas) {
         if let Some(pic) = self.0.borrow().as_ref() {
@@ -1106,7 +1130,8 @@ impl App {
                             live_source = Some(xywh(*from));
                         }
                         let [pw, ph] = physical_size;
-                        if !fallback
+                        if !self.composite_failed
+                            && !fallback
                             && !live_target
                             && !*from_live
                             && !mini
@@ -1211,6 +1236,7 @@ impl App {
             }
             self.media.stage = stage;
             self.media.video_node = None;
+            self.media.stage_sig = None;
             self.media.rect = live_source;
             ui.parent = ui.scene.layer(ui.engine, layout.chrome, w, h);
             self.navigation.sync(
@@ -1446,14 +1472,54 @@ impl App {
             .as_ref()
             .map(|a| &a.motion)
             .filter(|m| m.kind.starts_with("fullscreen-"));
-        let visual = stage_picture(
-            self,
-            rw,
-            rh,
-            flying.map_or(0., |m| m.radius),
-            flying.and_then(|m| m.rect),
-        )?;
+        let radius = flying.map_or(0., |m| m.radius);
+        let moving = flying.and_then(|m| m.rect);
+        let status = &self.player.status;
+        let live_moving = status.live
+            && !status.paused
+            && self.settings["showDanmaku"] == true
+            && self.live_chat.is_enabled();
+        let sig = (!live_moving).then(|| {
+            let pos = status.position_ms;
+            let danmaku = self
+                .tracks
+                .danmaku(pos)
+                .into_iter()
+                .map(|(text, x, y, argb)| (text, x.to_bits(), y.to_bits(), argb))
+                .collect();
+            StageSignature {
+                node: id,
+                viewport: if moving.is_some() {
+                    [self.w.to_bits(), self.h.to_bits()]
+                } else {
+                    [0, 0]
+                },
+                size: [rw.to_bits(), rh.to_bits()],
+                radius: radius.to_bits(),
+                moving: moving.map(|r| r.map(f32::to_bits)),
+                video_ready: status.video_ready,
+                frame_id: self.media.frame.as_ref().map(sk::Image::unique_id),
+                poster_id: self.media.poster.as_ref().map(sk::Image::unique_id),
+                aspect: s(&self.screen.route.params["aspectRatio"]).to_owned(),
+                mirror: self.screen.route.params["mirrorHorizontal"] == true,
+                color_matrix: self.media.color_matrix.map(|m| m.map(f32::to_bits)),
+                controls_visible: self.media.visible,
+                subtitle: self.tracks.subtitle(pos),
+                danmaku_size: self.tracks.danmaku_font_size().to_bits(),
+                danmaku,
+                overlays: self.controllers.overlays(self.media.controller_epoch, pos),
+                live_paused_overlay: status.live
+                    && self.settings["showDanmaku"] == true
+                    && self.live_chat.is_enabled(),
+                reduced: self.reduced,
+            }
+        });
+        if sig.is_some() && self.media.stage_sig == sig {
+            return Ok(());
+        }
+        let visual = stage_picture(self, rw, rh, radius, moving)?;
         *self.media.surface.0.borrow_mut() = Some(visual);
+        self.media.stage_sig = sig;
         engine.invalidate_node_visual(id, false)?;
         Ok(())
     }
@@ -1568,7 +1634,12 @@ impl App {
             scan?;
             self.scan = false;
         }
-        self.update_stage_picture(engine)?;
+        if self.media.transition.is_none() {
+            self.composite_failed = false;
+        }
+        if self.pending_external_video.is_none() {
+            self.update_stage_picture(engine)?;
+        }
         let menu = if let Some(Modal::Menu(items, _)) = &self.modal {
             let hover = self
                 .hover
@@ -1713,17 +1784,19 @@ impl App {
         }
         #[cfg(target_os = "android")]
         self.capture_pending_screenshot(gpu.direct_context_mut());
-        if let Some(req) = self.pending_search_soften.take()
-            && let Some(pic) = crate::search_ui::soften_with_context(
+        if let Some(req) = self.pending_search_soften.take() {
+            let (pic, softened) = match crate::search_ui::soften_with_context(
                 gpu.direct_context_mut(),
                 &req.source,
                 req.w,
                 req.h,
                 req.flat,
                 req.scale,
-            )
-        {
-            self.search_background = Some((pic.clone(), true));
+            ) {
+                Some(pic) => (pic, true),
+                None => (req.source, false),
+            };
+            self.search_background = Some((pic.clone(), softened));
             self.search_bg_draw.set(Some(pic));
             if let Some(node) = self.search_bg_node {
                 engine.invalidate_node_visual(node, false)?;
@@ -1743,16 +1816,25 @@ impl App {
                 engine.invalidate_node_visual(node, false)?;
             }
         }
-        if let Some(pending) = self.pending_composite.take()
-            && super::cover::build_and_capture(
+        if let Some(pending) = self.pending_composite.take() {
+            if super::cover::build_and_capture(
                 pending,
                 gpu.direct_context_mut(),
                 &mut self.scene,
                 engine,
-            )?
-            && let Some(node) = self.scene.composite_node
-        {
-            engine.invalidate_node_visual(node, false)?;
+            )? {
+                if let Some(node) = self.scene.composite_node {
+                    engine.invalidate_node_visual(node, false)?;
+                }
+            } else {
+                // Offscreen composite surface allocation failed; fall back to
+                // normal layered transition so neither page nor chrome goes blank.
+                self.composite_failed = true;
+                if let Some(anim) = self.animation.as_mut() {
+                    anim.composite = None;
+                }
+                self.invalidate();
+            }
         }
         if let Some(ctx) = gpu.direct_context_mut() {
             self.step_gpu_warmup(engine, ctx);
@@ -1839,7 +1921,9 @@ impl App {
         self.pending_search_soften = None;
         self.pending_freeze_outgoing = None;
         self.pending_composite = None;
+        self.composite_failed = false;
         self.pending_external_video = None;
+        self.media.stage_sig = None;
         self.search_bg_draw.set(None);
         self.outgoing_draw.set(None);
         self.search_bg_node = None;

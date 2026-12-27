@@ -216,9 +216,6 @@ impl App {
         if self.controllers.due(now) {
             let player = self.controller_snapshot();
             self.controllers.update(now, &player);
-            self.controller_next_due = Some(now + Duration::from_millis(250));
-        } else if self.controller_next_due.is_some_and(|due| now >= due) {
-            self.controller_next_due = None;
         }
     }
 

@@ -347,10 +347,10 @@ impl ArboardClipboard {
         Self::default()
     }
 
-    fn with_clipboard<T>(
+    fn with_clipboard_raw<T>(
         &self,
         f: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error>,
-    ) -> Result<T, ClipboardError> {
+    ) -> Result<Result<T, arboard::Error>, ClipboardError> {
         let mut guard = self.inner.borrow_mut();
         let clip = match guard.as_mut() {
             Some(c) => c,
@@ -360,26 +360,23 @@ impl ArboardClipboard {
                 guard.insert(created)
             }
         };
-        f(clip).map_err(|e| ClipboardError::Unavailable(e.to_string()))
+        Ok(f(clip))
     }
 }
 
 #[cfg(not(target_os = "android"))]
 impl ClipboardBackend for ArboardClipboard {
     fn read_text(&self) -> Result<Option<String>, ClipboardError> {
-        match self.with_clipboard(arboard::Clipboard::get_text) {
+        match self.with_clipboard_raw(arboard::Clipboard::get_text)? {
             Ok(text) => Ok(Some(text)),
-            Err(ClipboardError::Unavailable(msg))
-                if msg.contains("empty") || msg.contains("Empty") =>
-            {
-                Ok(None)
-            }
-            Err(err) => Err(err),
+            Err(arboard::Error::ContentNotAvailable) => Ok(None),
+            Err(err) => Err(ClipboardError::Unavailable(err.to_string())),
         }
     }
 
     fn write_text(&mut self, text: &str) -> Result<(), ClipboardError> {
-        self.with_clipboard(|clip| clip.set_text(text.to_owned()))
+        self.with_clipboard_raw(|clip| clip.set_text(text.to_owned()))?
+            .map_err(|err| ClipboardError::Unavailable(err.to_string()))
     }
 }
 
@@ -414,7 +411,7 @@ impl PlatformBridge for DesktopPlatform {
     }
 
     fn supports_pip(&self) -> bool {
-        true
+        !(cfg!(target_os = "macos") && cfg!(feature = "macos-metal"))
     }
 
     fn clipboard(&mut self) -> &mut dyn ClipboardBackend {

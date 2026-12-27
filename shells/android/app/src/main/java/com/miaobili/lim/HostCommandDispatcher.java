@@ -426,14 +426,27 @@ final class HostCommandDispatcher {
         long revision = cmd.optLong("revision", 0L);
         if (editor == null || id != editor.connection) return;
         // Guard against async round-trip clobbering subsequent user keystrokes.
-        // revision == 0 allows host-initiated programmatic replacements (e.g. emote insert).
+        // revision == 0 allows host-initiated programmatic replacements (e.g. watch.emote / watch.erase).
         if (revision > 0L && revision != editorRevision) return;
+        if (revision == 0L) {
+            editorRevision++;
+        }
         String text = cmd.optString("text", "");
         int len = text.length();
         int base = Math.max(0, Math.min(cmd.optInt("base", 0), len));
         int extent = Math.max(0, Math.min(cmd.optInt("extent", base), len));
-        int compStart = cmd.optInt("compStart", -1);
-        int compEnd = cmd.optInt("compEnd", -1);
+        int rawCompStart = cmd.optInt("compStart", -1);
+        int rawCompEnd = cmd.optInt("compEnd", -1);
+        int compStart = -1;
+        int compEnd = -1;
+        if (rawCompStart >= 0 && rawCompEnd > rawCompStart) {
+            compStart = Math.min(rawCompStart, len);
+            compEnd = Math.min(rawCompEnd, len);
+            if (compEnd <= compStart) {
+                compStart = -1;
+                compEnd = -1;
+            }
+        }
         editor.correct(text, base, extent, compStart, compEnd);
     }
 

@@ -39,7 +39,8 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
     static native void nativeReset(boolean close);
 
     // 2. 帧绘制与异步唤醒
-    static native long nativeDraw(long vsyncNs, int videoTexId, int videoW, int videoH, int videoGen, boolean videoUpdated, boolean tracing);
+    static native long nativeDraw(long vsyncNs, int videoTexId, int videoW, int videoH, int videoGen,
+                                  boolean videoUpdated, boolean glStateDirty, boolean tracing);
     static native long nativeAsyncTick(long nowNs);
 
     // 3. 输入与返回键
@@ -105,6 +106,7 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
     private float cachedPadTop, cachedPadRight, cachedPadBottom, cachedPadLeft, cachedImeBottom;
 
     // GL-thread-only state.
+    private volatile Thread glThread;
     private boolean nativeInitialized;
     private boolean surfaceReady;
     private volatile long traceUntilNanos;
@@ -474,18 +476,42 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
         if (closed) return;
         closed = true;
         running = false;
-        queueEvent(() -> {
-            surfaceReady = false;
-            videoImporter.releaseOnGlThread();
-            if (nativeInitialized) {
-                nativeInitialized = false;
-                try {
-                    nativeReset(true);
-                } catch (RuntimeException ignored) {
-                    // Shutting down.
+        CountDownLatch latch = new CountDownLatch(1);
+        Runnable cleanup = () -> {
+            try {
+                boolean hadSurface = surfaceReady;
+                surfaceReady = false;
+                if (hadSurface) {
+                    videoImporter.releaseOnGlThread();
+                } else {
+                    videoImporter.abandonOnContextLost();
                 }
+                if (nativeInitialized) {
+                    nativeInitialized = false;
+                    try {
+                        nativeReset(true);
+                    } catch (RuntimeException ignored) {
+                        // Shutting down.
+                    }
+                }
+            } finally {
+                latch.countDown();
             }
-        });
+        };
+        if (Thread.currentThread() == glThread) {
+            cleanup.run();
+        } else if (isAttachedToWindow() || glThread != null) {
+            queueEvent(cleanup);
+            try {
+                if (!latch.await(500L, TimeUnit.MILLISECONDS)) {
+                    Log.w("MiaoBiliLIM", "Timed out waiting for GL thread nativeReset(true)");
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        } else {
+            videoImporter.abandonOnContextLost();
+        }
         videoImporter.close();
     }
 
@@ -493,6 +519,7 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
 
     @Override
     public void onSurfaceCreated(GL10 gl, EGLConfig config) {
+        glThread = Thread.currentThread();
         surfaceReady = false;
         if (closed) return;
         ensureNativeInitializedOnGl();
@@ -549,9 +576,10 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
                     frameState.height,
                     frameState.generation,
                     frameState.updated,
+                    frameState.glDirty,
                     tracing);
             long nativeNs = tracing ? System.nanoTime() - nativeStart : 0L;
-            videoImporter.markFrameConsumedAfterDraw();
+            videoImporter.markFrameConsumedAfterDraw(frameState.updated);
             applyStatus(status, true);
             if (tracing) {
                 long done = System.nanoTime();
@@ -569,6 +597,7 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
     }
 
     private void ensureNativeInitializedOnGl() {
+        glThread = Thread.currentThread();
         if (nativeInitialized || closed) return;
         try {
             nativeInit(dataDir, fixtures, traceFrames, bridge);
@@ -770,10 +799,12 @@ final class LimGlView extends GLSurfaceView implements GLSurfaceView.Renderer {
     public boolean onHoverEvent(MotionEvent event) {
         if (!running || closed || pointerActive) return false;
         int action = event.getActionMasked();
-        if (action == MotionEvent.ACTION_HOVER_ENTER
-                || action == MotionEvent.ACTION_HOVER_MOVE
-                || action == MotionEvent.ACTION_HOVER_EXIT) {
+        if (action == MotionEvent.ACTION_HOVER_ENTER || action == MotionEvent.ACTION_HOVER_MOVE) {
             dispatchPointerSample(event, 0, 4);
+            return true;
+        }
+        if (action == MotionEvent.ACTION_HOVER_EXIT) {
+            dispatchPointerSample(event, 0, 5);
             return true;
         }
         return false;

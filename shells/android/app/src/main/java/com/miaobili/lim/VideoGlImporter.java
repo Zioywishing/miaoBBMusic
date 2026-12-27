@@ -1,6 +1,8 @@
 package com.miaobili.lim;
 
 import android.graphics.SurfaceTexture;
+import android.opengl.EGL14;
+import android.opengl.EGLContext;
 import android.opengl.GLES11Ext;
 import android.opengl.GLES30;
 import android.os.Handler;
@@ -56,13 +58,15 @@ final class VideoGlImporter {
         int height;
         int generation;
         boolean updated;
+        boolean glDirty;
 
-        void set(int texId, int width, int height, int generation, boolean updated) {
+        void set(int texId, int width, int height, int generation, boolean updated, boolean glDirty) {
             this.texId = texId;
             this.width = width;
             this.height = height;
             this.generation = generation;
             this.updated = updated;
+            this.glDirty = glDirty;
         }
     }
 
@@ -90,6 +94,8 @@ final class VideoGlImporter {
     private final Slot[] ring = { new Slot(), new Slot(), new Slot() };
     private final float[] stMatrix = new float[16];
     private final int[] tmp = new int[1];
+    private EGLContext ownerContext = EGL14.EGL_NO_CONTEXT;
+    private boolean pendingGlReset;
     private int surfaceGeneration;
     private int maxTextureSize = 4096;
     private int program;
@@ -116,8 +122,16 @@ final class VideoGlImporter {
 
     /** Called on the GL thread from LimGlView.onSurfaceCreated(). */
     void createOnGlThread() {
-        releaseOnGlThread();
+        // onSurfaceCreated runs on a newly created EGLContext (including after EGL_CONTEXT_LOST).
+        // Never issue GLES delete/fence calls against handles or GLsync pointers from the old context.
+        abandonOnContextLost();
         if (closed) return;
+
+        EGLContext current = EGL14.eglGetCurrentContext();
+        if (current == null || current.equals(EGL14.EGL_NO_CONTEXT)) {
+            Log.w(TAG, "createOnGlThread called without a current EGLContext");
+            return;
+        }
 
         int gen = ++surfaceGeneration;
         GLES30.glGetIntegerv(GLES30.GL_MAX_TEXTURE_SIZE, tmp, 0);
@@ -130,6 +144,7 @@ final class VideoGlImporter {
             Log.e(TAG, "Failed to compile/link OES video importer shader");
             return;
         }
+        ownerContext = current;
         uMatrixLoc = GLES30.glGetUniformLocation(program, "uTexMatrix");
         uTexLoc = GLES30.glGetUniformLocation(program, "uTex");
 
@@ -141,12 +156,14 @@ final class VideoGlImporter {
 
         GLES30.glGenTextures(1, tmp, 0);
         oesTexId = tmp[0];
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId);
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR);
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR);
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE);
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE);
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, 0);
+        pendingGlReset = true;
 
         SurfaceTexture st = new SurfaceTexture(oesTexId);
         int initW = targetWidth > 0 ? targetWidth : 1280;
@@ -215,9 +232,12 @@ final class VideoGlImporter {
      * Only executes OES -> GL_TEXTURE_2D blit when a new video frame has actually arrived.
      */
     void updateBeforeDraw(FrameState out) {
+        boolean touchedGlState = pendingGlReset;
+        pendingGlReset = false;
+
         SurfaceTexture st = surfaceTexture;
         if (st == null || program == 0 || fbo == 0) {
-            out.set(0, 0, 0, surfaceGeneration, false);
+            out.set(0, 0, 0, surfaceGeneration, false, touchedGlState);
             return;
         }
 
@@ -228,7 +248,9 @@ final class VideoGlImporter {
         // Short-circuit: if dimensions are not known yet, keep framePending=true until setVideoSize().
         if (tw > 0 && th > 0 && tw <= maxTextureSize && th <= maxTextureSize
                 && framePending.getAndSet(false)) {
+            touchedGlState = true;
             try {
+                GLES30.glActiveTexture(GLES30.GL_TEXTURE0);
                 st.updateTexImage();
                 st.getTransformMatrix(stMatrix);
                 if (ensureRing(tw, th)) {
@@ -250,15 +272,24 @@ final class VideoGlImporter {
             }
         }
 
-        out.set(currentTexId, currentW, currentH, surfaceGeneration, updated);
+        out.set(currentTexId, currentW, currentH, surfaceGeneration, updated, touchedGlState);
     }
 
-    /** Called on the GL thread immediately after nativeDraw() to fence GPU reads on the active slot. */
-    void markFrameConsumedAfterDraw() {
+    /**
+     * Called on the GL thread immediately after nativeDraw().
+     * Only inserts a glFenceSync when this frame actually blitted and consumed a new video slot,
+     * avoiding redundant fence allocations on paused or static-video UI frames.
+     */
+    void markFrameConsumedAfterDraw(boolean frameUpdated) {
+        if (!frameUpdated) return;
         int idx = currentSlotIndex;
         if (idx < 0 || idx >= RING_SIZE) return;
         Slot slot = ring[idx];
         if (slot.texId == 0) return;
+        EGLContext current = EGL14.eglGetCurrentContext();
+        if (current == null || current.equals(EGL14.EGL_NO_CONTEXT) || !current.equals(ownerContext)) {
+            return;
+        }
         if (slot.fence != 0L) {
             GLES30.glDeleteSync(slot.fence);
             slot.fence = 0L;
@@ -266,9 +297,46 @@ final class VideoGlImporter {
         slot.fence = GLES30.glFenceSync(GLES30.GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     }
 
-    /** Called on the GL thread prior to EGL teardown (onPause / onSurfaceCreated / onDestroy). */
-    void releaseOnGlThread() {
+    /**
+     * Discards all GL handles/fences WITHOUT issuing any GLES calls (safe when EGLContext is lost,
+     * detached, or replaced by a new context) and releases Java Surface/SurfaceTexture objects.
+     */
+    void abandonOnContextLost() {
         framePending.set(false);
+        pendingGlReset = false;
+        currentSlotIndex = -1;
+        currentTexId = 0;
+        currentW = 0;
+        currentH = 0;
+        for (int i = 0; i < RING_SIZE; i++) {
+            ring[i].texId = 0;
+            ring[i].fence = 0L;
+        }
+        ringW = 0;
+        ringH = 0;
+        writeIndex = RING_SIZE - 1;
+        oesTexId = 0;
+        fbo = 0;
+        vao = 0;
+        program = 0;
+        uMatrixLoc = -1;
+        uTexLoc = -1;
+        ownerContext = EGL14.EGL_NO_CONTEXT;
+        releaseJavaSurfaceObjects();
+    }
+
+    /** Called on the GL thread prior to EGL teardown (e.g. onPause while EGLContext is still current). */
+    void releaseOnGlThread() {
+        EGLContext current = EGL14.eglGetCurrentContext();
+        if (current == null || current.equals(EGL14.EGL_NO_CONTEXT)
+                || ownerContext == null || ownerContext.equals(EGL14.EGL_NO_CONTEXT)
+                || !current.equals(ownerContext)) {
+            abandonOnContextLost();
+            return;
+        }
+
+        framePending.set(false);
+        pendingGlReset = false;
         currentSlotIndex = -1;
         currentTexId = 0;
         currentW = 0;
@@ -297,7 +365,11 @@ final class VideoGlImporter {
             uMatrixLoc = -1;
             uTexLoc = -1;
         }
+        ownerContext = EGL14.EGL_NO_CONTEXT;
+        releaseJavaSurfaceObjects();
+    }
 
+    private void releaseJavaSurfaceObjects() {
         Surface oldSurface;
         SurfaceTexture oldSt;
         synchronized (surfaceLock) {

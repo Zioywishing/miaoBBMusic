@@ -20,7 +20,6 @@ const COLOR_BYTES: usize = SIDE as usize * SIDE as usize * 4;
 
 #[derive(Clone, Copy)]
 enum Pass {
-    Hole,
     ReturnShade,
     Shade,
     Rail,
@@ -30,8 +29,7 @@ enum Pass {
 
 // One bounded draw per already-idle callback. A synchronous driver compilation
 // can take longer than a vsync, so never drain this list in a loop.
-const ENTRY: [(Pass, &str); 5] = [
-    (Pass::Hole, "WarmFsHole"),
+const ENTRY: [(Pass, &str); 4] = [
     (Pass::Shade, "WarmFsShade"),
     (Pass::Rail, "WarmFsRail"),
     (Pass::Border, "WarmFsBorder"),
@@ -166,12 +164,6 @@ impl Pass {
         canvas.scale((1.45, 1.24));
         let mut paint = Paint::default();
         match self {
-            Self::Hole => {
-                let bounds = Rect::from_xywh(2.5, 2.5, 36., 32.);
-                canvas.clip_rrect(RRect::new_rect_xy(bounds, 5., 5.), ClipOp::Intersect, true);
-                paint.set_blend_mode(sk::BlendMode::Clear);
-                canvas.draw_rect(bounds, &paint);
-            }
             Self::Shade | Self::ReturnShade => {
                 if matches!(self, Self::ReturnShade) {
                     canvas.clip_rrect(
@@ -231,6 +223,7 @@ impl App {
         ctx: &mut gpu::DirectContext,
     ) {
         if self.pointer.is_some()
+            || self.hover.is_some()
             || self.reduced
             || self.modal.is_some()
             || self.toast.is_some()

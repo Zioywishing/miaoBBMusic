@@ -46,6 +46,7 @@ pub(super) struct Media {
     pub moving_comments: bool,
     pub last_volume: f32,
     pub surface: super::render::Stage,
+    pub stage_sig: Option<super::render::StageSignature>,
     pub video_node: Option<lim_ui_core::NodeId>,
     pub frame: Option<sk::Image>,
     pub serial: Option<u64>,
@@ -87,6 +88,7 @@ impl Media {
             moving_comments: false,
             last_volume: 1.,
             surface: Default::default(),
+            stage_sig: None,
             video_node: None,
             frame: None,
             serial: None,
@@ -427,14 +429,7 @@ impl App {
         if !self.media.visible && self.keep_video_controls() && self.in_stage() {
             self.media.show();
             self.invalidate();
-        } else if self.media.visible
-            && !self.keep_video_controls()
-            && self.in_stage()
-            && !self.player.status.paused
-            && !self.player.status.loading
-            && !self.player.status.ended
-            && self.modal.is_none()
-            && self.pointer.is_none()
+        } else if self.can_auto_hide_controls()
             && now.saturating_duration_since(self.media.last).as_millis()
                 >= if self.player.status.live { 2500 } else { 2400 }
         {
@@ -449,13 +444,23 @@ impl App {
             self.notify("定时播放已结束")
         }
     }
-    fn apply_effects(&mut self, nodes: Vec<Value>) -> crate::model::Result<()> {
-        let targets = crate::plugin_support::select(&nodes, self.extensions.items())?;
-        self.extension_request("effects", &json!({"items":targets}));
+
+    pub(super) fn can_auto_hide_controls(&self) -> bool {
+        self.media.visible
+            && !self.keep_video_controls()
+            && self.in_stage()
+            && !self.player.status.paused
+            && !self.player.status.loading
+            && !self.player.status.ended
+            && self.modal.is_none()
+            && self.pointer.is_none()
+    }
+
+    pub(super) fn verify_applied_effects(&self, targets: &[Value]) -> crate::model::Result<()> {
         let applied =
             crate::plugin_support::select(self.player.active_nodes(), self.extensions.items())?;
         if applied.len() != targets.len()
-            || applied.iter().zip(&targets).any(|(a, t)| {
+            || applied.iter().zip(targets).any(|(a, t)| {
                 a["id"] != t["id"]
                     || t["values"].as_object().is_none_or(|fields| {
                         fields.iter().any(|(name, value)| {
@@ -468,6 +473,61 @@ impl App {
             })
         {
             return Err("音效场景未能应用".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_effects(
+        &mut self,
+        intent: super::extensions::EffectsIntent,
+        result: crate::model::Result<()>,
+    ) {
+        use super::extensions::EffectsIntent;
+        match result {
+            Ok(()) => match intent {
+                EffectsIntent::ApplyScene => {
+                    self.media.bypassed.clear();
+                    self.notify("已应用音效场景");
+                }
+                EffectsIntent::BypassOn(nodes) => {
+                    self.media.bypassed = nodes;
+                }
+                EffectsIntent::BypassOff => {
+                    self.media.bypassed.clear();
+                }
+                EffectsIntent::Move(requested) => {
+                    if self.player.active_nodes() != requested {
+                        self.notify("已按插件的处理顺序要求排列。");
+                    }
+                }
+            },
+            Err(e) => self.notify(e),
+        }
+    }
+
+    fn apply_effects(
+        &mut self,
+        nodes: Vec<Value>,
+        intent: super::extensions::EffectsIntent,
+    ) -> crate::model::Result<()> {
+        let targets = crate::plugin_support::select(&nodes, self.extensions.items())?;
+        match self
+            .platform
+            .extension_command("effects", &json!({"items": targets}))
+        {
+            crate::platform::ExtensionOutcome::Immediate(reply) => {
+                if self.apply_extension_reply("effects", reply) {
+                    let verified = self.verify_applied_effects(&targets);
+                    self.finish_effects(intent, verified);
+                }
+            }
+            crate::platform::ExtensionOutcome::Pending(seq) => {
+                self.ext_bridge.latest_effects_seq = seq;
+                self.ext_bridge.pending_effects.insert(
+                    seq,
+                    super::extensions::PendingEffects { targets, intent },
+                );
+            }
         }
         Ok(())
     }
@@ -573,15 +633,15 @@ impl App {
             "player.pluginBypass" => {
                 if v == true {
                     let nodes = self.player.active_nodes().to_vec();
-                    result = self.apply_effects(vec![]);
-                    if result.is_ok() {
-                        self.media.bypassed = nodes
-                    }
+                    result = self.apply_effects(
+                        vec![],
+                        super::extensions::EffectsIntent::BypassOn(nodes),
+                    );
                 } else {
-                    result = self.apply_effects(self.media.bypassed.clone());
-                    if result.is_ok() {
-                        self.media.bypassed.clear()
-                    }
+                    result = self.apply_effects(
+                        self.media.bypassed.clone(),
+                        super::extensions::EffectsIntent::BypassOff,
+                    );
                 }
             }
             "player.pluginMove" => {
@@ -592,10 +652,10 @@ impl App {
                 {
                     let entry = nodes.remove(a as usize);
                     nodes.insert(b as usize, entry);
-                    result = self.apply_effects(nodes.clone());
-                    if result.is_ok() && self.player.active_nodes() != nodes {
-                        self.notify("已按插件的处理顺序要求排列。")
-                    }
+                    result = self.apply_effects(
+                        nodes.clone(),
+                        super::extensions::EffectsIntent::Move(nodes),
+                    );
                 }
             }
             "player.timerEnd" if matches!(s(&v), "end-of-track" | "end-of-queue") => {
@@ -726,12 +786,11 @@ impl App {
                 self.notify("此场景没有可用的音效，已保留当前设置");
                 return;
             };
-            match self.apply_effects(nodes.clone()) {
-                Ok(()) => {
-                    self.media.bypassed.clear();
-                    self.notify("已应用音效场景")
-                }
-                Err(e) => self.notify(e),
+            if let Err(e) = self.apply_effects(
+                nodes.clone(),
+                super::extensions::EffectsIntent::ApplyScene,
+            ) {
+                self.notify(e);
             }
             return;
         }
