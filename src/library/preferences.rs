@@ -478,7 +478,8 @@ fn diagnostics(data: &Value, p: &mut Page) {
         ));
     }
     let summary = format!(
-        "MiaoBili v{} · {} · {}\n已安装插件 {} 个\n收藏夹 {} · 视频 {} · 历史 {} · 书签 {} · 本地字幕 {} · 缓存 {}",
+        "{} v{} · {} · {}\n已安装插件 {} 个\n收藏夹 {} · 视频 {} · 历史 {} · 书签 {} · 本地字幕 {} · 缓存 {}",
+        s(&data["appName"]),
         s(&data["appVersion"]),
         s(&data["platform"]),
         s(&data["arch"]),

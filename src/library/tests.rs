@@ -381,7 +381,7 @@ async fn settings_have_default_material_choices_and_private_diagnostics() {
         panic!()
     };
     let summary = s(&data["text"]);
-    assert!(summary.contains("MiaoBili"));
+    assert!(summary.starts_with("bilimili test v"));
     for private in ["fixture-user", "喵春", "Cookie", "127.0.0.1", "/home/"] {
         assert!(!summary.contains(private));
     }

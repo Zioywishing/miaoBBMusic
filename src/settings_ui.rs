@@ -1999,7 +1999,7 @@ fn diagnostics(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32, draw: bool)
         return unavailable_retry(ui, "暂时无法读取诊断信息，请重试。", x, y, w, draw);
     }
     let app = match s(&data["appName"]).trim() {
-        "" | "MiaoMusic" => "MiaoBili",
+        "" | "MiaoMusic" => miaobb_native_host::app_name(false),
         name => name,
     };
     let version = format!("{app} v{}", s(&data["appVersion"]));

@@ -67,7 +67,8 @@ export LIBCLANG_PATH="$toolchain/lib" CLANG_PATH="$toolchain/bin/clang"
 export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--target=${target}26 --sysroot=$toolchain/sysroot"
 [[ -x "$CC_aarch64_linux_android" ]] || { echo "Missing NDK compiler at $CC_aarch64_linux_android" >&2; exit 1; }
 
-cargo +1.95.0 build --manifest-path "$root/Cargo.toml" --lib --target "$target" --locked "${options[@]}"
+# Optimized debug APKs use the Rust release profile but retain the test identity.
+MIAOBILI_ANDROID_VARIANT="$variant" cargo +1.95.0 build --manifest-path "$root/Cargo.toml" --lib --target "$target" --locked "${options[@]}"
 library=libmiaobili_lim.so
 native="$CARGO_TARGET_DIR/$target/$profile/$library"
 nm_out="$("$toolchain/bin/llvm-nm" -D --defined-only "$native")"

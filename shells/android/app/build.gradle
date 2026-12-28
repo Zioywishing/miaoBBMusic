@@ -62,6 +62,10 @@ android {
         // Keep a single package manager and native worker across all variants.
         main.java.srcDir('src/mbxlab/java')
         mbxlab.java.setSrcDirs(['src/frameTest/java'])
+        // Share the test branding without adding any fixture data to debug.
+        debug.res.srcDir('src/testBranding/res')
+        fixtures.res.srcDir('src/testBranding/res')
+        mbxlab.res.srcDir('src/testBranding/res')
         main.java.srcDir('../../../extensions/sdk/java')
         debug.assets.srcDir('build/generated/mbxAssets/debug')
         release.assets.srcDir('build/generated/mbxAssets/release')

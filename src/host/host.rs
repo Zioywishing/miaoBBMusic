@@ -5033,7 +5033,7 @@ impl NativeHost {
             safe_platform.as_str()
         };
         Ok(json!({
-            "appName": "MiaoBili",
+            "appName": crate::app_name(self.config.source_mode.as_deref() == Some("fixture")),
             "appVersion": env!("CARGO_PKG_VERSION"),
             "platform": platform,
             "arch": std::env::consts::ARCH,

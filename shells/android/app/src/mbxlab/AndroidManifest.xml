@@ -1,7 +1,6 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-          xmlns:tools="http://schemas.android.com/tools">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <instrumentation android:name="com.miaobili.lim.MbxFrameProbe" android:targetPackage="com.miaobili.lim.mbxlab.fixtures" />
-    <application android:label="MiaoBili MBX Lab" tools:replace="android:label">
+    <application>
         <activity android:name=".MbxPlaybackTestActivity" android:exported="true" />
     </application>
 </manifest>

@@ -20,6 +20,8 @@ just apk
 | `fixtures` | `com.miaobili.lim.fixtures` | `fixtures/app-fixtures.apk`，调试签名 |
 | `release` | `com.miaobili.lim` | `release/app-release-unsigned.apk`，发布前需签名 |
 
+只有 `release` 使用 `bilimili` 和粉蓝渐变图标（25）。`debug`、`fixtures`、`mbxlab` 均显示 `bilimili test` 和蓝底图标（24）。`debug` 仍与正式版共用包名并连接真实服务。修改 [SVG 源文件](../../assets/brand) 后运行 `python3 assets/brand/android.py` 更新启动器图层。
+
 在平板上测量时使用 `LIM_OPTIMIZED=1 just apk debug` 或 `LIM_OPTIMIZED=1 just apk fixtures`。这两种构建使用优化后的 Rust 动态库和调试签名。调试包与正式包使用相同包名，但证书不同。保留设备原有的签名渠道以便原地升级。
 
 发布包使用 R8、资源精简和原生库无损压缩。安装时系统会提取原生库，安装后占用的降幅小于下载体积的降幅。直接调用 Gradle 时可以用 `-PlimCompressNative=false` 关闭压缩。设置 `-PlimVerifyRelease=true` 可让隔离的 fixtures 变体使用发布优化和不可调试的配置，仍保留测试签名及独立包名。

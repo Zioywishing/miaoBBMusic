@@ -331,7 +331,7 @@ Available routes include {ROUTES}."
                     let platform = Box::new(DesktopPlatform::new(&dir));
                     let app = MiaoBiliHostApp::new(launch, platform);
                     let config = WindowConfig {
-                        title: "MiaoBili".into(),
+                        title: miaobb_native_host::app_name(opts.fixture).into(),
                         logical_size: [1440, 940],
                         viewport: ViewportId(0),
                         ..Default::default()
