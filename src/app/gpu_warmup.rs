@@ -250,9 +250,16 @@ impl App {
                     None | Some("auto" | "liquid")
                 )
             {
+                let bg = self
+                    .retained
+                    .map_or_else(|| crate::ui::Palette::new(self.system_dark).bg, |v| v.0.bg);
                 let source = page.image_snapshot();
-                *blurred =
-                    crate::search_ui::soften_image_with_context(Some(ctx), source, self.dpr);
+                *blurred = crate::search_ui::soften_image_with_context(
+                    Some(ctx),
+                    source,
+                    bg,
+                    self.dpr,
+                );
                 if ctx.flush_and_submit().is_err() {
                     *blurred = None;
                 }

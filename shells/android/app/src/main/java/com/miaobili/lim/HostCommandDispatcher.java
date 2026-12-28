@@ -16,6 +16,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.View;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
@@ -316,6 +317,8 @@ final class HostCommandDispatcher {
 
         if (editor != null && id != editor.connection) {
             LimEditText old = editor;
+            old.setVisibility(View.GONE);
+            old.setAlpha(0f);
             old.unbind();
             editor = null;
             editorRevision = 0L;
@@ -350,6 +353,9 @@ final class HostCommandDispatcher {
         }
 
         LimEditText field = editor;
+        if (field.getVisibility() != View.VISIBLE) {
+            field.setVisibility(View.VISIBLE);
+        }
         field.setShowSoftInputOnFocus(!grid);
         if (comment) {
             field.setCursorVisible(!sending);
@@ -363,7 +369,11 @@ final class HostCommandDispatcher {
             layout.height = height;
             field.setLayoutParams(layout);
         }
+        float prevAlpha = field.getAlpha();
         field.setAlpha(alpha);
+        if (prevAlpha == 0f && alpha > 0f) {
+            field.invalidate();
+        }
         field.setTranslationX(x * density);
         field.setTranslationY(y * density);
         int top = Math.min(height, Math.max(0, Math.round((clipTop - y) * density)));

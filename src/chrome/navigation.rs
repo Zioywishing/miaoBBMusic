@@ -21,6 +21,7 @@ const DURATION: f32 = 0.160;
 enum Curve {
     Ease,
     Spring,
+    #[cfg(test)]
     Smooth,
 }
 
@@ -62,6 +63,7 @@ impl Motion {
                         1. - u * u * (1.78 * u - 0.78)
                     }
                     Curve::Ease => super::ease(t * 160.),
+                    #[cfg(test)]
                     Curve::Smooth => super::smooth(t),
                 };
                 self.value = self.from + (self.target - self.from) * p;
@@ -483,7 +485,7 @@ impl NavigationBar {
         let tone = self.contrast.step(now, DURATION, Curve::Ease, self.reduced);
         let shown = self
             .visibility
-            .step(now, DURATION * 1.5, Curve::Smooth, self.reduced);
+            .step(now, DURATION * 1.5, Curve::Ease, self.reduced);
         let Some(m) = &self.mount else {
             engine.set_slot(scene.mini_shift, Matrix::new_identity())?;
             return Ok(());

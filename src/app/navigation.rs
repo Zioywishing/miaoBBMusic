@@ -1154,8 +1154,19 @@ impl App {
             && (next.name != "search" || !s(&next.params["query"]).is_empty());
         if animate && leaving_idle_search {
             self.leaving_search_bg = self.search_background.take();
+            self.leaving_search_overlay = if chrome::primary(next) {
+                self.scene
+                    .search_rect
+                    .map(|rect| render::LeavingSearchOverlay {
+                        page: self.screen.page.clone(),
+                        rect,
+                    })
+            } else {
+                None
+            };
         } else {
             self.leaving_search_bg = None;
+            self.leaving_search_overlay = None;
             if next.name != "search" || !s(&next.params["query"]).is_empty() {
                 self.search_background = None;
             }

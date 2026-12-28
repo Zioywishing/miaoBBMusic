@@ -301,6 +301,35 @@ fn collect_presentation_and_session(
         return Ok(());
     };
 
+    if !after_paint {
+        // Hide the Android native LimEditText immediately on input/back that
+        // leaves the search route (e.g. tapping search close `×`) BEFORE the
+        // next GL frame swaps, preventing 1-frame ghost placeholder text over home.
+        if state.last_editor.is_some_and(|e| e.id != 0 && e.search)
+            && (app.screen.route.name != "search" || app.modal.is_some())
+        {
+            state.last_editor = Some(EditorSnapshot::default());
+            out.push(PlatformCommand::PositionEditor {
+                id: 0,
+                initial: None,
+                hint: None,
+                bounds: [0.; 4],
+                top: 0.,
+                alpha: 0.,
+                size: 0.,
+                ink: 0,
+                muted: 0,
+                active: false,
+                search: false,
+                multiline: false,
+                comment: false,
+                grid: false,
+                sending: false,
+                caret: 0,
+            });
+        }
+    }
+
     if after_paint {
         let status = &app.player.status;
         let window = WindowSnapshot {
