@@ -6,13 +6,13 @@ use crate::ui::Ui;
 use chrono::{DateTime, Local};
 use serde_json::{Value, json};
 use skia_safe::{
-    BlurStyle, Color, FontStyle, MaskFilter, Paint, PaintCap, PaintJoin, PaintStyle, Path, Rect,
+    Color, FontStyle, Paint, PaintCap, PaintJoin, PaintStyle, Path, Rect,
     font_style::{Slant, Weight, Width},
     textlayout::{
         Paragraph as SkParagraph, ParagraphBuilder, ParagraphStyle, TextAlign, TextStyle,
     },
 };
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::OnceLock, time::Instant};
 
 const SEP: &str = " · ";
 const POSTER_RATIO: f32 = 4.0 / 3.0;
@@ -98,10 +98,132 @@ fn group<'a>(page: &'a Page, label: &str) -> &'a [Button] {
         .unwrap_or_default()
 }
 
-fn is_gate(page: &Page) -> bool {
-    groups(page)
-        .flatten()
-        .any(|b| matches!(&b.action, Action::Go(route) if route.name == "login"))
+fn is_gate(ui: &Ui<'_>, page: &Page, auth_required: bool) -> bool {
+    (auth_required && ui.auth["status"] != "authenticated")
+        || page.extra["authRequired"] == true
+        || groups(page)
+            .flatten()
+            .any(|b| matches!(&b.action, Action::Go(route) if route.name == "login"))
+}
+
+#[derive(Clone)]
+struct RowData {
+    title: String,
+    meta: String,
+    image: String,
+    open: Action,
+    buttons: Vec<Button>,
+}
+
+impl RowData {
+    fn from_row(r: Row<'_>) -> Self {
+        Self {
+            title: r.title.to_owned(),
+            meta: r.meta.to_owned(),
+            image: r.image.to_owned(),
+            open: r.open.clone(),
+            buttons: r.buttons.to_vec(),
+        }
+    }
+
+    fn as_row(&self) -> Row<'_> {
+        Row {
+            title: &self.title,
+            meta: &self.meta,
+            image: &self.image,
+            open: &self.open,
+            buttons: &self.buttons,
+        }
+    }
+}
+
+fn spinner_seconds() -> f64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    crate::motion::elapsed(EPOCH.get_or_init(crate::motion::now)).as_secs_f64()
+}
+
+fn loading_spinner(ui: &mut Ui<'_>, x: f32, y: f32, size: f32, color: Color) {
+    let reduced = ui.scene.reduced;
+    crate::controls::indicator(ui, [x, y, size, size], move |canvas| {
+        let start = if reduced {
+            135.0
+        } else {
+            (spinner_seconds() * 420.0 % 360.0) as f32
+        };
+        let mut paint = Paint::default();
+        paint
+            .set_anti_alias(true)
+            .set_style(PaintStyle::Stroke)
+            .set_stroke_width(2.0)
+            .set_stroke_cap(PaintCap::Round)
+            .set_color(color);
+        canvas.draw_arc(
+            Rect::from_xywh(1.0, 1.0, (size - 2.0).max(1.0), (size - 2.0).max(1.0)),
+            start,
+            270.0,
+            false,
+            &paint,
+        );
+    });
+}
+
+fn item_open_action(item: &Value) -> Action {
+    let id = video_id(item);
+    let business = s(&item["business"]);
+    if item["invalid"] == true {
+        return Action::None;
+    }
+    let kid = s(&item["kid"]);
+    if business == "live" || id.starts_with("live_") || kid.starts_with("live_") {
+        let room = match n(&item["roomId"]) {
+            0 => [id, kid]
+                .iter()
+                .find_map(|id| id.strip_prefix("live_")?.parse::<u64>().ok())
+                .unwrap_or(0),
+            room => room,
+        };
+        return if room > 0 {
+            Action::Go(Route::new("live", json!({"roomId": room})))
+        } else {
+            Action::None
+        };
+    }
+    let article = business.starts_with("article")
+        || id.to_ascii_lowercase().starts_with("cv")
+        || kid == "article"
+        || kid.starts_with("article_")
+        || kid.starts_with("article-")
+        || (item["badge"] == "专栏"
+            && !["BV", "av", "ep", "ss"]
+                .iter()
+                .any(|prefix| id.starts_with(prefix)));
+    if article {
+        return Action::Run("history.articleNotice", Value::Null);
+    }
+    let video = if n(&item["epId"]) > 0 {
+        format!("ep{}", n(&item["epId"]))
+    } else if (business == "pgc" || id.is_empty()) && n(&item["seasonId"]) > 0 {
+        format!("ss{}", n(&item["seasonId"]))
+    } else if id.is_empty() {
+        return Action::None;
+    } else {
+        id.to_owned()
+    };
+    let dur = n(&item["durationMs"]);
+    let pos = n(&item["positionMs"]).max(n(&item["progressMs"]));
+    let finished = item["watched"] == true
+        || item["finished"] == true
+        || (dur > 0 && pos > 0 && pos.saturating_add(1500) >= dur);
+    let near_end = !item["progressMs"].is_null() && dur > 0 && pos.saturating_add(10_000) >= dur;
+    let start = if finished || pos <= 5000 || near_end {
+        0
+    } else {
+        pos
+    };
+    Action::Go(Route::new(
+        "detail",
+        json!({"videoId": video, "partId": item["partId"], "startMs": start}),
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -260,23 +382,22 @@ impl Strip {
     fn icon(self, ui: &mut Ui<'_>, name: &str, h: f32, size: f32, color: Color) {
         let x = self.x + (self.w - size) * 0.5;
         let y = self.y + (h - size) * 0.5;
+        let shared = match name {
+            "queue" => Some("list-plus"),
+            "reply" => Some("message-circle"),
+            "like" => Some("thumb-up"),
+            "chevron" => Some("down"),
+            _ => None,
+        };
+        if let Some(mapped) = shared {
+            ui.icon(mapped, x, y, size, color);
+            return;
+        }
         let path = match name {
-            "plus" => "M5 12h14 M12 5v14",
-            "queue" => "M3 6h13 M3 12h9 M3 18h9 M18 12v8 M14 16h8",
-            "trash" => {
-                "M3 6h18 M6 6v14a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V6 M9 6V4a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2 M10 10v8 M14 10v8"
-            }
-            "folder" => {
-                "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"
-            }
-            "chevron" => "M3 7.5l9 9 9-9",
             "lock" => "M7 11V7a5 5 0 0 1 10 0v4 M5 11h14q2 0 2 2v7q0 2-2 2H5q-2 0-2-2v-7q0-2 2-2Z",
-            "info" => "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0 M12 16v-4 M12 8h.01",
-            "reply" => "M3 5q0-2 2-2h14q2 0 2 2v12q0 2-2 2H7l-4 3Z",
-            "like" | "liked" => {
+            "liked" => {
                 "M7 10l4-5V2q4 0 4 4l-1 4h6q2 0 2 2l-2 8q-.3 1-2 1H4q-2 0-2-2v-7q0-2 2-2h3v11"
             }
-            "film" => "M3 3h18v18H3Z M7 3v18 M17 3v18 M3 8h4 M3 16h4 M17 8h4 M17 16h4 M7 12h10",
             "cloud" => "M7 19a5 5 0 0 1-1-9.9A7 7 0 0 1 19.5 11a4 4 0 0 1-.5 8Z",
             "calendar" => {
                 "M5 4h14q2 0 2 2v14q0 2-2 2H5q-2 0-2-2V6q0-2 2-2Z M8 2v4 M16 2v4 M3 10h18"
@@ -286,8 +407,8 @@ impl Strip {
                 return;
             }
         };
-        // The shared icon set omits these Lucide controls. Keep the 24-unit
-        // viewBox and the same 1.5-unit line weight as the app shell.
+        // Only icons absent from src/icons.rs use inline paths. Keep the 24-unit
+        // viewBox and 1.5-unit stroke weight shared with the app shell.
         ui.paint(x, y, size, size, |canvas| {
             if let Some(shape) = Path::from_svg(path) {
                 let mut paint = Paint::default();
@@ -299,7 +420,7 @@ impl Strip {
                     } else {
                         PaintStyle::Stroke
                     })
-                    .set_stroke_width(if name == "chevron" { 3. } else { 1.5 })
+                    .set_stroke_width(1.5)
                     .set_stroke_join(PaintJoin::Round)
                     .set_stroke_cap(PaintCap::Round);
                 canvas.save();
@@ -386,41 +507,6 @@ fn width(ui: &Ui<'_>, text: &str, size: f32, weight: Weight) -> f32 {
     (measured * 64.).ceil() / 64.
 }
 
-fn tab_weight(active: bool) -> Weight {
-    if active {
-        Weight::SEMI_BOLD
-    } else {
-        Weight::MEDIUM
-    }
-}
-
-fn shadow(ui: &mut Ui<'_>, b: Strip, h: f32, r: f32) {
-    let dark = ui.p.dark;
-    ui.paint(b.x - 5., b.y - 4., b.w + 10., h + 10., |canvas| {
-        let rect = Rect::from_xywh(5., 5., b.w, h);
-        #[cfg(target_os = "android")]
-        if crate::ui::panel_shadow(canvas, rect, r, dark) {
-            return;
-        }
-        let mut paint = Paint::default();
-        paint.set_anti_alias(true);
-        let mut layer = |sigma, color| {
-            paint.set_color(color).set_mask_filter(MaskFilter::blur(
-                BlurStyle::Normal,
-                sigma,
-                None,
-            ));
-            canvas.draw_round_rect(rect, r, r, &paint);
-        };
-        if dark {
-            layer(1., Color::from_argb(71, 0, 0, 0));
-        } else {
-            layer(1.5, Color::from_argb(10, 15, 23, 42));
-            layer(0.5, Color::from_argb(5, 15, 23, 42));
-        }
-    });
-}
-
 fn panel(ui: &mut Ui<'_>, b: Strip, h: f32, r: f32) {
     b.fill(ui, h, if r == 16. { 20. } else { r }, ui.p.surface);
 }
@@ -456,8 +542,14 @@ fn control(ui: &Ui<'_>) -> f32 {
 }
 
 fn icon_action(ui: &mut Ui<'_>, b: Strip, h: f32, icon: &str, size: f32, a: Action) {
-    b.icon(ui, icon, h, size, ui.p.muted);
-    b.hit(ui, h, a);
+    crate::components::icon_button(
+        ui,
+        Rect::from_xywh(b.x, b.y, b.w, h),
+        icon,
+        size,
+        ui.p.muted,
+        a,
+    );
 }
 
 fn icon_label(
@@ -722,155 +814,20 @@ fn gate(
 
 fn footer(ui: &mut Ui<'_>, b: Strip, page: &Page, text: &str, top: f32, bottom: f32) -> f32 {
     if page.next.is_some() {
+        if ui.pending {
+            let label = "加载更多…";
+            let tw = ui.measure(label, 12., false);
+            let total = 16. + 8. + tw;
+            let sx = b.x + (b.w - total) * 0.5;
+            let cy = b.y + top + 10.;
+            loading_spinner(ui, sx, cy - 8., 16., ui.p.muted);
+            ui.text(label, sx + 24., cy - 9., tw + 2., 12., false, ui.p.muted, 1);
+            return top + 20. + bottom;
+        }
         return 1.;
     }
     b.down(top).label(ui, text, 18., 12., false, ui.p.muted);
     top + 18. + bottom
-}
-
-// EditorialTabs.vue uses bare pills. The switches in PgcFollowView,
-// DownloadsPageView and MessagesPageView have their own enclosing track.
-#[derive(Clone, Copy, PartialEq)]
-enum Tabs {
-    Favorites,
-    Order,
-    Business,
-    Follow,
-    Status,
-    Timeline,
-}
-
-fn tabs(ui: &mut Ui<'_>, b: Strip, variant: Tabs, items: &[Button]) -> (f32, f32) {
-    let touch = touch_controls(ui);
-    let tiny = ui.w <= 360.;
-    let compact = ui.w <= 680.;
-    // (font, horizontal padding including border, gap, height, inset)
-    let (font, pad, gap, height, inset) = match variant {
-        Tabs::Favorites if tiny => (11.52, 3.88, 1.6, 36., 2.4),
-        Tabs::Favorites if ui.w <= 420. => (12.48, 7.4, 2.4, 36., 2.4),
-        Tabs::Favorites => (13., 15., 5.6, if touch { 40. } else { 34. }, 2.4),
-        Tabs::Order if ui.w <= 600. => (13., 11.4, 4., 44., 2.4),
-        Tabs::Order => (12.8, 13., 4., if touch { 44. } else { 32. }, 2.4),
-        Tabs::Business if tiny => (12., 8., 2.4, 36., 0.),
-        Tabs::Business => (13., 12., 4., 36., 0.),
-        Tabs::Follow => (
-            if tiny { 12.5 } else { 13. },
-            if tiny { 11. } else { 15.4 },
-            2.4,
-            if compact { 36. } else { 32. },
-            4.,
-        ),
-        Tabs::Status => (
-            13.,
-            if compact { 10. } else { 10.4 },
-            if compact { 5.6 } else { 4. },
-            if compact { 44. } else { 36. },
-            0.,
-        ),
-        Tabs::Timeline => (14., 10.4, 4., if compact { 44. } else { 36. }, 0.),
-    };
-    let (pad, gap, inset) = (dp(pad), dp(gap), dp(inset));
-    let outer = if variant == Tabs::Follow { inset } else { 0. };
-    let mut widths: Vec<_> = items
-        .iter()
-        .map(|i| width(ui, &i.label, font, tab_weight(i.active)) + 2. * pad)
-        .collect();
-    let mut width =
-        widths.iter().sum::<f32>() + gap * items.len().saturating_sub(1) as f32 + 2. * outer;
-    if variant == Tabs::Favorites && ui.w <= 420. && !items.is_empty() {
-        let delta = (b.w - width) / items.len() as f32;
-        for w in &mut widths {
-            *w += delta;
-        }
-        width = b.w;
-    }
-    let h = height + 2. * inset;
-    let track = b.at(0., 0., width.min(b.w));
-    if variant == Tabs::Follow {
-        track.fill(ui, h, h * 0.5, ui.p.soft);
-        track.edge(ui, h, h * 0.5, ui.p.line);
-    }
-    let draw = |ui: &mut Ui<'_>, base: Strip| {
-        let mut dx = outer;
-        for (i, &w) in items.iter().zip(&widths) {
-            let pill = base.at(dx, inset, w);
-            let cell =
-                crate::tabs::TabItem::new(Rect::from_xywh(pill.x, pill.y, w, height), i.active);
-            if i.active {
-                match variant {
-                    Tabs::Status => pill
-                        .limit(16.)
-                        .down(height - 4.4)
-                        .fill(ui, 2., 1., ui.p.ink),
-                    Tabs::Timeline => pill.inset(10.4, height - 2.).fill(ui, 2., 1., ui.p.ink),
-                    Tabs::Business => {}
-                    _ => {
-                        if !ui.p.dark || variant == Tabs::Follow {
-                            shadow(ui, pill, height, height * 0.5);
-                        }
-                        let strong = ui.p.dark && variant == Tabs::Order;
-                        let bg = if strong {
-                            Color::from_rgb(39, 41, 50)
-                        } else if ui.p.dark && variant != Tabs::Follow {
-                            ui.p.soft
-                        } else {
-                            ui.p.surface
-                        };
-                        cell.pill(ui, bg, Some(if strong { ui.p.strong } else { ui.p.line }));
-                    }
-                }
-            }
-            pill.weighted(
-                ui,
-                &i.label,
-                height,
-                font,
-                if matches!(variant, Tabs::Business | Tabs::Timeline) {
-                    1.5
-                } else {
-                    1.3
-                },
-                tab_weight(i.active),
-                if i.active { ui.p.ink } else { ui.p.muted },
-            );
-            cell.hit(ui, || i.action.clone());
-            dx += w + gap;
-        }
-    };
-    if width > b.w + 0.1 {
-        let id = match variant {
-            Tabs::Order => "library.sort",
-            Tabs::Business => "history.filter",
-            _ => "library.tabs",
-        };
-        if let Some(index) = items.iter().position(|item| item.active) {
-            let start = outer + widths[..index].iter().sum::<f32>() + gap * index as f32;
-            ui.rail_offset(
-                id,
-                (start + (widths[index] - b.w) * 0.5).round(),
-                width,
-                b.w,
-            );
-        }
-        ui.hscroll(id, b.x, b.y, b.w, h, |ui| {
-            draw(
-                ui,
-                Strip {
-                    x: 0.,
-                    y: 0.,
-                    w: width,
-                },
-            );
-            width
-        });
-    } else {
-        draw(ui, b);
-    }
-    let rule = variant == Tabs::Timeline || (variant == Tabs::Status && compact);
-    if rule {
-        b.down(h).fill(ui, 1., 0., ui.p.line);
-    }
-    (width.min(b.w), h + if rule { 1. } else { 0. })
 }
 
 fn routes(ui: &Ui<'_>, page: &Page, history: bool) -> Vec<Button> {
@@ -883,7 +840,7 @@ fn routes(ui: &Ui<'_>, page: &Page, history: bool) -> Vec<Button> {
     let initial = group(page, label);
     let pick = !s(&ui.route.params["pick"]).is_empty();
     let choices: &[(&str, &str)] = if history {
-        &[("local", "本地记录"), ("cloud", "B 站云端历史")]
+        &[("local", "本地"), ("cloud", "B 站云端")]
     } else {
         &[
             ("local", "本地收藏"),
@@ -917,11 +874,22 @@ fn routes(ui: &Ui<'_>, page: &Page, history: bool) -> Vec<Button> {
             }
             let target = if value == "later" {
                 Route::root("later")
+            } else if history && value == "local" {
+                Route::root("history")
             } else {
-                Route::new(name, json!({"tab":value,"pick":ui.route.params["pick"]}))
+                Route::new(name, json!({"tab":value}))
+            };
+            let lookup = if history {
+                if value == "local" {
+                    "本地记录"
+                } else {
+                    "B 站云端历史"
+                }
+            } else {
+                label
             };
             let a =
-                button(initial, label).map_or(Action::Replace(target), |btn| match &btn.action {
+                button(initial, lookup).map_or(Action::Replace(target), |btn| match &btn.action {
                     Action::Go(route) => Action::Replace(route.clone()),
                     other => other.clone(),
                 });
@@ -1614,15 +1582,38 @@ fn videos(
             if !loading {
                 return video_tile(ui, b, entries[i], source, today);
             }
-            let w = if mobile { 120. } else { b.w };
-            let h = dp(w * VIDEO_RATIO);
-            b.at(0., 0., w).fill(ui, h, 12., ui.p.soft);
-            if mobile {
-                skeleton_lines(ui, b.at(132., 0., b.w - 132.));
-                h
+            let small = ui.w <= 360.;
+            let w = if mobile {
+                b.w.min(if small { 104. } else { 120. })
             } else {
-                skeleton_lines(ui, b.down(h + 9.6));
-                h + 45.6
+                b.w
+            };
+            let h = dp(w * VIDEO_RATIO);
+            let r = if mobile { 8. } else { 12. };
+            b.at(0., 0., w).fill(ui, h, r, ui.p.soft);
+            if mobile {
+                let left = w + if small { 10. } else { 12. };
+                let cap = b.at(left, dp(0.8), (b.w - left).max(0.));
+                cap.at(0., 0., cap.w * 0.92).fill(ui, 13.5, 6., ui.p.soft);
+                cap.at(0., 20., cap.w * 0.62).fill(ui, 12., 6., ui.p.soft);
+                if history {
+                    cap.at(0., 42., cap.w * 0.45).fill(ui, 12., 6., ui.p.soft);
+                    h.max(86.)
+                } else {
+                    cap.at(0., 40., cap.w * 0.45).fill(ui, 12., 6., ui.p.soft);
+                    h.max(59.)
+                }
+            } else {
+                let cap = b.down(h + 10.);
+                cap.at(0., 0., cap.w * 0.92).fill(ui, 14., 6., ui.p.soft);
+                cap.at(0., 20., cap.w * 0.65).fill(ui, 14., 6., ui.p.soft);
+                cap.at(0., 44., cap.w * 0.48).fill(ui, 13., 6., ui.p.soft);
+                if history {
+                    cap.at(0., 66., cap.w * 0.42).fill(ui, 12., 6., ui.p.soft);
+                    h + 94.8
+                } else {
+                    h + 72.8
+                }
             }
         },
     )
@@ -1753,10 +1744,43 @@ impl QueueBar {
             more.hit(ui, self.more, Action::Menu(menu));
         }
     }
+    fn draw_skeleton(&self, ui: &mut Ui<'_>, b: Strip) {
+        let shrink = (self.width() - b.w).max(0.) * 0.5;
+        let play = b.at(
+            0.,
+            (self.height() - self.h) * 0.5,
+            (self.play - shrink).max(40.),
+        );
+        play.fill(ui, self.h, self.h * 0.5, ui.p.soft);
+        let add = b.at(
+            play.w + self.gap,
+            (self.height() - self.h) * 0.5,
+            (self.enqueue - shrink).max(40.),
+        );
+        add.fill(ui, self.h, self.h * 0.5, ui.p.soft);
+        if self.more > 0. {
+            let more = b.right(self.more).down((self.height() - self.more) * 0.5);
+            more.fill(ui, self.more, self.more * 0.5, ui.p.soft);
+        }
+    }
+}
+
+fn later_row(item: &Value) -> RowData {
+    let remove = Action::Run(
+        "watchLater.remove",
+        json!({"videoId": video_id(item), "aid": item["aid"]}),
+    );
+    RowData {
+        title: s(&item["title"]).to_owned(),
+        meta: String::new(),
+        image: cover(item).to_owned(),
+        open: item_open_action(item),
+        buttons: vec![Button::new("移除", remove)],
+    }
 }
 
 fn later(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
-    if is_gate(page) {
+    if is_gate(ui, page, true) {
         return gate(
             ui,
             b,
@@ -1769,70 +1793,132 @@ fn later(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
         );
     }
     let data = &page.extra;
-    let pending = ui.route.params["pending"] == true;
+    let pending = ui.route.params["pending"] == true || ui.route.params["filter"] == "unwatched";
     let all = list(&data["items"]);
-    let entries: Vec<_> = rows(page)
-        .zip(all.iter().filter(|i| !pending || i["watched"] != true))
-        .map(|(row, item)| Video { row, item })
-        .collect();
-    if ui.loading && entries.is_empty() {
-        return videos(ui, b, &[], Source::Later, 8);
-    }
+    let watched = all.iter().filter(|i| i["watched"] == true).count();
+    let loading = ui.loading && all.is_empty();
     let mobile = ui.w <= 600.;
     let controls = groups(page).next().unwrap_or_default();
-    let menu: Vec<Button> = controls
+    let mut menu: Vec<Button> = controls
         .iter()
         .filter(|b| !matches!(b.action, Action::Replace(_)))
         .cloned()
         .collect();
-    for (i, button) in controls.iter().take(2).enumerate() {
-        let left = b.x + 104. * i as f32;
-        ui.text(
-            &button.label,
-            left,
-            b.y + 9.,
-            104.,
-            15.,
-            button.active,
-            if button.active { ui.p.ink } else { ui.p.muted },
-            1,
-        );
-        if button.active {
-            ui.rect(left + 4., b.y + 38., 24., 3., 1.5, ui.p.ink);
-        } else {
-            ui.hit(left, b.y, 104., 44., button.action.clone());
+    if menu.is_empty() && !all.is_empty() {
+        if watched > 0 {
+            menu.push(Button::new(
+                "清理已看完",
+                Action::Confirm(
+                    "从稍后再看移除所有已看完的视频？".into(),
+                    Box::new(Action::Run("watchLater.clearViewed", json!({}))),
+                ),
+            ));
         }
+        menu.push(Button::new(
+            "清空列表",
+            Action::Confirm(
+                "清空 B 站稍后再看的全部视频？".into(),
+                Box::new(Action::Run("watchLater.clearAll", json!({}))),
+            ),
+        ));
     }
-    let bar = QueueBar::new(ui, Source::Later, !menu.is_empty());
-    let mut y = 56.;
-    if !all.is_empty() {
-        bar.draw(ui, b.down(y), &entries, menu);
-        y += bar.height() + if mobile { 16. } else { 20. };
-    }
-    y + if entries.is_empty() {
-        if pending {
-            empty(
-                ui,
-                b.down(y),
-                "列表里的视频都看完了",
-                "",
-                controls.first().cloned(),
-            )
-        } else {
-            empty(
-                ui,
-                b.down(y),
-                "稍后再看列表为空",
-                "可在任意视频卡片「⋯」或播放页一键加入",
-                None,
-            )
-        }
+    let all_label = if loading {
+        "全部".to_owned()
     } else {
-        videos(ui, b.down(y), &entries, Source::Later, 8)
-    }
+        format!("全部 {}", all.len())
+    };
+    let unwatched_label = if loading {
+        "未看完".to_owned()
+    } else {
+        format!("未看完 {}", all.len().saturating_sub(watched))
+    };
+    let all_action = Action::Replace(Route::root("later"));
+    let unwatched_action = Action::Replace(Route::new("later", json!({"pending": true})));
+    let filter_entries = [
+        crate::tabs::Entry::new(&all_label, !pending, all_action.clone()),
+        crate::tabs::Entry::new(&unwatched_label, pending, unwatched_action),
+    ];
+    crate::tabs::text_tabs(ui, "later.filter", b.x, b.y, b.w, &filter_entries, 14.);
+
+    let row_list: Vec<Row<'_>> = rows(page).collect();
+    let row_by_id: HashMap<&str, Row<'_>> = row_list
+        .iter()
+        .filter_map(|&r| {
+            let vid = r.route().map(|rt| s(&rt.params["videoId"])).unwrap_or("");
+            (!vid.is_empty()).then_some((vid, r))
+        })
+        .collect();
+    let filtered_items: Vec<&Value> = all
+        .iter()
+        .filter(|i| !pending || i["watched"] != true)
+        .collect();
+    let exact_zip = row_list.len() == filtered_items.len();
+    let owned_rows: Vec<RowData> = filtered_items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let vid = video_id(item);
+            if let Some(&r) = row_by_id.get(vid) {
+                RowData::from_row(r)
+            } else if exact_zip {
+                RowData::from_row(row_list[i])
+            } else {
+                later_row(item)
+            }
+        })
+        .collect();
+    let entries: Vec<Video<'_>> = owned_rows
+        .iter()
+        .zip(filtered_items.iter().copied())
+        .map(|(row, item)| Video {
+            row: row.as_row(),
+            item,
+        })
+        .collect();
+
+    let bar = QueueBar::new(ui, Source::Later, loading || !menu.is_empty());
+    let mut y = 56.;
+    let mut body_h = 0.;
+    crate::tabs::route_body(ui, "later.filter", |ui| {
+        if loading {
+            bar.draw_skeleton(ui, b.down(y));
+            y += bar.height() + if mobile { 16. } else { 20. };
+            body_h = y + videos(ui, b.down(y), &[], Source::Later, 8);
+            return;
+        }
+        if !all.is_empty() {
+            bar.draw(ui, b.down(y), &entries, menu);
+            y += bar.height() + if mobile { 16. } else { 20. };
+        }
+        body_h = y + if entries.is_empty() {
+            if pending {
+                empty(
+                    ui,
+                    b.down(y),
+                    "列表里的视频都看完了",
+                    "",
+                    Some(Button::new(&all_label, all_action)),
+                )
+            } else {
+                empty(
+                    ui,
+                    b.down(y),
+                    "稍后再看列表为空",
+                    "可在任意视频卡片「⋯」或播放页一键加入",
+                    None,
+                )
+            }
+        } else {
+            videos(ui, b.down(y), &entries, Source::Later, 8)
+        };
+    });
+    body_h
 }
 
 fn folder_paths<'a>(node: &'a Value, prefix: &str, out: &mut Vec<(&'a Value, String)>) {
+    if !node.is_object() {
+        return;
+    }
     let name = s(&node["name"]);
     let path = if prefix.is_empty() {
         name.into()
@@ -1843,6 +1929,24 @@ fn folder_paths<'a>(node: &'a Value, prefix: &str, out: &mut Vec<(&'a Value, Str
     for child in list(&node["children"]) {
         folder_paths(child, &path, out);
     }
+}
+
+fn folder_cards_skeleton(ui: &mut Ui<'_>, b: Strip, title: &str, count: usize) -> f32 {
+    let p = ui.p;
+    let cw = (b.w - 12.) * 0.5;
+    let ch = (cw * 9. / 16.).min(182.);
+    let pitch = ch + 84.;
+    b.line(ui, title, 44., 15., true, p.ink);
+    for index in 0..count {
+        let left = b.x + (index % 2) as f32 * (cw + 12.);
+        let top = b.y + 56. + (index / 2) as f32 * pitch;
+        ui.rect(left + 14., top - 8., cw - 28., ch, 13., p.strong);
+        ui.rect(left + 7., top - 4., cw - 14., ch, 15., p.surface);
+        ui.rect(left, top, cw, ch, 16., p.soft);
+        ui.rect(left, top + ch + 10., (cw * 0.72).max(20.), 14., 6., p.soft);
+        ui.rect(left, top + ch + 34., (cw * 0.44).max(20.), 12., 6., p.soft);
+    }
+    56. + count.div_ceil(2) as f32 * pitch
 }
 
 fn folder_cards(
@@ -1858,8 +1962,8 @@ fn folder_cards(
     let pitch = ch + 84.;
     b.line(ui, title, 44., 15., true, p.ink);
     if !matches!(create, Action::None) {
-        b.right(44.).icon(ui, "plus", 44., 19., p.ink);
-        b.right(44.).hit(ui, 44., create);
+        let plus_r = Rect::from_xywh(b.x + b.w - 44., b.y, 44., 44.);
+        crate::components::icon_button(ui, plus_r, "plus", 19., p.ink, create);
     }
     for (index, row) in folders.iter().enumerate() {
         let left = b.x + (index % 2) as f32 * (cw + 12.);
@@ -1876,7 +1980,7 @@ fn folder_cards(
                 p.muted,
             );
         } else {
-            ui.image(row.image, left, top, cw, ch, 16.);
+            ui.cover(&row.card(), left, top, cw, ch, 16.);
         }
         let label_w = if row.buttons.is_empty() { cw } else { cw - 36. };
         ui.text(row.title, left, top + ch + 8., label_w, 15., true, p.ink, 1);
@@ -1889,12 +1993,12 @@ fn folder_cards(
         ui.text(meta, left, top + ch + 32., label_w, 13., false, p.muted, 1);
         ui.hit(left, top, cw, ch + 56., row.open.clone());
         if !row.buttons.is_empty() {
-            ui.icon("more", left + cw - 22., top + ch + 12., 18., p.muted);
-            ui.hit(
-                left + cw - 38.,
-                top + ch,
-                42.,
-                44.,
+            crate::components::icon_button(
+                ui,
+                Rect::from_xywh(left + cw - 40., top + ch, 44., 44.),
+                "more",
+                18.,
+                p.muted,
                 Action::Menu(row.buttons.to_vec()),
             );
         }
@@ -1902,90 +2006,248 @@ fn folder_cards(
     56. + folders.len().div_ceil(2) as f32 * pitch
 }
 
-fn local_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
-    let folders: Vec<_> = rows(page)
-        .filter(|row| row.route().is_some_and(|r| r.name == "favorites"))
-        .collect();
-    let wide = ui.w > crate::chrome::NARROW;
-    if folders.is_empty() || (!wide && !ui.route.params["folderId"].is_null()) {
-        return local_detail(ui, b, page);
+fn find_local_folder<'a>(node: &'a Value, id: &str) -> Option<&'a Value> {
+    if !node.is_object() || id.is_empty() {
+        return None;
     }
+    if node["id"] == id {
+        return Some(node);
+    }
+    list(&node["children"])
+        .iter()
+        .find_map(|child| find_local_folder(child, id))
+}
+
+fn build_local_folders(page: &Page) -> Vec<RowData> {
     let root = &page.extra["favorites"];
+    let row_by_id: HashMap<&str, Row<'_>> = rows(page)
+        .filter_map(|row| {
+            let r = row.route()?;
+            (r.name == "favorites").then_some((s(&r.params["folderId"]), row))
+        })
+        .collect();
+    if !root.is_object() {
+        return rows(page)
+            .filter(|row| row.route().is_some_and(|r| r.name == "favorites"))
+            .map(RowData::from_row)
+            .collect();
+    }
+    let videos: HashMap<&str, &Value> = list(&page.extra["favoriteVideos"])
+        .iter()
+        .map(|v| (video_id(v), v))
+        .collect();
+    let mut flat = Vec::new();
+    folder_paths(root, "", &mut flat);
+    flat.into_iter()
+        .map(|(node, _)| {
+            let cid = s(&node["id"]);
+            if let Some(&r) = row_by_id.get(cid) {
+                return RowData::from_row(r);
+            }
+            let title = s(&node["name"]);
+            let vids = list(&node["videoIds"]);
+            let img = vids
+                .iter()
+                .find_map(|item| videos.get(s(item)).map(|v| cover(v)))
+                .unwrap_or("");
+            let buttons = if node["id"] == root["id"] {
+                vec![]
+            } else {
+                vec![
+                    Button::new(
+                        "重命名",
+                        input(
+                            "收藏夹新名称",
+                            title,
+                            Action::Run(
+                                "favorite.renameNode",
+                                json!({"nodeId": cid, "name": "$input"}),
+                            ),
+                        ),
+                    ),
+                    Button::new(
+                        "删除",
+                        Action::Confirm(
+                            format!("删除“{title}”和其中的所有收藏及子收藏夹？"),
+                            Box::new(Action::Run("favorite.deleteNode", json!({"nodeId": cid}))),
+                        ),
+                    ),
+                ]
+            };
+            RowData {
+                title: title.to_owned(),
+                meta: format!(
+                    "{} 个视频 · {} 个子收藏夹",
+                    vids.len(),
+                    list(&node["children"]).len()
+                ),
+                image: img.to_owned(),
+                open: Action::Go(Route::new("favorites", json!({"folderId": cid}))),
+                buttons,
+            }
+        })
+        .collect()
+}
+
+fn active_local_folder_id<'a>(ui: &'a Ui<'_>, page: &'a Page) -> &'a str {
+    let root = &page.extra["favorites"];
+    let param_id = s(&ui.route.params["folderId"]);
+    if !param_id.is_empty() && (!root.is_object() || find_local_folder(root, param_id).is_some()) {
+        return param_id;
+    }
+    let extra_id = s(&page.extra["folderId"]);
+    if !extra_id.is_empty() && (!root.is_object() || find_local_folder(root, extra_id).is_some()) {
+        return extra_id;
+    }
+    list(&root["children"])
+        .first()
+        .map(|n| s(&n["id"]))
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| s(&root["id"]))
+}
+
+fn local_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
+    let folders = build_local_folders(page);
+    let wide = ui.w > crate::chrome::NARROW;
+    let has_folder_param = !s(&ui.route.params["folderId"]).is_empty();
+    if !wide && has_folder_param {
+        return local_detail(ui, b, page, &folders);
+    }
+    if !wide {
+        if folders.is_empty() && ui.loading {
+            return folder_cards_skeleton(ui, b, "我的收藏夹", 4);
+        }
+        if folders.is_empty() {
+            return local_detail(ui, b, page, &folders);
+        }
+        let root = &page.extra["favorites"];
+        let add = input(
+            "收藏夹名称",
+            "",
+            Action::Run(
+                "favorite.createFolder",
+                json!({"parentId":root["id"],"name":"$input"}),
+            ),
+        );
+        let folder_rows: Vec<Row<'_>> = folders.iter().map(RowData::as_row).collect();
+        return folder_cards(ui, b, "我的收藏夹", &folder_rows, add);
+    }
+    let width = (b.w * 0.28).clamp(180., 256.);
+    let rail = b.at(0., 0., width);
+    let root = &page.extra["favorites"];
+    let root_id = if s(&root["id"]).is_empty() {
+        json!("root")
+    } else {
+        root["id"].clone()
+    };
     let add = input(
         "收藏夹名称",
         "",
         Action::Run(
             "favorite.createFolder",
-            json!({"parentId":root["id"],"name":"$input"}),
+            json!({"parentId": root_id, "name":"$input"}),
         ),
     );
-    if !wide {
-        return folder_cards(ui, b, "我的收藏夹", &folders, add);
-    }
-    let width = (b.w * 0.28).clamp(180., 256.);
-    let rail = b.at(0., 0., width);
     rail.line(ui, "我的收藏夹", 44., 15., true, ui.p.ink);
-    rail.right(44.).icon(ui, "plus", 44., 18., ui.p.ink);
-    rail.right(44.).hit(ui, 44., add);
+    crate::components::icon_button(
+        ui,
+        Rect::from_xywh(rail.x + rail.w - 44., rail.y, 44., 44.),
+        "plus",
+        18.,
+        ui.p.ink,
+        add,
+    );
     let rh = 64.;
-    let height = (folders.len() as f32 * rh).min((ui.h - 216.).max(144.));
-    ui.scroll("local-folders", rail.x, rail.y + 52., width, height, |ui| {
-        for (i, row) in folders.iter().enumerate() {
-            let route = row.route().unwrap();
-            let y = i as f32 * rh;
-            let selected = route.params["folderId"] == page.extra["folderId"];
-            if selected {
-                ui.rect(0., y, width, rh - 4., 16., ui.p.surface);
-            }
-            if row.image.is_empty() {
-                ui.icon("favorites", 20., y + 18., 22., ui.p.muted);
-            } else {
-                ui.image(row.image, 10., y + 10., 40., 40., 10.);
-            }
-            ui.text(
-                row.title,
-                60.,
-                y + 6.,
-                width - 68.,
-                14.,
-                selected,
-                ui.p.ink,
-                1,
+    let active_id = active_local_folder_id(ui, page).to_owned();
+    let rail_h = if folders.is_empty() && ui.loading {
+        for i in 0..4 {
+            let ry = rail.y + 52. + i as f32 * rh;
+            ui.rect(rail.x + 10., ry + 10., 40., 40., 10., ui.p.soft);
+            ui.rect(
+                rail.x + 60.,
+                ry + 12.,
+                (width - 76.).max(20.) * 0.72,
+                13.,
+                6.,
+                ui.p.soft,
             );
-            ui.text(
-                row.meta.split('·').next().unwrap_or(""),
-                60.,
-                y + 30.,
-                width - 68.,
-                12.,
-                false,
-                ui.p.muted,
-                1,
+            ui.rect(
+                rail.x + 60.,
+                ry + 34.,
+                (width - 76.).max(20.) * 0.45,
+                11.,
+                6.,
+                ui.p.soft,
             );
-            ui.hit(0., y, width, rh - 4., Action::Replace(route.clone()));
         }
-        folders.len() as f32 * rh
-    });
-    (height + 52.).max(local_detail(
+        52. + 4. * rh
+    } else if folders.is_empty() {
+        52.
+    } else {
+        let height = (folders.len() as f32 * rh).min((ui.h - 216.).max(144.));
+        ui.scroll("local-folders", rail.x, rail.y + 52., width, height, |ui| {
+            for (i, row_data) in folders.iter().enumerate() {
+                let row = row_data.as_row();
+                let Some(route) = row.route() else { continue };
+                let y = i as f32 * rh;
+                let selected = s(&route.params["folderId"]) == active_id;
+                if selected {
+                    ui.rect(0., y, width, rh - 4., 16., ui.p.surface);
+                }
+                if row.image.is_empty() {
+                    ui.icon("favorites", 20., y + 18., 22., ui.p.muted);
+                } else {
+                    ui.image(row.image, 10., y + 10., 40., 40., 10.);
+                }
+                ui.text(
+                    row.title,
+                    60.,
+                    y + 6.,
+                    width - 68.,
+                    14.,
+                    selected,
+                    ui.p.ink,
+                    1,
+                );
+                ui.text(
+                    row.meta.split('·').next().unwrap_or(""),
+                    60.,
+                    y + 30.,
+                    width - 68.,
+                    12.,
+                    false,
+                    ui.p.muted,
+                    1,
+                );
+                ui.hit(0., y, width, rh - 4., Action::Replace(route.clone()));
+            }
+            folders.len() as f32 * rh
+        });
+        height + 52.
+    };
+    rail_h.max(local_detail(
         ui,
         b.at(width + 24., 0., b.w - width - 24.),
         page,
+        &folders,
     ))
 }
 
-fn local_detail(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
+fn local_detail(ui: &mut Ui<'_>, b: Strip, page: &Page, folder_list: &[RowData]) -> f32 {
     let data = &page.extra;
     let mobile = ui.w <= 600.;
     let tiny = ui.w <= 360.;
     let gap = if mobile { 16. } else { 20. };
     let control = control(ui);
-    let folder_id = s(&data["folderId"]);
+    let folder_id = active_local_folder_id(ui, page).to_owned();
+    let folder_id = folder_id.as_str();
     let mut paths = Vec::new();
     folder_paths(&data["favorites"], "", &mut paths);
-    let folders: HashMap<_, _> = rows(page)
+    let folders: HashMap<_, _> = folder_list
+        .iter()
         .filter_map(|row| {
-            let r = row.route()?;
-            (r.name == "favorites").then_some((s(&r.params["folderId"]), row))
+            let r = row.as_row().route()?;
+            (r.name == "favorites").then_some((s(&r.params["folderId"]), row.as_row()))
         })
         .collect();
     let select_folder = |id: &str| {
@@ -2012,6 +2274,18 @@ fn local_detail(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
             |(node, p)| (*node, p.as_str()),
         );
     let controls = group(page, "新建收藏夹");
+    let create_action = button(controls, "新建收藏夹")
+        .map(|b| b.action.clone())
+        .unwrap_or_else(|| {
+            input(
+                "收藏夹名称",
+                "",
+                Action::Run(
+                    "favorite.createFolder",
+                    json!({"parentId": if folder_id.is_empty() { "root" } else { folder_id }, "name": "$input"}),
+                ),
+            )
+        });
     let mut menu = folders
         .get(folder_id)
         .map_or_else(Vec::new, |r| r.buttons.to_vec());
@@ -2038,11 +2312,60 @@ fn local_detail(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
         .iter()
         .map(|item| (video_id(item), item))
         .collect();
-    let entries: Vec<_> = rows(page)
+    let row_by_vid: HashMap<&str, Row<'_>> = rows(page)
         .filter_map(|row| {
             let r = row.route()?;
-            let item = lookup.get(s(&r.params["videoId"]))?;
-            (r.name == "detail").then_some(Video { row, item })
+            (r.name == "detail").then_some((s(&r.params["videoId"]), row))
+        })
+        .collect();
+    let owned_entries: Vec<(RowData, &Value)> = if selected.is_object() {
+        list(&selected["videoIds"])
+            .iter()
+            .filter_map(|vid_val| {
+                let vid = s(vid_val);
+                let item = *lookup.get(vid)?;
+                let row_data = if let Some(&r) = row_by_vid.get(vid) {
+                    RowData::from_row(r)
+                } else {
+                    let title = s(&item["title"]);
+                    RowData {
+                        title: if title.is_empty() {
+                            vid.to_owned()
+                        } else {
+                            title.to_owned()
+                        },
+                        meta: String::new(),
+                        image: cover(item).to_owned(),
+                        open: Action::Go(Route::new("detail", json!({"videoId": vid}))),
+                        buttons: vec![Button::new(
+                            "移除",
+                            Action::Confirm(
+                                "从当前收藏夹移除这个视频？".into(),
+                                Box::new(Action::Run(
+                                    "favorite.removeVideo",
+                                    json!({"folderId": folder_id, "videoId": vid}),
+                                )),
+                            ),
+                        )],
+                    }
+                };
+                Some((row_data, item))
+            })
+            .collect()
+    } else {
+        rows(page)
+            .filter_map(|row| {
+                let r = row.route()?;
+                let item = *lookup.get(s(&r.params["videoId"]))?;
+                (r.name == "detail").then_some((RowData::from_row(row), item))
+            })
+            .collect()
+    };
+    let entries: Vec<_> = owned_entries
+        .iter()
+        .map(|(row, item)| Video {
+            row: row.as_row(),
+            item,
         })
         .collect();
     // Child chips and folder selector have different scopes.
@@ -2050,7 +2373,8 @@ fn local_detail(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
         .iter()
         .map(|node| Button::new(s(&node["name"]), select_folder(s(&node["id"]))))
         .collect();
-    let has = !entries.is_empty();
+    let loading = ui.loading && entries.is_empty() && !selected.is_object();
+    let has = !entries.is_empty() || loading;
     let px = dp(if tiny {
         11.4
     } else if mobile {
@@ -2062,7 +2386,11 @@ fn local_detail(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
     let toolbar = b.inset(px, py);
     let bar = QueueBar::new(ui, Source::Local, true);
     let actions_w = if has { bar.width() } else { control };
-    let folder_w = width(ui, path, 13., Weight::MEDIUM) + SELECT_EXTRA;
+    let folder_w = if loading {
+        132.
+    } else {
+        width(ui, path, 13., Weight::MEDIUM) + SELECT_EXTRA
+    };
     // The shared .icon-button rule fixes the plus button at 40px wide.
     let plus = 40.;
     let wrap = has && (mobile || folder_w + plus + dp(6.4) + 16. + actions_w > toolbar.w);
@@ -2084,11 +2412,53 @@ fn local_detail(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
     let sw = if mobile { max_w } else { folder_w.min(max_w) };
     let h = 2. * py + control + if wrap { split + bar.height() } else { 0. };
     panel(ui, b, h, 16.);
+    if loading {
+        toolbar
+            .at(0., 0., sw.max(40.))
+            .fill(ui, control, control * 0.5, ui.p.soft);
+        let tools = if wrap {
+            toolbar.down(control + split)
+        } else {
+            toolbar.right(actions_w)
+        };
+        bar.draw_skeleton(ui, tools);
+        let mut y = h + gap;
+        // Preserve search & sort bar space during initial loading.
+        let ih = if mobile { dp(44.4) } else { 38. };
+        let sort_w = 112.;
+        let s_wrap = b.w < 224. + dp(10.4) + sort_w;
+        let sh = if s_wrap {
+            ih + dp(10.4) + control
+        } else {
+            ih.max(control)
+        };
+        let fw = (if s_wrap { b.w } else { b.w - sort_w - dp(10.4) }).min(if mobile {
+            b.w
+        } else {
+            384.
+        });
+        let fy = if s_wrap { y } else { y + dp((sh - ih) * 0.5) };
+        b.at(0., fy, fw).fill(ui, ih, ih * 0.5, ui.p.soft);
+        let target = if s_wrap {
+            b.at(0., y + ih + dp(10.4), sort_w)
+        } else {
+            b.right(sort_w).down(y + dp((sh - control) * 0.5))
+        };
+        target.fill(ui, control, control * 0.5, ui.p.soft);
+        y += sh + gap;
+        return y + videos(ui, b.down(y), &[], Source::Local, 6);
+    }
     select(ui, toolbar.at(0., 0., sw), control, path, choices);
     let add = toolbar.at(sw + dp(6.4), 0., plus);
-    add.icon(ui, "plus", control, dp(17.6), ui.p.ink);
-    add.hit(ui, control, action(controls, "新建收藏夹"));
-    if has {
+    crate::components::icon_button(
+        ui,
+        Rect::from_xywh(add.x, add.y, plus, control),
+        "plus",
+        dp(17.6),
+        ui.p.ink,
+        create_action,
+    );
+    if !entries.is_empty() {
         let tools = if wrap {
             toolbar.down(control + split)
         } else {
@@ -2097,8 +2467,14 @@ fn local_detail(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
         bar.draw(ui, tools, &entries, menu);
     } else {
         let more = toolbar.right(control);
-        more.icon(ui, "more", control, dp(17.6), ui.p.ink);
-        more.hit(ui, control, Action::Menu(menu));
+        crate::components::icon_button(
+            ui,
+            Rect::from_xywh(more.x, more.y, control, control),
+            "more",
+            dp(17.6),
+            ui.p.ink,
+            Action::Menu(menu),
+        );
     }
     let mut y = h + gap;
     let query = s(&ui.route.params["localQuery"]).to_string();
@@ -2331,10 +2707,12 @@ fn picker(ui: &mut Ui<'_>, b: Strip, page: &Page, cloud: bool) -> f32 {
         "收藏到"
     };
     let entries: Vec<_> = rows(page).collect();
+    let loading = entries.is_empty() && ui.loading;
     let hint = s(&ui.route.params["sourceTitle"]).to_owned();
     let extra = if hint.is_empty() { 0. } else { 29.12 };
     let step = if organize { 44. } else { 47.2 };
-    let h = 42. + extra + entries.len().max(1) as f32 * step + if organize { 14. } else { 72. };
+    let row_count = if loading { 4 } else { entries.len().max(1) };
+    let h = 42. + extra + row_count as f32 * step + if organize { 14. } else { 72. };
     panel(ui, b, h, 16.);
     let body = b.inset(16., 8.);
     body.line(ui, title, 28., 16., true, ui.p.ink);
@@ -2345,6 +2723,22 @@ fn picker(ui: &mut Ui<'_>, b: Strip, page: &Page, cloud: bool) -> f32 {
     if !hint.is_empty() {
         at.line(ui, &hint, 18.72, 12.48, false, ui.p.muted);
         at.y += extra;
+    }
+    if loading {
+        for i in 0..4 {
+            if organize {
+                at.at(12., 14., 16.).fill(ui, 16., 4., ui.p.soft);
+                at.down(43.).fill(ui, 1., 0., ui.p.line);
+            } else {
+                at.at(10.4, 13., 18.).fill(ui, 18., 5., ui.p.soft);
+            }
+            let bar_w = (at.w - 64.).max(40.) * [0.58, 0.72, 0.46, 0.64][i];
+            at.at(38., 15., bar_w).fill(ui, 14., 6., ui.p.soft);
+            if cloud {
+                at.at(at.w - 52., 16., 40.).fill(ui, 12., 6., ui.p.soft);
+            }
+            at.y += step;
+        }
     }
     for row in entries.iter() {
         let count = row.meta.rsplit(SEP).next().unwrap_or_default();
@@ -2393,7 +2787,7 @@ fn picker(ui: &mut Ui<'_>, b: Strip, page: &Page, cloud: bool) -> f32 {
         }
         at.y += step;
     }
-    if entries.is_empty() && page.extra["pickerError"] == true {
+    if !loading && entries.is_empty() && page.extra["pickerError"] == true {
         at.line(ui, "云端收藏夹加载失败", 44., 13., false, ui.p.muted);
         let retry = if ui.pending {
             Action::None
@@ -2402,7 +2796,7 @@ fn picker(ui: &mut Ui<'_>, b: Strip, page: &Page, cloud: bool) -> f32 {
         };
         pill(ui, at.right(64.), 44., "重试", false, retry);
         at.y += step;
-    } else if entries.is_empty() {
+    } else if !loading && entries.is_empty() {
         at.label(
             ui,
             if organize {
@@ -2437,6 +2831,103 @@ fn picker(ui: &mut Ui<'_>, b: Strip, page: &Page, cloud: bool) -> f32 {
     h
 }
 
+fn synthesize_cloud_folder_row(folder: &Value) -> RowData {
+    let id = n(&folder["id"]);
+    let title = s(&folder["title"]);
+    let collected = folder["ownership"] == "collected";
+    let scope = if collected {
+        "已订阅"
+    } else if folder["isPrivate"] == true {
+        "私密"
+    } else {
+        "公开"
+    };
+    let buttons = if collected {
+        vec![Button::new(
+            "取消订阅",
+            Action::Confirm(
+                format!("取消订阅“{title}”？"),
+                Box::new(Action::Run(
+                    "cloudFavorites.unsubscribe",
+                    json!({"folderId": id}),
+                )),
+            ),
+        )]
+    } else {
+        let default = folder["isDefault"] == true;
+        let private = folder["isPrivate"] == true;
+        let edit = |field: &str, value: Value| {
+            let mut payload = json!({
+                "folderId": id,
+                "title": title,
+                "intro": s(&folder["intro"]),
+                "isPrivate": private,
+                "isDefault": default,
+                "ownership": "created",
+            });
+            payload[field] = value;
+            payload
+        };
+        let mut btns = Vec::new();
+        if !default {
+            btns.push(Button::new(
+                "重命名",
+                input(
+                    "收藏夹新名称",
+                    title,
+                    Action::Run("cloudFavorites.edit", edit("title", json!("$input"))),
+                ),
+            ));
+        }
+        btns.push(Button::new(
+            "编辑简介",
+            input(
+                "收藏夹简介",
+                s(&folder["intro"]),
+                Action::Run("cloudFavorites.edit", edit("intro", json!("$input"))),
+            ),
+        ));
+        let visibility = if private { "公开" } else { "私密" };
+        btns.push(Button::new(
+            format!("设为{visibility}"),
+            Action::Confirm(
+                format!("将“{title}”设为{visibility}收藏夹？"),
+                Box::new(Action::Run(
+                    "cloudFavorites.edit",
+                    edit("isPrivate", json!(!private)),
+                )),
+            ),
+        ));
+        if !default {
+            btns.push(Button::new(
+                "删除",
+                Action::Confirm(
+                    format!("删除 B 站收藏夹“{title}”和其中的所有收藏？"),
+                    Box::new(Action::Run(
+                        "cloudFavorites.delete",
+                        json!({"folderId": id, "isDefault": false, "ownership": "created"}),
+                    )),
+                ),
+            ));
+        }
+        btns
+    };
+    RowData {
+        title: title.to_owned(),
+        meta: join(&[
+            scope,
+            s(&folder["ownerName"]),
+            &format!("{} 个视频", n(&folder["mediaCount"])),
+        ]),
+        image: cover(folder).to_owned(),
+        open: Action::Go(Route::new(
+            "favorites",
+            json!({"tab": "cloud", "folderId": id, "readOnly": collected, "subscribed": collected}),
+        )),
+        buttons,
+    }
+}
+
 fn cloud_rail(
     ui: &mut Ui<'_>,
     b: Strip,
@@ -2446,22 +2937,34 @@ fn cloud_rail(
 ) -> f32 {
     let pad = dp(14.6);
     let inner = b.inset(pad, pad);
+    let ctl = if ui.w <= 600. { 40. } else { 32. };
+    let row_h = 19.5 + dp(2.88) + dp(17.28) + 2. * dp(8.2);
+    let header_h = ctl + 4. + 8.;
     if ui.loading && folders.is_empty() {
-        let h = pad * 2. + 4. * 56. + 3. * 8.;
+        let h = 2. * pad + header_h + 4. * row_h + 3. * 4.;
         panel(ui, b, h, 16.);
+        let head = inner.inset(4., 0.);
+        head.at(0., (ctl - 14.) * 0.5, 96.)
+            .fill(ui, 14., 6., ui.p.soft);
+        let list_box = inner.down(header_h);
         for i in 0..4 {
-            inner.down(i as f32 * 64.).fill(ui, 56., 6., ui.p.soft);
+            let at = list_box.down(i as f32 * (row_h + 4.));
+            at.at(dp(9.8), dp((row_h - 31.5) * 0.5), 56.)
+                .fill(ui, 31.5, 7., ui.p.soft);
+            let dw = (at.w - 2. * dp(9.8) - 56. - dp(10.4)).max(20.);
+            let details = at.at(dp(9.8) + 56. + dp(10.4), dp(8.2), dw);
+            details.at(0., 3., dw * 0.72).fill(ui, 13., 6., ui.p.soft);
+            details
+                .at(0., dp(24.38), dw * 0.45)
+                .fill(ui, 11., 6., ui.p.soft);
         }
         return h;
     }
-    let ctl = if ui.w <= 600. { 40. } else { 32. };
     let created = folders
         .iter()
         .filter(|(f, _)| f["ownership"] != "collected")
         .count();
     let subscribed = folders.len() - created;
-    let row_h = 19.5 + dp(2.88) + dp(17.28) + 2. * dp(8.2);
-    let header_h = ctl + 4. + 8.;
     let items_height = |count: usize| count as f32 * row_h + count.saturating_sub(1) as f32 * 4.;
     let sub_header = if subscribed > 0 {
         8. + 8. + 1. + 12. + 18. + 4. + 8.
@@ -2470,7 +2973,7 @@ fn cloud_rail(
     };
     let list_h = items_height(created) + sub_header + items_height(subscribed);
     let header = 2. * pad + header_h;
-    let height = if ui.w <= 899. {
+    let height = if ui.w <= crate::chrome::NARROW {
         list_h
     } else {
         list_h.min((ui.h - 60. - 84. - header).max(row_h))
@@ -2550,7 +3053,9 @@ fn cloud_rail(
                         .icon(ui, "lock", 17.28, 12.48, ui.p.muted);
                 }
                 let open = match row.open {
-                    Action::Go(route) if ui.w > 899. => Action::Replace(route.clone()),
+                    Action::Go(route) if ui.w > crate::chrome::NARROW => {
+                        Action::Replace(route.clone())
+                    }
                     other => other.clone(),
                 };
                 at.hit(ui, row_h, open);
@@ -2595,7 +3100,7 @@ fn cloud_detail(
     let mobile = ui.w <= 600.;
     let folder = selected.map_or(&Value::Null, |(f, _)| f);
     let mut y = 0.;
-    if ui.w <= 899. && !list(&data["folders"]).is_empty() {
+    if ui.w <= crate::chrome::NARROW && !list(&data["folders"]).is_empty() {
         let back = b.at(0., 0., 120.);
         icon_label(
             ui,
@@ -2620,7 +3125,59 @@ fn cloud_detail(
             Some(Button::new("重试", Action::Refresh)),
         );
     }
+    let bar = QueueBar::new(ui, Source::Cloud, true);
+    let py = dp(if mobile { 13.8 } else { 15.4 });
+    let pad_x = dp(if mobile { 15.4 } else { 18.6 });
     if ui.loading && selected.is_none() && entries.is_empty() {
+        let body = b.inset(pad_x, y + py);
+        let wrap = body.w < 192. + 16. + bar.width();
+        let text_h = 24. + dp(3.2) + 18.;
+        let h = py * 2.
+            + if wrap {
+                text_h + dp(13.6) + bar.height()
+            } else {
+                text_h.max(bar.height())
+            };
+        panel(ui, b.down(y), h, 16.);
+        let text_w = if wrap {
+            body.w
+        } else {
+            (body.w - bar.width() - 16.).max(40.)
+        };
+        let copy = body.at(
+            0.,
+            if wrap {
+                0.
+            } else {
+                (h - py * 2. - text_h) * 0.5
+            },
+            text_w,
+        );
+        copy.at(0., 3., (text_w * 0.55).min(180.))
+            .fill(ui, 18., 6., ui.p.soft);
+        copy.at(0., dp(29.2), (text_w * 0.35).min(110.))
+            .fill(ui, 13., 6., ui.p.soft);
+        let tools = if wrap {
+            body.at(0., text_h + dp(13.6), body.w.min(bar.width()))
+        } else {
+            body.right(bar.width())
+                .down(dp((text_h - bar.height()) * 0.5))
+        };
+        bar.draw_skeleton(ui, tools);
+        y += h + dp(18.4);
+        // Reserve sort/search toolbar height matching loaded layout.
+        let sort_h = if mobile { 42.4 + 8.8 + 40. } else { 38. };
+        if mobile {
+            b.down(y).fill(ui, 42.4, 21.2, ui.p.soft);
+            b.at(0., y + 42.4 + 8.8, b.w.min(240.))
+                .fill(ui, 40., 20., ui.p.soft);
+        } else {
+            b.at(0., y, b.w.min(236.)).fill(ui, 36., 18., ui.p.soft);
+            if b.w >= 544. {
+                b.right(288.).down(y).fill(ui, 38., 19., ui.p.soft);
+            }
+        }
+        y += sort_h + dp(18.4);
         return y + videos(ui, b.down(y), &[], Source::Cloud, 6);
     }
     let title = if s(&folder["title"]).is_empty() {
@@ -2671,9 +3228,7 @@ fn cloud_detail(
             menu.push(btn.clone());
         }
     }
-    let bar = QueueBar::new(ui, Source::Cloud, true);
-    let py = dp(if mobile { 13.8 } else { 15.4 });
-    let body = b.inset(dp(if mobile { 15.4 } else { 18.6 }), y + py);
+    let body = b.inset(pad_x, y + py);
     let wrap = body.w < 192. + 16. + bar.width();
     let text_w = if wrap {
         body.w
@@ -2734,24 +3289,59 @@ fn cloud_detail(
         body.right(bar.width())
             .down(dp((text_h - bar.height()) * 0.5))
     };
-    bar.draw(ui, tools, entries, menu);
+    if ui.loading && entries.is_empty() {
+        bar.draw_skeleton(ui, tools);
+    } else {
+        bar.draw(ui, tools, entries, menu);
+    }
     y += h + dp(18.4);
     let keyword = s(&ui.route.params["keyword"]).to_owned();
     let search = count >= 12 || !keyword.is_empty();
     let reset = filters
         .iter()
         .find(|i| i.label.starts_with("清除"))
-        .map_or(Action::None, |i| i.action.clone());
-    if !filters.is_empty() && (count > 0 || !keyword.is_empty()) {
-        let order: Vec<_> = filters
+        .map_or_else(
+            || {
+                let mut next = ui.route.params.clone();
+                next["page"] = json!(1);
+                next["keyword"] = Value::Null;
+                Action::Replace(Route::new("favorites", next))
+            },
+            |i| i.action.clone(),
+        );
+    let search_action = button(filters, "搜索")
+        .map(|b| b.action.clone())
+        .unwrap_or_else(|| {
+            let mut next = ui.route.params.clone();
+            next["page"] = json!(1);
+            next["keyword"] = json!("$input");
+            input(
+                "搜索收藏夹",
+                &keyword,
+                Action::Replace(Route::new("favorites", next)),
+            )
+        });
+    let current_order = ui.route.params["order"].as_str().unwrap_or("mtime");
+    if count > 0 || !keyword.is_empty() {
+        let order_opts = [
+            ("mtime", "最近收藏"),
+            ("view", "最多播放"),
+            ("pubtime", "最新投稿"),
+        ];
+        let order_entries: Vec<_> = order_opts
             .iter()
-            .take(3)
-            .map(|i| {
-                let mut i = i.clone();
-                if i.label == "最新发布" {
-                    i.label = "最新投稿".into();
-                }
-                i
+            .enumerate()
+            .map(|(idx, &(value, label))| {
+                let act = filters.get(idx).map_or_else(
+                    || {
+                        let mut next = ui.route.params.clone();
+                        next["page"] = json!(1);
+                        next["order"] = json!(value);
+                        Action::Replace(Route::new("favorites", next))
+                    },
+                    |btn| btn.action.clone(),
+                );
+                crate::tabs::Entry::new(label, current_order == value, act)
             })
             .collect();
         if search && mobile {
@@ -2761,20 +3351,36 @@ fn cloud_detail(
                 42.4,
                 &keyword,
                 "搜收藏夹…",
-                action(filters, "搜索"),
+                search_action.clone(),
                 reset.clone(),
             );
             y += 42.4 + 8.8;
         }
-        let offset = if search && !touch_controls(ui) && b.w >= 544. {
-            dp((38. - 32. - 2. * dp(2.4)) * 0.5)
+        let strip_h = if touch_controls(ui) { 40. } else { 36. };
+        let strip_natural: f32 = order_entries
+            .iter()
+            .map(|e| (ui.measure(e.label, 13., e.active) + 28.).max(44.))
+            .sum::<f32>()
+            + 6. * order_entries.len().saturating_sub(1) as f32;
+        let wrap_search = search && !mobile && b.w < strip_natural + 16. + 288.;
+        let strip_w = if search && !mobile && !wrap_search {
+            (b.w - 288. - 16.).max(120.)
         } else {
-            0.
+            b.w
         };
-        let (width, th) = tabs(ui, b.down(y + offset), Tabs::Order, &order);
+        let th = crate::tabs::pill_strip(
+            ui,
+            "cloud.order",
+            "library.sort",
+            b.x,
+            b.y + y,
+            strip_w,
+            strip_h,
+            &order_entries,
+            13.,
+        );
         if search && !mobile {
-            let wrap = b.w < width + 16. + 288.;
-            let field_box = if wrap {
+            let field_box = if wrap_search {
                 b.at(0., y + th + 10.4, b.w.min(288.))
             } else {
                 b.right(288.).down(y + (th - 38.).max(0.) * 0.5)
@@ -2785,45 +3391,57 @@ fn cloud_detail(
                 38.,
                 &keyword,
                 "搜收藏夹…",
-                action(filters, "搜索"),
+                search_action,
                 reset.clone(),
             );
-            y += if wrap { th + 10.4 + 38. } else { th.max(38.) };
+            y += if wrap_search {
+                th + 10.4 + 38.
+            } else {
+                th.max(38.)
+            };
         } else {
             y += th;
         }
         y += dp(18.4);
     }
-    if entries.is_empty() && !ui.loading {
-        return y + if keyword.is_empty() {
-            empty(ui, b.down(y), "这个收藏夹还是空的", "", None)
-        } else {
-            empty(
+    let mut body_h = 0.;
+    crate::tabs::route_body(ui, "cloud.order", |ui| {
+        if entries.is_empty() && !ui.loading {
+            body_h = if keyword.is_empty() {
+                empty(ui, b.down(y), "这个收藏夹还是空的", "", None)
+            } else {
+                empty(
+                    ui,
+                    b.down(y),
+                    &format!("未找到包含「{keyword}」的收藏视频"),
+                    "",
+                    Some(Button::new("清除搜索", reset)),
+                )
+            };
+            return;
+        }
+        let mut h = videos(ui, b.down(y), entries, Source::Cloud, 6);
+        if !entries.is_empty() {
+            h += dp(18.4);
+            h += footer(
                 ui,
-                b.down(y),
-                &format!("未找到包含「{keyword}」的收藏视频"),
-                "",
-                Some(Button::new("清除搜索", reset)),
-            )
-        };
-    }
-    y += videos(ui, b.down(y), entries, Source::Cloud, 6);
-    if !entries.is_empty() {
-        y += dp(18.4);
-        y += footer(
-            ui,
-            b.down(y),
-            page,
-            &format!("已加载全部 {} 个条目", entries.len()),
-            16.,
-            8.,
-        );
-    }
-    y
+                b.down(y + h),
+                page,
+                &format!("已加载全部 {} 个条目", entries.len()),
+                16.,
+                8.,
+            );
+        }
+        body_h = h;
+    });
+    y + body_h
 }
 
 fn cloud_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
-    if is_gate(page) {
+    let public = ui.route.params["readOnly"] == true
+        && ui.route.params["subscribed"] != true
+        && n(&ui.route.params["folderId"]) > 0;
+    if is_gate(ui, page, !public) {
         return gate(
             ui,
             b,
@@ -2836,49 +3454,73 @@ fn cloud_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
         );
     }
     let folders = list(&page.extra["folders"]);
-    let folder_rows: Vec<_> = folders
-        .iter()
-        .zip(rows(page).filter(|r| r.route().is_some_and(|t| t.name == "favorites")))
+    let folder_row_by_id: HashMap<u64, Row<'_>> = rows(page)
+        .filter_map(|r| {
+            let rt = r.route()?;
+            (rt.name == "favorites").then_some((n(&rt.params["folderId"]), r))
+        })
         .collect();
-    let selected = if page.extra["folderId"].is_null() {
-        n(&ui.route.params["folderId"])
-    } else {
+    let owned_folder_rows: Vec<(&Value, RowData)> = folders
+        .iter()
+        .map(|f| {
+            let id = n(&f["id"]);
+            let rd = folder_row_by_id
+                .get(&id)
+                .map(|&r| RowData::from_row(r))
+                .unwrap_or_else(|| synthesize_cloud_folder_row(f));
+            (f, rd)
+        })
+        .collect();
+    let folder_rows: Vec<(&Value, Row<'_>)> = owned_folder_rows
+        .iter()
+        .map(|(f, rd)| (*f, rd.as_row()))
+        .collect();
+    let param_fid = n(&ui.route.params["folderId"]);
+    let selected = if param_fid > 0 {
+        param_fid
+    } else if !page.extra["folderId"].is_null() {
         n(&page.extra["folderId"])
+    } else {
+        folders.first().map_or(0, |f| n(&f["id"]))
     };
     let current = folder_rows
         .iter()
         .find(|(f, _)| n(&f["id"]) == selected)
         .copied();
-    let public = ui.route.params["readOnly"] == true && ui.route.params["subscribed"] != true;
     let mobile = ui.w <= crate::chrome::NARROW;
-    if !public && mobile && n(&ui.route.params["folderId"]) == 0 && !folder_rows.is_empty() {
-        let mut height = 0.;
-        for subscribed in [false, true] {
-            let group: Vec<_> = folder_rows
-                .iter()
-                .filter(|(f, _)| (f["ownership"] == "collected") == subscribed)
-                .map(|(_, r)| *r)
-                .collect();
-            if subscribed && group.is_empty() {
-                continue;
-            }
-            height += folder_cards(
-                ui,
-                b.down(height),
-                if subscribed {
-                    "我订阅的"
-                } else {
-                    "我创建的"
-                },
-                &group,
-                if subscribed {
-                    Action::None
-                } else {
-                    create_cloud(page)
-                },
-            );
+    if !public && mobile && param_fid == 0 {
+        if ui.loading && folder_rows.is_empty() {
+            return folder_cards_skeleton(ui, b, "我创建的", 4);
         }
-        return height;
+        if !folder_rows.is_empty() {
+            let mut height = 0.;
+            for subscribed in [false, true] {
+                let group: Vec<_> = folder_rows
+                    .iter()
+                    .filter(|(f, _)| (f["ownership"] == "collected") == subscribed)
+                    .map(|(_, r)| *r)
+                    .collect();
+                if subscribed && group.is_empty() {
+                    continue;
+                }
+                height += folder_cards(
+                    ui,
+                    b.down(height),
+                    if subscribed {
+                        "我订阅的"
+                    } else {
+                        "我创建的"
+                    },
+                    &group,
+                    if subscribed {
+                        Action::None
+                    } else {
+                        create_cloud(page)
+                    },
+                );
+            }
+            return height;
+        }
     }
     if !public && !ui.loading && folder_rows.is_empty() && selected == 0 {
         return empty(
@@ -2891,12 +3533,8 @@ fn cloud_favorites(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
     }
     let mut rail = 0.;
     let mut main = b;
-    if !public && (!mobile || n(&ui.route.params["folderId"]) == 0) {
-        let width = if mobile { b.w } else { 264. };
-        rail = cloud_rail(ui, b.at(0., 0., width), page, &folder_rows, selected);
-        if mobile {
-            return rail;
-        }
+    if !public && !mobile {
+        rail = cloud_rail(ui, b.at(0., 0., 264.), page, &folder_rows, selected);
         main = b.at(288., 0., b.w - 288.);
     }
     let entries: Vec<_> = rows(page)
@@ -2916,11 +3554,33 @@ fn history_tools(
     keyword: &str,
 ) -> (f32, Action) {
     let controls = group(page, "搜索历史");
-    let search = action(controls, "搜索历史");
+    let default_search = {
+        let mut next = json!({
+            "tab": ui.route.params["tab"],
+            "business": ui.route.params["business"],
+            "keyword": "$input",
+        });
+        if !cloud {
+            next["query"] = Value::Null;
+        }
+        input(
+            "输入标题或 UP 主名称",
+            keyword,
+            Action::Replace(Route::new("history", next)),
+        )
+    };
+    let search = button(controls, "搜索历史").map_or(default_search, |btn| btn.action.clone());
+    let default_clear = Action::Replace(Route::new(
+        "history",
+        json!({
+            "tab": ui.route.params["tab"],
+            "business": ui.route.params["business"],
+        }),
+    ));
     let clear = controls
         .iter()
         .find(|btn| btn.label.starts_with("清除"))
-        .map_or(Action::None, |btn| btn.action.clone());
+        .map_or(default_clear, |btn| btn.action.clone());
     let mobile = ui.w <= 600.;
     if !cloud {
         let show = total >= 10 || !keyword.is_empty();
@@ -2958,7 +3618,16 @@ fn history_tools(
             },
         );
         if total > 0 {
-            erase.hit(ui, ctl, action(controls, "清空本地记录"));
+            let clear_local = button(controls, "清空本地记录").map_or_else(
+                || {
+                    Action::Confirm(
+                        "清空这台设备上的全部观看记录？".into(),
+                        Box::new(Action::Run("history.clear", json!({}))),
+                    )
+                },
+                |btn| btn.action.clone(),
+            );
+            erase.hit(ui, ctl, clear_local);
         }
         if show {
             let gap = if mobile { 8.8 } else { 10.4 };
@@ -2984,34 +3653,48 @@ fn history_tools(
         );
     }
     let gap = if mobile { 16. } else { 20. };
-    let stacked = ui.w <= 750.;
-    let mut filters = group(page, "全部").to_vec();
-    if filters.is_empty() {
-        filters = [
-            ("all", "全部"),
-            ("archive", "视频"),
-            ("pgc", "番剧"),
-            ("live", "直播"),
-        ]
+    let stacked = ui.w <= crate::chrome::NARROW;
+    let current_biz = ui.route.params["business"].as_str().unwrap_or("all");
+    let raw_filters = group(page, "全部");
+    let biz_defs = [
+        ("all", "全部"),
+        ("archive", "视频"),
+        ("pgc", "番剧"),
+        ("live", "直播"),
+    ];
+    let biz_entries: Vec<_> = biz_defs
         .iter()
-        .map(|&(value, text)| {
-            Button::new(
-                text,
-                Action::Replace(Route::new(
-                    "history",
-                    json!({"tab":"cloud","business":value}),
-                )),
-            )
-            .active(ui.route.params["business"].as_str().unwrap_or("all") == value)
+        .enumerate()
+        .map(|(idx, &(value, label))| {
+            let act = raw_filters.get(idx).map_or_else(
+                || {
+                    Action::Replace(Route::new(
+                        "history",
+                        json!({"tab": "cloud", "business": value, "keyword": keyword}),
+                    ))
+                },
+                |btn| btn.action.clone(),
+            );
+            crate::tabs::Entry::new(label, current_biz == value, act)
         })
         .collect();
-    }
-    if let Some(tab) = filters.iter_mut().find(|t| t.label == "番剧影视") {
-        tab.label = "番剧".into();
-    }
     let fw = if stacked { b.w } else { 256. };
-    let filter_box = b.at(0., 2., b.w - if stacked { 48. } else { 64. + fw });
-    tabs(ui, filter_box, Tabs::Business, &filters);
+    let filter_box = b.at(
+        0.,
+        2.,
+        (b.w - if stacked { 48. } else { 64. + fw }).max(100.),
+    );
+    crate::tabs::pill_strip(
+        ui,
+        "history.business",
+        "history.filter",
+        filter_box.x,
+        filter_box.y,
+        filter_box.w,
+        36.,
+        &biz_entries,
+        13.,
+    );
     let menu = controls
         .iter()
         .filter(|b| b.label != "搜索历史" && !b.label.starts_with("清除"))
@@ -3025,8 +3708,8 @@ fn history_tools(
         .collect::<Vec<_>>();
     icon_action(
         ui,
-        b.right(40.),
-        40.,
+        b.right(44.),
+        44.,
         "more",
         18.,
         if menu.is_empty() {
@@ -3050,7 +3733,8 @@ fn history_tools(
         clear.clone(),
     );
     let mut y = if stacked { 90. } else { 40. };
-    if page.extra["paused"] == true {
+    let paused = page.extra["paused"] == true;
+    crate::components::disclosure(ui, "history.paused", paused, |ui| {
         let at = b.down(y + gap);
         let content = at.inset(16.2, 11.4);
         let label = "已暂停记录 B 站云端观看历史";
@@ -3069,12 +3753,22 @@ fn history_tools(
         } else {
             content.right(75.6)
         };
-        resume.edge(ui, 32., 16., ui.p.strong);
+        let resume_action = button(controls, "恢复云端记录").map_or_else(
+            || Action::Run("history.cloudShadowSet", json!({"paused": false})),
+            |btn| btn.action.clone(),
+        );
+        crate::components::pill(
+            ui,
+            Rect::from_xywh(resume.x, resume.y, resume.w, 32.),
+            Color::TRANSPARENT,
+            Some(ui.p.strong),
+        );
         resume.label(ui, "恢复记录", 32., 12., false, ui.p.ink);
-        resume.hit(ui, 32., action(controls, "恢复云端记录"));
+        resume.hit(ui, 32., resume_action);
         y += gap + bh;
-    }
-    if !keyword.is_empty() {
+    });
+    let has_keyword = !keyword.is_empty();
+    crate::components::disclosure(ui, "history.searchBanner", has_keyword, |ui| {
         let at = b.down(y + gap);
         at.at(0., 0., at.w - 80.8).line(
             ui,
@@ -3088,7 +3782,7 @@ fn history_tools(
             .label(ui, "清除搜索", 32., 12., false, ui.p.ink);
         at.right(68.8).hit(ui, 32., clear.clone());
         y += gap + 32.;
-    }
+    });
     (y + gap, clear)
 }
 
@@ -3101,9 +3795,30 @@ fn history_bucket(stamp: &Value, today: chrono::NaiveDate) -> usize {
     }
 }
 
+fn history_row(item: &Value, cloud: bool) -> RowData {
+    let remove = if cloud {
+        Action::Confirm(
+            "从 B 站云端历史中移除这条记录？".into(),
+            Box::new(Action::Run(
+                "history.cloudRemove",
+                json!({"kid": item["kid"], "videoId": item["videoId"], "aid": item["aid"]}),
+            )),
+        )
+    } else {
+        Action::Run("history.remove", json!({"videoId": item["videoId"]}))
+    };
+    RowData {
+        title: s(&item["title"]).to_owned(),
+        meta: String::new(),
+        image: cover(item).to_owned(),
+        open: item_open_action(item),
+        buttons: vec![Button::new("移除", remove)],
+    }
+}
+
 fn history(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
     let cloud = ui.route.params["tab"] == "cloud";
-    if is_gate(page) {
+    if is_gate(ui, page, cloud) {
         return gate(
             ui,
             b,
@@ -3116,22 +3831,50 @@ fn history(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
         );
     }
     let all = list(&page.extra["items"]);
-    let keyword = s(&ui.route.params["keyword"]).to_owned();
+    let keyword = first(&ui.route.params, &["keyword", "query"]).to_owned();
     let query = keyword.to_lowercase();
     let (mut y, reset) = history_tools(ui, b, page, cloud, all.len(), &keyword);
     let searching = cloud && !query.is_empty();
-    // Match the host filter before pairing rows. Sort the pairs afterwards so
-    // each remove/resume action stays attached to its own record.
-    let filtered = all.iter().filter(|i| {
-        cloud
-            || query.is_empty()
-            || ["title", "authorName", "videoId"]
-                .iter()
-                .any(|key| s(&i[*key]).to_lowercase().contains(&query))
-    });
-    let mut entries: Vec<_> = rows(page)
-        .zip(filtered)
-        .map(|(row, item)| Video { row, item })
+    let row_list: Vec<Row<'_>> = rows(page).collect();
+    let filtered_items: Vec<&Value> = all
+        .iter()
+        .filter(|i| {
+            cloud
+                || query.is_empty()
+                || ["title", "authorName", "videoId"]
+                    .iter()
+                    .any(|key| s(&i[*key]).to_lowercase().contains(&query))
+        })
+        .collect();
+    let row_by_id: HashMap<&str, Row<'_>> = row_list
+        .iter()
+        .filter_map(|&r| {
+            let vid = r.route().map(|rt| s(&rt.params["videoId"])).unwrap_or("");
+            (!vid.is_empty()).then_some((vid, r))
+        })
+        .collect();
+    let exact_zip = row_list.len() == filtered_items.len();
+    let owned_rows: Vec<RowData> = filtered_items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let vid = video_id(item);
+            if let Some(&r) = row_by_id.get(vid) {
+                RowData::from_row(r)
+            } else if exact_zip {
+                RowData::from_row(row_list[i])
+            } else {
+                history_row(item, cloud)
+            }
+        })
+        .collect();
+    let mut entries: Vec<_> = owned_rows
+        .iter()
+        .zip(filtered_items.iter().copied())
+        .map(|(row, item)| Video {
+            row: row.as_row(),
+            item,
+        })
         .collect();
     if !searching {
         if !query.is_empty() {
@@ -3144,89 +3887,110 @@ fn history(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
             std::cmp::Reverse(date(&v.item["watchedAt"]).map(|t| t.timestamp_millis()))
         });
     }
-    if entries.is_empty() {
-        if ui.loading {
-            return y + videos(
-                ui,
-                b.down(y),
-                &[],
-                Source::History,
-                if cloud && !searching { 8 } else { 6 },
-            );
-        }
-        let (text, cta) = if searching {
-            (
-                format!("未找到与“{keyword}”匹配的云端历史记录。"),
-                Some(Button::new("清除搜索", reset)),
-            )
-        } else if cloud {
-            let kind = match s(&ui.route.params["business"]) {
-                "archive" => "视频",
-                "live" => "直播",
-                "pgc" => "番剧与影视",
-                _ => "云端",
-            };
-            (format!("暂无{kind}观看历史"), None)
-        } else if !query.is_empty() {
-            (
-                "没有找到匹配的观看记录".to_string(),
-                Some(Button::new("清除筛选", reset)),
-            )
-        } else {
-            ("还没有观看历史".to_string(), None)
-        };
-        return y + empty(ui, b.down(y), &text, "", cta);
-    }
-    if searching {
-        y += videos(ui, b.down(y), &entries, Source::History, 6);
-    } else {
-        let today = Local::now().date_naive();
-        let mut buckets = [vec![], vec![], vec![], vec![]];
-        for v in entries {
-            buckets[history_bucket(&v.item["watchedAt"], today)].push(v);
-        }
-        let mut first = true;
-        for (label, bucket) in ["今天", "昨天", "本周", "更早"].into_iter().zip(buckets) {
-            if bucket.is_empty() {
-                continue;
+    let mut body_h = 0.;
+    let draw_body = |ui: &mut Ui<'_>| {
+        if entries.is_empty() {
+            if ui.loading {
+                let mut sy = 0.;
+                if !searching {
+                    // Reserve the exact "今天" section header (33.9 dp) so the grid never jumps.
+                    b.at(0., y + 2., 48.).fill(ui, 15., 6., ui.p.soft);
+                    sy += dp(33.9);
+                }
+                body_h = sy
+                    + videos(
+                        ui,
+                        b.down(y + sy),
+                        &[],
+                        Source::History,
+                        if cloud && !searching { 8 } else { 6 },
+                    );
+                return;
             }
-            if !first {
-                y += dp(29.6);
-            }
-            first = false;
-            let width = ui.measure(label, 13., true) + 0.26;
-            b.down(y).line(ui, label, 19.5, 13., true, ui.p.muted);
-            b.at(width + dp(7.2), y + 1., 72.).line(
-                ui,
-                &bucket.len().to_string(),
-                18.,
-                12.,
-                false,
-                ui.p.tertiary,
-            );
-            y += dp(33.9);
-            y += videos(ui, b.down(y), &bucket, Source::History, 6);
-        }
-    }
-    if cloud {
-        let gap = if ui.w <= 600. { 16. } else { 20. };
-        y += gap;
-        if page.next.is_none() {
-            y += 1. + gap;
-        }
-        y += footer(
-            ui,
-            b.down(y),
-            page,
-            if searching {
-                "已显示全部搜索结果"
+            let (text, cta) = if searching {
+                (
+                    format!("未找到与“{keyword}”匹配的云端历史记录。"),
+                    Some(Button::new("清除搜索", reset)),
+                )
+            } else if cloud {
+                let kind = match s(&ui.route.params["business"]) {
+                    "archive" => "视频",
+                    "live" => "直播",
+                    "pgc" => "番剧与影视",
+                    _ => "云端",
+                };
+                (format!("暂无{kind}观看历史"), None)
+            } else if !query.is_empty() {
+                (
+                    "没有找到匹配的观看记录".to_string(),
+                    Some(Button::new("清除筛选", reset)),
+                )
             } else {
-                "已显示全部云端历史"
-            },
-            20.,
-            8.,
-        );
+                ("还没有观看历史".to_string(), None)
+            };
+            body_h = empty(ui, b.down(y), &text, "", cta);
+            return;
+        }
+        let mut cy = y;
+        if searching {
+            cy += videos(ui, b.down(cy), &entries, Source::History, 6);
+        } else {
+            let today = Local::now().date_naive();
+            let mut buckets = [vec![], vec![], vec![], vec![]];
+            for v in entries {
+                buckets[history_bucket(&v.item["watchedAt"], today)].push(v);
+            }
+            let mut first = true;
+            for (label, bucket) in ["今天", "昨天", "本周", "更早"].into_iter().zip(buckets)
+            {
+                if bucket.is_empty() {
+                    continue;
+                }
+                if !first {
+                    cy += dp(29.6);
+                }
+                first = false;
+                let width = ui.measure(label, 13., true) + 0.26;
+                b.down(cy).line(ui, label, 19.5, 13., true, ui.p.muted);
+                b.at(width + dp(7.2), cy + 1., 72.).line(
+                    ui,
+                    &bucket.len().to_string(),
+                    18.,
+                    12.,
+                    false,
+                    ui.p.tertiary,
+                );
+                cy += dp(33.9);
+                cy += videos(ui, b.down(cy), &bucket, Source::History, 6);
+            }
+        }
+        if cloud {
+            let gap = if ui.w <= 600. { 16. } else { 20. };
+            cy += gap;
+            if page.next.is_none() {
+                cy += 1. + gap;
+            }
+            cy += footer(
+                ui,
+                b.down(cy),
+                page,
+                if searching {
+                    "已显示全部搜索结果"
+                } else {
+                    "已显示全部云端历史"
+                },
+                20.,
+                8.,
+            );
+        }
+        body_h = cy - y;
+    };
+    if cloud {
+        crate::tabs::route_body(ui, "history.business", draw_body);
+    } else {
+        draw_body(ui);
     }
+    y += body_h;
     y
 }
 
@@ -3234,31 +3998,56 @@ fn follows(ui: &mut Ui<'_>, b: Strip, page: &Page, timeline: bool) -> f32 {
     let kind = n(&ui.route.params["followType"]).max(1);
     let status = n(&ui.route.params["followStatus"]).min(3) as usize;
     let options = group(page, "追番");
-    let mut types: Vec<_> = [(1, "追番"), (2, "追剧")]
-        .into_iter()
-        .map(|(id, label)| {
-            let a = button(options, label).map_or_else(
+    let font = if ui.w <= 360. { 12.5 } else { 13. };
+    let compact = ui.w <= 680.;
+    let seg_h = if compact { 40. } else { 36. };
+    let seg_w = (if compact { 216f32 } else { 228f32 }).min(b.w);
+    let kind_entries = [
+        crate::tabs::Entry::new(
+            "追番",
+            !timeline && kind == 1,
+            button(options, "追番").map_or_else(
                 || {
                     Action::Replace(Route::new(
                         "favorites",
-                        json!({"tab":"pgc","followType":id}),
+                        json!({"tab": "pgc", "followType": 1}),
                     ))
                 },
                 |b| b.action.clone(),
-            );
-            Button::new(label, a).active(!timeline && kind == id)
-        })
-        .collect();
-    let open = button(group(page, "追番日历"), "追番日历").map_or_else(
-        || Action::Replace(Route::new("favorites", json!({"tab":"timeline"}))),
-        |b| b.action.clone(),
-    );
-    types.push(Button::new("时间表", open).active(timeline));
-    let (tw, th) = tabs(ui, b, Tabs::Follow, &types);
+            ),
+        ),
+        crate::tabs::Entry::new(
+            "追剧",
+            !timeline && kind == 2,
+            button(options, "追剧").map_or_else(
+                || {
+                    Action::Replace(Route::new(
+                        "favorites",
+                        json!({"tab": "pgc", "followType": 2}),
+                    ))
+                },
+                |b| b.action.clone(),
+            ),
+        ),
+        crate::tabs::Entry::new(
+            "时间表",
+            timeline,
+            button(group(page, "追番日历"), "追番日历").map_or_else(
+                || Action::Replace(Route::new("favorites", json!({"tab": "timeline"}))),
+                |b| b.action.clone(),
+            ),
+        ),
+    ];
+    let th = crate::tabs::segmented(ui, "pgc.kind", b.x, b.y, seg_w, seg_h, &kind_entries, font);
+    let tw = seg_w;
     if timeline {
-        return th + 16. + schedule(ui, b.down(th + 16.), page);
+        let mut sched_h = 0.;
+        crate::tabs::route_body(ui, "pgc.kind", |ui| {
+            sched_h = schedule(ui, b.down(th + 16.), page);
+        });
+        return th + 16. + sched_h;
     }
-    if is_gate(page) {
+    if is_gate(ui, page, true) {
         return th
             + 16.
             + gate(
@@ -3272,15 +4061,42 @@ fn follows(ui: &mut Ui<'_>, b: Strip, page: &Page, timeline: bool) -> f32 {
                 None,
             );
     }
-    let compact = ui.w <= 680.;
-    let statuses = group(page, "全部");
+    let raw_statuses = group(page, "全部");
+    let status_labels = ["全部", "想看", "在看", "看过"];
+    let status_entries: Vec<_> = status_labels
+        .iter()
+        .enumerate()
+        .map(|(i, &label)| {
+            let act = raw_statuses.get(i).map_or_else(
+                || {
+                    Action::Replace(Route::new(
+                        "favorites",
+                        json!({"tab": "pgc", "followType": kind, "followStatus": i}),
+                    ))
+                },
+                |btn| btn.action.clone(),
+            );
+            crate::tabs::Entry::new(label, status == i, act)
+        })
+        .collect();
     let status_box = if compact {
         b.down(th + dp(7.2))
     } else {
-        b.at(tw + 16., 2., b.w - tw - 16. - 76.)
+        b.at(tw + 16., (th - 44.) * 0.5, (b.w - tw - 16. - 76.).max(160.))
     };
-    let (_, sh) = tabs(ui, status_box, Tabs::Status, statuses);
-    let mut y = th + 16. + if compact { dp(7.2) + sh } else { 0. };
+    let sh = crate::tabs::text_tabs(
+        ui,
+        "pgc.status",
+        status_box.x,
+        status_box.y,
+        status_box.w,
+        &status_entries,
+        13.,
+    );
+    if compact {
+        status_box.down(sh).fill(ui, 1., 0., ui.p.line);
+    }
+    let y = th + 16. + if compact { dp(7.2) + sh + 1. } else { 0. };
     let items = list(&page.extra["items"]);
     let entries: Vec<_> = rows(page).zip(items).collect();
     let total = page.extra["total"].as_u64().unwrap_or(items.len() as u64);
@@ -3290,180 +4106,163 @@ fn follows(ui: &mut Ui<'_>, b: Strip, page: &Page, timeline: bool) -> f32 {
         let width = ui.measure(&text, 12., false) + 1.;
         b.right(width).label(ui, &text, th, 12., false, ui.p.muted);
     }
-    if !loading && entries.is_empty() {
-        let noun = if kind == 2 { "影视" } else { "番剧" };
-        let (heading, hint, cta, target) = if status == 0 {
-            (
-                if kind == 2 {
-                    "还没有追剧记录"
-                } else {
-                    "还没有追番记录"
-                }
-                .to_string(),
-                "可在搜索页「番剧 / 影视」或播放页一键加入",
-                "去搜索发现",
-                Action::Go(Route::root("search")),
-            )
-        } else {
-            (
-                format!(
-                    "暂无「{}」的{noun}",
-                    ["全部", "想看", "在看", "看过"][status]
-                ),
-                "可在卡片更多菜单或播放页调整观影状态",
-                "查看全部",
-                action(statuses, "全部"),
-            )
-        };
-        return y + gate(
-            ui,
-            b.down(y),
-            page,
-            "film",
-            &heading,
-            hint,
-            cta,
-            Some(target),
-        );
-    }
-    let small = ui.w <= 420.;
-    let pad = if small { 13. } else { dp(14.6) };
-    let gap = if small { 12. } else { dp(14.4) };
-    let pw = if small { 72. } else { 88. };
-    let ph = dp(pw * POSTER_RATIO);
-    let cols = if compact {
-        1
-    } else {
-        ((b.w + 16.) / 320.).floor().max(1.) as usize
-    };
-    y += grid(
-        ui,
-        b.down(y),
-        if loading { 6 } else { entries.len() },
-        cols,
-        16.,
-        if compact { 12. } else { 16. },
-        |ui, b, i| {
-            let h = ph + 2. * pad;
-            panel(ui, b, h, 12.);
-            let inner = b.inset(pad, pad);
-            let poster = inner.at(0., 0., pw);
-            let text = inner.at(pw + gap, 0., inner.w - pw - gap);
-            poster.fill(ui, ph, 10., ui.p.soft);
-            if loading {
-                text.at(0., 0., text.w * 0.78).fill(ui, 16., 6., ui.p.soft);
-                text.at(0., 24., text.w * 0.52)
-                    .fill(ui, 13.12, 6., ui.p.soft);
-                text.at(0., ph - 13.12, text.w * 0.62)
-                    .fill(ui, 13.12, 6., ui.p.soft);
-                return h;
-            }
-            let (row, item) = entries[i];
-            ui.cover(&row.card(), poster.x, poster.y, pw, ph, 10.);
-            poster.edge(ui, ph, 10., inner_color(ui));
-            b.hit(ui, h, row.open.clone());
-            let menu_size = if touch_controls(ui) { 40. } else { 32. };
-            let title = paragraph(
-                ui,
-                row.title,
-                text.w - menu_size - 2.4,
-                if small { 14. } else { 14.72 },
-                1.4,
-                Weight::SEMI_BOLD,
-                ui.p.ink,
-                Some(2),
-                false,
-            );
-            text.draw(ui, &title);
-            let selected = row
-                .buttons
-                .iter()
-                .find(|b| b.active)
-                .map_or("", |b| b.label.as_str());
-            let meta = join(&[
-                s(&item["seasonTypeName"]),
-                s(&item["indexShow"]),
-                if status == 0 { selected } else { "" },
-            ]);
-            text.down(title.height().max(40.) + dp(5.6))
-                .line(ui, &meta, 17.5, 12.5, false, ui.p.muted);
-            let progress = s(&item["progress"]);
-            let line = text.down(ph - dp(16.848));
-            if progress.is_empty() || progress == "尚未观看" {
-                line.line(ui, "尚未观看", 16.848, 12.48, false, ui.p.muted);
-            } else {
-                line.at(0., 0., 13.)
-                    .icon(ui, "history", 16.848, 13., ui.p.muted);
-                line.at(18.6, 0., line.w - 18.6).line(
-                    ui,
-                    progress,
-                    16.848,
-                    12.48,
-                    false,
-                    ui.p.secondary,
-                );
-            }
-            let menu = row
-                .buttons
-                .iter()
-                .map(|btn| {
-                    let label = match btn.label.as_str() {
-                        "想看" | "在看" | "看过" => format!("标记为{}", btn.label),
-                        "取消追看" => if kind == 2 {
-                            "取消追剧"
+    let mut body_h = 0.;
+    crate::tabs::route_body(ui, "pgc.kind", |ui| {
+        crate::tabs::route_body(ui, "pgc.status", |ui| {
+            if !loading && entries.is_empty() {
+                let noun = if kind == 2 { "影视" } else { "番剧" };
+                let (heading, hint, cta, target) = if status == 0 {
+                    (
+                        if kind == 2 {
+                            "还没有追剧记录"
                         } else {
-                            "取消追番"
+                            "还没有追番记录"
                         }
-                        .into(),
-                        other => other.into(),
-                    };
-                    Button::new(label, btn.action.clone()).active(btn.active)
-                })
-                .collect();
-            icon_action(
+                        .to_string(),
+                        "可在搜索页「番剧 / 影视」或播放页一键加入",
+                        "去搜索发现",
+                        Action::Go(Route::root("search")),
+                    )
+                } else {
+                    (
+                        format!("暂无「{}」的{noun}", status_labels[status]),
+                        "可在卡片更多菜单或播放页调整观影状态",
+                        "查看全部",
+                        status_entries[0].action.clone(),
+                    )
+                };
+                body_h = gate(
+                    ui,
+                    b.down(y),
+                    page,
+                    "film",
+                    &heading,
+                    hint,
+                    cta,
+                    Some(target),
+                );
+                return;
+            }
+            let small = ui.w <= 420.;
+            let pad = if small { 13. } else { dp(14.6) };
+            let gap = if small { 12. } else { dp(14.4) };
+            let pw = if small { 72. } else { 88. };
+            let ph = dp(pw * POSTER_RATIO);
+            let cols = if compact {
+                1
+            } else {
+                ((b.w + 16.) / 320.).floor().max(1.) as usize
+            };
+            let mut h = grid(
                 ui,
-                text.at(text.w - menu_size + 4., -4., menu_size),
-                menu_size,
-                "more",
+                b.down(y),
+                if loading { 6 } else { entries.len() },
+                cols,
                 16.,
-                Action::Menu(menu),
+                if compact { 12. } else { 16. },
+                |ui, b, i| {
+                    let h = ph + 2. * pad;
+                    panel(ui, b, h, 12.);
+                    let inner = b.inset(pad, pad);
+                    let poster = inner.at(0., 0., pw);
+                    let text = inner.at(pw + gap, 0., inner.w - pw - gap);
+                    poster.fill(ui, ph, 10., ui.p.soft);
+                    if loading {
+                        text.at(0., 0., text.w * 0.78).fill(ui, 16., 6., ui.p.soft);
+                        text.at(0., 24., text.w * 0.52)
+                            .fill(ui, 13.12, 6., ui.p.soft);
+                        text.at(0., ph - 13.12, text.w * 0.62)
+                            .fill(ui, 13.12, 6., ui.p.soft);
+                        return h;
+                    }
+                    let (row, item) = entries[i];
+                    ui.cover(&row.card(), poster.x, poster.y, pw, ph, 10.);
+                    poster.edge(ui, ph, 10., inner_color(ui));
+                    b.hit(ui, h, row.open.clone());
+                    let menu_size = if touch_controls(ui) { 40. } else { 32. };
+                    let title = paragraph(
+                        ui,
+                        row.title,
+                        text.w - menu_size - 2.4,
+                        if small { 14. } else { 14.72 },
+                        1.4,
+                        Weight::SEMI_BOLD,
+                        ui.p.ink,
+                        Some(2),
+                        false,
+                    );
+                    text.draw(ui, &title);
+                    let selected = row
+                        .buttons
+                        .iter()
+                        .find(|b| b.active)
+                        .map_or("", |b| b.label.as_str());
+                    let meta = join(&[
+                        s(&item["seasonTypeName"]),
+                        s(&item["indexShow"]),
+                        if status == 0 { selected } else { "" },
+                    ]);
+                    text.down(title.height().max(40.) + dp(5.6))
+                        .line(ui, &meta, 17.5, 12.5, false, ui.p.muted);
+                    let progress = s(&item["progress"]);
+                    let line = text.down(ph - dp(16.848));
+                    if progress.is_empty() || progress == "尚未观看" {
+                        line.line(ui, "尚未观看", 16.848, 12.48, false, ui.p.muted);
+                    } else {
+                        line.at(0., 0., 13.)
+                            .icon(ui, "history", 16.848, 13., ui.p.muted);
+                        line.at(18.6, 0., line.w - 18.6).line(
+                            ui,
+                            progress,
+                            16.848,
+                            12.48,
+                            false,
+                            ui.p.secondary,
+                        );
+                    }
+                    let menu = row
+                        .buttons
+                        .iter()
+                        .map(|btn| {
+                            let label = match btn.label.as_str() {
+                                "想看" | "在看" | "看过" => format!("标记为{}", btn.label),
+                                "取消追看" => if kind == 2 {
+                                    "取消追剧"
+                                } else {
+                                    "取消追番"
+                                }
+                                .into(),
+                                other => other.into(),
+                            };
+                            Button::new(label, btn.action.clone()).active(btn.active)
+                        })
+                        .collect();
+                    icon_action(
+                        ui,
+                        text.at(text.w - menu_size + 4., -4., menu_size),
+                        menu_size,
+                        "more",
+                        16.,
+                        Action::Menu(menu),
+                    );
+                    h
+                },
             );
-            h
-        },
-    );
-    if !loading {
-        y += 16.
-            + footer(
-                ui,
-                b.down(y + 16.),
-                page,
-                &format!("已显示全部 {total} 部"),
-                dp(5.6),
-                12.,
-            );
-    }
-    y
-}
-
-// The right-hand mask is applied after the horizontal clipping node.
-fn rail_fade(ui: &mut Ui<'_>, b: Strip, h: f32, mask: f32, left: bool) {
-    use skia_safe::{Color4f, TileMode, gradient};
-    let w = b.w.min(mask);
-    let c = ui.p.bg;
-    let x = if left { b.x } else { b.x + b.w - w };
-    ui.paint(x, b.y, w, h, |canvas| {
-        let mut stops = [Color4f::from(c.with_a(0)), Color4f::from(c)];
-        if left {
-            stops.reverse();
-        }
-        let colors = gradient::Colors::new_evenly_spaced(&stops, TileMode::Clamp, None);
-        let g = gradient::Gradient::new(colors, gradient::Interpolation::default());
-        if let Some(s) = gradient::shaders::linear_gradient(((0., 0.), (w, 0.)), &g, None) {
-            let mut p = Paint::default();
-            p.set_shader(s);
-            canvas.draw_rect(Rect::from_wh(w, h), &p);
-        }
+            if !loading {
+                h += 16.
+                    + footer(
+                        ui,
+                        b.down(y + h + 16.),
+                        page,
+                        &format!("已显示全部 {total} 部"),
+                        dp(5.6),
+                        12.,
+                    );
+            }
+            body_h = h;
+        });
     });
+    y + body_h
 }
 
 // usePgcTimeline exposes a seven-day window even when the host supplies
@@ -3474,57 +4273,94 @@ fn week_window(days: &[Value]) -> std::ops::Range<usize> {
     start..(start + 7).min(days.len())
 }
 
+fn schedule_episode_row(item: &Value) -> RowData {
+    let published = item["published"] == true;
+    let id = if published && item["delayed"] != true && n(&item["epId"]) > 0 {
+        format!("ep{}", n(&item["epId"]))
+    } else {
+        format!("ss{}", n(&item["seasonId"]))
+    };
+    RowData {
+        title: s(&item["title"]).to_owned(),
+        meta: String::new(),
+        image: cover(item).to_owned(),
+        open: if id == "ss0" {
+            Action::None
+        } else {
+            Action::Go(Route::new("detail", json!({"videoId": id})))
+        },
+        buttons: vec![],
+    }
+}
+
 fn schedule(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
+    let kind = n(&ui.route.params["timelineType"]).max(1);
     let days = list(&page.extra["days"]);
     let selected = days
         .iter()
-        .find(|d| d["date"] == ui.route.params["date"])
+        .find(|d| !ui.route.params["date"].is_null() && d["date"] == ui.route.params["date"])
         .or_else(|| days.iter().find(|d| d["isToday"] == true))
         .or_else(|| days.first());
     let episodes = selected.map_or(&[][..], |d| list(&d["episodes"]));
-    let mut entries: Vec<_> = rows(page).zip(episodes).collect();
-    entries.sort_by_key(|(_, item)| n(&item["pubTs"]));
-    let types = group(page, "国创");
-    let (_, th) = tabs(ui, b, Tabs::Timeline, types);
+    let mut owned_entries: Vec<(RowData, &Value)> = episodes
+        .iter()
+        .map(|item| (schedule_episode_row(item), item))
+        .collect();
+    owned_entries.sort_by_key(|(_, item)| n(&item["pubTs"]));
+    let raw_types = group(page, "国创");
+    let type_entries = [
+        crate::tabs::Entry::new(
+            "番剧",
+            kind == 1,
+            button(raw_types, "番剧").map_or_else(
+                || {
+                    Action::Replace(Route::new(
+                        "favorites",
+                        json!({"tab": "timeline", "timelineType": 1}),
+                    ))
+                },
+                |btn| btn.action.clone(),
+            ),
+        ),
+        crate::tabs::Entry::new(
+            "国创",
+            kind == 4,
+            button(raw_types, "国创").map_or_else(
+                || {
+                    Action::Replace(Route::new(
+                        "favorites",
+                        json!({"tab": "timeline", "timelineType": 4}),
+                    ))
+                },
+                |btn| btn.action.clone(),
+            ),
+        ),
+    ];
+    let th = crate::tabs::text_tabs(
+        ui,
+        "timeline.kind",
+        b.x,
+        b.y,
+        (b.w - 92.).max(120.),
+        &type_entries,
+        14.,
+    );
+    b.down(th).fill(ui, 1., 0., ui.p.line);
+    let th = th + 1.;
     let mut y = th + dp(14.4);
+    let loading = ui.loading && days.is_empty();
+    let strip_h = 50.;
+    let strip_total = strip_h + dp(17.6); // exact 67.6 dp matching loaded/skeleton
     if !days.is_empty() {
-        let count = format!("当日 {} 部", entries.len());
+        let count = format!("当日 {} 部", owned_entries.len());
         let width = ui.measure(&count, 12.48, false) + 1.;
         b.right(width)
             .label(ui, &count, th, 12.48, false, ui.p.muted);
-        let targets = groups(page)
-            .find(|buttons| {
-                buttons.iter().any(
-                    |btn| matches!(&btn.action,Action::Replace(r) if !r.params["date"].is_null()),
-                )
-            })
-            .unwrap_or_default();
         let window = week_window(days);
-        let rail: Vec<_> = days
+        let selected_date = selected.map(|d| s(&d["date"])).unwrap_or("");
+        let day_labels: Vec<(String, bool, Action)> = days[window]
             .iter()
-            .zip(targets)
-            .skip(window.start)
-            .take(window.len())
-            .map(|(day, btn)| {
-                let width =
-                    (ui.measure(s(&day["date"]), 11.2, false) + 2. * dp(11.4)).max(dp(61.6));
-                (day, btn, width)
-            })
-            .collect();
-        let height = 50. + 2. * dp(1.6);
-        let mut total = 0.;
-        let mut desired = 0.;
-        for (_, btn, width) in &rail {
-            if btn.active {
-                desired = (total + (width - b.w) * 0.5).round();
-            }
-            total += width + dp(7.2);
-        }
-        total += 24. - dp(7.2);
-        ui.rail_offset("favorites.timeline", desired, total, b.w);
-        ui.hscroll("favorites.timeline", b.x, b.y + y, b.w, height, |ui| {
-            let mut x = 0.;
-            for (day, btn, w) in rail {
+            .map(|day| {
                 let today = day["isToday"] == true;
                 let week = if today {
                     "今天"
@@ -3532,173 +4368,179 @@ fn schedule(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
                     ["", "周一", "周二", "周三", "周四", "周五", "周六", "周日"]
                         [n(&day["dayOfWeek"]).min(7) as usize]
                 };
-                let date = s(&day["date"]);
-                let at = Strip { x, y: dp(1.6), w };
-                let color = if btn.active {
-                    ui.p.on_cta
-                } else if today {
-                    ui.p.ink
+                let date_str = s(&day["date"]);
+                let label = if date_str.is_empty() {
+                    week.to_owned()
                 } else {
-                    ui.p.secondary
+                    format!("{week} {date_str}")
                 };
-                at.fill(
-                    ui,
-                    50.,
-                    12.,
-                    if btn.active { ui.p.cta } else { ui.p.surface },
-                );
-                if !btn.active {
-                    at.edge(ui, 50., 12., if today { ui.p.strong } else { ui.p.line });
-                }
-                let week_height = dp(12.5 * 1.25);
-                let date_height = dp(11.2 * 1.2);
-                let top = dp((50. - week_height - date_height - dp(1.92)) * 0.5);
-                at.down(top)
-                    .weighted(ui, week, week_height, 12.5, 1.25, Weight::SEMI_BOLD, color);
-                at.down(top + week_height + dp(1.92)).weighted(
-                    ui,
-                    date,
-                    date_height,
-                    11.2,
-                    1.2,
-                    Weight::NORMAL,
-                    color.with_a(184),
-                );
-                at.hit(ui, 50., btn.action.clone());
-                x += w + dp(7.2);
+                let active = date_str == selected_date;
+                let act = Action::Replace(Route::new(
+                    "favorites",
+                    json!({"tab": "timeline", "timelineType": kind, "date": day["date"]}),
+                ));
+                (label, active, act)
+            })
+            .collect();
+        let day_entries: Vec<_> = day_labels
+            .iter()
+            .map(|(label, active, act)| crate::tabs::Entry::new(label, *active, act.clone()))
+            .collect();
+        crate::tabs::pill_strip(
+            ui,
+            "timeline.day",
+            "favorites.timeline",
+            b.x,
+            b.y + y,
+            b.w,
+            strip_h,
+            &day_entries,
+            13.,
+        );
+        y += strip_total;
+    } else if loading {
+        ui.hscroll("favorites.timeline", b.x, b.y + y, b.w, strip_h, |ui| {
+            let mut x = 0.;
+            for _ in 0..7 {
+                ui.rect(x, 0., 84., strip_h, strip_h * 0.5, ui.p.soft);
+                x += 90.;
             }
-            total
+            x
         });
-        if total > b.w {
-            rail_fade(ui, b.down(y), height, 24., false);
-        }
-        y += height + dp(14.4);
+        y += strip_total;
     }
-    let loading = ui.loading && entries.is_empty();
-    if !loading && entries.is_empty() {
-        let at = b.limit(448.).down(y + 24.);
-        panel(ui, at, 135.75, 16.);
-        at.down(37.).icon(ui, "calendar", 29.6, 29.6, ui.p.muted);
-        at.down(78.6)
-            .label(ui, "当天暂无排期更新", 20.15, 13., false, ui.p.muted);
-        return y + 183.75;
-    }
-    let single = ui.w <= 680.;
-    let small = ui.w <= 420.;
-    let pad = dp(if small { 12.2 } else { 13.8 });
-    let gap = dp(if small { 10.4 } else { 13.6 });
-    let pw = if small { 64. } else { 72. };
-    let ph = dp(pw * POSTER_RATIO);
-    y + grid(
-        ui,
-        b.down(y),
-        if loading { 4 } else { entries.len() },
-        if single { 1 } else { 2 },
-        13.6,
-        if single { 11.2 } else { 13.6 },
-        |ui, b, i| {
-            let area = b.inset(pad, pad);
-            let poster = area.at(0., 0., pw);
-            let body = area.at(pw + gap, 0., area.w - pw - gap);
-            if loading {
-                let h = 2. * pad + ph;
-                panel(ui, b, h, 12.);
-                poster.fill(ui, ph, 8., ui.p.soft);
-                body.at(0., 0., body.w * 0.55).fill(ui, 12.8, 6., ui.p.soft);
-                skeleton_lines(ui, body.down(20.));
-                body.at(0., ph - 12., body.w * 0.4)
-                    .fill(ui, 12., 6., ui.p.soft);
-                return h;
+    let mut body_h = 0.;
+    crate::tabs::route_body(ui, "timeline.kind", |ui| {
+        crate::tabs::route_body(ui, "timeline.day", |ui| {
+            if !loading && owned_entries.is_empty() {
+                let at = b.limit(448.).down(y + 24.);
+                panel(ui, at, 135.75, 16.);
+                at.down(37.).icon(ui, "calendar", 29.6, 29.6, ui.p.muted);
+                at.down(78.6)
+                    .label(ui, "当天暂无排期更新", 20.15, 13., false, ui.p.muted);
+                body_h = 183.75;
+                return;
             }
-            let (row, item) = entries[i];
-            let title = paragraph(
+            let single = ui.w <= 680.;
+            let small = ui.w <= 420.;
+            let pad = dp(if small { 12.2 } else { 13.8 });
+            let gap = dp(if small { 10.4 } else { 13.6 });
+            let pw = if small { 64. } else { 72. };
+            let ph = dp(pw * POSTER_RATIO);
+            body_h = grid(
                 ui,
-                if row.title.is_empty() {
-                    "未命名番剧"
-                } else {
-                    row.title
+                b.down(y),
+                if loading { 4 } else { owned_entries.len() },
+                if single { 1 } else { 2 },
+                13.6,
+                if single { 11.2 } else { 13.6 },
+                |ui, b, i| {
+                    let area = b.inset(pad, pad);
+                    let poster = area.at(0., 0., pw);
+                    let body = area.at(pw + gap, 0., area.w - pw - gap);
+                    if loading {
+                        let h = 2. * pad + ph;
+                        panel(ui, b, h, 12.);
+                        poster.fill(ui, ph, 8., ui.p.soft);
+                        body.at(0., 0., body.w * 0.55).fill(ui, 12.8, 6., ui.p.soft);
+                        skeleton_lines(ui, body.down(20.));
+                        body.at(0., ph - 12., body.w * 0.4)
+                            .fill(ui, 12., 6., ui.p.soft);
+                        return h;
+                    }
+                    let (row_data, item) = &owned_entries[i];
+                    let row = row_data.as_row();
+                    let title = paragraph(
+                        ui,
+                        if row.title.is_empty() {
+                            "未命名番剧"
+                        } else {
+                            row.title
+                        },
+                        body.w,
+                        if small { 14. } else { 14.72 },
+                        1.4,
+                        Weight::SEMI_BOLD,
+                        ui.p.ink,
+                        Some(2),
+                        false,
+                    );
+                    let follows = s(&item["follows"]);
+                    let line_gap = dp(4.8);
+                    let body_h = 16.875
+                        + line_gap
+                        + title.height()
+                        + if follows.is_empty() {
+                            0.
+                        } else {
+                            line_gap + dp(3.2) + 18.
+                        };
+                    let h = ph.max(body_h) + 2. * pad;
+                    let body = body.down(dp((ph - body_h).max(0.) * 0.5));
+                    panel(ui, b, h, 12.);
+                    poster.fill(ui, ph, 8., ui.p.soft);
+                    ui.cover(&row.card(), poster.x, poster.y, pw, ph, 8.);
+                    poster.edge(ui, ph, 8., inner_color(ui));
+                    let published = item["published"] == true && item["delayed"] != true;
+                    let idx = s(&item["pubIndex"]);
+                    let reason = s(&item["delayReason"]);
+                    let state = if item["delayed"] == true {
+                        if reason.is_empty() {
+                            "本周停更"
+                        } else {
+                            reason
+                        }
+                        .to_string()
+                    } else if published {
+                        if idx.is_empty() {
+                            "已更新".to_owned()
+                        } else {
+                            format!("更新至 {idx}")
+                        }
+                    } else {
+                        join(&[idx, "待开播"])
+                    };
+                    let time = if s(&item["pubTime"]).is_empty() {
+                        "--:--"
+                    } else {
+                        s(&item["pubTime"])
+                    };
+                    let tw = ui.measure(time, 12.5, true);
+                    let dot = ui.measure("·", 12.5, false) + line_gap * 2.;
+                    body.at(0., 0., tw + 0.5).line(
+                        ui,
+                        time,
+                        16.875,
+                        12.5,
+                        true,
+                        if published { ui.p.ink } else { ui.p.muted },
+                    );
+                    body.at(tw, 0., dot)
+                        .label(ui, "·", 16.875, 12.5, false, ui.p.muted);
+                    body.at(tw + dot, 0., body.w - tw - dot).line(
+                        ui,
+                        &state,
+                        16.875,
+                        12.5,
+                        false,
+                        if published {
+                            ui.p.secondary
+                        } else {
+                            ui.p.muted
+                        },
+                    );
+                    body.down(16.875 + line_gap).draw(ui, &title);
+                    if !follows.is_empty() {
+                        body.down(body_h - 18.)
+                            .line(ui, follows, 18., 12., false, ui.p.muted);
+                    }
+                    b.hit(ui, h, row.open.clone());
+                    h
                 },
-                body.w,
-                if small { 14. } else { 14.72 },
-                1.4,
-                Weight::SEMI_BOLD,
-                ui.p.ink,
-                Some(2),
-                false,
             );
-            let follows = s(&item["follows"]);
-            let line_gap = dp(4.8);
-            let body_h = 16.875
-                + line_gap
-                + title.height()
-                + if follows.is_empty() {
-                    0.
-                } else {
-                    line_gap + dp(3.2) + 18.
-                };
-            let h = ph.max(body_h) + 2. * pad;
-            let body = body.down(dp((ph - body_h).max(0.) * 0.5));
-            panel(ui, b, h, 12.);
-            poster.fill(ui, ph, 8., ui.p.soft);
-            ui.cover(&row.card(), poster.x, poster.y, pw, ph, 8.);
-            poster.edge(ui, ph, 8., inner_color(ui));
-            let published = item["published"] == true && item["delayed"] != true;
-            let idx = s(&item["pubIndex"]);
-            let reason = s(&item["delayReason"]);
-            let state = if item["delayed"] == true {
-                if reason.is_empty() {
-                    "本周停更"
-                } else {
-                    reason
-                }
-                .to_string()
-            } else if published {
-                if idx.is_empty() {
-                    "已更新".to_owned()
-                } else {
-                    format!("更新至 {idx}")
-                }
-            } else {
-                join(&[idx, "待开播"])
-            };
-            let time = if s(&item["pubTime"]).is_empty() {
-                "--:--"
-            } else {
-                s(&item["pubTime"])
-            };
-            let tw = ui.measure(time, 12.5, true);
-            let dot = ui.measure("·", 12.5, false) + line_gap * 2.;
-            body.at(0., 0., tw + 0.5).line(
-                ui,
-                time,
-                16.875,
-                12.5,
-                true,
-                if published { ui.p.ink } else { ui.p.muted },
-            );
-            body.at(tw, 0., dot)
-                .label(ui, "·", 16.875, 12.5, false, ui.p.muted);
-            body.at(tw + dot, 0., body.w - tw - dot).line(
-                ui,
-                &state,
-                16.875,
-                12.5,
-                false,
-                if published {
-                    ui.p.secondary
-                } else {
-                    ui.p.muted
-                },
-            );
-            body.down(16.875 + line_gap).draw(ui, &title);
-            if !follows.is_empty() {
-                body.down(body_h - 18.)
-                    .line(ui, follows, 18., 12., false, ui.p.muted);
-            }
-            b.hit(ui, h, row.open.clone());
-            h
-        },
-    )
+        });
+    });
+    y + body_h
 }
 
 const MESSAGE_TABS: [(&str, &str, &str); 4] = [
@@ -3711,35 +4553,20 @@ const MESSAGE_TABS: [(&str, &str, &str); 4] = [
 fn message_tabs(ui: &mut Ui<'_>, b: Strip, page: &Page, active: usize) -> f32 {
     let controls = groups(page).next().unwrap_or_default();
     let font = if b.w < 325. { 13. } else { 15. };
-    let step = ((b.w - 4. * font - 8.) / 3.).clamp(56., 116.);
-    let slots = crate::components::row(Rect::from_xywh(b.x, b.y, b.w, 44.), [Some(step); 4]);
-    for (i, (&(key, label, _), r)) in MESSAGE_TABS.iter().zip(slots).enumerate() {
-        let left = r.left;
-        let selected = i == active;
-        let tab = crate::tabs::TabItem::new(r, selected);
-        tab.label(ui, label, font, 9., 4.);
-        if selected {
-            let start = left - b.x + (ui.measure(label, font, true) - 24.) / 2.;
-            crate::tabs::route_line(ui, "messages", b.x, b.y + 38., b.w, [start, 24.]);
-        } else {
-            if n(&page.extra["unread"][key]) > 0 {
-                ui.rect(
-                    left + ui.measure(label, font, false) + 2.,
-                    b.y + 8.,
-                    6.,
-                    6.,
-                    3.,
-                    live_color(ui),
-                );
-            }
+    let entries: Vec<_> = MESSAGE_TABS
+        .iter()
+        .enumerate()
+        .map(|(i, &(key, label, _))| {
+            let selected = i == active;
             let action = controls.get(i).map_or_else(
-                || Action::Replace(Route::new("messages", json!({"tab":key}))),
+                || Action::Replace(Route::new("messages", json!({"tab": key}))),
                 |btn| btn.action.clone(),
             );
-            tab.hit(ui, || action);
-        }
-    }
-    44.
+            crate::tabs::Entry::new(label, selected, action)
+                .with_dot(!selected && n(&page.extra["unread"][key]) > 0)
+        })
+        .collect();
+    crate::tabs::text_tabs(ui, "messages", b.x, b.y, b.w, &entries, font)
 }
 
 fn relative_time(stamp: &Value, now: &DateTime<Local>) -> String {
@@ -4071,9 +4898,9 @@ impl<'a> Message<'a> {
 }
 
 fn messages(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
-    if is_gate(page) {
+    if is_gate(ui, page, true) {
         let ctl = control(ui);
-        let desktop = ui.w > 750.;
+        let desktop = ui.w > crate::chrome::NARROW;
         let body = 32. + 13.6 + if desktop { 31.2 + 13.6 } else { 0. } + 20.64 + 13.6 + ctl;
         let h = (ui.h * 0.5).max(body + 64.);
         let mut at = b.down((h - body) * 0.5);
@@ -4093,14 +4920,14 @@ fn messages(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
         );
         let login = groups(page)
             .flatten()
-            .find(|b| matches!(&b.action,Action::Go(r) if r.name=="login"));
+            .find(|b| matches!(&b.action, Action::Go(r) if r.name == "login"));
         pill(
             ui,
             at.down(34.24).limit(76.),
             ctl,
             "去登录",
             true,
-            login.map_or(Action::None, |b| b.action.clone()),
+            login.map_or_else(|| Action::Go(Route::root("login")), |b| b.action.clone()),
         );
         return h;
     }
@@ -4109,92 +4936,109 @@ fn messages(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
         .position(|(key, _, _)| ui.route.params["tab"] == *key)
         .unwrap_or(0);
     let mut top = message_tabs(ui, b, page, active) + 8.;
-    if ui.route.params["messageNotice"] == "unsupported" {
-        let box_ = b.down(top);
-        let copy = box_.at(
-            dp(13.8) + 15. + dp(7.2),
-            0.,
-            box_.w - dp(13.8) - 15. - dp(7.2) - dp(10.4) - 28. - dp(11.4),
-        );
-        let text = paragraph(
-            ui,
-            MESSAGE_NOTICE,
-            copy.w,
-            13.,
-            1.45,
-            Weight::NORMAL,
-            ui.p.muted,
-            None,
-            false,
-        );
-        let h = text.height().max(28.) + 2. * dp(9.8);
-        box_.fill(ui, h, 10., ui.p.soft);
-        box_.edge(ui, h, 10., ui.p.line);
-        box_.at(dp(13.8), 0., 15.)
-            .icon(ui, "info", h, 15., ui.p.tertiary);
-        copy.down((h - text.height()) * 0.5).draw(ui, &text);
-        icon_action(
-            ui,
-            box_.at(b.w - dp(11.4) - 28., (h - 28.) * 0.5, 28.),
-            28.,
-            "close",
-            15.,
-            param("messageNotice", ""),
-        );
-        top += h + 16.;
-    }
-    let list_box = b.down(top);
-    let mobile = ui.w <= 600.;
-    let r = if mobile { 12. } else { 16. };
-    let items = list(&page.extra["items"]);
-    if items.is_empty() {
-        if ui.loading {
-            let py = if mobile { 14.4 } else { 16. };
-            let h = py * 2. + 14.4 + 8. + 36.;
-            panel(ui, list_box, 5. * h + 6., r);
-            for i in 0..5 {
-                let row = list_box.inset(1., 1. + i as f32 * (h + 1.));
-                if i > 0 {
-                    row.down(-1.).fill(ui, 1., 0., ui.p.line);
+    let mut body_h = 0.;
+    crate::tabs::route_body(ui, "messages", |ui| {
+        if ui.route.params["messageNotice"] == "unsupported" {
+            let box_ = b.down(top);
+            let copy = box_.at(
+                dp(13.8) + 15. + dp(7.2),
+                0.,
+                box_.w - dp(13.8) - 15. - dp(7.2) - dp(10.4) - 28. - dp(11.4),
+            );
+            let text = paragraph(
+                ui,
+                MESSAGE_NOTICE,
+                copy.w,
+                13.,
+                1.45,
+                Weight::NORMAL,
+                ui.p.muted,
+                None,
+                false,
+            );
+            let h = text.height().max(28.) + 2. * dp(9.8);
+            box_.fill(ui, h, 10., ui.p.soft);
+            box_.edge(ui, h, 10., ui.p.line);
+            box_.at(dp(13.8), 0., 15.)
+                .icon(ui, "info", h, 15., ui.p.tertiary);
+            copy.down((h - text.height()) * 0.5).draw(ui, &text);
+            icon_action(
+                ui,
+                box_.at(b.w - dp(11.4) - 28., (h - 28.) * 0.5, 28.),
+                28.,
+                "close",
+                15.,
+                param("messageNotice", ""),
+            );
+            top += h + 16.;
+        }
+        let list_box = b.down(top);
+        let mobile = ui.w <= 600.;
+        let items = list(&page.extra["items"]);
+        if items.is_empty() {
+            if ui.loading {
+                let pad = dp(if ui.w <= 400. {
+                    13.6
+                } else if mobile {
+                    14.4
+                } else {
+                    16.
+                });
+                let avatar = if mobile { 40. } else { 44. };
+                let gap = dp(if mobile { 11.2 } else { 12.8 });
+                let system = active == 3;
+                let left = if system { 0. } else { avatar + gap };
+                let row_h = pad * 2. + 64.;
+                let mut at = list_box.inset(1., 1.);
+                for i in 0..5 {
+                    if i > 0 {
+                        at.fill(ui, 1., 0., ui.p.line);
+                        at.y += 1.;
+                    }
+                    if !system {
+                        at.at(0., pad, avatar)
+                            .fill(ui, avatar, avatar * 0.5, ui.p.soft);
+                    }
+                    let lines = at.at(left, pad, (at.w - left).max(20.));
+                    lines
+                        .at(0., 0., 156_f32.min(lines.w))
+                        .fill(ui, 14., 6., ui.p.soft);
+                    lines
+                        .at(0., 24., lines.w * 0.88)
+                        .fill(ui, 14., 6., ui.p.soft);
+                    lines
+                        .at(0., 46., lines.w * 0.58)
+                        .fill(ui, 13., 6., ui.p.soft);
+                    at.y += row_h;
                 }
-                let area = row.inset(if mobile { 15.2 } else { 18.4 }, py);
-                area.at(0., 0., 36.).fill(ui, 36., 18., ui.p.soft);
-                let dx = 36. + if mobile { 11.2 } else { 12.8 };
-                let lines = area.at(dx, 0., area.w - dx);
-                lines
-                    .at(0., 0., 192_f32.min(lines.w))
-                    .fill(ui, 14.4, 6., ui.p.soft);
-                skeleton_lines(ui, lines.down(22.4));
+                body_h = 2. + 5. * row_h + 4.;
+                return;
             }
-            return top + 5. * h + 6.;
+            list_box.label(ui, MESSAGE_TABS[active].2, 224., 13.76, false, ui.p.muted);
+            body_h = 224.;
+            return;
         }
-        list_box.label(ui, MESSAGE_TABS[active].2, 224., 13.76, false, ui.p.muted);
-        return top + 224.;
-    }
-    let now = Local::now();
-    let messages: Vec<_> = rows(page)
-        .zip(items)
-        .map(|(row, item)| Message::layout(ui, list_box.inset(1., 1.), item, row, &now))
-        .collect();
-    let h = 2.
-        + messages.iter().map(|item| item.h).sum::<f32>()
-        + messages.len().saturating_sub(1) as f32;
+        let now = Local::now();
+        let messages: Vec<_> = rows(page)
+            .zip(items)
+            .map(|(row, item)| Message::layout(ui, list_box.inset(1., 1.), item, row, &now))
+            .collect();
+        let h = 2.
+            + messages.iter().map(|item| item.h).sum::<f32>()
+            + messages.len().saturating_sub(1) as f32;
 
-    let mut at = list_box.inset(1., 1.);
-    for (index, msg) in messages.iter().enumerate() {
-        if index > 0 {
-            at.fill(ui, 1., 0., ui.p.line);
-            at.y += 1.;
+        let mut at = list_box.inset(1., 1.);
+        for (index, msg) in messages.iter().enumerate() {
+            if index > 0 {
+                at.fill(ui, 1., 0., ui.p.line);
+                at.y += 1.;
+            }
+            msg.draw(ui, at);
+            at.y += msg.h;
         }
-        msg.draw(ui, at);
-        at.y += msg.h;
-    }
-    top + h
-        + if page.next.is_some() {
-            1.
-        } else {
-            1. + footer(ui, list_box.down(h + 1.), page, "已浏览全部消息", 20., 12.)
-        }
+        body_h = h + 1. + footer(ui, list_box.down(h + 1.), page, "已浏览全部消息", 20., 12.);
+    });
+    top + body_h
 }
 
 const GB: u64 = 1024 * 1024 * 1024;
@@ -4310,10 +5154,41 @@ fn download_meta(item: &Value) -> (String, f32) {
     (text, percent as f32 / 100.)
 }
 
-fn download_header(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
+fn download_header(ui: &mut Ui<'_>, b: Strip, page: &Page, loading: bool) -> f32 {
     let mobile = ui.w <= 600.;
     let ctl = control(ui);
-    let desktop = ui.w > 750.;
+    let desktop = ui.w > crate::chrome::NARROW;
+    let py = dp(if mobile { 16.2 } else { 18.6 });
+    let inner = b.inset(if mobile { 17. } else { 21. }, py);
+    if loading {
+        let heading_h: f32 = if desktop { 53.5 } else { 19.5 };
+        let wrap = ui.w <= 420.;
+        let top = if wrap {
+            heading_h + dp(10.4) + ctl
+        } else {
+            heading_h.max(ctl)
+        };
+        let h = 2. * py + top + dp(13.6) + 6.;
+        panel(ui, b, h, 16.);
+        let heading = inner.down(if wrap { 0. } else { (top - heading_h) * 0.5 });
+        if desktop {
+            heading.line(ui, "离线缓存", 30., 20., true, ui.p.ink);
+        }
+        heading
+            .down(heading_h - 16.5)
+            .at(0., 0., 136_f32.min(inner.w))
+            .fill(ui, 14., 6., ui.p.soft);
+        let tools = if wrap {
+            inner.down(heading_h + dp(10.4))
+        } else {
+            inner.right(112.).down((top - ctl) * 0.5)
+        };
+        tools
+            .at(0., 0., 112_f32.min(tools.w))
+            .fill(ui, ctl, ctl * 0.5, ui.p.soft);
+        inner.down(top + dp(13.6)).fill(ui, 6., 3., ui.p.soft);
+        return h;
+    }
     let used = n(&page.extra["totalBytes"]);
     let quota = page.extra["quotaBytes"]
         .as_u64()
@@ -4341,8 +5216,6 @@ fn download_header(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
         presets.insert(0, Button::new(&quota_label, Action::None).active(true));
     }
     let select_w = (width(ui, &quota_label, 13., Weight::MEDIUM) + SELECT_EXTRA).max(108.);
-    let py = dp(if mobile { 16.2 } else { 18.6 });
-    let inner = b.inset(if mobile { 17. } else { 21. }, py);
     let clear_w = ui.measure("清空全部", 13., false) + 26.;
     let tools_w = select_w + if clear.is_some() { clear_w + 8. } else { 0. };
     let wrap = ui.w <= 420. || ui.measure(&summary, 13., false) + 16. + tools_w > inner.w;
@@ -4408,101 +5281,97 @@ fn download_tabs(
     ui: &mut Ui<'_>,
     b: Strip,
     page: &Page,
-    complete: bool,
+    tab: &str,
     done: usize,
     active: usize,
-    entries: &[Video<'_>],
+    completed_entries: &[Video<'_>],
+    loading: bool,
 ) -> f32 {
     let tiny = ui.w <= 380.;
     let mobile = ui.w <= 600.;
-    let inset = dp(if tiny { 3.4 } else { 4.2 });
-    let h = if tiny {
-        36.
-    } else if mobile {
-        44.
-    } else {
-        34.
-    };
-    let gap = if tiny { 2. } else { dp(3.2) };
+    let th = if mobile && !tiny { 44. } else { 40. };
     let font = if tiny { 12. } else { 13. };
     let count_gap = if tiny { 4. } else { dp(5.6) };
-    let pad = dp(if tiny { 9.8 } else { 15.4 });
-    let play = complete && done >= 2;
+    if loading {
+        let sw = b.w.min(288.);
+        let track = Rect::from_xywh(b.x, b.y, sw, th);
+        crate::components::pill(ui, track, ui.p.soft, Some(ui.p.line));
+        let cell = (sw - 6.) / 3.;
+        crate::components::pill(
+            ui,
+            Rect::from_xywh(b.x + 3., b.y + 3., cell, th - 6.),
+            ui.p.surface_elevated,
+            ui.p.dark.then_some(ui.p.line),
+        );
+        for i in 0..3 {
+            let cx = b.x + 3. + i as f32 * cell + (cell - 36.) * 0.5;
+            ui.rect(cx, b.y + (th - 12.) * 0.5, 36., 12., 6., ui.p.soft);
+        }
+        return th;
+    }
+    let play = tab != "active" && done >= 2;
     let play_w = if play {
         ui.measure("全部连播", font, false) + 13.6 + count_gap + if tiny { 22.8 } else { 29.2 }
     } else {
         0.
     };
-    let labels = [("已完成", done.to_string()), ("下载中", active.to_string())];
+    let all_label = format!("全部 {}", done + active);
+    let done_label = format!("已完成 {done}");
+    let active_label = format!("下载中 {active}");
     let buttons = group(page, "全部");
-    let mut widths = [0.; 2];
-    let mut counts = [0.; 2];
-    for (i, (label, count)) in labels.iter().enumerate() {
-        counts[i] = width(ui, count, 11.84, tab_weight(complete == (i == 0)));
-        widths[i] = width(ui, label, font, tab_weight(complete == (i == 0)))
-            + count_gap
-            + counts[i]
-            + 2. * pad;
-    }
-    let max = b.w - play_w - if play { if tiny { 6. } else { 8. } } else { 0. };
-    let overflow = (widths.iter().sum::<f32>() + gap + inset * 2. - max).max(0.);
-    for w in &mut widths {
-        *w -= overflow * 0.5;
-    }
-    let th = h + 2. * inset;
-    let track = b.at(0., 0., widths.iter().sum::<f32>() + gap + 2. * inset);
-    track.fill(ui, th, th * 0.5, ui.p.soft);
-    track.edge(ui, th, th * 0.5, ui.p.line);
-    let mut x = inset;
-    for (i, (label, count)) in labels.iter().enumerate() {
-        let on = complete == (i == 0);
-        let tab = b.at(x, inset, widths[i]);
-        let cell = crate::tabs::TabItem::new(Rect::from_xywh(tab.x, tab.y, tab.w, h), on);
-        if on {
-            if !ui.p.dark {
-                shadow(ui, tab, h, h * 0.5);
-            }
-            cell.pill(
-                ui,
-                if ui.p.dark {
-                    Color::from_rgb(39, 41, 50)
-                } else {
-                    ui.p.surface
-                },
-                Some(if ui.p.dark { ui.p.strong } else { ui.p.line }),
-            );
-        } else {
-            let category = if i == 0 { "completed" } else { "active" };
-            let a = buttons
+    let action_for = |category: &str| {
+        if category == "all" {
+            buttons
                 .iter()
-                .find(|btn| matches!(&btn.action,Action::Replace(r) if r.params["tab"]==category))
+                .find(|btn| {
+                    matches!(&btn.action, Action::Replace(r) if r.name == "downloads" && (r.params.is_null() || r.params["tab"].is_null() || r.params["tab"] == "all"))
+                })
+                .map_or_else(|| Action::Replace(Route::root("downloads")), |btn| btn.action.clone())
+        } else {
+            buttons
+                .iter()
+                .find(|btn| {
+                    matches!(&btn.action, Action::Replace(r) if r.name == "downloads" && r.params["tab"] == category)
+                })
                 .map_or_else(
-                    || Action::Replace(Route::new("downloads", json!({"tab":category}))),
+                    || Action::Replace(Route::new("downloads", json!({"tab": category}))),
                     |btn| btn.action.clone(),
-                );
-            cell.hit(ui, || a);
+                )
         }
-        let padding = (pad - overflow * 0.25).max(1.);
-        let left = tab.inset(padding, 0.);
-        left.at(0., 0., left.w - count_gap - counts[i] + 0.5)
-            .weighted(
-                ui,
-                label,
-                h,
-                font,
-                1.5,
-                tab_weight(on),
-                if on { ui.p.ink } else { ui.p.muted },
-            );
-        left.right(counts[i] + 0.5)
-            .weighted(ui, count, h, 11.84, 1.5, tab_weight(on), ui.p.muted);
-        x += widths[i] + gap;
-    }
+    };
+    let entries = [
+        crate::tabs::Entry::new(
+            &all_label,
+            !matches!(tab, "completed" | "active"),
+            action_for("all"),
+        ),
+        crate::tabs::Entry::new(&done_label, tab == "completed", action_for("completed")),
+        crate::tabs::Entry::new(&active_label, tab == "active", action_for("active")),
+    ];
+    let gap = if tiny { 6. } else { 10. };
+    let min_seg = 240_f32.min(b.w);
+    let wrap_play = play && b.w < min_seg + gap + play_w;
+    let seg_w = if play && !wrap_play {
+        (b.w - play_w - gap).min(312.).max(min_seg)
+    } else {
+        b.w.min(312.)
+    };
+    crate::tabs::segmented(ui, "downloads.tab", b.x, b.y, seg_w, th, &entries, font);
+    let mut total_h = th;
     if play {
         let ph = if mobile && !tiny { 44. } else { 36. };
-        let btn = b.right(play_w).down((th - ph) * 0.5);
-        btn.fill(ui, ph, ph * 0.5, ui.p.soft);
-        btn.edge(ui, ph, ph * 0.5, ui.p.line);
+        let btn = if wrap_play {
+            total_h = th + 10. + ph;
+            b.at(0., th + 10., play_w.min(b.w))
+        } else {
+            b.right(play_w).down((th - ph) * 0.5)
+        };
+        crate::components::pill(
+            ui,
+            Rect::from_xywh(btn.x, btn.y, btn.w, ph),
+            ui.p.soft,
+            Some(ui.p.line),
+        );
         icon_label(
             ui,
             btn,
@@ -4514,7 +5383,7 @@ fn download_tabs(
             count_gap,
             ui.p.ink,
         );
-        let queue: Vec<_> = entries
+        let queue: Vec<_> = completed_entries
             .iter()
             .map(|entry| {
                 let mut item = entry.queue();
@@ -4526,7 +5395,7 @@ fn download_tabs(
             .collect();
         btn.hit(ui, ph, queue_action(true, &queue));
     }
-    th
+    total_h
 }
 
 struct Download<'a> {
@@ -4644,10 +5513,42 @@ impl<'a> Download<'a> {
                 .fill(ui, 1., 0., ui.p.line);
         }
         let row = self.entry.row;
+        let completed = self.entry.item["status"] == "completed";
+        let right = self.actions.right(self.ctl);
+        let play_w = (right.x - self.area.x - 8.).max(0.);
+        let hovered_play = completed && ui.hovered(self.area.x, self.area.y, play_w, self.h);
+        if hovered_play {
+            self.area.at(6., 4., (self.area.w - 12.).max(0.)).fill(
+                ui,
+                (self.h - 8.).max(0.),
+                12.,
+                ui.p.hover,
+            );
+        }
         let ch = dp(self.thumb.w * VIDEO_RATIO);
         let r = if ui.w <= 420. { 8. } else { 10. };
         self.thumb.fill(ui, ch, r, ui.p.soft);
         ui.cover(&row.card(), self.thumb.x, self.thumb.y, self.thumb.w, ch, r);
+        if completed {
+            let badge = if hovered_play { 26. } else { 22. };
+            let bx = self.thumb.x + (self.thumb.w - badge) * 0.5;
+            let by = self.thumb.y + (ch - badge) * 0.5;
+            ui.rect(
+                bx,
+                by,
+                badge,
+                badge,
+                badge * 0.5,
+                Color::from_argb(if hovered_play { 184 } else { 128 }, 14, 15, 18),
+            );
+            ui.icon(
+                "play",
+                bx + (badge - 12.) * 0.5 + 0.5,
+                by + (badge - 12.) * 0.5,
+                12.,
+                Color::WHITE,
+            );
+        }
         self.thumb.edge(ui, ch, r, inner_color(ui));
         self.heading
             .down((40. - self.title.height()).max(0.) * 0.5)
@@ -4661,11 +5562,10 @@ impl<'a> Download<'a> {
                     .fill(ui, 3., 1.5, ui.p.cta);
             }
         }
-        let right = self.actions.right(self.ctl);
-        if self.entry.item["status"] == "completed" {
-            self.thumb.hit(ui, ch, row.open.clone());
-            self.heading
-                .hit(ui, self.title.height().max(40.), row.open.clone());
+        if completed {
+            self.area
+                .at(0., 0., play_w)
+                .hit(ui, self.h, row.open.clone());
             icon_action(
                 ui,
                 right,
@@ -4705,72 +5605,246 @@ impl<'a> Download<'a> {
     }
 }
 
+fn synthesize_download_row(item: &Value) -> RowData {
+    let status = s(&item["status"]);
+    let title = s(&item["title"]);
+    let part = s(&item["partTitle"]);
+    let full_title = if !part.is_empty() && !title.contains(part) {
+        join(&[title, part])
+    } else {
+        title.to_owned()
+    };
+    let id = json!({"id": item["id"]});
+    let done = status == "completed";
+    let mut controls = vec![];
+    match status {
+        "completed" => {}
+        "paused" | "failed" => {
+            controls.push(Button::new(
+                if status == "failed" {
+                    "重试"
+                } else {
+                    "继续"
+                },
+                Action::Run("downloads.resume", id.clone()),
+            ));
+        }
+        _ => {
+            controls.push(Button::new(
+                "暂停",
+                Action::Run("downloads.pause", id.clone()),
+            ));
+        }
+    }
+    controls.push(if done {
+        Button::new(
+            "删除",
+            Action::Confirm(
+                "删除此分集的离线文件？".into(),
+                Box::new(Action::Run("downloads.remove", id)),
+            ),
+        )
+    } else {
+        Button::new(
+            "取消",
+            Action::Confirm(
+                "取消任务并移除已下载的部分？".into(),
+                Box::new(Action::Run("downloads.cancel", id)),
+            ),
+        )
+    });
+    let open = if done {
+        Action::Play {
+            video_id: video_id(item).into(),
+            part_id: s(&item["partId"]).into(),
+            title: full_title.clone(),
+            cover: cover(item).into(),
+            start_ms: 0,
+        }
+    } else {
+        Action::Go(Route::new(
+            "detail",
+            json!({"videoId": video_id(item), "partId": item["partId"]}),
+        ))
+    };
+    RowData {
+        title: full_title,
+        meta: String::new(),
+        image: cover(item).to_owned(),
+        open,
+        buttons: controls,
+    }
+}
+
+fn downloads_skeleton(ui: &mut Ui<'_>, list: Strip) -> f32 {
+    let small = ui.w <= 420.;
+    let mobile = ui.w <= 600.;
+    let ctl = if mobile { 44. } else { 36. };
+    let py = dp(if mobile && !small { 12.8 } else { 13.6 });
+    let px = if mobile { dp(14.4) } else { 16. };
+    let dx = dp(if small { 10.4 } else { 14.4 });
+    let cw = if small { 72. } else { 104. };
+    let ch = dp(cw * VIDEO_RATIO);
+    let r = if small { 8. } else { 10. };
+    let row_h = if small {
+        ch.max(40.) + 8. + ctl + 2. * py
+    } else {
+        62_f32.max(ch).max(ctl) + 2. * py
+    };
+    let total_h = row_h * 4. + 2.;
+    panel(ui, list, total_h, 16.);
+    for i in 0..4 {
+        let row = list.inset(1., 1. + i as f32 * row_h);
+        if i > 0 {
+            row.at(16., 0., row.w - 16.).fill(ui, 1., 0., ui.p.line);
+        }
+        let area = row.inset(px, py);
+        if small {
+            let first = ch.max(40.);
+            area.at(0., (first - ch) * 0.5, cw)
+                .fill(ui, ch, r, ui.p.soft);
+            let tw = (area.w - cw - dx).max(20.);
+            area.at(cw + dx, 2., tw * 0.85).fill(ui, 14., 6., ui.p.soft);
+            area.at(cw + dx, 22., tw * 0.55)
+                .fill(ui, 14., 6., ui.p.soft);
+            area.at(
+                0.,
+                first + 8. + (ctl - 12.) * 0.5,
+                (area.w - ctl - 16.).min(160.),
+            )
+            .fill(ui, 12., 6., ui.p.soft);
+            area.right(ctl)
+                .down(first + 8.)
+                .fill(ui, ctl, ctl * 0.5, ui.p.soft);
+        } else {
+            let content = 62_f32.max(ch).max(ctl);
+            area.at(0., (content - ch) * 0.5, cw)
+                .fill(ui, ch, r, ui.p.soft);
+            let tw = (area.w - cw - dx - ctl - dx).max(20.);
+            area.at(cw + dx, (content - 58.) * 0.5, tw * 0.78)
+                .fill(ui, 14., 6., ui.p.soft);
+            area.at(cw + dx, (content - 58.) * 0.5 + 22., tw * 0.52)
+                .fill(ui, 14., 6., ui.p.soft);
+            area.at(cw + dx, (content - 58.) * 0.5 + 44., tw * 0.38)
+                .fill(ui, 12., 6., ui.p.soft);
+            area.right(ctl)
+                .down((content - ctl) * 0.5)
+                .fill(ui, ctl, ctl * 0.5, ui.p.soft);
+        }
+    }
+    total_h
+}
+
 fn downloads(ui: &mut Ui<'_>, b: Strip, page: &Page) -> f32 {
     let b = b.limit(768.);
     let all = list(&page.extra["items"]);
+    let loading = ui.loading && !page.extra["items"].is_array();
     let done = all.iter().filter(|i| i["status"] == "completed").count();
     let active = all.len() - done;
-    let tab = s(&ui.route.params["tab"]);
-    let complete = match tab {
-        "completed" => true,
-        "active" => false,
-        _ => done > 0 || active == 0,
+    let tab = match s(&ui.route.params["tab"]) {
+        "completed" => "completed",
+        "active" => "active",
+        _ => "all",
     };
-    let shown = all.iter().filter(|i| match tab {
-        "active" => i["status"] != "completed",
-        "completed" => i["status"] == "completed",
-        _ => true,
-    });
-    let entries: Vec<_> = rows(page)
-        .zip(shown)
-        .filter(|(_, item)| (item["status"] == "completed") == complete)
-        .map(|(row, item)| Video { row, item })
+    let row_list: Vec<Row<'_>> = rows(page).collect();
+    let row_by_id: HashMap<String, Row<'_>> = row_list
+        .iter()
+        .filter_map(|&r| {
+            let id = r.buttons.iter().find_map(|btn| match &btn.action {
+                Action::Run(_, v) => Some(v["id"].to_string()),
+                Action::Confirm(_, inner) => match inner.as_ref() {
+                    Action::Run(_, v) => Some(v["id"].to_string()),
+                    _ => None,
+                },
+                _ => None,
+            })?;
+            (!id.is_empty() && id != "null").then_some((id, r))
+        })
         .collect();
-    let mut y = 8.;
-    y += download_header(ui, b.down(y), page) + dp(18.4);
-    y += download_tabs(ui, b.down(y), page, complete, done, active, &entries) + dp(18.4);
-    let list = b.down(y);
-    if ui.loading && entries.is_empty() {
-        let h = 54. + 28.8;
-        panel(ui, list, h * 4. + 5., 16.);
-        for i in 0..4 {
-            let row = list.inset(1., 1. + i as f32 * (h + 1.));
-            if i > 0 {
-                row.down(-1.).fill(ui, 1., 0., ui.p.line);
-            }
-            row.at(16., 14.4, 96.).fill(ui, 54., 6., ui.p.soft);
-            skeleton_lines(ui, row.at(134.4, 14.4, row.w - 150.4));
-        }
-        y += h * 4. + 5.;
-    } else if entries.is_empty() {
-        y += empty(
-            ui,
-            list,
-            if complete {
-                "暂无已完成的离线缓存"
-            } else {
-                "当前没有进行中的下载任务"
-            },
-            "可在视频播放页「···」菜单中选择「缓存到本地」",
-            None,
-        );
-    } else {
-        let mut h = 1.;
-        let layouts: Vec<_> = entries
-            .into_iter()
-            .map(|entry| {
-                let layout = Download::layout(ui, list.inset(1., h), entry);
-                h += layout.h;
-                layout
+    let build_entries = |filter: fn(&Value) -> bool| -> (Vec<RowData>, Vec<&Value>) {
+        let items: Vec<&Value> = all.iter().filter(|item| filter(item)).collect();
+        let owned: Vec<RowData> = items
+            .iter()
+            .map(|item| {
+                let key = item["id"].to_string();
+                row_by_id
+                    .get(&key)
+                    .map(|&r| RowData::from_row(r))
+                    .unwrap_or_else(|| synthesize_download_row(item))
             })
             .collect();
-        panel(ui, list, h + 1., 16.);
-        for (i, row) in layouts.iter().enumerate() {
-            row.draw(ui, i == 0);
+        (owned, items)
+    };
+    let (completed_rows, completed_items) = build_entries(|i| i["status"] == "completed");
+    let completed_videos: Vec<Video<'_>> = completed_rows
+        .iter()
+        .zip(completed_items.iter().copied())
+        .map(|(row, item)| Video {
+            row: row.as_row(),
+            item,
+        })
+        .collect();
+    let (shown_rows, shown_items) = match tab {
+        "completed" => (completed_rows.clone(), completed_items.clone()),
+        "active" => build_entries(|i| i["status"] != "completed"),
+        _ => build_entries(|_| true),
+    };
+    let entries: Vec<Video<'_>> = shown_rows
+        .iter()
+        .zip(shown_items.iter().copied())
+        .map(|(row, item)| Video {
+            row: row.as_row(),
+            item,
+        })
+        .collect();
+    let mut y = 8.;
+    y += download_header(ui, b.down(y), page, loading) + dp(18.4);
+    y += download_tabs(
+        ui,
+        b.down(y),
+        page,
+        tab,
+        done,
+        active,
+        &completed_videos,
+        loading,
+    ) + dp(18.4);
+    let list_box = b.down(y);
+    let mut list_h = 0.;
+    crate::tabs::route_body(ui, "downloads.tab", |ui| {
+        if loading {
+            list_h = downloads_skeleton(ui, list_box);
+        } else if entries.is_empty() {
+            let msg = match tab {
+                "completed" => "暂无已完成的离线缓存",
+                "active" => "当前没有进行中的下载任务",
+                _ => "暂无离线缓存",
+            };
+            list_h = empty(
+                ui,
+                list_box,
+                msg,
+                "可在视频播放页「···」菜单中选择「缓存到本地」",
+                None,
+            );
+        } else {
+            let mut h = 1.;
+            let layouts: Vec<_> = entries
+                .into_iter()
+                .map(|entry| {
+                    let layout = Download::layout(ui, list_box.inset(1., h), entry);
+                    h += layout.h;
+                    layout
+                })
+                .collect();
+            panel(ui, list_box, h + 1., 16.);
+            for (i, row) in layouts.iter().enumerate() {
+                row.draw(ui, i == 0);
+            }
+            list_h = h + 1.;
         }
-        y += h + 1.;
-    }
-    y + 24.
+    });
+    y + list_h + 24.
 }
 
 /// Paint one library page in the shell's content rectangle. Return the
@@ -4784,7 +5858,7 @@ pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
     let tab = s(&ui.route.params["tab"]).to_owned();
     // Preserve generic host blocks on error and the shared VideoTile renderer
     // when the host supplies a Grid instead of the row/action representation.
-    if (!ui.loading && page.extra.is_null() && !is_gate(page))
+    if (!ui.loading && page.extra.is_null() && !is_gate(ui, page, false))
         || page.blocks.iter().any(|b| matches!(b, Block::Grid(_)))
     {
         let mut h = 0.;
@@ -4799,74 +5873,58 @@ pub fn render(ui: &mut Ui<'_>, page: &Page, x: f32, y: f32, w: f32) -> f32 {
     if name == "messages" {
         return messages(ui, b.limit(976.), page) + 16.;
     }
-    if name == "later" {
-        return later(ui, b, page) + 16.;
-    }
     let history_page = name == "history";
     let wide = if history_page {
         tab == "cloud"
     } else {
         name == "later" || !matches!(tab.as_str(), "" | "local")
     };
-    let b = b.limit(if wide || name == "favorites" {
+    let b = b.limit(if wide || name == "favorites" || name == "later" {
         1248.
     } else {
         976.
     });
-    let picker_view =
-        !s(&ui.route.params["pick"]).is_empty() || n(&ui.route.params["srcFolderId"]) > 0;
-    let source = routes(ui, page, history_page);
-    let height = if tab == "pgc" || tab == "timeline" {
-        tabs(ui, b, Tabs::Favorites, &source).1
+    let pick = !s(&ui.route.params["pick"]).is_empty();
+    let organize = n(&ui.route.params["srcFolderId"]) > 0;
+    let picker_view = pick || organize;
+    let top_key = if history_page {
+        "history.top"
+    } else if pick {
+        "favorites.pick"
     } else {
-        for (i, entry) in source.iter().take(2).enumerate() {
-            let left = b.x + i as f32 * 96.;
-            let label = if history_page {
-                if i == 0 { "本地" } else { "B 站云端" }
-            } else {
-                entry.label.as_str()
-            };
-            ui.text(
-                label,
-                left,
-                b.y + 9.,
-                94.,
-                16.,
-                entry.active,
-                if entry.active { ui.p.ink } else { ui.p.muted },
-                1,
-            );
-            if entry.active {
-                ui.rect(
-                    left + (ui.measure(label, 16., true) - 24.) / 2.,
-                    b.y + 38.,
-                    24.,
-                    3.,
-                    1.5,
-                    ui.p.ink,
-                );
-            } else {
-                ui.hit(left, b.y, 96., 44., entry.action.clone());
-            }
-        }
-        if source.len() > 2 {
-            b.right(44.).icon(ui, "more", 44., 20., ui.p.ink);
-            b.right(44.)
-                .hit(ui, 44., Action::Menu(source[2..].to_vec()));
-        }
-        44.
+        "favorites.top"
     };
-    let start = height + 16.;
+    let start = if organize {
+        0.
+    } else {
+        let source = routes(ui, page, history_page);
+        let entries: Vec<_> = source
+            .iter()
+            .map(|entry| crate::tabs::Entry::new(&entry.label, entry.active, entry.action.clone()))
+            .collect();
+        crate::tabs::text_tabs(ui, top_key, b.x, b.y, b.w, &entries, 15.) + 16.
+    };
     let body = b.down(start);
-    let content = match name {
-        "history" => history(ui, body, page),
-        _ if picker_view && !is_gate(page) => picker(ui, body, page, tab == "cloud"),
-        _ => match tab.as_str() {
-            "cloud" => cloud_favorites(ui, body, page),
-            "pgc" | "timeline" => follows(ui, body, page, tab == "timeline"),
-            _ => local_favorites(ui, body, page),
-        },
+    let mut content = 0.;
+    let mut draw_body = |ui: &mut Ui<'_>| {
+        content = match name {
+            "history" => history(ui, body, page),
+            "later" => later(ui, body, page),
+            _ if picker_view && !is_gate(ui, page, tab == "cloud") => {
+                picker(ui, body, page, tab == "cloud")
+            }
+            _ => match tab.as_str() {
+                "cloud" => cloud_favorites(ui, body, page),
+                "pgc" | "timeline" => follows(ui, body, page, tab == "timeline"),
+                _ => local_favorites(ui, body, page),
+            },
+        };
     };
+    if organize {
+        draw_body(ui);
+    } else {
+        crate::tabs::route_body(ui, top_key, draw_body);
+    }
     start + content + 20.
 }
 
@@ -5092,5 +6150,368 @@ mod tests {
         assert_eq!(duration(3671000), "1:01:11");
         assert_eq!(play_count(12500, false), "1.3万播放");
         assert_eq!(play_count(10000, true), "1万播放");
+    }
+
+    fn mount_library(
+        w: f32,
+        h: f32,
+        route: &Route,
+        page: &Page,
+        auth: &Value,
+        loading: bool,
+    ) -> (f32, lim_ui_core::UiEngine, crate::scene::Scene) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let images = crate::images::Images::new(runtime.handle().clone()).unwrap();
+        let mut engine = lim_ui_core::UiEngine::new();
+        let mut scene = crate::scene::Scene::new(&mut engine, lim_ui_core::ViewportId(0)).unwrap();
+        scene.reduced = true;
+        let parent = scene.layer(&mut engine, scene.root, w, h);
+        let settings = json!({"coarsePointer": w <= 600.});
+        let mut offsets = crate::scene::Offsets::new();
+        let fonts = scene.fonts.clone();
+        let mut ui = Ui {
+            window: None,
+            images: &images,
+            mouse: None,
+            engine: &mut engine,
+            scene: &mut scene,
+            parent,
+            offsets: &mut offsets,
+            fonts,
+            p: crate::ui::Palette::new(false),
+            w,
+            h,
+            route,
+            settings: &settings,
+            following: None,
+            discussion: None,
+            auth,
+            loading,
+            pending: false,
+            draft: "",
+            position_ms: 0,
+            editing: false,
+            preedit: "",
+            select_all: false,
+            cursor: 0,
+        };
+        let height = render(&mut ui, page, 16., 0., w - 32.);
+        engine
+            .set_viewport_size(lim_ui_core::ViewportId(0), skia_safe::Size::new(w, h), 1.)
+            .unwrap();
+        engine
+            .prepare_frame(lim_ui_core::ViewportId(0))
+            .unwrap()
+            .commit_frame();
+        (height, engine, scene)
+    }
+
+    #[test]
+    fn messages_tabs_never_overflow_narrow_widths() {
+        let auth = json!({"status":"authenticated","user":{"id":"1"}});
+        let route = Route::new("messages", json!({"tab":"reply"}));
+        let page = Page {
+            extra: json!({"items":[],"unread":{"reply":0,"at":1,"like":2,"system":1}}),
+            ..Page::default()
+        };
+        for w in [280., 320., 360., 390., 464., 750.] {
+            let (_, mut engine, mut scene) = mount_library(w, 844., &route, &page, &auth, false);
+            let tab_nodes: Vec<_> = scene
+                .actions
+                .iter()
+                .filter_map(|(&node, action)| {
+                    matches!(action, Action::Replace(r) if r.name == "messages").then_some(node)
+                })
+                .collect();
+            for &node in &tab_nodes {
+                let bounds = scene.bounds(&mut engine, node).unwrap();
+                assert!(
+                    bounds.left >= 15.9 && bounds.right <= w - 15.9,
+                    "tab overflowed at width {w}: {bounds:?}"
+                );
+            }
+            assert_eq!(
+                tab_nodes.len(),
+                3,
+                "expected 3 inactive message tabs at width {w}"
+            );
+        }
+    }
+
+    #[test]
+    fn auth_gate_activates_immediately_for_auth_required_views_only() {
+        let guest = json!({"status":"anonymous"});
+        let empty_page = Page::default();
+        for route in [
+            Route::root("later"),
+            Route::new("favorites", json!({"tab":"cloud"})),
+            Route::new("history", json!({"tab":"cloud"})),
+            Route::new("favorites", json!({"tab":"pgc"})),
+            Route::root("messages"),
+        ] {
+            let (_, _, scene) = mount_library(390., 844., &route, &empty_page, &guest, true);
+            assert!(
+                scene
+                    .actions
+                    .values()
+                    .any(|a| matches!(a, Action::Go(r) if r.name == "login")),
+                "expected immediate login gate on {} {:?}",
+                route.name,
+                route.params
+            );
+        }
+        // Local views, timeline, and public cloud folders must not flash a login gate.
+        for route in [
+            Route::root("favorites"),
+            Route::root("history"),
+            Route::new("favorites", json!({"tab":"timeline"})),
+            Route::new(
+                "favorites",
+                json!({"tab":"cloud","folderId":12345,"readOnly":true}),
+            ),
+        ] {
+            let (_, _, scene) = mount_library(390., 844., &route, &empty_page, &guest, true);
+            assert!(
+                !scene
+                    .actions
+                    .values()
+                    .any(|a| matches!(a, Action::Go(r) if r.name == "login")),
+                "unexpected login gate on {} {:?}",
+                route.name,
+                route.params
+            );
+        }
+    }
+
+    #[test]
+    fn later_keeps_favorites_top_tabs_and_filters_locally_without_reload() {
+        let auth = json!({"status":"authenticated","user":{"id":"1"}});
+        let page = Page {
+            extra: json!({"items":[
+                {"videoId":"BV1A","bvid":"BV1A","title":"已看视频","creator":"UP1","durationMs":60000,"watched":true},
+                {"videoId":"BV1B","bvid":"BV1B","title":"未看视频","creator":"UP2","durationMs":60000,"watched":false}
+            ]}),
+            ..Page::default()
+        };
+        // Even with empty page.blocks (local filter switch), items render from page.extra["items"].
+        let route_all = Route::root("later");
+        let (_, _, scene_all) = mount_library(900., 800., &route_all, &page, &auth, false);
+        assert!(
+            scene_all
+                .actions
+                .values()
+                .any(|a| matches!(a, Action::Replace(r) if r.name == "favorites" && r.params["tab"] == "pgc")),
+            "later must keep Favorites top tabs including pgc"
+        );
+        let detail_count_all = scene_all
+            .actions
+            .values()
+            .filter(|a| matches!(a, Action::Go(r) if r.name == "detail"))
+            .count();
+        assert_eq!(detail_count_all, 2);
+
+        let route_unwatched = Route::new("later", json!({"filter":"unwatched"}));
+        let (_, _, scene_unwatched) =
+            mount_library(900., 800., &route_unwatched, &page, &auth, false);
+        let detail_ids: Vec<_> = scene_unwatched
+            .actions
+            .values()
+            .filter_map(|a| match a {
+                Action::Go(r) if r.name == "detail" => r.params["videoId"].as_str(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(detail_ids, vec!["BV1B"]);
+    }
+
+    #[test]
+    fn picker_skeleton_contract_and_organize_hides_top_tabs() {
+        let auth = json!({"status":"authenticated","user":{"id":"1"}});
+        let route = Route::new("favorites", json!({"pick":"BV1FIXTURE001"}));
+        let (loading_h, _, _) = mount_library(600., 800., &route, &Page::default(), &auth, true);
+        assert!(loading_h > 250., "picker loading should reserve 4 rows");
+
+        let loaded = Page {
+            blocks: vec![
+                Block::Row {
+                    title: "默认收藏夹".into(),
+                    meta: "1 个视频".into(),
+                    image: String::new(),
+                    action: Action::None,
+                    buttons: vec![Button::new(
+                        "收藏",
+                        Action::Run(
+                            "favorite.addVideo",
+                            json!({"folderId":"root","videoId":"BV1FIXTURE001"}),
+                        ),
+                    )],
+                },
+                Block::Row {
+                    title: "TabletA".into(),
+                    meta: "0 个视频".into(),
+                    image: String::new(),
+                    action: Action::None,
+                    buttons: vec![Button::new(
+                        "收藏",
+                        Action::Run(
+                            "favorite.addVideo",
+                            json!({"folderId":"f2","videoId":"BV1FIXTURE001"}),
+                        ),
+                    )],
+                },
+            ],
+            extra: json!({"favorites":{}}),
+            ..Page::default()
+        };
+        let (_, _, scene) = mount_library(600., 800., &route, &loaded, &auth, false);
+        let param_hits = scene
+            .actions
+            .values()
+            .filter(|a| matches!(a, Action::Run("ui.params", _)))
+            .count();
+        assert_eq!(
+            param_hits, 2,
+            "flows.py:143 expects exact 1 ui.params per folder row"
+        );
+
+        // Organize mode (srcFolderId > 0) hides the Favorites top tab bar completely.
+        let org_route = Route::new(
+            "favorites",
+            json!({"tab":"cloud","srcFolderId":100,"aid":200}),
+        );
+        let (_, _, org_scene) = mount_library(600., 800., &org_route, &loaded, &auth, false);
+        assert!(
+            !org_scene.actions.values().any(
+                |a| matches!(a, Action::Replace(r) if r.name == "favorites" || r.name == "later")
+            ),
+            "organize mode must hide the Favorites top tab bar"
+        );
+    }
+
+    #[test]
+    fn downloads_supports_all_three_tabs_and_local_filtering() {
+        let auth = json!({"status":"authenticated","user":{"id":"1"}});
+        let page = Page {
+            extra: json!({
+                "totalBytes": 1024 * 1024,
+                "quotaBytes": 2 * GB,
+                "items": [
+                    {"id":"d1","videoId":"BV1DONE","partId":"1001","title":"已完成视频","status":"completed","downloadedBytes":1024,"totalBytes":1024},
+                    {"id":"d2","videoId":"BV1ACT","partId":"1002","title":"下载中视频","status":"downloading","downloadedBytes":512,"totalBytes":1024}
+                ]
+            }),
+            ..Page::default()
+        };
+        let route_all = Route::root("downloads");
+        let (_, _, scene_all) = mount_library(900., 800., &route_all, &page, &auth, false);
+        assert!(
+            scene_all
+                .actions
+                .values()
+                .any(|a| matches!(a, Action::Replace(r) if r.name == "downloads" && r.params["tab"] == "active")),
+            "flows.py:67 requires replace.downloads with tab=active"
+        );
+        assert!(
+            scene_all
+                .actions
+                .values()
+                .any(|a| matches!(a, Action::Play { part_id, .. } if part_id == "1001")),
+            "flows.py:246 requires Action::Play on completed items"
+        );
+        let route_active = Route::new("downloads", json!({"tab":"active"}));
+        let (_, _, scene_active) = mount_library(900., 800., &route_active, &page, &auth, false);
+        assert!(
+            !scene_active
+                .actions
+                .values()
+                .any(|a| matches!(a, Action::Play { .. })),
+            "active tab must exclude completed items locally"
+        );
+        assert!(
+            scene_active
+                .actions
+                .values()
+                .any(|a| matches!(a, Action::Run("downloads.pause", v) if v["id"] == "d2"))
+        );
+    }
+
+    #[test]
+    fn timeline_switches_dates_locally_and_history_filters_query_locally() {
+        let auth = json!({"status":"authenticated","user":{"id":"1"}});
+        let timeline_page = Page {
+            extra: json!({"days":[
+                {"date":"12-27","dayOfWeek":7,"isToday":false,"episodes":[
+                    {"title":"昨日番剧","seasonId":11,"epId":101,"published":true,"pubTime":"12:00","pubTs":100}
+                ]},
+                {"date":"12-28","dayOfWeek":1,"isToday":true,"episodes":[
+                    {"title":"今日番剧","seasonId":22,"epId":202,"published":true,"pubTime":"18:00","pubTs":200}
+                ]}
+            ]}),
+            ..Page::default()
+        };
+        let r1 = Route::new("favorites", json!({"tab":"timeline","date":"12-27"}));
+        let (_, _, s1) = mount_library(900., 800., &r1, &timeline_page, &auth, false);
+        assert!(
+            s1.actions
+                .values()
+                .any(|a| matches!(a, Action::Go(r) if r.params["videoId"] == "ep101"))
+        );
+        let r2 = Route::new("favorites", json!({"tab":"timeline","date":"12-28"}));
+        let (_, _, s2) = mount_library(900., 800., &r2, &timeline_page, &auth, false);
+        assert!(
+            s2.actions
+                .values()
+                .any(|a| matches!(a, Action::Go(r) if r.params["videoId"] == "ep202"))
+        );
+
+        let history_page = Page {
+            extra: json!({"items":[
+                {"videoId":"BV1CAT","title":"猫咪日常","authorName":"A","watchedAt":1700000000,"durationMs":60000},
+                {"videoId":"BV1DOG","title":"狗狗日常","authorName":"B","watchedAt":1700000001,"durationMs":60000}
+            ]}),
+            ..Page::default()
+        };
+        let hr = Route::new("history", json!({"query":"猫咪"}));
+        let (_, _, hs) = mount_library(900., 800., &hr, &history_page, &auth, false);
+        let vids: Vec<_> = hs
+            .actions
+            .values()
+            .filter_map(|a| match a {
+                Action::Go(r) if r.name == "detail" => r.params["videoId"].as_str(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(vids, vec!["BV1CAT"]);
+    }
+
+    #[test]
+    fn cloud_split_breakpoint_matches_chrome_narrow_at_800dp() {
+        let auth = json!({"status":"authenticated","user":{"id":"1"}});
+        let page = Page {
+            extra: json!({
+                "folderId": 1001,
+                "folders": [
+                    {"id":1001,"title":"默认收藏夹","ownership":"created","mediaCount":1},
+                    {"id":1002,"title":"音乐收藏","ownership":"created","mediaCount":2}
+                ],
+                "items": []
+            }),
+            ..Page::default()
+        };
+        let route = Route::new("favorites", json!({"tab":"cloud","folderId":1001}));
+        let (_, _, scene) = mount_library(800., 700., &route, &page, &auth, false);
+        assert!(
+            !scene.actions.values().any(|a| matches!(a, Action::Back)),
+            "800dp split view must not draw a duplicate back button"
+        );
+        assert!(
+            scene
+                .actions
+                .values()
+                .any(|a| matches!(a, Action::Replace(r) if r.name == "favorites" && r.params["folderId"] == 1002)),
+            "800dp cloud rail must use Action::Replace instead of pushing onto back stack"
+        );
     }
 }

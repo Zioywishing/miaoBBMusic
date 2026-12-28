@@ -211,37 +211,7 @@ impl Extensions {
             ""
         }
         .to_owned();
-        let title = if id.is_empty() {
-            "音效与插件"
-        } else {
-            "播放器插件"
-        };
-        let top = y + 10.;
-        let bar = crate::components::TopBar::layout(
-            skia_safe::Rect::from_xywh(x - 8., top, w + 8., 44.),
-            44.,
-            2.,
-        );
-        bar.back(ui, ui.p.ink);
-        ui.text(
-            title,
-            bar.title.left,
-            top + 9.,
-            (bar.title.width() - 8.).max(1.),
-            19.,
-            true,
-            ui.p.ink,
-            1,
-        );
-        crate::components::icon_button(
-            ui,
-            bar.actions,
-            "refresh",
-            18.,
-            ui.p.muted,
-            Action::Run("extension.refresh", Value::Null),
-        );
-        let mut cy = top + 60.;
+        let mut cy = y + 8.;
         if id.is_empty() {
             cy += self.catalog(ui, x, cy, w, false, attached);
         } else {
@@ -395,44 +365,53 @@ impl Extensions {
         if self.items().is_empty() && self.state["preview"].is_object() && !drawer {
             return cy - y + 4.;
         }
+        let [header_label, header_refresh] =
+            crate::components::row(skia_safe::Rect::from_xywh(x, cy, w, 44.), [None, Some(44.)]);
         ui.text(
             "应用内插件",
-            x + 3.,
-            cy + 4.,
-            w - 62.,
+            header_label.left + 3.,
+            cy + 12.,
+            (header_label.width() - 6.).max(1.),
             13.,
             true,
             ui.p.muted,
             1,
         );
-        if drawer {
-            ui.icon("refresh", x + w - 26., cy + 1., 17., ui.p.muted);
-            ui.hit(
-                x + w - 46.,
-                cy - 8.,
-                46.,
-                36.,
-                Action::Run("extension.refresh", Value::Null),
-            );
-        }
-        cy += 29.;
+        crate::components::icon_button(
+            ui,
+            header_refresh,
+            "refresh",
+            18.,
+            ui.p.muted,
+            Action::Run("extension.refresh", Value::Null),
+        );
+        cy += 44.;
         let error = s(&self.state["error"]);
         if !error.is_empty() {
             cy += ui.text(error, x + 4., cy, w - 8., 13., false, ui.p.danger, 3) + 12.;
         }
+        let loading = self.state.is_null()
+            || self.state["loading"] == true
+            || !self.state["items"].is_array();
         if self.items().is_empty() && error.is_empty() {
-            let label = if self.state["loading"] == true {
-                "正在读取应用内插件…"
-            } else if mbx && !drawer {
-                "还没有安装插件。可从本机导入音效、视频处理或控制器。"
-            } else if mbx {
-                "请在设置的「音效与插件」里导入 .mbx 文件。"
+            if loading {
+                for _ in 0..2 {
+                    tile_skeleton(ui, x, cy, w);
+                    cy += 76.;
+                }
             } else {
-                "当前设备尚未提供插件运行环境。"
-            };
-            ui.rect(x, cy, w, 68., 12., ui.p.surface);
-            ui.text(label, x + 14., cy + 15., w - 28., 13., false, ui.p.muted, 2);
-            cy += 76.;
+                let label = if mbx && !drawer {
+                    "还没有安装插件。可从本机导入音效、视频处理或控制器。"
+                } else if mbx {
+                    "请在设置的「音效与插件」里导入 .mbx 文件。"
+                } else {
+                    "当前设备尚未提供插件运行环境。"
+                };
+                ui.rect(x, cy, w, 68., 20., ui.p.surface);
+                ui.border(x, cy, w, 68., 20., ui.p.line);
+                ui.text(label, x + 16., cy + 16., w - 32., 13., false, ui.p.muted, 2);
+                cy += 76.;
+            }
         }
         for item in self.items() {
             let kind = match (
@@ -479,11 +458,39 @@ impl Extensions {
         playing: bool,
     ) -> f32 {
         let Some(item) = find(&self.state, id) else {
+            let loading = self.state.is_null()
+                || self.state["loading"] == true
+                || !self.state["items"].is_array();
+            if loading {
+                let [_, refresh_r, _, _] = crate::components::row(
+                    skia_safe::Rect::from_xywh(x, y, w, 48.),
+                    [None, Some(44.), Some(6.), Some(76.)],
+                );
+                crate::components::icon_button(
+                    ui,
+                    refresh_r,
+                    "refresh",
+                    18.,
+                    ui.p.muted,
+                    Action::Run("extension.refresh", Value::Null),
+                );
+                return detail_skeleton(ui, x, y, w);
+            }
+            let [msg_r, refresh_r] =
+                crate::components::row(skia_safe::Rect::from_xywh(x, y, w, 44.), [None, Some(44.)]);
+            crate::components::icon_button(
+                ui,
+                refresh_r,
+                "refresh",
+                18.,
+                ui.p.muted,
+                Action::Run("extension.refresh", Value::Null),
+            );
             ui.text(
                 "未找到这个插件，请确认安装状态。",
-                x + 5.,
-                y,
-                w - 10.,
+                msg_r.left + 5.,
+                y + 11.,
+                (msg_r.width() - 10.).max(1.),
                 14.,
                 false,
                 ui.p.muted,
@@ -505,16 +512,37 @@ impl Extensions {
         } else {
             "启用"
         };
-        ui.text(name, x + 3., cy + 2., w - 92., 17., true, p.ink, 1);
+        let [head_r, refresh_r, _, toggle_r] = crate::components::row(
+            skia_safe::Rect::from_xywh(x, cy, w, 48.),
+            [None, Some(44.), Some(6.), Some(76.)],
+        );
+        ui.text(
+            name,
+            head_r.left + 3.,
+            cy + 2.,
+            (head_r.width() - 6.).max(1.),
+            17.,
+            true,
+            p.ink,
+            1,
+        );
         ui.text(
             &format!("{}  ·  {}", s(&item["author"]), s(&item["version"])),
-            x + 3.,
+            head_r.left + 3.,
             cy + 29.,
-            w - 92.,
+            (head_r.width() - 6.).max(1.),
             12.,
             false,
             p.muted,
             1,
+        );
+        crate::components::icon_button(
+            ui,
+            refresh_r,
+            "refresh",
+            18.,
+            p.muted,
+            Action::Run("extension.refresh", Value::Null),
         );
         let toggle = if progress.is_some() {
             Action::Run("extension.modelCancel", target(item))
@@ -549,7 +577,15 @@ impl Extensions {
                 Box::new(Action::Run("extension.enable", target(item))),
             )
         };
-        pill(ui, x + w - 76., cy + 2., 76., button, toggle, !enabled);
+        pill(
+            ui,
+            toggle_r.left,
+            cy + 4.,
+            toggle_r.width(),
+            button,
+            toggle,
+            !enabled,
+        );
         cy += 54.;
         cy += ui.text(id, x + 3., cy, w - 6., 11., false, p.tertiary, 2) + 9.;
         let err = s(&item["error"]);
@@ -642,11 +678,15 @@ impl Extensions {
                     } else {
                         "启用时下载"
                     };
+                    let [info_r, _, pick_r] = crate::components::row(
+                        skia_safe::Rect::from_xywh(x, cy, w, 46.),
+                        [None, Some(8.), Some(76.)],
+                    );
                     ui.text(
                         s(&model["name"]),
-                        x + 3.,
+                        info_r.left + 3.,
                         cy,
-                        w - 88.,
+                        (info_r.width() - 6.).max(1.),
                         14.,
                         selected,
                         p.ink,
@@ -654,9 +694,9 @@ impl Extensions {
                     );
                     ui.text(
                         &format!("{size:.1} MB  ·  {state}"),
-                        x + 3.,
+                        info_r.left + 3.,
                         cy + 23.,
-                        w - 88.,
+                        (info_r.width() - 6.).max(1.),
                         12.,
                         false,
                         p.muted,
@@ -664,15 +704,28 @@ impl Extensions {
                     );
                     let mut arg = target(item);
                     arg["model"] = model["id"].clone();
-                    pill(
+                    let pill_rect =
+                        skia_safe::Rect::from_xywh(pick_r.left, cy + 1., pick_r.width(), 40.);
+                    let hit_rect =
+                        skia_safe::Rect::from_xywh(pick_r.left, cy - 1., pick_r.width(), 44.);
+                    let tab = crate::tabs::TabItem::new(hit_rect, selected);
+                    crate::components::pill(
                         ui,
-                        x + w - 76.,
-                        cy + 1.,
-                        76.,
-                        if selected { "已选" } else { "选用" },
-                        Action::Run("extension.modelSelect", arg),
-                        selected,
+                        pill_rect,
+                        if selected { p.cta } else { p.soft },
+                        (!selected).then_some(p.line),
                     );
+                    ui.center(
+                        if selected { "已选" } else { "选用" },
+                        pill_rect.left,
+                        pill_rect.top,
+                        pill_rect.width(),
+                        pill_rect.height(),
+                        14.,
+                        true,
+                        if selected { p.on_cta } else { p.ink },
+                    );
+                    tab.hit(ui, || Action::Run("extension.modelSelect", arg));
                     cy += 55.;
                 }
                 let mut arg = target(item);
@@ -844,46 +897,57 @@ impl Extensions {
         if item["panel"] == false {
             cy += default_controls(ui, item, x, cy, w, ready);
         }
-        if let Some(session) = &mut self.session
-            && same(item, &session.key)
-        {
-            let model = json!({"controller":self.controller.2,"dark":p.dark, "playing":playing, "values":item["values"],
-                "running":item["running"]==true, "task":item["task"].as_object().cloned().unwrap_or_default(),
-                "stats":item["stats"].as_object().cloned().unwrap_or_default()});
-            let input = (model, w, dpr);
-            if session.last_input.as_ref() != Some(&input)
-                && let Ok(panel) = &mut session.panel
+        if item["panel"] != false {
+            if let Some(session) = &mut self.session
+                && same(item, &session.key)
             {
-                match panel.render(&input.0, w, dpr) {
-                    Ok(frame) => {
-                        session.frame = Some(frame);
-                        session.last_input = Some(input);
-                    }
-                    Err(e) => {
-                        session.panel = Err(format!("面板显示失败 · {e}"));
-                        session.frame = None;
+                let model = json!({"controller":self.controller.2,"dark":p.dark, "playing":playing, "values":item["values"],
+                    "running":item["running"]==true, "task":item["task"].as_object().cloned().unwrap_or_default(),
+                    "stats":item["stats"].as_object().cloned().unwrap_or_default()});
+                let input = (model, w, dpr);
+                if session.last_input.as_ref() != Some(&input)
+                    && let Ok(panel) = &mut session.panel
+                {
+                    match panel.render(&input.0, w, dpr) {
+                        Ok(frame) => {
+                            session.frame = Some(frame);
+                            session.last_input = Some(input);
+                        }
+                        Err(e) => {
+                            session.panel = Err(format!("面板显示失败 · {e}"));
+                            session.frame = None;
+                        }
                     }
                 }
-            }
-            if let Some(frame) = &session.frame {
-                draw_panel(ui, item, frame, x, cy, w, ready);
-                cy += frame.height + 14.;
-            } else if let Err(msg) = &session.panel {
-                cy += ui.text(msg, x + 3., cy, w - 6., 13., false, p.danger, 4) + 8.;
-                pill(
-                    ui,
-                    x,
-                    cy,
-                    96.,
-                    "重载面板",
-                    Action::Run("extension.reload", target(item)),
-                    false,
-                );
-                cy += 52.;
+                if let Some(frame) = &session.frame {
+                    draw_panel(ui, item, frame, x, cy, w, ready);
+                    cy += frame.height + 14.;
+                } else if let Err(msg) = &session.panel {
+                    cy += ui.text(msg, x + 3., cy, w - 6., 13., false, p.danger, 4) + 8.;
+                    pill(
+                        ui,
+                        x,
+                        cy,
+                        96.,
+                        "重载面板",
+                        Action::Run("extension.reload", target(item)),
+                        false,
+                    );
+                    cy += 52.;
+                } else {
+                    cy += panel_skeleton(ui, x, cy, w);
+                }
+            } else {
+                // Reserve space while the async JS panel bundle is fetched and initialized.
+                cy += panel_skeleton(ui, x, cy, w);
             }
         }
-        if item["window"] == true && ready {
-            cy += routing(ui, item, x, cy, w);
+        if item["window"] == true {
+            if ready {
+                cy += routing(ui, item, x, cy, w);
+            } else {
+                cy += routing_skeleton(ui, x, cy, w);
+            }
         }
         if item["pcm"] == true && ready {
             let order = item["order"].as_u64().unwrap_or(0) as usize;
@@ -938,42 +1002,89 @@ impl Extensions {
 
 fn default_controls(ui: &mut Ui<'_>, item: &Value, x: f32, y: f32, w: f32, ready: bool) -> f32 {
     let mut cy = y;
+    let alpha = if ready { 1. } else { 0.45 };
+    let fade = |c: skia_safe::Color| c.with_a((c.a() as f32 * alpha).round() as u8);
     let presets = list(&item["presets"]);
     if !presets.is_empty() {
-        let cols = if w > 460. { 4 } else { 3 };
-        let width = (w - 8. * (cols - 1) as f32) / cols as f32;
-        for (i, preset) in presets.iter().enumerate() {
-            let mut arg = target(item);
-            arg["values"] = preset["values"].clone();
-            let selected = preset["values"].as_object().is_some_and(|map| {
-                map.iter().all(|(key, value)| {
-                    list(&item["parameters"])
-                        .iter()
-                        .position(|p| p["id"] == *key)
-                        .is_some_and(|n| {
-                            (item["values"][n].as_f64().unwrap_or(-1.)
-                                - value.as_f64().unwrap_or(-2.))
-                            .abs()
-                                < 0.00001
-                        })
-                })
-            });
-            pill(
+        let entries: Vec<_> = presets
+            .iter()
+            .map(|preset| {
+                let mut arg = target(item);
+                arg["values"] = preset["values"].clone();
+                let selected = preset["values"].as_object().is_some_and(|map| {
+                    map.iter().all(|(key, value)| {
+                        list(&item["parameters"])
+                            .iter()
+                            .position(|p| p["id"] == *key)
+                            .is_some_and(|n| {
+                                (item["values"][n].as_f64().unwrap_or(-1.)
+                                    - value.as_f64().unwrap_or(-2.))
+                                .abs()
+                                    < 0.00001
+                            })
+                    })
+                });
+                crate::tabs::Entry::new(
+                    s(&preset["label"]),
+                    selected,
+                    if ready {
+                        Action::Run("extension.setMany", arg)
+                    } else {
+                        Action::None
+                    },
+                )
+            })
+            .collect();
+        if ready {
+            cy += crate::tabs::pill_strip(
                 ui,
-                x + (i % cols) as f32 * (width + 8.),
-                cy + (i / cols) as f32 * 48.,
-                width,
-                s(&preset["label"]),
-                if ready {
-                    Action::Run("extension.setMany", arg)
+                "ext.presets",
+                "ext.presets.rail",
+                x,
+                cy,
+                w,
+                40.,
+                &entries,
+                13.,
+            ) + 12.;
+        } else {
+            let mut px = x;
+            for entry in &entries {
+                let pw = (ui.measure(entry.label, 13., entry.active) + 28.).max(44.);
+                if px + pw > x + w {
+                    break;
+                }
+                let bg = if entry.active {
+                    fade(if ui.p.dark {
+                        ui.p.surface_elevated
+                    } else {
+                        ui.p.surface
+                    })
                 } else {
-                    Action::None
-                },
-                selected,
-            );
+                    fade(ui.p.soft)
+                };
+                crate::components::pill(
+                    ui,
+                    skia_safe::Rect::from_xywh(px, cy, pw, 40.),
+                    bg,
+                    Some(fade(ui.p.line)),
+                );
+                ui.center(
+                    entry.label,
+                    px,
+                    cy,
+                    pw,
+                    40.,
+                    13.,
+                    entry.active,
+                    fade(if entry.active { ui.p.ink } else { ui.p.muted }),
+                );
+                px += pw + 6.;
+            }
+            cy += 52.;
         }
-        cy += presets.len().div_ceil(cols) as f32 * 48. + 6.;
     }
+    let ext_id = s(&item["id"]);
     for (index, param) in list(&item["parameters"]).iter().enumerate() {
         let f = item["values"][index]
             .as_f64()
@@ -982,13 +1093,50 @@ fn default_controls(ui: &mut Ui<'_>, item: &Value, x: f32, y: f32, w: f32, ready
         let lo = param["min"].as_f64().unwrap_or(0.);
         let hi = param["max"].as_f64().unwrap_or(1.);
         let step = param["step"].as_f64().unwrap_or(0.);
-        let display = if step == 1. && lo == 0. && hi == 1. {
-            if f >= 0.5 {
-                "开".to_owned()
+        if step == 1. && lo == 0. && hi == 1. {
+            let on = f >= 0.5;
+            let [label_r, switch_r] = crate::components::row(
+                skia_safe::Rect::from_xywh(x, cy, w, 48.),
+                [None, Some(48.)],
+            );
+            ui.text(
+                s(&param["label"]),
+                label_r.left + 3.,
+                cy + 14.,
+                (label_r.width() - 6.).max(1.),
+                14.,
+                true,
+                fade(ui.p.ink),
+                1,
+            );
+            let param_id = s(&param["id"]);
+            let key = if param_id.is_empty() {
+                format!("ext.{ext_id}.{index}")
             } else {
-                "关".to_owned()
+                format!("ext.{ext_id}.{param_id}")
+            };
+            crate::components::switch_keyed(
+                ui,
+                &key,
+                switch_r.right - 40.,
+                switch_r.center_y(),
+                on,
+                alpha,
+                true,
+            );
+            if ready {
+                ui.hit(
+                    x,
+                    cy,
+                    w,
+                    48.,
+                    parameter(item, index, if on { 0. } else { 1. }),
+                );
             }
-        } else if param["min"].is_number() {
+            cy += 52.;
+            continue;
+        }
+        let display = if param["min"].is_number() {
             let val = crate::plugin_support::physical(param, f as f64);
             let text = format!("{val:.2}");
             format!(
@@ -1006,16 +1154,13 @@ fn default_controls(ui: &mut Ui<'_>, item: &Value, x: f32, y: f32, w: f32, ready
             w - 6.,
             14.,
             true,
-            ui.p.ink,
+            fade(ui.p.ink),
             1,
         );
-        let rail = w - 20.;
-        ui.rect(x + 10., cy + 36., rail, 4., 2., ui.p.soft);
-        ui.rect(x + 10., cy + 36., rail * f, 4., 2., ui.p.cta);
-        ui.rect(x + 2. + rail * f, cy + 30., 16., 16., 8., ui.p.cta);
+        let rail = (w - 20.).max(0.);
         let mut arg = target(item);
         arg["index"] = index.into();
-        ui.slider(x + 10., cy + 16., rail, 44., move |next| {
+        crate::components::slider(ui, x + 10., cy + 26., rail, 24., f, ready, move |next| {
             let mut payload = arg.clone();
             let value = next.clamp(0., 1.) as f64;
             payload["value"] = if hi > lo && step > 0. {
@@ -1073,27 +1218,32 @@ fn routing(ui: &mut Ui<'_>, item: &Value, x: f32, y: f32, w: f32) -> f32 {
         ui.p.ink,
         2,
     ) + 10.;
-    let tw = (w - 8.) / 2.;
-    let presets = std::iter::once(("原始分轨", "dry"))
+    let entries: Vec<_> = std::iter::once(("原始分轨", "dry"))
         .chain(
             list(&item["graphPresets"])
                 .iter()
                 .map(|p| (s(&p["label"]), s(&p["id"]))),
         )
-        .collect::<Vec<_>>();
-    let rows = presets.len().div_ceil(2);
-    for (i, (l, v)) in presets.into_iter().enumerate() {
-        pill(
-            ui,
-            x + (i % 2) as f32 * (tw + 8.),
-            cy + 50. * (i / 2) as f32,
-            tw,
-            l,
-            act("preset", v),
-            l == active || (active.is_empty() && i == 0),
-        );
-    }
-    cy += 50. * rows as f32;
+        .enumerate()
+        .map(|(i, (l, v))| {
+            crate::tabs::Entry::new(
+                l,
+                l == active || (active.is_empty() && i == 0),
+                act("preset", v),
+            )
+        })
+        .collect();
+    cy += crate::tabs::pill_strip(
+        ui,
+        "ext.routing",
+        "ext.routing.rail",
+        x,
+        cy,
+        w,
+        40.,
+        &entries,
+        13.,
+    ) + 12.;
     let mut choices = vec![Button::new(
         "粘贴场景 JSON",
         Action::Input {
@@ -1132,9 +1282,66 @@ fn routing(ui: &mut Ui<'_>, item: &Value, x: f32, y: f32, w: f32) -> f32 {
     cy + 52. - y
 }
 
+fn tile_skeleton(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) {
+    let p = ui.p;
+    ui.rect(x, y, w, 68., 20., p.surface);
+    ui.border(x, y, w, 68., 20., p.line);
+    let inner = (w - 130.).max(40.);
+    ui.rect(x + 16., y + 14., (inner * 0.56).min(180.), 15., 6., p.soft);
+    ui.rect(x + 16., y + 40., (inner * 0.82).min(240.), 12., 6., p.soft);
+    ui.rect(x + w - 92., y + 26., 52., 16., 8., p.soft);
+}
+
+fn panel_skeleton(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let p = ui.p;
+    ui.rect(x, y, w, 132., 20., p.surface);
+    ui.border(x, y, w, 132., 20., p.line);
+    let inner = (w - 32.).max(40.);
+    for i in 0..2 {
+        let ry = y + 18. + i as f32 * 56.;
+        ui.rect(x + 16., ry, (inner * 0.42).min(140.), 14., 6., p.soft);
+        ui.rect(x + 16., ry + 26., inner, 6., 3., p.soft);
+    }
+    146.
+}
+
+fn routing_skeleton(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let p = ui.p;
+    let cy = y + 6.;
+    ui.rect(x + 3., cy, (w * 0.42).min(160.), 16., 6., p.soft);
+    for i in 0..3 {
+        let px = x + i as f32 * 96.;
+        if px + 88. <= x + w {
+            ui.rect(px, cy + 28., 88., 40., 20., p.soft);
+        }
+    }
+    ui.rect(x, cy + 80., w, 40., 20., p.soft);
+    132.
+}
+
+fn detail_skeleton(ui: &mut Ui<'_>, x: f32, y: f32, w: f32) -> f32 {
+    let p = ui.p;
+    ui.rect(x + 3., y + 4., (w * 0.46).min(180.), 18., 6., p.soft);
+    ui.rect(x + 3., y + 30., (w * 0.34).min(130.), 12., 6., p.soft);
+    ui.rect(x + w - 76., y + 4., 76., 40., 20., p.soft);
+    ui.rect(x + 3., y + 58., (w * 0.52).min(210.), 12., 6., p.soft);
+    let cy = y + 84.;
+    let h = panel_skeleton(ui, x, cy, w);
+    cy + h - y + 8.
+}
+
 fn pill(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, text: &str, action: Action, primary: bool) {
     let p = ui.p;
-    ui.rect(x, y, w, 40., 20., if primary { p.cta } else { p.soft });
+    let enabled = action != Action::None;
+    let alpha = if enabled { 1. } else { 0.45 };
+    let fade = |c: skia_safe::Color| c.with_a((c.a() as f32 * alpha).round() as u8);
+    let rect = skia_safe::Rect::from_xywh(x, y, w, 40.);
+    crate::components::pill(
+        ui,
+        rect,
+        fade(if primary { p.cta } else { p.soft }),
+        (!primary).then(|| fade(p.line)),
+    );
     ui.center(
         text,
         x,
@@ -1143,9 +1350,11 @@ fn pill(ui: &mut Ui<'_>, x: f32, y: f32, w: f32, text: &str, action: Action, pri
         40.,
         14.,
         true,
-        if primary { p.on_cta } else { p.ink },
+        fade(if primary { p.on_cta } else { p.ink }),
     );
-    ui.hit(x, y - 2., w, 44., action);
+    if enabled {
+        ui.hit(x, y - 2., w, 44., action);
+    }
 }
 fn tile(
     ui: &mut Ui<'_>,
@@ -1158,14 +1367,21 @@ fn tile(
     action: Action,
 ) {
     let p = ui.p;
-    ui.rect(x, y, w, 68., 12., p.surface);
-    ui.border(x, y, w, 68., 12., p.line);
-    let extra = if status.is_empty() { 0. } else { 68. };
+    ui.rect(x, y, w, 68., 20., p.surface);
+    ui.border(x, y, w, 68., 20., p.line);
+    let [info_r, status_r, arrow_r] = crate::components::row(
+        skia_safe::Rect::from_xywh(x + 16., y, (w - 32.).max(1.), 68.),
+        [
+            None,
+            Some(if status.is_empty() { 0. } else { 76. }),
+            Some(20.),
+        ],
+    );
     ui.text(
         title,
-        x + 15.,
+        info_r.left,
         y + 11.,
-        w - 52. - extra,
+        (info_r.width() - 8.).max(1.),
         15.,
         true,
         p.ink,
@@ -1173,16 +1389,33 @@ fn tile(
     );
     ui.text(
         note,
-        x + 15.,
+        info_r.left,
         y + 37.,
-        w - 52. - extra,
+        (info_r.width() - 8.).max(1.),
         12.,
         false,
         p.muted,
         1,
     );
-    ui.center(status, x + w - 110., y, 76., 68., 12., false, p.secondary);
-    ui.icon("arrow-right", x + w - 32., y + 25., 17., p.muted);
+    if !status.is_empty() {
+        ui.center(
+            status,
+            status_r.left,
+            y,
+            status_r.width(),
+            68.,
+            12.,
+            false,
+            p.secondary,
+        );
+    }
+    ui.icon(
+        "chevron",
+        arrow_r.center_x() - 9.,
+        arrow_r.center_y() - 9.,
+        18.,
+        p.muted,
+    );
     ui.hit(x, y, w, 68., action);
 }
 fn draw_panel(ui: &mut Ui<'_>, item: &Value, frame: &Frame, x: f32, y: f32, w: f32, ready: bool) {
@@ -1328,6 +1561,134 @@ mod tests {
         ));
         item["running"] = true.into();
         assert_eq!(task(&item, "test"), Action::None);
+    }
+
+    #[test]
+    fn extension_page_omits_duplicate_topbar_guards_not_ready_and_uses_switch_for_booleans() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let images = crate::images::Images::new(runtime.handle().clone()).unwrap();
+        let settings = json!({});
+        let auth = json!({"status":"authenticated"});
+
+        let mount = |ext: &mut Extensions, route: &Route| {
+            let mut engine = lim_ui_core::UiEngine::new();
+            let mut scene =
+                crate::scene::Scene::new(&mut engine, lim_ui_core::ViewportId(0)).unwrap();
+            scene.reduced = true;
+            let parent = scene.layer(&mut engine, scene.root, 600., 800.);
+            let mut offsets = crate::scene::Offsets::new();
+            let fonts = scene.fonts.clone();
+            let mut ui = Ui {
+                window: None,
+                images: &images,
+                mouse: None,
+                engine: &mut engine,
+                scene: &mut scene,
+                parent,
+                offsets: &mut offsets,
+                fonts,
+                p: crate::ui::Palette::new(false),
+                w: 600.,
+                h: 800.,
+                route,
+                settings: &settings,
+                following: None,
+                discussion: None,
+                auth: &auth,
+                loading: false,
+                pending: false,
+                draft: "",
+                position_ms: 0,
+                editing: false,
+                preedit: "",
+                select_all: false,
+                cursor: 0,
+            };
+            let h = ext.page(&mut ui, 16., 0., 568., 1., false, false);
+            (h, scene)
+        };
+
+        // Catalog has no duplicate Action::Back TopBar and retains extension.refresh.
+        let mut ext = Extensions::default();
+        let (_, cat_scene) = mount(&mut ext, &Route::root("plugins"));
+        assert!(
+            !cat_scene
+                .actions
+                .values()
+                .any(|a| matches!(a, Action::Back))
+        );
+        assert!(
+            cat_scene
+                .actions
+                .values()
+                .any(|a| matches!(a, Action::Run("extension.refresh", _)))
+        );
+
+        // Detail before catalog reply renders skeleton (> 150 dp) instead of 64 dp missing message.
+        let detail_route = Route::new("plugin", json!({"id":"test.external","extension":true}));
+        let (loading_h, _) = mount(&mut ext, &detail_route);
+        assert!(
+            loading_h > 150.,
+            "expected detail skeleton height, got {loading_h}"
+        );
+
+        // Boolean param renders switch (hit action) while slider is disabled when !ready.
+        let not_ready = json!({
+            "items": [{
+                "id":"test.external","revision":"signed-1","name":"测试音效","author":"A","version":"1.0",
+                "enabled":true,"connected":true,"panel":false,"stats":{"ready":false},
+                "values":[1.0, 0.5],
+                "parameters":[
+                    {"id":"bypass","label":"开关","min":0,"max":1,"step":1},
+                    {"id":"gain","label":"增益","min":0,"max":10,"step":0.5}
+                ]
+            }]
+        });
+        ext.update(not_ready);
+        let (_, nr_scene) = mount(&mut ext, &detail_route);
+        assert!(nr_scene.sliders.is_empty(), "!ready must disable sliders");
+        assert!(
+            !nr_scene
+                .actions
+                .values()
+                .any(|a| matches!(a, Action::Run("extension.set", _))),
+            "!ready must disable boolean switch hits"
+        );
+
+        let ready = json!({
+            "items": [{
+                "id":"test.external","revision":"signed-1","name":"测试音效","author":"A","version":"1.0",
+                "enabled":true,"connected":true,"panel":false,"stats":{"ready":true},
+                "values":[1.0, 0.5],
+                "parameters":[
+                    {"id":"bypass","label":"开关","min":0,"max":1,"step":1},
+                    {"id":"gain","label":"增益","min":0,"max":10,"step":0.5}
+                ]
+            }]
+        });
+        ext.update(ready);
+        let (_, ready_scene) = mount(&mut ext, &detail_route);
+        assert_eq!(
+            ready_scene.sliders.len(),
+            1,
+            "only non-boolean param uses slider"
+        );
+        assert!(
+            ready_scene
+                .actions
+                .values()
+                .any(|a| matches!(a, Action::Run("extension.set", v) if v["index"] == 0 && v["value"] == 0.0)),
+            "boolean param toggle flips 1.0 -> 0.0 via switch hit"
+        );
+        assert!(
+            ready_scene
+                .actions
+                .values()
+                .any(|a| matches!(a, Action::Run("extension.refresh", _))),
+            "detail page must expose extension.refresh"
+        );
     }
 
     #[test]

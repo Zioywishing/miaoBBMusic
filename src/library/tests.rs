@@ -364,8 +364,20 @@ async fn settings_have_default_material_choices_and_private_diagnostics() {
     assert_eq!(settings.extra["settings"]["enablePlayerGestures"], true);
     assert_eq!(settings.extra["settings"]["syncCloudHistory"], true);
     assert!(settings.extra["blocklist"]["keywords"].is_array());
-    assert!(settings.extra["storage"]["mediaCacheBytes"].is_number());
-    let Action::Run("ui.copy", data) = button(&settings, "复制诊断摘要") else {
+    // Hub skips disk scan, downloads list, and diagnostics summary.
+    assert!(settings.extra["storage"].is_null());
+    assert!(settings.extra["downloads"].is_null());
+    assert!(settings.extra["diagnostics"].is_null());
+    let storage = view(&host, "settings", json!({"section":"storage"})).await;
+    assert!(storage.extra["storage"]["mediaCacheBytes"].is_number());
+    assert!(storage.extra["downloads"]["items"].is_array());
+    assert!(storage.extra["blocklist"].is_null());
+    assert!(storage.extra["diagnostics"].is_null());
+    let diag = view(&host, "settings", json!({"section":"diagnostics"})).await;
+    assert!(diag.extra["diagnostics"]["counts"].is_object());
+    assert!(diag.extra["storage"].is_null());
+    assert!(diag.extra["blocklist"].is_null());
+    let Action::Run("ui.copy", data) = button(&diag, "复制诊断摘要") else {
         panic!()
     };
     let summary = s(&data["text"]);
@@ -416,6 +428,92 @@ async fn settings_have_default_material_choices_and_private_diagnostics() {
     .unwrap();
     let updated = view(&host, "settings", Value::Null).await;
     assert_eq!(updated.extra["blocklist"]["keywords"][0]["pattern"], "广告");
+}
+
+#[tokio::test]
+async fn preferences_load_queries_only_section_relevant_rpcs() {
+    let (_dir, host) = fixture().await;
+    // Snapshot-only sections must never trigger storage, downloads, blocklist, or diagnostics RPCs.
+    for section in ["appearance", "content", "playback", "shortcuts", "backup"] {
+        let p = view(&host, "settings", json!({"section": section})).await;
+        assert!(
+            p.extra["settings"].is_object(),
+            "{section} missing settings"
+        );
+        assert!(p.extra["storage"].is_null(), "{section} queried storage");
+        assert!(
+            p.extra["downloads"].is_null(),
+            "{section} queried downloads"
+        );
+        assert!(
+            p.extra["blocklist"].is_null(),
+            "{section} queried blocklist"
+        );
+        assert!(
+            p.extra["diagnostics"].is_null(),
+            "{section} queried diagnostics"
+        );
+    }
+    // Backup section still exposes import/export commands without querying storage usage.
+    let backup = view(&host, "settings", json!({"section": "backup"})).await;
+    assert!(matches!(button(&backup, "导出备份"), Action::Input { .. }));
+    assert!(matches!(button(&backup, "导入备份"), Action::Input { .. }));
+    // Blocklist section fetches only snapshot + blocklist.
+    let bl = view(&host, "settings", json!({"section": "blocklist"})).await;
+    assert!(bl.extra["blocklist"]["keywords"].is_array());
+    assert!(bl.extra["storage"].is_null());
+    assert!(bl.extra["downloads"].is_null());
+    assert!(bl.extra["diagnostics"].is_null());
+    // Storage section fetches storage + downloads, not blocklist/diagnostics.
+    let st = view(&host, "settings", json!({"section": "storage"})).await;
+    assert!(st.extra["storage"]["mediaCacheBytes"].is_number());
+    assert!(st.extra["downloads"]["items"].is_array());
+    assert!(st.extra["blocklist"].is_null());
+    assert!(st.extra["diagnostics"].is_null());
+    // Diagnostics section fetches diagnostics, not storage/downloads/blocklist.
+    let dg = view(&host, "settings", json!({"section": "diagnostics"})).await;
+    assert!(dg.extra["diagnostics"]["appVersion"].is_string());
+    assert!(dg.extra["storage"].is_null());
+    assert!(dg.extra["downloads"].is_null());
+    assert!(dg.extra["blocklist"].is_null());
+}
+
+#[tokio::test]
+async fn cloud_keep_folders_and_messages_keep_unread_skip_redundant_fetches() {
+    let (_dir, host) = fixture().await;
+    let first = view(&host, "favorites", json!({"tab": "cloud"})).await;
+    let folder_id = first.extra["folders"][0]["id"].clone();
+    let kept = view(
+        &host,
+        "favorites",
+        json!({"tab": "cloud", "folderId": folder_id, "_keepFolders": true}),
+    )
+    .await;
+    assert!(kept.extra["folders"].is_null());
+    assert!(!list(&kept.extra["items"]).is_empty());
+
+    let msg_kept = view(
+        &host,
+        "messages",
+        json!({"tab": "reply", "_keepUnread": true}),
+    )
+    .await;
+    assert!(msg_kept.extra["unread"].is_null());
+    assert!(!list(&msg_kept.extra["items"]).is_empty());
+
+    let supplied = json!({"reply": 2, "at": 0, "like": 0, "system": 0, "total": 2});
+    let msg_supplied = view(
+        &host,
+        "messages",
+        json!({"tab": "reply", "unread": supplied}),
+    )
+    .await;
+    assert_eq!(msg_supplied.extra["unread"], supplied);
+
+    // Local history supports both `keyword` and `query`; watch later supports `filter: "unwatched"`.
+    let later = view(&host, "later", json!({"filter": "unwatched"})).await;
+    assert_eq!(rows(&later).count(), 1);
+    assert!(list(&later.extra["items"]).len() >= 2);
 }
 
 #[tokio::test]
