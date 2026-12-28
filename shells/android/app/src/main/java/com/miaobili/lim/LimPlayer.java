@@ -658,16 +658,36 @@ final class LimPlayer implements Player.Listener {
             if (released || listener == null || player == null || currentEpoch == 0L || !hasActiveMedia()) {
                 return;
             }
-            pushSnapshot(false);
+            int playbackState = player.getPlaybackState();
+            boolean playbackActive = playbackState != Player.STATE_ENDED
+                    && (player.getPlayWhenReady() || playbackState == Player.STATE_BUFFERING);
+            if (playbackActive) {
+                pushSnapshot(false);
+            } else if (!background && effects.extension != null && !live) {
+                tickStems();
+            }
             updateHeartbeat();
         }
     };
 
+    private void tickStems() {
+        if (released || player == null || live || !hasActiveMedia()) return;
+        ExtensionAudio ext = effects.extension;
+        if (ext == null) return;
+        long basePosMs = Math.max(0L, player.getCurrentPosition());
+        long durationMs = Math.max(0L, player.getDuration());
+        stems.tick(ext, basePosMs, durationMs, player.isPlaying(),
+                player.getPlaybackParameters().speed);
+    }
+
     private void updateHeartbeat() {
         if (listener == null || released) return;
+        boolean needStemTick = !background && effects.extension != null && !live;
         boolean shouldRun = player != null && currentEpoch != 0L && hasActiveMedia()
                 && player.getPlaybackState() != Player.STATE_ENDED
-                && (player.getPlayWhenReady() || player.getPlaybackState() == Player.STATE_BUFFERING);
+                && (player.getPlayWhenReady()
+                        || player.getPlaybackState() == Player.STATE_BUFFERING
+                        || needStemTick);
         if (shouldRun) {
             if (!heartbeatScheduled) {
                 heartbeatScheduled = true;
@@ -920,6 +940,10 @@ final class LimPlayer implements Player.Listener {
         if (effects.extension != splitter) {
             stems.reset();
             effects.extension = splitter;
+            if (listener != null && !released) {
+                tickStems();
+                updateHeartbeat();
+            }
         }
         if (!Arrays.equals(effects.blocks, blocks)) {
             effects.blocks = blocks;
@@ -1056,6 +1080,7 @@ final class LimPlayer implements Player.Listener {
             if (hasActiveMedia()) {
                 pushSnapshot(false);
             }
+            updateHeartbeat();
         }
     }
 
@@ -1066,11 +1091,15 @@ final class LimPlayer implements Player.Listener {
         if (player != null) {
             if (container != null) {
                 updateScreen(player);
-            } else if (!audioOnly && hasActiveMedia() && externalSurface != null && externalSurface.isValid()) {
-                notifyCachedVideoSize();
-                player.setVideoSurface(externalSurface);
-                video.setVideoActive(hasVideoTrackUrl);
-                updateFrameOutput();
+            } else {
+                if (!audioOnly && hasActiveMedia() && externalSurface != null && externalSurface.isValid()) {
+                    notifyCachedVideoSize();
+                    player.setVideoSurface(externalSurface);
+                    video.setVideoActive(hasVideoTrackUrl);
+                    updateFrameOutput();
+                }
+                tickStems();
+                updateHeartbeat();
             }
         } else {
             if (container != null) container.postDelayed(scheduleWarm, 450);

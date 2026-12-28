@@ -2726,12 +2726,22 @@ impl BilibiliClient {
         fresh_idx: u32,
     ) -> Result<FeedPage, BilibiliError> {
         let signer = self.get_wbi_signer().await?;
-        let fresh_idx_str = fresh_idx.to_string();
+        // Bilibili's anonymous rcmd feed keys pagination on `fresh_idx` and ignores
+        // an unsent `page` cursor. Combine the pull-to-refresh generation (`fresh_idx`)
+        // with the infinite-scroll `page` number so scroll pages advance cleanly and
+        // pull-to-refresh jumps to a disjoint batch instead of replaying page 2.
+        let request_fresh_idx = fresh_idx
+            .max(1)
+            .saturating_sub(1)
+            .saturating_mul(32)
+            .saturating_add(page.max(1));
+        let fresh_idx_str = request_fresh_idx.to_string();
         let signed = signer.sign_at(
             &[
                 ("ps", "20"),
                 ("fresh_type", "4"),
                 ("fresh_idx", &fresh_idx_str),
+                ("fresh_idx_1h", &fresh_idx_str),
                 ("feed_version", "V8"),
             ],
             unix_timestamp()?,

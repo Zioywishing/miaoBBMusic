@@ -303,6 +303,70 @@ async fn fetches_recommended_popular_region_feeds_and_fallbacks() {
 }
 
 #[tokio::test]
+async fn rcmd_feed_advances_fresh_idx_across_scroll_pages_and_refreshes() {
+    use wiremock::matchers::query_param;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/x/web-interface/nav"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0,
+            "data": { "wbi_img": {
+                "img_url": "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png",
+                "sub_url": "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+            }}
+        })))
+        .mount(&server)
+        .await;
+
+    for (expected_idx, bvid) in [
+        ("1", "BV1PAGE1"),
+        ("2", "BV1PAGE2"),
+        ("3", "BV1PAGE3"),
+        ("33", "BV1REFRESH2P1"),
+        ("34", "BV1REFRESH2P2"),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/x/web-interface/wbi/index/top/feed/rcmd"))
+            .and(query_param("fresh_idx", expected_idx))
+            .and(query_param("fresh_idx_1h", expected_idx))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "data": {
+                    "item": [{
+                        "bvid": bvid,
+                        "cid": 100,
+                        "title": format!("Video {bvid}"),
+                        "pic": "https://i0.hdslb.com/v.jpg",
+                        "duration": 120,
+                        "owner": { "mid": 1, "name": "UP" },
+                        "stat": { "view": 100 }
+                    }]
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+
+    let client = BilibiliClient::for_test(server.uri()).unwrap();
+    let p1 = client.recommended_feed("rcmd", 1, 1).await.unwrap();
+    let p2 = client.recommended_feed("rcmd", 2, 1).await.unwrap();
+    let p3 = client.recommended_feed("rcmd", 3, 1).await.unwrap();
+    let r2p1 = client.recommended_feed("rcmd", 1, 2).await.unwrap();
+    let r2p2 = client.recommended_feed("rcmd", 2, 2).await.unwrap();
+
+    assert_eq!(p1.items[0].bvid, "BV1PAGE1");
+    assert_eq!(p2.items[0].bvid, "BV1PAGE2");
+    assert_eq!(p3.items[0].bvid, "BV1PAGE3");
+    assert_eq!(r2p1.items[0].bvid, "BV1REFRESH2P1");
+    assert_eq!(r2p2.items[0].bvid, "BV1REFRESH2P2");
+    assert_eq!(p2.page, 2);
+    assert_eq!(p2.fresh_idx, 1);
+    assert_eq!(r2p1.fresh_idx, 2);
+}
+
+#[tokio::test]
 async fn fetches_related_videos_and_authenticated_video_relation() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
