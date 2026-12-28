@@ -1792,6 +1792,32 @@ pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeImageMemory(
     });
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_miaobili_lim_LimGlView_nativeNetworkChanged(
+    env: JNIEnv,
+    _: JClass,
+    available: jboolean,
+    unmetered: jboolean,
+) -> jlong {
+    entry(env, |env| {
+        with_host(|state| {
+            if !state.driver.driver().is_initialized() {
+                return Ok(0);
+            }
+            let (engine, app) = state.driver.driver_mut().engine_and_app_mut();
+            let _ = app.push_platform_event(
+                engine,
+                PlatformEvent::NetworkChanged {
+                    available: available != 0,
+                    unmetered: unmetered != 0,
+                },
+            );
+            flush_commands(env, state, false, false)?;
+            Ok(pack_status(state))
+        })
+    })
+}
+
 // --- 6. Fixtures 专用只读检查 ---
 
 #[cfg(feature = "fixtures")]

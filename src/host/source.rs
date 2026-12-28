@@ -15,7 +15,7 @@ use miaobb_native_core::domain::catalog::{
 use miaobb_native_core::infrastructure::bilibili::{
     BilibiliClient, BilibiliError, LoginPollState, QrLogin, ResolvedPlayUrl, parse_pgc_season_id,
 };
-use miaobb_native_core::infrastructure::http::webpki_client_builder;
+use miaobb_native_core::infrastructure::http::{ResettableClient, webpki_client_builder};
 use miaobb_native_core::infrastructure::media_gateway::{
     permits_bilibili_cookie, permits_secure_media_url,
 };
@@ -1013,11 +1013,13 @@ pub trait SourceAdapter: Send + Sync {
     }
     fn session(&self) -> Option<String>;
     fn logout(&self);
+    /// Drops pooled HTTP sockets after an OS network handoff (e.g. Wi-Fi -> cellular).
+    fn reset_network_connections(&self) {}
 }
 
 pub struct BilibiliSource {
     client: BilibiliClient,
-    download_client: reqwest::Client,
+    download_client: ResettableClient,
 }
 
 fn media_download_request(
@@ -1051,18 +1053,21 @@ impl BilibiliSource {
     pub fn with_client(client: BilibiliClient) -> Result<Self, SourceError> {
         Ok(Self {
             client,
-            download_client: webpki_client_builder()
-                .user_agent("Mozilla/5.0 miaoBBMusic/0.1")
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .read_timeout(std::time::Duration::from_secs(30))
-                .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                    if attempt.previous().len() < 10 && permits_secure_media_url(attempt.url()) {
-                        attempt.follow()
-                    } else {
-                        attempt.stop()
-                    }
-                }))
-                .build()?,
+            download_client: ResettableClient::new(|| {
+                webpki_client_builder()
+                    .user_agent("Mozilla/5.0 miaoBBMusic/0.1")
+                    .connect_timeout(std::time::Duration::from_secs(10))
+                    .read_timeout(std::time::Duration::from_secs(30))
+                    .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                        if attempt.previous().len() < 10 && permits_secure_media_url(attempt.url())
+                        {
+                            attempt.follow()
+                        } else {
+                            attempt.stop()
+                        }
+                    }))
+                    .build()
+            })?,
         })
     }
 
@@ -1458,7 +1463,7 @@ impl SourceAdapter for BilibiliSource {
             .ok_or(SourceError::PartNotFound)?;
         let session = self.session();
         let mut response =
-            media_download_request(&self.download_client, &stream.url, session.as_deref())?
+            media_download_request(&self.download_client.current(), &stream.url, session.as_deref())?
                 .send()
                 .await?
                 .error_for_status()?;
@@ -1500,7 +1505,7 @@ impl SourceAdapter for BilibiliSource {
         let session = self.session();
         let urls = prioritize_cdn_urls(&stream.url, &stream.backup_urls);
         download_audio_urls(&urls, path, observer, |url| {
-            media_download_request(&self.download_client, url, session.as_deref())
+            media_download_request(&self.download_client.current(), url, session.as_deref())
         })
         .await
     }
@@ -2270,6 +2275,11 @@ impl SourceAdapter for BilibiliSource {
 
     fn logout(&self) {
         self.client.clear_session();
+    }
+
+    fn reset_network_connections(&self) {
+        self.client.reset_network_connections();
+        let _ = self.download_client.reset();
     }
 }
 

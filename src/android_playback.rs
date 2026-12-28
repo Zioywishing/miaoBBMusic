@@ -248,6 +248,7 @@ pub struct Playback {
     payload: Value,
     source: Option<gateway::Source>,
     failed_lines: usize,
+    network_retries: u8,
 }
 
 impl Playback {
@@ -268,6 +269,7 @@ impl Playback {
             payload: Value::Null,
             source: None,
             failed_lines: 0,
+            network_retries: 0,
         }
     }
 
@@ -410,6 +412,7 @@ impl Playback {
         self.payload = Value::Null;
         self.listen_only = false;
         self.flac_retry = false;
+        self.network_retries = 0;
         self.status = Status {
             volume: self.status.volume,
             speed: self.status.speed,
@@ -445,11 +448,33 @@ impl Playback {
         if self.payload.is_object() {
             self.status.paused = false;
             self.status.line = 0;
+            self.network_retries = 0;
             if self.status.ended {
                 self.status.position_ms = 0;
             }
             self.resolve();
         }
+    }
+
+    /// Re-runs in-flight or failed online resolves after a network handoff,
+    /// and resets the bounded IO-retry budget for an active stream.
+    pub fn on_network_changed(&mut self, available: bool) -> bool {
+        if !available || self.status.offline || !self.payload.is_object() {
+            return false;
+        }
+        self.network_retries = 0;
+        if self.pending.is_some() {
+            self.resolve();
+            return true;
+        }
+        if self.status.error.is_some() {
+            if !self.status.live && !self.status.ended {
+                self.payload["startMs"] = json!(self.status.position_ms);
+            }
+            self.retry();
+            return true;
+        }
+        false
     }
 
     pub fn toggle(&mut self) {
@@ -640,6 +665,9 @@ impl Playback {
         }
 
         let clock_running = snap.playing() && !snap.buffering() && !paused && !ended;
+        if clock_running {
+            self.network_retries = 0;
+        }
         self.anchor = Some(ClockAnchor {
             epoch: snap.epoch,
             base_position_ms: position,
@@ -734,6 +762,18 @@ impl Playback {
         if self.status.live && self.failed_lines + 1 < self.status.lines.len() {
             self.failed_lines += 1;
             self.select_line((self.status.line + 1) % self.status.lines.len());
+        } else if !self.status.offline
+            && (code == 1003 || (2000..3000).contains(&code))
+            && self.network_retries < 1
+            && self.payload.is_object()
+        {
+            // Media3 IO/timeout errors (e.g. ISP-bound CDN URLs after a
+            // Wi-Fi <-> cellular handoff): re-resolve once at the current position.
+            self.network_retries += 1;
+            if !self.status.live {
+                self.payload["startMs"] = json!(self.status.position_ms);
+            }
+            self.resolve();
         } else if !self.status.live
             && !self.status.offline
             && (3000..5000).contains(&code)

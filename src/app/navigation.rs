@@ -1489,6 +1489,56 @@ impl App {
         }
         self.load(!self.screen.stale)
     }
+
+    /// Evicts stale HTTP connection pools across NativeHost and Images on every
+    /// OS network transition, and resumes stuck/errored loads once online.
+    pub(super) fn on_network_changed(&mut self, available: bool, unmetered: bool) -> bool {
+        self.host.on_network_changed(Some(unmetered));
+        self.images.on_network_changed();
+        if !available {
+            return false;
+        }
+        self.prepared_page = None;
+        self.scan = true;
+        self.dirty = true;
+
+        if self.fetching {
+            let retain = !self.loading;
+            self.load(retain);
+        } else if self.appending {
+            if let Some(handle) = self.request.take() {
+                handle.abort();
+            }
+            self.appending = false;
+            self.append();
+        } else if self.error.is_some() {
+            match self.retry.clone() {
+                Some(Action::Run("ui.append", _)) => {
+                    self.error = None;
+                    self.append();
+                }
+                Some(Action::Refresh) => {
+                    self.load(!self.screen.stale);
+                }
+                _ => {}
+            }
+        }
+
+        if self.extras.is_some() {
+            self.supplement();
+        }
+        if self.following.loading {
+            self.following.loading = false;
+            self.ensure_portal(true);
+        } else if self.screen.route.name == "following" && self.following.portal.is_null() {
+            self.ensure_portal(false);
+        }
+        if self.player.on_network_changed(true) {
+            self.invalidate();
+        }
+        self.live_chat.reconnect(&self.host, self.runtime.handle());
+        true
+    }
     fn open_prompt(&mut self, modal: Modal) {
         if let Some(Modal::Drawer(section)) = &self.modal {
             let positions = self.offsets.clone().unwrap_or_else(|| self.scene.offsets());

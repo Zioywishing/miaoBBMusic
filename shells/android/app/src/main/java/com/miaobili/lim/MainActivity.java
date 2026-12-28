@@ -64,6 +64,7 @@ public final class MainActivity extends Activity {
     private LimPlayer player;
     private LimExtensions extensions;
     private HostCommandDispatcher dispatcher;
+    private NetworkMonitor networkMonitor;
 
     private OnBackInvokedCallback backCallback;
     private boolean keyboardVisible;
@@ -280,6 +281,14 @@ public final class MainActivity extends Activity {
         glView = new LimGlView(this, dataDir, fixtures, traceFrames, bridge, vsyncClock, glCallbacks);
         dispatcher.attachGlView(glView);
         extensions.attachGlView(glView, traceExtensions);
+        if (!fixtures) {
+            networkMonitor = new NetworkMonitor(this, (available, unmetered) -> {
+                if (!closed && glView != null) {
+                    glView.sendNetworkChanged(available, unmetered);
+                }
+            });
+            networkMonitor.start();
+        }
         pushSettingsAndRefreshRate();
 
         // Keep canvas edge-to-edge; report logical dp safe area and IME occlusion to Rust.
@@ -727,6 +736,7 @@ public final class MainActivity extends Activity {
         if (vsyncClock != null) vsyncClock.start();
         if (player != null) player.onResume();
         if (extensions != null) extensions.onResume();
+        if (networkMonitor != null) networkMonitor.recheckOnResume();
         reportImageMemory(0);
     }
 
@@ -800,6 +810,7 @@ public final class MainActivity extends Activity {
         setCanBack(false);
         mainHandler.removeCallbacksAndMessages(null);
         if (vsyncClock != null) vsyncClock.close();
+        if (networkMonitor != null) networkMonitor.close();
         if (dispatcher != null) dispatcher.close();
         documents.close();
         if (extensions != null) extensions.close();

@@ -91,6 +91,19 @@ impl NativeHost {
     }
     pub fn update_platform_state(&self,value:Value) {if value.is_object() {let mut state=self.state.lock().unwrap();if state.conditions==value {return;}state.conditions=value;}}
     pub fn set_platform_conditions(&self,charging:bool,unmetered:bool,idle:bool) {self.update_platform_state(json!({"charging":charging,"unmetered":unmetered,"idle":idle}));}
+    /// Evicts stale pooled HTTP sockets across Bilibili API, local media
+    /// gateway, and offline downloads after a network transition (e.g. Wi-Fi <-> cellular).
+    pub fn on_network_changed(&self, unmetered: Option<bool>) {
+        if let Some(unmetered) = unmetered
+            && let Ok(mut state) = self.state.lock()
+            && let Some(map) = state.conditions.as_object_mut()
+        {
+            map.insert("unmetered".into(), json!(unmetered));
+        }
+        self.source.reset_network_connections();
+        self.gateway.reset_network_connections();
+        self.downloads.reset_network_connections();
+    }
     pub async fn handle_envelope_json(&self, request_json: &str) -> String {
         let parsed = serde_json::from_str::<HybridRequestEnvelope>(request_json);
         let request = match parsed {

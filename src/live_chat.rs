@@ -259,6 +259,22 @@ impl LiveChat {
         self.active = None;
     }
 
+    /// Immediately aborts any stale WebSocket/backoff task and reconnects with
+    /// a fresh ticket while preserving already-received room messages.
+    pub fn reconnect(&mut self, host: &Host, runtime: &Handle) {
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        active.task.abort();
+        let room = active.room;
+        if let Ok(mut feed) = active.feed.lock() {
+            feed.status("connecting");
+            feed.unpublished = 0;
+        }
+        *active.overlay.get_mut() = Overlay::default();
+        active.task = runtime.spawn(subscribe(host.clone(), room, active.feed.clone()));
+    }
+
     /// Poll from App::tick. Replacing the room DTO while changing qualities
     /// retains the active stream. Leaving the room disposes it immediately.
     pub fn poll(&mut self, host: &Host, runtime: &Handle, route: &Route, page: &mut Page) -> bool {

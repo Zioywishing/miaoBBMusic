@@ -378,6 +378,17 @@ impl Playback {
         }
     }
 
+    pub fn on_network_changed(&mut self, available: bool) -> bool {
+        if !available || self.status.offline {
+            return false;
+        }
+        if self.status.error.is_some() && self.request.is_some() {
+            self.retry();
+            return true;
+        }
+        false
+    }
+
     pub fn toggle(&mut self) {
         if self.status.ended || self.status.error.is_some() {
             self.retry();

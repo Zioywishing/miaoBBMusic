@@ -103,14 +103,18 @@ pub struct Images {
     fixture_covers: std::collections::VecDeque<sk::Image>,
 }
 
+fn build_image_client() -> Result<reqwest::Client> {
+    Ok(webpki_client_builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(15))
+        .build()?)
+}
+
 impl Images {
     pub fn new(runtime: Handle) -> Result<Self> {
-        let client = webpki_client_builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(15))
-            .build()?;
+        let client = build_image_client()?;
         Ok(Self {
             remount: HashMap::new(),
             runtime,
@@ -414,6 +418,18 @@ impl Images {
 
     /// The next request retries only images still needed by the renderer.
     pub fn retry_failed(&mut self) {
+        self.failed.clear();
+    }
+
+    /// Rebuilds the HTTP client, aborts stuck in-flight fetches from the old
+    /// network, and clears cached failures so visible covers reload cleanly.
+    pub fn on_network_changed(&mut self) {
+        if let Ok(client) = build_image_client() {
+            self.client = client;
+        }
+        self.jobs = JoinSet::new();
+        self.active.clear();
+        self.deferred = false;
         self.failed.clear();
     }
 
@@ -969,6 +985,35 @@ mod tests {
             pixel.peek_pixels().unwrap().get_color((0, 0)),
             sk::Color::WHITE
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn network_change_aborts_inflight_jobs_and_clears_failed_without_panicking() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+        let _server = tokio::spawn(async move {
+            // Accept and intentionally stall forever to simulate a dead Wi-Fi socket.
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}/media/0123456789abcdef0123456789abcdef");
+        let failed_url = format!("http://127.0.0.1:{port}/media/fedcba9876543210fedcba9876543210");
+        let mut images = Images::new(Handle::current())?;
+        let failed_source = Source::parse(&failed_url, false).unwrap();
+        images.failed.insert(failed_source, 1);
+        assert!(images.failed(&failed_url));
+
+        assert!(images.request(&url, false).is_none());
+        assert!(images.pending());
+
+        images.on_network_changed();
+        assert!(!images.pending());
+        assert!(!images.failed(&failed_url));
+        // Poll must remain panic-free after aborting in-flight jobs.
+        assert!(!images.poll());
         Ok(())
     }
 }
