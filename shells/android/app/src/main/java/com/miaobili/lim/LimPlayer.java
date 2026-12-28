@@ -29,7 +29,7 @@ import androidx.media3.common.audio.BaseAudioProcessor;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DataSpec;
-import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.datasource.TransferListener;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
@@ -89,7 +89,7 @@ final class LimPlayer implements Player.Listener {
     private final FrameLayout container;
     private final SnapshotListener listener;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory();
+    private final LoopbackHttpDataSource.Factory http = new LoopbackHttpDataSource.Factory();
     private final long[] state = new long[8];
     private final SceneProcessor effects = new SceneProcessor();
     private final StemMixer stems;
@@ -252,7 +252,7 @@ final class LimPlayer implements Player.Listener {
                 }
             };
             return new ProgressiveMediaSource.Factory(
-                    new DefaultHttpDataSource.Factory().setTransferListener(listener));
+                    new LoopbackHttpDataSource.Factory().setTransferListener(listener));
         }
     }
 
@@ -463,6 +463,16 @@ final class LimPlayer implements Player.Listener {
         }
     }
 
+    private static int extractHttpStatus(PlaybackException error) {
+        Throwable cursor = error;
+        for (int depth = 0; cursor != null && depth < 8; depth++, cursor = cursor.getCause()) {
+            if (cursor instanceof HttpDataSource.InvalidResponseCodeException invalid) {
+                return invalid.responseCode;
+            }
+        }
+        return 0;
+    }
+
     @Override
     public void onPlayerError(PlaybackException error) {
         if (live && error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
@@ -470,7 +480,10 @@ final class LimPlayer implements Player.Listener {
             player.prepare();
             return;
         }
-        pushSnapshot(false);
+        int httpStatus = extractHttpStatus(error);
+        android.util.Log.w("MiaoBiliLIM", "player_error code=" + error.errorCode
+                + (httpStatus > 0 ? " http=" + httpStatus : ""));
+        pushSnapshot(true);
         updateHeartbeat();
     }
 
@@ -921,6 +934,10 @@ final class LimPlayer implements Player.Listener {
             putFormat(info, "audio", audioFormat);
             if (audioFormat.sampleRate > 0) info.put("audioSampleRate", audioFormat.sampleRate);
             if (audioFormat.channelCount > 0) info.put("audioChannels", audioFormat.channelCount);
+        }
+        int errorHttp = extractHttpStatus(player.getPlayerError());
+        if (errorHttp > 0) {
+            info.put("errorHttpStatus", errorHttp);
         }
         return info.toString();
     }

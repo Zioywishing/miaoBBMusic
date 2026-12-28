@@ -387,3 +387,99 @@ async fn variant_query_falls_back_on_400_and_remote_url_for_strips_query() {
 
     task.abort();
 }
+
+#[tokio::test]
+#[ignore = "hits live Bilibili overseas CDN mirrors (cosov + akamaized)"]
+async fn live_overseas_bilibili_cdns_stream_cleanly_without_range_and_with_open_range() {
+    use miaobb_native_core::infrastructure::bilibili::BilibiliClient;
+
+    let bili = BilibiliClient::new().unwrap();
+    let signer = bili.get_wbi_signer().await.unwrap();
+    let feed = bili.recommended_feed("all", 1, 1).await.unwrap();
+    let first = feed.items.first().expect("at least one recommended video");
+    let detail = bili.get_video_detail(&first.bvid, &signer).await.unwrap();
+    let cid = detail.parts.first().expect("at least one part").cid;
+    let streams = bili.get_play_streams(&first.bvid, cid, 80, &signer).await.unwrap();
+    let audio = streams.audio.first().expect("at least one audio stream");
+    let video = streams.video.first().expect("at least one video stream");
+
+    let gateway = Arc::new(NativeMediaGateway::bind_local().await.unwrap());
+    let server = gateway.clone();
+    let task = tokio::spawn(async move { server.serve().await });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Test full-file (no Range) AND open-ended Range on EVERY audio mirror individually.
+    let mut audio_urls = vec![audio.url.clone()];
+    audio_urls.extend(audio.backup_urls.clone());
+    let mut reference_audio: Option<Vec<u8>> = None;
+    for raw_url in &audio_urls {
+        let host = reqwest::Url::parse(raw_url).unwrap().host_str().unwrap().to_owned();
+        let proxied = gateway
+            .register_remote(raw_url, "audio/mp4", None)
+            .unwrap();
+        let full = client.get(&proxied).send().await.unwrap();
+        assert_eq!(
+            full.status(),
+            reqwest::StatusCode::OK,
+            "audio no-Range failed on {host}"
+        );
+        let full_bytes = full.bytes().await.unwrap().to_vec();
+        assert!(!full_bytes.is_empty(), "empty audio from {host}");
+        if let Some(ref expected) = reference_audio {
+            assert_eq!(full_bytes, *expected, "audio byte mismatch on {host}");
+        } else {
+            reference_audio = Some(full_bytes.clone());
+        }
+
+        if full_bytes.len() > 16384 {
+            let seek = client
+                .get(&proxied)
+                .header(RANGE, "bytes=8192-")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                seek.status(),
+                reqwest::StatusCode::PARTIAL_CONTENT,
+                "audio open-Range failed on {host}"
+            );
+            let seek_bytes = seek.bytes().await.unwrap().to_vec();
+            assert_eq!(seek_bytes, full_bytes[8192..], "audio seek mismatch on {host}");
+        }
+        eprintln!("[LIVE OK] audio host={host} bytes={}", full_bytes.len());
+    }
+
+    // 2. Test video mirror(s) across >4MiB bounded-chunk boundary with no Range AND open Range.
+    let mut video_urls = vec![video.url.clone()];
+    video_urls.extend(video.backup_urls.clone());
+    for raw_url in &video_urls {
+        let host = reqwest::Url::parse(raw_url).unwrap().host_str().unwrap().to_owned();
+        let proxied = gateway
+            .register_remote(raw_url, "video/mp4", None)
+            .unwrap();
+        let mut resp = client.get(&proxied).send().await.unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::OK,
+            "video no-Range failed on {host}"
+        );
+        let cl: u64 = resp.headers()[CONTENT_LENGTH]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        // Read past the 4 MiB chunk boundary (5 MiB or full video if smaller) to verify chunk stitching!
+        let target = cl.min(5 * 1024 * 1024);
+        let mut read = 0u64;
+        while read < target {
+            let Some(chunk) = resp.chunk().await.unwrap() else {
+                break;
+            };
+            read += chunk.len() as u64;
+        }
+        assert!(read >= target, "video stream truncated on {host}: {read}/{target}");
+        eprintln!("[LIVE OK] video host={host} content_length={cl} verified_prefix={read}");
+    }
+
+    task.abort();
+}

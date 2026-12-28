@@ -31,6 +31,7 @@ const DEFAULT_MAX_ENTRIES: usize = 4096;
 const LIVE_HLS_MAX_SESSIONS: usize = 64;
 const LIVE_HLS_MAX_SEGMENTS_PER_TOKEN: usize = 128;
 const LIVE_HLS_MAX_PLAYLIST_BYTES: usize = 512 * 1024;
+pub const UPSTREAM_BOUNDED_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 const CHROME_DESKTOP_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
 #[derive(Debug, Error)]
@@ -254,6 +255,7 @@ pub struct NativeMediaGateway {
     remote_client: ResettableClient,
     network_generation: watch::Sender<u64>,
     image_resolver: RwLock<CompositeImageResolver>,
+    upstream_chunk_bytes: u64,
 }
 
 impl NativeMediaGateway {
@@ -291,6 +293,7 @@ impl NativeMediaGateway {
             .expect("valid media proxy client"),
             network_generation,
             image_resolver: RwLock::new(CompositeImageResolver::new()),
+            upstream_chunk_bytes: UPSTREAM_BOUNDED_CHUNK_BYTES,
         })
     }
 
@@ -679,11 +682,130 @@ impl NativeMediaGateway {
 }
 
 fn should_failover_status(status: reqwest::StatusCode) -> bool {
-    matches!(status.as_u16(), 403 | 404 | 410 | 412) || status.is_server_error()
+    status.is_redirection()
+        || matches!(status.as_u16(), 403 | 404 | 410 | 412)
+        || status.is_server_error()
 }
 
 fn should_failover_variant_status(status: reqwest::StatusCode) -> bool {
     status.as_u16() == 400 || should_failover_status(status)
+}
+
+/// Overseas Bilibili CDNs (e.g. Akamai `mirrorakam` returning 403 and
+/// TencentEdgeOne `mirrorcosov` returning 567) reject requests that omit
+/// `Range` or send open-ended/oversized ranges.
+pub fn should_retry_bounded_range(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 403 | 412 | 567)
+}
+
+/// Returns true for CDN hosts known to require bounded `Range: bytes=start-end`
+/// chunks (such as Akamai overseas Bilibili mirrors), avoiding a wasted 403 RTT.
+pub fn host_prefers_bounded_range(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(|host| host.to_ascii_lowercase()))
+        .is_some_and(|host| host.contains("akamaized.net") || host.contains("mirrorakam"))
+}
+
+fn is_seekable_media_content_type(content_type: &HeaderValue) -> bool {
+    let Ok(ct) = content_type.to_str() else {
+        return false;
+    };
+    let mime = ct.split(';').next().unwrap_or_default().trim();
+    if mime.eq_ignore_ascii_case("video/x-flv") || mime.eq_ignore_ascii_case("video/mp2t") {
+        return false;
+    }
+    mime.len() >= 6
+        && (mime[..6].eq_ignore_ascii_case("video/")
+            || mime[..6].eq_ignore_ascii_case("audio/"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClientRange {
+    start: u64,
+    end: Option<u64>,
+}
+
+fn parse_client_byte_range(value: &HeaderValue) -> Option<ClientRange> {
+    let text = value.to_str().ok()?.trim();
+    let spec = text.strip_prefix("bytes=")?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_str, end_str) = spec.split_once('-')?;
+    if start_str.is_empty() {
+        return None;
+    }
+    let start = start_str.parse::<u64>().ok()?;
+    let end = if end_str.is_empty() {
+        None
+    } else {
+        let parsed = end_str.parse::<u64>().ok()?;
+        if parsed < start {
+            return None;
+        }
+        Some(parsed)
+    };
+    Some(ClientRange { start, end })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContentRangeInfo {
+    pub start: u64,
+    pub end: u64,
+    pub total: Option<u64>,
+}
+
+pub fn parse_content_range_header(value: &str) -> Option<ContentRangeInfo> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (span, total_str) = rest.split_once('/')?;
+    let (start_str, end_str) = span.split_once('-')?;
+    let start = start_str.parse::<u64>().ok()?;
+    let end = end_str.parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = if total_str == "*" {
+        None
+    } else {
+        Some(total_str.parse::<u64>().ok()?)
+    };
+    Some(ContentRangeInfo { start, end, total })
+}
+
+fn parse_content_range_value(value: &HeaderValue) -> Option<ContentRangeInfo> {
+    value.to_str().ok().and_then(parse_content_range_header)
+}
+
+fn content_range_empty_total(value: Option<&HeaderValue>) -> bool {
+    value
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|text| text.trim() == "bytes */0")
+}
+
+fn range_exceeds_chunk(range: ClientRange, chunk_bytes: u64) -> bool {
+    match range.end {
+        None => true,
+        Some(end) => end.saturating_sub(range.start).saturating_add(1) > chunk_bytes,
+    }
+}
+
+fn bounded_range_header(start: u64, end_limit: Option<u64>, chunk_bytes: u64) -> HeaderValue {
+    let step = chunk_bytes.max(1).saturating_sub(1);
+    let mut end = start.saturating_add(step);
+    if let Some(limit) = end_limit {
+        end = end.min(limit);
+    }
+    HeaderValue::from_str(&format!("bytes={start}-{end}")).expect("valid bounded byte range")
+}
+
+fn full_range_header(range: ClientRange) -> HeaderValue {
+    match range.end {
+        Some(end) => {
+            HeaderValue::from_str(&format!("bytes={}-{end}", range.start)).expect("valid range")
+        }
+        None => HeaderValue::from_str(&format!("bytes={}-", range.start)).expect("valid range"),
+    }
 }
 
 fn host_matches(host: &str, domain: &str) -> bool {
@@ -821,6 +943,164 @@ async fn send_cancellable(
             Err(_) => UpstreamSend::Failed,
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chunked_remote_body_stream(
+    gateway: Arc<NativeMediaGateway>,
+    urls: Vec<String>,
+    active_index: Arc<AtomicUsize>,
+    winning_idx: usize,
+    cookie_header: Option<HeaderValue>,
+    referer: Option<HeaderValue>,
+    mut first_upstream: reqwest::Response,
+    start: u64,
+    first_end: u64,
+    target_end: u64,
+    chunk_bytes: u64,
+    mut net_rx: watch::Receiver<u64>,
+) -> Body {
+    Body::from_stream(async_stream::stream! {
+        let mut cursor = start;
+        let expected_first_next = first_end.saturating_add(1);
+        loop {
+            tokio::select! {
+                biased;
+                changed = net_rx.changed() => {
+                    if changed.is_ok() {
+                        yield Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "network changed",
+                        ));
+                        return;
+                    }
+                }
+                chunk = first_upstream.chunk() => match chunk {
+                    Ok(Some(bytes)) => {
+                        let remaining = target_end.saturating_sub(cursor).saturating_add(1);
+                        if remaining == 0 {
+                            break;
+                        }
+                        if (bytes.len() as u64) > remaining {
+                            let truncated = bytes.slice(..remaining as usize);
+                            cursor = cursor.saturating_add(truncated.len() as u64);
+                            yield Ok(truncated);
+                            break;
+                        }
+                        cursor = cursor.saturating_add(bytes.len() as u64);
+                        yield Ok(bytes);
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        yield Err(std::io::Error::other(error));
+                        return;
+                    }
+                }
+            }
+        }
+        if cursor < expected_first_next {
+            yield Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated initial upstream chunk",
+            ));
+            return;
+        }
+
+        let mut current_idx = winning_idx;
+        let step = chunk_bytes.max(1).saturating_sub(1);
+        while cursor <= target_end {
+            let req_end = cursor.saturating_add(step).min(target_end);
+            let range_val = HeaderValue::from_str(&format!("bytes={cursor}-{req_end}"))
+                .expect("valid continuation byte range");
+            let mut next_chunk: Option<(reqwest::Response, u64)> = None;
+            for offset in 0..urls.len() {
+                let idx = (current_idx + offset) % urls.len();
+                let candidate_url = &urls[idx];
+                let request = gateway.remote_request(
+                    candidate_url,
+                    cookie_header.as_ref(),
+                    referer.as_ref(),
+                    Some(&range_val),
+                );
+                match send_cancellable(request, &mut net_rx).await {
+                    UpstreamSend::Response(resp) => {
+                        if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                            continue;
+                        }
+                        let Some(cr) = resp
+                            .headers()
+                            .get(CONTENT_RANGE)
+                            .and_then(parse_content_range_value)
+                        else {
+                            continue;
+                        };
+                        if cr.start != cursor || cr.end < cursor {
+                            continue;
+                        }
+                        current_idx = idx;
+                        active_index.store(idx, Ordering::Relaxed);
+                        next_chunk = Some((resp, cr.end.min(target_end)));
+                        break;
+                    }
+                    UpstreamSend::NetworkChanged => {
+                        yield Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "network changed",
+                        ));
+                        return;
+                    }
+                    UpstreamSend::Failed => continue,
+                }
+            }
+            let Some((mut upstream, chunk_end)) = next_chunk else {
+                yield Err(std::io::Error::other("upstream bounded chunk fetch failed"));
+                return;
+            };
+            let expected_next = chunk_end.saturating_add(1);
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = net_rx.changed() => {
+                        if changed.is_ok() {
+                            yield Err(std::io::Error::new(
+                                std::io::ErrorKind::ConnectionReset,
+                                "network changed",
+                            ));
+                            return;
+                        }
+                    }
+                    chunk = upstream.chunk() => match chunk {
+                        Ok(Some(bytes)) => {
+                            let remaining = expected_next.saturating_sub(cursor);
+                            if remaining == 0 {
+                                break;
+                            }
+                            if (bytes.len() as u64) > remaining {
+                                let truncated = bytes.slice(..remaining as usize);
+                                cursor = cursor.saturating_add(truncated.len() as u64);
+                                yield Ok(truncated);
+                                break;
+                            }
+                            cursor = cursor.saturating_add(bytes.len() as u64);
+                            yield Ok(bytes);
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            yield Err(std::io::Error::other(error));
+                            return;
+                        }
+                    }
+                }
+            }
+            if cursor < expected_next {
+                yield Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated continuation upstream chunk",
+                ));
+                return;
+            }
+        }
+    })
 }
 
 fn remote_body_stream(mut upstream: reqwest::Response, mut net_rx: watch::Receiver<u64>) -> Body {
@@ -1182,28 +1462,84 @@ async fn serve_media(
             }
         }
 
+        let raw_client_range = request_headers.get(RANGE);
+        let seekable_media = headers.is_none()
+            && variant_spec.is_none()
+            && is_seekable_media_content_type(&entry.content_type);
+        let effective_range = if seekable_media {
+            match raw_client_range {
+                None => Some(ClientRange {
+                    start: 0,
+                    end: None,
+                }),
+                Some(val) => parse_client_byte_range(val),
+            }
+        } else {
+            None
+        };
+        let chunk_bytes = gateway.upstream_chunk_bytes.max(1);
+
         let mut net_rx = gateway.network_generation.subscribe();
-        let mut chosen: Option<(usize, reqwest::Response)> = None;
+        let mut chosen: Option<(usize, reqwest::Response, bool)> = None;
         let mut retried_after_network_change = false;
         'outer: loop {
             for (attempt_idx, (source_idx, candidate_url, is_variant)) in
                 attempts.iter().enumerate()
             {
-                let request = if let Some(headers) = headers {
-                    let mut headers = headers.clone();
-                    if let Some(range) = request_headers.get(RANGE) {
-                        headers.insert(RANGE, range.clone());
-                    }
-                    gateway.remote_client.get(candidate_url).headers(headers)
-                } else {
-                    gateway.remote_request(
+                let mut used_bounded = false;
+                let upstream_res = if let Some(req_range) = effective_range {
+                    let can_bound = range_exceeds_chunk(req_range, chunk_bytes);
+                    let prefer_bounded = can_bound && host_prefers_bounded_range(candidate_url);
+                    let initial_range = if prefer_bounded {
+                        used_bounded = true;
+                        bounded_range_header(req_range.start, req_range.end, chunk_bytes)
+                    } else {
+                        full_range_header(req_range)
+                    };
+                    let request = gateway.remote_request(
                         candidate_url,
                         cookie_header.as_ref(),
                         referer.as_ref(),
-                        request_headers.get(RANGE),
-                    )
+                        Some(&initial_range),
+                    );
+                    let first = send_cancellable(request, &mut net_rx).await;
+                    match first {
+                        UpstreamSend::Response(resp)
+                            if can_bound
+                                && !used_bounded
+                                && should_retry_bounded_range(resp.status()) =>
+                        {
+                            used_bounded = true;
+                            let bounded =
+                                bounded_range_header(req_range.start, req_range.end, chunk_bytes);
+                            let retry_req = gateway.remote_request(
+                                candidate_url,
+                                cookie_header.as_ref(),
+                                referer.as_ref(),
+                                Some(&bounded),
+                            );
+                            send_cancellable(retry_req, &mut net_rx).await
+                        }
+                        other => other,
+                    }
+                } else {
+                    let request = if let Some(headers) = headers {
+                        let mut headers = headers.clone();
+                        if let Some(range) = raw_client_range {
+                            headers.insert(RANGE, range.clone());
+                        }
+                        gateway.remote_client.get(candidate_url).headers(headers)
+                    } else {
+                        gateway.remote_request(
+                            candidate_url,
+                            cookie_header.as_ref(),
+                            referer.as_ref(),
+                            raw_client_range,
+                        )
+                    };
+                    send_cancellable(request, &mut net_rx).await
                 };
-                let upstream = match send_cancellable(request, &mut net_rx).await {
+                let upstream = match upstream_res {
                     UpstreamSend::Response(resp) => resp,
                     UpstreamSend::NetworkChanged if !retried_after_network_change => {
                         retried_after_network_change = true;
@@ -1221,12 +1557,12 @@ async fn serve_media(
                 if should_retry && has_more_candidates {
                     continue;
                 }
-                chosen = Some((*source_idx, upstream));
+                chosen = Some((*source_idx, upstream, used_bounded));
                 break 'outer;
             }
             break;
         }
-        let Some((winning_idx, upstream)) = chosen else {
+        let Some((winning_idx, upstream, used_bounded)) = chosen else {
             return response(StatusCode::BAD_GATEWAY, Body::empty(), &[], None);
         };
         let status = upstream.status();
@@ -1256,8 +1592,53 @@ async fn serve_media(
             })
             .cloned()
             .unwrap_or_else(|| entry.content_type.clone());
+
+        // Handle 0-byte seekable file when gateway injected `Range: bytes=0-` for a non-Range client.
+        if raw_client_range.is_none()
+            && effective_range.is_some()
+            && status == StatusCode::RANGE_NOT_SATISFIABLE
+            && content_range_empty_total(headers.get(CONTENT_RANGE))
+        {
+            return response(StatusCode::OK, Body::empty(), &[], Some(effective_content_type));
+        }
+
+        let synthesized = if status == StatusCode::PARTIAL_CONTENT
+            && let Some(req_range) = effective_range
+            && let Some(cr) = headers.get(CONTENT_RANGE).and_then(parse_content_range_value)
+            && cr.start == req_range.start
+            && let Some(total) = cr.total
+            && total > 0
+            && req_range.start < total
+        {
+            let target_end = req_range.end.map_or(total - 1, |end| end.min(total - 1));
+            let final_len = target_end.saturating_sub(req_range.start).saturating_add(1);
+            let out_status = if raw_client_range.is_none() {
+                StatusCode::OK
+            } else {
+                StatusCode::PARTIAL_CONTENT
+            };
+            let out_content_range = if raw_client_range.is_none() {
+                None
+            } else {
+                Some(format!("bytes {}-{target_end}/{total}", req_range.start))
+            };
+            let needs_more_chunks = used_bounded && cr.end < target_end;
+            Some((
+                out_status,
+                final_len,
+                out_content_range,
+                needs_more_chunks,
+                cr.end.min(target_end),
+                target_end,
+                req_range.start,
+            ))
+        } else {
+            None
+        };
+
+        let out_status = synthesized.as_ref().map_or(status, |s| s.0);
         let mut builder = Response::builder()
-            .status(status)
+            .status(out_status)
             .header(ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .header(
                 ACCESS_CONTROL_EXPOSE_HEADERS,
@@ -1271,6 +1652,33 @@ async fn serve_media(
             if let Some(value) = headers.get(&name) {
                 builder = builder.header(name, value);
             }
+        }
+        if let Some((_, final_len, out_content_range, needs_more_chunks, first_end, target_end, start)) =
+            synthesized
+        {
+            builder = builder.header(CONTENT_LENGTH, final_len.to_string());
+            if let Some(cr_header) = out_content_range {
+                builder = builder.header(CONTENT_RANGE, cr_header);
+            }
+            let body = if needs_more_chunks {
+                chunked_remote_body_stream(
+                    Arc::clone(&gateway),
+                    urls.clone(),
+                    Arc::clone(active_index),
+                    winning_idx,
+                    cookie_header.clone(),
+                    referer.clone(),
+                    upstream,
+                    start,
+                    first_end,
+                    target_end,
+                    chunk_bytes,
+                    net_rx,
+                )
+            } else {
+                remote_body_stream(upstream, net_rx)
+            };
+            return builder.body(body).expect("valid proxy response");
         }
         if let Some(value) = headers.get(CONTENT_LENGTH) {
             builder = builder.header(CONTENT_LENGTH, value);
@@ -2145,5 +2553,221 @@ mod tests {
             .expect("stalled body must cancel immediately on network change");
         assert!(next.is_err(), "expected reset error on cancelled stream, got {next:?}");
         hold_body.notify_one();
+    }
+
+    #[tokio::test]
+    async fn overseas_cdn_edgeone_567_and_akamai_403_bounded_chunking_and_302_failover() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let payload: Vec<u8> = (0u8..100u8).collect();
+        let total = payload.len() as u64;
+
+        // 1. TencentEdgeOne-style server: returns 567 when Range is omitted, 206 for open-ended Range.
+        let edgeone_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let edgeone_addr = edgeone_listener.local_addr().unwrap();
+        let edgeone_payload = payload.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = edgeone_listener.accept().await {
+                let data = edgeone_payload.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let range = req.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("range").then(|| v.trim().to_owned())
+                    });
+                    if let Some(r) = range
+                        && let Some((start, end)) = parse_byte_range(&r, data.len() as u64)
+                    {
+                        let slice = &data[start as usize..=end as usize];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len(),
+                            slice.len()
+                        );
+                        let _ = socket.write_all(header.as_bytes()).await;
+                        let _ = socket.write_all(slice).await;
+                    } else {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 567 Unknown\r\nContent-Length: 3\r\nConnection: close\r\n\r\nwaf")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        // 2. Akamai-style server: returns 403 on missing Range, open-ended Range, OR Range span > 16 bytes.
+        let akamai_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let akamai_addr = akamai_listener.local_addr().unwrap();
+        let akamai_payload = payload.clone();
+        let akamai_requests = Arc::new(AtomicUsize::new(0));
+        let akamai_requests_srv = Arc::clone(&akamai_requests);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = akamai_listener.accept().await {
+                let data = akamai_payload.clone();
+                let hits = Arc::clone(&akamai_requests_srv);
+                tokio::spawn(async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 2048];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let range = req.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("range").then(|| v.trim().to_owned())
+                    });
+                    let bounded_ok = range.as_deref().and_then(|r| {
+                        let spec = r.strip_prefix("bytes=")?;
+                        let (s, e) = spec.split_once('-')?;
+                        if s.is_empty() || e.is_empty() {
+                            return None;
+                        }
+                        let start: u64 = s.parse().ok()?;
+                        let end: u64 = e.parse().ok()?;
+                        if end < start || end - start + 1 > 16 {
+                            return None;
+                        }
+                        Some((start, end.min(data.len() as u64 - 1)))
+                    });
+                    if let Some((start, end)) = bounded_ok {
+                        let slice = &data[start as usize..=end as usize];
+                        let header = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len(),
+                            slice.len()
+                        );
+                        let _ = socket.write_all(header.as_bytes()).await;
+                        let _ = socket.write_all(slice).await;
+                    } else {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndeny43")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        // 3. 302 redirect to http:// server -> should fail over cleanly to healthy mirror.
+        let redir_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let redir_addr = redir_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = redir_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 302 Found\r\nLocation: http://insecure.example/v.m4s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let mut gateway_inner = NativeMediaGateway::bind_local().await.unwrap();
+        gateway_inner.upstream_chunk_bytes = 16;
+        let gateway = Arc::new(gateway_inner);
+
+        let edgeone_url = gateway
+            .register_source(
+                MediaSource::Remote {
+                    urls: vec![format!("http://{edgeone_addr}/video.m4s")],
+                    active_index: Arc::new(AtomicUsize::new(0)),
+                    cookie_header: None,
+                    referer: None,
+                    headers: None,
+                },
+                "video/mp4",
+                None,
+            )
+            .unwrap();
+        let akamai_url = gateway
+            .register_source(
+                MediaSource::Remote {
+                    urls: vec![format!("http://{akamai_addr}/video.m4s")],
+                    active_index: Arc::new(AtomicUsize::new(0)),
+                    cookie_header: None,
+                    referer: None,
+                    headers: None,
+                },
+                "video/mp4",
+                None,
+            )
+            .unwrap();
+        let redir_failover_url = gateway
+            .register_source(
+                MediaSource::Remote {
+                    urls: vec![
+                        format!("http://{redir_addr}/v.m4s"),
+                        format!("http://{edgeone_addr}/video.m4s"),
+                    ],
+                    active_index: Arc::new(AtomicUsize::new(0)),
+                    cookie_header: None,
+                    referer: None,
+                    headers: None,
+                },
+                "video/mp4",
+                None,
+            )
+            .unwrap();
+
+        let server = gateway.clone();
+        tokio::spawn(async move {
+            let _ = server.serve().await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // Case A: EdgeOne with no client Range -> gateway sends Range: bytes=0-, returns 200 OK with full payload.
+        let r_eo = client.get(&edgeone_url).send().await.unwrap();
+        assert_eq!(r_eo.status(), reqwest::StatusCode::OK);
+        assert_eq!(r_eo.headers()[CONTENT_LENGTH], total.to_string().as_str());
+        assert!(r_eo.headers().get(CONTENT_RANGE).is_none());
+        assert_eq!(r_eo.bytes().await.unwrap().as_ref(), payload.as_slice());
+
+        // Case B: Akamai with no client Range -> retries bounded 16-byte chunks, returns 200 OK + full stitched payload.
+        let r_ak_full = client.get(&akamai_url).send().await.unwrap();
+        assert_eq!(r_ak_full.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            r_ak_full.headers()[CONTENT_LENGTH],
+            total.to_string().as_str()
+        );
+        assert!(r_ak_full.headers().get(CONTENT_RANGE).is_none());
+        assert_eq!(r_ak_full.bytes().await.unwrap().as_ref(), payload.as_slice());
+        assert!(
+            akamai_requests.load(Ordering::SeqCst) >= 7,
+            "expected multi-chunk stitching across 100 bytes in 16-byte chunks"
+        );
+
+        // Case C: Akamai with open-ended seek Range: bytes=25- -> returns 206 bytes 25-99/100 + stitched tail.
+        let r_ak_seek = client
+            .get(&akamai_url)
+            .header(RANGE, "bytes=25-")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ak_seek.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(r_ak_seek.headers()[CONTENT_RANGE], "bytes 25-99/100");
+        assert_eq!(r_ak_seek.headers()[CONTENT_LENGTH], "75");
+        assert_eq!(r_ak_seek.bytes().await.unwrap().as_ref(), &payload[25..]);
+
+        // Case D: Akamai with oversized bounded Range: bytes=10-50 -> stitched exact slice 10..=50.
+        let r_ak_slice = client
+            .get(&akamai_url)
+            .header(RANGE, "bytes=10-50")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ak_slice.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(r_ak_slice.headers()[CONTENT_RANGE], "bytes 10-50/100");
+        assert_eq!(r_ak_slice.headers()[CONTENT_LENGTH], "41");
+        assert_eq!(r_ak_slice.bytes().await.unwrap().as_ref(), &payload[10..=50]);
+
+        // Case E: 302 redirect to http:// fails over cleanly to backup mirror.
+        let r_redir = client.get(&redir_failover_url).send().await.unwrap();
+        assert_eq!(r_redir.status(), reqwest::StatusCode::OK);
+        assert_eq!(r_redir.bytes().await.unwrap().as_ref(), payload.as_slice());
     }
 }

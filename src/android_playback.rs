@@ -619,7 +619,8 @@ impl Playback {
             return false;
         }
         if snap.error_code != 0 {
-            self.player_error(i64::from(snap.error_code));
+            let http_status = snap.stream_info["errorHttpStatus"].as_u64();
+            self.player_error(i64::from(snap.error_code), http_status);
             return true;
         }
         let Some(source_info) = self.source.as_ref().map(|s| s.info.clone()) else {
@@ -758,7 +759,7 @@ impl Playback {
         false
     }
 
-    fn player_error(&mut self, code: i64) {
+    fn player_error(&mut self, code: i64, http_status: Option<u64>) {
         if self.status.live && self.failed_lines + 1 < self.status.lines.len() {
             self.failed_lines += 1;
             self.select_line((self.status.line + 1) % self.status.lines.len());
@@ -785,6 +786,9 @@ impl Playback {
             self.payload["allowHevc"] = json!(false);
             self.payload["allowFlac"] = json!(false);
             self.resolve();
+        } else if let Some(http) = http_status.filter(|&s| code == 2004 && (100..=599).contains(&s))
+        {
+            self.fail(format!("播放失败，请重试（Media3 {code} / HTTP {http}）"));
         } else {
             self.fail(format!("播放失败，请重试（Media3 {code}）"));
         }
